@@ -1,0 +1,4 @@
+SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hd
+SELECT sum(length(bitbm25.highlight_ansi(body, 0, query => 'apple'))) FROM hd
+SELECT sum(length(bitbm25.highlight(body, query => 'apple'))) FROM hd
+SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hdd

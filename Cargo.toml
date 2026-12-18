@@ -47,6 +47,12 @@ lindera-zh = ["dep:lindera", "dep:lindera-analysis", "lindera/embed-cc-cedict"] 
 lindera-ja = ["dep:lindera", "dep:lindera-analysis", "lindera/embed-ipadic"] # IPADIC: its own permissive licence
 lindera-ko = ["dep:lindera", "dep:lindera-analysis", "lindera/embed-ko-dic"] # ko-dic: Apache-2.0
 
+[patch.crates-io]
+# rust-stemmers 1.2.0 (its licences beside it) with one fix, marked "bitbm25 patch" in
+# snowball_env.rs: a step that writes to a slice off the word fails, as in Snowball's C runtime,
+# where 1.2.0 panicked (the Greek stemmer on "ισαισα", so a text holding it could not be indexed)
+rust-stemmers = { path = "vendor/rust-stemmers" }
+
 [dev-dependencies]
 bitbm25 = { path = ".", features = ["oracle"] } # the conformance suite (tests/) uses the oracle
 serde_json = "1" # reads the analysis fixtures

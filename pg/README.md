@@ -129,9 +129,11 @@ builds the release set.
   makes it an error instead).
 - `bitbm25.score(ctid)` is the sum of the BM25 scores of the leaves a row satisfies, each with its
   own field's statistics; a row that matches only a filter scores 0.
-- `count(*)`, and `count`, `sum`, `avg`, `min` and `max` over covered columns grouped by at most
-  one covered column, are answered in the index when the index holds every restriction: from the
-  visibility map where it can, from the heap where it must, exact under every isolation level.
+- `count(*)`, and `count`, `sum`, `avg`, `min` and `max` over covered columns, grouped by any
+  number of keys (covered columns, or `date_trunc`, `date_bin`, `width_bucket`, integer division,
+  `floor` and `coalesce` over them: `GROUP BY cat, date_trunc('day', ts)`), are answered in the
+  index when the index holds every restriction: from the visibility map where it can, from the
+  heap where it must, exact under every isolation level.
 - `bitbm25.verify(index, deep => true)` checks every page chain and checksum of an index, and its
   cache files (`deep => false` skips re-encoding every term). `bitbm25.cache_bytes(index)` is the
   size of the cache files beside `pg_relation_size`.
@@ -154,6 +156,7 @@ has the whole language; in short:
 | `[mango plum pear]`, `[mango, plum]` | any of the terms |
 | `ALL OF [a b c]` | all of the terms |
 | `"big bad wolf"`, `"big _ wolf"`, `"big wolf"~2`, `"big [bad mean] wolf"` | a phrase; `_` a word's gap; `~N` slop; `[...]` alternatives in one place |
+| `"big bad [wol*]"`, `"[MATCHES b.g] wolf"` | a pattern in one place: a phrase prefix (ParadeDB's `phrase_prefix`), a regex phrase (`regex_phrase`) |
 | `wi-fi` | a word the tokenizer splits: the phrase `"wi fi"` |
 | `a NEAR/5 b`, `a THEN/3 b`, `(a NEAR/5 b) WITHIN 8` | within N words in any order, in order; a span at most N words wide |
 | `a ENCLOSES b`, `ENCLOSED BY`, `OVERLAPPING`, their `NOT` forms, `BEFORE`, `AFTER` | span relations; `* NOT ENCLOSES spam` is `* AND NOT spam` |
@@ -201,6 +204,10 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
   never changes. `bitbm25.max_score(ctid)`, `bitbm25.explain_score(ctid)` and
   `bitbm25.score_inspect(index, query)` follow the relation's scoring policy.
 - `bitbm25.more_like_this(index, document)`: ParadeDB's, as TINQL for a `==>`.
+- `bitbm25.facet(value, top)`: an aggregate counting a column's values (an array's elements) into
+  jsonb buckets, most frequent first, the rest past `top` summed: `{"buckets": [{"key": ..,
+  "count": n}, ..], "other": n, "null": n}`. It runs without the index too; a bitbm25 aggregate
+  scan computes the same buckets in the index.
 
 ## Index options
 
@@ -209,6 +216,7 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `k1` | 0 to 1000 | 1.2 |
 | `b` | 0 to 1 | 0.75 |
 | `positions` | `true`, `false` (also per field, as an opclass parameter) | `false` |
+| `position_gaps` | `collapse`: a token the analysis drops (a stopword, say) takes no position, and a `text[]`'s elements follow on; `preserve`: a dropped token keeps its position, and the elements stand 100 positions apart (also per field, as an opclass parameter) | `collapse` |
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
 | `pending_analyzed` | `true`: inserts store each row's analyzed terms in the pending list, so queries and flushes don't analyze it again; `false`: they store its text, except a row whose length doesn't bound its positions, stored analyzed when its analyzed record fits (see "How it stores and maintains the index") (`ALTER INDEX ... SET` takes effect at the next insert, with no rebuild) | `false` |
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
@@ -682,10 +690,10 @@ a container's entrypoint) once it accepts connections.
   partitioned table; rows exact, no score); a `LATERAL` subquery, or a nested loop's
   parameterized scan, scores per outer row. Over an inheritance parent such a join clause is
   refused.
-- Several bitbm25 indexes in one query run as the matcher (a heap scan that analyzes each row
-  under every index, O(table)): the streamed forms (intersecting or uniting each index's
-  postings), other indexes as bitmap sources, and early-stopping top-k across indexes are not
-  built. One index over every column searched is the fast plan.
+- Several bitbm25 indexes in one query run as one streamed scan (see SQL) except a tree neither
+  form takes, such as a `==>` under `OR` beside a column no index answers: that runs the matcher
+  scan, a heap scan that analyzes each row under every index (O(table)). One index over every
+  column searched is still the fastest plan.
 - Heap tables only.
 - Partitioned tables and inheritance parents: see Execution and scale. Under
   `bitbm25.partition_statistics = global`, an inheritance parent is refused (its children's
@@ -713,12 +721,14 @@ a container's entrypoint) once it accepts connections.
   word is a phrase and needs positions; `whitespace` keeps it whole.
 - A writer that runs out of room to record its pages (very many crashed writers since the last
   VACUUM) fails with `bitbm25 metapage is full`; VACUUM clears it.
-- Untested this round: temporary tables, `pg_upgrade`, databases created from a template that has
-  an index. A logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`).
+- Untested this round: `pg_upgrade`, databases created from a template that has an index. A
+  logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`), and so is
+  an index on a temporary table: inserts past a flush, `DELETE`, `VACUUM`, queries, `verify` and
+  errors under a locked page (`t/058_error_under_buffer.pl`).
 - Not yet measured: write throughput under load, memory.
 
-The order planned for the rest: streamed plans over several `==>` indexes; operations and release
-(write throughput under load, cost calibration, packaging).
+The order planned for the rest: operations and release (write throughput under load, cost
+calibration, packaging).
 
 ## Tests
 

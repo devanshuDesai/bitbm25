@@ -267,6 +267,84 @@ mod tests {
         assert_eq!(text("SELECT bitbm25.highlight_ansi('aa bb cc', wrap_to => 3, query => 'bb')").unwrap(), "aa\n\x1b[1mbb\x1b[22m\ncc");
     }
 
+    /// F5: the wrap looked over every mark for one joining two words, word by word (O(words x
+    /// marks)), with no interrupt check: 20,000 marked words took seconds and ignored a cancel.
+    /// It merges in one pass now, so wrapping costs about what highlighting does.
+    #[pg_test]
+    fn highlight_ansi_wrap_is_linear() {
+        let doc = (0..40_000).map(|i| if i % 2 == 0 { "apple" } else { "pear" }).collect::<Vec<_>>().join(" ");
+        let run = |wrap: i32| {
+            let t = std::time::Instant::now();
+            let out: String = Spi::get_one_with_args("SELECT bitbm25.highlight_ansi($1, $2, query => 'apple')", &[doc.as_str().into(), wrap.into()]).unwrap().unwrap();
+            assert_eq!(out.matches("\x1b[1m").count(), 20_000);
+            t.elapsed()
+        };
+        let (plain, wrapped) = (0..3).fold((std::time::Duration::MAX, std::time::Duration::MAX), |(p, w), _| (p.min(run(0)), w.min(run(80))));
+        assert!(wrapped < plain * 3 + std::time::Duration::from_millis(500), "wrapping took {wrapped:?}, highlighting {plain:?}");
+    }
+
+    /// I2 (fixes-fr1): `merge_touching` counted every term of the mark grown so far for each mark
+    /// it joined, so N adjacent distinct tokens took N² steps before the first interrupt check
+    /// (8,000 took 747 ms under a 50 ms timeout). highlight_ansi merges the ranges alone, in one
+    /// pass: marks that touch cost what marks apart do.
+    #[pg_test]
+    fn highlight_ansi_touching_marks_are_linear() {
+        let words: Vec<String> = (0..20_000).map(|i| (10_000 + i).to_string()).collect();
+        let run = |doc: &str, marks: usize| {
+            let t = std::time::Instant::now();
+            let out: String = Spi::get_one_with_args("SELECT bitbm25.highlight_ansi($1, 80, query => 'MATCHES .*', tokenizer => 'regex', regex_pattern => '[0-9]{5}')", &[doc.into()]).unwrap().unwrap();
+            assert_eq!(out.matches("\x1b[1m").count(), marks);
+            t.elapsed()
+        };
+        let (touching, apart) = (words.concat(), words.join(" "));
+        let (t, a) = (0..3).fold((std::time::Duration::MAX, std::time::Duration::MAX), |(t, a), _| (t.min(run(&touching, 1)), a.min(run(&apart, words.len()))));
+        assert!(t < a * 3 + std::time::Duration::from_millis(200), "20,000 touching marks took {t:?}, apart {a:?}");
+    }
+
+    /// I3 (fixes-fr1): a mark that ends or starts inside the whitespace a line break replaces (a
+    /// regex or n-gram token can hold whitespace) came after the break in the render, which had
+    /// already passed its bytes: "byte range starts at 4 but ends at 2". A break replaces only the
+    /// whitespace outside marks: a mark is never split.
+    #[pg_test]
+    fn highlight_ansi_breaks_beside_marks_holding_whitespace() {
+        let ansi = |args: &str| {
+            let sql = format!("SELECT bitbm25.highlight_ansi('a   b', 1, {args})");
+            Spi::run(&format!(
+                "CREATE OR REPLACE FUNCTION pg_temp.ansi_or_error() RETURNS text LANGUAGE plpgsql AS $f$
+                 DECLARE r text; BEGIN EXECUTE {} INTO r; RETURN r; EXCEPTION WHEN OTHERS THEN RETURN 'ERROR: ' || SQLERRM; END $f$",
+                pgrx::spi::quote_literal(&sql)
+            ))
+            .unwrap();
+            text("SELECT pg_temp.ansi_or_error()").unwrap()
+        };
+        let got = [
+            ansi("query => 'MATCHES a.*', tokenizer => 'regex', regex_pattern => '[a-z] ?'"),
+            ansi("query => 'MATCHES .*b', tokenizer => 'regex', regex_pattern => ' ?[a-z]'"),
+            ansi("query => 'MATCHES a.*', tokenizer => 'ngram', ngram_min => 2, ngram_max => 2"),
+        ];
+        assert_eq!(got, ["\x1b[1ma \x1b[22m\nb", "a\n\x1b[1m b\x1b[22m", "\x1b[1ma \x1b[22m\nb"]);
+    }
+
+    /// F6: a highlight whose reservation fails raises ERROR 53200 naming the highlight and its
+    /// bytes, never an abort, and the session goes on: the statement succeeds once the engine's
+    /// hook (`bitbm25.test_fail_reservation`) is off. One statement per highlight site.
+    #[pg_test]
+    fn highlight_out_of_memory_is_an_error() {
+        let doc = "an apple a day, the apple grower";
+        let hl = format!("SELECT bitbm25.highlight('{doc}', query => 'apple OR \"apple grower\"')");
+        let snippet = format!("SELECT bitbm25.snippet('{doc}', query => 'apple')");
+        for (site, sql) in [("placed", &hl), ("terms", &hl), ("rows", &hl), ("marks", &hl), ("slots", &hl), ("render", &hl), ("tokens", &snippet)] {
+            let want = Spi::get_one::<String>(sql).unwrap();
+            Spi::run(&format!("SET bitbm25.test_fail_reservation = 'highlight:{site}:1'")).unwrap();
+            let f = fields(sql);
+            Spi::run("RESET bitbm25.test_fail_reservation").unwrap();
+            assert_eq!((f[0].as_str(), f[1].as_str()), ("53200", "out of memory"), "{site}: {f:?}");
+            assert!(f[2].starts_with(&format!("bitbm25 highlight of a document of {} bytes", doc.len())), "{site}: {f:?}");
+            assert_eq!(Spi::get_one::<String>(sql).unwrap(), want, "{site}: after");
+        }
+    }
+
+
     #[pg_test]
     fn highlight_info_keys() {
         let got = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.highlight_info('fuji apple', query => 'apple OR \"fuji apple\"')").unwrap().unwrap().0;
@@ -450,6 +528,114 @@ mod tests {
         assert_eq!(runs("SELECT bitbm25.highlight(body, stemmer => 'en') FROM docs WHERE body ==> 'apple'"), "<b>apple</b> pie");
     }
 
+    /// F3: a jsonb sub-field document matched a jsonb column's index only, never an expression
+    /// index on the sub-field itself: unbound, the call raised highlight-no-query. It binds to
+    /// that index as its text field.
+    #[pg_test]
+    fn bound_jsonb_subfield_expression_index() {
+        Spi::run("CREATE TABLE jx (id int, meta jsonb); INSERT INTO jx VALUES (1, '{\"title\": \"Apple pie\"}'); CREATE INDEX jx_idx ON jx USING bitbm25 ((meta->>'title'))").unwrap();
+        let sql = "SELECT bitbm25.highlight(meta->>'title') FROM jx WHERE meta->>'title' ==> 'apple'";
+        assert_eq!(decision(sql), "apple|jx_idx|1|null");
+        assert_eq!(runs(sql), "<b>Apple</b> pie");
+    }
+
+    /// C1 (fixes-fr1): a column or expression key matched the document whatever its opclass, so
+    /// a keyword key's four bytes of options were read as a text field's, and the backend died
+    /// (SIGBUS). Only a text field holds a document: a keyword key is passed over, for the jsonb
+    /// column beside it, or for the text key on the same column (planning binds it; the scan then
+    /// refuses the `==>` there, as it does without a highlight).
+    #[pg_test]
+    fn bound_passes_over_keys_that_are_not_text_fields() {
+        Spi::run(
+            "CREATE TABLE jk (meta jsonb);
+             INSERT INTO jk VALUES ('{\"title\": \"running fast\"}');
+             CREATE INDEX jk_json ON jk USING bitbm25 ((meta->>'title') bitbm25_keyword_ops, meta);
+             CREATE TABLE jc (body text);
+             INSERT INTO jc VALUES ('running fast');
+             CREATE INDEX jc_two ON jc USING bitbm25 (body bitbm25_keyword_ops, body)",
+        )
+        .unwrap();
+        let json = "SELECT bitbm25.highlight(meta->>'title') FROM jk WHERE meta->>'title' ==> 'running'";
+        assert_eq!(runs(json), "<b>running</b> fast");
+        assert_eq!(decision(json), "running|jk_json|2|[\"title\"]");
+        let column = "SELECT bitbm25.highlight(body) FROM jc WHERE body ==> 'running'";
+        assert_eq!(decision(column), "running|jc_two|2|null");
+        assert_eq!(Spi::get_one::<i32>("SELECT 1").unwrap(), Some(1), "the backend that planned them lives on");
+    }
+
+    /// C3 (fixes-fr1): with a jsonb column and an expression on its sub-field in one index, the
+    /// highlight took whichever key came first, while the scan answers from the expression (an
+    /// exact text field before a jsonb path, `target_of`). Both orders highlight with the
+    /// expression's stemmer.
+    #[pg_test]
+    fn bound_jsonb_subfield_prefers_the_expression_key() {
+        Spi::run(
+            "CREATE TABLE ja (meta jsonb); INSERT INTO ja VALUES ('{\"title\": \"running fast\"}');
+             CREATE INDEX ja_idx ON ja USING bitbm25 (meta, (meta->>'title') bitbm25_text_ops (stemmer = 'en'));
+             CREATE TABLE jb (meta jsonb); INSERT INTO jb VALUES ('{\"title\": \"running fast\"}');
+             CREATE INDEX jb_idx ON jb USING bitbm25 ((meta->>'title') bitbm25_text_ops (stemmer = 'en'), meta)",
+        )
+        .unwrap();
+        for (table, attno) in [("ja", 2), ("jb", 1)] {
+            let sql = format!("SELECT bitbm25.highlight(meta->>'title') FROM {table} WHERE meta->>'title' ==> 'run'");
+            assert_eq!(runs(&sql), "<b>running</b> fast", "{table}");
+            assert_eq!(decision(&sql), format!("run|{table}_idx|{attno}|null"), "{table}");
+        }
+    }
+
+    /// C2 (fixes-fr1): F1 checked R17 for a right side's Var at every level, so a correlated
+    /// reference to a level above the call, which Postgres evaluates there for the call as for
+    /// the `==>`, was dropped where that level groups or outer-joins it: `apple pie` highlighted
+    /// as `apple <b>pie</b>`, or with nothing else bound raised highlight-no-query. Such a
+    /// reference binds; a Var moved to the call from another place of its own level (a SubLink,
+    /// the WHERE of a level above the call) is still checked there.
+    #[pg_test]
+    fn bound_correlated_outer_columns() {
+        bound_tables();
+        Spi::run("INSERT INTO authors VALUES (2, 'apple')").unwrap();
+        let sub = |extra: &str| format!("(SELECT bitbm25.highlight(d.body) FROM docs d WHERE d.body ==> a.bio{extra} LIMIT 1)");
+        for (from, why) in [("FROM authors a WHERE a.id = 2 GROUP BY a.bio", "grouped"), ("FROM src s LEFT JOIN authors a ON a.id = s.id + 1", "outer-joined")] {
+            let both = format!("SELECT {} {from}", sub(" AND d.body ==> 'pie'"));
+            assert_eq!(runs(&both), "<b>apple</b> <b>pie</b>", "{why}: {both}");
+            // the outer column (`^1`, a level up) as the bound query names it: a.bio, or, grouped
+            // on Postgres 18, the grouping's column
+            let d = decision(&both);
+            assert!(d.ends_with("^1,pie|docs_idx|1|null"), "{why}: {both}: {d}");
+            let alone = format!("SELECT {} {from}", sub(""));
+            assert_eq!(runs(&alone), "<b>apple</b> pie", "{why}: {alone}");
+        }
+        // moved across levels: from a level's WHERE to the call in its target list, the column
+        // grouped away or on an outer join's nullable side there (R17 (b), (c)): only `pie` binds.
+        // On Postgres 18 the grouped level's call names the document through the grouping, which
+        // no `==>` names, so nothing binds there (F1's own R17 (c) control finds the same).
+        for (sql, why, grouped) in [
+            ("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d JOIN authors a ON a.id = d.id + 1 WHERE d.body ==> a.bio AND d.body ==> 'pie' GROUP BY d.body", "R17 (c)", true),
+            ("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d LEFT JOIN authors a ON a.id = d.id + 1 WHERE d.body ==> a.bio AND d.body ==> 'pie'", "R17 (b)", false),
+        ] {
+            if grouped && cfg!(feature = "pg18") {
+                assert_eq!(decision(sql), "unbound", "{why}: {sql}");
+                continue;
+            }
+            assert_eq!(decision(sql), "pie|docs_idx|1|null", "{why}: {sql}");
+            assert_eq!(runs(sql), "apple <b>pie</b>", "{why}: {sql}");
+        }
+    }
+
+    /// F4: candidate indexes were compared without position_gaps, so of two on one column that
+    /// differ only there the first by oid bound, whichever the scan used, and a returned row
+    /// could go unmarked. They conflict, as indexes differing in other settings do.
+    #[pg_test]
+    fn bound_options_conflict_on_position_gaps() {
+        Spi::run(
+            "CREATE TABLE gp (body text); INSERT INTO gp VALUES ('apple pie');
+             CREATE INDEX gp_a ON gp USING bitbm25 (body) WITH (positions = true);
+             CREATE INDEX gp_b ON gp USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve')",
+        )
+        .unwrap();
+        let f = fields("SELECT bitbm25.highlight(body) FROM gp WHERE body ==> 'apple'");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42P08", "index-settings-conflict"), "{f:?}");
+    }
+
     #[pg_test]
     fn bound_right_side_levels() {
         bound_tables();
@@ -465,6 +651,31 @@ mod tests {
         assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON d.body ==> a.bio GROUP BY d.body"), "unbound", "R17 (c)");
         assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON d.body ==> a.bio GROUP BY d.body, a.bio"), "a.bio|docs_idx|1|null");
         assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM src s LEFT JOIN (docs d JOIN authors a ON d.body ==> a.bio) ON s.id = d.id"), "unbound", "R17 (b)");
+    }
+
+    /// F1: R17 was checked only for Vars of the `==>`'s own level, so a SubLink's right side
+    /// naming an outer level's column was lifted to the call where that column isn't available
+    /// (an outer join's nullable side, a column the level doesn't group by) and bound. Each is
+    /// unbound now, planning without error, and an available column still binds (the positive
+    /// control). (`OFFSET 0` keeps the EXISTS a SubLink Postgres doesn't simplify; run, such a
+    /// `==>` raises operator-without-index, so only planning is asked here.)
+    #[pg_test]
+    fn bound_sublink_outer_columns_available() {
+        bound_tables();
+        let planned = |sql: &str| {
+            let q = format!("SELECT tests.test_fn_bindings({})::text", pgrx::spi::quote_literal(sql));
+            let v: serde_json::Value = serde_json::from_str(&Spi::get_one::<String>(&q).unwrap().unwrap()).unwrap();
+            (decision(sql), v["error"].as_str().map(str::to_string))
+        };
+        let sub = "EXISTS (SELECT 1 WHERE d.body ==> a.bio OFFSET 0)";
+        for (sql, why) in [
+            (format!("SELECT bitbm25.highlight(d.body) FROM docs d LEFT JOIN authors a ON a.id = d.id WHERE {sub}"), "R17 (b)"),
+            (format!("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON a.id = d.id WHERE {sub} GROUP BY d.body"), "R17 (c)"),
+        ] {
+            assert_eq!(planned(&sql), ("unbound".to_string(), None), "{why}: {sql}");
+        }
+        let available = format!("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON a.id = d.id WHERE {sub}");
+        assert_eq!(planned(&available), ("a.bio|docs_idx|1|null".to_string(), None));
     }
 
     #[pg_test]

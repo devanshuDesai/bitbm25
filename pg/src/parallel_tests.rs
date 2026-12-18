@@ -339,6 +339,18 @@ mod tests {
         plan
     }
 
+    /// W9: the server has a worker slot for every worker the tests running at once may plan (the
+    /// runner's threads, one per core, times the 4 a test plans at most), so whether a Gather
+    /// launches its workers never depends on which tests run beside it.
+    #[pg_test]
+    fn worker_slots_cover_every_test_thread() {
+        let need = std::thread::available_parallelism().map_or(1, |n| n.get()) as i64 * 4;
+        for setting in ["max_worker_processes", "max_parallel_workers"] {
+            let have: i64 = Spi::get_one::<String>(&format!("SHOW {setting}")).unwrap().unwrap().parse().unwrap();
+            assert!(have >= need, "{setting} = {have}, below the {need} workers the test threads may hold at once");
+        }
+    }
+
     /// The workers `sql`'s Gather (or Gather Merge) launched, run under EXPLAIN ANALYZE (`with_worker`).
     fn workers_launched(sql: &str) -> i64 {
         launched(&with_worker(|| Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0[0]["Plan"].clone()))

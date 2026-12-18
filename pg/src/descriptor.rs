@@ -313,7 +313,7 @@ fn column_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> (ColumnKind, bool) 
 }
 
 /// What an index column's opclass makes it.
-enum Opclass {
+pub(crate) enum Opclass {
     Text,
     Json,
     Keyword,
@@ -322,7 +322,7 @@ enum Opclass {
 
 /// The opclass kind of index column `i`, from its opclass input type (and, for the two
 /// `anyelement` opclasses, its family: `bitbm25_column_ops` is the default one).
-fn opclass_of(index: &PgRelation, i: usize) -> Opclass {
+pub(crate) fn opclass_of(index: &PgRelation, i: usize) -> Opclass {
     // SAFETY: an open index's per-column opclass input types and families, one per key column.
     unsafe {
         let rel = index.as_ptr();
@@ -902,6 +902,13 @@ impl In<'_> {
 /// The descriptor of `rel` as `meta` points at it, cached per backend by (relfilelocator,
 /// incarnation, chain id).
 pub(crate) fn read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) -> Arc<Descriptor> {
+    read_descriptor_in(rel, meta, false)
+}
+
+/// `read_descriptor` for a reading that began in recovery when `began_in_recovery` (a
+/// capture's): a schema chain that isn't what the reference says is replay's reuse then, as
+/// `stamp_mismatch_error_in` has it.
+pub(crate) fn read_descriptor_in(rel: &PgRelation, meta: &crate::page::meta::Meta, began_in_recovery: bool) -> Arc<Descriptor> {
     use std::cell::RefCell;
     use std::collections::HashMap;
     thread_local! {
@@ -915,7 +922,7 @@ pub(crate) fn read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) 
     }
     #[cfg(any(test, feature = "pg_test"))]
     crate::testing::count_descriptor_read();
-    let bytes = crate::page::chain::read_chain(rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(e));
+    let bytes = crate::page::chain::read_chain(rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error_in(e, began_in_recovery));
     let d = Arc::new(Descriptor::decode(bytes.as_ref(), &crate::row::key_types(rel)));
     if d.base.fields.iter().chain(&d.base.json).any(|f| f.analysis_version != bitbm25::ANALYSIS_VERSION) {
         crate::view::reindex_needed();

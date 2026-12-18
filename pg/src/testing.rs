@@ -522,7 +522,7 @@ mod bitbm25 {
     fn test_pending_json(index: pg_sys::Oid) -> String {
         let rel = open(index);
         let (meta, capture) = crate::pending::Capture::read(&rel);
-        let desc = crate::descriptor::read_descriptor(&rel, &meta);
+        let desc = crate::descriptor::read_descriptor_in(&rel, &meta, capture.began_in_recovery);
         let mut out = format!("paths: {}", desc.paths.iter().map(|p| p.path.join(".")).collect::<Vec<_>>().join(","));
         for row in crate::pending::read_pending_under(&rel, &meta.pending, &desc, capture) {
             let id = row.tid;

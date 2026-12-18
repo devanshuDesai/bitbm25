@@ -477,7 +477,18 @@ pub(crate) fn tagged_array(p: &Prepared, document: &[Option<String>], begin: &st
 /// whitespace to lines of at most that many characters where words allow; a mark is never split.
 pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String {
     let h = marks_of(p, bitbm25::TextValue::One(document));
-    let marks: Vec<std::ops::Range<usize>> = bitbm25::merge_touching(&h.marks).into_iter().map(|m| m.range).collect();
+    // TIN's merge of marks that overlap or touch, of their ranges alone (a render needs no parts
+    // or terms): one pass
+    let mut marks: Vec<std::ops::Range<usize>> = Vec::new();
+    for (n, m) in h.marks.iter().enumerate() {
+        if n % 4096 == 0 {
+            pgrx::check_for_interrupts();
+        }
+        match marks.last_mut() {
+            Some(last) if m.range.start <= last.end => last.end = last.end.max(m.range.end),
+            _ => marks.push(m.range.clone()),
+        }
+    }
     // the whitespace runs that become line breaks
     let mut breaks: Vec<std::ops::Range<usize>> = Vec::new();
     if let Some(width) = wrap_to.filter(|&w| w > 0).map(|w| w as usize) {
@@ -494,10 +505,19 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
                 _ => {}
             }
         }
+        // the marks are ascending and apart (merged), so of those ending past a unit's start only
+        // the first can join it to the one before: one pass over both
         let mut joined: Vec<std::ops::Range<usize>> = Vec::new();
-        for u in units {
+        let mut next = 0;
+        for (n, u) in units.into_iter().enumerate() {
+            if n % 4096 == 0 {
+                pgrx::check_for_interrupts();
+            }
+            while marks.get(next).is_some_and(|m| m.end <= u.start) {
+                next += 1;
+            }
             match joined.last_mut() {
-                Some(last) if marks.iter().any(|m| m.start < last.end && m.end > u.start) => last.end = u.end,
+                Some(last) if marks.get(next).is_some_and(|m| m.start < last.end) => last.end = u.end,
                 _ => joined.push(u),
             }
         }
@@ -505,6 +525,9 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
         let mut line = 0usize;
         let mut prev_end = 0usize;
         for (n, u) in joined.iter().enumerate() {
+            if n % 4096 == 0 {
+                pgrx::check_for_interrupts();
+            }
             let gap = prev_end..u.start;
             let gap_text = &document[gap.clone()];
             let w = chars(u.clone());
@@ -519,15 +542,48 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             prev_end = u.end;
         }
     }
+    // a mark is never split: a break replaces only its whitespace outside marks (a regex or
+    // n-gram token can hold whitespace, so a mark can end or start inside the run). The marks are
+    // ascending and apart, so one pass over both.
+    let mut next = 0;
+    for (n, b) in breaks.iter_mut().enumerate() {
+        if n % 4096 == 0 {
+            pgrx::check_for_interrupts();
+        }
+        while marks.get(next).is_some_and(|m| m.end <= b.start) {
+            next += 1;
+        }
+        // the first mark ending past the run's start, and the one after it
+        let (first, second) = (marks.get(next), marks.get(next + 1));
+        let after = match first {
+            // a mark starting the run (one starting before it would join the words around the
+            // run, and joined words are never broken): the break takes what follows the mark, or
+            // nothing, before the mark, when the mark goes past the run
+            Some(m) if m.start <= b.start => {
+                if m.end > b.end {
+                    b.end = b.start;
+                    None
+                } else {
+                    b.start = m.end;
+                    second
+                }
+            }
+            _ => first,
+        };
+        if let Some(m) = after.filter(|m| m.start < b.end) {
+            b.end = m.start;
+        }
+    }
     let mut out = String::with_capacity(document.len() + marks.len() * 9);
     let mut at = 0;
-    let mut events: Vec<(usize, u8, usize)> = marks.iter().flat_map(|m| [(m.start, 1, m.start), (m.end, 0, m.end)]).collect();
-    events.extend(breaks.iter().map(|b| (b.start, 2, b.end)));
+    // at one byte: a mark's end, then a break, then a mark's start
+    let mut events: Vec<(usize, u8, usize)> = marks.iter().flat_map(|m| [(m.start, 2, m.start), (m.end, 0, m.end)]).collect();
+    events.extend(breaks.iter().map(|b| (b.start, 1, b.end)));
     events.sort();
     for (pos, kind, to) in events {
         out.push_str(&document[at..pos]);
         match kind {
-            1 => out.push_str("\x1b[1m"),
+            2 => out.push_str("\x1b[1m"),
             0 => out.push_str("\x1b[22m"),
             _ => out.push('\n'),
         }
@@ -1219,9 +1275,9 @@ impl Doc {
 
     /// Step 4: the bitbm25 index of the document's base table holding it (as Lead's
     /// `find_matching_tin_index`): a plain column by attribute number, an expression by
-    /// `equal()` at varno 1, a jsonb sub-field by its column; retired indexes skipped; a partial
-    /// index only when the quals imply its predicate; two candidates with different settings
-    /// raise `index-settings-conflict`.
+    /// `equal()` at varno 1, a jsonb sub-field by its column or as an expression of its own (a
+    /// text field); retired indexes skipped; a partial index only when the quals imply its
+    /// predicate; two candidates with different settings raise `index-settings-conflict`.
     unsafe fn find_index(&self) -> Option<(pg_sys::Oid, i16, Option<Vec<String>>)> {
         let (bq, varno, relid, expr) = self.base?;
         // SAFETY: catalog reads of a table and its indexes, locked as the planner holds them.
@@ -1232,12 +1288,14 @@ impl Doc {
             };
             let at1: *mut pg_sys::Node = pg_sys::copyObjectImpl(doc.cast()).cast();
             pg_sys::ChangeVarNodes(at1, varno, 1, 0);
+            let whole: *mut pg_sys::Node = pg_sys::copyObjectImpl(expr.cast()).cast();
+            pg_sys::ChangeVarNodes(whole, varno, 1, 0);
             let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
             let heap = pg_sys::table_open(relid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let indexes: Vec<pg_sys::Oid> = PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(heap)).iter_oid().collect();
             pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let mut clauses = None;
-            let mut found: Vec<(pg_sys::Oid, i16, (String, String, u64, u64, bool))> = Vec::new();
+            let mut found: Vec<(pg_sys::Oid, i16, Option<Vec<String>>, (String, String, u64, u64, bool, bitbm25::PositionGaps))> = Vec::new();
             for oid in indexes {
                 let rel = PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 let r = rel.as_ptr();
@@ -1247,25 +1305,23 @@ impl Doc {
                     continue;
                 }
                 let keys = std::slice::from_raw_parts(ix.indkey.values.as_ptr(), ix.indnkeyatts as usize);
-                let exprs = nodes(pg_sys::RelationGetIndexExpressions(r));
-                let mut next_expr = 0;
-                let mut attno = None;
-                for (k, &key) in keys.iter().enumerate() {
-                    let hit = if key != 0 {
-                        tag(at1) == T::T_Var && (*at1.cast::<pg_sys::Var>()).varattno == key && (*at1.cast::<pg_sys::Var>()).varlevelsup == 0
-                    } else {
-                        let e = exprs.get(next_expr).copied();
-                        next_expr += 1;
-                        path.is_none() && e.is_some_and(|e| pg_sys::equal(at1.cast(), pg_sys::strip_implicit_coercions(e).cast()))
-                    };
-                    // a jsonb path is the jsonb column's; a plain jsonb column is no text field
-                    let is_json = *(*r).rd_opcintype.add(k) == pg_sys::JSONBOID;
-                    if hit && path.is_some() == is_json {
-                        attno = Some(k as i16 + 1);
-                        break;
-                    }
-                }
-                let Some(attno) = attno else { continue };
+                let mut exprs = nodes(pg_sys::RelationGetIndexExpressions(r)).into_iter();
+                let key_exprs: Vec<_> = keys.iter().map(|&key| if key == 0 { exprs.next() } else { None }).collect();
+                let column = |n: *mut pg_sys::Node, key: i16| key != 0 && tag(n) == T::T_Var && (*n.cast::<pg_sys::Var>()).varattno == key && (*n.cast::<pg_sys::Var>()).varlevelsup == 0;
+                // as the scan answers a `==>` (`target_of`): a text field holding the whole
+                // document, a jsonb sub-field's too, before a jsonb column holding it as a path;
+                // a keyword or typed column holds no document (its options are no text field's)
+                let text = (0..keys.len()).find(|&k| {
+                    matches!(crate::descriptor::opclass_of(&rel, k), crate::descriptor::Opclass::Text)
+                        && (column(whole, keys[k]) || key_exprs[k].is_some_and(|e| pg_sys::equal(whole.cast(), pg_sys::strip_implicit_coercions(e).cast())))
+                });
+                let hit = match (text, &path) {
+                    (Some(k), _) => Some((k, None)),
+                    (None, Some(p)) => (0..keys.len()).find(|&k| matches!(crate::descriptor::opclass_of(&rel, k), crate::descriptor::Opclass::Json) && column(at1, keys[k])).map(|k| (k, Some(p.clone()))),
+                    (None, None) => None,
+                };
+                let Some((k, path)) = hit else { continue };
+                let attno = k as i16 + 1;
                 let pred = pg_sys::RelationGetIndexPredicate(r);
                 if !pred.is_null() {
                     pg_sys::ChangeVarNodes(pred.cast(), 1, varno, 0);
@@ -1275,10 +1331,10 @@ impl Doc {
                     }
                 }
                 let f = crate::options::field_options(&rel, if path.is_some() { 0 } else { attno });
-                found.push((oid, attno, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions)));
+                found.push((oid, attno, path, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions, f.gaps)));
             }
-            let (first, attno, settings) = found.first().cloned()?;
-            if let Some(other) = found.iter().find(|f| f.2 != settings) {
+            let (first, attno, path, settings) = found.first().cloned()?;
+            if let Some(other) = found.iter().find(|f| f.3 != settings) {
                 let mut names = [rel_name(first), rel_name(other.0)];
                 names.sort();
                 Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(relid)))
@@ -1608,10 +1664,16 @@ impl Search<'_> {
             // each Var's level, from this query's, to the call's: one shift for all (levels above
             // the call stand in one line)
             let mut shift = None;
+            // the first level up from here that holds the call: a Var of it moves to the call from
+            // another place in that query (its WHERE, a SubLink, a FROM subquery), so R17 asks
+            // whether it is available where the call is; a Var of a level above that one is a
+            // correlated reference, the same value anywhere inside the level below it, the call
+            // included
+            let junction = self.at.lift.iter().position(Option::is_some);
             for &(varno, attno, up) in &v.vars {
                 // a Var of a query the call is not inside can't be evaluated at the call
                 let Some(Some(at)) = self.at.lift.get(up as usize) else { return };
-                if up == 0 && !self.available(varno, attno) {
+                if junction == Some(up as usize) && !self.available(up as usize, varno, attno) {
                     return;
                 }
                 let d = *at as i32 - up as i32;
@@ -1627,12 +1689,13 @@ impl Search<'_> {
         }
     }
 
-    /// R17 (a)-(c) for a Var of this level: outside every semi- or anti-join's inner side, not on
-    /// an outer join's nullable side, and, when the level groups, a grouping expression.
-    unsafe fn available(&self, varno: i32, attno: i16) -> bool {
-        // SAFETY: this level's jointree, grouping clauses and target list.
+    /// R17 (a)-(c) for a Var of the level `up` above this one, in that level's query: outside every
+    /// semi- or anti-join's inner side, not on an outer join's nullable side, and, when the level
+    /// groups, a grouping expression.
+    unsafe fn available(&self, up: usize, varno: i32, attno: i16) -> bool {
+        // SAFETY: that level's jointree, grouping clauses and target list.
         unsafe {
-            let q = self.at.q();
+            let q = self.at.anc[up];
             let mut hidden = Vec::new();
             hidden_rels((*q).jointree.cast(), &mut hidden);
             if hidden.contains(&varno) {

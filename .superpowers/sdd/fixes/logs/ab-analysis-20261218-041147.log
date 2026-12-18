@@ -1,0 +1,57 @@
+# analysis A/B analysis: base=09b7d47 vs head=7b5916a, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fixes (bench/analysis_ab/ab.sh)
+# base=09b7d47:  Compiling rust-stemmers v1.2.0; Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/target/ab-analysis/base); Finished `release` profile [optimized] target(s) in 48.84s; binary Dec 18 04:22:01 2026
+# head=7b5916a:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fixes/target/ab-analysis/head/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/target/ab-analysis/head); Finished `release` profile [optimized] target(s) in 53.02s; binary Dec 18 04:25:13 2026
+# load at start:  4:29  up 10 days,  6:19, 1 user, load averages: 5.73 6.43 6.14
+round=1 variant=base case=analyze:standard_stem=english:en seconds=0.1420 result=1224712 phase_instructions=2594059450
+round=1 variant=head case=analyze:standard_stem=english:en seconds=0.1578 result=1224712 phase_instructions=2604683616
+round=1 variant=base case=analyze:standard_stem=greek:el seconds=0.3716 result=2467978 phase_instructions=8801532758
+round=1 variant=head case=analyze:standard_stem=greek:el seconds=0.3689 result=2467978 phase_instructions=8794355448
+round=1 variant=base case=analyze:standard:en seconds=0.0187 result=1528016 phase_instructions=370620381
+round=1 variant=head case=analyze:standard:en seconds=0.0187 result=1528016 phase_instructions=370616730
+round=1 variant=base case=highlight:standard_stem=english:en seconds=0.2393 result=5 phase_instructions=4149154682
+round=1 variant=head case=highlight:standard_stem=english:en seconds=0.2354 result=5 phase_instructions=4148312936
+round=2 variant=head case=analyze:standard_stem=english:en seconds=0.1437 result=1224712 phase_instructions=2596563226
+round=2 variant=base case=analyze:standard_stem=english:en seconds=0.1429 result=1224712 phase_instructions=2594108936
+round=2 variant=head case=analyze:standard_stem=greek:el seconds=0.3719 result=2467978 phase_instructions=8797808071
+round=2 variant=base case=analyze:standard_stem=greek:el seconds=0.3664 result=2467978 phase_instructions=8795704967
+round=2 variant=head case=analyze:standard:en seconds=0.0187 result=1528016 phase_instructions=370633946
+round=2 variant=base case=analyze:standard:en seconds=0.0186 result=1528016 phase_instructions=370626719
+round=2 variant=head case=highlight:standard_stem=english:en seconds=0.2410 result=5 phase_instructions=4148239286
+round=2 variant=base case=highlight:standard_stem=english:en seconds=0.2453 result=5 phase_instructions=4148339486
+round=3 variant=base case=analyze:standard_stem=english:en seconds=0.1443 result=1224712 phase_instructions=2594128264
+round=3 variant=head case=analyze:standard_stem=english:en seconds=0.1412 result=1224712 phase_instructions=2595017531
+round=3 variant=base case=analyze:standard_stem=greek:el seconds=0.3662 result=2467978 phase_instructions=8795193894
+round=3 variant=head case=analyze:standard_stem=greek:el seconds=0.3693 result=2467978 phase_instructions=8794232172
+round=3 variant=base case=analyze:standard:en seconds=0.0185 result=1528016 phase_instructions=370620162
+round=3 variant=head case=analyze:standard:en seconds=0.0187 result=1528016 phase_instructions=370616715
+round=3 variant=base case=highlight:standard_stem=english:en seconds=0.2567 result=5 phase_instructions=4159655649
+round=3 variant=head case=highlight:standard_stem=english:en seconds=0.2371 result=5 phase_instructions=4149637457
+round=4 variant=head case=analyze:standard_stem=english:en seconds=0.1425 result=1224712 phase_instructions=2595044956
+round=4 variant=base case=analyze:standard_stem=english:en seconds=0.1465 result=1224712 phase_instructions=2594674182
+round=4 variant=head case=analyze:standard_stem=greek:el seconds=0.3674 result=2467978 phase_instructions=8794176843
+round=4 variant=base case=analyze:standard_stem=greek:el seconds=0.3708 result=2467978 phase_instructions=8795091459
+round=4 variant=head case=analyze:standard:en seconds=0.0191 result=1528016 phase_instructions=370674627
+round=4 variant=base case=analyze:standard:en seconds=0.0186 result=1528016 phase_instructions=370648921
+round=4 variant=head case=highlight:standard_stem=english:en seconds=0.2356 result=5 phase_instructions=4149643289
+round=4 variant=base case=highlight:standard_stem=english:en seconds=0.2403 result=5 phase_instructions=4150402518
+round=5 variant=base case=analyze:standard_stem=english:en seconds=0.1431 result=1224712 phase_instructions=2594006165
+round=5 variant=head case=analyze:standard_stem=english:en seconds=0.1422 result=1224712 phase_instructions=2595466598
+round=5 variant=base case=analyze:standard_stem=greek:el seconds=0.3702 result=2467978 phase_instructions=8795561268
+round=5 variant=head case=analyze:standard_stem=greek:el seconds=0.3729 result=2467978 phase_instructions=8795424217
+round=5 variant=base case=analyze:standard:en seconds=0.0187 result=1528016 phase_instructions=370617505
+round=5 variant=head case=analyze:standard:en seconds=0.0188 result=1528016 phase_instructions=370639612
+round=5 variant=base case=highlight:standard_stem=english:en seconds=0.2702 result=5 phase_instructions=4153168965
+round=5 variant=head case=highlight:standard_stem=english:en seconds=0.2425 result=5 phase_instructions=4149295783
+round=6 variant=head case=analyze:standard_stem=english:en seconds=0.1413 result=1224712 phase_instructions=2595074282
+round=6 variant=base case=analyze:standard_stem=english:en seconds=0.1426 result=1224712 phase_instructions=2594135422
+round=6 variant=head case=analyze:standard_stem=greek:el seconds=0.3711 result=2467978 phase_instructions=8794258173
+round=6 variant=base case=analyze:standard_stem=greek:el seconds=0.3699 result=2467978 phase_instructions=8795379948
+round=6 variant=head case=analyze:standard:en seconds=0.0187 result=1528016 phase_instructions=370616679
+round=6 variant=base case=analyze:standard:en seconds=0.0186 result=1528016 phase_instructions=370616690
+round=6 variant=head case=highlight:standard_stem=english:en seconds=0.2396 result=5 phase_instructions=4148556600
+round=6 variant=base case=highlight:standard_stem=english:en seconds=0.2432 result=5 phase_instructions=4149809261
+# load at end:  4:29  up 10 days,  6:19, 1 user, load averages: 5.39 6.31 6.10
+# median analyze:standard_stem=english:en head vs base: instructions 2.5941G [2.5940-2.5947] vs 2.5953G [2.5950-2.6047] (+0.044%); results equal
+# median analyze:standard_stem=greek:el head vs base: instructions 8.7955G [8.7951-8.8015] vs 8.7943G [8.7942-8.7978] (-0.013%); results equal
+# median analyze:standard:en head vs base: instructions 0.3706G [0.3706-0.3706] vs 0.3706G [0.3706-0.3707] (+0.001%); results equal
+# median highlight:standard_stem=english:en head vs base: instructions 4.1501G [4.1483-4.1597] vs 4.1489G [4.1482-4.1496] (-0.028%); results equal

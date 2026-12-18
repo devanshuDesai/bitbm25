@@ -310,6 +310,31 @@ mod tests {
         assert_eq!(read(false), Ok(()), "restored");
     }
 
+    /// I1 (fixes-fr1): the manifest read and the descriptor's read on a cache miss passed `false`
+    /// for a reading that began in recovery, so after a promotion mid-read, a chain replay reused
+    /// raised index-corrupted (REINDEX) on a sound index: verify's manifest, a scan's descriptor.
+    /// Each takes its reading's capture, as the segment, schema and exclusion reads do. A
+    /// reference no chain answers stands for the reused pages; the capture is a promoted
+    /// standby's (began in recovery, recovery over).
+    #[pg_test]
+    fn manifest_and_descriptor_reads_use_the_capture() {
+        use crate::page::chain::ChainRef;
+        use crate::page::meta::Meta;
+        chained();
+        let rel = open_named("c_idx");
+        let meta = meta_of("c_idx");
+        let capture = |began_in_recovery| crate::pending::Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery };
+        let elsewhere = |c: ChainRef| ChainRef { chain_id: c.chain_id ^ (1 << 40), ..c };
+        let manifest = Meta { manifest: elsewhere(meta.manifest), ..meta.clone() };
+        let schema = Meta { schema: elsewhere(meta.schema), ..meta.clone() };
+        assert!(meta.manifest.pages > 0, "{:?}", meta.manifest);
+        let verify = |began: bool| crate::diag::catching(|| crate::verify::verify_captured(&rel, manifest.clone(), capture(began), false)).expect_err("verify");
+        let scan = |began: bool| crate::diag::catching(|| drop(crate::view::open_captured(&rel, schema.clone(), capture(began), false, None))).expect_err("scan");
+        let got = [verify(true), scan(true), verify(false), scan(false)];
+        let want = ["retry", "retry", "corrupt", "corrupt"];
+        assert!(got.iter().zip(want).all(|(g, w)| g.contains(w)), "verify's manifest and a scan's descriptor, began in recovery, then not: {got:?}");
+    }
+
     /// Two in-flight claims holding the same pages (task 2 review): the runs check refuses them,
     /// as it refuses overlapping retired runs.
     #[pg_test]

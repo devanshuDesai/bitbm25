@@ -14,7 +14,7 @@ use crate::cache::{self, Build};
 use crate::descriptor::Descriptor;
 use crate::options::{from_relation, IndexOptions};
 use crate::page::chain::{read_chain, stamp_mismatch_error_in};
-use crate::page::manifest::{read_manifest, SegmentEntry};
+use crate::page::manifest::{read_manifest_in, SegmentEntry};
 use crate::page::meta::{read_meta, PendingPos, PendingRef};
 use crate::page::stamp::Kind;
 use crate::pending::{Capture, PendingRow};
@@ -358,7 +358,7 @@ pub(crate) fn single_reference(rel: &PgRelation, generation: i64, head: i64, tai
     if (generation != -1 && generation as u64 != meta.generation) || !at(meta.pending.head, head) || !at(meta.pending.tail, tail) {
         return None;
     }
-    let desc = crate::descriptor::read_descriptor(rel, &meta);
+    let desc = crate::descriptor::read_descriptor_in(rel, &meta, capture.began_in_recovery);
     let rows = crate::pending::read_pending_under(rel, &meta.pending, &desc, capture);
     Some(build_pending(rel, &desc, rows).0)
 }
@@ -900,8 +900,14 @@ fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
 
 fn open_parts(rel: &PgRelation, with_pending: bool, how: Option<Build>) -> View {
     let (meta, capture) = Capture::read(rel);
-    let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
-    let m = read_manifest(rel, &meta);
+    open_captured(rel, meta, capture, with_pending, how)
+}
+
+/// `open_parts` under a metapage and capture already read (tests: a capture as a promoted
+/// standby's reading holds it).
+pub(crate) fn open_captured(rel: &PgRelation, meta: crate::page::meta::Meta, capture: Capture, with_pending: bool, how: Option<Build>) -> View {
+    let desc = crate::descriptor::read_descriptor_in(rel, &meta, capture.began_in_recovery); // refuses another analysis version
+    let m = read_manifest_in(rel, &meta, capture.began_in_recovery);
     if m.segments.iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
         reindex_needed();
     }

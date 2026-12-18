@@ -283,27 +283,40 @@ impl Highlighter {
 
 /// TIN's merge: within one element, marks that overlap or touch (`next.start <= last.end`)
 /// become one, their parts united (ascending) and their terms too (each term as many times as
-/// the mark holding it most often has it). `marks` ascending by element and start.
+/// the mark holding it most often has it). `marks` ascending by element and start. Linear: the
+/// merged mark's count of each term is kept as it grows.
 pub fn merge_touching(marks: &[Mark]) -> Vec<Mark> {
     let mut out: Vec<Mark> = Vec::with_capacity(marks.len());
-    for m in marks {
+    // the merged mark's count of each term, from its first merge on (until then `first`, the
+    // mark that opened it, holds its terms); the count of each term of the mark merged into it
+    let (mut have, mut want): (HashMap<&str, usize>, HashMap<&str, usize>) = (HashMap::new(), HashMap::new());
+    let mut first: Option<usize> = None;
+    for (i, m) in marks.iter().enumerate() {
         match out.last_mut() {
             Some(last) if last.element == m.element && m.range.start <= last.range.end => {
                 last.range.end = last.range.end.max(m.range.end);
                 last.parts.extend(&m.parts);
                 last.parts.sort_unstable();
                 last.parts.dedup();
-                let mut have: HashMap<&str, usize> = HashMap::new();
-                last.terms.iter().for_each(|t| *have.entry(t.as_str()).or_default() += 1);
-                let mut want: HashMap<&str, usize> = HashMap::new();
-                let add: Vec<String> = m.terms.iter().filter(|t| {
+                if let Some(f) = first.take() {
+                    have.clear();
+                    marks[f].terms.iter().for_each(|t| *have.entry(t.as_str()).or_default() += 1);
+                }
+                want.clear();
+                for t in &m.terms {
                     let n = want.entry(t.as_str()).or_default();
                     *n += 1;
-                    *n > have.get(t.as_str()).copied().unwrap_or(0)
-                }).cloned().collect();
-                last.terms.extend(add);
+                    let h = have.entry(t.as_str()).or_default();
+                    if *n > *h {
+                        *h = *n;
+                        last.terms.push(t.clone());
+                    }
+                }
             }
-            _ => out.push(m.clone()),
+            _ => {
+                first = Some(i);
+                out.push(m.clone());
+            }
         }
     }
     out
