@@ -882,6 +882,12 @@ fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
 
 fn open_parts(rel: &PgRelation, with_pending: bool, how: Option<Build>) -> View {
     let (meta, capture) = Capture::read(rel);
+    open_captured(rel, meta, capture, with_pending, how)
+}
+
+/// `open_parts` under a metapage and capture already read (tests: a capture as a promoted
+/// standby's reading holds it).
+pub(crate) fn open_captured(rel: &PgRelation, meta: crate::page::meta::Meta, capture: Capture, with_pending: bool, how: Option<Build>) -> View {
     let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
     let m = read_manifest(rel, &meta);
     if m.segments.iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
