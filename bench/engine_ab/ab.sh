@@ -24,7 +24,9 @@
 # unicode-segmentation 1.13.3, a new one 1.14.0, whose word splitting alone read 0.13-0.19% more
 # build instructions). So the commit's Cargo.lock is the bench's, cargo runs offline, and a side
 # is measured only if every registry package it built is a version that lock pins. The log names
-# the compiler, which the caller's environment chooses.
+# the compiler, which the caller's environment chooses. A side whose commit has vendor/rust-stemmers
+# builds with it: the engine's [patch.crates-io] names it, but cargo applies [patch] only from the
+# root workspace, so the bench crate repeats it (analysis_ab's rule).
 #
 # Each round runs both sides in alternating order on: build 300000 rows; merge of 8 segments,
 # 600,000 rows, 1 and 4 threads. A line per run gives the phase's seconds and instructions (all
@@ -51,8 +53,16 @@ build_side() {
 	tree=$AB_DIR/$name
 	bench=$AB_DIR/bench-$name
 	mkdir -p "$tree" "$bench/src"
-	for p in Cargo.lock Cargo.toml examples src tests; do rm -rf "${tree:?}/$p"; done
-	git -C "$REPO" archive "$commit" Cargo.lock Cargo.toml examples src tests | tar -x -m -C "$tree"
+	for p in Cargo.lock Cargo.toml examples src tests vendor; do rm -rf "${tree:?}/$p"; done
+	paths="Cargo.lock Cargo.toml examples src tests"
+	patch=
+	if git -C "$REPO" cat-file -e "$commit:vendor/rust-stemmers" 2>/dev/null; then
+		paths="$paths vendor"
+		patch="[patch.crates-io]
+rust-stemmers = { path = \"../$name/vendor/rust-stemmers\" }"
+	fi
+	# shellcheck disable=SC2086 # the paths are words
+	git -C "$REPO" archive "$commit" $paths | tar -x -m -C "$tree"
 	cat >"$bench/Cargo.toml" <<EOF
 [package]
 name = "t9bench"
@@ -68,6 +78,8 @@ bitbm25 = { path = "../$name", default-features = false }
 panic = "unwind"
 lto = true
 codegen-units = 1
+
+$patch
 EOF
 	cp "$HERE/main.rs" "$bench/src/main.rs"
 	cp "$tree/Cargo.lock" "$bench/Cargo.lock"
@@ -104,8 +116,12 @@ EOF
 		echo "$name ($commit): $bin is not newer than the extraction; not measuring" >&2
 		exit 1
 	fi
+	if [ -n "$patch" ] && ! grep -q "Compiling rust-stemmers v1.2.0 (" "$bench/build.log"; then
+		echo "$name ($commit): the vendored rust-stemmers was not built; not measuring" >&2
+		exit 1
+	fi
 	cp "$bin" "$RUN/$name"
-	echo "# $name=$commit: $(grep -E 'Compiling bitbm25|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $pinned registry packages, each as its Cargo.lock pins" >>"$OUT"
+	echo "# $name=$commit: $(grep -E 'Compiling (bitbm25|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $pinned registry packages, each as its Cargo.lock pins" >>"$OUT"
 }
 
 A=${3%%=*}
