@@ -8,12 +8,17 @@
 # A side whose commit has vendor/rust-stemmers builds with it (the engine's [patch.crates-io]
 # names it, and a bench crate is its own workspace). The corpora, made once in $AB_DIR: English
 # lines of rust-stemmers' test vocabulary, Greek lines of its vocabulary and of random Greek
-# words. Each round runs both sides in alternating order on every case of $AB_CASES (default:
-# English and Greek stemming, the default analysis, and a highlight); a line per run, then the
-# medians. A run's result is a digest of its whole output (main.rs). Results compare round by
-# round: each round's on one side against the same round's on the other, and every round's against
-# the side's first; a run whose results differ writes its medians, names those cases and rounds,
-# and fails. BUILD_LOCK and BENCH_LOCK as engine_ab's.
+# words; large documents of one-letter tokens (dense); many distinct words (distinct). Each round
+# runs both sides in alternating order on every case of $AB_CASES, one a line:
+# `analyze|ANALYZER|CORPUS` or `highlight|ANALYZER|QUERY|CORPUS`, a QUERY of `@NAME` read from
+# $AB_DIR/query-NAME.txt (query-many: 200 distinct words OR'd). The default: English and Greek
+# stemming, the default analysis and a highlight of the English lines; analysis and a highlight of
+# dense and of distinct (with query-many); n-gram and edge n-gram analyzers (stacked tokens), and
+# highlights with n-grams of the English lines and of dense. A line per run, then the medians.
+# A run's result is a digest of its whole output (main.rs). Results compare round by round: each
+# round's on one side against the same round's on the other, and every round's against the side's
+# first; a run whose results differ writes its medians, names those cases and rounds, and fails.
+# BUILD_LOCK and BENCH_LOCK as engine_ab's.
 #
 # Every source tree, bench crate and build of a run is its own ($AB_DIR/run-<id>, removed at exit),
 # so runs at once under one AB_DIR, with the same side names, never build or measure each other's
@@ -38,21 +43,36 @@ trap 'rm -rf "${RUN:?}"' EXIT
 OUT=$AB_LOGS/ab-$LABEL-${RUN##*/run-}.log
 (set -C && : >"$OUT") || { echo "$OUT already exists: not writing into another run's log" >&2; exit 1; }
 
-# each corpus is written aside and renamed into place, English last, so a run at once never reads one
-# half written
-[ -f "$AB_DIR/corpus-en.txt" ] || python3 - "$VOC" "$AB_DIR" <<'PY'
+# each corpus (and query) is made once, written aside and renamed into place, so a run at once never
+# reads one half written
+python3 - "$VOC" "$AB_DIR" <<'PY'
 import os, random, sys
 voc, out = sys.argv[1:3]
-r = random.Random(25)
-en = open(f"{voc}/voc_en.txt").read().split()
-el = open(f"{voc}/voc_el.txt").read().split()
-letters = "αβγδεζηθικλμνξοπρστυφχψω"
-el += ["".join(r.choice(letters) for _ in range(r.randint(3, 10))) for _ in range(20000)]
-lines = {name: [" ".join(r.choice(words) for _ in range(50)) for _ in range(4000)] for name, words in (("en", en), ("el", el))}
-for name in ("el", "en"):
-    with open(f"{out}/corpus-{name}.txt.{os.getpid()}", "w") as f:
-        f.write("".join(line + "\n" for line in lines[name]))
-    os.replace(f"{out}/corpus-{name}.txt.{os.getpid()}", f"{out}/corpus-{name}.txt")
+def missing(*names):
+    return any(not os.path.exists(f"{out}/{n}") for n in names)
+def write(name, text):
+    with open(f"{out}/{name}.{os.getpid()}", "w") as f:
+        f.write(text)
+    os.replace(f"{out}/{name}.{os.getpid()}", f"{out}/{name}")
+if missing("corpus-en.txt", "corpus-el.txt"):
+    r = random.Random(25)
+    en = open(f"{voc}/voc_en.txt").read().split()
+    el = open(f"{voc}/voc_el.txt").read().split()
+    letters = "αβγδεζηθικλμνξοπρστυφχψω"
+    el += ["".join(r.choice(letters) for _ in range(r.randint(3, 10))) for _ in range(20000)]
+    lines = {name: [" ".join(r.choice(words) for _ in range(50)) for _ in range(4000)] for name, words in (("en", en), ("el", el))}
+    for name in ("el", "en"):
+        write(f"corpus-{name}.txt", "".join(line + "\n" for line in lines[name]))
+# large documents of one-letter tokens: 20 lines of 60,000
+if missing("corpus-dense.txt"):
+    r = random.Random(26)
+    write("corpus-dense.txt", "".join(" ".join(r.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(60000)) + "\n" for _ in range(20)))
+# many distinct terms: 2,000 lines of 100 random words; a query of 200 of them, OR'd
+if missing("corpus-distinct.txt", "query-many.txt"):
+    r = random.Random(27)
+    words = ["".join(r.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(r.randint(5, 9))) for _ in range(200000)]
+    write("corpus-distinct.txt", "".join(" ".join(words[i : i + 100]) + "\n" for i in range(0, len(words), 100)))
+    write("query-many.txt", " OR ".join(r.sample(words, 200)))
 PY
 
 build_side() {
@@ -135,7 +155,15 @@ build_side "$B" "${4#*=}"
 CASES=${AB_CASES:-"analyze|standard stem=english|en
 analyze|standard stem=greek|el
 analyze|standard|en
-highlight|standard stem=english|tion OR \"the house\"|en"}
+highlight|standard stem=english|tion OR \"the house\"|en
+analyze|standard|dense
+highlight|standard|a OR q|dense
+analyze|standard stem=english|distinct
+highlight|standard stem=english|@many|distinct
+analyze|ngram ngram=2,4|en
+analyze|edge_ngram ngram=1,5|en
+highlight|ngram ngram=3,3|house|en
+highlight|ngram ngram=1,2|a b|dense"}
 
 release() {
 	rm -f "$BENCH_LOCK/owner.txt"
@@ -158,6 +186,7 @@ while [ "$round" -le "$ROUNDS" ]; do
 		for v in $order; do
 			if [ "$mode" = highlight ]; then
 				query=$(echo "$rest" | cut -d'|' -f2)
+				case $query in @*) query=$(cat "$AB_DIR/query-${query#@}.txt") ;; esac
 				r=$("$RUN/$v.bin" "$mode" "$form" "$query" "$AB_DIR/corpus-$lang.txt")
 			else
 				r=$("$RUN/$v.bin" "$mode" "$form" "$AB_DIR/corpus-$lang.txt")
