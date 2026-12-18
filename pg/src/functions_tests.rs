@@ -467,6 +467,31 @@ mod tests {
         assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM src s LEFT JOIN (docs d JOIN authors a ON d.body ==> a.bio) ON s.id = d.id"), "unbound", "R17 (b)");
     }
 
+    /// F1: R17 was checked only for Vars of the `==>`'s own level, so a SubLink's right side
+    /// naming an outer level's column was lifted to the call where that column isn't available
+    /// (an outer join's nullable side, a column the level doesn't group by) and bound. Each is
+    /// unbound now, planning without error, and an available column still binds (the positive
+    /// control). (`OFFSET 0` keeps the EXISTS a SubLink Postgres doesn't simplify; run, such a
+    /// `==>` raises operator-without-index, so only planning is asked here.)
+    #[pg_test]
+    fn bound_sublink_outer_columns_available() {
+        bound_tables();
+        let planned = |sql: &str| {
+            let q = format!("SELECT tests.test_fn_bindings({})::text", pgrx::spi::quote_literal(sql));
+            let v: serde_json::Value = serde_json::from_str(&Spi::get_one::<String>(&q).unwrap().unwrap()).unwrap();
+            (decision(sql), v["error"].as_str().map(str::to_string))
+        };
+        let sub = "EXISTS (SELECT 1 WHERE d.body ==> a.bio OFFSET 0)";
+        for (sql, why) in [
+            (format!("SELECT bitbm25.highlight(d.body) FROM docs d LEFT JOIN authors a ON a.id = d.id WHERE {sub}"), "R17 (b)"),
+            (format!("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON a.id = d.id WHERE {sub} GROUP BY d.body"), "R17 (c)"),
+        ] {
+            assert_eq!(planned(&sql), ("unbound".to_string(), None), "{why}: {sql}");
+        }
+        let available = format!("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON a.id = d.id WHERE {sub}");
+        assert_eq!(planned(&available), ("a.bio|docs_idx|1|null".to_string(), None));
+    }
+
     #[pg_test]
     fn bound_partial_index() {
         Spi::run("CREATE TABLE pd (id int, body text); INSERT INTO pd VALUES (6, 'apple'); CREATE INDEX pd_idx ON pd USING bitbm25 (body) WHERE id > 0").unwrap();
