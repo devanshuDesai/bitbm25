@@ -1620,10 +1620,16 @@ impl Search<'_> {
             // each Var's level, from this query's, to the call's: one shift for all (levels above
             // the call stand in one line)
             let mut shift = None;
+            // the first level up from here that holds the call: a Var of it moves to the call from
+            // another place in that query (its WHERE, a SubLink, a FROM subquery), so R17 asks
+            // whether it is available where the call is; a Var of a level above that one is a
+            // correlated reference, the same value anywhere inside the level below it, the call
+            // included
+            let junction = self.at.lift.iter().position(Option::is_some);
             for &(varno, attno, up) in &v.vars {
                 // a Var of a query the call is not inside can't be evaluated at the call
                 let Some(Some(at)) = self.at.lift.get(up as usize) else { return };
-                if !self.available(up as usize, varno, attno) {
+                if junction == Some(up as usize) && !self.available(up as usize, varno, attno) {
                     return;
                 }
                 let d = *at as i32 - up as i32;
