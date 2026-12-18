@@ -161,8 +161,8 @@ a Lead container that you start for them and remove afterwards.
    	planetscale/lead:1.0.6-pg18)
    ```
 
-2. Wait until that server accepts connections. Then, with the test build installed and Postgres
-   started as above, run the four tests:
+2. Wait until that server accepts connections on port 55432. Then, with the test build installed
+   and Postgres started as above, run the four tests:
 
    ```sh
    (
@@ -203,9 +203,9 @@ Some tests pin outputs on purpose. `tests/golden.rs` pins the section checksums 
 built from one fixture without positions. `default_score_unchanged` in
 `pg/src/functions_tests.rs` pins the top 10 of 200 fixed queries over one fixture table, scores bit
 for bit. A change that fails either one needs investigation. It is a breaking change under
-[docs/versioning.md](docs/versioning.md) if existing indexes stop being readable or matching or
-default scores change. A changed checksum, or a new order among rows with equal scores, doesn't
-by itself make it one. These tests see changes only in their fixtures. A format or score change
+[docs/versioning.md](docs/versioning.md) if it makes existing indexes unreadable, or changes which
+rows match or what the default scores are. A changed checksum, or a new order among rows with
+equal scores, doesn't by itself make it one. These tests see changes only in their fixtures. A format or score change
 elsewhere needs its own test.
 
 A new error id needs a page in `pg/docs/errors/` and an entry in `ERROR_PAGES` in

@@ -340,8 +340,8 @@ check the arrays' checksums, so a damaged array can pass. A mapped file's only c
 the OS page cache, which several processes share.
 
 Checksums catch corruption only when the host calls `verify`. A host calls it once per copy: when
-it opens a file, or when it copies a segment out of its own storage. Queries on corrupt bytes that were
-never verified may panic or return wrong results. They never cause undefined behaviour, and the
+it opens a file, or when it copies a segment out of its own storage. Queries on corrupt bytes that
+were never verified may panic or return wrong results. They never cause undefined behaviour, and the
 scoring loop stays unchecked. Little-endian 64-bit platforms only.
 
 ## Collection

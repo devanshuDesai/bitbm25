@@ -48,9 +48,9 @@ runs. For each segment it compares the pages with the checksum recorded for the 
 the cache file with the same checksum when the file exists, builds the file when it doesn't, and
 runs the engine's checks on the segment. It also reads each segment's exclusion, the pending list
 and the schema descriptor. It stops at the first problem and raises an error that names it. It
-repairs nothing. It doesn't check the files of segments that have left the
-manifest, temporary files, or the maps that backends already hold. `EXECUTE` on it is revoked from
-`PUBLIC`, and the role also needs the `SELECT` privilege that `index_info` needs.
+repairs nothing. It doesn't check the files of segments that have left the manifest, temporary
+files, or the maps that backends already hold. `EXECUTE` on it is revoked from `PUBLIC`, and the
+role also needs the `SELECT` privilege that `index_info` needs.
 
 If `verify` reports corruption, queries that use the index on that server can return wrong results
 until the index is rebuilt. Deleting a damaged cache file, as the error's HINT suggests, is not
@@ -58,7 +58,7 @@ enough by itself, because a backend that has mapped the file keeps reading its m
 that use the index on that server. Rebuild the index on the primary with `REINDEX INDEX` or
 `REINDEX INDEX CONCURRENTLY`. The rebuilt index has new pages and a new cache directory on every
 server. Once that server has replayed the rebuild, run `verify` on the rebuilt index there, and
-resume the queries when it passes.
+resume the queries when it passes. If the rebuild or `verify` fails, keep the queries stopped.
 
 ### The cache stamp
 
@@ -207,9 +207,9 @@ Feedback has a cost on the primary. A retired page returns to the free list only
 anywhere in the cluster, in any database, may still read it. With feedback on, standby snapshots
 count too, so the primary keeps retired pages longer and the index file grows to hold new ones.
 
-`max_standby_streaming_delay` doesn't hold back this replay. The index's WAL records are Generic
-WAL, which carries no conflict information, and `pg/t/020_replica.pl` sees the first error with the
-delay set to 600 seconds.
+`max_standby_streaming_delay` doesn't hold back this replay. The index's WAL records carry no
+recovery-conflict information, and `pg/t/020_replica.pl` sees the first error with the delay set
+to 600 seconds.
 
 A logical replication subscriber's copy of a table can have its own bitbm25 index, which the
 initial copy and the apply worker fill. `pg/t/041_logical_subscriber.pl` runs 50 queries on each of
