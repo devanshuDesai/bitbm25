@@ -538,7 +538,7 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             }
         }
     }
-    // the whitespace runs that become line breaks
+    // the whitespace each line break replaces
     let mut breaks: Vec<std::ops::Range<usize>> = Vec::new();
     if let Some(width) = wrap_to.filter(|&w| w > 0).map(|w| w as usize) {
         // units: maximal non-whitespace runs, those a mark joins counted as one
@@ -575,57 +575,61 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             }
         }
         let chars = |r: std::ops::Range<usize>| document[r].chars().count();
+        // a mark is never split: a break replaces only the run's whitespace outside marks (a
+        // regex or n-gram token can hold whitespace, so a mark can end or start inside the run),
+        // and the whitespace a mark holds stays on its line, so it counts there. The marks are
+        // ascending and apart, and the runs ascending: one pass over both.
+        let mut next = 0;
+        let mut cut = |mut b: std::ops::Range<usize>| {
+            while marks.get(next).is_some_and(|m| m.end <= b.start) {
+                next += 1;
+            }
+            // the first mark ending past the run's start, and the one after it
+            let (first, second) = (marks.get(next), marks.get(next + 1));
+            let after = match first {
+                // a mark starting the run (one starting before it would join the words around the
+                // run, and joined words are never broken): the break takes what follows the mark,
+                // or nothing, before the mark, when the mark goes past the run
+                Some(m) if m.start <= b.start => {
+                    if m.end > b.end {
+                        b.end = b.start;
+                        None
+                    } else {
+                        b.start = m.end;
+                        second
+                    }
+                }
+                _ => first,
+            };
+            if let Some(m) = after.filter(|m| m.start < b.end) {
+                b.end = m.start;
+            }
+            b
+        };
         let mut line = 0usize;
-        let mut prev_end = 0usize;
+        // the run before this unit, its last line feed, and what of it a break replaces
+        let mut run: Option<(std::ops::Range<usize>, Option<usize>, std::ops::Range<usize>)> = None;
         for (n, u) in joined.iter().enumerate() {
             if n % 4096 == 0 {
                 pgrx::check_for_interrupts();
             }
-            let gap = prev_end..u.start;
-            let gap_text = &document[gap.clone()];
+            let (gap, nl, replaced) = run.take().unwrap_or_else(|| (0..u.start, document[..u.start].rfind('\n'), u.start..u.start));
+            run = joined.get(n + 1).map(|v| (u.end..v.start, document[u.end..v.start].rfind('\n'), cut(u.end..v.start)));
+            // the whitespace a mark holds after this unit stays on its line when the next run breaks
+            let tail = match &run {
+                Some((_, None, after)) => chars(u.end..after.start),
+                _ => 0,
+            };
             let w = chars(u.clone());
-            if let Some(nl) = gap_text.rfind('\n') {
+            if let Some(nl) = nl {
                 line = chars(gap.start + nl + 1..gap.end) + w;
-            } else if n > 0 && line + chars(gap.clone()) + w > width && line > 0 {
+            } else if n > 0 && line + chars(gap.clone()) + w + tail > width && line > 0 {
                 reserve(&mut breaks, 1, total);
-                breaks.push(gap);
-                line = w;
+                line = chars(replaced.end..gap.end) + w;
+                breaks.push(replaced);
             } else {
                 line += chars(gap) + w;
             }
-            prev_end = u.end;
-        }
-    }
-    // a mark is never split: a break replaces only its whitespace outside marks (a regex or
-    // n-gram token can hold whitespace, so a mark can end or start inside the run). The marks are
-    // ascending and apart, so one pass over both.
-    let mut next = 0;
-    for (n, b) in breaks.iter_mut().enumerate() {
-        if n % 4096 == 0 {
-            pgrx::check_for_interrupts();
-        }
-        while marks.get(next).is_some_and(|m| m.end <= b.start) {
-            next += 1;
-        }
-        // the first mark ending past the run's start, and the one after it
-        let (first, second) = (marks.get(next), marks.get(next + 1));
-        let after = match first {
-            // a mark starting the run (one starting before it would join the words around the
-            // run, and joined words are never broken): the break takes what follows the mark, or
-            // nothing, before the mark, when the mark goes past the run
-            Some(m) if m.start <= b.start => {
-                if m.end > b.end {
-                    b.end = b.start;
-                    None
-                } else {
-                    b.start = m.end;
-                    second
-                }
-            }
-            _ => first,
-        };
-        if let Some(m) = after.filter(|m| m.start < b.end) {
-            b.end = m.start;
         }
     }
     // the document, 9 bytes a mark (`ESC[1m`, `ESC[22m`) and a byte a break at most
