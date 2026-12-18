@@ -522,23 +522,24 @@ mod tests {
     /// C1 (fixes-fr1): a column or expression key matched the document whatever its opclass, so
     /// a keyword key's four bytes of options were read as a text field's, and the backend died
     /// (SIGBUS). Only a text field holds a document: a keyword key is passed over, for the jsonb
-    /// column beside it or another index on the column.
+    /// column beside it, or for the text key on the same column (planning binds it; the scan then
+    /// refuses the `==>` there, as it does without a highlight).
     #[pg_test]
     fn bound_passes_over_keys_that_are_not_text_fields() {
         Spi::run(
-            "CREATE TABLE jk (meta jsonb, body text);
-             INSERT INTO jk VALUES ('{\"title\": \"running fast\"}', 'running fast');
+            "CREATE TABLE jk (meta jsonb);
+             INSERT INTO jk VALUES ('{\"title\": \"running fast\"}');
              CREATE INDEX jk_json ON jk USING bitbm25 ((meta->>'title') bitbm25_keyword_ops, meta);
-             CREATE INDEX jk_kw ON jk USING bitbm25 (body bitbm25_keyword_ops);
-             CREATE INDEX jk_text ON jk USING bitbm25 (body)",
+             CREATE TABLE jc (body text);
+             INSERT INTO jc VALUES ('running fast');
+             CREATE INDEX jc_two ON jc USING bitbm25 (body bitbm25_keyword_ops, body)",
         )
         .unwrap();
         let json = "SELECT bitbm25.highlight(meta->>'title') FROM jk WHERE meta->>'title' ==> 'running'";
         assert_eq!(runs(json), "<b>running</b> fast");
         assert_eq!(decision(json), "running|jk_json|2|[\"title\"]");
-        let column = "SELECT bitbm25.highlight(body) FROM jk WHERE body ==> 'running'";
-        assert_eq!(runs(column), "<b>running</b> fast");
-        assert_eq!(decision(column), "running|jk_text|1|null");
+        let column = "SELECT bitbm25.highlight(body) FROM jc WHERE body ==> 'running'";
+        assert_eq!(decision(column), "running|jc_two|2|null");
         assert_eq!(Spi::get_one::<i32>("SELECT 1").unwrap(), Some(1), "the backend that planned them lives on");
     }
 
@@ -576,7 +577,10 @@ mod tests {
         for (from, why) in [("FROM authors a WHERE a.id = 2 GROUP BY a.bio", "grouped"), ("FROM src s LEFT JOIN authors a ON a.id = s.id + 1", "outer-joined")] {
             let both = format!("SELECT {} {from}", sub(" AND d.body ==> 'pie'"));
             assert_eq!(runs(&both), "<b>apple</b> <b>pie</b>", "{why}: {both}");
-            assert_eq!(decision(&both), "a.bio^1,pie|docs_idx|1|null", "{why}: {both}");
+            // the outer column (`^1`, a level up) as the bound query names it: a.bio, or, grouped
+            // on Postgres 18, the grouping's column
+            let d = decision(&both);
+            assert!(d.ends_with("^1,pie|docs_idx|1|null"), "{why}: {both}: {d}");
             let alone = format!("SELECT {} {from}", sub(""));
             assert_eq!(runs(&alone), "<b>apple</b> pie", "{why}: {alone}");
         }
