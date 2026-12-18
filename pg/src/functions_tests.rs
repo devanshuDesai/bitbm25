@@ -301,6 +301,35 @@ mod tests {
         assert!(t < a * 3 + std::time::Duration::from_millis(200), "20,000 touching marks took {t:?}, apart {a:?}");
     }
 
+    /// Finding 4 (fixes-fr2): the engine's merge of touching marks, behind highlight with tags
+    /// and highlight_info, polled no interrupt, so a cancel waited for the whole merge. It polls
+    /// every 4,096 marks: a cancel at its second poll (`bitbm25.test_cancel_in_expansion`, the
+    /// highlight pass) ends the statement as a user's cancel does (57014), and one past its last
+    /// poll lets it finish with the whole result.
+    #[pg_test]
+    fn highlight_merge_polls_for_interrupts() {
+        let doc: String = (0..20_000).map(|i| (10_000 + i).to_string()).collect();
+        Spi::run(&format!("CREATE TABLE hm (body text); INSERT INTO hm VALUES ('{doc}')")).unwrap();
+        let args = "query => 'MATCHES .*', tokenizer => 'regex', regex_pattern => '[0-9]{5}'";
+        let calls = [
+            ("highlight", format!("SELECT length(bitbm25.highlight(body, {args}))::text FROM hm")),
+            ("highlight_info", format!("SELECT jsonb_array_length(bitbm25.highlight_info(body, {args})->'marks')::text FROM hm")),
+        ];
+        let mut wrong = Vec::new();
+        for (what, sql) in &calls {
+            for (at, want) in [("highlight:2", "ERROR 57014: canceling statement due to user request"), ("highlight:1000", "")] {
+                Spi::run(&format!("SET bitbm25.test_cancel_in_expansion = '{at}'")).unwrap();
+                let got = outcome(sql);
+                Spi::run("RESET bitbm25.test_cancel_in_expansion").unwrap();
+                let ok = if want.is_empty() { got.parse::<u64>().is_ok() } else { got == want };
+                if !ok {
+                    wrong.push(format!("{what} cancelled at {at}: got {got:?}, want {}", if want.is_empty() { "the whole result" } else { want }));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// I3 (fixes-fr1): a mark that ends or starts inside the whitespace a line break replaces (a
     /// regex or n-gram token can hold whitespace) came after the break in the render, which had
     /// already passed its bytes: "byte range starts at 4 but ends at 2". A break replaces only the
@@ -685,9 +714,13 @@ mod tests {
              BEGIN
                EXECUTE {} INTO r;
                RETURN coalesce(r, '(null)');
-             EXCEPTION WHEN OTHERS THEN
-               GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT;
-               RETURN 'ERROR ' || s || ': ' || m;
+             EXCEPTION
+               WHEN query_canceled THEN
+                 GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT;
+                 RETURN 'ERROR ' || s || ': ' || m;
+               WHEN OTHERS THEN
+                 GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT;
+                 RETURN 'ERROR ' || s || ': ' || m;
              END $f$",
             pgrx::spi::quote_literal(sql)
         ))

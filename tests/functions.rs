@@ -88,6 +88,26 @@ fn merge_touching_is_linear() {
     assert_eq!(got, [m(0..5, &["a", "b", "a", "b", "c", "a"])]);
 }
 
+/// Finding 4 (fixes-fr2): touching marks with distinct parts merged quadratically, each merge
+/// sorting and deduplicating every part the merged mark held so far. Parts are gathered once per
+/// merged mark and ordered once when it closes, so the merge is linear in the marks either way.
+#[test]
+fn merge_touching_is_linear_in_distinct_parts() {
+    let marks = |gap: usize| -> Vec<Mark> { (0..8_000).map(|i| Mark { element: 0, range: i * (5 + gap)..i * (5 + gap) + 5, parts: vec![i as u32], terms: Vec::new() }).collect() };
+    let (touching, apart) = (marks(0), marks(1));
+    let time = |m: &[Mark]| (0..3).map(|_| {
+        let t = std::time::Instant::now();
+        let got = merge_touching(m).unwrap();
+        (t.elapsed(), got.len(), got.iter().map(|g| g.parts.len()).sum::<usize>())
+    }).min().unwrap();
+    let ((t, n, p), (a, k, q)) = (time(&touching), time(&apart));
+    assert_eq!((n, p, k, q), (1, 8_000, 8_000, 8_000));
+    assert!(t < a * 3 + std::time::Duration::from_millis(50), "8,000 touching marks of distinct parts merged in {t:?}, apart in {a:?}");
+    let m = |range: Range<usize>, parts: &[u32]| Mark { element: 0, range, parts: parts.to_vec(), terms: Vec::new() };
+    let got = merge_touching(&[m(0..2, &[3, 1]), m(2..4, &[1, 2]), m(3..5, &[3, 0]), m(6..7, &[2, 2])]).unwrap();
+    assert_eq!(got, [m(0..5, &[0, 1, 2, 3]), m(6..7, &[2, 2])], "parts united ascending once; a lone mark's kept as given");
+}
+
 #[test]
 fn truncated_past_cap() {
     let a = analyzer("ngram ngram=1,3");
