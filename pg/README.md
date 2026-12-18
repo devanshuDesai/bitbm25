@@ -1,8 +1,9 @@
 # pg_bitbm25
 
 Exact BM25 full-text search for Postgres 17 and 18: the bitbm25 engine as an index access method.
-Queries are written in a subset of TIN's query language, the one PlanetScale's Lead speaks, and
-return the same rows Lead returns for it.
+Queries are written in TINQL, TIN's query language, the one PlanetScale's Lead speaks. Answers
+differ from Lead's in the cases this page documents. `t/030_lead_compat.pl` checks that the queries
+marked `same` in `t/lead_queries.txt` return the rows Lead returns.
 
 ```sql
 CREATE EXTENSION pg_bitbm25;
@@ -28,13 +29,14 @@ The design is in `docs/superpowers/specs/2026-11-20-postgres-extension-design.md
 `CREATE EXTENSION pg_bitbm25` needs nothing else: no `shared_preload_libraries` entry and no
 settings. The library loads when a backend first opens a bitbm25 index.
 
-Release packages, for Postgres 17 and 18 on x86-64 and arm64, carry every tokenizer but
-`lindera_zh` (its CC-CEDICT dictionary is CC BY-SA 4.0; see "Tokenizers with large data" under
-[Index options](#index-options)). Each is built from `packaging/` by `packaging/build.sh`, which
-fails if CC-CEDICT reaches the package, and smoke-tested by `packaging/smoke.sh` (a fresh cluster,
-a ranked query, a search with each packaged analysis feature, `lindera_zh` refused, no `test_`
-function or setting) in `.github/workflows/package.yml`; publishing them to the repositories below
-is a release step.
+No release package has been published yet. `packaging/` holds the package definitions, and the
+table below gives the intended install commands. Release packages, for Postgres 17 and 18 on
+x86-64 and arm64, carry every tokenizer but `lindera_zh` (its CC-CEDICT dictionary is CC BY-SA 4.0;
+see "Tokenizers with large data" under [Index options](#index-options)). `packaging/build.sh`
+stages the files and fails if CC-CEDICT reaches them. `.github/workflows/package.yml` smoke-tests
+the staged files and the Docker image with `packaging/smoke.sh` (a fresh cluster, a ranked query, a
+search with each packaged analysis feature, `lindera_zh` refused, no `test_` function or setting),
+builds the Debian package, and checks the syntax of the RPM spec and the Homebrew formula.
 
 | Artifact | Built from | Install |
 |---|---|---|
@@ -47,7 +49,7 @@ is a release step.
 
 Each package installs the licences and notices of the code and data it embeds (see [Analysis
 data licences](../README.md#analysis-data-licences)) under `pg_config --docdir`, in
-`extension/pg_bitbm25/`.
+`extension/pg_bitbm25/`. The Homebrew formula installs them in its own `doc` directory instead.
 
 From source, with Rust and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1, from
 the repository root (the commands stop at the first error):
@@ -98,8 +100,8 @@ the repository root, builds the release set.
   `==>` on it, the join's too: under a plan that leaves a join `==>` to the join node (a hash or
   merge join), or with the join `==>` on another index than the table's own, `bitbm25.score`
   raises `score-unbound` rather than a score without it.
-- Several bitbm25 indexes in one query: `==>` on columns no one index holds together plan one
-  scan over each (see below); `bitbm25.debug_multi_index` (`auto`, `intersect`, `union`,
+- Several bitbm25 indexes in one query: `==>` on columns no one index holds together can plan one
+  scan over those indexes (see below); `bitbm25.debug_multi_index` (`auto`, `intersect`, `union`,
   `matcher`) names a form to force, and a form that doesn't apply is ignored with a NOTICE.
 - `bitbm25.alias(col, 'name')`: an index column of its own over `col` (its own analysis,
   statistics and positions), for several analyses of one column:
@@ -108,14 +110,16 @@ the repository root, builds the release set.
   `WHERE bitbm25.alias(description, 'grams') ==> 'sho'` (ParadeDB's `alias`).
 - `bitbm25.score(ctid)`: the row's exact BM25 score for the `==>` on its table, anywhere above
   that table's scan (select list, `ORDER BY`, joins, subqueries, `RETURNING`). A join scores each
-  table's side with its own call (see Joins above). A call the planner can't bind to a searching
-  scan raises [score-unbound](docs/errors/score-unbound.md), or
-  [score-without-search](docs/errors/score-without-search.md) when no scan in the query searches.
+  table's side with its own call (see Joins above). A call evaluated where no scan in the query
+  searches raises [score-without-search](docs/errors/score-without-search.md), and one the planner
+  can't bind to its table's searching scan raises [score-unbound](docs/errors/score-unbound.md). An
+  `ORDER BY` of the score of a table with no `==>` can raise `score-unbound` while planning, even in
+  a query with no search.
   A row rechecked after a concurrent update (READ COMMITTED) has a NULL score.
 - Several `==>` on one index combine with `AND`, `OR`, `NOT` and covered-column filters; the
   index evaluates the whole tree with SQL's three-valued logic, and Postgres rechecks whatever the
   index can't evaluate (EXPLAIN lists it under `Not Pushed Down`). `==>` on columns no one index
-  holds together (several bitbm25 indexes in one query) run as one scan over those indexes
+  holds together (several bitbm25 indexes in one query) can run as one scan over those indexes
   (EXPLAIN: `Custom Scan (bitbm25 multi)`, `Source: ix_t (leaves 0)`, `Source: ix_b (leaves
   1)`): an `AND` intersects the indexes that own a top-level conjunct (`Combine: intersect`,
   `Driving:`; another index's leaves are probed per candidate, `Probed:`, which reads each
@@ -131,28 +135,35 @@ the repository root, builds the release set.
   prices a bitmap heap scan, and a bitmap whose lower bound already loses to the plans in hand is
   not priced at all. On 100,000 Wikipedia rows (instructions per statement, on against off),
   `body ==> 'x' AND author_id = 42` (0.01%) costs 0.12x for the top 10 and 0.14x for a count,
-  and `author_id < 5000` (50%) 1.006x and 1.00x (0b's plan, the bitmap never priced). `ORDER BY
-  bitbm25.score(ctid) DESC LIMIT k` over several indexes reads each index best first and stops
-  once the k-th row is certain (NRA for an intersect, TA for a union), exact to the tie; column
-  keys all held by one driving index stream in its order (Postgres sorts each group by score). A
-  tree neither form takes (a `==>` under `OR` beside a column no index answers) runs the matcher
-  scan: a heap scan that tests each row, exact and slow (`bitbm25.enable_matcher_scan = off`
-  makes it an error instead).
-- `bitbm25.score(ctid)` is the sum of the BM25 scores of the leaves a row satisfies, each with its
-  own field's statistics; a row that matches only a filter scores 0.
-- `count(*)`, and `count`, `sum`, `avg`, `min` and `max` over covered columns grouped by at most
-  one covered column, are answered in the index when the index holds every restriction: from the
-  visibility map where it can, from the heap where it must, exact under every isolation level.
-- `bitbm25.verify(index, deep => true)` checks every page chain and checksum of an index, and its
-  cache files (`deep => false` skips re-encoding every term). `bitbm25.cache_bytes(index)` is the
-  size of the cache files beside `pg_relation_size`.
+  and `author_id < 5000` (50%) 1.006x and 1.00x (0b's plan, the bitmap never priced). Some
+  ordered plans of `ORDER BY bitbm25.score(ctid) DESC LIMIT k` over several indexes read each index
+  best first and stop once the k-th row is certain (NRA for an intersect, TA for a union), exact to
+  the tie. Others read every candidate or probe heap rows. Column keys all held by one driving
+  index stream in its order (Postgres sorts each group by score). A tree neither form takes (a
+  `==>` under `OR` beside a column no index answers) runs the matcher scan: a heap scan that tests
+  each row, exact and slow (`bitbm25.enable_matcher_scan = off` makes it an error instead). Under
+  row-level security, a matcher scan over an index with expressions or a predicate is refused.
+- In `bitbm25.score(ctid)`, the ordinary leaves a row satisfies add their BM25 scores, each with
+  its own field's statistics. Boosts, constant scores and `disjunction_max` change how the leaves
+  combine. A row that matches only a filter scores 0.
+- `count(*)`, and aggregates over covered columns, with or without a `GROUP BY` of covered
+  columns, can be computed in the index for eligible queries in which the index holds every
+  restriction: from the visibility map where it can, from the heap where it must, exact under every
+  isolation level. The planner can decline. `EXPLAIN` shows `Custom Scan (bitbm25 count)` when it
+  doesn't.
+- `bitbm25.verify(index, deep => true)` checks the segments of the index's current manifest, their
+  exclusions, the pending list, the descriptor, and the segments' cache files on this server
+  (`deep => false` skips re-encoding every term). It can't check the maps that backends already
+  hold. [docs/operations.md](../docs/operations.md#recover-from-corruption) gives the recovery.
+  `bitbm25.cache_bytes(index)` sums the lengths of the files in the index's cache directory.
 - Works in `UPDATE`, `DELETE`, `SELECT ... FOR UPDATE`, cursors, prepared statements and generic
   plans, under row-level security, with expression indexes and partial indexes, on unlogged
   tables, and on streaming replicas.
 
 ### Query text
 
-Query text is TINQL, TIN's query language, all of it. The engine's README ("Text and queries")
+Query text is TINQL, TIN's query language. Where answers differ from Lead's, this section and
+[Documented differences](#documented-differences) say so. The engine's README ("Text and queries")
 has the whole language; in short:
 
 | Syntax | Meaning |
@@ -195,7 +206,8 @@ its items).
 
 ## Functions
 
-Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
+Each has a page in `docs/functions/`, which gives its volatility and parallel safety;
+`docs/llms.txt` lists them.
 
 - `bitbm25.highlight(body)`, `highlight_ansi`, `highlight_info`: the text that produced the match,
   tagged (TIN's rules: stemmed words whole, every part of `AND`/`OR`, phrases and spans as whole
@@ -211,7 +223,8 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
   (dense and stop-word terms elided, per-call BM25 parameters, terms added or replaced); matching
   never changes. `bitbm25.max_score(ctid)`, `bitbm25.explain_score(ctid)` and
   `bitbm25.score_inspect(index, query)` follow the relation's scoring policy.
-- `bitbm25.more_like_this(index, document)`: ParadeDB's, as TINQL for a `==>`.
+- `bitbm25.more_like_this(index, document)`: ParadeDB's. For a `text` document it returns TINQL
+  for a `==>`, and for a `jsonb` document a `jsonb` mapping of fields to queries.
 
 ## Index options
 
@@ -224,8 +237,8 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
 | `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
-| `target_segment_count` | 1 to 4096: the segments a build makes (TIN's `initial_segment_count`, which is refused in its favour) and the fewest VACUUM's merges leave (TIN's `target_segment_count`) | unset: one built segment, merges as the engine's merge plan says |
-| `max_merged_segment_size` | kilobytes, at least 64: the most a merge's inputs may hold (TIN gives bytes: divide by 1024; an integer option in bytes would stop at 2 GB) | unset: no cap |
+| `target_segment_count` | 1 to 4096: the segments a build aims for (TIN's `initial_segment_count`, which is refused in its favour), and the fewest segments a VACUUM merge of live segments leaves (TIN's `target_segment_count`) | unset: builds and merges follow the engine's merge plan |
+| `max_merged_segment_size` | kilobytes, at least 64: the most the inputs of a merge of several segments may hold (TIN gives bytes: divide by 1024; an integer option in bytes would stop at 2 GB) | unset: no cap |
 | `partition_by` | covered single-valued columns, comma-separated (integer, float, numeric, boolean, date, timestamp, timestamptz, uuid, or a keyword column under `COLLATE "C"`): the build splits the segments into key ranges | none |
 
 The defaults are TIN's default analysis. After `ALTER INDEX ... SET` changes `k1`, `b` or an
@@ -235,7 +248,9 @@ index is rebuilt; inserts and VACUUM go on with the options it was built with.
 takes effect at the next build or VACUUM, with no rebuild. A build into T segments also cuts a file
 every 1/T of the planner's row estimate, then merges the files into T groups of about equal rows;
 an estimate far too high (run `ANALYZE`) can leave fewer, and `max_merged_segment_size` more,
-since no merge's inputs pass it. Results never depend on either option.
+since no merge of several segments passes it. A VACUUM rewrite of one segment runs whatever its
+size, and VACUUM drops a run of segments with no live row even below the target. Results never
+depend on either option.
 
 `partition_by` (ParadeDB's option of that name) clusters the index by a key: the build splits the
 keys into at most `target_segment_count` ranges (else max(8, 2 × `max_parallel_workers_per_gather`))
@@ -243,7 +258,8 @@ of about equal rows, cut over `ANALYZE`'s statistics of a one-column key, else o
 30,000 keys, and writes one segment per range (more under `max_merged_segment_size`), keys with a
 NULL in a range of their own. A key holding more than a range's share stays whole in one range, so a
 range can hold more. The columns are part of the index's definition (changing them needs `REINDEX`);
-the cuts are the build's, and `bitbm25.index_info` shows them with each range's rows. A flush of the
+the cuts are the build's, and `bitbm25.index_info` shows them with each range's rows, and the rows
+of segments that span several ranges as `unplaced_rows`. A flush of the
 pending rows writes one segment per range its rows touch, and VACUUM merges only segments of one
 merge group. With a one-column key a group is one range, so no segment spans two ranges. With
 several key columns a group follows the first column's bounds and can cover neighbouring ranges. A
@@ -312,9 +328,10 @@ defaults never depend on the tokenizer (TIN's rule).
   "jieba icu"`). Release packages carry every feature but `lindera-zh`, whose CC-CEDICT
   dictionary is CC BY-SA 4.0 (a build that enables it must carry that notice). An index naming a
   tokenizer the build lacks fails with `analyzer-not-built`, naming the feature.
-- **Known limits.** The n-gram tokenizers emit up to `ngram_max - ngram_min + 1` grams per
-  character of text, so an index grows by that factor; a wildcard or fuzzy pattern on an n-gram
-  field is cut into grams too. For Japanese, use `accent_folding = 'preserve'`: the default
+- **Known limits.** `ngram` emits up to `ngram_max - ngram_min + 1` grams at each character
+  position, and `edge_ngram` that many at the start of each word. That count doesn't bound the
+  index's size: measure it on representative data. A wildcard or fuzzy pattern on an n-gram field
+  is cut into grams too. For Japanese, use `accent_folding = 'preserve'`: the default
   folding takes dakuten and handakuten off kana (Unicode decomposes them into combining marks).
 
 ## Synonyms
@@ -365,9 +382,9 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   `max_mutable_segment_size` bytes or 16,384 rows, the inserting backend flushes it when the
   index's structure lock is free, and waits for the lock once the list is four times past either
   threshold.
-- VACUUM excludes dead rows, flushes, merges segments as the engine's merge plan says within
-  `maintenance_work_mem` (a merge that needs more is skipped), and frees pages no snapshot can
-  read. The index does not shrink except through REINDEX.
+- VACUUM excludes dead rows, flushes, merges segments as the engine's merge plan and the merge
+  options say within `maintenance_work_mem` (a merge that needs more is skipped), and frees pages
+  no snapshot can read. The index does not shrink except through REINDEX.
 - Deleted rows count toward BM25 statistics until VACUUM rewrites their segment
   (`dead_percent_threshold`).
 
@@ -428,9 +445,9 @@ the old one with `retired = true`, switch both indexes' `retired` settings in on
 drop the old index. `retired = true` (settable with `ALTER INDEX ... SET`, no rebuild) takes an
 index out of planning. For positions on one field, the
 [phrase-needs-positions](docs/errors/phrase-needs-positions.md) HINT writes this switchover from
-the catalog. [docs/operations.md](../docs/operations.md#rebuild-without-downtime) says what that SQL
-checks, what it doesn't, and what to check yourself. An index attached to a partitioned index can't
-be switched alone.
+the catalog. Save it to a file and run it with `psql -X -v ON_ERROR_STOP=1 -f <file>`.
+[docs/operations.md](../docs/operations.md#rebuild-without-downtime) says what that SQL checks and
+what to do after a failed step. An index attached to a partitioned index can't be switched alone.
 
 Two indexes that are not retired and can answer the same `==>` (a partial index only for a query
 that implies its predicate) make it fail with
@@ -460,7 +477,7 @@ by default this round:
 | `bitbm25.enable_read_stream` | Scans of heap tables that fetch rows in score order, or in the heap's order, read the rows' pages through Postgres' read stream (17+), the batch's blocks queued ahead, up to `effective_io_concurrency` (the tablespace's, where it sets one) at a time | `Heap Pages` |
 | `bitbm25.enable_index_only` | A scan whose outputs and filters are all covered columns of the index (exact types: integers, floats, `bool`, `uuid`, dates and timestamps, `numeric` with a typmod, `text` and `varchar` keywords, integer, date and timestamp ranges; not a plain `numeric` or `numrange`), with `ctid` read only as `score`'s or `score_bound`'s argument, returns them from the index for rows on all-visible pages, reading the heap only for the rest, as an index-only scan does | `Output From Index: ...`, `Heap Fetches` |
 | `bitbm25.enable_join_limit_hint` | A `LIMIT` above a join to tables reached through validated, enforced, non-deferrable foreign keys over `NOT NULL` columns (so each row joins exactly once) sizes the scan's first batch for the limit | `Join Limit Hint: n` |
-| `bitbm25.enable_pending_reuse` | A backend keeps the segment it built of an index's pending rows; after more inserts it builds only the rows appended since, while the list's head and the index are unchanged | `Pending Rows Searched` |
+| `bitbm25.enable_pending_reuse` | A backend keeps the segment it built of an index's pending rows. After more inserts it builds only the rows appended since, while the list's head and the index's generation are unchanged and the appended rows are no more than the kept segment's. Otherwise it builds the whole list again | `Pending Rows Searched` |
 
 A single-index scan (rows in any order, a top k, a matcher) can run in parallel under Gather or
 Gather Merge. `bitbm25.max_parallel_workers` caps its workers under Postgres's
@@ -471,21 +488,21 @@ for the table's pages (none when an index expression or the index's predicate ca
 marked `PARALLEL SAFE`: its participants compute them for each row), when the scan is expected to
 read at least `bitbm25.parallel_min_matches` (100,000) matches, or rows for a matcher. The leader
 opens the index once and passes its view (each segment by its place in the index), its statistics
-and its pending rows' segment (up to `bitbm25.parallel_pending_bytes`, 64 MB; a larger one is built
-by the participant that claims it) to the workers through the query's shared memory: every
-participant searches the leader's parts with the leader's statistics, whatever commits meanwhile, so
-a parallel answer is the serial one, rows and scores bit for bit. Rows equal on every key of an
-`ORDER BY` may come in another order, and a `LIMIT` inside such a tie may keep other tied rows: add
-a unique key to the `ORDER BY`. Under a `LIMIT` the participants share a threshold, raised only by
-rows that passed every filter. A matcher scan shares the table's blocks out through Postgres's
-parallel heap scan. A parallel scan reads its rows from the heap (no index-only output). The count
-and aggregate scans, `max_score`, several indexes, and scores read in a join or under an aggregate
-or window function of the scan's own query level run in one process (a subquery with `OFFSET 0`
-around the scored scan lets it run in parallel). `EXPLAIN (ANALYZE)` sums every participant's
-counters, or shows `Worker Engine Counters: not collected` when a worker was still running as the
-leader finished (under a `LIMIT`).
+and its pending rows' segment (up to `bitbm25.parallel_pending_bytes`, 64 MB; a larger one, or any
+at 0, is built by the participant that claims it) to the workers through the query's shared memory:
+every participant searches the leader's parts with the leader's statistics, whatever commits
+meanwhile, so a parallel answer is the serial one, rows and scores bit for bit. Rows equal on every
+key of an `ORDER BY` may come in another order, and a `LIMIT` inside such a tie may keep other tied
+rows: add a unique key to the `ORDER BY`. Under a `LIMIT` the participants share a threshold, raised
+only by rows that passed every filter. A matcher scan shares the table's blocks out through
+Postgres's parallel heap scan. A parallel scan reads its rows from the heap (no index-only output).
+The count and aggregate scans, `max_score`, several indexes, and scores read in a join or under an
+aggregate or window function of the scan's own query level run in one process (a subquery with
+`OFFSET 0` around the scored scan lets it run in parallel). `EXPLAIN (ANALYZE)` sums every
+participant's counters, or shows `Worker Engine Counters: not collected` when a worker was still
+running as the leader finished (under a `LIMIT`).
 
-The search operator and functions are `PARALLEL SAFE`, so at Postgres's default
+The search operator and `bitbm25.score` are `PARALLEL SAFE`, so at Postgres's default
 `max_parallel_workers_per_gather` a `==>` statement is planned for parallel query even while
 `bitbm25.max_parallel_workers` is 0: Postgres may put a Gather over another table of the join, and
 planning takes 0.2% to 0.8% more instructions (590 to 6,400 a statement in our planning benchmarks).
@@ -525,27 +542,27 @@ as each partition's scores are on its own scale.
 
 An index built with `partition_by` (see Index options) keeps each segment within one range of a
 one-column key (for several key columns, see Index options), so a filter on the key at the scan
-(`tenant = 7`, a range of `at`) skips the segments outside
-it without reading them: EXPLAIN ANALYZE counts them as `Segments Pruned`, and the planner estimates
-the scan from the segments such a filter can match, when the filter is a constant at planning and
-the user may see the key's statistics. Rows and scores equal the same index without `partition_by`:
+(`tenant = 7`, a range of `at`) skips searching the segments outside it: EXPLAIN ANALYZE counts them
+as `Segments Pruned`. Opening the index still maps every segment's cache file, and builds a missing
+one. The planner estimates the scan from the segments such a filter can match, when the filter is a
+constant at planning and the user may see the key's statistics. Rows and scores equal the same index without `partition_by`:
 statistics are the whole index's. A filter on a column outside the key rarely settles a segment
 (each segment holds that column's whole spread): the scan scores and filters every match, as over an
 index without the option (a 10% range filter cost 1.87x the search alone, measured before this
 round). Choose the key the selective filters use; a key with a few very common values leaves ranges
 of uneven rows (a value never spans two ranges). A keyword key's cuts follow `ANALYZE`'s histogram,
 which sorts in the column's collation: under a collation other than the index's `"C"`, ranges can be
-uneven (rows and scores are unaffected). A large `target_segment_count` with `partition_by` makes
-that many builders, and a flush writes a segment for each range its rows touch. The build's memory
-is split among the builders.
+uneven (rows and scores are unaffected). A build makes a builder for each of its ranges, plus
+one for NULL keys, and splits its memory among them, so a large `target_segment_count` means many
+builders. A flush writes a segment for each range its rows touch.
 
-`bitbm25.prewarm(index, mode => 'cache')` makes the cache file of each segment the index has when
-it runs ready (building a missing one from the index's pages) and reads it through. `'all'` also
-reads the index's pages into shared buffers. Later flushes, merges and evictions can still leave a
-query a file to build or read. `EXECUTE` is the superuser's to grant, as for `cache_bytes`, and the
-role also needs `SELECT` on each index's table.
-[docs/operations.md](../docs/operations.md#prewarm-the-cache) has a script that prewarms every
-valid index in every database of a server and stops at the first error.
+`bitbm25.prewarm(index, mode => 'cache')` walks the index's current segments, builds each missing
+cache file from the index's pages, and reads each file through. It skips a file that a concurrent
+VACUUM removes. `'all'` also reads the index's pages into shared buffers. Later flushes, merges and
+evictions can still leave a query a file to build or read. `EXECUTE` is the superuser's to grant, as
+for `cache_bytes`, and the role also needs `SELECT` on each index's table.
+[docs/operations.md](../docs/operations.md#prewarm-the-cache) has a script that prewarms the
+indexes of every database on a server and stops at the first error.
 
 ## TINQL equivalents of tsquery operators
 
@@ -561,8 +578,10 @@ valid index in every database of a server and stops at the first error.
 
 ## For agents
 
-- `\set VERBOSITY verbose` shows each error's SQLSTATE and DETAIL; every HINT ends with
-  `See bitbm25 error <id>.`, and `docs/errors/<id>.md` explains it.
+- `\set VERBOSITY verbose` shows each error's SQLSTATE and DETAIL. The HINT of an error raised
+  through the extension's diagnostic catalog ends with `See bitbm25 error <id>.`, and
+  `docs/errors/<id>.md` explains it. Some errors the extension raises directly, and Postgres's own,
+  have no id.
 - `EXPLAIN` shows the scan's `Predicate` (the tree), `Sort Keys`, `Limit Hint` and
   `Not Pushed Down` (each clause Postgres rechecks, and why).
 - `SET bitbm25.planner_warnings = on` makes the planner say, as NOTICEs, what it didn't push down,
@@ -613,7 +632,8 @@ valid index in every database of a server and stops at the first error.
   probe heap rows. A tree neither form takes runs as the matcher (a heap scan that analyzes each
   row under every index, O(table)), or fails with
   [matcher-scan-disabled](docs/errors/matcher-scan-disabled.md) when
-  `bitbm25.enable_matcher_scan` is off. One index over every column searched is the fast plan.
+  `bitbm25.enable_matcher_scan` is off. Under row-level security, such a query fails when an index
+  has expressions or a predicate. One index over every column searched is the fast plan.
 - Heap tables only.
 - Partitioned tables and inheritance parents: see Execution and scale. Under
   `bitbm25.partition_statistics = global`, an inheritance parent is refused (its children's
@@ -654,18 +674,18 @@ calibration, packaging).
 
 The tests are the in-backend tests (`cargo pgrx test`), the isolation specs in `specs/`, and the
 TAP tests in `t/` (crashes at every allocation point, replicas, concurrent inserts). They need
-Postgres built by `cargo pgrx init` with `--enable-injection-points --enable-tap-tests`.
-[CONTRIBUTING.md](../CONTRIBUTING.md) gives the commands. `check.sh` runs the default-feature set
-with paths of the maintainer's machine. The optional tokenizer tests and the Lead comparisons need
-more setup.
+Postgres built with `--enable-injection-points --enable-tap-tests`. `check.sh` runs all three for
+one Postgres version with the default features, and CI runs it for Postgres 17 and 18 on every pull
+request and every push to `main`. [CONTRIBUTING.md](../CONTRIBUTING.md) gives the setup and the
+commands. The optional tokenizer tests and the Lead comparisons need more setup.
 
 `t/030_lead_compat.pl` compares match sets with a running Lead server (`LEAD_PORT`; see
 `scripts/lead-fixtures.sh` for the image) on 20,000 texts under both tokenizers.
 
 ## Benchmark
 
-Measured with [open-search-bench](https://github.com/devanshuDesai/open-search-bench) on ParadeDB's
-own Wikipedia benchmark: 4,640,493 articles and the 302 query texts from ParadeDB's benchmarker,
+Measured with a benchmark harness that this repository doesn't include, on ParadeDB's own
+Wikipedia benchmark: 4,640,493 articles and the 302 query texts from ParadeDB's benchmarker,
 each run as OR and as AND, top 10 by BM25 and `count(*)`. Both extensions run in the same
 Postgres 18 container (the ParadeDB 0.26.6 image with pg_bitbm25 built in;
 `shared_buffers=2GB`, `work_mem=64MB`, `maintenance_work_mem=1GB`), on an Apple M4 laptop with
@@ -691,8 +711,8 @@ files). The machine was swapping hard through this run; the same benchmark on th
 the review fixes, with less memory pressure, built pg_bitbm25 in 478 s and measured 2.4x on
 count/AND at 8 clients, so treat the narrowest ratios as noisy.
 
-After 10% of rows are updated in place and the table is vacuumed (`--churn 0.1`; measured on the
-code before the review fixes, whose read path is the same):
+After 10% of rows are updated in place and the table is vacuumed (measured on the code before the
+review fixes, whose read path is the same):
 
 | workload | clients | pg_search qps | pg_bitbm25 qps | correct (pg_search / pg_bitbm25) |
 |---|---|---|---|---|
@@ -709,6 +729,5 @@ The churn took 168 s on pg_search and 245 s on pg_bitbm25. Below 1.000 top-10 co
 churn is the statistics rule above: replaced row versions count in BM25 statistics until VACUUM
 rewrites their segments, so scores drift slightly from a reference computed on live rows only.
 
-These numbers predate phrases; the phrase and TINQL workloads against pg_search are measured at the
-wave gate. Reproduce with
-`uv run bench run paradedb-wikipedia --engines paradedb,bitbm25-pg --clients 1,8 [--churn 0.1]`.
+These numbers predate phrases. They are historical measurements: this repository doesn't hold the
+harness or the setup that produced them.
