@@ -1,0 +1,25 @@
+SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hd
+SELECT sum(length(bitbm25.highlight_ansi(body, 0, query => 'apple'))) FROM hd
+SELECT sum(length(bitbm25.highlight(body, query => 'apple'))) FROM hd
+SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hdd
+SELECT sum(length(bitbm25.highlight(body))) FROM hb WHERE body ==> 'apple'
+SELECT sum(length(bitbm25.snippet(body, query => 'apple'))) FROM hd
+SELECT id, bitbm25.highlight(body) FROM hs WHERE body ==> 'apple OR w12' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10
+SELECT id, bitbm25.highlight(title), bitbm25.highlight(body) FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2' ORDER BY id
+SELECT id, bitbm25.highlight(body) FROM hs WHERE body ==> '"apple pie" OR (w5 NEAR/3 w9)' ORDER BY id
+SELECT id, bitbm25.highlight_info(body) FROM hs WHERE body ==> 'apple w7' ORDER BY id
+SELECT id, bitbm25.snippet(body) FROM hs WHERE body ==> 'apple' ORDER BY id LIMIT 500
+SELECT id, bitbm25.snippet(body) FROM hs WHERE body ==> 'w1*' ORDER BY id LIMIT 500
+SELECT id, bitbm25.snippets(body, max_num_chars => 60, "limit" => 3) FROM hs WHERE body ==> 'apple OR w7' ORDER BY id LIMIT 500
+SELECT id, bitbm25.snippet_positions(body) FROM hs WHERE body ==> 'apple OR w7' ORDER BY id LIMIT 500
+SELECT id, bitbm25.highlight(meta->>'body') FROM hj WHERE meta->>'body' ==> 'apple' ORDER BY id
+SELECT a.id, (SELECT bitbm25.highlight(d.body) FROM hb d WHERE d.body ==> a.q ORDER BY d.id LIMIT 1) FROM hq a ORDER BY a.id
+EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(title), bitbm25.highlight(body), bitbm25.snippet(body), bitbm25.highlight_info(body) FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'
+SELECT id, md5(bitbm25.highlight(body)) FROM hl WHERE body ==> 'a OR q' ORDER BY id
+SELECT id, md5(bitbm25.highlight(body)) FROM hl WHERE body ==> '"a b" OR (c NEAR/2 d)' ORDER BY id
+SELECT h.id, md5(bitbm25.highlight(h.body, query => q.q)) FROM hm h, hmq q ORDER BY h.id
+SELECT id, bitbm25.highlight(arr) FROM ha WHERE arr ==> 'apple' ORDER BY id
+SET max_parallel_maintenance_workers = 0; DROP INDEX hx_idx; CREATE INDEX hx_idx ON hx USING bitbm25 (body) WITH (positions = true); SELECT count(*) FROM hx WHERE body ==> '"apple pie"'
+DROP TABLE IF EXISTS hi; CREATE TABLE hi (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hi_idx ON hi USING bitbm25 (body); INSERT INTO hi SELECT id, body FROM hx WHERE id <= 2000; SELECT count(*) FROM hi WHERE body ==> 'apple'
+DROP TABLE IF EXISTS hf; CREATE TABLE hf (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hf_idx ON hf USING bitbm25 (body) WITH (max_mutable_segment_size = 131072); INSERT INTO hf SELECT id, body FROM hx WHERE id <= 2000; SELECT count(*) FROM hf WHERE body ==> 'apple'
+DROP TABLE IF EXISTS hv; CREATE TABLE hv (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hv_idx ON hv USING bitbm25 (body); INSERT INTO hv SELECT id, body FROM hx WHERE id <= 4000; DELETE FROM hv WHERE id % 3 = 0; VACUUM hv; SELECT count(*) FROM hv WHERE body ==> 'apple'
