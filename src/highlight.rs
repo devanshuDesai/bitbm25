@@ -290,7 +290,7 @@ pub fn merge_touching(marks: &[Mark]) -> Vec<Mark> {
     // the merged mark's count of each term, from its first merge on (until then `first`, the
     // mark that opened it, holds its terms); the count of each term of the mark merged into it
     let (mut have, mut want): (HashMap<&str, usize>, HashMap<&str, usize>) = (HashMap::new(), HashMap::new());
-    let mut first = None;
+    let mut first: Option<usize> = None;
     for (i, m) in marks.iter().enumerate() {
         match out.last_mut() {
             Some(last) if last.element == m.element && m.range.start <= last.range.end => {
