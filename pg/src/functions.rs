@@ -531,15 +531,48 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             prev_end = u.end;
         }
     }
+    // a mark is never split: a break replaces only its whitespace outside marks (a regex or
+    // n-gram token can hold whitespace, so a mark can end or start inside the run). The marks are
+    // ascending and apart, so one pass over both.
+    let mut next = 0;
+    for (n, b) in breaks.iter_mut().enumerate() {
+        if n % 4096 == 0 {
+            pgrx::check_for_interrupts();
+        }
+        while marks.get(next).is_some_and(|m| m.end <= b.start) {
+            next += 1;
+        }
+        // the first mark ending past the run's start, and the one after it
+        let (first, second) = (marks.get(next), marks.get(next + 1));
+        let after = match first {
+            // a mark starting the run (one starting before it would join the words around the
+            // run, and joined words are never broken): the break takes what follows the mark, or
+            // nothing, before the mark, when the mark goes past the run
+            Some(m) if m.start <= b.start => {
+                if m.end > b.end {
+                    b.end = b.start;
+                    None
+                } else {
+                    b.start = m.end;
+                    second
+                }
+            }
+            _ => first,
+        };
+        if let Some(m) = after.filter(|m| m.start < b.end) {
+            b.end = m.start;
+        }
+    }
     let mut out = String::with_capacity(document.len() + marks.len() * 9);
     let mut at = 0;
-    let mut events: Vec<(usize, u8, usize)> = marks.iter().flat_map(|m| [(m.start, 1, m.start), (m.end, 0, m.end)]).collect();
-    events.extend(breaks.iter().map(|b| (b.start, 2, b.end)));
+    // at one byte: a mark's end, then a break, then a mark's start
+    let mut events: Vec<(usize, u8, usize)> = marks.iter().flat_map(|m| [(m.start, 2, m.start), (m.end, 0, m.end)]).collect();
+    events.extend(breaks.iter().map(|b| (b.start, 1, b.end)));
     events.sort();
     for (pos, kind, to) in events {
         out.push_str(&document[at..pos]);
         match kind {
-            1 => out.push_str("\x1b[1m"),
+            2 => out.push_str("\x1b[1m"),
             0 => out.push_str("\x1b[22m"),
             _ => out.push('\n'),
         }
