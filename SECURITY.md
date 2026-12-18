@@ -64,8 +64,9 @@ These are documented behaviour, not vulnerabilities:
   other Postgres search indexes do. Under row-level security, `bitbm25.index_info` hides the
   discovered `jsonb` path names and the `partition_by` range bounds, and still reports counts. See
   [Limits this round](pg/README.md#limits-this-round).
-- A cache file whose sections are damaged can give wrong results until `bitbm25.verify` finds it.
-  [docs/operations.md](docs/operations.md#how-a-cache-file-is-built-and-checked) describes the
-  checks.
+- A cache file whose sections are damaged can give wrong results until the index is rebuilt.
+  `bitbm25.verify` finds such a file but doesn't repair it.
+  [docs/operations.md](docs/operations.md#check-an-index-with-bitbm25verify) describes the checks
+  and the recovery.
 - Only a superuser can install the extension. Its control file sets `superuser = true` and
   `trusted = false`.
