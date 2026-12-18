@@ -14,7 +14,7 @@ use crate::cache::{self, Build};
 use crate::descriptor::Descriptor;
 use crate::options::{from_relation, IndexOptions};
 use crate::page::chain::{read_chain, stamp_mismatch_error_in};
-use crate::page::manifest::{read_manifest_in, SegmentEntry};
+use crate::page::manifest::{read_manifest, SegmentEntry};
 use crate::page::meta::{read_meta, PendingPos, PendingRef};
 use crate::page::stamp::Kind;
 use crate::pending::{Capture, PendingRow};
@@ -357,7 +357,7 @@ pub(crate) fn single_reference(rel: &PgRelation, generation: i64, head: i64, tai
     if (generation != -1 && generation as u64 != meta.generation) || !at(meta.pending.head, head) || !at(meta.pending.tail, tail) {
         return None;
     }
-    let desc = crate::descriptor::read_descriptor_in(rel, &meta, capture.began_in_recovery);
+    let desc = crate::descriptor::read_descriptor(rel, &meta);
     let rows = crate::pending::read_pending_under(rel, &meta.pending, &desc, capture);
     Some(build_pending(rel, &desc, rows).0)
 }
@@ -436,7 +436,7 @@ pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry
             Some(s) if s.verified => return cache::Opened::Verified(cache::Verified::of(s.seg, e, s.token)),
             Some(s) => (s.seg, s.token),
             None => {
-                let (s, built, file) = cache::ensure_built(rel, incarnation, meta.blocks, false, e, how);
+                let (s, built, file) = cache::ensure_built(rel, incarnation, meta.blocks, meta.read_in_recovery, e, how);
                 let t = put_slot(k, s.clone(), built, file, cache::segment_path(rel, incarnation, e));
                 if built {
                     // F6: the build's own CRC over the bytes it wrote (or its checksum of the
@@ -881,15 +881,14 @@ fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
 }
 
 fn open_parts(rel: &PgRelation, with_pending: bool, how: Option<Build>) -> View {
-    let (meta, capture) = Capture::read(rel);
-    open_captured(rel, meta, capture, with_pending, how)
+    open_captured(rel, read_meta(rel), with_pending, how)
 }
 
-/// `open_parts` under a metapage and capture already read (tests: a capture as a promoted
-/// standby's reading holds it).
-pub(crate) fn open_captured(rel: &PgRelation, meta: crate::page::meta::Meta, capture: Capture, with_pending: bool, how: Option<Build>) -> View {
-    let desc = crate::descriptor::read_descriptor_in(rel, &meta, capture.began_in_recovery); // refuses another analysis version
-    let m = read_manifest_in(rel, &meta, capture.began_in_recovery);
+/// `open_parts` under a metapage already read (tests: one a promoted standby read in recovery).
+pub(crate) fn open_captured(rel: &PgRelation, meta: crate::page::meta::Meta, with_pending: bool, how: Option<Build>) -> View {
+    let capture = Capture::of(&meta);
+    let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
+    let m = read_manifest(rel, &meta);
     if m.segments.iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
         reindex_needed();
     }

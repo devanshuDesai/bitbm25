@@ -54,6 +54,10 @@ pub(crate) struct Meta {
     /// an error between extending it and recording the new blocks.
     pub(crate) blocks: pg_sys::BlockNumber,
     pub(crate) in_flight: Vec<Claim>,
+    /// Whether recovery was in progress when `read_meta` read this metapage (never stored): every
+    /// chain read under it reports a page that isn't what its reference says as replay's reuse
+    /// (`stamp_mismatch_error_in`), as a server promoted since the read can have reused it.
+    pub(crate) read_in_recovery: bool,
 }
 
 /// Little-endian fields, back to back.
@@ -160,7 +164,7 @@ fn decode(b: &[u8]) -> Meta {
             Claim { owner, pages, unused: Runs::default() }
         })
         .collect();
-    Meta { layout_version, incarnation, schema, next_chain_id, generation, pending, manifest, blocks, in_flight }
+    Meta { layout_version, incarnation, schema, next_chain_id, generation, pending, manifest, blocks, in_flight, read_in_recovery: false }
 }
 
 /// Whether recovery is in progress, read before a metapage read (promotion is one-way, so a
@@ -178,13 +182,14 @@ pub(crate) fn recovery_in_progress() -> bool {
 
 /// The metapage's content, copied out under a share lock.
 pub(crate) fn read_meta(rel: &PgRelation) -> Meta {
+    let read_in_recovery = recovery_in_progress();
     let b = Buf::read(rel.as_ptr(), 0, Lock::Share);
     // SAFETY: the locked metapage.
     unsafe {
         if super::stamp::get(b.page()).is_none_or(|s| s.kind != Kind::Meta as u8) {
             crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, format!("bitbm25 index {} has no metapage", rel.name())).hint("Run REINDEX INDEX on the index.").raise();
         }
-        decode(page_data(b.page()))
+        Meta { read_in_recovery, ..decode(page_data(b.page())) }
     }
 }
 
@@ -308,6 +313,7 @@ pub(crate) fn fresh() -> Meta {
         manifest: ChainRef::none(),
         blocks: 1,
         in_flight: Vec::new(),
+        read_in_recovery: false,
     }
 }
 

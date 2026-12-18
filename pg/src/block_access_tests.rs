@@ -314,8 +314,8 @@ mod tests {
     /// for a reading that began in recovery, so after a promotion mid-read, a chain replay reused
     /// raised index-corrupted (REINDEX) on a sound index: verify's manifest, a scan's descriptor.
     /// Each takes its reading's capture, as the segment, schema and exclusion reads do. A
-    /// reference no chain answers stands for the reused pages; the capture is a promoted
-    /// standby's (began in recovery, recovery over).
+    /// reference no chain answers stands for the reused pages; the metapage is one a promoted
+    /// standby read in recovery (fixes-fr2: the state travels on the metapage read).
     #[pg_test]
     fn manifest_and_descriptor_reads_use_the_capture() {
         use crate::page::chain::ChainRef;
@@ -323,13 +323,12 @@ mod tests {
         chained();
         let rel = open_named("c_idx");
         let meta = meta_of("c_idx");
-        let capture = |began_in_recovery| crate::pending::Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery };
         let elsewhere = |c: ChainRef| ChainRef { chain_id: c.chain_id ^ (1 << 40), ..c };
-        let manifest = Meta { manifest: elsewhere(meta.manifest), ..meta.clone() };
-        let schema = Meta { schema: elsewhere(meta.schema), ..meta.clone() };
+        let manifest = |read_in_recovery| Meta { manifest: elsewhere(meta.manifest), read_in_recovery, ..meta.clone() };
+        let schema = |read_in_recovery| Meta { schema: elsewhere(meta.schema), read_in_recovery, ..meta.clone() };
         assert!(meta.manifest.pages > 0, "{:?}", meta.manifest);
-        let verify = |began: bool| crate::diag::catching(|| crate::verify::verify_captured(&rel, manifest.clone(), capture(began), false)).expect_err("verify");
-        let scan = |began: bool| crate::diag::catching(|| drop(crate::view::open_captured(&rel, schema.clone(), capture(began), false, None))).expect_err("scan");
+        let verify = |began: bool| crate::diag::catching(|| crate::verify::verify_captured(&rel, manifest(began), false)).expect_err("verify");
+        let scan = |began: bool| crate::diag::catching(|| drop(crate::view::open_captured(&rel, schema(began), false, None))).expect_err("scan");
         let got = [verify(true), scan(true), verify(false), scan(false)];
         let want = ["retry", "retry", "corrupt", "corrupt"];
         assert!(got.iter().zip(want).all(|(g, w)| g.contains(w)), "verify's manifest and a scan's descriptor, began in recovery, then not: {got:?}");

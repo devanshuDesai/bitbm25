@@ -163,13 +163,17 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-    /// The metapage and its capture. The recovery state is read first: promotion is one-way, so a
-    /// metapage read during recovery is never captured as read after it.
+    /// The metapage and its capture.
     pub(crate) fn read(rel: &PgRelation) -> (Meta, Capture) {
-        let began_in_recovery = crate::page::meta::recovery_in_progress();
         let meta = read_meta(rel);
-        let capture = Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery };
+        let capture = Capture::of(&meta);
         (meta, capture)
+    }
+
+    /// The capture of a metapage read: it began in recovery when the read did
+    /// (`Meta::read_in_recovery`).
+    pub(crate) fn of(meta: &Meta) -> Capture {
+        Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery: meta.read_in_recovery }
     }
 }
 

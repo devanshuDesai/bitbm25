@@ -233,20 +233,16 @@ pub(crate) fn entries_from_bytes(b: &[u8]) -> Vec<SegmentEntry> {
     decode(b).segments
 }
 
-/// The manifest `meta` points at, its runs checked (`check_runs`).
+/// The manifest `meta` points at, its runs checked (`check_runs`): pages that aren't what the
+/// reference says are replay's reuse when the metapage was read in recovery
+/// (`Meta::read_in_recovery`), as `stamp_mismatch_error_in` has it.
 pub(crate) fn read_manifest(rel: &PgRelation, meta: &Meta) -> Manifest {
-    read_manifest_in(rel, meta, false)
-}
-
-/// `read_manifest` for a reading that began in recovery when `began_in_recovery` (a capture's):
-/// pages that aren't what the reference says are replay's reuse then, as `stamp_mismatch_error_in`
-/// has it.
-pub(crate) fn read_manifest_in(rel: &PgRelation, meta: &Meta, began_in_recovery: bool) -> Manifest {
-    read_manifest_pages(rel, meta, began_in_recovery).0
+    read_manifest_pages(rel, meta).0
 }
 
 /// The manifest `meta` points at, and its own chain's pages.
-fn read_manifest_pages(rel: &PgRelation, meta: &Meta, began_in_recovery: bool) -> (Manifest, Runs) {
+fn read_manifest_pages(rel: &PgRelation, meta: &Meta) -> (Manifest, Runs) {
+    let began_in_recovery = meta.read_in_recovery;
     let (m, pages) = if meta.manifest.pages == 0 && meta.manifest.bytes == 0 {
         (Manifest::default(), Runs::default())
     } else {
