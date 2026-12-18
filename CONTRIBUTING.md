@@ -53,17 +53,16 @@ uv venv --python 3.12
 uv pip install .
 ```
 
-To build and install the extension into a Postgres whose `pg_config` you name, run this inside
-`pg/`. The `pg18` feature is on by default. For Postgres 17, add
-`--no-default-features --features pg17`:
+Every command block below starts at the repository root. To build and install the extension into
+a Postgres whose `pg_config` you name, run `cargo pgrx install` inside `pg/`. The `pg18` feature is
+on by default. For Postgres 17, add `--no-default-features --features pg17`:
 
 ```sh
-cd pg
-cargo pgrx install --release --pg-config /path/to/pg_config
+(cd pg && cargo pgrx install --release --pg-config /path/to/pg_config)
 ```
 
 That build has none of the large-data tokenizers. To build the release set, run
-`sh packaging/build.sh 18 /path/to/pg_config` from the repository root.
+`sh packaging/build.sh 18 /path/to/pg_config`.
 
 ## Set up the test servers
 
@@ -79,37 +78,40 @@ cargo pgrx init --pg17 download --pg18 download \
 
 pgrx keeps each source tree under `$PGRX_HOME`, which is `~/.pgrx` by default, and installs it with
 `make install-world-bin`, which leaves out the test modules. Install them from each tree.
-`cargo pgrx info path 18` prints the install directory, `pgrx-install`, inside that tree:
+`cargo pgrx info path 18` prints the install directory, `pgrx-install`, inside that tree. The block
+stops at the first error:
 
 ```sh
-for v in 17 18; do
-	tree=$(dirname "$(cargo pgrx info path "$v")")
-	make -C "$tree/src/test/modules/injection_points" install
-	make -C "$tree/src/test/isolation" install
-	make -C "$tree/src/test/perl" install
-done
+(
+	set -eu
+	for v in 17 18; do
+		prefix=$(cargo pgrx info path "$v")
+		tree=$(dirname "$prefix")
+		make -C "$tree/src/test/modules/injection_points" install
+		make -C "$tree/src/test/isolation" install
+		make -C "$tree/src/test/perl" install
+	done
+)
 ```
 
 ## Run the extension's tests
 
-Run these commands inside `pg/`. `check.sh` runs them for one Postgres version:
+`pg/check.sh` runs these steps for one Postgres version, as `(cd pg && ./check.sh 18)`. It sets
+`RUSTUP_HOME`, `CARGO_HOME`, `PERL5LIB` and the default `PGRX_HOME` to directories on the
+maintainer's machine, on its lines 6 to 8. On another machine, edit those lines first, or run the
+same steps yourself. The block stops at the first error:
 
 ```sh
-cd pg
-./check.sh 18
-```
-
-`check.sh` sets `RUSTUP_HOME`, `CARGO_HOME`, `PERL5LIB` and the default `PGRX_HOME` to directories
-on the maintainer's machine, on its lines 6 to 8. On another machine, edit those lines first, or
-run the same steps yourself:
-
-```sh
-cd pg
-PG_CONFIG=$(cargo pgrx info pg-config 18)
-cargo pgrx test pg18
-cargo pgrx install --features "pg18 injection_points" --no-default-features --pg-config "$PG_CONFIG"
-cargo pgrx start pg18
-make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost
+(
+	set -eu
+	cd pg
+	PG_CONFIG=$(cargo pgrx info pg-config 18)
+	cargo pgrx test pg18
+	cargo pgrx install --features "pg18 injection_points" --no-default-features \
+		--pg-config "$PG_CONFIG"
+	cargo pgrx start pg18
+	make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost
+)
 ```
 
 1. `cargo pgrx test pg18` runs the in-backend tests in `pg/src/*_tests.rs`.
@@ -127,12 +129,17 @@ These steps leave out two groups of tests:
   `cargo pgrx test pg18 --features "icu jieba chinese-convert lindera-ja lindera-ko lindera-zh"`.
 - The comparisons with Lead, which skip themselves without `LEAD_PORT`. The next section runs them.
 
-To run some TAP tests alone, name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the
-isolation specs:
+To run some TAP tests alone, once the steps above have installed the test build and started
+Postgres, name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the isolation specs:
 
 ```sh
-make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost ISOLATION= \
-	PROVE_TESTS='t/020_replica.pl t/043_prewarm.pl'
+(
+	set -eu
+	cd pg
+	PG_CONFIG=$(cargo pgrx info pg-config 18)
+	make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost ISOLATION= \
+		PROVE_TESTS='t/020_replica.pl t/043_prewarm.pl'
+)
 ```
 
 Run the suite on both Postgres 17 and 18 before you ask for review.
@@ -141,33 +148,45 @@ Run the suite on both Postgres 17 and 18 before you ask for review.
 
 `pg/t/030_lead_compat.pl`, `031_lead_analysis.pl`, `032_lead_shapes.pl` and
 `033_lead_functions.pl` compare pg_bitbm25 with a running Lead server, PlanetScale's
-TIN-compatible extension. Without `LEAD_PORT`, the comparisons are skipped.
+TIN-compatible extension. Without `LEAD_PORT`, the comparisons are skipped. They connect as
+`postgres` to `127.0.0.1` on `LEAD_PORT` and drop and create tables there, so run them only against
+a Lead container that you start for them and remove afterwards.
 
-1. Start Lead, with the image that `scripts/lead-fixtures.sh` names:
-
-   ```sh
-   docker run -d --name lead -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=fixtures planetscale/lead:1.0.6-pg18
-   ```
-
-2. Inside `pg/`, with `PG_CONFIG` set as above, run the four tests with `LEAD_PORT` set:
+1. Start Lead, with the image that `scripts/lead-fixtures.sh` names, on a port that nothing else
+   uses, and keep the container's ID. If `docker run` fails, stop and don't run the tests, since
+   the port can belong to another server:
 
    ```sh
-   LEAD_PORT=55432 make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost ISOLATION= \
-   	PROVE_TESTS='t/030_lead_compat.pl t/031_lead_analysis.pl t/032_lead_shapes.pl t/033_lead_functions.pl'
+   cid=$(docker run -d -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=fixtures \
+   	planetscale/lead:1.0.6-pg18)
    ```
 
-3. Stop Lead with `docker rm -f lead`.
+2. Wait until that server accepts connections. Then, with the test build installed and Postgres
+   started as above, run the four tests:
+
+   ```sh
+   (
+   	set -eu
+   	cd pg
+   	PG_CONFIG=$(cargo pgrx info pg-config 18)
+   	LEAD_PORT=55432 make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost \
+   		ISOLATION= PROVE_TESTS='t/030_lead_compat.pl t/031_lead_analysis.pl t/032_lead_shapes.pl t/033_lead_functions.pl'
+   )
+   ```
+
+3. Remove that container, and only it, with `docker rm -f "$cid"`.
 
 `LEAD_PASSWORD` defaults to `fixtures`. For `030` and `032`, `LEAD_LAYOUT=parallel` or
 `LEAD_LAYOUT=partitioned` runs the comparison again over that layout.
 
-The engine's analysis tests compare with fixture files instead of a live server. From the
-repository root, `scripts/lead-fixtures.sh` regenerates `fixtures/tin-analysis/` from Lead, and
+The engine's analysis tests compare with fixture files instead of a live server.
+`scripts/lead-fixtures.sh` regenerates `fixtures/tin-analysis/` from Lead, and
 `scripts/pdb-fixtures.sh` regenerates `fixtures/pdb-analysis/` from ParadeDB. Both need Docker
-and uv. Each starts its own container. `lead-fixtures.sh` uses port 55432 unless `LEAD_PORT` names
-another, and `pdb-fixtures.sh` uses port 55435 unless `PDB_PORT` names another. Stop the `lead`
-container from the comparison above before you run `lead-fixtures.sh`, or give the script another
-`LEAD_PORT`.
+and uv. Each first removes any container named `bitbm25-lead-fixtures` or `bitbm25-pdb-fixtures`,
+then starts its own under that name, so give no other container those names. `lead-fixtures.sh`
+uses port 55432 unless `LEAD_PORT` names another, and `pdb-fixtures.sh` uses port 55435 unless
+`PDB_PORT` names another. Remove the Lead container from the comparison above before you run
+`lead-fixtures.sh`, or give the script another `LEAD_PORT`.
 
 ## Tests come first
 
@@ -183,9 +202,11 @@ observed:
 Some tests pin outputs on purpose. `tests/golden.rs` pins the section checksums of one segment,
 built from one fixture without positions. `default_score_unchanged` in
 `pg/src/functions_tests.rs` pins the top 10 of 200 fixed queries over one fixture table, scores bit
-for bit. A change that moves either one changes the on-disk format or the scores, so it is a
-breaking change under [docs/versioning.md](docs/versioning.md). These tests see changes only in
-their fixtures. A format or score change elsewhere needs its own test.
+for bit. A change that fails either one needs investigation. It is a breaking change under
+[docs/versioning.md](docs/versioning.md) if existing indexes stop being readable or matching or
+default scores change. A changed checksum, or a new order among rows with equal scores, doesn't
+by itself make it one. These tests see changes only in their fixtures. A format or score change
+elsewhere needs its own test.
 
 A new error id needs a page in `pg/docs/errors/` and an entry in `ERROR_PAGES` in
 `pg/src/inspect.rs`. A test checks that the two list the same ids. A new SQL function needs a page
