@@ -15,6 +15,82 @@ Every new behaviour is behind a switch registered off. The gate judges whole tup
 No default is assumed for the options that carry the insert trade: a cost that remains goes to the
 owner with both columns measured.
 
+**Revision 12.** This revision makes Task 10 buildable on the Task 9 code as built (`piece-wp`
+764e0f6, ledgered complete at 86bc1c7; W0m at 69b3852; open-search-bench and the gate scripts in
+`/Volumes/ExternalData/exp/osb-wp` and `exp/gate-wp`). It closes a Codex re-check of Task 10
+against that code (`/Volumes/ExternalData/esd-logs/t10-plan-recheck.md`: 3 Critical,
+21 Important, 3 Minor; verdict NOT ALIGNED). Its findings are tagged RC-C1 to RC-M3 here, apart
+from earlier rounds' C1 and I1. Each was checked against the code before it was taken, and none
+was rejected. Tasks 0–9 and 11 are unchanged. The contract text Task 10 imports, and the parts
+of R7, R14 and R19 that name Task 10's code, are corrected in place; Review Focus gains item 11.
+- **The contract is the built one** (RC-C1–C3, RC-I3, RC-I12).
+  - The merge.rs, cache.rs and view.rs blocks now name Task 9's types and signatures: `plan`,
+    `Planned`, `Prepared`, `Admission`, `Examiner`, `Rejections` with `recent`, `candidates`
+    with its poll, `map_raw`, and `view::open_verified`.
+  - The interrupt guard is `HeldInterrupts`. `Held` is the planner's verified mapping, and
+    K_PLAN's size is taken from it (merge.rs:324, 337, 631).
+  - The production `merge_run` takes the owned `Prepared` and `Admission` and an `&mut Attempt`.
+    A test adapter keeps `(Outcome, Taken)`.
+  - New pg tests take names that no existing test has.
+- **No chain ID before admission** (RC-I1). The merge takes its chain ID in the first claim hold
+  that passes `admit` and the room check, in that hold's metapage update. `write_exact` is no
+  longer on the merge's path.
+- **The bridge goes with its charge** (RC-I2). `BRIDGE_OUTPUT`, `Admission::bridge` and the
+  term they add are deleted in the step that streams the copy. The Task 9 tests that summed the
+  cap are corrected.
+- **Above-cap entries are barriers before examination** (RC-I4), unless their slot is already
+  verified.
+- **Publication ends in one of three ways** (RC-I5):
+  - success commits the outcome and disarms;
+  - a stale refusal commits `refused`, removes the installed file and publishes the claims unused
+    in its own swap, which advances the generation;
+  - a cancel before publication releases the claims and makes no swap.
+- **Scratch accounting** (RC-I6, RC-I7).
+  - The prepared output shares its directory's `Held` count. Step 3 fixes the leak at
+    src/prepared.rs:1249, with engine tests.
+  - The server-wide meter gets an overlap test with known live bytes.
+- **Every counter has a producer** (RC-I8). A `PlanStats` accumulator survives every planning
+  exit. `Attempt` marks outstanding claims. `scratch_peak_bytes` is dropped: no row reads it.
+- **Memory evidence** (RC-I9–I11).
+  - A1–A6 are validated per site against their charges, with negative controls. AM classes have
+    no "half the estimate" witness.
+  - `phase=selected` is formatted from the attempt's own `Prepared` and `Admission`.
+  - The fixtures are Task 9's wide fixture, with both cap controls set.
+  - The attempt scope gets an explicit pruning callback.
+- **Every test reaches its boundary** (RC-I13–I17).
+  - The budget tests split at the planning floor.
+  - Each continuation fixture reaches one named limit, and the test records which.
+  - Typed stops run in the manifest walk and before the first hold, with test counters naming
+    the stopping site.
+  - Finish gets a cancellation point after the writer, the draft and WAL.
+  - Transaction-end, server-log and cross-session checks are TAP.
+  - The merge's claim points are named for the merge.
+- **t/057 and the trace** (RC-I18, RC-I19).
+- **Performance** (RC-I20, RC-I21).
+  - `free_now` subtracts the in-flight claims once, and the swap's metapage update sweeps them
+    once.
+  - The merge swap binary-searches its sorted inputs.
+  - Readers are measured against claim holds, the swap's metapage hold and extension, and each
+    such row has a release-build twin.
+  - Observer reads are matched on both sides, and the pressure server is verified at 16 MB.
+  - Step 4 adds the owner's per-task release timing check.
+  - The bulk-delete cost Task 9 measured is not Task 10's (Open for the owner, item 6).
+- **Minor** (RC-M1–M3):
+  - the README's merge-lock sentence, with a fresh-backend registration test;
+  - the file inventory, source anchors and workspace locations;
+  - the upgrade script as a new file, with `Cargo.lock`;
+  - t/050's skip count;
+  - unused t/049 labels for the new cases.
+
+One ruling refines a finding rather than rejecting it. RC-I20 asks for a timed case that
+combines fragmentation with in-flight pressure. A release build can't build that case:
+in-flight records outlive a claim only while a claimant is parked between claim and swap, and
+only injection points can park one. So Task 10 makes the hold's cost independent of the number
+of claim owners, by one subtraction per hold and one sweep per swap, and asserts that structure
+in a test build (`free_now_one_sweep`). The fragmented reader case then times what is left on
+release builds. No spec edit. The table "Codex re-check of Task 10 (revision 12)" at the end
+maps every finding to what changed.
+
 **Revision 11.** This revision answers the Task 10 and Task 11 findings of round 5 of the Tasks 9
 and 10 review (`/Volumes/ExternalData/esd-logs/write-path-t9t10-codex-review-5.md`, plan
 cbe6a7b), checked against the code at c493073, W0m at 69b3852, open-search-bench at 5ba592c and
@@ -283,6 +359,10 @@ revision's §5 edit).
     written), in `/Volumes/ExternalData/repos/open-search-bench-wp`.
   - Never commit to `main`, `es-bench` or `piece-es-d`, and never push. Merges happen only on the
     parent's go.
+  - Where they are now (RC-M2; Task 10 onward): `piece-wp` in
+    `/Volumes/ExternalData/exp/bitbm25-wp`, `piece-wp-w0m` in `exp/bitbm25-w0m`, `wp-bench` in
+    `exp/osb-wp` and the gate scripts in `exp/gate-wp`. The paths above are where Task 0 cut
+    them.
 - **Environment.** Every command line starts with
   `export CARGO_HOME=/Volumes/ExternalData/XDG/cargo RUSTUP_HOME=/Volumes/ExternalData/XDG/rustup PGRX_HOME=/Volumes/ExternalData/XDG/pgrx-wp PERL5LIB=/Volumes/ExternalData/XDG/perl5/lib/perl5;`
   (tool calls keep no shell state).
@@ -339,6 +419,12 @@ revision's §5 edit).
     - Measure builds decide the rows that count things: retries (R24), heap high-water (R25),
       page accounting and the swap trace (R18). They also decide the waiting-insert row, because
       both sides carry the same wait observer (R29). No other timing is decided on them.
+    - One exception, for attribution only (Task 10; RC-I21). The reader rows over extension, claim
+      holds and the swap's metapage hold (`extending_reader_*`) are judged on measure builds,
+      because only those builds carry the windows that attribute a slow query to a site. Each
+      such row has a release-build twin (`reader_release_*`) over the same workload, with no
+      overlap filter. A tuple is eligible only if both pass, so a reader regression is always
+      confirmed or refuted on release builds.
     - Which observer exists on which binary, and which gate first needs it, is fixed by the
       observer matrix (Task 5, by gate and binary); each producer lands before its first decisive
       run. `writes.py` calls only the observers its side has.
@@ -358,11 +444,17 @@ revision's §5 edit).
     - `aminsertcleanup` runs at every SPI statement's end with that statement's own `IndexInfo`;
     - a `DO` block with `EXCEPTION` gives a subtransaction rollback;
     - a pg test can't park at an injection point. It uses the test GUCs named per test instead.
+    - a pg test can't read the server log (`test_helpers` has no reader; ledger, Task 9) or see
+      what happens after its top-level transaction ends, such as a later VACUUM's
+      `ReclaimInFlight`. Those checks are TAP. A single-session check of what an attempt
+      selected, reached or stopped at reads `test_last_merge()`, a test-build record, not the
+      trace (RC-I17).
   - **TAP** (`t/*.pl`) and **isolation specs** (`pg/specs`). The extension is installed with
     `injection_points`, so they call the SQL test functions in `testing.rs` (compiled under
     `cfg(any(feature = "pg_test", feature = "injection_points"))`, lib.rs:82). They never call Rust
     helpers. Anything needing VACUUM proper, autovacuum, a crash, a standby, a top-level abort or
-    two sessions goes here.
+    two sessions goes here. From Task 10 on, a TAP test confirms each park before acting on it:
+    `pg_stat_activity.wait_event` for the parked pid equals the point's name (RC-I17).
   - **Polling waits go to TAP** (I15). The isolation tester recognizes lock and injection-point
     waits only, and retries an outstanding step after each later step, so a step that waits in the
     AM's polling loop can't be scheduled reliably there. Every schedule with such a wait is a TAP
@@ -1138,19 +1230,44 @@ pub(crate) fn release(rel: &PgRelation, claims: &[Claim]) -> Released;
 /// - `admit` (C16) is asked with `meta.manifest.bytes` in the first hold, before `free_now`.
 ///   False records nothing and is `Grown`.
 /// - `claim` and `claim_for_swap` keep their signatures: no stop and no `admit` (their repair
-///   polls `CHECK_FOR_INTERRUPTS`, which is inert inside `Held`), and Full raises
+///   polls `CHECK_FOR_INTERRUPTS`, which is inert inside `HeldInterrupts`), and Full raises
 ///   `metapage-full`, as W0's do.
-fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> bool, admit: &dyn Fn(u64) -> bool) -> Result<Claimed, (Claim, NoClaim, ClaimStats)>;
+/// - RC-I20: `free_now` (alloc.rs:201–205) subtracts the in-flight claims once. It reads the
+///   manifest through `read_manifest_free(rel, m) -> (Manifest, Runs)`, whose `Runs` is the
+///   effective free set `check_runs` already computes (the free runs minus the union of the
+///   in-flight records, blocks.rs:166–167), and takes `.first(n)` of it. Today it folds one
+///   `minus` per owner over the free list, and each `minus` builds and sorts a boundary array
+///   inside the exclusive hold. A4's K_CLAIM stays an upper bound.
+/// - RC-I1: the claim takes the inserter merge's chain ID, not `new_chain_id`. The first hold
+///   whose `admit` and room check pass sets `chain_id = next_chain_id` and increments it in the
+///   same metapage update, applying meta.rs:241–251's unlogged-reset rule (`reset_unlogged` is
+///   read before the hold). A hold that is refused (`Grown`, `Full`), or a stop before the first
+///   hold, takes no ID. A stop or `Full` at a later hold leaves the ID unused, as an interrupted
+///   flush does. The spec's rule holds: a merge over budget is refused before it takes a chain
+///   ID or a claim (§4.3).
+/// - RC-I15: the stop is asked once more after the repair and its point, just before the first
+///   hold. A cancel parked before a small claim is then seen before any page is recorded.
+/// - RC-I17: `points` names the claim's injection points. `Points::Merge` (the inserter merge)
+///   runs `bitbm25-merge-claim-repaired` and `bitbm25-merge-claim-pre-extending`.
+///   `Points::Generic` (`claim`, `claim_for_swap`, `test_write_claimed`) runs
+///   `bitbm25-claim-repaired` and `bitbm25-claim-pre-extending`. A flushing statement's own
+///   claims never stop at the merge's points.
+/// - RC-I8: `recorded` runs right after each hold that records pages, before the point and the
+///   stop. Through it the attempt marks that it has outstanding claims.
+fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> bool, admit: &dyn Fn(u64) -> bool, points: Points, recorded: &dyn Fn()) -> Result<Claimed, (Claim, NoClaim, ClaimStats)>;
+pub(crate) enum Points { Merge, Generic }
 /// I30: returned on every exit, success or not. `hold_extended` sums the holds;
 /// `max_hold_extended` is the most one hold extended, the bound the tests assert (I42).
 pub(crate) struct ClaimStats { pub(crate) holds: u32, pub(crate) free_scans: u32, pub(crate) pre_extended: u32, pub(crate) hold_extended: u32, pub(crate) max_hold_extended: u32 }
-pub(crate) struct Claimed { pub(crate) claim: Claim, pub(crate) lsn: pg_sys::XLogRecPtr /* the last hold's record */, pub(crate) stats: ClaimStats }
+pub(crate) struct Claimed { pub(crate) claim: Claim, pub(crate) chain_id: u64 /* RC-I1: taken in the first admitted hold */, pub(crate) lsn: pg_sys::XLogRecPtr /* the last hold's record */, pub(crate) stats: ClaimStats }
 /// Full: no room for a hold's runs. Grown: `admit` refused the manifest's current encoded size
-/// (C16). Stopped: the stop said so during the repair or between extension calls. Each records
+/// (C16). Stopped: the stop said so during the repair, just before the first hold (RC-I15) or
+/// between extension calls. Each records
 /// nothing in that hold; the Claim is what earlier holds recorded, for the caller to release.
 pub(crate) enum NoClaim { Full, Grown { manifest_bytes: u64 }, Stopped }
-/// The inserter merge's claim: claim_within(n, RESERVE, stop, admit).
-pub(crate) fn try_claim(rel: &PgRelation, n: u32, stop: &dyn Fn() -> bool, admit: &dyn Fn(u64) -> bool) -> Result<Claimed, (Claim, NoClaim, ClaimStats)>;
+/// The inserter merge's claim, and `test_write_claimed`'s: claim_within(n, RESERVE, stop, admit,
+/// points, recorded). Over the exact page count of the assembled output.
+pub(crate) fn try_claim(rel: &PgRelation, n: u32, stop: &dyn Fn() -> bool, admit: &dyn Fn(u64) -> bool, points: Points, recorded: &dyn Fn()) -> Result<Claimed, (Claim, NoClaim, ClaimStats)>;
 /// C7 (Task 9 Step 0, pre-existing): the point `bitbm25-extend-locked` at the start of `extend`,
 /// whose two callers hold the exclusive metapage (claim_within; the pending append, pending.rs:357).
 /// I45: the pending append (`pending::link`, pending.rs:327–357) keeps W0's path while its record
@@ -1177,47 +1294,76 @@ pub(crate) fn swap_then(rel: &PgRelation, delta: Delta, on_commit: impl FnOnce(&
 // extended outside the metapage hold (C13, round 3). With trace_swaps, the manifest-claim line is
 // logged right after claim_for_swap, before the chain write, with the claim's ClaimStats, which
 // claim_for_swap hands the trace through a measure-build static (I30).
+// swap, RC-I5 (as built, manifest.rs:295–330, 381–432): a stale ReplaceSegments (an input gone, or
+// its exclusion changed) changes no segment and no exclusion, publishes every claim unused,
+// writes a new manifest and advances the generation, as every publishing swap does.
+// Swapped.refused says so. A cancel before publication makes no swap at all.
+// swap, RC-I20: the ReplaceSegments arm sorts the delta's own input chain ids in place and
+// binary-searches them. The stale test is then one walk over the segments, counting the members
+// whose exclusion agrees, and so is the replacement: O(segments × log inputs) where today
+// `MergeInput::current` and three `inputs.contains` calls scan linearly per segment
+// (manifest.rs:297, 332–341). Nothing is allocated beyond the delta's Vec, so A6 is unchanged.
+// The metapage update's in-flight subtraction (manifest.rs:405–410, inside the exclusive hold)
+// becomes one sweep, in address order, of the in-flight records' runs (pairwise disjoint,
+// check_runs) against `done`: O(in-flight runs + done runs), not one `minus`, with its sort, per
+// record.
+// swap, RC-I19: Traced::of(&d, segments) names the kind from the delta; the line is written from
+// the Swapped and the manifest actually written. A refusal logs added=0 removed=0 refused=1.
+// Every publishing swap logs a line: kinds flush, add, merge, exclusions, recycle, reclaim and
+// schema. A Recycle or ReclaimInFlight that publishes only released pages logs added=0
+// removed=0.
 /// As built (Task 8, ca14b2d): `Waiter { Threshold, Extend }`, counted through measure.rs's
 /// exhaustive `path_waits` match over `PathWaits` statics (measure.rs:31–65). Task 10 adds
 /// `Publication`, a `PUBLICATION_WAITS` static and its arm, which the match then requires (M8).
 pub(crate) enum Waiter { Threshold, Extend, Publication }
+/// `abandon` is asked after each sleep (manifest.rs:482–515). `Wait.polls` exists in measure builds
+/// only, so publication's closure keeps its own `Cell<u32>` count for `INSERT_PUBLISH_POLLS`.
 pub(crate) fn structure_lock_polling<'a>(rel: &'a PgRelation, path: Waiter, abandon: Option<&dyn Fn() -> bool>) -> Option<StructureGuard<'a>>;
 
-// ---- pg/src/cache.rs (227–345; R19, R31)
-/// Never builds, never waits, never wipes: a stamp mismatch is None. Opens and maps one file;
-/// every call, a miss included, is one probe (R19).
-pub(crate) fn map_existing(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Option<bitbm25::Segment>;
-/// A mapping proved to hold the manifest entry's bytes (R31). It owns the Segment (an Arc of one
-/// mmap); `token` is its SEGMENTS slot's per-backend counter, never an address.
-pub(crate) struct Verified { seg: bitbm25::Segment, chain_id: u64, header_crc: u32, token: u64 }
-impl Verified { pub(crate) fn segment(&self) -> &bitbm25::Segment; pub(crate) fn token(&self) -> u64; }
-/// build (cache.rs:660–711) returns a mapping it verified: revision 7 returned the temporary
-/// mapping whatever `publish` found at the path; I18 below narrows that. ensure keeps its
-/// header-only open for queries.
-/// I6 (Task 9): when `publish` finds a header-valid file already at the path, build checksums that
-/// file against (e.chain.bytes, e.header_crc), with its stop every 1 MiB: equal, it is kept; else
-/// the verified temporary file is renamed over it and `cache-file-mismatch` is logged. So the path
-/// holds verified bytes whenever build returns.
-/// I18 (round 2): the Verified build returns is the mapping of the file left at the path. Equal,
-/// that is the competitor's mapping just checksummed, and the temporary mapping is dropped with its
-/// name, so no unlinked copy stays mapped (cache.rs:713–729's reason for keeping a good
-/// competitor). The temporary mapping is returned only when it was placed or replaced a damaged
-/// file, and then it is the file at the path.
-fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<Verified>;
+// ---- pg/src/cache.rs and pg/src/view.rs, as built at 764e0f6 (Task 9; R19, R31). RC-I3: the
+//      inserter's planning reaches them only through merge::plan's Examiner (merge.rs:646–839),
+//      which never builds a cache file, never waits on a builder and never reads an exclusion.
+//      Revision 11's `map_existing`, `build(rel, e, path)` and `cache::open_verified` don't exist.
+//      The bulk-delete fix that lands before Task 10 adds a `cache::Scope` argument to
+//      `checksum_matches`, `open_verified` and `verified_part`. Task 10 takes those signatures as
+//      they land, with `Scope::File` for everything a merge reads (it reads every byte).
+/// One probe (`Examiner::examine`): opens and maps the entry's cache file. No stamp check, no
+/// build, no wait. None if it is absent or won't open. The FileId is the opened file's (device,
+/// inode). Each call, a miss included, is one of INSERT_PROBE_LIMIT's probes.
+pub(crate) fn map_raw(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Option<(Arc<dyn AsRef<[u8]> + Send + Sync>, Option<FileId>)>; // cache.rs:427
+/// RC-I3 (Task 10): R19's stamp rule, read-only. Reads `bitbm25_cache/STAMP` and compares it with
+/// `current_stamp()` (cache.rs:229); it never writes and never wipes. `plan` asks once, before its
+/// first probe, and a mismatch ends the attempt `deferred_planning` with nothing probed. The next
+/// query's `check_stamp_file` wipes and re-stamps.
+pub(crate) fn stamp_matches() -> bool;
+/// A mapping proved to hold the manifest entry's bytes (R31); `token` is its SEGMENTS slot's
+/// per-backend counter. Built with every field Task 10 needs (Task 9's later ruling).
+pub(crate) struct Verified { pub(crate) seg: Segment, pub(crate) chain_id: u64, pub(crate) header_crc: u32, pub(crate) token: u64 } // cache.rs:308; of, segment, token
+pub(crate) enum Opened { Verified(Verified), Damaged, Missing, Stopped }   // cache.rs:335
+/// None: the stop cut it short, never taken for verified.
+pub(crate) fn checksum_matches(seg: &Segment, e: &SegmentEntry, stop: &dyn Fn() -> bool) -> Option<bool>; // cache.rs:348
+/// C18: view::prune_slots_at for this incarnation, then REJECTIONS.keep. Called by plan.
+pub(crate) fn prune_slots(rel: &PgRelation, live: &[SegmentEntry]);       // cache.rs:437
+/// Task 9's draft and install, unchanged: `Draft::stream(rel)`, `Draft::finish(self, rel) -> Draft`,
+/// `Teed<'a, W>(pub W, pub &'a mut Draft)`, `flush_wal(rel) -> WalFlushed` (cache.rs:207),
+/// `install<'g, 'e>(held: &'g StructureGuard, _wal: &WalFlushed, drafts) -> Installed<'g>`
+/// (cache.rs:671) and `Installed::published(self) -> DirSync`.
 /// I2 (Task 10): `Installed::sync_list(&self) -> DirSync` allocates the directory list before the
 /// swap; `Installed::disarm(self)` only clears its flag, so `on_commit` allocates nothing.
 /// `published()` stays for the flush path.
-pub(crate) enum Opened { Verified(Verified), Damaged, Missing, Stopped }
-/// The slot's Verified if current; else maps the path and checksums that mapping; on a mismatch
-/// removes slot and file, logs `cache-file-mismatch`, and builds (Build::Alone) or returns Damaged.
-pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build, stop: &dyn Fn() -> bool) -> Opened;
-/// The exclusion read and attached to the verified segment, then the Part (view.rs:272–286's
-/// segment_part, for maintenance): what bulk_delete, grouping and merge inputs consume.
-pub(crate) fn verified_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build, stop: &dyn Fn() -> bool) -> Result<(Verified, Part), Opened>;
-/// C18: drops this index's SEGMENTS and EXCLUSIONS slots not in `live`, and planner slots beyond
-/// the 8 most recently planned indexes.
-pub(crate) fn prune_slots(rel: &PgRelation, live: &[SegmentEntry]);
-pub(crate) fn structure_wait_event() -> u32;                               // registers all three events first (80–106)
+/// Registers the three wait events first (cache.rs:93–129). Registration is skipped while
+/// `can_catch()` is false, InterruptHoldoffCount > 0 included (diag.rs:616–619), and the wait then
+/// reads `Extension`; so `HeldInterrupts::enter` asks for it before HOLD_INTERRUPTS (Minor 9).
+pub(crate) fn structure_wait_event() -> u32;
+// view.rs, for maintenance and queries. The inserter's planning calls slot_segment and put_verified
+// (through Examiner), never open_verified or verified_part: open_verified builds or waits on a miss
+// (ensure_built, cache.rs:488), and verified_part reads the exclusion.
+pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build, stop: &dyn Fn() -> bool) -> cache::Opened; // view.rs:431
+pub(crate) fn verified_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build, stop: &dyn Fn() -> bool) -> Result<(cache::Verified, Part), cache::Opened>; // view.rs:471
+pub(crate) fn slot_segment(rel: &PgRelation, incarnation: u64, chain_id: u64) -> Option<(Segment, bool /* verified */, u64 /* token */)>; // view.rs:510
+pub(crate) fn put_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, seg: Segment, file: Option<cache::FileId>) -> u64; // view.rs:526, a planner slot
+pub(crate) fn drop_planner_slots(oid: pg_sys::Oid);                       // view.rs:534, the evicted index's planner slots
+pub(crate) fn forget(index: &PgRelation);                                 // view.rs:624; Task 10's test_forget_slots wraps it
 
 // ---- pg/src/view.rs (21–311)
 pub(crate) struct PendingPart { pub(crate) from: PendingPos, pub(crate) to: PendingPos, pub(crate) rows: u64, pub(crate) len: u64, pub(crate) segment: Segment }
@@ -1240,128 +1386,230 @@ pub(crate) fn plan_ranges(parts: &[(PendingPos, PendingPos)], head: PendingPos, 
 //   participant's peak, not their sum. A rescan adds counts and keeps the max of peaks.
 //   EXPLAIN ANALYZE prints "Pending Accounting: complete|incomplete" from parallel.rs:468–494's test.
 
-// ---- pg/src/merge.rs (new)
-pub(crate) struct MergeGuard<'a>;                                           // LockPage(index, InvalidBlockNumber, ExclusiveLock) (R6)
+// ---- pg/src/merge.rs as built at 764e0f6 (Task 9), with Task 10's additions marked T10. Names,
+//      fields and signatures are the built ones (RC-C2, RC-I3); "merge.rs:N" cites 764e0f6.
+pub(crate) struct MergeGuard<'a> { rel: &'a PgRelation, held: bool }       // LockPage(index, InvalidBlockNumber, ExclusiveLock) (R6); MergeGuard::bypassed(rel) in test builds
 pub(crate) fn merge_lock(index: &PgRelation, wait: bool) -> Option<MergeGuard<'_>>; // asserts HELD == 0; times a blocking take
 pub(crate) enum Who { Vacuum, Inserter }
 /// Singleton: a run of one segment, after any cap split or target trimming (I12).
 pub(crate) enum Reason { OverCap, Excluded, Barrier, UnderTarget, Singleton, NotCached, Damaged, OverBudget }
 pub(crate) struct Run { pub(crate) group: usize, pub(crate) members: Vec<usize>, pub(crate) newest: usize, pub(crate) bytes: u64, pub(crate) live: u64, pub(crate) rejected: Option<Reason> }
-/// Shared by VACUUM and the inserter (moved here in Task 9): vacuum.rs:160–185's static part,
-/// merge_plan per group, split_by_cap, VACUUM's target trimming (the newest count + 1 − target
-/// members by saturating subtraction; UnderTarget if fewer than two). For Who::Inserter every
-/// rejected run is kept with its Reason, and runs are ordered globally by `newest` (the newest
-/// manifest member), newest first (I4).
-pub(crate) fn candidates(entries: &[SegmentEntry], groups: &Groups, cap: Option<u64>, threshold: f64, target: usize, who: Who) -> Vec<Run>;
-pub(crate) struct Groups { pub(crate) members: Vec<Vec<usize>>, pub(crate) barriers: Vec<usize> } // R19
-/// PublishBusy (I3, revision 7): the structure lock not taken within INSERT_PUBLISH_POLLS polls.
-pub(crate) enum Outcome { Merged, NoRun, DeferredPlanning, SkippedBusy, OutputOverCap, Interrupted, PublishBusy, Refused, Errored }
-/// R14: the one admission test, for selection, the continuation and the test helpers alike:
-/// estimate + FIXED_BYTES ≤ budget, the budget being maintenance_work_mem kB × 1024 (checked).
-/// Nothing it reads is measured, so a remembered and a fresh decision agree (I31). The inserter
-/// never reads an exclusion: an entry with one is `Excluded` from the manifest alone, and grouping
-/// reads bounds through `column_bounds_with` (C8).
-pub(crate) fn admits(estimate: u64, budget: u64) -> bool;
-/// R14's AM classes A1–A6 for a run: its inputs' metadata, the attempt's other new mappings, and
-/// the manifest terms at `manifest_bytes` encoded; checked u64, None on overflow. The run's
-/// estimate is PreparedMerge::estimate() + this.
-pub(crate) fn am_bytes(inputs_metadata: u64, new_mappings: u64, manifest_bytes: u64, cap: u64) -> Option<u64>;
+pub(crate) struct Groups { pub(crate) members: Vec<Vec<usize>>, pub(crate) barriers: Vec<usize> } // R19; a barrier's run has group NO_GROUP = usize::MAX
+/// Shared by VACUUM and the inserter: vacuum.rs's static part, merge_plan per group, the cap split,
+/// VACUUM's target trimming (`trim`). For Who::Inserter every rejected run is kept with its Reason,
+/// and runs are ordered globally by `newest`, newest first (I4). `poll` is asked every 64 entries
+/// and per group. False ends it with None, which `plan` reports as Interrupted.
+pub(crate) fn candidates(entries: &[SegmentEntry], groups: &Groups, cap: Option<u64>, threshold: f64, target: usize, who: Who, poll: impl FnMut() -> bool) -> Option<Vec<Run>>; // merge.rs:170
 pub(crate) const FIXED_BYTES: u64 = 4 << 20;                                // R14 class A7, itemized in Task 10 Step 3
-pub(crate) const INSERT_PROBE_LIMIT: usize = 256;                           // map_existing calls per attempt, misses included (I20)
+pub(crate) const INSERT_PROBE_LIMIT: usize = 256;                           // map_raw calls per attempt, misses included (I20)
 pub(crate) const INSERT_MAP_LIMIT: usize = 64;                              // new mappings per attempt
-pub(crate) const INSERT_PREPARE_LIMIT: usize = 4;                           // Merge::prepare calls per attempt
-pub(crate) const INSERT_MANIFEST_BYTES: u64 = 4 << 20;                      // a larger encoded manifest at planning or at the swap's admission: deferred_planning (R14)
-/// I3: publication's structure-lock polls before it gives up: `abandon` is true once
-/// `polls >= INSERT_PUBLISH_POLLS`, asked after each sleep (manifest.rs:443–455), so 16 sleeps
-/// (1, 2, 4, 8, then 10 ms: 135 ms requested) and no 17th (M7). The 4× wait and `extend` keep
-/// polling until cancelled.
+pub(crate) const INSERT_PREPARE_LIMIT: usize = 4;                           // Merge::prepare calls per attempt; a run refused at prepare_bound uses none (RC-I14)
+pub(crate) const INSERT_MANIFEST_BYTES: u64 = 4 << 20;                      // a larger encoded manifest at planning or at either locked check: deferred_planning (R14)
+/// I3 (T10): publication's structure-lock polls before it gives up: `abandon` is true once
+/// `polls >= INSERT_PUBLISH_POLLS`, asked after each sleep, so 16 sleeps (1, 2, 4, 8, then 10 ms:
+/// 135 ms requested) and no 17th (M7). The 4× wait and `extend` keep polling until cancelled.
 pub(crate) const INSERT_PUBLISH_POLLS: u32 = 16;
-/// Bytes examined per attempt (checksums plus sizing reads): at most 2 × the cap.
-pub(crate) fn examine_budget(cap: u64) -> u64;
-/// I20: a run's rejection, kept while its key matches. Its inputs fix its members, so a change of
-/// cap or target that changes a run changes its key (I4). No budget in it (I12, round 2).
-#[derive(PartialEq, Eq, Hash)] pub(crate) struct RejectionKey { index: pg_sys::Oid, incarnation: u64, inputs: Vec<(u64, u64)> /* chain id, exclusion chain id */, schema: SchemaId }
-/// I4 (revision 7), I12 (round 2): the continuation, backend-local, for the 8 indexes planned most
-/// recently. Only the costly results are kept:
+pub(crate) fn examine_budget(cap: u64) -> u64;                              // 2 × cap: checksums plus sizing reads per attempt
+/// Bytes per encoded manifest byte (merge.rs:290–341):
+/// - K_READ = 8 (A1);
+/// - K_PLAN = 5 (A2, sized from `size_of::<Held>()` and the planner's collections);
+/// - K_CLAIM = K_READ + 3 = 11 (A4);
+/// - K_SWAP = 2 × K_READ + 8 = 24 (A6).
+/// That is 48 in all. Task 10's changes to `free_now` and the swap allocate less, never more, so
+/// the constants stay upper bounds.
+pub(crate) const K_READ: u64; pub(crate) const K_PLAN: u64; pub(crate) const K_CLAIM: u64; pub(crate) const K_SWAP: u64;
+pub(crate) fn budget() -> u64;                                              // maintenance_work_mem kB × 1024 (checked)
+/// R14: the one admission test, estimate + FIXED_BYTES ≤ budget. Nothing it reads is measured (I31).
+pub(crate) fn admits(estimate: u64, budget: u64) -> bool;
+/// R14's AM classes A1–A6 for a run, in checked u64, None on overflow. T10 adds `am_terms`, the
+/// same six terms by class, whose checked sum `am_bytes` is. It feeds the trace and the per-site
+/// validation (RC-I9):
+/// - A1 = K_READ × E;
+/// - A2 = K_PLAN × E;
+/// - A3 = inputs_metadata + new_mappings;
+/// - A4 = K_CLAIM × E;
+/// - A5 = 12 × ⌈cap / CAPACITY⌉;
+/// - A6 = K_SWAP × E + 12 × ⌈E / CAPACITY⌉.
+pub(crate) fn am_bytes(inputs_metadata: u64, new_mappings: u64, manifest_bytes: u64, cap: u64) -> Option<u64>;
+pub(crate) fn am_terms(inputs_metadata: u64, new_mappings: u64, manifest_bytes: u64, cap: u64) -> [(&'static str, u64); 6]; // T10
+/// I39: planning's own cost, admitted before any candidate: a manifest over the bound, planning's
+/// cost over the budget, or a header refused before anything is built from its bytes (A3).
+pub(crate) enum PlanningRefused { ManifestTooLarge { manifest_bytes: u64 }, OverBudget { need: Option<u64>, budget: u64 }, Header { chain_id: u64, need: Option<u64>, budget: u64 } }
+pub(crate) fn planning(manifest_bytes: u64, budget: u64) -> Result<(), PlanningRefused>; // (K_READ + K_PLAN) × E + FIXED_BYTES: 4 MiB alone at E = 0
+pub(crate) enum Refused { ManifestTooLarge { manifest_bytes: u64 }, OverBudget { need: Option<u64> } }
+/// I37: an admitted run's admission, owned and immutable from planning to the swap. Both locked
+/// checks call `check` on this same object, with the manifest's encoded size at that moment: the
+/// claim's first hold (`admit`) and publication under the structure lock (RC-C2).
+/// RC-I2 (T10, in the step that streams the copy): `BRIDGE_OUTPUT`, `bridge()` and its addition in
+/// `check` (merge.rs:422–441, 458) are deleted together. `check` is then the engine estimate plus
+/// `am_bytes`, the sum `test_prepare_run` already reports.
+pub(crate) struct Admission { budget: u64, cap: u64, estimate: u64, inputs_metadata: u64, new_mappings: u64, inputs: Vec<MergeInput> }
+impl Admission {
+    pub(crate) fn new(budget: u64, cap: u64, estimate: u64, inputs_metadata: u64, new_mappings: u64, inputs: Vec<MergeInput>) -> Admission;
+    pub(crate) fn inputs(&self) -> &[MergeInput];
+    pub(crate) fn cap(&self) -> u64;
+    pub(crate) fn check(&self, manifest_bytes: u64) -> Result<u64, Refused>;    // Ok: the run's whole estimate, FIXED_BYTES excluded
+    pub(crate) fn budget(&self) -> u64;                                          // T10: for the trace and test_last_merge
+    pub(crate) fn terms(&self, manifest_bytes: u64) -> [(&'static str, u64); 6]; // T10: am_terms over its own fields
+}
+/// I20: a run's rejection key. Its inputs (chain id, exclusion chain id) fix its members.
+pub(crate) struct RejectionKey { index: pg_sys::Oid, incarnation: u64, inputs: Vec<(u64, u64)>, schema: SchemaId } // of(), inputs_of()
+/// The continuation (I4, I12, I31), backend-local in the thread-local REJECTIONS, for the
+/// REMEMBERED_INDEXES = 8 indexes this backend planned most recently (`recent`). Only the costly
+/// results are kept:
 /// - `misses` (NotCached, Damaged), by chain id, across generations;
-/// - `over`, by RejectionKey: a run's engine estimate, or the lower bound it was refused at
-///   (`prepare_bound`, or u64::MAX on overflow), and its inputs' metadata bytes. Both are
-///   intrinsic to the key (I31).
+/// - `over`, by RejectionKey: a run's estimate or the lower bound it was refused at, with its
+///   inputs' metadata.
 ///
-/// Static reasons are recomputed by `candidates` each attempt. Grouping consults `misses` first:
-/// an entry with a remembered miss is a barrier, as an unverified one is, without a probe. A run
-/// with a remembered miss is skipped without a probe. A run in `over` is asked `admits` again
-/// with the attempt's current AM terms, exactly as a fresh decision would be, and prepared again
-/// only if it now fits. So a `Recycle` that shrinks the manifest (manifest.rs:297–307), or a
-/// larger `maintenance_work_mem`, brings it back. An attempt that reaches the end of its
-/// candidates clears the index's misses (the wrap); an entry gone from the manifest drops its
-/// miss.
-pub(crate) struct Rejections { misses: HashMap<(pg_sys::Oid, u64), HashSet<u64>>, over: HashMap<RejectionKey, (u64 /* estimate or lower bound */, u64 /* inputs' metadata */)> }
-/// R7, I3: the held region. `enter` calls `structure_wait_event()` first (it may register the
-/// events), then HOLD_INTERRUPTS, recording InterruptHoldoffCount. Drop on a normal exit asserts
-/// the count is the recorded one and resumes; while unwinding it does nothing: after a PostgreSQL
-/// ERROR errfinish has zeroed the count (elog.c:534), and after a Rust raise the outer guard's
-/// errfinish zeroes it. Nothing in the region catches a PostgreSQL error. A `Buf` released while
-/// unwinding follows R34's rule (C7).
-pub(crate) struct Held { entry: u32 }
-impl Held {
-    pub(crate) fn enter() -> Held;
-    pub(crate) fn pending(&self) -> bool;                                   // QueryCancelPending || ProcDiePending || TransactionTimeoutPending
+/// Static reasons are recomputed each attempt. A run with a remembered miss is skipped without a
+/// probe; a remembered `over` is asked `admits` again with the current AM terms; an attempt that
+/// reaches the end of its candidates clears the index's misses (the wrap). Methods as built:
+/// planned, miss, missed, clear_misses, keep, keep_runs, over, remembered, forget, over_count
+/// (merge.rs:495–569).
+pub(crate) struct Rejections { misses: HashMap<(pg_sys::Oid, u64), HashSet<u64>>, over: HashMap<RejectionKey, (u64, u64)>, recent: Vec<pg_sys::Oid> }
+pub(crate) fn insert_cap(flush_bytes: u64, max_merged_kb: Option<u64>) -> u64; // min(4 × flush_bytes, max_merged_segment_size × 1024), checked (M22)
+pub(crate) fn scratch_limit(cap: u64) -> u64;                                  // 2 × cap
+pub(crate) enum Limit { Probes, Maps, Prepares, Examined }
+/// What planning decided. T10 removes Runs' `prepares` and `examined`, which PlanStats now carries
+/// on every exit (RC-I8). Task 9's tests that read them read PlanStats.
+pub(crate) enum Planned { Deferred(PlanningRefused), Interrupted, Runs { runs: Vec<Run>, admitted: Option<(usize, Admission)>, limit: Option<Limit> } }
+/// The engine's prepared merge of the admitted run, and the scratch directory it assembles under
+/// (removed when dropped). merge_run keeps `scratch` until the copy has finished (RC-C2).
+pub(crate) struct Prepared { pub(crate) merge: bitbm25::PreparedMerge, pub(crate) scratch: crate::build::TempDir }
+/// T10, RC-I8: planning's counts, updated at each operation, failed ones included, and kept on every
+/// exit (Deferred, Interrupted, Runs); the limit reached stays `Planned::Runs.limit`. Test builds
+/// also record, in order, the chain ids probed, the ones checksummed and the runs prepared
+/// (RC-I14).
+pub(crate) struct PlanStats {
+    pub(crate) probes: u64, pub(crate) maps: u64, pub(crate) prepares: u64, pub(crate) examined: u64,
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))] pub(crate) probed: Vec<u64>,
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))] pub(crate) checksummed: Vec<u64>,
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))] pub(crate) prepared: Vec<Vec<u64>>,
+}
+/// merge.rs:859, with T10's two parameters:
+/// - `stats` (RC-I8);
+/// - `pruned` (RC-I11): called once, after `drop_planner_slots` and `cache::prune_slots`, with
+///   the bytes of what was live before the attempt that they freed. Measure builds read LIVE
+///   before and after both; release builds pass 0. The attempt passes `|f| scope.pruned(f)`.
+///
+/// `stop` stays `fn() -> bool`: the engine needs a `Send + 'static` stop, so it is
+/// `HeldInterrupts::pending`, a free function over the three flags, never a closure borrowing the
+/// guard. Order (R19): `cache::stamp_matches` (T10), `planning()`, `read_manifest_with` (T10, the
+/// typed stop), then `plan_entries`.
+pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, meta: &Meta, budget: u64, stop: fn() -> bool, stats: &mut PlanStats, pruned: &mut dyn FnMut(usize)) -> (Planned, Option<Prepared>);
+/// RC-I4 (T10): in `Examiner::groups`' partitioned walk (merge.rs:771–839), an entry with
+/// `chain.bytes > cap` is a barrier with no probe and no checksum. The exception is an entry whose
+/// slot `view::slot_segment` finds already verified: its bounds are read from that slot. It is never
+/// recorded as a miss, so a verified mapping made later (a query's checksummed slot, VACUUM's)
+/// makes it usable. The unpartitioned path never examines it: `candidates` rejects it as OverCap.
+/// Built: Merged, NoRun, DeferredPlanning, OutputOverCap, Refused. T10 adds SkippedBusy,
+/// Interrupted, PublishBusy and Errored, each with its `name()`.
+pub(crate) enum Outcome { Merged, NoRun, DeferredPlanning, SkippedBusy, OutputOverCap, Interrupted, PublishBusy, Refused, Errored }
+/// How an assembly's failure ends (merge.rs:1034–1045). T10 adds Interrupted: the engine's
+/// interrupted refusal, raised through the stop (diag.rs:680–690). `merge-scratch-limit` stays
+/// OverCap. Everything else is Raise, `merge-batch-bound` (XX000, diag.rs:327–331) included (RC-I16).
+pub(crate) enum AssembleFailure { OverCap, Interrupted, Raise }
+/// T10, RC-I16: how a copy's failure ends. The engine's Interrupted (`Assembled::copy_to` asks the
+/// stop before each read, src/prepared.rs:775–791) and the AM writer's
+/// `io::Error::other(Cancelled)` are Interrupted. Any other error is raised by its kind.
+pub(crate) enum CopyFailure { Interrupted, Raise }
+/// R7, I3. RC-C1 names it: `Held` is the planner's verified mapping (merge.rs:631), and K_PLAN
+/// reads its size. `enter` calls `structure_wait_event()` first, since registration is skipped
+/// under holdoff (M1), then HOLD_INTERRUPTS, recording InterruptHoldoffCount. Drop on a normal exit
+/// asserts the count is the recorded one and resumes. While unwinding it does nothing: after a
+/// PostgreSQL ERROR errfinish has zeroed the count (elog.c:534), and after a Rust raise the outer
+/// guard's errfinish zeroes it. Nothing in the region catches a PostgreSQL error. A `Buf` released
+/// while unwinding follows R34's rule (C7).
+pub(crate) struct HeldInterrupts { entry: u32 }
+impl HeldInterrupts {
+    pub(crate) fn enter() -> HeldInterrupts;
+    /// QueryCancelPending || ProcDiePending || TransactionTimeoutPending. An associated function, so
+    /// `HeldInterrupts::pending` is plan's and the engine's `fn() -> bool` stop.
+    pub(crate) fn pending() -> bool;
 }
 /// R7's states. Transitions consume one state and return the next; resources pass into the swap once.
 pub(crate) struct OutputEntry { rows: u64, format_version: u32 }            // from Assembled::info (I2)
-pub(crate) struct Writing<'a> { writer: ChainWriter<'a> /* with_pages over the claim's pages */, draft: Draft, claims: Vec<Claim>, assembled: bitbm25::Assembled, entry: OutputEntry }
-pub(crate) struct Finished { chain: ChainRef, crc: u32, claims: Vec<Claim>, draft: Draft, entry: OutputEntry, wal: WalFlushed }
+pub(crate) struct Writing<'a> { rel: &'a PgRelation, writer: ChainWriter<'a> /* with_pages(rel, Segment, chain_id, the claim's pages) */, draft: Draft, claims: Vec<Claim>, assembled: bitbm25::Assembled, entry: OutputEntry, chain_id: u64 }
+pub(crate) struct Finished<'a> { rel: &'a PgRelation, chain: ChainRef, crc: u32, claims: Vec<Claim>, draft: Draft, entry: OutputEntry, wal: WalFlushed }
 /// `outcome` is Interrupted, DeferredPlanning or PublishBusy: what the attempt ends as once released.
-/// I32: the outcome is decided where the attempt stops, and carried to the end:
+/// I32: it is decided where the attempt stops, and carried to the end:
 /// - a pending interrupt is Interrupted, whichever check sees it (the workers' atomic and
 ///   publication's `abandon` included);
 /// - publication's poll bound is PublishBusy;
 /// - a full metapage, or a locked check (the claim's or the swap's, R14), is DeferredPlanning.
-/// `structure_lock_polling` returns None for both of `abandon`'s reasons (manifest.rs:447–448), so
-/// `abandon` records which one in a `Cell<Option<Outcome>>` the caller reads. It asks about the
-/// interrupt first.
+/// `structure_lock_polling` returns None for both of `abandon`'s reasons, so `abandon` records
+/// which one in a `Cell<Option<Outcome>>` the caller reads. It asks about the interrupt first.
 pub(crate) struct Cancelling { claims: Vec<Claim>, draft_path: Option<std::path::PathBuf>, outcome: Outcome }
-/// try_claim over the exact length, with the held region's stop and R14's `admit`; its `phase=claim`
-/// line, then `-after-claim` (I15). An Err becomes Cancelling with what earlier holds recorded:
-/// Stopped is Interrupted; Full and Grown are DeferredPlanning.
-pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: bitbm25::Assembled, draft: Draft, held: &Held) -> Result<Writing<'a>, Cancelling>;
+/// try_claim over the exact page count of `assembled`, with stop `HeldInterrupts::pending`,
+/// `admit` = `|bytes| admission.check(bytes).is_ok()`, `Points::Merge` and `recorded` = the
+/// attempt's mark; then its `phase=claim` line and `-after-claim` (I15). The chain ID comes from
+/// `Claimed` (RC-I1). An Err becomes Cancelling with what earlier holds recorded: Stopped is
+/// Interrupted, Full and Grown are DeferredPlanning.
+pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: bitbm25::Assembled, admission: &Admission, attempt: &Attempt) -> Result<Writing<'a>, Cancelling>;
 impl<'a> Writing<'a> {
-    pub(crate) fn copy(self, held: &Held) -> Result<Writing<'a>, Cancelling>;  // Assembled::copy_to through Teed, 1 MiB at a time
-    pub(crate) fn finish(self) -> Result<Finished, Cancelling>;             // flushes WAL; carries its WalFlushed (I2)
-    pub(crate) fn cancel(self) -> Cancelling;
+    pub(crate) fn copy(self) -> Result<Writing<'a>, Cancelling>;           // Assembled::copy_to through Teed, 1 MiB at a time; CopyFailure decides
+    /// ChainWriter::finish, Draft::finish(rel), then cache::flush_wal(rel), all before the structure
+    /// lock (RC-C2); then the explicit check after `bitbm25-insert-merge-finished` (RC-I16).
+    pub(crate) fn finish(self) -> Result<Finished<'a>, Cancelling>;
+    pub(crate) fn cancel(self, outcome: Outcome) -> Cancelling;
 }
-impl Finished {
-    /// Installs (`cache::install(guard, &self.wal, ..)` with the entry built from chain, crc,
-    /// entry and the claims' pages; the Installed borrows `guard` and lives only here), takes
-    /// `sync_list`, checks for cancel one last time (Err: the file removed), then swap_then with an
-    /// `on_commit` that counts the outcome (`merges`, or `refused` on refusal: one atomic add) and
-    /// disarms `attempt` and `Installed`, allocating nothing (I13). The claims pass to `delta`
-    /// exactly once. Ok carries the directory sync, run after the lock is released (R8); it is
-    /// empty on refusal.
+impl<'a> Finished<'a> {
+    /// Installs: `cache::install(guard, &self.wal, ..)` with the entry built from chain, crc,
+    /// entry and the claims' pages; the Installed borrows `guard` and lives only here. Then it
+    /// takes `sync_list`, checks for cancel one last time, and calls `swap_then`. RC-I5, three
+    /// endings:
+    /// - **Success.** `on_commit` calls `attempt.commit(Merged)` and disarms `Installed`. Ok
+    ///   carries the directory sync, run after the lock is released (R8).
+    /// - **Stale refusal.** `on_commit` calls `attempt.commit(Refused)`. `Installed` stays armed
+    ///   and is dropped when `publish` returns, which removes the file. Ok carries an empty sync.
+    ///   The swap has published the claims unused and advanced the generation.
+    /// - **Cancel at the last check.** Err(Cancelling { outcome: Interrupted }); the installed file
+    ///   is removed, and there is no swap.
+    /// `on_commit` allocates nothing and can't raise (I13). The claims pass to `delta` exactly once.
     pub(crate) fn publish(self, guard: &StructureGuard<'_>, attempt: &mut Attempt, delta: impl FnOnce(SegmentEntry, Vec<Claim>) -> Delta) -> Result<(Swapped, DirSync), Cancelling>;
-    pub(crate) fn cancel(self) -> Cancelling;
+    pub(crate) fn cancel(self, outcome: Outcome) -> Cancelling;
 }
-impl Cancelling { pub(crate) fn release(self, rel: &PgRelation) -> (Released, Outcome); }  // normal control flow only, never Drop
-/// Armed for one attempt. Its Drop, when unwinding an ERROR, only removes the draft path and adds
-/// to the errored and release_deferred atomics: nothing that can raise (R7). `commit(o)` runs in
-/// `on_commit`: it adds `o` (Merged or Refused) to the counters and disarms, so an ERROR after the
-/// metapage write leaves that outcome counted once and adds no `errored` (I13). `end(o)` counts
-/// every other outcome; after `commit` it adds only the timings.
-pub(crate) struct Attempt { draft: Option<std::path::PathBuf>, outcome: Option<Outcome>, armed: bool, committed: bool }
-impl Attempt { pub(crate) fn commit(&mut self, o: Outcome); pub(crate) fn end(self, o: Outcome); }
-/// The inserter's only (P6, ledgered): VACUUM's `merge` keeps W0's unprepared entry, with W0's
-/// admission and verified inputs.
-pub(crate) fn merge_run(index: &PgRelation, desc: &Arc<Descriptor>, entries: &[SegmentEntry], prepared: bitbm25::PreparedMerge, run: &Run, held: &Held, guard: &MergeGuard) -> Outcome;
+impl Cancelling { pub(crate) fn release(self, rel: &PgRelation, attempt: &Attempt) -> (Released, Outcome); }  // normal control flow only, never Drop; clears `outstanding` on Released
+/// Armed for one attempt. It opens the attempt scope (measure builds) and enters
+/// `measure::Who::Inserter` for the trace (RC-I19).
+/// - `outstanding` (RC-I8) is set by try_claim's `recorded` right after each hold that records
+///   pages. `commit` clears it, and so does a release that returns Released. Deferred leaves it
+///   set, and `end` then counts `release_deferred`.
+/// - Its Drop, when unwinding an ERROR, only removes the draft path and adds to atomics: `errored`,
+///   and `release_deferred` if `outstanding`, since the claims stay for ReclaimInFlight. Nothing
+///   that can raise (R7).
+/// - `commit(o)` runs in `on_commit`. It adds `o` (Merged or Refused) to the counters and disarms,
+///   so an ERROR after the metapage write leaves that outcome counted once and adds no `errored`
+///   (I13).
+/// - `end(o)` counts every other outcome. After `commit` it adds only the timings and PlanStats.
+pub(crate) struct Attempt { draft: Option<std::path::PathBuf>, outcome: Option<Outcome>, armed: bool, committed: bool, outstanding: Cell<bool>, stats: PlanStats }
+impl Attempt { pub(crate) fn commit(&mut self, o: Outcome); pub(crate) fn recorded(&self); pub(crate) fn end(self, o: Outcome); }
+/// RC-C2: the inserter's merge of the admitted run, compiled in every build (Task 9's was test-only).
+/// It owns `prepared`, whose scratch directory lives until `Writing::finish` returns. The same
+/// `admission` serves both locked checks, and `attempt` is committed in `on_commit`. Before
+/// assembly it logs `phase=selected` from `prepared` and `admission` (RC-I9). Like VACUUM's
+/// `merge`, which keeps W0's unprepared entry, admission and verified inputs (P6).
+pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admission, held: &HeldInterrupts, guard: &MergeGuard<'_>, attempt: &mut Attempt) -> Outcome;
+/// Test builds: Task 9's callers (`run_inputs`, `test_merge_run`, merge_tests.rs) keep
+/// `(Outcome, Taken)`. The adapter arms an Attempt and a HeldInterrupts, calls `merge_run`, and
+/// reads `Taken` from the attempt's test-build record. BEFORE_SWAP runs after `finish`, before the
+/// structure lock. Release builds keep no claimed page list for diagnostics (RC-C2).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn merge_run_taken(index: &PgRelation, prepared: Prepared, admission: &Admission, guard: &MergeGuard<'_>) -> (Outcome, Taken);
+pub(crate) struct Taken { pub(crate) chain_ids: u64, pub(crate) pages: Runs }   // merge.rs:1025
 #[repr(C)] struct InsertState { flushed: bool }                             // ii_AmCache, palloc'd in ii_Context (R5)
 #[pg_guard] pub(crate) unsafe extern "C-unwind" fn aminsertcleanup(index: pg_sys::Relation, info: *mut pg_sys::IndexInfo);
+/// RC-I8: revision 11's `scratch_peak_bytes` is dropped. No row reads it; the per-merge bound is
+/// `scratch_limit(cap)`, enforced and counted as `output_over_cap`; and the server-wide high-water
+/// is `measure_scratch_server`'s. A high-water isn't additive, so as a counter it couldn't be
+/// differenced like the others.
 pub(crate) struct Counters {                                                // process-local
     pub(crate) attempts: u64,  // = merges + no_run + deferred_planning + skipped_busy + output_over_cap + interrupted + publish_busy + refused + errored
     pub(crate) merges: u64, pub(crate) no_run: u64, pub(crate) deferred_planning: u64, pub(crate) skipped_busy: u64, pub(crate) output_over_cap: u64,
     pub(crate) interrupted: u64, pub(crate) publish_busy: u64, pub(crate) refused: u64, pub(crate) errored: u64,
     pub(crate) left_over_cap: u64, pub(crate) left_excluded: u64, pub(crate) left_barrier: u64, pub(crate) left_under_target: u64,
     pub(crate) left_singleton: u64, pub(crate) left_not_cached: u64, pub(crate) left_damaged: u64, pub(crate) left_over_budget: u64,  // rejected runs, summed
-    pub(crate) release_deferred: u64, pub(crate) probes: u64, pub(crate) maps: u64, pub(crate) prepares: u64, pub(crate) examined_bytes: u64, pub(crate) scratch_peak_bytes: u64,
+    pub(crate) release_deferred: u64, pub(crate) probes: u64, pub(crate) maps: u64, pub(crate) prepares: u64, pub(crate) examined_bytes: u64, // PlanStats, summed
     pub(crate) extended_blocks: u64 /* blocks the claims extended */,
     pub(crate) publish_wait_us: u64, pub(crate) plan_us: u64, pub(crate) merge_lock_wait_us: u64,
 }
@@ -1375,7 +1623,7 @@ fn backend_merges() -> TableIterator<'static, (name!(attempts, i64), name!(merge
     name!(output_over_cap, i64), name!(interrupted, i64), name!(publish_busy, i64), name!(refused, i64), name!(errored, i64),
     name!(left_over_cap, i64), name!(left_excluded, i64), name!(left_barrier, i64), name!(left_under_target, i64),
     name!(left_singleton, i64), name!(left_not_cached, i64), name!(left_damaged, i64), name!(left_over_budget, i64), name!(release_deferred, i64),
-    name!(probes, i64), name!(maps, i64), name!(prepares, i64), name!(examined_bytes, i64), name!(scratch_peak_bytes, i64), name!(extended_blocks, i64), name!(publish_wait_ms, f64), name!(plan_ms, f64), name!(merge_lock_wait_ms, f64),
+    name!(probes, i64), name!(maps, i64), name!(prepares, i64), name!(examined_bytes, i64), name!(extended_blocks, i64), name!(publish_wait_ms, f64), name!(plan_ms, f64), name!(merge_lock_wait_ms, f64),
     name!(flushed_segments, i64), name!(flushed_bytes, i64), name!(structure_waits, i64), name!(structure_wait_ms, f64))>;
 #[pg_extern(stable, parallel_safe)]
 fn segment_count(index: PgRelation) -> i64;                                 // the manifest's count; index_info's privilege check
@@ -1391,11 +1639,15 @@ fn segment_count(index: PgRelation) -> i64;                                 // t
 //                                                        per participant, inside the open scope; head and W0m (the single-segment build)
 // bitbm25.measure_single_reference(index regclass, generation int8, head int8, tail int8) -> TABLE(peak int8, retained int8, complete bool)
 //                                                        the single-segment build over that capture, run in a fresh backend (R25)
-// bitbm25.measure_mappings(index regclass) -> TABLE(slots int8, mapped_bytes int8, unlinked int8, unlinked_bytes int8)
+// bitbm25.measure_mappings(index regclass) -> TABLE(slots int8, mapped_bytes int8, unlinked int8, unlinked_bytes int8, metadata_bytes int8)
 //                                                        this backend's SEGMENTS and EXCLUSIONS slots for the index (C18); unlinked: mapped
 //                                                        files whose (device, inode), taken from the opened file when it was mapped, is no
 //                                                        longer the path's, and their bytes (I18; I23, round 3: a path test, W0m's
-//                                                        view.rs:362–369, can't tell a losing mapping from the file now there). Head and W0m
+//                                                        view.rs:362–369, can't tell a losing mapping from the file now there);
+//                                                        metadata_bytes: the heap the segment slots retain for their headers. Head has all
+//                                                        five already (measure.rs:350–359, view.rs:575–604; RC-I12). Task 10 ports
+//                                                        unlinked_bytes, metadata_bytes and the identity test to W0m, which has the first
+//                                                        three (69b3852:pg/src/measure.rs:232), so both return the same five
 // bitbm25.measure_pending_ids(index regclass) -> TABLE(ordinal int8, tid tid)   the list's row order, read-only (I18)
 // bitbm25.measure_page_accounting(index regclass)        test_page_accounting's columns, read-only
 // bitbm25.measure_manifest_state(index regclass) -> TABLE(generation int8, segments int8, incarnation int8, head int8, tail int8, free_runs int8)
@@ -1403,12 +1655,13 @@ fn segment_count(index: PgRelation) -> i64;                                 // t
 //                                                        five columns (measure.rs:416; W0m's :256–261), whose capture writes.py
 //                                                        reads (writes.py:1086–1094), and Task 10 appends free_runs, the manifest's
 //                                                        free runs, to both, for the fragmented reader case (I36, I43)
-// measure.rs (Task 9; R14's validation, C15, C17): the counting allocator counts a realloc as the new block allocated
-//   before the old is freed (measure.rs:107–114 counted only the difference), and keeps an attempt scope,
-//   ATTEMPT_BASE and ATTEMPT_PEAK, apart from measure_heap_scope's. The inserter's attempt opens it at Held::enter;
-//   after prune_slots its base is lowered by the bytes prune_slots freed and its peak reset, so freed caches never
-//   credit the attempt (C17). Attempt::end, or Attempt's unwinding Drop, closes it; test_merge_run and
-//   test_last_merge report it
+// measure.rs (Task 9, as built; R14's validation, C15, C17, I38): the counting allocator counts a realloc as the new block
+//   allocated before the old is freed, and `AttemptScope { base, earlier }` (measure.rs:138–168) keeps its own peak
+//   (ATTEMPT_PEAK), apart from measure_heap_scope's. `open()` starts it at what is live. `pruned(freed)` lowers the base by
+//   the pre-attempt bytes pruning freed and starts the next phase's peak, keeping the earlier phases' peak (RC-I11:
+//   revision 11 said "reset"). `peak()` is the largest. The inserter's Attempt opens it; plan's `pruned` callback calls
+//   `scope.pruned(freed)` once, after both the eviction (`drop_planner_slots`) and `prune_slots`. Attempt::end, or its
+//   unwinding Drop, closes it; test_merge_run and test_last_merge report it
 // bitbm25.measure_waits() -> TABLE(waits int8, wait_us int8, flushes int8, flush_us int8, polls int8, threshold_waits int8, threshold_us int8,
 //   extend_waits int8, extend_us int8, publication_waits int8, publication_us int8)
 //                                                        one row (Task 8's ruling); both sides (W0m too): blocking or polling structure-lock
@@ -1420,7 +1673,16 @@ fn segment_count(index: PgRelation) -> i64;                                 // t
 // bitbm25.measure_scratch_server(reset bool) -> TABLE(live int8, peak int8)
 //                                                        Task 10 (I8; carried from Task 5): server-wide scratch bytes, from the engine's
 //                                                        scratch observer, in two atomics of a GetNamedDSMSegment segment (PostgreSQL 17+,
-//                                                        no preload); peak by fetch_max; reset sets peak := live. Head and W0m (R30)
+//                                                        no preload); peak by fetch_max; reset sets peak := live. Head and W0m (R30).
+//                                                        RC-I7: `bitbm25::set_scratch_observer(grew: fn(u64), released: fn(u64))` (engine,
+//                                                        measure feature) is called from seg.rs's meter beside its own LIVE and PEAK, on
+//                                                        whatever thread grows a file, workers included, so the observer only adds to the
+//                                                        segment's atomics and never calls PostgreSQL. Each process attaches the segment on
+//                                                        its backend thread (`measure::scratch_server_attach()`) before anything that can
+//                                                        write scratch: at the start of aminsertcleanup's attempt, ambulkdelete,
+//                                                        amvacuumcleanup and ambuild, in a leader or a parallel worker alike, and only then
+//                                                        installs the observer. An observer call with no segment attached sets MISSED, and
+//                                                        measure_scratch_server then raises `scratch-meter-incomplete`, never a short count
 // bitbm25.measure_anchor(index regclass, label text) -> TABLE(incarnation int8, generation int8, segments int8)
 //                                                        Task 10 (C5): reads measure_manifest_state's values and logs them as one anchor line
 // bitbm25.measure_hold_structure_lock(index regclass, signal_key int8, reacquire int4) -> float8
@@ -1428,7 +1690,7 @@ fn segment_count(index: PgRelation) -> i64;                                 // t
 //                                                        reacquires reacquire times with 1 ms holds; returns the release time; both sides (R29)
 // GUC bitbm25.measure_publication_gate (i32, SUSET, measure builds, head only; 0 = off): I16. Just before the inserter
 //   merge's publication takes the structure lock, it polls pg_try_advisory_lock_shared(gate) every 1 ms under the
-//   `Extension` wait event, with Held::pending as its stop, and unlocks it once taken: the waits schedule parks a merge
+//   `Extension` wait event, with HeldInterrupts::pending as its stop, and unlocks it once taken: the waits schedule parks a merge
 //   after its flush, assembly, claims and copy, then starts the competing hold (R29)
 // bitbm25.measure_claims() -> TABLE(pre_extended int8, hold_extended int8, max_hold_extended int8, hold_repaired int8, max_repair_step int8,
 //   append_size_reads int8)
@@ -1437,18 +1699,30 @@ fn segment_count(index: PgRelation) -> i64;                                 // t
 //                                                        ensure_blocks added (0 once the repair runs before the hold), the most one
 //                                                        repair step added (one call, ≤ 64; I29), and the pending appends that read
 //                                                        the file's length, only those needing a new page (I45)
-// bitbm25.measure_extension_windows() -> TABLE(kind text, blocks int8, start_us int8, end_us int8)
-//                                                        Task 10 (I44): this backend's file extensions since the last call, which
-//                                                        empties the list. One row per ExtendBufferedRelBy step outside a hold, per
-//                                                        in-hold `extend` that extends, and per repair step. kind is the claimant's
-//                                                        (append, flush, merge, manifest, vacuum, repair, other), which its caller
-//                                                        sets through a measure-build scope; start is before the call, end after its
-//                                                        pins are released, in Unix µs (GetCurrentTimestamp plus the 2000 epoch's
-//                                                        offset). A static array of 8,192 entries, never the heap, so no attempt scope
-//                                                        counts it; a call that finds it overflowed raises `extension-windows-
-//                                                        overflowed`. Head and W0m (W0m has no merge kind)
+// bitbm25.measure_extension_windows() -> TABLE(kind text, site text, blocks int8, start_us int8, end_us int8)
+//                                                        Task 10 (I44; RC-I20 adds `site`): this backend's windows since the last call,
+//                                                        which empties the list. kind is the claimant's (append, flush, merge, manifest,
+//                                                        vacuum, repair, other), which its caller sets through a measure-build scope.
+//                                                        site is one of:
+//                                                        - extend: an ExtendBufferedRelBy step outside a hold (pre-extension, repair);
+//                                                          start before the call, end after its pins are released;
+//                                                        - hold: an exclusive metapage hold of a claim (every claim_within hold, its
+//                                                          free_now and any in-hold extend), blocks = what that hold extended;
+//                                                        - swap: the swap's metapage update (update_meta in swap), blocks 0;
+//                                                        - publish: the structure lock held for a publication, from its take to its
+//                                                          release (the inserter merge's, a flush's, VACUUM's), blocks 0.
+//                                                        Times are Unix µs (GetCurrentTimestamp plus the 2000 epoch's offset). A static
+//                                                        array of 8,192 entries, never the heap, so no attempt scope counts it; a call
+//                                                        that finds it overflowed raises `extension-windows-overflowed`. Head and W0m
+//                                                        return the same five columns (W0m has no merge kind)
 // GUC bitbm25.trace_swaps (bool, SUSET): LOG lines (Task 10 gives each claim and the manifest claim its own line, I7)
-//   "bitbm25 swap: index=<oid> incarnation=<i> generation=<g> lsn=<swap record end lsn> kind=<flush|merge|exclusions|recycle|reclaim|schema> who=<inserter|vacuum|other> op=<MaintOp's op or 0> before=<n> added=<a> removed=<r> manifest_claim_lsn=<lsn>"
+//   "bitbm25 swap: index=<oid> incarnation=<i> generation=<g> lsn=<swap record end lsn> kind=<flush|add|merge|exclusions|recycle|reclaim|schema> who=<inserter|vacuum|other> op=<MaintOp's op or 0> before=<n> added=<a> removed=<r> manifest_claim_lsn=<lsn> refused=<0|1>"
+//                                                        RC-I19: one line per publishing swap, every kind (Task 3 logged flush and
+//                                                        exclusions only; ledger: Task 10 extends the format, never changes it, so
+//                                                        refused= is appended). added and removed are read from the manifest
+//                                                        written, so a refused merge or exclusion swap shows added=0 removed=0
+//                                                        refused=1 and advances the generation. who=inserter covers the whole
+//                                                        cleanup attempt (Attempt enters the scope), not only maybe_flush (pending.rs:601)
 //   "bitbm25 manifest claim: index=<oid> incarnation=<i> generation=<g being written> pages=<runs> holds=<k> free_scans=<n> pre_extended=<blocks> hold_extended=<blocks> max_hold_extended=<blocks> lsn=<claim record end lsn>"
 //                                                        every swap kind, right after claim_for_swap, before the manifest chain is written
 //   "bitbm25 maintenance: index=<oid> table=<oid> op=<id> kind=<vacuum|validate> phase=<start|bulkdelete-start|bulkdelete-end|cleanup-start|cleanup-end|end|incomplete|abort> generation=<g> segments=<n>"
@@ -1459,8 +1733,12 @@ fn segment_count(index: PgRelation) -> i64;                                 // t
 //                                                        num_pages=<n> num_index_tuples=<x> estimated_count=<true|false> tuples_removed=<y>
 //                                                        pages_free=<z> (M5, M14)
 //   "bitbm25 insert merge: index=<oid> phase=selected inputs=<chain ids> budget=<bytes> estimate=<bytes> terms=<class:bytes,...>"
-//                                                        before assembly; no pages, which assembly hasn't fixed yet (I7); terms are
-//                                                        R14's classes, summing to the estimate, for the witnesses
+//                                                        before assembly; no pages, which assembly hasn't fixed yet (I7). RC-I9: written
+//                                                        by merge_run from the attempt's own Prepared and Admission, never a second
+//                                                        prepare: the engine's classes from `prepared.merge.estimate_terms()` (E1–E13 by
+//                                                        name), then A1–A6 from `admission.terms(meta.manifest.bytes)`, the manifest's
+//                                                        size read once when the line is logged (trace on only). The terms sum to
+//                                                        estimate, and the new mappings are inside A3
 //   "bitbm25 insert merge: index=<oid> phase=claim pages=<runs> holds=<k> free_scans=<n> pre_extended=<blocks> hold_extended=<blocks> max_hold_extended=<blocks> claim_lsn=<last hold's record end lsn>"
 //                                                        after try_claim returns, before `-after-claim` (I15); a claim that ends the
 //                                                        attempt logs `full`, `grown=<manifest bytes>` or `stopped` in place of
@@ -1617,11 +1895,11 @@ changed the ruling.
     the outcomes (I13). It allocates nothing: the directory list was taken by
     `Installed::sync_list` before the swap, and `publish` returns it with the `Swapped` (I2).
     Nothing that can raise runs between the metapage write and `on_commit`.
-  - **Checks.** From planning to the swap the attempt runs inside `Held` (contract): `HOLD_INTERRUPTS`
+  - **Checks.** From planning to the swap the attempt runs inside `HeldInterrupts` (contract; RC-C1): `HOLD_INTERRUPTS`
     after `structure_wait_event()` has registered the events, restored exactly on a normal exit
     and left to PostgreSQL on an ERROR, which zeroes the count (elog.c:534); nothing in the region
     catches a PostgreSQL error. Under it the ordinary `CHECK_FOR_INTERRUPTS` is inert, so every
-    loop of the region either takes `Held::pending` (only the backend thread reads
+    loop of the region either takes `HeldInterrupts::pending` (only the backend thread reads
     `QueryCancelPending || ProcDiePending || TransactionTimeoutPending`) or has a stated bound (I3):
     - planning: every 64 manifest entries and each probe, verification and preparation (R19);
     - the engine's stop (Global Constraints intervals: 4,096 terms; 2^20 postings or positions
@@ -1634,10 +1912,34 @@ changed the ruling.
       `INSERT_MANIFEST_BYTES`; the claim's metapage holds, each extending at most 64 blocks and
       repairing none (R14); the swap itself, under the same manifest bound;
     - between the repair's steps and the claim's extension calls (64 blocks each, no lock or pin
-      held; R14, I29); the copy into the chain, every 1 MiB; every structure-lock poll; after
-      install.
+      held; R14, I29); just before the claim's first hold (RC-I15); the copy into the chain,
+      every 1 MiB; after `Writing::finish` (RC-I16); every structure-lock poll; after install.
     - Every check is a cancellation check only. Memory is admitted, and checked again only at
       R14's two locked checks, never at a poll.
+    - **The region's work, loop by loop** (RC-I15; Task 10 Step 3 ledgers each row against the
+      code). E ≤ `INSERT_MANIFEST_BYTES` encoded bytes gives at most
+      N = ⌊E / `SEGMENT_BYTES`⌋ = ⌊4 MiB / 81⌋ = 51,781 segment entries (manifest.rs:197–202).
+
+      | Loop | Work at most | Stop |
+      |---|---|---|
+      | `cache::stamp_matches` | one read of a file of under 100 bytes | none: bounded |
+      | the manifest walk and decode (`read_manifest_with`) | E bytes, ⌈E / CAPACITY⌉ pages | every 128 pages and every 1 MiB decoded, typed to the walk (T10) |
+      | `check_runs`' sorts | the runs of E bytes | none: bounded by E |
+      | grouping, candidates and keys (`Examiner::tick`, merge.rs:673–676) | N entries | every 64 units (built) |
+      | `merge_plan` per group (src/lib.rs:2696–2711) | O(members of the group) ≤ N | none: linear, bounded by N |
+      | the runs' sort, newest first | R log R, R ≤ N | none: bounded |
+      | `keep_runs` and `inputs_of` over a run's members | Σ members ≤ N | every 64 members (T10; built: once per run) |
+      | `map_raw` | one open and mmap | before each (built) |
+      | `prepare_bound` (`longest_key_bound`: O(lexicon groups) per input) | groups of inputs ≤ cap bytes | none: bounded by the cap |
+      | checksums, `column_bounds_with`, `prepare`, `assemble` | the engine's intervals | the engine's stop |
+      | each claim hold | ≤ 64 blocks extended, one `free_now` | none: bounded; the stop before the first hold and between calls |
+      | the swap | E, one sweep of the in-flight records (RC-I20) | none: bounded by E |
+
+      Test builds name the check that saw the flag in `test_last_merge().stopped_at` (`walk`,
+      `decode`, `tick`, `probe`, `checksum`, `prepare`, `assemble`, `claim-before-hold`,
+      `claim-extend`, `copy`, `finished`, `publish-poll`, `publish-last`), and report the manifest
+      pages the walk read (`walked_pages`). So a test sees where an attempt stopped and how much it
+      did after the flag was set.
   - **Workers** (I29; review design 3). Workers never read PostgreSQL's flags. The backend's receive
     is `recv_timeout(10 ms)`: on every timeout and every received batch it calls the stop. When it
     stops, it stores into the workers' `AtomicBool`, notifies the queue's condition variable (so a
@@ -1659,7 +1961,7 @@ changed the ruling.
     | Alive across the region | Its Drop | Can raise | PostgreSQL's abort also releases it |
     |---|---|---|---|
     | `Attempt` (new) | removes the draft path, adds to `errored` | no (file call, atomics) | — |
-    | `Held` (new) | nothing while unwinding (errfinish zeroed the count, or will) | no | yes (`InterruptHoldoffCount = 0`) |
+    | `HeldInterrupts` (new) | nothing while unwinding (errfinish zeroed the count, or will) | no | yes (`InterruptHoldoffCount = 0`) |
     | `Assembled`, `Temp`, `Draft`, `Installed` | remove files | no | — |
     | `StructureGuard`, `MergeGuard` | `UnlockPage` | not for a held lock | yes (`LockReleaseAll`) |
     | `Buf` | unlock and release the buffer, re-holding interrupts first if the buffer is shared and the count is 0 (R34) | not for a pinned buffer | yes (resource owner) |
@@ -1679,13 +1981,17 @@ changed the ruling.
     (after `try_claim` has returned and its `phase=claim` trace line is logged: outside the
     metapage lock, so an ERROR there unwinds with no buffer held, I15), `-before-claim-lock`
     (after assembly, before `try_claim`; C16), `-copy` (after 64 kB copied),
-    `-finished`, `-before-lock`, `-installed` (inside `publish`, before the last check),
-    `-in-publish` (manifest chain written, metapage not), `-after-swap`; `-planning` (before the
-    manifest read, for I3's test); and, in alloc.rs, `bitbm25-claim-repaired` (every claim, after
-    the repair and before the first hold) and, inside any claim over 64 pages,
-    `bitbm25-claim-pre-extending` (after each extension call, no lock or pin held; R14, I29); in
-    pending.rs, `bitbm25-append-repaired` (an append that found the file short, after its repair
-    and before it locks the metapage again; I42).
+    `-finished` (after `Writing::finish` has finished the writer and the draft and flushed WAL,
+    just before its explicit check; RC-I16), `-before-lock`, `-installed` (inside `publish`,
+    before the last check), `-in-publish` (manifest chain written, metapage not), `-after-swap`;
+    `-planning` (before the manifest read, for I3's test); and, in alloc.rs, after the repair
+    and before the first hold of every claim, and inside any claim over 64 pages after each
+    extension call with no lock or pin held (R14, I29): `bitbm25-merge-claim-repaired` and
+    `bitbm25-merge-claim-pre-extending` for the inserter merge's claim, and
+    `bitbm25-claim-repaired` and `bitbm25-claim-pre-extending` for every other claim (RC-I17:
+    a flushing statement's own claims never park at the merge's); in pending.rs,
+    `bitbm25-append-repaired` (an append that found the file short, after its repair and before
+    it locks the metapage again; I42).
     Test builds can raise an ERROR at each through `bitbm25.test_error_at` (string: a point's
     suffix).
   - Cost if wrong: released pages wait for the next swap, or for VACUUM when deferred or on ERROR.
@@ -1694,7 +2000,10 @@ changed the ruling.
   - **`ReplaceSegments`** refuses unless every `MergeInput` is present with the exclusion chain id
     the merge read.
     - A refusal changes no segment, publishes every claimed page unused in that swap, and sets
-      `Swapped.refused`.
+      `Swapped.refused`. Like every publishing swap, it writes a new manifest and advances the
+      generation (manifest.rs:325–330, 381–432; RC-I5). Tests judge a refusal by segment
+      identities and page ownership, and its generation by a delta between named observation
+      points, never as "manifest unchanged".
     - `merge_run` counts it (in `on_commit`) and logs it at `LOG`. VACUUM's `merge_all`
       (vacuum.rs:150–275) handles it too (I13, round 2): today it lowers its segment count before
       the swap and calls `installed.published()` whatever the swap returned, so a refused swap
@@ -1826,6 +2135,15 @@ changed the ruling.
       and above `FIXED_BYTES` (`oracle::estimate_terms`; the trace's `terms=`), so the case
       really stresses its class. A class the estimate misses has no term and fails its witness;
       one it undercounts shows in its case's peak.
+    - **The AM classes A1–A6 have no such witness** (RC-I9; Task 9's ruling C22, ledger). With
+      K_READ 8, K_PLAN 5, K_CLAIM 11 and K_SWAP 24, A1, A2 and A4 can never reach half an
+      estimate, and A6 alone is half the manifest coefficient before any other term. Each AM class
+      is validated per site instead. In its maximizing case, the heap its site holds above the
+      site's entry level stays within its charge (`am_terms`), and the whole attempt stays within
+      estimate + `FIXED_BYTES`. A negative control runs the same case with that class's charge
+      halved (`bitbm25.test_halve_am_term`) and must fail the site's bound, so the case really
+      reaches the site. Its "Case" column below keeps the case; its "witness" mark means this
+      for A1–A6.
 
     | # | Class | Size | Allocated at (c493073) | Term | Case that maximizes it |
     |---|---|---|---|---|---|
@@ -1848,7 +2166,7 @@ changed the ruling.
     | A4 | the claim's manifest decode | A1 at the size the first hold reads, plus `minus`' boundary cuts (2 × 8 B × the free and in-flight runs) and its output | alloc.rs:196–199, 75–90; manifest.rs:204–218 | K_CLAIM × E | `claim_runs_max`: 500 one-page free runs and an in-flight list near full (witness) |
     | A5 | retained claims and the output page list | 8 B × the claim's runs, 4 B × output pages | alloc.rs:170, 188; chain.rs:77–83 | 12 B × ⌈cap / CAPACITY⌉ | `claim_exact`'s cap-sized output from one-page free runs (the most runs and pages a claim takes), within its peak bound; not a witness, since at most 0.2% of the cap can't reach half an estimate |
     | A6 | the swap's working storage | the swap's decode, the replaced entries, `combine`'s cuts per published claim, two encodings and the padded bytes, `claim_for_swap`'s own decode through `free_now` and its page list, `check_runs` | manifest.rs:254–255, 284, 333–335, 343–352, 376; alloc.rs:196–199 | K_SWAP × E + 12 B × the manifest's pages | `swap_max`: the manifest at `INSERT_MANIFEST_BYTES`, mostly retired one-page runs (witness) |
-    | A7 | fixed | GenericXLog's state (4 × (BLCKSZ + MAX_DELTA_SIZE), palloc'd), `Draft`'s 1 MiB writer and two pages, the copy's 1 MiB buffer, `ExtendBufferedRelBy`'s 64 buffer slots, `Held`, `Attempt`, the stop closures, the metapage's copies, allocator overhead, and the engine's small structs (`bitbm25::MERGE_FIXED`) | generic_xlog.c:47, 64–69; R7's states | `FIXED_BYTES` = 4 MiB | itemized in Task 10 Step 3 (`fixed_bytes_itemized`) |
+    | A7 | fixed | GenericXLog's state (4 × (BLCKSZ + MAX_DELTA_SIZE), palloc'd), `Draft`'s 1 MiB writer and two pages, the copy's 1 MiB buffer, `ExtendBufferedRelBy`'s 64 buffer slots, `HeldInterrupts`, `Attempt`, the stop closures, the metapage's copies, allocator overhead, and the engine's small structs (`bitbm25::MERGE_FIXED`) | generic_xlog.c:47, 64–69; R7's states | `FIXED_BYTES` = 4 MiB | itemized in Task 10 Step 3 (`fixed_bytes_itemized`) |
 
     K_READ, K_PLAN, K_CLAIM and K_SWAP are bytes per encoded manifest byte. Each is derived from
     `size_of` over the encoding's least sizes (manifest.rs:166–169) and the operations its row
@@ -2280,15 +2598,21 @@ changed the ruling.
     merge nothing.
   - **Grouping under `partition_by`.**
     - Bounds come only from verified mappings (R31): segments this backend already has mapped and
-      verified, and `map_existing` plus verification for entries at or under the cap. They are
+      verified, and, for entries at or under the cap, `Examiner::examine`'s probe (`cache::map_raw`,
+      the header admitted from its bytes, `Segment::from_bytes`, the checksum, `view::put_verified`;
+      merge.rs:700–759; RC-I3). They are
       read through `Segment::column_bounds_with`, which takes the held region's stop every 4,096
       block summaries (`column_bounds` walks every summary with none, column.rs:1045–1057) (I12).
     - An entry not verified within the attempt's budgets, or above the cap with no verified
-      mapping, has unknown bounds and is a barrier.
+      mapping, has unknown bounds and is a barrier. An above-cap entry is decided before any probe:
+      a barrier, with no map and no checksum, unless its slot is already verified (RC-I4; Task 9's
+      `groups` examined it and could map and checksum an entry between one and two caps).
     - Grouping consults the remembered misses before it probes: an entry with one is a barrier
       without a probe, as an unverified entry is (I12, round 2). So a partitioned index's
       missing files cost one probe per pass over the manifest, as an unpartitioned one's do.
-    - `map_existing` never builds and never wipes. A stamp mismatch is None.
+    - The probe never builds and never wipes. `map_raw` checks no stamp, so `plan` asks the
+      read-only `cache::stamp_matches()` once before its first probe; a mismatch ends the attempt
+      `deferred_planning`, nothing probed (RC-I3).
   - **Rejections are kept**, each with its reason: `OverCap`, `Excluded`, `Barrier`,
     `UnderTarget`, and `Singleton` for a run of one segment left by a cap split or trimming (sizes
     [6, 6, 4] with cap 10 leave [6] and [6, 4]: the first is `Singleton`). So each counter sees what
@@ -2303,7 +2627,7 @@ changed the ruling.
 
     The first candidate that passes is executed. If none passes, the outcome is `no_run`.
   - **Bounded planning with progress** (I20). Per attempt: at most `INSERT_PROBE_LIMIT` = 256 file
-    probes (every `map_existing` open, a miss included), of which at most `INSERT_MAP_LIMIT` = 64
+    probes (every `cache::map_raw` call, a miss included), of which at most `INSERT_MAP_LIMIT` = 64
     new mappings; at most `INSERT_PREPARE_LIMIT` = 4 preparations; at most `examine_budget(cap)` =
     2 × cap bytes examined (checksums plus sizing reads); every new mapping admitted from its
     header before it is opened, and the decode before it runs (R14). An encoded manifest above
@@ -2934,12 +3258,12 @@ changed the ruling.
     a Rust raise the count was never reset; if `catching()` then catches it, its subtransaction
     abort releases the lock through `LWLockReleaseAll`, which holds before each release, so the
     acquire's hold is never undone and the session leaks a holdoff.
-  - `Held` keeps R7's rule (resume only on a normal exit) and its audit row changes for `Buf`.
+  - `HeldInterrupts` (revision 11's `Held`) keeps R7's rule (resume only on a normal exit) and its audit row changes for `Buf`.
   - Cost if wrong: none to data; a test server restart, or a session deaf to cancel.
 - **R35. The round 2 minor findings, settled** (M7–M12). New.
   - **M7. The publication bound.** `structure_lock_polling` asks `abandon` after each sleep
     (manifest.rs:443–455), so `polls > 16` allows 17 sleeps (145 ms). The rule is
-    `polls >= INSERT_PUBLISH_POLLS`: 16 sleeps, 135 ms requested. t/049 (e) asserts the waiting
+    `polls >= INSERT_PUBLISH_POLLS`: 16 sleeps, 135 ms requested. t/049 (i) asserts the waiting
     session's `measure_waits().polls` delta is exactly 16 for a give-up.
   - **M8. Exhaustive wait paths.** R33 M1's correction: Task 10 adds a `PathWaits` static and arm,
     keeping the compile-time coverage of the built match; no array, no `WAITERS`.
@@ -3033,14 +3357,19 @@ changed the ruling.
   parsed as u64), `test_skip_completion_check`, `test_error_in_cleanup`, `test_position_limit`,
   `test_error_at`, `test_pending_target_block`, `test_pending_alloc_blocks` (string),
   `test_pause_worker`, `test_strict_pending_walk`, `test_manifest_cap`, `test_merge_relabel_tid`
-  (I26), `test_fail_reservation` (I34), `test_cancel_in_expansion` (I11, I20), and every
-  injection point a task names (`bitbm25-extend-locked`, R34; `bitbm25-claim-repaired`,
-  `bitbm25-append-repaired`, `bitbm25-claim-pre-extending`, `bitbm25-extend-sized` and
+  (I26), `test_fail_reservation` (I34), `test_cancel_in_expansion` (I11, I20),
+  `test_halve_am_term` (RC-I9), and every injection point a task names
+  (`bitbm25-extend-locked`, R34; `bitbm25-claim-repaired`, `bitbm25-append-repaired`,
+  `bitbm25-claim-pre-extending`, `bitbm25-merge-claim-repaired`,
+  `bitbm25-merge-claim-pre-extending` (RC-I17), `bitbm25-extend-sized` and
   `bitbm25-insert-merge-before-claim-lock`, R14; `bitbm25-validate-end-logged`, I35; among
-  them).
+  them). `test_pause_chain` takes a checked string, since a chain id is a full-width u64
+  (RC-M2).
 - **Test files:** as listed under "Files".
-- **`ambulkdelete` and missing cache files:** unchanged. It builds them under the structure lock
-  (`Build::Alone`), now also under the merge lock. Task 11's maintenance rows measure the waits.
+- **`ambulkdelete` and missing cache files** (as built by Task 9; RC-M2): it takes the merge lock,
+  verifies the segments' mappings before it takes the structure lock (building a missing file
+  then), and flushes under the structure lock, verifying the flushed segments after it
+  (vacuum.rs:40–60). Task 11's maintenance rows measure the waits.
 
 ## Open for the owner
 
@@ -3053,7 +3382,8 @@ changed the ruling.
    brings the INSERT and first-use costs to "no cost". A later flip is one constant plus a
    confirmation.
 2. **The extension version** (R22): 0.1.1, or fold the functions into the unreleased 0.1.0.
-   *Recommendation:* 0.1.1, since the upgrade test needs a step.
+   *Recommendation:* 0.1.1, since the upgrade test needs a step. Task 10 builds 0.1.1 as the
+   owner's provisional choice (RC-M3).
 3. **G3 is unmet under option B** (R18): write option A's spec, or accept B's measured counts.
    *Recommendation:* write it from Task 11's accounting.
 4. **Gate time.**
@@ -3072,9 +3402,15 @@ changed the ruling.
      - (c) (b) with a VACUUM budget multiple.
    - *Recommendation:* (a) now, and (b) as its own follow-on with a matched gate on cleanup
      completeness.
+   - The owner's decision, as revision 12 builds it: VACUUM's enforced budget is built after
+     Task 10, not in it. Task 10 leaves VACUUM's `merge` on W0's admission (P6).
 6. **The CRC check on VACUUM's mappings** (R31), now before bulk delete and grouping as well as
    merges, only if its cost alone fails K0's autovacuum row. *Recommendation:* keep the check,
    since without it a damaged cache file can exclude a live row permanently.
+   - Carried cost (revision 12). The bulk-delete slowdown Task 9's verification measured
+     (checksumming every segment file once; ledger) is not Task 10's. A separate fix, checking
+     only what a bulk delete's exclusion reads, is being built on `piece-wp` and lands before
+     Task 10 starts. Task 10 Step 4's BASE includes it.
 7. **The waiting-insert trade** (R29), only if a waiting-statement row (threshold wait, `extend`,
    publication) measures a cost. Polling keeps autovacuum workers from being cancelled, but each
    sleep can run 10 ms plus scheduling and a waiter has no queue position, so short holds under
@@ -3120,7 +3456,9 @@ changed the ruling.
    Tests: `ngram_terms_round_trip` (Task 1), `analyzer_options_round_trip` (Task 2).
 2. **Verified mappings** (C13, C15, R31): the verified mapping is the one used (a competitor's
    when it verifies, R31), verified open, exclusions and parts built from the verified segment.
-   Tests: `bulk_delete_damaged_tid`, `verified_open_reverifies_new_mappings`, t/057 (Task 9).
+   Tests: `bulk_delete_damaged_tid`, `verified_open_reverifies_new_mappings`, t/057 (Task 9);
+   `barrier_control` (an above-cap entry neither mapped nor checksummed, RC-I4),
+   `stamp_mismatch_defers`, t/057 (b) and (f) (Task 10).
 3. **Merge memory and output** (C10, C17, I27, R14; C1–C4; rounds 3 and 4): W0's path
    untouched; admission by one estimate over R14's class table, before the chain ID and claim;
    exact reservations; fixed worker shares; the two locked checks; the batch bound over
@@ -3131,11 +3469,22 @@ changed the ruling.
    `mixed_schema_cuts`, `analyzed_expansion_fallible`, `positions_loop_polls`,
    `pending_oom_is_53200` (Task 9), `claim_exact`, `claim_hold_bounded`, t/051 (l)–(q)
    (`stop_reasons_typed` is (q)), t/052's attempt memory, t/020's short recovered file (Task 10);
-   `unprepared_merge_is_w0` is preservation.
+   `unprepared_merge_is_w0` is preservation. Revision 12 (RC-I1, RC-I2, RC-I6, RC-I9–I11,
+   RC-I13): the chain ID taken in the first admitted hold (t/051 (n), (o): `chain_ids_taken` and
+   `test_next_chain_id`), the bridge and its charge gone together (`streaming_admits_without_bridge`),
+   A1–A6 per site against their charges with halved-charge controls (t/052), the budget tests
+   split at the planning floor (`insert_below_planning_floor`, `insert_left_over_budget`), the
+   pruning callback (`planner_state_stops_growing`), and the prepared output's scratch
+   accounting (`tests/prepared_scratch_meter.rs`, `tests/scratch_observer.rs`, t/052's server
+   meter case).
 4. **Cancellation** (I2, I29, R7; I3): the states, `swap_then`'s commit callback, the guard audit,
-   the 10 ms timed receive, `Held`'s balance, publication's bound.
-   Tests: `cancel_while_workers_busy` (Task 9), `errors_at_each_boundary`, `held_balanced`,
-   t/049 (e), t/051 (Task 10).
+   the 10 ms timed receive, `HeldInterrupts`' balance, publication's bound. Revision 12
+   (RC-I5, RC-I8, RC-I15–I17, RC-M1): publication's three endings, outstanding claims marked
+   per hold, typed stops in the walk and before the first hold with the stopping site recorded,
+   finish's own point, the merge's own claim points, and wait-event registration before the
+   holdoff.
+   Tests: `cancel_while_workers_busy` (Task 9), `errors_at_each_boundary`, `attempt_errors_by_phase`,
+   `held_balanced`, `cancel_after_finish`, t/049 (i) and (j), t/051 (Task 10).
    **A buffer released while unwinding a PostgreSQL ERROR** (C7, R34; pre-existing): `Buf::drop`'s
    hold for a shared buffer when the count is 0, none for a local one (C11). Test: t/058 (Task 9
    Step 0), with its temporary-index and `catching()` controls.
@@ -3161,15 +3510,24 @@ changed the ruling.
    Tests: `registry_new_rows`, `registry_controls`, `observer_signatures`,
    `outcomes_deterministic`, `storage_row_all_sessions`, `ceiling_run_identities`,
    `commands_registered`, `extending_readers_overlap` (Task 10).
+11. **Costs under the metapage and structure locks** (RC-I20, RC-I21; revision 12): one
+   in-flight subtraction per claim hold and one sweep per swap, the merge swap's sorted inputs,
+   reader windows by site (extend, hold, swap, publish) with release-build twins, matched
+   observer round trips, the verified pressure server, and the per-task release timing check.
+   Tests: `free_now_one_sweep`, `merge_swap_inputs_sorted` (Task 10),
+   `extending_readers_overlap`, `observer_round_trips_matched`, `pressure_case_verified`,
+   `reader_release_rows` (osb, Task 10); Task 10 Step 4's timing table.
 
 ---
 
 ## Files
 
 Engine (`src/`):
-- `analyzed.rs` (new: T1, T6; T9), `seg.rs` (T1, T4, T9), `lib.rs` (T1, T4, T9), `analyzer.rs` (T1,
-  T6), `column.rs` (T9), `query.rs`, `highlight.rs`, `rescore.rs`, `tin.rs` (T1: placement);
-- `tests/write_path.rs` (new: T1, T4, T6), `tests/merge_memory.rs` (new: T9).
+- `analyzed.rs` (new: T1, T6; T9), `seg.rs` (T1, T4, T9, T10), `lib.rs` (T1, T4, T9, T10),
+  `prepared.rs` (T9, T10), `analyzer.rs` (T1, T6), `column.rs` (T9), `query.rs`, `highlight.rs`,
+  `rescore.rs`, `tin.rs` (T1: placement);
+- `tests/write_path.rs` (new: T1, T4, T6), `tests/merge_memory.rs` (new: T9),
+  `tests/prepared_scratch_meter.rs` and `tests/scratch_observer.rs` (new: T10).
 
 Extension (`pg/`):
 - `src/pending.rs` (T2, T3, T8, T10), `src/row.rs` (T2), `src/view.rs` (T2, T3, T4), `src/verify.rs`
@@ -3184,7 +3542,8 @@ Extension (`pg/`):
   `src/scan/shape.rs`, `src/functions.rs` (T1: placement errors), `src/cache.rs` (T8, T9, T10);
 - `src/scale.rs` (T11), `src/sql.rs` (T10), `src/testing.rs` (T2, T3, T4, T9, T10), `src/inspect.rs`
   (T1, T2, T9), `src/diag.rs` (T1, T9), `src/lib.rs` (T2, T3, T9);
-- `src/write_path_tests.rs` and `src/test_helpers.rs` (new: T2 onward);
+- `src/write_path_tests.rs` and `src/test_helpers.rs` (new: T2 onward), `src/merge_tests.rs`
+  (new: T9; T10);
 - migrated callers and fixtures:
   - `src/pending_tests.rs`, `src/pending2_tests.rs`, `src/vacuum_tests.rs` (T2);
   - `src/diag_tests.rs` (T1, T2, T9);
@@ -3203,7 +3562,8 @@ Extension (`pg/`):
   - `t/056_deferred_commit.pl` (T10);
   - `t/058_error_under_buffer.pl` (T9 Step 0);
 - `t/010_crash.pl`, `t/020_replica.pl`, `t/042_concurrently.pl` (T10);
-- `sql/pg_bitbm25--0.1.0--0.1.1.sql` (new) and `Cargo.toml`'s version and `measure` feature (T3, T10);
+- `sql/pg_bitbm25--0.1.0--0.1.1.sql` (new: T10; `pg/sql/` doesn't exist before it), and
+  `Cargo.toml`'s version and `measure` feature with `Cargo.lock`'s version (T3, T10);
 - docs:
   - `README.md` (T2, T4, T8, T10, T11);
   - `docs/errors/*` and `docs/errors/README.md` (T1, T2, T9);
@@ -3216,9 +3576,11 @@ observer matrix), and its producer call sites: `pg/src/scan/count.rs` (passes an
 `pg/src/view.rs` (pending build counters), `pg/src/descriptor.rs:892–899` and
 `pg/src/pending.rs:151–165` (structure-lock waits and flush durations), the pending TIDs, the
 `SEGMENTS` slots, the engine's scratch writers (`src/seg.rs`, `src/column.rs`), `pg/src/lib.rs`;
-in T10, the engine's scratch observer and `measure_scratch_server` (I8), the path-split
-structure-lock waits and head's `measure_waits` columns (I21), and mapping identity with
-`unlinked_bytes` (I23).
+in T10, the engine's scratch observer (`src/seg.rs`, `src/lib.rs`, `tests/scratch_observer.rs`)
+and `measure_scratch_server` with its registration in `pg/src/lib.rs` (I8; RC-I7), the
+path-split structure-lock waits and head's `measure_waits` columns (I21), mapping identity
+with `unlinked_bytes` and `metadata_bytes` (I23; RC-I12), and `measure_extension_windows`' five
+columns (RC-I20).
 bitbm25 `bench/det/backend_ab.py` (T5: per-side files).
 
 open-search-bench (`wp-bench`):
@@ -3240,7 +3602,8 @@ open-search-bench (`wp-bench`):
   `tests/test_summary.py`).
 - `bench/reports/write-path.md` (new: T6, T7, T11).
 
-Gate scripts: `/Volumes/ExternalData/gate-wp/{setup.sh,gate.sh,writes.sh,writepath.sh}` (T5).
+Gate scripts: `/Volumes/ExternalData/exp/gate-wp/{setup.sh,gate.sh,writes.sh,writepath.sh}` (T5;
+`writepath.sh`: T10), with a tracked copy in open-search-bench's `gates/gate-wp/` (RC-M2).
 
 Ledger: `.superpowers/sdd/2026-12-14-write-path/progress.md` (T0 onward),
 `follow-on-inputs.md` (T12).
@@ -4995,28 +5358,38 @@ Cleanup's flush, `Recycle` and `ReclaimInFlight` take only the structure lock.
 **Files:**
 - Modify:
   - `pg/src/options.rs`: the `merge_on_insert` reloption and its reader with the NULL branch
-    (`MERGE_ON_INSERT_DEFAULT` exists, options.rs:403; M2);
+    (`MERGE_ON_INSERT_DEFAULT` exists, options.rs:404; M2);
   - `pg/src/am.rs`: `aminsert` passes its `IndexInfo` and marks `ii_AmCache`; `aminsertcleanup` in
     the handler;
   - `pg/src/pending.rs`: `FLUSHED_SEGMENTS`, `FLUSHED_BYTES` (`maybe_flush -> bool` exists,
-    pending.rs:475; M2);
-  - `pg/src/merge.rs`: `aminsertcleanup`, selection with the continuation (R19, I4; estimates,
-    not verdicts, I12), the publication states (`begin_writing`, `Writing`, `Finished`,
-    `Cancelling`), `Held` (I3) with its stops, for cancellation only, and each stop's outcome
-    typed where it happens (I32); planning's admission of the decode and of each new mapping, and
-    the two locked checks (R14, C16); the attempt scope (C17); the bounded publication
-    (`INSERT_PUBLISH_POLLS`, `publish_busy`, M7), the `Attempt` guard with `commit` (I13), the
-    counters; `merge_run` moves from `write_exact` to `try_claim`; `merge-batch-bound` raised as
-    an internal ERROR (I13);
+    pending.rs:588; M2);
+  - `pg/src/merge.rs` (Task 9 built it; Task 10 changes it, RC-C2): `aminsertcleanup`; `plan`
+    with `PlanStats` and the `pruned` callback (RC-I8, RC-I11), `cache::stamp_matches` before
+    the first probe (RC-I3), above-cap entries as barriers before any probe (RC-I4), and
+    `keep_runs`/`inputs_of` polled (RC-I15); the publication states (`begin_writing`, `Writing`,
+    `Finished`, `Cancelling`), `HeldInterrupts` (RC-C1, I3) with its stops, for cancellation
+    only, and each stop's outcome typed where it happens (I32); the bridge and its charge
+    deleted (RC-I2); `am_terms` and `Admission::terms`/`budget` (RC-I9); the bounded publication
+    (`INSERT_PUBLISH_POLLS`, `publish_busy`, M7), the `Attempt` guard with `commit` and
+    `outstanding` (I13, RC-I8), the counters; `merge_run` compiled in every build, moving from
+    `write_exact` to `try_claim`, with the test adapter `merge_run_taken`;
+    `AssembleFailure::Interrupted` and `CopyFailure` (RC-I16);
+  - `pg/src/merge_tests.rs`: the tests below, and Task 9's tests that change with the bridge,
+    the chain-ID order and the refusal's generation (RC-C3);
   - `pg/src/page/alloc.rs`: `RELEASED_OWNER`, `release(&[Claim])` (claim_within's room rule);
     `claim_within` (contract): repairing before its hold in 64-block `ExtendBufferedRelBy` steps,
-    then the point `bitbm25-claim-repaired` (I29); `admit` in the first hold and
-    `NoClaim::Grown` (C16); extending a claim over 64 pages before its second hold, one
+    then the point `bitbm25-claim-repaired` or `bitbm25-merge-claim-repaired` (`Points`,
+    RC-I17; I29); a stop just before the first hold (RC-I15); `admit` in the first hold, the
+    chain ID taken in the first hold that passes `admit` and room (RC-I1), and
+    `NoClaim::Grown` (C16); `recorded` after each recording hold (RC-I8); `free_now` over the
+    effective free set, one subtraction per hold (RC-I20); extending a claim over 64 pages
+    before its second hold, one
     `ExtendBufferedRelBy` call at a time with no lock of its own (I45), blocks past the first
     hold's watermark counted first (I28, I42), every returned pin released before the point and
     the stop (I29); `ClaimStats` on every exit, with `max_hold_extended` (I30, I42); `try_claim`,
     `Claimed`; `extend`'s size read moved under the extension lock; the points
-    `bitbm25-claim-pre-extending` and `bitbm25-extend-sized` (test builds, after that read);
+    `bitbm25-claim-pre-extending`, `bitbm25-merge-claim-pre-extending` and
+    `bitbm25-extend-sized` (test builds, after that read);
     `measure_claims`' counters (R14; C13, I27); and each extension's window with its claimant's
     kind (measure builds, I44);
   - `pg/src/pending.rs`: the pending append keeps W0's path for a record that fits the tail; one
@@ -5028,9 +5401,15 @@ Cleanup's flush, `Recycle` and `ReclaimInFlight` take only the structure lock.
   - `pg/src/page/meta.rs`: `update_meta_lsn`; `pg/src/page/manifest.rs`: `swap_then` and its
     `on_commit`, the released pages added after every arm's assignment, the swap's and manifest
     claim's LSNs in `Swapped` (I7); the manifest-claim trace line with its `ClaimStats` (I7,
-    I30); `read_manifest_with(rel, meta, stop)` (I3); `Waiter::Publication` (M1, M8). The swap's
-    admission is the caller's, in `publish` (R14, C16);
-  - `pg/src/cache.rs`: `Installed::sync_list` and `disarm` (I2);
+    I30); `read_manifest_with(rel, meta, stop)` (I3); `Waiter::Publication` (M1, M8); the
+    stale-refusal ending (RC-I5); the merge arm's sorted inputs and the in-flight subtraction as
+    one sweep (RC-I20); `Traced` finished from `Swapped`, every kind and `refused=` (RC-I19);
+    publication's own poll count (RC-C2). The swap's admission is the caller's, in `publish`
+    (R14, C16);
+  - `pg/src/page/blocks.rs`: `read_manifest_free(rel, m) -> (Manifest, Runs)` from `check_runs`
+    (RC-I20);
+  - `pg/src/cache.rs`: `Installed::sync_list` and `disarm` (I2); `stamp_matches` (RC-I3);
+  - `pg/src/view.rs`: `slot_segment`'s verified test for above-cap entries (RC-I4);
   - `pg/src/page/chain.rs`: `bitbm25-chain-after-first-page-of` under `bitbm25.test_pause_chain`;
   - `pg/src/vacuum.rs` (measure builds): the `MaintOp` map keyed by (index, lxid), with decimal
     op ids `(procNumber << 32) | lxid`, the table and the last observed generation and segments,
@@ -5041,35 +5420,56 @@ Cleanup's flush, `Recycle` and `ReclaimInFlight` take only the structure lock.
     (R18; C6, I1, M5, I14); `ambulkdelete` keeps PostgreSQL's stats struct unchanged;
   - `pg/src/measure.rs`: the `PUBLICATION_WAITS` static, its `path_waits` arm and the publication
     columns (M1, M8); `measure_claims` (R14), with `append_size_reads` (I45);
-    `measure_extension_windows` and the measure-build scope through which each claimant names its
-    kind (I44); `measure_mappings`' identity test (I23); `measure_manifest_state`'s `free_runs`,
-    appended to its five columns (I36, I43); the `measure_publication_gate` GUC (`i32`; I16,
-    M13);
+    `measure_extension_windows` with its `site` column and the measure-build scope through which
+    each claimant names its kind (I44, RC-I20); `measure_mappings` unchanged at five columns
+    (RC-I12); `measure_manifest_state`'s `free_runs`, appended to its five columns (I36, I43);
+    the `measure_publication_gate` GUC (`i32`; I16, M13);
     `measure_scratch_server` over a `GetNamedDSMSegment` pair of atomics, fed by the engine's
-    `set_scratch_observer` (I8, carried from Task 5); `measure_anchor` (C5); their `internal.md`
-    entries;
+    `set_scratch_observer`, with `scratch_server_attach` and its MISSED flag (I8, RC-I7);
+    `measure_anchor` (C5); `Who::Inserter` entered for the whole cleanup attempt (RC-I19); the
+    A1–A6 site scopes (`am_site!`, RC-I9); their `internal.md` entries;
+  - engine (`bitbm25`, this repository's root; RC-I6, RC-I7): `src/prepared.rs` (the prepared
+    output charged to its directory's own count), `src/seg.rs` and `src/lib.rs`
+    (`set_scratch_observer`); create `tests/prepared_scratch_meter.rs` and
+    `tests/scratch_observer.rs`;
   - `pg/src/vacuum.rs`: the point `bitbm25-cleanup-before-merge` before `merge_all`; the trace's
     VACUUM lines;
   - `pg/src/sql.rs`: two functions;
-  - `pg/Cargo.toml` (version) and `pg/sql/pg_bitbm25--0.1.0--0.1.1.sql` (R22);
+  - `pg/Cargo.toml` and `pg/Cargo.lock` (version 0.1.1, the owner's provisional choice; R22,
+    RC-M3);
   - `pg/src/testing.rs`: `test_in_flight`, `test_free_pages`,
-    `test_swap_recycle`, `test_last_merge`, `test_claim_private`, `test_fill_in_flight`,
-    `test_remove_cache_file`, `test_fragment_free`, `test_write_claimed` (M4), `test_twin_rows`
-    (I5, with its statistics check, I17), and the GUCs `bitbm25.test_cancel_after_bytes`,
-    `bitbm25.test_error_in_cleanup`, `bitbm25.test_error_at`, `bitbm25.test_merge_relabel_tid`
-    (I5, I26) and `bitbm25.test_publish_polls` (I3);
+    `test_swap_recycle`, `test_last_merge`, `test_last_merge_sites` (RC-I9),
+    `test_next_chain_id` (RC-I1), `test_forget_slots` (RC-I18), `test_claim_private`,
+    `test_fill_in_flight`, `test_remove_cache_file`, `test_fragment_free`, `test_write_claimed`
+    (M4), `test_twin_rows` (I5, with its statistics check, I17), and the GUCs
+    `bitbm25.test_cancel_after_bytes`, `bitbm25.test_error_in_cleanup`,
+    `bitbm25.test_error_at`, `bitbm25.test_merge_relabel_tid` (I5, I26),
+    `bitbm25.test_publish_polls` (I3) and `bitbm25.test_halve_am_term` (RC-I9); the docs of
+    `test_merge_run` and `test_prepare_run` lose the bridge (testing.rs:317–324; RC-I2);
   - `pg/src/test_helpers.rs`: `twin_tables` asserts the plan of each statement that scans the
     table uses that table's bitbm25 index, and compares other statements as metadata (I5, I17);
     `twin_rows` wraps `test_twin_rows`;
-  - `pg/t/010_crash.pl`, `t/020_replica.pl`, `t/042_concurrently.pl`, `t/049_insert_waits.pl` (d), (e),
-    `t/050_pending_records.pl` (the catalog step), `t/057_verified_maintenance.pl` ((b), (d), (e),
-    moved from Task 9, P9);
-  - `pg/src/mutations.rs`: this task's GUCs and points;
+  - `pg/t/010_crash.pl`, `t/020_replica.pl`, `t/042_concurrently.pl`, `t/049_insert_waits.pl`
+    (d), (i), (j) (RC-M1, RC-M3: (e) is taken), `t/050_pending_records.pl` (the catalog step and
+    its skip count), `t/057_verified_maintenance.pl` ((b), (d), (e), moved from Task 9, P9; (f)
+    tightened, RC-I18);
+  - `pg/src/mutations.rs`: this task's GUCs and points (INVENTORY, mutations.rs:12–43),
+    `test_manifest_cap` and `test_pause_chain` among them (RC-M2);
+  - `pg/src/write_path_tests.rs`: the claim and flush tests below (RC-M2);
+  - `pg/docs/functions/internal.md` and `docs/llms.txt`: every new function, `test_*` ones
+    included, since `every_function_has_page` reads both (functions_tests.rs; RC-M2);
   - `pg/README.md`: "Index options"; "How it stores and maintains the index" (inserter merges, the
     memory bound, the equality contract, the counters, `ALTER EXTENSION .. UPDATE`, the per-cleanup
-    guarantee);
+    guarantee). The item "That covers the extension's own locks" (README.md:380–384) names only
+    the structure lock and a cache file's builder lock; it gains the merge lock (RC-M1, the
+    Task 8 carry): a page lock on block −1 of the index, which an inserter's merge tries without
+    waiting and skips when it is busy, and which VACUUM's bulk delete and merges wait for in
+    Postgres's lock queue; and publication, which polls the structure lock as the item above
+    describes but gives up after 16 sleeps (about 135 ms), leaving its merge for a later
+    statement;
   - `docs/llms.txt`.
 - Create:
+  - `pg/sql/pg_bitbm25--0.1.0--0.1.1.sql` (R22; RC-M3: `pg/sql/` doesn't exist at Task 9's head);
   - `pg/specs/insert_merge.spec`, `pg/expected/insert_merge.out`;
   - `pg/t/051_insert_merge.pl`, `pg/t/052_segment_accounting.pl`, `pg/t/056_deferred_commit.pl`;
   - `pg/docs/functions/backend_merges.md`, `segment_count.md`.
@@ -5078,8 +5478,10 @@ Cleanup's flush, `Recycle` and `ReclaimInFlight` take only the structure lock.
     matched, the census required and reconciled exactly per table, an abort after `cleanup-end`
     ambiguous, operations keyed by (index, op) and grouped by (table, op), one decimal op format,
     the global identity apart from each operation's contribution) (C5, I1, C9, I14);
-    `MERGE_COLUMNS` gains `publish_busy` and `extended_blocks`, and `OUTCOMES` gains
-    `publish_busy` (writes.py:496–500; C10); each run's record exports its raw `backend_merges`
+    `MERGE_COLUMNS` gains `publish_busy` and `extended_blocks` and loses `scratch_peak_bytes`
+    (RC-I8), and `OUTCOMES` gains `publish_busy` (writes.py:496–500; C10); `observe_txn`
+    (writes.py:594–604) reads every observer of a transaction in one combined SELECT, on both
+    binaries (RC-I21); each run's record exports its raw `backend_merges`
     deltas as `merge_counters` (merges, refused and publish_busy among them), not only
     statement counts (writes.py:700–730; C18), with its `run_id`: workload (the command), seed,
     fsync, build (the package's digest) and repetition (`--repetition`, 1-based, which the gate
@@ -5095,7 +5497,10 @@ Cleanup's flush, `Recycle` and `ReclaimInFlight` take only the structure lock.
     the publication gate, and marks those runs injected (I22), and records the `publish_busy`
     statement's gate release and W0m's statement start (C18); `cold_race` runs Task 11's cold
     cache race on both binaries (I23); every record carries `run_id` as writes.py's do (C23);
-  - `bench/writepath.py` and `gates/gate-wp/writepath.sh`: new commands `extending_readers`
+  - `bench/writepath.py` and `gates/gate-wp/writepath.sh` (the tracked copy; the live script is
+    `/Volumes/ExternalData/exp/gate-wp/writepath.sh`, RC-M2): the
+    pressure case's server gets its own `shared_buffers` (writepath.sh:69–88 sets 1GB for all;
+    RC-I21); new commands `extending_readers`
     (I36) and `cold_race` (I23), each registered in `COMMANDS` and `HANDLERS`
     (writepath.py:41–42, 996–1002) and in the script's `COMMANDS` and usage lines
     (writepath.sh:5–6, 20; I43). `extending_readers` runs on measure builds (I44):
@@ -5110,14 +5515,22 @@ Cleanup's flush, `Recycle` and `ReclaimInFlight` take only the structure lock.
       backends evicted and wrote dirty buffers during it (`pg_stat_io`, backend type `client
       backend`, context `normal`: `evictions` and `writes` deltas > 0).
     - Each writer drains `measure_extension_windows()` after every statement, so the record keeps
-      every window with its kind, blocks, start and end.
+      every window with its kind, site, blocks, start and end.
     - The intended kind is `merge` on head's merge-on runs and `flush` on every other side. A
-      reader query counts if it overlaps a window of that kind. A case is valid only if at least
-      100 reader queries count and the windows' blocks, summed over every writer, equal the
-      index's growth over the case (`pg_relation_size` at its start and end ÷ BLCKSZ), so no
-      extension goes unattributed. A query that overlaps only other kinds (an append's page, a
-      flush beside a merge) never counts. On head's merge-on runs the `merge` windows' blocks
-      also equal the `backend_merges` `extended_blocks` delta;
+      reader query counts if it overlaps an `extend`, `hold` or `swap` window of that kind
+      (RC-I20: the metapage holds and the swap's update are where readers can stall, not only
+      the extension calls). A case is valid only if at least 100 reader queries count, the
+      fragmented case's counted queries include at least 100 overlapping `hold` windows (its
+      in-hold `free_now` is the cost it exists to measure), and the `extend` and `hold`
+      windows' blocks, summed over every writer, equal the index's growth over the case
+      (`pg_relation_size` at its start and end ÷ BLCKSZ), so no extension goes unattributed. A
+      query that overlaps only other kinds (an append's page, a flush beside a merge) never
+      counts. On head's merge-on runs the `merge` windows' blocks also equal the
+      `backend_merges` `extended_blocks` delta. The merge-off rows cover small claims: a flush's
+      claim is the same `claim_within`;
+    - The same schedule runs on release builds as `reader_release` (RC-I21): no windows exist
+      there, so every reader query of the case counts, with no overlap filter. It times the
+      measure build's attribution on the binary that ships;
   - `bench/tuples.py` (C10, C14): `OUTCOMES` gains `publish_busy` (so `outcome_p99`/`outcome_max`
     gain its case, `publish_busy` excepted, which gets its own measure-build row
     `publish_busy_p99`/`publish_busy_max` (F, baseline W0m), and `outcomes_deterministic` (C,
@@ -5147,6 +5560,12 @@ Cleanup's flush, `Recycle` and `ReclaimInFlight` take only the structure lock.
       rows `extending_reader_flush_p999` and `extending_reader_flush_max` (baseline `"w0"`,
       `_m_off`, a new predicate), in `CONTROL_ROWS` (I45). Every reader row is class G, n/c,
       `build="measure"`, with cases `("empty", "fragmented", "pressure")`.
+    - Each of the six reader rows has a release twin (RC-I21), `reader_release_p999_w0`,
+      `reader_release_max_w0`, `reader_release_p999_control`, `reader_release_max_control`
+      (`_m_on`) and `reader_release_flush_p999`, `reader_release_flush_max` (`_m_off`, in
+      `CONTROL_ROWS`), same class, baselines and cases, `build="release"`, read from
+      `reader_release` records. The measure row attributes; the release twin confirms on the
+      shipped binary. A tuple is eligible only if both pass (Build kinds).
     - The cold race's `cold_race_p99`, `cold_race_max` (F, W0, all, n/c) and
       `cold_race_unlinked_bytes` (C, zero, all) (I23).
     - `decide` (tuples.py:390–415) dispatches `"ceiling"` before its missing-value test and
@@ -5164,34 +5583,40 @@ Cleanup's flush, `Recycle` and `ReclaimInFlight` take only the structure lock.
     writer, reader and VACUUM sessions' samples (summary.py:470 read the writer's last; C18).
     `waiting_publication`'s head side gains `measure_publication_gate`, and the row extractors
     (summary.py:415–430) read the new rows;
-  - `tests/test_writes.py`, `tests/test_writepath.py`, `tests/test_summary.py`: R18's controls,
-    the waits case, and the registry's controls (below).
+  - `tests/test_writes.py`, `tests/test_writepath.py`, `tests/test_summary.py`,
+    `tests/test_writepath_commands.py`: R18's controls, the waits case, the registry's controls
+    and the commands' registration (below; RC-M2).
 - `piece-wp-w0m` (W0m, Task 5's branch): the engine's scratch observer and
   `measure_scratch_server`, as on head (I8); `structure_lock_waiting(rel, path)` with its two
   callers passing threshold (pending.rs:163) and `extend` (descriptor.rs:892), and
   `measure_waits` with head's columns, polls and publication 0 (I21); `measure_mappings`'
-  identity test and `unlinked_bytes` (I23); `free_runs` appended to `measure_manifest_state`'s
-  five columns (69b3852:pg/src/measure.rs:256–261; I43); and `measure_extension_windows` at
-  W0m's extension sites, with the kinds append, flush, manifest, vacuum and other (I44).
+  identity test, `unlinked_bytes` and `metadata_bytes`, so it returns head's five columns
+  (69b3852:pg/src/measure.rs:232 has three; I23, RC-I12); `free_runs` appended to
+  `measure_manifest_state`'s five columns (69b3852:pg/src/measure.rs:256–261; I43);
+  `measure_extension_windows` with head's five columns at W0m's extension sites, with the kinds
+  append, flush, manifest, vacuum and other and the sites extend, hold, swap and publish (I44,
+  RC-I20); `observe_txn`'s one combined SELECT (RC-I21); and the engine's
+  `tests/scratch_observer.rs` (RC-I7).
 
-**Task 9 interfaces this task consumes, which Task 9's build may change** (controller ruling,
-round 5: C19–C22 and I37–I41 are closed in Task 9's code, so they are recorded here, not
-settled). When Task 9 lands, its ledger names what changed, and Task 10 takes that shape:
-- **I37, the admission context.** `try_claim`'s `admit` (C16), the swap's admission in
-  `publish`, and aminsertcleanup steps 3–6 take the run and its AM terms from `assemble` and
-  `begin_writing`. Task 9's owned run and immutable admission context, and its refusal of an
-  encoded manifest over `INSERT_MANIFEST_BYTES` at both checks, set those signatures; t/051 (n)
-  and (o) follow.
-- **I38, the attempt scope.** t/052's attempt memory and its "nothing of an attempt left
-  behind" assertion take the scope's re-base, which keeps the planning peak, and the
-  retained-heap observer from Task 9. `cache.rs`' `disarm` (I2) follows Task 9's fix for the
-  `PathBuf` that `rename` forgets (cache.rs:524, 603–605).
-- **I39, admission outcomes.** `budget_underflow`, `rejections_remember_every_over_budget`,
-  `deferred_planning_bounded` and t/051 (k) take their budgets, expected attempts and exclusion
-  behaviour from Task 9's split of planning refusal from candidate refusal.
-- **C19–C22, the class table.** The `phase=selected` line's `terms=`, and t/052's AM witness
-  cases with their "class term ≥ half its estimate" criterion, follow Task 9's per-site
-  validation (C22) and its E7, E9, E12 and E13 terms (C19–C21).
+**The built Task 9 this task starts from** (revision 12, RC-C2). Task 9 is built (764e0f6 on
+`piece-wp`, plus the bulk-delete fix that lands before this task starts). The contract's
+`merge.rs`, `cache.rs` and `view.rs` blocks are its interfaces as built, with this task's
+changes marked; where revision 11 named an interface the code doesn't have, the contract now
+names the built one. What revision 11 left open here is closed:
+- **I37, the admission context.** One `Admission` (merge.rs:413) per admitted run serves the
+  claim's `admit` and publication's re-check, and its `check` refuses an encoded manifest over
+  `INSERT_MANIFEST_BYTES` at both. Task 10 deletes the bridge from it (RC-I2) and moves the
+  chain ID into the first admitted hold (RC-I1); t/051 (n) and (o) test both.
+- **I38, the attempt scope.** `AttemptScope::pruned` keeps the earlier peak (measure.rs:138–168).
+  `plan`'s `pruned` callback feeds it (RC-I11). `disarm` (I2) follows Task 9's `PathBuf` fix.
+- **I39, admission outcomes.** `PlanningRefused` and `Refused` are split (merge.rs:376–404).
+  Task 9's `rejections_remember_every_over_budget` and `deferred_planning_bounded` exist and
+  stay Task 9's (RC-C3); this task adds `insert_below_planning_floor`,
+  `insert_left_over_budget` and the `insert_*_limit_reached` tests, and t/051 (k) uses the
+  second.
+- **C19–C22, the class table.** The engine's terms are `PreparedMerge::estimate_terms`
+  (src/prepared.rs:704). The AM classes are validated per site (R14, RC-I9), never by the
+  half-estimate witness.
 - I40 and I41 are the engine's; no Task 10 text depends on them.
 
 **Interfaces:** the contract's `merge.rs`, `alloc.rs`, `chain.rs`, `manifest.rs`, `cache.rs`, `am.rs`
@@ -5200,9 +5625,37 @@ and `sql.rs` blocks.
 fn test_in_flight(index: pg_sys::Oid) -> TableIterator<'static, (name!(owner, i64), name!(pages, String))>;
 fn test_free_pages(index: pg_sys::Oid) -> String;
 fn test_swap_recycle(index: pg_sys::Oid);
+/// This backend's last inserter attempt (test builds; RC-I17: a pg test reads it in its own
+/// transaction, so single-session checks need no server log). Columns:
+/// - outcome, chain_ids_taken, claimed_pages, holds, extended (Task 10's revision 11);
+/// - budget, estimate: the admitted run's estimate, NULL when none was admitted (M17);
+/// - heap_peak: the attempt scope's peak above its base (C17);
+/// - inputs: the admitted run's chain ids, comma-separated, '' if none;
+/// - reached: the last state entered (planning, assembled, claimed, copied, finished,
+///   installed, swapped);
+/// - stopped_at: the check that saw a pending interrupt (R7's names), '' if none (RC-I15, RC-I16);
+/// - limit: the planning limit reached (probes, maps, prepares, examined), '' if none (RC-I14);
+/// - walked_pages: the manifest pages the walk read (RC-I15);
+/// - free_scans, max_hold_extended: the claim's `ClaimStats`;
+/// - probes, maps, prepares, examined_bytes: PlanStats;
+/// - probed, checksummed: chain ids in order; prepared: one '{a,b}' per prepared run (RC-I14);
+/// - planned_generation: the manifest generation planning read (RC-I5);
+/// - output_bytes: the assembled output's length, 0 if none (RC-I7).
 fn test_last_merge() -> TableIterator<'static, (name!(outcome, String), name!(chain_ids_taken, i64), name!(claimed_pages, String), name!(holds, i64),
-    name!(extended, i64), name!(budget, i64), name!(estimate, Option<i64>), name!(heap_peak, i64))>;
-    // estimate: the admitted run's, NULL when none was admitted (M17); heap_peak: the attempt scope's peak above its base (C17)
+    name!(extended, i64), name!(budget, i64), name!(estimate, Option<i64>), name!(heap_peak, i64), name!(inputs, String), name!(reached, String),
+    name!(stopped_at, String), name!(limit, String), name!(walked_pages, i64), name!(free_scans, i64), name!(max_hold_extended, i64),
+    name!(probes, i64), name!(maps, i64), name!(prepares, i64), name!(examined_bytes, i64), name!(probed, String), name!(checksummed, String),
+    name!(prepared, String), name!(planned_generation, i64), name!(output_bytes, i64))>;
+/// RC-I9: the last attempt's A1–A6 sites. For each AM class, its charge (`am_terms` at the
+/// attempt's manifest size) and the heap its site held above the site's entry level (the
+/// `am_site!` scope's peak; measure builds). The attempt's total stays `heap_peak`.
+fn test_last_merge_sites() -> TableIterator<'static, (name!(class, String), name!(charge, i64), name!(peak, i64))>;
+/// RC-I1: the metapage's next chain id, read under a share lock, so a test can show an attempt
+/// refused at admission took none.
+fn test_next_chain_id(index: pg_sys::Oid) -> i64;
+/// RC-I18: drops this backend's SEGMENTS and EXCLUSIONS slots for the index (`view::forget`,
+/// view.rs:624), so its next query maps every file afresh.
+fn test_forget_slots(index: pg_sys::Oid);
 fn test_claim_private(index: pg_sys::Oid, pages: i32) -> String;         // a claim under the current (sub)transaction, never linked;
                                                                          // logs its "bitbm25 claim:" line with the record's LSN first (I15)
 fn test_fill_in_flight(index: pg_sys::Oid, leave_bytes: i32);            // fills the metapage's in-flight list to leave that many bytes
@@ -5229,67 +5682,90 @@ fn test_twin_rows(a: pg_sys::Oid, b: pg_sys::Oid, queries: Vec<String>, scores: 
 // GUC bitbm25.test_error_in_cleanup (string: an index name, resolved with to_regclass): aminsertcleanup raises
 //   ERROR for that index on entry, after any merge of an earlier index; '<name>:after-claim' raises instead right
 //   after the attempt's first claim, inside the region; '' = off
-// GUC bitbm25.test_cancel_after_bytes (i32) also takes -1: the stop is reported at publish's last check
+// GUC bitbm25.test_cancel_after_bytes (i32) also takes -1: the stop is reported at publish's last check, and -2: at
+//   the explicit check after Writing::finish, before the structure lock (RC-I16)
+// GUC bitbm25.test_error_at also takes 'between-holds': raises after a hold has recorded pages and before the next
+//   (a claim of more than 64 pages; RC-I8)
+// GUC bitbm25.test_halve_am_term (string: 'A1'..'A6', '' = off): that class's charge is halved in am_terms, for the
+//   per-site negative control (RC-I9); test builds only
+// GUC bitbm25.test_manifest_cap (string: decimal bytes, checked; '' = INSERT_MANIFEST_BYTES) replaces the bound at
+//   planning and both locked checks; GUC bitbm25.test_pause_chain (checked string: a decimal u64 chain id; '' = off)
+//   parks `bitbm25-chain-after-first-page-of`. Neither exists at 764e0f6: this task adds both, with their
+//   mutations.rs inventory rows (RC-M2)
 ```
 `aminsertcleanup(index, info)`, step by step (§4.3; R5, R7, R14, R19, R31):
 1. Read `info->ii_AmCache` and set it to NULL first. Return unless it was set and
    `merge_on_insert(index)`.
-2. Arm an `Attempt` guard (R7: its `Drop` only removes the draft path and adds to atomics).
-3. Try the merge lock. If it is busy, the outcome is `skipped_busy`.
-4. `Held::enter()` (registers the wait events, then `HOLD_INTERRUPTS`; I3), which opens the
-   attempt scope (C17). The budget is `maintenance_work_mem` kB × 1024 (checked; R14). Under the
-   lock, R19's order:
-   - a manifest above `INSERT_MANIFEST_BYTES` is `deferred_planning`;
-   - its decode is admitted (A1, A2), else `deferred_planning`, then it is read once with the
-     stop (`read_manifest_with`);
-   - `prune_slots`, then the attempt scope is re-based (C17);
-   - group from `verified_part` bounds, each new mapping admitted from its header (A3) before it
-     is opened, else `deferred_planning`;
-   - `candidates(.., cap = min(4 × flush_bytes, max_merged_segment_size × 1024), .., target,
-     Who::Inserter)`, the cap in checked u64 bytes, `max_merged_segment_size` being KiB (M22),
-     skipping runs with a remembered miss, and runs whose remembered `over` entry `admits` still
-     refuses with the current AM terms (I4, I12, I19, I31). Grouping consults the misses before
-     it probes.
+2. Arm an `Attempt` guard (R7: its `Drop` only removes the draft path and adds to atomics). It
+   enters `measure::Who::Inserter` and, in measure builds, calls
+   `measure::scratch_server_attach()` before anything can write scratch (RC-I7, RC-I19).
+3. Try the merge lock (`merge_lock(index, false)`). If it is busy, the outcome is
+   `skipped_busy`.
+4. `HeldInterrupts::enter()` (registers the wait events, then `HOLD_INTERRUPTS`; I3, RC-C1),
+   then the attempt scope opens (C17). The budget is `merge::budget()` (R14). Then `plan(index,
+   desc, meta, budget, HeldInterrupts::pending, &mut attempt.stats, &mut |f| scope.pruned(f))`
+   (RC-C2), whose order is R19's:
+   - `cache::stamp_matches()`, false is `deferred_planning` with nothing probed (RC-I3);
+   - `planning()`: a manifest above `INSERT_MANIFEST_BYTES` or its decode over the budget is
+     `deferred_planning` (A1, A2); then it is read once with the stop (`read_manifest_with`);
+   - `drop_planner_slots` and `prune_slots`, then `pruned` with what they freed (RC-I11);
+   - grouping with `Examiner`: above-cap entries are barriers before any probe unless already
+     verified (RC-I4); every other entry is probed through `map_raw`, its header admitted (A3)
+     before it is built from, else `deferred_planning`;
+   - `candidates(.., Some(insert_cap(flush_bytes, max_merged_kb)), .., target, Who::Inserter,
+     poll)`, skipping runs with a remembered miss, and runs whose remembered `over` entry
+     `admits` still refuses with the current AM terms (I4, I12, I19, I31). Grouping consults the
+     misses before it probes.
 
-   Flag checks every 64 entries.
+   R7's work-bound table gives every loop's stop or bound (RC-I15).
 5. Newest first, R19's checks within its limits: input reasons, mapped, verified, then
    `prepare_bound` and `admits`, `prepare()` and `admits` (R14). Each rejection adds to its
    counter. A miss goes to `Rejections`, and so does an `OverBudget` run's estimate or lower
-   bound with its inputs' metadata (I31). The first passing candidate proceeds; if none,
-   `no_run` (and the wrap clears the misses); if a limit ran out, `deferred_planning`. `plan_us`
+   bound with its inputs' metadata (I31). The first passing candidate proceeds with its
+   `Prepared` and `Admission`; if none, `no_run` (and the wrap clears the misses); if a limit
+   ran out, `deferred_planning`. PlanStats holds the counts on every exit (RC-I8). `plan_us`
    sums steps 4–5. The decoded manifest is dropped here.
-6. `merge_run`, through R7's states:
-   - `PreOutput`: the prepared merge, with `scratch`, `output_limit(cap)`, `scratch_limit(2 ×
-     cap)` and the stop, runs `assemble()`. `merge-scratch-limit` is `output_over_cap`; a stop
-     is `interrupted`; nothing is taken. `merge-batch-bound` means an encoder exceeded its own
-     bound, a bug, so it is raised as an internal ERROR (XX000) and the attempt ends `errored`,
-     which the zero row catches (I13).
-   - `new_chain_id`, the point `-before-claim-lock`, then `begin_writing`: one `try_claim` of the
-     exact page count with R14's `admit`, the file extended before the metapage hold (R14). An
-     `Err` is `Cancelling` with what earlier holds recorded, `interrupted` for `Stopped` and
-     `deferred_planning` for `Full` and `Grown` (I32, C16), scratch removed.
-   - `Writing::copy` (1 MiB at a time with the stop, teeing the draft), then `finish` →
-     `Finished`, which flushes WAL and keeps its `WalFlushed`.
+6. `merge_run(index, prepared, &admission, &held, &guard, &mut attempt)`, through R7's states
+   (RC-C2):
+   - It logs `phase=selected` from `prepared` and `admission` (trace on; RC-I9).
+   - `PreOutput`: the prepared merge, with its `scratch`, `output_limit(cap)`,
+     `scratch_limit(cap)` and the stop, runs `assemble()`. `AssembleFailure` decides:
+     `merge-scratch-limit` is `output_over_cap`; the engine's interrupted refusal is
+     `interrupted` (RC-I16); nothing is taken. `merge-batch-bound` means an encoder exceeded
+     its own bound, a bug, so it is raised as an internal ERROR (XX000) and the attempt ends
+     `errored`, which the zero row catches (I13).
+   - The point `-before-claim-lock`, then `begin_writing`: one `try_claim` of the exact page
+     count with R14's `admit`, the file extended before the metapage hold (R14). The first hold
+     that passes `admit` and room takes the chain ID (RC-I1). An `Err` is `Cancelling` with
+     what earlier holds recorded, `interrupted` for `Stopped` and `deferred_planning` for
+     `Full` and `Grown` (I32, C16).
+   - `Writing::copy` (1 MiB at a time with the stop, teeing the draft), then `finish`: the
+     chain writer, the draft and `flush_wal`, then the point `-finished` and its explicit check
+     (RC-I16). The scratch directory is dropped once `finish` returns.
    - In measure builds with `measure_publication_gate` set, the gate (I16). Then the structure
      lock by `structure_lock_polling(index, Waiter::Publication, Some(&abandon))` (R4), where
-     `abandon` is `Held::pending()` or `polls >= INSERT_PUBLISH_POLLS` (M7), asked in that order,
-     and records which in a `Cell<Option<Outcome>>` (I32), into a local guard; the wait in
+     `abandon` is `HeldInterrupts::pending()` or `polls >= INSERT_PUBLISH_POLLS` (M7), asked in
+     that order, with its own `Cell<u32>` count (`Wait.polls` is measure-only), and records
+     which in a `Cell<Option<Outcome>>` (I32), into a local guard; the wait in
      `publish_wait_us`. Abandoned: `Cancelling` with the recorded outcome, `interrupted` or
-     `publish_busy`. Then the swap's admission (R14, C16): the manifest's encoded size ≤
-     `INSERT_MANIFEST_BYTES`, and the estimate recomputed at that size within the budget, both
-     fixed while the lock is held; else `Cancelling` with `deferred_planning` and the
-     `phase=grown at=swap` line.
+     `publish_busy`. Then the swap's admission (R14, C16): `admission.check` at the manifest's
+     encoded size, fixed while the lock is held; else `Cancelling` with `deferred_planning` and
+     the `phase=grown at=swap` line.
    - `Finished::publish(&guard, &mut attempt, delta)` (R8's sequence): `Ok((Swapped, DirSync))` is
      `merged` or `refused` (with the LOG line), already counted by `on_commit` (I13);
-     `Err(Cancelling)` is a cancel after install.
+     `Err(Cancelling)` is a cancel after install. A refusal advances the generation and
+     publishes the claims unused (RC-I5).
      Unlock, then `DirSync::sync()`.
 7. On any `Cancelling`: `Cancelling::release` explicitly (R7), and the outcome it carries.
-8. `attempt.end(outcome)`, drop `Held` (resumes, its count checked), then `CHECK_FOR_INTERRUPTS`.
+8. `attempt.end(outcome)`, drop `HeldInterrupts` (resumes, its count checked), then
+   `CHECK_FOR_INTERRUPTS`.
 
 Injection points: R7's for the inserter merge, `bitbm25-insert-merge-planning` before the
 manifest read (I3's test) and `-before-claim-lock` before `try_claim` (C16), and alloc.rs's
-`bitbm25-claim-repaired` after every claim's repair and `bitbm25-claim-pre-extending` after each
-extension call of a claim over 64 pages, no lock or pin held (R14, I29), and pending.rs's
+claim points after every claim's repair and after each extension call of a claim over 64 pages,
+no lock or pin held (R14, I29): `bitbm25-merge-claim-repaired` and
+`bitbm25-merge-claim-pre-extending` for the inserter merge's claim, `bitbm25-claim-repaired`
+and `bitbm25-claim-pre-extending` for every other (RC-I17); and pending.rs's
 `bitbm25-append-repaired` after an append's repair of a short file, before it locks the metapage
 again (I42). VACUUM's keep theirs.
 With `bitbm25.trace_swaps` on, `-assembly` is preceded by the `phase=selected` line, and the
@@ -5340,50 +5816,82 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       - the first index's merge stays published (`segment_count`), `merges` = 1, `errored` = 1, and
         both indexes equal a third, merge-off index on the table (`test_twin_rows`).
     - (`deferred_failure_keeps_merge` is TAP: `t/056_deferred_commit.pl`, below, I15.)
-    - `budget_underflow` (C10): `SET maintenance_work_mem = '1MB'`, with inputs whose
-      `test_prepare_run` `estimate` exceeds 1 MB (asserted first, M12) → `left_over_budget` 1, outcome
-      `no_run`; `test_last_merge()` shows no chain id, no pages, `budget` 1,048,576 and `estimate`
-      NULL (M17); no panic and no claim.
+    - Budgets below and above the planning floor (C10, RC-I13, RC-C3: Task 9 already has a
+      `budget_underflow`, merge_tests.rs, so these take new names). The floor is `planning()`'s
+      need, (K_READ + K_PLAN) × E + `FIXED_BYTES`, at least 4 MiB:
+      - `insert_below_planning_floor`: `SET maintenance_work_mem = '1MB'` → outcome
+        `deferred_planning` at `planning()`; `test_last_merge()` shows probes 0, prepares 0,
+        `chain_ids_taken` 0, no pages, `budget` 1,048,576 and `estimate` NULL (M17);
+        `test_next_chain_id` unchanged; `left_over_budget` and `over_count` unchanged. No panic
+        and no claim.
+      - `insert_left_over_budget`: a budget above the floor and below the run's need, both
+        computed from `test_prepare_run`'s `estimate` first (M12) → outcome `no_run`,
+        `left_over_budget` 1, the run remembered (`over_count` + 1), nothing claimed. Raising
+        the budget above the need: the next attempt prepares the run again and merges it.
     - `kb_conversion`: at `maintenance_work_mem = '64MB'` (a setting, which takes units; M22),
       `test_last_merge().budget` = 67,108,864, and a merged run's `estimate` + `FIXED_BYTES` ≤ it
       (R14).
     - `fixed_bytes_itemized` (R14's A7): the sum of the items Task 10 Step 3 lists (each a
       `size_of` or a named constant, `bitbm25::MERGE_FIXED` among them) ≤ `FIXED_BYTES`.
-    - `rejections_remember_every_over_budget` (I31; pure, over `Rejections` and `admits`): for a
-      key refused at its `prepare_bound`, one refused at its estimate, and one whose estimate
-      overflowed (u64::MAX), the remembered decision with given AM terms equals the fresh one, at
-      a smaller and a larger budget and manifest; a changed exclusion drops only its key.
-    - `deferred_planning_bounded` (I20), on a `partition_by` index of 8 ranges with 200 runs each
-      over the budget, cold (fresh backend) and warm (every entry mapped and verified): each
-      attempt makes ≤ 256 probes, ≤ 64 new mappings, ≤ 4 preparations and examines ≤ 2 × cap
-      bytes (`backend_merges` columns), ends `deferred_planning` with nothing claimed, and the
-      next attempt skips the rejected runs by their remembered entries, still over the current
-      budget (`prepares` counts only new runs).
+    - (`rejections_remember_every_over_budget` is Task 9's, merge_tests.rs, and stays there;
+      RC-C3. Its changed-exclusion case moves to `planning_reaches_fifth` below, RC-I14.)
+    - The planning limits, each reached on its own, so each limit is shown to end the attempt
+      (I20, RC-I14; Task 9's `deferred_planning_bounded` stays as built):
+      - `insert_map_limit_reached`: a `partition_by` index of 8 ranges × 200 segments whose
+        cache files exist; a fresh backend (cold). The attempt makes exactly 64 new mappings,
+        `limit` = 'maps', ends `deferred_planning` with nothing claimed, and the cache stamp's
+        mtime and the cache directory's inode are unchanged (nothing built or wiped). Absorbs
+        revision 11's `map_limit`.
+      - `insert_examined_limit_reached`: warm (every entry already mapped, none verified),
+        segments sized so the checksums reach 2 × cap before 64 maps or 256 probes: `limit` =
+        'examined', `examined_bytes` ≤ 2 × cap plus one segment, prepares 0.
+      - The probe and prepare limits are `missing_files_progress` and `planning_reaches_fifth`.
+      - `stamp_mismatch_defers` (RC-I3): the cache stamp is rewritten to another incarnation;
+        the attempt ends `deferred_planning` with probes 0 and the stamp unchanged; restoring it,
+        the next attempt merges.
     - `scratch_limit_left` (C10): an output whose assembly passes the cap (an input with a 70,000-
       term document widening lengths, with segments sized just under the cap) → `output_over_cap`,
       no chain id, no claim, scratch empty.
     - `wide_output_left` (C10): `max_mutable_segment_size = 67108864` (cap 256 MiB; M22), then
       `test_widen_paths(idx, 1000)` over two 10,000-row segments, whose combined bytes are
-      asserted ≤ the cap first, so the run is a candidate: at `maintenance_work_mem = 64MB` →
-      `left_over_budget`, nothing taken; at `1GB` → merged.
+      asserted ≤ the cap first, so the run is a candidate. `test_prepare_run`'s `estimate` E is
+      asserted first, with 64 MiB < E + `FIXED_BYTES` ≤ 1 GiB (RC-I2: without the bridge the
+      need is the estimate alone): at `maintenance_work_mem = 64MB` → `left_over_budget`,
+      nothing taken; at `1GB` → merged.
+    - `streaming_admits_without_bridge` (RC-I2; RED: Task 9's `check` adds `bridge()`): cap
+      256 MiB (`max_mutable_segment_size = 67108864`), a small two-segment run. With
+      E = `test_prepare_run`'s `estimate`, the run merges at `maintenance_work_mem` =
+      ⌈(E + `FIXED_BYTES`) / 1024⌉ kB and is `left_over_budget` at 1 kB less. A cap-sized copy
+      (two segments whose output is within 1 MiB of the cap) merges with `heap_peak` ≤
+      E + `FIXED_BYTES` and `heap_peak` < `output_bytes`: the copy streams, so no output-sized
+      buffer is charged or held.
     - `not_cached_tries_next`: the newest run's input cache file is removed. An older run is merged
       (`left_not_cached` ≥ 1), and the cache file count rose only by the output's.
     - Moved from Task 9 (P9), each through real flushing statements:
-      - `barrier_control` (I4/I12): partitions A and B; an above-cap segment X in partition B lies
-        between two small A segments in manifest order. Unverified, X is a barrier and the A run is
-        split (`left_barrier` +1). Then X is mapped and verified explicitly
-        (`open_verified`, `test_mapping_state` = verified); its bounds are asserted to lie in B; the
-        next attempt merges exactly the two A segments (selected chain ids asserted from the trace's
-        `phase=selected` line) and no merge input comes from B.
-      - `planning_reaches_fifth` (I20, I31): five runs, the four newest each over the budget, the
-        fifth within it. Attempt 1 prepares four and ends `deferred_planning`; attempt 2 skips the
-        four by their remembered estimates (I12) and merges the fifth. Changing one rejected run's
-        exclusion drops only that key, and attempt 3 prepares only that run. Then again with the
-        four newest refused at `prepare_bound` (their inputs' longest keys 1 MiB): attempt 1
-        prepares none of them and remembers each at its bound; the next statement's attempt
-        rejects them from `Rejections` with no probe, and the fifth merges. RED: revision 9 kept
-        nothing for a preparation that failed before its estimate, and its fresh decision counted
-        live bytes the cached one didn't, so the two could disagree (I31).
+      - `barrier_control` (I4/I12, RC-I4; RED: Task 9's `groups` probes X): partitions A and
+        B; a segment X in partition B with cap < X.bytes ≤ 2 × cap lies between two small A
+        segments in manifest order, its cache file present and unmapped in this backend.
+        Attempt 1: X is a barrier and the A run is split (`left_barrier` +1); X's chain id is in
+        neither `probed` nor `checksummed`, and `test_mapping_state(X)` is still absent. Then X
+        is mapped and verified explicitly (`view::open_verified`, view.rs:431;
+        `test_mapping_state` = verified); its bounds are
+        asserted to lie in B; the next attempt's `inputs` are exactly the two A segments and no
+        merge input comes from B.
+      - `planning_reaches_fifth` (I20, I31, RC-I14): five runs, the four newest each over the
+        budget, the fifth within it.
+        - Part 1, the prepare limit: attempt 1 prepares four, `limit` = 'prepares', `prepared`
+          lists the four runs newest first, and it ends `deferred_planning`; attempt 2 skips the
+          four by their remembered estimates (I12; none of their chain ids in `probed`) and
+          merges the fifth.
+        - Part 2, bounds use no prepare slot: the four newest refused at `prepare_bound` (their
+          inputs' longest keys 1 MiB). Attempt 1 prepares none of them (`prepared` holds only the
+          fifth), remembers each at its bound, and merges the fifth in that same attempt. The next
+          attempt probes none of the four.
+        - Changed exclusion, read through `REJECTIONS` directly (the test is in-crate): after one
+          rejected run's exclusion changes, its old key is gone from `over` and the other three
+          keys are kept; the next attempt prepares only that run.
+        RED: revision 9 kept nothing for a preparation that failed before its estimate, and its
+        fresh decision counted live bytes the cached one didn't, so the two could disagree (I31).
       - `missing_files_progress` (I4; replaces Task 9's `missing_cache_probes_bounded`, whose
         "next attempt at the same generation" never happens in production): consecutive real
         flushing statements, one attempt each, every one moving the generation. Ahead of an older
@@ -5391,21 +5899,20 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
         removed (`test_remove_cache_file`). Each statement's own flush lands as an above-cap segment
         (`max_merged_segment_size` lowered after the fixture is built; sizes asserted), so `OverCap`,
         a free reason, is all else in the way. Every attempt makes ≤ 256 probes; no missing entry is
-        probed twice before the wrap; the older run merges by the third attempt (300 runs, one probe
-        each, since a run's first missing member rejects it: ⌈300 / 256⌉ + 1). The next attempt
-        finds only remembered misses and free reasons, ends `no_run` and wraps; the one after
-        probes the missing files again.
+        probed twice before the wrap. Unpartitioned, a run's first missing member rejects it, so
+        300 runs cost one probe each: attempt 1 makes 256 probes (`limit` = 'probes') and attempt
+        2 makes 44 + 2 and merges the older run (RC-I14). The next attempt finds only remembered
+        misses and free reasons, ends `no_run` and wraps; the one after probes the missing files
+        again.
         RED: misses forgotten at each generation make every attempt probe the same 256.
         It runs twice: unpartitioned, and under `partition_by` with 8 ranges, where grouping
-        probes for bounds; there too no missing entry is probed twice before the wrap, since
+        probes for bounds, one probe per missing entry: 256, 256, then 88 + 2, merging on attempt
+        3, and the wrap follows. There too no missing entry is probed twice before the wrap, since
         grouping consults the misses first (I12). RED for the second: grouping probes every
         missing entry each attempt.
       - `manifest_cap_defers` (I20): with `INSERT_MANIFEST_BYTES` lowered by a test GUC
-        (`bitbm25.test_manifest_cap`), the attempt ends `deferred_planning` without decoding (no
-        `phase=selected` line; `test_last_merge().estimate` NULL).
-    - `map_limit` (I20): 200 small segments in 8 ranges, cold backend. `maps` rises by ≤ 64 per
-      attempt, and the cache stamp file and directory are untouched by the attempt (inode
-      unchanged).
+        (`bitbm25.test_manifest_cap`), the attempt ends `deferred_planning` without decoding
+        (`walked_pages` 0; `test_last_merge().estimate` NULL; `chain_ids_taken` 0).
     - `released_pages_exact` (R7, I2):
       - `test_claim_private(idx, 2)` first (a private claim of the same transaction);
       - then `SET bitbm25.test_cancel_after_bytes = 65536` and a flushing statement → `interrupted`;
@@ -5425,16 +5932,16 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       free. The cap-sized case runs again over one-page free runs (`test_fragment_free`), with
       `heap_peak` ≤ its estimate + `FIXED_BYTES` (R14's A5). RED: revision 8's steps take
       ⌈pages / 64⌉ holds.
-    - `claim_hold_bounded` (I10, C13, I27), from the claim lines (`holds`, `free_scans`,
-      `max_hold_extended`) and `measure_claims`. The bound is per hold (I42): `max_hold_extended`
-      ≤ 64, and `pre_extended` + `hold_extended` = the claim's `extended`:
+    - `claim_hold_bounded` (I10, C13, I27), from `test_last_merge()` (`holds`, `free_scans`,
+      `max_hold_extended`, `extended`) and `measure_claims`, never the log (RC-I17). The bound is
+      per hold (I42): `max_hold_extended` ≤ 64, and `pre_extended` + `hold_extended` = the
+      claim's `extended`:
       - every page extended (an empty free list): a 2 MB output at `max_mutable_segment_size =
         1048576` (cap 4 MiB; at 131072 the cap is 512 KiB, under the output, I30), and a 32 MB
         output at `67108864` from segments flushed by VACUUM's cleanup (M22): each claim
         `free_scans=1`, `max_hold_extended` ≤ 64, the rest `pre_extended`;
-      - the manifest claim: a manifest grown past 64 pages (retired and free runs held by a
-        REPEATABLE READ snapshot, as t/051 (k)) is swapped with `trace_swaps` on: its claim line
-        shows `holds=2`, `free_scans=1` and `max_hold_extended` ≤ 64 (C13, I30);
+      - the manifest claim reads its trace line and needs a second session's snapshot, so it is
+        TAP, t/051 (s) (RC-I17);
       - the concurrent case is TAP, t/051 (m), since a `#[pg_test]` is one session (I30).
       RED: revision 8's steps decode the free runs in every step (`free_scans` = steps) and its
       manifest claim extends all 516 blocks of a 4 MiB manifest in one hold (M19).
@@ -5453,7 +5960,7 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       M4.)
     - `held_balanced` (I3): `test_holdoff_count()` is 0 after statements ending `merged`,
       `interrupted`, `deferred_planning` and, inside `DO` blocks with `EXCEPTION`, `errored` and
-      `refused` (`publish_busy` needs a second session: t/049 (e)). RED: a resume after the ERROR
+      `refused` (`publish_busy` needs a second session: t/049 (i)). RED: a resume after the ERROR
       path's reset underflows the count (cassert build).
     - `twins_across_publication` (I5): `merge_on_insert` on one table and off on its twin, both
       given the same statements, with positions, two jsonb paths added mid-run (two descriptors),
@@ -5466,41 +5973,91 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       its own table's index.
     - `merge_twins_detect_relabelled_row` (I5, I17, I26; negative control): with
       `bitbm25.test_merge_relabel_tid = '<from>=<to>'`, the next merge writes live row `<from>`
-      under `<to>` (Global Constraints). First asserted: `<from>` lies in a segment the
-      `phase=selected` line names, and one query matches over 10,000 rows with it ranked past the
-      10,000th. Then `test_twin_rows` with `scores` returns a row difference naming `<from>` or
+      under `<to>` (Global Constraints). First asserted: `<from>` lies in a segment that
+      `test_last_merge().inputs` names (RC-I17), and one query matches over 10,000 rows with it
+      ranked past the 10,000th. Then `test_twin_rows` with `scores` returns a row difference naming `<from>` or
       `<to>`, not `stats-differ`, on the past-10,000 query, and `twin_tables` reports a
       difference. RED: none, as a control; it must fail the oracle.
-    - `cancel_after_finish` (I2): the cancel GUC set to the output's full length → cancelled after
-      `finish`. Released pages are exact.
-    - `cancel_after_install` (I2): `test_cancel_after_bytes = -1` → `Err(Cancelling)` at publish's
-      last check, the installed file is gone, the lock released, then `release` as above; outcome
-      `interrupted`, manifest unchanged.
+    - `cancel_after_finish` (I2, RC-I16): `test_cancel_after_bytes = -2` → the explicit check
+      after `Writing::finish` stops it: `reached` = 'finished', `stopped_at` = 'finished', outcome
+      `interrupted`, the structure lock never taken. Released pages are exact. RED: Task 9 has no
+      check between the copy's last read and the lock.
+    - `cancel_after_install` (I2, RC-I5): `test_cancel_after_bytes = -1` → `Err(Cancelling)` at
+      publish's last check, the installed file is gone, the lock released, then `release` as
+      above; outcome `interrupted`; no swap, so the generation equals `planned_generation` and
+      the segment identities are unchanged.
     - `errors_at_each_boundary` (I2), each inside a `DO` block with `EXCEPTION`, with
       `bitbm25.test_error_at` = `after-claim` (for a one-hold and a two-hold output), `finish`,
       `installed`, `before-meta`, `after-meta`, and `refusal` (a stale-exclusion run whose swap is
       refused, raising after `on_commit`). The cache directory is listed and `test_in_flight` read
       independently after each:
       - `after-claim`, `finish`, `installed`, `before-meta`: no output cache
-        file; the claims taken are listed under the aborted subtransaction; `errored` = 1; after
-        the transaction ends, `ReclaimInFlight` frees exactly them;
+        file; the claims taken are listed under the aborted subtransaction; `errored` = 1 (what
+        happens after the transaction ends is TAP, t/051 (r); RC-I17);
       - `after-meta`: the merge is published (`segment_count`), the output cache file is present
         (`on_commit` disarmed `Installed`), the claims' pages are live, and nothing is in flight
         (the ERROR skips the directory sync; the file is rebuildable, as after any crash);
         `merges` = 1 and `errored` = 0, counted in `on_commit` (I13);
-      - `refusal`: the manifest is unchanged, no output cache file, the claims' pages are free;
-        `refused` = 1 and `errored` = 0 (I13);
+      - `refusal` (RC-I5): the generation is `planned_generation` + 1 (the refused swap
+        publishes), the segment identities are unchanged, no output cache file, the claims' pages
+        are free; `refused` = 1 and `errored` = 0 (I13);
       - after every case, `attempts` equals the sum of the nine outcomes. RED (I13): revision 7
         counted after `publish` returned, so `after-meta` and `refusal` left `attempts` one more
         than the sum.
     - `errored_counted`, `counters_invariant` (`attempts` = the sum of the nine outcomes).
-    - `batch_bound_is_errored` (I13): `merge_run`'s outcome mapping, given the engine's
+    - `attempt_errors_by_phase` (RC-I8), each in a `DO` block with `EXCEPTION`, reading
+      `backend_merges` deltas: an ERROR before any claim (`test_error_in_cleanup` on entry) →
+      `errored` 1, `release_deferred` 0; `test_error_at = 'between-holds'` on a two-hold output
+      → `errored` 1, `release_deferred` 1 (the first hold recorded pages); `after-meta` →
+      `merges` 1, `errored` 0. RED: an unwinding Drop that can't tell whether pages were
+      recorded counts `release_deferred` for the first case or misses it for the second.
+    - `plan_stats_survive_every_exit` (RC-I8; merge_tests.rs): attempts ending
+      `deferred_planning` at the planning floor and at a limit, `no_run` and `merged` each add
+      `test_last_merge()`'s probes, maps, prepares and examined_bytes to `backend_merges`
+      exactly; the `interrupted` exit is t/051 (a)'s `-planning` case. RED: Task 9's
+      `Planned::Deferred` and `Interrupted` carry no counts.
+    - `batch_bound_is_errored` (I13, RC-I16): `merge_run`'s outcome mapping, given the engine's
       `merge-batch-bound` refusal, raises XX000 and counts `errored`, not `deferred_planning`; an
-      interrupt in `assemble` is `interrupted` (I32).
+      interrupt in `assemble` is `interrupted` through `AssembleFailure::Interrupted` (I32); in
+      the copy, the engine's Interrupted and the writer's Cancelled are `interrupted`, and an
+      injected I/O error raises by its kind.
+    - Task 9's tests that change (RC-C3, RC-I1, RC-I2, RC-I5; merge_tests.rs):
+      - `merge_run_refused_cleans` (merge_tests.rs:648–650): the refused claim's pages are under
+        `RELEASED_OWNER` and are exactly `Taken.pages`; `chain_ids_taken` is 1 (the claim passed
+        `admit`, the swap refused it); after `test_swap_recycle` they are free.
+      - `admission_rechecks_manifest_bound` (line 131) and the arithmetic at lines 598 and 627
+        drop the bridge; a refusal at the claim's admission takes no chain ID.
+      - `wide_schema_over_budget` (1376–1406) is sized from the estimate alone.
     - `segment_count_reads_manifest`, `merge_option_default_without_reloptions`.
     - `copy_64_flushes_target_128` (R18, I4): a target of 128 and a COPY of 64 flushes end with 64
-      segments and `left_under_target` ≥ 1. With the trace (measure) on, `segment_count` equals the
-      global identity (R18).
+      segments and `left_under_target` ≥ 1, and `segment_count` equals `test_manifest`'s row
+      count. The global identity over the trace is t/052's (R18; RC-I17: a pg test can't read
+      the log).
+  - pg tests for the costs under the metapage lock (RC-I20; test builds count the work):
+    - `free_now_one_sweep`: with k = 1, 8 and 64 in-flight records under distinct owners (k
+      internal subtransactions, each taking a `test_claim_private` claim and then released, so
+      its record stays in flight until the transaction ends), a test-build counter of `Runs`
+      subtractions shows each claim hold doing exactly one
+      (`read_manifest_free`'s effective free set, then one subtraction of the run's own
+      records), and each swap's in-flight update one sweep, whatever k. RED: Task 9's
+      `free_now` subtracts once per owner (alloc.rs:201–205), and the swap's `publish` closure
+      subtracts per record: k each.
+    - `merge_swap_inputs_sorted`: a `ReplaceSegments` swap with 64 inputs over a manifest of
+      20,000 segment entries: a test-build counter of input comparisons stays ≤ entries ×
+      ⌈log2 64⌉ + 64 × 6. RED: the arm's three linear `inputs.contains` per entry
+      (manifest.rs:288–432) make 3 × 64 × 20,000.
+  - Engine tests (RC-I6, RC-I7), each its own test binary, since the meter is process-wide (one
+    test per binary, as `tests/scratch_meter.rs`):
+    - `tests/prepared_scratch_meter.rs`, `prepared_scratch_released`: ten assembles of a small
+      prepared merge, one whose output `output_limit` refuses partway, and one cancelled through
+      its stop; after every assembled file and directory is dropped, `take_scratch_peak()` is
+      called twice and the second reading is 0. RED: `assemble` charges the output file to a
+      fresh `Held` count (src/prepared.rs:1249) that no drop releases, so the second reading is
+      the leaked bytes.
+    - `tests/scratch_observer.rs`, `scratch_observer_counts_threads` (both branches): an
+      observer set with `set_scratch_observer` sums what it is told. Two threads write scratch
+      and hold at a barrier mid-write: the observer's sum equals the meter's live bytes; after
+      both drop, it is 0. RED: no observer exists.
   - `insert_merge.spec`, the four §7 lock cases (I3) and the race. The inserter's session uses
     `injection_points_set_local`, the table has `vacuum_truncate = off`, and the inputs are named
     by the trace line at `-assembly`.
@@ -5517,9 +6074,14 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
     4. **A COPY that flushes many times does one merge.**
     5. **An inserter merge raced against an `ambulkdelete` whose rows it covers**: s2's bulk
        delete excludes from the merged output, and `test_search` returns none of the deleted TIDs.
-  - `t/051_insert_merge.pl`:
+  - `t/051_insert_merge.pl`. Every park in it is confirmed before the test acts on it:
+    `pg_stat_activity.wait_event` for the parked pid equals the point's name (RC-I17). The
+    inserter merge's own claim parks at `bitbm25-merge-claim-repaired` and
+    `bitbm25-merge-claim-pre-extending`; `test_write_claimed`'s claims ((l), (p)) and every
+    flush park at the generic `bitbm25-claim-*` names, so a flush of the merging statement can't
+    take the merge's park.
     - (a) **Interrupts at each stage** (R7). For each of R7's points (`-after-claim` on a one-hold
-      and a two-hold output, and `bitbm25-claim-pre-extending` on the latter) ×
+      and a two-hold output, and `bitbm25-merge-claim-pre-extending` on the latter) ×
       {`pg_cancel_backend`, `statement_timeout = '300ms'`}, in `BEGIN; SELECT
       pg_current_xact_id(); <flushing INSERT>`:
       - at the park, capture `test_in_flight` for that xid and the scratch and cache files;
@@ -5527,7 +6089,7 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
         - before `-in-publish`:
           - the error is 57014 or the timeout error;
           - `RELEASED_OWNER` holds exactly the captured pages (none at `-planning` or
-            `-assembly`; the first hold's at `bitbm25-claim-pre-extending`, whose extended blocks
+            `-assembly`; the first hold's at `bitbm25-merge-claim-pre-extending`, whose extended blocks
             stay past `meta.blocks`, which test accounting counts free, blocks.rs:221–228);
           - after `test_swap_recycle` they are free;
           - no scratch file and no output cache file remain;
@@ -5537,10 +6099,13 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
         - at `-in-publish` and `-after-swap` (an interrupt during the swap): the merge is published
           (`segment_count`, `merges` = 1), then the statement errors with 57014, serviced after
           the non-abandonable interval;
-        - at `-planning` (I3), over a manifest near `INSERT_MANIFEST_BYTES` (`test_fragment_free`):
-          the walk's own stop ends the attempt `interrupted` before selection (no `phase=selected`
-          line), and its `max_check_gap_us` is within the ledgered bound. RED: the walk's ordinary
-          check is inert under `HOLD_INTERRUPTS`, so planning runs on to its next explicit check;
+        - at `-planning` (I3, RC-I15), over a manifest near `INSERT_MANIFEST_BYTES`
+          (`test_fragment_free`): the walk's own stop ends the attempt `interrupted` before
+          selection (no `phase=selected` line); a new statement of the session reads
+          `test_last_merge()`: `stopped_at` = 'walk', `walked_pages` < the manifest's pages
+          (`test_manifest`), and the `backend_merges` probes delta equals its `probes` (RC-I8);
+          its `max_check_gap_us` is within the ledgered bound. RED: the walk's ordinary check is
+          inert under `HOLD_INTERRUPTS`, so planning runs on to its next explicit check;
         - after every case, `test_holdoff_count()` in a new statement of the session is 0.
       - **The deferred case** (I2): session U holds a live claim (`test_claim_private` in an open
         transaction). s1, inside `BEGIN; SAVEPOINT a; <flushing INSERT>`, parks at `-finished` (all
@@ -5564,15 +6129,19 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       2. s1 parks at `-assembly`, the trace naming S1;
       3. s2's VACUUM publishes an exclusion on S1, then parks at `bitbm25-cleanup-before-merge`;
       4. a replacement row takes a deleted row's TID;
-      5. s1 wakes: its swap is refused (LOG line, `refused` = 1, manifest unchanged but for S1's
-         exclusion, released pages exact, no output cache file);
+      5. s1 wakes: its swap is refused (LOG line, `refused` = 1, released pages exact, no output
+         cache file). The generation is G0 (read at s1's park) + 1 after s2's exclusion swap and
+         G0 + 2 after s1's refused swap, which publishes; the segment identities are G0's with
+         S1's exclusion; with `trace_swaps` on, s1's swap line shows `kind=merge added=0
+         removed=0 refused=1` (RC-I5, RC-I19);
       6. `test_search` returns none of the deleted TIDs, and `verify` passes.
     - (f) **The inverse mutation** (I5, I15): both protections are bypassed on purpose. s2's VACUUM
       runs with `test_unlock_before_exclusion_swap = on`: it releases the structure lock at
       `bitbm25-bulkdelete-unlocked` (still holding the merge lock) and retakes it before its swap.
       s1, the inserter, runs with `bitbm25.test_skip_merge_lock` on, so VACUUM's merge lock doesn't stop
       it; it merges S1 away while s2 is parked, and the test waits until s1's swap is visible
-      (`measure_manifest_state` generation +1, S1 gone from `test_manifest`) before waking s2. s2's
+      (`measure_manifest_state` generation G1 + 2, G1 read before s1's statement, which publishes
+      its flush and then its merge; S1 gone from `test_manifest`; RC-I5) before waking s2. s2's
       `ReplaceExclusions` is refused atomically, and VACUUM fails with `exclusions-refused`. A
       normal VACUUM then excludes the rows from the merged output.
     - (g) **A held old snapshot** (I7):
@@ -5586,10 +6155,10 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
     - (i) **No room for the claim** (`claim_defers`; C17, M4): s1's flushing statement parks at
       `-assembly`, after its own flush. Only then session F runs `test_fill_in_flight(idx, 16)` in
       its own open transaction. s1 wakes: the claim's first hold finds no room, the outcome is
-      `deferred_planning`, nothing is claimed, the scratch directory is empty, and no ERROR. F rolls
-      back.
+      `deferred_planning`, nothing is claimed, `chain_ids_taken` is 0 and `test_next_chain_id` is
+      unchanged (RC-I1), the scratch directory is empty, and no ERROR. F rolls back.
     - (j) **Extending outside the hold** (C3; R14), on an output over 64 pages from an empty free
-      list: s1 parks at `bitbm25-claim-pre-extending`. A reader session's query and a second
+      list: s1 parks at `bitbm25-merge-claim-pre-extending`. A reader session's query and a second
       session's flush complete while s1 is parked (neither the metapage nor the extension lock is
       held), the flush's own claim taking blocks s1 extended. s1 wakes: its second hold records
       what is left and the claim repeats for the rest; the claim covers its exact length,
@@ -5634,21 +6203,27 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       its `holds` (the flushes' claims may take its blocks, so rounds repeat and its summed
       `hold_extended` may pass 64; I42), and `measure_claims()` shows `max_hold_extended` ≤ 64.
       Another session's flush completes while the merge is parked at
-      `bitbm25-claim-pre-extending` (no lock of the claim's held between calls).
+      `bitbm25-merge-claim-pre-extending` (no lock of the claim's held between calls).
     - (n) **The manifest grows before the claim** (C16): s1's flushing statement, its run
       admitted within 1 MiB of the budget (`maintenance_work_mem` set from `test_prepare_run`'s
       estimate + `FIXED_BYTES`), parks at `-before-claim-lock`. Session F runs
       `test_fragment_free(idx, N)`, with N computed from R14's K constants so that the estimate
       at the new encoded size exceeds the budget. s1 wakes: the claim's first hold refuses before
       `free_now` (its claim line shows `grown=`), the outcome is `deferred_planning`, nothing is
-      claimed (`test_in_flight`), scratch is empty, and the INSERT commits. Positive control: N =
-      0 merges. RED: nothing before `free_now` reads the manifest's size, so the claim decodes the
-      grown manifest past the budget and merges.
+      claimed (`test_in_flight`), scratch is empty, and the INSERT commits. Chain IDs (RC-I1):
+      N0 = `test_next_chain_id` at the park, N1 after F (F's own swaps take theirs), N2 after s1;
+      N2 = N1 and s1's `chain_ids_taken` = 0. It runs twice: the estimate over the budget, and
+      the encoded size over `bitbm25.test_manifest_cap` (set between the two sizes:
+      ManifestTooLarge). Positive control: N = 0 merges. RED: nothing before `free_now` reads the
+      manifest's size, so the claim decodes the grown manifest past the budget and merges; and
+      Task 9 takes the chain ID before the claim, so N2 = N1 + 1.
     - (o) **The manifest grows before the swap** (C16): the same, with s1 parked at
       `-before-lock`, its claims made. s1 wakes: under the structure lock the swap's admission
-      refuses (`phase=grown at=swap`), the outcome is `deferred_planning`, its claims are under
-      `RELEASED_OWNER` until a swap, no output cache file remains, and the manifest is unchanged
-      but for F's runs. Positive control: N = 0 merges. RED: no check precedes the swap's work.
+      refuses (`phase=grown at=swap`), the outcome is `deferred_planning`, `chain_ids_taken` is 1
+      (its claim passed admission), its claims are exactly under `RELEASED_OWNER` until a swap, no
+      output cache file remains, and s1 makes no swap of its own: the generation after s1 is the
+      one F left. Both kinds, as in (n). Positive control: N = 0 merges. RED: no check precedes
+      the swap's work.
     - (p) **Repeated cancellations** (I28), from an empty free list: three sessions in turn run
       `test_write_claimed(idx, 200 × CAPACITY)`, each cancelled at
       `bitbm25-claim-pre-extending` after its first extension call; then a fourth completes it.
@@ -5657,14 +6232,25 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       `meta.blocks`, so the fourth extended its whole 200: 392 blocks, 192 left over.
     - (q) **`stop_reasons_typed`** (I32): one attempt ending at each kind of stop, each adding
       exactly one to one outcome, and `attempts` equal to the sum of the outcomes after each:
-      - a cancel while parked at `bitbm25-claim-pre-extending` → `interrupted`;
+      - a cancel while parked at `bitbm25-merge-claim-pre-extending` → `interrupted`;
       - (i)'s full metapage and (n)'s grown manifest → `deferred_planning`;
       - a cancel while polling for publication (t/049 (d)'s schedule) → `interrupted`, not
         `publish_busy`;
-      - t/049 (e)'s give-up → `publish_busy`.
+      - t/049 (i)'s give-up → `publish_busy`.
 
       RED: revision 9's `abandon` returned None for both reasons (manifest.rs:447–448), so the
       cancel during publication counted `publish_busy`.
+    - (r) **Errors at each boundary, after the transaction** (RC-I17; the in-transaction half is
+      the pg test `errors_at_each_boundary`): for `test_error_at` = `after-claim` (one-hold and
+      two-hold), `finish`, `installed` and `before-meta`, in `BEGIN; SELECT
+      pg_current_xact_id(); DO $$ .. EXCEPTION .. $$; COMMIT`: `test_in_flight` read from a
+      second session after COMMIT lists the claims under the ended transaction's owner; VACUUM's
+      `ReclaimInFlight` then frees exactly those pages (`test_free_pages`), and no output cache
+      file exists. For `between-holds` the first hold's pages are the ones freed.
+    - (s) **The manifest claim's holds** (C13, I30; moved from `claim_hold_bounded`, RC-I17): a
+      manifest grown past 64 pages (retired and free runs held by a REPEATABLE READ snapshot, as
+      (k)) is swapped with `trace_swaps` on: its `bitbm25 manifest claim:` line shows `holds=2`,
+      `free_scans=1` and `max_hold_extended` ≤ 64.
   - `t/052_segment_accounting.pl` (R18; C5, C6, I1, M5; I20; measure trace):
     - eight concurrent inserters, a `partition_by = 'grp'` index of 8 ranges,
       `max_merged_segment_size = 1024` (KiB, 1 MiB; M22);
@@ -5724,16 +6310,32 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       `measure_claims()` shows `max_hold_extended` ≤ 64 and `hold_repaired` = 0 (R14);
     - **attempt memory** (C15, C17; R14's validation), each attempt read through its own attempt
       scope (`test_last_merge().heap_peak`), not the statement's `measure_heap_scope`:
-      - the AM's maximizing cases of R14's table, each its class's witness (its class term ≥ half
-        its estimate, from the `terms=` line):
-        - `manifest_runs_max`, `manifest_entries_max`: a manifest near `INSERT_MANIFEST_BYTES` of
-          one-page free runs only (`test_fragment_free`), then of segment entries only;
-        - `metadata_max`: inputs with 1,000 fields with 4 KiB analyzer texts and 2,000 columns,
-          `max_merged_segment_size` raised to 8192 (KiB, 8 MiB; M22) so the output's header
-          fits (its header alone passes 64 KiB, seg.rs:1384–1387, 1417–1419; C17);
-        - `claim_runs_max`: 500 one-page free runs and an in-flight list near full;
-        - `swap_max`: retired one-page runs held by a REPEATABLE READ snapshot over 50
-          merge-and-VACUUM cycles, the manifest near `INSERT_MANIFEST_BYTES`;
+      - the AM's maximizing cases of R14's table, each validated per site (R14, RC-I9): after
+        the attempt, `test_last_merge_sites()` shows, for the case's class, peak ≤ charge, and
+        every other class's peak ≤ its charge; the negative control reruns the case with
+        `bitbm25.test_halve_am_term` = that class and requires peak > charge, so the case
+        reaches its site. The per-class charge comes from the attempt's own `Admission`, never
+        from a second prepare:
+        - `manifest_runs_max` (A1, A2, A4, A6 over runs): a manifest whose encoded bytes are at
+          least 90% one-page free runs (`test_fragment_free`), with two eligible small segments
+          seeded first so there is a candidate (RC-I10). `maintenance_work_mem` is set from the
+          K constants: (48 × E + metadata + 12 × (pages(cap) + pages(E)) + `FIXED_BYTES`) plus
+          the engine's estimate, read from `test_prepare_run`, rounded up to the kB, so the run
+          is admitted with under 1 MiB to spare (E ≈ 2 MiB, keeping the need near 100 MiB, not
+          the 192 MiB a 4 MiB manifest would need);
+        - `manifest_entries_max`: the same with segment entries only;
+        - `metadata_max` (A3; RC-I10): Task 9's wide fixture (`wide_index`, merge_tests.rs: the
+          190-word stoplist, `test_widen_paths(idx, 1000)`, each numeric path a field and three
+          columns), with `max_mutable_segment_size` = 67108864 and `max_merged_segment_size` =
+          262144 (KiB), so `insert_cap` (min(4 × flush_bytes, max_merged × 1024)) is 256 MiB
+          and admits the wide output. Asserted first: the inputs' bytes, the output's
+          `output_bytes` ≤ the cap, and the output header's metadata over 64 KiB
+          (`Segment::metadata_bytes`);
+        - `claim_runs_max` (A4, A5): 500 one-page free runs and an in-flight list near full,
+          beside two eligible segments, the budget sized as for `manifest_runs_max`;
+        - `swap_max` (A6): retired one-page runs held by a REPEATABLE READ snapshot over 50
+          merge-and-VACUUM cycles, the manifest at least 90% retired runs and its encoded size
+          set so the need stays near 100 MiB;
       - every attempt's peak ≤ the estimate it was admitted on + `FIXED_BYTES`, and every attempt
         ends in a counted outcome;
       - a second run over `metadata_max`'s inputs with `maintenance_work_mem` between two runs'
@@ -5741,8 +6343,22 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
         others merge;
       - consecutive statements in one backend: one merged, one cancelled at `-copy`, one errored
         (`test_error_at = 'finish'` in a `DO` block with `EXCEPTION`). Each has its own scope, and
-        after each the backend's live bytes return to their level before it plus the metadata of
-        the `SEGMENTS` slots it created (`measure_mappings`);
+        after each the backend's live bytes return to their level before it plus the slots'
+        `metadata_bytes` delta (`measure_mappings`) plus at most 16 KiB of planner state
+        (`Rejections`, slot tables and their capacities; RC-I11, as Task 9's retained-metadata
+        test allows);
+      - **planner state stops growing** (`planner_state_stops_growing`, RC-I11): 50 attempts in
+        one backend over a fixed index, each with a rejected run remembered; live bytes after
+        attempt 50 ≤ live bytes after attempt 10 + 16 KiB. RED: an attempt scope that never
+        receives `pruned` credits nothing and the persistent state is unbounded in the record;
+      - **the server-wide scratch meter** (RC-I7; RED: no producer at Task 9's head): sessions s1
+        and s2 each park an inserter merge at `-copy` on two indexes; a third session reads
+        `measure_scratch_server(false)`: live = base + L1 + L2 within one page each, L read from
+        each session's `test_last_merge().output_bytes` after wake, since the copy reads the
+        assembled file whole. `measure_scratch_server(true)` while both are parked keeps peak ≥
+        live and sets peak := live. After s1 merges and s2 errors at `finish`, live returns to
+        base. A process that writes scratch before attaching raises `scratch-meter-incomplete`
+        on the next read (a test-build hook skips the attach);
       - an attempt in a backend holding obsolete slots (segments merged away, mapped by earlier
         queries there) reports the same peak, within 1%, as the same attempt in a fresh backend.
 
@@ -5768,29 +6384,36 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
 
     Then the same with `pg_cancel_backend` during the wait: abandoned, with released pages as in
     (a), and the outcome `interrupted`, `publish_busy` unchanged (I32).
-  - `t/049` (e): **publication gives up** (I3; R4), at the default bound. s1 parks at
+  - `t/049` (i): **publication gives up** (I3; R4; RC-M3: t/049 already uses (e) for its backoff
+    test), at the default bound. s1 parks at
     `-before-lock`; `measure_hold_structure_lock` takes the structure lock and blocks on the
     driver's advisory lock; s1 wakes and polls. Within 135 ms plus scheduling (asserted < 2 s), s1's
     statement completes without error: `publish_busy` = 1, its `measure_waits().polls` delta is
-    exactly 16 (M7), `RELEASED_OWNER` holds exactly its claims, no output cache file, the
-    manifest unchanged, and `test_holdoff_count()` 0. RED for the count: `polls > 16` polls 17
-    times. A VACUUM
+    exactly 16 (M7), `RELEASED_OWNER` holds exactly its claims, no output cache file, no swap
+    (the generation is `planned_generation`; RC-I5), and `test_holdoff_count()` 0. RED for the
+    count: `polls > 16` polls 17 times. A VACUUM
     started in a third session while s1 polled, with dead rows committed so it enters
     `ambulkdelete`, queued on the merge lock (`pg_locks` page −1),
     then gets it as soon as s1 gives up, while the holder still holds the structure lock. The
     driver then releases the holder. RED: s1 polls until the holder lets go, holding the merge
     lock all the while.
+  - `t/049` (j): **a fresh backend's first wait is named** (RC-M1; Task 8 fix round 1's Minor 9):
+    a new connection whose first statement flushes and merges, with s1's publication held at
+    the structure lock as in (d). The parked backend's `pg_stat_activity` shows
+    `wait_event_type` = 'Extension' and `wait_event` = 'Bitbm25StructureLock', never the bare
+    'Extension'. RED: registering the events after `HOLD_INTERRUPTS` (`can_catch` is false under
+    holdoff, cache.rs:93) leaves the first wait unnamed.
   - `t/010_crash.pl` (§7; I7):
-    - Points `bitbm25-claim-pre-extending`, `-after-claim`, `-in-publish` and `-after-swap`, each
-      durable and at once, under `stop('immediate')` and separately with the backend killed
-      (`kill 'KILL'`).
+    - Points `bitbm25-merge-claim-pre-extending` (RC-I17), `-after-claim`, `-in-publish` and
+      `-after-swap`, each durable and at once, under `stop('immediate')` and separately with the
+      backend killed (`kill 'KILL'`).
     - **Capture before publication**, at a separate first barrier (`-assembly` for the claim
       points, else `-before-lock`): the inputs from the trace's `phase=selected` line and their
       pages from `test_manifest`, and the free runs and in-flight records from `test_free_pages`
       and `test_in_flight`. Then the session is woken to the crash point.
     - **Actual WAL ends** (I7), from `update_meta_lsn`, each from its own trace line, logged after
       its record and before the next barrier (I15): each hold's `lsn=` (its "bitbm25 claim:" line,
-      logged before `bitbm25-claim-pre-extending`), the claim's `claim_lsn=` (`phase=claim`, the
+      logged before `bitbm25-merge-claim-pre-extending`), the claim's `claim_lsn=` (`phase=claim`, the
       last hold's, logged before `-after-claim`, which runs outside `try_claim`),
       `test_claim_private`'s `lsn=` (its "bitbm25 claim:" line), the manifest
       claim's `lsn=` (the "manifest claim" line, written before the manifest chain, so present at
@@ -5821,7 +6444,7 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
         VACUUM. (W0's flush claims exactly through `write_exact`, chain.rs:221–229, so
         a flush has no partly unused claim to crash after.)
       - a merge claim taken from free runs (the captured free list shrinks by exactly the claim);
-      - a crash at `bitbm25-claim-pre-extending`: the first hold's pages in flight if its `lsn` ≤ F
+      - a crash at `bitbm25-merge-claim-pre-extending`: the first hold's pages in flight if its `lsn` ≤ F
         (else present in flight or absent), and the blocks extended past `meta.blocks`
         unreferenced and counted free (R14);
       - `-in-publish` (the new manifest's chain written and its claim recorded, the metapage not
@@ -5884,8 +6507,9 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       `measure_claims()` shows `hold_repaired` = 0, `max_hold_extended` ≤ 64 and
       `max_repair_step` ≤ 64, and a reader's query completes while the repairing session is
       parked. The file reaches `meta.blocks` before the first hold that records: in (1) its
-      length is read at `bitbm25-claim-repaired`, which every claim passes after its repair and
-      before its first hold (I29); in (2) at the append's own point `bitbm25-append-repaired`,
+      length is read at `bitbm25-claim-repaired`, which every claim but the inserter merge's
+      passes after its repair and before its first hold (I29; the merge's is
+      `bitbm25-merge-claim-repaired`, RC-I17); in (2) at the append's own point `bitbm25-append-repaired`,
       after the append released its hold and repaired and before `pending::link` locks the
       metapage again (I42), and the merge's claim then finds nothing to repair. RED: the first
       allocation's `ensure_blocks` repairs the whole gap inside its hold (`hold_repaired` = 300);
@@ -5900,24 +6524,40 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
     compared only when `test_twin_rows(.., scores => true)` reports the statistics equal, and
     `verify` passes.
   - `t/057_verified_maintenance.pl`, the cases moved from Task 9 (P9):
-    - (b) **S1 kept live across two attempts** (C13): the first inserter merge over S1 is
-      cancelled at `bitbm25-insert-merge-finished` (so S1 stays in the manifest); the second
-      attempt's `open_verified` re-verifies S1's new mapping (token differs) and merges it.
+    - (b) **S1 kept live across two attempts** (C13, RC-I18): the first inserter merge over S1
+      is cancelled at `bitbm25-insert-merge-finished` (so S1 stays in the manifest). A cancel
+      keeps the verified slot, so the test evicts it, as `verified_open_reverifies_new_mappings`
+      does (merge_tests.rs:671–686): `test_mapping_state(S1)` = ('verified', t1);
+      `test_forget_slots(idx)`; a query maps S1 again, and `test_mapping_state(S1)` =
+      ('unverified', t2) with t2 ≠ t1. The second attempt's `checksummed` contains S1 and its
+      `inputs` contain S1, and it merges. Control without `test_forget_slots`: the second
+      attempt's `checksummed` lacks S1 (the verified slot serves it).
     - (d) **inverse exclusion race** (I15): VACUUM sets `test_unlock_before_exclusion_swap` and
       parks at `bitbm25-bulkdelete-unlocked`, having released the structure lock while still
       holding the merge lock. A second session with `test_skip_merge_lock = on` (bypassing the
       merge lock) runs a flush-and-merge that removes the segment VACUUM read; the test waits until
-      that session's swap is visible (`segment_count` and `measure_manifest_state` generation +1).
+      that session's swap is visible (`segment_count`, and `measure_manifest_state` generation
+      G1 + 2 from G1 read before the statement: its flush and its merge; RC-I5).
       VACUUM wakes, retakes the structure lock, and its `ReplaceExclusions` raises
       `exclusions-refused`; nothing changes.
     - (e) **retained mappings** (C18): one pooled writer-only session, 200 cycles of insert,
-      flushing merge and VACUUM in a second session. After each VACUUM, `measure_mappings(idx)` in
-      the writer shows slots ≤ live segments + 8 and `unlinked` = 0 after its next attempt; a reader
-      session holding a cursor over a part keeps its own mapping until it closes.
+      flushing merge and VACUUM in a second session. After each of the writer's attempts,
+      `measure_mappings(idx)` in the writer shows slots ≤ the index's live segments + live
+      exclusions (`test_manifest`) and `unlinked` = 0: pruning leaves no obsolete slot of this
+      index (RC-I18). The eight-index limit is a different bound, on how many indexes keep
+      planner slots, and stays Task 9's `planner_slots_follow_eviction`. A reader session holding
+      a cursor over a part keeps its own mapping until it closes.
+    - (f) **a refused VACUUM merge** (Task 9's case, tightened; RC-I18): Task 9's competing merge
+      wrote no cache file, so (f) asserted none new. Task 10's winner installs one. (f) now
+      asserts exactly one new cache file, whose chain id is the surviving segment's
+      (`test_manifest`), and no file for the refused VACUUM output's chain id (from VACUUM's
+      refused-swap LOG line).
   - `t/050` (a) gains the catalog step: `ALTER EXTENSION pg_bitbm25 UPDATE`, `extversion` 0.1.1,
-    `\df` shows the contract's signatures, and both functions answer.
+    `\df` shows the contract's signatures, and both functions answer. Its skip count, six at
+    Task 9's head (t/050:39–54) when the prior installation is absent, rises by the new
+    assertions (RC-M3).
   - open-search-bench, RED (`uv run --quiet pytest tests/test_writes.py tests/test_writepath.py
-    tests/test_summary.py`):
+    tests/test_summary.py tests/test_writepath_commands.py`; RC-M2):
     - `accounting_negative_controls` (C5; R18): each must be judged incomplete or invalid: an
       empty trace with the generation 10 → 11 and segments 2 → 3; an empty trace with no census;
       a sample whose generation has no replayed count; a missing anchor line; one op id on two
@@ -5978,17 +6618,36 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       `COMMANDS` and `HANDLERS` and in writepath.sh's `COMMANDS` and usage lines, and `--smoke`
       dispatches each against `FakeConn` (tests/test_writepath_commands.py). RED: both absent at
       5ba592c (writepath.py:41–42, 996–1002; writepath.sh:5–6, 20).
-    - `extending_readers_overlap` (I36, I44), against `FakeConn` with synthetic windows:
-      - valid: each case has at least 100 reader queries overlapping windows of the intended
-        kind, `merge` on head's merge-on side and `flush` on W0m and the control;
+    - `extending_readers_overlap` (I36, I44, RC-I20), against `FakeConn` with synthetic windows:
+      - valid: each case has at least 100 reader queries overlapping `extend`, `hold` or `swap`
+        windows of the intended kind, `merge` on head's merge-on side and `flush` on W0m and
+        the control, and the fragmented case at least 100 over `hold` windows;
       - invalid: a head merge-on case whose readers overlap only `append` and `flush` windows; a
         control or W0m case whose readers overlap only `append` windows, unrelated growth;
         windows whose blocks fall short of the file's growth (an unattributed extension); a
-        pressure case without client-backend evictions and writes in `pg_stat_io`; head's
-        `merge` windows' blocks differing from its `extended_blocks` delta.
+        fragmented case whose readers overlap only `extend` windows; a pressure case without
+        client-backend evictions and writes in `pg_stat_io`; head's `merge` windows' blocks
+        differing from its `extended_blocks` delta; a record of four-column windows (no site).
 
       RED: revision 10's 10 ms `pg_relation_size` intervals counted a reader beside an append's
-      new page as overlapping a merge.
+      new page as overlapping a merge, and revision 11 counted extension calls only, so a reader
+      stalled behind a hold's `free_now` was never attributed.
+    - `reader_release_rows` (RC-I21): a `reader_release` record yields the six release twins
+      with no overlap filter; a tuple whose measure row passes and whose release twin fails, or
+      the reverse, is not eligible; a release twin with a measure digest is rejected.
+    - `observer_round_trips_matched` (RC-I21; Task 5's Minor g): `observe_txn` against a
+      `FakeConn` that counts `execute` calls makes exactly one round trip per transaction on both
+      binaries, whatever the observer set, and returns every observer's columns. RED:
+      writes.py:594–604 runs one SELECT per observer, and W0m's set differs from head's, so the
+      two sides paid different costs inside the timed loop.
+    - `pressure_case_verified` (RC-I21): the pressure record carries `SHOW shared_buffers` read
+      on its server; '16MB' is accepted and any other value (the gate's 1GB) rejects the record.
+      `writepath.sh` starts the pressure case's server with its own `shared_buffers`. RED:
+      writepath.sh:69–88 sets 1GB for every case.
+    - `accounting_refused_merge_replay` (RC-I19): a trace whose merge swap line has
+      `kind=merge added=0 removed=0 refused=1` replays to the next generation with the segment
+      count unchanged; a line without `refused=` parses as 0 (Task 3's format, extended only);
+      a swap line with an unknown kind is rejected.
     - `waits_publication_case` (I8, I16): the `waits` command runs the publication case on both
       binaries; W0's record names its waited operation (`flush`), head's `publication`. Head's
       schedule sets the gate, confirms the park, then starts the holder, releases the gate, and
@@ -6006,7 +6665,8 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       `measure_manifest_state` has six columns on both (generation, segments, incarnation, head,
       tail, free_runs): `capture` still reads its four (writes.py:1086–1094), the fragmented
       case reads `free_runs`, and revision 10's three-column signature is rejected.
-      `measure_extension_windows` has the same four columns on both. Task 11 Step 2's smoke
+      `measure_extension_windows` has the same five columns on both (kind, site, blocks,
+      start_us, end_us; RC-I20), and a four-column result is rejected. Task 11 Step 2's smoke
       compares `pg_get_function_result` of these four functions on the installed W0m and head-m,
       requires them equal, and reads every column. RED: e6cdeb8 reads W0m's four `measure_waits`
       columns, and revision 10's contract dropped incarnation, head and tail.
@@ -6017,7 +6677,8 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       `Member` has `run_id` and `CEILING_RUNS` declares the ceiling's workloads (C23);
       `tuples.OUTCOMES` and `writes.OUTCOMES` include `publish_busy`; `writes.MERGE_COLUMNS`
       equals the contract's `backend_merges` columns (`publish_busy` and `extended_blocks`
-      included); the `publish_busy` latency row is on measure builds and the other outcome rows
+      included, `scratch_peak_bytes` gone, RC-I8); the six `reader_release_*` twins on release
+      builds (RC-I21); the `publish_busy` latency row is on measure builds and the other outcome rows
       on release, with `outcomes_deterministic` registered; `CONTROL_ROWS` gains exactly the two
       merge-off reader rows; `OBSERVERS["head-m@T11"]` has `measure_scratch_server`,
       `measure_extension_windows`, `measure_anchor`, `measure_publication_gate` and
@@ -6045,16 +6706,42 @@ claim is followed by its `phase=claim` line and then `-after-claim`, outside the
       binaries, and `scratch_server_wide=false` is gone.
 - [ ] **Step 2: Run** → fails.
 - [ ] **Step 3: Implement.** Check whether `cargo pgrx install` copies `sql/` upgrade scripts, and
-  ledger it (R22). Ledger R7's guard audit against the code, `Held` included. Ledger R14's AM
-  classes (A1–A7) against the code, as Task 9 did the engine's: derive K_READ, K_PLAN, K_CLAIM
-  and K_SWAP from `size_of` and the encoding's least sizes (manifest.rs:166–169), and itemize
-  `FIXED_BYTES` for `fixed_bytes_itemized`: GenericXLog's palloc'd state (generic_xlog.c:47,
-  64–69), `Draft`'s writer and pages, the copy buffer, `ExtendBufferedRelBy`'s buffer slots,
-  `Held`, `Attempt` and the closures, the metapage copies, allocator overhead, and
+  ledger it (R22). Ledger R7's guard audit against the code, `HeldInterrupts` included, and R7's
+  work-bound table row by row (RC-I15). Ledger R14's AM classes (A1–A7) against the code, as
+  Task 9 did the engine's: derive K_READ, K_PLAN, K_CLAIM and K_SWAP from `size_of` and the
+  encoding's least sizes (manifest.rs:166–169), and itemize `FIXED_BYTES` for
+  `fixed_bytes_itemized`: GenericXLog's palloc'd state (generic_xlog.c:47, 64–69), `Draft`'s
+  writer and pages, the copy buffer, `ExtendBufferedRelBy`'s buffer slots, `HeldInterrupts`,
+  `Attempt` and the closures, the metapage copies, allocator overhead, and
   `bitbm25::MERGE_FIXED`.
+  - The engine step (RC-I6), first, on both branches where it applies: `assemble`
+    (src/prepared.rs:1093) makes its root directory's count with both limits,
+    `Held::limited(limit, out_limit)`, and passes that same count to `to_file_held` (line 1249)
+    in place of a fresh one, so the output's bytes are released when the root drops.
+    `set_scratch_observer` (src/seg.rs's meter, exported from src/lib.rs) is called beside
+    LIVE and PEAK (RC-I7).
+  - The bridge and its charge go in one change (RC-I2): `merge_run` streams the copy before
+    `BRIDGE_OUTPUT` and `bridge()` are deleted, never one without the other, and
+    `streaming_admits_without_bridge` turns green in that change.
 - [ ] **Step 4: Run** every pg suite on 18 and 17, `CHECK18` and `CHECK17` (whole suites;
-  `CHECK17` with `BITBM25_PREV_INSTALL` unset, M6), `every_function_has_page`, and the osb tests
-  above → pass.
+  `CHECK17` with `BITBM25_PREV_INSTALL` unset, M6), `every_function_has_page`, the engine's
+  `cargo test` (the two new binaries included), and the osb tests above → pass.
+  - **The per-task release timing check** (RC-I21; the owner's per-task checks, ledger). On
+    release builds, BASE = this task's base commit (Task 9 plus the bulk-delete fix) against
+    HEAD, merge off unless said, interleaved runs on one server setup, each statement's median
+    and p99 over at least 5 repetitions:
+    - a flushing INSERT, a single-row INSERT, a pending-list flush, a top-10 search, VACUUM's
+      cleanup, a bulk delete;
+    - merge on: the `no_run` attempt's overhead per flushing statement, as information.
+
+    Each is judged against a BASE-vs-BASE null run of the same shape: HEAD passes a statement
+    if its difference from BASE is within the null run's spread. A statement that fails stops
+    the task until it is fixed or the owner approves the cost (R17). Ledger the table.
+  - **Reader stalls and publication** (RC-I20): on the same release builds, the
+    `reader_release` schedule (empty, fragmented, pressure) and the waits command's publication
+    case are run once at BASE and HEAD, and the reader p999 and max and `publish_wait_ms` are
+    ledgered beside the timing table. They are judged by Task 11's rows; here they show the
+    in-hold and in-swap changes cost nothing before the gate runs.
 - [ ] **Step 5: Commit** `pg: merge_on_insert: one capped merge per IndexInfo, target-aware selection, owned claims, counted`.
 
 ### Task 11: Design 2's gate: screen, judge, choose, flip, confirm, release boundary, README
@@ -6609,3 +7296,40 @@ Round 4's findings, as round 5 judged them, and where each is now answered:
 | I31 | partly closed | I39, in Task 9's implementation |
 | I34 | partly closed | I41, in Task 9's implementation |
 | I36 | partly closed | I43, I44 |
+
+## Codex re-check of Task 10 (revision 12), where each is fixed
+
+Source: `/Volumes/ExternalData/esd-logs/t10-plan-recheck.md`, checked against `piece-wp` 764e0f6.
+Every finding was confirmed in the code; none is rejected.
+
+| Finding | Status | Fixed in |
+|---|---|---|
+| RC-C1 the interrupt guard's name collides with the planner's `Held` | accepted | `HeldInterrupts` in the merge.rs and alloc.rs contracts, R7's checks and guard audit, A7, Task 10 steps 4 and 8, Step 3, Review Focus 4 |
+| RC-C2 the merge.rs contract predates the built Task 9 | accepted | merge.rs contract replaced by the built interfaces with Task 10's additions (`PlanStats`, `pruned`, `am_terms`, states with `rel` and `outcome`, `Attempt` with `outstanding`, production `merge_run`, test adapter `merge_run_taken`, nine outcomes); "The built Task 9 this task starts from"; publication's own poll count |
+| RC-C3 new tests collide with built names | accepted | `insert_below_planning_floor`, `insert_left_over_budget`, `insert_*_limit_reached`; Task 9's `budget_underflow`, `deferred_planning_bounded` and `rejections_remember_every_over_budget` stay Task 9's; merge_tests.rs in Files |
+| RC-I1 the chain ID is taken before admission | accepted | alloc.rs contract (`Claimed.chain_id`, first admitted hold); `begin_writing`; step 6; t/051 (i), (n), (o) with `test_next_chain_id`; `merge_run_refused_cleans` |
+| RC-I2 the bridge outlives the buffer it charged | accepted | `Admission` contract; Step 3's one change; `streaming_admits_without_bridge`; `wide_output_left`; Task 9's tests that summed the cap |
+| RC-I3 cache interfaces are not the built ones | accepted | cache.rs and view.rs contracts; `stamp_matches`; R19's grouping; `stamp_mismatch_defers` |
+| RC-I4 above-cap entries are examined | accepted | R19's grouping; merge.rs contract note on `Examiner::groups`; `barrier_control` |
+| RC-I5 a refused or cancelled publication's generation | accepted | manifest.rs contract; R8's refusal; `Finished::publish`'s three endings; `cancel_after_install`, `errors_at_each_boundary`, t/051 (e), (f), t/057 (d), t/049 (i) |
+| RC-I6 the prepared output leaks its scratch count | accepted | Step 3's engine step; `tests/prepared_scratch_meter.rs` |
+| RC-I7 the server-wide meter has no accounting test | accepted | `set_scratch_observer`, `scratch_server_attach` and MISSED in the measure.rs contract; t/052's server meter case; `tests/scratch_observer.rs` on both branches |
+| RC-I8 counters have no producer on some exits | accepted | `PlanStats`; `Attempt.outstanding` via `recorded`; `scratch_peak_bytes` dropped from `Counters`, `backend_merges` and `MERGE_COLUMNS`; `plan_stats_survive_every_exit`, `attempt_errors_by_phase` |
+| RC-I9 the AM witnesses can't meet the criterion | accepted | R14's witness definition; `am_terms`; `test_last_merge_sites` and `test_halve_am_term`; t/052's per-site cases; `phase=selected` from the attempt's own objects |
+| RC-I10 the wide and fragmented fixtures are invalid | accepted | t/052's `metadata_max` (Task 9's `wide_index`, both cap controls), the manifest fixtures seeded with candidates and sized from the K constants |
+| RC-I11 the retained-memory check credits the wrong objects | accepted | measure.rs contract (`pruned` keeps the earlier peak); `plan`'s `pruned` callback; t/052's allowance and `planner_state_stops_growing` |
+| RC-I12 `measure_mappings` has five columns on head | accepted | measure.rs contract; W0m ports two columns; `observer_signatures` |
+| RC-I13 the budget tests don't reach their boundary | accepted | `insert_below_planning_floor`, `insert_left_over_budget`, t/051 (k) |
+| RC-I14 continuation fixtures reach no named limit | accepted | `planning_reaches_fifth`, `missing_files_progress` counts, `insert_map_limit_reached`, `insert_examined_limit_reached`; `limit`, `probed`, `prepared` in `test_last_merge` |
+| RC-I15 unpolled work in the held region | accepted | R7's work-bound table; stop before the first hold; `stopped_at`, `walked_pages`; t/051 (a) `-planning` |
+| RC-I16 no cancellation point after finish; untyped failures | accepted | `-finished` and its check; `test_cancel_after_bytes = -2`; `AssembleFailure::Interrupted`, `CopyFailure`; `cancel_after_finish`, `batch_bound_is_errored` |
+| RC-I17 pg tests check what they can't see | accepted | Test boundaries; `test_last_merge`'s columns; t/051 (r), (s); merge-named claim points; parks confirmed by `wait_event` |
+| RC-I18 t/057 rejects the winner's cache file | accepted | t/057 (b) with `test_forget_slots`, (e)'s per-index bound, (f) tightened |
+| RC-I19 the trace lacks the swap's result | accepted | swap line's `refused=` and kinds; `Traced` from `Swapped`; `Who::Inserter` for the attempt; `accounting_refused_merge_replay` |
+| RC-I20 readers miss work under the metapage lock | accepted, one part refined | `read_manifest_free`, one sweep per swap, sorted inputs; `measure_extension_windows`' site; reader overlap at holds and swaps; `free_now_one_sweep`, `merge_swap_inputs_sorted`; Step 4's release measurement. The combined fragmented-and-in-flight timed case is replaced by the structural test (revision 12 note) |
+| RC-I21 two performance obligations sit outside the gate | accepted | Build kinds' release twins; `reader_release_*` rows; one-round-trip observers; the verified 16 MB pressure server; Step 4's per-task release timing check |
+| RC-M1 the README carry and registration order | accepted | README "own locks" item gains the merge lock; t/049 (j) |
+| RC-M2 file inventory and anchors | accepted | Files sections; `test_manifest_cap` and `test_pause_chain` inventoried; anchors (options.rs:404, pending.rs:588); worktree locations; bulk delete's order |
+| RC-M3 upgrade and TAP corrections | accepted | the upgrade script as a new file, `Cargo.lock`, t/050's skip count, t/049 (i) and (j), 0.1.1 provisional |
+| Carried: swap-time release test | accepted | `merge_run_refused_cleans` asserts `RELEASED_OWNER`, exact pages and reclamation |
+| Carried: bulk-delete regression | not Task 10's | Open for the owner, item 6: a separate fix on `piece-wp` lands before Task 10; Step 4's BASE includes it |
