@@ -325,6 +325,99 @@ mod tests {
         assert_eq!(got, ["\x1b[1ma \x1b[22m\nb", "a\n\x1b[1m b\x1b[22m", "\x1b[1ma \x1b[22m\nb"]);
     }
 
+    /// Finding 7 (fixes-fr2): the wrap counted a broken run as gone, but the break keeps the
+    /// whitespace a mark holds (I3), so `a   b c` at width 3 with ` b` marked put ` b c`, four
+    /// characters, on one line, and a mark's whitespace after a word could push that line past
+    /// the width. No line is wider than the width unless it is one word a break can't split (no
+    /// whitespace outside a mark), and the marks are the unwrapped render's, whole: marks holding
+    /// whitespace before a word, after one, and both (n-grams), at widths 1 to 8.
+    #[pg_test]
+    fn highlight_ansi_lines_fit_beside_marks_holding_whitespace() {
+        let ansi = |doc: &str, width: i32, args: &str| -> String { Spi::get_one_with_args(&format!("SELECT bitbm25.highlight_ansi($1, $2, {args})"), &[doc.into(), width.into()]).unwrap().unwrap() };
+        let mut wrong = Vec::new();
+        // Codex's case, and the mark's whitespace after a word
+        for (doc, width, args, want) in [
+            ("a   b c", 3, "query => 'MATCHES .*b', tokenizer => 'regex', regex_pattern => ' ?[a-z]'", "a\n\x1b[1m b\x1b[22m\nc"),
+            ("aa b   c", 4, "query => 'MATCHES b.*', tokenizer => 'regex', regex_pattern => '[a-z]+ ?'", "aa\n\x1b[1mb \x1b[22m\nc"),
+        ] {
+            let got = ansi(doc, width, args);
+            if got != want {
+                wrong.push(format!("{doc:?} at width {width}: got {got:?}, want {want:?}"));
+            }
+        }
+        // each line of a render as (character, marked), and its marks' texts
+        let read = |out: &str| {
+            let (mut lines, mut marks, mut on) = (vec![Vec::new()], Vec::<String>::new(), false);
+            let mut rest = out;
+            while !rest.is_empty() {
+                if let Some(r) = rest.strip_prefix("\x1b[1m") {
+                    (on, rest) = (true, r);
+                    marks.push(String::new());
+                } else if let Some(r) = rest.strip_prefix("\x1b[22m") {
+                    (on, rest) = (false, r);
+                } else {
+                    let c = rest.chars().next().unwrap();
+                    rest = &rest[c.len_utf8()..];
+                    if on {
+                        marks.last_mut().unwrap().push(c);
+                    }
+                    if c == '\n' {
+                        lines.push(Vec::new());
+                    } else {
+                        lines.last_mut().unwrap().push((c, on));
+                    }
+                }
+            }
+            (lines, marks)
+        };
+        // words of a, b and c, one to three spaces apart
+        let mut s = 0x2545F4914F6CDD1Du64;
+        let mut next = |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % n) as usize
+        };
+        let mut docs = Vec::new();
+        for _ in 0..40 {
+            let mut doc = String::new();
+            for k in 0..3 + next(5) {
+                if k > 0 {
+                    doc.push_str(&" ".repeat(1 + next(3)));
+                }
+                for _ in 0..1 + next(3) {
+                    doc.push((b'a' + next(3) as u8) as char);
+                }
+            }
+            docs.push(doc);
+        }
+        let marks_a = "query => 'MATCHES .*a.*', tokenizer =>";
+        let analyzers = [
+            ("before", format!("{marks_a} 'regex', regex_pattern => ' ?[a-z]+'")),
+            ("after", format!("{marks_a} 'regex', regex_pattern => '[a-z]+ ?'")),
+            ("n-gram", format!("{marks_a} 'ngram', ngram_min => 2, ngram_max => 2")),
+        ];
+        let mut held = 0;
+        for doc in &docs {
+            for (name, args) in &analyzers {
+                let (_, whole) = read(&ansi(doc, 0, args));
+                held += whole.iter().filter(|m| m.contains(' ')).count();
+                for width in 1..=8 {
+                    let out = ansi(doc, width, args);
+                    let (lines, marks) = read(&out);
+                    for l in lines.iter().filter(|l| l.len() > width as usize && l.iter().any(|&(c, on)| c == ' ' && !on)) {
+                        wrong.push(format!("{name}, width {width}, {doc:?}: a line of {} in {out:?}", l.len()));
+                    }
+                    if marks != whole {
+                        wrong.push(format!("{name}, width {width}, {doc:?}: marks {marks:?}, unwrapped {whole:?}"));
+                    }
+                }
+            }
+        }
+        assert!(held > 100, "{held} marks holding whitespace: a weak test");
+        assert!(wrong.is_empty(), "{} wrong ({} renders, {held} marks holding whitespace):\n{}", wrong.len(), 2 + docs.len() * analyzers.len() * 8, wrong.join("\n"));
+    }
+
     /// F6: a highlight whose reservation fails raises ERROR 53200 naming the highlight and its
     /// bytes, never an abort, and the session goes on: the statement succeeds once the engine's
     /// hook (`bitbm25.test_fail_reservation`) is off. One statement per highlight site.
