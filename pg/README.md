@@ -614,6 +614,10 @@ indexes of every database on a server and stops at the first error.
   rounding), as one index over every column would score them; Lead sums each index's `f32` score.
 - A span-context `AT LEAST` (inside `NEAR`, `THEN`, a phrase slot) that matches nothing weighs
   nothing; Lead still counts its items' weights.
+- A list item with no token (a run of commas, punctuation) drops out before `AT LEAST` counts, and
+  a spaced comma in `ALL OF` separates items. Lead counts such an item as one that matches nothing.
+  Some queries that Lead refuses, such as a negative boost or a constant score on a bare term, run
+  here. `t/lead_queries.txt` lists these cases as `differs` and `superset`.
 - `bitbm25.disjunction_max` over elements whose scores are all negative (negative boosts) takes
   the largest, as SQL's `greatest`; Tantivy's dis-max starts from 0 and so scores such a row 0.
 
