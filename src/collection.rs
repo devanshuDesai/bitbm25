@@ -457,6 +457,71 @@ mod tests {
         assert!(fs::read(host.0.join("0.seg")).unwrap() == before && !host.0.join("LOCK").exists());
     }
 
+    /// Every regular file in `dir` with its bytes.
+    fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        names(dir).unwrap().into_iter().map(|n| (n.clone(), fs::read(dir.join(&n)).unwrap())).collect()
+    }
+
+    #[test]
+    fn a_directory_without_a_manifest_is_refused_whatever_else_it_holds() {
+        // An unlocked file named LOCK proves nothing about whose files sit next to it: a host's,
+        // or those an older version left when it opened a collection and never committed.
+        let dir = TempPath::new("lock-no-manifest");
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.0.join("LOCK"), b"").unwrap();
+        crate::Index::build(&["a b"]).save(dir.0.join("0.seg")).unwrap();
+        fs::write(dir.0.join("1.del"), b"a host's file").unwrap();
+        fs::write(dir.0.join("2.seg.tmp"), b"a host's file").unwrap();
+        let before = files(&dir.0);
+        let e = Collection::open(&dir.0).err().expect("refused");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(files(&dir.0), before, "nothing in the directory is removed, changed or added");
+    }
+
+    #[test]
+    fn a_fresh_directory_is_a_collection_from_its_first_open() {
+        let dir = TempPath::new("fresh");
+        let c = Collection::open(&dir.0).unwrap();
+        // Its MANIFEST (the on-disk format's commit point) exists before any commit, so a later
+        // open can tell this directory's leftovers from a host's files.
+        assert!(dir.0.join("MANIFEST").is_file(), "a MANIFEST from the first open: {:?}", files(&dir.0).keys());
+        assert!(c.is_empty());
+        drop(c);
+        let c = Collection::open(&dir.0).unwrap();
+        c.add("alpha beta").unwrap();
+        c.commit().unwrap();
+        drop(c);
+        let c = Collection::open(&dir.0).unwrap();
+        assert_eq!((c.len(), c.count(&Query::words(&["alpha"], false)).unwrap()), (1, 1));
+    }
+
+    #[test]
+    fn a_crash_before_the_first_commit_keeps_the_directory_a_collection() {
+        // The first commit writes its segment and fails before its MANIFEST, and the process
+        // ends. Whether or not LOCK survives (an operator may remove a stale one), the reopen
+        // takes the segment for its own leftover and removes it, and keeps the host's file.
+        for lock_survives in [true, false] {
+            let dir = TempPath::new("first-commit-crash");
+            let c = Collection::open(&dir.0).unwrap();
+            fs::write(dir.0.join("notes.txt"), b"a host's file").unwrap();
+            c.add("alpha").unwrap();
+            fs::create_dir(dir.0.join("MANIFEST.tmp")).unwrap(); // the MANIFEST can't be replaced
+            assert!(c.commit().is_err());
+            drop(c);
+            fs::remove_dir(dir.0.join("MANIFEST.tmp")).unwrap();
+            assert!(dir.0.join("0.seg").is_file(), "the failed commit left its segment");
+            if !lock_survives {
+                fs::remove_file(dir.0.join("LOCK")).unwrap();
+            }
+            let c = Collection::open(&dir.0).unwrap_or_else(|e| panic!("lock_survives {lock_survives}: {e}"));
+            assert!(c.is_empty() && !dir.0.join("0.seg").exists(), "the leftover is removed");
+            assert_eq!(fs::read(dir.0.join("notes.txt")).unwrap(), b"a host's file");
+            assert_eq!(c.add("beta").unwrap(), 0, "uncommitted ids are reused");
+            c.commit().unwrap();
+            assert_eq!(c.count(&Query::words(&["beta"], false)).unwrap(), 1);
+        }
+    }
+
     #[test]
     fn an_error_after_the_commit_point_is_not_the_commit_s() {
         // A leftover the collection can't remove (here a directory where one of its files would be)
