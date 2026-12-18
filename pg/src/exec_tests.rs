@@ -1212,4 +1212,13 @@ mod tests {
         .unwrap();
         assert_eq!(Spi::get_one::<String>("SELECT string_agg(id::text, ',' ORDER BY id) FROM gr WHERE body ==> 'ισαισα'").unwrap().as_deref(), Some("1,3"));
     }
+
+    /// The README's phrase prefix and regex phrase: a pattern in one place of a phrase.
+    #[pg_test]
+    fn phrase_prefix_and_regex_phrase() {
+        Spi::run("CREATE TABLE pz (id int, body text); INSERT INTO pz VALUES (1, 'big bad wolf'), (2, 'big bad dog'), (3, 'bad big wolf'); CREATE INDEX pz_idx ON pz USING bitbm25 (body) WITH (positions = true)").unwrap();
+        let ids = |q: &str| Spi::get_one::<String>(&format!("SELECT string_agg(id::text, ',' ORDER BY id) FROM pz WHERE body ==> {}", pgrx::spi::quote_literal(q))).unwrap();
+        assert_eq!(ids("\"big bad [wol*]\"").as_deref(), Some("1"));
+        assert_eq!(ids("\"[MATCHES b.g] wolf\"").as_deref(), Some("3"));
+    }
 }
