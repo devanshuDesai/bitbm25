@@ -15,10 +15,12 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
-use IPC::Run;
+use FindBin;
+use lib $FindBin::RealBin;
+use LeadServer;
 
 plan skip_all => 'set LEAD_PORT to a running Lead server to compare with it' unless $ENV{LEAD_PORT};
-local $ENV{PGPASSWORD} = $ENV{LEAD_PASSWORD} // 'fixtures';
+my $lead = LeadServer->new;
 my $layout = $ENV{LEAD_LAYOUT} // 'plain';
 die "LEAD_LAYOUT is plain, parallel or partitioned, not $layout" unless $layout =~ /^(plain|parallel|partitioned)$/;
 note("layout $layout");
@@ -37,10 +39,7 @@ $create{docs2} = create('docs2', 'id int, title text, body text');
 # Runs SQL on Lead with the psql variable q set; returns (stdout, stderr).
 sub lead {
 	my ($sql, $q) = @_;
-	my ($out, $err) = ('', '');
-	IPC::Run::run(['psql', '-XAtq', '-h', '127.0.0.1', '-p', $ENV{LEAD_PORT}, '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-v', 'q=' . ($q // ''), '-f', '-'], '<', \$sql, '>', \$out, '2>', \$err);
-	chomp $out;
-	return ($out, $err);
+	return $lead->run($sql, q => $q // '');
 }
 
 my $node = PostgreSQL::Test::Cluster->new('lead');
@@ -183,10 +182,7 @@ is($out, '20000', "Lead holds docs2 ($err)");
 # Runs SQL on Lead with psql variables q1 and q2 set; returns (stdout, stderr).
 sub lead2 {
 	my ($sql, $q1, $q2) = @_;
-	my ($o, $e) = ('', '');
-	IPC::Run::run(['psql', '-XAtq', '-h', '127.0.0.1', '-p', $ENV{LEAD_PORT}, '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-v', "q1=$q1", '-v', "q2=$q2", '-f', '-'], '<', \$sql, '>', \$o, '2>', \$e);
-	chomp $o;
-	return ($o, $e);
+	return $lead->run($sql, q1 => $q1, q2 => $q2);
 }
 open($qf, '<:encoding(UTF-8)', 't/lead_queries.txt') or die "queries: $!";
 # the same lines that hold on the default tokenizer's table, docs2's

@@ -12,7 +12,9 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
-use IPC::Run;
+use FindBin;
+use lib $FindBin::RealBin;
+use LeadServer;
 
 my $node = PostgreSQL::Test::Cluster->new('analysis');
 $node->init;
@@ -29,15 +31,12 @@ unless ($ENV{LEAD_PORT}) {
 	done_testing();
 	exit;
 }
-local $ENV{PGPASSWORD} = $ENV{LEAD_PASSWORD} // 'fixtures';
+my $lead = LeadServer->new;
 
 # Runs SQL on Lead with the psql variable q set; returns (stdout, stderr).
 sub lead {
 	my ($sql, $q) = @_;
-	my ($o, $e) = ('', '');
-	IPC::Run::run(['psql', '-XAtq', '-h', '127.0.0.1', '-p', $ENV{LEAD_PORT}, '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-v', 'q=' . ($q // ''), '-f', '-'], '<', \$sql, '>', \$o, '2>', \$e);
-	chomp $o;
-	return ($o, $e);
+	return $lead->run($sql, q => $q // '');
 }
 
 my $dir = PostgreSQL::Test::Utils::tempdir();
