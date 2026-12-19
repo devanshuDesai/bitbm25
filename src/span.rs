@@ -318,6 +318,29 @@ impl Span {
 }
 
 impl Prog {
+    /// The most heap this program's evaluation holds (`run`, `intervals`): bytes per distinct
+    /// position of the row, and bytes whatever the row. Each node's list is an antichain, at most
+    /// one interval per distinct start; building it, an OR holds its kids' lists together and a
+    /// disjoint form its orders' (each an antichain) before they are minimized, an unordered node
+    /// an event per kid's interval, an ordered one a cursor per kid. Lists grow by doubling (three
+    /// times their items while they move) and are kept for reuse (`Scratch`): summed over nodes.
+    pub(crate) fn heap(&self) -> (u64, u64) {
+        let iv = std::mem::size_of::<Iv>() as u64;
+        let per_position = self.nodes.iter().map(|n| match n {
+            N::Or(ks) => 3 * iv * ks.len() as u64,
+            N::Disjoint(os) => 3 * iv * (os.len() as u64 + 1),
+            N::Unordered(gs) => 3 * iv + 3 * 16 * gs.len() as u64,
+            _ => 3 * iv,
+        });
+        let fixed = self.nodes.iter().map(|n| match n {
+            N::Ordered(ks) | N::Or(ks) | N::AllAt(ks) => 64 + 40 * ks.len() as u64,
+            N::Disjoint(os) => 64 + os.iter().map(|o| 40 * o.len() as u64 + 24).sum::<u64>(),
+            N::Unordered(gs) => 64 + 48 * gs.len() as u64,
+            _ => 64,
+        });
+        (per_position.sum(), fixed.sum::<u64>() + 24 * self.nodes.len() as u64)
+    }
+
     fn push(&mut self, n: N) -> usize {
         self.nodes.push(n);
         self.nodes.len() - 1

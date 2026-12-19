@@ -26,4 +26,4 @@ SELECT bitbm25.snippet(body, max_num_chars => 100) FROM posts WHERE body ==> 'ap
 
 ## Errors
 
-`snippet-option-invalid`, `highlight-no-query`, the query errors; the `highlight-truncated` NOTICE.
+`snippet-option-invalid`, `highlight-no-query`, `highlight-memory-limit`, the query errors; the `highlight-truncated` NOTICE.

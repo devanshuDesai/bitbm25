@@ -16,7 +16,7 @@ pub(crate) mod words;
 
 use std::collections::HashSet;
 use std::cell::Cell;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 use unicode_normalization::{is_nfc, UnicodeNormalization};
@@ -170,28 +170,45 @@ pub(crate) struct Chain<'a, F> {
     group_emitted: bool,
     buf: String,
     tmp: String,
+    /// Whether `out` said to stop: every push after it says so too, emitting nothing.
+    stopped: bool,
     out: F,
 }
 
-impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
+impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>> Chain<'a, F> {
     pub(crate) fn new(f: &'a Filters, out: F) -> Self {
         let plain = f.stem.is_none() && f.stops.is_empty() && !f.trim && f.accents != Accents::Ascii && !f.alnum_only && f.min_token == 0;
         let stemmer = f.stem.and_then(|i| lang::LANGUAGES[i].stem).map(lang::Stem::create);
         let (buf, tmp) = BUFFERS.take();
-        Chain { f, stemmer, plain, inc: 1, group_open: false, group_emitted: false, buf, tmp, out }
+        Chain { f, stemmer, plain, inc: 1, group_open: false, group_emitted: false, buf, tmp, stopped: false, out }
+    }
+
+    /// `term` to `out`, which may say to stop.
+    #[inline]
+    fn send(&mut self, term: &str, span: Range<usize>, inc: u32) {
+        if (self.out)(term, span, inc).is_break() {
+            self.stopped = true;
+        }
+    }
+
+    /// Whether the tokenizer goes on: not once `out` has said to stop.
+    #[inline]
+    fn flow(&self) -> ControlFlow<()> {
+        if self.stopped { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     }
 
     /// Runs `word` (the bytes `span` of the value) through the filters and emits what is left. A
-    /// word that leaves nothing is a dropped token: the next term's increment counts it.
+    /// word that leaves nothing is a dropped token: the next term's increment counts it. Whether
+    /// the tokenizer goes on (`out` may say to stop).
     #[inline]
-    pub(crate) fn push(&mut self, word: &str, span: Range<usize>) {
+    pub(crate) fn push(&mut self, word: &str, span: Range<usize>) -> ControlFlow<()> {
         let f = self.f;
-        let mut term = std::mem::take(&mut self.buf);
         if self.plain && !f.case_fold && f.accents == Accents::Preserve {
             // nothing to change (the whitespace tokenizer's default): no copy
             self.emit_next(word, span);
-            return;
+            return self.flow();
         }
+        let mut term = std::mem::take(&mut self.buf);
         if self.plain {
             fold::fold_into(word, f.case_fold, f.accents == Accents::Fold, &mut term);
             if term.is_empty() {
@@ -205,6 +222,7 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
             self.inc += 1;
         }
         self.buf = term;
+        self.flow()
     }
 
     /// Every filter but the long policy, in order; whether a term is left (in `term`).
@@ -257,33 +275,35 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
 
     /// A gram, emitted as it is (`ngram` folds the value before gramming and nothing after): the
     /// first of its group at the pending increment, the others stacked on it.
-    pub(crate) fn push_gram(&mut self, gram: &str, span: Range<usize>, first: bool) {
+    pub(crate) fn push_gram(&mut self, gram: &str, span: Range<usize>, first: bool) -> ControlFlow<()> {
         let inc = if first { std::mem::replace(&mut self.inc, 1) } else { 0 };
-        (self.out)(gram, span, inc);
+        self.send(gram, span, inc);
         self.group_emitted = true;
+        self.flow()
     }
 
     /// A token stacked with others at one position (an `edge_ngram` prefix): filtered, never cut
     /// by the long-token policy; the first emitted token of a group takes the pending increment,
     /// later ones 0. A token the filters empty is not emitted and is not a drop.
-    pub(crate) fn push_stacked(&mut self, word: &str, span: Range<usize>, first: bool) {
+    pub(crate) fn push_stacked(&mut self, word: &str, span: Range<usize>, first: bool) -> ControlFlow<()> {
         if first {
             self.group_emitted = false;
         }
         let mut term = std::mem::take(&mut self.buf);
         if self.filter(word, &mut term) {
             let inc = if self.group_emitted { 0 } else { std::mem::replace(&mut self.inc, 1) };
-            (self.out)(&term, span, inc);
+            self.send(&term, span, inc);
             self.group_emitted = true;
         }
         self.buf = term;
+        self.flow()
     }
 
     /// A token of a stacked group (Jieba's search mode): filtered and cut as `push` does, but the
     /// first emitted token of a group takes the pending increment and later ones (split chunks
     /// included) 0; a group whose every token is dropped counts as one dropped position.
     #[cfg_attr(not(feature = "jieba"), allow(dead_code))]
-    pub(crate) fn push_group(&mut self, word: &str, span: Range<usize>, first: bool) {
+    pub(crate) fn push_group(&mut self, word: &str, span: Range<usize>, first: bool) -> ControlFlow<()> {
         if first {
             if self.group_open && !self.group_emitted {
                 self.inc += 1;
@@ -298,6 +318,7 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
             }
         }
         self.buf = term;
+        self.flow()
     }
 
     /// `term` under the long-token policy: its first piece at increment `inc`, later pieces (a
@@ -306,7 +327,7 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
         let max = match self.f.max_token {
             Some(max) if term.len() > max => max,
             _ => {
-                (self.out)(term, span, inc);
+                self.send(term, span, inc);
                 return true;
             }
         };
@@ -315,14 +336,16 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
             Long::Truncate => match long::truncate_end(term, max) {
                 0 => false,
                 end => {
-                    (self.out)(&term[..end], span, inc);
+                    self.send(&term[..end], span, inc);
                     true
                 }
             },
             Long::Split => {
-                let (mut span, mut inc, out) = (span, inc, &mut self.out);
+                let (mut span, mut inc, out, stopped) = (span, inc, &mut self.out, &mut self.stopped);
                 long::split(term, max, |chunk| {
-                    out(chunk, span.clone(), std::mem::replace(&mut inc, cont));
+                    if !*stopped && out(chunk, span.clone(), std::mem::replace(&mut inc, cont)).is_break() {
+                        *stopped = true;
+                    }
                     span = span.end..span.end;
                 });
                 true

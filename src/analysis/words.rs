@@ -1,32 +1,34 @@
 //! Word tokenizers with no dictionary: `simple`, `literal`, `regex`, `source_code` and
 //! `chinese_compatible` (ParadeDB's, written from their documented behaviour).
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 /// Maximal runs of alphanumeric characters (`char::is_alphanumeric`).
-pub(crate) fn simple(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
+pub(crate) fn simple(text: &str, mut emit: impl FnMut(&str, Range<usize>) -> ControlFlow<()>) -> ControlFlow<()> {
     let mut start = None;
     for (i, c) in text.char_indices() {
         match (start, c.is_alphanumeric()) {
             (None, true) => start = Some(i),
             (Some(s), false) => {
-                emit(&text[s..i], s..i);
+                emit(&text[s..i], s..i)?;
                 start = None;
             }
             _ => {}
         }
     }
     if let Some(s) = start {
-        emit(&text[s..], s..text.len());
+        emit(&text[s..], s..text.len())?;
     }
+    ControlFlow::Continue(())
 }
 
 /// The whole value as one token (none for an empty value).
-pub(crate) fn literal(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
+pub(crate) fn literal(text: &str, mut emit: impl FnMut(&str, Range<usize>) -> ControlFlow<()>) -> ControlFlow<()> {
     if !text.is_empty() {
-        emit(text, 0..text.len());
+        emit(text, 0..text.len())?;
     }
+    ControlFlow::Continue(())
 }
 
 /// A `regex=` pattern, compiled; equal when its source is.
@@ -70,7 +72,7 @@ impl Pattern {
 
 /// Every non-overlapping leftmost-first match of the pattern (cut at `MATCH_BYTES`); an empty
 /// match is skipped and the scan resumes one character later.
-pub(crate) fn regex(text: &str, p: &Pattern, mut emit: impl FnMut(&str, Range<usize>)) {
+pub(crate) fn regex(text: &str, p: &Pattern, mut emit: impl FnMut(&str, Range<usize>) -> ControlFlow<()>) -> ControlFlow<()> {
     let mut at = 0;
     while at <= text.len() {
         let mut end = (at + MATCH_BYTES).min(text.len());
@@ -98,9 +100,10 @@ pub(crate) fn regex(text: &str, p: &Pattern, mut emit: impl FnMut(&str, Range<us
             at = m.start(); // it may go on past the window: search again from where it starts
             continue;
         }
-        emit(&text[m.range()], m.range());
+        emit(&text[m.range()], m.range())?;
         at = m.end();
     }
+    ControlFlow::Continue(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,7 +127,7 @@ fn class(c: char) -> Class {
 /// Identifier words: runs of letters and digits, split where the class (upper case, other
 /// letters, digits) changes, except that one upper case letter followed by lower case starts a
 /// word (`PigCaféFactory2` → `Pig Café Factory 2`, `HTTPServer` → `HTTP Server`).
-pub(crate) fn source_code(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
+pub(crate) fn source_code(text: &str, mut emit: impl FnMut(&str, Range<usize>) -> ControlFlow<()>) -> ControlFlow<()> {
     // the word being built starts at `start`; `last` is its last character and class; `lone`:
     // the word so far is one upper case letter
     let mut word: Option<(usize, (usize, char, Class), bool)> = None;
@@ -136,11 +139,11 @@ pub(crate) fn source_code(text: &str, mut emit: impl FnMut(&str, Range<usize>)) 
             Some((s, (j, last, lk), lone)) => {
                 let end = j + last.len_utf8();
                 if k == Class::Other {
-                    emit(&text[s..end], s..end);
+                    emit(&text[s..end], s..end)?;
                     None
                 } else if lk == Class::Upper && k == Class::Lower {
                     if !lone {
-                        emit(&text[s..j], s..j); // the last upper case letter starts the next word
+                        emit(&text[s..j], s..j)?; // the last upper case letter starts the next word
                         Some((j, (i, c, k), false))
                     } else {
                         Some((s, (i, c, k), false))
@@ -148,15 +151,16 @@ pub(crate) fn source_code(text: &str, mut emit: impl FnMut(&str, Range<usize>)) 
                 } else if lk == k {
                     Some((s, (i, c, k), false))
                 } else {
-                    emit(&text[s..end], s..end);
+                    emit(&text[s..end], s..end)?;
                     Some((i, (i, c, k), k == Class::Upper))
                 }
             }
         };
     }
     if let Some((s, _, _)) = word {
-        emit(&text[s..], s..text.len());
+        emit(&text[s..], s..text.len())?;
     }
+    ControlFlow::Continue(())
 }
 
 /// ParadeDB's CJK ranges for `chinese_compatible`.
@@ -165,23 +169,24 @@ fn cjk(c: char) -> bool {
 }
 
 /// Each alphanumeric CJK character alone; other alphanumeric runs whole; the rest dropped.
-pub(crate) fn chinese_compatible(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
+pub(crate) fn chinese_compatible(text: &str, mut emit: impl FnMut(&str, Range<usize>) -> ControlFlow<()>) -> ControlFlow<()> {
     let mut start = None;
     for (i, c) in text.char_indices() {
         let (alnum, single) = (c.is_alphanumeric(), c.is_alphanumeric() && cjk(c));
         if let Some(s) = start {
             if !alnum || single {
-                emit(&text[s..i], s..i);
+                emit(&text[s..i], s..i)?;
                 start = None;
             }
         }
         if single {
-            emit(&text[i..i + c.len_utf8()], i..i + c.len_utf8());
+            emit(&text[i..i + c.len_utf8()], i..i + c.len_utf8())?;
         } else if alnum && start.is_none() {
             start = Some(i);
         }
     }
     if let Some(s) = start {
-        emit(&text[s..], s..text.len());
+        emit(&text[s..], s..text.len())?;
     }
+    ControlFlow::Continue(())
 }

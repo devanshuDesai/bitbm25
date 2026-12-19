@@ -436,14 +436,98 @@ pub(crate) fn no_query() -> ! {
         .raise()
 }
 
-/// The marks of one value (no `tokens`: nothing cuts fragments at them), the NOTICE raised when
-/// they stopped early.
-pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue) -> bitbm25::Highlights {
-    highlights_of(p, value, false)
+/// `bitbm25.highlight_memory_limit` (fixes-fr2 F2), in kB: the most heap one highlight or snippet
+/// call may use, by the bound the engine derives from the document's bytes, its analyzer and its
+/// query, and what the call builds from the marks. A call past it is refused before it starts.
+pub(crate) static HIGHLIGHT_MEMORY_LIMIT: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(1 << 20);
+
+pub(crate) fn register_guc() {
+    pgrx::GucRegistry::define_int_guc(
+        c"bitbm25.highlight_memory_limit",
+        c"Sets the most memory one bitbm25 highlight or snippet call may use.",
+        c"A call whose memory bound, from its document's size, its analyzer and its query, passes this is refused with an error before it starts.",
+        &HIGHLIGHT_MEMORY_LIMIT,
+        64,
+        i32::MAX,
+        pgrx::GucContext::Suset,
+        pgrx::GucFlags::UNIT_KB,
+    );
 }
 
-/// `marks_of`, with the value's tokens when fragments are cut at them (`cut`).
-fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool) -> bitbm25::Highlights {
+/// The setting's bytes.
+fn memory_limit() -> u64 {
+    HIGHLIGHT_MEMORY_LIMIT.get() as u64 * 1024
+}
+
+/// What each output builds from a highlight's marks, for its budget (fixes-fr2 F2): read off the
+/// code that builds it, below; a vector grown by doubling counted at three times its items (its
+/// old and new buffers while it moves), a merged mark per raw mark (merges only shrink).
+mod cost {
+    use bitbm25::Downstream;
+    use std::mem::size_of;
+
+    /// `merge_touching`'s output: a mark and a part per raw mark, grown.
+    const MERGED: u64 = 3 * (size_of::<bitbm25::Mark>() as u64 + 4);
+
+    /// `tagged` and `tagged_array`: the merge, and `render_tags`' output, the document and each
+    /// mark's tags (grown: `fill` pushes past the exact reservation), a `$QUERY_PART` filling a
+    /// part's text HTML-escaped (6 bytes a byte at most) and a space, a `$QUERY_LABEL` its label
+    /// (`explain::label`: at most 2 bytes a byte) and a space, once per part of the mark (each
+    /// part of a merged mark is one raw mark's); the array's elements and outputs.
+    pub(super) fn tags(hl: &bitbm25::Highlighter, begin: &str, end: &str, bytes: usize, elements: usize) -> Downstream {
+        let (parts, _, longest) = hl.parts_size();
+        let longest = longest as u64;
+        let count = |p: &str| (begin.matches(p).count() + end.matches(p).count()) as u64;
+        let tags = (begin.len() + end.len()) as u64 + count("$QUERY_PART") * (1 + 6 * longest) + count("$QUERY_LABEL") * (1 + 2 * longest);
+        Downstream { fixed: 3 * bytes as u64 + 2 * longest + elements as u64 * 56 + parts as u64 / 8 + 64, per_mark: MERGED + 3 * tags, ..Downstream::default() }
+    }
+
+    /// `ansi`: each merged range (grown), its two events and 9 bytes of escapes; the document;
+    /// rewrapped, the non-whitespace runs and their joins (at most one per two bytes, grown), the
+    /// breaks (as many), their events and a byte each.
+    pub(super) fn ansi(bytes: usize, wraps: bool) -> Downstream {
+        let b = bytes as u64;
+        let wrap = if wraps { 3 * 16 * (b + 2) / 2 * 3 + 24 * (b + 1) / 2 + b / 2 + 256 } else { 0 };
+        Downstream { fixed: b + wrap, per_mark: 3 * 16 + 2 * 24 + 9, ..Downstream::default() }
+    }
+
+    /// `info`: the merge, and per mark its JSON (an array of its offsets and parts, each part a
+    /// string value and a copy of its text) and its text (two offsets, punctuation, each part
+    /// quoted and escaped: 6 bytes a byte at most; grown); the parts and the other keys.
+    pub(super) fn info(hl: &bitbm25::Highlighter) -> Downstream {
+        let (parts, part_bytes, longest) = hl.parts_size();
+        let (parts, part_bytes, longest) = (parts as u64, part_bytes as u64, longest as u64);
+        let value = size_of::<serde_json::Value>() as u64;
+        let per_mark = MERGED + 5 * value + longest + 3 * (2 * 20 + 8 + 3 + 6 * longest);
+        Downstream { fixed: 1024 + parts * (value + 3 * 8) + part_bytes * (1 + 18), per_mark, ..Downstream::default() }
+    }
+
+    /// The snippets: each mark's score, `fragments`' sorted marks, reaches, fragment marks
+    /// (grown), merged marks and fragments (grown), `top_fragments`' order; a token not in a mark
+    /// (grown); a bound call's df lookup per term of a mark: its copy (grown), its query term, its
+    /// df entry (a table growing), the search's lookup of it. Their HTML is checked before it is
+    /// built (`html_room`).
+    pub(super) fn snippet() -> Downstream {
+        let fragment = size_of::<bitbm25::Fragment>() as u64;
+        let per_mark = 24 + 8 + 8 + 3 * 24 + 24 + 3 * fragment + 8;
+        let per_term = 3 * 24 + size_of::<bitbm25::Query>() as u64 + 24 + 4 * 40 + 512;
+        Downstream { fixed: 1024, per_token: 3 * 16, per_mark, per_term, per_term_byte: 8 }
+    }
+
+    /// `snippet_positions`: each merged range (grown), its two datums.
+    pub(super) fn positions() -> Downstream {
+        Downstream { per_mark: 3 * 16 + 16, ..Downstream::default() }
+    }
+}
+
+/// The marks of one value (no `tokens`: nothing cuts fragments at them), the NOTICE raised when
+/// they stopped early; refused past `bitbm25.highlight_memory_limit` with `then` built from them.
+pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue, then: bitbm25::Downstream) -> bitbm25::Highlights {
+    highlights_of(p, value, false, then)
+}
+
+/// `marks_of`, with the value's tokens and marks' terms when fragments are cut and scored (`cut`).
+fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm25::Downstream) -> bitbm25::Highlights {
     let total = match value {
         bitbm25::TextValue::One(t) => t.len(),
         bitbm25::TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
@@ -451,11 +535,43 @@ fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool) -> bitbm25:
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::arm_expansion();
     let (a, g) = (&p.field.analyzer, p.field.gaps);
-    let h = engine(if cut { p.hl.highlights(a, g, value) } else { p.hl.marks(a, g, value) }, total);
+    let budget = bitbm25::Budget { bytes: memory_limit(), then };
+    let h = p.hl.highlights_within(a, g, value, cut, &budget).unwrap_or_else(|e| match e.kind() {
+        std::io::ErrorKind::QuotaExceeded => over_limit(total, p.hl.bound(a, &value, cut, &then), None),
+        _ => engine::<bitbm25::Highlights>(Err(e), total),
+    });
     if h.truncated {
         notice_truncated(h.read_bytes, total, "highlighted");
     }
+    noted(h.heap);
     h
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// The last highlight call's heap as its budget counted it, for tests (fixes-fr2 F2).
+    pub(crate) static LAST_HEAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn noted(_heap: u64) {
+    #[cfg(any(test, feature = "pg_test"))]
+    LAST_HEAP.with(|h| h.set(_heap));
+}
+
+/// ERROR 53400 for a highlight of a document of `bytes` bytes whose heap passes
+/// `bitbm25.highlight_memory_limit`: its bound `need` passes it, or (`then`: what it would build
+/// next) what it ran into past the bound does.
+fn over_limit(bytes: usize, need: u64, then: Option<(&str, u64)>) -> ! {
+    let (limit, kb) = (memory_limit(), |b: u64| b.div_ceil(1024));
+    let detail = match then {
+        None if need > limit => format!("Its memory bound, from the document's bytes, its analyzer and its query, is {} kB.", kb(need)),
+        None => format!("Its memory bound is {} kB, and its phrase or span marks, or its marks' terms, need more than the {} kB left.", kb(need), kb(limit - need)),
+        Some((what, more)) => format!("It uses up to {} kB, and {what} would take {} kB more.", kb(need), kb(more)),
+    };
+    Diag::new("highlight-memory-limit", PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, format!("highlighting a document of {bytes} bytes would pass bitbm25.highlight_memory_limit ({} kB)", kb(limit)))
+        .detail(detail)
+        .hint("Highlight a shorter document, or have a superuser raise bitbm25.highlight_memory_limit.")
+        .raise()
 }
 
 /// The engine's answer for a highlight of a document of `bytes` bytes, or its error raised:
@@ -491,7 +607,7 @@ fn copy(t: &str, bytes: usize) -> String {
 
 /// `document` with TIN's tags around its merged marks.
 pub(crate) fn tagged(p: &Prepared, document: &str, begin: &str, end: &str) -> String {
-    let h = marks_of(p, bitbm25::TextValue::One(document));
+    let h = marks_of(p, bitbm25::TextValue::One(document), cost::tags(&p.hl, begin, end, document.len(), 1));
     let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), document.len());
     engine(bitbm25::render_tags(document, &merged, &h.parts, begin, end), document.len())
 }
@@ -502,7 +618,7 @@ pub(crate) fn tagged_array(p: &Prepared, document: &[Option<&str>], begin: &str,
     let mut present: Vec<&str> = Vec::new();
     reserve(&mut present, document.len(), total);
     present.extend(document.iter().flatten());
-    let h = marks_of(p, bitbm25::TextValue::Many(&present));
+    let h = marks_of(p, bitbm25::TextValue::Many(&present), cost::tags(&p.hl, begin, end, total, document.len()));
     let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), total);
     let mut out = Vec::new();
     reserve(&mut out, document.len(), total);
@@ -521,7 +637,7 @@ pub(crate) fn tagged_array(p: &Prepared, document: &[Option<&str>], begin: &str,
 /// `document` with marks in bold (`ESC[1m`, `ESC[22m`), rewrapped first, with `wrap_to > 0`, at
 /// whitespace to lines of at most that many characters where words allow; a mark is never split.
 pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String {
-    let h = marks_of(p, bitbm25::TextValue::One(document));
+    let h = marks_of(p, bitbm25::TextValue::One(document), cost::ansi(document.len(), wrap_to.is_some_and(|w| w > 0)));
     // TIN's merge of marks that overlap or touch, of their ranges alone (a render needs no parts
     // or terms): one pass
     let total = document.len();
@@ -660,7 +776,7 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
 /// `highlight_info`'s value: the merged marks (byte offsets, half-open, with their parts' texts),
 /// the parts, whether the analyzer stopped early, the bytes read and the document's bytes.
 pub(crate) fn info(p: &Prepared, document: &str) -> serde_json::Value {
-    let h = marks_of(p, bitbm25::TextValue::One(document));
+    let h = marks_of(p, bitbm25::TextValue::One(document), cost::info(&p.hl));
     let marks: Vec<serde_json::Value> = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), document.len())
         .iter()
         .map(|m| serde_json::json!([m.range.start, m.range.end, m.parts.iter().map(|&i| h.parts[i as usize].clone()).collect::<Vec<_>>()]))
@@ -889,13 +1005,26 @@ fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::o
     engine(bitbm25::mark_scores(h, Some(&|t: &str| df.get(t).copied().unwrap_or(1))), total)
 }
 
-/// The fragments of `document` for the site's query: over the prefix the marks were read from.
-fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str) {
+/// The fragments of `document` for the site's query: over the prefix the marks were read from;
+/// and the call's heap by its budget's count (`Highlights::heap`).
+fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str, u64) {
     let p = site.prepared.as_ref().expect("prepared");
-    let h = highlights_of(p, bitbm25::TextValue::One(document), true);
+    let h = highlights_of(p, bitbm25::TextValue::One(document), true, cost::snippet());
     let marks = scored(site, &h, document.len());
     // the highlight's own tokens: the document is analyzed once
-    (engine(bitbm25::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), document.len()), &document[..h.read_bytes])
+    (engine(bitbm25::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), document.len()), &document[..h.read_bytes], h.heap)
+}
+
+/// Refused past `bitbm25.highlight_memory_limit` before the fragments `f` are rendered: each
+/// fragment's text HTML-escaped (6 bytes a byte at most) and its marks' tags, grown, on top of
+/// the call's heap so far (`heap`, which counted the fragments). A fragment can be longer than
+/// `max_num_chars` (one mark longer than it), so this is known only once they are cut.
+fn html_room(f: &[&bitbm25::Fragment], start: &str, end: &str, heap: u64, bytes: usize) {
+    let need: u64 = f.iter().map(|f| 3 * (6 * f.range.len() as u64 + f.marks.len() as u64 * (start.len() + end.len()) as u64) + 24).sum();
+    if heap.saturating_add(need) > memory_limit() {
+        over_limit(bytes, heap, Some(("rendering its fragments", need)))
+    }
+    noted(heap + need);
 }
 
 /// NULL for text that is empty or only whitespace (pg_search's rule, R9).
@@ -908,8 +1037,10 @@ pub(crate) fn snippet(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, 
     let (document, start, end) = (document?, start?, end?);
     let max = check_max(max.unwrap_or(150));
     let site = snippet_site(fcinfo, query, bound_to);
-    let (f, text) = fragments_of(site, document, max);
-    visible(engine(bitbm25::fragment_html(text, bitbm25::best_fragment(&f)?, start, end), document.len()))
+    let (f, text, heap) = fragments_of(site, document, max);
+    let best = bitbm25::best_fragment(&f)?;
+    html_room(&[best], start, end, heap, document.len());
+    visible(engine(bitbm25::fragment_html(text, best, start, end), document.len()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -923,8 +1054,9 @@ pub(crate) fn snippets(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>,
         other => snippet_option(format!("sort_by is \"{other}\""), "sort_by is 'score' (best first) or 'position' (document order)."),
     };
     let site = snippet_site(fcinfo, query, bound_to);
-    let (f, text) = fragments_of(site, document, max);
+    let (f, text, heap) = fragments_of(site, document, max);
     let top = engine(bitbm25::top_fragments(&f, limit, offset, by_score), document.len());
+    html_room(&top, start, end, heap, document.len());
     let mut out = Vec::new();
     reserve(&mut out, top.len(), document.len());
     out.extend(top.into_iter().filter_map(|f| visible(engine(bitbm25::fragment_html(text, f, start, end), document.len()))));
@@ -937,7 +1069,7 @@ pub(crate) fn snippet_positions(fcinfo: pg_sys::FunctionCallInfo, document: Opti
     let document = document?;
     let (limit, offset) = (check_count("limit", limit), check_count("offset", offset).unwrap_or(0));
     let site = snippet_site(fcinfo, query, bound_to);
-    let h = marks_of(site.prepared.as_ref().expect("prepared"), bitbm25::TextValue::One(document));
+    let h = marks_of(site.prepared.as_ref().expect("prepared"), bitbm25::TextValue::One(document), cost::positions());
     let mut picked: Vec<std::ops::Range<usize>> = Vec::new();
     for m in &h.marks {
         match picked.last_mut() {

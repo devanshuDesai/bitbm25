@@ -189,8 +189,111 @@ fn highlight_heap_per_document_byte() {
             let m = hl.marks(&a, PositionGaps::Collapse, TextValue::One(doc)).unwrap();
             let (mpeak, mheld) = (PEAK.load(Relaxed) - before, LIVE.load(Relaxed) - before);
             eprintln!("{name} {form}, marks alone: peak {mpeak} ({:.1}x), held {mheld} ({:.1}x)", mpeak as f64 / doc.len() as f64, mheld as f64 / doc.len() as f64);
-            assert!(m.tokens.is_empty() && m.marks == h.marks && m.parts == h.parts, "{name} {form}: the marks alone differ");
+            // without their terms, which only a snippet scores (fixes-fr2 F2)
+            let plain = |ms: &[bitbm25::Mark]| ms.iter().map(|m| (m.element, m.range.clone(), m.parts.clone())).collect::<Vec<_>>();
+            assert!(m.tokens.is_empty() && m.marks.iter().all(|m| m.terms.is_empty()) && plain(&m.marks) == plain(&h.marks) && m.parts == h.parts, "{name} {form}: the marks alone differ");
             assert!(mpeak <= peak && mheld <= held, "{name} {form}: the marks alone took peak {mpeak}, held {mheld}");
         }
     }
+}
+
+/// Finding 2 (fixes-fr2): a highlight's heap stays within its bound (`Highlighter::bound`, plus
+/// what it charged past it as it ran: `Highlights::heap`) on inputs built to reach it: one-letter
+/// tokens marked by several parts, patterns, a phrase with a pinned gap, a proximity whose
+/// intervals overlap, grams stacked at each character, one huge word, words split at the
+/// smallest `maxtoken` (stemmed too), distinct terms throughout, folded and stemmed terms, and an
+/// array of many elements; with each mark's terms and tokens (a snippet's) and without (marks).
+/// A budget under the bound is refused before anything is allocated, and one that leaves too
+/// little for the proximity's marks is refused as they come, within it.
+#[test]
+fn highlight_heap_within_its_bound() {
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap();
+    let mut r = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        r
+    };
+    let one_letter = "a ".repeat(1 << 18);
+    let letters: String = (0..1 << 18).map(|i| ["a ", "b ", "c "][i % 3]).collect();
+    let distinct: String = (0..1 << 16).map(|i| format!("w{i} ")).collect();
+    let mut words = String::new();
+    while words.len() < 1 << 19 {
+        let n = 1 + next() % 12;
+        words.extend((0..n).map(|_| (b'a' + (next() % 6) as u8) as char));
+        words.push(' ');
+    }
+    let mut mixed = String::new();
+    let vocab = ["Running", "HOUSES", "İstanbul", "ﬁsh", "Straße", "pie", "naïve", "ΣΊΣΥΦΟΣ", "apple"];
+    while mixed.len() < 1 << 19 {
+        mixed.push_str(vocab[(next() % vocab.len() as u64) as usize]);
+        mixed.push(' ');
+    }
+    let huge = "x".repeat(1 << 20);
+    let elements: Vec<String> = (0..1 << 15).map(|i| format!("e{} a", i % 7)).collect();
+    let elements: Vec<&str> = elements.iter().map(String::as_str).collect();
+    let cases: Vec<(&str, &str, TextValue, &str)> = vec![
+        ("one letter, several parts", "whitespace", TextValue::One(&one_letter), "a OR a* OR a~1 OR \"a a\""),
+        ("pinned gap", "whitespace", TextValue::One(&letters), "\"a _ c\""),
+        ("proximity", "whitespace", TextValue::One(&letters), "a NEAR/20 c"),
+        ("grams", "ngram ngram=1,3", TextValue::One(&words), "\"abc\" OR ab OR f"),
+        ("edge grams", "edge_ngram ngram=2,4", TextValue::One(&words), "abc OR \"ab cd\""),
+        ("huge word", "whitespace maxtoken=none", TextValue::One(&huge), "x* OR xx~1"),
+        ("split words", "standard maxtoken=4", TextValue::One(&words), "ab OR cd OR \"ef ab\""),
+        ("split stemmed words", "standard stem=greek maxtoken=4", TextValue::One(&mixed), "σισυφ* OR \"pie apple\""),
+        ("distinct terms", "whitespace", TextValue::One(&distinct), "w1* OR w12345 OR \"w1 w2\""),
+        ("folded and stemmed", "standard stem=english", TextValue::One(&mixed), "running OR \"house pie\" OR istanbul*"),
+        ("array", "whitespace", TextValue::Many(&elements), "a OR \"e1 a\" OR e*"),
+    ];
+    let mut wrong = Vec::new();
+    for (name, form, value, query) in cases {
+        let a: Analyzer = form.parse().unwrap();
+        let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, query, &Default::default()).unwrap().0;
+        let hl = Highlighter::new(&[q]).unwrap();
+        let bytes: usize = match value {
+            TextValue::One(t) => t.len(),
+            TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
+        };
+        for with_tokens in [true, false] {
+            let bound = hl.bound(&a, &value, with_tokens, &Downstream::default());
+            let before = LIVE.load(Relaxed);
+            PEAK.store(before, Relaxed);
+            let h = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget::NONE).unwrap();
+            let peak = (PEAK.load(Relaxed) - before) as u64;
+            eprintln!("{name} ({form}, tokens {with_tokens}): {bytes} bytes, {} tokens, {} marks: peak {peak} ({:.1}/byte), bound {bound} ({:.1}/byte, {:.1}x the peak), charged {}", h.tokens.len(), h.marks.len(), peak as f64 / bytes as f64, bound as f64 / bytes as f64, bound as f64 / peak as f64, h.heap - bound);
+            if peak > h.heap {
+                wrong.push(format!("{name} ({form}, tokens {with_tokens}): peak {peak} past its heap {} (bound {bound})", h.heap));
+            }
+            if h.marks.is_empty() {
+                wrong.push(format!("{name} ({form}): marked nothing, so measured nothing"));
+            }
+            drop(h);
+            // a budget a byte under the bound: refused before anything is allocated
+            let before = LIVE.load(Relaxed);
+            PEAK.store(before, Relaxed);
+            let e = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget { bytes: bound - 1, then: Downstream::default() }).unwrap_err();
+            let peak = PEAK.load(Relaxed) - before;
+            if e.kind() != std::io::ErrorKind::QuotaExceeded || peak != 0 {
+                wrong.push(format!("{name} ({form}, tokens {with_tokens}): under its bound, {:?} after a peak of {peak}", e.kind()));
+            }
+        }
+    }
+    // the proximity's marks overlap, each holding its tokens: a budget leaving a few marks' room
+    // past the bound refuses them as they come, within it
+    let a = Analyzer::whitespace();
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "a NEAR/20 c", &Default::default()).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let value = TextValue::One(&letters);
+    let bound = hl.bound(&a, &value, true, &Downstream::default());
+    let budget = Budget { bytes: bound + 4096, then: Downstream::default() };
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let e = hl.highlights_within(&a, PositionGaps::Collapse, value, true, &budget).unwrap_err();
+    let peak = (PEAK.load(Relaxed) - before) as u64;
+    if e.kind() != std::io::ErrorKind::QuotaExceeded || peak > budget.bytes || LIVE.load(Relaxed) != before {
+        wrong.push(format!("proximity past its budget: {:?}, peak {peak} of {}, {} bytes left held", e.kind(), budget.bytes, LIVE.load(Relaxed) - before));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

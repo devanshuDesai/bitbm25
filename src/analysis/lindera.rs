@@ -51,19 +51,19 @@ pub(crate) fn loads(lang: Lang) -> bool {
 }
 
 /// Each token Lindera gives `text` (nothing for text that is only whitespace), with its bytes.
-pub(crate) fn lindera(text: &str, lang: Lang, nfkc: bool, keep_ws: bool, reading: bool, mut emit: impl FnMut(&str, Range<usize>)) {
+pub(crate) fn lindera(text: &str, lang: Lang, nfkc: bool, keep_ws: bool, reading: bool, mut emit: impl FnMut(&str, Range<usize>) -> std::ops::ControlFlow<()>) -> std::ops::ControlFlow<()> {
     if text.trim().is_empty() {
-        return;
+        return std::ops::ControlFlow::Continue(());
     }
     // ponytail: a dictionary that fails to load yields no tokens; it is embedded, so only a
     // corrupt build can fail, and the build's own tests load each one
-    let Some(t) = tokenizer(lang, keep_ws, reading) else { return };
+    let Some(t) = tokenizer(lang, keep_ws, reading) else { return std::ops::ControlFlow::Continue(()) };
     if nfkc {
         let map = super::ngram::SourceMap::rewrite(text, |g, out| out.extend(unicode_normalization::UnicodeNormalization::nfkc(g)));
         let tokens = t.tokenize(&map.text);
         debug_assert!(tokens.is_ok(), "Lindera failed on {:?}", map.text);
         for tok in tokens.into_iter().flatten() {
-            emit(&tok.surface, map.source_of(tok.byte_start..tok.byte_end));
+            emit(&tok.surface, map.source_of(tok.byte_start..tok.byte_end))?;
         }
     } else {
         // ponytail: Lindera's tokenize fails only on a dictionary error, which `loads` rules out
@@ -71,7 +71,8 @@ pub(crate) fn lindera(text: &str, lang: Lang, nfkc: bool, keep_ws: bool, reading
         let tokens = t.tokenize(text);
         debug_assert!(tokens.is_ok(), "Lindera failed on {text:?}");
         for tok in tokens.into_iter().flatten() {
-            emit(&tok.surface, tok.byte_start..tok.byte_end);
+            emit(&tok.surface, tok.byte_start..tok.byte_end)?;
         }
     }
+    std::ops::ControlFlow::Continue(())
 }

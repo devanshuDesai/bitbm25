@@ -343,6 +343,46 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// The last highlight call's heap as its budget counted it (`functions::LAST_HEAP`).
+    #[pg_extern]
+    fn test_last_highlight_heap() -> i64 {
+        crate::functions::LAST_HEAP.with(|h| h.get()) as i64
+    }
+
+    /// Finding 2 (fixes-fr2): what each output allocates, measured (`measure_heap_scope`: the
+    /// backend's Rust heap; Postgres's own memory errors cleanly), stays within what its budget
+    /// counted for the call (the engine's bound and charges with the output's costs, and a
+    /// snippet's HTML) on documents built to reach it: one-letter tokens marked by a term, a
+    /// pattern, a phrase and a proximity, tags filling each mark's parts, wrapped ANSI, JSON,
+    /// every fragment of the snippets, positions, and an array of many elements.
+    #[pg_test]
+    fn highlight_heap_within_what_its_budget_counts() {
+        let letters: String = (0..60_000).map(|i| ["a ", "b ", "c "][i % 3]).collect();
+        Spi::run(&format!("CREATE TABLE hp (body text, parts text[]); INSERT INTO hp VALUES ('{letters}', (SELECT array_agg('a b c ' || g) FROM generate_series(1, 5000) g))")).unwrap();
+        let q = "query => 'a OR b* OR \"a b\" OR a NEAR/3 c', tokenizer => 'whitespace'";
+        let calls = [
+            ("tags", format!("SELECT length(bitbm25.highlight(body, '<b title=\"$QUERY_PART $QUERY_LABEL\">', '</b>', {q}))::text FROM hp")),
+            ("array", format!("SELECT array_length(bitbm25.highlight(parts, '<b title=\"$QUERY_PART\">', '</b>', {q}), 1)::text FROM hp")),
+            ("ansi", format!("SELECT length(bitbm25.highlight_ansi(body, 40, {q}))::text FROM hp")),
+            ("info", format!("SELECT length(bitbm25.highlight_info(body, {q})::text)::text FROM hp")),
+            ("snippets", "SELECT array_length(bitbm25.snippets(body, max_num_chars => 10, \"limit\" => 0, query => 'a OR b* OR \"a b\"'), 1)::text FROM hp".to_string()),
+            ("positions", format!("SELECT array_length(bitbm25.snippet_positions(body, query => 'a OR b*'), 1)::text FROM hp")),
+        ];
+        let (mut wrong, mut seen) = (Vec::new(), Vec::new());
+        for (what, sql) in &calls {
+            let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+            let got = outcome(sql);
+            let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+            let counted = Spi::get_one::<i64>("SELECT tests.test_last_highlight_heap()").unwrap().unwrap();
+            let used = peak - base;
+            seen.push(format!("{what}: {got}, used {used}, counted {counted} ({:.1}x)", counted as f64 / used.max(1) as f64));
+            if got.starts_with("ERROR") || used > counted {
+                wrong.push(format!("{what}: {got}, used {used} past the {counted} its budget counted"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}\nevery call: {}", wrong.join("\n"), seen.join("\n"));
+    }
+
     /// Finding 4 (fixes-fr2): the engine's merge of touching marks, behind highlight with tags
     /// and highlight_info, polled no interrupt, so a cancel waited for the whole merge. It polls
     /// every 4,096 marks: a cancel at its second poll (`bitbm25.test_cancel_in_expansion`, the

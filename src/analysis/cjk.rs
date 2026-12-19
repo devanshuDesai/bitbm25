@@ -27,7 +27,7 @@ impl Convert {
 /// ICU4X's word segments (auto mode: dictionaries for Chinese, Japanese, Thai, Lao, Khmer,
 /// Burmese) that hold an alphanumeric character.
 #[cfg(feature = "icu")]
-pub(crate) fn icu(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
+pub(crate) fn icu(text: &str, mut emit: impl FnMut(&str, Range<usize>) -> std::ops::ControlFlow<()>) -> std::ops::ControlFlow<()> {
     use icu_segmenter::options::WordBreakInvariantOptions;
     use icu_segmenter::WordSegmenter;
     let mut last = None;
@@ -35,11 +35,12 @@ pub(crate) fn icu(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
         if let Some(from) = last {
             let seg = &text[from..at];
             if seg.chars().any(char::is_alphanumeric) {
-                emit(seg, from..at);
+                emit(seg, from..at)?;
             }
         }
         last = Some(at);
     }
+    std::ops::ControlFlow::Continue(())
 }
 
 #[cfg(feature = "jieba")]
@@ -52,13 +53,13 @@ fn jieba_rs() -> &'static jieba_rs::Jieba {
 /// has them. In search mode the sub-words of a long word come first, then the word, as one group
 /// (`first` marks the group's first token): the tokens inside one word of the default cut.
 #[cfg(feature = "jieba")]
-pub(crate) fn jieba(text: &str, search: bool, mut emit: impl FnMut(&str, Range<usize>, bool)) {
+pub(crate) fn jieba(text: &str, search: bool, mut emit: impl FnMut(&str, Range<usize>, bool) -> std::ops::ControlFlow<()>) -> std::ops::ControlFlow<()> {
     let j = jieba_rs();
     if !search {
         for t in j.cut(text, true) {
-            emit(t.word, t.byte_start..t.byte_end, true);
+            emit(t.word, t.byte_start..t.byte_end, true)?;
         }
-        return;
+        return std::ops::ControlFlow::Continue(());
     }
     let words = j.cut(text, true);
     let (mut word, mut end) = (0, 0); // the word holding the current group, and its end
@@ -70,8 +71,9 @@ pub(crate) fn jieba(text: &str, search: bool, mut emit: impl FnMut(&str, Range<u
             }
             end = words.get(word).map_or(t.byte_end, |w| w.byte_end);
         }
-        emit(t.word, t.byte_start..t.byte_end, first);
+        emit(t.word, t.byte_start..t.byte_end, first)?;
     }
+    std::ops::ControlFlow::Continue(())
 }
 
 /// `text` converted by OpenCC, with each converted piece's source bytes. Converted piece by

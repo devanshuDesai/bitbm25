@@ -87,7 +87,16 @@ impl Analyzer {
     /// position increment: 1 normally, 1 + the number of tokens dropped (stopwords) since the term
     /// before, 0 for a term at the previous one's position. Where terms go is `try_place`'s
     /// business. The builder, the matcher, the oracle and highlights all analyze through this.
-    pub fn for_each_token(&self, text: &str, f: impl FnMut(&str, Range<usize>, u32)) {
+    pub fn for_each_token(&self, text: &str, mut f: impl FnMut(&str, Range<usize>, u32)) {
+        let _ = self.try_for_each_token(text, |term, span, inc| {
+            f(term, span, inc);
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+
+    /// `for_each_token` that stops when `f` says to (fixes-fr2 F2: a highlight refused part way
+    /// stops its analysis there). Whether it was stopped.
+    pub(crate) fn try_for_each_token(&self, text: &str, f: impl FnMut(&str, Range<usize>, u32) -> std::ops::ControlFlow<()>) -> std::ops::ControlFlow<()> {
         let mut chain = Chain::new(&self.f, f);
         match self.tok {
             Tokenizer::Standard => analysis::unicode::standard(text, self.f.graphemes, |w, span| chain.push(w, span)),
@@ -336,7 +345,7 @@ const STEMMED_BYTES: (u64, u64) = (FOLD_NFD.0 * ASCII_FOLD.0, FOLD_NFD.1 * ASCII
 
 /// c of `STEMMED_BYTES` for a stemmer adding t bytes per 3 of its input, as a fraction:
 /// STEMMED_BYTES + t FOLD_NFD / 3.
-fn stemmed_bytes(t: u64) -> (u64, u64) {
+pub(crate) fn stemmed_bytes(t: u64) -> (u64, u64) {
     let ((s, sd), (f, fd)) = (STEMMED_BYTES, FOLD_NFD);
     (s * 3 * fd + t * f * sd, 3 * sd * fd)
 }
@@ -448,31 +457,40 @@ fn next_position(last: i64, inc: u32, gaps: PositionGaps, opens: bool, limit: u6
 /// limit and says so. The builder, the analyzed-row writer, the oracle, row rechecks and TIN all
 /// place terms through this, so they can't disagree.
 pub(crate) fn try_place(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32)) -> Result<(), PositionOverflow> {
-    try_place_each(a, gaps, elements, |term, p, _, _| f(term, p))
+    try_place_each(a, gaps, elements, |term, p, _, _| {
+        f(term, p);
+        std::ops::ControlFlow::Continue(())
+    })
 }
 
-/// `try_place` with each token's element and byte range in it (what highlights read).
-pub(crate) fn try_place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32, u32, Range<usize>)) -> Result<(), PositionOverflow> {
+/// `try_place` with each token's element and byte range in it (what highlights read), stopping
+/// the analysis where `f` says to (a highlight refused part way: fixes-fr2 F2).
+pub(crate) fn try_place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32, u32, Range<usize>) -> std::ops::ControlFlow<()>) -> Result<(), PositionOverflow> {
+    use std::ops::ControlFlow;
     let limit = position_limit();
     let mut last = -1i64; // the last term's position
     let mut over = false;
     for (k, text) in elements.iter().enumerate() {
         let mut first = true;
-        a.for_each_token(text, |term, range, inc| {
-            if over {
-                return;
-            }
-            match next_position(last, inc, gaps, first && k > 0, limit) {
+        let flow = a.try_for_each_token(text, |term, range, inc| {
+            let flow = match next_position(last, inc, gaps, first && k > 0, limit) {
                 Ok(p) => {
                     last = i64::from(p);
-                    f(term, p, k as u32, range);
+                    f(term, p, k as u32, range)
                 }
-                Err(PositionOverflow) => over = true,
-            }
+                Err(PositionOverflow) => {
+                    over = true;
+                    ControlFlow::Break(())
+                }
+            };
             first = false;
+            flow
         });
         if over {
             return Err(PositionOverflow);
+        }
+        if flow.is_break() {
+            return Ok(());
         }
     }
     Ok(())
@@ -793,6 +811,28 @@ mod positions {
         assert_eq!((e.kind(), crate::diagnostic(&e).map(|d| d.to_string())), (io::ErrorKind::InvalidData, Some("a field's positions reach at most 2 (row-positions-over-limit)".into())));
         crate::oracle::set_position_limit(0);
         assert_eq!(position_limit(), u64::from(u32::MAX));
+    }
+
+    /// `Analyzer::most`'s premise for `ngram` (fixes-fr2 F2): its folded value (`SourceMap::fold`,
+    /// cluster by cluster through `fold_into`) has at most one character per byte unless it folds
+    /// to ASCII. ASCII text keeps its characters; otherwise `fold_into` writes each scalar's case
+    /// fold (`to_lowercase`), or the base characters of the canonical decomposition of the
+    /// cluster (case folded first or not), recomposed. A cluster's decomposition is its scalars'
+    /// own, marks reordered, and composing never adds a character, so the count is at most the
+    /// scalars' own counts, each checked here at most its bytes.
+    #[test]
+    fn folding_keeps_a_character_per_byte() {
+        use unicode_normalization::char::is_combining_mark;
+        use unicode_normalization::UnicodeNormalization;
+        let mut buf = [0u8; 4];
+        let bases = |cs: Vec<char>| cs.into_iter().nfd().filter(|c| !is_combining_mark(*c)).count();
+        for c in (0..=0x10ffffu32).filter_map(char::from_u32) {
+            let n = c.encode_utf8(&mut buf).len();
+            let lower: Vec<char> = c.to_lowercase().collect();
+            assert!(lower.len() <= n, "{c:?}: {} characters case folded", lower.len());
+            assert!(bases(vec![c]) <= n, "{c:?}: {} base characters", bases(vec![c]));
+            assert!(bases(lower.clone()) <= n, "{c:?}: {} base characters case folded", bases(lower));
+        }
     }
 
     /// The emission-path facts `positions_per_byte` rests on, over every scalar value: folding

@@ -159,6 +159,7 @@ pub extern "C-unwind" fn _PG_init() {
     scan::count::register();
     scan::plan::register_gucs();
     facet::register_guc();
+    functions::register_guc();
     tinql::register_gucs();
     scan::shape::register_gucs();
     scale::register_gucs();

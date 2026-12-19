@@ -69,7 +69,7 @@ impl SourceMap {
 
 /// Each gram of `min..=max` characters of the folded value, by start and then length: the first
 /// gram of each start is `first`, the others stack on it.
-pub(crate) fn ngram(map: &SourceMap, min: usize, max: usize, prefix_only: bool, mut emit: impl FnMut(&str, Range<usize>, bool)) {
+pub(crate) fn ngram(map: &SourceMap, min: usize, max: usize, prefix_only: bool, mut emit: impl FnMut(&str, Range<usize>, bool) -> std::ops::ControlFlow<()>) -> std::ops::ControlFlow<()> {
     let n = map.chars.len();
     let starts = if prefix_only { 0..n.min(1) } else { 0..n };
     for start in starts {
@@ -78,10 +78,11 @@ pub(crate) fn ngram(map: &SourceMap, min: usize, max: usize, prefix_only: bool, 
             if start + len > n {
                 break;
             }
-            emit(&map.text[map.bytes(start, start + len)], map.source(start, start + len), first);
+            emit(&map.text[map.bytes(start, start + len)], map.source(start, start + len), first)?;
             first = false;
         }
     }
+    std::ops::ControlFlow::Continue(())
 }
 
 /// `token_chars=`'s classes, one bit each, in the text form's order.
@@ -107,11 +108,12 @@ impl TokenChars {
 
 /// Each word (a maximal run of `chars` characters) of at least `min` characters: its prefixes
 /// of `min..=max` characters, cut from the original text, the shortest `first`.
-pub(crate) fn edge_ngram(text: &str, min: usize, max: usize, chars: TokenChars, mut emit: impl FnMut(&str, Range<usize>, bool)) {
-    fn prefixes(text: &str, start: usize, min: usize, ends: &[usize], emit: &mut impl FnMut(&str, Range<usize>, bool)) {
+pub(crate) fn edge_ngram(text: &str, min: usize, max: usize, chars: TokenChars, mut emit: impl FnMut(&str, Range<usize>, bool) -> std::ops::ControlFlow<()>) -> std::ops::ControlFlow<()> {
+    fn prefixes(text: &str, start: usize, min: usize, ends: &[usize], emit: &mut impl FnMut(&str, Range<usize>, bool) -> std::ops::ControlFlow<()>) -> std::ops::ControlFlow<()> {
         for len in min..=ends.len() {
-            emit(&text[start..ends[len - 1]], start..ends[len - 1], len == min);
+            emit(&text[start..ends[len - 1]], start..ends[len - 1], len == min)?;
         }
+        std::ops::ControlFlow::Continue(())
     }
     let mut word: Option<usize> = None;
     let mut ends: Vec<usize> = Vec::with_capacity(max.min(64)); // end byte of each of the word's first `max` characters
@@ -122,11 +124,12 @@ pub(crate) fn edge_ngram(text: &str, min: usize, max: usize, chars: TokenChars, 
                 ends.push(i + c.len_utf8());
             }
         } else if let Some(start) = word.take() {
-            prefixes(text, start, min, &ends, &mut emit);
+            prefixes(text, start, min, &ends, &mut emit)?;
             ends.clear();
         }
     }
     if let Some(start) = word {
-        prefixes(text, start, min, &ends, &mut emit);
+        prefixes(text, start, min, &ends, &mut emit)?;
     }
+    std::ops::ControlFlow::Continue(())
 }

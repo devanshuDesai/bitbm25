@@ -21,6 +21,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("facet-type-unsupported", include_str!("../docs/errors/facet-type-unsupported.md")),
     ("field-ambiguous", include_str!("../docs/errors/field-ambiguous.md")),
     ("field-unknown", include_str!("../docs/errors/field-unknown.md")),
+    ("highlight-memory-limit", include_str!("../docs/errors/highlight-memory-limit.md")),
     ("highlight-no-query", include_str!("../docs/errors/highlight-no-query.md")),
     ("highlight-options-conflict", include_str!("../docs/errors/highlight-options-conflict.md")),
     ("highlight-truncated", include_str!("../docs/errors/highlight-truncated.md")),

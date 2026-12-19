@@ -557,17 +557,18 @@ pub(crate) enum Reserve {
     Render = 12,
 }
 
-impl Reserve {
-    /// Whether the site is a highlight's (else an analyzed row's expansion).
-    fn highlight(self) -> bool {
-        self as u8 >= Reserve::Placed as u8
-    }
+
+/// `OutOfMemory` for a reservation at `site` that the allocator (or the test hook) refused. It
+/// allocates nothing (fixes-fr2 F2: a message formatted here would need the heap that just ran
+/// out); the host names what ran out of memory.
+pub(crate) fn out_of_memory(_site: Reserve) -> io::Error {
+    io::Error::from(io::ErrorKind::OutOfMemory)
 }
 
-/// `OutOfMemory` for a reservation at `site` that the allocator (or the test hook) refused.
-pub(crate) fn out_of_memory(site: Reserve) -> io::Error {
-    let what = if site.highlight() { "highlighting a value" } else { "expanding an analyzed row" };
-    io::Error::new(io::ErrorKind::OutOfMemory, format!("out of memory {what} ({site:?})"))
+/// `QuotaExceeded`: a highlight's heap would pass the budget its host set (fixes-fr2 F2). It
+/// allocates nothing; the host names the budget.
+pub(crate) fn over_budget() -> io::Error {
+    io::Error::from(io::ErrorKind::QuotaExceeded)
 }
 
 /// Room for `extra` more entries in `m`, fallibly.

@@ -1,6 +1,6 @@
 //! The `standard` (Unicode words, UAX #29) and `whitespace` tokenizers.
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use unicode_properties::{GeneralCategoryGroup as G, UnicodeGeneralCategory};
 use unicode_segmentation::UnicodeSegmentation;
@@ -9,52 +9,55 @@ use super::Graphemes;
 
 /// Each run of non-whitespace in `text`, with its bytes.
 #[inline]
-pub(crate) fn whitespace(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
+pub(crate) fn whitespace(text: &str, mut emit: impl FnMut(&str, Range<usize>) -> ControlFlow<()>) -> ControlFlow<()> {
     let mut at = 0;
     for word in text.split(char::is_whitespace) {
         if !word.is_empty() {
-            emit(word, at..at + word.len());
+            emit(word, at..at + word.len())?;
         }
         at += word.len() + text[at + word.len()..].chars().next().map_or(0, char::len_utf8);
     }
+    ControlFlow::Continue(())
 }
 
 /// Each Unicode word of `text` (`unicode_words()`'s rule), and between words each grapheme the
 /// policy keeps, in text order. A word or grapheme that starts with whitespace (UAX #29 attaches
 /// combining marks to the space before them) has its whitespace trimmed, as Lead does.
 #[inline]
-pub(crate) fn standard(text: &str, graphemes: Graphemes, mut emit: impl FnMut(&str, Range<usize>)) {
+pub(crate) fn standard(text: &str, graphemes: Graphemes, mut emit: impl FnMut(&str, Range<usize>) -> ControlFlow<()>) -> ControlFlow<()> {
     let mut cursor = 0;
     for (at, raw) in text.unicode_word_indices() {
         let (word, start) = trim(raw, at);
         if cursor < start {
-            gap(text, cursor..start, graphemes, &mut emit);
+            gap(text, cursor..start, graphemes, &mut emit)?;
         }
         cursor = at + raw.len();
         if !word.is_empty() {
-            emit(word, start..start + word.len());
+            emit(word, start..start + word.len())?;
         }
     }
     if cursor < text.len() {
-        gap(text, cursor..text.len(), graphemes, &mut emit);
+        gap(text, cursor..text.len(), graphemes, &mut emit)?;
     }
+    ControlFlow::Continue(())
 }
 
 /// The graphemes of `text[between]`, a stretch with no word, that the policy keeps.
 #[inline]
-fn gap(text: &str, between: Range<usize>, graphemes: Graphemes, emit: &mut impl FnMut(&str, Range<usize>)) {
+fn gap(text: &str, between: Range<usize>, graphemes: Graphemes, emit: &mut impl FnMut(&str, Range<usize>) -> ControlFlow<()>) -> ControlFlow<()> {
     let from = between.start;
     let between = &text[between];
     // no ASCII grapheme is an emoji, but `retain` keeps ASCII symbols
     if graphemes == Graphemes::Discard || graphemes == Graphemes::Emoji && between.is_ascii() {
-        return;
+        return ControlFlow::Continue(());
     }
     for (off, g) in between.grapheme_indices(true) {
         let (g, at) = trim(g, from + off);
         if !g.is_empty() && keep(g, graphemes) {
-            emit(g, at..at + g.len());
+            emit(g, at..at + g.len())?;
         }
     }
+    ControlFlow::Continue(())
 }
 
 /// `s` (at byte `at`) without whitespace at either end, and where what is left starts.
