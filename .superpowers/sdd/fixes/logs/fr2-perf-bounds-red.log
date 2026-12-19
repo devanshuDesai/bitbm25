@@ -1,0 +1,26 @@
+# fixes-fr2 perf RED: the budget check's cost per highlight call
+# Postgres attribution, a8f4bb2 -> 3b787d0 (finding 2 and its review), 3 rounds: ab-fr2-attr-a8f4bb2-3b787d0-20261218-183255-AsgeVB.log
+#   case 3 (= highlight case 8: highlight(title), highlight(body), three-key filter) +0.992%; case 4 (= case 22, CREATE INDEX) +0.332%
+# boundbench (src/heap_bound.rs's bound and its parts, instructions a call, 10^6 calls each on one 16-word value cut by 0-7 bytes, built against the perf worktree with two temporary exports for most and read_size, since removed):
+#   standard: 572 instructions a bound (49710000000)
+#     most: 164
+#     read_size: 33 (49939000000)
+#     remembered: 75 (99649000000)
+#   standard stem=english: 739 instructions a bound (68565500000)
+#     most: 219
+#     read_size: 33 (68790500000)
+#     remembered: 75 (137356000000)
+#   standard: 573 instructions a bound (49850000000)
+#     most: 164
+#     read_size: 33 (50079000000)
+#     remembered: 75 (99929000000)
+#   standard: 658 instructions a bound (69876000000)
+#     most: 164
+#     read_size: 33 (70105000000)
+#     remembered: 75 (139981000000)
+#   bound = Highlighter::bound; most = Analyzer::most; read_size = the value's sizes; remembered = FieldHighlighter::bound on a value whose sizes it has seen (read_size and a slot compare)
+#   (the four rows: standard on 'house'; standard stem=english on 'tion OR "the house"'; standard on 'a OR b OR c'; standard on 'w5 NEAR/3 w9')
+# cost::tags (pg/src/functions.rs: each highlight call's tag costs), wrapbench copy, instructions a call with tags '<b>' and '</b>':
+#   tags_old: 2939 instructions a call (512482976)
+#   tags_new: 105 instructions a call (512482976)
+#   tags_old = 3b787d0's (four str::matches searches); tags_new = with a '$' byte search first

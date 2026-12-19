@@ -1,0 +1,355 @@
+# Postgres A/B fr2-highlight-36812b9-1: base=36812b9 vs head=3b787d0, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fr2-bench (bench/pg_ab/ab.sh)
+# base=36812b9:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-pg/run-20261218-173913-Jz5vhB/base/pg); Finished `release` profile [optimized] target(s) in 2m 07s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-pg/run-20261218-173913-Jz5vhB/pkg-base/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 18 17:41:26 2026
+# head=3b787d0:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-pg/run-20261218-173913-Jz5vhB/head/pg); Finished `release` profile [optimized] target(s) in 2m 23s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-pg/run-20261218-173913-Jz5vhB/pkg-head/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 18 17:54:57 2026
+# load at start: 17:55  up  2:26, 1 user, load averages: 10.53 7.73 6.86
+round=1 variant=base case=1 instructions=2015300428 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=1 variant=head case=1 instructions=2032027801 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=1 variant=base case=2 instructions=1773342118 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=1 variant=head case=2 instructions=1744149113 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=1 variant=base case=3 instructions=1772099409 result=b2:6a277482e5019220042e6f271a60c653:1
+round=1 variant=head case=3 instructions=1748863143 result=b2:6a277482e5019220042e6f271a60c653:1
+round=1 variant=base case=4 instructions=1375839943 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=1 variant=head case=4 instructions=1031910512 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=1 variant=base case=5 instructions=27857475 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=1 variant=head case=5 instructions=26543312 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=1 variant=base case=6 instructions=1791633651 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=1 variant=head case=6 instructions=1777232517 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=1 variant=base case=7 instructions=312284439 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=1 variant=head case=7 instructions=303352842 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=1 variant=base case=8 instructions=475323697 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=1 variant=head case=8 instructions=479852228 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=1 variant=base case=9 instructions=8873022324 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=1 variant=head case=9 instructions=8658442940 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=1 variant=base case=10 instructions=438873197 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=1 variant=head case=10 instructions=426167708 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=1 variant=base case=11 instructions=7651049119 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=1 variant=head case=11 instructions=7346255561 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=1 variant=base case=12 instructions=7608274813 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=1 variant=head case=12 instructions=7159801706 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=1 variant=base case=13 instructions=7876332992 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=1 variant=head case=13 instructions=7620862605 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=1 variant=base case=14 instructions=6824720147 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=1 variant=head case=14 instructions=6613469562 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=1 variant=base case=15 instructions=731544836 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=1 variant=head case=15 instructions=721193666 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=1 variant=base case=16 instructions=85530152 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=1 variant=head case=16 instructions=84371404 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=1 variant=base case=17 instructions=8574133 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=1 variant=head case=17 instructions=8379925 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=1 variant=base case=18 instructions=5102177958 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=1 variant=head case=18 instructions=3168407950 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=1 variant=base case=19 instructions=5104250318 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=1 variant=head case=19 instructions=3376200091 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=1 variant=base case=20 instructions=1735270908 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=1 variant=head case=20 instructions=1698561577 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=1 variant=base case=21 instructions=1087601681 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=1 variant=head case=21 instructions=1058179277 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=1 variant=base case=22 instructions=1568168647 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=1 variant=head case=22 instructions=1574073702 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=1 variant=base case=23 instructions=3848970808 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=1 variant=head case=23 instructions=3861183894 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=1 variant=base case=24 instructions=3938568118 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=1 variant=head case=24 instructions=3940906225 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=1 variant=base case=25 instructions=7793108830 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=1 variant=head case=25 instructions=7797782504 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=2 variant=head case=1 instructions=2025057935 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=2 variant=base case=1 instructions=1996224086 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=2 variant=head case=2 instructions=1739865720 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=2 variant=base case=2 instructions=1770850442 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=2 variant=head case=3 instructions=1748908047 result=b2:6a277482e5019220042e6f271a60c653:1
+round=2 variant=base case=3 instructions=1770440160 result=b2:6a277482e5019220042e6f271a60c653:1
+round=2 variant=head case=4 instructions=1033023442 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=2 variant=base case=4 instructions=1374600792 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=2 variant=head case=5 instructions=26141456 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=2 variant=base case=5 instructions=27833191 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=2 variant=head case=6 instructions=1775715927 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=2 variant=base case=6 instructions=1791395750 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=2 variant=head case=7 instructions=303305454 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=2 variant=base case=7 instructions=310823802 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=2 variant=head case=8 instructions=479422162 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=2 variant=base case=8 instructions=475072867 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=2 variant=head case=9 instructions=8667911182 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=2 variant=base case=9 instructions=8899772381 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=2 variant=head case=10 instructions=426627699 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=2 variant=base case=10 instructions=439080020 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=2 variant=head case=11 instructions=7344389206 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=2 variant=base case=11 instructions=7660245882 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=2 variant=head case=12 instructions=7167679788 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=2 variant=base case=12 instructions=7621757549 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=2 variant=head case=13 instructions=7616029086 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=2 variant=base case=13 instructions=7879506478 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=2 variant=head case=14 instructions=6625153613 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=2 variant=base case=14 instructions=6837344875 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=2 variant=head case=15 instructions=721697798 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=2 variant=base case=15 instructions=734473631 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=2 variant=head case=16 instructions=84930913 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=2 variant=base case=16 instructions=86067571 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=2 variant=head case=17 instructions=8892756 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=2 variant=base case=17 instructions=8723748 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=2 variant=head case=18 instructions=3165259299 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=2 variant=base case=18 instructions=5096671193 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=2 variant=head case=19 instructions=3375956577 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=2 variant=base case=19 instructions=5102458191 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=2 variant=head case=20 instructions=1698835876 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=2 variant=base case=20 instructions=1734498045 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=2 variant=head case=21 instructions=1062536380 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=2 variant=base case=21 instructions=1086079028 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=2 variant=head case=22 instructions=1572638713 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=2 variant=base case=22 instructions=1570015574 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=2 variant=head case=23 instructions=3839979897 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=2 variant=base case=23 instructions=3838360263 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=2 variant=head case=24 instructions=3953525948 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=2 variant=base case=24 instructions=3934855396 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=2 variant=head case=25 instructions=7807091331 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=2 variant=base case=25 instructions=7759203795 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=3 variant=base case=1 instructions=1999250164 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=3 variant=head case=1 instructions=2033400265 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=3 variant=base case=2 instructions=1777249954 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=3 variant=head case=2 instructions=1741872522 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=3 variant=base case=3 instructions=1774269725 result=b2:6a277482e5019220042e6f271a60c653:1
+round=3 variant=head case=3 instructions=1755551716 result=b2:6a277482e5019220042e6f271a60c653:1
+round=3 variant=base case=4 instructions=1375541337 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=3 variant=head case=4 instructions=1033740319 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=3 variant=base case=5 instructions=27746549 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=3 variant=head case=5 instructions=26262913 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=3 variant=base case=6 instructions=1792520316 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=3 variant=head case=6 instructions=1779319409 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=3 variant=base case=7 instructions=312448074 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=3 variant=head case=7 instructions=304953780 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=3 variant=base case=8 instructions=475996850 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=3 variant=head case=8 instructions=479826678 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=3 variant=base case=9 instructions=8888990129 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=3 variant=head case=9 instructions=8662608374 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=3 variant=base case=10 instructions=438639618 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=3 variant=head case=10 instructions=425672409 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=3 variant=base case=11 instructions=7648947616 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=3 variant=head case=11 instructions=7342473056 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=3 variant=base case=12 instructions=7604472092 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=3 variant=head case=12 instructions=7160315389 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=3 variant=base case=13 instructions=7876741738 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=3 variant=head case=13 instructions=7620156343 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=3 variant=base case=14 instructions=6822801421 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=3 variant=head case=14 instructions=6610801202 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=3 variant=base case=15 instructions=730719570 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=3 variant=head case=15 instructions=720773793 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=3 variant=base case=16 instructions=85319349 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=3 variant=head case=16 instructions=84276884 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=3 variant=base case=17 instructions=8359963 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=3 variant=head case=17 instructions=8341289 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=3 variant=base case=18 instructions=5094473772 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=3 variant=head case=18 instructions=3160799692 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=3 variant=base case=19 instructions=5105457389 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=3 variant=head case=19 instructions=3375175863 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=3 variant=base case=20 instructions=1733917255 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=3 variant=head case=20 instructions=1697802257 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=3 variant=base case=21 instructions=1084012846 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=3 variant=head case=21 instructions=1058669367 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=3 variant=base case=22 instructions=1564879701 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=3 variant=head case=22 instructions=1574467550 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=3 variant=base case=23 instructions=3831730631 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=3 variant=head case=23 instructions=3848505300 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=3 variant=base case=24 instructions=3973506198 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=3 variant=head case=24 instructions=3968867911 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=3 variant=base case=25 instructions=7748308954 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=3 variant=head case=25 instructions=7758405906 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=4 variant=head case=1 instructions=2026917503 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=4 variant=base case=1 instructions=1999572251 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=4 variant=head case=2 instructions=1740022638 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=4 variant=base case=2 instructions=1771628240 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=4 variant=head case=3 instructions=1749259994 result=b2:6a277482e5019220042e6f271a60c653:1
+round=4 variant=base case=3 instructions=1770652991 result=b2:6a277482e5019220042e6f271a60c653:1
+round=4 variant=head case=4 instructions=1033177735 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=4 variant=base case=4 instructions=1373533546 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=4 variant=head case=5 instructions=26106978 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=4 variant=base case=5 instructions=27547876 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=4 variant=head case=6 instructions=1775169738 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=4 variant=base case=6 instructions=1798994541 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=4 variant=head case=7 instructions=303568088 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=4 variant=base case=7 instructions=311615874 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=4 variant=head case=8 instructions=480223627 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=4 variant=base case=8 instructions=475034625 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=4 variant=head case=9 instructions=8659920857 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=4 variant=base case=9 instructions=8868338784 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=4 variant=head case=10 instructions=428705495 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=4 variant=base case=10 instructions=439530221 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=4 variant=head case=11 instructions=7354356779 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=4 variant=base case=11 instructions=7666603812 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=4 variant=head case=12 instructions=7175860441 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=4 variant=base case=12 instructions=7608478140 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=4 variant=head case=13 instructions=7619108535 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=4 variant=base case=13 instructions=7877487305 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=4 variant=head case=14 instructions=6613950103 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=4 variant=base case=14 instructions=6823891910 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=4 variant=head case=15 instructions=721473727 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=4 variant=base case=15 instructions=730753105 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=4 variant=head case=16 instructions=84586890 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=4 variant=base case=16 instructions=85454354 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=4 variant=head case=17 instructions=8815052 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=4 variant=base case=17 instructions=8842850 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=4 variant=head case=18 instructions=3165282734 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=4 variant=base case=18 instructions=5104731499 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=4 variant=head case=19 instructions=3382797318 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=4 variant=base case=19 instructions=5102957916 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=4 variant=head case=20 instructions=1701526084 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=4 variant=base case=20 instructions=1735686303 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=4 variant=head case=21 instructions=1059066938 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=4 variant=base case=21 instructions=1085481508 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=4 variant=head case=22 instructions=1573319888 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=4 variant=base case=22 instructions=1563954611 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=4 variant=head case=23 instructions=3840530984 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=4 variant=base case=23 instructions=3837822516 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=4 variant=head case=24 instructions=3947099648 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=4 variant=base case=24 instructions=3938882714 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=4 variant=head case=25 instructions=7756442775 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=4 variant=base case=25 instructions=7753905566 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=5 variant=base case=1 instructions=1996311588 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=5 variant=head case=1 instructions=2025650130 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=5 variant=base case=2 instructions=1770782212 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=5 variant=head case=2 instructions=1740668174 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=5 variant=base case=3 instructions=1770882629 result=b2:6a277482e5019220042e6f271a60c653:1
+round=5 variant=head case=3 instructions=1749480503 result=b2:6a277482e5019220042e6f271a60c653:1
+round=5 variant=base case=4 instructions=1373364296 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=5 variant=head case=4 instructions=1030302094 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=5 variant=base case=5 instructions=27928547 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=5 variant=head case=5 instructions=26491050 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=5 variant=base case=6 instructions=1791178922 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=5 variant=head case=6 instructions=1775512379 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=5 variant=base case=7 instructions=310986995 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=5 variant=head case=7 instructions=302756973 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=5 variant=base case=8 instructions=474940175 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=5 variant=head case=8 instructions=478602385 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=5 variant=base case=9 instructions=8857984851 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=5 variant=head case=9 instructions=8661144666 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=5 variant=base case=10 instructions=438940345 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=5 variant=head case=10 instructions=425777553 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=5 variant=base case=11 instructions=7652593920 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=5 variant=head case=11 instructions=7344223689 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=5 variant=base case=12 instructions=7606101130 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=5 variant=head case=12 instructions=7162921689 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=5 variant=base case=13 instructions=7874726893 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=5 variant=head case=13 instructions=7616586517 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=5 variant=base case=14 instructions=6829695536 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=5 variant=head case=14 instructions=6613612715 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=5 variant=base case=15 instructions=731085405 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=5 variant=head case=15 instructions=721097984 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=5 variant=base case=16 instructions=85397446 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=5 variant=head case=16 instructions=84316114 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=5 variant=base case=17 instructions=8615859 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=5 variant=head case=17 instructions=8368076 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=5 variant=base case=18 instructions=5095316659 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=5 variant=head case=18 instructions=3158357311 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=5 variant=base case=19 instructions=5108989619 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=5 variant=head case=19 instructions=3386091389 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=5 variant=base case=20 instructions=1735140114 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=5 variant=head case=20 instructions=1699794179 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=5 variant=base case=21 instructions=1085133436 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=5 variant=head case=21 instructions=1060793580 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=5 variant=base case=22 instructions=1565708271 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=5 variant=head case=22 instructions=1578114377 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=5 variant=base case=23 instructions=3836316822 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=5 variant=head case=23 instructions=3838391528 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=5 variant=base case=24 instructions=3932567143 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=5 variant=head case=24 instructions=3937747380 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=5 variant=base case=25 instructions=7764457679 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=5 variant=head case=25 instructions=7775481302 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=6 variant=head case=1 instructions=2024977352 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=6 variant=base case=1 instructions=1996970953 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=6 variant=head case=2 instructions=1740319904 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=6 variant=base case=2 instructions=1771541381 result=b2:afff6cfaaed6eb2ef97cc3469d0c4dfe:1
+round=6 variant=head case=3 instructions=1749152131 result=b2:6a277482e5019220042e6f271a60c653:1
+round=6 variant=base case=3 instructions=1770788988 result=b2:6a277482e5019220042e6f271a60c653:1
+round=6 variant=head case=4 instructions=1031100689 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=6 variant=base case=4 instructions=1373700382 result=b2:658b88ddac10368f8e5cc22fd59b591f:1
+round=6 variant=head case=5 instructions=26384890 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=6 variant=base case=5 instructions=28117209 result=b2:e711907cb00e67a10452db4ef3e60286:1
+round=6 variant=head case=6 instructions=1775944443 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=6 variant=base case=6 instructions=1791468353 result=b2:239d7c3b3ce9657c97a43005db30dcc8:1
+round=6 variant=head case=7 instructions=303005570 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=6 variant=base case=7 instructions=311459641 result=b2:af0e4d53d9ac679e3f58ad730f92dfee:10
+round=6 variant=head case=8 instructions=478671666 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=6 variant=base case=8 instructions=474857567 result=b2:044ca9b68a7699d8c0a55c86115d2e68:898
+round=6 variant=head case=9 instructions=8660231959 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=6 variant=base case=9 instructions=8859166001 result=b2:c8555fb26a1c6f58df61b7a890e405f9:15600
+round=6 variant=head case=10 instructions=425740486 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=6 variant=base case=10 instructions=438808322 result=b2:356b6f01789e989696e5d5ece26a446a:609
+round=6 variant=head case=11 instructions=7343536222 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=6 variant=base case=11 instructions=7651551861 result=b2:f829476d7c76a81b7d3aa465bca1576e:500
+round=6 variant=head case=12 instructions=7163020019 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=6 variant=base case=12 instructions=7614319293 result=b2:297163043a323845f8b5d0993a64b0a9:500
+round=6 variant=head case=13 instructions=7616965143 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=6 variant=base case=13 instructions=7875949250 result=b2:0fec96731e1332b4338c117b4caa7988:500
+round=6 variant=head case=14 instructions=6612839903 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=6 variant=base case=14 instructions=6823003127 result=b2:9016a146c53647ebb0e0991ba6aa7981:500
+round=6 variant=head case=15 instructions=720766068 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=6 variant=base case=15 instructions=730753016 result=b2:5ae5b53638f3603190abdad14c118928:1600
+round=6 variant=head case=16 instructions=84223144 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=6 variant=base case=16 instructions=85309728 result=b2:aad14b7f672f7817de9464f94f05eaa1:50
+round=6 variant=head case=17 instructions=8347026 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=6 variant=base case=17 instructions=8362506 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=6 variant=head case=18 instructions=3157921518 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=6 variant=base case=18 instructions=5095025249 result=b2:7d4b7b5ae5861c551665d3b47dc05847:20
+round=6 variant=head case=19 instructions=3377216883 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=6 variant=base case=19 instructions=5101167214 result=b2:3351b87cf9629bd6d3365ea5ae249850:20
+round=6 variant=head case=20 instructions=1702327323 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=6 variant=base case=20 instructions=1734167960 result=b2:a5ad3813da16fe91c686c2485cece45a:200
+round=6 variant=head case=21 instructions=1058805892 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=6 variant=base case=21 instructions=1083949832 result=b2:3afa5d5a4e01b9fb0b94905bbbf4adc7:500
+round=6 variant=head case=22 instructions=1570772271 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=6 variant=base case=22 instructions=1563792238 result=b2:1f81e1a952335863f2f3dea7d5e1c9ef:1
+round=6 variant=head case=23 instructions=3851877826 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=6 variant=base case=23 instructions=3847237837 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=6 variant=head case=24 instructions=3933016457 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=6 variant=base case=24 instructions=3930009095 result=b2:9bfb4b44ab3186e1ff0328651bf16d3d:1
+round=6 variant=head case=25 instructions=7767492181 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+round=6 variant=base case=25 instructions=7767952418 result=b2:33e8361b78e5ceaff4bd40df9d65976a:1
+# load at end: 17:57  up  2:28, 1 user, load averages: 8.96 8.81 7.47
+# case 1: SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hd
+# case 2: SELECT sum(length(bitbm25.highlight_ansi(body, 0, query => 'apple'))) FROM hd
+# case 3: SELECT sum(length(bitbm25.highlight(body, query => 'apple'))) FROM hd
+# case 4: SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hdd
+# case 5: SELECT sum(length(bitbm25.highlight(body))) FROM hb WHERE body ==> 'apple'
+# case 6: SELECT sum(length(bitbm25.snippet(body, query => 'apple'))) FROM hd
+# case 7: SELECT id, bitbm25.highlight(body) FROM hs WHERE body ==> 'apple OR w12' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10
+# case 8: SELECT id, bitbm25.highlight(title), bitbm25.highlight(body) FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2' ORDER BY id
+# case 9: SELECT id, bitbm25.highlight(body) FROM hs WHERE body ==> '"apple pie" OR (w5 NEAR/3 w9)' ORDER BY id
+# case 10: SELECT id, bitbm25.highlight_info(body) FROM hs WHERE body ==> 'apple w7' ORDER BY id
+# case 11: SELECT id, bitbm25.snippet(body) FROM hs WHERE body ==> 'apple' ORDER BY id LIMIT 500
+# case 12: SELECT id, bitbm25.snippet(body) FROM hs WHERE body ==> 'w1*' ORDER BY id LIMIT 500
+# case 13: SELECT id, bitbm25.snippets(body, max_num_chars => 60, "limit" => 3) FROM hs WHERE body ==> 'apple OR w7' ORDER BY id LIMIT 500
+# case 14: SELECT id, bitbm25.snippet_positions(body) FROM hs WHERE body ==> 'apple OR w7' ORDER BY id LIMIT 500
+# case 15: SELECT id, bitbm25.highlight(meta->>'body') FROM hj WHERE meta->>'body' ==> 'apple' ORDER BY id
+# case 16: SELECT a.id, (SELECT bitbm25.highlight(d.body) FROM hb d WHERE d.body ==> a.q ORDER BY d.id LIMIT 1) FROM hq a ORDER BY a.id
+# case 17: EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(title), bitbm25.highlight(body), bitbm25.snippet(body), bitbm25.highlight_info(body) FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'
+# case 18: SELECT id, md5(bitbm25.highlight(body)) FROM hl WHERE body ==> 'a OR q' ORDER BY id
+# case 19: SELECT id, md5(bitbm25.highlight(body)) FROM hl WHERE body ==> '"a b" OR (c NEAR/2 d)' ORDER BY id
+# case 20: SELECT h.id, md5(bitbm25.highlight(h.body, query => q.q)) FROM hm h, hmq q ORDER BY h.id
+# case 21: SELECT id, bitbm25.highlight(arr) FROM ha WHERE arr ==> 'apple' ORDER BY id
+# case 22: SET max_parallel_maintenance_workers = 0; DROP INDEX hx_idx; CREATE INDEX hx_idx ON hx USING bitbm25 (body) WITH (positions = true); SELECT count(*) FROM hx WHERE body ==> '"apple pie"'
+# case 23: DROP TABLE IF EXISTS hi; CREATE TABLE hi (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hi_idx ON hi USING bitbm25 (body); INSERT INTO hi SELECT id, body FROM hx WHERE id <= 2000; SELECT count(*) FROM hi WHERE body ==> 'apple'
+# case 24: DROP TABLE IF EXISTS hf; CREATE TABLE hf (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hf_idx ON hf USING bitbm25 (body) WITH (max_mutable_segment_size = 131072); INSERT INTO hf SELECT id, body FROM hx WHERE id <= 2000; SELECT count(*) FROM hf WHERE body ==> 'apple'
+# case 25: DROP TABLE IF EXISTS hv; CREATE TABLE hv (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hv_idx ON hv USING bitbm25 (body); INSERT INTO hv SELECT id, body FROM hx WHERE id <= 4000; DELETE FROM hv WHERE id % 3 = 0; VACUUM hv; SELECT count(*) FROM hv WHERE body ==> 'apple'
+# median case 1 head vs base: instructions 1998.11M [1996.22-2015.30] vs 2026.28M [2024.98-2033.40] (+1.410%); results equal
+# median case 2 head vs base: instructions 1771.58M [1770.78-1777.25] vs 1740.49M [1739.87-1744.15] (-1.755%); results equal
+# median case 3 head vs base: instructions 1770.84M [1770.44-1774.27] vs 1749.21M [1748.86-1755.55] (-1.221%); results equal
+# median case 4 head vs base: instructions 1374.15M [1373.36-1375.84] vs 1032.47M [1030.30-1033.74] (-24.865%); results equal
+# median case 5 head vs base: instructions 27.85M [27.55-28.12] vs 26.32M [26.11-26.54] (-5.464%); results equal
+# median case 6 head vs base: instructions 1791.55M [1791.18-1798.99] vs 1775.83M [1775.17-1779.32] (-0.877%); results equal
+# median case 7 head vs base: instructions 311.54M [310.82-312.45] vs 303.33M [302.76-304.95] (-2.635%); results equal
+# median case 8 head vs base: instructions 475.05M [474.86-476.00] vs 479.62M [478.60-480.22] (+0.962%); results equal
+# median case 9 head vs base: instructions 8870.68M [8857.98-8899.77] vs 8660.69M [8658.44-8667.91] (-2.367%); results equal
+# median case 10 head vs base: instructions 438.91M [438.64-439.53] vs 425.97M [425.67-428.71] (-2.947%); results equal
+# median case 11 head vs base: instructions 7652.07M [7648.95-7666.60] vs 7344.31M [7342.47-7354.36] (-4.022%); results equal
+# median case 12 head vs base: instructions 7608.38M [7604.47-7621.76] vs 7162.97M [7159.80-7175.86] (-5.854%); results equal
+# median case 13 head vs base: instructions 7876.54M [7874.73-7879.51] vs 7618.04M [7616.03-7620.86] (-3.282%); results equal
+# median case 14 head vs base: instructions 6824.31M [6822.80-6837.34] vs 6613.54M [6610.80-6625.15] (-3.088%); results equal
+# median case 15 head vs base: instructions 730.92M [730.72-734.47] vs 721.15M [720.77-721.70] (-1.337%); results equal
+# median case 16 head vs base: instructions 85.43M [85.31-86.07] vs 84.34M [84.22-84.93] (-1.267%); results equal
+# median case 17 head vs base: instructions 8.59M [8.36-8.84] vs 8.37M [8.34-8.89] (-2.571%); results equal
+# median case 18 head vs base: instructions 5095.99M [5094.47-5104.73] vs 3163.03M [3157.92-3168.41] (-37.931%); results equal
+# median case 19 head vs base: instructions 5103.60M [5101.17-5108.99] vs 3376.71M [3375.18-3386.09] (-33.837%); results equal
+# median case 20 head vs base: instructions 1734.82M [1733.92-1735.69] vs 1699.32M [1697.80-1702.33] (-2.047%); results equal
+# median case 21 head vs base: instructions 1085.31M [1083.95-1087.60] vs 1058.94M [1058.18-1062.54] (-2.430%); results equal
+# median case 22 head vs base: instructions 1565.29M [1563.79-1570.02] vs 1573.70M [1570.77-1578.11] (+0.537%); results equal
+# median case 23 head vs base: instructions 3838.09M [3831.73-3848.97] vs 3844.52M [3838.39-3861.18] (+0.167%); results equal
+# median case 24 head vs base: instructions 3936.71M [3930.01-3973.51] vs 3944.00M [3933.02-3968.87] (+0.185%); results equal
+# median case 25 head vs base: instructions 7761.83M [7748.31-7793.11] vs 7771.49M [7756.44-7807.09] (+0.124%); results equal

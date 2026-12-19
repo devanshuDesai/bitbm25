@@ -1,0 +1,4 @@
+SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hd
+SELECT sum(length(bitbm25.highlight_ansi(body, 0, query => 'apple'))) FROM hd
+SELECT id, bitbm25.highlight(title), bitbm25.highlight(body) FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2' ORDER BY id
+SET max_parallel_maintenance_workers = 0; DROP INDEX hx_idx; CREATE INDEX hx_idx ON hx USING bitbm25 (body) WITH (positions = true); SELECT count(*) FROM hx WHERE body ==> '"apple pie"'

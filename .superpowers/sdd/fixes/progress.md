@@ -190,3 +190,281 @@ Nothing is slower than +0.1%: the largest is +0.043% (1 thread, run 1). One medi
 - CHECK17 (BITBM25_PREV_INSTALL unset): pgrx 896/896, isolation 9/9, TAP Files=37 Tests=1172 PASS (logs/final-fr1-check17.log).
 - Warnings: every count equals the baseline (logs/final-warnings.log): engine 0 in all six; pg 11, 10, 11, 21, 11, 11, 11 and 11 with --tests (logs/final-fr1-warnings.log, each check's output in logs/warnings-fr1/).
 - The commits after ae6deae (90437bf, e33a65e and this ledger's) change only bench/ab_tests/, bench/engine_ab/ab.sh and this directory, which no check reads; see the rulings.
+
+## Fix round 2
+
+Brief: fr2-brief.md (Codex re-check /Volumes/ExternalData/esd-logs/fixes-recheck.md, findings 1-9), from 98eb1cb, and a security review of finding 2's fix that the coordinator relayed. Logs in logs/, named `fr2-<item>-red.log` and `fr2-<item>-green.log`. Two subagents took parts: one did findings 5 and 7, the other findings 6, 8 and 9 (the A/B harnesses). Their commits are on piece-fixes with the rest.
+
+### Fixed
+
+- Fixed: finding 1, one binding rule. Test `one_binding_rule_in_every_key_order` covers the re-check's three-key example and the duplicate-column example, in both key orders, through scan, settings, join, cost and highlight. It runs on 17 and 18. RED: fr2-f1-red.log (14 cases bind another key, e.g. `o4 scan: ERROR 0A000: ==> can only be used with a bitbm25 index scan`). GREEN: fr2-f1-green-pg18.log (171 passed), fr2-f1-green-pg17.log (170). Commits fdf8594 (RED), b28b212 (fix).
+- Fixed: finding 2, no backend abort from a large highlight.
+  - The fix: before a highlight, snippet or highlight_info call allocates, pg computes the call's proven heap bound (src/heap_bound.rs). The bound counts the analyzer's worst case per byte (from the existing proofs), the query's span programs' interval lists, the matcher's scratch, the marks, and each output's own costs. A call past `bitbm25.highlight_memory_limit` is refused with ERROR 53400 naming the setting. Phrase and span marks, and snippet HTML, are charged against what is left of the limit as they are built. A refusal keeps the first error, stops the analysis (tokenizer callbacks return ControlFlow) and drops partial storage. The engine's out-of-memory error carries no payload.
+  - Tests: `highlight_refused_past_its_memory_limit` (pgrx); `highlight_refusal_keeps_the_first_error`, `highlight_out_of_memory_carries_no_payload` and `highlight_refusal_stops_the_analysis` (merge_memory). Two tests are GREEN-only: `highlight_heap_within_its_bound` (tests/memory.rs: eleven adversarial documents, peak against bound, and a budget of bound-1 refused with nothing allocated) and `highlight_heap_within_what_its_budget_counts` (pgrx: each output's measured heap against what its budget counted).
+  - RED: fr2-f2-red.log (no such setting). fr2-f2-red-engine.log: the out-of-memory error carried a payload (`out of memory highlighting a value (Placed)`); an overflow came back instead of the refusal; and the refusal came at the first term in 65.69 ms of a 75.28 ms highlight.
+  - GREEN: fr2-f2-green-engine.log (lib 31, memory 2, merge_memory 4); fr2-f2-green-pg18.log (functions_tests, diag_tests, explain_error_pages: 148 passed); fr2-f2-green-pg17.log (148); fr2-f2-green-tap.log (t/007 PASS). Dev runs are in fr2-f2-dev-*.log; fr2-f2-dev-pg18-heap.log has the pgrx heap test's numbers (each output's counted heap is 4.3x to 14.9x its measured heap).
+  - Commits 6432d8d (RED), 77ae644 (fix).
+- Fixed: finding 2's review, the security review of 77ae644 relayed by the coordinator.
+  - Two defects. A TINQL fuzzy distance (any u32) overflowed `pattern_heap`: a test build panicked and a release build wrapped. And, found while costing it: `Edits` held a term's rows to `MAX_EDIT_CELLS` by the last row's width only.
+  - Tests (tests/memory.rs): `highlight_bound_of_far_fuzzy_terms` takes word~4000000000 and word~4294967295. Neither may panic, each bound must be at least word~2's, each must be refused under word~2's bound with nothing allocated, and the real peak must stay within its heap. `fuzzy_rows_within_their_cap` checks the edit rows' cap.
+  - RED: fr2-f2-fuzzy-red-debug.log (`attempt to multiply with overflow` at heap_bound.rs:325, for both distances). fr2-f2-fuzzy-red.log is the release build, which passes (see rulings). fr2-f2-rows-red.log: a 256-letter literal at distance 99,744 against one 100,000-letter term peaked at 203,590,749 bytes.
+  - GREEN: fr2-f2-fuzzy-green.log (test build, both tests); fr2-f2-fuzzy-green-release.log (all nine memory tests: the far terms' bound is 252.9 MB against word~2's 215.4 MB, with a peak of 30.1 MB); fr2-f2-saturate-dev-pg18.log (functions_tests 138 on 3b787d0).
+  - Commits 7a0e924, 7c689cf (RED); 457faac (fix: the bound saturates, fuzzy terms are costed as `Edits` holds them, and `Edits` is capped by the band's width); 3b787d0 (pg's tag and fragment-HTML costs saturate).
+- Fixed: finding 3, standby readers. Test `planning_and_inspection_read_as_their_metapage_did` (block_access_tests) runs costing, index_info, prewarm and the other chain reads on a capture that began in recovery. RED: fr2-f3-red.log (4 of 12 wrong), fr2-f3-red-generic.log (the generic-plan case raised no error). GREEN: fr2-f3-green-pg18.log (82 passed), fr2-f3-green-pg17.log (81). Commits af4d8f4, 9b6d746 (RED), 5e290e8 (fix), e047010 (drops the generic-plan case; see rulings).
+- Fixed: finding 4, a linear merge for distinct parts.
+  - Tests: `merge_touching_is_linear_in_distinct_parts` (engine, 32,000 touching marks of distinct parts); `highlight_merge_polls_for_interrupts` (pgrx: a cancel at each poll gives 57014); t/007_cancel.pl (the whole result or the timeout's cancel, never another error).
+  - RED: fr2-f4-red-engine.log (269.48 ms touching against 356 µs apart); fr2-f4-red.log (`highlight cancelled at highlight:2: got "100007"`, no 57014).
+  - GREEN: fr2-f4-green-engine.log, fr2-f4-green-pg18.log (137 passed), fr2-f4-green-pg17.log (137), fr2-f4-green-tap.log (007 PASS).
+  - Commits 3188e14, a33fd1d (RED), a8f4bb2 (fix).
+- Fixed: finding 5, Postgres 18's grouped control. Test `bound_correlated_outer_columns`: the grouped outer document resolves through its level's grouping expressions, `a.bio` stays unbound, and 17 and 18 give the same result. RED: fr2-f5-red.log (7 cases wrong on 18, e.g. R17 (c) `no query to highlight`); fr2-f5-red-pg17.log passes, since 17 already binds. GREEN: fr2-f5-green-pg18.log, fr2-f5-green-pg17.log. Commits 3fee7f9 (RED), 656b77f (fix).
+- Fixed: finding 6, A/B isolation. Test bench/ab_tests/isolation.sh runs two A/Bs at once, including the engine A/B and identical labels; each run must keep its own sources, workspace and log. RED: fr2-f6-red.log (`1 logs of label eng, not 2`; `its log holds 12 measurements, not 6`). GREEN: fr2-f6-green.log, with lockfile, multirow, patched and concurrent (fr2-f6-green-*.log). Commits be627ff (RED), c596186 (fix).
+- Fixed: finding 7, ANSI wrap width. Test `highlight_ansi_lines_fit_beside_marks_holding_whitespace`. RED: fr2-f7-red.log (95 wrong of 962 renders). GREEN: fr2-f7-green.log. Commits fd8f53a (RED), 8301a8f (fix).
+- Fixed: finding 8, framed Postgres A/B results compared round by round. Test bench/ab_tests/framed.sh. RED: fr2-f8-red.log (`a run whose results differ succeeded`; cases 2-4 not reported different). GREEN: fr2-f8-green.log, with concurrent, isolation and multirow. Commits 0cc8e1a (RED), fb32a5f (fix).
+- Fixed: finding 9, the analysis and highlight A/Bs compare a digest of their output outside the timed section, and the missing workloads are added. Tests bench/ab_tests/digest.sh and results.sh. RED: fr2-f9-red-digest.log (`the analyses of 'ab cd' and 'abcd' give one result`), fr2-f9-red-results.log (`a run whose sides' results differ succeeded`). GREEN: fr2-f9-green-digest.log, fr2-f9-green-results.log, with concurrent, isolation, lockfile and patched. Commits c113341 (RED), 7b27eaa (fix); 44551f8, 743f635 and 5f8b2e3 add the workloads and smoke runs (logs/ab-fr2-smoke-*.log).
+- Fixed: the round's performance regressions. The first A/Bs, on 3b787d0, found three: highlight case 1 +1.410%, case 8 +0.962% and case 22 +0.537% against 36812b9 (logs/ab-fr2-highlight-36812b9-1-20261218-173913-Jz5vhB.log), and standard analysis +2.689% (dense) and +1.865% (en) (logs/ab-fr2-analysis-36812b9-1-20261218-173916-8Oheug.log). Two three-round A/Bs split them by commit: 98eb1cb to a8f4bb2 holds case 1's (+2.958%), and a8f4bb2 to 3b787d0 holds case 8's (+0.992%) and case 22's (+0.332%) (logs/ab-fr2-attr-*.log). The chains then running were stopped (logs/stopped-*).
+  - Analysis, from finding 2's stoppable callbacks. The chain's push is out of line, so every analysis returned and tested a ControlFlow per token; and for_each_token's wrapper borrowed its callback, one more load a token in ngram's loop (seen in the disassembly). RED: fr2-perf-analysis-red.log (abench against 98eb1cb: standard +2.59% dense, +1.83% en, ngram +1.77%). Fix 4523077: the stop is a const parameter, a chain that can't stop checks nothing, each push is an inlined check around its out-of-line work, and the wrappers own their callback. Fix caf25b5: the chain takes its term buffer before the plain path's early return again, as 98eb1cb did (77ae644 had moved it, which cost about 4 instructions a token). GREEN: fr2-perf-analysis-green.log, against 98eb1cb: at caf25b5, standard -0.08% (dense) and -0.01% (en), english -0.01%, whitespace +0.02%; at 4523077, ngram -0.01%, edge_ngram +0.01%, greek +0.03%. The inlined check alone measured the same as the const parameter without it (cg against fin in that log); it is kept, and the A/Bs below measure the result. Compile checks fr2-perf-analysis-check.log, fr2-perf-take-check.log.
+  - highlight_ansi's width pass, from finding 7's fix. RED: fr2-perf-ansi-red.log (a copy of each pass over hd's documents: 214M instructions at 98eb1cb, 252M after finding 7). Fix d19b1c5: 198M. Its breaks equal finding 7's on 400,000 random documents at seven widths (fr2-tools/wrapbench-main.rs, wrapbench-opt.rs). Compile check fr2-perf-ansi-check.log.
+  - The budget check, from finding 2. RED: fr2-perf-bounds-red.log (a bound costs 572 to 739 instructions a call; cost::tags' four substring searches 2,939). Fix e95fd0c: `FieldHighlighter` remembers 64 bounds, each with every input of heap_bound::bound, so a value whose sizes it has seen pays 75 instructions; cost::tags searches for `$` first (105). GREEN: fr2-perf-bounds-green.log (`field_highlighter_remembers_exact_bounds`: bounds, highlights and refusals equal the Highlighter's). Compile check fr2-perf-bounds-check.log (the pg warnings are the baseline's).
+  - The A/Bs on e95fd0c are below.
+
+- Fixed: a stuck bench lock that I caused. /Volumes/ExternalData/bench.lock is a directory lock: mkdir, then owner.txt, released with rm and rmdir. To measure two engine variants and the snippet microbenchmark, I wrapped them in `lockf -k /Volumes/ExternalData/bench.lock`. At 23:37 the lock was free, so lockf created a plain zero-byte file in its place and kept it. After that no `mkdir` could take the lock, and the A/B runs fr2-highlight-36812b9-2 and fr2-engine-98eb1cb-1 waited from 23:20 until the coordinator removed the file at 01:11. Their timings are unaffected, since the runs only waited, and so are my two runs' instruction counts. Their logs no longer claim the bench lock (fr2-perf-stop-variants.log, fr2-perf-snippet-titles.log).
+  - No tool file used lockf on it; fr2-tools/abs.sh, edited at 23:43, only formats the tables.
+  - New: fr2-tools/benchlock.sh runs a command under the lock as bench/pg_ab/ab.sh takes it, and refuses to wait on a path that isn't a directory. Tested on scratch paths: a run takes the lock and releases it, and a plain file is refused with rc 2.
+
+### Rulings
+
+- fixes-fr2: Ruling: finding 3's test drops its generic-plan case (e047010) — why: 9b6d746's case raised nothing even with the manifest broken and the metapage read after recovery (fr2-f3-red-generic.log): a generic plan's costing never reads the manifest, so the case tested no reader; planning's own manifest reads (multi-index and aggregate costing) now take their metapage read's state like every read_manifest — cost if wrong: a planning path that reads a chain apart from read_meta reports corruption for a replay reused before a promotion; none is known.
+- fixes-fr2: Ruling: the GUC is `bitbm25.highlight_memory_limit`: an integer in kB, default 1GB, minimum 64kB, SUSET, refusing with SQLSTATE 53400 (configuration_limit_exceeded) — why:
+  - 1GB is Postgres's MaxAllocSize, the largest single allocation it makes. work_mem's 4MB would refuse documents of about 10 KB, at the bound's few hundred bytes per byte.
+  - SUSET and 53400 follow temp_file_limit, which also stops one statement from exhausting a shared resource: a user can't lift the protection, and a superuser can (ALTER ROLE/DATABASE SET).
+  - Postgres's own to_tsvector refuses a tsvector over 1MB, so a document of a few MB is already past what Postgres text search takes.
+  - At the default, the proven bound admits about 1.5 to 4 MB of English-like or one-letter text (240 to 700 B per byte for the common analyzers). A stacking analyzer reads at most 349 KB (2^20 tokens), and that fits at ngram 1..3 (about 490 MB). Every test and A/B document fits.
+  - cost if wrong: a deployment that highlights documents of tens of MB must raise the setting, which the ERROR's HINT names.
+- fixes-fr2: Ruling: the bound counts what the engine allocates on the Rust heap, and not what Postgres allocates (the palloc'd copy of the result, jsonb_in). On the Rust heap that is analysis buffers, placed tokens and terms, the span programs' interval lists, the matcher's scratch, marks, merged marks, and the output's tags, ANSI lines, JSON and snippet HTML — why: palloc fails cleanly with ERROR 53200 past MaxAllocSize or the machine's memory, which is the convention the budget follows; the Rust heap is what aborts — cost if wrong: a result's Postgres copy can double the call's peak, which is still at most twice the setting.
+- fixes-fr2: Ruling: phrase and span marks, the tokens a span holds, and each snippet mark's terms are charged as they are built, against what the bound leaves of the limit; they are not bounded upfront — why: their count depends on where the matches fall (up to quadratic in a document's tokens for nested spans), so an upfront bound would refuse ordinary documents. The charge refuses with the same ERROR before the allocation it counts, and a refusal drops all partial storage (the test's proximity case is refused with nothing held) — cost if wrong: a document is refused partway through, after work that the upfront check would have spared.
+- fixes-fr2: Ruling: a snippet's fragment HTML is checked exactly before it is rendered (`html_room`: escaped text up to 6 bytes per byte, plus tags per mark), not bounded from max_num_chars — why: a fragment widens to whole tokens, so it can pass max_num_chars — cost if wrong: none found; the check is exact.
+- fixes-fr2: Ruling: marks-only callers (highlight, highlight_ansi, highlight_info) build no mark terms and hold no tokens. tests/memory.rs's `highlight_heap_per_document_byte` compares marks without terms and requires `marks()`'s to be empty — why: those outputs never read them, and the bound is lower without them — cost if wrong: none; snippets (with tokens) keep them, and their outputs are unchanged in every test.
+- fixes-fr2: Ruling: the engine's out-of-memory error is `io::Error::from(ErrorKind::OutOfMemory)` with no payload, and the budget's is `io::Error::from(ErrorKind::QuotaExceeded)` — why: `From<ErrorKind>` allocates nothing; pg formats its ERROR after the engine has returned and dropped its storage — cost if wrong: the engine's message no longer names the site; pg's ERROR names the call and the document's bytes.
+- fixes-fr2: Ruling: per-call-site state stays outside the call's budget: the compiled Highlighter (its patterns' automata and span programs) and site.df, the per-site document-frequency cache. Regex patterns are costed at 24 MiB, which is the regex crate's documented default limits (size_limit 10 MiB plus dfa_size_limit 2 MiB), doubled — why: both are built once per call site and bounded by the query, not the document — cost if wrong: a query of very many patterns holds that state across rows, as before this round.
+- fixes-fr2: Ruling: Lindera's reading forms have unbounded bytes per token, so their bound is unproven. It is taken as the largest token count the budget allows, and a document past that is refused as over the limit (QuotaExceeded), not admitted — why: no silent failure; no proof of a reading form's length exists — cost if wrong: Lindera reading-form highlights refuse sooner than a proof would.
+- fixes-fr2: Ruling: n-gram analysis counts one character per byte (two under accents=ascii). This rests on the new exhaustive test `folding_keeps_a_character_per_byte`: for every scalar, the lowercase, the NFD without marks, and both together are at most one char per byte — why: the gram count is chars times grams, and one char per byte is what makes it a byte bound — cost if wrong: none while the test passes on every Unicode scalar.
+- fixes-fr2: Ruling: third-party segmenters' internal buffers (jieba, lindera) are counted as a constant per token (64 and 256 B, tripled for growth), unmeasured — why: the feature builds are in neither the A/Bs nor the close checks (they compile clean: `cargo check --features jieba,icu,chinese-convert,lindera-ja`); the constants exceed their token structs — cost if wrong: a jieba or lindera highlight peaks past its bound by those crates' internals.
+- fixes-fr2: Ruling: a snippet's per-term search statistics are a constant 512 B in `cost::snippet` — why: Search::stats holds a term's statistics and its name — cost if wrong: a snippet query of thousands of long terms is undercounted by their bytes past 512.
+- fixes-fr2: Ruling: the peak-against-bound tests (engine `highlight_heap_within_its_bound`, pgrx `highlight_heap_within_what_its_budget_counts`) are GREEN-only — why: they call the new bound API, which has no RED. Finding 2's RED is the refusal (pgrx: no such setting) and the refusal path (three merge_memory tests), as fixes-fr1's F6 ruled for its marks-only API — cost if wrong: none beyond the missing RED.
+- fixes-fr2: Ruling: the refusal stops the analysis through the tokenizers' emit callbacks, which return ControlFlow, and only a highlight's placement can stop: the stop is a const parameter of the chain (4523077) — why: a refusal at the first term must not analyze the rest of the document (RED: refused at the first term in 65.69 ms of a 75.28 ms highlight); a runtime test after each token cost standard analysis +2.6% (fr2-perf-analysis-red.log), and the builder never stops — cost if wrong: the chain is compiled twice for the highlight's analyzers, a larger binary.
+- fixes-fr2: Ruling: the far-fuzzy RED is the test build's overflow panic; the release run of the same test passes (fr2-f2-fuzzy-red.log) — why: in release, the two distances' `pattern_heap` wrap to 1.5e19 and 5.2e11 bytes (the quadratic modulo 2^64). Both are above word~2's 215 MB bound, so both were refused under it. A wrap below a budget needs the quadratic to land within a budget of a multiple of 2^64; its steps near m = 2^32 are about 2^37.6 bytes, so no test distance shows it — cost if wrong: none now; every sum and product saturates, and the test build's panic was the reviewed defect.
+- fixes-fr2: Ruling: a saturated value stays saturated through a division (`ceil_div`, `floor_div`), and the bound keeps its floor divisions where it had them — why: u64::MAX divided would be a finite number below the true value; floors keep every bound unchanged where nothing saturates — cost if wrong: none; for every input that fits u64 the bound is unchanged (the memory tests' numbers are equal before and after).
+- fixes-fr2: Ruling: a fuzzy term's state is costed per call from the longest term the value can hold (min(`max_term_bytes`, the distinct terms' bytes)), not from the query alone — why: `Edits` reads a term to at most min(L + m, its characters) characters, so a far distance costs no more than the value's longest term. From the query alone, a distance of 4e9 would cost tens of MB for any document — cost if wrong: none found; on the test's document the far terms' bound is 1.17x word~2's.
+- fixes-fr2: Ruling: `Edits` keeps a term's rows only while the band's width (min(2m + 1, L + 1)) times its rows fits `MAX_EDIT_CELLS`; it used the last row's width — why: earlier rows are the band's width, so the old check let a long term at a large distance keep up to 257 times the cap (203 MB measured). It is the same check with the right width: a fuzzy term whose rows fit 4 Mi cells is tested exactly as before, and past that the term is tested alone, with the same answer — cost if wrong: such terms lose row reuse with the terms after them, and only past 4 Mi cells.
+- fixes-fr2: Ruling: of pg's output costs, only the tags' and the fragment HTML's saturate (3b787d0) — why: they multiply two input sizes (tag lengths by query parts or marks). The others multiply one input size, at most Postgres's 1 GB, by a constant, which stays far below 2^64 — cost if wrong: none while Postgres's text limit holds.
+- fixes-fr2: Ruling: `FieldHighlighter` remembers a bound with every input it is a function of (the value's bytes, tokenized bytes and elements, with_tokens, the budget, the downstream costs), 64 slots chosen by the value's sizes, one bound per slot — why: a bound remembered by fewer inputs could admit a value past the limit; 64 slots hold a field's common sizes, and a miss computes the bound as 3b787d0 did — cost if wrong: a field whose values' sizes all differ misses each time and pays the bound plus a compare.
+- fixes-fr2: Ruling: the width pass's equivalence with finding 7's is shown by a random differential run in the experiment folder (fr2-tools/wrapbench-*.rs: 400,000 documents at seven widths), not by a new repository test — why: finding 7's test `highlight_ansi_lines_fit_beside_marks_holding_whitespace` (962 renders, run by CHECK18 and CHECK17) and the functions tests pin the output; the differential run compared the passes directly — cost if wrong: a break that differs from finding 7's on an input neither generated.
+- fixes-fr2: Ruling: the budget check's cost is measured as e95fd0c against a8f4bb2, finding 2's parent (logs/ab-fr2-budget-a8f4bb2-*.log) — why: that span holds finding 2, its review and the three performance fixes, so on every case but the ANSI widths it bounds the check's cost from above; case 1's width pass (d19b1c5) lowers it there, and case 2 (width 0) has no width pass — cost if wrong: on case 1 the check's own cost is hidden by d19b1c5's saving.
+- fixes-fr2: Ruling: two medians above +0.1% against 36812b9 are noise: case 25 at +0.128% (run 1; +0.067% in run 2) and case 24 at +0.122% (run 2; +0.013% in run 1) — why:
+  - Cases 23 to 25 build an index, insert, delete and vacuum; they run no highlight.
+  - One A/B ran case 25's four steps as cases (logs/ab-fr2-case25-36812b9-e95fd0c-20261218-201345-07xszP.log): the insert -0.064%, with the delete -0.091%, with the vacuum +0.018%, and case 25 whole +0.029%.
+  - Case 24's run 2 median comes from rounds whose pairs differ by -0.03% to +0.08%, except round 5, whose head is +0.63%. Its rounds spread 0.36% (3926M to 3940M).
+  - In each case the other run, and both runs against 98eb1cb, are below +0.1%.
+  - cost if wrong: an insert, delete and vacuum cycle about 0.1% slower than before round 1.
+- fixes-fr2: Ruling: CHECK18's first run on e95fd0c failed isolation's facet_stale; the close check counts the rerun on the same head, which passed — why: in the merge permutation, s1_work read full_counts 1 and heap_fetches 2000 where the expected output has 2 and 0. VACUUM had marked no page all-visible, so another session's snapshot was holding the horizon back (CHECK18 runs on the pgrx server that other agents share). The 2026-12-04-execution-scale ledger records the same symptom, and ea8abf9 narrowed it by turning autovacuum off for those tables. No replication slot or prepared transaction was holding it. Nothing changed between the runs (logs/final-fr2-check18.log, logs/final-fr2-check18-rerun.log) — cost if wrong: a real fault in facet merges' use of the visibility map would look like this flake, and the next CHECK18 would show it again.
+- fixes-fr2: Ruling: the engine A/B's dense highlight (`highlight:standard:a_OR_q:dense`) stays +0.86% against 98eb1cb; it is -33.9% against 36812b9 — why: the case is 20 documents of 120 KB with a mark on nearly every token, through `Highlighter::highlights`, which builds tokens and mark terms. Its cost is the early stop that finding 2 requires:
+  - With place() at `place_each::<false>`, the case measures 3460.5M against 98eb1cb's 3461.2M; e95fd0c measures 3491.0M. So the stop costs about 31M, 8 instructions a token. The mark terms' charges cost 9M more, and the rest of finding 2 wins that back.
+  - Four cheaper designs measured no better (logs/fr2-perf-stop-variants.log). The flow returned through push, with no stopped field: -2.7M, but standard analysis +0.44%. That with one charge a mark: the same. The field tested before each push: no change. The refusal arm cold: +5M.
+  - Postgres reaches this path only through snippets, and every snippet case below is faster than 98eb1cb and than a8f4bb2. Postgres's dense highlight (case 18) builds neither tokens nor mark terms, and is -10.7%.
+  - cost if wrong: a snippet of a long document with a mark on nearly every token costs up to 0.9% more than at 98eb1cb, and a third less than before round 1.
+- fixes-fr2: Ruling: mixed case 2 (a bound snippet of 1,600 8-word jsonb titles) is about +0.11% against 98eb1cb by the engine's own count. The Postgres A/B measured +0.116% (run 1) and -0.396% (run 2) — why: the Postgres A/B can't resolve this case to 0.1%, so the engine's count decides it:
+  - Each A/B runs fresh clusters, and the same commit measured 284.3M in one A/B and 286.6M in another. The chain 98eb1cb to a8f4bb2 to e95fd0c measured -1.404% and +0.751% (logs/ab-fr2-mixed2-*.log), 0.8% away from the direct A/B.
+  - Counted in the engine alone (logs/fr2-perf-snippet-titles.log), a call costs about 41,570 instructions at 98eb1cb, 41,530 at a8f4bb2 and 41,760 at e95fd0c. That is +190 a call, 0.30M of the case's 285M (+0.107%).
+  - Finding 2's budget check is the +230 over a8f4bb2 (+0.13% of the case): the remembered bound's lookup (75), the early stop (about 8 a token) and the mark terms' charges (about 33 a mark). No cheaper form of these was found; see the stop's variants above.
+  - cost if wrong: a snippet of a short value costs about 200 instructions more than at 98eb1cb, 0.1% of a query that makes 1,600 of them.
+- fixes-fr2: Ruling: the close checks on e95fd0c stand for the ledger commit after it — why: that commit changes only .superpowers/sdd/fixes/ (this ledger, its logs and its tools), which no build, test or check reads; e95fd0c is the round's last change to anything compiled, tested or benchmarked, and fixes-fr1 closed the same way — cost if wrong: none; every file the checks read is byte-identical in both commits.
+- fixes-fr2: Ruling: the A/B chains first started on 77ae644 were stopped during their builds when the review came in, and restarted on 3b787d0. Their build-only logs are kept as logs/stopped-ab-fr2-*.log — why: the A/Bs measure the final code — cost if wrong: none; no round had run.
+- fixes-fr2: Ruling: the mixed A/B runs against 98eb1cb only — why: its setup's header shows that on 36812b9 its keyword-key cases crash (fixes-fr1's C1) and its grouped case binds differently (C2) — cost if wrong: none; its paths did not exist correctly before 98eb1cb.
+- fixes-fr2 (carried from the subagents): Ruling: the A/B harness choices are as follows — why: their reasons are in the commits — cost if wrong: as noted there.
+  - pg ngram highlights are dropped (highlight-options-conflict); stacked analyzers are covered by analysis_ab.
+  - the grouped correlated case is in the mixed set.
+  - the stand-in cargo identifies builds by phase_instructions.
+  - multirow results go through `\o`.
+  - clusters use `initdb -E UTF8 --locale=C`, so they are not comparable with fr1's.
+  - NULL is marked by a random string per run.
+  - results compare round by round.
+  - engine_ab makes fresh builds, with noclobber logs.
+  - the DefaultHasher digest is not comparable across toolchains.
+  - an analysis case's key is its whole line.
+  - the median line is labelled "B vs A" but prints A first.
+- fixes-fr2 (carried from the F5/F7 subagent): Ruling: as follows — why: their reasons are in the commits — cost if wrong: as noted there.
+  - the grouped right side is renamed only in describe.
+  - a nested `==>` naming the grouped outer document still misses on 18.
+  - I3's break positions are kept.
+  - trailing whitespace before a newline is not counted.
+
+### A/Bs (head e95fd0c; both sides built fresh by the fixed harnesses, alternating order, 6 rounds; instructions, median [min-max])
+
+Each table shows the head's change against each base and run, and the medians of its first column. The harnesses check that both sides' results are equal in every round (findings 8 and 9).
+
+#### Highlight generation in Postgres (bench/pg_ab/ab.sh, release packages; setup fr2-ab-highlight-setup.sql, cases fr2-ab-highlight-cases.txt)
+
+logs: ab-fr2-highlight-36812b9-1-20261218-195215-zWAdxJ.log (head e95fd0c), ab-fr2-highlight-36812b9-2-20261218-232004-REjKWh.log (head e95fd0c), ab-fr2-highlight-98eb1cb-1-20261218-201054-6xHSj9.log (head e95fd0c), ab-fr2-highlight-98eb1cb-2-20261219-011443-buEt4y.log (head e95fd0c)
+
+| Case | 36812b9 run 1 | 36812b9 run 2 | 98eb1cb run 1 | 98eb1cb run 2 | base, head (first column) |
+|---|---|---|---|---|---|
+| case 1 | -2.485% | -2.476% | -1.832% | -1.845% | 1996.54M [1996.13-1999.07], 1946.92M [1946.73-1949.49] |
+| case 2 | -2.132% | -2.119% | -1.365% | -1.268% | 1770.96M [1770.60-1772.05], 1733.21M [1733.13-1735.89] |
+| case 3 | -1.837% | -1.827% | -1.862% | -1.807% | 1770.51M [1770.42-1771.02], 1737.98M [1737.89-1738.41] |
+| case 4 | -27.685% | -27.719% | -13.059% | -12.927% | 1372.60M [1372.53-1373.28], 992.59M [992.55-993.20] |
+| case 5 | -6.863% | -6.623% | -4.522% | -3.760% | 27.54M [27.54-27.98], 25.65M [25.56-25.88] |
+| case 6 | -1.263% | -1.257% | -0.612% | -0.587% | 1791.61M [1791.46-1792.08], 1768.98M [1768.72-1769.40] |
+| case 7 | -4.784% | -4.593% | -2.741% | -2.457% | 310.85M [310.78-311.49], 295.98M [295.95-296.41] |
+| case 8 | -3.062% | -3.412% | -2.816% | -2.450% | 475.17M [475.06-475.39], 460.62M [460.51-460.97] |
+| case 9 | -4.118% | -4.255% | -1.666% | -1.785% | 8848.07M [8847.16-8854.91], 8483.73M [8483.17-8484.32] |
+| case 10 | -3.434% | -3.484% | -1.948% | -1.727% | 439.12M [438.91-439.16], 424.04M [423.89-424.14] |
+| case 11 | -4.643% | -4.835% | -0.270% | -0.177% | 7659.97M [7659.59-7660.67], 7304.28M [7303.95-7304.78] |
+| case 12 | -6.386% | -6.445% | -0.060% | -0.151% | 7609.24M [7608.01-7613.32], 7123.33M [7122.64-7124.07] |
+| case 13 | -3.804% | -4.063% | -0.295% | -0.149% | 7882.16M [7881.79-7882.49], 7582.31M [7581.90-7584.07] |
+| case 14 | -3.728% | -3.864% | -1.466% | -1.326% | 6825.47M [6825.11-6825.75], 6571.04M [6570.89-6577.21] |
+| case 15 | -3.736% | -3.860% | -1.727% | -1.550% | 730.95M [730.64-731.06], 703.64M [703.38-704.08] |
+| case 16 | -2.554% | -2.549% | -0.275% | -0.597% | 85.34M [85.33-85.51], 83.16M [83.15-83.51] |
+| case 17 | +0.000% | -0.358% | -0.119% | +0.595% | 8.34M [8.33-8.73], 8.34M [8.32-8.55] |
+| case 18 | -38.393% | -38.406% | -10.682% | -10.682% | 5094.36M [5092.48-5095.96], 3138.47M [3137.69-3139.31] |
+| case 19 | -34.195% | -34.194% | -1.761% | -1.721% | 5100.09M [5099.31-5103.90], 3356.11M [3355.83-3356.93] |
+| case 20 | -2.279% | -2.242% | -0.249% | -0.245% | 1733.85M [1733.63-1734.05], 1694.33M [1694.28-1695.32] |
+| case 21 | -3.139% | -3.177% | -1.301% | -1.254% | 1084.60M [1084.59-1086.97], 1050.55M [1050.53-1051.25] |
+| case 22 | -0.024% | +0.026% | +0.099% | -0.013% | 1562.23M [1560.07-1565.22], 1561.86M [1559.36-1564.08] |
+| case 23 | -0.048% | -0.076% | +0.221% | +0.008% | 3831.66M [3827.79-3864.29], 3829.82M [3827.38-3854.95] |
+| case 24 | +0.013% | +0.122% | +0.169% | +0.053% | 3931.37M [3924.92-3943.27], 3931.88M [3924.92-3958.71] |
+| case 25 | +0.128% | +0.067% | +0.064% | +0.051% | 7745.15M [7735.88-7765.79], 7755.06M [7741.43-7765.39] |
+
+largest change against 36812b9: +0.128% (case 25, 36812b9 run 1)
+
+The cases, as fr2-ab-highlight-cases.txt has them (cut at 160 characters):
+
+- case 1: `SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hd`
+- case 2: `SELECT sum(length(bitbm25.highlight_ansi(body, 0, query => 'apple'))) FROM hd`
+- case 3: `SELECT sum(length(bitbm25.highlight(body, query => 'apple'))) FROM hd`
+- case 4: `SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hdd`
+- case 5: `SELECT sum(length(bitbm25.highlight(body))) FROM hb WHERE body ==> 'apple'`
+- case 6: `SELECT sum(length(bitbm25.snippet(body, query => 'apple'))) FROM hd`
+- case 7: `SELECT id, bitbm25.highlight(body) FROM hs WHERE body ==> 'apple OR w12' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10`
+- case 8: `SELECT id, bitbm25.highlight(title), bitbm25.highlight(body) FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2' ORDER BY id`
+- case 9: `SELECT id, bitbm25.highlight(body) FROM hs WHERE body ==> '"apple pie" OR (w5 NEAR/3 w9)' ORDER BY id`
+- case 10: `SELECT id, bitbm25.highlight_info(body) FROM hs WHERE body ==> 'apple w7' ORDER BY id`
+- case 11: `SELECT id, bitbm25.snippet(body) FROM hs WHERE body ==> 'apple' ORDER BY id LIMIT 500`
+- case 12: `SELECT id, bitbm25.snippet(body) FROM hs WHERE body ==> 'w1*' ORDER BY id LIMIT 500`
+- case 13: `SELECT id, bitbm25.snippets(body, max_num_chars => 60, "limit" => 3) FROM hs WHERE body ==> 'apple OR w7' ORDER BY id LIMIT 500`
+- case 14: `SELECT id, bitbm25.snippet_positions(body) FROM hs WHERE body ==> 'apple OR w7' ORDER BY id LIMIT 500`
+- case 15: `SELECT id, bitbm25.highlight(meta->>'body') FROM hj WHERE meta->>'body' ==> 'apple' ORDER BY id`
+- case 16: `SELECT a.id, (SELECT bitbm25.highlight(d.body) FROM hb d WHERE d.body ==> a.q ORDER BY d.id LIMIT 1) FROM hq a ORDER BY a.id`
+- case 17: `EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(title), bitbm25.highlight(body), bitbm25.snippet(body), bitbm25.highlight_info(body) FROM hs WHERE title ==> 't3' A`
+- case 18: `SELECT id, md5(bitbm25.highlight(body)) FROM hl WHERE body ==> 'a OR q' ORDER BY id`
+- case 19: `SELECT id, md5(bitbm25.highlight(body)) FROM hl WHERE body ==> '"a b" OR (c NEAR/2 d)' ORDER BY id`
+- case 20: `SELECT h.id, md5(bitbm25.highlight(h.body, query => q.q)) FROM hm h, hmq q ORDER BY h.id`
+- case 21: `SELECT id, bitbm25.highlight(arr) FROM ha WHERE arr ==> 'apple' ORDER BY id`
+- case 22: `SET max_parallel_maintenance_workers = 0; DROP INDEX hx_idx; CREATE INDEX hx_idx ON hx USING bitbm25 (body) WITH (positions = true); SELECT count(*) FROM hx WHE`
+- case 23: `DROP TABLE IF EXISTS hi; CREATE TABLE hi (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hi_idx ON hi USING bitbm25 (body); INSERT INTO hi SEL`
+- case 24: `DROP TABLE IF EXISTS hf; CREATE TABLE hf (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hf_idx ON hf USING bitbm25 (body) WITH (max_mutable_s`
+- case 25: `DROP TABLE IF EXISTS hv; CREATE TABLE hv (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hv_idx ON hv USING bitbm25 (body); INSERT INTO hv SEL`
+
+Against 36812b9, two medians are above +0.1%: case 25 at +0.128% (run 1) and case 24 at +0.122% (run 2). Both cases run no highlight, and both are noise; see the rulings. Highlight cases 1 to 21 are never slower than 36812b9. Against 98eb1cb, the only highlight case above +0.1% is case 17, an EXPLAIN of 8.34M instructions: +0.595% in run 2, against -0.119% in run 1. Cases 18 and 19 are the dense documents: marks-only highlights no longer build tokens or mark terms (see the rulings).
+
+#### Mixed workloads in Postgres, against 98eb1cb only (see the rulings; setup fr2-ab-mixed-setup.sql, cases fr2-ab-mixed-cases.txt)
+
+logs: ab-fr2-mixed-98eb1cb-1-20261218-204804-uAHgzZ.log (head e95fd0c), ab-fr2-mixed-98eb1cb-2-20261219-012335-VWMfR2.log (head e95fd0c)
+
+| Case | 98eb1cb run 1 | 98eb1cb run 2 | base, head (first column) |
+|---|---|---|---|
+| case 1 | -4.455% | -5.001% | 256.80M [256.53-257.34], 245.36M [245.23-245.86] |
+| case 2 | +0.116% | -0.396% | 284.34M [284.24-285.87], 284.67M [284.54-284.95] |
+| case 3 | -2.797% | -2.893% | 773.45M [773.32-774.16], 751.82M [751.44-752.36] |
+| case 4 | -35.095% | -34.828% | 6.81M [6.70-7.05], 4.42M [4.35-4.56] |
+| case 5 | -2.938% | -3.145% | 96.33M [96.27-96.91], 93.50M [93.38-93.70] |
+
+largest change against 98eb1cb: +0.116% (case 2, 98eb1cb run 1)
+
+- case 1: `SELECT id, bitbm25.highlight(meta->>'title') FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id`
+- case 2: `SELECT id, bitbm25.snippet(meta->>'title', max_num_chars => 30) FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id`
+- case 3: `SELECT id, bitbm25.highlight(meta->>'title'), bitbm25.highlight(meta->>'body') FROM jk WHERE meta->>'title' ==> 'apple' AND meta->>'body' ==> 'w5 OR pie' ORDER `
+- case 4: `EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(meta->>'title'), bitbm25.snippet(meta->>'title') FROM jk WHERE meta->>'title' ==> 'apple'`
+- case 5: `SELECT a.q, (SELECT bitbm25.highlight(d.body) FROM hb d WHERE d.body ==> a.q AND d.body ==> 'apple' ORDER BY d.id LIMIT 1) FROM hq a GROUP BY a.q ORDER BY a.q`
+
+Case 2 is +0.116% in run 1 and -0.396% in run 2. By the engine's own count it is about +0.11%; see the rulings. The other cases are faster in both runs.
+
+#### The budget check: e95fd0c against a8f4bb2, finding 2's parent (the highlight cases above)
+
+logs: ab-fr2-budget-a8f4bb2-1-20261218-195219-ffM6jb.log (head e95fd0c), ab-fr2-budget-a8f4bb2-2-20261218-201435-LT3AOk.log (head e95fd0c)
+
+| Case | a8f4bb2 run 1 | a8f4bb2 run 2 | base, head (first column) |
+|---|---|---|---|
+| case 1 | -4.645% | -4.638% | 2042.10M [2041.88-2060.80], 1947.24M [1947.13-1956.57] |
+| case 2 | -1.303% | -1.280% | 1756.71M [1756.37-1764.84], 1733.82M [1733.53-1743.74] |
+| case 3 | -1.864% | -1.853% | 1771.32M [1771.09-1792.48], 1738.31M [1738.21-1755.00] |
+| case 4 | -14.988% | -14.958% | 1169.23M [1169.04-1181.70], 993.98M [993.80-1007.89] |
+| case 5 | -4.263% | -4.410% | 26.74M [26.72-27.14], 25.60M [25.58-26.03] |
+| case 6 | -0.528% | -0.533% | 1778.89M [1778.83-1792.07], 1769.50M [1769.47-1779.99] |
+| case 7 | -2.750% | -2.622% | 304.38M [304.33-309.14], 296.01M [295.96-299.98] |
+| case 8 | -2.853% | -2.796% | 473.82M [473.81-479.82], 460.30M [460.10-466.06] |
+| case 9 | -2.011% | -1.946% | 8661.08M [8660.46-8703.69], 8486.94M [8486.35-8543.01] |
+| case 10 | -1.987% | -2.082% | 432.81M [432.61-433.77], 424.21M [424.01-426.53] |
+| case 11 | -0.250% | -0.128% | 7315.42M [7314.53-7323.50], 7297.12M [7296.70-7305.61] |
+| case 12 | -0.175% | -0.030% | 7134.36M [7133.01-7138.64], 7121.86M [7119.62-7129.18] |
+| case 13 | -0.190% | -0.021% | 7590.01M [7589.55-7593.29], 7575.60M [7574.39-7580.76] |
+| case 14 | -1.569% | -1.470% | 6672.25M [6672.08-6674.23], 6567.55M [6567.31-6571.01] |
+| case 15 | -1.972% | -1.789% | 717.00M [716.96-717.57], 702.86M [702.77-704.05] |
+| case 16 | -0.609% | -0.692% | 83.68M [83.65-83.80], 83.17M [83.14-83.46] |
+| case 17 | -0.239% | -0.824% | 8.37M [8.37-8.39], 8.35M [8.32-8.70] |
+| case 18 | -10.778% | -10.766% | 3517.98M [3517.17-3521.48], 3138.81M [3137.98-3140.19] |
+| case 19 | -1.780% | -1.763% | 3416.77M [3415.84-3426.70], 3355.95M [3355.54-3358.29] |
+| case 20 | -0.277% | -0.262% | 1699.18M [1699.07-1699.76], 1694.48M [1694.38-1695.16] |
+| case 21 | -1.310% | -1.251% | 1064.46M [1064.42-1066.15], 1050.52M [1050.33-1051.48] |
+| case 22 | -0.079% | +0.075% | 1563.74M [1562.54-1568.48], 1562.51M [1561.54-1566.67] |
+| case 23 | +0.036% | -0.047% | 3833.86M [3829.26-3843.30], 3835.25M [3829.51-3854.54] |
+| case 24 | +0.159% | -0.013% | 3935.57M [3925.55-3948.70], 3941.81M [3925.05-3949.92] |
+| case 25 | +0.041% | -0.026% | 7755.78M [7753.77-7767.31], 7758.99M [7751.92-7847.80] |
+
+largest change against a8f4bb2: +0.159% (case 24, a8f4bb2 run 1)
+
+Highlight cases 1 to 21 are all cheaper than at a8f4bb2 in both runs. The largest median, +0.159%, is case 24, which runs no highlight (run 1; -0.013% in run 2).
+
+#### Analysis and engine highlight (bench/analysis_ab/ab.sh; both sides with their vendored rust-stemmers)
+
+logs: ab-fr2-analysis-36812b9-1-20261218-195217-WddeNw.log (head e95fd0c), ab-fr2-analysis-36812b9-2-20261219-012033-qiF6qL.log (head e95fd0c), ab-fr2-analysis-98eb1cb-1-20261218-205343-qMGrkF.log (head e95fd0c), ab-fr2-analysis-98eb1cb-2-20261219-013459-mrGrFs.log (head e95fd0c)
+
+| Case | 36812b9 run 1 | 36812b9 run 2 | 98eb1cb run 1 | 98eb1cb run 2 | base, head (first column) |
+|---|---|---|---|---|---|
+| analyze:standard_stem=english:en | +0.000% | -0.012% | +0.000% | -0.012% | 2.6076G [2.6075-2.6079], 2.6076G [2.6076-2.6076] |
+| analyze:standard_stem=greek:el | +0.001% | -0.015% | +0.022% | +0.026% | 8.7585G [8.7584-8.7587], 8.7586G [8.7585-8.7589] |
+| analyze:standard:en | +0.000% | +0.000% | +0.026% | +0.026% | 0.3831G [0.3831-0.3831], 0.3831G [0.3831-0.3832] |
+| highlight:standard_stem=english:tion_OR_"the_house":en | -6.214% | -6.272% | +0.054% | -0.103% | 4.1468G [4.1449-4.1482], 3.8891G [3.8865-3.8896] |
+| analyze:standard:dense | +0.000% | +0.000% | +0.000% | +0.000% | 1.6069G [1.6069-1.6069], 1.6069G [1.6069-1.6070] |
+| highlight:standard:a_OR_q:dense | -33.886% | -33.899% | +0.858% | +0.840% | 5.2644G [5.2634-5.2658], 3.4805G [3.4798-3.4813] |
+| analyze:standard_stem=english:distinct | +0.000% | +0.000% | +0.000% | -0.009% | 2.1785G [2.1785-2.1785], 2.1785G [2.1785-2.1785] |
+| highlight:standard_stem=english:@many:distinct | -3.954% | -3.950% | -0.177% | -0.180% | 5.9441G [5.9434-5.9447], 5.7091G [5.7090-5.7107] |
+| analyze:ngram_ngram=2,4:en | +0.000% | -0.004% | +0.000% | +0.004% | 2.7561G [2.7561-2.7564], 2.7561G [2.7561-2.7561] |
+| analyze:edge_ngram_ngram=1,5:en | +0.000% | +0.011% | +0.011% | +0.000% | 0.9034G [0.9034-0.9034], 0.9034G [0.9034-0.9036] |
+| highlight:ngram_ngram=3,3:house:en | -16.418% | -16.412% | -0.628% | -0.685% | 13.1710G [13.1703-13.1731], 11.0086G [11.0080-11.0123] |
+| highlight:ngram_ngram=1,2:a_b:dense | -44.710% | -44.791% | -1.885% | -1.886% | 16.7089G [16.7005-16.7156], 9.2384G [9.2377-9.2395] |
+
+largest change against 36812b9: +0.011% (analyze:edge_ngram_ngram=1,5:en, 36812b9 run 2)
+
+Against 36812b9, the largest change is +0.011%. Against 98eb1cb, the dense highlight is +0.858% and +0.840%: that is the early stop, and pg reaches it only through snippets (see the rulings). Everything else is at most +0.054%.
+
+#### Engine build and merge (bench/engine_ab/ab.sh; phase instructions in billions)
+
+logs: ab-fr2-engine-36812b9-1-20261218-201155-ZHCluV.log (head e95fd0c), ab-fr2-engine-36812b9-2-20261219-012454-gK3r73.log (head e95fd0c), ab-fr2-engine-98eb1cb-1-20261218-232004-pfoyqb.log (head e95fd0c), ab-fr2-engine-98eb1cb-2-20261219-014528-nYqsAV.log (head e95fd0c)
+
+| Case | 36812b9 run 1 | 36812b9 run 2 | 98eb1cb run 1 | 98eb1cb run 2 | base, head (first column) |
+|---|---|---|---|---|---|
+| build_300000 | +0.003% | -0.005% | +0.016% | +0.004% | 49.9242 [49.8955-49.9948], 49.9258 [49.8864-49.9385] |
+| merge_600000_8_1 | +0.034% | -0.035% | -0.044% | +0.027% | 14.0099 [13.9892-14.0608], 14.0146 [14.0026-14.0214] |
+| merge_600000_8_4 | +0.023% | -0.033% | +0.077% | -0.116% | 14.0803 [14.0669-14.1052], 14.0836 [14.0728-14.1043] |
+
+largest change against 36812b9: +0.034% (merge_600000_8_1, 36812b9 run 1)
+
+The largest change is +0.034% against 36812b9 and +0.077% against 98eb1cb.
+
+### Final checks, on the committed head e95fd0c with no tracked change (logs/final-fr2-head.txt); the newest tracked source file is 19:39:50, every log below is later
+
+- Engine `cargo test`: 540 passed, 0 failed, 1 ignored, rc=0 (logs/final-fr2-engine-test.log). `cargo test --test merge_memory --features oracle,fail_reservation,negative_control -- --test-threads=1`: 46 passed, rc=0 (logs/final-fr2-merge-memory.log).
+- CHECK18: the first run passed pgrx 904/904, but isolation's facet_stale failed (8 of 9), so TAP did not run (logs/final-fr2-check18.log; see the rulings). The rerun on the same head, with no tracked change: pgrx 904/904, isolation 9/9, TAP Files=37 Tests=1173 PASS, rc=0 (logs/final-fr2-check18-rerun.log).
+- CHECK17 (BITBM25_PREV_INSTALL unset): pgrx 902/902, isolation 9/9, TAP Files=37 Tests=1173 PASS, rc=0 (logs/final-fr2-check17.log). In both versions the Lead comparison tests skip without LEAD_PORT, as before.
+- Warnings: every count equals the baseline (logs/final-fr2-warnings.log): engine 0 in all six; pg 11, 10, 11, 21, 11, 11, 11, and 11 with --tests (each check's output in logs/warnings-fr2/).
+- The commit after e95fd0c (this ledger's) changes only this directory, which no check reads; see the rulings.

@@ -1,0 +1,15 @@
+# fixes-fr2 perf RED: analysis instructions (bench/analysis_ab's abench, phase_instructions, median of 5 runs, 3 passes each), 98eb1cb (base) against 3b787d0 (head)
+# builds: bench/analysis_ab/ab.sh's abench crate (lto, codegen-units=1) against git archive of each commit; corpora from bench/analysis_ab/ab.sh
+base analyze standard corpus-dense.txt median 1618943382 min 1618492756 max 1620135133
+base analyze standard corpus-en.txt median 384998499 min 384914122 max 385075090
+base analyze standard stem=english corpus-en.txt median 2609694811 min 2609353104 max 2611794337
+base analyze ngram ngram=2,4 corpus-en.txt median 1744381765 min 1744208705 max 1745066846
+head analyze standard corpus-dense.txt median 1660890948 min 1660884420 max 1660940501
+head analyze standard corpus-en.txt median 392037715 min 392035471 max 392109985
+head analyze standard stem=english corpus-en.txt median 2616515530 min 2616477339 max 2618049801
+head analyze ngram ngram=2,4 corpus-en.txt median 1775221883 min 1775209737 max 1775586874
+base analyze edge_ngram ngram=1,5 corpus-en.txt median 903456063 min 903426338 max 903669892
+base analyze standard stem=greek corpus-el.txt median 8829652036 min 8825956798 max 8830194538
+head analyze edge_ngram ngram=1,5 corpus-en.txt median 906536980 min 906533433 max 906565133
+head analyze standard stem=greek corpus-el.txt median 8837986851 min 8837383867 max 8871007461
+# the A/B against 36812b9: ab-fr2-analysis-36812b9-1-20261218-173916-8Oheug.log (analyze standard:dense +2.689%, standard:en +1.865%, ngram 2,4 +1.113%)

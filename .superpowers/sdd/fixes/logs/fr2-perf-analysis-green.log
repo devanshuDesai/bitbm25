@@ -1,0 +1,21 @@
+# fixes-fr2 perf GREEN: analysis instructions, as fr2-perf-analysis-red.log measures them; base = 98eb1cb
+# cg2 = the stop as a const parameter and owning wrappers (push still returning its flow); fin = 4523077's chain (push an inlined check around put); fin2 = fin with put taking its buffer first, as 98eb1cb's push did (the commit after d19b1c5)
+cg analyze standard corpus-dense.txt median 1632105309 min 1632101274 max 1632537643
+cg analyze standard corpus-en.txt median 387349403 min 387336504 max 387415592
+cg analyze standard stem=english corpus-en.txt median 2611774065 min 2611705593 max 2612404651
+cg analyze ngram ngram=2,4 corpus-en.txt median 1744223431 min 1744212864 max 1744266991
+cg analyze edge_ngram ngram=1,5 corpus-en.txt median 903633193 min 903545581 max 903903858
+cg analyze standard stem=greek corpus-el.txt median 8831989478 min 8831881978 max 8837999400
+fin analyze standard corpus-dense.txt median 1632124822 min 1632085861 max 1632583626
+fin analyze standard corpus-en.txt median 387471433 min 387338816 max 387495711
+fin analyze standard stem=english corpus-en.txt median 2612184801 min 2611691667 max 2613795287
+fin analyze ngram ngram=2,4 corpus-en.txt median 1744252231 min 1744213042 max 1744595685
+fin analyze edge_ngram ngram=1,5 corpus-en.txt median 903525183 min 903449519 max 904310085
+fin analyze standard stem=greek corpus-el.txt median 8831905652 min 8827967374 max 8834702353
+fin highlight standard stem=english tion OR "the house" corpus-en.txt median 3893192145 min 3890751937 max 3894152300
+fin highlight standard house corpus-en.txt median 1602825448 min 1602536339 max 1606317499
+fin2 analyze standard corpus-dense.txt median 1617720714 min 1617702677 max 1617917608
+fin2 analyze standard corpus-en.txt median 384950239 min 384940247 max 384972472
+fin2 analyze standard stem=english corpus-en.txt median 2609357833 min 2609326264 max 2609483540
+fin2 analyze whitespace corpus-en.txt median 136805016 min 136804995 max 136808603
+base analyze whitespace corpus-en.txt median 136781057 min 136780995 max 136784488

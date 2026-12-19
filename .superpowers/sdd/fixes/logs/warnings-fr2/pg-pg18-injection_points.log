@@ -1,0 +1,143 @@
+    Checking pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/pg)
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:62:5
+   |
+62 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:227:15
+    |
+227 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `page_ids` is never used
+  --> src/ids.rs:20:15
+   |
+20 | pub(crate) fn page_ids(block: pg_sys::BlockNumber) -> RangeInclusive<u64> {
+   |               ^^^^^^^^
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:854:22
+    |
+854 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2664:4
+     |
+2664 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `passes` is never used
+   --> src/scan/exec/parallel.rs:951:8
+    |
+946 | pub(super) trait Rows {
+    |                  ---- method in this trait
+...
+951 |     fn passes(&self) -> u32;
+    |        ^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1522:19
+     |
+1498 | impl Tree {
+     | --------- method in this implementation
+...
+1522 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:377:16
+    |
+374 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+377 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: static `DESCRIPTOR_READS` is never used
+ --> src/testing.rs:9:8
+  |
+9 | static DESCRIPTOR_READS: AtomicU64 = AtomicU64::new(0);
+  |        ^^^^^^^^^^^^^^^^
+
+warning: function `count_descriptor_read` is never used
+  --> src/testing.rs:11:15
+   |
+11 | pub(crate) fn count_descriptor_read() {
+   |               ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `descriptor_reads` is never used
+  --> src/testing.rs:15:15
+   |
+15 | pub(crate) fn descriptor_reads() -> u64 {
+   |               ^^^^^^^^^^^^^^^^
+
+warning: static `ENGINE_SCHEMAS` is never used
+  --> src/testing.rs:20:8
+   |
+20 | static ENGINE_SCHEMAS: AtomicU64 = AtomicU64::new(0);
+   |        ^^^^^^^^^^^^^^
+
+warning: function `count_engine_schema` is never used
+  --> src/testing.rs:22:15
+   |
+22 | pub(crate) fn count_engine_schema() {
+   |               ^^^^^^^^^^^^^^^^^^^
+
+warning: function `engine_schemas` is never used
+  --> src/testing.rs:26:15
+   |
+26 | pub(crate) fn engine_schemas() -> u64 {
+   |               ^^^^^^^^^^^^^^
+
+warning: function `open_named` is never used
+  --> src/testing.rs:61:15
+   |
+61 | pub(crate) fn open_named(name: &str) -> PgRelation {
+   |               ^^^^^^^^^^
+
+warning: function `manifest_of` is never used
+  --> src/testing.rs:66:15
+   |
+66 | pub(crate) fn manifest_of(index: &str) -> crate::page::manifest::Manifest {
+   |               ^^^^^^^^^^^
+
+warning: function `meta_of` is never used
+  --> src/testing.rs:72:15
+   |
+72 | pub(crate) fn meta_of(index: &str) -> crate::page::meta::Meta {
+   |               ^^^^^^^
+
+warning: function `parts_of` is never used
+  --> src/testing.rs:77:15
+   |
+77 | pub(crate) fn parts_of(index: &str) -> Vec<::bitbm25::Part> {
+   |               ^^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 20 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.01s
