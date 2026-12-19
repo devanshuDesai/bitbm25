@@ -141,6 +141,8 @@ mod measure_tests;
 mod scratch_server_tests;
 #[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
 mod insert_merge_pruned_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod recovery_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod merge_twin_tests;
 #[cfg(any(test, feature = "pg_test"))]
