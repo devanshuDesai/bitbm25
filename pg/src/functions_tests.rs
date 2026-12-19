@@ -815,6 +815,24 @@ mod tests {
         std::fs::write(&file, &bytes).unwrap();
     }
 
+    /// A page whose bytes differ from what its segment recorded, found while a query builds the
+    /// segment's cache file from the pages, is the index's corruption (index-corrupted, REINDEX),
+    /// not a file error of the data directory (io-error).
+    #[pg_test]
+    fn cache_build_page_checksum_is_corruption() {
+        Spi::run("CREATE TABLE cb (id int, body text); INSERT INTO cb SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX cb_idx ON cb USING bitbm25 (body)").unwrap();
+        let rel = crate::testing::open_named("cb_idx");
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        Spi::run(&format!("SELECT bitbm25.test_corrupt('cb_idx'::regclass, {})", m.segments[0].chain.first)).unwrap();
+        // no cache file and no mapping of it in this backend, so the query builds it from the pages
+        crate::view::forget(&rel);
+        let _ = std::fs::remove_file(crate::cache::segment_path(&rel, meta.incarnation, &m.segments[0]));
+        let f = fields("SELECT count(*) FROM cb WHERE body ==> 'apple'");
+        assert_eq!((f[0].get(..2), id_of(&f)), (Some("XX"), "index-corrupted"), "{f:?}");
+        assert!(f[3].starts_with("Run REINDEX INDEX on the index."), "{f:?}");
+    }
+
     #[pg_test]
     fn verify_oid_form_gone() {
         assert_eq!(text("SELECT to_regprocedure('bitbm25.verify(oid)')::text"), None);
