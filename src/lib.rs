@@ -4276,6 +4276,39 @@ mod tests {
     }
 
     #[test]
+    fn a_build_never_writes_through_a_file_it_did_not_create() {
+        let docs = corpus(300, 5, 30);
+        let builder = || Builder::raw(Params::default(), Analyzer::whitespace());
+        let rows = || docs.iter().enumerate().map(|(i, d)| Ok((i as u64, d.clone())));
+        let file = TempPath::new("taken");
+        let mut tmp = file.0.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        // a regular file already at the temporary's name
+        std::fs::write(&tmp, b"a host's file").unwrap();
+        let e = build_batched(&file.0, rows(), builder, 2, 2_000).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert!(e.to_string().contains("exists and is not replaced; remove it if a crash left it"), "{e}");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"a host's file");
+        assert!(!file.0.exists());
+        std::fs::remove_file(&tmp).unwrap();
+        // a link there, to a file elsewhere: not followed
+        let target = TempPath::new("target");
+        std::fs::write(&target.0, b"another file").unwrap();
+        std::os::unix::fs::symlink(&target.0, &tmp).unwrap();
+        let e = build_batched(&file.0, rows(), builder, 2, 2_000).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target.0).unwrap(), b"another file");
+        assert!(std::fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
+        assert!(!file.0.exists());
+        std::fs::remove_file(&tmp).unwrap();
+        // free, the name is used and gone after the build; a build that fails leaves none behind
+        build_batched(&file.0, rows(), builder, 2, 2_000).unwrap();
+        assert!(!tmp.exists());
+        Index::open(&file.0).unwrap().verify().unwrap();
+    }
+
+    #[test]
     fn merges_leave_the_scratch_directory_as_they_found_it() {
         let dir = TempPath::new("scratch");
         std::fs::create_dir_all(&dir.0).unwrap();
