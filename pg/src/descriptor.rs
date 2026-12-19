@@ -899,18 +899,47 @@ impl In<'_> {
     }
 }
 
+type DescriptorKey = (u32, u32, u32, u64, u64);
+
+thread_local! {
+    static DESCRIPTORS: std::cell::RefCell<std::collections::HashMap<DescriptorKey, Arc<Descriptor>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static SCHEMAS: std::cell::RefCell<Vec<(std::sync::Weak<Descriptor>, Arc<bitbm25::Schema>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn descriptor_key(rel: &PgRelation, meta: &crate::page::meta::Meta) -> DescriptorKey {
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*rel.as_ptr()).rd_locator };
+    (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, meta.schema.chain_id)
+}
+
+/// The descriptor `read_descriptor` would return, if this backend has it cached: nothing read or
+/// decoded (the inserter's merge loads nothing it hasn't admitted: finding 1).
+pub(crate) fn cached_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) -> Option<Arc<Descriptor>> {
+    let key = descriptor_key(rel, meta);
+    DESCRIPTORS.with(|c| c.borrow().get(&key).cloned())
+}
+
+/// The engine schema `engine_schema_of` would return, if it was built: no analyzer parsed.
+pub(crate) fn cached_engine_schema(d: &Arc<Descriptor>) -> Option<Arc<bitbm25::Schema>> {
+    let me = Arc::downgrade(d);
+    SCHEMAS.with(|c| c.borrow().iter().find(|(w, _)| w.ptr_eq(&me)).map(|(_, s)| s.clone()))
+}
+
+/// Test builds: drops this backend's cached descriptors (with `descriptors`) and engine schemas,
+/// as a backend that never read the index's current descriptor has none (finding 1's tests).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn forget_cached(descriptors: bool) {
+    if descriptors {
+        DESCRIPTORS.with(|c| c.borrow_mut().clear());
+    }
+    SCHEMAS.with(|c| c.borrow_mut().clear());
+}
+
 /// The descriptor of `rel` as `meta` points at it, cached per backend by (relfilelocator,
 /// incarnation, chain id).
 pub(crate) fn read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) -> Arc<Descriptor> {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    thread_local! {
-        static CACHE: RefCell<HashMap<(u32, u32, u32, u64, u64), Arc<Descriptor>>> = RefCell::new(HashMap::new());
-    }
-    // SAFETY: an open relation's locator.
-    let l = unsafe { (*rel.as_ptr()).rd_locator };
-    let key = (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, meta.schema.chain_id);
-    if let Some(d) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    let key = descriptor_key(rel, meta);
+    if let Some(d) = DESCRIPTORS.with(|c| c.borrow().get(&key).cloned()) {
         return d;
     }
     #[cfg(any(test, feature = "pg_test"))]
@@ -920,7 +949,7 @@ pub(crate) fn read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) 
     if d.base.fields.iter().chain(&d.base.json).any(|f| f.analysis_version != bitbm25::ANALYSIS_VERSION) {
         crate::view::reindex_needed();
     }
-    CACHE.with(|c| {
+    DESCRIPTORS.with(|c| {
         let mut c = c.borrow_mut();
         c.retain(|k, _| (k.0, k.1, k.2) != (key.0, key.1, key.2));
         c.insert(key, d.clone());
@@ -931,11 +960,6 @@ pub(crate) fn read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) 
 /// The engine schema of a cached descriptor, built once per descriptor (analyzers parsed once),
 /// not at every scan.
 pub(crate) fn engine_schema_of(d: &Arc<Descriptor>) -> Arc<bitbm25::Schema> {
-    use std::cell::RefCell;
-    use std::sync::Weak;
-    thread_local! {
-        static SCHEMAS: RefCell<Vec<(Weak<Descriptor>, Arc<bitbm25::Schema>)>> = const { RefCell::new(Vec::new()) };
-    }
     SCHEMAS.with(|c| {
         let mut c = c.borrow_mut();
         let me = Arc::downgrade(d);

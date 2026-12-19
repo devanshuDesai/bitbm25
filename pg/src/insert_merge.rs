@@ -9,7 +9,7 @@ use pgrx::prelude::*;
 use pgrx::PgRelation;
 
 use crate::cache::{DirSync, Draft, Installed, Teed, WalFlushed};
-use crate::merge::{assemble_failure, Admission, AssembleFailure, MergeGuard, Outcome, Planned, Prepared, Reason};
+use crate::merge::{assemble_failure, Admission, AssembleFailure, MergeGuard, Outcome, PlanStats, Planned, Prepared, Reason};
 use crate::page::alloc::{try_claim, Claim, NoClaim, Points, Progress, Released, TakeId};
 use crate::page::chain::{ChainRef, ChainWriter};
 use crate::page::manifest::{Delta, SegmentEntry, StructureGuard, Swapped, Waiter};
@@ -62,7 +62,7 @@ pub(crate) unsafe extern "C-unwind" fn aminsertcleanup(index: pg_sys::Relation, 
 /// One attempt, its guards taken and released in R7's order: the attempt (which counts however it
 /// ends), the merge lock, interrupts held off; then the attempt counted, the merge lock released,
 /// interrupts resumed and checked.
-fn attempt(index: &PgRelation) {
+pub(crate) fn attempt(index: &PgRelation) {
     let mut attempt = Attempt::arm();
     let Some(guard) = merge_guard(index) else {
         attempt.end(Outcome::SkippedBusy);
@@ -87,26 +87,28 @@ fn merge_guard(index: &PgRelation) -> Option<MergeGuard<'_>> {
     crate::merge::merge_lock(index, false)
 }
 
-/// Steps 5–9: the metadata captured once, the plan, the merge.
+/// Steps 5–9: the metadata captured once, the plan, the merge. The descriptor and its engine
+/// schema come only from this backend's caches: the attempt reads, decodes and builds neither,
+/// since none of that is admitted (finding 1). Both are warm whenever this backend's own rows
+/// used the current descriptor (each row's analysis builds its schema, `with_row_analyzer`); a
+/// descriptor another backend published since is cold, and the merge waits for a later statement.
 fn run(index: &PgRelation, attempt: &mut Attempt, held: &HeldInterrupts, guard: &MergeGuard<'_>) -> Outcome {
     let meta = crate::page::meta::read_meta(index);
-    let desc = crate::descriptor::read_descriptor(index, &meta);
+    let Some(desc) = crate::descriptor::cached_descriptor(index, &meta) else { return Outcome::DeferredPlanning };
+    if crate::descriptor::cached_engine_schema(&desc).is_none() {
+        return Outcome::DeferredPlanning;
+    }
     if HeldInterrupts::pending() {
         return Outcome::Interrupted;
     }
     attempt.open_scope();
     let started = std::time::Instant::now();
-    let (planned, prepared) = crate::merge::plan(index, &desc, &meta, crate::merge::budget(), HeldInterrupts::pending);
+    let (planned, prepared) = crate::merge::plan(index, &desc, &meta, crate::merge::budget(), HeldInterrupts::pending, &mut attempt.stats);
     attempt.plan_us = micros(started);
     match planned {
         Planned::Deferred(_) => Outcome::DeferredPlanning,
         Planned::Interrupted => Outcome::Interrupted,
-        Planned::Runs { runs, admitted, limit, .. } => {
-            for r in &runs {
-                if let Some(why) = r.rejected {
-                    attempt.left(why);
-                }
-            }
+        Planned::Runs { admitted, limit, .. } => {
             match (admitted, prepared) {
                 (Some((_, admission)), Some(p)) => merge_run(index, p, &admission, held, guard, attempt),
                 _ if limit.is_some() => Outcome::DeferredPlanning,
@@ -143,6 +145,10 @@ impl HeldInterrupts {
     /// A cancel, termination or transaction timeout is pending. A free function, so it is the
     /// engine's and the planner's `fn() -> bool` stop.
     pub(crate) fn pending() -> bool {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        if crate::mutations::stop_after_reached() {
+            return true;
+        }
         // SAFETY: plain volatile reads of flags the signal handlers set.
         unsafe {
             std::ptr::read_volatile(&raw const pg_sys::QueryCancelPending) != 0
@@ -272,7 +278,8 @@ pub(crate) struct Attempt {
     /// The chain id a claim took (I5).
     took: Cell<Option<u64>>,
     extended: Cell<u64>,
-    left: Counters,
+    /// Planning's counts, updated in place by `plan`, so an early end or an ERROR keeps them.
+    stats: PlanStats,
     plan_us: u64,
     publish_wait_us: u64,
     scope: Scope,
@@ -295,13 +302,15 @@ enum Scope {
 
 impl Attempt {
     pub(crate) fn arm() -> Attempt {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::reset_ops();
         Attempt {
             outcome: None,
             committed: false,
             outstanding: Cell::new(false),
             took: Cell::new(None),
             extended: Cell::new(0),
-            left: Counters::ZERO,
+            stats: PlanStats::default(),
             plan_us: 0,
             publish_wait_us: 0,
             scope: Scope::Unopened,
@@ -323,22 +332,6 @@ impl Attempt {
         {
             self.scope = Scope::Open;
         }
-    }
-
-    /// A run planning left, for `why`.
-    fn left(&mut self, why: Reason) {
-        let c = &mut self.left;
-        let n = match why {
-            Reason::OverCap => &mut c.left_over_cap,
-            Reason::Excluded => &mut c.left_excluded,
-            Reason::Barrier => &mut c.left_barrier,
-            Reason::UnderTarget => &mut c.left_under_target,
-            Reason::Singleton => &mut c.left_singleton,
-            Reason::NotCached => &mut c.left_not_cached,
-            Reason::Damaged => &mut c.left_damaged,
-            Reason::OverBudget => &mut c.left_over_budget,
-        };
-        *n += 1;
     }
 
     /// A claim's progress, as each hold completes and each extension outside a hold happens
@@ -391,15 +384,19 @@ impl Drop for Attempt {
             c.attempts += 1;
             *c.outcome(self.outcome.unwrap_or(Outcome::Errored)) += 1;
         }
-        let a = &self.left;
-        c.left_over_cap += a.left_over_cap;
-        c.left_excluded += a.left_excluded;
-        c.left_barrier += a.left_barrier;
-        c.left_under_target += a.left_under_target;
-        c.left_singleton += a.left_singleton;
-        c.left_not_cached += a.left_not_cached;
-        c.left_damaged += a.left_damaged;
-        c.left_over_budget += a.left_over_budget;
+        let p = &self.stats;
+        c.left_over_cap += p.left_for(Reason::OverCap);
+        c.left_excluded += p.left_for(Reason::Excluded);
+        c.left_barrier += p.left_for(Reason::Barrier);
+        c.left_under_target += p.left_for(Reason::UnderTarget);
+        c.left_singleton += p.left_for(Reason::Singleton);
+        c.left_not_cached += p.left_for(Reason::NotCached);
+        c.left_damaged += p.left_for(Reason::Damaged);
+        c.left_over_budget += p.left_for(Reason::OverBudget);
+        c.probes += p.probes;
+        c.maps += p.maps;
+        c.prepares += p.prepares;
+        c.examined_bytes += p.examined;
         c.plan_us = c.plan_us.saturating_add(self.plan_us);
         c.publish_wait_us = c.publish_wait_us.saturating_add(self.publish_wait_us);
         c.extended_blocks += self.extended.get();

@@ -49,10 +49,18 @@ pub(crate) mod tests {
     }
 
     fn plan_of(index: &str, budget: u64) -> (Planned, Option<Prepared>) {
+        let (p, prepared, _) = plan_stats_of(index, budget);
+        (p, prepared)
+    }
+
+    /// `plan_of`, with planning's counts.
+    fn plan_stats_of(index: &str, budget: u64) -> (Planned, Option<Prepared>, PlanStats) {
         let rel = open_named(index);
         let meta = meta_of(index);
         let desc = crate::descriptor::read_descriptor(&rel, &meta);
-        plan(&rel, &desc, &meta, budget, never)
+        let mut stats = PlanStats::default();
+        let (p, prepared) = plan(&rel, &desc, &meta, budget, never, &mut stats);
+        (p, prepared, stats)
     }
 
     fn never() -> bool {
@@ -162,8 +170,9 @@ pub(crate) mod tests {
         let e = manifest_bytes();
         // past planning's cost and the inputs' headers (A3), short of every run's bound
         let budget = (K_READ + K_PLAN) * e + FIXED_BYTES + headers("m_idx") + 1024;
-        let (p, _) = plan_now(budget);
-        let Planned::Runs { runs, prepares, admitted, .. } = p else { panic!("planning admitted: {p:?}") };
+        let (p, _, stats) = plan_stats_of("m_idx", budget);
+        let prepares = stats.prepares;
+        let Planned::Runs { runs, admitted, .. } = p else { panic!("planning admitted: {p:?}") };
         let refused: Vec<&Run> = runs.iter().filter(|r| r.rejected == Some(Reason::OverBudget)).collect();
         assert!(!refused.is_empty(), "{runs:?}");
         assert!(runs.iter().all(|r| r.rejected.is_some()), "{runs:?}");
@@ -173,14 +182,14 @@ pub(crate) mod tests {
         // the mappings dropped: only a remembered refusal answers without opening a file (G6)
         crate::view::forget(&open_named("m_idx"));
         let probes = crate::cache::PROBES.load(std::sync::atomic::Ordering::Relaxed);
-        let (again, _) = plan_now(budget);
-        let Planned::Runs { prepares, runs: runs2, .. } = again else { panic!() };
-        assert_eq!(prepares, 0);
+        let (again, _, stats) = plan_stats_of("m_idx", budget);
+        let Planned::Runs { runs: runs2, .. } = again else { panic!() };
+        assert_eq!(stats.prepares, 0);
         assert_eq!(crate::cache::PROBES.load(std::sync::atomic::Ordering::Relaxed), probes, "a remembered refusal is answered before any file is opened again");
         assert_eq!(runs2.iter().filter(|r| r.rejected == Some(Reason::OverBudget)).count(), refused.len());
-        let (big, prepared) = plan_now(1 << 40);
-        let Planned::Runs { prepares, admitted, .. } = big else { panic!() };
-        assert_eq!((prepares, admitted.is_some(), prepared.is_some()), (1, true, true));
+        let (big, prepared, stats) = plan_stats_of("m_idx", 1 << 40);
+        let Planned::Runs { admitted, .. } = big else { panic!() };
+        assert_eq!((stats.prepares, admitted.is_some(), prepared.is_some()), (1, true, true));
     }
 
     /// G5 (A1, Codex I5): a chain read past its first mebibyte holds at most its chain's bytes,
@@ -295,7 +304,7 @@ pub(crate) mod tests {
         assert!(Spi::get_one::<i64>("SELECT count(*) FROM gb WHERE body ==> 'w1'").unwrap().unwrap() > 0);
         let (entries, e) = with_missed(&rel, meta.incarnation, &real, 10_000);
         let scope = crate::measure::AttemptScope::open();
-        let (p, _) = plan_entries(&rel, &desc, meta.incarnation, &entries, e, 1 << 40, never);
+        let (p, _) = plan_entries(&rel, &desc, meta.incarnation, &entries, e, 1 << 40, never, &mut PlanStats::default());
         let peak = scope.peak() as u64;
         let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
         let barriers = runs.iter().filter(|r| r.rejected == Some(Reason::Barrier)).count();
@@ -325,7 +334,7 @@ pub(crate) mod tests {
             .collect();
         let e = (entries.len() * crate::page::manifest::SEGMENT_BYTES) as u64;
         let scope = crate::measure::AttemptScope::open();
-        let (p, _) = plan_entries(&rel, &desc, meta.incarnation, &entries, e, 1 << 40, never);
+        let (p, _) = plan_entries(&rel, &desc, meta.incarnation, &entries, e, 1 << 40, never, &mut PlanStats::default());
         let peak = scope.peak() as u64;
         let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
         assert!(runs.iter().filter(|r| r.rejected == Some(Reason::OverCap)).count() >= 10_000, "{}", runs.len());
@@ -491,8 +500,9 @@ pub(crate) mod tests {
         let rel = open_named("br_idx");
         crate::view::forget(&rel);
         let budget = planning_floor("br_idx") + headers("br_idx") + 1024;
-        let (p, _) = plan_of("br_idx", budget);
-        let Planned::Runs { runs, examined, .. } = p else { panic!("{p:?}") };
+        let (p, _, stats) = plan_stats_of("br_idx", budget);
+        let examined = stats.examined;
+        let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
         let refused: u64 = runs.iter().filter(|r| r.rejected == Some(Reason::OverBudget)).map(|r| r.bytes).sum();
         assert!(refused > 0, "{runs:?}");
         assert_eq!(examined, 2 * refused, "checksums and the bound's read, each refused run's bytes");
@@ -940,7 +950,7 @@ pub(crate) mod tests {
         drop(scope);
         let budget = (K_READ + K_PLAN) * meta.manifest.bytes + FIXED_BYTES - 1;
         let scope = crate::measure::AttemptScope::open();
-        let (p, _) = plan(&rel, &desc, &meta, budget, never);
+        let (p, _) = plan(&rel, &desc, &meta, budget, never, &mut PlanStats::default());
         let peak = scope.peak();
         assert!(matches!(p, Planned::Deferred(PlanningRefused::OverBudget { .. })), "{p:?}");
         assert!(peak < decode / 4, "planning's peak {peak} against the decode's {decode}: decoded before it was admitted");
@@ -1457,6 +1467,37 @@ pub(crate) mod tests {
         assert!(peak > short + FIXED_BYTES, "without the engine's term the peak {peak} still fits {short} + FIXED_BYTES: the check can't fail");
     }
 
+    /// Finding 21: a cache file whose length isn't the manifest's (here a larger segment's bytes)
+    /// is refused before its header is parsed or any byte checksummed: what the checksums read
+    /// stays within the bytes examined (charged at the manifest's lengths), and the file is
+    /// removed as damaged.
+    #[pg_test]
+    fn wrong_length_refused_unread() {
+        // the oldest segment large, then two small: a small one's file gets the large one's bytes
+        Spi::run("CREATE TABLE wl (id serial, body text); CREATE INDEX wl_idx ON wl USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("INSERT INTO wl (body) SELECT 'w1 longer ' || repeat('x', 400) || i FROM generate_series(1, 200) i").unwrap();
+        flush_all("wl_idx");
+        for s in 0..2 {
+            Spi::run(&format!("INSERT INTO wl (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 20) i")).unwrap();
+            flush_all("wl_idx");
+        }
+        let rel = open_named("wl_idx");
+        let segs = manifest_of("wl_idx").segments;
+        let (big, small) = (&segs[0], &segs[1]);
+        assert!(big.chain.bytes > small.chain.bytes);
+        Spi::run(&format!("SELECT bitbm25.test_put_cache_file('wl_idx'::regclass, {}, false)", small.chain.chain_id)).unwrap();
+        let put = crate::cache::segment_path(&rel, meta_of("wl_idx").incarnation, small);
+        assert_eq!(std::fs::metadata(&put).unwrap().len(), big.chain.bytes, "the file is the large segment's: longer than the manifest says");
+        crate::view::forget(&rel);
+        let checksummed = crate::cache::CHECKSUMMED.load(std::sync::atomic::Ordering::Relaxed);
+        let (p, _, stats) = plan_stats_of("wl_idx", 1 << 40);
+        let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
+        assert!(runs.iter().any(|r| r.rejected == Some(Reason::Damaged)), "{runs:?}");
+        let read = crate::cache::CHECKSUMMED.load(std::sync::atomic::Ordering::Relaxed) - checksummed;
+        assert!(read <= stats.examined, "checksums read {read} bytes, past the {} examined: the wrong file was read", stats.examined);
+        assert!(!put.exists(), "removed as damaged");
+    }
+
     /// F7: a checksum the stop cut short is never taken for verified: planning returns
     /// Interrupted, and leaves the slot unverified.
     #[pg_test]
@@ -1469,7 +1510,7 @@ pub(crate) mod tests {
         }
         let meta = meta_of("m_idx");
         let desc = crate::descriptor::read_descriptor(&rel, &meta);
-        let (p, prepared) = plan(&rel, &desc, &meta, 1 << 40, always);
+        let (p, prepared) = plan(&rel, &desc, &meta, 1 << 40, always, &mut PlanStats::default());
         assert!(matches!(p, Planned::Interrupted), "{p:?}");
         assert!(prepared.is_none());
         for e in manifest_of("m_idx").segments {
@@ -1500,7 +1541,7 @@ pub(crate) mod tests {
             }
         });
         let before = probes();
-        let (p, _) = plan(&rel, &desc, &meta, 1 << 40, second);
+        let (p, _) = plan(&rel, &desc, &meta, 1 << 40, second, &mut PlanStats::default());
         assert!(matches!(p, Planned::Interrupted), "{p:?}");
         assert_eq!(CALLS.with(|c| c.get()), 2);
         assert_eq!(probes(), before);
@@ -1518,7 +1559,7 @@ pub(crate) mod tests {
         }
         LAST.with(|l| l.set(PLAN_WORK.with(|w| w.get())));
         GAP.with(|g| g.set(0));
-        let (p, _) = plan(&rel, &desc, &meta, 1 << 40, gaps);
+        let (p, _) = plan(&rel, &desc, &meta, 1 << 40, gaps, &mut PlanStats::default());
         assert!(matches!(p, Planned::Runs { .. }), "{p:?}");
         gaps();
         let gap = GAP.with(|g| g.get());

@@ -28,6 +28,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_error_at",
     "bitbm25-mutation:test_publish_polls",
     "bitbm25-mutation:test_cancel_after_bytes",
+    "bitbm25-mutation:test_stop_after",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -157,6 +158,52 @@ pub(crate) fn cancel_after_bytes() -> i32 {
     TEST_CANCEL_AFTER_BYTES.get()
 }
 
+/// `bitbm25.test_stop_after`: '<probe|checksum|prepare>:<n>': the inserter merge's pending check
+/// (`HeldInterrupts::pending`) says stop once the attempt's n-th operation of that kind has
+/// completed, so an interrupted attempt carries known counts (I6); '': off.
+pub(crate) static TEST_STOP_AFTER: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// A planning operation `test_stop_after` counts.
+#[derive(Clone, Copy)]
+pub(crate) enum Op {
+    Probe,
+    Checksum,
+    Prepare,
+}
+
+thread_local! {
+    static OPS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// The attempt counts its operations afresh.
+pub(crate) fn reset_ops() {
+    OPS.set([0; 3]);
+}
+
+/// One more `op` completed.
+pub(crate) fn op_done(op: Op) {
+    let mut o = OPS.get();
+    o[op as usize] += 1;
+    OPS.set(o);
+}
+
+/// Whether `test_stop_after`'s count has been reached.
+pub(crate) fn stop_after_reached() -> bool {
+    let Some(t) = text(&TEST_STOP_AFTER) else { return false };
+    let Some((kind, n)) = t.split_once(':') else { return false };
+    let op = match kind {
+        "probe" => Op::Probe,
+        "checksum" => Op::Checksum,
+        "prepare" => Op::Prepare,
+        _ => return false,
+    };
+    let reached = n.parse::<u64>().is_ok_and(|n| OPS.get()[op as usize] >= n);
+    if reached {
+        mark("bitbm25-mutation:test_stop_after");
+    }
+    reached
+}
+
 /// The setting's text, None when unset or empty.
 fn text(g: &GucSetting<Option<CString>>) -> Option<String> {
     g.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty())
@@ -216,6 +263,14 @@ pub(crate) fn register_gucs() {
         &TEST_CANCEL_AFTER_BYTES,
         -2,
         i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_stop_after",
+        c"Test builds: the inserter merge stops once its n-th probe, checksum or prepare has completed.",
+        c"'<probe|checksum|prepare>:<n>'; empty: off.",
+        &TEST_STOP_AFTER,
         GucContext::Suset,
         GucFlags::default(),
     );

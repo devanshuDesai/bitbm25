@@ -232,6 +232,68 @@ pub(crate) mod tests {
     }
 
 
+    /// Finding 1: the attempt reads no descriptor and builds no engine schema; either cold, it is
+    /// deferred, and still cold after. Both warm, it merges.
+    #[pg_test]
+    fn cold_descriptor_defers() {
+        table("cd", "max_mutable_segment_size = 67108864");
+        for s in 0..3 {
+            insert("cd", s * 50, 50, 256);
+            crate::test_helpers::flush_all("cd_idx");
+        }
+        let rel = crate::testing::open_named("cd_idx");
+        let meta = || crate::testing::meta_of("cd_idx");
+        let delta = |f: &dyn Fn()| {
+            let before = merges();
+            f();
+            let after = merges();
+            (after.attempts - before.attempts, after.deferred_planning - before.deferred_planning, after.merges - before.merges)
+        };
+        crate::descriptor::forget_cached(true);
+        assert_eq!(delta(&|| crate::insert_merge::attempt(&rel)), (1, 1, 0), "a cold descriptor defers");
+        assert!(crate::descriptor::cached_descriptor(&rel, &meta()).is_none(), "the attempt read no descriptor");
+        let d = crate::descriptor::read_descriptor(&rel, &meta());
+        crate::descriptor::forget_cached(false);
+        assert_eq!(delta(&|| crate::insert_merge::attempt(&rel)), (1, 1, 0), "a cold engine schema defers");
+        assert!(crate::descriptor::cached_engine_schema(&d).is_none(), "the attempt built no engine schema");
+        crate::descriptor::engine_schema_of(&d);
+        assert_eq!(delta(&|| crate::insert_merge::attempt(&rel)), (1, 0, 1), "both warm, it merges");
+    }
+
+    /// Finding 4: a run planning left is counted when it is left, so an attempt interrupted after
+    /// it still counts it: the oldest segment, past the cap, is a run left before any file is
+    /// probed (whichever reason the planner gives it), then the stop after the first probe ends
+    /// the attempt `interrupted`.
+    #[pg_test]
+    fn rejection_counted_when_interrupted() {
+        // merge_plan groups by live rows: the oldest's 20 are no more than the newer two's 20, so
+        // the three are one group, which the cap splits into the large one alone and the pair
+        table("ri", "max_mutable_segment_size = 67108864");
+        insert("ri", 0, 20, 8192);
+        crate::test_helpers::flush_all("ri_idx");
+        for s in 0..2 {
+            insert("ri", 1000 + s * 10, 10, 64);
+            crate::test_helpers::flush_all("ri_idx");
+        }
+        let segs = manifest_of("ri_idx").segments;
+        let small: u64 = segs[1..].iter().map(|e| e.chain.bytes).sum();
+        // the cap: the option's floor (64 kB) or room for the two small ones, below the large one
+        let kb = (2 * small).div_ceil(1024).max(64);
+        assert!(segs[0].chain.bytes > kb * 1024, "{:?} against a {kb} kB cap", segs.iter().map(|e| e.chain.bytes).collect::<Vec<_>>());
+        Spi::run(&format!("ALTER INDEX ri_idx SET (max_merged_segment_size = {kb})")).unwrap();
+        crate::view::forget(&crate::testing::open_named("ri_idx"));
+        let left = || Spi::get_one::<i64>("SELECT left_over_cap + left_excluded + left_barrier + left_under_target + left_singleton + left_not_cached + left_damaged + left_over_budget FROM bitbm25.backend_merges()").unwrap().unwrap();
+        let probes = || Spi::get_one::<i64>("SELECT probes FROM bitbm25.backend_merges()").unwrap().unwrap();
+        let (before, was, probed) = (merges(), left(), probes());
+        Spi::run("SET bitbm25.test_stop_after = 'probe:1'").unwrap();
+        crate::insert_merge::attempt(&crate::testing::open_named("ri_idx"));
+        Spi::run("RESET bitbm25.test_stop_after").unwrap();
+        let after = merges();
+        assert_eq!((after.attempts - before.attempts, after.interrupted - before.interrupted), (1, 1), "{after:?}");
+        assert_eq!(left() - was, 1, "the run left before the stop is counted though the attempt was interrupted");
+        assert_eq!(probes() - probed, 1, "one probe, then the stop");
+    }
+
     /// The counters' identity: `attempts` is the sum of the nine outcomes.
     #[pg_test]
     fn counters_invariant() {
