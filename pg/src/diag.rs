@@ -496,6 +496,9 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
     };
     // options, sorted, without the two settings the copy changes
     let rest = |o: &str| format!("ARRAY(SELECT x FROM pg_catalog.unnest({o}) x WHERE x !~ '^(positions|retired)=' ORDER BY x)");
+    // whether options `o` retire the index, as Postgres reads them: reloptions keep the spelling
+    // given ('on', 1, ...), and the cast parses it as the option's own parser does (parse_bool)
+    let retired = |o: &str| format!("EXISTS (SELECT FROM pg_catalog.pg_options_to_table({o}) WHERE option_name = 'retired' AND option_value::boolean)");
     // each way the copy (i, c) can differ from the old index as it is now (o, oc), and its name
     let parts: [(String, &str); 13] = [
         ("i.indrelid <> o.indrelid".into(), "another table"),
@@ -516,7 +519,7 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
         (format!("{} IS DISTINCT FROM {}", rest("c.reloptions"), rest("oc.reloptions")), "other options"),
         ("c.reltablespace <> oc.reltablespace".into(), "another tablespace"),
         ("NOT i.indisvalid".into(), "not valid"),
-        ("('retired=true' = ANY (c.reloptions)) IS NOT TRUE".into(), "not retired"),
+        (format!("NOT {}", retired("c.reloptions")), "not retired"),
         (format!("({positions}) IS NOT TRUE"), "no positions on the field"),
     ];
     let differs = parts.iter().map(|(when, name)| format!("CASE WHEN {when} THEN '{name}' END")).collect::<Vec<_>>().join(", ");
@@ -525,11 +528,12 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
     // ends with `done`
     let old_live = |done: &str| {
         format!(
-            "SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN 'retired=true' = ANY (oc.reloptions) THEN 'retired' END) INTO differs \
+            "SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN {retired} THEN 'retired' END) INTO differs \
              FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; \
              IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID {oid}) is gone: {done}'; END IF; \
              IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID {oid}) is %: {done}', differs; END IF; ",
-            oid = d.oid
+            oid = d.oid,
+            retired = retired("oc.reloptions"),
         )
     };
     // before anything is built: the session's database and cluster (fixed for the file's one
