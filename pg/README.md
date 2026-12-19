@@ -52,7 +52,10 @@ data licences](../README.md#analysis-data-licences)) under `pg_config --docdir`,
 `extension/pg_bitbm25/`. The Homebrew formula installs them in its own `doc` directory instead.
 
 From source, with Rust and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1, from
-the repository root (the commands stop at the first error):
+the repository root (the commands stop at the first error). Run it in a shell whose `PGRX_HOME`
+is not the one [CONTRIBUTING.md](../CONTRIBUTING.md) gives the tests: `cargo pgrx init` rewrites
+the installation that `$PGRX_HOME/config.toml` registers for Postgres 18, and the tests' commands
+then refuse to start.
 
 ```bash
 (
@@ -64,10 +67,6 @@ the repository root (the commands stop at the first error):
 	cargo pgrx install --release --pg-config "$PG_CONFIG"
 )
 ```
-
-`cargo pgrx init` rewrites the installation registered for that Postgres version in
-`$PGRX_HOME/config.toml`. Run the extension's tests with a separate `PGRX_HOME`
-([CONTRIBUTING.md](../CONTRIBUTING.md)), or `check.sh` refuses to start.
 
 That builds none of the large-data tokenizers. `sh packaging/build.sh 18 /path/to/pg_config`, from
 the repository root, builds the release set.

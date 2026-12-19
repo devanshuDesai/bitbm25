@@ -107,7 +107,7 @@ first error:
 Run the tests only on the disposable pgrx installations set up above. `check.sh` refuses to start
 while `PGRX_PG_CONFIG_PATH` is set, which would send pgrx to another Postgres, or `PGRX_TEST_SKIP`
 is nonempty, which makes pgrx skip its in-backend tests. It names the variable and says to unset
-it. It also asks `cargo pgrx info pg-config pg18` which `pg_config` pgrx will use, and refuses
+it. It also asks `cargo pgrx info pg-config` which `pg_config` pgrx will use, and refuses
 unless that is the installation it validated, which happens when `cargo pgrx init` registered
 another one in `$PGRX_HOME/config.toml`. Then give the test installations their own `PGRX_HOME`. It also clears libpq's environment variables and runs the isolation specs on the server that
 pgrx starts. The TAP tests
@@ -148,12 +148,20 @@ These steps leave out two groups of tests:
 - The in-backend tests of the large-data tokenizers, which run only with their cargo features.
   pgrx drops and creates its `pgrx_tests` database with `dropdb` and `createdb`, and `PGHOSTADDR`
   or a service that `PGSERVICE` names can send them to another server, so unset both. This block
-  also unsets the two variables that `check.sh` refuses, which pgrx reads here too:
+  also unsets the two variables that `check.sh` refuses, which pgrx reads here too, and stops, as
+  `check.sh` does, if pgrx would use a `pg_config` outside `$PGRX_HOME`:
 
   ```sh
   (
+  	set -eu
   	unset PGHOSTADDR PGSERVICE PGRX_PG_CONFIG_PATH PGRX_TEST_SKIP
-  	cd pg && cargo pgrx test pg18 \
+  	: "${PGRX_HOME:?export PGRX_HOME as in Set up the test servers}"
+  	cd pg
+  	case $(cargo pgrx info pg-config 18) in
+  		"$PGRX_HOME"/18.*/pgrx-install/bin/pg_config) ;;
+  		*) echo "pgrx would use a pg_config outside $PGRX_HOME" >&2; exit 1 ;;
+  	esac
+  	cargo pgrx test pg18 \
   		--features "icu jieba chinese-convert lindera-ja lindera-ko lindera-zh"
   )
   ```
@@ -162,14 +170,20 @@ These steps leave out two groups of tests:
 
 To run some TAP tests alone, name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the
 isolation specs. The block first installs the test build with injection points, because
-`cargo pgrx test`, the tokenizer command above included, installs a build without them:
+`cargo pgrx test`, the tokenizer command above included, installs a build without them. Like
+`check.sh`, it stops if pgrx would install outside `$PGRX_HOME`:
 
 ```sh
 (
 	set -eu
 	unset LEAD_PORT PGRX_PG_CONFIG_PATH
+	: "${PGRX_HOME:?export PGRX_HOME as in Set up the test servers}"
 	cd pg
 	PG_CONFIG=$(cargo pgrx info pg-config 18)
+	case $PG_CONFIG in
+		"$PGRX_HOME"/18.*/pgrx-install/bin/pg_config) ;;
+		*) echo "pgrx would use $PG_CONFIG, not a test installation in $PGRX_HOME" >&2; exit 1 ;;
+	esac
 	cargo pgrx install --features "pg18 injection_points" --no-default-features \
 		--pg-config "$PG_CONFIG"
 	make installcheck PG_CONFIG="$PG_CONFIG" ISOLATION= \
