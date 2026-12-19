@@ -214,12 +214,12 @@ impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>, const STOP: bool>
     #[inline]
     fn put(&mut self, word: &str, span: Range<usize>) {
         let f = self.f;
+        let mut term = std::mem::take(&mut self.buf);
         if self.plain && !f.case_fold && f.accents == Accents::Preserve {
             // nothing to change (the whitespace tokenizer's default): no copy
             self.emit_next(word, span);
             return;
         }
-        let mut term = std::mem::take(&mut self.buf);
         if self.plain {
             fold::fold_into(word, f.case_fold, f.accents == Accents::Fold, &mut term);
             if term.is_empty() {
