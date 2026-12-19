@@ -1,7 +1,9 @@
 # phrase-needs-positions names the switchover for the field (query-language plan, Task 13, ruling
 # 23): its HINT runs as one file (psql -X -v ON_ERROR_STOP=1 -f), gives that field positions and no
-# other, swaps and drops only the index it was made for, and leaves the old index serving when a
-# step fails. Pasted at psql's defaults (no ON_ERROR_STOP), a failed swap drops nothing either.
+# other, swaps and drops only the index it was made for, swaps in only a copy whose definition is
+# the old index's as it is then (but for positions and retired), and leaves the old index serving
+# when a step fails. Pasted at psql's defaults (no ON_ERROR_STOP), a failed swap drops nothing
+# either.
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -170,6 +172,53 @@ like($err, qr/not the copy the HINT builds/, 'the swap refuses an index without 
 is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'f5_idx'}), '1', 'f5_idx is kept');
 is(ids(q{SELECT id FROM f5 WHERE body ==> 'a'}), '1', 'f5_idx still answers');
 is(ids(q{SELECT count(*) FROM pg_index WHERE indrelid = 'f5'::regclass}), '2', 'f5 keeps both its indexes');
+
+# (vi) a copy made under the new name beforehand, valid, retired and with positions on the field,
+# that differs from the old index in one part: pasted, the CREATE fails and the swap refuses that
+# copy, naming the part, so the old index keeps serving
+sub refuses_copy {
+	my ($t, $part, $copy) = @_;
+	$node->safe_psql('postgres', qq{
+		CREATE TABLE $t (id int, title text, body text); INSERT INTO $t VALUES (1, 'x y', 'a b');
+		CREATE INDEX ${t}_idx ON $t USING bitbm25 (title, body) WHERE id > 0;
+	});
+	my $hint = hint_of(qq{SELECT id FROM $t WHERE id > 0 AND body ==> '"a b"'});
+	my ($new) = $hint =~ /^CREATE INDEX CONCURRENTLY (\S+) /;
+	$node->safe_psql('postgres', "CREATE INDEX $new ON $t USING bitbm25 $copy");
+	my $err = paste($hint);
+	like($err, qr/not the copy the HINT builds \(\Q$part\E\)/, "the swap refuses a copy with $part");
+	is(ids(qq{SELECT count(*) FROM pg_class WHERE relname = '${t}_idx' AND NOT 'retired=true' = ANY (coalesce(reloptions, '{}'))}), '1', "${t}_idx is kept, serving");
+}
+refuses_copy('g1', 'another predicate', q{(title, body bitbm25_text_ops (positions = true)) WITH (retired = true) WHERE id > 1});
+refuses_copy('g2', 'other operator classes', q{(title bitbm25_keyword_ops, body bitbm25_text_ops (positions = true)) WITH (retired = true) WHERE id > 0});
+refuses_copy('g3', 'other collations', q{(title COLLATE "C", body bitbm25_text_ops (positions = true)) WITH (retired = true) WHERE id > 0});
+refuses_copy('g4', 'other column options', q{(title bitbm25_text_ops (k1 = 3), body bitbm25_text_ops (positions = true)) WITH (retired = true) WHERE id > 0});
+refuses_copy('g5', 'other options', q{(title, body bitbm25_text_ops (positions = true)) WITH (retired = true, b = 0.3) WHERE id > 0});
+
+# (vii) the old index changed after the HINT was made: run as a file, the copy is built from the
+# HINT, the swap compares it with the old index as it now is and refuses it, and the script stops
+$node->safe_psql('postgres', q{
+	CREATE TABLE g6 (id int, body text); INSERT INTO g6 VALUES (1, 'a b');
+	CREATE INDEX g6_idx ON g6 USING bitbm25 (body);
+});
+$hint = hint_of(q{SELECT id FROM g6 WHERE body ==> '"a b"'});
+$node->safe_psql('postgres', q{ALTER INDEX g6_idx SET (score_stop_words = 'a')});
+($ret, $err) = run_file($hint);
+isnt($ret, 0, 'the switchover stops');
+like($err, qr/not the copy the HINT builds \(other options\)/, 'the swap refuses a copy without the old index\'s new score_stop_words');
+is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'g6_idx' AND 'score_stop_words=a' = ANY (reloptions) AND NOT 'retired=true' = ANY (reloptions)}), '1', 'g6_idx is kept, serving, with its score_stop_words');
+
+# (viii) the copy built in another tablespace (the session's default_tablespace): refused alike
+$node->safe_psql('postgres', q{
+	SET allow_in_place_tablespaces = on; CREATE TABLESPACE g7_ts LOCATION '';
+	CREATE TABLE g7 (id int, body text); INSERT INTO g7 VALUES (1, 'a b');
+	CREATE INDEX g7_idx ON g7 USING bitbm25 (body);
+});
+$hint = hint_of(q{SELECT id FROM g7 WHERE body ==> '"a b"'});
+($ret, $err) = run_file("SET default_tablespace = g7_ts; $hint");
+isnt($ret, 0, 'the switchover stops');
+like($err, qr/not the copy the HINT builds \(another tablespace\)/, 'the swap refuses a copy in another tablespace');
+is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'g7_idx' AND reltablespace = 0 AND NOT 'retired=true' = ANY (coalesce(reloptions, '{}'))}), '1', 'g7_idx is kept, serving');
 
 $node->stop;
 done_testing();
