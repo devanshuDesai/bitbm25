@@ -61,6 +61,8 @@ mod inspect;
 mod maintenance;
 #[cfg(feature = "measure")]
 mod measure;
+#[cfg(feature = "measure")]
+mod scratch_server;
 mod merge;
 mod insert_merge;
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -135,6 +137,8 @@ mod maintenance_tests;
 mod insert_merge_trace_tests;
 #[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
 mod measure_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod scratch_server_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod block_access_tests;
 
@@ -219,6 +223,10 @@ pub extern "C-unwind" fn _PG_init() {
         PREV_CREATE_UPPER_PATHS = pg_sys::create_upper_paths_hook;
         pg_sys::create_upper_paths_hook = Some(create_upper_paths);
     }
+    // last: the library is fully loaded whatever the segment's attach does (measure builds: the
+    // server-wide scratch meter counts from before this process can write scratch)
+    #[cfg(feature = "measure")]
+    scratch_server::install();
 }
 
 /// The planner's hook for a base relation's paths. For now it only notes relations with a bitbm25

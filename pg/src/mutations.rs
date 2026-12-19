@@ -34,6 +34,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_manifest_cap",
     "bitbm25-mutation:test_error_in_cleanup",
     "bitbm25-mutation:test_claim_trace",
+    "bitbm25-mutation:test_skip_scratch_attach",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -104,6 +105,10 @@ pub(crate) static TEST_FAIL_RESERVATION: GucSetting<Option<CString>> = GucSettin
 pub(crate) static TEST_CANCEL_IN_EXPANSION: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 /// `bitbm25.test_skip_merge_lock`: `bulk_delete` and `merge_all` take no merge lock (M15, I15).
 pub(crate) static TEST_SKIP_MERGE_LOCK: GucSetting<bool> = GucSetting::<bool>::new(false);
+/// `bitbm25.test_skip_scratch_attach` (I10's control, measure builds): while on, every entry point
+/// that may write scratch counts nothing into the server-wide meter, and what it writes is
+/// `missed` in the segment at once (`scratch_server_attach`).
+pub(crate) static TEST_SKIP_SCRATCH_ATTACH: GucSetting<bool> = GucSetting::<bool>::new(false);
 /// `bitbm25.test_unlock_before_exclusion_swap`: `bulk_delete` releases the structure lock at
 /// `bitbm25-bulkdelete-unlocked` and takes it again before its swap (I15).
 pub(crate) static TEST_UNLOCK_BEFORE_EXCLUSION_SWAP: GucSetting<bool> = GucSetting::<bool>::new(false);
@@ -476,6 +481,14 @@ pub(crate) fn register_gucs() {
         c"Test builds: VACUUM takes no merge lock.",
         c"Bypasses the merge lock (a negative control).",
         &TEST_SKIP_MERGE_LOCK,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"bitbm25.test_skip_scratch_attach",
+        c"Test builds: the entry points that may write scratch count nothing into the server-wide scratch meter.",
+        c"The meter raises scratch-meter-incomplete until a reset with nothing held (the control of measure_scratch_server).",
+        &TEST_SKIP_SCRATCH_ATTACH,
         GucContext::Suset,
         GucFlags::default(),
     );

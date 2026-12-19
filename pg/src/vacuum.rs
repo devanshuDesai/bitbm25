@@ -41,6 +41,8 @@ pub(crate) unsafe fn bulk_delete(
     // SAFETY: Postgres's arguments, passed on; the index is open and locked for VACUUM.
     unsafe {
         #[cfg(feature = "measure")]
+        crate::scratch_server::scratch_server_attach();
+        #[cfg(feature = "measure")]
         let traced = PgRelation::from_pg((*info).index);
         #[cfg(feature = "measure")]
         crate::maintenance::begin(&traced, crate::maintenance::Callback::BulkDelete);
@@ -140,6 +142,8 @@ pub(crate) unsafe fn cleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_
         if (*info).analyze_only {
             return stats;
         }
+        #[cfg(feature = "measure")]
+        crate::scratch_server::scratch_server_attach();
         #[cfg(feature = "measure")]
         let traced = PgRelation::from_pg((*info).index);
         #[cfg(feature = "measure")]

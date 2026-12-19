@@ -1074,6 +1074,17 @@ mod bitbm25 {
         TableIterator::new(take_windows().into_iter().map(|w| (w.kind.name().to_string(), w.site.name().to_string(), i64::from(w.blocks), i64::from(w.pages), w.start_us, w.end_us)).collect::<Vec<_>>())
     }
 
+    /// The server's scratch bytes (I8; RC-I7, I10): every backend's and worker's merge scratch files,
+    /// summed in a named DSM segment. `live` is what is held now and `peak` the most since the last
+    /// reset. With `reset`, a new interval begins (peak := live) and this is its first reading: it is
+    /// defined against a quiescent state or a synchronized interval, and clears the bytes the meter
+    /// missed only when no counted scratch is held. Raises `scratch-meter-incomplete` while any
+    /// process wrote scratch it did not count (never a short count).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_scratch_server(reset: bool) -> TableIterator<'static, (name!(live, i64), name!(peak, i64))> {
+        TableIterator::once(crate::scratch_server::reading(reset))
+    }
+
     /// This process's inserter waits for the structure lock and their microseconds, its inserter
     /// flushes and theirs; then the waits' polls, and the waits and microseconds by path: past four
     /// times the threshold, to publish new jsonb paths, and to publish an inserter's merge

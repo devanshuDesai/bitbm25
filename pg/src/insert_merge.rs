@@ -440,6 +440,7 @@ impl Attempt {
         crate::mutations::reset_ops();
         #[cfg(feature = "measure")]
         {
+            crate::scratch_server::scratch_server_attach();
             crate::measure::gap_start();
             crate::measure::sites_attempt(true);
         }
