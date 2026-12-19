@@ -118,14 +118,16 @@ It takes `RUSTUP_HOME`, `CARGO_HOME`, `PGRX_HOME` and `PERL5LIB` from the enviro
 2. `cargo pgrx test pg18` runs the in-backend tests in `pg/src/*_tests.rs`.
 3. `cargo pgrx install` installs a test build with injection points into that Postgres. Never
    package this build.
-4. `cargo pgrx start pg18` starts that Postgres and leaves it running. It listens on port 28818,
-   or on 18 more than the `base_port` that `$PGRX_HOME/config.toml` sets.
+4. `cargo pgrx start pg18` starts that Postgres and leaves it running. `check.sh` reads the port
+   from `$PGRX_HOME/data-18/postmaster.pid`, so it follows whatever port pgrx chose (28818 by
+   default), and it fails if that file has no port.
 5. `make installcheck` runs the isolation specs in `pg/specs/` against it, through its socket in
    `$PGRX_HOME`, then the TAP tests in `pg/t/`.
 
 It fails when pgrx runs no tests, or when the isolation or TAP run covers a different number of
 files than `pg/specs/` or `pg/t/` holds. It keeps each suite's output in `pg/check_logs/`.
-`./check.sh 17` takes the same steps with Postgres 17, on port 28817 by default.
+`./check.sh 17` takes the same steps with Postgres 17, on port 28817 by default. CI doesn't run
+`pg/test-check.sh` or `pg/test-check-target.sh`, the tests of `check.sh` itself.
 
 These steps leave out two groups of tests:
 
@@ -201,12 +203,18 @@ behind. Run them against a Lead container that you start for them and remove aft
 The engine's analysis tests compare with fixture files instead of a live server.
 `scripts/lead-fixtures.sh` regenerates `fixtures/tin-analysis/` from Lead, and
 `scripts/pdb-fixtures.sh` regenerates `fixtures/pdb-analysis/` from ParadeDB. Both need Docker
-and uv. Each starts its own container, clears libpq's environment variables, connects only to that
-container, and removes only it, by its ID, when the script exits. A script killed with `SIGKILL`
-leaves its container behind. `lead-fixtures.sh` uses port 55432 unless `LEAD_PORT` names another,
-and `pdb-fixtures.sh` uses port 55435 unless `PDB_PORT` names another. The script stops if Docker
-can't start the container. Remove the Lead container from the comparison above before you run
-`lead-fixtures.sh`, or give the script another `LEAD_PORT`.
+and uv. Each starts its own container, clears libpq's environment variables, and creates a
+database with a random name inside the container through `docker exec`. The Python half writes
+only in that database. It connects to `127.0.0.1` on the published port, and it stops without
+writing when that connection doesn't reach a server with that database. That is what happens when
+the Docker daemon is remote or another server holds the port. Each script removes only its
+container, by its ID, when it exits. A script killed with `SIGKILL` leaves its container behind.
+`lead-fixtures.sh` uses port 55432 unless `LEAD_PORT` names another, and `pdb-fixtures.sh` uses
+port 55435 unless `PDB_PORT` names another. The script stops if Docker can't start the container.
+Remove the Lead container from the comparison above before you run `lead-fixtures.sh`, or give the
+script another `LEAD_PORT`. CI doesn't run these generators or their test,
+`scripts/test-fixtures.sh`, and the generators haven't yet run against the real Lead and ParadeDB
+images.
 
 ## Tests come first
 
