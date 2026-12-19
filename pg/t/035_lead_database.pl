@@ -21,10 +21,10 @@ $lead->safe_psql('postgres', q{
 });
 my $databases = $lead->safe_psql('postgres', 'SELECT string_agg(datname, \' \' ORDER BY datname) FROM pg_database');
 
-# A Lead test's process: the setup t/030 runs on Lead (DROP and CREATE of docs), then `$end`.
-# Returns (exit status, the database it worked in, stderr).
+# A Lead test's process: the setup t/030 runs on Lead (DROP and CREATE of docs), then `$end`, with
+# the environment variables `%env` exported. Returns (exit status, the database it worked in, stderr).
 sub lead_test {
-	my ($end) = @_;
+	my ($end, %env) = @_;
 	my $code = q{
 		use LeadServer;
 		my ($out, $err) = LeadServer->new->run('DROP TABLE IF EXISTS docs; CREATE TABLE docs (id int); SELECT current_database()');
@@ -32,6 +32,7 @@ sub lead_test {
 		print $out;
 	} . $end;
 	local $ENV{LEAD_PORT} = $lead->port;
+	local @ENV{keys %env} = values %env;
 	my ($out, $err) = ('', '');
 	IPC::Run::run([$^X, (map { "-I$_" } $FindBin::RealBin, @INC), '-e', $code], '>', \$out, '2>', \$err);
 	return ($? >> 8, $out, $err);
@@ -49,6 +50,19 @@ for my $end ('exit 0;', 'die "failing on purpose\n";') {
 	my (undef, $sentinel) = $lead->psql('postgres', 'SELECT sentinel FROM docs');
 	is($sentinel, 'keep', "$end: the postgres database's docs is untouched");
 }
+
+# It reaches the LEAD_PORT server only, whatever libpq variables it inherits: a PGHOSTADDR, or a
+# PGSERVICE's hostaddr, would send its connection to ::1, where nothing listens
+my $service = PostgreSQL::Test::Utils::tempdir() . '/pg_service.conf';
+open(my $f, '>', $service) or die "$service: $!";
+print $f "[elsewhere]\nhostaddr=::1\n";
+close($f);
+for my $env ([PGHOSTADDR => '::1'], [PGSERVICE => 'elsewhere', PGSERVICEFILE => $service]) {
+	my ($status, $db, $err) = lead_test('exit 0;', @$env);
+	is($status, 0, "$env->[0] exported: the test still reaches the Lead server ($err)");
+	like($db, qr/^bitbm25_lead_\d+_\d+$/, "$env->[0] exported: and works in a database of its own");
+}
+is($lead->safe_psql('postgres', 'SELECT string_agg(datname, \' \' ORDER BY datname) FROM pg_database'), $databases, 'and every run dropped its database');
 
 $lead->stop;
 done_testing();
