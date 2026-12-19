@@ -5,7 +5,9 @@
 #   phase_instructions are the first seven hex digits, as a number, of the git blob id of its
 #   bitbm25 tree's src/lib.rs (so every harness's log names the build each run measured). Its
 #   result is `same`; the blob id under FAKE_CARGO_RESULT=source at the build; r0 and r1 in turn,
-#   counted in the file FAKE_RESULT_COUNTER names, when that is set as it runs.
+#   counted in the file FAKE_RESULT_COUNTER names, when that is set as it runs; p0 and p1 by the
+#   round's parity, counted in the file FAKE_ROUND_COUNTER names, when that is set as it runs (a
+#   one-case run calls each side once a round, so both sides give one result each round).
 #   FAKE_CARGO_RESOLVE="NAME VERSION" adds that registry package to the crate's Cargo.lock, as a
 #   resolution the lock didn't pin. As cargo applies [patch] only from the root workspace, a bench crate that doesn't repeat its
 #   tree's rust-stemmers patch resolves rust-stemmers from the registry, and one whose patch names
@@ -47,6 +49,11 @@ if [ -n "\${FAKE_RESULT_COUNTER:-}" ]; then
 	n=\$(cat "\$FAKE_RESULT_COUNTER" 2>/dev/null || echo 0)
 	echo \$((n + 1)) >"\$FAKE_RESULT_COUNTER"
 	r=r\$((n % 2))
+fi
+if [ -n "\${FAKE_ROUND_COUNTER:-}" ]; then
+	n=\$(cat "\$FAKE_ROUND_COUNTER" 2>/dev/null || echo 0)
+	echo \$((n + 1)) >"\$FAKE_ROUND_COUNTER"
+	r=p\$((n / 2 % 2))
 fi
 printf '%s_seconds\t0.0001\tresult\t%s\tphase_instructions\t%s\n' "\$1" "\$r" $ins
 EOF
