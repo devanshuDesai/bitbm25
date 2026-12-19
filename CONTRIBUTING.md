@@ -99,8 +99,8 @@ stops at the first error:
 Run the tests only on the disposable pgrx installations set up above. `check.sh` clears libpq's
 environment variables and runs the isolation specs on the server that pgrx starts. The TAP tests
 make their own clusters, and the Lead tests among them also connect to the Lead server that
-`LEAD_PORT` names. The test commands below clear `LEAD_PORT`, or set it to the port of a Lead
-container that you started.
+`LEAD_PORT` names. The commands below that run TAP tests clear `LEAD_PORT`, or set it to the port
+of a Lead container that you started.
 
 `pg/check.sh` runs every extension test for one Postgres version, as CI does for Postgres 17 and
 18:
