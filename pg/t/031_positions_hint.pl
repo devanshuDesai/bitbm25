@@ -101,7 +101,7 @@ $hint = hint_of(q{SELECT id FROM f1 WHERE body ==> '"a b"'});
 my ($new) = $hint =~ /^CREATE INDEX CONCURRENTLY (\S+) /;
 $node->safe_psql('postgres', qq{CREATE INDEX $new ON other USING bitbm25 (body)});
 $err = paste($hint);
-like($err, qr/missing, not valid or not retired/, 'the swap refuses another table\'s index');
+like($err, qr/not the copy the HINT builds \(another table, not retired, no positions on the field\)/, 'the swap refuses another table\'s index');
 is(ids(q{SELECT id FROM f1 WHERE body ==> 'a'}), '1', 'f1_idx still answers');
 is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'f1_idx'}), '1', 'f1_idx is kept');
 
@@ -113,11 +113,11 @@ $node->safe_psql('postgres', q{
 $hint = hint_of(q{SELECT id FROM f2 WHERE body ==> '"a b"'});
 ($new) = $hint =~ /^CREATE INDEX CONCURRENTLY (\S+) /;
 $node->safe_psql('postgres', qq{
-	CREATE INDEX $new ON f2 USING bitbm25 (body) WITH (positions = true, retired = true);
+	CREATE INDEX $new ON f2 USING bitbm25 (body bitbm25_text_ops (positions = true)) WITH (retired = true);
 	UPDATE pg_index SET indisvalid = false WHERE indexrelid = '$new'::regclass;
 });
 $err = paste($hint);
-like($err, qr/missing, not valid or not retired/, 'the swap refuses an invalid index');
+like($err, qr/not the copy the HINT builds \(not valid\)/, 'the swap refuses an invalid index');
 is(ids(q{SELECT id FROM f2 WHERE body ==> 'a'}), '1', 'f2_idx still answers');
 is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'f2_idx'}), '1', 'f2_idx is kept');
 # the swap failed, so the drop that follows it finds nothing and drops nothing
@@ -168,7 +168,7 @@ $hint = hint_of(q{SELECT id FROM f5 WHERE body ==> '"a b"'});
 ($new) = $hint =~ /^CREATE INDEX CONCURRENTLY (\S+) /;
 $node->safe_psql('postgres', qq{CREATE INDEX $new ON f5 USING bitbm25 (body) WITH (retired = true)});
 $err = paste($hint);
-like($err, qr/not the copy the HINT builds/, 'the swap refuses an index without positions');
+like($err, qr/not the copy the HINT builds \(no positions on the field\)/, 'the swap refuses an index without positions');
 is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'f5_idx'}), '1', 'f5_idx is kept');
 is(ids(q{SELECT id FROM f5 WHERE body ==> 'a'}), '1', 'f5_idx still answers');
 is(ids(q{SELECT count(*) FROM pg_index WHERE indrelid = 'f5'::regclass}), '2', 'f5 keeps both its indexes');

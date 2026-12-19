@@ -432,8 +432,10 @@ pub(crate) struct IndexColumn {
 /// The switchover that gives `column`'s field positions (query-language spec, "Storage and
 /// format"; plan ruling 23): a copy of the index with positions on that field, built concurrently
 /// and retired; one `DO` block that finds the old index by its OID, checks the copy is there,
-/// valid, retired, on the old index's table with its access method and key columns and positions
-/// on that field, then swaps `retired` and renames the old index, by OID, to the retired name;
+/// valid, retired, with positions on that field, and otherwise the old index as it is then in every
+/// part of its definition (table, access method, key columns, predicate, operator classes,
+/// collations, orderings, column and index options, tablespace), naming each part that isn't,
+/// then swaps `retired` and renames the old index, by OID, to the retired name;
 /// then `DROP INDEX CONCURRENTLY IF EXISTS` of that name, which the old index holds only once the
 /// swap committed. Run as one file with `ON_ERROR_STOP`, a failed step stops the script with the
 /// old index serving. For an index on a partition, which can't be swapped alone, what to do
@@ -487,14 +489,40 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
         LeafColumn::Text(n) => format!("EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = {n} AND 'positions=true' = ANY (a.attoptions))"),
         LeafColumn::Json => "'positions=true' = ANY (c.reloptions)".into(),
     };
+    // options, sorted, without the two settings the copy changes
+    let rest = |o: &str| format!("ARRAY(SELECT x FROM pg_catalog.unnest({o}) x WHERE x !~ '^(positions|retired)=' ORDER BY x)");
+    // each way the copy (i, c) can differ from the old index as it is now (o, oc), and its name
+    let parts: [(String, &str); 13] = [
+        ("i.indrelid <> o.indrelid".into(), "another table"),
+        ("c.relam <> oc.relam".into(), "another access method"),
+        ("i.indkey IS DISTINCT FROM o.indkey OR pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid)".into(), "other key columns"),
+        ("pg_catalog.pg_get_expr(i.indpred, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indpred, o.indrelid)".into(), "another predicate"),
+        ("i.indclass IS DISTINCT FROM o.indclass".into(), "other operator classes"),
+        ("i.indcollation IS DISTINCT FROM o.indcollation".into(), "other collations"),
+        ("i.indoption IS DISTINCT FROM o.indoption".into(), "other column orderings"),
+        (
+            format!(
+                "EXISTS (SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_attribute b ON b.attrelid = old_idx AND b.attnum = a.attnum WHERE a.attrelid = new_idx AND {} IS DISTINCT FROM {})",
+                rest("a.attoptions"),
+                rest("b.attoptions")
+            ),
+            "other column options",
+        ),
+        (format!("{} IS DISTINCT FROM {}", rest("c.reloptions"), rest("oc.reloptions")), "other options"),
+        ("c.reltablespace <> oc.reltablespace".into(), "another tablespace"),
+        ("NOT i.indisvalid".into(), "not valid"),
+        ("('retired=true' = ANY (c.reloptions)) IS NOT TRUE".into(), "not retired"),
+        (format!("({positions}) IS NOT TRUE"), "no positions on the field"),
+    ];
+    let differs = parts.iter().map(|(when, name)| format!("CASE WHEN {when} THEN '{name}' END")).collect::<Vec<_>>().join(", ");
     let body = format!(
-        " DECLARE old_idx oid := {oid}; new_idx regclass := pg_catalog.to_regclass({new}); BEGIN \
+        " DECLARE old_idx oid := {oid}; new_idx regclass := pg_catalog.to_regclass({new}); differs text; BEGIN \
          IF NOT EXISTS (SELECT FROM pg_catalog.pg_index WHERE indexrelid = old_idx) THEN RAISE EXCEPTION 'the old index (OID {oid}) is gone: nothing was swapped'; END IF; \
-         IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid JOIN pg_catalog.pg_index o ON o.indexrelid = old_idx JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid \
-         WHERE i.indexrelid = new_idx AND i.indrelid = o.indrelid AND c.relam = oc.relam AND i.indkey = o.indkey \
-         AND pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS NOT DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) \
-         AND i.indisvalid AND 'retired=true' = ANY (c.reloptions) AND {positions}) \
-         THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired, or not the copy the HINT builds: drop it if it exists, then run the CREATE again'; END IF; \
+         SELECT pg_catalog.concat_ws(', ', {differs}) INTO differs \
+         FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid, pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid \
+         WHERE i.indexrelid = new_idx AND o.indexrelid = old_idx; \
+         IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: run the CREATE again'; END IF; \
+         IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): drop it, then run the CREATE again', differs; END IF; \
          EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); \
          EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, {retired}); END ",
         oid = d.oid,

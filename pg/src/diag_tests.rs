@@ -158,13 +158,23 @@ mod unit {
         assert_eq!(
             switchover(&d, LeafColumn::Text(2)),
             "CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); \
-             DO $swap$ DECLARE old_idx oid := 16384; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_16384'); BEGIN \
+             DO $swap$ DECLARE old_idx oid := 16384; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_16384'); differs text; BEGIN \
              IF NOT EXISTS (SELECT FROM pg_catalog.pg_index WHERE indexrelid = old_idx) THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was swapped'; END IF; \
-             IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid JOIN pg_catalog.pg_index o ON o.indexrelid = old_idx JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid \
-             WHERE i.indexrelid = new_idx AND i.indrelid = o.indrelid AND c.relam = oc.relam AND i.indkey = o.indkey \
-             AND pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS NOT DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) \
-             AND i.indisvalid AND 'retired=true' = ANY (c.reloptions) AND EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = 2 AND 'positions=true' = ANY (a.attoptions))) \
-             THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired, or not the copy the HINT builds: drop it if it exists, then run the CREATE again'; END IF; \
+             SELECT pg_catalog.concat_ws(', ', CASE WHEN i.indrelid <> o.indrelid THEN 'another table' END, CASE WHEN c.relam <> oc.relam THEN 'another access method' END, \
+             CASE WHEN i.indkey IS DISTINCT FROM o.indkey OR pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) THEN 'other key columns' END, \
+             CASE WHEN pg_catalog.pg_get_expr(i.indpred, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indpred, o.indrelid) THEN 'another predicate' END, \
+             CASE WHEN i.indclass IS DISTINCT FROM o.indclass THEN 'other operator classes' END, CASE WHEN i.indcollation IS DISTINCT FROM o.indcollation THEN 'other collations' END, \
+             CASE WHEN i.indoption IS DISTINCT FROM o.indoption THEN 'other column orderings' END, \
+             CASE WHEN EXISTS (SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_attribute b ON b.attrelid = old_idx AND b.attnum = a.attnum WHERE a.attrelid = new_idx \
+             AND ARRAY(SELECT x FROM pg_catalog.unnest(a.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(b.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x)) THEN 'other column options' END, \
+             CASE WHEN ARRAY(SELECT x FROM pg_catalog.unnest(c.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(oc.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) THEN 'other options' END, \
+             CASE WHEN c.reltablespace <> oc.reltablespace THEN 'another tablespace' END, CASE WHEN NOT i.indisvalid THEN 'not valid' END, \
+             CASE WHEN ('retired=true' = ANY (c.reloptions)) IS NOT TRUE THEN 'not retired' END, \
+             CASE WHEN (EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = 2 AND 'positions=true' = ANY (a.attoptions))) IS NOT TRUE THEN 'no positions on the field' END) INTO differs \
+             FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid, pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid \
+             WHERE i.indexrelid = new_idx AND o.indexrelid = old_idx; \
+             IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: run the CREATE again'; END IF; \
+             IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): drop it, then run the CREATE again', differs; END IF; \
              EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); \
              EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, 'pt_idx_retired_16384'); END $swap$; \
              DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>"
@@ -173,7 +183,7 @@ mod unit {
         let d = def(vec![column("title x.bitbm25_text_ops", &[], true), column("tags x.bitbm25_text_array_ops", &[("k1", "'2'")], true), column("meta x.bitbm25_json_ops", &[], false)], &[("b", "'0.5'"), ("positions", "'false'")]);
         let json = switchover(&d, LeafColumn::Json);
         assert!(json.contains("USING bitbm25 (title x.bitbm25_text_ops (positions = 'false'), tags x.bitbm25_text_array_ops (k1 = '2', positions = 'false'), meta x.bitbm25_json_ops) WITH (b = '0.5', positions = 'true', retired = 'true')"), "{json}");
-        assert!(json.contains("AND 'retired=true' = ANY (c.reloptions) AND 'positions=true' = ANY (c.reloptions))"), "{json}");
+        assert!(json.contains("CASE WHEN ('positions=true' = ANY (c.reloptions)) IS NOT TRUE THEN 'no positions on the field' END) INTO differs"), "{json}");
         // names that need quoting stay quoted in the regclass literals
         let mut d = def(vec![column("body x.bitbm25_text_ops", &[], true)], &[]);
         (d.new, d.retired, d.table) = ("\"q'idx_positions_1\"".into(), "\"q'idx_retired_1\"".into(), "public.\"q t\"".into());
