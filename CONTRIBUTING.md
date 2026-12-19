@@ -143,8 +143,9 @@ These steps leave out two groups of tests:
 
 - The comparisons with Lead, which skip themselves without `LEAD_PORT`. The next section runs them.
 
-To run some TAP tests alone, once `check.sh` has installed the test build, name them in
-`PROVE_TESTS`, and set `ISOLATION=` to leave out the isolation specs:
+To run some TAP tests alone, name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the
+isolation specs. The block first installs the test build with injection points, because
+`cargo pgrx test`, the tokenizer command above included, installs a build without them:
 
 ```sh
 (
@@ -152,6 +153,8 @@ To run some TAP tests alone, once `check.sh` has installed the test build, name 
 	unset LEAD_PORT
 	cd pg
 	PG_CONFIG=$(cargo pgrx info pg-config 18)
+	cargo pgrx install --features "pg18 injection_points" --no-default-features \
+		--pg-config "$PG_CONFIG"
 	make installcheck PG_CONFIG="$PG_CONFIG" ISOLATION= \
 		PROVE_TESTS='t/020_replica.pl t/043_prewarm.pl'
 )
