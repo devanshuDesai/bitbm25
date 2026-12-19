@@ -447,6 +447,70 @@ mod bitbm25 {
         pages_text(&crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).free)
     }
 
+    /// I11: this backend's claim holds since the last call, one row per hold, while
+    /// `bitbm25.test_claim_trace` was on: the claim's number in this backend, its kind (merge,
+    /// manifest, private, or claim for any other), the hold's number, the pages it recorded
+    /// (comma-separated), its free scans, the blocks it extended, the blocks extended outside any
+    /// hold before it, and each of those extension calls' size. The trace is an interval of
+    /// observation (the setting), not a standing record: raises if it filled up meanwhile.
+    #[pg_extern]
+    #[allow(clippy::type_complexity)]
+    fn test_claim_holds() -> TableIterator<'static, (name!(claim, i64), name!(kind, String), name!(hold, i32), name!(recorded, String), name!(free_scans, i32), name!(hold_extended, i32), name!(pre_extended, i32), name!(extend_calls, String))> {
+        crate::mutations::mark("bitbm25-mutation:test_claim_trace");
+        let rows = crate::page::alloc::trace::drain().unwrap_or_else(|e| pgrx::error!("test_claim_holds: {e}"));
+        TableIterator::new(
+            rows.into_iter()
+                .map(|h| (h.claim as i64, h.kind.to_string(), h.hold as i32, pages_text(&h.recorded), h.free_scans as i32, h.hold_extended as i32, h.pre_extended as i32, h.extend_calls.iter().map(u32::to_string).collect::<Vec<_>>().join(",")))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// A claim of `pages` pages under the current (sub)transaction, never linked to anything: its
+    /// pages stay in flight under this transaction's record, as a writer's would that died before
+    /// it published. The pages, comma-separated. (The trace's `bitbm25 claim:` line with the
+    /// record's LSN, I15, belongs to the measure trace.)
+    #[pg_extern]
+    fn test_claim_private(index: pg_sys::Oid, pages: i32) -> String {
+        crate::mutations::require_superuser("test_claim_private");
+        crate::mutations::mark("bitbm25-mutation:test_claim_private");
+        let rel = open(index);
+        let n = u32::try_from(pages).ok().filter(|&n| n > 0).unwrap_or_else(|| pgrx::error!("test_claim_private: {pages} pages"));
+        let c = crate::page::alloc::trace::kind("private", || crate::page::alloc::claim(&rel, n));
+        pages_text(&c.pages)
+    }
+
+    /// Leaves the free list as exactly `runs` one-page runs (C17): the pages free now (past the
+    /// claims in flight) are claimed by this transaction first, then `2 × runs` new blocks are
+    /// extended, every other one is freed as a dead writer's claim by a `ReclaimInFlight` swap, and
+    /// the pages between stay unaccounted (as `block_access_tests::fragment` leaves them: neither
+    /// free nor anyone's). The freed pages, comma-separated.
+    #[pg_extern]
+    fn test_fragment_free(index: pg_sys::Oid, runs: i32) -> String {
+        use crate::page::manifest::{structure_lock, swap, Delta};
+        crate::mutations::require_superuser("test_fragment_free");
+        crate::mutations::mark("bitbm25-mutation:test_fragment_free");
+        let rel = open(index);
+        // one claim's runs must fit the metapage with the dead record beside them
+        let n = u32::try_from(runs).ok().filter(|&n| (1..=800).contains(&n)).unwrap_or_else(|| pgrx::error!("test_fragment_free: {runs} runs (1 to 800)"));
+        let free_now = {
+            let meta = crate::page::meta::read_meta(&rel);
+            crate::page::alloc::free_now(&rel, &meta, usize::MAX).len()
+        };
+        if free_now > 0 {
+            crate::page::alloc::trace::kind("private", || crate::page::alloc::claim(&rel, free_now as u32));
+        }
+        let lock = structure_lock(&rel, true).expect("waited for");
+        let dead = pg_sys::TransactionId::from(3u32);
+        let freed = crate::page::meta::update_meta(&rel, |m| {
+            let freed: Vec<u32> = crate::page::alloc::extend(&rel, m, 2 * n, 2 * n).0.into_iter().step_by(2).collect();
+            m.in_flight.push(crate::page::alloc::Claim { owner: dead, pages: crate::page::alloc::Runs::from_pages(freed.iter().copied()), unused: Default::default() });
+            freed
+        });
+        swap(&rel, Delta::ReclaimInFlight);
+        drop(lock);
+        freed.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    }
+
     /// RC-I1: the metapage's next chain id, read under a share lock.
     #[pg_extern]
     fn test_next_chain_id(index: pg_sys::Oid) -> i64 {

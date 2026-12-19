@@ -695,12 +695,17 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// The pages a chain of `len` bytes takes: one per `CAPACITY` bytes, at least one.
+pub(crate) fn claim_pages(len: u64) -> u32 {
+    len.div_ceil(crate::page::CAPACITY as u64).max(1) as u32
+}
+
 /// The claim of the assembled output's exact page count (`try_claim`): the stop, the admission
 /// asked with the manifest's encoded size in the first hold, the merge's points, the attempt's
 /// progress recorder, and the chain id taken in the first admitted hold. An early end is
 /// `Cancelling` with what earlier holds recorded.
 pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: bitbm25::Assembled, admission: &Admission, attempt: &mut Attempt) -> Result<Writing<'a>, Cancelling> {
-    let n = assembled.len().div_ceil(crate::page::CAPACITY as u64).max(1) as u32;
+    let n = claim_pages(assembled.len());
     let admit = |bytes: u64| {
         let checked = admission.check(bytes);
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]

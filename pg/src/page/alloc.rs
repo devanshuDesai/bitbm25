@@ -319,6 +319,8 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
     let owner = owner();
     let mut stats = ClaimStats::default();
     let chain_id;
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    let tr = trace::begin(if points == Points::Merge { "merge" } else if reserve == 0 { "manifest" } else { "claim" });
     let early = |claim: Claim, why: NoClaim, stats: ClaimStats, chain_id: Option<u64>| Err(Unclaimed { claim, why, stats, chain_id });
     let none = Claim { owner, pages: Runs::default(), unused: Runs::default() };
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -375,6 +377,8 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
             stats.hold_extended = extended;
             stats.max_hold_extended = extended;
             progress(Progress::Hold { chain_id: id, pages: pages.len() as u32, extended });
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            tr.hold(1, &pages, 1, extended, 0, &[]);
             (Claim { owner, pages, unused: Runs::default() }, watermark)
         }
     };
@@ -382,6 +386,9 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
     if n > EXTEND_STEP {
         crate::mutations::error_at("between-holds");
     }
+    // test builds: the sizes of the extension calls since the last hold, for the trace
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    let mut calls: Vec<u32> = Vec::new();
     while (claim.pages.len() as u32) < n {
         let rest = n - claim.pages.len() as u32;
         // extend outside any hold, counting blocks already past the last hold's `blocks` first
@@ -394,6 +401,8 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
             let (_, got) = extend_by(rel, want, false);
             stats.pre_extended += got;
             progress(Progress::Extended(got));
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            calls.push(got);
             crate::inject::injection_point(points.pre_extending());
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             crate::mutations::at("claim-extend");
@@ -420,6 +429,11 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
         stats.hold_extended += extended;
         stats.max_hold_extended = stats.max_hold_extended.max(extended);
         progress(Progress::Hold { chain_id: None, pages: pages.len() as u32, extended });
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        {
+            tr.hold(stats.holds, &pages, 0, extended, calls.iter().sum(), &calls);
+            calls.clear();
+        }
         claim.pages = claim.pages.union(&pages);
     }
     Ok(Claimed { claim, chain_id, lsn, stats })
@@ -536,6 +550,96 @@ pub(crate) fn take_done(in_flight: &mut Vec<Claim>, done: &Runs) {
     in_flight.retain(|c| !c.pages.is_empty());
 }
 
+
+/// Test builds: the claim trace (I11, finding 9): each hold of every claim, recorded after the hold
+/// (never under the metapage lock) while `bitbm25.test_claim_trace` is on, for `test_claim_holds()`
+/// to drain. The setting is an interval of observation: a large fixture makes more claims than the
+/// rows hold, and a trace that fills up raises when read, never drops a row silently.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) mod trace {
+    use std::cell::{Cell, RefCell};
+
+    use super::Runs;
+
+    /// The rows the trace keeps between two drains.
+    pub(crate) const ROWS: usize = 1024;
+
+    /// One hold of one claim.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Hold {
+        /// The claim's number in this backend.
+        pub(crate) claim: u64,
+        /// Its kind: merge, manifest, private or claim (any other claim, `claim_or_raise`'s).
+        pub(crate) kind: &'static str,
+        /// The hold's number in its claim, from 1.
+        pub(crate) hold: u32,
+        /// The pages the hold recorded.
+        pub(crate) recorded: Runs,
+        pub(crate) free_scans: u32,
+        /// The blocks the hold itself extended.
+        pub(crate) hold_extended: u32,
+        /// The blocks extended outside any hold since the claim's last one, by its calls' sizes.
+        pub(crate) pre_extended: u32,
+        pub(crate) extend_calls: Vec<u32>,
+    }
+
+    thread_local! {
+        static CLAIMS: Cell<u64> = const { Cell::new(0) };
+        static KIND: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static HOLDS: RefCell<Vec<Hold>> = const { RefCell::new(Vec::new()) };
+        static OVERFLOWED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// A claim began: its number and kind (`default` unless `private` names one).
+    pub(crate) fn begin(default: &'static str) -> Claim {
+        let claim = CLAIMS.get() + 1;
+        CLAIMS.set(claim);
+        Claim { claim, kind: KIND.get().unwrap_or(default) }
+    }
+
+    /// `f`, its claims of kind `kind`.
+    pub(crate) fn kind<T>(kind: &'static str, f: impl FnOnce() -> T) -> T {
+        let before = KIND.replace(Some(kind));
+        let r = f();
+        KIND.set(before);
+        r
+    }
+
+    pub(crate) struct Claim {
+        claim: u64,
+        kind: &'static str,
+    }
+
+    impl Claim {
+        /// A hold completed (a no-op unless the trace is on).
+        pub(crate) fn hold(&self, hold: u32, recorded: &Runs, free_scans: u32, hold_extended: u32, pre_extended: u32, extend_calls: &[u32]) {
+            if !crate::mutations::TEST_CLAIM_TRACE.get() {
+                return;
+            }
+            crate::mutations::mark("bitbm25-mutation:test_claim_trace");
+            HOLDS.with(|rows| {
+                let mut rows = rows.borrow_mut();
+                if rows.len() >= ROWS {
+                    OVERFLOWED.set(true);
+                    return;
+                }
+                if rows.capacity() == 0 {
+                    rows.reserve_exact(ROWS);
+                }
+                rows.push(Hold { claim: self.claim, kind: self.kind, hold, recorded: recorded.clone(), free_scans, hold_extended, pre_extended, extend_calls: extend_calls.to_vec() });
+            });
+        }
+    }
+
+    /// The rows since the last call, or an error if the trace filled up meanwhile.
+    pub(crate) fn drain() -> Result<Vec<Hold>, String> {
+        let rows = HOLDS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        if OVERFLOWED.replace(false) {
+            return Err(format!("the claim trace filled up: more than {ROWS} holds since the last read (bitbm25.test_claim_trace is for an interval of observation)"));
+        }
+        Ok(rows)
+    }
+}
 
 /// Test builds: the work the metapage lock covers, counted in this backend (RC-I20, finding 11).
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]

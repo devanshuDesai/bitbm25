@@ -562,6 +562,13 @@ pub(crate) mod tests {
         (m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
     }
 
+    /// Every in-flight record of `index`: its owner and pages.
+    pub(crate) fn all_in_flight(index: &str) -> Vec<(i64, String)> {
+        Spi::connect(|c| {
+            c.select(&format!("SELECT owner, pages FROM bitbm25.test_in_flight('{index}'::regclass)"), None, &[]).unwrap().map(|r| (r.get::<i64>(1).unwrap().unwrap(), r.get::<String>(2).unwrap().unwrap())).collect()
+        })
+    }
+
     /// The pages `owner` holds in flight on `index`'s metapage, comma-separated ('' if none).
     pub(crate) fn in_flight(index: &str, owner: i64) -> String {
         Spi::get_one::<String>(&format!("SELECT coalesce(string_agg(pages, ','), '') FROM bitbm25.test_in_flight('{index}'::regclass) WHERE owner = {owner}")).unwrap().unwrap()

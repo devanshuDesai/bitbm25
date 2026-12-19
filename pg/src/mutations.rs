@@ -32,6 +32,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_walk_stride",
     "bitbm25-mutation:test_stamp_mismatch",
     "bitbm25-mutation:test_manifest_cap",
+    "bitbm25-mutation:test_claim_trace",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -45,6 +46,8 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_put_cache_file",
     "bitbm25-mutation:test_widen_paths",
     "bitbm25-mutation:test_replace_cache_file",
+    "bitbm25-mutation:test_claim_private",
+    "bitbm25-mutation:test_fragment_free",
     // R30's diagnostic build (`diag_skip_input_crc`): R31's input check compiled out
     "bitbm25-mutation:diag_skip_input_crc",
 ];
@@ -197,6 +200,11 @@ pub(crate) fn manifest_cap() -> Option<u64> {
     mark("bitbm25-mutation:test_manifest_cap");
     Some(v.parse().unwrap_or_else(|e| pgrx::error!("bitbm25.test_manifest_cap = '{v}': {e}")))
 }
+
+/// `bitbm25.test_claim_trace`: record each hold of every claim (`alloc::trace`) while on, for
+/// `test_claim_holds()` to drain. Off by default: a large fixture makes thousands of claims, which
+/// the 1,024-row trace would overflow before any test read it (finding 9).
+pub(crate) static TEST_CLAIM_TRACE: GucSetting<bool> = GucSetting::<bool>::new(false);
 
 /// `bitbm25.test_stop_after`: '<probe|checksum|prepare>:<n>': the inserter merge's pending check
 /// (`HeldInterrupts::pending`) says stop once the attempt's n-th operation of that kind has
@@ -367,6 +375,14 @@ pub(crate) fn register_gucs() {
         c"Test builds: the inserter merge's manifest bound, in bytes, at planning and at both locked checks.",
         c"Decimal bytes; empty: INSERT_MANIFEST_BYTES (4 MiB).",
         &TEST_MANIFEST_CAP,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"bitbm25.test_claim_trace",
+        c"Test builds: record each hold of every claim for test_claim_holds().",
+        c"Off: nothing is recorded (an interval of observation, not a standing setting).",
+        &TEST_CLAIM_TRACE,
         GucContext::Suset,
         GucFlags::default(),
     );
