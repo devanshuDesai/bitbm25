@@ -327,6 +327,48 @@ fn highlight_heap_within_its_bound() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// fixes-fr4 (the round 3 review's Minor 3): a value held to its budget is refused at the token
+/// past its most before that token stores anything, a new term as well as a repeated one. 7,168
+/// distinct terms fill a term table of 8,192 slots (7/8 of them), held to exactly their count by
+/// the least budget a byte under the one that admits a token more; refused at that token, a value
+/// whose last token is a new term peaks no higher than one whose last token repeats a term
+/// (before: the new term was copied and inserted first, and the full table grew to twice its
+/// slots, then the token was refused).
+#[test]
+fn highlight_token_past_its_most_stores_nothing() {
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap();
+    let a = Analyzer::whitespace();
+    // a query that marks nothing: past placement the highlight charges nothing
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "zz", &Default::default()).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let n = 7168;
+    let held: String = (0..n).map(|i| format!("w{i:05} ")).collect();
+    let (new, repeat) = (format!("{held}w{n:05}"), format!("{held}w{:05}", 0));
+    let within = |text: &str, bytes: u64| hl.highlights_within(&a, PositionGaps::Collapse, TextValue::One(text), false, &Budget { bytes, then: Downstream::default() });
+    // the least budget that admits all n + 1 tokens; a byte under it holds the value to n
+    let (mut lo, mut hi) = (0, hl.bound(&a, &TextValue::One(&new), false, &Downstream::default()));
+    assert!(within(&new, hi).is_ok(), "admitted within its bound");
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if within(&new, mid).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    assert!(within(&repeat, hi).is_ok(), "the repeat admitted where the new term is");
+    let peak = |text: &str| {
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let e = within(text, lo).expect_err("held to n tokens, refused at the next");
+        assert_eq!(e.kind(), std::io::ErrorKind::QuotaExceeded, "{e}");
+        PEAK.load(Relaxed) - before
+    };
+    let (new_peak, repeat_peak) = (peak(&new), peak(&repeat));
+    assert_eq!(new_peak, repeat_peak, "refused at token {}: a new term peaked at {new_peak} bytes, a repeated one at {repeat_peak}", n + 1);
+}
+
 /// fixes-fr2 F2 (the security review of 77ae644): TINQL takes any u32 fuzzy distance. A far
 /// fuzzy term's bound neither panics nor wraps: it is at least the same term's at distance 2,
 /// a budget under that holds it to that budget as the value is read (fixes-fr3 I1: admitted
