@@ -622,6 +622,25 @@ pub(crate) fn slot_counts(oid: pg_sys::Oid) -> (usize, usize) {
     (SEGMENTS.with(|c| c.borrow().len()), PLANNER.with(|p| p.borrow().get(&oid).map_or(0, |k| k.len())))
 }
 
+/// Tests: re-keys this backend's mapped segments of `rel` under chain ids its manifest never
+/// holds, as the slots of segments another backend merged away are: `prune_slots` frees them (and
+/// their metadata). How many it moved.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn make_obsolete(rel: &PgRelation) -> usize {
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*rel.as_ptr()).rd_locator };
+    let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
+    SEGMENTS.with(|c| {
+        let mut c = c.borrow_mut();
+        let keys: Vec<Key> = c.keys().filter(|k| mine(k)).copied().collect();
+        for k in &keys {
+            let slot = c.remove(k).expect("a key just listed");
+            c.insert((k.0, k.1, k.2, k.3, k.4 | 1 << 62), slot);
+        }
+        keys.len()
+    })
+}
+
 /// Tests: forgets this backend's mapped segments, exclusions and pending rows' segment of `index`,
 /// as a backend that never read it.
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]

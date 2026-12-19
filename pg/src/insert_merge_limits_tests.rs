@@ -172,7 +172,7 @@ pub(crate) mod tests {
             let desc = crate::descriptor::read_descriptor(&rel, &meta);
             let entries = crate::page::manifest::read_manifest(&rel, &meta).segments;
             let mut stats = PlanStats::default();
-            let (planned, _prepared) = crate::merge::plan(&rel, &desc, &meta, 1 << 40, never, &mut stats);
+            let (planned, _prepared) = crate::merge::plan(&rel, &desc, &meta, 1 << 40, never, &mut stats, &mut |_| {});
             let Planned::Runs { runs, .. } = planned else { panic!("{planned:?}") };
             let runs = runs.into_iter().filter(|r| r.rejected.is_none()).collect();
             crate::view::forget(&rel);

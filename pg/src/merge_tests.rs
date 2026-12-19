@@ -59,7 +59,7 @@ pub(crate) mod tests {
         let meta = meta_of(index);
         let desc = crate::descriptor::read_descriptor(&rel, &meta);
         let mut stats = PlanStats::default();
-        let (p, prepared) = plan(&rel, &desc, &meta, budget, never, &mut stats);
+        let (p, prepared) = plan(&rel, &desc, &meta, budget, never, &mut stats, &mut |_| {});
         (p, prepared, stats)
     }
 
@@ -304,7 +304,7 @@ pub(crate) mod tests {
         assert!(Spi::get_one::<i64>("SELECT count(*) FROM gb WHERE body ==> 'w1'").unwrap().unwrap() > 0);
         let (entries, e) = with_missed(&rel, meta.incarnation, &real, 10_000);
         let scope = crate::measure::AttemptScope::open();
-        let (p, _) = plan_entries(&rel, &desc, meta.incarnation, &entries, e, 1 << 40, never, &mut PlanStats::default());
+        let (p, _) = plan_entries(&rel, &desc, meta.incarnation, &entries, e, 1 << 40, never, &mut PlanStats::default(), &mut |_| {});
         let peak = scope.peak() as u64;
         let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
         let barriers = runs.iter().filter(|r| r.rejected == Some(Reason::Barrier)).count();
@@ -334,7 +334,7 @@ pub(crate) mod tests {
             .collect();
         let e = (entries.len() * crate::page::manifest::SEGMENT_BYTES) as u64;
         let scope = crate::measure::AttemptScope::open();
-        let (p, _) = plan_entries(&rel, &desc, meta.incarnation, &entries, e, 1 << 40, never, &mut PlanStats::default());
+        let (p, _) = plan_entries(&rel, &desc, meta.incarnation, &entries, e, 1 << 40, never, &mut PlanStats::default(), &mut |_| {});
         let peak = scope.peak() as u64;
         let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
         assert!(runs.iter().filter(|r| r.rejected == Some(Reason::OverCap)).count() >= 10_000, "{}", runs.len());
@@ -1012,7 +1012,7 @@ pub(crate) mod tests {
         drop(scope);
         let budget = (K_READ + K_PLAN) * meta.manifest.bytes + FIXED_BYTES - 1;
         let scope = crate::measure::AttemptScope::open();
-        let (p, _) = plan(&rel, &desc, &meta, budget, never, &mut PlanStats::default());
+        let (p, _) = plan(&rel, &desc, &meta, budget, never, &mut PlanStats::default(), &mut |_| {});
         let peak = scope.peak();
         assert!(matches!(p, Planned::Deferred(PlanningRefused::OverBudget { .. })), "{p:?}");
         assert!(peak < decode / 4, "planning's peak {peak} against the decode's {decode}: decoded before it was admitted");
@@ -1572,7 +1572,7 @@ pub(crate) mod tests {
         }
         let meta = meta_of("m_idx");
         let desc = crate::descriptor::read_descriptor(&rel, &meta);
-        let (p, prepared) = plan(&rel, &desc, &meta, 1 << 40, always, &mut PlanStats::default());
+        let (p, prepared) = plan(&rel, &desc, &meta, 1 << 40, always, &mut PlanStats::default(), &mut |_| {});
         assert!(matches!(p, Planned::Interrupted), "{p:?}");
         assert!(prepared.is_none());
         for e in manifest_of("m_idx").segments {
@@ -1603,7 +1603,7 @@ pub(crate) mod tests {
             }
         });
         let before = probes();
-        let (p, _) = plan(&rel, &desc, &meta, 1 << 40, second, &mut PlanStats::default());
+        let (p, _) = plan(&rel, &desc, &meta, 1 << 40, second, &mut PlanStats::default(), &mut |_| {});
         assert!(matches!(p, Planned::Interrupted), "{p:?}");
         assert_eq!(CALLS.with(|c| c.get()), 2);
         assert_eq!(probes(), before);
@@ -1621,7 +1621,7 @@ pub(crate) mod tests {
         }
         LAST.with(|l| l.set(PLAN_WORK.with(|w| w.get())));
         GAP.with(|g| g.set(0));
-        let (p, _) = plan(&rel, &desc, &meta, 1 << 40, gaps, &mut PlanStats::default());
+        let (p, _) = plan(&rel, &desc, &meta, 1 << 40, gaps, &mut PlanStats::default(), &mut |_| {});
         assert!(matches!(p, Planned::Runs { .. }), "{p:?}");
         gaps();
         let gap = GAP.with(|g| g.get());

@@ -119,8 +119,22 @@ fn run(index: &PgRelation, attempt: &mut Attempt, held: &HeldInterrupts, guard: 
     attempt.open_scope();
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::reach("planning");
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    let credit = !crate::mutations::skip_pruned_credit();
     let started = std::time::Instant::now();
-    let (planned, prepared) = crate::merge::plan(index, &desc, &meta, budget, HeldInterrupts::pending, &mut attempt.stats);
+    // pruning's credit goes to the attempt's scope (RC-I11); the closure holds two of the attempt's
+    // fields, not the attempt, so planning's counts (`stats`) stay borrowed beside it
+    let (planned, prepared) = crate::merge::plan(index, &desc, &meta, budget, HeldInterrupts::pending, &mut attempt.stats, &mut |freed| {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        {
+            attempt.rec.pruned = i64::try_from(freed).unwrap_or(i64::MAX);
+            attempt.rec.pruned_calls += 1;
+            if !credit {
+                return;
+            }
+        }
+        attempt.scope.pruned(freed);
+    });
     attempt.plan_us = micros(started);
     match planned {
         Planned::Deferred(_r) => {
@@ -355,6 +369,9 @@ struct Rec {
     next_chain_id: u64,
     admitted: Option<Admission>,
     output_bytes: u64,
+    /// What planning's pruning freed, as `plan` reported it, and how many times it did.
+    pruned: i64,
+    pruned_calls: i64,
     claim: crate::page::alloc::ClaimStats,
     /// The engine's refusal text when assembly passed its limit: which one (output or scratch).
     over_cap: String,
@@ -409,6 +426,12 @@ pub(crate) struct Record {
     /// Only the pg tests read it.
     #[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
     pub(crate) over_cap: String,
+    /// Not columns either: the bytes planning's pruning freed and how many times `plan` said so
+    /// (once an attempt that got as far as pruning, else 0), for the pg tests of RC-I11.
+    #[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
+    pub(crate) pruned: i64,
+    #[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
+    pub(crate) pruned_calls: i64,
 }
 
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -430,6 +453,16 @@ enum Scope {
     Open { _scope: crate::measure::AttemptScope },
     #[cfg(not(feature = "measure"))]
     Open,
+}
+
+impl Scope {
+    /// Planning's pruning freed `freed` bytes of what was live before the attempt (RC-I11).
+    fn pruned(&mut self, _freed: usize) {
+        #[cfg(feature = "measure")]
+        if let Scope::Open { _scope } = self {
+            _scope.pruned(_freed);
+        }
+    }
 }
 
 impl Attempt {
@@ -639,6 +672,8 @@ impl Attempt {
             limit_charge: i(p.limit_charge),
             locked: r.locked.borrow().iter().map(|(site, bytes, need, refusal)| format!("{site}:{bytes}:{}:{refusal}", need.map_or_else(|| "null".into(), |n| n.to_string()))).collect::<Vec<_>>().join(";"),
             over_cap: r.over_cap.clone(),
+            pruned: r.pruned,
+            pruned_calls: r.pruned_calls,
             site_charges: {
                 #[cfg(feature = "measure")]
                 let terms = a.and_then(|a| a.terms(r.manifest_bytes));

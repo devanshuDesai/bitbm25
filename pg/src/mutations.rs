@@ -35,6 +35,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_error_in_cleanup",
     "bitbm25-mutation:test_claim_trace",
     "bitbm25-mutation:test_skip_scratch_attach",
+    "bitbm25-mutation:test_skip_pruned_credit",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -109,6 +110,19 @@ pub(crate) static TEST_SKIP_MERGE_LOCK: GucSetting<bool> = GucSetting::<bool>::n
 /// that may write scratch counts nothing into the server-wide meter, and what it writes is
 /// `missed` in the segment at once (`scratch_server_attach`).
 pub(crate) static TEST_SKIP_SCRATCH_ATTACH: GucSetting<bool> = GucSetting::<bool>::new(false);
+/// `bitbm25.test_skip_pruned_credit` (I9's control): the attempt's `pruned` callback does nothing, so
+/// its scope's base keeps the bytes pruning freed.
+pub(crate) static TEST_SKIP_PRUNED_CREDIT: GucSetting<bool> = GucSetting::<bool>::new(false);
+
+/// Whether `test_skip_pruned_credit` is on.
+pub(crate) fn skip_pruned_credit() -> bool {
+    let on = TEST_SKIP_PRUNED_CREDIT.get();
+    if on {
+        mark("bitbm25-mutation:test_skip_pruned_credit");
+    }
+    on
+}
+
 /// `bitbm25.test_unlock_before_exclusion_swap`: `bulk_delete` releases the structure lock at
 /// `bitbm25-bulkdelete-unlocked` and takes it again before its swap (I15).
 pub(crate) static TEST_UNLOCK_BEFORE_EXCLUSION_SWAP: GucSetting<bool> = GucSetting::<bool>::new(false);
@@ -489,6 +503,14 @@ pub(crate) fn register_gucs() {
         c"Test builds: the entry points that may write scratch count nothing into the server-wide scratch meter.",
         c"The meter raises scratch-meter-incomplete until a reset with nothing held (the control of measure_scratch_server).",
         &TEST_SKIP_SCRATCH_ATTACH,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"bitbm25.test_skip_pruned_credit",
+        c"Test builds: the inserter merge's planning credits nothing to its heap scope for what pruning freed.",
+        c"The control that shows a missing credit is seen (the attempt's peak reads low by what pruning freed).",
+        &TEST_SKIP_PRUNED_CREDIT,
         GucContext::Suset,
         GucFlags::default(),
     );

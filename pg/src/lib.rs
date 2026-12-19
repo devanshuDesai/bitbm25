@@ -139,6 +139,8 @@ mod insert_merge_trace_tests;
 mod measure_tests;
 #[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
 mod scratch_server_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod insert_merge_pruned_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod block_access_tests;
 

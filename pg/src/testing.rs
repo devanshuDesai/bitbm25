@@ -1534,6 +1534,14 @@ mod bitbm25 {
         TableIterator::new(out.into_iter().map(|(k, c)| (k.to_string(), c.chain_id as i64, i64::from(c.first), c.pages as i32)).collect::<Vec<_>>())
     }
 
+    /// Backend memory only (no page changes): this backend's mapped segments of `index` become the slots
+    /// of segments another backend merged away (RC-I11's fixture); how many. Planning's pruning
+    /// frees them.
+    #[pg_extern]
+    fn test_obsolete_slots(index: pg_sys::Oid) -> i64 {
+        crate::view::make_obsolete(&open(index)) as i64
+    }
+
     /// This backend's `InterruptHoldoffCount`: 0 between statements, unless a hold-off leaked
     /// (t/058). A count wrapped below zero reads as -1.
     #[pg_extern]

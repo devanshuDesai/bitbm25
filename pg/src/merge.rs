@@ -1020,7 +1020,7 @@ impl<'a> Examiner<'a> {
 /// admitted is returned with its owned `Admission` (I37) and prepared merge. A limit reached
 /// with none admitted is `Planned::Runs { limit: Some(..) }` (deferred); every candidate looked
 /// at with none admitted (the wrap) clears the misses.
-pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::page::meta::Meta, budget: u64, stop: fn() -> bool, stats: &mut PlanStats) -> (Planned, Option<Prepared>) {
+pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::page::meta::Meta, budget: u64, stop: fn() -> bool, stats: &mut PlanStats, pruned: &mut dyn FnMut(usize)) -> (Planned, Option<Prepared>) {
     // `map_raw` checks no stamp: asked once, read-only, before the first probe (R19, RC-I3)
     if !crate::cache::stamp_matches(crate::cache::StampAt::Plan) {
         return (Planned::Deferred(PlanningRefused::Stamp), None);
@@ -1040,14 +1040,14 @@ pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::pag
     }
     let Some(m) = m else { return (Planned::Interrupted, None) };
     let entries = m.segments;
-    plan_entries(index, desc, meta.incarnation, &entries, manifest_bytes, budget, stop, stats)
+    plan_entries(index, desc, meta.incarnation, &entries, manifest_bytes, budget, stop, stats, pruned)
 }
 
 /// `plan` from its second step, over `entries`, the manifest at `incarnation` decoded from
 /// `manifest_bytes` encoded bytes (tests: entries of their own making, planning's charge at
 /// that size).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnation: u64, entries: &[SegmentEntry], manifest_bytes: u64, budget: u64, stop: fn() -> bool, stats: &mut PlanStats) -> (Planned, Option<Prepared>) {
+pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnation: u64, entries: &[SegmentEntry], manifest_bytes: u64, budget: u64, stop: fn() -> bool, stats: &mut PlanStats, pruned: &mut dyn FnMut(usize)) -> (Planned, Option<Prepared>) {
     let o = crate::options::from_relation(index);
     let cap = insert_cap(crate::options::flush_bytes(index), o.max_merged_segment_kb);
     let target = match (&desc.ranges, o.target_segment_count) {
@@ -1058,11 +1058,19 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
     let schema = desc.id();
     // the index planned least recently past the 8 kept: its rejections go, and its planner
     // mappings with them (G4)
+    #[cfg(feature = "measure")]
+    let before = crate::measure::live_heap();
     if let Some(gone) = REJECTIONS.with(|r| r.borrow_mut().planned(oid)) {
         crate::view::drop_planner_slots(gone);
     }
     // C18: what the manifest no longer holds goes from the slots and the rejections
     crate::cache::prune_slots(index, entries);
+    // RC-I11: what pruning freed of what was live before the attempt (measure builds read the heap
+    // before and after both; others pass 0): the attempt's scope lowers its base by it
+    #[cfg(feature = "measure")]
+    pruned(before.saturating_sub(crate::measure::live_heap()));
+    #[cfg(not(feature = "measure"))]
+    pruned(0);
     // pruning visits every slot this backend holds, of any index, so it takes no stop inside (a
     // retain stopped halfway would leave the tables half pruned): the stop right after (I2)
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
