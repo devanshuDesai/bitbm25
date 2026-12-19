@@ -492,8 +492,11 @@ Memory under load is not measured yet. These are the consumers:
   to its workers through shared memory. A matcher scan searches them only to rescore, and otherwise
   passes no pending segment. When `bitbm25.parallel_pending_bytes` is positive, 64 MB by default,
   the leader builds the segment's bytes and passes them if they fit. Otherwise, or when the setting
-  is 0, the participant that claims the pending rows builds the segment. The setting limits the
-  transfer, not the leader's memory.
+  is 0, the participant that claims the pending rows builds the segment. A scan with `score`
+  options or `bitbm25.explain_score` is the exception. Each of its participants opens every part
+  before it claims any, so without a transfer each participant builds its own copy. The setting
+  limits the transfer. It doesn't limit the memory of the leader or of a participant that builds a
+  copy.
 - Cache files are mapped, so their pages sit in the operating system's page cache, shared by every
   backend.
 

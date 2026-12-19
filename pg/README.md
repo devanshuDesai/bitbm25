@@ -497,8 +497,9 @@ marked `PARALLEL SAFE`: its participants compute them for each row), when the sc
 read at least `bitbm25.parallel_min_matches` (100,000) matches, or rows for a matcher. The leader
 opens the index once and passes its view (each segment by its place in the index), its statistics
 and its pending rows' segment (up to `bitbm25.parallel_pending_bytes`, 64 MB; a larger one, or any
-at 0, is built by the participant that claims it; a matcher scan that doesn't rescore reads heap
-rows and passes none) to the workers through the query's shared memory:
+at 0, is built by the participant that claims it, or by every participant when `score` options or
+`explain_score` make each one open every part; a matcher scan that doesn't rescore reads heap rows
+and passes none) to the workers through the query's shared memory:
 every participant searches the leader's parts with the leader's statistics, whatever commits
 meanwhile, so a parallel answer is the serial one, rows and scores bit for bit. Rows equal on every
 key of an `ORDER BY` may come in another order, and a `LIMIT` inside such a tie may keep other tied
