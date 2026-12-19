@@ -341,6 +341,8 @@ struct Rec {
     admitted: Option<Admission>,
     output_bytes: u64,
     claim: crate::page::alloc::ClaimStats,
+    /// The engine's refusal text when assembly passed its limit: which one (output or scratch).
+    over_cap: String,
     /// Each locked check: its site, the manifest's size, the need (with FIXED_BYTES) and its
     /// refusal ('' passed), reserved at `arm` so a check under the metapage allocates nothing.
     locked: std::cell::RefCell<Vec<(&'static str, u64, Option<u64>, &'static str)>>,
@@ -383,6 +385,9 @@ pub(crate) struct Record {
     pub(crate) refusal: &'static str,
     pub(crate) limit_charge: i64,
     pub(crate) locked: String,
+    /// Not a column of `test_last_merge` (it has its 32): what the engine said when assembly
+    /// passed its limit, which names the limit that fired ("output" or "scratch"), else ''.
+    pub(crate) over_cap: String,
 }
 
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -592,6 +597,7 @@ impl Attempt {
             refusal: p.refusal,
             limit_charge: i(p.limit_charge),
             locked: r.locked.borrow().iter().map(|(site, bytes, need, refusal)| format!("{site}:{bytes}:{}:{refusal}", need.map_or_else(|| "null".into(), |n| n.to_string()))).collect::<Vec<_>>().join(";"),
+            over_cap: r.over_cap.clone(),
         }
     }
 }
@@ -901,7 +907,13 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
     let assembled = match p.output_limit(cap).scratch_limit(crate::merge::scratch_limit(cap)).assemble() {
         Ok(a) => a,
         Err(e) => match assemble_failure(&e) {
-            AssembleFailure::OverCap => return Outcome::OutputOverCap,
+            AssembleFailure::OverCap => {
+                #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+                {
+                    attempt.rec.over_cap = e.to_string();
+                }
+                return Outcome::OutputOverCap;
+            }
             AssembleFailure::Interrupted => return Outcome::Interrupted,
             AssembleFailure::Raise => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         },

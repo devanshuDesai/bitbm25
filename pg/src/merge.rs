@@ -1133,7 +1133,9 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
             continue;
         }
         if ex.stats.prepares == INSERT_PREPARE_LIMIT as u64 {
-            limit = Some(Limit::Prepares);
+            // through `limit`, which records it for the tests (the other limits come that way)
+            let Halt::Limit(l) = ex.limit(Limit::Prepares, 0) else { unreachable!("`limit` is a limit") };
+            limit = Some(l);
             continue;
         }
         ex.stats.prepares += 1;
@@ -1339,6 +1341,25 @@ pub(crate) fn prepare_estimate(index: &PgRelation, chain_ids: &[u64]) -> u64 {
     let cap = insert_cap(crate::options::flush_bytes(index), o.max_merged_segment_kb);
     let (_, estimate, am) = prepare_members(index, &desc, &meta, &entries, &positions_of(&entries, chain_ids), cap);
     estimate.saturating_add(am)
+}
+
+/// The engine's lower bound (E13, `prepare_bound`) of the run of `chain_ids` and the inputs'
+/// metadata (A3: `Segment::metadata_bytes` of each cache file, as a cold attempt admits it): what
+/// planning asks first of a run, before anything is prepared (tests: what a refusal at the bound
+/// remembers).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn bound_of(index: &PgRelation, chain_ids: &[u64]) -> (u64, u64) {
+    let meta = crate::page::meta::read_meta(index);
+    let desc = crate::descriptor::read_descriptor(index, &meta);
+    let entries = crate::page::manifest::read_manifest(index, &meta).segments;
+    let mut stats = PlanStats::default();
+    let mut ex = Examiner::new(index, meta.incarnation, u64::MAX, 0, u64::MAX / 4, crate::diag::engine_interrupt, entries.len(), &mut stats);
+    let members = positions_of(&entries, chain_ids);
+    let held = held_members(&mut ex, &entries, &members, "bound_of").unwrap_or_else(|_| unreachable!("no header refused under an unbounded budget"));
+    let metadata = members.iter().map(|&i| bitbm25::Segment::metadata_bytes(&std::fs::read(crate::cache::segment_path(index, meta.incarnation, &entries[i])).expect("the cache file reads")).expect("a header")).sum::<u64>();
+    let parts: Vec<bitbm25::Part> = held.iter().map(|h| bitbm25::Part::new(h.seg.clone(), None)).collect();
+    let merge = bitbm25::Merge::in_schema(crate::descriptor::engine_schema_of(&desc), parts).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    (merge.prepare_bound().unwrap_or(u64::MAX), metadata)
 }
 
 /// `test_merge_run`: the run of `chain_ids`, from verified mappings, admitted under `budget` with

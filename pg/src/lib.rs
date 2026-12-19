@@ -82,6 +82,8 @@ mod vacuum_tests;
 mod merge_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod insert_merge_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod insert_merge_limits_tests;
 mod verify;
 mod view;
 #[cfg(any(test, feature = "pg_test"))]

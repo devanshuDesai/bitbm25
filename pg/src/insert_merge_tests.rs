@@ -10,24 +10,24 @@ pub(crate) mod tests {
 
     /// Flushes at 128 KiB (the option's least value), so a statement of a few hundred kilobytes
     /// flushes more than once.
-    const SMALL: &str = "max_mutable_segment_size = 131072";
+    pub(crate) const SMALL: &str = "max_mutable_segment_size = 131072";
 
     /// This backend's `backend_merges()` row, by column name.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-    struct Merges {
-        attempts: i64,
-        merges: i64,
-        no_run: i64,
-        deferred_planning: i64,
-        skipped_busy: i64,
-        output_over_cap: i64,
-        interrupted: i64,
-        publish_busy: i64,
-        refused: i64,
-        errored: i64,
+    pub(crate) struct Merges {
+        pub(crate) attempts: i64,
+        pub(crate) merges: i64,
+        pub(crate) no_run: i64,
+        pub(crate) deferred_planning: i64,
+        pub(crate) skipped_busy: i64,
+        pub(crate) output_over_cap: i64,
+        pub(crate) interrupted: i64,
+        pub(crate) publish_busy: i64,
+        pub(crate) refused: i64,
+        pub(crate) errored: i64,
     }
 
-    fn merges() -> Merges {
+    pub(crate) fn merges() -> Merges {
         Spi::connect(|c| {
             let r = c.select("SELECT attempts, merges, no_run, deferred_planning, skipped_busy, output_over_cap, interrupted, publish_busy, refused, errored FROM bitbm25.backend_merges()", None, &[]).unwrap().first();
             let g = |i: usize| r.get::<i64>(i).unwrap().unwrap();
@@ -35,16 +35,16 @@ pub(crate) mod tests {
         })
     }
 
-    fn flushes() -> i64 {
+    pub(crate) fn flushes() -> i64 {
         Spi::get_one::<i64>("SELECT bitbm25.backend_flushes()").unwrap().unwrap()
     }
 
     /// `rows` rows of `bytes` bytes of words that hardly repeat, from seed `from`.
-    fn insert(table: &str, from: i64, rows: i64, bytes: i64) {
+    pub(crate) fn insert(table: &str, from: i64, rows: i64, bytes: i64) {
         Spi::run(&format!("INSERT INTO {table} (body) SELECT bitbm25.test_entropy_text(i, {bytes}) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
     }
 
-    fn table(t: &str, with: &str) {
+    pub(crate) fn table(t: &str, with: &str) {
         Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH ({with})")).unwrap();
     }
 
@@ -166,13 +166,13 @@ pub(crate) mod tests {
     }
 
     /// The chain ids of `index`'s segments, oldest first, as an SQL array.
-    fn chain_ids(index: &str) -> String {
+    pub(crate) fn chain_ids(index: &str) -> String {
         let ids: Vec<String> = manifest_of(index).segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
         format!("ARRAY[{}]::int8[]", ids.join(","))
     }
 
     /// `test_merge_run`'s row: outcome, chain ids taken, claimed pages, heap peak.
-    fn merge_run_row(index: &str, ids: &str, budget: u64, cap: u64) -> (String, i64, i64, i64) {
+    pub(crate) fn merge_run_row(index: &str, ids: &str, budget: u64, cap: u64) -> (String, i64, i64, i64) {
         Spi::connect(|c| {
             let r = c.select(&format!("SELECT outcome, chain_ids_taken, claims, heap_peak FROM bitbm25.test_merge_run('{index}'::regclass, {ids}, false, {budget}, {cap})"), None, &[]).unwrap().first();
             (r.get::<String>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap(), r.get::<i64>(3).unwrap().unwrap(), r.get::<i64>(4).unwrap().unwrap())
@@ -380,7 +380,7 @@ pub(crate) mod tests {
 
     /// `n` segments of 50 short rows each in table `t` (an index that flushes only when told), so a
     /// direct attempt finds one run to merge.
-    fn segments(t: &str, n: i64) -> pgrx::PgRelation {
+    pub(crate) fn segments(t: &str, n: i64) -> pgrx::PgRelation {
         table(t, "max_mutable_segment_size = 67108864");
         for s in 0..n {
             insert(t, s * 50, 50, 256);
@@ -390,7 +390,7 @@ pub(crate) mod tests {
     }
 
     /// One `backend_merges()` column.
-    fn counter(col: &str) -> i64 {
+    pub(crate) fn counter(col: &str) -> i64 {
         Spi::get_one::<i64>(&format!("SELECT {col} FROM bitbm25.backend_merges()")).unwrap().unwrap()
     }
 
@@ -443,7 +443,7 @@ pub(crate) mod tests {
         (rel, chain_ids(&format!("{t}_idx")))
     }
 
-    fn set_budget(bytes: u64) {
+    pub(crate) fn set_budget(bytes: u64) {
         Spi::run(&format!("SET maintenance_work_mem = '{}kB'", bytes / 1024)).unwrap();
     }
 
@@ -548,8 +548,22 @@ pub(crate) mod tests {
         assert_eq!(crate::insert_merge::last().outcome, "merged", "the bound off, it merges");
     }
 
+    /// The `.seg` files in `index`'s cache directory.
+    pub(crate) fn seg_files(index: &str) -> std::collections::BTreeSet<String> {
+        let rel = crate::testing::open_named(index);
+        let dir = crate::cache::index_dir(&rel, crate::testing::meta_of(index).incarnation);
+        std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".seg")).collect()
+    }
+
+    /// The cache's STAMP: size and times.
+    pub(crate) fn stamp_state() -> (u64, i64, i64, i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(std::path::Path::new(crate::cache::ROOT).join("STAMP")).unwrap();
+        (m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+    }
+
     /// The pages `owner` holds in flight on `index`'s metapage, comma-separated ('' if none).
-    fn in_flight(index: &str, owner: i64) -> String {
+    pub(crate) fn in_flight(index: &str, owner: i64) -> String {
         Spi::get_one::<String>(&format!("SELECT coalesce(string_agg(pages, ','), '') FROM bitbm25.test_in_flight('{index}'::regclass) WHERE owner = {owner}")).unwrap().unwrap()
     }
 
