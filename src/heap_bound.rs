@@ -54,10 +54,11 @@ impl Budget {
 }
 
 /// The most an analyzer yields for a value read: tokens, and bytes over its distinct terms. The
-/// placement holds the value to both (a token or a term past them is refused, never stored), so
-/// the bound's own premises hold however the analyzer behaves: as a bitbm25 bug where each was
-/// proved of the analyzer (`tokens_proven`, `terms_proven`), as past the budget where it was taken
-/// from the budget.
+/// placement holds the value to both (a token past them is refused, its term numbered first, which
+/// `placed_terms` charges; a term past them is refused before it is stored), so the bound's own
+/// premises hold however the analyzer behaves: as a bitbm25 bug where each was proved of the
+/// analyzer (`tokens_proven`, `terms_proven`), as past the budget where it was taken from the
+/// budget.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Most {
     pub(crate) tokens: usize,
@@ -477,7 +478,18 @@ pub(crate) fn bound(a: &Analyzer, shape: &Shape, bytes: usize, text: u64, elemen
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn placed(a: &Analyzer, shape: &Shape, bytes: usize, text: u64, elements: usize, with_tokens: bool, then: &Downstream, held: &Most, tokens: usize, term_bytes: usize) -> u64 {
     let buffers = a.most(text, elements as u64).unwrap_or(*held);
-    cost(a, shape, sz(bytes), s(text), sz(elements), with_tokens, then, &Most { tokens, term_bytes, ..*held }, &buffers).0
+    // counted: no token comes past them
+    cost(a, shape, sz(bytes), s(text), sz(elements), with_tokens, then, &Most { tokens, term_bytes, tokens_proven: true, terms_proven: true }, &buffers).0
+}
+
+/// The placement's numbered terms: their table, grown (3/2: the table half its size is live while
+/// it moves), and their bytes. Held to its budget (`Most::held`), the token past the most is
+/// refused only after its term is numbered, so the table holds one term more than the most; its
+/// bytes are within `term_bytes`, tested before the term is copied (fixes-fr4).
+fn placed_terms(most: &Most) -> S {
+    let (t, e) = (s(most.tokens as u64), s(most.term_bytes as u64));
+    let numbered = if most.held() { t + s(1) } else { t };
+    floor_div(table(numbered.min(e), size::<(Box<str>, u32)>()) * s(3), 2) + e
 }
 
 /// The bound for `most`. Its phases, each the heap live at its peak (T tokens, D distinct terms
@@ -501,7 +513,7 @@ fn cost(a: &Analyzer, shape: &Shape, bytes: S, text: S, n: S, with_tokens: bool,
     let (t, e) = (s(most.tokens as u64), s(most.term_bytes as u64));
     let d = t.min(e);
     let placed = s(2) * t * size::<Placed>();
-    let terms = floor_div(table(d, size::<(Box<str>, u32)>()) * s(3), 2) + e;
+    let terms = placed_terms(most);
     let held = placed + terms;
     let place = held + n * size::<&str>() + a.transient(bytes, text, buffers);
     let names = d * size::<&str>();
@@ -553,3 +565,27 @@ pub(crate) fn terms_charge(n: usize, bytes: usize, then: &Downstream) -> u64 {
 }
 
 use crate::highlight::{Mark, Placed, RawMark};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// fixes-fr4 (the round 3 review's Minor 3): held to its budget, the token past the most is
+    /// refused after its term is numbered, so the placement is charged for a table of one term
+    /// more. That matters where the most fills the table: 7,168 terms fill hashbrown's 8,192
+    /// buckets, and the 7,169th moves them to 16,384. Proved, a token past the most is a bitbm25
+    /// bug, and the charge is the most's.
+    #[test]
+    fn held_placement_charges_the_term_past_its_most() {
+        let mut m = std::collections::HashMap::<Box<str>, u32>::new();
+        m.try_reserve(7168).unwrap();
+        (0..7168u32).for_each(|i| assert!(m.insert(i.to_string().into_boxed_str(), i).is_none()));
+        assert_eq!(m.capacity(), 7168, "7,168 terms fill the table");
+        m.try_reserve(1).unwrap();
+        assert_eq!(m.capacity(), 14336, "one more moves it to twice the buckets");
+        let most = |tokens: usize, held: bool| Most { tokens, term_bytes: 1 << 20, tokens_proven: !held, terms_proven: true };
+        assert_eq!(placed_terms(&most(7168, true)), placed_terms(&most(7169, false)), "held: a table of 7,169 terms");
+        assert!(placed_terms(&most(7168, true)) > placed_terms(&most(7168, false)), "at the full table, twice the buckets");
+        assert_eq!(placed_terms(&most(7168, false)), floor_div(table(s(7168), size::<(Box<str>, u32)>()) * s(3), 2) + s(1 << 20), "proved: the most's");
+    }
+}
