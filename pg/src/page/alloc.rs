@@ -535,7 +535,7 @@ fn nblocks(rel: &PgRelation) -> pg_sys::BlockNumber {
 /// many. `locked`: the caller holds the extension lock; else the call takes it itself. The blocks
 /// are zeroed and written by no WAL record: a crash or a standby may lack them, which `repair` and
 /// `extend` allow for.
-fn extend_by(rel: &PgRelation, n: u32, locked: bool) -> (pg_sys::BlockNumber, u32) {
+pub(crate) fn extend_by(rel: &PgRelation, n: u32, locked: bool) -> (pg_sys::BlockNumber, u32) {
     let n = n.min(EXTEND_STEP);
     let mut buffers = [0 as pg_sys::Buffer; EXTEND_STEP as usize];
     let mut got = 0u32;

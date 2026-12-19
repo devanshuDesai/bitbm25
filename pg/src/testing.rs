@@ -175,6 +175,21 @@ mod bitbm25 {
         TableIterator::once(crate::page::blocks::page_accounting(&rel))
     }
 
+    /// I12: every block of [0, max(`meta.blocks`, the file's length)) with its state: `live:meta`,
+    /// `live:manifest`, `live:schema`, `live:segment`, `live:exclusion`, `pending`, `free` (the
+    /// allocator's rule, the free list less every claim), `retired`, `in_flight`, `released`,
+    /// `spare` (past `meta.blocks`, in the file, unreferenced) or `unaccounted`; the chain id of a
+    /// live chain or a retired segment (0 for a retired manifest, exclusion or overflow chain, as
+    /// `test_retired`); and whether the block is in the file. One snapshot: taken under the
+    /// structure lock (an ERROR where a merge parked in publication holds it) and read again until
+    /// the metapage and the file's length are what they were before the walk.
+    #[pg_extern]
+    fn test_page_map(index: pg_sys::Oid) -> TableIterator<'static, (name!(block, i64), name!(state, String), name!(chain_id, i64), name!(in_file, bool))> {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let rows = crate::page::blocks::page_map(&rel, &mut |_| {}).unwrap_or_else(|e| pgrx::error!("test_page_map: {e}"));
+        TableIterator::new(rows.into_iter().map(|r| (i64::from(r.block), r.state.to_string(), r.chain_id as i64, r.in_file)).collect::<Vec<_>>())
+    }
+
     /// The oracle's corpus (terms t0 to t299), a row a text: test data both for us and for Lead.
     #[pg_extern]
     fn test_corpus(n: i32, seed: i64, max_len: i32) -> SetOfIterator<'static, String> {

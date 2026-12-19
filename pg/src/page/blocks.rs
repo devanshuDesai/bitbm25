@@ -233,6 +233,169 @@ pub(crate) fn page_accounting(rel: &PgRelation) -> (i64, i64, i64, i64, i64) {
     )
 }
 
+/// One block of `page_map`: where it is, as `test_page_map` prints it.
+#[cfg(any(test, feature = "measure"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MapRow {
+    pub(crate) block: u32,
+    /// `live:meta`, `live:manifest`, `live:schema`, `live:segment`, `live:exclusion`, `pending`
+    /// (on the list, or claimed for it), `free` (the allocator's own rule: the free list less every
+    /// claim), `retired`, `in_flight`, `released` (a cancelled writer's pages awaiting a swap),
+    /// `spare` (at or past `meta.blocks`, in the file, referenced by nothing: the next extension's)
+    /// or `unaccounted` (below `meta.blocks` and nothing's).
+    pub(crate) state: &'static str,
+    /// The chain id of a live chain (0 for the metapage); of a retired segment (0 for a retired
+    /// manifest, exclusion or overflow chain, as `test_retired`); 0 for the rest.
+    pub(crate) chain_id: u64,
+    /// Whether the block is inside the file.
+    pub(crate) in_file: bool,
+}
+
+/// How many times `page_map` reads again before it gives up on a metapage that keeps changing.
+#[cfg(any(test, feature = "measure"))]
+const MAP_ATTEMPTS: u32 = 50;
+
+/// Every block of [0, max(`meta.blocks`, the file's length)) by where it is (test and measurement
+/// builds: `test_page_map`, I12). Taken under the structure lock, which freezes the manifest and
+/// the chains but not the claims, the pending appends or the file's length, so the metapage and the
+/// length are read again after the classification and the whole is repeated until they are the same
+/// as before it (a snapshot of one moment), failing after `MAP_ATTEMPTS` rounds of a writer that
+/// never pauses. A block in two places, or referenced past `meta.blocks`, is an error of the
+/// snapshot that found it. `disturb(round)` runs between the classification and the check (tests).
+#[cfg(any(test, feature = "measure"))]
+pub(crate) fn page_map(rel: &PgRelation, disturb: &mut dyn FnMut(u32)) -> Result<Vec<MapRow>, String> {
+    let _lock = super::manifest::structure_lock(rel, false).ok_or("the structure lock is busy: a merge or flush is publishing")?;
+    let length = || {
+        // SAFETY: an open relation's main fork.
+        unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) }
+    };
+    for round in 1..=MAP_ATTEMPTS {
+        let meta = crate::page::meta::read_meta(rel);
+        let physical = length();
+        let rows = classify(rel, &meta, physical);
+        disturb(round);
+        if crate::page::meta::read_meta(rel) == meta && length() == physical {
+            return rows;
+        }
+    }
+    Err(format!("the index kept changing through {MAP_ATTEMPTS} reads: pause its writers"))
+}
+
+/// What the structures say of one block.
+#[cfg(any(test, feature = "measure"))]
+#[derive(Clone, Default)]
+struct Cell {
+    live: Option<(&'static str, u64)>,
+    pending: bool,
+    free: bool,
+    retired: Option<u64>,
+    claim: Option<&'static str>,
+}
+
+/// The cells of a `page_map` classification, and the first fault found filling them.
+#[cfg(any(test, feature = "measure"))]
+struct Cells {
+    cells: Vec<Cell>,
+    fault: Option<String>,
+}
+
+#[cfg(any(test, feature = "measure"))]
+impl Cells {
+    /// Changes `block`'s cell; `f` returns what is wrong with it, if anything.
+    fn on(&mut self, block: u32, f: impl FnOnce(&mut Cell) -> Option<&'static str>) {
+        let total = self.cells.len();
+        let why = match self.cells.get_mut(block as usize) {
+            None => Some(format!("block {block} is past the index's {total} blocks")),
+            Some(c) => f(c).map(|why| format!("block {block} {why}")),
+        };
+        self.fault = self.fault.take().or(why);
+    }
+
+    fn live(&mut self, kind: &'static str, chain_id: u64, pages: impl IntoIterator<Item = u32>) {
+        for p in pages {
+            self.on(p, |c| c.live.replace((kind, chain_id)).map(|_| "is in two chains"));
+        }
+    }
+}
+
+/// `page_map`'s classification of one reading of the metapage and the file's length.
+#[cfg(any(test, feature = "measure"))]
+fn classify(rel: &PgRelation, meta: &Meta, physical: u32) -> Result<Vec<MapRow>, String> {
+    use super::alloc::{PENDING_OWNER, RELEASED_OWNER};
+    use crate::page::manifest::chain_pages;
+    let m = crate::page::manifest::read_manifest(rel, meta);
+    let mut cells = Cells { cells: vec![Cell::default(); meta.blocks.max(physical) as usize], fault: None };
+    cells.live("live:meta", 0, [0]);
+    if meta.manifest.pages > 0 {
+        cells.live("live:manifest", meta.manifest.chain_id, chain_pages(rel, &meta.manifest, Kind::Manifest, meta.blocks));
+    }
+    if meta.schema.pages > 0 {
+        cells.live("live:schema", meta.schema.chain_id, chain_pages(rel, &meta.schema, Kind::Schema, meta.blocks));
+    }
+    for e in &m.segments {
+        cells.live("live:segment", e.chain.chain_id, e.pages.pages());
+        if let Some(x) = e.exclusion.filter(|x| x.pages > 0) {
+            cells.live("live:exclusion", x.chain_id, chain_pages(rel, &x, Kind::Exclusion, meta.blocks));
+        }
+    }
+    for p in crate::pending::pages(rel, &meta.pending, meta.blocks) {
+        cells.on(p, |c| {
+            c.pending = true;
+            None
+        });
+    }
+    for p in crate::page::alloc::free_now(rel, meta, usize::MAX).pages() {
+        cells.on(p, |c| {
+            c.free = true;
+            None
+        });
+    }
+    for r in &m.retired {
+        let id = r.cache.map_or(0, |c| c.0);
+        for p in r.pages.pages() {
+            cells.on(p, |c| c.retired.replace(id).map(|_| "is retired twice"));
+        }
+    }
+    for claim in &meta.in_flight {
+        let kind = match claim.owner {
+            PENDING_OWNER => "pending",
+            RELEASED_OWNER => "released",
+            _ => "in_flight",
+        };
+        for p in claim.pages.pages() {
+            cells.on(p, |c| c.claim.replace(kind).map(|_| "is in two claims"));
+        }
+    }
+    if let Some(fault) = cells.fault {
+        return Err(fault);
+    }
+    cells
+        .cells
+        .into_iter()
+        .enumerate()
+        .map(|(b, c)| {
+            let block = b as u32;
+            let in_use = c.live.is_some() || c.pending;
+            if block >= meta.blocks && (in_use || c.free || c.retired.is_some() || c.claim.is_some()) {
+                return Err(format!("block {block} is referenced past the index's {} blocks", meta.blocks));
+            }
+            if (c.live.is_some() && c.pending) || (in_use && (c.retired.is_some() || c.free)) || (c.retired.is_some() && (c.free || c.claim.is_some())) {
+                return Err(format!("block {block} is in two of: a chain, the pending list, retired, free, claimed"));
+            }
+            let (state, chain_id) = match (c.live, c.pending, c.claim, c.retired, c.free) {
+                (Some((state, id)), ..) => (state, id),
+                (None, true, ..) => ("pending", 0),
+                (None, false, Some(claim), ..) => (claim, 0),
+                (None, false, None, Some(id), _) => ("retired", id),
+                (None, false, None, None, true) => ("free", 0),
+                _ if block >= meta.blocks => ("spare", 0),
+                _ => ("unaccounted", 0),
+            };
+            Ok(MapRow { block, state, chain_id, in_file: block < physical })
+        })
+        .collect()
+}
+
 /// The union of these sets of runs if they are pairwise apart (each already sorted and inside the
 /// index), else None: every run sorted once, checked apart, then merged where they touch.
 fn apart<'a>(sets: impl Iterator<Item = &'a Runs>) -> Option<Runs> {
