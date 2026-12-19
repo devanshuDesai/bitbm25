@@ -188,8 +188,10 @@ Patroni can start the callback before the promotion finishes. [Patroni 4.0.6's
 right after it asks Postgres to promote, then waits for the promotion. A prewarm that runs before
 the promotion finishes can skip unlogged indexes and fill a cache that the new timeline deletes.
 After a promotion, this callback asks the server once a second whether recovery has ended, up to 300
-times. Once it has, the callback runs the prewarm script. After 300 tries, it writes an error to
-standard error and exits with status 1. It does nothing after a demotion:
+times. Once the server answers that it has, the callback runs the prewarm script. A `psql` call that
+fails counts as a try, and `psql` writes its error to standard error. After 300 tries, the callback
+writes whether the last try failed or found the server in recovery, and exits with status 1. It does
+nothing after a demotion:
 
 ```sh
 #!/bin/sh
@@ -200,19 +202,25 @@ case "$2" in
 esac
 unset PGSERVICE PGHOSTADDR
 i=0
-until [ "$(psql -X -At -d postgres -c 'SELECT NOT pg_is_in_recovery()')" = t ]; do
+while :; do
+	if state=$(psql -X -At -d postgres -c 'SELECT pg_is_in_recovery()'); then
+		[ "$state" = f ] && exec /usr/local/bin/bitbm25-prewarm.sh
+		last="the last check found the server in recovery"
+	else
+		last="the last check failed"
+	fi
 	i=$((i + 1))
 	if [ "$i" -ge 300 ]; then
-		echo "bitbm25-on-role-change: still in recovery after 300 checks" >&2
+		echo "bitbm25-on-role-change: promotion not confirmed after 300 checks; $last" >&2
 		exit 1
 	fi
 	sleep 1
 done
-exec /usr/local/bin/bitbm25-prewarm.sh
 ```
 
 Patroni must run it with the `PGHOST`, `PGPORT`, `PGUSER` and password source that the prewarm
-script needs, set to reach the local server. Save it as `/usr/local/bin/bitbm25-on-role-change.sh`,
+script needs, set to reach the local server. If you changed `-d postgres` in the prewarm script,
+make the same change here. Save it as `/usr/local/bin/bitbm25-on-role-change.sh`,
 make it executable, and name the callback in the `postgresql` section of `patroni.yml`:
 
 ```yaml
