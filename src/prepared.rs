@@ -1173,6 +1173,11 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
         let mut ids = Vec::new();
         ids.try_reserve_exact(rows.len()).map_err(oom("a merge's ids"))?;
         pieces(rows.len(), &mut t, |p| ids.extend(rows[p].iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize))))?;
+        // the twin oracles' negative control (I13): one id renamed here and nowhere else
+        #[cfg(feature = "oracle")]
+        if let Some((from, to)) = crate::oracle::merge_relabel() {
+            ids.iter_mut().filter(|id| **id == from).for_each(|id| *id = to);
+        }
         ids
     };
     // E4: each field's rows

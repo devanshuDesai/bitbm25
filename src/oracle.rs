@@ -20,6 +20,24 @@ thread_local! {
     static FIELDS_TOKENIZED: Cell<u64> = const { Cell::new(0) };
     /// This thread's lowered limit on a segment's distinct terms; `None`: the default.
     static DISTINCT_TERMS: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The id this thread's next prepared merge writes under another: `(from, to)`.
+    static MERGE_RELABEL: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+/// The relabel `set_merge_relabel` set on this thread, if any (`PreparedMerge::assemble`, where the
+/// output's ids are made).
+pub(crate) fn merge_relabel() -> Option<(u64, u64)> {
+    MERGE_RELABEL.with(Cell::get)
+}
+
+/// The twin oracles' negative control (write-path I13, I26): while set, a prepared merge this thread
+/// assembles writes the row whose id is `from` under the id `to`, where its output's ids are made
+/// and nowhere else; the rows' lengths, terms and statistics are untouched. The host chooses `to`
+/// so the ids stay sorted and unique (an unused id between `from`'s neighbours), sets it just before
+/// `assemble` and clears it (`None`) just after. Compiled only under this feature, so no other build
+/// has a hook to call.
+pub fn set_merge_relabel(relabel: Option<(u64, u64)>) {
+    MERGE_RELABEL.with(|r| r.set(relabel));
 }
 
 /// The limit on a segment's distinct terms this thread's test set (`None`: 2^32 - 1).
