@@ -18,7 +18,7 @@ bound is a few hundred bytes per document byte for most analyzers. A call whose 
 limit as it reads the document: its tokens are counted as they come, a few hundred bytes each, and
 the call is refused when the next would pass the limit, so one call can't run the server out of
 memory. English text has about one token in six bytes, so the default serves English documents of
-about 10 MB. Phrases, spans and snippet fragments, whose memory depends on where the matches
+about 11 MB in a snippet and 15 MB in a highlight. Phrases, spans and snippet fragments, whose memory depends on where the matches
 fall, are counted as they are built against what is left of the limit, and refused when they would
 pass it.
 
