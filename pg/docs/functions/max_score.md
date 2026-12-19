@@ -6,7 +6,7 @@
 bitbm25.max_score(tid) RETURNS real
 ```
 
-STABLE, PARALLEL UNSAFE.
+STABLE, PARALLEL SAFE. The planner runs the scan that supplies `max_score` in one process.
 
 ## Arguments
 

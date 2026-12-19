@@ -6,7 +6,7 @@
 bitbm25.explain_score(tid) RETURNS jsonb
 ```
 
-STABLE, PARALLEL UNSAFE.
+STABLE, PARALLEL SAFE.
 
 ## Arguments
 
