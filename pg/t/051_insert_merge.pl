@@ -15,12 +15,18 @@
 #   (i) no room for the claim
 #   (j) extending outside the hold
 #   (k) an over-budget run comes back
-# The later cases of the plan (l)-(u) are added below the last block, in the same style: a fixture,
-# a session parked at a point, a confirmation of the park, the act, the wake, the assertions.
+#   (l) no block jumped: three claims past each other's extensions, from an empty free list
+#   (m) a fragmented free list under eight concurrent flushes while a merge's claim is parked
+#   (n) the manifest grows before the claim; (o) before the swap
+#   (p) repeated cancellations of a claim extend the file by its length, once
+#   (q) each kind of stop adds one to one outcome
+#   (r) errors at each boundary, after the transaction: the claims a dead writer leaves
+#   (s) the manifest claim's holds   (t) an empty admitted hold, then a cancel
+#   (u) a later hold refused: the first hold's pages stay with their owner
 # Every park is confirmed from pg_stat_activity.wait_event (the point's own name) before the test
 # acts on it (RC-I17). No sleep is a synchronization: the only waits are bounded polls.
 # Development aids, unset in a full run: T51_CASES=matrix,walk,deferred,gap,b,c,d,e,f,g,h,i,j,k runs
-# those blocks only; T51_POINT=<part of a point's name> and T51_HOW=cancel|timeout narrow (a)'s
+# those blocks only (also l,m,n,o,p,q,r,s,t,u); T51_POINT=<part of a point's name> and T51_HOW=cancel|timeout narrow (a)'s
 # matrix; T51_PARK_SECS shortens the wait for a park that a mutant removed.
 # An injection point wakes one waiter of its name per injection_points_wakeup (each waiter takes a
 # slot of its own), so `resume` takes the number parked at the name.
@@ -214,6 +220,84 @@ sub oid { $q->("SELECT '$_[0]_idx'::regclass::oid") }
 # one word of row `$id`, a term the index and the heap can be compared on (test_check)
 sub term { $q->("SELECT split_part(body, ' ', 2) FROM $_[0] WHERE id = $_[1]") }
 sub exact { my ($t, $id, $what) = @_; is($q->("SELECT bitbm25.test_check('${t}_idx'::regclass, '" . term($t, $id) . "')"), 'ok', "$what: the index answers as the heap does (a word of row $id)") }
+
+# ---- helpers of (l) to (u) ----
+
+# one statement of session `$s` run to its end (stdout and stderr, which it clears)
+sub finish_out
+{
+	my ($s) = @_;
+	my ($out) = $s->query(q{SELECT 'finished'});
+	my $err = $s->{stderr};
+	$s->{stderr} = '';
+	return ($out, $err);
+}
+# a statement's stderr, whatever it was (a NOTICE included), cleared
+sub run
+{
+	my ($s, $sql) = @_;
+	$s->query($sql);
+	my $err = $s->{stderr};
+	$s->{stderr} = '';
+	return $err;
+}
+sub cap { $q->("SELECT bitbm25.index_info('$_[0]_idx'::regclass)->'metapage'->>'capacity'") }
+sub file_blocks { $q->("SELECT pg_relation_size('$_[0]_idx'::regclass) / 8192") }
+sub meta_blocks { $q->("SELECT bitbm25.test_blocks('$_[0]_idx'::regclass)") }
+sub next_chain { $q->("SELECT bitbm25.test_next_chain_id('$_[0]_idx'::regclass)") }
+sub free_pages { split /,/, $q->("SELECT bitbm25.test_free_pages('$_[0]_idx'::regclass)") }
+# every record of the metapage's in-flight list, `owner:pages` each, in owner order
+sub all_in_flight { my ($t) = @_; $q->("SELECT coalesce(string_agg(owner || ':' || pages, ' ' ORDER BY owner, pages), '') FROM bitbm25.test_in_flight('${t}_idx'::regclass)") }
+# `test_write_claimed`'s statement: len bytes through a claim of the index
+sub wc { "SELECT claim, holds, total, extended, readback_ok FROM bitbm25.test_write_claimed('$_[0]_idx'::regclass, $_[1])" }
+# the row `wc` printed in `$out`: claim, holds, pages, extended, read-back
+sub wc_row { my ($out) = @_; my @r = $out =~ /^(\d+)\|(\d+)\|(\d+)\|(\d+)\|([tf])$/m or return (); return @r }
+# the claim holds `$s` recorded since its last call (the setting bitbm25.test_claim_trace is on in it)
+sub claim_rows { decode_json($_[0]->query_safe("SELECT coalesce(json_agg(row_to_json(h) ORDER BY claim, hold), '[]') FROM bitbm25.test_claim_holds() h")) }
+sub pages_in { scalar(grep { length } split /,/, $_[0]) }
+# the nine outcomes of `backend_merges` sum to its attempts (I32)
+my @OUTCOMES = qw(merges no_run deferred_planning skipped_busy output_over_cap interrupted publish_busy refused errored);
+sub outcome_sum { my ($m) = @_; my $n = 0; $n += $m->{$_} for @OUTCOMES; $n }
+# the attempt between `$m0` and `$m1` (backend_merges rows) counted exactly one outcome, `$name`
+sub one_outcome
+{
+	my ($label, $m0, $m1, $name) = @_;
+	my %d = map { $_ => $m1->{$_} - $m0->{$_} } ('attempts', @OUTCOMES);
+	is(join(' ', map { "$_=$d{$_}" } grep { $d{$_} } sort keys %d), join(' ', sort("attempts=1", "$name=1")), "$label: one attempt, counted $name and nothing else");
+	is($m1->{attempts}, outcome_sum($m1), "$label: attempts is the sum of the outcomes");
+}
+
+# What admission asks of the run `calibrate` times, and how far the manifest has to grow to make it
+# refuse: a table of its own, three segments and a flush (merging off), the newest two segments'
+# estimate (test_prepare_run) and the manifest's size (an attempt that defers at the planning floor
+# records it) before and after `k` calls of test_fragment_free(800) (the free list's runs are 8
+# bytes each), `k` the fewest that raise the estimate by 200 kB. Cached by the segments' size.
+my %calibrated;
+sub calibrate
+{
+	my ($limit) = @_;
+	return @{ $calibrated{$limit} } if $calibrated{$limit};
+	my $c = fixture(segments => 3, merge => 0, limit => $limit);
+	my $cidx = "${c}_idx";
+	$q->(unit_sql($c, $limit));
+	my $newest2 = sub { $q->("SELECT string_agg(chain_id::text, ',' ORDER BY chain_id) FROM (SELECT chain_id FROM bitbm25.test_manifest('$cidx'::regclass) ORDER BY chain_id DESC LIMIT 2) s") };
+	my $estimate = sub { $q->("SELECT bitbm25.test_prepare_run('$cidx'::regclass, ARRAY[" . $newest2->() . "]::int8[])") };
+	my ($s) = session();
+	$s->query_safe("SET maintenance_work_mem = '1MB'");
+	my $bytes = sub { $s->query_safe("SELECT bitbm25.test_insert_merge('$cidx'::regclass)"); last_merge($s)->{manifest_bytes} };
+	my ($e0, $m0) = ($estimate->(), $bytes->());
+	my ($k, $e1, $m1) = (0, $e0, $m0);
+	while ($e1 < $e0 + 200_000)
+	{
+		die "calibrate: the estimate never grew ($e0 -> $e1 after $k calls)" if ++$k > 40;
+		$q->("SELECT bitbm25.test_fragment_free('$cidx'::regclass, 800)");
+		($e1, $m1) = ($estimate->(), $bytes->());
+	}
+	$s->quit;
+	$q->("DROP TABLE $c");
+	$calibrated{$limit} = [$e0, $e1, $m0, $m1, $k];
+	return ($e0, $e1, $m0, $m1, $k);
+}
 
 # ---- (a) interrupts at each stage ----
 
@@ -862,6 +946,535 @@ if (want('k'))
 	is(join(' ', $l6->{outcome}, $m6->{merges} - $m5->{merges}), 'merged 1', '(k) and merges after SET maintenance_work_mem = 1GB');
 	$q->("SELECT bitbm25.verify('$idx'::regclass)");
 	$_->quit for ($s1, $a);
+}
+
+# ---- (l) no block jumped (R14, round 3; I30, I42), from an empty free list. Three claims past each
+# other's extensions, each of `test_write_claimed`, whose first call the case reads from the
+# claim's own rows (`extend_calls`) and fails, never passes, if s1's first call extended fewer than
+# 64 blocks. B is meta.blocks.
+#   1. s1 (200 pages) records nothing in its first hold, saves the watermark B, and parks at
+#      bitbm25-claim-pre-extending after its first extension call: 64 blocks from B on, past
+#      meta.blocks, no lock held.
+#   2. s3 (60 pages) takes 60 of them (extended 0).
+#   3. s2 (64 pages), one hold, takes the other 4 and must extend 60: it parks at
+#      bitbm25-extend-sized inside its hold, holding the exclusive metapage and the extension lock.
+#   4. s1 is woken. It reads no metapage: its next call asks min(64, 200 - (B + 64 - B)) = 64 from its
+#      saved watermark and a lockless size, and ExtendBufferedRelBy waits for the extension lock: the
+#      case sees that wait in pg_locks (s1's extend lock not granted) and pg_stat_activity
+#      (Lock/extend), not an LWLock wait on the metapage. Then s2 is woken.
+# After both: nothing unaccounted, nothing past meta.blocks, the three claims exact, s2's extension
+# 60, the file longer by exactly their 324 pages, and s1's claim of three holds, none extending
+# more than 64. RED: with extend's size read before its lock, s2 parks before taking it, s1's call
+# extends 64 during the park, and s2's meta.blocks jumps them.
+if (want('l'))
+{
+	my $t = fixture(name => 'tl', segments => 1, merge => 0);
+	my $idx = 'tl_idx';
+	my $cap = cap($t);
+	my $point = 'bitbm25-claim-pre-extending';
+	is($q->("SELECT bitbm25.test_free_pages('$idx'::regclass)"), '', '(l) the free list is empty');
+	my $B = meta_blocks($t);
+	is(file_blocks($t), $B, "(l) the file ends at meta.blocks ($B)");
+	my ($s1, $p1) = session();
+	my ($s2, $p2) = session();
+	my ($s3) = session();
+	$_->query_safe('SET bitbm25.test_claim_trace = on') for ($s1, $s2, $s3);
+	attach($s1, $point);
+	attach($s2, 'bitbm25-extend-sized');
+	start($s1, wc($t, 200 * $cap));
+	parked($p1, $point, '(l) s1');
+	is(file_blocks($t) - meta_blocks($t), 64, "(l) s1's first call extended 64 blocks, past meta.blocks");
+	is(in_flight($t, $q->("SELECT backend_xid FROM pg_stat_activity WHERE pid = $p1")), '', '(l) s1 recorded nothing in its first hold');
+	is($q->("SELECT count(*) FROM pg_locks WHERE pid = $p1 AND locktype = 'extend'"), 0, '(l) s1 holds no extension lock at the park');
+	my @r3 = wc_row($s3->query_safe(wc($t, 60 * $cap)));
+	is("@r3[1 .. 4]", '1 60 0 t', '(l) s3 took 60 of them in one hold, extending nothing');
+	start($s2, wc($t, 64 * $cap));
+	parked($p2, 'bitbm25-extend-sized', '(l) s2');
+	resume($point);
+	ok(eventually("SELECT count(*) = 1 FROM pg_locks WHERE pid = $p1 AND locktype = 'extend' AND NOT granted"), "(l) s1's extend lock is not granted: it waits for s2's, in pg_locks");
+	is($q->("SELECT wait_event_type || '/' || coalesce(wait_event, '') FROM pg_stat_activity WHERE pid = $p1"), 'Lock/extend', '(l) and pg_stat_activity shows Lock/extend, not an LWLock on the metapage');
+	resume('bitbm25-extend-sized');
+	my ($out2, $err2) = finish_out($s2);
+	my ($out1, $err1) = finish_out($s1);
+	is("$err1$err2", '', '(l) both claims complete');
+	my @r2 = wc_row($out2);
+	my @r1 = wc_row($out1);
+	is("@r2[1 .. 4]", '1 64 60 t', '(l) s2: one hold, 64 pages, extended 60');
+	is("@r1[1 .. 4]", '3 200 264 t', '(l) s1: three holds, 200 pages, 264 blocks extended (200 outside holds, 64 in one)');
+	is(file_blocks($t) - $B, 324, '(l) the file grew by exactly the three claims\' 324 pages');
+	is(meta_blocks($t), file_blocks($t), '(l) no block lies past meta.blocks');
+	is($q->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)"), '0', '(l) test_page_accounting shows none unaccounted');
+	my %by = (s1 => claim_rows($s1), s2 => claim_rows($s2), s3 => claim_rows($s3));
+	my @h1 = @{ $by{s1} };
+	is(scalar(@h1), 3, '(l) s1 made three holds');
+	is(join('|', map { pages_in($_->{recorded}) } @h1), '0|140|60', "(l) s1's holds recorded 0, then the 76 blocks past meta.blocks and 64 more, then the last 60");
+	is(join('|', map { $_->{hold_extended} } @h1), '0|64|0', "(l) and s1's extension in holds is 64 at most, once");
+	is((sort { $b <=> $a } map { $_->{hold_extended} } @h1)[0], 64, '(l) max_hold_extended = 64');
+	is($h1[1]{extend_calls}, '64,64,12', "(l) s1's calls outside holds: 64 at the park (it fails if fewer), 64 after the wake from its saved watermark, then the 12 left");
+	is(join('+', map { $_->{pre_extended} } @h1), '0+140+60', "(l) s1's blocks outside holds, by hold");
+	is(join('|', map { "$_->{hold}:$_->{free_scans}" } @h1), '1:1|2:0|3:0', '(l) one free scan');
+	my @h2 = @{ $by{s2} };
+	is(join('|', map { "$_->{hold}:" . pages_in($_->{recorded}) . ":$_->{hold_extended}:$_->{pre_extended}" } @h2), '1:64:60:0', "(l) s2's one hold recorded 64 pages and extended 60");
+	is(join('|', map { "$_->{hold}:" . pages_in($_->{recorded}) . ":$_->{hold_extended}" } @{ $by{s3} }), '1:60:0', "(l) s3's one hold recorded 60 and extended none");
+	is($h1[0]{kind} . $h2[0]{kind}, 'write_claimedwrite_claimed', '(l) the claims are kind write_claimed');
+	$q->("SELECT bitbm25.test_recycle('$idx'::regclass)");
+	is(in_flight($t, 1), '', '(l) a swap takes the released pages out of flight');
+	$q->("SELECT bitbm25.verify('$idx'::regclass)");
+	$_->quit for ($s1, $s2, $s3);
+}
+
+# ---- (m) a fragmented free list under concurrent flushes (I27; moved from claim_hold_bounded, I30):
+# ten one-page free runs, then eight sessions flushing at once while one merge's claim (88 pages)
+# is parked at bitbm25-merge-claim-pre-extending. Each of them completes while the merge is parked
+# (no lock of the claim's is held between extension calls), their claims taking the blocks the
+# merge extended. Each session's own claim rows, read in that session after its statement, show one
+# free scan per claim and every hold extending 64 blocks at most: the merge's too, whatever its
+# holds (a repeated round extends up to 64 in each, so its sum may pass 64; I42).
+if (want('m'))
+{
+	my $t = fixture(name => 'tm', limit => 262144, segments => 1, merge => 0);    # the flush and S1: two inputs, as (j)'s
+	my $idx = 'tm_idx';
+	$q->("SELECT bitbm25.test_fragment_free('$idx'::regclass, 10)");
+	is(scalar(free_pages($t)), 10, '(m) the free list is ten one-page runs');
+	$q->("ALTER INDEX $idx SET (merge_on_insert = true)");
+	my $point = 'bitbm25-merge-claim-pre-extending';
+	my ($m, $mp) = session();
+	my @f = map { (session())[0] } 1 .. 8;
+	$_->query_safe('SET bitbm25.test_claim_trace = on') for ($m, @f);
+	attach($m, $point);
+	start($m, unit_sql($t, 262144));
+	parked($mp, $point, '(m) the merge');
+	start($_, unit_sql($t, 262144)) for @f;
+	my @errs = map { (finish_out($_))[1] } @f;
+	is(join('', @errs), '', '(m) the eight flushing statements complete while the merge is parked');
+	# the pending list is shared: whichever statement takes the structure lock first flushes every
+	# record there is, so the eight statements flush (and make an attempt) once or a few times in all
+	my ($flushed, $attempts, $skipped, $merged) = (0, 0, 0, 0);
+	for my $f (@f)
+	{
+		$flushed += $f->query_safe('SELECT bitbm25.backend_flushes()');
+		my $c = merges($f);
+		($attempts, $skipped, $merged) = ($attempts + $c->{attempts}, $skipped + $c->{skipped_busy}, $merged + $c->{merges});
+	}
+	cmp_ok($flushed, '>=', 1, "(m) the eight statements flushed $flushed times in all (the first to take the lock flushes the others' records)");
+	is("$attempts $merged", "$skipped 0", "(m) each of their attempts ($attempts) skipped its merge: the parked one holds the lock");
+	resume($point);
+	is((finish_out($m))[1], '', '(m) the merge completes');
+	my $l = last_merge($m);
+	is($l->{outcome}, 'merged', '(m) and merged');
+	my $bad = 0;
+	my ($claims, $scans, $most) = (0, 0, 0);
+	for my $s ($m, @f)
+	{
+		my %scans;
+		for my $h (@{ claim_rows($s) })
+		{
+			$scans{$h->{claim}} += $h->{free_scans};
+			$most = $h->{hold_extended} if $h->{hold_extended} > $most;
+			$bad++ if $h->{hold_extended} > 64;
+		}
+		$claims += keys %scans;
+		$scans += grep { $_ != 1 } values %scans;
+	}
+	cmp_ok($claims, '>=', 16, "(m) $claims claims were observed across the nine sessions");
+	is($scans, 0, '(m) each claim scanned the free list once');
+	is($bad, 0, "(m) no hold extended more than 64 blocks (the most: $most)");
+	cmp_ok($l->{holds}, '>=', 2, "(m) the merge's claim took $l->{holds} holds, extending $l->{extended} blocks (max in a hold $l->{max_hold_extended})");
+	cmp_ok($l->{max_hold_extended}, '<=', 64, '(m) the merge\'s own record: no hold past 64');
+	my $inputs = scalar(split /,/, $l->{inputs});
+	is($q->("SELECT count(*) FROM bitbm25.test_manifest('$idx'::regclass)"), 1 + 1 + $flushed - $inputs + 1, "(m) the flushes and the merge of its $inputs inputs are published");
+	$q->("SELECT bitbm25.test_recycle('$idx'::regclass)");
+	$q->("SELECT bitbm25.verify('$idx'::regclass)");
+	exact($t, 3, '(m)');
+	$_->quit for ($m, @f);
+}
+
+# ---- (n) and (o): the manifest grows before the claim (n), before the swap (o) (C16)
+# s1's flushing statement has its run admitted within the budget `maintenance_work_mem` sets from the
+# run's estimate and the grown manifest's (`calibrate`: a table of its own, grown the same way) and
+# parks at -before-claim-lock (n) or -before-lock (o). Session F grows the manifest with
+# test_fragment_free(800) until the estimate at the new encoded size exceeds the budget; s1 wakes.
+# Run twice, each refusal apart (I7): the estimate over the budget, with test_manifest_cap unset and the
+# grown size under 4 MiB (`over-budget`, the locked check's need over the budget); and the encoded size
+# over bitbm25.test_manifest_cap (set between the two sizes) with a 1 GB budget (`manifest-too-large`).
+# The positive control grows nothing and merges.
+#   (n) the claim's first hold refuses before free_now (its claim line says grown=), the outcome is
+#       deferred_planning, nothing is claimed (the metapage's in-flight list is as F left it), no
+#       chain id is taken (N2 = N1: F's own swaps took theirs between N0 and N1) and scratch is
+#       empty; the INSERT commits.
+#   (o) the claims are made; under the structure lock the swap's admission refuses (phase=grown
+#       at=swap), the outcome is deferred_planning, one chain id taken, the claims exactly under
+#       RELEASED_OWNER until a swap, no output cache file, and s1 makes no swap of its own: the
+#       generation after s1 is the one F left.
+# RED: nothing before free_now reads the manifest's size (n), and no check precedes the swap's
+# work (o); and Task 9 took the chain id before the claim, so N2 = N1 + 1.
+for my $at ('claim', 'swap')
+{
+	next unless want($at eq 'claim' ? 'n' : 'o');
+	for my $kind ('budget', 'cap', 'control')
+	{
+		my $point = $at eq 'claim' ? 'bitbm25-insert-merge-before-claim-lock' : 'bitbm25-insert-merge-before-lock';
+		my $label = '(' . ($at eq 'claim' ? 'n' : 'o') . ") $kind";
+		my ($e0, $e1, $m0, $m1, $k) = calibrate($LIMIT);
+		my $FIXED = 4 << 20;
+		my $kb = int((($e0 + $e1) / 2 + $FIXED) / 1024);
+		my $t = fixture(merge => 1);
+		my $idx = "${t}_idx";
+		my ($s, $pid) = session();
+		if ($kind eq 'budget')
+		{
+			cmp_ok($kb * 1024, '>', $e0 + $FIXED, "$label: maintenance_work_mem = ${kb}kB fits the run at the small manifest ($e0 + 4 MiB)");
+			cmp_ok($kb * 1024, '<', $e1 + $FIXED, "$label: and not at the grown one ($e1 + 4 MiB, $k calls of 800 runs)");
+			$s->query_safe("SET maintenance_work_mem = '${kb}kB'");
+		}
+		else
+		{
+			$s->query_safe("SET maintenance_work_mem = '1GB'");
+			if ($kind eq 'cap')
+			{
+				my $cap = int(($m0 + $m1) / 2);
+				cmp_ok($cap, '>', $m0 + 100, "$label: test_manifest_cap = $cap, over the small manifest ($m0 bytes)");
+				cmp_ok($cap, '<', $m1 - 100, "$label: and under the grown one ($m1 bytes)");
+				$s->query_safe("SET bitbm25.test_manifest_cap = '$cap'");
+			}
+		}
+		attach($s, $point);
+		my ($files0, $log0, $m_before) = (cache_files($t), -s $node->logfile, merges($s));
+		start($s, unit_sql($t));
+		parked($pid, $point, $label);
+		my ($n0, $g0) = (next_chain($t), generation($t));
+		if ($kind ne 'control')
+		{
+			$q->("SELECT bitbm25.test_fragment_free('$idx'::regclass, 800)") for 1 .. $k;
+		}
+		my ($n1, $g1, $flight1) = (next_chain($t), generation($t), all_in_flight($t));
+		resume($point);
+		is(finish($s), '', "$label: the statement commits, no error");
+		my ($m, $l) = (merges($s), last_merge($s));
+		my ($n2, $g2) = (next_chain($t), generation($t));
+		my $log = log_since($log0);
+		is(scratch_files(), '', "$label: the scratch directory is empty");
+		if ($kind eq 'control')
+		{
+			is($l->{outcome}, 'merged', "$label: nothing grew: the run merges");
+			is($l->{chain_ids_taken}, 1, "$label: and took its chain id");
+		}
+		else
+		{
+			is($l->{outcome}, 'deferred_planning', "$label: the outcome is deferred_planning");
+			one_outcome($label, $m_before, $m, 'deferred_planning');
+			my @checked = $l->{locked} =~ /(?:^|;)$at:(\d+):(\w+):([\w-]*)/;
+			my ($bytes, $need, $why) = map { $_ // 'none' } @checked[0 .. 2];
+			is($why, $kind eq 'budget' ? 'over-budget' : 'manifest-too-large', "$label: the locked check at the $at refused: $why (locked: $l->{locked})");
+			cmp_ok($bytes =~ /^\d+$/ ? $bytes : 0, '>', $m0, "$label: at the grown manifest's size, $bytes bytes (from $m0)");
+			if ($kind eq 'budget')
+			{
+				cmp_ok($need =~ /^\d+$/ ? $need : 0, '>', $l->{budget}, "$label: the check's need ($need) is over the budget ($l->{budget})");
+			}
+			if ($at eq 'claim')
+			{
+				like($log, qr/phase=claim grown=\d+ holds=0 free_scans=0/, "$label: the claim line says grown=");
+				is($l->{chain_ids_taken}, 0, "$label: no chain id taken");
+				is($l->{claimed_pages}, '', "$label: nothing claimed");
+				is($n2, $n1, "$label: N2 = N1: test_next_chain_id is as F left it (N0 $n0, N1 $n1, N2 $n2)");
+				is(all_in_flight($t), $flight1, "$label: the metapage's in-flight list is as F left it");
+				is($g2, $g1, "$label: and the generation");
+			}
+			else
+			{
+				like($log, qr/phase=grown at=swap manifest=\d+ estimate=\S+ budget=\d+/, "$label: the swap's refusal is traced (phase=grown at=swap)");
+				is($l->{chain_ids_taken}, 1, "$label: the claim took its chain id");
+				cmp_ok($l->{claimed_pages}, 'ne', '', "$label: and made its claims");
+				is(in_flight($t, 1), $l->{claimed_pages}, "$label: they are exactly under RELEASED_OWNER until a swap");
+				is(scalar(strays($t, $files0)), 0, "$label: no output cache file remains");
+				is($g2, $g1, "$label: s1 made no swap of its own: the generation is the one F left ($g1)");
+			}
+		}
+		$q->("SELECT bitbm25.verify('$idx'::regclass)");
+		$s->quit;
+	}
+}
+
+# ---- (p) repeated cancellations (I28), from an empty free list: three sessions in turn run
+# test_write_claimed(200 pages), each cancelled at bitbm25-claim-pre-extending after its first
+# extension call; then a fourth completes it. The file grows by 200 blocks in all, none is left
+# past meta.blocks. RED: a pre-extension that ignored the blocks already past meta.blocks left the
+# fourth extending its whole 200: 392 blocks, 192 left over.
+if (want('p'))
+{
+	my $t = fixture(name => 'tp', segments => 1, merge => 0);
+	my $idx = 'tp_idx';
+	my $point = 'bitbm25-claim-pre-extending';
+	my $cap = cap($t);
+	my $B = meta_blocks($t);
+	for my $n (1 .. 3)
+	{
+		my ($s, $pid) = session();
+		attach($s, $point);
+		start($s, wc($t, 200 * $cap));
+		parked($pid, $point, "(p) cancelled claim $n");
+		$q->("SELECT pg_cancel_backend($pid)");
+		my (undef, $err) = finish_out($s);
+		like($err, qr/ERROR:  57014: canceling statement due to user request/, "(p) claim $n is cancelled at its park");
+		is(file_blocks($t) - $B, 64 * $n, "(p) after $n cancellation" . ($n > 1 ? 's' : '') . ' the file is ' . 64 * $n . ' blocks longer: each added the blocks the earlier ones left');
+		$s->quit;
+	}
+	is(all_in_flight($t), '', '(p) none of the cancelled claims recorded a page');
+	my ($s4) = session();
+	my ($out) = $s4->query_safe(wc($t, 200 * $cap));
+	my @r = wc_row($out);
+	is("@r[1 .. 4]", ($r[1] // '?') . ' 200 ' . ($r[3] // '?') . ' t', '(p) the fourth completes its 200 pages, read back');
+	is(file_blocks($t) - $B, 200, '(p) the file grew by 200 blocks in all');
+	is(meta_blocks($t), file_blocks($t), '(p) and none is left past meta.blocks');
+	is($q->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)"), '0', '(p) every page accounted for');
+	$q->("SELECT bitbm25.verify('$idx'::regclass)");
+	$s4->quit;
+}
+
+# ---- (q) stop_reasons_typed (I32): one attempt ending at each kind of stop adds exactly one to one
+# outcome, and `attempts` is the sum of the outcomes after each. Here: a cancel while parked at
+# bitbm25-merge-claim-pre-extending is `interrupted`; a full metapage ((i)'s) and a grown manifest
+# ((n)'s) are `deferred_planning`. The two stops of the publication wait, a cancel while polling
+# (`interrupted`, not `publish_busy`) and the give-up (`publish_busy`), are t/049 (d) and (i).
+if (want('q'))
+{
+	my ($s, $pid) = session();
+	my $outcomes = sub { merges($s) };
+	# a cancel at the claim's park (the first hold recorded the recycled free pages)
+	{
+		my $t = fixture(limit => 262144, retire => 1);
+		my $point = 'bitbm25-merge-claim-pre-extending';
+		attach($s, $point);
+		my $m0 = $outcomes->();
+		$s->query_safe('BEGIN');
+		start($s, unit_sql($t, 262144));
+		parked($pid, $point, '(q) cancel');
+		$q->("SELECT pg_cancel_backend($pid)");
+		resume($point);
+		like(finish($s), qr/57014/, '(q) the statement is cancelled');
+		$s->query_safe('ROLLBACK');
+		one_outcome('(q) a cancel while parked in the claim', $m0, $outcomes->(), 'interrupted');
+	}
+	# a full metapage at the claim's first hold
+	{
+		my $t = fixture();
+		my $point = 'bitbm25-insert-merge-assembly';
+		attach($s, $point);
+		my $m0 = $outcomes->();
+		start($s, unit_sql($t));
+		parked($pid, $point, '(q) full');
+		my ($f) = session();
+		$f->query_safe('BEGIN');
+		isnt($f->query_safe("SELECT bitbm25.test_fill_in_flight('${t}_idx'::regclass, 128)"), '', '(q) F filled the metapage');
+		resume($point);
+		is(finish($s), '', '(q) the statement completes');
+		one_outcome('(q) a full metapage', $m0, $outcomes->(), 'deferred_planning');
+		$f->query_safe('ROLLBACK');
+		$f->quit;
+	}
+	# a grown manifest at the claim's first hold
+	{
+		my ($e0, $e1, $m0b, $m1b, $k) = calibrate($LIMIT);
+		my $t = fixture();
+		my $point = 'bitbm25-insert-merge-before-claim-lock';
+		my $cap = int(($m0b + $m1b) / 2);
+		$s->query_safe("SET maintenance_work_mem = '1GB'; SET bitbm25.test_manifest_cap = '$cap'");
+		attach($s, $point);
+		my $m0 = $outcomes->();
+		start($s, unit_sql($t));
+		parked($pid, $point, '(q) grown');
+		$q->("SELECT bitbm25.test_fragment_free('${t}_idx'::regclass, 800)") for 1 .. $k;
+		resume($point);
+		is(finish($s), '', '(q) the statement completes');
+		one_outcome('(q) a grown manifest', $m0, $outcomes->(), 'deferred_planning');
+	}
+	$s->quit;
+}
+
+# ---- (r) errors at each boundary, after the transaction (RC-I17; the in-transaction half is the pg
+# test errors_at_each_boundary). For test_error_at = after-claim (one hold and two), finish, installed,
+# before-meta and between-holds, in BEGIN; SELECT pg_current_xact_id(); <a flushing INSERT>; a DO
+# block whose EXCEPTION clause catches the attempt's ERROR; COMMIT: the claims the attempt made are
+# listed in flight from a second session, under an owner that has ended; a ReclaimInFlight swap
+# (VACUUM's, alone: see (a)'s deferred case) then frees exactly those pages, and no output cache
+# file exists. For between-holds the first hold's pages are the ones freed.
+if (want('r'))
+{
+	for my $c (
+		{ at => 'after-claim', two => 0 }, { at => 'after-claim', two => 1 }, { at => 'finish', two => 0 },
+		{ at => 'installed', two => 0 }, { at => 'before-meta', two => 0 }, { at => 'between-holds', two => 1 },
+	)
+	{
+		my $label = "(r) $c->{at}" . ($c->{two} ? ' (two holds)' : '');
+		my $limit = $c->{two} ? 262144 : $LIMIT;
+		my $t = fixture(limit => $limit, retire => $c->{two}, merge => 0);
+		my $idx = "${t}_idx";
+		my ($files0, $flight0, %free0) = (cache_files($t), all_in_flight($t), map { $_ => 1 } free_pages($t));
+		my ($s) = session();
+		my $xid = $s->query_safe('BEGIN; SELECT pg_current_xact_id()');
+		$s->query_safe(unit_sql($t, $limit));
+		$s->query_safe("SET LOCAL bitbm25.test_error_at = '$c->{at}'");
+		is(run($s, 'DO $$ BEGIN PERFORM bitbm25.test_insert_merge(' . "'$idx'" . '::regclass); EXCEPTION WHEN OTHERS THEN NULL; END $$'), '', "$label: the DO block catches the attempt's ERROR");
+		$s->query_safe('COMMIT');
+		is(merges($s)->{errored}, 1, "$label: the attempt is counted errored");
+		my %had = map { $_ => 1 } split / /, $flight0;
+		my @new = grep { !$had{$_} } split / /, all_in_flight($t);
+		is(scalar(@new), 1, "$label: one record of claims is new in the in-flight list, read from a second session: @new");
+		my ($owner, $pages) = split /:/, ($new[0] // ':');
+		isnt($owner, '1', "$label: not under RELEASED_OWNER: an owner that has ended (transaction $xid)");
+		my @claimed = expand($pages);
+		cmp_ok(scalar(@claimed), '>', 0, "$label: it lists " . scalar(@claimed) . ' pages');
+		is(scalar(strays($t, $files0)), 0, "$label: no output cache file or draft exists");
+		is(scratch_files(), '', "$label: no scratch file");
+		$q->("SELECT bitbm25.test_reclaim_in_flight('$idx'::regclass)");
+		my %free1 = map { $_ => 1 } free_pages($t);
+		# the pages of a first hold that came from the free list are listed free all along (the claim only
+		# kept them from being handed out); the others become free now
+		my $freed = join(',', sort { $a <=> $b } grep { !$free0{$_} } keys %free1);
+		is($freed, join(',', sort { $a <=> $b } grep { !$free0{$_} } @claimed), "$label: ReclaimInFlight frees exactly those pages that were not listed free");
+		is(scalar(grep { !$free1{$_} } @claimed), 0, "$label: and every one of them is free afterwards");
+		is(all_in_flight($t), $flight0, "$label: the in-flight list is as it was");
+		is($q->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)"), '0', "$label: every page accounted for");
+		$q->("SELECT bitbm25.verify('$idx'::regclass)");
+		$s->quit;
+	}
+}
+
+# ---- (s) the manifest claim's holds (C13, I30; moved from claim_hold_bounded, RC-I17): a manifest
+# grown past 64 pages is swapped. Its retired entries are held by a REPEATABLE READ snapshot, as (k)'s
+# (test_pad_manifest: retired chains of one page each, in one swap: about 33 bytes an entry, so
+# 66 pages take 17,000 blocks, where test_fragment_free's free runs would take blocks quadratic in
+# the pages it wants). The swapping session's claim rows of kind `manifest` show two holds (the
+# free list is empty, and the claim is over 64 pages: the first hold records nothing), one free
+# scan, and no hold extending more than 64 blocks (I11: the claim trace lacks the per-hold
+# fields). RED: a claim whose first hold extends everything extends it all in one hold (C13).
+if (want('s'))
+{
+	my $t = fixture(name => 'ts', merge => 0);
+	my $idx = 'ts_idx';
+	my ($snap) = session();
+	$snap->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM ts');
+	my $pages = 0;
+	while ($pages < 66)
+	{
+		$pages = $q->("SELECT bitbm25.test_pad_manifest('$idx'::regclass, " . ($pages ? 1000 : 17000) . ')');
+	}
+	cmp_ok($pages, '>', 64, "(s) the manifest is $pages pages");
+	is($q->("SELECT pages FROM bitbm25.test_chains('$idx'::regclass) WHERE kind = 'manifest'"), $pages, '(s) as test_chains says');
+	is($q->("SELECT bitbm25.test_free_pages('$idx'::regclass)"), '', '(s) the free list is empty');
+	my ($s) = session();
+	$s->query_safe('SET bitbm25.test_claim_trace = on');
+	my $log0 = -s $node->logfile;
+	my $gen = generation($t);
+	$s->query_safe("SELECT bitbm25.test_republish('$idx'::regclass)");
+	is(generation($t), $gen + 1, '(s) the swap published (a new schema chain, and a manifest of its own)');
+	my @rows = grep { $_->{kind} eq 'manifest' } @{ claim_rows($s) };
+	my %by;
+	push @{ $by{ $_->{claim} } }, $_ for @rows;
+	is(scalar(keys %by), 1, '(s) one manifest claim');
+	my @h = map { @$_ } values %by;
+	is(scalar(@h), 2, '(s) of two holds');
+	is(join('|', map { pages_in($_->{recorded}) > 0 ? 'recorded' : 'none' } @h), 'none|recorded', '(s) the first records nothing, the second its pages');
+	cmp_ok(pages_in($h[1]{recorded}), '>', 64, '(s) the claim is over 64 pages (' . pages_in($h[1]{recorded}) . ')');
+	is(join('|', map { $_->{free_scans} } @h), '1|0', '(s) one free scan');
+	cmp_ok((sort { $b <=> $a } map { $_->{hold_extended} } @h)[0], '<=', 64, '(s) no hold extended more than 64 blocks');
+	like(log_since($log0), qr/bitbm25 manifest claim: index=\d+ incarnation=\d+ generation=\d+ pages=\S+ holds=2 free_scans=1 pre_extended=\d+ hold_extended=\d+ max_hold_extended=(\d+)/, '(s) the manifest claim line says holds=2 free_scans=1');
+	my ($max) = log_since($log0) =~ /bitbm25 manifest claim: .* holds=2 free_scans=1 .*? max_hold_extended=(\d+)/;
+	cmp_ok($max // 1e9, '<=', 64, "(s) with max_hold_extended $max");
+	$snap->query_safe('COMMIT');
+	$q->("SELECT bitbm25.test_recycle('$idx'::regclass)");
+	$q->("SELECT bitbm25.verify('$idx'::regclass)");
+	is($q->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)"), '0', '(s) every page accounted for');
+	$_->quit for ($snap, $s);
+}
+
+# ---- (t) an empty admitted hold, then a cancel (I5): a claim over 64 pages from an empty free list,
+# so the first hold passes admission and room and records no pages. s1 parks at
+# bitbm25-merge-claim-pre-extending and is cancelled: its chain id was taken (1), nothing was
+# claimed or released, nothing is in flight for its transaction, and the metapage's next chain id
+# is the attempt's own plus one.
+if (want('t'))
+{
+	my $t = fixture(name => 'tt', limit => 262144, segments => 1);    # the flush and S1: two inputs, 96 pages
+	my $idx = 'tt_idx';
+	my $point = 'bitbm25-merge-claim-pre-extending';
+	is($q->("SELECT bitbm25.test_free_pages('$idx'::regclass)"), '', '(t) the free list is empty');
+	my ($s, $pid) = session();
+	attach($s, $point);
+	my $xid = $s->query_safe('BEGIN; SELECT pg_current_xact_id()');
+	start($s, unit_sql($t, 262144));
+	parked($pid, $point, '(t) s1');
+	is(in_flight($t, $xid), '', "(t) at the park the first hold has recorded nothing for the statement's transaction");
+	$q->("SELECT pg_cancel_backend($pid)");
+	resume($point);
+	like(finish($s), qr/ERROR:  57014: canceling statement due to user request/, '(t) the statement is cancelled');
+	$s->query_safe('ROLLBACK');
+	my ($m, $l) = (merges($s), last_merge($s));
+	is($l->{outcome}, 'interrupted', '(t) the attempt ended interrupted');
+	is($l->{chain_ids_taken}, 1, '(t) chain_ids_taken is 1: the admitted hold took its id though it recorded no page');
+	is($l->{claimed_pages}, '', '(t) claimed_pages is empty');
+	is($m->{release_deferred}, 0, '(t) release_deferred is 0');
+	is(in_flight($t, $xid) . '|' . in_flight($t, 1), '|', '(t) nothing in flight for its xid, and nothing released');
+	is(next_chain($t), $l->{next_chain_id} + 1, "(t) test_next_chain_id is the record's next_chain_id ($l->{next_chain_id}) + 1");
+	is($q->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)"), '0', '(t) every page accounted for: the blocks it extended count free');
+	$q->("SELECT bitbm25.verify('$idx'::regclass)");
+	$s->quit;
+}
+
+# ---- (u) a later hold refused (I5; finding 9): a claim over 64 pages whose first hold records ten
+# free pages seeded after the statement's own flush (session F fragments the free list into ten
+# runs while s1 is parked at -before-claim-lock, and the claim's first hold takes them). s1 parks
+# again at bitbm25-merge-claim-pre-extending, and only then F fills the metapage's in-flight list,
+# leaving less than RESERVE. s1 wakes: its second hold finds no room (Full), the outcome is
+# deferred_planning, chain_ids_taken 1, the record's claimed pages the first hold's ten. Release
+# needs the room a claim does, so it is deferred (release_deferred = 1): the ten pages stay with
+# their original owner, this transaction, not under RELEASED_OWNER. Once the transaction and F have
+# ended, a ReclaimInFlight swap frees exactly the ten and F's filler (nothing else goes), and
+# nothing is left unaccounted.
+if (want('u'))
+{
+	my $t = fixture(name => 'tu', limit => 262144, segments => 1);
+	my $idx = 'tu_idx';
+	my ($before_claim, $pre_extending) = ('bitbm25-insert-merge-before-claim-lock', 'bitbm25-merge-claim-pre-extending');
+	my ($s, $pid) = session();
+	attach($s, $before_claim, $pre_extending);
+	my $xid = $s->query_safe('BEGIN; SELECT pg_current_xact_id()');
+	my $files0 = cache_files($t);
+	start($s, unit_sql($t, 262144));
+	parked($pid, $before_claim, '(u) s1 before its claim');
+	$q->("SELECT bitbm25.test_fragment_free('$idx'::regclass, 10)");
+	my @free = free_pages($t);
+	is(scalar(@free), 10, '(u) after the statement\'s own flush the free list is ten one-page runs');
+	resume($before_claim);
+	parked($pid, $pre_extending, '(u) s1 in its claim');
+	my $first = in_flight($t, $xid);
+	is($first, join(',', @free), "(u) the first hold recorded exactly the ten seeded pages ($first)");
+	my ($f) = session();
+	my $fxid = $f->query_safe('BEGIN; SELECT pg_current_xact_id()');
+	my $filler = $f->query_safe("SELECT bitbm25.test_fill_in_flight('$idx'::regclass, 16)");
+	isnt($filler, '', '(u) F filled the metapage after s1 parked');
+	resume($pre_extending);
+	is(finish($s), '', '(u) s1: the statement completes, no ERROR');
+	my ($m, $l) = (merges($s), last_merge($s));
+	is($l->{outcome}, 'deferred_planning', '(u) the outcome is deferred_planning: the second hold found no room');
+	is($l->{chain_ids_taken}, 1, '(u) chain_ids_taken is 1');
+	is($l->{claimed_pages}, $first, "(u) the record's claimed pages are the first hold's ten");
+	is($l->{holds}, 1, '(u) one hold recorded');
+	is($m->{release_deferred}, 1, '(u) release_deferred is 1: the release had no room');
+	is(in_flight($t, $xid), $first, '(u) the ten pages stay with their original owner');
+	is(in_flight($t, 1), '', '(u) none is under RELEASED_OWNER');
+	is(scalar(strays($t, $files0)), 0, '(u) no output cache file remains');
+	$s->query_safe('COMMIT');
+	$f->query_safe('ROLLBACK');
+	my %had = map { $_ => 1 } split / /, all_in_flight($t);
+	$q->("SELECT bitbm25.test_reclaim_in_flight('$idx'::regclass)");
+	my %kept = map { $_ => 1 } split / /, all_in_flight($t);
+	my @gone = sort grep { !$kept{$_} } keys %had;
+	is(join(' ', @gone), join(' ', sort("$xid:$first", "$fxid:$filler")), "(u) a later ReclaimInFlight swap takes exactly s1's ten and F's filler out of flight");
+	is(scalar(grep { !$kept{$_} && !$had{$_} } keys %kept), 0, '(u) and nothing else changes');
+	is($q->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)"), '10', '(u) every page accounted for but the ten blocks between the seeded runs, which test_fragment_free leaves as no one\'s');
+	$q->("SELECT bitbm25.verify('$idx'::regclass)");
+	$_->quit for ($s, $f);
 }
 
 # ---- (a), the poll gap (I29): with trace_swaps on in a measure build the attempt logs the largest
