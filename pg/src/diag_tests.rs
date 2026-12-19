@@ -134,6 +134,8 @@ mod unit {
         let opts = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         crate::diag::IndexDef {
             oid: 16384,
+            database: "postgres".into(),
+            system: 7000000000000000001,
             schema: "public".into(),
             new: "pt_idx_positions_16384".into(),
             retired: "pt_idx_retired_16384".into(),
@@ -157,9 +159,20 @@ mod unit {
         let d = def(vec![column("title x.bitbm25_text_ops", &[], true), column("body x.bitbm25_text_ops", &[("k1", "'2'"), ("positions", "'false'")], true)], &[("b", "'0.5'"), ("retired", "'false'")]);
         assert_eq!(
             switchover(&d, LeafColumn::Text(2)),
-            "CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); \
+            "DO $swap$ DECLARE old_idx oid := 16384; differs text; BEGIN \
+             IF pg_catalog.current_database() <> 'postgres' OR (SELECT system_identifier FROM pg_catalog.pg_control_system()) <> 7000000000000000001 THEN \
+             RAISE EXCEPTION 'this HINT is for database % of cluster %, and this is database % of cluster %: nothing was done; run it there, or run the query again here for a fresh HINT from the current index', \
+             'postgres', 7000000000000000001, pg_catalog.current_database(), (SELECT system_identifier FROM pg_catalog.pg_control_system()); END IF; \
+             SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN 'retired=true' = ANY (oc.reloptions) THEN 'retired' END) INTO differs \
+             FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; \
+             IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was done; run the query again for a fresh HINT from the current index'; END IF; \
+             IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was done; run the query again for a fresh HINT from the current index', differs; END IF; END $swap$; \
+             CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); \
              DO $swap$ DECLARE old_idx oid := 16384; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_16384'); differs text; BEGIN \
-             IF NOT EXISTS (SELECT FROM pg_catalog.pg_index WHERE indexrelid = old_idx) THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was swapped'; END IF; \
+             SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN 'retired=true' = ANY (oc.reloptions) THEN 'retired' END) INTO differs \
+             FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; \
+             IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index'; END IF; \
+             IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index', differs; END IF; \
              SELECT pg_catalog.concat_ws(', ', CASE WHEN i.indrelid <> o.indrelid THEN 'another table' END, CASE WHEN c.relam <> oc.relam THEN 'another access method' END, \
              CASE WHEN i.indkey IS DISTINCT FROM o.indkey OR pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) THEN 'other key columns' END, \
              CASE WHEN pg_catalog.pg_get_expr(i.indpred, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indpred, o.indrelid) THEN 'another predicate' END, \
@@ -173,8 +186,8 @@ mod unit {
              CASE WHEN (EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = 2 AND 'positions=true' = ANY (a.attoptions))) IS NOT TRUE THEN 'no positions on the field' END) INTO differs \
              FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid, pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid \
              WHERE i.indexrelid = new_idx AND o.indexrelid = old_idx; \
-             IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: run the CREATE again'; END IF; \
-             IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): drop it, then run the CREATE again', differs; END IF; \
+             IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: nothing was swapped; run the query again for a fresh HINT from the current index'; END IF; \
+             IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): nothing was swapped; drop it, then run the query again for a fresh HINT from the current index', differs; END IF; \
              EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); \
              EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, 'pt_idx_retired_16384'); END $swap$; \
              DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>"
@@ -191,6 +204,10 @@ mod unit {
         assert!(q.contains("new_idx regclass := pg_catalog.to_regclass('public.\"q''idx_positions_1\"');"), "{q}");
         assert!(q.contains("RENAME TO %s', old_idx::regclass, '\"q''idx_retired_1\"'); END $swap$; DROP INDEX CONCURRENTLY IF EXISTS public.\"q'idx_retired_1\";"), "{q}");
         assert!(q.contains("WITH (retired = 'true')"), "{q}");
+        // a database name is a literal, and an argument of the refusal, never its format
+        d.database = "it's 100%".into();
+        let q = switchover(&d, LeafColumn::Text(1));
+        assert!(q.contains("current_database() <> 'it''s 100%' OR") && q.contains("from the current index', 'it''s 100%', 7000000000000000001, pg_catalog.current_database()"), "{q}");
         // a backslash holds under either standard_conforming_strings
         let mut b = def(vec![column("body x.bitbm25_text_ops", &[], true)], &[]);
         b.new = "\"a\\b_positions_1\"".into();

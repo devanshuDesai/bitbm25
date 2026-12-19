@@ -245,11 +245,14 @@ mod tests {
         )
         .unwrap();
         let q = |sql: &str| Spi::get_one::<String>(sql).unwrap().unwrap();
+        let (db, system) = (q("SELECT current_database()::text"), q("SELECT system_identifier::text FROM pg_control_system()"));
         let (oid, nsp, ops) = (q("SELECT 'pt_idx'::regclass::oid::text"), q("SELECT quote_ident(relnamespace::regnamespace::text) FROM pg_class WHERE relname = 'pt'"), q("SELECT quote_ident(n.nspname) FROM pg_opclass o JOIN pg_namespace n ON n.oid = o.opcnamespace WHERE opcname = 'bitbm25_text_ops'"));
         let f = fields("SELECT * FROM pt WHERE id > 0 AND body ==> '\"a b\"'");
         assert_eq!(f[0], "55000", "{f:?}");
         let want = format!("CREATE INDEX CONCURRENTLY pt_idx_positions_{oid} ON {nsp}.pt USING bitbm25 (title {ops}.bitbm25_text_ops, body {ops}.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$");
-        assert!(f[3].starts_with(&want), "{}\n{want}", f[3]);
+        // first the check of the database, the cluster and the old index, then the CREATE
+        assert!(f[3].starts_with(&format!("DO $swap$ DECLARE old_idx oid := {oid}; differs text; BEGIN IF pg_catalog.current_database() <> '{db}' OR (SELECT system_identifier FROM pg_catalog.pg_control_system()) <> {system} THEN")), "{}", f[3]);
+        assert!(f[3].contains(&format!("END $swap$; {want}")), "{}\n{want}", f[3]);
         assert!(f[3].contains(&format!("DO $swap$ DECLARE old_idx oid := {oid}; new_idx regclass := pg_catalog.to_regclass('{nsp}.pt_idx_positions_{oid}');")), "{}", f[3]);
         assert!(f[3].ends_with(&format!("DROP INDEX CONCURRENTLY IF EXISTS {nsp}.pt_idx_retired_{oid}; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>.  See bitbm25 error phrase-needs-positions.")), "{}", f[3]);
         let f = fields("SELECT * FROM pj WHERE meta->>'c' ==> '\"a b\"'");

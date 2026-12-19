@@ -406,6 +406,10 @@ fn raise_kind(e: io::Error, at: EngineAt) -> ! {
 pub(crate) struct IndexDef {
     /// The index's OID: the switchover finds the old index by it, never by name.
     pub(crate) oid: u32,
+    /// The database and the cluster (its system identifier, as `pg_control_system()` shows it)
+    /// the definition was read in: the switchover does nothing in any other.
+    pub(crate) database: String,
+    pub(crate) system: i64,
     pub(crate) schema: String,
     /// The new index's and the retired old one's names (unqualified, each derived from the OID).
     pub(crate) new: String,
@@ -430,16 +434,17 @@ pub(crate) struct IndexColumn {
 }
 
 /// The switchover that gives `column`'s field positions (query-language spec, "Storage and
-/// format"; plan ruling 23): a copy of the index with positions on that field, built concurrently
-/// and retired; one `DO` block that finds the old index by its OID, checks the copy is there,
-/// valid, retired, with positions on that field, and otherwise the old index as it is then in every
-/// part of its definition (table, access method, key columns, predicate, operator classes,
-/// collations, orderings, column and index options, tablespace), naming each part that isn't,
-/// then swaps `retired` and renames the old index, by OID, to the retired name;
-/// then `DROP INDEX CONCURRENTLY IF EXISTS` of that name, which the old index holds only once the
-/// swap committed. Run as one file with `ON_ERROR_STOP`, a failed step stops the script with the
-/// old index serving. For an index on a partition, which can't be swapped alone, what to do
-/// instead.
+/// format"; plan ruling 23): a `DO` block that checks it runs in the database and cluster the
+/// definition was read in and that the old index, found by its OID, is still valid and not retired;
+/// a copy of the index with positions on that field, built concurrently and retired; one `DO` block
+/// that checks the old index again, checks the copy is there, valid, retired, with positions on
+/// that field, and otherwise the old index as it is then in every part of its definition (table,
+/// access method, key columns, predicate, operator classes, collations, orderings, column and index
+/// options, tablespace), naming each part that isn't, then swaps `retired` and renames the old
+/// index, by OID, to the retired name; then `DROP INDEX CONCURRENTLY IF EXISTS` of that name, which
+/// the old index holds only once the swap committed. Run as one file with `ON_ERROR_STOP`, a failed
+/// step stops the script with the old index serving, and each refusal says to run the query again
+/// for a fresh HINT. For an index on a partition, which can't be swapped alone, what to do instead.
 pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
     if let Some(parent) = &d.partition_of {
         return format!("This index is on a partition, so it can't be swapped alone: build the partitioned index {parent} again with positions = true on this field.");
@@ -515,24 +520,49 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
         (format!("({positions}) IS NOT TRUE"), "no positions on the field"),
     ];
     let differs = parts.iter().map(|(when, name)| format!("CASE WHEN {when} THEN '{name}' END")).collect::<Vec<_>>().join(", ");
+    const FRESH: &str = "run the query again for a fresh HINT from the current index";
+    // the old index as it is when a block runs: there, valid and not retired, or a refusal that
+    // ends with `done`
+    let old_live = |done: &str| {
+        format!(
+            "SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN 'retired=true' = ANY (oc.reloptions) THEN 'retired' END) INTO differs \
+             FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; \
+             IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID {oid}) is gone: {done}'; END IF; \
+             IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID {oid}) is %: {done}', differs; END IF; ",
+            oid = d.oid
+        )
+    };
+    // before anything is built: the session's database and cluster (fixed for the file's one
+    // connection, so checked once), and the old index
+    let here = "(SELECT system_identifier FROM pg_catalog.pg_control_system())";
+    let check = format!(
+        " DECLARE old_idx oid := {oid}; differs text; BEGIN \
+         IF pg_catalog.current_database() <> {db} OR {here} <> {system} THEN RAISE EXCEPTION 'this HINT is for database % of cluster %, and this is database % of cluster %: nothing was done; run it there, or run the query again here for a fresh HINT from the current index', {db}, {system}, pg_catalog.current_database(), {here}; END IF; \
+         {old}END ",
+        oid = d.oid,
+        db = lit(&d.database),
+        system = d.system,
+        old = old_live(&format!("nothing was done; {FRESH}")),
+    );
     let body = format!(
         " DECLARE old_idx oid := {oid}; new_idx regclass := pg_catalog.to_regclass({new}); differs text; BEGIN \
-         IF NOT EXISTS (SELECT FROM pg_catalog.pg_index WHERE indexrelid = old_idx) THEN RAISE EXCEPTION 'the old index (OID {oid}) is gone: nothing was swapped'; END IF; \
+         {old}\
          SELECT pg_catalog.concat_ws(', ', {differs}) INTO differs \
          FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid, pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid \
          WHERE i.indexrelid = new_idx AND o.indexrelid = old_idx; \
-         IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: run the CREATE again'; END IF; \
-         IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): drop it, then run the CREATE again', differs; END IF; \
+         IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: nothing was swapped; {FRESH}'; END IF; \
+         IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): nothing was swapped; drop it, then {FRESH}', differs; END IF; \
          EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); \
          EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, {retired}); END ",
         oid = d.oid,
         new = lit(&format!("{}.{}", d.schema, d.new)),
+        old = old_live(&format!("nothing was swapped; drop the new index, then {FRESH}")),
         retired = lit(&d.retired),
     );
-    let all = format!("{create}{body}");
+    let all = format!("{check}{create}{body}");
     let tag = (0..).map(|n| if n == 0 { "$swap$".to_string() } else { format!("$swap{n}$") }).find(|t| !all.contains(t.as_str())).expect("a free tag");
     format!(
-        "{create} DO {tag}{body}{tag}; DROP INDEX CONCURRENTLY IF EXISTS {}.{}; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>",
+        "DO {tag}{check}{tag}; {create} DO {tag}{body}{tag}; DROP INDEX CONCURRENTLY IF EXISTS {}.{}; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>",
         d.schema, d.retired
     )
 }
@@ -554,7 +584,8 @@ fn index_def(index: pg_sys::Oid) -> IndexDef {
                         x.reloptions, (SELECT pg_catalog.quote_ident(spcname) FROM pg_catalog.pg_tablespace WHERE oid = x.reltablespace),
                         pg_catalog.pg_get_expr(i.indpred, i.indrelid),
                         (SELECT pg_catalog.quote_ident(pn.nspname) || '.' || pg_catalog.quote_ident(p.relname) FROM pg_catalog.pg_inherits h
-                           JOIN pg_catalog.pg_class p ON p.oid = h.inhparent JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace WHERE h.inhrelid = x.oid)
+                           JOIN pg_catalog.pg_class p ON p.oid = h.inhparent JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace WHERE h.inhrelid = x.oid),
+                        pg_catalog.current_database()::text
                  FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid = x.relnamespace
                    JOIN pg_catalog.pg_class t ON t.oid = i.indrelid JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
                  WHERE i.indexrelid = {oid}"
@@ -586,6 +617,10 @@ fn index_def(index: pg_sys::Oid) -> IndexDef {
             .collect();
         IndexDef {
             oid,
+            database: get(8).expect("a database"),
+            // SAFETY: reads the control file's identifier, set at startup. As i64, the int8
+            // pg_control_system() shows.
+            system: unsafe { pg_sys::GetSystemIdentifier() } as i64,
             new: named("positions"),
             retired: named("retired"),
             table: get(3).expect("a table"),
