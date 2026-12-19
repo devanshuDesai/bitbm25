@@ -3,7 +3,8 @@
 # other, swaps and drops only the index it was made for, swaps in only a copy whose definition is
 # the old index's as it is then (but for positions and retired), and leaves the old index serving
 # when a step fails. It does nothing outside the database and cluster it was made in, nor once the
-# old index is invalid or retired, and each refusal names the fresh HINT to get. Pasted at psql's
+# old index is invalid or retired (in any spelling Postgres reads as true), and each refusal names
+# the fresh HINT to get. Pasted at psql's
 # defaults (no ON_ERROR_STOP), a failed swap drops nothing either.
 use strict;
 use warnings FATAL => 'all';
@@ -53,10 +54,10 @@ sub ids {
 	return $node->safe_psql($db // 'postgres', $sql);
 }
 
-# `$t`'s indexes, by name, each marked * when retired.
+# `$t`'s indexes, by name, each marked * when retired (the option's value as Postgres parses it).
 sub indexes_of {
 	my ($t, $db) = @_;
-	return ids(qq{SELECT string_agg(c.relname || CASE WHEN 'retired=true' = ANY (coalesce(c.reloptions, '{}')) THEN '*' ELSE '' END, ',' ORDER BY c.relname)
+	return ids(qq{SELECT string_agg(c.relname || CASE WHEN EXISTS (SELECT FROM pg_options_to_table(c.reloptions) WHERE option_name = 'retired' AND option_value::boolean) THEN '*' ELSE '' END, ',' ORDER BY c.relname)
 		FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = '$t'::regclass}, $db);
 }
 
@@ -265,8 +266,11 @@ like($err, qr/this HINT is for database postgres of cluster 1, and this is datab
 is(indexes_of('h2'), 'h2_idx', 'h2_idx is kept, serving, and nothing was built beside it');
 
 # (xi) the old index retired (another index took over) or invalid when the SQL runs: refused before
-# anything is built, naming the fresh HINT
+# anything is built, naming the fresh HINT. Postgres keeps the spelling given ('on', 1) in reloptions
+# and reads it as true, so those are retired too.
 for my $case (['h3', q{CREATE INDEX h3_other ON h3 USING bitbm25 (body); ALTER INDEX h3_idx SET (retired = true)}, 'retired', 'h3_idx*,h3_other'],
+	['h6', q{CREATE INDEX h6_other ON h6 USING bitbm25 (body); ALTER INDEX h6_idx SET (retired = 'on')}, 'retired', 'h6_idx*,h6_other'],
+	['h7', q{CREATE INDEX h7_other ON h7 USING bitbm25 (body); ALTER INDEX h7_idx SET (retired = 1)}, 'retired', 'h7_idx*,h7_other'],
 	['h4', q{UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'h4_idx'::regclass}, 'not valid', 'h4_idx']) {
 	my ($t, $change, $state, $kept) = @$case;
 	$node->safe_psql('postgres', qq{
@@ -280,6 +284,23 @@ for my $case (['h3', q{CREATE INDEX h3_other ON h3 USING bitbm25 (body); ALTER I
 	like($err, qr/the old index \(OID \d+\) is \Q$state\E: nothing was done; run the query again for a fresh HINT from the current index/, "the switchover refuses an old index $state");
 	is(indexes_of($t), $kept, "$t keeps its indexes as they were, and nothing was built beside them");
 }
+
+# a copy made under the new name beforehand, retired as 'on' and otherwise the copy the HINT
+# builds: the swap reads its retired as Postgres does and takes it (pasted, the CREATE fails on the
+# name), so the old index is dropped and the copy answers
+$node->safe_psql('postgres', q{
+	CREATE TABLE h8 (id int, body text); INSERT INTO h8 VALUES (1, 'a b');
+	CREATE INDEX h8_idx ON h8 USING bitbm25 (body);
+});
+my $h8 = q{SELECT id FROM h8 WHERE body ==> '"a b"'};
+$hint = hint_of($h8);
+($new) = $hint =~ /$create (\S+) /;
+$node->safe_psql('postgres', qq{CREATE INDEX $new ON h8 USING bitbm25 (body bitbm25_text_ops (positions = true)) WITH (retired = 'on')});
+$err = paste($hint);
+unlike($err, qr/not the copy the HINT builds/, "the swap takes a copy retired as 'on' ($err)");
+is(indexes_of('h8'), $new, 'the old index is dropped and the copy is no longer retired');
+(undef, $answer) = $node->psql('postgres', $h8);
+is($answer, '1', 'the phrase is answered');
 
 # (xii) the table's owner, not a superuser, runs it: the guard reads the cluster's identifier
 # through pg_control_system(), which PUBLIC may execute
