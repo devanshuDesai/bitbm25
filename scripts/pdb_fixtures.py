@@ -15,15 +15,32 @@ url, out, image = sys.argv[1:4]
 # connection elsewhere: only the URL says where it goes
 for k in [k for k in os.environ if re.match("PG[A-Z]", k)]:
     del os.environ[k]
+# waits as pg_isready does (libpq's PQping), so a server that answers but isn't the container is
+# refused below, not waited for
 for _ in range(90):
-    try:
-        conn = psycopg.connect(url, autocommit=True)
-        conn.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
+    if psycopg.pq.PGconn.ping(url.encode()) == psycopg.pq.Ping.OK:
         break
-    except psycopg.Error:
-        time.sleep(1)
+    time.sleep(1)
 else:
     sys.exit("ParadeDB didn't come up")
+# the URL names the database pdb-fixtures.sh made for this run in its container, under a random
+# name: a server that isn't that container has none (the connection fails), and a proxy answers from
+# another (current_database() differs), so nothing is written there
+info = psycopg.conninfo.conninfo_to_dict(url)
+
+
+def refuse(why):
+    sys.exit(f"the server at {info['host']}:{info['port']} isn't the container this run started ({why}): nothing was written")
+
+
+try:
+    conn = psycopg.connect(url, autocommit=True)
+except psycopg.OperationalError as e:
+    refuse(str(e).strip())
+at = conn.execute("SELECT pg_catalog.current_database()").fetchone()[0]
+if at != info["dbname"]:
+    refuse(f"it answered from database {at}")
+conn.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
 with open(f"{out}/corpus.txt", encoding="utf-8", newline="\n") as f:
     lines = f.read().split("\n")[:-1]
 with open(f"{out}/cases.tsv", encoding="utf-8", newline="") as f:
