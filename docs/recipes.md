@@ -151,7 +151,8 @@ into runs of letters and digits in the application, as `edge_ngram` does, and pa
 
 This recipe assumes that the search analyzers of `name` and `prefix` turn each run into one term.
 They don't always. Each one splits a run of CJK ideographs, such as `東京`, into one term per
-ideograph. Each one also cuts a run that is longer than 256 bytes after folding into several terms.
+ideograph. Each one also cuts a run longer than 256 bytes, measured after folding, into several
+terms.
 TINQL reads the terms of one word as a phrase, and neither field has positions, so the query fails
 with `phrase-needs-positions`. `maybe_quote` protects TINQL syntax, and it doesn't stop the analyzer
 from splitting a word. Test the languages your users type, and choose the analyzers for them.
