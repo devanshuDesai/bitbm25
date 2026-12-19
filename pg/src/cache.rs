@@ -245,11 +245,26 @@ pub(crate) fn current_stamp() -> String {
     }
 }
 
+/// Who asks `stamp_matches`: the inserter's planning, before its first probe, or its merge's draft.
+#[derive(Clone, Copy)]
+pub(crate) enum StampAt {
+    Plan,
+    Draft,
+}
+
 /// R19's stamp rule, read-only: the cache's STAMP names this cluster history and durability. It
 /// never writes and never wipes (the next `check_stamp_file` does): the inserter's merge asks it,
 /// and a mismatch leaves the cache alone. Test builds: `bitbm25.test_stamp_mismatch` fails it at
 /// the check it names ('plan', 'draft'), the file untouched.
-pub(crate) fn stamp_matches() -> bool {
+pub(crate) fn stamp_matches(at: StampAt) -> bool {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if crate::mutations::stamp_mismatch(match at {
+        StampAt::Plan => "plan",
+        StampAt::Draft => "draft",
+    }) {
+        return false;
+    }
+    let _ = at;
     fs::read_to_string(Path::new(ROOT).join("STAMP")).ok().as_deref() == Some(&current_stamp())
 }
 
@@ -618,7 +633,7 @@ impl Draft {
     /// isn't this cluster's (`stamp_matches`) leaves the draft failed and the cache untouched;
     /// `install` then places no file, and the first query that needs it wipes, stamps and builds.
     pub(crate) fn stream_unrepaired(rel: &PgRelation) -> Draft {
-        if !stamp_matches() {
+        if !stamp_matches(StampAt::Draft) {
             return Draft(DraftState::Failed(io::Error::other("the cache's stamp is not this cluster's")));
         }
         Draft::writing(Temp::create_in(rel))

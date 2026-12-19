@@ -30,6 +30,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_cancel_after_bytes",
     "bitbm25-mutation:test_stop_after",
     "bitbm25-mutation:test_walk_stride",
+    "bitbm25-mutation:test_stamp_mismatch",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -172,6 +173,19 @@ pub(crate) fn walk_stride() -> Option<u32> {
     })
 }
 
+/// `bitbm25.test_stamp_mismatch`: '' | 'plan' | 'draft': `cache::stamp_matches` fails at that
+/// check alone, the cache's STAMP untouched (I3).
+pub(crate) static TEST_STAMP_MISMATCH: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// Whether `test_stamp_mismatch` names `at`.
+pub(crate) fn stamp_mismatch(at: &str) -> bool {
+    let named = text(&TEST_STAMP_MISMATCH).as_deref() == Some(at);
+    if named {
+        mark("bitbm25-mutation:test_stamp_mismatch");
+    }
+    named
+}
+
 /// `bitbm25.test_stop_after`: '<probe|checksum|prepare>:<n>': the inserter merge's pending check
 /// (`HeldInterrupts::pending`) says stop once the attempt's n-th operation of that kind has
 /// completed, so an interrupted attempt carries known counts (I6); '': off.
@@ -295,6 +309,14 @@ pub(crate) fn register_gucs() {
         &TEST_WALK_STRIDE,
         0,
         i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_stamp_mismatch",
+        c"Test builds: the inserter merge's stamp check fails at planning or at its draft, the stamp untouched.",
+        c"'plan' or 'draft'; empty: off.",
+        &TEST_STAMP_MISMATCH,
         GucContext::Suset,
         GucFlags::default(),
     );

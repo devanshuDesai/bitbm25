@@ -382,6 +382,9 @@ pub(crate) enum PlanningRefused {
     /// (`Segment::metadata_bytes`, read from its bytes before anything is built), with
     /// FIXED_BYTES, over the budget.
     Header { chain_id: u64, need: Option<u64>, budget: u64 },
+    /// The cache's STAMP isn't this cluster's (`cache::stamp_matches`): the probe never builds and
+    /// never wipes, so nothing is probed (RC-I3).
+    Stamp,
 }
 
 pub(crate) fn planning(manifest_bytes: u64, budget: u64) -> Result<(), PlanningRefused> {
@@ -839,6 +842,12 @@ impl<'a> Examiner<'a> {
                 barriers.push(i);
                 continue;
             }
+            // past the cap, never an input: its bounds only from a slot already verified, else a
+            // barrier with no probe, and no miss, so a verified mapping made later serves (RC-I4)
+            if entries[i].chain.bytes > self.cap && !crate::view::slot_segment(self.index, incarnation, entries[i].chain.chain_id).is_some_and(|(_, verified, _)| verified) {
+                barriers.push(i);
+                continue;
+            }
             match self.examine(entries, i) {
                 Ok(Examined::Ready(h)) => {
                     let mut bounds = Vec::with_capacity(cols.len());
@@ -896,10 +905,15 @@ impl<'a> Examiner<'a> {
 /// with none admitted is `Planned::Runs { limit: Some(..) }` (deferred); every candidate looked
 /// at with none admitted (the wrap) clears the misses.
 pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::page::meta::Meta, budget: u64, stop: fn() -> bool, stats: &mut PlanStats) -> (Planned, Option<Prepared>) {
+    // `map_raw` checks no stamp: asked once, read-only, before the first probe (R19, RC-I3)
+    if !crate::cache::stamp_matches(crate::cache::StampAt::Plan) {
+        return (Planned::Deferred(PlanningRefused::Stamp), None);
+    }
     let manifest_bytes = meta.manifest.bytes;
     if let Err(r) = planning(manifest_bytes, budget) {
         return (Planned::Deferred(r), None);
     }
+    crate::inject::injection_point(c"bitbm25-insert-merge-planning");
     let Some(m) = crate::page::manifest::read_manifest_with(index, meta, stop) else { return (Planned::Interrupted, None) };
     let entries = m.segments;
     plan_entries(index, desc, meta.incarnation, &entries, manifest_bytes, budget, stop, stats)

@@ -319,6 +319,65 @@ pub(crate) mod tests {
         assert!(1 < walked && walked <= 1 + 2 && u64::from(pages) > walked, "walked {walked} of the manifest's {pages} pages at a stride of 2");
     }
 
+    /// RC-I3, I3: no part of the inserter's merge repairs or wipes the cache. A mismatched stamp,
+    /// injected with the file untouched: at planning, the attempt defers with nothing probed or
+    /// mapped, while the statement's own flush made its file as usual; at the draft, the merge
+    /// publishes with no file for its output, which the next query builds. Every file present
+    /// before stays and STAMP keeps its size and times. Off again, the next merge has its file.
+    #[pg_test]
+    fn stamp_mismatch_defers() {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::MetadataExt;
+        table("sm", SMALL);
+        insert("sm", 0, 2000, 200);
+        Spi::run("ALTER INDEX sm_idx SET (merge_on_insert = true)").unwrap();
+        let rel = crate::testing::open_named("sm_idx");
+        let dir = crate::cache::index_dir(&rel, crate::testing::meta_of("sm_idx").incarnation);
+        let files = || -> BTreeSet<String> { std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".seg")).collect() };
+        let has_file = |f: &BTreeSet<String>, id: u64| f.iter().any(|n| n.starts_with(&format!("{id}-")));
+        let stamp = || {
+            let m = std::fs::metadata(std::path::Path::new(crate::cache::ROOT).join("STAMP")).unwrap();
+            (m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+        };
+        let ids = || -> BTreeSet<u64> { manifest_of("sm_idx").segments.iter().map(|e| e.chain.chain_id).collect() };
+        let looked = || Spi::get_one::<i64>("SELECT probes + maps FROM bitbm25.backend_merges()").unwrap().unwrap();
+        let st = stamp();
+
+        let (f0, ids0, before, l0) = (files(), ids(), merges(), looked());
+        Spi::run("SET bitbm25.test_stamp_mismatch = 'plan'").unwrap();
+        insert("sm", 10_000, 2000, 200);
+        Spi::run("RESET bitbm25.test_stamp_mismatch").unwrap();
+        let after = merges();
+        assert_eq!((after.attempts - before.attempts, after.deferred_planning - before.deferred_planning), (1, 1), "'plan' defers: {after:?}");
+        assert_eq!(looked(), l0, "nothing probed or mapped");
+        let f1 = files();
+        assert!(f0.is_subset(&f1), "every file present before is still there");
+        let flushed: Vec<u64> = ids().difference(&ids0).copied().collect();
+        assert!(!flushed.is_empty() && flushed.iter().all(|&id| has_file(&f1, id)), "the statement's flushes made their files: {flushed:?}");
+        assert_eq!(stamp(), st, "STAMP untouched");
+
+        let before = merges();
+        Spi::run("SET bitbm25.test_stamp_mismatch = 'draft'").unwrap();
+        insert("sm", 20_000, 2000, 200);
+        Spi::run("RESET bitbm25.test_stamp_mismatch").unwrap();
+        let after = merges();
+        assert_eq!((after.attempts - before.attempts, after.merges - before.merges), (1, 1), "'draft' merges: {after:?}");
+        // the merge took its chain id after the statement's flushes took theirs
+        let output = *ids().last().unwrap();
+        let f2 = files();
+        assert!(!has_file(&f2, output), "no cache file for the output {output}");
+        assert!(f1.is_subset(&f2), "every file present before is still there");
+        assert_eq!(stamp(), st, "STAMP untouched");
+        Spi::run("SELECT bitbm25.test_search('sm_idx'::regclass, 'x', 1)").unwrap();
+        assert!(has_file(&files(), output), "the next query builds the output's file");
+
+        let before = merges();
+        insert("sm", 30_000, 2000, 200);
+        let after = merges();
+        assert_eq!(after.merges - before.merges, 1, "off: {after:?}");
+        assert!(has_file(&files(), *ids().last().unwrap()), "the merge made its output's file");
+    }
+
     /// The counters' identity: `attempts` is the sum of the nine outcomes.
     #[pg_test]
     fn counters_invariant() {

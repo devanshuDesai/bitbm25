@@ -341,9 +341,9 @@ pub(crate) mod tests {
         assert!(peak <= K_PLAN * e, "planning peaked at {peak}, charged {} ({} entries)", K_PLAN * e, entries.len());
     }
 
-    /// G2 (Codex N2): under partition_by, an entry the examination's limit refuses (9 MiB at a
-    /// 4 MiB cap, so 8 MiB examined at most) is a barrier remembered for the next attempt; the
-    /// affordable pair in front of it in the same range is selected.
+    /// G2 (Codex N2), RC-I4: under partition_by, an entry past the cap (9 MiB at a 4 MiB cap) is a
+    /// barrier decided before any probe: never mapped, never checksummed and never remembered as a
+    /// miss; the affordable pair in front of it in the same range is selected.
     #[pg_test]
     fn oversized_entry_barrier() {
         Spi::run(
@@ -370,7 +370,69 @@ pub(crate) mod tests {
         assert_eq!(runs[k].members, vec![n - 2, n - 1]);
         assert!(prepared.is_some());
         let inc = meta_of("ob_idx").incarnation;
-        assert!(REJECTIONS.with(|r| r.borrow().missed(rel.oid(), inc, big.chain.chain_id)), "the oversized entry remembered");
+        assert!(!REJECTIONS.with(|r| r.borrow().missed(rel.oid(), inc, big.chain.chain_id)), "the oversized entry is no miss");
+        assert!(crate::view::slot_state(&rel, inc, big.chain.chain_id).is_none(), "the oversized entry was neither mapped nor checksummed");
+    }
+
+    /// RC-I4 (I4/I12): an entry past the cap is a barrier before any probe, unless its slot is
+    /// already verified. X, in the last range, lies between two small segments of the first range
+    /// with cap < X ≤ 2 × cap, its cache file present. Cold: X is a barrier that splits the pair,
+    /// never mapped. Mapped by a query's header-only open: still a barrier, its slot and token
+    /// unchanged (no checksum). Verified explicitly: its bounds (in the last range) come from the
+    /// slot, and the pair is one run, merged without X. RED: Task 9's grouping maps and checksums X.
+    #[pg_test]
+    fn barrier_control() {
+        interleaved("bx", 0);
+        let tenant = |base: i32, from: i32, rows: i32, bytes: i32| {
+            Spi::run(&format!("INSERT INTO bx SELECT i, {base} + i % 8, bitbm25.test_entropy_text(i, {bytes}) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
+            flush_all("bx_idx");
+        };
+        tenant(0, 10_000, 40, 64);
+        // 64 tenants in eight ranges of eight: tenants 0-7 are the first range, 56-63 the last
+        tenant(56, 20_000, 600, 512);
+        tenant(0, 30_000, 40, 64);
+        let m = manifest_of("bx_idx");
+        let n = m.segments.len();
+        let (a1, x, a2) = (&m.segments[n - 3], &m.segments[n - 2], &m.segments[n - 1]);
+        let placed = ranges_of("bx_idx");
+        assert!(placed[n - 3].is_some() && placed[n - 3] == placed[n - 1] && placed[n - 2].is_some() && placed[n - 2] != placed[n - 3], "the pair in one range, X in another: {placed:?}");
+        let kb = (x.chain.bytes * 3 / 4) / 1024;
+        Spi::run(&format!("ALTER INDEX bx_idx SET (max_merged_segment_size = {kb})")).unwrap();
+        let cap = kb * 1024;
+        assert!(cap < x.chain.bytes && x.chain.bytes <= 2 * cap && a1.chain.bytes + a2.chain.bytes <= cap, "cap {cap}: X {}, the pair {} + {}", x.chain.bytes, a1.chain.bytes, a2.chain.bytes);
+        let rel = open_named("bx_idx");
+        let inc = meta_of("bx_idx").incarnation;
+        let state = || crate::view::slot_state(&rel, inc, x.chain.chain_id);
+        let barrier = |p: &Planned| match p {
+            Planned::Runs { runs, admitted, .. } => {
+                assert!(admitted.as_ref().is_none_or(|(k, _)| !runs[*k].members.contains(&(n - 3)) && !runs[*k].members.contains(&(n - 1))), "the pair is split: {runs:?}");
+                runs.iter().any(|r| r.rejected == Some(Reason::Barrier) && r.members == vec![n - 2])
+            }
+            _ => panic!("{p:?}"),
+        };
+
+        crate::view::forget(&rel);
+        let (p, _) = plan_of("bx_idx", 1 << 40);
+        assert!(barrier(&p), "cold, X is a barrier: {p:?}");
+        assert!(state().is_none(), "X neither mapped nor checksummed");
+        assert!(!REJECTIONS.with(|r| r.borrow().missed(rel.oid(), inc, x.chain.chain_id)), "X is no miss");
+
+        // a query's header-only open maps X unverified
+        crate::view::forget(&rel);
+        Spi::run("SELECT bitbm25.test_search('bx_idx'::regclass, 'x', 1)").unwrap();
+        let mapped = state();
+        assert!(matches!(mapped, Some((false, _))), "{mapped:?}");
+        let (p, _) = plan_of("bx_idx", 1 << 40);
+        assert!(barrier(&p), "mapped but unverified, X is still a barrier: {p:?}");
+        assert_eq!(state(), mapped, "X's slot and token unchanged: no checksum");
+
+        // verified explicitly: its bounds come from the slot
+        let never_stop = || false;
+        let _ = crate::view::open_verified(&rel, inc, x, crate::cache::Build::WaitForBuilder, crate::cache::Scope::File, &never_stop);
+        assert!(matches!(state(), Some((true, _))), "X verified");
+        let (p, _) = plan_of("bx_idx", 1 << 40);
+        let Planned::Runs { runs, admitted: Some((k, _)), .. } = &p else { panic!("the pair merges: {p:?}") };
+        assert_eq!(runs[*k].members, vec![n - 3, n - 1], "the pair, without X");
     }
 
     /// H2 (Codex R2, Sonnet Minor 1): under partition_by, the examination's limit reached during
