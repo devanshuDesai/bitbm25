@@ -10,7 +10,7 @@ could not <operation> <file>
 
 ## Causes
 
-A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath. A cache build also raises it, with SQLSTATE 58030 and the DETAIL `the pages' bytes differ from what was written`, when the index pages don't match their recorded checksum. That is corruption of the index.
+A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath. A cache build also raises it, with SQLSTATE 58030 and a DETAIL that starts `map:` or `verify:`, when the engine's checks find the copy's header, section, layout or padding corrupt. That is possible corruption of the index. A page checksum mismatch in the same build raises [index-corrupted](index-corrupted.md).
 
 ## Diagnose
 
@@ -18,7 +18,7 @@ The DETAIL has the step that failed (`open`, `create`, `write`, `rename`, ...) a
 
 ## Fix
 
-For the DETAIL `the pages' bytes differ from what was written`, follow [Recover from corruption](../../../docs/operations.md#recover-from-corruption). Otherwise free disk space or fix permissions in the data directory, then rerun.
+For a DETAIL that starts `map:` or `verify:`, stop the queries that use the index and follow [Recover from corruption](../../../docs/operations.md#recover-from-corruption). Otherwise read the path in the server log, then free disk space or fix permissions on that filesystem and rerun. Cache files are in the data directory; build scratch files are in the index's tablespace.
 
 ## Example
 

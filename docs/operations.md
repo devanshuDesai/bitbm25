@@ -60,8 +60,9 @@ map after the file is deleted or rebuilt. Damage in the pages can be on the prim
 standby. These signs show corruption:
 
 - A query or `verify` raises `index-corrupted`.
-- A query raises `io-error` with the DETAIL `the pages' bytes differ from what was written`. A
-  cache build found that the index pages don't match their recorded checksum.
+- A query raises `io-error` with a DETAIL that starts `map:` or `verify:`. A cache build copied
+  the pages, and the engine's checks found the copy's header, section, layout or padding
+  corrupt. A page checksum mismatch found during that build raises `index-corrupted`.
 - The server log shows `bitbm25: rebuilding damaged cache file`.
 
 When you see one, do these steps:
@@ -411,11 +412,12 @@ rows, segments, bytes, workers and seconds.
   writer's page claims. The claims of running writers, of the pending list and of writers that died
   all take room. Look for long-running writers, and run `VACUUM` on the table, which frees the
   claims of writers that died.
-- **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** If the DETAIL is `the pages'
-  bytes differ from what was written`, the index pages are damaged. Follow
-  [Recover from corruption](#recover-from-corruption). Otherwise a cache file or a build scratch
-  file couldn't be read or written. Check free space, permissions and whether the file still
-  exists in the data directory.
+- **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** If the DETAIL starts `map:` or
+  `verify:`, treat it as possible corruption: stop the queries that use the index and follow
+  [Recover from corruption](#recover-from-corruption). Otherwise a file couldn't be read or
+  written. Check the path in the server log for free space, permissions and removal on that
+  filesystem. Cache files are in the data directory. A build's scratch files are in the index's
+  tablespace.
 - **SQLSTATE 55000, error id `reindex-required`.** The index uses a format that this version of
   pg_bitbm25 can't read, or an `ALTER INDEX ... SET` changed an option that the build recorded. See
   [Rebuild without downtime](#rebuild-without-downtime) and [docs/versioning.md](versioning.md).
