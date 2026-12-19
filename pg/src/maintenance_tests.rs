@@ -56,6 +56,7 @@ mod tests {
     #[pg_test]
     fn vacuum_operation_lines() {
         pd_table();
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
         pd_batch(1001);
         let (index, table) = (table_oid("pd_idx"), table_oid("pd"));
         let (gen0, segs0) = (meta_of("pd_idx").generation, manifest_of("pd_idx").segments.len());
@@ -99,6 +100,7 @@ mod tests {
     #[pg_test]
     fn vacuum_operation_endings() {
         pd_table();
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
         let dead: HashSet<u64> = HashSet::new();
         let lines = log_lines(PREFIX, || {
             as_vacuum(|| {
@@ -133,6 +135,7 @@ mod tests {
     #[pg_test]
     fn validation_ends_at_its_bulk_delete() {
         pd_table();
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
         pd_batch(1001);
         let lines = log_lines(PREFIX, || {
             bulk_delete("pd_idx", &HashSet::new());
@@ -152,6 +155,7 @@ mod tests {
     #[pg_test]
     fn validation_that_fails_aborts() {
         pd_table();
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
         pd_batch(1001);
         crate::maintenance::begin(&open_named("pd_idx"), crate::maintenance::Callback::BulkDelete);
         assert_ne!(crate::maintenance::current_op(table_oid("pd_idx")), 0);
@@ -166,6 +170,7 @@ mod tests {
     #[pg_test]
     fn two_indexes_keep_separate_operations() {
         pd_table();
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
         Spi::run("CREATE INDEX pd_idx2 ON pd USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)").unwrap();
         pd_batch(1001);
         let dead: HashSet<u64> = HashSet::new();
@@ -195,6 +200,7 @@ mod tests {
     #[pg_test]
     fn current_op_names_the_open_operation() {
         pd_table();
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
         Spi::run("CREATE INDEX pd_idx2 ON pd USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
         let (a, b) = (table_oid("pd_idx"), table_oid("pd_idx2"));
         assert_eq!((crate::maintenance::current_op(a), crate::maintenance::current_op(b)), (0, 0));
@@ -234,6 +240,33 @@ mod tests {
         pd_batch(1151);
         let outside = log_lines("bitbm25 swap:", || crate::test_helpers::flush_all("pd_idx"));
         assert_eq!((field(&outside[0], "who"), field(&outside[0], "op")), ("other", "0"), "{outside:#?}");
+    }
+
+    /// The lines follow `bitbm25.trace_swaps`, as every line of the trace does: off, the callbacks
+    /// begin no operation and log none, and `current_op` is 0.
+    #[pg_test]
+    fn maintenance_lines_follow_trace_swaps() {
+        pd_table();
+        let index = table_oid("pd_idx");
+        let lines = log_lines(PREFIX, || {
+            as_vacuum(|| {
+                bulk_delete("pd_idx", &HashSet::new());
+                cleanup("pd_idx");
+            });
+            crate::maintenance::transaction_ended(true);
+        });
+        assert!(lines.is_empty(), "off: {lines:#?}");
+        assert_eq!(crate::maintenance::current_op(index), 0);
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        let lines = log_lines(PREFIX, || as_vacuum(|| cleanup("pd_idx")));
+        assert_eq!(phases(&lines), ["start", "cleanup-start", "cleanup-end"], "on: {lines:#?}");
+        // an operation begun with the trace off ends quietly if it is switched on meanwhile
+        crate::maintenance::transaction_ended(true);
+        Spi::run("SET bitbm25.trace_swaps = off").unwrap();
+        as_vacuum(|| cleanup("pd_idx"));
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        crate::maintenance::finish(&open_named("pd_idx"), crate::maintenance::Callback::Cleanup, &pg_sys::IndexBulkDeleteResult::default());
+        assert!(log_lines(PREFIX, || crate::maintenance::transaction_ended(true)).is_empty());
     }
 
     /// The refused merge's LOG line names its output's chain id (M2), or says there was none.

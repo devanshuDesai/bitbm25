@@ -11,6 +11,8 @@
 //! never `amvacuumcleanup`) ends where its bulk delete returns: its `end` is logged then and its
 //! entry leaves the map, so the callback can't log it `incomplete` too.
 //!
+//! Logged only with `bitbm25.trace_swaps` on, like every line of the trace.
+//!
 //! The op id is `(procNumber << 32) | lxid` printed as one decimal: the swap lines carry it as
 //! `op=`, and 0 for a swap made outside an operation. The entry's `generation` and `segments` are
 //! the last observed, at each callback, and the terminal lines repeat them.
@@ -118,6 +120,9 @@ pub(crate) fn current_op(index: u32) -> u64 {
 }
 
 fn line(index: u32, o: &Op, phase: &str, returned: Option<&Returned>) {
+    if !crate::measure::TRACE_SWAPS.get() {
+        return;
+    }
     pgrx::log!(
         "bitbm25 maintenance: index={index} table={} op={} kind={} phase={phase} generation={} segments={}{}",
         o.table,
@@ -138,6 +143,9 @@ fn observe(index: &PgRelation) -> (u64, u64) {
 /// `callback` begins on `index`: the operation's `start` if this is its first, then the
 /// callback's own `-start`.
 pub(crate) fn begin(index: &PgRelation, callback: Callback) {
+    if !crate::measure::TRACE_SWAPS.get() {
+        return;
+    }
     register();
     let id = index.oid().to_u32();
     let k = key(id);
@@ -167,6 +175,10 @@ pub(crate) fn begin(index: &PgRelation, callback: Callback) {
 pub(crate) fn finish(index: &PgRelation, callback: Callback, returned: *const pg_sys::IndexBulkDeleteResult) {
     let id = index.oid().to_u32();
     let k = key(id);
+    // no operation began (the trace was off when the callback did): nothing to end
+    if !OPS.with(|o| o.borrow().contains_key(&k)) {
+        return;
+    }
     let (generation, segments) = observe(index);
     // SAFETY: the result the callback just returned (never null).
     let returned = Returned::of(unsafe { &*returned });
