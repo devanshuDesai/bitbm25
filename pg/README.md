@@ -65,6 +65,10 @@ the repository root (the commands stop at the first error):
 )
 ```
 
+`cargo pgrx init` rewrites the installation registered for that Postgres version in
+`$PGRX_HOME/config.toml`. Run the extension's tests with a separate `PGRX_HOME`
+([CONTRIBUTING.md](../CONTRIBUTING.md)), or `check.sh` refuses to start.
+
 That builds none of the large-data tokenizers. `sh packaging/build.sh 18 /path/to/pg_config`, from
 the repository root, builds the release set.
 

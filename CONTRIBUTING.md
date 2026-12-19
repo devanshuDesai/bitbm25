@@ -69,14 +69,20 @@ That build has none of the large-data tokenizers. To build the release set, run
 The extension's tests need Postgres 17 and 18 built by pgrx with injection points and TAP support,
 and three of Postgres's test modules installed beside them:
 
+Give these installations their own `PGRX_HOME`, apart from the one you use to install the extension
+into other Postgres installations, because `cargo pgrx init` rewrites the installation that
+`$PGRX_HOME/config.toml` registers for a version. Export it in every shell that runs a command
+below, and stop if `cargo pgrx info pg-config 17` or `18` names anything outside it.
+
 ```sh
+export PGRX_HOME="$HOME/.pgrx-bitbm25-tests"
 cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg17 download --pg18 download \
 	--configure-flag=--enable-injection-points \
 	--configure-flag=--enable-tap-tests
 ```
 
-pgrx keeps each source tree under `$PGRX_HOME`, which is `~/.pgrx` by default, and installs it with
+pgrx keeps each source tree under `$PGRX_HOME`, which is `~/.pgrx` when unset, and installs it with
 `make install-world-bin`, which leaves out the test modules. Install them from each tree.
 `cargo pgrx info path 18` prints the install directory, `pgrx-install`, inside that tree. pgrx
 gives `PGRX_PG_CONFIG_PATH` precedence over those trees, so the block unsets it. It stops at the
@@ -101,7 +107,9 @@ first error:
 Run the tests only on the disposable pgrx installations set up above. `check.sh` refuses to start
 while `PGRX_PG_CONFIG_PATH` is set, which would send pgrx to another Postgres, or `PGRX_TEST_SKIP`
 is nonempty, which makes pgrx skip its in-backend tests. It names the variable and says to unset
-it. It also clears libpq's environment variables and runs the isolation specs on the server that
+it. It also asks `cargo pgrx info pg-config pg18` which `pg_config` pgrx will use, and refuses
+unless that is the installation it validated, which happens when `cargo pgrx init` registered
+another one in `$PGRX_HOME/config.toml`. Then give the test installations their own `PGRX_HOME`. It also clears libpq's environment variables and runs the isolation specs on the server that
 pgrx starts. The TAP tests
 make their own clusters, and the Lead tests among them also connect to the Lead server that
 `LEAD_PORT` names. The commands below that run TAP tests clear `LEAD_PORT`, or set it to the port
@@ -116,10 +124,11 @@ of a Lead container that you started.
 ```
 
 It takes `RUSTUP_HOME`, `CARGO_HOME`, `PGRX_HOME` and `PERL5LIB` from the environment, and
-`PGRX_HOME` defaults to `~/.pgrx`. It stops at the first failure:
+`PGRX_HOME` is `~/.pgrx` when unset. It stops at the first failure:
 
 1. It finds the `pg_config` of pgrx's Postgres 18 under `$PGRX_HOME`, and fails if that Postgres
-   was built without `--enable-injection-points` or `--enable-tap-tests`.
+   was built without `--enable-injection-points` or `--enable-tap-tests`, or if pgrx would use a
+   different `pg_config`.
 2. `cargo pgrx test pg18` runs the in-backend tests in `pg/src/*_tests.rs`.
 3. `cargo pgrx install` installs a test build with injection points into that Postgres. Never
    package this build.
