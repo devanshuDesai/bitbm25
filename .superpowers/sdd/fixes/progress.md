@@ -468,3 +468,131 @@ The largest change is +0.034% against 36812b9 and +0.077% against 98eb1cb.
 - CHECK17 (BITBM25_PREV_INSTALL unset): pgrx 902/902, isolation 9/9, TAP Files=37 Tests=1173 PASS, rc=0 (logs/final-fr2-check17.log). In both versions the Lead comparison tests skip without LEAD_PORT, as before.
 - Warnings: every count equals the baseline (logs/final-fr2-warnings.log): engine 0 in all six; pg 11, 10, 11, 21, 11, 11, 11, and 11 with --tests (each check's output in logs/warnings-fr2/).
 - The commit after e95fd0c (this ledger's) changes only this directory, which no check reads; see the rulings.
+
+## Fix round 3
+
+Brief: fr3-brief.md (Codex re-check /Volumes/ExternalData/esd-logs/fixes-recheck2.md: Important 1, Minors 2 to 4, and its performance finding), from 499142a. Logs in logs/, named `fr3-*`. Commits, in order: 1ff4d3e (RED, Important 1), bddb33f (Minor 4), 307f10e (Important 1), d85f110 (performance: the stop), e77c67d (Minor 2), 4bad9a6 (performance: the mark terms' charges), 73cf32f (the size the docs give), b369bd9 (Minor 3), daebcec (Minor 2's cost), and this ledger's.
+
+### Fixed
+
+- Fixed: Important 1, documents the base served are served again under the default limit. Test `highlight_serves_documents_of_a_few_megabytes` (pg) runs highlight, highlight_ansi, highlight_info, snippet and a bound highlight on a 3,500,224-byte English document at the default 1GB, and the same five at 64MB, where each must be refused with 53400 naming the setting. RED at 1ff4d3e (e95fd0c's behavior): fr3-i1-red.log, all five calls `ERROR 53400 ... (1048576 kB)`. Fix 307f10e: the worst-case bound stays the fast path. A value whose bound passes the budget is held to the budget as it is read instead: its most is the largest token count whose bound fits, over the proven distinct terms' bytes and the analyzer's worst-case buffers. Placement refuses the token past it as over the budget, so the heap never passes the budget. After placement the rest is held to the bound of the tokens placed, and the budget left past that goes to the marks. GREEN: fr3-i1-green-pg18.log (functions_tests, 139 passed), fr3-i1-green-engine.log (memory, release, 9 passed), fr3-i1-green-memory-debug.log, fr3-i1-green-lib.log, fr3-i1-green-merge-memory.log. `highlight_heap_within_its_bound` now runs every case at budgets of bound - 1 and bound / 8. Admitted: peak <= heap <= budget, with marks and tokens equal to the call without a limit. Refused: QuotaExceeded with nothing held and peak <= budget. A budget of 1 byte refuses with peak 0. The largest document the default admits (fr3-i1-maxdoc.log, Postgres's output costs): 11.1 MB of English in a snippet, 15.1 MB in a highlight. 73cf32f puts those sizes in the error page.
+- Fixed: the performance finding, in two commits.
+  - d85f110, the stop. A refusal during placement can come from the budget only where the budget set the most (`Most::held`). Placement checks for a stop only there. Where the most was proved, it runs `place_each::<false>`: the first refusal still lets go of what was placed and is the error returned, and every later token is refused at once with nothing stored, its refusal (`Refused`) built without allocating. `highlight_refusal_stops_the_analysis` is pinned to a value held to its budget (bound - 1). `highlight_refusal_keeps_the_first_error` runs both regimes: proved, the analysis runs on past the refusal to a position overflow and still returns the refusal; held, it stops. RED (analysis A/B at 307f10e against 98eb1cb, ab-fr3-i2-red-98eb1cb-*.log): dense highlight `a OR q` +0.901%, one marking nothing (`zz`) +0.759%. GREEN (d85f110, ab-fr3-i2-green-98eb1cb-*.log): +0.179% and +0.001%.
+  - 4bad9a6, the mark terms' charges. The rest of the dense highlight's +0.18% was finding 2's two charges for each term copied into a mark (its string, then its bytes, each a saturating sum checked against the budget): a variant without them measured -0.221% (ab-fr3-i2-v1-nofinishcharges-*.log, measurement only, never committed). Each copy is a held token's term, once a mark, so when every held token at the row's longest term's charge fits what the budget leaves, no copy can pass it. The copies are then charged once, after, at their exact total (`terms_charge`, the sum of each term's charge, saturating alike). Otherwise each is charged before it is copied, as before. The variant measured -0.149% (ab-fr3-i2-v3-onecharge-*.log). Test `mark_terms_charged_exactly`: a budget of exactly the heap counted without a limit admits the snippet with that heap, and a byte less refuses it (fr3-perf-v3-test.log). It fails with the one charge at the bound (fr3-perf-v3-mut-over.log) and with the strings left out (fr3-perf-v3-mut-under.log). GREEN: fr3-perf-v3-lib.log, fr3-perf-v3-merge-memory.log, fr3-perf-v3-memory.log, fr3-perf-v3-pg18.log (highlight tests, 24 passed).
+- Fixed: Minor 2, e77c67d. A one-element value under 1 KiB has a remembered bound for its byte length, so it misses once a length. Other values share the 64 slots. Evidence (fr3-m2-misses.log, fr3-tools/titles-main.rs, with a miss counter added for that run only): a bound snippet of 1,600 titles of 9 to 205 bytes (178 lengths) missed 12,160 times in 20 passes (608 a pass, 38%) at d85f110's slots, and 0 with the table (178 in the warm-up, one a length). The 8-word titles missed 0 in both. Exactness is `field_highlighter_remembers_exact_bounds` (fr3-m2-green-lib.log). daebcec builds the table only when a short value first displaces another's. e77c67d built it with every FieldHighlighter, and Postgres case 16 (50 correlated subqueries, each re-preparing its call site for one short value) went from below 98eb1cb in round 2 to +0.101% (the first pass on b369bd9, ab-fr3-firstpass-b369bd9-highlight-98eb1cb-*.log). Built lazily, case 16 is 0.756% faster (ab-fr3-attr-w12-vs-head-*.log: a variant that also left out a held value's stop, which case 16 never reaches). The varied titles still miss once a length: 18 misses before the table, 178 in it, then none in 20 passes (fr3-m2b-misses.log; tests fr3-m2b-lib.log).
+- Fixed: Minor 3, b369bd9. Cases 1 to 6 of fr3-ab-highlight-cases.txt return `md5(string_agg(h, E'\n' ORDER BY id))` beside each sum. RED: round 2's case 1 and case 2 (ANSI at width 80 and 0) gave one result, `b2:afff6cfa...`, on both sides (ab-fr2-highlight-98eb1cb-2-20261219-011443-buEt4y.log lines 5 to 7). GREEN: on the head, case 1 returns `b2:b5353390...` and case 2 `b2:4c792262...` on both sides (ab-fr3-highlight-98eb1cb-1-20261219-102114-shDtWW.log).
+- Fixed: Minor 4, bddb33f. The fake cargo's FAKE_ROUND_COUNTER gives each side a stand-in result keyed on round parity, equal on both sides, and results.sh requires the run to fail with `results DIFFER (round 2: a and its round 1; round 2: b and its round 1)`. GREEN: fr3-m4-green.log (PASS). RED: fr3-m4-red.log, with analysis_ab/ab.sh's line 226 (the check against a side's own first round) deleted, results.sh fails on that case alone.
+
+### Rulings
+
+- fixes-fr3: Correction of round 2's ruling on the limit's default: it cited `to_tsvector`'s limit as a precedent for refusing documents by size. That limit (1 MB of tsvector) counts the distinct lexemes' bytes and positions (`make_tsvector` checks their total), not the document's bytes, so a large document of few distinct words passes it. It was no precedent. The default stays 1GB (Postgres's largest single allocation). Since 307f10e it limits what a call holds. It no longer limits the worst case of the document's bytes.
+- fixes-fr3: Ruling the owner must accept: Important 1 is fixed by a different design from the brief's. The brief proposed counting a value past the worst-case bound with an allocation-free pass, then recomputing the bound from the count. That runs the analysis, most of a highlight's cost, twice on every such value, where the base runs it once. 307f10e holds the value to the budget in one pass instead. Both of the brief's conditions hold. Every value whose real size passes the limit is still refused: its tokens past the most are refused as they come, and its marks are charged against what is left. A value admitted before (worst-case bound within the budget) takes the same path as before, with no stop and nothing more. Against the counting design, the held most is computed with the proven worst case of distinct terms' bytes and analyzer buffers, not the counted ones, so it admits a little less. On English at the default the snippet's limit is the same (11.1 MB, where its marks' charges bind first). The highlight's is 15.1 MB, where the count would reach about 17 MB (1 GiB at the 63 bytes a byte it counted, fr3-i1-maxdoc.log).
+- fixes-fr3: A value held to its budget keeps the per-token stop, as the brief's item 2 says: there a refusal is the budget's, and the analysis must not run on past it. Such a value's placement pays about 8 instructions a token, the stop's cost in round 2. Only values whose worst-case bound passes the budget take this path, and the base refused none of them because it had no budget. The 3.3 MB A/B document takes it (cases 30 and 31).
+- fixes-fr3: The DETAIL of a refusal past the worst-case bound still gives that bound, and now says the call was held to the limit as it read the document and its tokens or marks needed more. The bound is no longer the point where a call is refused, and the DETAIL says so.
+- fixes-fr3: Minor 2's table is 1,024 remembered bounds of 112 bytes, 112 KiB a call site, held for the query. It is built only once two short values collide in the shared slots, so a call site that sees one value, or values that don't collide, never builds it.
+- fixes-fr3: `highlight_heap_within_its_bound` requires a refused call to hold nothing more than before it (live <= 0), no longer exactly 0. The analyzer lends each thread a few buffers, and a refusal can hand them back smaller than they were lent, so live comes out a few bytes under 0 (-11 and -10 in the first run). That is memory handed back, not held.
+- fixes-fr3: engine_ab was not run: this round changes no build, merge or scoring code (`git diff 499142a` outside the workspace: src/heap_bound.rs, src/highlight.rs, their tests, pg's highlight functions, docs and the A/B harness test).
+- fixes-fr3: Reading the 0.1% bar. Two engine builds whose code differs only outside a case's path measure that case up to 0.12% apart: the dense highlight that marks nothing (`zz`) runs no mark code, yet the no-charge variant measured it -0.119% and the one-charge variant -0.101% against 98eb1cb, where d85f110 measured +0.001%. That is code placement and inlining between builds, deterministic for a build. The A/B tables below compare whole builds, so a case within about 0.1% of the bar is read with this in mind.
+- fixes-fr3: Ruling the owner must accept: Postgres case 31, a snippet of the 3.3 MB English document, is +0.418% against 98eb1cb. That is the stop of a value held to its budget. The document's worst-case snippet bound (1,711,368,894 bytes, fr3-i1-maxdoc.log) passes the default limit (1 GiB), so it is held and its placement checks for a stop each token. A variant without that stop measured case 31 -0.454% and case 30 -0.423% against the head (ab-fr3-attr-w12-vs-head-*.log, measurement only). Over its 610,772 tokens that is 17.7 instructions a token in the snippet and 15.9 in the highlight. Without the stop case 31 would be about 0.04% under 98eb1cb. The brief's item 2 keeps the stop where the bound comes from the budget, and round 2's finding 2 requires a refused analysis to stop. Dropping it would let a refused document of any size run its analysis to the end. Its memory stays bounded either way, and the CPU spent is what 98eb1cb spends serving that document. The case shows the cost on English text, about twice the 8 instructions a token round 2 measured on one-letter tokens. Round 2 refused this document outright and 98eb1cb served it with no bound. The highlight of the same document (case 30) is -3.4%, since round 2's savings outweigh the stop there. The choice can be undone: removing the stop for held values is the variant's one-line change to `place`.
+- fixes-fr3: Postgres case 17 is +1.078% against 98eb1cb in the table (-1.637% in the first pass on b369bd9). It is an EXPLAIN that plans four bound calls and runs none, 8.3M to 8.7M instructions. Both sides' counts fall in two clusters, about 8.31-8.45M and 8.6-8.73M, in either order of the rounds. This round changed no planner code. It is noise, as round 2 ruled for the same case.
+
+### A/Bs (head daebcec; both sides built fresh by the round's harnesses, alternating order, 6 rounds; instructions, median [min-max])
+
+Each table shows the head's change against each base, its percentages recomputed from the medians (fr3-tools/abtable.py), and the medians of its first column. Every run's results are equal in every round, between the sides and against each side's first round. engine_ab was not run (see the rulings). Drivers: fr3-tools/ab-pg.sh, ab-mixed.sh, ab-ana.sh (run-all order: Postgres highlight against 98eb1cb, then 36812b9; mixed against 98eb1cb; analysis against 98eb1cb, then 36812b9). A first pass on b369bd9 is kept as ab-fr3-firstpass-b369bd9-highlight-98eb1cb-*.log. It found case 16 (+0.101%, fixed by daebcec) and case 31.
+
+#### Highlight generation in Postgres (bench/pg_ab/ab.sh, release packages; setup fr3-ab-highlight-setup.sql, cases fr3-ab-highlight-cases.txt)
+
+logs: ab-fr3-highlight-98eb1cb-1-20261219-102114-shDtWW.log (head daebcec), ab-fr3-highlight-36812b9-1-20261219-102807-NdEN6m.log (head daebcec)
+
+| Case | 98eb1cb run 1 | 36812b9 run 1 | base, head (first column) |
+|---|---|---|---|
+| case 1 | -1.844% | -2.483% | 2078.72M [2078.55-2079.34], 2040.39M [2039.99-2041.19] |
+| case 2 | -1.377% | -2.102% | 1851.75M [1851.38-1853.02], 1826.26M [1825.99-1827.07] |
+| case 3 | -1.892% | -1.879% | 1865.09M [1864.70-1865.75], 1829.80M [1829.61-1830.25] |
+| case 4 | -12.097% | -26.036% | 1230.80M [1230.41-1231.78], 1081.91M [1081.74-1083.04] |
+| case 5 | -4.174% | -6.740% | 28.99M [28.96-29.27], 27.78M [27.76-28.03] |
+| case 6 | -0.593% | -1.328% | 1792.12M [1791.95-1793.28], 1781.50M [1781.38-1781.67] |
+| case 7 | -2.830% | -4.851% | 304.55M [304.38-305.23], 295.93M [295.86-296.03] |
+| case 8 | -3.183% | -3.450% | 474.36M [474.23-475.03], 459.26M [459.16-459.72] |
+| case 9 | -2.061% | -4.254% | 8656.45M [8655.82-8658.39], 8478.04M [8477.11-8479.98] |
+| case 10 | -1.931% | -3.401% | 432.45M [432.42-432.68], 424.10M [424.05-424.24] |
+| case 11 | -0.218% | -4.923% | 7324.74M [7324.49-7325.17], 7308.79M [7308.36-7309.31] |
+| case 12 | -0.228% | -6.463% | 7141.04M [7140.82-7145.20], 7124.74M [7124.39-7127.10] |
+| case 13 | -0.218% | -4.139% | 7597.97M [7597.68-7600.34], 7581.44M [7581.03-7584.47] |
+| case 14 | -1.746% | -3.997% | 6681.61M [6681.42-6682.26], 6564.95M [6564.80-6565.30] |
+| case 15 | -1.957% | -3.971% | 716.97M [716.88-717.27], 702.94M [702.79-703.63] |
+| case 16 | -0.645% | -2.762% | 83.78M [83.67-83.92], 83.24M [83.10-83.43] |
+| case 17 | +1.078% | -1.651% | 8.35M [8.31-8.66], 8.44M [8.36-8.73] |
+| case 18 | -11.424% | -38.927% | 3514.58M [3513.63-3515.25], 3113.06M [3112.71-3113.72] |
+| case 19 | -2.550% | -34.711% | 3416.38M [3415.72-3416.91], 3329.25M [3328.59-3330.45] |
+| case 20 | -0.325% | -2.285% | 1698.94M [1698.88-1700.27], 1693.41M [1693.25-1694.52] |
+| case 21 | -1.399% | -3.247% | 1064.10M [1064.05-1064.69], 1049.21M [1049.06-1049.46] |
+| case 22 | -0.062% | -0.035% | 1563.13M [1560.91-1576.28], 1562.16M [1560.45-1575.99] |
+| case 23 | +0.054% | +0.015% | 3832.31M [3828.91-3857.73], 3834.37M [3828.74-3857.04] |
+| case 24 | -0.073% | -0.090% | 3933.16M [3925.01-3940.41], 3930.28M [3926.00-3940.18] |
+| case 25 | +0.042% | -0.033% | 7749.59M [7738.05-7764.52], 7752.81M [7739.61-7764.92] |
+| case 26 | -0.178% | -34.947% | 3051.31M [3051.24-3052.54], 3045.89M [3045.14-3047.86] |
+| case 27 | -0.201% | -34.934% | 3051.11M [3049.88-3052.81], 3044.97M [3044.38-3046.31] |
+| case 28 | +0.071% | -2.317% | 462.67M [462.65-463.38], 463.00M [462.97-463.39] |
+| case 29 | -2.862% | -4.256% | 432.92M [432.69-433.44], 420.53M [420.39-420.79] |
+| case 30 | -3.426% | -33.341% | 2380.68M [2374.44-2382.53], 2299.12M [2292.16-2303.51] |
+| case 31 | +0.418% | -30.928% | 2369.10M [2365.73-2375.93], 2379.00M [2373.11-2382.50] |
+
+largest change against 98eb1cb: +1.078% (case 17, 98eb1cb run 1)
+
+Against 36812b9 the largest change is +0.015% (case 23). Against 98eb1cb two cases are above +0.1%: case 31 at +0.418%, the stop of a held value, and case 17 at +1.078%, an EXPLAIN that runs no highlight. Both are in the rulings. What the round's cases measure:
+- Cases 1 to 6 now digest their output (Minor 3). The digest changes their queries, so their counts are not comparable to round 2's.
+- Case 16 (50 re-prepared call sites) is -0.646%. It was +0.101% in the first pass, before daebcec, and -0.275% and -0.597% in round 2.
+- Cases 26 and 27, the long few-mark snippet (20 documents of 50,000 one-letter tokens, a mark in 1,000; not bound and bound), are -0.178% and -0.201%. Their placement runs without the stop (d85f110) and their mark terms are charged once (4bad9a6).
+- Cases 28 and 29, short titles of 2 to 41 words, are +0.071% (bound snippet) and -2.861% (bound highlight). The snippet measures within the bar. The varied titles miss once a length (Minor 2), and the rest of the snippet's path is round 2's.
+- Cases 30 and 31, the 3.3 MB English document (highlight and snippet), are each held to the default limit, since their worst-case bounds (1.22 GB and 1.71 GB) pass it. e95fd0c refused both. The highlight is -3.426% and the snippet +0.418%.
+
+#### Mixed workloads in Postgres (setup fr3-ab-mixed-setup.sql, cases fr3-ab-mixed-cases.txt; against 98eb1cb only, as in round 2: 36812b9 crashes on keyword keys)
+
+logs: ab-fr3-mixed-98eb1cb-1-20261219-105109-kgCunD.log (head daebcec)
+
+| Case | 98eb1cb run 1 | base, head (first column) |
+|---|---|---|
+| case 1 | -5.113% | 258.38M [258.19-259.15], 245.17M [245.06-245.73] |
+| case 2 | -0.252% | 285.41M [285.33-285.74], 284.69M [284.50-285.16] |
+| case 3 | -3.050% | 774.65M [774.37-775.18], 751.02M [750.59-751.29] |
+| case 4 | -35.127% | 7.06M [6.72-7.15], 4.58M [4.37-4.79] |
+| case 5 | -3.164% | 96.41M [96.29-96.89], 93.36M [93.13-93.72] |
+| case 6 | -0.294% | 489.16M [488.83-490.82], 487.72M [487.63-488.41] |
+| case 7 | -2.973% | 455.77M [455.56-456.18], 442.22M [441.84-442.63] |
+
+largest change against 98eb1cb: -0.252% (case 2, 98eb1cb run 1)
+
+Cases 6 and 7 are the varied-length titles in jsonb (Minor 2's A/B case): the bound snippet -0.294%, the bound highlight -2.973%.
+
+#### Analysis and engine highlight (bench/analysis_ab/ab.sh; the default cases and a dense highlight that marks nothing)
+
+logs: ab-fr3-analysis-98eb1cb-1-20261219-105918-RuTd90.log (head daebcec), ab-fr3-analysis-36812b9-1-20261219-112742-rOmNL1.log (head daebcec)
+
+| Case | 98eb1cb run 1 | 36812b9 run 1 | base, head (first column) |
+|---|---|---|---|
+| analyze:standard_stem=english:en | +0.004% | -0.004% | 2.6081G [2.6075-2.6129], 2.6082G [2.6076-2.6103] |
+| analyze:standard_stem=greek:el | +0.098% | +0.001% | 8.7580G [8.7552-8.7724], 8.7666G [8.7599-8.7822] |
+| analyze:standard:en | -0.052% | +0.000% | 0.3833G [0.3831-0.3838], 0.3831G [0.3831-0.3834] |
+| highlight:standard_stem=english:tion_OR_"the_house":en | -0.110% | -6.349% | 3.8924G [3.8890-3.8968], 3.8881G [3.8860-3.8935] |
+| analyze:standard:dense | +0.000% | +0.000% | 1.6070G [1.6069-1.6094], 1.6070G [1.6069-1.6087] |
+| highlight:standard:a_OR_q:dense | -0.130% | -34.552% | 3.4527G [3.4499-3.4639], 3.4482G [3.4452-3.4610] |
+| analyze:standard_stem=english:distinct | -0.046% | +0.000% | 2.1806G [2.1786-2.1905], 2.1796G [2.1785-2.1809] |
+| highlight:standard_stem=english:@many:distinct | -0.234% | -3.989% | 5.7228G [5.7208-5.7299], 5.7094G [5.7079-5.7278] |
+| analyze:ngram_ngram=2,4:en | +0.007% | +0.000% | 2.7562G [2.7561-2.7563], 2.7564G [2.7561-2.7607] |
+| analyze:edge_ngram_ngram=1,5:en | +0.011% | +0.011% | 0.9036G [0.9034-0.9040], 0.9037G [0.9034-0.9039] |
+| highlight:ngram_ngram=3,3:house:en | -1.363% | -16.986% | 11.0922G [11.0852-11.1133], 10.9410G [10.9387-10.9525] |
+| highlight:ngram_ngram=1,2:a_b:dense | -4.527% | -46.038% | 9.4484G [9.4392-9.4642], 9.0207G [9.0176-9.0287] |
+| highlight:standard:zz:dense | -0.101% | -40.665% | 2.8649G [2.8644-2.8670], 2.8620G [2.8608-2.8664] |
+
+largest change against 98eb1cb: +0.098% (analyze:standard_stem=greek:el, 98eb1cb run 1)
+
+Against 36812b9 the largest change is +0.011%. Against 98eb1cb every case is within the bar. The largest, Greek stemming at +0.098%, runs no code this round changed (`git diff 499142a` touches nothing under src/analysis, src/analyzer.rs or src/analyzed.rs). Its rounds spread 0.2% on each side (base 8.7552G to 8.7724G, head 8.7599G to 8.7822G), where round 2's spread under 0.01%. This run shared the machine with CHECK18. The dense highlight is -0.130% (+0.858% at e95fd0c) and the one marking nothing -0.101%. Both moved in d85f110 and 4bad9a6 (see Fixed).
+
+### Final checks, on the committed head daebcec with no tracked change (logs/fr3-close-head.txt); the newest tracked source file is 04:28:51, every log below is later
+
+- Engine `cargo test`: 541 passed, 0 failed, 1 ignored, rc=0 (logs/fr3-close-engine-test.log): round 2's 540 and `mark_terms_charged_exactly`. `cargo test --test merge_memory --features oracle,fail_reservation,negative_control -- --test-threads=1`: 46 passed, rc=0 (logs/fr3-close-merge-memory.log).
+- CHECK18 (BITBM25_PREV_INSTALL as round 2): pgrx 905/905, isolation 9/9, TAP Files=37 Tests=1173 PASS, rc=0 (logs/fr3-close-check18.log). pgrx has round 2's 904 tests and `highlight_serves_documents_of_a_few_megabytes`.
+- CHECK17 (BITBM25_PREV_INSTALL unset): pgrx 903/903, isolation 9/9, TAP Files=37 Tests=1173 PASS, rc=0 (logs/fr3-close-check17.log).
+- Warnings: every count equals the baseline (logs/fr3-close-warnings.log): engine 0 in all six; pg 11, 10, 11, 21, 11, 11, 11, and 11 with --tests (each check's output in logs/warnings-fr3/).
+- The checks ran in two parts (fr3-tools/checks.sh, PART=engine then PART=pg), both on daebcec with no tracked change. The commit after daebcec (this ledger's) changes only this directory, which no check reads.

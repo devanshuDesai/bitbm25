@@ -1,0 +1,31 @@
+# analysis A/B fr3-i2-red-98eb1cb: base=98eb1cb vs head=307f10e, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fixes (bench/analysis_ab/ab.sh), rustc 1.100.0 (0ef1bc386 2026-11-09)
+# base=98eb1cb:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fr3-bench/ab-analysis/run-20261219-032556-EE3rHl/base/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr3-bench/ab-analysis/run-20261219-032556-EE3rHl/base); Finished `release` profile [optimized] target(s) in 46.36s; binary Dec 19 03:26:45 2026; 32 registry packages, each as its Cargo.lock pins: aho-corasick 1.1.5, cfg-if 1.0.5, crc32fast 1.5.5, itoa 1.0.19, lazy_static 1.5.1, libc 0.2.191, memchr 2.8.3, memmap2 0.9.12, precis-core 0.1.11, precis-profiles 0.1.13, precis-tools 0.1.10, proc-macro2 1.0.107, quote 1.0.47, regex 1.13.2, regex-automata 0.4.19, regex-lite 0.1.9, regex-syntax 0.8.12, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, stop-words 0.10.1, syn 3.0.10, tantivy-stemmers 0.4.0, tantivy-tokenizer-api 0.3.0, tinyvec 1.13.3, ucd-parse 0.1.14, unicode-ident 1.0.27, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, zmij 1.0.23
+# head=307f10e:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fr3-bench/ab-analysis/run-20261219-032556-EE3rHl/head/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr3-bench/ab-analysis/run-20261219-032556-EE3rHl/head); Finished `release` profile [optimized] target(s) in 41.64s; binary Dec 19 03:28:17 2026; 32 registry packages, each as its Cargo.lock pins: aho-corasick 1.1.5, cfg-if 1.0.5, crc32fast 1.5.5, itoa 1.0.19, lazy_static 1.5.1, libc 0.2.191, memchr 2.8.3, memmap2 0.9.12, precis-core 0.1.11, precis-profiles 0.1.13, precis-tools 0.1.10, proc-macro2 1.0.107, quote 1.0.47, regex 1.13.2, regex-automata 0.4.19, regex-lite 0.1.9, regex-syntax 0.8.12, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, stop-words 0.10.1, syn 3.0.10, tantivy-stemmers 0.4.0, tantivy-tokenizer-api 0.3.0, tinyvec 1.13.3, ucd-parse 0.1.14, unicode-ident 1.0.27, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, zmij 1.0.23
+# load at start:  3:28  up 11:59, 1 user, load averages: 9.25 5.72 4.85
+round=1 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1314 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3450727344
+round=1 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1292 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3482432986
+round=1 variant=base case=highlight:standard:zz:dense seconds=0.1059 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2863516491
+round=1 variant=head case=highlight:standard:zz:dense seconds=0.1047 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2885665599
+round=2 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1293 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3481968109
+round=2 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1290 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3450225290
+round=2 variant=head case=highlight:standard:zz:dense seconds=0.1055 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2886556352
+round=2 variant=base case=highlight:standard:zz:dense seconds=0.1054 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864819703
+round=3 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1300 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3450250017
+round=3 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1290 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3481639122
+round=3 variant=base case=highlight:standard:zz:dense seconds=0.1064 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2865087889
+round=3 variant=head case=highlight:standard:zz:dense seconds=0.1076 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2888639997
+round=4 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1716 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3488041248
+round=4 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1641 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3453246450
+round=4 variant=head case=highlight:standard:zz:dense seconds=0.1250 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2887876158
+round=4 variant=base case=highlight:standard:zz:dense seconds=0.1040 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864511599
+round=5 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1303 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3451368185
+round=5 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1302 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3481771319
+round=5 variant=base case=highlight:standard:zz:dense seconds=0.1205 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2874484908
+round=5 variant=head case=highlight:standard:zz:dense seconds=0.1845 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2886558694
+round=6 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1314 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3482296054
+round=6 variant=base case=highlight:standard:a_OR_q:dense seconds=0.2261 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3456613701
+round=6 variant=head case=highlight:standard:zz:dense seconds=0.1056 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2886087834
+round=6 variant=base case=highlight:standard:zz:dense seconds=0.1058 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864779672
+# load at end:  3:28  up 11:59, 1 user, load averages: 8.13 5.59 4.81
+# median highlight:standard:a_OR_q:dense head vs base: instructions 3.4510G [3.4502-3.4566] vs 3.4821G [3.4816-3.4880] (+0.901%); results equal
+# median highlight:standard:zz:dense head vs base: instructions 2.8648G [2.8635-2.8745] vs 2.8866G [2.8857-2.8886] (+0.759%); results equal

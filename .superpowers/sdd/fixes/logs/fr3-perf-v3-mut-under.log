@@ -1,0 +1,45 @@
+# 2026-12-19 03:53:27 HEAD e77c67d, tracked changes: 2
+# cargo test --lib mark_terms_charged_exactly
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+warning: variable `copied` is assigned to, but never used
+    --> src/highlight.rs:1280:14
+     |
+1280 |         let (mut copied, mut copied_bytes) = (0, 0);
+     |              ^^^^^^^^^^
+     |
+     = note: consider using `_copied` instead
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `copied` is never read
+    --> src/highlight.rs:1307:17
+     |
+1307 |                 copied += toks.len();
+     |                 ^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: `bitbm25` (lib) generated 2 warnings
+warning: `bitbm25` (lib test) generated 2 warnings (2 duplicates)
+    Finished `test` profile [optimized + debuginfo] target(s) in 35.98s
+     Running unittests src/lib.rs (target/debug/build/bitbm25/9616a23d0ac5d002/out/bitbm25-9616a23d0ac5d002)
+
+running 1 test
+test highlight::tests::mark_terms_charged_exactly ... FAILED
+
+failures:
+
+---- highlight::tests::mark_terms_charged_exactly stdout ----
+
+thread 'highlight::tests::mark_terms_charged_exactly' (3205725) panicked at src/highlight.rs:1689:38:
+called `Result::unwrap()` on an `Err` value: Kind(QuotaExceeded)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    highlight::tests::mark_terms_charged_exactly
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 216 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+rc=101

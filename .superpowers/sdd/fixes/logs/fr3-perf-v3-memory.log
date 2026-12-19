@@ -1,0 +1,20 @@
+# 2026-12-19 03:58:07 HEAD e77c67d, tracked changes: 2
+# cargo test --release --test memory -- --test-threads=1
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `release` profile [optimized + debuginfo] target(s) in 49.32s
+     Running tests/memory.rs (target/release/build/bitbm25/3460eb88aa419544/out/memory-3460eb88aa419544)
+
+running 9 tests
+test builder_memory_bytes_counts_columns ... ok
+test builder_memory_bytes_tracks_heap ... ok
+test clone_is_cheap ... ok
+test fuzzy_rows_within_their_cap ... ok
+test highlight_bound_of_far_fuzzy_terms ... ok
+test highlight_heap_per_document_byte ... ok
+test highlight_heap_within_its_bound ... ok
+test merge_heap_within_budget ... ok
+test tinql_leaf_parse_allocates_a_few_times_a_word ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.22s
+
+rc=0

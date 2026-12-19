@@ -1,0 +1,5 @@
+# results.sh at 1ff4d3e with analysis_ab/ab.sh line 226 (the check against a side's first round) deleted, harness:  M bench/ab_tests/fake/cargo  M bench/ab_tests/results.sh  M bench/analysis_ab/ab.sh 
+FAIL results: a run whose results change between rounds, equal on both sides, succeeded
+FAIL results: a run whose results change between rounds, equal on both sides, is not reported different against each side's first round
+(work kept in /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T//ab-test-results.AVXCnz)
+rc=1
