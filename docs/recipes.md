@@ -138,10 +138,10 @@ ORDER BY score DESC, id
 LIMIT 10;
 ```
 
-A finished word matches through `name`, whatever its length. Searching every word on `prefix`
-instead misses rows. `international` has 13 characters, and no indexed prefix is longer than 10.
-When the input holds only an unfinished word, leave out the condition on `name`. Run the query
-again as each character arrives.
+A finished word longer than 10 characters still matches through `name`. Searching every word on
+`prefix` instead misses rows. `international` has 13 characters, and no indexed prefix is longer
+than 10. When the input holds only an unfinished word, leave out the condition on `name`. Run the
+query again as each character arrives.
 
 The text after `==>` is TINQL. Characters such as `"`, `*`, `-` and `(` have meanings there, and a
 word such as `wi-fi` splits into two terms, which TINQL reads as a phrase. On the `prefix` field,
@@ -149,11 +149,12 @@ which has no positions, a phrase fails with `phrase-needs-positions`. So split t
 into runs of letters and digits in the application, as `edge_ngram` does, and pass each word through
 `bitbm25.maybe_quote`, which quotes a word that TINQL would read as syntax, such as `AND`.
 
-This recipe assumes that the `unicode` search analyzer turns each run into one term. It doesn't
-always. It splits a run of CJK ideographs, such as `東京`, into one term per ideograph, which TINQL
-reads as a phrase, so the query fails on `prefix`. `maybe_quote` protects TINQL syntax, and it
-doesn't stop the analyzer from splitting a word. Test the languages your users type, and choose
-the analyzers for them.
+This recipe assumes that the search analyzers of `name` and `prefix` turn each run into one term.
+They don't always. Each one splits a run of CJK ideographs, such as `東京`, into one term per
+ideograph. Each one also cuts a run that is longer than 256 bytes after folding into several terms.
+TINQL reads the terms of one word as a phrase, and neither field has positions, so the query fails
+with `phrase-needs-positions`. `maybe_quote` protects TINQL syntax, and it doesn't stop the analyzer
+from splitting a word. Test the languages your users type, and choose the analyzers for them.
 
 To show the user which part of each name matched the unfinished word, highlight the `prefix` field.
 A call with no query binds the statement's `==>` on that field, and it marks the matched prefix:
