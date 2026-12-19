@@ -254,7 +254,15 @@ fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
             // the index's pages are damaged, not the file: corruption, as verify reports it
             crate::verify::corrupt(rel, "segment", &e.chain, "its bytes differ from what was written (CRC)".into());
         }
-        at("verify", at("map", Segment::open(&tmp))?.verify())?;
+        // the engine's own checks of those bytes: a failed one (InvalidData) is the index's damage
+        // too; an OS error, opening or mapping the file, stays the file's
+        let content = |err: io::Error| {
+            if err.kind() == io::ErrorKind::InvalidData {
+                crate::verify::corrupt(rel, "segment", &e.chain, err.to_string());
+            }
+            err
+        };
+        at("verify", at("map", Segment::open(&tmp).map_err(content))?.verify().map_err(content))?;
         at("sync", file.sync_all())?;
         at("rename", rename_into(tmp, path))
     })()
