@@ -1,0 +1,18 @@
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-coll)
+    Finished `test` profile [optimized + debuginfo] target(s) in 19.89s
+     Running unittests src/lib.rs (target/debug/build/bitbm25/1ade1321650f1a27/out/bitbm25-1ade1321650f1a27)
+
+running 10 tests
+test collection::tests::old_manifest_refused_as_incompatible ... ok
+test collection::tests::a_directory_without_a_manifest_is_refused_whatever_else_it_holds ... ok
+test collection::tests::a_fresh_directory_is_a_collection_from_its_first_open ... ok
+test collection::tests::deletes_touch_only_assigned_ids_and_open_only_its_own_files ... ok
+test collection::tests::an_error_after_the_commit_point_is_not_the_commit_s ... ok
+test collection::tests::a_crash_before_the_manifest_leaves_the_last_commit ... ok
+test collection::tests::a_crash_before_the_first_commit_keeps_the_directory_a_collection ... ok
+test collection::tests::a_failed_commit_keeps_its_adds_and_deletes ... ok
+test collection::tests::matches_brute_force_through_adds_deletes_merges_and_reopens ... ok
+test collection::tests::collection_shrinking_commits_stay_logarithmic ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 196 filtered out; finished in 21.55s
+

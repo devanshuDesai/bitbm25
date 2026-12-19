@@ -176,23 +176,91 @@ impl<T> Deref for Arr<T> {
     }
 }
 
+/// Where `replace_file` or `publish` failed: before the rename, which leaves `path` as it was, or
+/// after it, with the new file in place but the rename perhaps not durable.
+enum Replace {
+    Unchanged(io::Error),
+    Unsynced(io::Error),
+}
+
+impl From<Replace> for io::Error {
+    fn from(r: Replace) -> io::Error {
+        match r {
+            Replace::Unchanged(e) | Replace::Unsynced(e) => e,
+        }
+    }
+}
+
 /// Replaces `path` with what `write` writes, atomically: it goes to `path.tmp`, is synced, then
-/// renamed, so a crash leaves the old file or the new one.
-fn replace_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
+/// renamed, so a crash leaves the old file or the new one. `path.tmp` is created, so whatever
+/// is already there (a link included) is neither followed nor overwritten, and the call fails.
+/// A failure before the rename removes the `path.tmp` it created.
+fn replace_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> Result<(), Replace> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-    write(&mut w)?;
-    publish(w.into_inner().map_err(|e| e.into_error())?, Path::new(&tmp), path)
+    let tmp = Path::new(&tmp);
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(tmp).map_err(|e| {
+        Replace::Unchanged(match e.kind() {
+            io::ErrorKind::AlreadyExists => io::Error::new(e.kind(), format!("{} exists and is not replaced; remove it if a crash left it", tmp.display())),
+            _ => e,
+        })
+    })?;
+    let mut w = BufWriter::with_capacity(1 << 20, file);
+    let written = write(&mut w).and_then(|()| w.into_inner().map_err(|e| e.into_error()));
+    let r = written.map_err(Replace::Unchanged).and_then(|f| publish(f, tmp, path));
+    if let Err(Replace::Unchanged(_)) = r {
+        let _ = std::fs::remove_file(tmp); // made above; if it stays, the next replace fails naming it
+    }
+    r
 }
 
 /// Makes `file`, written at `tmp`, durable as `path`: it is synced, renamed, and the rename synced.
-fn publish(file: File, tmp: &Path, path: &Path) -> io::Result<()> {
-    file.sync_all()?;
-    std::fs::rename(tmp, path)?;
+fn publish(file: File, tmp: &Path, path: &Path) -> Result<(), Replace> {
+    file.sync_all().map_err(Replace::Unchanged)?;
+    #[cfg(test)]
+    seam::check(seam::Step::Rename, path).map_err(Replace::Unchanged)?;
+    std::fs::rename(tmp, path).map_err(Replace::Unchanged)?;
+    sync_parent(path).map_err(Replace::Unsynced)
+}
+
+/// Makes `path`'s directory entry (a rename into place, say) durable by syncing its directory.
+fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    seam::check(seam::Step::Sync, path)?;
     match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => File::open(dir)?.sync_all(), // make the rename durable
+        Some(dir) if !dir.as_os_str().is_empty() => File::open(dir)?.sync_all(),
         _ => File::open(".")?.sync_all(),
+    }
+}
+
+/// Test seam: makes the next rename into a path, or the next sync of its directory entry, fail
+/// on this thread.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::RefCell;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(crate) enum Step {
+        Rename,
+        Sync,
+    }
+
+    thread_local! {
+        static ARMED: RefCell<Option<(Step, PathBuf)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn fail_next(step: Step, path: &Path) {
+        ARMED.with(|a| *a.borrow_mut() = Some((step, path.to_path_buf())));
+    }
+
+    /// Fails, once, where `fail_next` asked.
+    pub(crate) fn check(step: Step, path: &Path) -> io::Result<()> {
+        match ARMED.with(|a| a.borrow_mut().take_if(|(s, p)| *s == step && p == path)) {
+            Some(_) => Err(io::Error::other(format!("injected {step:?} failure for {}", path.display()))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -4172,8 +4240,13 @@ mod tests {
         assert!(with(&|_| {}).unwrap().verify().is_ok());
     }
 
+    /// Batched builds make temporary directories named by the process; a test that counts them
+    /// runs alone among the tests that make them.
+    static BATCHED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_build_in_batches_is_the_build_in_one() {
+        let _turn = BATCHED.lock().unwrap_or_else(|e| e.into_inner());
         // Small batches on several threads, merged to a file: the same bytes as one builder makes.
         let docs = corpus(3_000, 31, 60);
         let file = TempPath::new("batched");
@@ -4205,6 +4278,40 @@ mod tests {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_batched(&file.0, rows, panics, 2, 100)));
         assert!(caught.is_err());
         assert_eq!(temp(), 0, "and after a panic");
+    }
+
+    #[test]
+    fn a_build_never_writes_through_a_file_it_did_not_create() {
+        let _turn = BATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        let docs = corpus(300, 5, 30);
+        let builder = || Builder::raw(Params::default(), Analyzer::whitespace());
+        let rows = || docs.iter().enumerate().map(|(i, d)| Ok((i as u64, d.clone())));
+        let file = TempPath::new("taken");
+        let mut tmp = file.0.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        // a regular file already at the temporary's name
+        std::fs::write(&tmp, b"a host's file").unwrap();
+        let e = build_batched(&file.0, rows(), builder, 2, 2_000).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert!(e.to_string().contains("exists and is not replaced; remove it if a crash left it"), "{e}");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"a host's file");
+        assert!(!file.0.exists());
+        std::fs::remove_file(&tmp).unwrap();
+        // a link there, to a file elsewhere: not followed
+        let target = TempPath::new("target");
+        std::fs::write(&target.0, b"another file").unwrap();
+        std::os::unix::fs::symlink(&target.0, &tmp).unwrap();
+        let e = build_batched(&file.0, rows(), builder, 2, 2_000).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target.0).unwrap(), b"another file");
+        assert!(std::fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
+        assert!(!file.0.exists());
+        std::fs::remove_file(&tmp).unwrap();
+        // free, the name is used and gone after the build; a build that fails leaves none behind
+        build_batched(&file.0, rows(), builder, 2, 2_000).unwrap();
+        assert!(!tmp.exists());
+        Index::open(&file.0).unwrap().verify().unwrap();
     }
 
     #[test]

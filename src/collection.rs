@@ -5,8 +5,10 @@
 //! Adds go to an in-memory builder and deletes to a pending list; `commit` writes the builder out as
 //! a new segment, applies the deletes, merges segments, and then replaces the MANIFEST, which is the
 //! commit point: a crash before it leaves the previous commit, and unreferenced files are removed on
-//! the next open or commit. A commit that fails keeps its adds and deletes for the next one. Queries
-//! see the last commit and never wait for one.
+//! the next open or commit. A commit that fails before that keeps its adds and deletes for the next
+//! one. One whose MANIFEST is in place but not known to be durable (its directory sync failed) is
+//! visible, as it would be after a reopen, and the collection takes no more writes until reopened.
+//! Queries see the last commit and never wait for one.
 //!
 //! Each row has an id, assigned in increasing order and kept through merges. Segments hold disjoint,
 //! increasing ranges of ids, so a delete is applied only to the segments whose range holds it.
@@ -20,7 +22,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::{incompatible, invalid, merge_plan, replace_file, AllVisible, Analyzer, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats};
+use crate::{incompatible, invalid, merge_plan, replace_file, AllVisible, Analyzer, Builder, Exclusion, Merge, Params, Part, Query, Replace, Search, Segment, SegmentStats};
 
 const MANIFEST_VERSION: u32 = 2;
 const MANIFEST_HEADER: &str = "bitbm25-collection 2";
@@ -71,6 +73,18 @@ struct Writer {
     pending: Vec<u64>, // ids to delete at the next commit
     next_id: u64,
     next_file: u64,
+    // A commit put its MANIFEST in place and failed to make it durable: as with a failed fsync in
+    // Postgres, what survives a crash is unknown, so nothing more is written until a reopen.
+    unsynced: bool,
+}
+
+impl Writer {
+    fn writable(&self) -> io::Result<()> {
+        match self.unsynced {
+            false => Ok(()),
+            true => Err(durability_unknown("an earlier commit's MANIFEST may not be durable: reopen the collection to write again")),
+        }
+    }
 }
 
 pub struct Collection {
@@ -82,52 +96,61 @@ pub struct Collection {
 
 impl Collection {
     /// Opens the collection in `dir`, creating it if needed. Fails if another `Collection` (in this
-    /// process or another) has it open.
+    /// process or another) has it open, and refuses a directory without a MANIFEST that holds
+    /// anything (a file, link or directory) with a name a collection writes.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        // A directory never opened as a collection may hold a host's own files: refuse it if any of
-        // them has a name a collection writes, so that nothing of theirs is overwritten or removed.
-        if !dir.join("LOCK").exists() && !dir.join("MANIFEST").exists() {
-            if let Some(name) = names(&dir)?.into_iter().find(|n| ours(n)) {
-                return Err(invalid(format!("{} holds {name}, a name a collection writes, but is not one", dir.display())));
+        let manifest = dir.join("MANIFEST");
+        // Only a MANIFEST, a regular file, shows that the directory is a collection's, so that
+        // regular files with the names a collection writes are its own. Without one, an entry of
+        // any kind with such a name may be a host's: refuse, before LOCK is made, so that nothing
+        // of theirs is overwritten or removed and nothing is added.
+        if !entry(&manifest)?.is_some_and(|t| t.is_file()) {
+            if let Some((name, _)) = our_names(&dir)?.first() {
+                return Err(invalid(format!(
+                    "{} holds {name}, a name a collection writes, but no MANIFEST file to show it is a collection; nothing \
+                     was removed (an older version leaves such files in a collection it never committed: remove them to open it)",
+                    dir.display()
+                )));
             }
         }
         let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("LOCK"))?;
         lock.try_lock().map_err(|_| crate::refused(io::ErrorKind::WouldBlock, "collection-locked", "collection is open elsewhere", None))?;
-        let (mut next_id, mut next_file, mut segs) = (0, 0, Vec::new());
-        match fs::read_to_string(dir.join("MANIFEST")) {
-            Ok(text) => {
-                let mut lines = text.lines();
-                let num = |line: Option<&str>, key: &str| {
-                    line.and_then(|l| l.strip_prefix(key)).and_then(|v| v.parse().ok()).ok_or_else(|| invalid("bad MANIFEST"))
-                };
-                match lines.next().and_then(|l| l.strip_prefix("bitbm25-collection ")).map(str::parse::<u32>) {
-                    Some(Ok(MANIFEST_VERSION)) => {}
-                    Some(Ok(v)) => return Err(incompatible("collection", v, MANIFEST_VERSION..=MANIFEST_VERSION)),
-                    _ => return Err(invalid("not a bitbm25 collection")),
-                }
-                next_id = num(lines.next(), "next_id ")?;
-                next_file = num(lines.next(), "next_file ")?;
-                for line in lines {
-                    let (file, del_file) = line.split_once(' ').ok_or_else(|| invalid("bad MANIFEST"))?;
-                    let seg = Segment::open(dir.join(own_file(file)?))?;
-                    let (ex, del_file) = match del_file {
-                        "-" => (None, None),
-                        f => (Some(read_del(&dir.join(own_file(f)?), &seg)?), Some(f.to_string())),
-                    };
-                    segs.push(Seg::new(file.to_string(), seg, ex, del_file));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        // A new collection's MANIFEST, written under the lock so that it never replaces one that
+        // another `Collection` committed after the check above.
+        if !entry(&manifest)?.is_some_and(|t| t.is_file()) {
+            write_manifest(&dir, 0, 0, &[])?;
         }
+        let text = fs::read_to_string(&manifest)?;
+        let mut lines = text.lines();
+        let num = |line: Option<&str>, key: &str| line.and_then(|l| l.strip_prefix(key)).and_then(|v| v.parse().ok()).ok_or_else(|| invalid("bad MANIFEST"));
+        match lines.next().and_then(|l| l.strip_prefix("bitbm25-collection ")).map(str::parse::<u32>) {
+            Some(Ok(MANIFEST_VERSION)) => {}
+            Some(Ok(v)) => return Err(incompatible("collection", v, MANIFEST_VERSION..=MANIFEST_VERSION)),
+            _ => return Err(invalid("not a bitbm25 collection")),
+        }
+        let next_id = num(lines.next(), "next_id ")?;
+        let next_file = num(lines.next(), "next_file ")?;
+        let mut segs = Vec::new();
+        for line in lines {
+            let (file, del_file) = line.split_once(' ').ok_or_else(|| invalid("bad MANIFEST"))?;
+            let seg = Segment::open(dir.join(own_file(file)?))?;
+            let (ex, del_file) = match del_file {
+                "-" => (None, None),
+                f => (Some(read_del(&dir.join(own_file(f)?), &seg)?), Some(f.to_string())),
+            };
+            segs.push(Seg::new(file.to_string(), seg, ex, del_file));
+        }
+        // The MANIFEST read may be one a commit put in place without making it durable; until it
+        // is, a crash could bring back the previous one, so the files only that one names stay.
+        crate::sync_parent(&manifest)?;
         remove_unreferenced(&dir, &segs);
         Ok(Collection {
             dir,
             _lock: lock,
             snap: RwLock::new(Arc::new(segs)),
-            w: Mutex::new(Writer { buf: new_builder(), staged: Vec::new(), unsaved: None, pending: Vec::new(), next_id, next_file }),
+            w: Mutex::new(Writer { buf: new_builder(), staged: Vec::new(), unsaved: None, pending: Vec::new(), next_id, next_file, unsynced: false }),
         })
     }
 
@@ -135,6 +158,7 @@ impl Collection {
     /// queries after the next `commit`. Ids of rows not yet committed are reused after a crash.
     pub fn add(&self, doc: &str) -> io::Result<u64> {
         let mut w = self.w.lock().unwrap();
+        w.writable()?;
         let id = w.next_id;
         w.buf.add(id, doc)?;
         w.next_id += 1;
@@ -151,9 +175,13 @@ impl Collection {
     }
 
     /// Makes adds and deletes since the last commit durable and visible, and merges segments.
+    /// An error with id `commit-durability-unknown` means the commit is visible, and is what a
+    /// reopen reads, but may not survive a crash; the collection then refuses writes until it is
+    /// reopened. Any other error leaves the previous commit and keeps the adds and deletes.
     pub fn commit(&self) -> io::Result<()> {
         let mut guard = self.w.lock().unwrap();
         let w = &mut *guard;
+        w.writable()?;
         // Nothing below changes `w` but file numbers until the MANIFEST is written: a commit that
         // fails leaves its rows staged and its deletes pending, and the next one does it all again.
         loop {
@@ -194,19 +222,28 @@ impl Collection {
         }
 
         for s in segs.iter_mut().filter(|s| s.deleted() > 0 && s.del_file.is_none()) {
-            let file = format!("{}.del", w.next_file);
-            w.next_file += 1;
+            let file = new_file(&self.dir, &mut w.next_file, "del")?;
             let ex = s.ex.as_ref().expect("deleted rows have an exclusion");
             replace_file(&self.dir.join(&file), |f| ex.write_to(f))?;
             s.del_file = Some(file);
         }
-        let mut manifest = format!("{MANIFEST_HEADER}\nnext_id {}\nnext_file {}\n", w.next_id, w.next_file);
-        for s in &segs {
-            manifest += &format!("{} {}\n", s.file, s.del_file.as_deref().unwrap_or("-"));
-        }
-        replace_file(&self.dir.join("MANIFEST"), |f| f.write_all(manifest.as_bytes()))?;
+        let durable = match write_manifest(&self.dir, w.next_id, w.next_file, &segs) {
+            Err(Replace::Unchanged(e)) => return Err(e),
+            Err(Replace::Unsynced(e)) => Err(e),
+            Ok(()) => Ok(()),
+        };
+        // The new MANIFEST is in place, and a reopen reads it, so queries see it too.
         (w.staged, w.pending) = (Vec::new(), Vec::new()); // committed
         *self.snap.write().unwrap() = Arc::new(segs.clone());
+        if let Err(e) = durable {
+            // Nothing is removed: a crash may still bring back the previous MANIFEST and its files.
+            w.unsynced = true;
+            return Err(durability_unknown(format!(
+                "the commit is visible, but syncing {} failed, so whether it survives a crash is unknown; reopen the \
+                 collection to write again: {e}",
+                self.dir.display()
+            )));
+        }
         // Open snapshots keep their files mapped. Files left here are removed by the next commit or open.
         remove_unreferenced(&self.dir, &segs);
         Ok(())
@@ -214,8 +251,7 @@ impl Collection {
 
     /// Saves `seg` (built in memory) as the next segment file and maps it.
     fn write_segment(&self, next_file: &mut u64, seg: &Segment) -> io::Result<Seg> {
-        let file = format!("{next_file}.seg");
-        *next_file += 1;
+        let file = new_file(&self.dir, next_file, "seg")?;
         // a built segment has no public writer (only builders and merges write); the crate saves it
         seg.index().save(self.dir.join(&file))?;
         Ok(Seg::new(file.clone(), Segment::open(self.dir.join(&file))?, None, None))
@@ -223,8 +259,7 @@ impl Collection {
 
     /// Merges `segs` into the next segment file, a term at a time, and maps it.
     fn merged(&self, next_file: &mut u64, segs: &[Seg]) -> io::Result<Seg> {
-        let file = format!("{next_file}.seg");
-        *next_file += 1;
+        let file = new_file(&self.dir, next_file, "seg")?;
         let merge = Merge::new(segs.iter().map(Seg::part).collect())?.scratch(&self.dir).threads(MERGE_THREADS);
         replace_file(&self.dir.join(&file), |f| merge.write_to(f).map(drop))?;
         Ok(Seg::new(file.clone(), Segment::open(self.dir.join(&file))?, None, None))
@@ -276,6 +311,14 @@ fn new_builder() -> Builder {
     Builder::raw(Params::default(), Analyzer::whitespace()).expect("default params are valid")
 }
 
+/// Replaces the MANIFEST, the commit point, with one naming `segs`: durable when this returns `Ok`.
+fn write_manifest(dir: &Path, next_id: u64, next_file: u64, segs: &[Seg]) -> Result<(), Replace> {
+    let mut text = format!("{MANIFEST_HEADER}\nnext_id {next_id}\nnext_file {next_file}\n");
+    for s in segs {
+        text += &format!("{} {}\n", s.file, s.del_file.as_deref().unwrap_or("-"));
+    }
+    replace_file(&dir.join("MANIFEST"), |f| f.write_all(text.as_bytes()))
+}
 
 /// A file name from the MANIFEST, refused if it could point outside the directory.
 fn own_file(name: &str) -> io::Result<&str> {
@@ -295,28 +338,57 @@ fn ours(name: &str) -> bool {
     name == "MANIFEST" || num.is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// The names of the regular files in `dir`.
-fn names(dir: &Path) -> io::Result<Vec<String>> {
+/// The entries in `dir`, of any kind, with names a collection writes, and whether each is a
+/// regular file (only those can be the collection's: it makes no links or directories).
+fn our_names(dir: &Path) -> io::Result<Vec<(String, bool)>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_type()?.is_file() {
-            out.extend(entry.file_name().into_string().ok());
+        if let Some(name) = entry.file_name().to_str().filter(|n| ours(n)) {
+            out.push((name.to_string(), entry.file_type()?.is_file()));
         }
     }
     Ok(out)
 }
 
-/// Removes segment, deleted-rows and temporary files that `segs` doesn't use: left by merges, or by
-/// a commit that failed or crashed before writing its MANIFEST. Best effort: a file it can't
-/// remove is harmless, so it is left for the next commit or open rather than failing this one.
+/// What kind of entry `path` is, if there is one, without following a link.
+fn entry(path: &Path) -> io::Result<Option<fs::FileType>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m.file_type())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The next `<n>.<ext>` that no entry in `dir` has, so that a new file never replaces one.
+fn new_file(dir: &Path, next_file: &mut u64, ext: &str) -> io::Result<String> {
+    loop {
+        let name = format!("{next_file}.{ext}");
+        *next_file += 1;
+        if entry(&dir.join(&name))?.is_none() {
+            return Ok(name);
+        }
+    }
+}
+
+/// Removes the regular files with collection names that `segs` doesn't use: left by merges, or by
+/// a commit that failed or crashed before writing its MANIFEST. Links and directories stay. Best
+/// effort: a file it can't remove is unreferenced, and no new file takes its name (`new_file`;
+/// `replace_file` fails rather than open an existing temporary), so it costs disk space, and at
+/// worst a commit that fails naming it, never a wrong result. The next commit or open tries again.
 fn remove_unreferenced(dir: &Path, segs: &[Seg]) {
     let keep: HashSet<&str> = segs.iter().flat_map(|s| [Some(s.file.as_str()), s.del_file.as_deref()]).flatten().collect();
-    for name in names(dir).unwrap_or_default() {
-        if ours(&name) && name != "MANIFEST" && !keep.contains(name.as_str()) {
+    for (name, regular) in our_names(dir).unwrap_or_default() {
+        if regular && name != "MANIFEST" && !keep.contains(name.as_str()) {
             let _ = fs::remove_file(dir.join(&name));
         }
     }
+}
+
+/// The error of a commit whose MANIFEST is in place but may not be durable, and of every write
+/// after it until the collection is reopened.
+fn durability_unknown(msg: impl Into<String>) -> io::Error {
+    crate::refused(io::ErrorKind::Other, "commit-durability-unknown", msg, None)
 }
 
 #[cfg(test)]
@@ -455,6 +527,235 @@ mod tests {
         let before = fs::read(host.0.join("0.seg")).unwrap();
         assert!(Collection::open(&host.0).is_err());
         assert!(fs::read(host.0.join("0.seg")).unwrap() == before && !host.0.join("LOCK").exists());
+    }
+
+    /// Every entry in `dir`: a regular file with its bytes, a link with its target, a directory.
+    fn entries(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        let what = |e: fs::DirEntry| {
+            let (t, p) = (e.file_type().unwrap(), e.path());
+            let v = match () {
+                _ if t.is_symlink() => format!("link to {}", fs::read_link(&p).unwrap().display()).into_bytes(),
+                _ if t.is_dir() => b"directory".to_vec(),
+                _ => fs::read(&p).unwrap(),
+            };
+            (e.file_name().into_string().unwrap(), v)
+        };
+        fs::read_dir(dir).unwrap().map(|e| what(e.unwrap())).collect()
+    }
+
+    /// The stable id of an engine refusal, or "" for any other error.
+    fn refusal(e: &io::Error) -> &'static str {
+        match crate::diagnostic(e) {
+            Some(crate::Diagnostic::Refused { id, .. }) => id,
+            _ => "",
+        }
+    }
+
+    fn count(c: &Collection, word: &str) -> u64 {
+        c.count(&Query::words(&[word], false)).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_without_a_manifest_is_refused_whatever_kind_of_entry_has_a_collection_name() {
+        // A link, dangling or not, or a directory with a name a collection writes is no more the
+        // collection's than a regular file; nor is a link named MANIFEST its MANIFEST.
+        use std::os::unix::fs::symlink;
+        let outside = TempPath::new("entry-kinds-outside");
+        fs::create_dir_all(&outside.0).unwrap();
+        let (target, other) = (outside.0.join("hosts-file"), outside.0.join("MANIFEST"));
+        fs::write(&target, b"a host's file").unwrap();
+        fs::write(&other, format!("{MANIFEST_HEADER}\nnext_id 0\nnext_file 0\n")).unwrap();
+        let make: [(&str, &dyn Fn(&Path)); 4] = [
+            ("0.seg", &|p| symlink(&target, p).unwrap()),
+            ("1.del.tmp", &|p| symlink(outside.0.join("missing"), p).unwrap()),
+            ("MANIFEST", &|p| symlink(&other, p).unwrap()),
+            ("MANIFEST.tmp", &|p| fs::create_dir(p).unwrap()),
+        ];
+        for (i, (name, make)) in make.iter().enumerate() {
+            let dir = TempPath::new(&format!("entry-kinds-{i}"));
+            fs::create_dir_all(&dir.0).unwrap();
+            make(&dir.0.join(name));
+            let before = entries(&dir.0);
+            let e = Collection::open(&dir.0).err().unwrap_or_else(|| panic!("{name}: refused"));
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{name}: {e}");
+            assert_eq!(entries(&dir.0), before, "{name}: nothing in the directory is removed, changed or added");
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"a host's file", "a link's target is untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_never_writes_through_a_link_at_its_temporary_name() {
+        let outside = TempPath::new("tmp-link-outside");
+        fs::create_dir_all(&outside.0).unwrap();
+        let target = outside.0.join("hosts-file");
+        fs::write(&target, b"a host's file").unwrap();
+        let dir = TempPath::new("tmp-link");
+        let c = Collection::open(&dir.0).unwrap();
+        c.add("alpha").unwrap();
+        c.commit().unwrap();
+        let manifest = fs::read(dir.0.join("MANIFEST")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.0.join("MANIFEST.tmp")).unwrap();
+        c.add("beta").unwrap();
+        let r = c.commit();
+        assert_eq!(String::from_utf8_lossy(&fs::read(&target).unwrap()), "a host's file", "the link's target is untouched");
+        assert!(r.is_err(), "the MANIFEST can't be replaced while something else holds its temporary name");
+        assert!(fs::symlink_metadata(dir.0.join("MANIFEST.tmp")).unwrap().file_type().is_symlink(), "the link stays");
+        assert_eq!(fs::read(dir.0.join("MANIFEST")).unwrap(), manifest, "the previous MANIFEST stays");
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (1, 0));
+        fs::remove_file(dir.0.join("MANIFEST.tmp")).unwrap();
+        c.commit().unwrap();
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (1, 1), "the retry commits the row");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_never_replaces_an_entry_it_did_not_make() {
+        // A link and a directory where the next segments would go: a new file takes the next free
+        // number instead of replacing, or failing on, what is there.
+        let outside = TempPath::new("taken-outside");
+        fs::create_dir_all(&outside.0).unwrap();
+        let target = outside.0.join("hosts-file");
+        fs::write(&target, b"a host's file").unwrap();
+        let dir = TempPath::new("taken");
+        let c = Collection::open(&dir.0).unwrap();
+        c.add("alpha").unwrap();
+        c.commit().unwrap(); // 0.seg
+        std::os::unix::fs::symlink(&target, dir.0.join("1.seg")).unwrap();
+        fs::create_dir(dir.0.join("2.seg")).unwrap();
+        let theirs = || entries(&dir.0).into_iter().filter(|(n, _)| n == "1.seg" || n == "2.seg").collect::<Vec<_>>();
+        let before = theirs();
+        c.add("beta").unwrap();
+        let r = c.commit();
+        assert_eq!(theirs(), before, "the link and the directory stay as they were");
+        r.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"a host's file");
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (1, 1));
+        drop(c);
+        let c = Collection::open(&dir.0).unwrap();
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (1, 1));
+        assert_eq!(theirs(), before, "an open leaves them too");
+    }
+
+    #[test]
+    fn a_commit_whose_directory_sync_fails_is_published_and_stops_writes() {
+        let dir = TempPath::new("sync-fails");
+        let c = Collection::open(&dir.0).unwrap();
+        let alpha = c.add("alpha").unwrap();
+        c.commit().unwrap();
+        c.add("beta").unwrap();
+        c.delete(alpha);
+        crate::seam::fail_next(crate::seam::Step::Sync, &dir.0.join("MANIFEST"));
+        let e = c.commit().err().expect("the commit reports the failed sync");
+        // The new MANIFEST is in place, so queries see what a reopen would.
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (0, 1), "queries see the MANIFEST on disk");
+        assert_eq!(refusal(&e), "commit-durability-unknown", "{e}");
+        // Whether that commit survives a crash is unknown: no more writes until a reopen.
+        assert_eq!(refusal(&c.add("gamma").err().expect("add refused")), "commit-durability-unknown");
+        assert_eq!(refusal(&c.commit().err().expect("commit refused")), "commit-durability-unknown");
+        drop(c);
+        let c = Collection::open(&dir.0).unwrap();
+        assert_eq!((count(&c, "alpha"), count(&c, "beta"), c.len()), (0, 1, 1), "a reopen shows the same rows");
+        c.add("gamma").unwrap();
+        c.commit().unwrap();
+        assert_eq!(count(&c, "gamma"), 1, "reopened, it takes writes again");
+    }
+
+    #[test]
+    fn a_commit_whose_rename_fails_changes_nothing() {
+        let dir = TempPath::new("rename-fails");
+        let c = Collection::open(&dir.0).unwrap();
+        let alpha = c.add("alpha").unwrap();
+        c.commit().unwrap();
+        let manifest = fs::read(dir.0.join("MANIFEST")).unwrap();
+        c.add("beta").unwrap();
+        c.delete(alpha);
+        crate::seam::fail_next(crate::seam::Step::Rename, &dir.0.join("MANIFEST"));
+        let e = c.commit().err().expect("the commit fails");
+        assert_ne!(refusal(&e), "commit-durability-unknown", "{e}");
+        assert_eq!(fs::read(dir.0.join("MANIFEST")).unwrap(), manifest, "the previous MANIFEST stays");
+        assert!(fs::symlink_metadata(dir.0.join("MANIFEST.tmp")).is_err(), "the commit removes the temporary file it made");
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (1, 0), "queries see the previous commit");
+        c.commit().unwrap();
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (0, 1), "the retry commits the same adds and deletes");
+        drop(c);
+        let c = Collection::open(&dir.0).unwrap();
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (0, 1));
+    }
+
+    #[test]
+    fn an_open_removes_nothing_until_its_manifest_is_durable() {
+        // After a commit whose durability is unknown, the MANIFEST a reopen reads may not survive a
+        // crash, so files only the previous one names must outlive the open until it does.
+        let dir = TempPath::new("open-sync");
+        drop(Collection::open(&dir.0).unwrap());
+        fs::write(dir.0.join("7.seg"), b"named by the previous MANIFEST, say").unwrap();
+        crate::seam::fail_next(crate::seam::Step::Sync, &dir.0.join("MANIFEST"));
+        assert!(Collection::open(&dir.0).is_err(), "an open that can't make its MANIFEST durable fails");
+        assert!(dir.0.join("7.seg").exists(), "and removes nothing");
+        drop(Collection::open(&dir.0).unwrap());
+        assert!(!dir.0.join("7.seg").exists(), "the next open removes the leftover");
+    }
+
+    #[test]
+    fn a_directory_without_a_manifest_is_refused_whatever_else_it_holds() {
+        // An unlocked file named LOCK proves nothing about whose files sit next to it: a host's,
+        // or those an older version left when it opened a collection and never committed.
+        let dir = TempPath::new("lock-no-manifest");
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.0.join("LOCK"), b"").unwrap();
+        crate::Index::build(&["a b"]).save(dir.0.join("0.seg")).unwrap();
+        fs::write(dir.0.join("1.del"), b"a host's file").unwrap();
+        fs::write(dir.0.join("2.seg.tmp"), b"a host's file").unwrap();
+        let before = entries(&dir.0);
+        let e = Collection::open(&dir.0).err().expect("refused");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(entries(&dir.0), before, "nothing in the directory is removed, changed or added");
+    }
+
+    #[test]
+    fn a_fresh_directory_is_a_collection_from_its_first_open() {
+        let dir = TempPath::new("fresh");
+        let c = Collection::open(&dir.0).unwrap();
+        // Its MANIFEST (the on-disk format's commit point) exists before any commit, so a later
+        // open can tell this directory's leftovers from a host's files.
+        assert!(dir.0.join("MANIFEST").is_file(), "a MANIFEST from the first open: {:?}", entries(&dir.0).keys());
+        assert!(c.is_empty());
+        drop(c);
+        let c = Collection::open(&dir.0).unwrap();
+        c.add("alpha beta").unwrap();
+        c.commit().unwrap();
+        drop(c);
+        let c = Collection::open(&dir.0).unwrap();
+        assert_eq!((c.len(), c.count(&Query::words(&["alpha"], false)).unwrap()), (1, 1));
+    }
+
+    #[test]
+    fn a_crash_before_the_first_commit_keeps_the_directory_a_collection() {
+        // The first commit writes its segment and fails before its MANIFEST, and the process
+        // ends. Whether or not LOCK survives (an operator may remove a stale one), the reopen
+        // takes the segment for its own leftover and removes it, and keeps the host's file.
+        for lock_survives in [true, false] {
+            let dir = TempPath::new("first-commit-crash");
+            let c = Collection::open(&dir.0).unwrap();
+            fs::write(dir.0.join("notes.txt"), b"a host's file").unwrap();
+            c.add("alpha").unwrap();
+            fs::create_dir(dir.0.join("MANIFEST.tmp")).unwrap(); // the MANIFEST can't be replaced
+            assert!(c.commit().is_err());
+            drop(c);
+            fs::remove_dir(dir.0.join("MANIFEST.tmp")).unwrap();
+            assert!(dir.0.join("0.seg").is_file(), "the failed commit left its segment");
+            if !lock_survives {
+                fs::remove_file(dir.0.join("LOCK")).unwrap();
+            }
+            let c = Collection::open(&dir.0).unwrap_or_else(|e| panic!("lock_survives {lock_survives}: {e}"));
+            assert!(c.is_empty() && !dir.0.join("0.seg").exists(), "the leftover is removed");
+            assert_eq!(fs::read(dir.0.join("notes.txt")).unwrap(), b"a host's file");
+            assert_eq!(c.add("beta").unwrap(), 0, "uncommitted ids are reused");
+            c.commit().unwrap();
+            assert_eq!(c.count(&Query::words(&["beta"], false)).unwrap(), 1);
+        }
     }
 
     #[test]

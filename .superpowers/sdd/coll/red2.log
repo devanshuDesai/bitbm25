@@ -1,0 +1,73 @@
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-coll)
+    Finished `test` profile [optimized + debuginfo] target(s) in 22.84s
+     Running unittests src/lib.rs (target/debug/build/bitbm25/1ade1321650f1a27/out/bitbm25-1ade1321650f1a27)
+
+running 16 tests
+test collection::tests::a_directory_without_a_manifest_is_refused_whatever_else_it_holds ... ok
+test collection::tests::a_directory_without_a_manifest_is_refused_whatever_kind_of_entry_has_a_collection_name ... FAILED
+test collection::tests::a_fresh_directory_is_a_collection_from_its_first_open ... ok
+test collection::tests::a_commit_whose_rename_fails_changes_nothing ... FAILED
+test collection::tests::a_commit_whose_directory_sync_fails_is_published_and_stops_writes ... FAILED
+test collection::tests::an_open_removes_nothing_until_its_manifest_is_durable ... FAILED
+test collection::tests::old_manifest_refused_as_incompatible ... ok
+test collection::tests::a_commit_never_replaces_an_entry_it_did_not_make ... FAILED
+test collection::tests::a_commit_never_writes_through_a_link_at_its_temporary_name ... FAILED
+test collection::tests::a_crash_before_the_manifest_leaves_the_last_commit ... ok
+test collection::tests::a_crash_before_the_first_commit_keeps_the_directory_a_collection ... ok
+test collection::tests::deletes_touch_only_assigned_ids_and_open_only_its_own_files ... ok
+test collection::tests::a_failed_commit_keeps_its_adds_and_deletes ... ok
+test collection::tests::an_error_after_the_commit_point_is_not_the_commit_s ... ok
+test collection::tests::matches_brute_force_through_adds_deletes_merges_and_reopens ... ok
+test collection::tests::collection_shrinking_commits_stay_logarithmic ... ok
+
+failures:
+
+---- collection::tests::a_directory_without_a_manifest_is_refused_whatever_kind_of_entry_has_a_collection_name stdout ----
+
+thread 'collection::tests::a_directory_without_a_manifest_is_refused_whatever_kind_of_entry_has_a_collection_name' (29825653) panicked at src/collection.rs:516:70:
+0.seg: refused
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- collection::tests::a_commit_whose_rename_fails_changes_nothing stdout ----
+
+thread 'collection::tests::a_commit_whose_rename_fails_changes_nothing' (29825649) panicked at src/collection.rs:614:9:
+the commit removes the temporary file it made
+
+---- collection::tests::a_commit_whose_directory_sync_fails_is_published_and_stops_writes stdout ----
+
+thread 'collection::tests::a_commit_whose_directory_sync_fails_is_published_and_stops_writes' (29825648) panicked at src/collection.rs:588:9:
+assertion `left == right` failed: queries see the MANIFEST on disk
+  left: (1, 0)
+ right: (0, 1)
+
+---- collection::tests::an_open_removes_nothing_until_its_manifest_is_durable stdout ----
+
+thread 'collection::tests::an_open_removes_nothing_until_its_manifest_is_durable' (29825662) panicked at src/collection.rs:631:9:
+an open that can't make its MANIFEST durable fails
+
+---- collection::tests::a_commit_never_replaces_an_entry_it_did_not_make stdout ----
+
+thread 'collection::tests::a_commit_never_replaces_an_entry_it_did_not_make' (29825646) panicked at src/collection.rs:567:9:
+assertion `left == right` failed: the link and the directory stay as they were
+  left: [("1.seg", [66, 73, 84, 66, 77, 50, 53, 0, 7, 0, 0, 0, 8, 0, 0, 0, 6, 0, 0, 0, 32, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 51, 51, 51, 51, 51, 51, 243, 63, 0, 0, 0, 0, 0, 0, 232, 63, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 136, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 136, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 136, 1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 28, 223, 68, 33, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 144, 1, 0, 0, 0, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 106, 76, 196, 118, 0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 160, 1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 121, 184, 248, 153, 0, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 168, 1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 190, 35, 194, 88, 0, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 176, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 27, 223, 5, 165, 0, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 184, 1, 0, 0, 0, 0, 0, 0, 63, 0, 0, 0, 0, 0, 0, 0, 28, 66, 239, 23, 0, 0, 0, 0, 121, 3, 35, 183, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 98, 101, 116, 97, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 55, 0, 0, 0, 119, 104, 105, 116, 101, 115, 112, 97, 99, 101, 32, 99, 97, 115, 101, 61, 112, 114, 101, 115, 101, 114, 118, 101, 32, 97, 99, 99, 101, 110, 116, 115, 61, 112, 114, 101, 115, 101, 114, 118, 101, 32, 109, 97, 120, 116, 111, 107, 101, 110, 61, 110, 111, 110, 101, 0, 0, 0, 0, 0]), ("2.seg", [100, 105, 114, 101, 99, 116, 111, 114, 121])]
+ right: [("1.seg", [108, 105, 110, 107, 32, 116, 111, 32, 47, 86, 111, 108, 117, 109, 101, 115, 47, 69, 120, 116, 101, 114, 110, 97, 108, 68, 97, 116, 97, 47, 101, 120, 112, 47, 98, 105, 116, 98, 109, 50, 53, 45, 99, 111, 108, 108, 47, 116, 97, 114, 103, 101, 116, 47, 116, 109, 112, 47, 98, 105, 116, 98, 109, 50, 53, 45, 116, 101, 115, 116, 45, 52, 54, 52, 57, 49, 45, 116, 97, 107, 101, 110, 45, 111, 117, 116, 115, 105, 100, 101, 47, 104, 111, 115, 116, 115, 45, 102, 105, 108, 101]), ("2.seg", [100, 105, 114, 101, 99, 116, 111, 114, 121])]
+
+---- collection::tests::a_commit_never_writes_through_a_link_at_its_temporary_name stdout ----
+
+thread 'collection::tests::a_commit_never_writes_through_a_link_at_its_temporary_name' (29825647) panicked at src/collection.rs:538:9:
+assertion `left == right` failed: the link's target is untouched
+  left: "bitbm25-collection 2\nnext_id 2\nnext_file 3\n2.seg -\n"
+ right: "a host's file"
+
+
+failures:
+    collection::tests::a_commit_never_replaces_an_entry_it_did_not_make
+    collection::tests::a_commit_never_writes_through_a_link_at_its_temporary_name
+    collection::tests::a_commit_whose_directory_sync_fails_is_published_and_stops_writes
+    collection::tests::a_commit_whose_rename_fails_changes_nothing
+    collection::tests::a_directory_without_a_manifest_is_refused_whatever_kind_of_entry_has_a_collection_name
+    collection::tests::an_open_removes_nothing_until_its_manifest_is_durable
+
+test result: FAILED. 10 passed; 6 failed; 0 ignored; 0 measured; 196 filtered out; finished in 32.59s
+
+error: test failed, to rerun pass `--lib`
