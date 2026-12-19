@@ -7,7 +7,7 @@ bitbm25.facet(value anyelement) RETURNS jsonb          -- an aggregate
 bitbm25.facet(value anyelement, top int) RETURNS jsonb
 ```
 
-An ordinary aggregate (it runs without the index too); a bitbm25 aggregate scan computes the same buckets in the index (`bitbm25.enable_aggregate_scan`).
+An ordinary aggregate (it runs without the index too); a bitbm25 aggregate scan computes the same buckets in the index (`bitbm25.enable_aggregate_scan`). PARALLEL UNSAFE, an aggregate's default.
 
 ## Arguments
 

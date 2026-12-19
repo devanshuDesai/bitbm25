@@ -10,7 +10,7 @@ score option <name> is not fixed for the execution
 
 ## Causes
 
-A `bitbm25.score` option (`dense_ratio`, `k1`, `b`, `term_add`, `term_replace`) is an expression that can vary by row: it reads a column, calls a volatile function (`random()`), or holds a subquery, an aggregate or a set-returning function. The options are evaluated once per execution (TIN: "statement-constant"), as Lead requires, the way Postgres evaluates an index scan's runtime keys: a literal, a `$n` parameter, or an expression of those and non-volatile functions (`$1::real`, `least($1, 0.5)`) is accepted, in a generic plan as in a custom one.
+A `bitbm25.score` option (`dense_ratio`, `k1`, `b`, `term_add`, `term_replace`) is an expression that can vary by row: after planning it still reads a column, calls a volatile function (`random()`), or holds a SubPlan, an aggregate or a set-returning function. The options are evaluated once per execution (TIN: "statement-constant"), as Lead requires, the way Postgres evaluates an index scan's runtime keys: a literal, a `$n` parameter, or an expression of those and non-volatile functions (`$1::real`, `least($1, 0.5)`) is accepted, in a generic plan as in a custom one. So is an outer query's column or an uncorrelated subquery when Postgres turns it into a parameter. EXPLAIN shows such a subquery as an InitPlan.
 
 ## Diagnose
 

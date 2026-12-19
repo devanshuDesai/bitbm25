@@ -8,6 +8,19 @@ bytes the host owns, takes the host's row ids, and returns matches in score orde
 the host asks. Results are exact: pruned top-k equals scoring every match, bit for bit, ties to
 the lower id.
 
+## Documentation
+
+- [pg/README.md](pg/README.md): pg_bitbm25, the Postgres extension, and its SQL reference.
+- [docs/recipes.md](docs/recipes.md): hybrid search with pgvector, search-as-you-type, faceted
+  counts, highlighting and snippets.
+- [docs/operations.md](docs/operations.md): failover, replicas, monitoring, capacity, backups and
+  maintenance.
+- [docs/versioning.md](docs/versioning.md): version numbers, breaking changes, upgrades and
+  supported Postgres versions.
+- [CHANGELOG.md](CHANGELOG.md): what each version changed.
+- [SECURITY.md](SECURITY.md): how to report a vulnerability.
+- [CONTRIBUTING.md](CONTRIBUTING.md): building, testing and the rules for changes.
+
 ## How it works
 
 A segment orders its rows by length and groups them into 64-row blocks, so the rows of a block are
@@ -43,12 +56,10 @@ Scores use the current statistics over every segment searched, so nothing stored
 rows are added; a bound byte computed under an older average length is scaled by how much it grew
 (and capped at what any tf could score).
 
-How it compares with Tantivy 0.27 (called from Rust with its own pruning collectors, same queries,
-same machine) is in `open-search-bench/research/REPORT.md`, with what it does worse.
-
 ```bash
 cargo test                                # checks results against brute-force BM25
-uv pip install .                          # Python module `bitbm25`, used by open-search-bench
+uv venv --python 3.12                     # the Python module needs Python 3.12 or later
+uv pip install .                          # Python module `bitbm25`
 ```
 
 ## Tests
@@ -63,7 +74,8 @@ nothing, and prints how many tests each suite ran. Two things CI doesn't run:
 - `merge_peak_is_bounded` in `tests/covering_memory.rs`, which only runs in a release build:
   `cargo test --release --test covering_memory`.
 
-Run the Postgres suites locally with `(cd pg && ./check.sh 18)`.
+[CONTRIBUTING.md](CONTRIBUTING.md#run-the-extensions-tests) gives the setup for running the
+Postgres suites locally.
 
 ## Rust
 
@@ -71,6 +83,10 @@ The crate's public API is the engine contract (`docs/superpowers/specs/2026-11-2
 hosts name rows by their own ids, store segment and exclusion bytes without reading inside them,
 and answer visibility questions. Nothing in it depends on how a segment orders its rows, and
 `tests/contract.rs` checks every promise through this API alone.
+
+This sketch leaves out the host's storage (`file`, `bytes_8_aligned`), its deletion test
+(`deleted`), the row text (`text`), the scratch directory and output writer (`dir`, `out`), and the
+imports of `Arc` and `ControlFlow`.
 
 ```rust
 use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, Merge, Part, Query, Search, Segment};
@@ -82,7 +98,7 @@ let mut b = Builder::new(o)?;
 b.add(42, "The quick brown fox")?;          // the host's id, any u64, in any order
 let info = b.write_to(&mut file)?;          // the bytes the host stores; or b.finish()? in memory
 let seg = Segment::from_bytes(Arc::new(bytes_8_aligned))?; // or Segment::open(path), which maps a file
-seg.verify()?;                              // once per copy: checks every byte
+seg.verify()?;                              // once per copy: section checksums and padding
 
 let dead = seg.exclude(None, |id| deleted(id))?;      // an Exclusion: rows searches leave out
 let parts = vec![Part::new(seg.clone(), Some(dead))];
@@ -107,15 +123,16 @@ so, `OutOfMemory` for a merge below its budget.
 ## Text and queries
 
 An `Analyzer` turns text into terms, the same way at index time and at query time. The host
-stores its text form and passes the same analyzer to `Builder` and `Query::parse`. The analyzer is
-not stored in segments.
+stores its text form and passes the same analyzer to `Builder` and `Query::parse`. Each segment
+also records the text form of each field's analyzer, but `Query::parse` doesn't check the analyzer
+it is given against it.
 - **`whitespace`:** splits on Unicode whitespace and, by default, changes nothing else, for text
   that's already split.
 - **`standard`** (the default): Unicode words (UAX #29), and emoji as terms of their own;
   lowercased, then optionally stopwords dropped (`stop=<language>`) and words stemmed
-  (`stem=<language>`, Snowball), then accents folded (canonically: compatibility forms such as
-  fullwidth letters stay), then terms over 256 bytes split. There are 18 languages, named in
-  lowercase English.
+  (`stem=<language>`, Snowball for most languages), then accents folded (canonically:
+  compatibility forms such as fullwidth letters stay), then terms over 256 bytes split. Stopword
+  lists cover 35 languages and stemmers 20, named in lowercase English (`src/analysis/lang.rs`).
 - Switches: `case=fold|preserve`, `accents=fold|preserve`, `maxtoken=<4..2692>|none`. The defaults
   of `standard` are TIN's default analysis: `tests/contract.rs` checks them against what PlanetScale's
   Lead extension gives on `fixtures/tin-analysis/`, for both tokenizers (`whitespace case=fold
@@ -132,11 +149,11 @@ not stored in segments.
 - a negation among ORed parts excludes from all of them: `a b -c` means `(a OR b) AND NOT c`, as in
   Lucene and Postgres's `websearch_to_tsquery`.
 
-Nothing else is syntax. Other engines' constructs are read as words: `title:apple` (a field),
-`apple^2` (a boost), `"a b"~2` (slop), `a NEAR/3 b` and `AT LEAST 2 OF [...]` (TIN) search for the
-words they are made of. Fields, boosts, proximity and minimum-should-match don't exist yet.
+`Query::parse` also reads the patterns below. It has no syntax for fields, boosts, proximity or
+minimum-should-match. `Query::parse_tin` reads TINQL instead, which has boosts, proximity
+(`NEAR/N`, `THEN/N`, slop) and `AT LEAST n OF [...]`.
 
-Words are split where the analyzer splits text: on ASCII whitespace for `whitespace`, on any Unicode
+Words are split where the analyzer splits text: on Unicode whitespace for `whitespace`, on any Unicode
 space for `standard`. Each word then goes through the analyzer:
 - A word that yields no terms (a stopword, punctuation) is dropped.
 - A word that yields several (`wi-fi`) becomes their AND.
@@ -196,12 +213,13 @@ twice weighs the sum, TIN's rule); `AT LEAST n OF [...]` matches n of the list (
 too); a constant score `(q)^=c` is a whole leaf's weighting, read by `Query::parse_tin_leaf`
 (`parse_tin_field` refuses it: `tinql-constant-not-whole-query`). Spans evaluate by
 minimal-interval semantics (`src/span.rs`). Patterns, ranges, `MATCHES` and `*` don't score; a
-fuzzy term scores its literal where the row holds it. Every error carries a stable id and the span
-of the query text (`bitbm25::diagnostic`). A query with spans needs positions
+fuzzy term scores its literal where the row holds it. `bitbm25::diagnostic` gives an error's
+stable id. A syntax error also carries its span of the query text, and later errors can lack one.
+A query with spans needs positions
 (`phrase-needs-positions`); `*` doesn't.
 
 TINQL workloads, engine only, one field with positions, 250,000 Wikipedia rows, one client, from
-`examples/bench_v2.rs` (qps, top 10 / count; instructions per query in `/Volumes/ExternalData/gate-ql/v2-ql-250k.txt`):
+`examples/bench_v2.rs` (qps, top 10 / count):
 
 | Workload | top 10 | count |
 |---|---|---|
@@ -245,9 +263,9 @@ segments searched takes part, so matches and counts are exact.
   block of 64 rows that may match, so 8,192 terms there cost about two seconds per million rows. On
   a million Wikipedia articles, `pro*` (6,976 terms) ranks its top 10 in 0.2 s and `apple AND pro*`
   counts its rows in 1 s; `a*` (113,474 terms) is refused.
-- **Re-checking rows:** `Query::matches` builds each pattern on every call, and compiling a regex
-  takes tens of microseconds or more. `bitbm25::expand(&segs, &q)?` is `q` with its patterns replaced
-  by their terms in `segs`: each row of `segs` matches it as it matches `q`, by lookups alone.
+- **Re-checking rows:** compiling a regex takes tens of microseconds or more, so build a matcher
+  once with `let matcher = q.matcher()?`, which compiles each pattern then, and call
+  `matcher.matches(&analyzer, text)` for each row.
 
 k1 (0 to 1000) and b (0 to 1) are chosen per index at build time. They are written in each segment and baked into its
 bounds, so segments with different values can't be searched or merged together.
@@ -282,17 +300,22 @@ each of them. The markers don't count toward `max_bytes`.
 ## Python
 
 ```python
-idx = bitbm25.Index(docs)                 # any iterable of str; row id = position; analyzer="whitespace"
-idx = bitbm25.Index(docs, analyzer="standard stem=english", k1=0.9, b=0.4, positions=False)
+import bitbm25
+
+docs = ["new york city", "new york", "york", "another city"]  # a list: each call below reads it
+analyzer = "standard stem=english"  # Index's default is "whitespace"
+idx = bitbm25.Index(docs, analyzer=analyzer, k1=0.9, b=0.4, positions=True)  # row id = position
 idx.top_k(["new", "york"], k=10)          # ids, best first; conjunctive=True for AND, phrase=True for a phrase
 idx.top_k(query='"new york" AND -city')   # query text, analyzed like the index
 idx.count(["new", "york"], conjunctive=True)
 idx.save("wiki.idx")                      # atomic: temp file, fsync, rename
-bitbm25.build("wiki.idx", docs, analyzer="standard", threads=8)  # straight to a file, in bounded memory
-idx = bitbm25.Index.open("wiki.idx", analyzer="standard stem=english")  # maps the file; instant
-idx.verify()                              # reads every byte and checks the checksums
-idx.top_k(terms, exhaustive=True)         # no early stopping: same answer, slowly, for checking
+idx = bitbm25.Index.open("wiki.idx", analyzer=analyzer)  # maps the file; pass the build's analyzer
+idx.verify()                              # checks the saved sections' checksums and padding
+idx.top_k(["new", "york"], exhaustive=True)  # no early stopping: same answer, slowly, for checking
 
+bitbm25.build("big.idx", docs, analyzer=analyzer, threads=8)  # straight to a file, in batches
+
+text = docs[0]
 bitbm25.highlight(text, "new AND york")   # [(start, end), ...]: byte offsets into text.encode()
 bitbm25.snippet(text, "new AND york", max_bytes=150, before="<b>", after="</b>")
 bitbm25.snippet(text, "running", analyzer="standard stem=english")  # both take the index's analyzer
@@ -300,18 +323,32 @@ bitbm25.snippet(text, "running", analyzer="standard stem=english")  # both take 
 col = bitbm25.Collection("wiki/")         # a directory; created if missing, one writer at a time
 ids = col.add_many(docs)                  # or col.add(doc); returns stable row ids
 col.delete(ids[3])
-col.commit()                              # durable and visible; merges segments
+col.commit()                              # visible and durable once it returns; merges segments
 col.top_k(["new", "york"], k=10)          # terms only; whitespace analyzer, k1 = 1.2, b = 0.75
 ```
 
-Bad queries, analyzer settings or k1/b raise `OSError` with a message. Searches release the GIL.
-`top_k` returns ids without scores; the analyzer isn't stored in the file, so `Index.open` must be
-given the one the index was built with (a different one gives wrong results, not an error).
+`Index`, `bitbm25.build` and `add_many` take any iterable of str, and each reads it once. Give
+each call a list, as above, or a new iterator. Bad queries, analyzer settings or k1/b raise
+`OSError` with a message, and so does a phrase on an index built with `positions=False`. `verify`
+on an index built in memory, not opened from a file, has no saved copy to check and returns at
+once. `save` writes `<path>.tmp`, then renames it to the path, and refuses if `<path>.tmp`
+already exists. A crash can leave one. Remove it only after you confirm that a crash of yours left
+it and that nothing else writes there. Otherwise save to another path. Searches release the GIL.
+`top_k` returns ids without scores.
+`Index.open` uses the analyzer it is given, not the one the file records, so give it the one the
+index was built with. A different one gives wrong results, not an error.
+
+`bitbm25.build` reads rows into batches, indexes several batches at once on its threads into
+temporary segments in a directory named `.bitbm25-build-<pid>-<n>` beside the output file, then
+merges them into the file. Several batches of text can be in memory at once, more with more
+threads, and the merge holds arrays that grow with the number of rows. Like `save`,
+`bitbm25.build` writes `<path>.tmp`, then renames it to the path, and refuses if `<path>.tmp`
+already exists. Open the file with `Index.open` and the analyzer the build used.
 
 ## File format
 
 A segment is the in-memory arrays as they are, after a header. The header holds:
-- a magic number and a format version (6; a build reads `SEGMENT_FORMATS`, and others are refused
+- a magic number and a format version (7; a build reads `SEGMENT_FORMATS`, and others are refused
   with an `Incompatible` error);
 - the parameters the index was built with (k1, b, block size), the row order, whether positions are
   stored, and the widths of the lengths and ids columns (as narrow as their values allow);
@@ -321,14 +358,15 @@ The arrays: the lexicon (front-coded in groups of 16 terms, each entry followed 
 form and offset) and its group heads, the postings, each row's exact length and id, a length class
 per block, and the positions. A segment holds at most 2^32 - 1 rows and a lexicon of up to 4 GiB.
 
-Opening a segment, from a file or from bytes, checks the header and that the arrays' sizes fit
-together. It refuses other versions or layouts. It reads nothing else, so a mapped file's only copy
-in memory is the OS page cache, which several processes share.
+Opening a segment, from a file or from bytes, checks the header's checksum and that the arrays'
+sizes fit together, and reads each field's analyzer text. It refuses other versions or layouts. It
+doesn't check the arrays' checksums, so a damaged array can pass. A mapped file's only copy in
+memory is the OS page cache, which several processes share.
 
-Corruption is caught by checksums when bytes come in. A host calls `verify` once per copy: when it
-opens a file, or when it copies a segment out of its own storage. Queries on corrupt bytes that were
-never verified may panic or return wrong results. They never cause undefined behaviour, and the
-scoring loop stays unchecked. Little-endian 64-bit platforms only.
+The arrays' checksums catch corruption only when the host calls `verify`. A host calls it once
+per copy: when it opens a file, or when it copies a segment out of its own storage. Queries on
+corrupt bytes that were never verified may panic or return wrong results. They never cause
+undefined behaviour, and the scoring loop stays unchecked. Little-endian 64-bit platforms only.
 
 ## Collection
 
@@ -337,14 +375,23 @@ immutable segments in that format, an exclusion per segment with deletes, and a 
 the current ones.
 
 **Commits.** `commit` writes buffered adds as a new segment, applies deletes, merges, and then
-atomically replaces the `MANIFEST`. That replacement is the commit point: a crash leaves the previous
-commit, and leftover files are removed on the next open. A commit that returns an error has
-changed nothing visible, and keeps its adds and deletes for the next one; one that returns `Ok`
-is durable. Queries see the last commit.
+renames a new `MANIFEST` into place and syncs the directory. A commit that returns `Ok` is visible
+and durable. One that fails before the rename changes nothing and keeps its adds and deletes for
+the next commit. If the rename succeeds and the directory sync fails, `commit` returns the error id
+`commit-durability-unknown`: the commit is visible, and a reopen reads it, but it may not survive a
+crash. The collection then refuses `add` and `commit` until it is reopened. Queries see the last
+commit.
 
-**Its directory.** A collection names its files `<n>.seg`, `<n>.del`, `MANIFEST` and `LOCK`, and
-removes only names of that kind it no longer uses. A directory that was never a collection but
-holds such a name is refused rather than taken over. One process opens a collection at a time.
+**Its directory.** Give a collection a new, empty directory, or one that only this collection has
+used. A collection names its files `<n>.seg`, `<n>.del`, `MANIFEST` and `LOCK`, and its temporary
+files such a name with `.tmp` added. Only a regular file named `MANIFEST` shows that a directory is
+a collection's, and a new collection writes an empty one when it is first opened. Without one,
+opening fails if any entry in the directory, of any kind, has a segment, deletion, `MANIFEST` or
+temporary file's name. It fails before it creates `LOCK`, changes nothing, and names the entry in
+the error. A directory that an older version left with a `LOCK` and segments it never committed is
+refused this way. With a valid `MANIFEST`, opening syncs the directory, then tries to remove the
+regular files with those names that the `MANIFEST` doesn't list. It leaves links and directories
+alone. A new file never replaces an existing entry. One process opens a collection at a time.
 
 **Queries** score every segment with statistics over all of them and share one top-k heap, so later
 segments prune against the best hits so far. Ids increase and survive merges; an update is a delete
@@ -362,11 +409,9 @@ them, as in Lucene, Tantivy and ParadeDB. A segment more than a fifth deleted is
 next commit.
 
 Not yet:
-- **A Postgres host:** WAL, MVCC visibility, VACUUM and replicas are a host's; one is being built
-  on the contract (`docs/superpowers/plans/2026-11-25-postgres-extension.md`).
 - **New rows before a commit:** rows become searchable a segment at a time, at `commit`.
 - **Background merging:** merges run inside `commit` and block adds, though not queries.
-- **Query language:** fields, facets; TIN's dense-term elision.
+- **Query language:** fields; TIN's dense-term elision.
 
 ## Analysis speed
 

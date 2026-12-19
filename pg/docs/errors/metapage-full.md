@@ -10,7 +10,7 @@ bitbm25 metapage is full
 
 ## Causes
 
-Too many page claims of writers that died are still recorded on the metapage.
+The metapage has no room for another page claim. The claims of running writers, of the pending list and of writers that died all take room.
 
 ## Diagnose
 
@@ -18,7 +18,7 @@ SELECT count(*) FROM pg_stat_activity to see writers; the DETAIL gives the pages
 
 ## Fix
 
-VACUUM <table>; it frees dead writers' claims.
+Look for long-running writers, which hold their claims until they finish. VACUUM <table> frees the claims of writers that died.
 
 ## Example
 

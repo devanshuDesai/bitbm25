@@ -15,7 +15,7 @@ VOLATILE, PARALLEL UNSAFE; EXECUTE revoked from PUBLIC (grant it as for amcheck)
 
 ## Returns
 
-Nothing; raises `index-corrupted` naming the first bad chain. Every chain's stamps and CRCs, the cache files' bytes, and the engine's checks of each segment.
+Nothing. It stops at the first problem and raises an error that names it. It checks the page stamps and CRCs of the current manifest's segments and their exclusions, the stamps and entry CRCs of the pending list, and the descriptor's page stamps and encoding. It compares each current segment's cache file on disk on this server with the segment's CRC, building the file first if there is none, and runs the engine's checks on each segment. It can't check the maps of cache files that backends already hold. For a partitioned index, run it on each partition's index.
 
 ## Example
 
@@ -26,4 +26,4 @@ SELECT bitbm25.verify('posts_body_idx', deep => false);
 
 ## Errors
 
-`index-corrupted`, `not-a-bitbm25-index`, `permission-denied` (needs SELECT on the table or the index's columns).
+`index-corrupted` for damage, `io-error` when a cache file can't be read or built, `reindex-required` for an index in a format this version can't read: the metapage layout, every segment's version, then the descriptor's encoding and analysis version, all before any segment or cache-file checksum, so an old index with a stale cache file is not reported as damaged. An exclusion of another format is `reindex-required` too, but `verify` reaches it only after that segment's checksums, so earlier damage is reported as `index-corrupted` first; an exclusion it can't decode is `index-corrupted`, `not-a-bitbm25-index`, `permission-denied` (needs SELECT on the table or the index's columns).
