@@ -194,9 +194,14 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
   intervals, a relation's satisfying side, nothing under `NOT`). With no `query =>`, a call binds
   the statement's `==>` on the same column. A call whose memory bound passes
   `bitbm25.highlight_memory_limit` (default 1GB, SUSET) is held to it as it reads the document,
-  and refused when its tokens or marks would pass it.
+  and refused when its tokens or marks would pass it. With the default limit and field analyzer,
+  that serves English documents of about 15 MB in `highlight` and unwrapped `highlight_ansi`,
+  9 MB in wrapped `highlight_ansi`, and 8 MB in `highlight_info`, for a query that marks a few
+  words in a hundred or one in four.
 - `bitbm25.snippet(body)`, `snippets`, `snippet_positions`: pg_search's fragments (Tantivy's rule,
-  windows in bytes, HTML-escaped).
+  windows in bytes, HTML-escaped). Under the same limit, a snippet serves English documents of
+  about 11 MB for a query that marks a few words in a hundred, and 8 MB for one that marks one
+  word in four.
 - `bitbm25.tokenize(text, ...)`, `bitbm25.maybe_quote(word)`: TIN's, with positions and byte
   ranges.
 - `bitbm25.explain_query(index, query, field)`, `bitbm25.index_info(index)` (and `_text` twins),

@@ -17,10 +17,17 @@ bound is a few hundred bytes per document byte for most analyzers. A call whose 
 `bitbm25.highlight_memory_limit` (default 1GB, Postgres's largest single allocation) is held to the
 limit as it reads the document: its tokens are counted as they come, a few hundred bytes each, and
 the call is refused when the next would pass the limit, so one call can't run the server out of
-memory. English text has about one token in six bytes, so the default serves English documents of
-about 11 MB in a snippet and 15 MB in a highlight. Phrases, spans and snippet fragments, whose memory depends on where the matches
-fall, are counted as they are built against what is left of the limit, and refused when they would
-pass it.
+memory. English text has about one token in six bytes. With the default field analyzer
+(`standard`), the default limit serves English documents of about these sizes, measured for a
+query that marks a few words in a hundred and for one that marks one word in four:
+
+- 15 MB in `highlight`, and in `highlight_ansi` without `wrap_to`, for both queries;
+- 9 MB in `highlight_ansi` wrapped (`wrap_to` above 0), for both;
+- 8 MB in `highlight_info`, for both;
+- 11 MB in a snippet for the first query, and 8 MB for the second.
+
+Phrases, spans and snippet fragments, whose memory depends on where the matches fall, are counted
+as they are built against what is left of the limit, and refused when they would pass it.
 
 Analyzers that stack tokens (`ngram`, `edge_ngram`) read at most 2^20 tokens of a document
 (`highlight-truncated`), whatever its size.
