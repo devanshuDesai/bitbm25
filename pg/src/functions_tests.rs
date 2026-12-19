@@ -833,6 +833,49 @@ mod tests {
         assert!(f[3].starts_with("Run REINDEX INDEX on the index."), "{f:?}");
     }
 
+    /// Bytes that match what their segment recorded (CRC) but fail the engine's own checks of a
+    /// segment (not a segment at all, refused on open; a section's checksum, refused by verify),
+    /// met while a query builds the segment's cache file, are the index's corruption
+    /// (index-corrupted, REINDEX), not a file error of the data directory (io-error); the
+    /// temporary file goes as the error unwinds. The OS refusing the temporary file is still a
+    /// file error.
+    #[pg_test]
+    fn cache_build_content_checks_are_corruption() {
+        Spi::run("CREATE TABLE cc (id int, body text); INSERT INTO cc SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX cc_idx ON cc USING bitbm25 (body); SELECT count(*) FROM cc WHERE body ==> 'apple'").unwrap();
+        let rel = crate::testing::open_named("cc_idx");
+        let meta = crate::page::meta::read_meta(&rel);
+        let file = || crate::cache::segment_path(&rel, meta.incarnation, &crate::page::manifest::read_manifest(&rel, &meta).segments[0]);
+        let good = std::fs::read(file()).unwrap();
+        let dir = file().parent().unwrap().to_path_buf();
+        // `bytes` as the index's segment, then a query that builds its cache file: the error's
+        // SQLSTATE, id, whether its HINT is REINDEX, and the temporary files left beside the file
+        let build = |bytes: &[u8]| {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            Spi::run(&format!("SELECT bitbm25.test_replace_segment('cc_idx'::regclass, '\\x{hex}'::bytea)")).unwrap();
+            crate::view::forget(&rel);
+            let f = fields("SELECT count(*) FROM cc WHERE body ==> 'apple'");
+            let tmp = format!("{}.tmp.", file().file_name().unwrap().to_string_lossy());
+            let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|d| d.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(&tmp)).collect();
+            (f[0].clone(), id_of(&f).to_string(), f[3].starts_with("Run REINDEX INDEX on the index."), left, f[2].clone())
+        };
+        let mut section = good.clone();
+        let at = section.len() / 2;
+        section[at] ^= 0x55;
+        let mut got = vec![("not a segment", build(&[7; 20_000])), ("a section's checksum", build(&section))];
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        got.push(("a directory the OS won't write in", build(&good)));
+        std::fs::set_permissions(&dir, mode).unwrap();
+        // the DETAIL is printed, not compared
+        let outcomes: Vec<_> = got.iter().map(|(what, (code, id, reindex, left, _))| (*what, code.as_str(), id.as_str(), *reindex, left.len())).collect();
+        assert_eq!(
+            outcomes,
+            [("not a segment", "XX001", "index-corrupted", true, 0), ("a section's checksum", "XX001", "index-corrupted", true, 0), ("a directory the OS won't write in", "42501", "io-error", false, 0)],
+            "{got:?}"
+        );
+    }
+
     #[pg_test]
     fn verify_oid_form_gone() {
         assert_eq!(text("SELECT to_regprocedure('bitbm25.verify(oid)')::text"), None);
