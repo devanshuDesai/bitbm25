@@ -1,0 +1,39 @@
+# at f708a0d  M check.sh 
+ok     PGHOSTADDR=127.0.0.1 PGPORT=29779 (config.toml: base_port = 29760): reached the pgrx server only
+ok     PGSERVICE=decoy PGSERVICEFILE=/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.SEeNddUxKM/pg_service.conf PGPORT=29779 (config.toml: base_port = 29760): reached the pgrx server only
+ok     PGPORT=29779 (config.toml: base_port = 29760): reached the pgrx server only
+ok     (config.toml: base_port = 29_760): reached the pgrx server only
+ok     (config.toml:   base_port = 29760): reached the pgrx server only
+ok     PGRX_PG_CONFIG_PATH=/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.SEeNddUxKM/pgrx/18.0/pgrx-install/bin/pg_config: refused before cargo built anything
+ok     PGRX_TEST_SKIP=1: refused before cargo built anything
+ok     config.toml's pg18 = "/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.SEeNddUxKM/other/bin/pg_config": refused before cargo built anything
+exit 0
+## test-check.sh
+ok     fails: configured /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/bare
+ok     fails: configured /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/no-tap
+ok     fails: configured /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/no-injection
+ok     passes: configured /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/both
+ok     fails: discover /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/no-tests
+ok     passes: discover .
+ok     fails: pgrx_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/empty
+ok     fails: pgrx_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/pgrx-none
+ok     passes: pgrx_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/pgrx
+ok     fails: specs_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/empty 0
+ok     fails: specs_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/empty 10
+ok     fails: specs_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/suites-none 0
+ok     fails: specs_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/suites 11
+ok     passes: specs_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/suites 10
+ok     fails: taps_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/empty 0
+ok     fails: taps_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/empty 29
+ok     fails: taps_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/suites-none 0
+ok     fails: taps_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/no-tap-support 29
+ok     fails: taps_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/suites 30
+ok     passes: taps_ran /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.DAFFmP8JXd/suites 29
+exit 0
+## by hand, check.sh at f708a0d+fix: a pgrx home whose config.toml registers another pg_config (real cargo-pgrx answers)
+check.sh: PostgreSQL 18.0, with injection points and TAP tests
+check.sh: /private/tmp/claude-501/s/875142368987/scratchpad/r7/pgrx/config.toml points pg18 elsewhere: pgrx would test and install with /private/tmp/claude-501/s/875142368987/scratchpad/r7/other/bin/pg_config, not /private/tmp/claude-501/s/875142368987/scratchpad/r7/pgrx/18.0/pgrx-install/bin/pg_config, which check.sh validated; give the test installations their own PGRX_HOME
+exit 1
+## by hand: PGRX_HOME unset, HOME without .pgrx (this machine has /Volumes/ExternalData/XDG/pgrx)
+ls: /private/tmp/claude-501/s/875142368987/scratchpad/r7/nohome/.pgrx/18.*/pgrx-install/bin/pg_config: No such file or directory
+exit 1

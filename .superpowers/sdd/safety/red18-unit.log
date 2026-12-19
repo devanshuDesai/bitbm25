@@ -1,0 +1,383 @@
+# at a0c5bda  M src/diag_tests.rs  M src/tinql_tests.rs 
+## cargo pgrx test pg18 switchover_text
+[32m[1m       Using[0m[39m [37m[1mCliArgument("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+CARGO_TARGET_DIR="/Volumes/ExternalData/exp/bitbm25-safety/pg/target" PGRX_ALL_FEATURES="false" PGRX_BUILD_PROFILE="dev" PGRX_FEATURES="pg18 pg_test" PGRX_MANIFEST_PATH="/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" PGRX_NO_DEFAULT_FEATURES="true" PGRX_NO_SCHEMA="false" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "test" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg18 pg_test" "--no-default-features" "--" "switchover_text"
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-safety/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 12 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.97s
+     Running unittests src/lib.rs (target/debug/build/pg_bitbm25/485146582761e5c4/out/pg_bitbm25-485146582761e5c4)
+
+running 1 test
+test diag_tests::unit::switchover_text ... FAILED
+
+failures:
+
+---- diag_tests::unit::switchover_text stdout ----
+
+thread 'diag_tests::unit::switchover_text' (2786323) panicked at src/diag_tests.rs:160:9:
+assertion `left == right` failed
+  left: "DO $swap$ DECLARE old_idx oid := 16384; differs text; BEGIN IF pg_catalog.current_database() <> 'postgres' OR (SELECT system_identifier FROM pg_catalog.pg_control_system()) <> 7000000000000000001 THEN RAISE EXCEPTION 'this HINT is for database % of cluster %, and this is database % of cluster %: nothing was done; run it there, or run the query again here for a fresh HINT from the current index', 'postgres', 7000000000000000001, pg_catalog.current_database(), (SELECT system_identifier FROM pg_catalog.pg_control_system()); END IF; SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was done; run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was done; run the query again for a fresh HINT from the current index', differs; END IF; END $swap$; CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$ DECLARE old_idx oid := 16384; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_16384'); differs text; BEGIN SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index', differs; END IF; SELECT pg_catalog.concat_ws(', ', CASE WHEN i.indrelid <> o.indrelid THEN 'another table' END, CASE WHEN c.relam <> oc.relam THEN 'another access method' END, CASE WHEN i.indkey IS DISTINCT FROM o.indkey OR pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) THEN 'other key columns' END, CASE WHEN pg_catalog.pg_get_expr(i.indpred, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indpred, o.indrelid) THEN 'another predicate' END, CASE WHEN i.indclass IS DISTINCT FROM o.indclass THEN 'other operator classes' END, CASE WHEN i.indcollation IS DISTINCT FROM o.indcollation THEN 'other collations' END, CASE WHEN i.indoption IS DISTINCT FROM o.indoption THEN 'other column orderings' END, CASE WHEN EXISTS (SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_attribute b ON b.attrelid = old_idx AND b.attnum = a.attnum WHERE a.attrelid = new_idx AND ARRAY(SELECT x FROM pg_catalog.unnest(a.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(b.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x)) THEN 'other column options' END, CASE WHEN ARRAY(SELECT x FROM pg_catalog.unnest(c.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(oc.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) THEN 'other options' END, CASE WHEN c.reltablespace <> oc.reltablespace THEN 'another tablespace' END, CASE WHEN NOT i.indisvalid THEN 'not valid' END, CASE WHEN NOT coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(c.reloptions) WHERE option_name = 'retired'), false) THEN 'not retired' END, CASE WHEN (EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = 2 AND 'positions=true' = ANY (a.attoptions))) IS NOT TRUE THEN 'no positions on the field' END) INTO differs FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid, pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE i.indexrelid = new_idx AND o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: nothing was swapped; run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): nothing was swapped; drop it, then run the query again for a fresh HINT from the current index', differs; END IF; EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, 'pt_idx_retired_16384'); END $swap$; DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>"
+ right: "DO $swap$ DECLARE old_idx oid := 16384; differs text; BEGIN IF pg_catalog.current_database() <> 'postgres' OR (SELECT system_identifier FROM pg_catalog.pg_control_system()) <> 7000000000000000001 THEN RAISE EXCEPTION 'this HINT is for database % of cluster %, and this is database % of cluster %: nothing was done; run it there, or run the query again here for a fresh HINT from the current index', 'postgres', 7000000000000000001, pg_catalog.current_database(), (SELECT system_identifier FROM pg_catalog.pg_control_system()); END IF; SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was done; run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was done; run the query again for a fresh HINT from the current index', differs; END IF; END $swap$; CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$ DECLARE old_idx oid := 16384; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_16384'); differs text; BEGIN SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index', differs; END IF; SELECT pg_catalog.concat_ws(', ', CASE WHEN i.indrelid <> o.indrelid THEN 'another table' END, CASE WHEN c.relam <> oc.relam THEN 'another access method' END, CASE WHEN i.indkey IS DISTINCT FROM o.indkey OR pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) THEN 'other key columns' END, CASE WHEN pg_catalog.pg_get_expr(i.indpred, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indpred, o.indrelid) THEN 'another predicate' END, CASE WHEN i.indclass IS DISTINCT FROM o.indclass THEN 'other operator classes' END, CASE WHEN i.indcollation IS DISTINCT FROM o.indcollation THEN 'other collations' END, CASE WHEN i.indoption IS DISTINCT FROM o.indoption THEN 'other column orderings' END, CASE WHEN EXISTS (SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_attribute b ON b.attrelid = old_idx AND b.attnum = a.attnum WHERE a.attrelid = new_idx AND ARRAY(SELECT x FROM pg_catalog.unnest(a.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(b.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x)) THEN 'other column options' END, CASE WHEN ARRAY(SELECT x FROM pg_catalog.unnest(c.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(oc.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) THEN 'other options' END, CASE WHEN c.reltablespace <> oc.reltablespace THEN 'another tablespace' END, CASE WHEN NOT i.indisvalid THEN 'not valid' END, CASE WHEN NOT coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(c.reloptions) WHERE option_name = 'retired'), false) THEN 'not retired' END, CASE WHEN (EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = 2 AND 'positions=true' = ANY (a.attoptions))) IS NOT TRUE THEN 'no positions on the field' END) INTO differs FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid, pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE i.indexrelid = new_idx AND o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: nothing was swapped; run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): nothing was swapped; drop it, then run the query again for a fresh HINT from the current index', differs; END IF; EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, 'pt_idx_retired_16384'); END $swap$; DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d '<connection string of the writable primary>' -f <file>"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    diag_tests::unit::switchover_text
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 700 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+exit 1
+## cargo pgrx test pg18 positions_hint_from_catalog
+[32m[1m       Using[0m[39m [37m[1mCliArgument("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+CARGO_TARGET_DIR="/Volumes/ExternalData/exp/bitbm25-safety/pg/target" PGRX_ALL_FEATURES="false" PGRX_BUILD_PROFILE="dev" PGRX_FEATURES="pg18 pg_test" PGRX_MANIFEST_PATH="/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" PGRX_NO_DEFAULT_FEATURES="true" PGRX_NO_SCHEMA="false" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "test" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg18 pg_test" "--no-default-features" "--" "positions_hint_from_catalog"
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 12 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.48s
+     Running unittests src/lib.rs (target/debug/build/pg_bitbm25/485146582761e5c4/out/pg_bitbm25-485146582761e5c4)
+
+running 1 test
+[32m[1m       Using[0m[39m [37m[1mPgConfig("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+[32m[1m    Building[0m[39m extension with features [36mpg18 pg_test[39m
+[32m[1m     Running[0m[39m command [36menv -u PGRX_PG_CONFIG_AS_ENV CARGO_PGRX_EXTVERSION="0.1.0" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "rustc" "--lib" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg18 pg_test" "--no-default-features" "--message-format=json-render-diagnostics"[39m
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-safety/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 12 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 13.95s
+[32m[1m  Installing[0m[39m extension
+[32m[1m     Copying[0m[39m control file to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25.control[39m
+[32m[1m     Copying[0m[39m shared library to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib[39m
+[32m[1m  Discovered[0m[39m [36m[1m824[0m[39m SQL entities: [36m[1m32[0m[39m schemas ([36m[1m2[0m[39m unique), [36m[1m784[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+test tinql_tests::tests::pg_positions_hint_from_catalog ... FAILED
+
+failures:
+
+---- tinql_tests::tests::pg_positions_hint_from_catalog stdout ----
+[32m[1m     Running[0m[39m cd "/Volumes/ExternalData/exp/bitbm25-safety/pg/target/test-pgdata" && "/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/initdb" "--locale=C" "--lc-ctype=UTF-8" "-D" "/Volumes/ExternalData/exp/bitbm25-safety/pg/target/test-pgdata/18-80615"
+[32m[1m    Finished[0m[39m initializing database
+[32m[1m    Starting[0m[39m test Postgres on port [36m[1m50057[0m[39m
+[36m[2026-12-19 02:16:46.622 PST] [80712] [6b26598e.13b48]: LOG:  starting PostgreSQL 18.7 on aarch64-apple-darwin27.2.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit[39m
+[36m[2026-12-19 02:16:46.623 PST] [80712] [6b26598e.13b48]: LOG:  listening on IPv6 address "::1", port 50057[39m
+[36m[2026-12-19 02:16:46.623 PST] [80712] [6b26598e.13b48]: LOG:  listening on IPv4 address "127.0.0.1", port 50057[39m
+[36m[2026-12-19 02:16:46.624 PST] [80712] [6b26598e.13b48]: LOG:  listening on Unix socket "/tmp/pgrx-test-sockets-18-80615/.s.PGSQL.50057"[39m
+[36m[2026-12-19 02:16:46.628 PST] [80718] [6b26598e.13b4e]: LOG:  database system was shut down at 2026-12-19 02:16:46 PST[39m
+[32m[1m    Creating[0m[39m database [36m[1mpgrx_tests[0m[39m
+
+thread 'tinql_tests::tests::pg_positions_hint_from_catalog' (2786806) panicked at /Volumes/ExternalData/XDG/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/pgrx-tests-0.20.1/src/framework.rs:155:9:
+
+
+Postgres Messages:
+[37m[2m[2026-12-19 02:16:46.622 PST] [80712] [6b26598e.13b48]: LOG:  starting PostgreSQL 18.7 on aarch64-apple-darwin27.2.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit
+[2026-12-19 02:16:46.623 PST] [80712] [6b26598e.13b48]: LOG:  listening on IPv6 address "::1", port 50057
+[2026-12-19 02:16:46.623 PST] [80712] [6b26598e.13b48]: LOG:  listening on IPv4 address "127.0.0.1", port 50057
+[2026-12-19 02:16:46.624 PST] [80712] [6b26598e.13b48]: LOG:  listening on Unix socket "/tmp/pgrx-test-sockets-18-80615/.s.PGSQL.50057"
+[2026-12-19 02:16:46.629 PST] [80712] [6b26598e.13b48]: LOG:  database system is ready to accept connections
+[0m[39m
+
+Test Function Messages:
+[36m[2026-12-19 02:16:47.401 PST] [80734] [6b26598f.13b5e]: LOG:  statement: SELECT to_hex(trunc(EXTRACT(EPOCH FROM backend_start))::integer) || '.' || to_hex(pid) AS sid FROM pg_stat_activity WHERE pid = pg_backend_pid();
+[2026-12-19 02:16:47.406 PST] [80734] [6b26598f.13b5e]: LOG:  statement: BEGIN
+[2026-12-19 02:16:47.406 PST] [80734] [6b26598f.13b5e]: LOG:  statement: SELECT "tests"."positions_hint_from_catalog"();
+[2026-12-19 02:16:47.446 PST] [80734] [6b26598f.13b5e]: ERROR:  DO $swap$ DECLARE old_idx oid := 17206; differs text; BEGIN IF pg_catalog.current_database() <> 'pgrx_tests' OR (SELECT system_identifier FROM pg_catalog.pg_control_system()) <> 7720957076281535279 THEN RAISE EXCEPTION 'this HINT is for database % of cluster %, and this is database % of cluster %: nothing was done; run it there, or run the query again here for a fresh HINT from the current index', 'pgrx_tests', 7720957076281535279, pg_catalog.current_database(), (SELECT system_identifier FROM pg_catalog.pg_control_system()); END IF; SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 17206) is gone: nothing was done; run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 17206) is %: nothing was done; run the query again for a fresh HINT from the current index', differs; END IF; END $swap$; CREATE INDEX CONCURRENTLY pt_idx_positions_17206 ON public.pt USING bitbm25 (title public.bitbm25_text_ops, body public.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$ DECLARE old_idx oid := 17206; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_17206'); differs text; BEGIN SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 17206) is gone: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 17206) is %: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index', differs; END IF; SELECT pg_catalog.concat_ws(', ', CASE WHEN i.indrelid <> o.indrelid THEN 'another table' END, CASE WHEN c.relam <> oc.relam THEN 'another access method' END, CASE WHEN i.indkey IS DISTINCT FROM o.indkey OR pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) THEN 'other key columns' END, CASE WHEN pg_catalog.pg_get_expr(i.indpred, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indpred, o.indrelid) THEN 'another predicate' END, CASE WHEN i.indclass IS DISTINCT FROM o.indclass THEN 'other operator classes' END, CASE WHEN i.indcollation IS DISTINCT FROM o.indcollation THEN 'other collations' END, CASE WHEN i.indoption IS DISTINCT FROM o.indoption THEN 'other column orderings' END, CASE WHEN EXISTS (SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_attribute b ON b.attrelid = old_idx AND b.attnum = a.attnum WHERE a.attrelid = new_idx AND ARRAY(SELECT x FROM pg_catalog.unnest(a.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(b.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x)) THEN 'other column options' END, CASE WHEN ARRAY(SELECT x FROM pg_catalog.unnest(c.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(oc.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) THEN 'other options' END, CASE WHEN c.reltablespace <> oc.reltablespace THEN 'another tablespace' END, CASE WHEN NOT i.indisvalid THEN 'not valid' END, CASE WHEN NOT coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(c.reloptions) WHERE option_name = 'retired'), false) THEN 'not retired' END, CASE WHEN (EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = 2 AND 'positions=true' = ANY (a.attoptions))) IS NOT TRUE THEN 'no positions on the field' END) INTO differs FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid, pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE i.indexrelid = new_idx AND o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: nothing was swapped; run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): nothing was swapped; drop it, then run the query again for a fresh HINT from the current index', differs; END IF; EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, 'pt_idx_retired_17206'); END $swap$; DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_17206; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>.  See bitbm25 error phrase-needs-positions.
+[2026-12-19 02:16:47.446 PST] [80734] [6b26598f.13b5e]: STATEMENT:  SELECT "tests"."positions_hint_from_catalog"();
+[2026-12-19 02:16:47.446 PST] [80734] [6b26598f.13b5e]: LOG:  statement: ROLLBACK
+[39m
+
+Client Error:
+[31m[1mDO $swap$ DECLARE old_idx oid := 17206; differs text; BEGIN IF pg_catalog.current_database() <> 'pgrx_tests' OR (SELECT system_identifier FROM pg_catalog.pg_control_system()) <> 7720957076281535279 THEN RAISE EXCEPTION 'this HINT is for database % of cluster %, and this is database % of cluster %: nothing was done; run it there, or run the query again here for a fresh HINT from the current index', 'pgrx_tests', 7720957076281535279, pg_catalog.current_database(), (SELECT system_identifier FROM pg_catalog.pg_control_system()); END IF; SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 17206) is gone: nothing was done; run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 17206) is %: nothing was done; run the query again for a fresh HINT from the current index', differs; END IF; END $swap$; CREATE INDEX CONCURRENTLY pt_idx_positions_17206 ON public.pt USING bitbm25 (title public.bitbm25_text_ops, body public.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$ DECLARE old_idx oid := 17206; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_17206'); differs text; BEGIN SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 17206) is gone: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 17206) is %: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index', differs; END IF; SELECT pg_catalog.concat_ws(', ', CASE WHEN i.indrelid <> o.indrelid THEN 'another table' END, CASE WHEN c.relam <> oc.relam THEN 'another access method' END, CASE WHEN i.indkey IS DISTINCT FROM o.indkey OR pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) THEN 'other key columns' END, CASE WHEN pg_catalog.pg_get_expr(i.indpred, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indpred, o.indrelid) THEN 'another predicate' END, CASE WHEN i.indclass IS DISTINCT FROM o.indclass THEN 'other operator classes' END, CASE WHEN i.indcollation IS DISTINCT FROM o.indcollation THEN 'other collations' END, CASE WHEN i.indoption IS DISTINCT FROM o.indoption THEN 'other column orderings' END, CASE WHEN EXISTS (SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_attribute b ON b.attrelid = old_idx AND b.attnum = a.attnum WHERE a.attrelid = new_idx AND ARRAY(SELECT x FROM pg_catalog.unnest(a.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(b.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x)) THEN 'other column options' END, CASE WHEN ARRAY(SELECT x FROM pg_catalog.unnest(c.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(oc.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) THEN 'other options' END, CASE WHEN c.reltablespace <> oc.reltablespace THEN 'another tablespace' END, CASE WHEN NOT i.indisvalid THEN 'not valid' END, CASE WHEN NOT coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(c.reloptions) WHERE option_name = 'retired'), false) THEN 'not retired' END, CASE WHEN (EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = 2 AND 'positions=true' = ANY (a.attoptions))) IS NOT TRUE THEN 'no positions on the field' END) INTO differs FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid, pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE i.indexrelid = new_idx AND o.indexrelid = old_idx; IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: nothing was swapped; run the query again for a fresh HINT from the current index'; END IF; IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): nothing was swapped; drop it, then run the query again for a fresh HINT from the current index', differs; END IF; EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, 'pt_idx_retired_17206'); END $swap$; DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_17206; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>.  See bitbm25 error phrase-needs-positions.[0m[39m
+postgres location: [37m[2mtinql_tests.rs:257[0m[39m
+rust location: [33m<unknown>[39m
+
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tinql_tests::tests::pg_positions_hint_from_catalog
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 700 filtered out; finished in 16.91s
+
+error: test failed, to rerun pass `--lib`
+exit 1
