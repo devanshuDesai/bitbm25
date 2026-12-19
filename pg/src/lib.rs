@@ -19,8 +19,18 @@ macro_rules! am_site {
 #[cfg(not(feature = "measure"))]
 macro_rules! am_site {
     ($class:ident) => {
-        ()
+        crate::NoSite
     };
+}
+
+/// What `am_site!` is without the `measure` feature: nothing, but a value that drops, so a site
+/// closed with `drop` is no call on a unit.
+#[cfg(not(feature = "measure"))]
+pub(crate) struct NoSite;
+
+#[cfg(not(feature = "measure"))]
+impl Drop for NoSite {
+    fn drop(&mut self) {}
 }
 
 mod am;

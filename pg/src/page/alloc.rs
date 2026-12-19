@@ -39,7 +39,8 @@ impl Runs {
     }
 
     /// The runs as `first-last` ranges, comma-separated ("" for none): how the trace lines and the
-    /// test functions that name runs print them.
+    /// test functions that name runs print them (measure builds, which the test builds are too).
+    #[cfg(feature = "measure")]
     pub(crate) fn text(&self) -> String {
         self.0.iter().map(|&(b, n)| format!("{b}-{}", u64::from(b) + u64::from(n) - 1)).collect::<Vec<_>>().join(",")
     }
@@ -764,7 +765,8 @@ pub(crate) mod work {
         WORK.set(w);
     }
 
-    /// The work counted since the last call, and the count restarted.
+    /// The work counted since the last call, and the count restarted (the pg tests read it).
+    #[cfg(any(test, feature = "pg_test"))]
     pub(crate) fn take() -> Work {
         WORK.replace(Work::default())
     }
