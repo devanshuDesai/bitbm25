@@ -343,6 +343,45 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// Fix round 3, Important 1: an English document of a few megabytes, which 98eb1cb highlighted
+    /// with about 14 bytes of heap per byte, is served under the default
+    /// `bitbm25.highlight_memory_limit` by each highlight function (before: refused, its analyzer's
+    /// worst case of a token per byte past the limit). A document whose real tokens pass a limit is
+    /// still refused under it: the same document under 64MB.
+    #[pg_test]
+    fn highlight_serves_documents_of_a_few_megabytes() {
+        let para = "The river runs past the old mill and under the stone bridge, where children stop to watch the boats go by. \
+                    In the spring the water rises over the banks, and the farmers move their sheep to the higher fields until it falls again. \
+                    Nobody remembers who built the bridge, but every winter someone climbs down to clear the ice from its arches before the river freezes. ";
+        let n = 3_500_000 / para.len() + 1;
+        Spi::run(&format!("CREATE TABLE hm (id int, body text); INSERT INTO hm VALUES (1, repeat('{para}', {n})); CREATE INDEX hm_idx ON hm USING bitbm25 (body)")).unwrap();
+        // 'river' twice a paragraph; marks merged in highlight_info and ANSI are as many
+        let rivers = 2 * n;
+        let calls = [
+            ("highlight", "SELECT (length(bitbm25.highlight(body, query => 'river')) - length(body)) / length('<b></b>') FROM hm", rivers.to_string()),
+            ("highlight_ansi", "SELECT (length(bitbm25.highlight_ansi(body, 0, query => 'river')) - length(body)) / 9 FROM hm", rivers.to_string()),
+            ("highlight_info", "SELECT jsonb_array_length(bitbm25.highlight_info(body, query => 'river')->'marks') FROM hm", rivers.to_string()),
+            ("snippet", "SELECT bitbm25.snippet(body, query => 'river') LIKE '%<b>river</b>%' FROM hm", "true".to_string()),
+            ("bound highlight", "SELECT (length(bitbm25.highlight(body)) - length(body)) / length('<b></b>') FROM hm WHERE body ==> 'river'", rivers.to_string()),
+        ];
+        let mut wrong = Vec::new();
+        for (what, sql, want) in &calls {
+            let got = outcome(&format!("SELECT ({sql})::text"));
+            if got != *want {
+                wrong.push(format!("{what} of {} bytes under the default limit: {got}, want {want}", n * para.len()));
+            }
+        }
+        Spi::run("SET bitbm25.highlight_memory_limit = '64MB'").unwrap();
+        for (what, sql, _) in &calls {
+            let refused = outcome(&format!("SELECT ({sql})::text"));
+            if !(refused.starts_with("ERROR 53400: ") && refused.contains("bitbm25.highlight_memory_limit")) {
+                wrong.push(format!("{what} under 64MB: got {refused:?}, want ERROR 53400 naming bitbm25.highlight_memory_limit"));
+            }
+        }
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// The last highlight call's heap as its budget counted it (`functions::LAST_HEAP`).
     #[pg_extern]
     fn test_last_highlight_heap() -> i64 {
