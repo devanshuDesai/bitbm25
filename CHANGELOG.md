@@ -68,8 +68,9 @@ extension, whose reference is [pg/README.md](pg/README.md).
   rows PlanetScale's Lead returns.
 - Phrases, spans and positional filters need `positions = true`, which defaults to `false`.
   Without positions, such a query fails with `phrase-needs-positions`. Its HINT gives switchover
-  SQL for that field, to run as one file with `psql -X -v ON_ERROR_STOP=1 -f`. The SQL finds the
-  old index by its OID and checks the new one before it swaps them. For an index attached to a
+  SQL for that field, to run as one file with `psql -X -v ON_ERROR_STOP=1 -f`. The SQL refuses
+  outside the HINT's database and cluster or when the old index is no longer valid and active, finds
+  the old index by its OID and checks the new one before it swaps them. For an index attached to a
   partitioned index, the HINT names the partitioned index to build again.
 - `bitbm25.fuzzy_transposition_cost = 1` counts a swap of neighbouring characters as one edit
   instead of two.
