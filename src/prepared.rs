@@ -1093,7 +1093,9 @@ struct QueueState {
 fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path, queue_bytes: u64, scratch_limit: Option<u64>, output_limit: Option<u64>, stop: &dyn Fn() -> bool) -> io::Result<Assembled> {
     let limit = scratch_limit.map(|m| seg::ScratchLimit::new(m, "scratch"));
     let out_limit = output_limit.map(|m| seg::ScratchLimit::new(m, "output"));
-    let root = seg::TempDir::new_in_held(dir, "prepared", seg::Held::limited(limit.clone(), None))?;
+    // the root's count carries both limits, and the segment file below is counted against it: its
+    // bytes are released when the root drops, whichever way the assembly ends (RC-I6)
+    let root = seg::TempDir::new_in_held(dir, "prepared", seg::Held::limited(limit.clone(), out_limit.clone()))?;
     let path = root.0.join("merged.seg");
     let mut t = HostTicker::new(stop);
     // a call first: the sizing pass's last stretch and assembly's first are two intervals
@@ -1246,7 +1248,7 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
             site!(Charge::E5FieldCopies);
             seg::Assembler::new_exact(sh.order, sh.meta.clone(), inputs, columns, ids, &reserve)?
         };
-        asm.to_file_held(&root.0, &path, Some(&seg::Held::limited(limit.clone(), out_limit.clone())), seg::Held::limited(limit.clone(), None))?
+        asm.to_file_held(&root.0, &path, Some(&root.1), seg::Held::limited(limit.clone(), None))?
     };
     drop(reserve);
     // the batches

@@ -119,6 +119,12 @@ pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
 #[cfg(feature = "measure")]
 #[doc(hidden)]
 pub use seg::take_scratch_peak;
+/// Installs the function told every change in the bytes scratch files hold (feature `measure`): `f(delta)`,
+/// positive as a file grows and negative as a directory's count is released, prepared and W0 merges
+/// alike, on whatever thread makes the change. Once per process; a host's server-wide meter sums it.
+#[cfg(feature = "measure")]
+#[doc(hidden)]
+pub use seg::set_scratch_observer;
 pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
 pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
 pub(crate) use seg::{Index, Order};
