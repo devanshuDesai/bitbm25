@@ -59,15 +59,20 @@ refuse() { fail "$1 is set, so $2: unset $1 and run check.sh again"; } # <variab
 for x in $(compgen -e); do case $x in PGRX_*) ;; PG[A-Z]*) unset "$x" ;; esac; done
 v=${1:-18}
 # Paths come from the environment. This laptop's layout fills in a variable only when it is unset
-# and the path exists; PGRX_HOME otherwise falls back to pgrx's own default, ~/.pgrx.
+# and the path exists. PGRX_HOME is chosen as pgrx chooses it: $PGRX_HOME, else ~/.pgrx.
 for d in RUSTUP_HOME=/Volumes/ExternalData/XDG/rustup CARGO_HOME=/Volumes/ExternalData/XDG/cargo \
-  PGRX_HOME=/Volumes/ExternalData/XDG/pgrx PERL5LIB=/Volumes/ExternalData/XDG/perl5/lib/perl5; do
+  PERL5LIB=/Volumes/ExternalData/XDG/perl5/lib/perl5; do
   eval "[ -n \"\${${d%%=*}:-}\" ]" || [ ! -e "${d#*=}" ] || export "${d%%=*}=${d#*=}"
 done
 [ -z "${CARGO_HOME:-}" ] || export PATH=$CARGO_HOME/bin:$PATH
 export PGRX_HOME=${PGRX_HOME:-$HOME/.pgrx}
 pc=$(ls -d "$PGRX_HOME"/$v.*/pgrx-install/bin/pg_config)
 configured "$pc"
+# cargo pgrx test, the install its tests run and cargo pgrx start take the pg_config that pgrx
+# reads from PGRX_HOME's config.toml for the version, which `cargo pgrx init --pg$v <another>`
+# rewrites; pgrx answers which one it is, and it must be the file validated above
+pgrx_pc=$(cargo pgrx info pg-config "pg$v") || fail "cargo pgrx info pg-config pg$v failed, so which Postgres pgrx would install into is unknown"
+[[ $pgrx_pc -ef $pc ]] || fail "$PGRX_HOME/config.toml points pg$v elsewhere: pgrx would test and install with $pgrx_pc, not $pc, which check.sh validated; give the test installations their own PGRX_HOME"
 discover .
 logs=check_logs && rm -rf "$logs" && mkdir "$logs"
 set -o pipefail # tee keeps a copy of each suite's output; the suite's exit status still counts
