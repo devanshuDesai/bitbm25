@@ -9,7 +9,7 @@ use crate::page::manifest::read_manifest;
 use crate::page::meta::read_meta;
 use crate::page::stamp::Kind;
 
-fn corrupt(index: &PgRelation, what: &str, chain: &ChainRef, detail: String) -> ! {
+pub(crate) fn corrupt(index: &PgRelation, what: &str, chain: &ChainRef, detail: String) -> ! {
     crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: {what} chain {} is corrupt", index.name(), chain.chain_id))
         .detail(detail)
         .hint("Run REINDEX INDEX on the index.")

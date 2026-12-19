@@ -251,7 +251,8 @@ fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
         let crc = w.1.finalize();
         let file = at("write", w.0.into_inner().map_err(|e| e.into_error()))?;
         if crc != e.header_crc {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "the pages' bytes differ from what was written"));
+            // the index's pages are damaged, not the file: corruption, as verify reports it
+            crate::verify::corrupt(rel, "segment", &e.chain, "its bytes differ from what was written (CRC)".into());
         }
         at("verify", at("map", Segment::open(&tmp))?.verify())?;
         at("sync", file.sync_all())?;
