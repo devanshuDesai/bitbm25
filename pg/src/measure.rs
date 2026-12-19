@@ -585,9 +585,13 @@ fn take_windows() -> Vec<Window> {
     (all.len, all.overflowed) = (0, false);
     drop(all);
     if overflowed {
-        crate::diag::Diag::new("extension-windows-overflowed", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("bitbm25.measure_extension_windows kept {WINDOW_ROWS} windows and dropped later ones"))
-            .hint("Call bitbm25.measure_extension_windows() after every statement.")
-            .raise();
+        // no error page for it: a measurement build's own error, named in its message
+        pgrx::ereport!(
+            PgLogLevel::ERROR,
+            PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+            format!("extension-windows-overflowed: bitbm25.measure_extension_windows kept {WINDOW_ROWS} windows and dropped later ones"),
+            "Call bitbm25.measure_extension_windows() after every statement."
+        );
     }
     out
 }
