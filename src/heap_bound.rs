@@ -28,7 +28,7 @@ use crate::{Analyzer, Query};
 
 /// What a highlight's caller builds from its result, per unit, on top of the engine's own heap:
 /// a merge, a rendering, a JSON tree, scores, fragments. Each a bound the caller derives.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Downstream {
     /// Bytes whatever the marks: an output the size of the value, say.
     pub fixed: u64,

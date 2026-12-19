@@ -362,11 +362,11 @@ pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field:
 
 // ---- highlights (spec "Highlighting") ----
 
-/// What a call site prepares once for its query texts (ruling R31): the field it analyzes with,
-/// the highlighter of its queries, and for a bound call the index field it reads statistics of.
+/// What a call site prepares once for its query texts (ruling R31): the highlighter of its
+/// queries with the field it analyzes with, and for a bound call the index field it reads
+/// statistics of.
 pub(crate) struct Prepared {
-    pub(crate) field: bitbm25::FieldSpec,
-    pub(crate) hl: bitbm25::Highlighter,
+    pub(crate) hl: bitbm25::FieldHighlighter,
     pub(crate) bound: Option<BoundField>,
     /// Whether snippets score by the field's `df`: a bound call whose caller row-level security
     /// doesn't restrict (the index's df counts every row, hidden ones too: `pg_stats`' rule).
@@ -424,7 +424,7 @@ fn standalone(fcinfo: pg_sys::FunctionCallInfo, query: &str, args: AnalysisArgs)
         let field = standalone_field(&args);
         let q = parse_or_raise(&field, query, None);
         let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
-        Prepared { field, hl, bound: None, uses_df: false }
+        Prepared { hl: bitbm25::FieldHighlighter::new(hl, field.analyzer, field.gaps), bound: None, uses_df: false }
     });
     site.prepared.as_ref().expect("prepared")
 }
@@ -474,12 +474,15 @@ mod cost {
     /// part's text HTML-escaped (6 bytes a byte at most) and a space, a `$QUERY_LABEL` its label
     /// (`explain::label`: at most 2 bytes a byte) and a space, once per part of the mark (each
     /// part of a merged mark is one raw mark's); the array's elements and outputs.
-    pub(super) fn tags(hl: &bitbm25::Highlighter, begin: &str, end: &str, bytes: usize, elements: usize) -> Downstream {
+    pub(super) fn tags(hl: &bitbm25::FieldHighlighter, begin: &str, end: &str, bytes: usize, elements: usize) -> Downstream {
         use std::num::Saturating as S;
         let n = |k: usize| S(k as u64);
         let (parts, _, longest) = hl.parts_size();
         let count = |p: &str| n(begin.matches(p).count()) + n(end.matches(p).count());
-        let tags = n(begin.len()) + n(end.len()) + count("$QUERY_PART") * (S(1) + S(6) * n(longest)) + count("$QUERY_LABEL") * (S(1) + S(2) * n(longest));
+        // a tag without `$` fills nothing, and one byte search says so: the four substring
+        // searches would cost a short value's highlight more than the rest of its bound
+        let (fill, label) = if begin.contains('$') || end.contains('$') { (count("$QUERY_PART"), count("$QUERY_LABEL")) } else { (S(0), S(0)) };
+        let tags = n(begin.len()) + n(end.len()) + fill * (S(1) + S(6) * n(longest)) + label * (S(1) + S(2) * n(longest));
         Downstream { fixed: (S(3) * n(bytes) + S(2) * n(longest) + n(elements) * S(56) + n(parts / 8) + S(64)).0, per_mark: (S(MERGED) + S(3) * tags).0, ..Downstream::default() }
     }
 
@@ -495,7 +498,7 @@ mod cost {
     /// `info`: the merge, and per mark its JSON (an array of its offsets and parts, each part a
     /// string value and a copy of its text) and its text (two offsets, punctuation, each part
     /// quoted and escaped: 6 bytes a byte at most; grown); the parts and the other keys.
-    pub(super) fn info(hl: &bitbm25::Highlighter) -> Downstream {
+    pub(super) fn info(hl: &bitbm25::FieldHighlighter) -> Downstream {
         let (parts, part_bytes, longest) = hl.parts_size();
         let (parts, part_bytes, longest) = (parts as u64, part_bytes as u64, longest as u64);
         let value = size_of::<serde_json::Value>() as u64;
@@ -535,10 +538,9 @@ fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm
     };
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::arm_expansion();
-    let (a, g) = (&p.field.analyzer, p.field.gaps);
     let budget = bitbm25::Budget { bytes: memory_limit(), then };
-    let h = p.hl.highlights_within(a, g, value, cut, &budget).unwrap_or_else(|e| match e.kind() {
-        std::io::ErrorKind::QuotaExceeded => over_limit(total, p.hl.bound(a, &value, cut, &then), None),
+    let h = p.hl.highlights_within(value, cut, &budget).unwrap_or_else(|e| match e.kind() {
+        std::io::ErrorKind::QuotaExceeded => over_limit(total, p.hl.bound(&value, cut, &then), None),
         _ => engine::<bitbm25::Highlights>(Err(e), total),
     });
     if h.truncated {
@@ -915,7 +917,7 @@ fn bound(fcinfo: pg_sys::FunctionCallInfo, to: Bound, args: AnalysisArgs) -> &'s
         }
         let qs: Vec<bitbm25::Query> = queries.iter().flatten().map(|q| parse_or_raise(&b.spec, q, Some((b.heap, index)))).collect();
         let hl = bitbm25::Highlighter::new(&qs).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-        Prepared { field: b.spec.clone(), hl, bound: Some(b), uses_df: trusted }
+        Prepared { hl: bitbm25::FieldHighlighter::new(hl, b.spec.analyzer.clone(), b.spec.gaps), bound: Some(b), uses_df: trusted }
     })
 }
 
@@ -972,7 +974,7 @@ fn standalone_site(fcinfo: pg_sys::FunctionCallInfo, query: &str) -> &'static mu
         let field = standalone_field(&args);
         let q = parse_or_raise(&field, query, None);
         let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
-        Prepared { field, hl, bound: None, uses_df: false }
+        Prepared { hl: bitbm25::FieldHighlighter::new(hl, field.analyzer, field.gaps), bound: None, uses_df: false }
     })
 }
 

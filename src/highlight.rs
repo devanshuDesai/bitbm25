@@ -1,6 +1,7 @@
 //! Highlights and snippets: the words of a text that make it match a query, found from the text
 //! alone. The host passes a row's text and the analyzer its index was built with; no index is read.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::ops::{ControlFlow, Range};
@@ -257,6 +258,77 @@ pub fn highlights(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, qs:
     Highlighter::new(qs)?.highlights(analyzer, gaps, value)
 }
 
+/// A `Highlighter` with the analyzer and gaps of the field it reads values of, for a host that
+/// highlights many values of one field: each value's bound (`heap_bound::bound`) is remembered
+/// by every input it is a function of (the value's bytes, tokenized bytes and elements, whether
+/// its tokens are kept, the budget and what the host builds), so values of few sizes compute few
+/// bounds, and a run of short values pays a lookup each (fixes-fr2 F2: the budget check costs
+/// under 0.1% of any highlight). Exact: a remembered bound is the bound of every value with its
+/// inputs. One remembered per slot, a value's slot chosen by its sizes.
+pub struct FieldHighlighter {
+    hl: Highlighter,
+    analyzer: Analyzer,
+    gaps: PositionGaps,
+    bounds: [Cell<Option<Bounded>>; BOUNDS],
+}
+
+/// `FieldHighlighter`'s remembered bounds.
+const BOUNDS: usize = 64;
+
+/// A value's bound (`need`) and most, and the inputs they were computed from.
+#[derive(Clone, Copy)]
+struct Bounded {
+    key: BoundKey,
+    need: u64,
+    most: Most,
+}
+
+/// Every input of `heap_bound::bound` that a field's values differ in.
+#[derive(Clone, Copy, PartialEq)]
+struct BoundKey {
+    bytes: usize,
+    text: u64,
+    elements: usize,
+    with_tokens: bool,
+    budget: u64,
+    then: Downstream,
+}
+
+impl FieldHighlighter {
+    pub fn new(hl: Highlighter, analyzer: Analyzer, gaps: PositionGaps) -> FieldHighlighter {
+        FieldHighlighter { hl, analyzer, gaps, bounds: std::array::from_fn(|_| Cell::new(None)) }
+    }
+
+    /// `Highlighter::highlights_within` with this field's analyzer and gaps.
+    pub fn highlights_within(&self, value: TextValue, with_tokens: bool, budget: &Budget) -> io::Result<Highlights> {
+        let bound = self.bound_of(&value, with_tokens, &budget.then, budget.bytes);
+        self.hl.within(&self.analyzer, self.gaps, value, with_tokens, budget, bound)
+    }
+
+    /// `Highlighter::bound` with this field's analyzer.
+    pub fn bound(&self, value: &TextValue, with_tokens: bool, then: &Downstream) -> u64 {
+        self.bound_of(value, with_tokens, then, u64::MAX).0
+    }
+
+    /// `Highlighter::parts_size`.
+    pub fn parts_size(&self) -> (usize, usize, usize) {
+        self.hl.parts_size()
+    }
+
+    /// `heap_bound::bound` of `value`, remembered.
+    fn bound_of(&self, value: &TextValue, with_tokens: bool, then: &Downstream, budget: u64) -> (u64, Most) {
+        let (bytes, text, elements) = read_size(&self.analyzer, value);
+        let key = BoundKey { bytes, text, elements, with_tokens, budget, then: *then };
+        let slot = &self.bounds[bytes.wrapping_add(elements.wrapping_mul(7)) % BOUNDS];
+        if let Some(b) = slot.get().filter(|b| b.key == key) {
+            return (b.need, b.most);
+        }
+        let (need, most) = crate::heap_bound::bound(&self.analyzer, &self.hl.shape, bytes, text, elements, with_tokens, then, budget);
+        slot.set(Some(Bounded { key, need, most }));
+        (need, most)
+    }
+}
+
 /// `highlights` for one set of queries, prepared once (their matchers built) for many rows.
 #[derive(Clone)]
 pub struct Highlighter {
@@ -298,7 +370,12 @@ impl Highlighter {
     /// added past what it leaves (fixes-fr2 F2).
     pub fn highlights_within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget) -> io::Result<Highlights> {
         let (bytes, text, elements) = read_size(analyzer, &value);
-        let (need, most) = crate::heap_bound::bound(analyzer, &self.shape, bytes, text, elements, with_tokens, &budget.then, budget.bytes);
+        let bound = crate::heap_bound::bound(analyzer, &self.shape, bytes, text, elements, with_tokens, &budget.then, budget.bytes);
+        self.within(analyzer, gaps, value, with_tokens, budget, bound)
+    }
+
+    /// `highlights_within` with the value's bound and most (`heap_bound::bound`) given.
+    fn within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget, (need, most): (u64, Most)) -> io::Result<Highlights> {
         if need > budget.bytes {
             return Err(crate::analyzed::over_budget());
         }
@@ -1265,6 +1342,45 @@ mod tests {
     fn random_value(r: &mut Rng) -> Vec<String> {
         const WORDS: [&str; 15] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "the", ",", "é", "Tée", "t1.t2"];
         (0..1 + r.next(3)).map(|_| (0..r.next(8)).map(|_| WORDS[r.next(WORDS.len() as u64) as usize]).collect::<Vec<_>>().join(["", " ", "  ", " - "][r.next(4) as usize])).collect()
+    }
+
+    /// A field highlighter's remembered bounds are its highlighter's, and so are its highlights
+    /// and refusals (fixes-fr2 F2): 300 values of 1-3 elements twice over (most share a slot with
+    /// others, their sizes apart by a multiple of the slots), with and without tokens, under
+    /// three budgets and three downstreams, through three analyzers.
+    #[test]
+    fn field_highlighter_remembers_exact_bounds() {
+        let mut r = Rng(0x9E3779B97F4A7C15);
+        let mut refused = 0;
+        for form in ["whitespace", "standard stem=english", "ngram ngram=2,3"] {
+            let a: Analyzer = form.parse().unwrap();
+            let q = Query::parse_tin_leaf(&a, PositionGaps::default(), "t1 OR \"t2 t3\"", &Default::default()).unwrap().0;
+            let hl = Highlighter::new(std::slice::from_ref(&q)).unwrap();
+            let fh = FieldHighlighter::new(hl.clone(), a.clone(), PositionGaps::default());
+            let values: Vec<Vec<String>> = (0..300).map(|_| random_value(&mut r)).collect();
+            for _ in 0..2 {
+                for (i, v) in values.iter().enumerate() {
+                    let els: Vec<&str> = v.iter().map(String::as_str).collect();
+                    let value = TextValue::Many(&els);
+                    let then = Downstream { fixed: (i % 3) as u64 * 100, per_mark: 64, ..Downstream::default() };
+                    for with_tokens in [false, true] {
+                        assert_eq!(fh.bound(&value, with_tokens, &then), hl.bound(&a, &value, with_tokens, &then), "{form}: {v:?}");
+                        for bytes in [u64::MAX, 1 << 16, 1 << 13] {
+                            let budget = Budget { bytes, then };
+                            match (fh.highlights_within(value, with_tokens, &budget), hl.highlights_within(&a, PositionGaps::default(), value, with_tokens, &budget)) {
+                                (Ok(got), Ok(want)) => assert_eq!(got, want, "{form}: {v:?}"),
+                                (Err(got), Err(want)) => {
+                                    assert_eq!((got.kind(), got.to_string()), (want.kind(), want.to_string()), "{form}: {v:?}");
+                                    refused += 1;
+                                }
+                                (got, want) => panic!("{form}: {v:?}: {got:?} against {want:?}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(refused > 0, "no value refused: the budgets test nothing");
     }
 
     #[test]
