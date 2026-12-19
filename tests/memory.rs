@@ -297,3 +297,61 @@ fn highlight_heap_within_its_bound() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// fixes-fr2 F2 (the security review of 77ae644): TINQL takes any u32 fuzzy distance. A far
+/// fuzzy term's bound neither panics nor wraps: it is at least the same term's at distance 2,
+/// a budget under that still refuses it before anything is allocated, and the real peak of the
+/// highlight stays within its heap.
+#[test]
+fn highlight_bound_of_far_fuzzy_terms() {
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let _one = SERIAL.lock().unwrap();
+    let text: String = (0..1 << 17).map(|i| ["word ", "ward ", "wordy "][i % 3]).collect();
+    let a = Analyzer::whitespace();
+    let value = TextValue::One(&text);
+    let of = |query: &str| {
+        catch_unwind(AssertUnwindSafe(|| {
+            let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, query, &Default::default()).unwrap().0;
+            let hl = Highlighter::new(&[q]).unwrap();
+            let bound = hl.bound(&a, &value, true, &Downstream::default());
+            (hl, bound)
+        }))
+    };
+    let near = of("word~2").expect("word~2's bound").1;
+    let mut wrong = Vec::new();
+    for query in ["word~4000000000", "word~4294967295"] {
+        let Ok((hl, bound)) = of(query) else {
+            wrong.push(format!("{query}: building it or its bound panicked"));
+            continue;
+        };
+        if bound < near {
+            wrong.push(format!("{query}: bound {bound} below word~2's {near}"));
+        }
+        let small = Budget { bytes: near - 1, then: Downstream::default() };
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let r = catch_unwind(AssertUnwindSafe(|| hl.highlights_within(&a, PositionGaps::Collapse, value, true, &small)));
+        let peak = PEAK.load(Relaxed) - before;
+        match r {
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::QuotaExceeded && peak == 0 => {}
+            Ok(Err(e)) => wrong.push(format!("{query}: a budget of {} bytes gave {:?} after a peak of {peak}", small.bytes, e.kind())),
+            Ok(Ok(h)) => wrong.push(format!("{query}: a budget of {} bytes admitted it: {} marks, heap {}, peak {peak}", small.bytes, h.marks.len(), h.heap)),
+            Err(_) => wrong.push(format!("{query}: highlighting within {} bytes panicked", small.bytes)),
+        }
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        match catch_unwind(AssertUnwindSafe(|| hl.highlights_within(&a, PositionGaps::Collapse, value, true, &Budget::NONE))) {
+            Ok(Ok(h)) => {
+                let peak = (PEAK.load(Relaxed) - before) as u64;
+                eprintln!("{query}: {} marks, peak {peak}, heap {} (bound {bound}; word~2's {near})", h.marks.len(), h.heap);
+                if peak > h.heap || h.marks.is_empty() {
+                    wrong.push(format!("{query}: peak {peak} past its heap {}, {} marks", h.heap, h.marks.len()));
+                }
+            }
+            Ok(Err(e)) => wrong.push(format!("{query}: unbudgeted, {e}")),
+            Err(_) => wrong.push(format!("{query}: highlighting it unbudgeted panicked")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
