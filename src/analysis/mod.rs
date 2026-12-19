@@ -158,7 +158,9 @@ thread_local! {
 const KEPT_BYTES: usize = 4 << 10;
 
 /// One value's run through the filters: the pending position increment and reused buffers.
-pub(crate) struct Chain<'a, F> {
+/// `STOP`: whether `out` may say to stop (a highlight refused part way: fixes-fr2 F2). A chain that
+/// can't stop checks nothing, so the builder's and every other analysis cost no more for it.
+pub(crate) struct Chain<'a, F, const STOP: bool> {
     f: &'a Filters,
     stemmer: Option<lang::Stemming>,
     /// Only case and `Fold` accents, no stemmer, stopwords or drop filters: one folding pass.
@@ -175,7 +177,7 @@ pub(crate) struct Chain<'a, F> {
     out: F,
 }
 
-impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>> Chain<'a, F> {
+impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>, const STOP: bool> Chain<'a, F, STOP> {
     pub(crate) fn new(f: &'a Filters, out: F) -> Self {
         let plain = f.stem.is_none() && f.stops.is_empty() && !f.trim && f.accents != Accents::Ascii && !f.alnum_only && f.min_token == 0;
         let stemmer = f.stem.and_then(|i| lang::LANGUAGES[i].stem).map(lang::Stem::create);
@@ -186,7 +188,8 @@ impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>> Chain<'a, F> {
     /// `term` to `out`, which may say to stop.
     #[inline]
     fn send(&mut self, term: &str, span: Range<usize>, inc: u32) {
-        if (self.out)(term, span, inc).is_break() {
+        let flow = (self.out)(term, span, inc);
+        if STOP && flow.is_break() {
             self.stopped = true;
         }
     }
@@ -194,19 +197,27 @@ impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>> Chain<'a, F> {
     /// Whether the tokenizer goes on: not once `out` has said to stop.
     #[inline]
     fn flow(&self) -> ControlFlow<()> {
-        if self.stopped { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        if STOP && self.stopped { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     }
 
     /// Runs `word` (the bytes `span` of the value) through the filters and emits what is left. A
     /// word that leaves nothing is a dropped token: the next term's increment counts it. Whether
-    /// the tokenizer goes on (`out` may say to stop).
-    #[inline]
+    /// the tokenizer goes on (`out` may say to stop): read here, inlined, so a chain that can't
+    /// stop costs its tokenizer nothing.
+    #[inline(always)]
     pub(crate) fn push(&mut self, word: &str, span: Range<usize>) -> ControlFlow<()> {
+        self.put(word, span);
+        self.flow()
+    }
+
+    /// `push`'s filtering and emitting.
+    #[inline]
+    fn put(&mut self, word: &str, span: Range<usize>) {
         let f = self.f;
         if self.plain && !f.case_fold && f.accents == Accents::Preserve {
             // nothing to change (the whitespace tokenizer's default): no copy
             self.emit_next(word, span);
-            return self.flow();
+            return;
         }
         let mut term = std::mem::take(&mut self.buf);
         if self.plain {
@@ -222,7 +233,6 @@ impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>> Chain<'a, F> {
             self.inc += 1;
         }
         self.buf = term;
-        self.flow()
     }
 
     /// Every filter but the long policy, in order; whether a term is left (in `term`).
@@ -285,7 +295,13 @@ impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>> Chain<'a, F> {
     /// A token stacked with others at one position (an `edge_ngram` prefix): filtered, never cut
     /// by the long-token policy; the first emitted token of a group takes the pending increment,
     /// later ones 0. A token the filters empty is not emitted and is not a drop.
+    #[inline(always)]
     pub(crate) fn push_stacked(&mut self, word: &str, span: Range<usize>, first: bool) -> ControlFlow<()> {
+        self.put_stacked(word, span, first);
+        self.flow()
+    }
+
+    fn put_stacked(&mut self, word: &str, span: Range<usize>, first: bool) {
         if first {
             self.group_emitted = false;
         }
@@ -296,14 +312,20 @@ impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>> Chain<'a, F> {
             self.group_emitted = true;
         }
         self.buf = term;
-        self.flow()
     }
 
     /// A token of a stacked group (Jieba's search mode): filtered and cut as `push` does, but the
     /// first emitted token of a group takes the pending increment and later ones (split chunks
     /// included) 0; a group whose every token is dropped counts as one dropped position.
     #[cfg_attr(not(feature = "jieba"), allow(dead_code))]
+    #[inline(always)]
     pub(crate) fn push_group(&mut self, word: &str, span: Range<usize>, first: bool) -> ControlFlow<()> {
+        self.put_group(word, span, first);
+        self.flow()
+    }
+
+    #[cfg_attr(not(feature = "jieba"), allow(dead_code))]
+    fn put_group(&mut self, word: &str, span: Range<usize>, first: bool) {
         if first {
             if self.group_open && !self.group_emitted {
                 self.inc += 1;
@@ -318,7 +340,6 @@ impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>> Chain<'a, F> {
             }
         }
         self.buf = term;
-        self.flow()
     }
 
     /// `term` under the long-token policy: its first piece at increment `inc`, later pieces (a
@@ -343,8 +364,11 @@ impl<'a, F: FnMut(&str, Range<usize>, u32) -> ControlFlow<()>> Chain<'a, F> {
             Long::Split => {
                 let (mut span, mut inc, out, stopped) = (span, inc, &mut self.out, &mut self.stopped);
                 long::split(term, max, |chunk| {
-                    if !*stopped && out(chunk, span.clone(), std::mem::replace(&mut inc, cont)).is_break() {
-                        *stopped = true;
+                    if !(STOP && *stopped) {
+                        let flow = out(chunk, span.clone(), std::mem::replace(&mut inc, cont));
+                        if STOP && flow.is_break() {
+                            *stopped = true;
+                        }
                     }
                     span = span.end..span.end;
                 });
@@ -375,7 +399,7 @@ fn trimmed(trim: bool, word: &str, span: Range<usize>) -> Range<usize> {
     span.start + lead..span.start + lead + kept
 }
 
-impl<F> Drop for Chain<'_, F> {
+impl<F, const STOP: bool> Drop for Chain<'_, F, STOP> {
     /// Lends the buffers back to the thread, unless one grew past `KEPT_BYTES`.
     fn drop(&mut self) {
         if self.buf.capacity().max(self.tmp.capacity()) <= KEPT_BYTES {

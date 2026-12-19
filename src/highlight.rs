@@ -779,7 +779,7 @@ fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::
     let (elements, truncated, read_bytes) = read_elements(a, value)?;
     let (mut toks, mut terms, mut term_bytes) = (Vec::new(), HashMap::new(), 0);
     let mut refused = Ok(());
-    let placed = place_each(a, gaps, &elements, |term, pos, element, range| match add(&mut toks, &mut terms, &mut term_bytes, most, term, pos, element, range) {
+    let placed = place_each::<true>(a, gaps, &elements, |term, pos, element, range| match add(&mut toks, &mut terms, &mut term_bytes, most, term, pos, element, range) {
         Ok(()) => ControlFlow::Continue(()),
         Err(e) => {
             refused = Err(e);
@@ -863,7 +863,7 @@ fn read_elements<'v>(a: &Analyzer, value: TextValue<'v>) -> io::Result<(Vec<&'v 
 /// bytes read; `row-positions-over-limit` where the positions pass the builder's limit (I21).
 pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, mut f: impl FnMut(&str, u32, u32, Range<usize>)) -> io::Result<(bool, usize)> {
     let (elements, truncated, read_bytes) = read_elements(a, value)?;
-    place_each(a, gaps, &elements, |term, pos, element, range| {
+    place_each::<false>(a, gaps, &elements, move |term, pos, element, range| {
         f(term, pos, element, range);
         ControlFlow::Continue(())
     })?;
@@ -871,8 +871,8 @@ pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, mut f: 
 }
 
 /// `analyzer::try_place`, with each token's element and byte range; stopped where `f` says to.
-fn place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], f: impl FnMut(&str, u32, u32, Range<usize>) -> ControlFlow<()>) -> io::Result<()> {
-    crate::analyzer::try_place_each(a, gaps, elements, f).map_err(|_| crate::analyzer::positions_over_limit(crate::analyzer::position_overflow_text()))
+fn place_each<const STOP: bool>(a: &Analyzer, gaps: PositionGaps, elements: &[&str], f: impl FnMut(&str, u32, u32, Range<usize>) -> ControlFlow<()>) -> io::Result<()> {
+    crate::analyzer::try_place_each::<STOP>(a, gaps, elements, f).map_err(|_| crate::analyzer::positions_over_limit(crate::analyzer::position_overflow_text()))
 }
 
 /// A row's tokens indexed for marking.
