@@ -1,0 +1,1158 @@
+check.sh: PostgreSQL 17.12, with injection points and TAP tests
+check.sh: found 10 isolation specs and 30 TAP files
+[32m[1m       Using[0m[39m [37m[1mCliArgument("pg17")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/bin/pg_config[39m
+CARGO_TARGET_DIR="/Volumes/ExternalData/exp/bitbm25-safety/pg/target" PGRX_ALL_FEATURES="false" PGRX_BUILD_PROFILE="dev" PGRX_FEATURES="pg17 pg_test" PGRX_MANIFEST_PATH="/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" PGRX_NO_DEFAULT_FEATURES="true" PGRX_NO_SCHEMA="false" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "test" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg17 pg_test" "--no-default-features"
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-safety/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 12 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.40s
+     Running unittests src/lib.rs (target/debug/build/pg_bitbm25/195d63b6fdb775cf/out/pg_bitbm25-195d63b6fdb775cf)
+
+running 698 tests
+[32m[1m       Using[0m[39m [37m[1mPgConfig("pg17")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/bin/pg_config[39m
+[32m[1m    Building[0m[39m extension with features [36mpg17 pg_test[39m
+[32m[1m     Running[0m[39m command [36menv -u PGRX_PG_CONFIG_AS_ENV CARGO_PGRX_EXTVERSION="0.1.0" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "rustc" "--lib" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg17 pg_test" "--no-default-features" "--message-format=json-render-diagnostics"[39m
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-safety/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 12 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 14.04s
+[32m[1m  Installing[0m[39m extension
+[32m[1m     Copying[0m[39m control file to [36m/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/share/postgresql/extension/pg_bitbm25.control[39m
+[32m[1m     Copying[0m[39m shared library to [36m/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/lib/postgresql/pg_bitbm25.dylib[39m
+[32m[1m  Discovered[0m[39m [36m[1m820[0m[39m SQL entities: [36m[1m32[0m[39m schemas ([36m[1m2[0m[39m unique), [36m[1m780[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+test build_tests::tests::pg_covered_update_not_hot ... ok
+test build_tests::tests::pg_build_options_reach_engine ... ok
+test build_tests::tests::pg_multi_column_build_rows ... ok
+test build_tests::tests::pg_jsonb_discovery_mid_build ... ok
+test build_tests::tests::pg_merge_carries_impurity ... ok
+test build_tests::tests::pg_jsonb_discovery_prepass ... ok
+test build_tests::tests::pg_build_cuts_by_covered_values ... ok
+test build_tests::tests::pg_huge_row_in_build ... ok
+test build_tests::tests::pg_text_only_skips_null_rows ... ok
+test build_tests::tests::pg_order_field_choice ... ok
+test build_tests::tests::pg_rows_added_in_any_order ... ok
+test build_tests::tests::pg_unicode_round_trip ... ok
+test build_tests::tests::pg_one_field_index_unchanged ... ok
+test count_tests::tests::pg_aggregates_exact ... ok
+test cache::tests::create_in_a_vanishing_directory_reads_as_not_found ... ok
+test count_tests::tests::pg_count_inexact_numeric_filter ... ok
+test build_tests::tests::pg_broken_hot_chain has been running for over 60 seconds
+test build_tests::tests::pg_build_cuts_segments_at_memory has been running for over 60 seconds
+test build_tests::tests::pg_build_matches_oracle has been running for over 60 seconds
+test build_tests::tests::pg_empty_and_null_rows has been running for over 60 seconds
+test build_tests::tests::pg_build_matches_oracle ... ok
+test build_tests::tests::pg_verify_detects_corruption ... ok
+test build_tests::tests::pg_broken_hot_chain ... ok
+test count_tests::tests::pg_count_reads_no_impure_columns ... ok
+test build_tests::tests::pg_one_field_aminsert_no_extra_lookups ... ok
+test count_tests::tests::pg_count_with_filters ... ok
+test count_tests::tests::pg_float_sum_cancellation ... ok
+test count_tests::tests::pg_float_sum_overflow ... ok
+test count_tests::tests::pg_count_with_filter_is_exact ... ok
+test count_tests::tests::pg_count_under_row_level_security ... ok
+test count_tests::tests::pg_group_by_kinds ... ok
+test count_tests::tests::pg_group_without_aggregates ... ok
+test count_tests::tests::pg_sum_int8_no_overflow ... ok
+test count_tests::tests::pg_residual_or_json_keeps_aggregate ... ok
+test count_tests::tests::pg_count_any_engine_order ... ok
+test covering_tests::tests::pg_agg_memory_budget ... ok
+test count_tests::tests::pg_verify_is_not_for_public ... ok
+test build_tests::tests::pg_refuses_other_table_access_methods ... ok
+test covering_tests::tests::pg_aggregates_equal_postgres ... ok
+test covering_tests::tests::pg_array_shape_refused ... ok
+test count_tests::tests::pg_search_without_schema_usage ... ok
+test covering_tests::tests::pg_array_and_range_trees ... ok
+test build_tests::tests::pg_unlogged_index_init_fork ... ok
+test covering_tests::tests::pg_dead_rows_never_raise ... ok
+test covering_tests::tests::pg_count_path_refuses_inexact_array_and_range_constants ... ok
+test covering_tests::tests::pg_facet_aggregate_table ... ok
+test covering_tests::tests::pg_enable_aggregate_scan_off ... ok
+test covering_tests::tests::pg_facet_in_index_equals_aggregate ... ok
+test covering_tests::tests::pg_estimate_counts_visibility ... ok
+test covering_tests::tests::pg_float_avg_overflow_as_postgres ... ok
+test covering_tests::tests::pg_facets_beside_top_k ... ok
+test covering_tests::tests::pg_array_filters_equal_postgres ... ok
+test covering_tests::tests::pg_json_is_null_pushed ... ok
+test covering_tests::tests::pg_coalesce_numeric_array_constant ... ok
+test covering_tests::tests::pg_filter_guards ... ok
+test covering_tests::tests::pg_having_and_expressions_over_aggregates ... ok
+test covering_tests::tests::pg_jsonb_keys_and_arguments ... ok
+test covering_tests::tests::pg_group_keys_equal_postgres ... ok
+test covering_tests::tests::pg_json_path_cap_at_build ... ok
+test covering_tests::tests::pg_keyword_array_keeps_nulls ... ok
+test covering_tests::tests::pg_json_path_limits ... ok
+test covering_tests::tests::pg_moments_are_postgres_digits ... ok
+test covering_tests::tests::pg_json_path_limit_rules ... ok
+test covering_tests::tests::pg_numeric_any_text ... ok
+test covering_tests::tests::pg_negative_facet_top_only_for_groups_with_rows ... ok
+test covering_tests::tests::pg_numeric_refusals_gone ... ok
+test covering_tests::tests::pg_numrange_bounds_keep_their_scale ... ok
+test covering_tests::tests::pg_jsonb_only_rows_before_discovery_kept ... ok
+test covering_tests::tests::pg_numrange_wide_constant_counts_exactly ... ok
+test covering_tests::tests::pg_percentile_probe_assigns_no_xid ... ok
+test covering_tests::tests::pg_numrange_wide_constant_pushed ... ok
+test covering_tests::tests::pg_not_pushed_names_the_rule ... ok
+test covering_tests::tests::pg_pushed_expression_errors_match_postgres ... ok
+test covering_tests::tests::pg_percentile_cont_holds_doubles ... ok
+test covering_tests::tests::pg_wide_numeric_aggregates ... ok
+test covering_tests::tests::pg_wide_numerics_round_trip ... ok
+test descriptor_tests::tests::pg_fingerprint_stable_and_path_free ... ok
+test descriptor_tests::tests::pg_numerics_of_any_precision ... ok
+test covering_tests::tests::pg_window_rescanned_per_outer_row ... ok
+test build_tests::tests::pg_build_cuts_segments_at_memory ... ok
+test descriptor_tests::tests::pg_refuses_point ... ok
+test descriptor_tests::tests::pg_refuses_varchar_array ... ok
+test covering_tests::tests::pg_wide_numeric_filters_and_sorts ... ok
+test covering_tests::tests::pg_range_filters_equal_postgres ... ok
+test descriptor_tests::tests::pg_schema_round_trip ... ok
+test covering_tests::tests::pg_finalization_memory_is_per_row ... ok
+test count_tests::tests::pg_count_matches_oracle_unvacuumed ... ok
+test covering_tests::tests::pg_no_statistics_groups ... ok
+test diag_tests::tests::pg_no_debug_dumps ... ok
+test descriptor_tests::tests::pg_verify_checks_schema_chain ... ok
+test diag_tests::tests::pg_query_syntax_has_caret_and_context ... ok
+test diag_tests::unit::switchover_text ... ok
+test descriptor_tests::tests::pg_retired_change_needs_no_reindex ... ok
+test exec_tests::tests::pg_a_harmless_interrupt_does_not_stop_the_engine ... ok
+test exec_tests::tests::pg_a_cancel_stops_the_engine_with_postgres_error ... ok
+test diag_tests::unit::engine_ids_mapped ... ok
+test descriptor_tests::tests::pg_option_change_needs_reindex ... ok
+test exec_tests::tests::pg_absent_path_leaf ... ok
+test count_tests::tests::pg_count_plan_shape ... ok
+test exec_tests::tests::pg_bounded_with_heap_qual ... ok
+test exec_tests::tests::pg_column_order_nulls_nan_ties ... ok
+test descriptor_tests::tests::pg_schema_publication_owns_pages ... ok
+test exec_tests::tests::pg_correlated_residual_plans ... ok
+test build_tests::tests::pg_empty_and_null_rows ... ok
+test descriptor_tests::tests::pg_old_layout_refused ... ok
+test exec_tests::tests::pg_equal_volatile_leaves_distinct ... ok
+test diag_tests::unit::every_error_id_has_page ... ok
+test diag_tests::tests::pg_option_error_is_22023_with_id ... ok
+test exec_tests::tests::pg_hidden_row_score_never_observed ... ok
+test exec_tests::tests::pg_impure_json_filter_errors_like_heap ... ok
+test exec_tests::tests::pg_error_mapping_phrase ... ok
+test exec_tests::tests::pg_lateral_query_per_outer_row ... ok
+test exec_tests::tests::pg_jsonb_text_subfield ... ok
+test exec_tests::tests::pg_hidden_row_leaf_never_observed ... ok
+test exec_tests::tests::pg_json_fields_take_index_options ... ok
+test exec_tests::tests::pg_correlated_subquery_score_unbound ... ok
+test exec_tests::tests::pg_cursor_ranks_once_for_what_it_reads ... ok
+test exec_tests::tests::pg_leaf_out_of_range_refused ... ok
+test exec_tests::tests::pg_leaf_values_from_engine_with_search_analyzer ... ok
+test exec_tests::tests::pg_matcher_refused_on_expression_index_under_rls ... ok
+test exec_tests::tests::pg_leaf_direct_call_refused ... ok
+test exec_tests::tests::pg_matcher_skips_rows_outside_partial_predicate ... ok
+test exec_tests::tests::pg_matcher_returns_hot_versions ... ok
+test exec_tests::tests::pg_nested_leaf_query_per_row ... ok
+test exec_tests::tests::pg_not_empty_and_null_query ... ok
+test exec_tests::tests::pg_null_query_generic ... ok
+test exec_tests::tests::pg_mixed_residual_recheck ... ok
+test exec_tests::tests::pg_limit_over_a_few_more_matches_takes_the_ordered_scan ... ok
+test exec_tests::tests::pg_matcher_scan_equals_oracle ... ok
+test exec_tests::tests::pg_ordered_batch_fetch_takes_interrupts ... ok
+test exec_tests::tests::pg_broad_window_on_unvacuumed_table_is_counted ... ok
+test exec_tests::tests::pg_null_query_matcher ... ok
+test exec_tests::tests::pg_ordered_batch_fetched_in_heap_order ... ok
+test exec_tests::tests::pg_numeric_constants_against_heap ... ok
+test exec_tests::tests::pg_leaf_alone_is_todays_search ... ok
+test exec_tests::tests::pg_ordered_batch_refills_past_dead_rows ... ok
+test exec_tests::tests::pg_matcher_scores_satisfied_leaves ... ok
+test exec_tests::tests::pg_ordered_batch_reads_what_the_limit_wants ... ok
+test exec_tests::tests::pg_matcher_scan_not_chosen_for_index_queries ... ok
+test exec_tests::tests::pg_ordered_batch_rescanned_mid_batch ... ok
+test exec_tests::tests::pg_ordered_batch_security_quals_first ... ok
+test exec_tests::tests::pg_ordered_batch_within_the_backends_buffers ... ok
+test exec_tests::tests::pg_proven_empty_relation_gets_no_path ... ok
+test exec_tests::tests::pg_ordered_batch_keeps_ties_in_id_order ... ok
+test exec_tests::tests::pg_or_with_filter_scores ... ok
+test exec_tests::tests::pg_param_and_generic_plan_tree ... ok
+test exec_tests::tests::pg_score_order_without_search_refused ... ok
+test exec_tests::tests::pg_residual_only_leaf ... ok
+test exec_tests::tests::pg_ordered_top_k ... ok
+test exec_tests::tests::pg_score_without_scan_errors ... ok
+test exec_tests::tests::pg_sparse_field_statistics ... ok
+test exec_tests::tests::pg_text_array_field ... ok
+test exec_tests::tests::pg_three_valued_not ... ok
+test exec_tests::tests::pg_param_and_generic_plan ... ok
+test exec_tests::tests::pg_two_field_equals_two_single_indexes ... ok
+test exec_tests::tests::pg_score_survives_a_nested_scored_query ... ok
+test functions_tests::tests::pg_aggregate_order_by_policy_score ... ok
+test functions_tests::tests::pg_bind_max_and_explain ... ok
+test functions_tests::tests::pg_bound_array_and_jsonb ... ok
+test functions_tests::tests::pg_bound_explicit_query_takes_field_analysis ... ok
+test functions_tests::tests::pg_bound_not_excluded ... ok
+test exec_tests::tests::pg_score_above_join_and_sort ... ok
+test functions_tests::tests::pg_bound_null_right_side ... ok
+test exec_tests::tests::pg_serializable_predicate_lock ... ok
+test functions_tests::tests::pg_bound_partial_index ... ok
+test functions_tests::tests::pg_bound_retired_skipped ... ok
+test functions_tests::tests::pg_bound_options_conflict ... ok
+test functions_tests::tests::pg_bound_search_places ... ok
+test functions_tests::tests::pg_bound_right_side_levels ... ok
+test functions_tests::tests::pg_bound_twins_without_select_score_standalone ... ok
+test functions_tests::tests::pg_bound_several_or ... ok
+test functions_tests::tests::pg_cache_build_page_checksum_is_corruption ... ok
+test functions_tests::tests::pg_cache_build_content_checks_are_corruption ... ok
+test functions_tests::tests::pg_cache_bytes_regclass ... ok
+test functions_tests::tests::pg_dense_ratio_above_one ... ok
+test functions_tests::tests::pg_every_function_has_page ... ok
+test functions_tests::tests::pg_driving_policy_equals_rescore ... ok
+test functions_tests::tests::pg_explain_error_values ... ok
+test functions_tests::tests::pg_explain_query_at_least ... ok
+test functions_tests::tests::pg_explain_query_every_node_kind ... ok
+test functions_tests::tests::pg_explain_query_part_b ... ok
+test functions_tests::tests::pg_explain_query_keys ... ok
+test functions_tests::tests::pg_explain_query_reports_a_constant_score ... ok
+test functions_tests::tests::pg_default_score_unchanged ... ok
+test exec_tests::tests::pg_scan_rows_are_the_relations ... ok
+test functions_tests::tests::pg_explain_score_hides_statistics_under_rls ... ok
+test functions_tests::tests::pg_explain_query_syntax_error_is_data ... ok
+test functions_tests::tests::pg_explain_query_text_twin ... ok
+test functions_tests::tests::pg_explain_score_names_alias ... ok
+test functions_tests::tests::pg_field_errors_hide_paths_without_select ... ok
+test functions_tests::tests::pg_highlight_ansi_bold ... ok
+test functions_tests::tests::pg_highlight_alias_field ... ok
+test functions_tests::tests::pg_highlight_array ... ok
+test functions_tests::tests::pg_highlight_any_array ... ok
+test functions_tests::tests::pg_highlight_at_least ... ok
+test functions_tests::tests::pg_highlight_info_keys ... ok
+test functions_tests::tests::pg_highlight_constant_score_text ... ok
+test functions_tests::tests::pg_highlight_no_query ... ok
+test functions_tests::tests::pg_highlight_join_query_text ... ok
+test functions_tests::tests::pg_highlight_null_inputs ... ok
+test functions_tests::tests::pg_highlight_not_excluded ... ok
+test functions_tests::tests::pg_highlight_one_position_phrase ... ok
+test functions_tests::tests::pg_highlight_tin_examples ... ok
+test functions_tests::tests::pg_highlight_stacked_phrase ... ok
+test functions_tests::tests::pg_index_info_hides_paths_under_rls ... ok
+test functions_tests::tests::pg_explain_score_keys ... ok
+test functions_tests::tests::pg_index_info_lists_fields_and_columns ... ok
+test functions_tests::tests::pg_index_info_needs_select ... ok
+test functions_tests::tests::pg_index_info_matches_counters ... ok
+test functions_tests::tests::pg_inspect_and_mlt_null_arguments ... ok
+test exec_tests::tests::pg_ordered_with_filter ... ok
+test exec_tests::tests::pg_score_of_a_row_the_policy_hides ... ok
+test functions_tests::tests::pg_max_score_is_max ... ok
+test functions_tests::tests::pg_max_score_rescoring_reads_no_hidden_row ... ok
+test functions_tests::tests::pg_maybe_quote_values ... ok
+test functions_tests::tests::pg_max_score_respects_residuals ... ok
+test functions_tests::tests::pg_max_score_null_without_candidate ... ok
+test functions_tests::tests::pg_mlt_drops_unwritable ... ok
+test functions_tests::tests::pg_mlt_field_ambiguous ... ok
+test functions_tests::tests::pg_max_score_skips_hidden_rows ... ok
+test functions_tests::tests::pg_mlt_jsonb_joint ... ok
+test functions_tests::tests::pg_mlt_no_boosts ... ok
+test exec_tests::tests::pg_rescan ... ok
+test functions_tests::tests::pg_mlt_refused_under_rls ... ok
+test functions_tests::tests::pg_mlt_reparses ... ok
+test functions_tests::tests::pg_mlt_ties_by_bytes ... ok
+test functions_tests::tests::pg_new_functions_unbound ... ok
+test functions_tests::tests::pg_mlt_option_invalid ... ok
+test functions_tests::tests::pg_mlt_rows_match_terms ... ok
+test functions_tests::tests::pg_option_parameter_type_checked ... ok
+test functions_tests::tests::pg_other_format_is_reindex_required_at_every_entry_point ... ok
+test functions_tests::tests::pg_own_k1_binds_plain_score ... ok
+test functions_tests::tests::pg_own_k1_with_a_join_leaf ... ok
+test functions_tests::tests::pg_param_option_out_of_range ... ok
+test functions_tests::tests::pg_param_options_differ ... ok
+test functions_tests::tests::pg_option_expressions_in_generic_plans ... ok
+test functions_tests::tests::pg_no_scored_term_scores_zero ... ok
+test functions_tests::tests::pg_plain_plan_unchanged ... ok
+test functions_tests::tests::pg_policy_drives_scan ... ok
+test functions_tests::tests::pg_review_bound_right_side_keeps_casts ... ok
+test functions_tests::tests::pg_review_bound_through_view ... ok
+test functions_tests::tests::pg_no_hooks_until_truncation ... ok
+test functions_tests::tests::pg_review_partitioned_index_skipped ... ok
+test functions_tests::tests::pg_review_cte_levels ... ok
+test functions_tests::tests::pg_review_setops_and_dml_ctes_unbound ... ok
+test functions_tests::tests::pg_rls_hides_explain_query_statistics ... ok
+test functions_tests::tests::pg_rls_hides_paths_and_terms ... ok
+test functions_tests::tests::pg_score_inspect_dense_reveals_nothing_under_rls ... ok
+test functions_tests::tests::pg_score_inspect_hides_expansions_under_rls ... ok
+test functions_tests::tests::pg_score_inspect_policies ... ok
+test functions_tests::tests::pg_score_option_conflict ... ok
+test functions_tests::tests::pg_score_option_not_constant ... ok
+test functions_tests::tests::pg_score_option_out_of_range ... ok
+test functions_tests::tests::pg_score_options_null_tid ... ok
+test functions_tests::tests::pg_score_options_differ ... ok
+test functions_tests::tests::pg_score_signature ... ok
+test functions_tests::tests::pg_score_stop_words_alter_without_reindex ... ok
+test functions_tests::tests::pg_score_stop_words_parsed ... ok
+test functions_tests::tests::pg_score_stop_words_plain_score_unaffected ... ok
+test functions_tests::tests::pg_scoring_without_search_one_id_per_plan ... ok
+test functions_tests::tests::pg_snippet_bound_uses_df ... ok
+test functions_tests::tests::pg_snippet_fuzzy_marked ... ok
+test functions_tests::tests::pg_snippet_null_when_unmatched ... ok
+test functions_tests::tests::pg_snippet_option_invalid ... ok
+test functions_tests::tests::pg_snippet_positions_values ... ok
+test functions_tests::tests::pg_snippet_rls_scores_without_df ... ok
+test functions_tests::tests::pg_snippet_window_and_escape ... ok
+test functions_tests::tests::pg_snippets_limit_offset_sort ... ok
+test functions_tests::tests::pg_tokenize_defaults ... ok
+test functions_tests::tests::pg_scoring_keeps_off_multi_plans ... ok
+test functions_tests::tests::pg_tokenize_not_bitbm25 ... ok
+test functions_tests::tests::pg_scan_rows_always_marked ... ok
+test functions_tests::tests::pg_tokenize_preserved_gaps ... ok
+test functions_tests::tests::pg_ordered_batch_variant_reads_its_own_row ... ok
+test functions_tests::tests::pg_tokenize_stacked_positions ... ok
+test functions_tests::tests::pg_two_k1_variants_one_statement ... ok
+test functions_tests::tests::pg_variant_above_sort_and_limit ... ok
+test functions_tests::tests::pg_variant_scores_equal_rescore ... ok
+test exec_tests::tests::pg_unordered_all_matches ... ok
+test functions_tests::tests::pg_verify_oid_form_gone ... ok
+test exec_tests::tests::pg_score_binding_self_join ... ok
+test functions_tests::tests::pg_permission_denied_without_select ... ok
+test functions_tests::tests::pg_tokenize_options_with_index ... ok
+test functions_tests::tests::pg_tokenize_index_field ... ok
+test options_tests::tests::pg_accept_target_segment_count ... ok
+test options_tests::tests::pg_accept_max_merged_segment_size ... ok
+test functions_tests::tests::pg_index_info_caps_json_paths_and_lists_kinds ... ok
+test functions_tests::tests::pg_verify_regclass ... ok
+test options_tests::tests::pg_b_over_one ... ok
+test options_tests::tests::pg_b_range ... ok
+test options_tests::tests::pg_bad_graphemes ... ok
+test options_tests::tests::pg_array_operator_resolves ... ok
+test options_tests::tests::pg_bad_chinese_convert ... ok
+test options_tests::tests::pg_bad_accent_folding ... ok
+test options_tests::tests::pg_bad_long_tokens ... ok
+test options_tests::tests::pg_bad_min_token_bytes ... ok
+test options_tests::tests::pg_bad_ngram_max ... ok
+test options_tests::tests::pg_bad_ngram_min ... ok
+test functions_tests::unit::explain_error_pages ... ok
+test options_tests::tests::pg_bad_regex ... ok
+test options_tests::tests::pg_bad_token_chars ... ok
+test options_tests::tests::pg_bad_stopwords_empty_item ... ok
+test options_tests::tests::pg_bad_stopwords_code ... ok
+test options_tests::tests::pg_analysis_takes_effect ... ok
+test options_tests::tests::pg_cap_counts_every_option ... ok
+test options_tests::tests::pg_bool_and_case_spellings ... ok
+test options_tests::tests::pg_bad_trim ... ok
+test options_tests::tests::pg_default_options_not_reparsed ... ok
+test options_tests::tests::pg_edge_ngram_max_token_bytes ... ok
+test options_tests::tests::pg_defaults ... ok
+test options_tests::tests::pg_empty_regex ... ok
+test options_tests::tests::pg_empty_stopword_list ... ok
+test options_tests::tests::pg_empty_value_clears_a_default ... ok
+test options_tests::tests::pg_engine_tuning_passed ... ok
+test options_tests::tests::pg_engine_tuning_validated ... ok
+test options_tests::tests::pg_field_option_not_taken ... ok
+test options_tests::tests::pg_index_defaults_skipped_where_not_taken ... ok
+test options_tests::tests::pg_field_option_under_index_tokenizer ... ok
+test options_tests::tests::pg_json_fields_take_index_level ... ok
+test options_tests::tests::pg_long_clause ... ok
+test options_tests::tests::pg_long_list_under_the_cap ... ok
+test options_tests::tests::pg_negative_k1 ... ok
+test options_tests::tests::pg_every_option_reaches_the_text_form ... ok
+test options_tests::tests::pg_mutable_size_range ... ok
+test options_tests::tests::pg_k1_range ... ok
+test options_tests::tests::pg_ngram_long_tokens ... ok
+test options_tests::tests::pg_ngram_bounds_order ... ok
+test options_tests::tests::pg_ngram_needs_bounds ... ok
+test options_tests::tests::pg_not_built_at_open ... ok
+test options_tests::tests::pg_not_built_names_the_feature ... ok
+test options_tests::tests::pg_opclass_defaults ... ok
+test options_tests::tests::pg_option_errors_have_fields ... ok
+test options_tests::tests::pg_order_field_over_cap ... ok
+test options_tests::tests::pg_order_field_option ... ok
+test options_tests::tests::pg_per_field_options_override ... ok
+test options_tests::tests::pg_position_gaps_invalid ... ok
+test options_tests::tests::pg_positions_and_gaps_options ... ok
+test options_tests::tests::pg_refuse_initial_segment_count ... ok
+test options_tests::tests::pg_per_field_and_search_options ... ok
+test options_tests::tests::pg_refuse_tokenizer ... ok
+test options_tests::tests::pg_reading_form_not_for_zh ... ok
+test options_tests::tests::pg_retired_settable_without_rebuild ... ok
+test options_tests::tests::pg_regex_needs_pattern ... ok
+test functions_tests::tests::pg_index_info_caps_segments ... ok
+test options_tests::tests::pg_score_stop_words_over_cap ... ok
+test options_tests::tests::pg_scopes_skip_and_refuse ... ok
+test options_tests::tests::pg_score_stop_words_over_cap_alter ... ok
+test options_tests::tests::pg_search_analyzer_resolves ... ok
+test options_tests::tests::pg_search_option_not_taken ... ok
+test options_tests::tests::pg_search_trim_bad ... ok
+test options_tests::tests::pg_stemmer_needs_fold ... ok
+test options_tests::tests::pg_search_regex_needs_pattern ... ok
+test options_tests::tests::pg_stemmer_codes ... ok
+test options_tests::tests::pg_stemmer_unknown ... ok
+test options_tests::tests::pg_stopwords_refused ... ok
+test options_tests::tests::pg_stemmer_without_stemmer ... ok
+test options_tests::tests::pg_tid_round_trip ... ok
+test options_tests::tests::pg_switches_override ... ok
+test options_tests::tests::pg_tin_defaults_accepted ... ok
+test options_tests::tests::pg_tin_graphemes_and_long_tokens ... ok
+test options_tests::tests::unit::no_key_injection ... ok
+test options_tests::tests::pg_with_search_options_are_defaults ... ok
+test options_tests::tests::pg_tin_whitespace_maps_to_folding ... ok
+test options_tests::tests::pg_token_bytes_range ... ok
+test options_tests::tests::unit::languages_match_the_engine ... ok
+test options_tests::tests::pg_with_ngram_without_ngram_tokenizer ... ok
+test options_tests::tests::pg_with_contradiction ... ok
+test options_tests::tests::unit::takes_matches_the_engine ... ok
+test page::tests::tests::pg_a_full_metapage_can_still_be_reclaimed ... ok
+test functions_tests::tests::pg_variant_scores_equal_text_rescore_golden ... ok
+test functions_tests::tests::pg_tokenize_stacked_is_capped ... ok
+test page::tests::tests::pg_a_long_chain_claims_in_growing_steps ... ok
+test page::tests::tests::pg_claims_never_collide ... ok
+test page::tests::tests::pg_engine_bytes_through_chain ... ok
+test page::tests::tests::pg_pd_lower_covers_data ... ok
+test page::tests::tests::pg_blocks_past_the_end_of_the_file_are_not_handed_out_twice ... ok
+test page::tests::tests::pg_blocks_extended_before_an_error_are_reused ... ok
+test page::tests::tests::pg_swap_keeps_concurrent_additions ... ok
+test parallel_tests::tests::pg_functions_parallel_safe ... ok
+test page::tests::tests::pg_many_claims_fit_the_metapage ... ok
+test parallel_tests::tests::pg_forced_multi_form_beside_partial_paths ... ok
+test parallel_tests::tests::pg_parallel_equals_serial ... ok
+test page::tests::tests::pg_meta_updates ... ok
+test page::tests::tests::pg_reclaim_in_flight ... ok
+test page::tests::tests::pg_swap_never_moves_tail ... ok
+test page::tests::tests::pg_unused_claimed_pages_become_free ... ok
+test parallel_tests::tests::pg_parallel_no_dsa ... ok
+test parallel_tests::tests::pg_parallel_matcher_unsafe_index_expression ... ok
+test parallel_tests::tests::pg_parallel_matcher_no_dsa_and_rescan ... ok
+test parallel_tests::tests::pg_parallel_rescan_new_text ... ok
+test parallel_tests::tests::pg_parallel_scores_above_gather_merge ... ok
+test parallel_tests::tests::pg_parallel_pending_from_entries ... ok
+test page::tests::tests::pg_chain_round_trip ... ok
+test parallel_tests::tests::pg_partial_paths_withheld ... ok
+test parallel_tests::tests::pg_plain_plans_unchanged ... ok
+test exec_tests::tests::pg_two_huge_texts_flush ... ok
+test partition_by_tests::tests::pg_estimate_counts_matching_segments ... ok
+test parallel_tests::tests::pg_parallel_matcher_equals_serial ... ok
+test partition_by_tests::tests::pg_estimate_lets_go_of_merged_segments ... ok
+test partition_by_tests::tests::pg_flush_per_range ... ok
+test parallel_tests::tests::pg_upper_paths_beside_partial_paths ... ok
+test partition_by_tests::tests::pg_index_info_ranges ... ok
+test parallel_tests::tests::pg_parallel_plan_without_dsm ... ok
+test partition_by_tests::tests::pg_descriptor_v4_unchanged ... ok
+test partition_by_tests::tests::pg_partition_by_default_ranges ... ok
+test parallel_tests::tests::pg_parallel_threshold_from_accepted_only ... ok
+test page::tests::tests::pg_stamp_mismatch_detected ... ok
+test partition_by_tests::tests::pg_partition_by_boundaries ... ok
+test partition_by_tests::tests::pg_partition_by_invalid ... ok
+test partition_by_tests::tests::pg_partition_by_edges ... ok
+test partition_tests::tests::pg_child_policy_ignored_through_parent ... ok
+test partition_tests::tests::pg_children_filter_only_paths ... ok
+test parallel_tests::tests::pg_parallel_counters ... ok
+test partition_tests::tests::pg_equal_ctids_across_partitions ... ok
+test partition_tests::tests::pg_explain_score_hidden_through_parent ... ok
+test partition_tests::tests::pg_count_over_partitions ... ok
+test partition_by_tests::tests::pg_merges_never_span_ranges ... ok
+test parallel_tests::tests::pg_partial_paths_offered ... ok
+test partition_tests::tests::pg_global_field_numbering ... ok
+test partition_by_tests::tests::pg_segments_pruned_explain ... ok
+test partition_by_tests::tests::pg_multi_column_merges_within_groups ... ok
+test partition_tests::tests::pg_global_equals_one_index ... ok
+test parallel_tests::tests::pg_parallel_rescan ... ok
+test partition_tests::tests::pg_global_follows_set ... ok
+test partition_by_tests::tests::pg_partition_by_fingerprint ... ok
+test partition_tests::tests::pg_global_leaves_on_two_indexes ... ok
+test partition_tests::tests::pg_global_scoring_options_refused ... ok
+test partition_tests::tests::pg_global_through_parent_privileges ... ok
+test partition_by_tests::tests::pg_partition_by_equals_unclustered ... ok
+test partition_tests::tests::pg_intermediate_partitioned ... ok
+test partition_tests::tests::pg_global_unindexed_leaf_refused ... ok
+test partition_tests::tests::pg_join_clause_over_partitions ... ok
+test partition_tests::tests::pg_no_partial_paths_for_scored_children ... ok
+test partition_tests::tests::pg_global_two_searches_one_statement ... ok
+test partition_tests::tests::pg_partition_row_security ... ok
+test partition_tests::tests::pg_global_once_per_execution ... ok
+test partition_tests::tests::pg_partition_scores_everywhere ... ok
+test partition_tests::tests::pg_partition_top_k_merge_append ... ok
+test partition_tests::tests::pg_score_inspect_names_a_partition_index ... ok
+test partition_tests::tests::pg_global_inheritance_refused ... ok
+test partition_tests::tests::pg_union_all_arms_unchanged ... ok
+test partition_tests::tests::pg_inheritance_children_planned ... ok
+test partition_tests::tests::pg_union_member_child_policy ... ok
+test partition_tests::tests::pg_union_member_column_grant ... ok
+test pending2_tests::tests::pg_entry2_round_trip ... ok
+test pending2_tests::tests::pg_insert_discovers_path ... ok
+test partition_by_tests::tests::pg_partition_by_one_segment_per_range ... ok
+test pending2_tests::tests::pg_many_paths_fit_one_page ... ok
+test pending2_tests::tests::pg_null_only_rows_appended ... ok
+test pending2_tests::tests::pg_overflow_crc_checked ... ok
+test pending2_tests::tests::pg_pending_segment_answers_multi_column ... ok
+test pending2_tests::tests::pg_wide_row_overflows_into_one_chain ... ok
+test pending_tests::tests::pg_aborted_insert_hidden ... ok
+test partition_tests::tests::pg_join_clause_over_partitions_edges ... ok
+test pending_tests::tests::pg_empty_index_and_pending_only ... ok
+test partition_tests::tests::pg_highlight_over_partitions ... ok
+test partition_tests::tests::pg_partition_pruning ... ok
+test partition_tests::tests::pg_max_score_over_partitions_refused ... ok
+test partition_tests::tests::pg_global_mismatch_error ... ok
+test pending_tests::tests::pg_flush_at_threshold ... ok
+test partition_tests::tests::pg_partitions_plan_children ... ok
+test partition_tests::tests::pg_variant_scores_over_partitions ... ok
+test partition_tests::tests::pg_unindexed_partition_raises ... ok
+test plan7_tests::tests::pg_explain_names_unpushed ... ok
+test plan7_tests::tests::pg_finalize_plan_accepts_leaf ... ok
+test plan7_tests::tests::pg_leaf_never_from_search_path ... ok
+test plan7_tests::tests::pg_leaf_rewrite ... ok
+test plan7_tests::tests::pg_leaf_without_schema_usage ... ok
+test plan7_tests::tests::pg_leaves_on_two_indexes_planned ... ok
+test plan7_tests::tests::pg_matcher_scan_disabled_error ... ok
+test plan7_tests::tests::pg_no_limit_hint ... ok
+test plan7_tests::tests::pg_pathkeys_mixed ... ok
+test plan7_tests::tests::pg_planner_warnings_notice ... ok
+test pending_tests::tests::pg_huge_document ... ok
+test pending_tests::tests::pg_pending_empty_and_null_rows ... ok
+test pending_tests::tests::pg_pending_pages_reuse_free_pages ... ok
+test plan7_tests::tests::pg_score_binding_in_place ... ok
+test plan7_tests::tests::pg_two_leaves_one_index ... ok
+test plan_tests::tests::pg_count_cheaper_than_scan_plus_agg ... ok
+test pending_tests::tests::pg_pending_any_ctid_order ... ok
+test plan_tests::tests::pg_custom_scan_chosen ... ok
+test plan7_tests::tests::pg_retired_skipped ... ok
+test plan_tests::tests::pg_estimates_respect_row_security ... ok
+test plan_tests::tests::pg_estimates_with_a_column_grant ... ok
+test pending_tests::tests::pg_flush_keeps_the_options_the_index_was_built_with ... ok
+test plan_tests::tests::pg_estimate_over_subquery_plans ... ok
+test plan_tests::tests::pg_filter_only_path_competes ... ok
+test plan_tests::tests::pg_json_array_path_leaf_refused ... ok
+test plan_tests::tests::pg_json_array_path_not_an_object_path ... ok
+test plan_tests::tests::pg_join_order_uses_estimate ... ok
+test plan_tests::tests::pg_lateral_placeholder_planned ... ok
+test pending_tests::tests::pg_long_text_with_fragmented_free_list ... ok
+test plan_tests::tests::pg_no_index ... ok
+test pending_tests::tests::pg_verify_detects_pending_corruption ... ok
+test plan7_tests::tests::pg_several_scored_scans ... ok
+test plan_tests::tests::pg_param_query_default_sel ... ok
+test pending_tests::tests::pg_inserted_rows_found ... ok
+test plan_tests::tests::pg_operator_found_off_the_search_path ... ok
+test plan_tests::tests::pg_options_changed_needs_reindex ... ok
+test plan_tests::tests::pg_partitioned_table_planned ... ok
+test plan_tests::tests::pg_plan_invalidated_on_drop ... ok
+test plan_tests::tests::pg_partial_index ... ok
+test plan7_tests::tests::pg_retired_invalidates_cached_plans ... ok
+test plan_tests::tests::pg_expression_index ... ok
+test plan_tests::tests::pg_query_from_another_table_plans ... ok
+test plan_tests::tests::pg_residual_beside_another_relation ... ok
+test plan_tests::tests::pg_partial_index_not_implied ... ok
+test plan_tests::tests::pg_residual_through_a_view ... ok
+test plan_tests::tests::pg_score_two_scans ... ok
+test plan_tests::tests::pg_inheritance_parent ... ok
+test plan_tests::tests::pg_two_indexes_different_settings ... ok
+test plan_tests::tests::pg_planning_reads_no_pending ... ok
+test plan_tests::tests::pg_two_matches ... ok
+test pending_tests::tests::pg_flush_retires_overflow ... ok
+test plan_tests::tests::pg_under_or ... ok
+test plan_tests::tests::pg_warm_planning_builds_no_engine_schema ... ok
+test query_shape_tests::tests::pg_alias_is_its_own_field ... ok
+test plan_tests::tests::pg_ordered_path_has_no_sort ... ok
+test query_shape_tests::tests::pg_any_const_folding ... ok
+test plan_tests::tests::pg_prepared_top_k_keeps_generic_plan ... ok
+test plan_tests::tests::pg_two_indexes_same_settings ... ok
+test query_shape_tests::tests::pg_at_least_rows ... ok
+test query_shape_tests::tests::pg_any_rows_and_scores ... ok
+test plan_tests::tests::pg_under_not ... ok
+test query_shape_tests::tests::pg_any_three_values ... ok
+test query_shape_tests::tests::pg_bitmap_source_never_promotes_a_leaky_qual ... ok
+test plan_tests::tests::pg_selectivity_tracks_df ... ok
+test query_shape_tests::tests::pg_boost_and_constant_scores ... ok
+test query_shape_tests::tests::pg_array_forms_refused ... ok
+test query_shape_tests::tests::pg_column_keys_in_one_source ... ok
+test plan_tests::tests::pg_prepared_selective_count_keeps_generic_plan ... ok
+test query_shape_tests::tests::pg_cover_is_greedy ... ok
+test query_shape_tests::tests::pg_debug_multi_index_forces ... ok
+test query_shape_tests::tests::pg_cached_plan_replans ... ok
+test plan_tests::tests::pg_tablesample_refused ... ok
+test query_shape_tests::tests::pg_dismax_count_with_inexact_filter ... ok
+test query_shape_tests::tests::pg_dismax_leaf_values ... ok
+test query_shape_tests::tests::pg_dismax_over_residual_on_text_only ... ok
+test query_shape_tests::tests::pg_dismax_negated_and_residual ... ok
+test query_shape_tests::tests::pg_bitmap_lossy_pages ... ok
+test query_shape_tests::tests::pg_dismax_rewrite_is_bounded ... ok
+test query_shape_tests::tests::pg_dismax_across_sources_no_nra ... ok
+test query_shape_tests::tests::pg_empty_parameter_array_plans ... ok
+test query_shape_tests::tests::pg_dismax_tie_breaker_checked ... ok
+test query_shape_tests::tests::pg_dismax_scores ... ok
+test query_shape_tests::tests::pg_filter_source_beside_single_index ... ok
+test query_shape_tests::tests::pg_gucs_registered_before_reservation ... ok
+test query_shape_tests::tests::pg_forms_chosen ... ok
+test query_shape_tests::tests::pg_filter_source_rows ... ok
+test query_shape_tests::tests::pg_implied_per_plan ... ok
+test query_shape_tests::tests::pg_full_join_is_postgres_refusal ... ok
+test query_shape_tests::tests::pg_intersect_probe_filters ... ok
+test query_shape_tests::tests::pg_bitmap_source_intersect ... ok
+test query_shape_tests::tests::pg_join_clause_evaluates_anywhere ... ok
+test query_shape_tests::tests::pg_leaves_on_several_indexes_retired ... ok
+test query_shape_tests::tests::pg_bitmap_priced_against_the_heap_it_saves ... ok
+test query_shape_tests::tests::pg_enable_index_probe_on_by_default ... ok
+test query_shape_tests::tests::pg_multi_paths_not_count_paths ... ok
+test query_shape_tests::tests::pg_cover_past_256_indexes_is_refused ... ok
+test query_shape_tests::tests::pg_nested_dismax_parameter_tie_breakers ... ok
+test query_shape_tests::tests::pg_negative_boost_falls_back ... ok
+test query_shape_tests::tests::pg_bitmap_source_union ... ok
+test query_shape_tests::tests::pg_probe_never_computes_index_values_it_must_not ... ok
+test query_shape_tests::tests::pg_bitmap_shapes ... ok
+test query_shape_tests::tests::pg_row_by_row_phrase_needs_positions ... ok
+test query_shape_tests::tests::pg_same_row_query_text ... ok
+test query_shape_tests::tests::pg_same_row_query_text_beside_leaves ... ok
+test query_shape_tests::tests::pg_nra_equals_exhaustive ... ok
+test query_shape_tests::tests::pg_join_clause_parameterized_scores has been running for over 60 seconds
+test query_shape_tests::tests::pg_join_clauses_under_every_join_method has been running for over 60 seconds
+test query_shape_tests::tests::pg_lateral_top3_per_outer_row has been running for over 60 seconds
+test query_shape_tests::tests::pg_left_joins has been running for over 60 seconds
+test query_shape_tests::tests::pg_match_bound_called_directly has been running for over 60 seconds
+test query_shape_tests::tests::pg_match_bound_estimates has been running for over 60 seconds
+test query_shape_tests::tests::pg_no_rewrite_without_vars has been running for over 60 seconds
+test query_shape_tests::tests::pg_residual_with_outer_columns_deparses has been running for over 60 seconds
+test query_shape_tests::tests::pg_score_per_side_of_a_join has been running for over 60 seconds
+test query_shape_tests::tests::pg_score_with_local_and_join_leaves has been running for over 60 seconds
+test query_shape_tests::tests::pg_join_clauses_under_every_join_method ... ok
+test query_shape_tests::tests::pg_score_per_side_of_a_join ... ok
+test query_shape_tests::tests::pg_left_joins ... ok
+test query_shape_tests::tests::pg_several_indexes_count_and_disabled ... ok
+test query_shape_tests::tests::pg_join_clause_parameterized_scores ... ok
+test query_shape_tests::tests::pg_select_list_match_raises_with_rewrite_hint has been running for over 60 seconds
+test query_shape_tests::tests::pg_select_list_rewrite_returns_the_right_rows has been running for over 60 seconds
+test query_shape_tests::tests::pg_several_indexes_equal_one_index ... ok
+test query_shape_tests::tests::pg_single_index_plans_unchanged ... ok
+test query_shape_tests::tests::pg_several_indexes_rescan_per_outer_row ... ok
+test query_shape_tests::tests::pg_text_only_source_not_driving ... ok
+test query_shape_tests::tests::pg_ta_equals_exhaustive ... ok
+test query_shape_tests::tests::pg_ties_at_the_cut ... ok
+test query_shape_tests::tests::pg_tinql_shape_errors_have_ids ... ok
+test query_shape_tests::tests::pg_residual_with_outer_columns_deparses ... ok
+test query_shape_tests::tests::pg_match_bound_called_directly ... ok
+test query_shape_tests::tests::pg_select_list_rewrite_returns_the_right_rows ... ok
+test query_shape_tests::tests::pg_volatile_array_per_row ... ok
+test query_shape_tests::tests::pg_union_not_true_values ... ok
+test query_shape_tests::unit::bound_of_cases ... ok
+test row_tests::tests::pg_dates_and_times_infinite ... ok
+test row_tests::tests::pg_floats_nan_negzero ... ok
+test row_tests::tests::pg_jsonb_paths_and_purity ... ok
+test row_tests::tests::pg_numeric_scales ... ok
+test row_tests::tests::pg_ranges_and_arrays ... ok
+test row_tests::tests::pg_scalars_and_keyword ... ok
+test row_tests::tests::pg_sparse_encoding_size ... ok
+test row_tests::tests::pg_text_only_skips_all_null ... ok
+test query_shape_tests::tests::pg_three_relation_join has been running for over 60 seconds
+test query_shape_tests::tests::pg_two_and_three_relation_joins_score ... ok
+test query_shape_tests::tests::pg_score_with_local_and_join_leaves ... ok
+test query_shape_tests::tests::pg_lateral_top3_per_outer_row ... ok
+test query_shape_tests::tests::pg_no_rewrite_without_vars ... ok
+test query_shape_tests::tests::pg_without_index_still_raises ... ok
+test query_shape_tests::tests::pg_select_list_match_raises_with_rewrite_hint ... ok
+test query_shape_tests::tests::pg_match_bound_estimates ... ok
+test query_shape_tests::tests::pg_wide_at_least_plans_quickly ... ok
+test query_shape_tests::tests::pg_three_relation_join ... ok
+test scale_build_tests::tests::pg_options_leave_answers ... ok
+test scale_build_tests::tests::pg_merged_size_capped ... ok
+test scale_build_tests::tests::pg_phase_names ... ok
+test scale_build_tests::tests::pg_parallel_build_equals_serial ... ok
+test scale_build_tests::tests::pg_build_into_target_segments ... ok
+test scale_build_tests::tests::pg_merges_keep_target ... ok
+test scale_build_tests::tests::pg_build_summary_default_quiet ... ok
+test scale_build_tests::tests::pg_initial_segment_count_hint ... ok
+test scale_build_tests::tests::pg_merged_size_minimum ... ok
+test scale_build_tests::tests::pg_maintenance_options_without_reindex ... ok
+test scale_tests::tests::pg_index_only_leaf_in_quals ... ok
+test scale_tests::tests::pg_counters_only_when_instrumented ... ok
+test scale_tests::tests::pg_counters_hidden_under_rls ... ok
+test scale_tests::tests::pg_cache_files_counters ... ok
+test scale_build_tests::tests::pg_target_count_minimum ... ok
+test scale_tests::tests::pg_index_only_not_planned ... ok
+test scale_tests::tests::pg_join_hint_applies ... ok
+test scale_tests::tests::pg_count_and_aggregate_counters ... ok
+test scale_tests::tests::pg_multi_source_counters ... ok
+test scale_tests::tests::pg_explain_counters_every_format ... ok
+test scale_tests::tests::pg_pending_rows_searched ... ok
+test scale_tests::tests::pg_pending_delta_across_flush ... ok
+test scale_tests::tests::pg_join_hint_violated_fk ... ok
+test scale_tests::tests::pg_prewarm_refusals ... ok
+test scale_tests::tests::pg_prewarm_returns_bytes ... ok
+test scale_tests::tests::pg_index_only_values_exact ... ok
+test scale_tests::tests::pg_read_ahead_within_buffered ... ok
+test scan::cost::tests::at_least_approximation_near_exact ... ok
+test scan::cost::tests::first_refill_without_residuals_is_k ... ok
+test scan::cost::tests::fraction_of_new_forms ... ok
+test scale_tests::tests::pg_join_hint_nested_loop_stops ... ok
+test scale_tests::tests::pg_read_stream_heap_pages ... ok
+test scale_build_tests::tests::pg_parallel_build_restart ... ok
+test shape_tests::tests::pg_count_mode_only_for_a_plain_match ... ok
+test shape_tests::tests::pg_expression_over_indexed_column_is_not_the_column ... ok
+test shape_tests::tests::pg_scan_of_two_columns ... ok
+test shape_tests::tests::pg_second_field_never_answered_from_the_first ... ok
+test scale_tests::tests::pg_read_stream_io_concurrency_zero ... ok
+test shape_tests::tests::pg_varchar_and_citext_like_text_accepted ... ok
+test synonyms::tests::pg_check_rule ... ok
+test synonyms::tests::pg_error_fields ... ok
+test scale_tests::tests::pg_pending_delta_equals_fresh ... ok
+test synonyms::tests::pg_expand_dropped_word ... ok
+test synonyms::tests::pg_expand_any_empty ... ok
+test synonyms::tests::pg_expand_max_range ... ok
+test scale_tests::tests::pg_read_stream_equals_fetch ... ok
+test synonyms::tests::pg_expand_mode_any ... ok
+test synonyms::tests::pg_expand_needs_positions ... ok
+test synonyms::tests::pg_expand_mode_invalid ... ok
+test synonyms::tests::pg_expand_field_names ... ok
+test synonyms::tests::pg_expand_no_text_field ... ok
+test synonyms::tests::pg_expand_needs_select ... ok
+test synonyms::tests::pg_expand_no_word ... ok
+test synonyms::tests::pg_expand_nulls ... ok
+test synonyms::tests::pg_expand_not_bitbm25 ... ok
+test synonyms::tests::pg_expand_refused_under_row_security ... ok
+test synonyms::tests::pg_expand_rule_invalid ... ok
+test synonyms::tests::pg_expand_search_analyzer ... ok
+test shape_tests::tests::pg_every_shape_builds ... ok
+test synonyms::tests::pg_expand_rule_forms ... ok
+test synonyms::tests::pg_function_properties ... ok
+test synonyms::tests::pg_expand_spec_example ... ok
+test scan::cost::tests::wide_at_least_estimates_quickly ... ok
+test tests::pg_previous_hooks_still_called ... ok
+test synonyms::tests::pg_expand_too_many ... ok
+test scale_tests::tests::pg_pending_reuse_off ... ok
+test tinql_tests::tests::pg_fuzzy_transposition_guc ... ok
+test synonyms::tests::pg_synonyms_search ... ok
+test synonyms::tests::pg_expand_stacked ... ok
+test tinql_tests::tests::pg_analysis_options_reach_tinql ... ok
+test tinql_tests::tests::pg_preserve_arrays_in_query_and_index ... ok
+test tinql_tests::tests::pg_build_error_at_its_leaf ... ok
+test tinql_tests::tests::pg_tinql_errors_have_ids ... ok
+test tinql_tests::tests::pg_positions_hint_from_catalog ... ok
+test tree_tests::tests::pg_filter_rules ... ok
+test tinql_tests::tests::pg_options_reach_every_parse_site ... ok
+test tree_tests::tests::pg_json_rules ... ok
+test scale_tests::tests::pg_join_hint_refused ... ok
+test tree_tests::tests::pg_leaf_ordinals ... ok
+test tree_tests::tests::pg_candidates_and_narrowing ... ok
+test tree_tests::tests::pg_impure_candidate ... ok
+test tree_tests::tests::pg_relabel_and_expression_columns ... ok
+test tree_tests::tests::pg_security_quals_residual ... ok
+test tree_tests::tests::pg_nnf_keeps_everything ... ok
+test tree_tests::tests::pg_node_round_trip ... ok
+test vacuum_tests::tests::pg_collecting_callback_sees_every_row ... ok
+test view_tests::tests::pg_cache_bytes_refuses_a_table ... ok
+test view_tests::tests::pg_cache_bytes_is_not_for_public ... ok
+test tinql_tests::tests::pg_expansion_limit_at_its_pattern ... ok
+test view_tests::tests::pg_truncate_same_transaction ... ok
+test vacuum_tests::tests::pg_deletes_hidden_after_vacuum ... ok
+test view_tests::tests::pg_view_equals_pages ... ok
+test view_tests::tests::pg_verify_refuses_another_index ... ok
+test vacuum_tests::tests::pg_repeated_rounds_idempotent ... ok
+test view_tests::tests::pg_cache_bytes_counts_the_cache_files ... ok
+test view_tests::tests::pg_reindex_needed_on_version_change ... ok
+test tinql_tests::tests::pg_lead_analysis_manifest_here ... ok
+test scale_build_tests::tests::pg_parallel_build_target_count ... ok
+test tinql_tests::tests::pg_lead_manifest_here ... ok
+
+test result: ok. 698 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 522.45s
+
+check.sh: pgrx ran 698 tests
+[32m[1m       Using[0m[39m [37m[1mPgConfig("pg17")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/bin/pg_config[39m
+[32m[1m    Building[0m[39m extension with features [36mpg17 injection_points[39m
+[32m[1m     Running[0m[39m command [36menv -u PGRX_PG_CONFIG_AS_ENV CARGO_PGRX_EXTVERSION="0.1.0" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "rustc" "--lib" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg17 injection_points" "--no-default-features" "--message-format=json-render-diagnostics"[39m
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-safety/pg)
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `page_ids` is never used
+  --> src/ids.rs:20:15
+   |
+20 | pub(crate) fn page_ids(block: pg_sys::BlockNumber) -> RangeInclusive<u64> {
+   |               ^^^^^^^^
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `passes` is never used
+   --> src/scan/exec/parallel.rs:694:8
+    |
+689 | pub(super) trait Rows {
+    |                  ---- method in this trait
+...
+694 |     fn passes(&self) -> u32;
+    |        ^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: static `DESCRIPTOR_READS` is never used
+ --> src/testing.rs:9:8
+  |
+9 | static DESCRIPTOR_READS: AtomicU64 = AtomicU64::new(0);
+  |        ^^^^^^^^^^^^^^^^
+
+warning: function `count_descriptor_read` is never used
+  --> src/testing.rs:11:15
+   |
+11 | pub(crate) fn count_descriptor_read() {
+   |               ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `descriptor_reads` is never used
+  --> src/testing.rs:15:15
+   |
+15 | pub(crate) fn descriptor_reads() -> u64 {
+   |               ^^^^^^^^^^^^^^^^
+
+warning: static `ENGINE_SCHEMAS` is never used
+  --> src/testing.rs:20:8
+   |
+20 | static ENGINE_SCHEMAS: AtomicU64 = AtomicU64::new(0);
+   |        ^^^^^^^^^^^^^^
+
+warning: function `count_engine_schema` is never used
+  --> src/testing.rs:22:15
+   |
+22 | pub(crate) fn count_engine_schema() {
+   |               ^^^^^^^^^^^^^^^^^^^
+
+warning: function `engine_schemas` is never used
+  --> src/testing.rs:26:15
+   |
+26 | pub(crate) fn engine_schemas() -> u64 {
+   |               ^^^^^^^^^^^^^^
+
+warning: function `open_named` is never used
+  --> src/testing.rs:37:15
+   |
+37 | pub(crate) fn open_named(name: &str) -> PgRelation {
+   |               ^^^^^^^^^^
+
+warning: function `manifest_of` is never used
+  --> src/testing.rs:42:15
+   |
+42 | pub(crate) fn manifest_of(index: &str) -> crate::page::manifest::Manifest {
+   |               ^^^^^^^^^^^
+
+warning: function `meta_of` is never used
+  --> src/testing.rs:48:15
+   |
+48 | pub(crate) fn meta_of(index: &str) -> crate::page::meta::Meta {
+   |               ^^^^^^^
+
+warning: function `parts_of` is never used
+  --> src/testing.rs:53:15
+   |
+53 | pub(crate) fn parts_of(index: &str) -> Vec<::bitbm25::Part> {
+   |               ^^^^^^^^
+
+warning: function `ctid_text` is never used
+  --> src/testing.rs:71:15
+   |
+71 | pub(crate) fn ctid_text(id: u64) -> String {
+   |               ^^^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 23 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.57s
+[32m[1m  Installing[0m[39m extension
+[32m[1m     Copying[0m[39m control file to [36m/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/share/postgresql/extension/pg_bitbm25.control[39m
+[32m[1m     Copying[0m[39m shared library to [36m/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/lib/postgresql/pg_bitbm25.dylib[39m
+[32m[1m  Discovered[0m[39m [36m[1m106[0m[39m SQL entities: [36m[1m5[0m[39m schemas ([36m[1m1[0m[39m unique), [36m[1m93[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+check.sh: the isolation specs run on the pgrx server at /Volumes/ExternalData/XDG/pgrx-wp, port 29717
+echo "# +++ isolation install-check in  +++" && /Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../src/test/isolation/pg_isolation_regress --inputdir=./ --outputdir=output_iso --bindir='/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/bin'    --load-extension=injection_points --load-extension=pg_bitbm25 --dbname=isolation_regression count_stale discover epq facet_stale flush index_only rls_recheck serializable smoke vacuum
+# +++ isolation install-check in  +++
+# using postmaster on /Volumes/ExternalData/XDG/pgrx-wp, port 29717
+ok 1         - count_stale                               804 ms
+ok 2         - discover                                   95 ms
+ok 3         - epq                                      2099 ms
+ok 4         - facet_stale                               962 ms
+ok 5         - flush                                     684 ms
+ok 6         - index_only                                241 ms
+ok 7         - rls_recheck                               650 ms
+ok 8         - serializable                              637 ms
+ok 9         - smoke                                      34 ms
+ok 10        - vacuum                                   3709 ms
+1..10
+# All 10 tests passed.
+echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalData/exp/bitbm25-safety/pg'/tmp_check && /bin/sh /Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../config/install-sh -c -d '/Volumes/ExternalData/exp/bitbm25-safety/pg'/tmp_check && cd ./ && TESTLOGDIR='/Volumes/ExternalData/exp/bitbm25-safety/pg/tmp_check/log' TESTDATADIR='/Volumes/ExternalData/exp/bitbm25-safety/pg/tmp_check' PATH="/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/bin:/Volumes/ExternalData/exp/bitbm25-safety/pg:$PATH" PGPORT='628817' PG_REGRESS='/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../src/test/regress/pg_regress' /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../src/test/perl/ -I ./  t/*.pl
+# +++ tap install-check in  +++
+t/001_loading.pl ................ ok
+t/002_meta_restart.pl ........... ok
+t/003_recycle.pl ................ ok
+t/004_unlogged.pl ............... ok
+t/005_cache.pl .................. ok
+t/006_concurrent_inserts.pl ..... ok
+t/007_cancel.pl ................. ok
+t/008_count.pl .................. ok
+t/009_pending.pl ................ ok
+t/010_crash.pl .................. ok
+t/011_vacuum.pl ................. ok
+t/012_merge.pl .................. ok
+t/013_diag.pl ................... ok
+t/014_first_query.pl ............ ok
+t/015_autovacuum.pl ............. ok
+t/016_create_index_refusals.pl .. ok
+t/020_replica.pl ................ ok
+t/030_lead_compat.pl ............ skipped: set LEAD_PORT to a running Lead server to compare with it
+t/031_lead_analysis.pl .......... ok
+t/031_positions_hint.pl ......... ok
+t/032_lead_shapes.pl ............ skipped: set LEAD_PORT to a running Lead server to compare with it
+t/033_lead_functions.pl ......... skipped: set LEAD_PORT to a running Lead server to compare with it
+t/034_functions_notice.pl ....... ok
+t/035_lead_database.pl .......... ok
+t/040_parallel.pl ............... ok
+t/041_logical_subscriber.pl ..... ok
+t/042_concurrently.pl ........... ok
+t/043_prewarm.pl ................ ok
+t/044_index_only.pl ............. ok
+t/045_partitions.pl ............. ok
+All tests successful.
+Files=30, Tests=676, 360 wallclock secs ( 0.08 usr  0.03 sys + 23.15 cusr 11.06 csys = 34.32 CPU)
+Result: PASS
+check.sh: isolation ran 10 of 10 specs
+check.sh: TAP ran 30 of 30 files
+exit 0
