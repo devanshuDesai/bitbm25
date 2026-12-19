@@ -8,7 +8,7 @@ pub(crate) mod tests {
     use pgrx::prelude::*;
 
     use crate::diag_tests::tests::fields;
-    use crate::test_helpers::{bulk_delete, cleanup, entropy_text, exclusion_swap, flush_all, pd_batch, pd_table, reference_check, reference_ok, row_ids, rows, twin_bits, twin_tables};
+    use crate::test_helpers::{bulk_delete, cleanup, entropy_text, exclusion_swap, field, flush_all, log_lines, lsn, pd_batch, pd_table, reference_check, reference_ok, row_ids, rows, twin_bits, twin_tables};
     use crate::testing::{manifest_of, meta_of, open_named};
 
     pub(crate) const BIG: &str = "max_mutable_segment_size = 67108864";
@@ -1192,46 +1192,9 @@ pub(crate) mod tests {
         Spi::run("RESET bitbm25.test_reference_leave_one_out").unwrap();
     }
 
-    thread_local! {
-        static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    static mut PREV_EMIT: pg_sys::emit_log_hook_type = None;
-
-    #[pg_guard]
-    unsafe extern "C-unwind" fn note_swap(edata: *mut pg_sys::ErrorData) {
-        // SAFETY: the report being emitted; the hook that was installed before ours.
-        unsafe {
-            if !(*edata).message.is_null() {
-                let m = std::ffi::CStr::from_ptr((*edata).message).to_string_lossy();
-                if m.starts_with("bitbm25 swap:") {
-                    LOGGED.with(|l| l.borrow_mut().push(m.into_owned()));
-                }
-            }
-            if let Some(prev) = PREV_EMIT {
-                prev(edata);
-            }
-        }
-    }
-
     /// The swap lines `f` logs.
     fn swap_lines(f: impl FnOnce()) -> Vec<String> {
-        // SAFETY: the backend's own hook, restored before returning (a panic fails the test).
-        unsafe {
-            PREV_EMIT = pg_sys::emit_log_hook;
-            pg_sys::emit_log_hook = Some(note_swap);
-        }
-        f();
-        unsafe { pg_sys::emit_log_hook = PREV_EMIT };
-        LOGGED.with(|l| l.take())
-    }
-
-    fn field<'a>(line: &'a str, key: &str) -> &'a str {
-        line.split(' ').find_map(|kv| kv.strip_prefix(key).and_then(|r| r.strip_prefix('='))).unwrap_or_else(|| panic!("{key} in {line}"))
-    }
-
-    fn lsn(text: &str) -> u64 {
-        let (hi, lo) = text.split_once('/').unwrap_or_else(|| panic!("an LSN: {text}"));
-        u64::from_str_radix(hi, 16).unwrap() << 32 | u64::from_str_radix(lo, 16).unwrap()
+        log_lines("bitbm25 swap:", f)
     }
 
     /// `bitbm25.trace_swaps` (measure): one line per flush and per exclusion swap, each naming

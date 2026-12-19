@@ -134,3 +134,53 @@ pub(crate) fn twin_tables(a: &str, b: &str, sqls: &[&str]) -> Result<(), String>
     }
     Ok(())
 }
+
+thread_local! {
+    static PREFIX: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+static mut PREV_EMIT: pg_sys::emit_log_hook_type = None;
+
+#[pg_guard]
+unsafe extern "C-unwind" fn note_line(edata: *mut pg_sys::ErrorData) {
+    // SAFETY: the report being emitted; the hook that was installed before ours.
+    unsafe {
+        if !(*edata).message.is_null() {
+            let m = std::ffi::CStr::from_ptr((*edata).message).to_string_lossy();
+            if m.starts_with(PREFIX.get()) {
+                LOGGED.with(|l| l.borrow_mut().push(m.into_owned()));
+            }
+        }
+        if let Some(prev) = PREV_EMIT {
+            prev(edata);
+        }
+    }
+}
+
+/// The log lines starting with `prefix` that `f` emits, in order (the server's own emit hook; the
+/// measure trace's lines are LOG).
+pub(crate) fn log_lines(prefix: &'static str, f: impl FnOnce()) -> Vec<String> {
+    // SAFETY: the backend's own hook, restored before returning (a panic fails the test).
+    unsafe {
+        PREV_EMIT = pg_sys::emit_log_hook;
+        pg_sys::emit_log_hook = Some(note_line);
+    }
+    PREFIX.set(prefix);
+    LOGGED.with(|l| l.borrow_mut().clear());
+    f();
+    // SAFETY: the hook that was installed before ours.
+    unsafe { pg_sys::emit_log_hook = PREV_EMIT };
+    LOGGED.with(|l| l.take())
+}
+
+/// The value of `key` in a `key=value` trace line (a space separates fields; a value has none).
+pub(crate) fn field<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split(' ').find_map(|kv| kv.strip_prefix(key).and_then(|r| r.strip_prefix('='))).unwrap_or_else(|| panic!("{key} in {line}"))
+}
+
+/// An LSN as Postgres prints one (`X/X`), as a number.
+pub(crate) fn lsn(text: &str) -> u64 {
+    let (hi, lo) = text.split_once('/').unwrap_or_else(|| panic!("an LSN: {text}"));
+    u64::from_str_radix(hi, 16).unwrap() << 32 | u64::from_str_radix(lo, 16).unwrap()
+}

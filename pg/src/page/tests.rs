@@ -407,4 +407,175 @@ mod tests {
         swap(&idx, Delta::AddSegments { segs: vec![a], flushed: None, claims: ca });
         assert!(read_meta(&idx).in_flight.is_empty(), "publishing removes the published pages");
     }
+
+    // ---- the swap trace (measure builds; write-path R18, I7, RC-I19) ----
+
+    /// The pages `text` names (`first-last` runs, comma-separated).
+    fn pages_in(text: &str) -> Vec<u32> {
+        text.split(',').filter(|r| !r.is_empty()).flat_map(|r| {
+            let (a, b) = r.split_once('-').expect("a run");
+            a.parse::<u32>().unwrap()..=b.parse::<u32>().unwrap()
+        }).collect()
+    }
+
+    /// `bitbm25.trace_swaps`: one `swap` line per publishing swap of every kind, with the segments
+    /// it added and removed as the manifest it wrote has them (a refused swap shows none, and
+    /// `refused=1`), each preceded by its `manifest claim` line naming the generation it writes,
+    /// the pages of the manifest chain and the record that claimed them. A recycle that finds
+    /// nothing to free publishes nothing and logs nothing.
+    #[pg_test]
+    fn trace_names_every_kind() {
+        use crate::page::manifest::{chain_pages, MergeInput};
+        use crate::test_helpers::{field, log_lines, lsn};
+        let idx = index();
+        let oid = idx.oid().to_u32().to_string();
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        let _lock = structure_lock(&idx, true).unwrap();
+        let (a, ca) = written(&idx, 5_000, 3);
+        let (b, cb) = written(&idx, 5_000, 3);
+        let (c, cc) = written(&idx, 4_000, 3);
+        let (merged, cm) = written(&idx, 9_000, 6);
+        let (x, cx) = exclusion(&idx, a.chain.chain_id, None);
+        let (stale, cs) = exclusion(&idx, a.chain.chain_id, None);
+        let (late, cl) = written(&idx, 3_000, 2);
+        let read = |idx: &PgRelation| -> Vec<MergeInput> { read_manifest(idx, &read_meta(idx)).segments.iter().map(MergeInput::of).collect() };
+        let first = read_meta(&idx).generation;
+        // what each swap should log: (kind, segments before, added, removed, refused)
+        let mut want: Vec<(&'static str, usize, usize, usize, u8)> = Vec::new();
+        let mut step = |want_line: (&'static str, usize, usize, usize, u8), f: &dyn Fn()| {
+            f();
+            want.push(want_line);
+        };
+        let lines = log_lines("bitbm25 ", || {
+            step(("add", 0, 2, 0, 0), &|| {
+                swap(&idx, Delta::AddSegments { segs: vec![a.clone(), b.clone()], flushed: None, claims: [ca.clone(), cb.clone()].concat() });
+            });
+            step(("exclusions", 2, 0, 0, 0), &|| {
+                assert!(!swap(&idx, Delta::ReplaceExclusions { exclusions: vec![x.clone()], claims: vec![cx.clone()] }).refused);
+            });
+            step(("exclusions", 2, 0, 0, 1), &|| {
+                assert!(swap(&idx, Delta::ReplaceExclusions { exclusions: vec![stale.clone()], claims: vec![cs.clone()] }).refused);
+            });
+            // a merge that read A before its exclusion: refused, nothing added or removed
+            step(("merge", 2, 0, 0, 1), &|| {
+                let inputs = vec![MergeInput::of(&a), MergeInput::of(&b)];
+                assert!(swap(&idx, Delta::ReplaceSegments { inputs, output: Some(merged.clone()), claims: cm.clone() }).refused);
+            });
+            step(("add", 2, 1, 0, 0), &|| {
+                swap(&idx, Delta::AddSegments { segs: vec![c.clone()], flushed: None, claims: cc.clone() });
+            });
+            // the merge of the first two, with a row of A excluded as it read them
+            step(("merge", 3, 1, 2, 0), &|| {
+                let inputs: Vec<MergeInput> = read(&idx).into_iter().take(2).collect();
+                assert!(!swap(&idx, Delta::ReplaceSegments { inputs, output: Some(late.clone()), claims: cl.clone() }).refused);
+            });
+            // a merge whose inputs held no row any more: no output
+            step(("merge", 2, 0, 1, 0), &|| {
+                let inputs: Vec<MergeInput> = read(&idx).into_iter().skip(1).collect();
+                assert!(!swap(&idx, Delta::ReplaceSegments { inputs, output: None, claims: Vec::new() }).refused);
+            });
+            step(("reclaim", 1, 0, 0, 0), &|| {
+                let mut lost = claim(&idx, 3);
+                lost.owner = pg_sys::TransactionId::from(3);
+                update_meta(&idx, |m| {
+                    m.in_flight.clear();
+                    m.in_flight.push(lost.clone());
+                });
+                swap(&idx, Delta::ReclaimInFlight);
+            });
+            // nothing retired is past its horizon yet, and nothing was released: no swap
+            swap(&idx, Delta::Recycle);
+            swap(&idx, Delta::ReclaimInFlight);
+            step(("recycle", 1, 0, 0, 0), &|| {
+                let given = claim(&idx, 2);
+                assert_eq!(crate::page::alloc::release(&idx, &[given]), crate::page::alloc::Released::Released);
+                swap(&idx, Delta::Recycle);
+            });
+            step(("schema", 1, 0, 0, 0), &|| {
+                let d = crate::descriptor::read_descriptor(&idx, &read_meta(&idx));
+                crate::descriptor::publish(&idx, &_lock, &d);
+            });
+        });
+        let swaps: Vec<&String> = lines.iter().filter(|l| l.starts_with("bitbm25 swap:")).collect();
+        let claims: Vec<&String> = lines.iter().filter(|l| l.starts_with("bitbm25 manifest claim:")).collect();
+        assert_eq!((swaps.len(), claims.len()), (want.len(), want.len()), "one swap line and one manifest claim line per publishing swap: {lines:#?}");
+        let meta = read_meta(&idx);
+        let mut last = 0;
+        for (i, ((l, claim_line), (kind, before, added, removed, refused))) in swaps.iter().zip(&claims).zip(&want).enumerate() {
+            let got = (field(l, "kind"), field(l, "before"), field(l, "added"), field(l, "removed"), field(l, "refused"));
+            assert_eq!(got, (*kind, before.to_string().as_str(), added.to_string().as_str(), removed.to_string().as_str(), refused.to_string().as_str()), "swap {i}: {l}");
+            assert_eq!((field(l, "index"), field(l, "who"), field(l, "op"), field(l, "incarnation")), (oid.as_str(), "other", "0", meta.incarnation.to_string().as_str()), "{l}");
+            let generation = first + 1 + i as u64;
+            assert_eq!(field(l, "generation"), generation.to_string(), "every publishing swap, a refused one too, advances the generation once: {l}");
+            // the claim line comes first, names the generation being written and the record that
+            // claimed the manifest's pages, which stays inside the swap's record
+            assert_eq!((field(claim_line, "index"), field(claim_line, "generation"), field(claim_line, "incarnation")), (oid.as_str(), generation.to_string().as_str(), meta.incarnation.to_string().as_str()), "{claim_line}");
+            assert_eq!(field(claim_line, "lsn"), field(l, "manifest_claim_lsn"), "{claim_line} / {l}");
+            assert!(lsn(field(l, "manifest_claim_lsn")) > last && lsn(field(l, "lsn")) > lsn(field(l, "manifest_claim_lsn")), "{claim_line} / {l}");
+            last = lsn(field(l, "lsn"));
+            assert_eq!((field(claim_line, "holds"), field(claim_line, "free_scans"), field(claim_line, "pre_extended")), ("1", "1", "0"), "{claim_line}");
+            assert!(lines.iter().position(|x| x == *claim_line) < lines.iter().position(|x| x == *l), "the claim is logged before the swap: {lines:#?}");
+        }
+        // the last claim line names the pages the published manifest chain is written on
+        let pages = chain_pages(&idx, &meta.manifest, Kind::Manifest, meta.blocks);
+        assert_eq!(pages_in(field(claims[claims.len() - 1], "pages")), pages, "{}", claims[claims.len() - 1]);
+        // off: nothing
+        Spi::run("SET bitbm25.trace_swaps = off").unwrap();
+        assert!(log_lines("bitbm25 ", || {
+            swap(&idx, Delta::ReclaimInFlight);
+            let given = claim(&idx, 1);
+            crate::page::alloc::release(&idx, &[given]);
+            swap(&idx, Delta::Recycle);
+        })
+        .is_empty());
+    }
+
+    /// A claim over 64 pages logs one `claim` line per hold, after its record and before the
+    /// extension that may follow: the pages the hold recorded and the record's end (what t/010
+    /// judges each hold's durability by). The last hold's end is the claim's own (`Claimed.lsn`).
+    /// A claim of at most 64 pages is one hold and logs none.
+    #[pg_test]
+    fn trace_claim_holds() {
+        use crate::test_helpers::{field, log_lines, lsn};
+        let idx = index();
+        let oid = idx.oid().to_u32().to_string();
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        assert!(log_lines("bitbm25 claim:", || drop(claim(&idx, 64))).is_empty(), "one hold of at most 64 pages");
+        let mut done = None;
+        let lines = log_lines("bitbm25 claim:", || done = Some(crate::page::alloc::claim_full(&idx, 200)));
+        let done = done.unwrap();
+        assert_eq!(lines.len() as u32, done.stats.holds, "one line per hold: {lines:#?}");
+        assert!(done.stats.holds >= 2, "an empty file: a first hold that records none, then those that record what was extended: {:?}", done.stats);
+        let mut pages = Vec::new();
+        let mut last = 0;
+        for (k, l) in lines.iter().enumerate() {
+            assert_eq!((field(l, "index"), field(l, "hold")), (oid.as_str(), (k + 1).to_string().as_str()), "{l}");
+            assert!(lsn(field(l, "lsn")) > last, "each hold's record ends after the one before: {lines:#?}");
+            last = lsn(field(l, "lsn"));
+            pages.extend(pages_in(field(l, "pages")));
+        }
+        pages.sort_unstable();
+        assert_eq!(pages, done.claim.pages.pages().collect::<Vec<_>>(), "the holds' pages are the claim's");
+        assert_eq!(last, done.lsn, "the claim's own end is its last hold's");
+        Spi::run("SET bitbm25.trace_swaps = off").unwrap();
+        assert!(log_lines("bitbm25 claim:", || drop(crate::page::alloc::claim_full(&idx, 100))).is_empty());
+    }
+
+    /// `test_claim_private` logs its claim: the owner's transaction id, its pages and the record's
+    /// end, before it returns.
+    #[pg_test]
+    fn trace_claim_private_line() {
+        use crate::test_helpers::{field, log_lines, lsn};
+        let idx = index();
+        let oid = idx.oid().to_u32().to_string();
+        assert!(log_lines("bitbm25 claim:", || drop(Spi::get_one::<String>(&format!("SELECT bitbm25.test_claim_private({oid}::oid, 5)")))).is_empty(), "trace off");
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        let mut got = String::new();
+        let lines = log_lines("bitbm25 claim:", || got = Spi::get_one::<String>(&format!("SELECT bitbm25.test_claim_private({oid}::oid, 40)")).unwrap().unwrap());
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        let owner: String = Spi::get_one("SELECT pg_current_xact_id()::xid::text").unwrap().unwrap();
+        assert_eq!((field(&lines[0], "index"), field(&lines[0], "owner")), (oid.as_str(), owner.as_str()), "{}", lines[0]);
+        assert_eq!(pages_in(field(&lines[0], "pages")), got.split(',').map(|p| p.parse::<u32>().unwrap()).collect::<Vec<_>>(), "{}", lines[0]);
+        assert!(lsn(field(&lines[0], "lsn")) > 0);
+    }
 }

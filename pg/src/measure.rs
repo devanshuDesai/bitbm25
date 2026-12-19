@@ -215,41 +215,85 @@ impl Drop for WhoGuard {
 pub(crate) struct Traced {
     kind: &'static str,
     before: usize,
-    added: usize,
-    removed: usize,
+    /// The segments the swap added and removed, as the manifest it wrote has them (a refused swap
+    /// changes none).
+    pub(crate) added: usize,
+    pub(crate) removed: usize,
 }
 
 impl Traced {
-    /// `d`'s line, with `segments` in the manifest before it, if traced (Task 10 adds merges,
-    /// recycling, reclaims and schema swaps).
+    /// `d`'s line, with `segments` in the manifest before it, if traced: one line per publishing
+    /// swap of any kind (a recycle or reclaim that finds nothing to do publishes nothing).
     pub(crate) fn of(d: &Delta, segments: usize) -> Option<Traced> {
         if !TRACE_SWAPS.get() {
             return None;
         }
-        match d {
-            Delta::AddSegments { segs, flushed: Some(_), .. } => Some(Traced { kind: "flush", before: segments, added: segs.len(), removed: 0 }),
-            Delta::ReplaceExclusions { .. } => Some(Traced { kind: "exclusions", before: segments, added: 0, removed: 0 }),
-            _ => None,
-        }
+        let kind = match d {
+            Delta::AddSegments { flushed: Some(_), .. } => "flush",
+            Delta::AddSegments { .. } => "add",
+            Delta::ReplaceSegments { .. } => "merge",
+            Delta::ReplaceExclusions { .. } => "exclusions",
+            Delta::Recycle => "recycle",
+            Delta::ReclaimInFlight => "reclaim",
+            Delta::ReplaceSchema { .. } => "schema",
+        };
+        Some(Traced { kind, before: segments, added: 0, removed: 0 })
     }
 
-    /// Logs the line of the swap just published at `generation`, its manifest's pages claimed by
-    /// the record ending at `claim_lsn`.
-    pub(crate) fn log(self, rel: &PgRelation, incarnation: u64, generation: u64, claim_lsn: u64) {
-        // SAFETY: a plain read of this backend's WAL position: the swap's record just ended there.
-        let lsn = unsafe { pg_sys::XactLastRecEnd };
+    /// Logs the line of the swap just published at `generation`: its record ended at `lsn`, its
+    /// manifest's pages were claimed by the record ending at `claim_lsn`, and `refused` says it
+    /// published its claims unused and changed nothing else.
+    pub(crate) fn log(self, rel: &PgRelation, incarnation: u64, generation: u64, lsn: u64, claim_lsn: u64, refused: bool) {
         let who = match WHO.get() {
             Who::Other => "other",
             Who::Inserter => "inserter",
             Who::Vacuum => "vacuum",
         };
         let Traced { kind, before, added, removed } = self;
+        let index = rel.oid().to_u32();
         pgrx::log!(
-            "bitbm25 swap: index={} incarnation={incarnation} generation={generation} lsn={} kind={kind} who={who} op=0 before={before} added={added} removed={removed} manifest_claim_lsn={}",
-            rel.oid().to_u32(),
+            "bitbm25 swap: index={index} incarnation={incarnation} generation={generation} lsn={} kind={kind} who={who} op={} before={before} added={added} removed={removed} manifest_claim_lsn={} refused={}",
             lsn_text(lsn),
-            lsn_text(claim_lsn)
+            crate::maintenance::current_op(index),
+            lsn_text(claim_lsn),
+            u8::from(refused)
         );
+    }
+}
+
+/// The line of a swap's own claim for its manifest's pages, right after the claim and before the
+/// manifest chain is written, `generation` being the one the swap publishes.
+pub(crate) fn manifest_claim(rel: &PgRelation, incarnation: u64, generation: u64, c: &crate::page::alloc::Claimed) {
+    if !TRACE_SWAPS.get() {
+        return;
+    }
+    let s = c.stats;
+    pgrx::log!(
+        "bitbm25 manifest claim: index={} incarnation={incarnation} generation={generation} pages={} holds={} free_scans={} pre_extended={} hold_extended={} max_hold_extended={} lsn={}",
+        rel.oid().to_u32(),
+        c.claim.pages.text(),
+        s.holds,
+        s.free_scans,
+        s.pre_extended,
+        s.hold_extended,
+        s.max_hold_extended,
+        lsn_text(c.lsn)
+    );
+}
+
+/// One hold of a claim over 64 pages, logged after its record and before the extension that may
+/// follow (`bitbm25-claim-pre-extending`): what t/010 judges durability by.
+pub(crate) fn claim_hold(rel: &PgRelation, hold: u32, pages: &crate::page::alloc::Runs, lsn: u64) {
+    if TRACE_SWAPS.get() {
+        pgrx::log!("bitbm25 claim: index={} hold={hold} pages={} lsn={}", rel.oid().to_u32(), pages.text(), lsn_text(lsn));
+    }
+}
+
+/// `test_claim_private`'s claim: the owner's transaction id, its pages and the record's end.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn claim_private(rel: &PgRelation, owner: u32, pages: &crate::page::alloc::Runs, lsn: u64) {
+    if TRACE_SWAPS.get() {
+        pgrx::log!("bitbm25 claim: index={} owner={owner} pages={} lsn={}", rel.oid().to_u32(), pages.text(), lsn_text(lsn));
     }
 }
 

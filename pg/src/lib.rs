@@ -32,6 +32,8 @@ mod shape_tests;
 mod ids;
 mod inspect;
 #[cfg(feature = "measure")]
+mod maintenance;
+#[cfg(feature = "measure")]
 mod measure;
 mod merge;
 mod insert_merge;
@@ -101,6 +103,8 @@ mod test_helpers;
 mod testing;
 #[cfg(any(test, feature = "pg_test"))]
 mod write_path_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod maintenance_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod block_access_tests;
 

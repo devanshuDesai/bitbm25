@@ -38,6 +38,12 @@ impl Runs {
         &self.0
     }
 
+    /// The runs as `first-last` ranges, comma-separated ("" for none): how the trace lines and the
+    /// test functions that name runs print them.
+    pub(crate) fn text(&self) -> String {
+        self.0.iter().map(|&(b, n)| format!("{b}-{}", u64::from(b) + u64::from(n) - 1)).collect::<Vec<_>>().join(",")
+    }
+
     /// The blocks, ascending.
     pub(crate) fn pages(&self) -> impl Iterator<Item = pg_sys::BlockNumber> + '_ {
         self.0.iter().flat_map(|&(start, len)| start..start + len)
@@ -233,7 +239,8 @@ pub(crate) struct Claimed {
     pub(crate) claim: Claim,
     /// The chain id a hold took (`TakeId::InFirstAdmittedHold`).
     pub(crate) chain_id: Option<u64>,
-    /// The end of the last hold's WAL record.
+    /// The end of the last hold's WAL record (the trace's `claim_lsn`: measure builds).
+    #[cfg(feature = "measure")]
     pub(crate) lsn: pg_sys::XLogRecPtr,
     pub(crate) stats: ClaimStats,
 }
@@ -258,27 +265,37 @@ pub(crate) struct Unclaimed {
     pub(crate) why: NoClaim,
     pub(crate) stats: ClaimStats,
     pub(crate) chain_id: Option<u64>,
+    /// The end of the last hold that completed (0 if none did), for the trace.
+    #[cfg(feature = "measure")]
+    pub(crate) lsn: pg_sys::XLogRecPtr,
 }
 
 /// `n` pages, recorded as in flight under this transaction before they are returned (W0's claim,
 /// on `claim_within`'s path): no stop but CHECK_FOR_INTERRUPTS, every manifest admitted, its
 /// writer taking its own chain id; a full metapage raises `metapage-full`.
 pub(crate) fn claim(rel: &PgRelation, n: u32) -> Claim {
+    claim_or_raise(rel, n, RESERVE).claim
+}
+
+/// `claim`, with its holds' work and the end of its last record (the trace's `test_claim_private`).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn claim_full(rel: &PgRelation, n: u32) -> Claimed {
     claim_or_raise(rel, n, RESERVE)
 }
 
-/// A claim for a manifest swap's own pages, which may use the metapage's reserve.
-pub(crate) fn claim_for_swap(rel: &PgRelation, n: u32) -> Claim {
+/// A claim for a manifest swap's own pages, which may use the metapage's reserve; its work and
+/// record are the swap's `manifest claim` trace line's.
+pub(crate) fn claim_for_swap(rel: &PgRelation, n: u32) -> Claimed {
     claim_or_raise(rel, n, 0)
 }
 
-fn claim_or_raise(rel: &PgRelation, n: u32, reserve: usize) -> Claim {
+fn claim_or_raise(rel: &PgRelation, n: u32, reserve: usize) -> Claimed {
     let interrupts = || {
         pgrx::check_for_interrupts();
         false
     };
     match claim_within(rel, n, reserve, &interrupts, &|_| true, Points::Generic, &|_| {}, TakeId::No) {
-        Ok(c) => c.claim,
+        Ok(c) => c,
         Err(Unclaimed { why: NoClaim::Full, .. }) => metapage_full(&super::meta::read_meta(rel)),
         Err(u) => unreachable!("a claim that admits everything and never stops ended early: {:?}", u.why),
     }
@@ -321,7 +338,19 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
     let chain_id;
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     let tr = trace::begin(if points == Points::Merge { "merge" } else if reserve == 0 { "manifest" } else { "claim" });
-    let early = |claim: Claim, why: NoClaim, stats: ClaimStats, chain_id: Option<u64>| Err(Unclaimed { claim, why, stats, chain_id });
+    // the end of the last hold's record, for the trace
+    #[cfg(feature = "measure")]
+    let last_lsn = std::cell::Cell::new(0);
+    let early = |claim: Claim, why: NoClaim, stats: ClaimStats, chain_id: Option<u64>| {
+        Err(Unclaimed {
+            claim,
+            why,
+            stats,
+            chain_id,
+            #[cfg(feature = "measure")]
+            lsn: last_lsn.get(),
+        })
+    };
     let none = Claim { owner, pages: Runs::default(), unused: Runs::default() };
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::at("claim-before-hold");
@@ -342,7 +371,7 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
         Full,
         Held { pages: Runs, extended: u32, id: Option<u64>, watermark: pg_sys::BlockNumber },
     }
-    let (first, mut lsn) = super::meta::update_meta_lsn(rel, |m| {
+    let (first, _first_lsn) = super::meta::update_meta_lsn(rel, |m| {
         if !admit(m.manifest.bytes) {
             return First::Grown(m.manifest.bytes);
         }
@@ -377,6 +406,13 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
             stats.hold_extended = extended;
             stats.max_hold_extended = extended;
             progress(Progress::Hold { chain_id: id, pages: pages.len() as u32, extended });
+            #[cfg(feature = "measure")]
+            {
+                last_lsn.set(_first_lsn);
+                if n > EXTEND_STEP {
+                    crate::measure::claim_hold(rel, 1, &pages, _first_lsn);
+                }
+            }
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             tr.hold(1, &pages, 1, extended, 0, &[]);
             (Claim { owner, pages, unused: Runs::default() }, watermark)
@@ -411,7 +447,7 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
             }
         }
         // a hold records them: blocks past `blocks` first, at most EXTEND_STEP more
-        let (held, l) = super::meta::update_meta_lsn(rel, |m| {
+        let (held, _lsn) = super::meta::update_meta_lsn(rel, |m| {
             let mut with = m.clone();
             record(&mut with, &Claim { owner, pages: Runs::from_runs(vec![(u32::MAX - 1, 1)]), unused: Runs::default() });
             if super::meta::encoded_len(&with) + reserve > super::CAPACITY {
@@ -423,12 +459,16 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
             Some((pages, extended, m.blocks))
         });
         let Some((pages, extended, blocks)) = held else { return early(claim, NoClaim::Full, stats, chain_id) };
-        lsn = l;
         watermark = blocks;
         stats.holds += 1;
         stats.hold_extended += extended;
         stats.max_hold_extended = stats.max_hold_extended.max(extended);
         progress(Progress::Hold { chain_id: None, pages: pages.len() as u32, extended });
+        #[cfg(feature = "measure")]
+        {
+            last_lsn.set(_lsn);
+            crate::measure::claim_hold(rel, stats.holds, &pages, _lsn);
+        }
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         {
             tr.hold(stats.holds, &pages, 0, extended, calls.iter().sum(), &calls);
@@ -436,7 +476,13 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
         }
         claim.pages = claim.pages.union(&pages);
     }
-    Ok(Claimed { claim, chain_id, lsn, stats })
+    Ok(Claimed {
+        claim,
+        chain_id,
+        #[cfg(feature = "measure")]
+        lsn: last_lsn.get(),
+        stats,
+    })
 }
 
 /// The index file's length in blocks now (no lock: a lower bound, as it only grows).

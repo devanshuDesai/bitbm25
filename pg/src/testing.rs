@@ -480,16 +480,18 @@ mod bitbm25 {
 
     /// A claim of `pages` pages under the current (sub)transaction, never linked to anything: its
     /// pages stay in flight under this transaction's record, as a writer's would that died before
-    /// it published. The pages, comma-separated. (The trace's `bitbm25 claim:` line with the
-    /// record's LSN, I15, belongs to the measure trace.)
+    /// it published. The pages, comma-separated. With `bitbm25.trace_swaps` on it logs its
+    /// `bitbm25 claim:` line (the owner's transaction id, the pages and the record's LSN, I15).
     #[pg_extern]
     fn test_claim_private(index: pg_sys::Oid, pages: i32) -> String {
         crate::mutations::require_superuser("test_claim_private");
         crate::mutations::mark("bitbm25-mutation:test_claim_private");
         let rel = open(index);
         let n = u32::try_from(pages).ok().filter(|&n| n > 0).unwrap_or_else(|| pgrx::error!("test_claim_private: {pages} pages"));
-        let c = crate::page::alloc::trace::kind("private", || crate::page::alloc::claim(&rel, n));
-        pages_text(&c.pages)
+        let c = crate::page::alloc::trace::kind("private", || crate::page::alloc::claim_full(&rel, n));
+        #[cfg(feature = "measure")]
+        crate::measure::claim_private(&rel, c.claim.owner.into_inner(), &c.claim.pages, c.lsn);
+        pages_text(&c.claim.pages)
     }
 
     /// Leaves the free list as exactly `runs` one-page runs (C17): the pages free now (past the
@@ -598,7 +600,7 @@ mod bitbm25 {
     }
 
     fn runs_text(r: &crate::page::alloc::Runs) -> String {
-        r.runs().iter().map(|&(b, n)| format!("{b}-{}", b + n - 1)).collect::<Vec<_>>().join(",")
+        r.text()
     }
 
     /// This backend's `SEGMENTS` slot for the chain: absent, unverified or verified, and its token.

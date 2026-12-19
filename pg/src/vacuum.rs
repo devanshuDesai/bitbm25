@@ -38,6 +38,26 @@ pub(crate) unsafe fn bulk_delete(
     callback: pg_sys::IndexBulkDeleteCallback,
     state: *mut std::ffi::c_void,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
+    // SAFETY: Postgres's arguments, passed on; the index is open and locked for VACUUM.
+    unsafe {
+        #[cfg(feature = "measure")]
+        let traced = PgRelation::from_pg((*info).index);
+        #[cfg(feature = "measure")]
+        crate::maintenance::begin(&traced, crate::maintenance::Callback::BulkDelete);
+        let out = excluded(info, stats, callback, state);
+        #[cfg(feature = "measure")]
+        crate::maintenance::finish(&traced, crate::maintenance::Callback::BulkDelete, out);
+        out
+    }
+}
+
+/// `bulk_delete`'s work.
+unsafe fn excluded(
+    info: *mut pg_sys::IndexVacuumInfo,
+    stats: *mut pg_sys::IndexBulkDeleteResult,
+    callback: pg_sys::IndexBulkDeleteCallback,
+    state: *mut std::ffi::c_void,
+) -> *mut pg_sys::IndexBulkDeleteResult {
     #[cfg(feature = "measure")]
     let _who = crate::measure::Who::Vacuum.enter();
     // SAFETY: Postgres's arguments: the index open and locked for VACUUM, and its callback.
@@ -114,19 +134,36 @@ pub(crate) unsafe fn bulk_delete(
 /// alone). It flushes the pending list, merges, then moves retired chains past their horizon to
 /// the free list (deleting their segments' cache files) and frees what dead writers had claimed.
 pub(crate) unsafe fn cleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
+    // SAFETY: Postgres's arguments, passed on; the index is open and locked for VACUUM.
+    unsafe {
+        // ANALYZE alone does no maintenance, so it is no operation
+        if (*info).analyze_only {
+            return stats;
+        }
+        #[cfg(feature = "measure")]
+        let traced = PgRelation::from_pg((*info).index);
+        #[cfg(feature = "measure")]
+        crate::maintenance::begin(&traced, crate::maintenance::Callback::Cleanup);
+        let out = cleaned(info, stats);
+        #[cfg(feature = "measure")]
+        crate::maintenance::finish(&traced, crate::maintenance::Callback::Cleanup, out);
+        out
+    }
+}
+
+/// `cleanup`'s work.
+unsafe fn cleaned(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
     #[cfg(feature = "measure")]
     let _who = crate::measure::Who::Vacuum.enter();
     // SAFETY: Postgres's arguments: the index open and locked for VACUUM.
     unsafe {
-        if (*info).analyze_only {
-            return stats;
-        }
         let index = PgRelation::from_pg((*info).index);
         let dirs = {
             let guard = structure_lock(&index, true).expect("waited for");
             crate::pending::flush_all(&index, &guard)
         };
         dirs.sync();
+        injection_point(c"bitbm25-cleanup-before-merge");
         merge_all(&index);
         let meta = {
             let _guard = structure_lock(&index, true).expect("waited for");
@@ -231,6 +268,7 @@ fn merge_all(index: &PgRelation) {
                 continue;
             };
             let shrink = members.len() - usize::from(output.is_some());
+            let output_id = output.as_ref().map(|o| o.chain.chain_id);
             // the merge's file finished and synced, and the WAL of its chain id flushed, before
             // the structure lock; renamed into place under it, just before the swap
             let draft = tee.map(|d| d.finish(index));
@@ -247,7 +285,7 @@ fn merge_all(index: &PgRelation) {
                     // `installed`, the count stays, and the inputs wait for the next VACUUM
                     drop(installed);
                     drop(guard);
-                    pgrx::log!("bitbm25 index {}: a merge's swap was refused (an input or its exclusion changed); its inputs stay", index.name());
+                    pgrx::log!("{}", refused_line(&index.name(), output_id));
                     skipped.insert(inputs);
                     continue;
                 }
@@ -262,6 +300,14 @@ fn merge_all(index: &PgRelation) {
             return;
         }
     }
+}
+
+/// The LOG line of a merge whose swap was refused: the index, and the chain id of the output it
+/// wrote (its cache file is never installed, and no file named for it stays; None: the run had
+/// no row left).
+pub(crate) fn refused_line(index: &str, output: Option<u64>) -> String {
+    let output = output.map_or_else(|| "none".to_string(), |id| id.to_string());
+    format!("bitbm25 index {index}: a merge's swap was refused (an input or its exclusion changed); its inputs stay output={output}")
 }
 
 /// The segments of `view` that may merge together, each set in manifest order: every segment,

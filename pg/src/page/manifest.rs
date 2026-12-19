@@ -14,7 +14,7 @@ use pgrx::PgRelation;
 use super::alloc::{claim_for_swap, Claim, Runs, PENDING_OWNER, RELEASED_OWNER};
 use super::blocks::check_runs;
 use super::chain::{read_chain_pages, read_chain_pages_until, stamp_mismatch_error, walk, ChainRef, ChainWriter};
-use super::meta::{new_chain_id, read_meta, update_meta, Meta, PendingPos};
+use super::meta::{new_chain_id, read_meta, update_meta_lsn, Meta, PendingPos};
 use super::stamp::Kind;
 
 /// One segment as the manifest records it.
@@ -375,7 +375,7 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     let meta = read_meta(rel);
     let mut m = read_manifest(rel, &meta);
     #[cfg(feature = "measure")]
-    let traced = crate::measure::Traced::of(&d, m.segments.len());
+    let mut traced = crate::measure::Traced::of(&d, m.segments.len());
     let (mut published, mut moved, mut recycled, mut schema, mut refused) = (Vec::new(), None, Vec::new(), None, false);
     // a refused swap's claims: every page of theirs back to the free list
     let unused = |claims: Vec<Claim>| -> Vec<Claim> { claims.into_iter().map(|c| Claim { unused: c.pages.clone(), ..c }).collect() };
@@ -385,6 +385,10 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     let released: Option<Claim> = meta.in_flight.iter().find(|c| c.owner == RELEASED_OWNER).map(|c| Claim { unused: c.pages.clone(), ..c.clone() });
     match d {
         Delta::AddSegments { segs, flushed, claims } => {
+            #[cfg(feature = "measure")]
+            if let Some(t) = traced.as_mut() {
+                t.added = segs.len();
+            }
             m.segments.extend(segs);
             published = claims;
             if let Some(f) = flushed {
@@ -433,6 +437,10 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
                 }
             }
             m.segments.retain(|s| !is_input(s.chain.chain_id));
+            #[cfg(feature = "measure")]
+            if let Some(t) = traced.as_mut() {
+                (t.added, t.removed) = (usize::from(output.is_some()), gone.len());
+            }
             if let Some(output) = output {
                 m.segments.insert(at.min(m.segments.len()), output);
             }
@@ -486,10 +494,10 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     // its free list. Taking a page can split a run of free pages in two (8 bytes more), so the
     // pages are counted with that much to spare each, and the bytes padded to use them all.
     let pages = encode(&m).len().div_ceil(super::CAPACITY - 8).max(1);
-    let own = claim_for_swap(rel, pages as u32);
-    // SAFETY: a plain read of this backend's WAL position.
+    let claimed = claim_for_swap(rel, pages as u32);
     #[cfg(feature = "measure")]
-    let claim_lsn = unsafe { pg_sys::XactLastRecEnd };
+    crate::measure::manifest_claim(rel, meta.incarnation, meta.generation + 1, &claimed);
+    let own = claimed.claim;
     m.free = m.free.minus(&own.pages);
     let mut bytes = encode(&m);
     bytes.resize(bytes.len().max((pages - 1) * super::CAPACITY + 1), 0);
@@ -520,14 +528,14 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     check_runs(&after, &m, &own.pages).unwrap_or_else(|e| stamp_mismatch_error(e));
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::swap_error_at("before-meta");
-    update_meta(rel, publish);
+    let (_, _lsn) = update_meta_lsn(rel, publish);
     let swapped = Swapped { recycled, refused };
     on_commit(&swapped);
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::swap_error_at("after-meta");
     #[cfg(feature = "measure")]
     if let Some(t) = traced {
-        t.log(rel, meta.incarnation, after.generation, claim_lsn);
+        t.log(rel, meta.incarnation, after.generation, _lsn, claimed.lsn, refused);
     }
     swapped
 }
