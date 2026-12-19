@@ -411,9 +411,10 @@ rows, segments, bytes, workers and seconds.
   writer's page claims. The claims of running writers, of the pending list and of writers that died
   all take room. Look for long-running writers, and run `VACUUM` on the table, which frees the
   claims of writers that died.
-- **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** The operating system refused a
-  file operation, and the DETAIL names the step and its error. Check the path in the server log for
-  free space, permissions and removal on that filesystem. For a DETAIL that starts `map:`, the
+- **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** A file operation on a cache file or
+  build scratch file failed, and the DETAIL names the step and its error. Check the path in the
+  server log for free space, permissions and removal on that filesystem. If a build reports an
+  invalid scratch segment, check the scratch file and its storage before retrying. For a DETAIL that starts `map:`, the
   system refused to open or map a cache file: also check the process's memory and address-space
   limits. This is not corruption. Cache files are in the data directory. A build's scratch files are
   in the index's tablespace.
