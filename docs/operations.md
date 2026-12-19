@@ -597,8 +597,10 @@ It runs four statements:
 
 1. A `DO` block that checks that it runs in the database and the cluster (by system identifier)
    where the HINT was made, and that the old index, found by its OID, is valid and not retired.
-   It builds nothing. A physical copy of the cluster has the same system identifier, so run the
-   SQL on the server that raised the HINT, not on a copy.
+   It builds nothing. A streaming standby and any physical copy share the primary's system
+   identifier, so the check can't tell them apart. A standby can raise the HINT but can't run the
+   SQL, which is DDL. Run the query again on the writable primary, in the database that holds the
+   index, to get a HINT from there, and run the SQL on that primary.
 2. `CREATE INDEX CONCURRENTLY` of the new index, retired.
 3. A `DO` block that checks the old index again. It checks that the new index is valid, retired
    and stores positions on the field, and that the rest of its definition matches the old index as
@@ -616,8 +618,8 @@ failing query again for a fresh HINT. A change to the old index that commits bet
 block's checks and its swap is not compared. Until the `DROP` finishes, keep other sessions from
 changing either index, their table's definition and the generated names.
 
-Save the SQL to a file and run it with `psql -X -v ON_ERROR_STOP=1 -f <file>`, outside a
-transaction block. A failed `DO` block or `CREATE` then stops the script before the swap. Once the
+Save the SQL to a file and run it on that primary with `psql -X -v ON_ERROR_STOP=1 -d "$CONNINFO"
+-f <file>`, outside a transaction block. A failed `DO` block or `CREATE` then stops the script before the swap. Once the
 second `DO` block commits, the new index serves queries, even if the `DROP` then fails. Don't paste
 the SQL into `psql` without `ON_ERROR_STOP`. If the second `DO` block fails because another index
 already has the retired name, the `DROP` then removes that index.
@@ -655,8 +657,9 @@ queries, use the switchover above, not `ALTER INDEX ... SET` followed by `REINDE
 
 ### Useful settings
 
-- `bitbm25.enable_matcher_scan = off` turns a query that would scan and test every row of the
-  table into an error.
+- `bitbm25.enable_matcher_scan = off` makes a query that needs a bitbm25 matcher scan an error.
+  Postgres can still test a `==>` row by row as a filter, for example when its query text is
+  another column of the same row (`body ==> q`), so check `EXPLAIN`.
 - `session_preload_libraries = 'pg_bitbm25'` loads the library at connection. Until the library
   loads, Postgres doesn't check `bitbm25.` settings, and at load it drops a misspelt one with a
   warning.

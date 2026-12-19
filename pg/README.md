@@ -142,7 +142,7 @@ the repository root, builds the release set.
   the tie. Others read every candidate or probe heap rows. Column keys all held by one driving
   index stream in its order (Postgres sorts each group by score). A tree neither form takes (a
   `==>` under `OR` beside a column no index answers) runs the matcher scan: a heap scan that tests
-  each row, exact and slow (`bitbm25.enable_matcher_scan = off` makes it an error instead). Under
+  each row, exact and slow (`bitbm25.enable_matcher_scan = off` makes it an error instead; a `==>` Postgres evaluates as a filter still tests each row). Under
   row-level security, a matcher scan over an index with expressions or a predicate is refused.
 - In `bitbm25.score(ctid)`, the ordinary leaves a row satisfies add their BM25 scores, each with
   its own field's statistics. Boosts, constant scores and `disjunction_max` change how the leaves
@@ -457,7 +457,9 @@ the old one with `retired = true`, switch both indexes' `retired` settings in on
 drop the old index. `retired = true` (settable with `ALTER INDEX ... SET`, no rebuild) takes an
 index out of planning. For positions on one field, the
 [phrase-needs-positions](docs/errors/phrase-needs-positions.md) HINT writes this switchover from
-the catalog. Save it to a file and run it with `psql -X -v ON_ERROR_STOP=1 -f <file>`. Its first
+the catalog. A standby can raise the HINT but can't run it, and shares the primary's system
+identifier: get the HINT on the writable primary, and run it there. Save it to a file and run it
+with `psql -X -v ON_ERROR_STOP=1 -d "$CONNINFO" -f <file>`. Its first
 `DO` block refuses unless it runs in the HINT's database and cluster and the old index is still
 valid and not retired. Once its second `DO` block commits, the new index serves queries, even if
 the final `DROP` fails.
