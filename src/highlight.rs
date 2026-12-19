@@ -1271,6 +1271,13 @@ impl Walk<'_> {
         let mut out = Vec::new();
         reserve_exact(&mut out, raw.chunk_by(same).count(), Reserve::Marks)?;
         let mut toks: Vec<u32> = Vec::new();
+        // past the bound: the terms' lengths are the document's. Each term copied is a held
+        // token's, once a mark; when every held token at the longest term's charge fits what the
+        // budget leaves, the copies are charged at once after, at their exact charge, else each
+        // before it is made (fixes-fr3: a charge a term was most of what finding 2 cost a dense
+        // highlight)
+        let each = self.terms && !self.all_terms_fit();
+        let (mut copied, mut copied_bytes) = (0, 0);
         for g in raw.chunk_by(same) {
             let mut parts = Vec::new();
             reserve_exact(&mut parts, g.len(), Reserve::Marks)?;
@@ -1285,18 +1292,33 @@ impl Walk<'_> {
                 }
                 toks.sort_unstable();
                 toks.dedup();
-                // past the bound: the terms' lengths are the document's
-                self.charge(toks.len() as u64 * std::mem::size_of::<String>() as u64)?;
+                if each {
+                    self.charge(toks.len() as u64 * std::mem::size_of::<String>() as u64)?;
+                }
                 reserve_exact(&mut terms, toks.len(), Reserve::Marks)?;
                 for &i in &toks {
                     let t = self.row.names[self.row.toks[i as usize].term as usize];
-                    self.charge(crate::heap_bound::term_charge(t.len(), self.then) - std::mem::size_of::<String>() as u64)?;
+                    if each {
+                        self.charge(crate::heap_bound::terms_charge(1, t.len(), self.then) - std::mem::size_of::<String>() as u64)?;
+                    }
+                    copied_bytes += t.len();
                     terms.push(copy_str(t, Reserve::Marks)?);
                 }
+                copied += toks.len();
             }
             out.push(Mark { element: g[0].element, range: g[0].range.clone(), parts, terms });
         }
+        if self.terms && !each {
+            self.charge(crate::heap_bound::terms_charge(copied, copied_bytes, self.then))?;
+        }
         Ok(out)
+    }
+
+    /// Whether every held token's term, at the charge of the row's longest term, fits what the
+    /// budget leaves: then no copy of a mark's terms can pass it.
+    fn all_terms_fit(&self) -> bool {
+        let longest = self.row.names.iter().map(|t| t.len()).max().unwrap_or(0);
+        crate::heap_bound::terms_charge(self.held.len(), self.held.len().saturating_mul(longest), self.then) <= self.left
     }
 }
 
@@ -1648,6 +1670,25 @@ mod tests {
         assert_eq!(words(en, "run", "The dog RUNS; dogs were running, he ran."), ["RUNS", "running"]);
         // a stopword between a phrase's words is not in the way, and is not highlighted
         assert_eq!(words(en, "\"dogs running\"", "Run, dog! The dogs were running."), ["dogs", "running"]);
+    }
+
+    /// A snippet's mark terms are charged exactly whichever way they are counted (fixes-fr3): with
+    /// room for every held token at the longest term's charge, at once after they are copied,
+    /// else each before it is copied. A budget of exactly the heap counted without a limit admits
+    /// the highlight with that heap (its terms counted each), and a byte less refuses it.
+    #[test]
+    fn mark_terms_charged_exactly() {
+        let a = Analyzer::whitespace();
+        let text = "a abcdefghijklmnop a b a abcdefghijklmnop ".repeat(50);
+        let q = Query::parse_tin_leaf(&a, PositionGaps::default(), "a OR abcdefghijklmnop OR \"a b\"", &Default::default()).unwrap().0;
+        let hl = Highlighter::new(&[q]).unwrap();
+        let then = Downstream { per_mark: 64, per_term: 40, per_term_byte: 2, ..Downstream::default() };
+        let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::default(), TextValue::One(&text), true, &Budget { bytes, then });
+        let all = within(u64::MAX).unwrap();
+        assert!(all.marks.iter().any(|m| m.terms.len() > 1), "a phrase mark holds two terms");
+        let exact = within(all.heap).map(|h| (h.heap, h.marks == all.marks));
+        assert_eq!(exact.map_err(|e| e.kind()), Ok((all.heap, true)), "admitted at the heap counted without a limit");
+        assert_eq!(within(all.heap - 1).map(|h| h.heap).map_err(|e| e.kind()), Err(io::ErrorKind::QuotaExceeded), "refused a byte under it");
     }
 
     #[test]

@@ -545,10 +545,11 @@ pub(crate) fn mark_charge(then: &Downstream) -> u64 {
 /// walk's token list (grown) and in the finish's scratch (grown).
 pub(crate) const HELD_CHARGE: u64 = 3 * 4 + 3 * 4;
 
-/// The cost of one term copied into a mark (a snippet's): the string and its bytes, and the
-/// caller's.
-pub(crate) fn term_charge(len: usize, then: &Downstream) -> u64 {
-    (size::<String>() + sz(len) + s(then.per_term) + s(then.per_term_byte) * sz(len)).0
+/// The cost of `n` terms of `bytes` in all copied into marks (a snippet's): each string and its
+/// bytes, and the caller's. The sum of each term's cost (`terms_charge(1, len, then)`): every
+/// operation saturates, so either is the exact cost, or `u64::MAX` past it.
+pub(crate) fn terms_charge(n: usize, bytes: usize, then: &Downstream) -> u64 {
+    (sz(n) * (size::<String>() + s(then.per_term)) + sz(bytes) * (s(1) + s(then.per_term_byte))).0
 }
 
 use crate::highlight::{Mark, Placed, RawMark};
