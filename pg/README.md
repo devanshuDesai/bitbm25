@@ -276,8 +276,8 @@ column's bounds and can cover neighbouring ranges. A filter on the key settles w
 (EXPLAIN ANALYZE's `Segments Pruned`), and the planner counts only the segments such a filter (a
 constant at planning) can match, and their share of the postings, for a user who may see the key's
 statistics. `partition_by` never changes which rows match, and over the same indexed row versions
-it never changes a score. Its merge groups decide which merges VACUUM runs, so after updates or deletes it
-can change scores, as the merge options can.
+it never changes a score. Its merge groups decide which merges VACUUM runs, so after updates or
+deletes it can change scores, as the merge options can.
 
 `CREATE INDEX` and `REINDEX` use the parallel workers Postgres plans for them
 (`max_parallel_maintenance_workers`, or the table's `parallel_workers`): the leader and each worker
