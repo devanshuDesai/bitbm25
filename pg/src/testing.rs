@@ -447,6 +447,19 @@ mod bitbm25 {
         pages_text(&crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).free)
     }
 
+    /// The inserter's merge attempt on the index, as `aminsertcleanup` runs it at the end of a
+    /// statement that flushed (whether `merge_on_insert` is set or not), but on the index as it
+    /// stands: a test that has just read its fixture measures the run it then plans. It is a
+    /// function call, so an ERROR in it reaches the caller as an ERROR in a statement does (through
+    /// `errfinish`, which resets the hold-off count the attempt raised), for a `DO` block with an
+    /// `EXCEPTION` clause to catch.
+    #[pg_extern]
+    fn test_insert_merge(index: pg_sys::Oid) {
+        crate::mutations::require_superuser("test_insert_merge");
+        crate::mutations::mark("bitbm25-mutation:test_insert_merge");
+        crate::insert_merge::attempt(&open(index));
+    }
+
     /// I11: this backend's claim holds since the last call, one row per hold, while
     /// `bitbm25.test_claim_trace` was on: the claim's number in this backend, its kind (merge,
     /// manifest, private, or claim for any other), the hold's number, the pages it recorded

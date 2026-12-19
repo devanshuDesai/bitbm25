@@ -32,6 +32,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_walk_stride",
     "bitbm25-mutation:test_stamp_mismatch",
     "bitbm25-mutation:test_manifest_cap",
+    "bitbm25-mutation:test_error_in_cleanup",
     "bitbm25-mutation:test_claim_trace",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
@@ -47,6 +48,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_widen_paths",
     "bitbm25-mutation:test_replace_cache_file",
     "bitbm25-mutation:test_claim_private",
+    "bitbm25-mutation:test_insert_merge",
     "bitbm25-mutation:test_fragment_free",
     // R30's diagnostic build (`diag_skip_input_crc`): R31's input check compiled out
     "bitbm25-mutation:diag_skip_input_crc",
@@ -199,6 +201,27 @@ pub(crate) fn manifest_cap() -> Option<u64> {
     let v = text(&TEST_MANIFEST_CAP)?;
     mark("bitbm25-mutation:test_manifest_cap");
     Some(v.parse().unwrap_or_else(|e| pgrx::error!("bitbm25.test_manifest_cap = '{v}': {e}")))
+}
+
+/// `bitbm25.test_error_in_cleanup`: an index's name (as `RelnameGetRelid` resolves an unqualified
+/// one on the search path): `attempt` for that index raises an ERROR right after `Attempt::arm`,
+/// whatever an earlier index's cleanup did in the statement (RC-I8); '': none.
+pub(crate) static TEST_ERROR_IN_CLEANUP: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// Raises an ERROR here if `bitbm25.test_error_in_cleanup` names `index`. A qualified name is
+/// refused rather than ignored: a setting that never matches would pass its test for nothing.
+pub(crate) fn error_in_cleanup(index: &pgrx::PgRelation) {
+    let Some(name) = text(&TEST_ERROR_IN_CLEANUP) else { return };
+    mark("bitbm25-mutation:test_error_in_cleanup");
+    if name.contains('.') || name.contains(':') {
+        pgrx::error!("bitbm25.test_error_in_cleanup = '{name}': expected an unqualified index name");
+    }
+    let c = CString::new(name.as_str()).unwrap_or_else(|e| pgrx::error!("bitbm25.test_error_in_cleanup = '{name}': {e}"));
+    // SAFETY: a catalog lookup by name on the search path; InvalidOid when there is none.
+    let oid = unsafe { pg_sys::RelnameGetRelid(c.as_ptr()) };
+    if oid == index.oid() {
+        pgrx::error!("bitbm25.test_error_in_cleanup: an error in {name}'s cleanup");
+    }
 }
 
 /// `bitbm25.test_claim_trace`: record each hold of every claim (`alloc::trace`) while on, for
@@ -375,6 +398,14 @@ pub(crate) fn register_gucs() {
         c"Test builds: the inserter merge's manifest bound, in bytes, at planning and at both locked checks.",
         c"Decimal bytes; empty: INSERT_MANIFEST_BYTES (4 MiB).",
         &TEST_MANIFEST_CAP,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_error_in_cleanup",
+        c"Test builds: the named index's inserter merge raises an ERROR right after its attempt is armed.",
+        c"An unqualified index name; empty: none.",
+        &TEST_ERROR_IN_CLEANUP,
         GucContext::Suset,
         GucFlags::default(),
     );

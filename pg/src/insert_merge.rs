@@ -64,6 +64,9 @@ pub(crate) unsafe extern "C-unwind" fn aminsertcleanup(index: pg_sys::Relation, 
 /// interrupts resumed and checked.
 pub(crate) fn attempt(index: &PgRelation) {
     let mut attempt = Attempt::arm();
+    // test builds: an ERROR right after the attempt is armed, which counts it `errored` (RC-I8)
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::error_in_cleanup(index);
     let Some(guard) = merge_guard(index) else {
         attempt.end(Outcome::SkippedBusy);
         return;
