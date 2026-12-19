@@ -57,7 +57,7 @@ sub ids {
 # `$t`'s indexes, by name, each marked * when retired (the option's value as Postgres parses it).
 sub indexes_of {
 	my ($t, $db) = @_;
-	return ids(qq{SELECT string_agg(c.relname || CASE WHEN EXISTS (SELECT FROM pg_options_to_table(c.reloptions) WHERE option_name = 'retired' AND option_value::boolean) THEN '*' ELSE '' END, ',' ORDER BY c.relname)
+	return ids(qq{SELECT string_agg(c.relname || CASE WHEN coalesce((SELECT option_value::boolean FROM pg_options_to_table(c.reloptions) WHERE option_name = 'retired'), false) THEN '*' ELSE '' END, ',' ORDER BY c.relname)
 		FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = '$t'::regclass}, $db);
 }
 
@@ -271,6 +271,7 @@ is(indexes_of('h2'), 'h2_idx', 'h2_idx is kept, serving, and nothing was built b
 for my $case (['h3', q{CREATE INDEX h3_other ON h3 USING bitbm25 (body); ALTER INDEX h3_idx SET (retired = true)}, 'retired', 'h3_idx*,h3_other'],
 	['h6', q{CREATE INDEX h6_other ON h6 USING bitbm25 (body); ALTER INDEX h6_idx SET (retired = 'on')}, 'retired', 'h6_idx*,h6_other'],
 	['h7', q{CREATE INDEX h7_other ON h7 USING bitbm25 (body); ALTER INDEX h7_idx SET (retired = 1)}, 'retired', 'h7_idx*,h7_other'],
+	['h9', q{CREATE INDEX h9_other ON h9 USING bitbm25 (body); ALTER INDEX h9_idx SET (k1 = 1.2); ALTER INDEX h9_idx SET (retired = 'on')}, 'retired', 'h9_idx*,h9_other'],
 	['h4', q{UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'h4_idx'::regclass}, 'not valid', 'h4_idx']) {
 	my ($t, $change, $state, $kept) = @$case;
 	$node->safe_psql('postgres', qq{
