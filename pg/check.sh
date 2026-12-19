@@ -46,6 +46,13 @@ pgrx_port() {
 }
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0 # sourced by test-check.sh for the checks alone
 
+# pgrx gives PGRX_PG_CONFIG_PATH, set at all, precedence over PGRX_HOME's config.toml, so its tests
+# would install into the Postgres it names; with PGRX_TEST_SKIP nonempty its SQL tests return before
+# they run and Rust counts them passed. Each is refused rather than cleared, so the user sees why.
+refuse() { fail "$1 is set, so $2: unset $1 and run check.sh again"; } # <variable> <why>
+[[ -z ${PGRX_PG_CONFIG_PATH+set} ]] || refuse PGRX_PG_CONFIG_PATH "pgrx would test and install with the Postgres it names, not PGRX_HOME's"
+[[ -z ${PGRX_TEST_SKIP:-} ]] || refuse PGRX_TEST_SKIP "pgrx would skip its SQL tests and count them passed"
+
 # Everything below connects only to the server pgrx runs for the version. libpq reads every
 # PG<letter> variable, and a PGSERVICE's settings or a PGHOSTADDR beat the PGHOST and PGPORT given
 # to the suites, so each is cleared but pgrx's own PGRX_*.
