@@ -630,10 +630,15 @@ with its host, port and database, and `<file>` with the saved file. Clear `PGSER
 `PGHOSTADDR` first, because libpq fills any setting the string leaves out from them
 ([environment variables](https://www.postgresql.org/docs/18/libpq-envars.html)), and a
 `hostaddr` can send the connection to another server, such as a writable copy, that passes the
-first block's checks:
+first block's checks. With `CONNINFO` set to the writable primary's connection string, this runs
+it, and stops if `CONNINFO` is unset, because an empty `-d` falls back to the same defaults:
 
 ```sh
-env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d "$CONNINFO" -f <file>
+(
+	set -eu
+	: "${CONNINFO:?set CONNINFO to the writable primary's connection string}"
+	env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d "$CONNINFO" -f <file>
+)
 ```
 
 A failed `DO` block or `CREATE` then stops the script before the swap. Once the
