@@ -876,16 +876,16 @@ pub(crate) mod tests {
     #[pg_test]
     fn twin_rows_judges_rows_stats_and_scores() {
         Spi::run(
-            "CREATE TABLE r (id int, body text); INSERT INTO r SELECT g, 'w' || g % 10 || ' w' || g % 3 FROM generate_series(1, 100) g;
-             CREATE INDEX r_a ON r USING bitbm25 (body) WITH (k1 = 1.2); CREATE INDEX r_b ON r USING bitbm25 (body) WITH (k1 = 1.3);
-             CREATE TABLE r2 (id int, body text); INSERT INTO r2 SELECT g, 'w' || g % 10 || ' w' || g % 3 FROM generate_series(1, 100) g;
+            "CREATE TABLE r (id int, body text); INSERT INTO r SELECT g, 'w' || g % 10 || repeat(' w' || g % 3, g % 5) FROM generate_series(1, 100) g;
+             CREATE INDEX r_a ON r USING bitbm25 (body) WITH (k1 = 1.2); CREATE INDEX r_b ON r USING bitbm25 (body) WITH (k1 = 100, b = 0.1);
+             CREATE TABLE r2 (id int, body text); INSERT INTO r2 SELECT g, 'w' || g % 10 || repeat(' w' || g % 3, g % 5) FROM generate_series(1, 100) g;
              INSERT INTO r2 VALUES (101, 'w1 extra');
              CREATE INDEX r2_a ON r2 USING bitbm25 (body) WITH (k1 = 1.2)",
         )
         .unwrap();
         let twin = |a: &str, b: &str, scores: bool| Spi::get_one::<String>(&format!("SELECT bitbm25.test_twin_rows('{a}'::regclass, '{b}'::regclass, ARRAY['w1 OR w2', 'w7']::text[], {scores})")).unwrap().unwrap();
         assert_eq!(twin("r_a", "r_a", true), "ok");
-        assert_eq!(twin("r_a", "r_b", false), "ok", "k1 changes scores, not rows");
+        assert_eq!(twin("r_a", "r_b", false), "ok", "k1 and b change scores, and the order of the hits, not the rows");
         let scored = twin("r_a", "r_b", true);
         assert!(scored.contains("differs") && !scored.starts_with("stats-differ"), "{scored}");
         assert!(twin("r_a", "r2_a", true).starts_with("stats-differ"), "{}", twin("r_a", "r2_a", true));
