@@ -10,7 +10,7 @@ XX001 / XX002
 
 ## Causes
 
-A page of the index does not hold what its reference says, or a cache file differs from its segment's pages: storage corruption, or a bug. Removing a damaged cache file doesn't stop a backend that has mapped it from reading it. A cache build that finds the pages don't match their recorded checksum raises [io-error](io-error.md) instead, with the DETAIL `the pages' bytes differ from what was written`. It has the same fix.
+A page of the index does not hold what its reference says, or a cache file differs from its segment's pages: storage corruption, or a bug. A cache build that finds the pages don't match their recorded checksum raises [io-error](io-error.md) instead, with the DETAIL `the pages' bytes differ from what was written`. It has the same fix.
 
 ## Diagnose
 
@@ -25,5 +25,5 @@ Stop the queries that use the index on every server that may have the damage, re
 ```
 ERROR:  bitbm25 index page chain is corrupt
 DETAIL:  Block 12 holds a page of another chain or kind than the one being read.
-HINT:  Run REINDEX INDEX on the index; bitbm25.verify(index) checks every chain.  See bitbm25 error index-corrupted.
+HINT:  Run REINDEX INDEX on the index; bitbm25.verify(index) checks its current data.  See bitbm25 error index-corrupted.
 ```
