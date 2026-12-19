@@ -8,12 +8,18 @@ doesn't analyze back to itself (tin.ql_parse) gets null and isn't compared.
 """
 import itertools
 import json
+import os
+import re
 import sys
 import time
 
 import psycopg
 
 url, out, image = sys.argv[1:4]
+# libpq reads every PG<letter> variable, and a PGHOSTADDR or a PGSERVICE's settings would send the
+# connection elsewhere: only the URL says where it goes
+for k in [k for k in os.environ if re.match("PG[A-Z]", k)]:
+    del os.environ[k]
 for _ in range(60):
     try:
         conn = psycopg.connect(url, autocommit=True)

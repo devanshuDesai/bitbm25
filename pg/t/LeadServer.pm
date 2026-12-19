@@ -1,7 +1,8 @@
 # The Lead server t/030 to t/033 compare with: the one LEAD_PORT names, reached on 127.0.0.1 as
-# user postgres with password LEAD_PASSWORD (default "fixtures"). Each test works in a database it
-# creates for the run, bitbm25_lead_<pid>_<epoch>, and drops it when the test exits, passed or
-# failed, so it never creates, alters or drops anything in a database it didn't create. Sessions
+# user postgres with password LEAD_PASSWORD (default "fixtures"), whatever PG variables the
+# environment holds. Each test works in a database it creates for the run,
+# bitbm25_lead_<pid>_<epoch>, and drops it when the test exits, passed or failed, so it never
+# creates, alters or drops anything in a database it didn't create. Sessions
 # run at client_min_messages = warning: stderr carries warnings and errors only, which the tests
 # read as Lead's errors (in the new database every DROP TABLE IF EXISTS raises a NOTICE).
 package LeadServer;
@@ -31,9 +32,12 @@ sub run {
 	return ($out, $err);
 }
 
-# Runs `$sql` in database `$db`; returns (stdout, stderr, whether psql succeeded).
+# Runs `$sql` in database `$db`; returns (stdout, stderr, whether psql succeeded). libpq reads every
+# PG<letter> variable, and a PGHOSTADDR or a PGSERVICE's hostaddr beats -h, so psql sees none but
+# the two set here.
 sub psql {
 	my ($self, $db, $sql, %vars) = @_;
+	delete local @ENV{grep { /^PG[A-Z]/ } keys %ENV};
 	local $ENV{PGPASSWORD} = $self->{password};
 	local $ENV{PGOPTIONS} = '-c client_min_messages=warning';
 	my ($out, $err) = ('', '');

@@ -36,8 +36,16 @@ taps_ran() { # <log> <TAP files found>: prove's "Files=N,"
   echo "check.sh: TAP ran $n of $2 files"
   (( n > 0 && n == $2 )) || fail "TAP ran $n files, not $2"
 }
+pgrx_port() { # <pgrx home> <major>: the port `cargo pgrx start` uses, config.toml's base_port (default 28800) + major
+  local base; base=$(sed -n '/^\[/q; s/^base_port *= *\([0-9][0-9]*\).*/\1/p' "$1/config.toml")
+  echo $(( ${base:-28800} + $2 ))
+}
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0 # sourced by test-check.sh for the checks alone
 
+# Everything below connects only to the server pgrx runs for the version. libpq reads every
+# PG<letter> variable, and a PGSERVICE's settings or a PGHOSTADDR beat the PGHOST and PGPORT given
+# to the suites, so each is cleared but pgrx's own PGRX_*.
+for x in $(compgen -e); do case $x in PGRX_*) ;; PG[A-Z]*) unset "$x" ;; esac; done
 v=${1:-18}
 # Paths come from the environment. This laptop's layout fills in a variable only when it is unset
 # and the path exists; PGRX_HOME otherwise falls back to pgrx's own default, ~/.pgrx.
@@ -56,6 +64,9 @@ cargo pgrx test "pg$v" 2>&1 | tee "$logs/pgrx.log"
 pgrx_ran "$logs/pgrx.log"
 cargo pgrx install --features "pg$v injection_points" --no-default-features --pg-config "$pc"
 cargo pgrx start "pg$v"
-make installcheck PG_CONFIG="$pc" PGPORT=${PGPORT:-288$v} PGHOST=localhost 2>&1 | tee "$logs/installcheck.log"
+# the server pgrx started: its Unix socket in PGRX_HOME, on its port
+port=$(pgrx_port "$PGRX_HOME" "$v")
+echo "check.sh: the isolation specs run on the pgrx server at $PGRX_HOME, port $port"
+make installcheck PG_CONFIG="$pc" PGHOST="$PGRX_HOME" PGPORT="$port" 2>&1 | tee "$logs/installcheck.log"
 specs_ran "$logs/installcheck.log" "$specs"
 taps_ran "$logs/installcheck.log" "$taps"

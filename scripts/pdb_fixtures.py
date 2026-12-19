@@ -3,12 +3,18 @@ fixtures/pdb-analysis/cases.tsv; see pdb-fixtures.sh. Writes <case>.jsonl: {"tex
 line, or {"text", "error"} when ParadeDB refuses the line or the case."""
 import csv
 import json
+import os
+import re
 import sys
 import time
 
 import psycopg
 
 url, out, image = sys.argv[1:4]
+# libpq reads every PG<letter> variable, and a PGHOSTADDR or a PGSERVICE's settings would send the
+# connection elsewhere: only the URL says where it goes
+for k in [k for k in os.environ if re.match("PG[A-Z]", k)]:
+    del os.environ[k]
 for _ in range(90):
     try:
         conn = psycopg.connect(url, autocommit=True)
