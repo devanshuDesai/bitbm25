@@ -20,7 +20,7 @@ STABLE, PARALLEL SAFE.
 - `term_add`: texts analyzed with each scored field's index analyzer; a term a leaf already scores keeps its weight and is pinned, any other is added with weight 1, counted once per row where some leaf on that field holds.
 - `term_replace`: the same texts in place of the field's own scored terms.
 
-Options are constants, `$n` parameters or expressions of them (`$1::real`, `least($1, 0.5)`; no column, volatile function or subquery), evaluated once per execution as an index scan's runtime keys are. `dense_ratio`, `term_add` and `term_replace` must be the same in every `score` call on one relation (they are its scoring policy); `k1` and `b` may differ per call. Matching never changes: only the score does.
+Options are constants, parameters or expressions of them and nonvolatile functions (`$1::real`, `least($1, 0.5)`), evaluated once per execution as an index scan's runtime keys are. Postgres can turn an outer query's column, or an uncorrelated subquery such as `(SELECT 2::real)`, into a parameter, and the option then works. An option that still reads a column after planning, calls a volatile function or holds a SubPlan is refused. `dense_ratio`, `term_add` and `term_replace` must be the same in every `score` call on one relation (they are its scoring policy); `k1` and `b` may differ per call. Matching never changes: only the score does.
 
 ## Returns
 
