@@ -390,6 +390,8 @@ pub(crate) struct Record {
     pub(crate) locked: String,
     /// Not a column of `test_last_merge` (it has its 32): what the engine said when assembly
     /// passed its limit, which names the limit that fired ("output" or "scratch"), else ''.
+    /// Only the pg tests read it.
+    #[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
     pub(crate) over_cap: String,
 }
 
