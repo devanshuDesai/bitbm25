@@ -613,6 +613,9 @@ It runs four statements:
 4. `DROP INDEX CONCURRENTLY IF EXISTS` of the index named `<name>_retired_<oid>`, found by name
    alone.
 
+Both blocks read `retired` as Postgres does, so any spelling that Postgres accepts as true, such as
+`on` or `1`, counts as retired, for the old index and for the new one.
+
 If a block refuses, drop the new index if the refusal comes after the `CREATE`, then run the
 failing query again for a fresh HINT. A change to the old index that commits between the second
 block's checks and its swap is not compared. Until the `DROP` finishes, keep other sessions from
