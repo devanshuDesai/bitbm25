@@ -11,10 +11,12 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
-use IPC::Run;
+use FindBin;
+use lib $FindBin::RealBin;
+use LeadServer;
 
 plan skip_all => 'set LEAD_PORT to a running Lead server to compare with it' unless $ENV{LEAD_PORT};
-local $ENV{PGPASSWORD} = $ENV{LEAD_PASSWORD} // 'fixtures';
+my $lead = LeadServer->new;
 my $layout = $ENV{LEAD_LAYOUT} // 'plain';
 die "LEAD_LAYOUT is plain, parallel or partitioned, not $layout" unless $layout =~ /^(plain|parallel|partitioned)$/;
 note("layout $layout");
@@ -32,10 +34,7 @@ sub posts {
 
 sub lead {
 	my ($sql) = @_;
-	my ($out, $err) = ('', '');
-	IPC::Run::run(['psql', '-XAtq', '-h', '127.0.0.1', '-p', $ENV{LEAD_PORT}, '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-f', '-'], '<', \$sql, '>', \$out, '2>', \$err);
-	chomp $out;
-	return ($out, $err);
+	return $lead->run($sql);
 }
 
 my $node = PostgreSQL::Test::Cluster->new('shapes');

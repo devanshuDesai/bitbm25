@@ -133,7 +133,9 @@ mod unit {
     fn def(columns: Vec<crate::diag::IndexColumn>, options: &[(&str, &str)]) -> crate::diag::IndexDef {
         let opts = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         crate::diag::IndexDef {
-            old: "public.pt_idx".into(),
+            oid: 16384,
+            database: "postgres".into(),
+            system: 7000000000000000001,
             schema: "public".into(),
             new: "pt_idx_positions_16384".into(),
             retired: "pt_idx_retired_16384".into(),
@@ -157,28 +159,62 @@ mod unit {
         let d = def(vec![column("title x.bitbm25_text_ops", &[], true), column("body x.bitbm25_text_ops", &[("k1", "'2'"), ("positions", "'false'")], true)], &[("b", "'0.5'"), ("retired", "'false'")]);
         assert_eq!(
             switchover(&d, LeafColumn::Text(2)),
-            "CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); \
-             DO $swap$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = pg_catalog.to_regclass('public.pt_idx_positions_16384') AND i.indrelid = 'public.pt'::regclass AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired: drop it if it exists, then run the CREATE again'; END IF; \
-             ALTER INDEX public.pt_idx_positions_16384 SET (retired = false); ALTER INDEX public.pt_idx SET (retired = true); ALTER INDEX public.pt_idx RENAME TO pt_idx_retired_16384; END $swap$; \
-             DROP INDEX CONCURRENTLY public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in"
+            "DO $swap$ DECLARE old_idx oid := 16384; differs text; BEGIN \
+             IF pg_catalog.current_database() <> 'postgres' OR (SELECT system_identifier FROM pg_catalog.pg_control_system()) <> 7000000000000000001 THEN \
+             RAISE EXCEPTION 'this HINT is for database % of cluster %, and this is database % of cluster %: nothing was done; run it there, or run the query again here for a fresh HINT from the current index', \
+             'postgres', 7000000000000000001, pg_catalog.current_database(), (SELECT system_identifier FROM pg_catalog.pg_control_system()); END IF; \
+             SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs \
+             FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; \
+             IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was done; run the query again for a fresh HINT from the current index'; END IF; \
+             IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was done; run the query again for a fresh HINT from the current index', differs; END IF; END $swap$; \
+             CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); \
+             DO $swap$ DECLARE old_idx oid := 16384; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_16384'); differs text; BEGIN \
+             SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs \
+             FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; \
+             IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index'; END IF; \
+             IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index', differs; END IF; \
+             SELECT pg_catalog.concat_ws(', ', CASE WHEN i.indrelid <> o.indrelid THEN 'another table' END, CASE WHEN c.relam <> oc.relam THEN 'another access method' END, \
+             CASE WHEN i.indkey IS DISTINCT FROM o.indkey OR pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) THEN 'other key columns' END, \
+             CASE WHEN pg_catalog.pg_get_expr(i.indpred, i.indrelid) IS DISTINCT FROM pg_catalog.pg_get_expr(o.indpred, o.indrelid) THEN 'another predicate' END, \
+             CASE WHEN i.indclass IS DISTINCT FROM o.indclass THEN 'other operator classes' END, CASE WHEN i.indcollation IS DISTINCT FROM o.indcollation THEN 'other collations' END, \
+             CASE WHEN i.indoption IS DISTINCT FROM o.indoption THEN 'other column orderings' END, \
+             CASE WHEN EXISTS (SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_attribute b ON b.attrelid = old_idx AND b.attnum = a.attnum WHERE a.attrelid = new_idx \
+             AND ARRAY(SELECT x FROM pg_catalog.unnest(a.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(b.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x)) THEN 'other column options' END, \
+             CASE WHEN ARRAY(SELECT x FROM pg_catalog.unnest(c.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(oc.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) THEN 'other options' END, \
+             CASE WHEN c.reltablespace <> oc.reltablespace THEN 'another tablespace' END, CASE WHEN NOT i.indisvalid THEN 'not valid' END, \
+             CASE WHEN NOT coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(c.reloptions) WHERE option_name = 'retired'), false) THEN 'not retired' END, \
+             CASE WHEN (EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = 2 AND 'positions=true' = ANY (a.attoptions))) IS NOT TRUE THEN 'no positions on the field' END) INTO differs \
+             FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid, pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid \
+             WHERE i.indexrelid = new_idx AND o.indexrelid = old_idx; \
+             IF differs IS NULL THEN RAISE EXCEPTION 'the new index is missing: nothing was swapped; run the query again for a fresh HINT from the current index'; END IF; \
+             IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): nothing was swapped; drop it, then run the query again for a fresh HINT from the current index', differs; END IF; \
+             EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); \
+             EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, 'pt_idx_retired_16384'); END $swap$; \
+             DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d '<connection string of the writable primary>' -f <file>"
         );
         // a jsonb path's field takes the index-level positions; text columns that inherited false keep it
         let d = def(vec![column("title x.bitbm25_text_ops", &[], true), column("tags x.bitbm25_text_array_ops", &[("k1", "'2'")], true), column("meta x.bitbm25_json_ops", &[], false)], &[("b", "'0.5'"), ("positions", "'false'")]);
         let json = switchover(&d, LeafColumn::Json);
         assert!(json.contains("USING bitbm25 (title x.bitbm25_text_ops (positions = 'false'), tags x.bitbm25_text_array_ops (k1 = '2', positions = 'false'), meta x.bitbm25_json_ops) WITH (b = '0.5', positions = 'true', retired = 'true')"), "{json}");
+        assert!(json.contains("CASE WHEN ('positions=true' = ANY (c.reloptions)) IS NOT TRUE THEN 'no positions on the field' END) INTO differs"), "{json}");
         // names that need quoting stay quoted in the regclass literals
         let mut d = def(vec![column("body x.bitbm25_text_ops", &[], true)], &[]);
-        (d.old, d.new, d.table) = ("public.\"q'idx\"".into(), "\"q'idx_positions_1\"".into(), "public.\"q t\"".into());
+        (d.new, d.retired, d.table) = ("\"q'idx_positions_1\"".into(), "\"q'idx_retired_1\"".into(), "public.\"q t\"".into());
         let q = switchover(&d, LeafColumn::Text(1));
-        assert!(q.contains("pg_catalog.to_regclass('public.\"q''idx_positions_1\"') AND i.indrelid = 'public.\"q t\"'::regclass"), "{q}");
+        assert!(q.contains("new_idx regclass := pg_catalog.to_regclass('public.\"q''idx_positions_1\"');"), "{q}");
+        assert!(q.contains("RENAME TO %s', old_idx::regclass, '\"q''idx_retired_1\"'); END $swap$; DROP INDEX CONCURRENTLY IF EXISTS public.\"q'idx_retired_1\";"), "{q}");
         assert!(q.contains("WITH (retired = 'true')"), "{q}");
+        // a database name is a literal, and an argument of the refusal, never its format
+        d.database = "it's 100%".into();
+        let q = switchover(&d, LeafColumn::Text(1));
+        assert!(q.contains("current_database() <> 'it''s 100%' OR") && q.contains("from the current index', 'it''s 100%', 7000000000000000001, pg_catalog.current_database()"), "{q}");
         // a backslash holds under either standard_conforming_strings
         let mut b = def(vec![column("body x.bitbm25_text_ops", &[], true)], &[]);
-        b.table = "public.\"a\\b\"".into();
-        assert!(switchover(&b, LeafColumn::Text(1)).contains("i.indrelid = E'public.\"a\\\\b\"'::regclass"), "{}", switchover(&b, LeafColumn::Text(1)));
+        b.new = "\"a\\b_positions_1\"".into();
+        assert!(switchover(&b, LeafColumn::Text(1)).contains("pg_catalog.to_regclass(E'public.\"a\\\\b_positions_1\"')"), "{}", switchover(&b, LeafColumn::Text(1)));
         // the dollar tag avoids the text's own
         d.predicate = Some("(note <> '$swap$')".into());
-        assert!(switchover(&d, LeafColumn::Text(1)).contains("DO $swap1$ BEGIN"));
+        assert!(switchover(&d, LeafColumn::Text(1)).contains("DO $swap1$ DECLARE"));
         // a partition's index can't be swapped alone
         d.partition_of = Some("public.p_idx".into());
         assert_eq!(switchover(&d, LeafColumn::Text(1)), "This index is on a partition, so it can't be swapped alone: build the partitioned index public.p_idx again with positions = true on this field.");

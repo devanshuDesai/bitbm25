@@ -1,0 +1,13 @@
+# at 9d79dc2  M test-check-target.sh 
+ok     PGHOSTADDR=127.0.0.1 PGPORT=29779 (config.toml: base_port = 29760): reached the pgrx server only
+ok     PGSERVICE=decoy PGSERVICEFILE=/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.ThbSk70FqB/pg_service.conf PGPORT=29779 (config.toml: base_port = 29760): reached the pgrx server only
+ok     PGPORT=29779 (config.toml: base_port = 29760): reached the pgrx server only
+ok     (config.toml: base_port = 29_760): reached the pgrx server only
+ok     (config.toml:   base_port = 29760): reached the pgrx server only
+ok     PGRX_PG_CONFIG_PATH=/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.ThbSk70FqB/pgrx/18.0/pgrx-install/bin/pg_config: refused before cargo built anything
+ok     PGRX_TEST_SKIP=1: refused before cargo built anything
+WRONG  config.toml's pg18 = "/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.ThbSk70FqB/other/bin/pg_config": check.sh exited 0, cargo ran: pgrx test pg18;pgrx install --features pg18 injection_points --no-default-features --pg-config /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.ThbSk70FqB/pgrx/18.0/pgrx-install/bin/pg_config;pgrx start pg18;; it never printed '/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.ThbSk70FqB/other/bin/pg_config' '/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/tmp.ThbSk70FqB/pgrx/18.0/pgrx-install/bin/pg_config'
+Files=1, Tests=1
+check.sh: isolation ran 1 of 1 specs
+check.sh: TAP ran 1 of 1 files
+exit 1

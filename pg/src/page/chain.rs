@@ -324,7 +324,7 @@ pub(crate) fn stamp_mismatch_error(e: ReadError) -> ! {
     }
     crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, "bitbm25 index page chain is corrupt")
         .detail(e.summary())
-        .hint("Run REINDEX INDEX on the index; bitbm25.verify(index) checks every chain.")
+        .hint("Run REINDEX INDEX on the index; bitbm25.verify(index) checks its current data.")
         .detail_log(format!("{e:?}"))
         .raise()
 }

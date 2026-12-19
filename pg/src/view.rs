@@ -148,6 +148,15 @@ pub(crate) fn reindex_needed() -> ! {
         .raise()
 }
 
+/// Refuses entries of a segment format this build doesn't read (an index left from another version,
+/// not REINDEXed): old, not damaged. The view and the cache file's build both call it, so every
+/// way to a segment says the same.
+pub(crate) fn require_current_format<'a>(entries: impl IntoIterator<Item = &'a SegmentEntry>) {
+    if entries.into_iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
+        reindex_needed();
+    }
+}
+
 /// Tests: forgets this backend's mapped segments, exclusions and pending rows' segment of `index`,
 /// as a backend that never read it.
 #[cfg(any(test, feature = "pg_test"))]
@@ -247,9 +256,7 @@ pub(crate) fn segment_from_bytes(b: &[u8]) -> Segment {
 /// snapshot that could read them is open); the pending rows from bytes. With
 /// `PendingSource::Entries` the claimant of the pending part builds it (`pending` stays empty).
 pub(crate) fn open_entries(rel: &PgRelation, incarnation: u64, generation: u64, desc: std::sync::Arc<crate::descriptor::Descriptor>, entries: Vec<SegmentEntry>, pending: PendingSource<'_>) -> View {
-    if entries.iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
-        reindex_needed();
-    }
+    require_current_format(&entries);
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), incarnation, id);
@@ -284,9 +291,7 @@ fn open(rel: &PgRelation, with_pending: bool) -> View {
     let meta = read_meta(rel);
     let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
     let m = read_manifest(rel, &meta);
-    if m.segments.iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
-        reindex_needed();
-    }
+    require_current_format(&m.segments);
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, id);

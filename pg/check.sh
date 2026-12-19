@@ -36,19 +36,43 @@ taps_ran() { # <log> <TAP files found>: prove's "Files=N,"
   echo "check.sh: TAP ran $n of $2 files"
   (( n > 0 && n == $2 )) || fail "TAP ran $n files, not $2"
 }
+# <pgrx home> <major>: the port of the server `cargo pgrx start` runs in <pgrx home>/data-<major>, as
+# that server wrote it on its postmaster.pid's fourth line (Postgres's LOCK_FILE_LINE_PORT, which
+# pg_upgrade reads too), whatever config.toml spells or PGRX_PG_CONFIG_PATH overrides
+pgrx_port() {
+  local p; p=$(sed -n 4p "$1/data-$2/postmaster.pid" 2>/dev/null)
+  [[ $p =~ ^[0-9]+$ ]] || fail "no port in $1/data-$2/postmaster.pid: pgrx's server for $2 isn't running"
+  echo "$p"
+}
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0 # sourced by test-check.sh for the checks alone
 
+# pgrx gives PGRX_PG_CONFIG_PATH, set at all, precedence over PGRX_HOME's config.toml, so its tests
+# would install into the Postgres it names; with PGRX_TEST_SKIP nonempty its SQL tests return before
+# they run and Rust counts them passed. Each is refused rather than cleared, so the user sees why.
+refuse() { fail "$1 is set, so $2: unset $1 and run check.sh again"; } # <variable> <why>
+[[ -z ${PGRX_PG_CONFIG_PATH+set} ]] || refuse PGRX_PG_CONFIG_PATH "pgrx would test and install with the Postgres it names, not PGRX_HOME's"
+[[ -z ${PGRX_TEST_SKIP:-} ]] || refuse PGRX_TEST_SKIP "pgrx would skip its SQL tests and count them passed"
+
+# Everything below connects only to the server pgrx runs for the version. libpq reads every
+# PG<letter> variable, and a PGSERVICE's settings or a PGHOSTADDR beat the PGHOST and PGPORT given
+# to the suites, so each is cleared but pgrx's own PGRX_*.
+for x in $(compgen -e); do case $x in PGRX_*) ;; PG[A-Z]*) unset "$x" ;; esac; done
 v=${1:-18}
 # Paths come from the environment. This laptop's layout fills in a variable only when it is unset
-# and the path exists; PGRX_HOME otherwise falls back to pgrx's own default, ~/.pgrx.
+# and the path exists. PGRX_HOME is chosen as pgrx chooses it: $PGRX_HOME, else ~/.pgrx.
 for d in RUSTUP_HOME=/Volumes/ExternalData/XDG/rustup CARGO_HOME=/Volumes/ExternalData/XDG/cargo \
-  PGRX_HOME=/Volumes/ExternalData/XDG/pgrx PERL5LIB=/Volumes/ExternalData/XDG/perl5/lib/perl5; do
+  PERL5LIB=/Volumes/ExternalData/XDG/perl5/lib/perl5; do
   eval "[ -n \"\${${d%%=*}:-}\" ]" || [ ! -e "${d#*=}" ] || export "${d%%=*}=${d#*=}"
 done
 [ -z "${CARGO_HOME:-}" ] || export PATH=$CARGO_HOME/bin:$PATH
 export PGRX_HOME=${PGRX_HOME:-$HOME/.pgrx}
 pc=$(ls -d "$PGRX_HOME"/$v.*/pgrx-install/bin/pg_config)
 configured "$pc"
+# cargo pgrx test, the install its tests run and cargo pgrx start take the pg_config that pgrx
+# reads from PGRX_HOME's config.toml for the version, which `cargo pgrx init --pg$v <another>`
+# rewrites; pgrx answers which one it is, and it must be the file validated above
+pgrx_pc=$(cargo pgrx info pg-config "pg$v") || fail "cargo pgrx info pg-config pg$v failed, so which Postgres pgrx would install into is unknown"
+[[ $pgrx_pc -ef $pc ]] || fail "$PGRX_HOME/config.toml points pg$v elsewhere: pgrx would test and install with $pgrx_pc, not $pc, which check.sh validated; give the test installations their own PGRX_HOME"
 discover .
 logs=check_logs && rm -rf "$logs" && mkdir "$logs"
 set -o pipefail # tee keeps a copy of each suite's output; the suite's exit status still counts
@@ -56,6 +80,9 @@ cargo pgrx test "pg$v" 2>&1 | tee "$logs/pgrx.log"
 pgrx_ran "$logs/pgrx.log"
 cargo pgrx install --features "pg$v injection_points" --no-default-features --pg-config "$pc"
 cargo pgrx start "pg$v"
-make installcheck PG_CONFIG="$pc" PGPORT=${PGPORT:-288$v} PGHOST=localhost 2>&1 | tee "$logs/installcheck.log"
+# the server pgrx started: its Unix socket in PGRX_HOME, on its port
+port=$(pgrx_port "$PGRX_HOME" "$v")
+echo "check.sh: the isolation specs run on the pgrx server at $PGRX_HOME, port $port"
+make installcheck PG_CONFIG="$pc" PGHOST="$PGRX_HOME" PGPORT="$port" 2>&1 | tee "$logs/installcheck.log"
 specs_ran "$logs/installcheck.log" "$specs"
 taps_ran "$logs/installcheck.log" "$taps"

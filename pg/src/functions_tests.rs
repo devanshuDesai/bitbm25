@@ -815,6 +815,122 @@ mod tests {
         std::fs::write(&file, &bytes).unwrap();
     }
 
+    /// A page whose bytes differ from what its segment recorded, found while a query builds the
+    /// segment's cache file from the pages, is the index's corruption (index-corrupted, REINDEX),
+    /// not a file error of the data directory (io-error).
+    #[pg_test]
+    fn cache_build_page_checksum_is_corruption() {
+        Spi::run("CREATE TABLE cb (id int, body text); INSERT INTO cb SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX cb_idx ON cb USING bitbm25 (body)").unwrap();
+        let rel = crate::testing::open_named("cb_idx");
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        Spi::run(&format!("SELECT bitbm25.test_corrupt('cb_idx'::regclass, {})", m.segments[0].chain.first)).unwrap();
+        // no cache file and no mapping of it in this backend, so the query builds it from the pages
+        crate::view::forget(&rel);
+        let _ = std::fs::remove_file(crate::cache::segment_path(&rel, meta.incarnation, &m.segments[0]));
+        let f = fields("SELECT count(*) FROM cb WHERE body ==> 'apple'");
+        assert_eq!((f[0].get(..2), id_of(&f)), (Some("XX"), "index-corrupted"), "{f:?}");
+        assert!(f[3].starts_with("Run REINDEX INDEX on the index."), "{f:?}");
+    }
+
+    /// Bytes that match what their segment recorded (CRC) but fail the engine's own checks of a
+    /// segment (not a segment at all, refused on open; a section's checksum, refused by verify),
+    /// met while a query builds the segment's cache file, are the index's corruption
+    /// (index-corrupted, REINDEX), not a file error of the data directory (io-error); the
+    /// temporary file goes as the error unwinds. The OS refusing the temporary file is still a
+    /// file error.
+    #[pg_test]
+    fn cache_build_content_checks_are_corruption() {
+        Spi::run("CREATE TABLE cc (id int, body text); INSERT INTO cc SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX cc_idx ON cc USING bitbm25 (body); SELECT count(*) FROM cc WHERE body ==> 'apple'").unwrap();
+        let rel = crate::testing::open_named("cc_idx");
+        let meta = crate::page::meta::read_meta(&rel);
+        let file = || crate::cache::segment_path(&rel, meta.incarnation, &crate::page::manifest::read_manifest(&rel, &meta).segments[0]);
+        let good = std::fs::read(file()).unwrap();
+        let dir = file().parent().unwrap().to_path_buf();
+        // `bytes` as the index's segment, then a query that builds its cache file: the error's
+        // SQLSTATE, id, whether its HINT is REINDEX, and the temporary files left beside the file
+        let build = |bytes: &[u8]| {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            Spi::run(&format!("SELECT bitbm25.test_replace_segment('cc_idx'::regclass, '\\x{hex}'::bytea)")).unwrap();
+            crate::view::forget(&rel);
+            let f = fields("SELECT count(*) FROM cc WHERE body ==> 'apple'");
+            let tmp = format!("{}.tmp.", file().file_name().unwrap().to_string_lossy());
+            let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|d| d.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(&tmp)).collect();
+            (f[0].clone(), id_of(&f).to_string(), f[3].starts_with("Run REINDEX INDEX on the index."), left, f[2].clone())
+        };
+        let mut section = good.clone();
+        let at = section.len() / 2;
+        section[at] ^= 0x55;
+        let mut got = vec![("not a segment", build(&[7; 20_000])), ("a section's checksum", build(&section))];
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        got.push(("a directory the OS won't write in", build(&good)));
+        std::fs::set_permissions(&dir, mode).unwrap();
+        // the DETAIL is printed, not compared
+        let outcomes: Vec<_> = got.iter().map(|(what, (code, id, reindex, left, _))| (*what, code.as_str(), id.as_str(), *reindex, left.len())).collect();
+        assert_eq!(
+            outcomes,
+            [("not a segment", "XX001", "index-corrupted", true, 0), ("a section's checksum", "XX001", "index-corrupted", true, 0), ("a directory the OS won't write in", "42501", "io-error", false, 0)],
+            "{got:?}"
+        );
+    }
+
+    /// An index whose manifest records a segment of another format (left from another version of
+    /// the extension, not REINDEXed) is not damaged, it is old: `bitbm25.verify`, `prewarm` and
+    /// `index_info` say reindex-required, as a query does, not index-corrupted.
+    #[pg_test]
+    fn other_format_is_reindex_required_at_every_entry_point() {
+        Spi::run("CREATE TABLE fm (id int, body text); INSERT INTO fm SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX fm_idx ON fm USING bitbm25 (body)").unwrap();
+        let old = ::bitbm25::SEGMENT_FORMATS.start() - 1;
+        Spi::run(&format!("SELECT bitbm25.test_replace_segment_format('fm_idx'::regclass, {old})")).unwrap();
+        crate::view::forget(&crate::testing::open_named("fm_idx"));
+        let got: Vec<_> = ["SELECT bitbm25.verify('fm_idx')", "SELECT bitbm25.prewarm('fm_idx')", "SELECT bitbm25.index_info('fm_idx')", "SELECT count(*) FROM fm WHERE body ==> 'apple'"]
+            .iter()
+            .map(|sql| {
+                let f = fields(sql);
+                (id_of(&f).to_string(), f[3].starts_with("Run REINDEX INDEX on the index"))
+            })
+            .collect();
+        assert_eq!(got, vec![("reindex-required".to_string(), true); 4], "{got:?}");
+    }
+
+    /// `bitbm25.verify` says what a query says of an index left from another version, before any
+    /// checksum: reindex-required, not index-corrupted. Each index is old in one way: its
+    /// descriptor records another analysis version; its segment's exclusion, another exclusion
+    /// format; its manifest, a segment of another format whose cache file is one from before
+    /// (its CRC not the segment's).
+    #[pg_test]
+    fn verify_says_reindex_required_for_every_old_format() {
+        let make = |t: &str| {
+            Spi::run(&format!("CREATE TABLE {t} (id int, body text); INSERT INTO {t} SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX {t}_idx ON {t} USING bitbm25 (body)")).unwrap();
+            crate::testing::open_named(&format!("{t}_idx"))
+        };
+        let rel = make("oa");
+        let mut d = (*crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel))).clone();
+        d.base.fields[0].analysis_version += 1;
+        {
+            let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+            crate::descriptor::publish(&rel, &guard, &d);
+        }
+        make("ox");
+        Spi::run(&format!("SELECT bitbm25.test_replace_exclusion_format('ox_idx'::regclass, {})", ::bitbm25::EXCLUSION_FORMATS.start() - 1)).unwrap();
+        let rel = make("os");
+        Spi::run(&format!("SELECT bitbm25.test_replace_segment_format('os_idx'::regclass, {})", ::bitbm25::SEGMENT_FORMATS.start() - 1)).unwrap();
+        let meta = crate::page::meta::read_meta(&rel);
+        std::fs::write(crate::cache::segment_path(&rel, meta.incarnation, &crate::page::manifest::read_manifest(&rel, &meta).segments[0]), [9u8; 64]).unwrap();
+        // each table's verify and query errors, as (SQLSTATE, message, DETAIL, HINT)
+        let raised: Vec<_> = ["oa", "ox", "os"]
+            .iter()
+            .map(|t| {
+                crate::view::forget(&crate::testing::open_named(&format!("{t}_idx")));
+                (*t, fields(&format!("SELECT bitbm25.verify('{t}_idx')")), fields(&format!("SELECT count(*) FROM {t} WHERE body ==> 'apple'")))
+            })
+            .collect();
+        let got: Vec<_> = raised.iter().map(|(t, verify, query)| (*t, id_of(verify), id_of(query))).collect();
+        assert_eq!(got, [("oa", "reindex-required", "reindex-required"), ("ox", "reindex-required", "reindex-required"), ("os", "reindex-required", "reindex-required")], "{raised:?}");
+    }
+
     #[pg_test]
     fn verify_oid_form_gone() {
         assert_eq!(text("SELECT to_regprocedure('bitbm25.verify(oid)')::text"), None);

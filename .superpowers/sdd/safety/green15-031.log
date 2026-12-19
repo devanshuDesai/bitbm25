@@ -1,0 +1,26 @@
+# at a898977  M src/diag.rs  M src/diag_tests.rs 
+[32m[1m  Discovered[0m[39m [36m[1m106[0m[39m SQL entities: [36m[1m5[0m[39m schemas ([36m[1m1[0m[39m unique), [36m[1m93[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+echo "# +++ isolation install-check in  +++" && /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../src/test/isolation/pg_isolation_regress --inputdir=./ --outputdir=output_iso --bindir='/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin'    --load-extension=injection_points --load-extension=pg_bitbm25 --dbname=isolation_regression count_stale discover epq facet_stale flush index_only rls_recheck serializable smoke vacuum
+# +++ isolation install-check in  +++
+# using postmaster on /Volumes/ExternalData/XDG/pgrx-wp, port 29718
+ok 1         - count_stale                               880 ms
+ok 2         - discover                                   99 ms
+ok 3         - epq                                      1621 ms
+ok 4         - facet_stale                               957 ms
+ok 5         - flush                                     483 ms
+ok 6         - index_only                                 55 ms
+ok 7         - rls_recheck                               111 ms
+ok 8         - serializable                               88 ms
+ok 9         - smoke                                      30 ms
+ok 10        - vacuum                                    736 ms
+1..10
+# All 10 tests passed.
+echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalData/exp/bitbm25-safety/pg'/tmp_check && /bin/sh /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../config/install-sh -c -d '/Volumes/ExternalData/exp/bitbm25-safety/pg'/tmp_check && cd ./ && TESTLOGDIR='/Volumes/ExternalData/exp/bitbm25-safety/pg/tmp_check/log' TESTDATADIR='/Volumes/ExternalData/exp/bitbm25-safety/pg/tmp_check' PATH="/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin:/Volumes/ExternalData/exp/bitbm25-safety/pg:$PATH" PGPORT='628818' PG_REGRESS='/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../src/test/regress/pg_regress' /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../src/test/perl/ -I ./  t/031_positions_hint.pl
+# +++ tap install-check in  +++
+t/031_positions_hint.pl .. ok
+All tests successful.
+Files=1, Tests=105,  4 wallclock secs ( 0.01 usr  0.00 sys +  0.96 cusr  0.52 csys =  1.49 CPU)
+Result: PASS
+exit 0

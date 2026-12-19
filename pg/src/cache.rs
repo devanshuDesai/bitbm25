@@ -105,6 +105,7 @@ impl<W: Write> Write for Crc<W> {
 /// DETAIL the step and the OS error), and a file whose bytes are damaged is rebuilt from the pages,
 /// as Postgres rebuilds its relcache init file.
 pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Segment {
+    crate::view::require_current_format([e]); // another format is old, not corrupt
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
     let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
@@ -251,9 +252,18 @@ fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
         let crc = w.1.finalize();
         let file = at("write", w.0.into_inner().map_err(|e| e.into_error()))?;
         if crc != e.header_crc {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "the pages' bytes differ from what was written"));
+            // the index's pages are damaged, not the file: corruption, as verify reports it
+            crate::verify::corrupt(rel, "segment", &e.chain, "its bytes differ from what was written (CRC)".into());
         }
-        at("verify", at("map", Segment::open(&tmp))?.verify())?;
+        // the engine's own checks of those bytes: a failed one (InvalidData) is the index's damage
+        // too; an OS error, opening or mapping the file, stays the file's
+        let content = |err: io::Error| {
+            if err.kind() == io::ErrorKind::InvalidData {
+                crate::verify::corrupt(rel, "segment", &e.chain, err.to_string());
+            }
+            err
+        };
+        at("verify", at("map", Segment::open(&tmp).map_err(content))?.verify().map_err(content))?;
         at("sync", file.sync_all())?;
         at("rename", rename_into(tmp, path))
     })()

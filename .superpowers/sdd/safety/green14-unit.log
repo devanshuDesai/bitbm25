@@ -1,0 +1,1058 @@
+# at 3c1f482  M src/cache.rs  M src/view.rs 
+## cargo pgrx test pg18 other_format_is_reindex_required
+[32m[1m       Using[0m[39m [37m[1mCliArgument("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+CARGO_TARGET_DIR="/Volumes/ExternalData/exp/bitbm25-safety/pg/target" PGRX_ALL_FEATURES="false" PGRX_BUILD_PROFILE="dev" PGRX_FEATURES="pg18 pg_test" PGRX_MANIFEST_PATH="/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" PGRX_NO_DEFAULT_FEATURES="true" PGRX_NO_SCHEMA="false" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "test" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg18 pg_test" "--no-default-features" "--" "other_format_is_reindex_required"
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-safety/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 12 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.49s
+     Running unittests src/lib.rs (target/debug/build/pg_bitbm25/485146582761e5c4/out/pg_bitbm25-485146582761e5c4)
+
+running 1 test
+[32m[1m       Using[0m[39m [37m[1mPgConfig("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+[32m[1m    Building[0m[39m extension with features [36mpg_test pg18[39m
+[32m[1m     Running[0m[39m command [36menv -u PGRX_PG_CONFIG_AS_ENV CARGO_PGRX_EXTVERSION="0.1.0" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "rustc" "--lib" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg_test pg18" "--no-default-features" "--message-format=json-render-diagnostics"[39m
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-safety/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 12 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 21.24s
+[32m[1m  Installing[0m[39m extension
+[32m[1m     Copying[0m[39m control file to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25.control[39m
+[32m[1m     Copying[0m[39m shared library to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib[39m
+[32m[1m  Discovered[0m[39m [36m[1m822[0m[39m SQL entities: [36m[1m32[0m[39m schemas ([36m[1m2[0m[39m unique), [36m[1m782[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+test functions_tests::tests::pg_other_format_is_reindex_required_at_every_entry_point ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 699 filtered out; finished in 23.25s
+
+## cargo pgrx test pg18 reindex_needed_on_version_change
+[32m[1m       Using[0m[39m [37m[1mCliArgument("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+CARGO_TARGET_DIR="/Volumes/ExternalData/exp/bitbm25-safety/pg/target" PGRX_ALL_FEATURES="false" PGRX_BUILD_PROFILE="dev" PGRX_FEATURES="pg18 pg_test" PGRX_MANIFEST_PATH="/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" PGRX_NO_DEFAULT_FEATURES="true" PGRX_NO_SCHEMA="false" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "test" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg18 pg_test" "--no-default-features" "--" "reindex_needed_on_version_change"
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 12 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.41s
+     Running unittests src/lib.rs (target/debug/build/pg_bitbm25/485146582761e5c4/out/pg_bitbm25-485146582761e5c4)
+
+running 1 test
+[32m[1m       Using[0m[39m [37m[1mPgConfig("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+[32m[1m    Building[0m[39m extension with features [36mpg_test pg18[39m
+[32m[1m     Running[0m[39m command [36menv -u PGRX_PG_CONFIG_AS_ENV CARGO_PGRX_EXTVERSION="0.1.0" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "rustc" "--lib" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg_test pg18" "--no-default-features" "--message-format=json-render-diagnostics"[39m
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 12 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.27s
+[32m[1m  Installing[0m[39m extension
+[32m[1m     Copying[0m[39m control file to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25.control[39m
+[32m[1m     Copying[0m[39m shared library to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib[39m
+[32m[1m  Discovered[0m[39m [36m[1m822[0m[39m SQL entities: [36m[1m32[0m[39m schemas ([36m[1m2[0m[39m unique), [36m[1m782[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+test view_tests::tests::pg_reindex_needed_on_version_change ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 699 filtered out; finished in 6.04s
+
+## cargo pgrx test pg18 cache_build_content_checks_are_corruption
+[32m[1m       Using[0m[39m [37m[1mCliArgument("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+CARGO_TARGET_DIR="/Volumes/ExternalData/exp/bitbm25-safety/pg/target" PGRX_ALL_FEATURES="false" PGRX_BUILD_PROFILE="dev" PGRX_FEATURES="pg18 pg_test" PGRX_MANIFEST_PATH="/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" PGRX_NO_DEFAULT_FEATURES="true" PGRX_NO_SCHEMA="false" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "test" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg18 pg_test" "--no-default-features" "--" "cache_build_content_checks_are_corruption"
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 12 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.23s
+     Running unittests src/lib.rs (target/debug/build/pg_bitbm25/485146582761e5c4/out/pg_bitbm25-485146582761e5c4)
+
+running 1 test
+[32m[1m       Using[0m[39m [37m[1mPgConfig("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+[32m[1m    Building[0m[39m extension with features [36mpg_test pg18[39m
+[32m[1m     Running[0m[39m command [36menv -u PGRX_PG_CONFIG_AS_ENV CARGO_PGRX_EXTVERSION="0.1.0" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "rustc" "--lib" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg_test pg18" "--no-default-features" "--message-format=json-render-diagnostics"[39m
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 12 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.27s
+[32m[1m  Installing[0m[39m extension
+[32m[1m     Copying[0m[39m control file to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25.control[39m
+[32m[1m     Copying[0m[39m shared library to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib[39m
+[32m[1m  Discovered[0m[39m [36m[1m822[0m[39m SQL entities: [36m[1m32[0m[39m schemas ([36m[1m2[0m[39m unique), [36m[1m782[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+test functions_tests::tests::pg_cache_build_content_checks_are_corruption ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 699 filtered out; finished in 6.52s
+
+## cargo pgrx test pg18 verify_regclass
+[32m[1m       Using[0m[39m [37m[1mCliArgument("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+CARGO_TARGET_DIR="/Volumes/ExternalData/exp/bitbm25-safety/pg/target" PGRX_ALL_FEATURES="false" PGRX_BUILD_PROFILE="dev" PGRX_FEATURES="pg18 pg_test" PGRX_MANIFEST_PATH="/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" PGRX_NO_DEFAULT_FEATURES="true" PGRX_NO_SCHEMA="false" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "test" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg18 pg_test" "--no-default-features" "--" "verify_regclass"
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 12 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.37s
+     Running unittests src/lib.rs (target/debug/build/pg_bitbm25/485146582761e5c4/out/pg_bitbm25-485146582761e5c4)
+
+running 1 test
+[32m[1m       Using[0m[39m [37m[1mPgConfig("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+[32m[1m    Building[0m[39m extension with features [36mpg18 pg_test[39m
+[32m[1m     Running[0m[39m command [36menv -u PGRX_PG_CONFIG_AS_ENV CARGO_PGRX_EXTVERSION="0.1.0" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "rustc" "--lib" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg18 pg_test" "--no-default-features" "--message-format=json-render-diagnostics"[39m
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 12 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.43s
+[32m[1m  Installing[0m[39m extension
+[32m[1m     Copying[0m[39m control file to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25.control[39m
+[32m[1m     Copying[0m[39m shared library to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib[39m
+[32m[1m  Discovered[0m[39m [36m[1m822[0m[39m SQL entities: [36m[1m32[0m[39m schemas ([36m[1m2[0m[39m unique), [36m[1m782[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+test functions_tests::tests::pg_verify_regclass ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 699 filtered out; finished in 6.29s
+
+## cargo pgrx test pg18 prewarm_refusals
+[32m[1m       Using[0m[39m [37m[1mCliArgument("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+CARGO_TARGET_DIR="/Volumes/ExternalData/exp/bitbm25-safety/pg/target" PGRX_ALL_FEATURES="false" PGRX_BUILD_PROFILE="dev" PGRX_FEATURES="pg18 pg_test" PGRX_MANIFEST_PATH="/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" PGRX_NO_DEFAULT_FEATURES="true" PGRX_NO_SCHEMA="false" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "test" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg18 pg_test" "--no-default-features" "--" "prewarm_refusals"
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 12 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.47s
+     Running unittests src/lib.rs (target/debug/build/pg_bitbm25/485146582761e5c4/out/pg_bitbm25-485146582761e5c4)
+
+running 1 test
+[32m[1m       Using[0m[39m [37m[1mPgConfig("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+[32m[1m    Building[0m[39m extension with features [36mpg_test pg18[39m
+[32m[1m     Running[0m[39m command [36menv -u PGRX_PG_CONFIG_AS_ENV CARGO_PGRX_EXTVERSION="0.1.0" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "rustc" "--lib" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-safety/pg/Cargo.toml" "--features" "pg_test pg18" "--no-default-features" "--message-format=json-render-diagnostics"[39m
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:38:5
+   |
+38 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:226:15
+    |
+226 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: fields `expected` and `found` are never read
+   --> src/page/chain.rs:243:49
+    |
+243 |     StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    |     ------------- fields in this variant        ^^^^^^^^         ^^^^^
+    |
+    = note: `ReadError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:804:22
+    |
+804 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2609:4
+     |
+2609 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:116:16
+    |
+113 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+116 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: variant `Entries` is never constructed
+   --> src/view.rs:215:5
+    |
+208 | pub(crate) enum PendingSource<'a> {
+    |                 ------------- variant in this enum
+...
+215 |     Entries(PendingRef),
+    |     ^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 12 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.48s
+[32m[1m  Installing[0m[39m extension
+[32m[1m     Copying[0m[39m control file to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25.control[39m
+[32m[1m     Copying[0m[39m shared library to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib[39m
+[32m[1m  Discovered[0m[39m [36m[1m822[0m[39m SQL entities: [36m[1m32[0m[39m schemas ([36m[1m2[0m[39m unique), [36m[1m782[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+test scale_tests::tests::pg_prewarm_refusals ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 699 filtered out; finished in 10.94s
+

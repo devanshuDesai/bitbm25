@@ -10,6 +10,9 @@ set -eu
 
 pg=${1:?usage: smoke.sh <pg_config | bindir> [port]}
 port=${2:-${PGPORT:-5432}}
+# psql connects only to the cluster below: libpq reads every PG<letter> variable, and a PGHOSTADDR
+# or a PGSERVICE's settings beat -h, so each is cleared
+for x in $(env | sed -n 's/^\(PG[A-Z][A-Za-z0-9_]*\)=.*/\1/p'); do unset "$x"; done
 if [ -d "$pg" ]; then bindir=$pg; else bindir=$("$pg" --bindir); fi
 dir=$(mktemp -d "${TMPDIR:-/tmp}/pg_bitbm25-smoke.XXXXXX")
 stop() {

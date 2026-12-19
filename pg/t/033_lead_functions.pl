@@ -10,19 +10,17 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
-use IPC::Run;
+use FindBin;
+use lib $FindBin::RealBin;
+use LeadServer;
 
 plan skip_all => 'set LEAD_PORT to a running Lead server to compare with it' unless $ENV{LEAD_PORT};
-local $ENV{PGPASSWORD} = $ENV{LEAD_PASSWORD} // 'fixtures';
+my $lead = LeadServer->new;
 
 # Runs SQL on Lead with psql variables set; returns (stdout, stderr).
 sub lead {
 	my ($sql, %v) = @_;
-	my ($out, $err) = ('', '');
-	my @vars = map { ('-v', "$_=$v{$_}") } sort keys %v;
-	IPC::Run::run(['psql', '-XAtq', '-h', '127.0.0.1', '-p', $ENV{LEAD_PORT}, '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', @vars, '-f', '-'], '<', \$sql, '>', \$out, '2>', \$err);
-	chomp $out;
-	return ($out, $err);
+	return $lead->run($sql, %v);
 }
 
 my $node = PostgreSQL::Test::Cluster->new('lead_functions');

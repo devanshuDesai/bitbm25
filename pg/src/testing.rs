@@ -308,14 +308,15 @@ mod bitbm25 {
         unsafe { pgrx::PgRelation::with_lock(index, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE) }
     }
 
-    /// A segment chain of `bytes` bytes written and published, and the entry for it.
-    fn publish(rel: &pgrx::PgRelation, bytes: usize, replace: Option<u64>) -> crate::page::manifest::SegmentEntry {
+    /// A segment chain of `bytes` written and published, recorded with their CRC and as of segment
+    /// format `format`, and the entry for it.
+    fn publish(rel: &pgrx::PgRelation, bytes: &[u8], format: u32, replace: Option<u64>) -> crate::page::manifest::SegmentEntry {
         use std::io::Write;
         let id = crate::page::meta::new_chain_id(rel);
         let mut w = crate::page::chain::ChainWriter::new(rel, crate::page::stamp::Kind::Segment, id, crate::page::chain::WriteMode::Shared);
-        w.write_all(&vec![7u8; bytes]).unwrap();
+        w.write_all(bytes).unwrap();
         let (chain, crc, claims) = w.finish().unwrap();
-        let seg = crate::page::manifest::SegmentEntry { chain, rows: 1, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
+        let seg = crate::page::manifest::SegmentEntry { chain, rows: 1, format_version: format, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
         let d = match replace {
             None => crate::page::manifest::Delta::AddSegments { segs: vec![seg.clone()], flushed: None, claims },
             Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![old], output: Some(seg.clone()), claims },
@@ -329,9 +330,49 @@ mod bitbm25 {
     fn test_retire_chain(index: pg_sys::Oid) -> i64 {
         let rel = open(index);
         let _lock = crate::page::manifest::structure_lock(&rel, true);
-        let old = publish(&rel, 20_000, None);
-        publish(&rel, 100, Some(old.chain.chain_id));
+        let old = publish(&rel, &[7; 20_000], *::bitbm25::SEGMENT_FORMATS.end(), None);
+        publish(&rel, &[7; 100], *::bitbm25::SEGMENT_FORMATS.end(), Some(old.chain.chain_id));
         old.chain.first as i64
+    }
+
+    /// Replaces the index's first segment with a chain of `bytes`, recorded with their CRC (bytes
+    /// whose pages are sound, whatever they hold).
+    #[pg_extern]
+    fn test_replace_segment(index: pg_sys::Oid, bytes: &[u8]) {
+        let rel = open(index);
+        let _lock = crate::page::manifest::structure_lock(&rel, true);
+        let first = crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).segments[0].chain.chain_id;
+        publish(&rel, bytes, *::bitbm25::SEGMENT_FORMATS.end(), Some(first));
+    }
+
+    /// Replaces the index's first segment with one recorded as of segment format `format` (an
+    /// index left from another version of the extension); its bytes are not a segment.
+    #[pg_extern]
+    fn test_replace_segment_format(index: pg_sys::Oid, format: i32) {
+        let rel = open(index);
+        let _lock = crate::page::manifest::structure_lock(&rel, true);
+        let first = crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).segments[0].chain.chain_id;
+        publish(&rel, &[7; 100], format as u32, Some(first));
+    }
+
+    /// Gives the index's first segment an exclusion (of no rows) written as of exclusion format
+    /// `format` (an index left from another version of the extension), its checksums sound.
+    #[pg_extern]
+    fn test_replace_exclusion_format(index: pg_sys::Oid, format: i32) {
+        let rel = open(index);
+        let _lock = crate::page::manifest::structure_lock(&rel, true);
+        let meta = crate::page::meta::read_meta(&rel);
+        let e = crate::page::manifest::read_manifest(&rel, &meta).segments[0].clone();
+        let ex = crate::cache::ensure(&rel, meta.incarnation, &e).exclude(None, |_| false).unwrap();
+        let mut b = Vec::new();
+        ex.write_to(&mut b).unwrap();
+        // the engine's layout (src/exclusion.rs): b"BBEX", the format, ..., a CRC32 of the rest
+        b[4..8].copy_from_slice(&(format as u32).to_le_bytes());
+        let body = b.len() - 4;
+        let crc = crc32fast::hash(&b[..body]);
+        b[body..].copy_from_slice(&crc.to_le_bytes());
+        let (chain, crc, claim) = crate::page::chain::write_exact(&rel, crate::page::stamp::Kind::Exclusion, &b, || ());
+        crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReplaceExclusions { exclusions: vec![(e.chain.chain_id, chain, ex.excluded(), crc)], claims: vec![claim] });
     }
 
     /// Recycles what can be, and returns how many pages are free.
