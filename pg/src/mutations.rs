@@ -31,6 +31,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_stop_after",
     "bitbm25-mutation:test_walk_stride",
     "bitbm25-mutation:test_stamp_mismatch",
+    "bitbm25-mutation:test_manifest_cap",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -186,6 +187,17 @@ pub(crate) fn stamp_mismatch(at: &str) -> bool {
     named
 }
 
+/// `bitbm25.test_manifest_cap`: decimal bytes replacing `INSERT_MANIFEST_BYTES` at planning and
+/// at both locked checks (I20); '': the constant.
+pub(crate) static TEST_MANIFEST_CAP: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// The manifest bound `test_manifest_cap` sets, if any (a value that isn't a decimal raises).
+pub(crate) fn manifest_cap() -> Option<u64> {
+    let v = text(&TEST_MANIFEST_CAP)?;
+    mark("bitbm25-mutation:test_manifest_cap");
+    Some(v.parse().unwrap_or_else(|e| pgrx::error!("bitbm25.test_manifest_cap = '{v}': {e}")))
+}
+
 /// `bitbm25.test_stop_after`: '<probe|checksum|prepare>:<n>': the inserter merge's pending check
 /// (`HeldInterrupts::pending`) says stop once the attempt's n-th operation of that kind has
 /// completed, so an interrupted attempt carries known counts (I6); '': off.
@@ -203,11 +215,49 @@ pub(crate) enum Op {
 
 thread_local! {
     static OPS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    /// The inserter merge's check in progress (R7's names: descriptor, walk, decode, pruned, tick,
+    /// probe, checksum, prepare, assemble, claim-before-hold, claim-extend, copy, finished,
+    /// publish-poll, publish-last), and the first that saw a stop.
+    static AT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    static STOPPED_AT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    /// The last state the inserter merge entered (planning, assembled, claimed, copied, finished,
+    /// installed, swapped).
+    static REACHED: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 
 /// The attempt counts its operations afresh.
 pub(crate) fn reset_ops() {
     OPS.set([0; 4]);
+    AT.set("");
+    STOPPED_AT.set("");
+    REACHED.set("");
+}
+
+/// The inserter merge entered `state`.
+pub(crate) fn reach(state: &'static str) {
+    REACHED.set(state);
+}
+
+/// The last state the inserter merge entered, '' if none.
+pub(crate) fn reached() -> &'static str {
+    REACHED.get()
+}
+
+/// The inserter merge's next stop is asked at `check`.
+pub(crate) fn at(check: &'static str) {
+    AT.set(check);
+}
+
+/// The stop said stop: the first check that heard it is kept.
+pub(crate) fn saw_stop() {
+    if STOPPED_AT.get().is_empty() {
+        STOPPED_AT.set(AT.get());
+    }
+}
+
+/// The check that first saw a stop in this attempt, '' if none.
+pub(crate) fn stopped_at() -> &'static str {
+    STOPPED_AT.get()
 }
 
 /// The `op`s done since the attempt began.
@@ -309,6 +359,14 @@ pub(crate) fn register_gucs() {
         &TEST_WALK_STRIDE,
         0,
         i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_manifest_cap",
+        c"Test builds: the inserter merge's manifest bound, in bytes, at planning and at both locked checks.",
+        c"Decimal bytes; empty: INSERT_MANIFEST_BYTES (4 MiB).",
+        &TEST_MANIFEST_CAP,
         GucContext::Suset,
         GucFlags::default(),
     );

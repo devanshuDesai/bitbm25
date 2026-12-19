@@ -220,6 +220,7 @@ pub(crate) struct ClaimStats {
 
 impl ClaimStats {
     /// The blocks the claim added to the file.
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     pub(crate) fn extended(&self) -> u32 {
         self.pre_extended + self.hold_extended
     }
@@ -318,6 +319,8 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
     let chain_id;
     let early = |claim: Claim, why: NoClaim, stats: ClaimStats, chain_id: Option<u64>| Err(Unclaimed { claim, why, stats, chain_id });
     let none = Claim { owner, pages: Runs::default(), unused: Runs::default() };
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::at("claim-before-hold");
     if !repair(rel, stop) {
         return early(none, NoClaim::Stopped, stats, None);
     }
@@ -390,6 +393,8 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
             stats.pre_extended += got;
             progress(Progress::Extended(got));
             crate::inject::injection_point(points.pre_extending());
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            crate::mutations::at("claim-extend");
             if stop() {
                 return early(claim, NoClaim::Stopped, stats, chain_id);
             }

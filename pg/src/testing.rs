@@ -68,6 +68,11 @@ pub(crate) fn manifest_of(index: &str) -> crate::page::manifest::Manifest {
     crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel))
 }
 
+/// Pages as a comma-separated list, in order.
+pub(crate) fn pages_text(r: &crate::page::alloc::Runs) -> String {
+    r.pages().map(|b| b.to_string()).collect::<Vec<_>>().join(",")
+}
+
 /// The index's metapage.
 pub(crate) fn meta_of(index: &str) -> crate::page::meta::Meta {
     crate::page::meta::read_meta(&open_named(index))
@@ -340,6 +345,130 @@ mod bitbm25 {
         let r = crate::merge::run_inputs(&rel, &ids, stale_exclusions, budget as u64, output_limit as u64, &guard);
         drop(guard);
         TableIterator::once((r.outcome.name().into(), r.taken.chain_ids as i64, r.taken.pages.len() as i64, r.estimate.min(i64::MAX as u64) as i64, r.heap_peak as i64))
+    }
+
+    /// This backend's last inserter attempt (RC-I17: read in the attempt's own backend, so a
+    /// single-session check needs no server log), every column from the attempt's own capture and
+    /// objects, never recomputed (Interfaces). `limit` is `name:charge` (the plan's `limit` and
+    /// `limit_charge` in one column: a table function returns at most 32). Beyond the plan's
+    /// columns, `locked` lists each
+    /// locked admission check as `site:manifest_bytes:need:refusal` (`claim`, then `swap`; need
+    /// with FIXED_BYTES, `null` on overflow; refusal '' when it passed), so the planning need
+    /// (`need`) and each locked check are apart (finding 5).
+    #[pg_extern]
+    #[allow(clippy::type_complexity)]
+    fn test_last_merge() -> TableIterator<
+        'static,
+        (
+            name!(outcome, String),
+            name!(chain_ids_taken, i64),
+            name!(claimed_pages, String),
+            name!(holds, i64),
+            name!(extended, i64),
+            name!(budget, i64),
+            name!(estimate, Option<i64>),
+            name!(heap_peak, i64),
+            name!(inputs, String),
+            name!(reached, String),
+            name!(stopped_at, String),
+            name!(limit, String),
+            name!(walked_pages, i64),
+            name!(free_scans, i64),
+            name!(max_hold_extended, i64),
+            name!(probes, i64),
+            name!(maps, i64),
+            name!(prepares, i64),
+            name!(examined_bytes, i64),
+            name!(probed, String),
+            name!(checksummed, String),
+            name!(prepared, String),
+            name!(planned_generation, i64),
+            name!(output_bytes, i64),
+            name!(manifest_bytes, i64),
+            name!(next_chain_id, i64),
+            name!(engine, Option<i64>),
+            name!(bound, Option<i64>),
+            name!(am, Option<i64>),
+            name!(need, Option<i64>),
+            name!(refusal, String),
+                name!(locked, String),
+        ),
+    > {
+        let r = crate::insert_merge::last();
+        TableIterator::once((
+            r.outcome.into(),
+            r.chain_ids_taken,
+            r.claimed_pages,
+            r.holds,
+            r.extended,
+            r.budget,
+            r.estimate,
+            r.heap_peak,
+            r.inputs,
+            r.reached.into(),
+            r.stopped_at.into(),
+            if r.limit.is_empty() { String::new() } else { format!("{}:{}", r.limit, r.limit_charge) },
+            r.walked_pages,
+            r.free_scans,
+            r.max_hold_extended,
+            r.probes,
+            r.maps,
+            r.prepares,
+            r.examined_bytes,
+            r.probed,
+            r.checksummed,
+            r.prepared,
+            r.planned_generation,
+            r.output_bytes,
+            r.manifest_bytes,
+            r.next_chain_id,
+            r.engine,
+            r.bound,
+            r.am,
+            r.need,
+            r.refusal.into(),
+            r.locked,
+        ))
+    }
+
+    /// The metapage's in-flight claims, in order: each owner's transaction id (`RELEASED_OWNER` is
+    /// 1, the pending list's 0) and its pages, comma-separated.
+    #[pg_extern]
+    fn test_in_flight(index: pg_sys::Oid) -> TableIterator<'static, (name!(owner, i64), name!(pages, String))> {
+        let m = crate::page::meta::read_meta(&open(index));
+        TableIterator::new(m.in_flight.into_iter().map(|c| (i64::from(c.owner.into_inner()), pages_text(&c.pages))).collect::<Vec<_>>())
+    }
+
+    /// The manifest's free pages, comma-separated (in-flight ones included: the free list as
+    /// published).
+    #[pg_extern]
+    fn test_free_pages(index: pg_sys::Oid) -> String {
+        let rel = open(index);
+        pages_text(&crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).free)
+    }
+
+    /// RC-I1: the metapage's next chain id, read under a share lock.
+    #[pg_extern]
+    fn test_next_chain_id(index: pg_sys::Oid) -> i64 {
+        crate::page::meta::read_meta(&open(index)).next_chain_id as i64
+    }
+
+    /// RC-I18: drops this backend's segment and exclusion slots for the index (`view::forget`),
+    /// so its next query or attempt maps every file afresh.
+    #[pg_extern]
+    fn test_forget_slots(index: pg_sys::Oid) {
+        crate::view::forget(&open(index));
+    }
+
+    /// Removes this server's cache file for the index's segment of chain `chain_id`.
+    #[pg_extern]
+    fn test_remove_cache_file(index: pg_sys::Oid, chain_id: i64) {
+        crate::mutations::require_superuser("test_remove_cache_file");
+        let rel = open(index);
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        let e = m.segments.iter().find(|e| e.chain.chain_id == chain_id as u64).unwrap_or_else(|| pgrx::error!("no segment of chain {chain_id}"));
+        let _ = std::fs::remove_file(crate::cache::segment_path(&rel, meta.incarnation, e));
     }
 
     /// The estimate of the inserter's merge of the segments of chains `inputs` (M12): the engine's

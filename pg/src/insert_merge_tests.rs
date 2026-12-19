@@ -378,6 +378,254 @@ pub(crate) mod tests {
         assert!(has_file(&files(), *ids().last().unwrap()), "the merge made its output's file");
     }
 
+    /// `n` segments of 50 short rows each in table `t` (an index that flushes only when told), so a
+    /// direct attempt finds one run to merge.
+    fn segments(t: &str, n: i64) -> pgrx::PgRelation {
+        table(t, "max_mutable_segment_size = 67108864");
+        for s in 0..n {
+            insert(t, s * 50, 50, 256);
+            crate::test_helpers::flush_all(&format!("{t}_idx"));
+        }
+        crate::testing::open_named(&format!("{t}_idx"))
+    }
+
+    /// One `backend_merges()` column.
+    fn counter(col: &str) -> i64 {
+        Spi::get_one::<i64>(&format!("SELECT {col} FROM bitbm25.backend_merges()")).unwrap().unwrap()
+    }
+
+    /// `f`, then the `backend_merges()` deltas of planning's four counts.
+    fn plan_deltas(f: impl FnOnce()) -> [i64; 4] {
+        let cols = ["probes", "maps", "prepares", "examined_bytes"];
+        let before = cols.map(counter);
+        f();
+        let after = cols.map(counter);
+        [0, 1, 2, 3].map(|i| after[i] - before[i])
+    }
+
+    fn record_counts(r: &crate::insert_merge::Record) -> [i64; 4] {
+        [r.probes, r.maps, r.prepares, r.examined_bytes]
+    }
+
+    /// C10, RC-I13: a budget under planning's floor defers at `planning()`: nothing probed,
+    /// prepared, taken or claimed; the record (read through SQL here) shows the budget, no
+    /// estimate and the floor's refusal with its need; the next chain id is the one captured; no
+    /// run is left over the budget or remembered.
+    #[pg_test]
+    fn insert_below_planning_floor() {
+        let rel = segments("pf", 3);
+        let oid = rel.oid();
+        let (before, over) = (merges(), counter("left_over_budget"));
+        Spi::run("SET maintenance_work_mem = '1MB'").unwrap();
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        assert_eq!(merges().deferred_planning - before.deferred_planning, 1);
+        let row = Spi::get_one::<String>("SELECT concat_ws('|', outcome, probes, prepares, chain_ids_taken, claimed_pages, budget, coalesce(estimate::text, 'null'), refusal, need > budget) FROM bitbm25.test_last_merge()").unwrap().unwrap();
+        assert_eq!(row, "deferred_planning|0|0|0||1048576|null|planning-floor|t");
+        let next = Spi::get_one::<i64>("SELECT bitbm25.test_next_chain_id('pf_idx'::regclass)").unwrap().unwrap();
+        assert_eq!(next, crate::insert_merge::last().next_chain_id, "the captured next chain id, none taken since");
+        assert_eq!(counter("left_over_budget"), over);
+        assert_eq!(crate::merge::REJECTIONS.with(|r| r.borrow().over_count(oid)), 0);
+    }
+
+    /// Two segments under a schema of 1,000 more paths: a run whose estimate is many MiB.
+    fn wide(t: &str) -> (pgrx::PgRelation, String) {
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        for s in 0..2 {
+            Spi::run(&format!("INSERT INTO {t} (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
+            crate::test_helpers::flush_all(&format!("{t}_idx"));
+        }
+        Spi::run(&format!("SELECT bitbm25.test_widen_paths('{t}_idx'::regclass, 1000)")).unwrap();
+        let rel = crate::testing::open_named(&format!("{t}_idx"));
+        // the attempt takes only cached ones (finding 1): this backend reads the new descriptor
+        let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+        crate::descriptor::engine_schema_of(&d);
+        (rel, chain_ids(&format!("{t}_idx")))
+    }
+
+    fn set_budget(bytes: u64) {
+        Spi::run(&format!("SET maintenance_work_mem = '{}kB'", bytes / 1024)).unwrap();
+    }
+
+    /// C10, finding 5: a budget above the floor and at most half the run's need (its estimate read
+    /// first with `test_prepare_run`, plus FIXED_BYTES, in the same state: no flush between) leaves
+    /// the run over the budget: `no_run`, counted, the refusal and a need over the budget in the
+    /// record, the run remembered, nothing claimed. At twice the need the next attempt prepares it
+    /// again and merges it.
+    #[pg_test]
+    fn insert_left_over_budget() {
+        let (rel, ids) = wide("lb");
+        let need = Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('lb_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
+        let budget = (need / 2) & !1023;
+        let manifest = crate::page::meta::read_meta(&rel).manifest.bytes;
+        assert!(crate::merge::planning(manifest, budget).is_ok(), "the budget {budget} is above planning's floor (need {need})");
+        let (before, over) = (merges(), counter("left_over_budget"));
+        set_budget(budget);
+        crate::insert_merge::attempt(&rel);
+        let r = crate::insert_merge::last();
+        assert_eq!((merges().no_run - before.no_run, counter("left_over_budget") - over), (1, 1), "{r:?}");
+        assert_eq!((r.refusal, r.claimed_pages.as_str(), r.chain_ids_taken, r.estimate), ("over-budget", "", 0, None));
+        assert!(r.need.is_some_and(|n| n as u64 > budget), "{r:?}");
+        assert_eq!(crate::merge::REJECTIONS.with(|r| r.borrow().over_count(rel.oid())), 1, "the run remembered");
+        set_budget(2 * need);
+        let before = merges();
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        let r = crate::insert_merge::last();
+        assert_eq!(merges().merges - before.merges, 1, "{r:?}");
+        assert_eq!(r.prepares, 1, "prepared again: {r:?}");
+        assert!(r.need.is_some_and(|n| n as u64 <= 2 * need));
+    }
+
+    /// I4/I12, finding 5: of two runs in two ranges, the newest needs at least twice what the older
+    /// does (many positions and terms against 200 short rows), each need read first as `test_prepare_run` +
+    /// FIXED_BYTES; at their geometric mean the newest is left over the budget, its remembered value
+    /// above it, and the older merges, its need within the budget.
+    #[pg_test]
+    fn newest_over_budget_tries_older() {
+        Spi::run(
+            "CREATE TABLE no (id int, tenant int, body text);
+             INSERT INTO no SELECT i, i % 64, 'w' || (i % 7) || ' t' || (i % 300) FROM generate_series(1, 6400) i;
+             CREATE INDEX no_idx ON no USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', max_mutable_segment_size = 67108864)",
+        )
+        .unwrap();
+        // 64 tenants in eight ranges of eight: each flush's rows in one range, one segment each
+        // (found by chain id); the newest pair's rows hold one term 400 times and 50 distinct ones
+        let ids = || manifest_of("no_idx").segments.iter().map(|e| e.chain.chain_id).collect::<std::collections::BTreeSet<u64>>();
+        let mut added = Vec::new();
+        let wide = "repeat('z ', 400) || (SELECT string_agg(md5(i::text || '.' || g), ' ') FROM generate_series(1, 50) g)";
+        for (base, from, rows, text) in [(0, 10_000, 200, "'w' || (i % 7)"), (0, 11_000, 200, "'w' || (i % 7)"), (56, 20_000, 1000, wide), (56, 30_000, 1000, wide)] {
+            let before = ids();
+            Spi::run(&format!("INSERT INTO no SELECT i, {base} + i % 8, {text} FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
+            crate::test_helpers::flush_all("no_idx");
+            let new: Vec<u64> = ids().difference(&before).copied().collect();
+            assert_eq!(new.len(), 1, "one range, one segment: {new:?}");
+            added.push(new[0]);
+        }
+        let pair = |a: usize| format!("ARRAY[{},{}]::int8[]", added[a], added[a + 1]);
+        let need = |ids: &str| Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('no_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
+        let (older, newest) = (need(&pair(0)), need(&pair(2)));
+        assert!(newest >= 2 * older, "the newest run's need {newest} is at least twice the older's {older}");
+        let budget = (((older as f64) * (newest as f64)).sqrt() as u64) & !1023;
+        let rel = crate::testing::open_named("no_idx");
+        let (before, over) = (merges(), counter("left_over_budget"));
+        set_budget(budget);
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        let r = crate::insert_merge::last();
+        assert_eq!((merges().merges - before.merges, counter("left_over_budget") - over), (1, 1), "{r:?}");
+        assert_eq!(r.inputs, format!("{},{}", added[0], added[1]), "the older run merged");
+        assert!(r.need.is_some_and(|x| x as u64 <= budget), "{r:?}");
+        assert_eq!(r.refusal, "over-budget");
+        assert_eq!(crate::merge::REJECTIONS.with(|r| r.borrow().over_count(rel.oid())), 1, "the newest remembered over the budget");
+    }
+
+    /// R14, M22: `maintenance_work_mem = '64MB'` is a budget of 67,108,864 bytes, and a merged run's
+    /// estimate with FIXED_BYTES is within it.
+    #[pg_test]
+    fn kb_conversion() {
+        let rel = segments("kc", 3);
+        Spi::run("SET maintenance_work_mem = '64MB'").unwrap();
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        let r = crate::insert_merge::last();
+        assert_eq!((r.outcome, r.budget), ("merged", 67_108_864), "{r:?}");
+        assert!(r.estimate.is_some_and(|e| e as u64 + crate::merge::FIXED_BYTES <= 67_108_864), "{r:?}");
+    }
+
+    /// I20: with the manifest bound lowered under the manifest's size, the attempt defers before
+    /// reading it: no page walked, no estimate, no chain id.
+    #[pg_test]
+    fn manifest_cap_defers() {
+        let rel = segments("mc", 3);
+        let bytes = crate::page::meta::read_meta(&rel).manifest.bytes;
+        Spi::run(&format!("SET bitbm25.test_manifest_cap = '{}'", bytes - 1)).unwrap();
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET bitbm25.test_manifest_cap").unwrap();
+        let r = crate::insert_merge::last();
+        assert_eq!((r.outcome, r.walked_pages, r.estimate, r.chain_ids_taken, r.refusal), ("deferred_planning", 0, None, 0, "manifest-too-large"), "{r:?}");
+        crate::insert_merge::attempt(&rel);
+        assert_eq!(crate::insert_merge::last().outcome, "merged", "the bound off, it merges");
+    }
+
+    /// The pages `owner` holds in flight on `index`'s metapage, comma-separated ('' if none).
+    fn in_flight(index: &str, owner: i64) -> String {
+        Spi::get_one::<String>(&format!("SELECT coalesce(string_agg(pages, ','), '') FROM bitbm25.test_in_flight('{index}'::regclass) WHERE owner = {owner}")).unwrap().unwrap()
+    }
+
+    /// I2, RC-I16: a stop seen at the explicit check after `Writing::finish` ends the attempt
+    /// `interrupted` there, before the structure lock: `reached` and `stopped_at` are 'finished',
+    /// the generation is the one planned, and the claim's pages are released exactly (in flight
+    /// under RELEASED_OWNER), then free after a recycling swap.
+    #[pg_test]
+    fn cancel_after_finish() {
+        let rel = segments("cf", 3);
+        Spi::run("SET bitbm25.test_cancel_after_bytes = -2").unwrap();
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET bitbm25.test_cancel_after_bytes").unwrap();
+        let r = crate::insert_merge::last();
+        assert_eq!((r.outcome, r.reached, r.stopped_at), ("interrupted", "finished", "finished"), "{r:?}");
+        assert_eq!(crate::page::meta::read_meta(&rel).generation as i64, r.planned_generation, "no swap");
+        assert!(!r.claimed_pages.is_empty());
+        assert_eq!(in_flight("cf_idx", 1), r.claimed_pages, "released exactly");
+        Spi::run("SELECT bitbm25.test_recycle('cf_idx'::regclass)").unwrap();
+        let free = Spi::get_one::<String>("SELECT bitbm25.test_free_pages('cf_idx'::regclass)").unwrap().unwrap();
+        let free: std::collections::BTreeSet<&str> = free.split(',').collect();
+        assert!(r.claimed_pages.split(',').all(|p| free.contains(p)), "free after a recycling swap");
+        assert_eq!(in_flight("cf_idx", 1), "");
+    }
+
+    /// I2, RC-I5: a stop at publication's last check, after install, removes the installed file
+    /// and swaps nothing: `interrupted`, the generation the planned one, the segments unchanged,
+    /// the claim released.
+    #[pg_test]
+    fn cancel_after_install() {
+        let rel = segments("cn", 3);
+        let ids = chain_ids("cn_idx");
+        let dir = crate::cache::index_dir(&rel, crate::page::meta::read_meta(&rel).incarnation);
+        let files = || std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".seg")).count();
+        let before = files();
+        Spi::run("SET bitbm25.test_cancel_after_bytes = -1").unwrap();
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET bitbm25.test_cancel_after_bytes").unwrap();
+        let r = crate::insert_merge::last();
+        assert_eq!((r.outcome, r.reached, r.stopped_at), ("interrupted", "installed", "publish-last"), "{r:?}");
+        assert_eq!(crate::page::meta::read_meta(&rel).generation as i64, r.planned_generation, "no swap");
+        assert_eq!(chain_ids("cn_idx"), ids, "segments unchanged");
+        assert_eq!(files(), before, "the installed file removed");
+        assert_eq!(in_flight("cn_idx", 1), r.claimed_pages, "released exactly");
+    }
+
+    /// RC-I8, I6: the record's probes, maps, prepares and examined bytes are what the attempt added
+    /// to `backend_merges`, on every exit: the planning floor, `no_run`, `merged`, and `interrupted`
+    /// with known nonzero counts: stopped after the third probe (none follows: a stop is asked
+    /// before each), after the second checksum (two chain ids checksummed), after the first
+    /// prepare.
+    #[pg_test]
+    fn plan_stats_survive_every_exit() {
+        let check = |rel: &pgrx::PgRelation, set: &str| -> crate::insert_merge::Record {
+            crate::view::forget(rel);
+            Spi::run(set).unwrap();
+            let d = plan_deltas(|| crate::insert_merge::attempt(rel));
+            Spi::run("RESET maintenance_work_mem; RESET bitbm25.test_stop_after").unwrap();
+            let r = crate::insert_merge::last();
+            assert_eq!(d, record_counts(&r), "{set}: {r:?}");
+            r
+        };
+        let rel = segments("ps", 4);
+        assert_eq!(check(&rel, "SET maintenance_work_mem = '1MB'").outcome, "deferred_planning");
+        let r = check(&rel, "SET bitbm25.test_stop_after = 'probe:3'");
+        assert_eq!((r.outcome, r.probes), ("interrupted", 3), "{r:?}");
+        let r = check(&rel, "SET bitbm25.test_stop_after = 'checksum:2'");
+        assert_eq!((r.outcome, r.checksummed.split(',').count()), ("interrupted", 2), "{r:?}");
+        assert!(r.examined_bytes > 0);
+        let r = check(&rel, "SET bitbm25.test_stop_after = 'prepare:1'");
+        assert_eq!((r.outcome, r.prepares), ("interrupted", 1), "{r:?}");
+        assert_eq!(check(&rel, "SELECT 1").outcome, "merged");
+        let one = segments("ps1", 1);
+        assert_eq!(check(&one, "SELECT 1").outcome, "no_run");
+    }
+
     /// The counters' identity: `attempts` is the sum of the nine outcomes.
     #[pg_test]
     fn counters_invariant() {

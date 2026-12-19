@@ -94,23 +94,52 @@ fn merge_guard(index: &PgRelation) -> Option<MergeGuard<'_>> {
 /// descriptor another backend published since is cold, and the merge waits for a later statement.
 fn run(index: &PgRelation, attempt: &mut Attempt, held: &HeldInterrupts, guard: &MergeGuard<'_>) -> Outcome {
     let meta = crate::page::meta::read_meta(index);
+    let budget = crate::merge::budget();
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    {
+        let r = &mut attempt.rec;
+        (r.budget, r.generation, r.manifest_bytes, r.next_chain_id) = (budget, meta.generation, meta.manifest.bytes, meta.next_chain_id);
+    }
     let Some(desc) = crate::descriptor::cached_descriptor(index, &meta) else { return Outcome::DeferredPlanning };
     if crate::descriptor::cached_engine_schema(&desc).is_none() {
         return Outcome::DeferredPlanning;
     }
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::at("descriptor");
     if HeldInterrupts::pending() {
         return Outcome::Interrupted;
     }
     attempt.open_scope();
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::reach("planning");
     let started = std::time::Instant::now();
-    let (planned, prepared) = crate::merge::plan(index, &desc, &meta, crate::merge::budget(), HeldInterrupts::pending, &mut attempt.stats);
+    let (planned, prepared) = crate::merge::plan(index, &desc, &meta, budget, HeldInterrupts::pending, &mut attempt.stats);
     attempt.plan_us = micros(started);
     match planned {
-        Planned::Deferred(_) => Outcome::DeferredPlanning,
+        Planned::Deferred(_r) => {
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            {
+                use crate::merge::PlanningRefused as P;
+                let (kind, need) = match _r {
+                    P::OverBudget { need, .. } => ("planning-floor", need),
+                    P::Header { need, .. } => ("header", need),
+                    P::ManifestTooLarge { .. } => ("manifest-too-large", None),
+                    P::Stamp => ("", None),
+                };
+                (attempt.stats.record.refusal, attempt.stats.record.need) = (kind, need);
+            }
+            Outcome::DeferredPlanning
+        }
         Planned::Interrupted => Outcome::Interrupted,
         Planned::Runs { admitted, limit, .. } => {
             match (admitted, prepared) {
-                (Some((_, admission)), Some(p)) => merge_run(index, p, &admission, held, guard, attempt),
+                (Some((_, admission)), Some(p)) => {
+                    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+                    {
+                        attempt.rec.admitted = Some(admission.clone());
+                    }
+                    merge_run(index, p, &admission, held, guard, attempt)
+                }
                 _ if limit.is_some() => Outcome::DeferredPlanning,
                 _ => Outcome::NoRun,
             }
@@ -147,14 +176,20 @@ impl HeldInterrupts {
     pub(crate) fn pending() -> bool {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         if crate::mutations::stop_after_reached() {
+            crate::mutations::saw_stop();
             return true;
         }
         // SAFETY: plain volatile reads of flags the signal handlers set.
-        unsafe {
+        let p = unsafe {
             std::ptr::read_volatile(&raw const pg_sys::QueryCancelPending) != 0
                 || std::ptr::read_volatile(&raw const pg_sys::ProcDiePending) != 0
                 || std::ptr::read_volatile(&raw const pg_sys::TransactionTimeoutPending) != 0
+        };
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        if p {
+            crate::mutations::saw_stop();
         }
+        p
     }
 }
 
@@ -272,7 +307,8 @@ pub(crate) fn counters() -> Counters {
 /// (`progress`) and Drop touch only cells and the thread-local counters: neither can raise.
 pub(crate) struct Attempt {
     outcome: Option<Outcome>,
-    committed: bool,
+    /// What the swap published as (merged or refused), counted in `on_commit`.
+    committed: Option<Outcome>,
     /// A hold recorded pages that no swap has published and no release has given back.
     outstanding: Cell<bool>,
     /// The chain id a claim took (I5).
@@ -288,6 +324,76 @@ pub(crate) struct Attempt {
     claimed: crate::page::alloc::Runs,
     #[cfg(feature = "measure")]
     _who: crate::measure::WhoGuard,
+    /// Test builds: what `test_last_merge` shows that planning doesn't record.
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    rec: Rec,
+}
+
+/// Test builds: the attempt's own capture for its record (step 5's metadata, the budget, the
+/// admitted run, the output's length, the claim's statistics and each locked admission check).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+#[derive(Default)]
+struct Rec {
+    budget: u64,
+    generation: u64,
+    manifest_bytes: u64,
+    next_chain_id: u64,
+    admitted: Option<Admission>,
+    output_bytes: u64,
+    claim: crate::page::alloc::ClaimStats,
+    /// Each locked check: its site, the manifest's size, the need (with FIXED_BYTES) and its
+    /// refusal ('' passed), reserved at `arm` so a check under the metapage allocates nothing.
+    locked: std::cell::RefCell<Vec<(&'static str, u64, Option<u64>, &'static str)>>,
+}
+
+/// Test builds: this backend's last inserter attempt (`test_last_merge`).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Record {
+    pub(crate) outcome: &'static str,
+    pub(crate) chain_ids_taken: i64,
+    pub(crate) claimed_pages: String,
+    pub(crate) holds: i64,
+    pub(crate) extended: i64,
+    pub(crate) budget: i64,
+    pub(crate) estimate: Option<i64>,
+    pub(crate) heap_peak: i64,
+    pub(crate) inputs: String,
+    pub(crate) reached: &'static str,
+    pub(crate) stopped_at: &'static str,
+    pub(crate) limit: &'static str,
+    pub(crate) walked_pages: i64,
+    pub(crate) free_scans: i64,
+    pub(crate) max_hold_extended: i64,
+    pub(crate) probes: i64,
+    pub(crate) maps: i64,
+    pub(crate) prepares: i64,
+    pub(crate) examined_bytes: i64,
+    pub(crate) probed: String,
+    pub(crate) checksummed: String,
+    pub(crate) prepared: String,
+    pub(crate) planned_generation: i64,
+    pub(crate) output_bytes: i64,
+    pub(crate) manifest_bytes: i64,
+    pub(crate) next_chain_id: i64,
+    pub(crate) engine: Option<i64>,
+    pub(crate) bound: Option<i64>,
+    pub(crate) am: Option<i64>,
+    pub(crate) need: Option<i64>,
+    pub(crate) refusal: &'static str,
+    pub(crate) limit_charge: i64,
+    pub(crate) locked: String,
+}
+
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+thread_local! {
+    static LAST: std::cell::RefCell<Record> = std::cell::RefCell::new(Record::default());
+}
+
+/// Test builds: this backend's last attempt's record.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn last() -> Record {
+    LAST.with(|l| l.borrow().clone())
 }
 
 /// The attempt's heap scope: none until planning opens it, so an attempt that ended before (or a
@@ -306,7 +412,7 @@ impl Attempt {
         crate::mutations::reset_ops();
         Attempt {
             outcome: None,
-            committed: false,
+            committed: None,
             outstanding: Cell::new(false),
             took: Cell::new(None),
             extended: Cell::new(0),
@@ -318,6 +424,23 @@ impl Attempt {
             claimed: crate::page::alloc::Runs::default(),
             #[cfg(feature = "measure")]
             _who: crate::measure::Who::Inserter.enter(),
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            rec: Rec { locked: std::cell::RefCell::new(Vec::with_capacity(4)), ..Rec::default() },
+        }
+    }
+
+    /// Test builds: a locked admission check at `site` over a manifest of `bytes`, and its result.
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    fn locked(&self, site: &'static str, bytes: u64, r: &Result<u64, crate::merge::Refused>) {
+        use crate::merge::{Refused, FIXED_BYTES};
+        let (need, refusal) = match *r {
+            Ok(n) => (Some(n), ""),
+            Err(Refused::OverBudget { need }) => (need, "over-budget"),
+            Err(Refused::ManifestTooLarge { .. }) => (None, "manifest-too-large"),
+        };
+        let mut l = self.rec.locked.borrow_mut();
+        if l.len() < l.capacity() {
+            l.push((site, bytes, need.and_then(|n| n.checked_add(FIXED_BYTES)), refusal));
         }
     }
 
@@ -352,11 +475,13 @@ impl Attempt {
         }
     }
 
-    /// The pages a claim returned (test builds keep them for `merge_run_taken`).
-    fn claimed(&mut self, _c: &Claim) {
+    /// The pages a claim returned and its statistics (test builds keep them for
+    /// `merge_run_taken` and the record).
+    fn claimed(&mut self, _c: &Claim, _stats: crate::page::alloc::ClaimStats) {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         {
             self.claimed = self.claimed.union(&_c.pages);
+            self.rec.claim = _stats;
         }
     }
 
@@ -367,7 +492,7 @@ impl Attempt {
         c.attempts += 1;
         *c.outcome(o) += 1;
         COUNTERS.set(c);
-        self.committed = true;
+        self.committed = Some(o);
         self.outstanding.set(false);
     }
 
@@ -380,9 +505,10 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         let mut c = COUNTERS.get();
-        if !self.committed {
+        let outcome = self.committed.unwrap_or(self.outcome.unwrap_or(Outcome::Errored));
+        if self.committed.is_none() {
             c.attempts += 1;
-            *c.outcome(self.outcome.unwrap_or(Outcome::Errored)) += 1;
+            *c.outcome(outcome) += 1;
         }
         let p = &self.stats;
         c.left_over_cap += p.left_for(Reason::OverCap);
@@ -402,6 +528,71 @@ impl Drop for Attempt {
         c.extended_blocks += self.extended.get();
         c.release_deferred += u64::from(self.outstanding.get());
         COUNTERS.set(c);
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        LAST.with(|l| *l.borrow_mut() = self.record(outcome));
+    }
+}
+
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+impl Attempt {
+    /// The record of the attempt as it ends as `outcome`, from what it captured and holds.
+    fn record(&self, outcome: Outcome) -> Record {
+        let ids = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        let i = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        let (r, p) = (&self.rec, &self.stats.record);
+        let a = r.admitted.as_ref();
+        let am = a.and_then(|a| a.am(r.manifest_bytes));
+        let engine = a.map(|a| a.engine());
+        let estimate = engine.zip(am).and_then(|((e, _), am)| e.checked_add(am));
+        let need = match a {
+            Some(_) => estimate.and_then(|e| e.checked_add(crate::merge::FIXED_BYTES)),
+            None => p.need,
+        };
+        Record {
+            outcome: outcome.name(),
+            chain_ids_taken: i64::from(self.took.get().is_some()),
+            claimed_pages: self.claimed.pages().map(|b| b.to_string()).collect::<Vec<_>>().join(","),
+            holds: i64::from(r.claim.holds),
+            extended: i64::from(r.claim.extended()),
+            budget: i(a.map_or(r.budget, |a| a.budget())),
+            estimate: estimate.map(i),
+            heap_peak: match &self.scope {
+                #[cfg(feature = "measure")]
+                Scope::Open { _scope } => _scope.peak() as i64,
+                _ => 0,
+            },
+            inputs: a.map_or_else(String::new, |a| ids(&a.inputs().iter().map(|m| m.chain_id).collect::<Vec<_>>())),
+            reached: crate::mutations::reached(),
+            stopped_at: crate::mutations::stopped_at(),
+            limit: match p.limit {
+                None => "",
+                Some(crate::merge::Limit::Probes) => "probes",
+                Some(crate::merge::Limit::Maps) => "maps",
+                Some(crate::merge::Limit::Prepares) => "prepares",
+                Some(crate::merge::Limit::Examined) => "examined",
+            },
+            walked_pages: i(p.walked_pages),
+            free_scans: i64::from(r.claim.free_scans),
+            max_hold_extended: i64::from(r.claim.max_hold_extended),
+            probes: i(self.stats.probes),
+            maps: i(self.stats.maps),
+            prepares: i(self.stats.prepares),
+            examined_bytes: i(self.stats.examined),
+            probed: ids(&p.probed),
+            checksummed: ids(&p.checksummed),
+            prepared: p.prepared.iter().map(|run| format!("{{{}}}", ids(run))).collect::<Vec<_>>().join(","),
+            planned_generation: i(r.generation),
+            output_bytes: i(r.output_bytes),
+            manifest_bytes: i(r.manifest_bytes),
+            next_chain_id: i(r.next_chain_id),
+            engine: engine.map(|e| i(e.0)),
+            bound: engine.map(|e| i(e.1)),
+            am: am.map(i),
+            need: need.map(i),
+            refusal: p.refusal,
+            limit_charge: i(p.limit_charge),
+            locked: r.locked.borrow().iter().map(|(site, bytes, need, refusal)| format!("{site}:{bytes}:{}:{refusal}", need.map_or_else(|| "null".into(), |n| n.to_string()))).collect::<Vec<_>>().join(";"),
+        }
     }
 }
 // ---- the merge, through R7's states ----
@@ -504,14 +695,21 @@ impl std::error::Error for Cancelled {}
 /// `Cancelling` with what earlier holds recorded.
 pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: bitbm25::Assembled, admission: &Admission, attempt: &mut Attempt) -> Result<Writing<'a>, Cancelling> {
     let n = assembled.len().div_ceil(crate::page::CAPACITY as u64).max(1) as u32;
-    let admit = |bytes: u64| admission.check(bytes).is_ok();
+    let admit = |bytes: u64| {
+        let checked = admission.check(bytes);
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        attempt.locked("claim", bytes, &checked);
+        checked.is_ok()
+    };
     let progress = |p: Progress| attempt.progress(p);
     let r = try_claim(rel, n, &HeldInterrupts::pending, &admit, Points::Merge, &progress, TakeId::InFirstAdmittedHold);
     let info = assembled.info().clone();
     let entry = OutputEntry { rows: info.rows, format_version: info.format_version };
     match r {
         Ok(c) => {
-            attempt.claimed(&c.claim);
+            attempt.claimed(&c.claim, c.stats);
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            crate::mutations::reach("claimed");
             let chain_id = c.chain_id.expect("the first admitted hold takes the chain id");
             let writer = ChainWriter::with_pages(rel, Kind::Segment, chain_id, c.claim.pages.pages().collect());
             let w = Writing { rel, writer, draft: Draft::stream_unrepaired(rel), claims: vec![c.claim], assembled, entry };
@@ -521,7 +719,9 @@ pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: bitbm25::Assembl
             Ok(w)
         }
         Err(u) => {
-            attempt.claimed(&u.claim);
+            attempt.claimed(&u.claim, u.stats);
+            // the chain id a hold took, reported on every exit (I5), as the recorder heard it
+            debug_assert!(u.chain_id.is_none() || u.chain_id == attempt.took.get());
             let outcome = match u.why {
                 NoClaim::Stopped => Outcome::Interrupted,
                 NoClaim::Full | NoClaim::Grown { .. } => Outcome::DeferredPlanning,
@@ -534,12 +734,18 @@ pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: bitbm25::Assembl
 impl<'a> Writing<'a> {
     /// The output copied into the chain and the draft, 1 MiB at a time, the stop asked before each.
     pub(crate) fn copy(mut self) -> Result<Writing<'a>, Cancelling> {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::at("copy");
         let r = {
             let mut out = Teed(CancelAfter::new(&mut self.writer), &mut self.draft);
             self.assembled.copy_to(&mut out, &HeldInterrupts::pending)
         };
         match r {
-            Ok(()) => Ok(self),
+            Ok(()) => {
+                #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+                crate::mutations::reach("copied");
+                Ok(self)
+            }
             Err(e) => match copy_failure(&e) {
                 CopyFailure::Interrupted => Err(self.cancel(Outcome::Interrupted)),
                 CopyFailure::Raise => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
@@ -558,7 +764,11 @@ impl<'a> Writing<'a> {
         crate::inject::injection_point(c"bitbm25-insert-merge-finished");
         let f = Finished { rel, chain, crc, claims, draft, entry, wal };
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-        crate::mutations::error_at("finish");
+        {
+            crate::mutations::reach("finished");
+            crate::mutations::error_at("finish");
+            crate::mutations::at("finished");
+        }
         if HeldInterrupts::pending() || cancel_at(-2) {
             return Err(f.cancel(Outcome::Interrupted));
         }
@@ -587,7 +797,11 @@ impl Finished<'_> {
         let mut installed = Some(crate::cache::install(guard, &wal, [(&seg, draft)]));
         crate::inject::injection_point(c"bitbm25-insert-merge-installed");
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-        crate::mutations::error_at("installed");
+        {
+            crate::mutations::reach("installed");
+            crate::mutations::error_at("installed");
+            crate::mutations::at("publish-last");
+        }
         if HeldInterrupts::pending() || cancel_at(-1) {
             drop(installed);
             return Err(Cancelling { claims, _draft: None, outcome: Outcome::Interrupted });
@@ -606,7 +820,10 @@ impl Finished<'_> {
             }
         });
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-        drop(merge_swap);
+        {
+            drop(merge_swap);
+            crate::mutations::reach("swapped");
+        }
         // a refusal's file goes here, under the structure lock still
         drop(installed);
         if swapped.refused {
@@ -646,6 +863,7 @@ impl<W: std::io::Write> std::io::Write for CancelAfter<'_, W> {
         {
             let limit = crate::mutations::cancel_after_bytes();
             if limit > 0 && self.written >= limit as u64 {
+                crate::mutations::saw_stop();
                 return Err(std::io::Error::other(Cancelled));
             }
             self.written += b.len() as u64;
@@ -664,6 +882,7 @@ fn cancel_at(_which: i32) -> bool {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if crate::mutations::cancel_after_bytes() == _which {
         crate::mutations::mark("bitbm25-mutation:test_cancel_after_bytes");
+        crate::mutations::saw_stop();
         return true;
     }
     false
@@ -677,6 +896,8 @@ fn cancel_at(_which: i32) -> bool {
 pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admission, _held: &HeldInterrupts, _guard: &MergeGuard<'_>, attempt: &mut Attempt) -> Outcome {
     let Prepared { merge: p, scratch } = prepared;
     let cap = admission.cap();
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::at("assemble");
     let assembled = match p.output_limit(cap).scratch_limit(crate::merge::scratch_limit(cap)).assemble() {
         Ok(a) => a,
         Err(e) => match assemble_failure(&e) {
@@ -685,6 +906,11 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
             AssembleFailure::Raise => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         },
     };
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    {
+        crate::mutations::reach("assembled");
+        attempt.rec.output_bytes = assembled.len();
+    }
     crate::inject::injection_point(c"bitbm25-insert-merge-before-claim-lock");
     let finished = begin_writing(index, assembled, admission, attempt).and_then(Writing::copy).and_then(Writing::finish);
     drop(scratch);
@@ -710,6 +936,8 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
         false
     };
     let started = std::time::Instant::now();
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::at("publish-poll");
     let guard = crate::page::manifest::structure_lock_polling(index, Waiter::Publication, Some(&abandon));
     attempt.publish_wait_us += micros(started);
     let Some(guard) = guard else {
@@ -717,7 +945,11 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
         return finished.cancel(why).release(index, attempt);
     };
     // the swap's admission, at the manifest's size while the lock holds it (R14)
-    if admission.check(crate::page::meta::read_meta(index).manifest.bytes).is_err() {
+    let bytes = crate::page::meta::read_meta(index).manifest.bytes;
+    let checked = admission.check(bytes);
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    attempt.locked("swap", bytes, &checked);
+    if checked.is_err() {
         drop(guard);
         return finished.cancel(Outcome::DeferredPlanning).release(index, attempt);
     }

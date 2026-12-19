@@ -254,6 +254,8 @@ pub(crate) fn read_manifest_with(rel: &PgRelation, meta: &Meta, stop: fn() -> bo
     let stride = crate::mutations::walk_stride().unwrap_or(WALK_STRIDE);
     #[cfg(not(any(test, feature = "pg_test", feature = "injection_points")))]
     let stride = WALK_STRIDE;
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::at("walk");
     let mut stop_at = |ordinal: u32| {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         if ordinal == 1 {
@@ -270,6 +272,8 @@ pub(crate) fn read_manifest_with(rel: &PgRelation, meta: &Meta, stop: fn() -> bo
     let m = decode(bytes.as_ref());
     drop(bytes);
     check_runs(meta, &m, &Runs::from_pages(pages)).unwrap_or_else(|e| stamp_mismatch_error(e));
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::at("decode");
     (!stop()).then_some(m)
 }
 

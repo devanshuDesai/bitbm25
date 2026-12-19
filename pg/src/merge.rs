@@ -277,6 +277,16 @@ pub(crate) const INSERT_PREPARE_LIMIT: usize = 4;
 /// merge whatever the budget (R14, I37).
 pub(crate) const INSERT_MANIFEST_BYTES: u64 = 4 << 20;
 
+/// The manifest bound in force: `INSERT_MANIFEST_BYTES`, or in test builds
+/// `bitbm25.test_manifest_cap` (I20).
+fn manifest_bound() -> u64 {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if let Some(b) = crate::mutations::manifest_cap() {
+        return b;
+    }
+    INSERT_MANIFEST_BYTES
+}
+
 /// Bytes examined per attempt (checksums, and a run's term dictionaries read by the engine's
 /// lower bound and its sizing pass): at most twice the cap.
 pub(crate) fn examine_budget(cap: u64) -> u64 {
@@ -388,7 +398,7 @@ pub(crate) enum PlanningRefused {
 }
 
 pub(crate) fn planning(manifest_bytes: u64, budget: u64) -> Result<(), PlanningRefused> {
-    if manifest_bytes > INSERT_MANIFEST_BYTES {
+    if manifest_bytes > manifest_bound() {
         return Err(PlanningRefused::ManifestTooLarge { manifest_bytes });
     }
     let cost = (K_READ + K_PLAN).checked_mul(manifest_bytes);
@@ -417,6 +427,8 @@ pub(crate) struct Admission {
     budget: u64,
     cap: u64,
     estimate: u64,
+    /// The run's `prepare_bound` (E13), from planning's own calculation (finding 5).
+    bound: u64,
     inputs_metadata: u64,
     new_mappings: u64,
     inputs: Vec<MergeInput>,
@@ -426,10 +438,26 @@ impl Admission {
     /// `new_mappings`: the metadata of the attempt's other new mappings (not the run's inputs,
     /// which `inputs_metadata` counts whoever opened them).
     pub(crate) fn new(budget: u64, cap: u64, estimate: u64, inputs_metadata: u64, new_mappings: u64, inputs: Vec<MergeInput>) -> Admission {
-        Admission { budget, cap, estimate, inputs_metadata, new_mappings, inputs }
+        Admission { budget, cap, estimate, bound: 0, inputs_metadata, new_mappings, inputs }
     }
 
-    /// The budget it was admitted under.
+    /// The admission with the run's `prepare_bound`.
+    pub(crate) fn with_bound(self, bound: u64) -> Admission {
+        Admission { bound, ..self }
+    }
+
+    /// The engine's estimate (E1–E12) and its lower bound (E13).
+    pub(crate) fn engine(&self) -> (u64, u64) {
+        (self.estimate, self.bound)
+    }
+
+    /// The six AM terms at a manifest of `manifest_bytes` encoded bytes (None: overflow).
+    pub(crate) fn am(&self, manifest_bytes: u64) -> Option<u64> {
+        am_bytes(self.inputs_metadata, self.new_mappings, manifest_bytes, self.cap)
+    }
+
+    /// The budget it was admitted under (test builds: the record).
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     pub(crate) fn budget(&self) -> u64 {
         self.budget
     }
@@ -446,7 +474,7 @@ impl Admission {
     /// The check, at a manifest of `manifest_bytes` encoded bytes: Ok with the run's whole
     /// estimate (engine + AM, without FIXED_BYTES; the copy streams, so no output-sized buffer).
     pub(crate) fn check(&self, manifest_bytes: u64) -> Result<u64, Refused> {
-        if manifest_bytes > INSERT_MANIFEST_BYTES {
+        if manifest_bytes > manifest_bound() {
             return Err(Refused::ManifestTooLarge { manifest_bytes });
         }
         let need = am_bytes(self.inputs_metadata, self.new_mappings, manifest_bytes, self.cap).and_then(|a| a.checked_add(self.estimate));
@@ -616,6 +644,26 @@ pub(crate) struct PlanStats {
     pub(crate) prepares: u64,
     pub(crate) examined: u64,
     pub(crate) left: [u64; 8],
+    /// Test builds: what `test_last_merge` shows of planning.
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    pub(crate) record: PlanRecord,
+}
+
+/// Test builds: planning's observations for `test_last_merge` (RC-I14, I8, finding 5), each taken
+/// where it happens: the manifest pages walked, the chain ids probed and checksummed in order, the
+/// runs prepared, the limit reached and the charge it refused, and the last admission refusal
+/// with its need (the run's remembered value or estimate, with its AM terms and FIXED_BYTES).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlanRecord {
+    pub(crate) walked_pages: u64,
+    pub(crate) probed: Vec<u64>,
+    pub(crate) checksummed: Vec<u64>,
+    pub(crate) prepared: Vec<Vec<u64>>,
+    pub(crate) limit: Option<Limit>,
+    pub(crate) limit_charge: u64,
+    pub(crate) refusal: &'static str,
+    pub(crate) need: Option<u64>,
 }
 
 impl PlanStats {
@@ -699,6 +747,10 @@ impl<'a> Examiner<'a> {
     /// A unit of planning's work polled: true once the stop, asked every 64th, says stop.
     fn tick(&mut self) -> bool {
         self.polls = self.polls.wrapping_add(1);
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        if self.polls % 64 == 0 {
+            crate::mutations::at("tick");
+        }
         self.polls % 64 == 0 && (self.stop)()
     }
 
@@ -716,7 +768,41 @@ impl<'a> Examiner<'a> {
                 self.stats.examined = n;
                 Ok(())
             }
-            _ => Err(Halt::Limit(Limit::Examined)),
+            _ => Err(self.limit(Limit::Examined, bytes)),
+        }
+    }
+
+    /// A limit reached, and (test builds) the charge it refused.
+    fn limit(&mut self, l: Limit, _charge: u64) -> Halt {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        {
+            self.stats.record.limit = Some(l);
+            self.stats.record.limit_charge = _charge;
+        }
+        Halt::Limit(l)
+    }
+
+    /// Test builds: a checksum of chain `chain_id` begins.
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    fn checksumming(&mut self, chain_id: u64) {
+        crate::mutations::at("checksum");
+        self.stats.record.checksummed.push(chain_id);
+    }
+
+    /// Test builds: an admission refusal: its kind (the last one's), and the first over-budget
+    /// refusal's need (the newest run's: planning walks newest first).
+    fn refused(&mut self, _r: &Refused) {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        {
+            let (kind, need) = match *_r {
+                Refused::ManifestTooLarge { .. } => ("manifest-too-large", None),
+                Refused::OverBudget { need } => ("over-budget", need.and_then(|n| n.checked_add(FIXED_BYTES))),
+            };
+            let rec = &mut self.stats.record;
+            rec.refusal = kind;
+            if rec.need.is_none() {
+                rec.need = need;
+            }
         }
     }
 
@@ -733,6 +819,8 @@ impl<'a> Examiner<'a> {
         if let Some((seg, verified, token)) = crate::view::slot_segment(self.index, self.incarnation, e.chain.chain_id) {
             if !verified {
                 self.charge(e.chain.bytes)?;
+                #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+                self.checksumming(e.chain.chain_id);
                 match checksum(&seg, e, &stop) {
                     None => return Err(Halt::Stopped),
                     Some(false) => {
@@ -750,19 +838,23 @@ impl<'a> Examiner<'a> {
             return Ok(Examined::Ready(h));
         }
         if self.stats.probes >= INSERT_PROBE_LIMIT as u64 {
-            return Err(Halt::Limit(Limit::Probes));
+            return Err(self.limit(Limit::Probes, 0));
         }
         if self.stats.maps >= INSERT_MAP_LIMIT as u64 {
-            return Err(Halt::Limit(Limit::Maps));
+            return Err(self.limit(Limit::Maps, 0));
         }
         if self.stats.examined.checked_add(e.chain.bytes).is_none_or(|n| n > examine_budget(self.cap)) {
-            return Err(Halt::Limit(Limit::Examined));
+            return Err(self.limit(Limit::Examined, e.chain.bytes));
         }
         // the stop before each open and mapping (I2)
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::at("probe");
         if (self.stop)() {
             return Err(Halt::Stopped);
         }
         self.stats.probes += 1;
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        self.stats.record.probed.push(e.chain.chain_id);
         let mapped = crate::cache::map_raw(self.index, self.incarnation, e);
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         crate::mutations::op_done(crate::mutations::Op::Probe);
@@ -783,6 +875,8 @@ impl<'a> Examiner<'a> {
         self.stats.maps += 1;
         let Ok(seg) = bitbm25::Segment::from_bytes(bytes) else { return Ok(Examined::Missing) };
         self.charge(e.chain.bytes)?;
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        self.checksumming(e.chain.chain_id);
         match checksum(&seg, e, &stop) {
             None => Err(Halt::Stopped),
             Some(false) => {
@@ -914,7 +1008,12 @@ pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::pag
         return (Planned::Deferred(r), None);
     }
     crate::inject::injection_point(c"bitbm25-insert-merge-planning");
-    let Some(m) = crate::page::manifest::read_manifest_with(index, meta, stop) else { return (Planned::Interrupted, None) };
+    let m = crate::page::manifest::read_manifest_with(index, meta, stop);
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    {
+        stats.record.walked_pages = crate::mutations::ops_done(crate::mutations::Op::Page);
+    }
+    let Some(m) = m else { return (Planned::Interrupted, None) };
     let entries = m.segments;
     plan_entries(index, desc, meta.incarnation, &entries, manifest_bytes, budget, stop, stats)
 }
@@ -941,6 +1040,8 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
     crate::cache::prune_slots(index, entries);
     // pruning visits every slot this backend holds, of any index, so it takes no stop inside (a
     // retain stopped halfway would leave the tables half pruned): the stop right after (I2)
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::at("pruned");
     if stop() {
         return (Planned::Interrupted, None);
     }
@@ -986,7 +1087,8 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
         let inputs: Vec<MergeInput> = run.members.iter().map(|&i| MergeInput::of(&entries[i])).collect();
         // a remembered refusal, asked again with this attempt's terms before anything is opened
         if let Some((estimate, metadata)) = REJECTIONS.with(|r| r.borrow().remembered(&key)) {
-            if Admission::new(budget, cap, estimate, metadata, ex.others(&run.members), inputs.clone()).check(manifest_bytes).is_err() {
+            if let Err(r) = Admission::new(budget, cap, estimate, metadata, ex.others(&run.members), inputs.clone()).check(manifest_bytes) {
+                ex.refused(&r);
                 runs[k].rejected = Some(Reason::OverBudget);
                 ex.stats.left(Reason::OverBudget);
                 continue;
@@ -1023,7 +1125,8 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
             continue;
         }
         let bound = merge().prepare_bound().unwrap_or(u64::MAX);
-        if admission(bound).check(manifest_bytes).is_err() {
+        if let Err(r) = admission(bound).check(manifest_bytes) {
+            ex.refused(&r);
             REJECTIONS.with(|r| r.borrow_mut().over(key, bound, metadata));
             runs[k].rejected = Some(Reason::OverBudget);
             ex.stats.left(Reason::OverBudget);
@@ -1034,6 +1137,11 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
             continue;
         }
         ex.stats.prepares += 1;
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        {
+            ex.stats.record.prepared.push(inputs.iter().map(|i| i.chain_id).collect());
+            crate::mutations::at("prepare");
+        }
         let scratch = crate::build::scratch_dir(
             // SAFETY: the index's catalog row.
             unsafe { (*(*index.as_ptr()).rd_rel).reltablespace },
@@ -1048,8 +1156,9 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
             Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         };
         let estimate = prepared.estimate().unwrap_or(u64::MAX);
-        let a = admission(estimate);
-        if a.check(manifest_bytes).is_err() {
+        let a = admission(estimate).with_bound(bound);
+        if let Err(r) = a.check(manifest_bytes) {
+            ex.refused(&r);
             REJECTIONS.with(|r| r.borrow_mut().over(key, estimate, metadata));
             runs[k].rejected = Some(Reason::OverBudget);
             ex.stats.left(Reason::OverBudget);
