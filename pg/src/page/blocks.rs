@@ -151,7 +151,9 @@ pub(crate) fn check_tail(page: &[u8; BLCKSZ], meta: &Meta) -> Result<(), ReadErr
 /// two chains or in a run) is checked nowhere yet but by `page_accounting` (test and measurement builds only); a
 /// pass in `verify` is a follow-on (it needs a lock or retry that keeps writers from moving pages
 /// between its reads).
-pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Result<(), ReadError> {
+/// Ok: the pages free now, the free list less every in-flight claim's pages, built once here
+/// (the claims' runs sorted once by `apart`, then one `minus`) for `free_now` to reuse (RC-I20).
+pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Result<Runs, ReadError> {
     let bad = |why| Err(ReadError::Shape { why });
     // sorted, apart and inside the index (decoded runs are taken as stored)
     let inside = |r: &Runs| {
@@ -164,6 +166,8 @@ pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Re
     let Some(retired) = apart(m.retired.iter().map(|r| &r.pages)) else { return bad("two retired runs overlap") };
     let Some(in_flight) = apart(meta.in_flight.iter().map(|c| &c.pages)) else { return bad("two in-flight claims hold one page") };
     let free = m.free.minus(&in_flight);
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::page::alloc::work::add(|w| w.effective_free += 1);
     if !free.both(&retired).is_empty() || !in_flight.both(&retired).is_empty() {
         return bad("a retired page is also free or claimed");
     }
@@ -177,7 +181,7 @@ pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Re
     if !free.both(&used).is_empty() || !retired.both(&used).is_empty() {
         return bad("a page in use is listed free or retired");
     }
-    Ok(())
+    Ok(free)
 }
 
 /// Every block of `rel` by where it is (test and measurement builds: `test_page_accounting`,

@@ -100,6 +100,8 @@ impl Runs {
     }
 
     pub(crate) fn minus(&self, other: &Runs) -> Runs {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        work::add(|w| w.minus += 1);
         self.combine(other, |a, b| a && !b)
     }
 
@@ -471,11 +473,103 @@ pub(crate) fn repair(rel: &PgRelation, stop: &dyn Fn() -> bool) -> bool {
     }
 }
 
-/// Up to `n` pages free right now: listed free in the manifest `m` points at and in no claim. For
-/// a caller that holds the metapage's exclusive lock, with `m` its content.
+/// Up to `n` pages free right now: listed free in the manifest `m` points at and in no claim (the
+/// set the manifest read's `check_runs` builds, once). For a caller that holds the metapage's
+/// exclusive lock, with `m` its content.
 pub(crate) fn free_now(rel: &PgRelation, m: &Meta, n: usize) -> Runs {
-    let free = super::manifest::read_manifest(rel, m).free;
-    m.in_flight.iter().fold(free, |free, c| free.minus(&c.pages)).first(n)
+    super::manifest::read_manifest_free(rel, m).1.first(n)
+}
+
+/// Removes `done` from every in-flight record, dropping a record left with none: every record's
+/// runs gathered with their record's place and sorted once, then one sweep beside `done`'s sorted
+/// runs, at most R + D steps for R in-flight runs and D done ones (RC-I20). In-flight records hold
+/// no page twice (`check_runs`), so the gathered runs are apart.
+pub(crate) fn take_done(in_flight: &mut Vec<Claim>, done: &Runs) {
+    let mut all: Vec<(u32, u32, usize)> = Vec::with_capacity(in_flight.iter().map(|c| c.pages.runs().len()).sum());
+    all.extend(in_flight.iter().enumerate().flat_map(|(k, c)| c.pages.runs().iter().map(move |&(s, l)| (s, l, k))));
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    work::add(|w| w.sorts += 1);
+    all.sort_unstable_by(|a, b| {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        work::add(|w| w.sort_cmps += 1);
+        a.0.cmp(&b.0)
+    });
+    let d = done.runs();
+    let mut kept: Vec<Vec<(u32, u32)>> = in_flight.iter().map(|c| Vec::with_capacity(c.pages.runs().len() + d.len().min(c.pages.runs().len() + 1))).collect();
+    let mut j = 0;
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    work::add(|w| w.sweep_bound += (all.len() + d.len()) as u64);
+    // a step for each in-flight run and for each done run passed: done runs are apart and sorted,
+    // so one that ends inside this run serves no later run, and one that ends past it stays
+    for (start, len, k) in all {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        work::add(|w| w.sweep_steps += 1);
+        let (mut s, e) = (u64::from(start), u64::from(start) + u64::from(len));
+        while s < e {
+            match d.get(j).map(|&(ds, dl)| (u64::from(ds), u64::from(ds) + u64::from(dl))) {
+                Some((_, de)) if de <= s => {
+                    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+                    work::add(|w| w.sweep_steps += 1);
+                    j += 1;
+                }
+                Some((ds, de)) if ds < e => {
+                    if ds > s {
+                        kept[k].push((s as u32, (ds - s) as u32));
+                    }
+                    if de <= e {
+                        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+                        work::add(|w| w.sweep_steps += 1);
+                        j += 1;
+                    }
+                    s = de.min(e).max(s);
+                }
+                _ => {
+                    kept[k].push((s as u32, (e - s) as u32));
+                    s = e;
+                }
+            }
+        }
+    }
+    for (c, runs) in in_flight.iter_mut().zip(kept) {
+        c.pages = Runs::from_runs(runs);
+    }
+    in_flight.retain(|c| !c.pages.is_empty());
+}
+
+
+/// Test builds: the work the metapage lock covers, counted in this backend (RC-I20, finding 11).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) mod work {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Work {
+        pub(crate) minus: u64,
+        pub(crate) effective_free: u64,
+        pub(crate) decodes: u64,
+        pub(crate) sorts: u64,
+        pub(crate) sort_cmps: u64,
+        pub(crate) sweep_steps: u64,
+        /// Each swap invocation's R + D: its in-flight runs and done runs.
+        pub(crate) sweep_bound: u64,
+        /// The merge arm: its inputs' sort, the stale test's and the replacement's comparisons.
+        pub(crate) input_sort_cmps: u64,
+        pub(crate) stale_cmps: u64,
+        pub(crate) replace_cmps: u64,
+    }
+
+    thread_local! {
+        static WORK: std::cell::Cell<Work> = const { std::cell::Cell::new(Work { minus: 0, effective_free: 0, decodes: 0, sorts: 0, sort_cmps: 0, sweep_steps: 0, sweep_bound: 0, input_sort_cmps: 0, stale_cmps: 0, replace_cmps: 0 }) };
+    }
+
+    pub(crate) fn add(f: impl FnOnce(&mut Work)) {
+        let mut w = WORK.get();
+        f(&mut w);
+        WORK.set(w);
+    }
+
+    /// The work counted since the last call, and the count restarted.
+    pub(crate) fn take() -> Work {
+        WORK.replace(Work::default())
+    }
 }
 
 /// Moves `pages` into the pending list's claim, out of `from`'s if they were claimed.

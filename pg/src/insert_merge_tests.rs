@@ -626,6 +626,111 @@ pub(crate) mod tests {
         assert_eq!(check(&one, "SELECT 1").outcome, "no_run");
     }
 
+    /// `k` in-flight records under distinct owners, each of `runs` runs: in each of `k` internal
+    /// subtransactions, `runs` one-page claims with a page between them taken and given back,
+    /// the subtransaction then released, so its record stays in flight until the transaction ends.
+    fn records(rel: &pgrx::PgRelation, k: usize, runs: usize) {
+        use crate::page::alloc;
+        for _ in 0..k {
+            // SAFETY: an internal subtransaction begun and released here, the caller's memory
+            // context and resource owner restored after it (as `diag`'s subtransaction does)
+            let (context, owner) = unsafe { (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner) };
+            unsafe {
+                pg_sys::BeginInternalSubTransaction(std::ptr::null());
+                pg_sys::MemoryContextSwitchTo(context);
+            }
+            for _ in 0..runs {
+                alloc::claim(rel, 1);
+                let gap = alloc::claim(rel, 1);
+                alloc::release(rel, &[gap]);
+            }
+            // SAFETY: the subtransaction begun above.
+            unsafe {
+                pg_sys::ReleaseCurrentSubTransaction();
+                pg_sys::MemoryContextSwitchTo(context);
+                pg_sys::CurrentResourceOwner = owner;
+            }
+        }
+    }
+
+    /// I14, finding 11: per claim, the free set less every claim's pages is built once (its first
+    /// hold), with no other `Runs::minus` in any of its holds and no manifest decoded in its later
+    /// ones; per swap invocation (the preview and the locked update are counted apart), one sort of
+    /// the in-flight runs and at most R + D sweep steps. With k = 1, 8 and 64 records of one and
+    /// eight runs (64 of one), claims of 10 and 200 pages.
+    #[pg_test]
+    fn free_now_one_sweep() {
+        use crate::page::alloc::{self, work};
+        // 64 records of eight runs, with their gaps' runs in the released record, would fail the
+        // allocator's room rule (finding 11): 1,024 runs of 8 bytes on one metapage
+        for (k, runs) in [(1, 1), (8, 1), (64, 1), (1, 8), (8, 8)] {
+            let t = format!("fs_{k}_{runs}");
+            table(&t, "max_mutable_segment_size = 67108864");
+            let rel = crate::testing::open_named(&format!("{t}_idx"));
+            records(&rel, k, runs);
+            for n in [10u32, 200] {
+                work::take();
+                let c = alloc::claim(&rel, n);
+                let w = work::take();
+                assert_eq!((w.effective_free, w.minus), (1, 1), "k {k}, {runs} runs, {n} pages: {w:?}");
+                assert!(w.decodes <= 1, "the first hold's manifest only: {w:?}");
+                // a swap publishing the claim: R in-flight runs, D its own
+                let m = crate::page::meta::read_meta(&rel);
+                let r: u64 = m.in_flight.iter().map(|c| c.pages.runs().len() as u64).sum();
+                let released = m.in_flight.iter().filter(|r| r.owner == alloc::RELEASED_OWNER).map(|r| r.pages.runs().len() as u64).sum::<u64>();
+                let d = c.pages.runs().len() as u64 + released + u64::from(m.manifest.pages) + 2;
+                work::take();
+                let c = crate::page::alloc::Claim { unused: c.pages.clone(), ..c };
+                crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReplaceSegments { inputs: vec![], output: None, claims: vec![c] });
+                let w = work::take();
+                assert_eq!(w.sorts, 2, "one sort in the preview, one in the locked update: {w:?}");
+                assert!(w.sweep_steps <= w.sweep_bound, "k {k}: {w:?}");
+                assert!(w.sweep_bound <= 2 * (r + d + 4), "R + D twice, with the swap's own claim: R {r}, D {d}: {w:?}");
+            }
+        }
+    }
+
+    /// I14, finding 11: a merge swap's inputs, n = 2, 8 and 64 over 1,000 and 20,000 entries: the
+    /// inputs' sort within n⌈log2 n⌉ comparisons each time it runs, the stale test and the
+    /// replacement each within entries × ⌈log2(n + 1)⌉.
+    #[pg_test]
+    fn merge_swap_inputs_sorted() {
+        use crate::page::alloc::work;
+        for entries in [1_000u64, 20_000] {
+            for n in [2u64, 8, 64] {
+                let t = format!("ms_{entries}_{n}");
+                table(&t, "max_mutable_segment_size = 67108864");
+                insert(&t, 0, 50, 64);
+                crate::test_helpers::flush_all(&format!("{t}_idx"));
+                let rel = crate::testing::open_named(&format!("{t}_idx"));
+                // entries - 1 more entries naming no pages (the swap reads none of their chains)
+                let real = manifest_of(&format!("{t}_idx")).segments[0].clone();
+                let fake = |i: u64| {
+                    let mut e = real.clone();
+                    e.chain = crate::page::chain::ChainRef { chain_id: 1_000_000 + i, pages: 0, ..real.chain };
+                    e.exclusion = None;
+                    e.pages = Default::default();
+                    e
+                };
+                crate::page::manifest::swap(&rel, crate::page::manifest::Delta::AddSegments { segs: (1..entries).map(fake).collect(), flushed: None, claims: vec![] });
+                let m = crate::page::meta::read_meta(&rel);
+                let man = crate::page::manifest::read_manifest(&rel, &m);
+                assert_eq!(man.segments.len() as u64, entries);
+                let at = (entries / 2) as usize;
+                let inputs: Vec<_> = man.segments[at..at + n as usize].iter().map(crate::page::manifest::MergeInput::of).collect();
+                let output = Some(fake(entries));
+                let log = |x: u64| u64::from(u64::BITS - (x - 1).leading_zeros());
+                work::take();
+                crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReplaceSegments { inputs, output, claims: vec![] });
+                let w = work::take();
+                // the stale test and the replacement each run twice (the preview, the update)
+                assert!(w.input_sort_cmps <= 4 * n * log(n).max(1), "{entries}, {n}: sort {w:?}");
+                assert!(w.stale_cmps <= 2 * entries * log(n + 1), "{entries}, {n}: stale {w:?}");
+                assert!(w.replace_cmps <= 2 * (entries + 1) * log(n + 1), "{entries}, {n}: replace {w:?}");
+            }
+        }
+    }
+
     /// The counters' identity: `attempts` is the sum of the nine outcomes.
     #[pg_test]
     fn counters_invariant() {

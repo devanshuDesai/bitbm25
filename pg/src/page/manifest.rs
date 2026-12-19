@@ -95,11 +95,41 @@ impl MergeInput {
     pub(crate) fn of(e: &SegmentEntry) -> MergeInput {
         MergeInput { chain_id: e.chain.chain_id, exclusion: e.exclusion.map(|c| c.chain_id) }
     }
+}
 
-    /// Whether `m` holds this input as it was read.
-    fn current(&self, m: &Manifest) -> bool {
-        m.segments.iter().any(|s| *self == MergeInput::of(s))
+/// The inputs' chain ids, sorted (test builds count the comparisons).
+fn sorted_ids(inputs: &[MergeInput]) -> Vec<u64> {
+    let mut ids: Vec<u64> = inputs.iter().map(|i| i.chain_id).collect();
+    ids.sort_unstable_by(|a, b| {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::page::alloc::work::add(|w| w.input_sort_cmps += 1);
+        a.cmp(b)
+    });
+    ids
+}
+
+/// Whether `m` holds every input as it was read: each entry looked up once among the inputs
+/// sorted by chain id, and the inputs matched counted (RC-I20; chain ids are unique in a manifest).
+fn all_current(inputs: &[MergeInput], m: &Manifest) -> bool {
+    let mut sorted: Vec<&MergeInput> = inputs.iter().collect();
+    sorted.sort_unstable_by(|a, b| {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::page::alloc::work::add(|w| w.input_sort_cmps += 1);
+        a.chain_id.cmp(&b.chain_id)
+    });
+    let bits = u64::from(usize::BITS - sorted.len().leading_zeros());
+    let mut matched = 0;
+    for s in &m.segments {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::page::alloc::work::add(|w| w.stale_cmps += bits);
+        let _ = bits;
+        if let Ok(k) = sorted.binary_search_by(|i| i.chain_id.cmp(&s.chain.chain_id)) {
+            if *sorted[k] == MergeInput::of(s) {
+                matched += 1;
+            }
+        }
     }
+    matched == sorted.len()
 }
 
 /// A bulk delete's new exclusion of `segment` (R8): its chain, rows and CRC, in place of the
@@ -202,6 +232,8 @@ pub(crate) const SEGMENT_BYTES: usize = CHAIN_BYTES + 8 + 4 + 1 + CHAIN_BYTES + 
 pub(crate) const RETIRED_BYTES: usize = 8 + 1 + 8 + 4 + 4;
 
 fn decode(b: &[u8]) -> Manifest {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::page::alloc::work::add(|w| w.decodes += 1);
     let mut i = In(b);
     let n = i.count(SEGMENT_BYTES);
     let segments = (0..n)
@@ -236,6 +268,13 @@ pub(crate) fn entries_from_bytes(b: &[u8]) -> Vec<SegmentEntry> {
 /// The manifest `meta` points at, its runs checked (`check_runs`).
 pub(crate) fn read_manifest(rel: &PgRelation, meta: &Meta) -> Manifest {
     read_manifest_pages(rel, meta).0
+}
+
+/// The manifest `meta` points at, and the pages free now (`check_runs`' set: its free list less
+/// every in-flight claim's pages).
+pub(crate) fn read_manifest_free(rel: &PgRelation, meta: &Meta) -> (Manifest, Runs) {
+    let (m, _, free) = read_manifest_pages(rel, meta);
+    (m, free)
 }
 
 /// The pages the inserter's planning walks between stops: 128 (1 MiB).
@@ -277,8 +316,8 @@ pub(crate) fn read_manifest_with(rel: &PgRelation, meta: &Meta, stop: fn() -> bo
     (!stop()).then_some(m)
 }
 
-/// The manifest `meta` points at, and its own chain's pages.
-fn read_manifest_pages(rel: &PgRelation, meta: &Meta) -> (Manifest, Runs) {
+/// The manifest `meta` points at, its own chain's pages and the pages free now.
+fn read_manifest_pages(rel: &PgRelation, meta: &Meta) -> (Manifest, Runs, Runs) {
     let (m, pages) = if meta.manifest.pages == 0 && meta.manifest.bytes == 0 {
         (Manifest::default(), Runs::default())
     } else {
@@ -287,8 +326,8 @@ fn read_manifest_pages(rel: &PgRelation, meta: &Meta) -> (Manifest, Runs) {
             Err(e) => stamp_mismatch_error(e),
         }
     };
-    check_runs(meta, &m, &pages).unwrap_or_else(|e| stamp_mismatch_error(e));
-    (m, pages)
+    let free = check_runs(meta, &m, &pages).unwrap_or_else(|e| stamp_mismatch_error(e));
+    (m, pages, free)
 }
 
 /// The pages of a chain, in order, walked through `Walk::read` (nothing read at or past `bound`);
@@ -340,7 +379,7 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     let (mut published, mut moved, mut recycled, mut schema, mut refused) = (Vec::new(), None, Vec::new(), None, false);
     // a refused swap's claims: every page of theirs back to the free list
     let unused = |claims: Vec<Claim>| -> Vec<Claim> { claims.into_iter().map(|c| Claim { unused: c.pages.clone(), ..c }).collect() };
-    let stale = matches!(&d, Delta::ReplaceSegments { inputs, .. } if !inputs.iter().all(|i| i.current(&m)));
+    let stale = matches!(&d, Delta::ReplaceSegments { inputs, .. } if !all_current(inputs, &m));
     // what cancelled writers gave back (`alloc::release`): freed by whichever swap publishes next,
     // and reason enough to publish
     let released: Option<Claim> = meta.in_flight.iter().find(|c| c.owner == RELEASED_OWNER).map(|c| Claim { unused: c.pages.clone(), ..c.clone() });
@@ -378,16 +417,22 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
             published = unused(claims);
         }
         Delta::ReplaceSegments { inputs, output, claims } => {
-            let inputs: Vec<u64> = inputs.iter().map(|i| i.chain_id).collect();
-            let at = m.segments.iter().position(|s| inputs.contains(&s.chain.chain_id)).unwrap_or(m.segments.len());
-            let gone: Vec<SegmentEntry> = m.segments.iter().filter(|s| inputs.contains(&s.chain.chain_id)).cloned().collect();
+            // the inputs sorted once, each entry then one binary search (RC-I20)
+            let inputs = sorted_ids(&inputs);
+            let is_input = |id: u64| {
+                #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+                crate::page::alloc::work::add(|w| w.replace_cmps += u64::from(usize::BITS - inputs.len().leading_zeros()));
+                inputs.binary_search(&id).is_ok()
+            };
+            let at = m.segments.iter().position(|s| is_input(s.chain.chain_id)).unwrap_or(m.segments.len());
+            let gone: Vec<SegmentEntry> = m.segments[at..].iter().filter(|s| is_input(s.chain.chain_id)).cloned().collect();
             for s in &gone {
                 retire_pages(&mut m, s.pages.clone(), Some((s.chain.chain_id, s.header_crc)));
                 if let Some(ex) = s.exclusion {
                     retire(rel, &mut m, &ex, Kind::Exclusion, meta.blocks);
                 }
             }
-            m.segments.retain(|s| !inputs.contains(&s.chain.chain_id));
+            m.segments.retain(|s| !is_input(s.chain.chain_id));
             if let Some(output) = output {
                 m.segments.insert(at.min(m.segments.len()), output);
             }
@@ -463,12 +508,11 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
             let p = &mut meta.pending;
             (p.head, p.rows, p.bytes) = (head, p.rows - rows, p.bytes - bytes);
         }
-        // the published pages (and the new manifest's own) leave the in-flight records; a record
-        // left with none goes
-        for c in &mut meta.in_flight {
-            c.pages = c.pages.minus(&done);
-        }
-        meta.in_flight.retain(|c| !c.pages.is_empty());
+        // the published pages (and the new manifest's own) leave the in-flight records, one sort
+        // and one sweep each time this runs (the preview, then the locked update, which reads the
+        // metapage afresh: other writers may have changed its records since); a record left with
+        // none goes
+        crate::page::alloc::take_done(&mut meta.in_flight, &done);
     };
     // the allocation runs as the metapage will hold them, checked before it is written (C11)
     let mut after = read_meta(rel);
