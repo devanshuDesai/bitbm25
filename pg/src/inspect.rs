@@ -9,12 +9,14 @@ use serde_json::{json, Value};
 /// `--explain`). `explain_error_pages` checks it lists exactly `docs/errors`.
 pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("agg-memory-exceeded", include_str!("../docs/errors/agg-memory-exceeded.md")),
+    ("analyzed-row-invalid", include_str!("../docs/errors/analyzed-row-invalid.md")),
     ("analyzer-not-built", include_str!("../docs/errors/analyzer-not-built.md")),
     ("array-shape-unsupported", include_str!("../docs/errors/array-shape-unsupported.md")),
     ("builder-limit", include_str!("../docs/errors/builder-limit.md")),
     ("column-type-not-yet-supported", include_str!("../docs/errors/column-type-not-yet-supported.md")),
     ("column-type-unsupported", include_str!("../docs/errors/column-type-unsupported.md")),
     ("dismax-tie-breaker-out-of-range", include_str!("../docs/errors/dismax-tie-breaker-out-of-range.md")),
+    ("exclusions-refused", include_str!("../docs/errors/exclusions-refused.md")),
     ("facet-top-invalid", include_str!("../docs/errors/facet-top-invalid.md")),
     ("facet-type-unsupported", include_str!("../docs/errors/facet-type-unsupported.md")),
     ("field-ambiguous", include_str!("../docs/errors/field-ambiguous.md")),
@@ -34,6 +36,8 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("leaves-on-several-indexes", include_str!("../docs/errors/leaves-on-several-indexes.md")),
     ("matcher-scan-disabled", include_str!("../docs/errors/matcher-scan-disabled.md")),
     ("merge-memory-budget", include_str!("../docs/errors/merge-memory-budget.md")),
+    ("merge-scratch-limit", include_str!("../docs/errors/merge-scratch-limit.md")),
+    ("merge-batch-bound", include_str!("../docs/errors/merge-batch-bound.md")),
     ("metapage-full", include_str!("../docs/errors/metapage-full.md")),
     ("mlt-option-invalid", include_str!("../docs/errors/mlt-option-invalid.md")),
     ("mlt-terms-dropped", include_str!("../docs/errors/mlt-terms-dropped.md")),
@@ -45,6 +49,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("option-unsupported", include_str!("../docs/errors/option-unsupported.md")),
     ("parallel-build-restarted", include_str!("../docs/errors/parallel-build-restarted.md")),
     ("partition-statistics-mismatch", include_str!("../docs/errors/partition-statistics-mismatch.md")),
+    ("pending-record-too-large", include_str!("../docs/errors/pending-record-too-large.md")),
     ("permission-denied", include_str!("../docs/errors/permission-denied.md")),
     ("phrase-needs-positions", include_str!("../docs/errors/phrase-needs-positions.md")),
     ("pushed-expression-error", include_str!("../docs/errors/pushed-expression-error.md")),
@@ -58,6 +63,8 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("query-unsupported", include_str!("../docs/errors/query-unsupported.md")),
     ("reindex-required", include_str!("../docs/errors/reindex-required.md")),
     ("replica-page-reused", include_str!("../docs/errors/replica-page-reused.md")),
+    ("row-positions-over-limit", include_str!("../docs/errors/row-positions-over-limit.md")),
+    ("row-too-large", include_str!("../docs/errors/row-too-large.md")),
     ("score-option-conflict", include_str!("../docs/errors/score-option-conflict.md")),
     ("score-option-not-constant", include_str!("../docs/errors/score-option-not-constant.md")),
     ("score-option-out-of-range", include_str!("../docs/errors/score-option-out-of-range.md")),
@@ -184,6 +191,17 @@ fn text_list(sql: &str) -> Vec<String> {
     Spi::get_one::<Vec<Option<String>>>(sql).ok().flatten().unwrap_or_default().into_iter().flatten().collect()
 }
 
+/// `bitbm25.segment_count`: the segments the index's manifest lists, under `index_info`'s
+/// privilege check.
+pub(crate) fn segment_count(index: PgRelation) -> i64 {
+    let rel = crate::am::open_bitbm25_index(index.oid());
+    // SAFETY: an open index's pg_index row.
+    let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
+    crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
+    let meta = crate::page::meta::read_meta(&rel);
+    crate::page::manifest::read_manifest(&rel, &meta).segments.len() as i64
+}
+
 /// `bitbm25.index_info`: what the index is and holds (spec "Inspection"): its options as stored
 /// and as built, fields and columns, discovered jsonb paths (hidden under row-level security,
 /// R38), generation, segments, pending list, merge debt, metapage claims and cache files.
@@ -230,7 +248,7 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
     };
     let (rows, excluded, bytes) = m.segments.iter().fold((0u64, 0u64, 0u64), |(r, x, b), e| (r + e.rows, x + e.excluded, b + e.chain.bytes));
     let first: Vec<Value> = m.segments.iter().take(SEGMENTS_LISTED).map(|e| {
-        let schema = crate::cache::ensure(&rel, meta.incarnation, e, crate::cache::Build::WaitForBuilder).info().schema;
+        let schema = crate::cache::ensure(&rel, meta.incarnation, meta.blocks, false, e, crate::cache::Build::WaitForBuilder).info().schema;
         json!({"rows": e.rows, "excluded": e.excluded, "bytes": e.chain.bytes, "schema": {"base": format!("{:016x}", schema.base), "paths": schema.paths}})
     }).collect();
     let dir = crate::cache::index_dir(&rel, meta.incarnation);
@@ -285,7 +303,7 @@ fn partition_by_info(rel: &PgRelation, meta: &crate::page::meta::Meta, m: &crate
     let (mut rows, mut unplaced) = (vec![0u64; count + 1], 0u64);
     for e in &m.segments {
         pgrx::check_for_interrupts();
-        let seg = crate::cache::ensure(rel, meta.incarnation, e, crate::cache::Build::WaitForBuilder);
+        let seg = crate::cache::ensure(rel, meta.incarnation, meta.blocks, false, e, crate::cache::Build::WaitForBuilder);
         let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| seg.column_bounds(c)).collect();
         match ranges.place(&bounds) {
             Some(r) => rows[usize::from(r)] += e.rows,

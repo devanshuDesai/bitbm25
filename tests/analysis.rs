@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use bitbm25::{field_tokens, Analyzer, PositionGaps, TextValue};
+use bitbm25::{try_field_tokens, Analyzer, PositionGaps, TextValue};
 
 fn fixture_lines(path: &str) -> Vec<serde_json::Value> {
     let path = format!("{}/fixtures/{path}", env!("CARGO_MANIFEST_DIR"));
@@ -63,7 +63,7 @@ fn lead_matrix() {
         };
         let want: Vec<&str> = o["terms"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
         let mut placed = Vec::new();
-        field_tokens(&a, gaps(&o), TextValue::One(text), |t, p| placed.push((t.to_string(), p)));
+        try_field_tokens(&a, gaps(&o), TextValue::One(text), |t, p| placed.push((t.to_string(), p))).unwrap();
         let got: Vec<&str> = placed.iter().map(|t| t.0.as_str()).collect();
         if got != want {
             wrong.push(format!("{form} {:?}: {text:?}: got {got:?}, Lead {want:?}", o["gaps"]));
@@ -302,7 +302,7 @@ fn literal_whole_value() {
     assert!(an("literal trim=on").terms("   ").is_empty());
     // an element that emits nothing adds nothing: the next sits at the ordinary preserve gap
     let mut placed = Vec::new();
-    field_tokens(&an("literal trim=on"), PositionGaps::Preserve, TextValue::Many(&["a", "   ", "b"]), |t, p| placed.push((t.to_string(), p)));
+    try_field_tokens(&an("literal trim=on"), PositionGaps::Preserve, TextValue::Many(&["a", "   ", "b"]), |t, p| placed.push((t.to_string(), p))).unwrap();
     assert_eq!(placed, [("a".to_string(), 0), ("b".to_string(), 100)]);
 }
 
@@ -477,7 +477,7 @@ fn ngram_positions() {
     assert_eq!(tokens("ngram ngram=2,3", "Abc"), [tok("ab", 0..2, 1), tok("abc", 0..3, 0), tok("bc", 1..3, 1)]);
     for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
         let mut placed = Vec::new();
-        field_tokens(&an("ngram ngram=2,3"), gaps, TextValue::One("Abc"), |t, p| placed.push((t.to_string(), p)));
+        try_field_tokens(&an("ngram ngram=2,3"), gaps, TextValue::One("Abc"), |t, p| placed.push((t.to_string(), p))).unwrap();
         assert_eq!(placed, [("ab".to_string(), 0), ("abc".to_string(), 0), ("bc".to_string(), 1)]);
     }
     assert_eq!(an("ngram ngram=2,3 prefix_only=on").terms("Abcd"), ["ab", "abc"]);

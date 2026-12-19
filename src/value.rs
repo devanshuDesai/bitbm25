@@ -400,10 +400,16 @@ impl Value<'_> {
                 if n > b.len() {
                     return Err(bad_input("value bytes claim more elements than they hold"));
                 }
-                let vs = (0..n).map(|_| Value::decode_at(b, depth - 1, kw)).collect::<io::Result<Vec<_>>>()?;
+                // reserved at once (each element takes at least a byte, checked above): an
+                // array never grows by doubling (F8)
+                let mut vs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    vs.push(Value::decode_at(b, depth - 1, kw)?);
+                }
                 Value::Multi(Cow::Owned(vs))
             }
-            14 => decode_wide(b)?.shorten(),
+            // its bytes copied or borrowed as a keyword's are (F8)
+            14 => Value::WideNumeric(kw(take_wide(b)?)),
             t => return Err(bad_input(format!("unknown value tag {t}"))),
         })
     }
@@ -411,11 +417,11 @@ impl Value<'_> {
 
 // ---- Wide numerics: docs/superpowers/specs/2026-12-05-wide-numeric-design.md
 
-/// Decodes a wide numeric (after its tag): out of line, so narrow decoding stays as it was. The
-/// length is checked against the limit and the bytes left before anything is copied.
+/// A wide numeric's bytes (after its tag), validated: out of line, so narrow decoding stays as it
+/// was. The length is checked against the limit and the bytes left before anything is copied.
 #[cold]
 #[inline(never)]
-fn decode_wide(b: &mut &[u8]) -> io::Result<Value<'static>> {
+fn take_wide<'b>(b: &mut &'b [u8]) -> io::Result<&'b [u8]> {
     let (len, rest) = b.split_first_chunk::<4>().ok_or_else(|| bad_input("truncated value bytes"))?;
     let n = u32::from_le_bytes(*len) as usize;
     if n > MAX_WIDE_BYTES || n > rest.len() {
@@ -426,7 +432,7 @@ fn decode_wide(b: &mut &[u8]) -> io::Result<Value<'static>> {
         return Err(bad_input("malformed wide numeric bytes"));
     }
     *b = rest;
-    Ok(Value::WideNumeric(Cow::Owned(w.to_vec())))
+    Ok(w)
 }
 
 /// Postgres's numeric limits, which bound every wide value: digits before the point (the

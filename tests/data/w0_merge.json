@@ -1,0 +1,1351 @@
+{
+  "cases": [
+    {
+      "inputs": [
+        {
+          "ids": [
+            0,
+            6000
+          ],
+          "info": {
+            "bytes": 998400,
+            "columns": 0,
+            "fields": 1,
+            "format_version": 7,
+            "order_field": 0,
+            "positions": true,
+            "rows": 6000,
+            "schema": {
+              "base": 0,
+              "paths": 0
+            }
+          },
+          "schema": null,
+          "seed": 1
+        },
+        {
+          "ids": [
+            6000,
+            12000
+          ],
+          "info": {
+            "bytes": 994568,
+            "columns": 0,
+            "fields": 1,
+            "format_version": 7,
+            "order_field": 0,
+            "positions": true,
+            "rows": 6000,
+            "schema": {
+              "base": 0,
+              "paths": 0
+            }
+          },
+          "schema": null,
+          "seed": 2
+        }
+      ],
+      "merge": "Merge::new",
+      "name": "two_one_field",
+      "output_identical_across_paths_and_threads": true,
+      "runs": [
+        {
+          "budget_one_under": {
+            "bytes_written": 0,
+            "id": "merge-memory-budget",
+            "kind": "OutOfMemory",
+            "message": "this merge needs 11923686 bytes of memory, 11923685 given (merge-memory-budget)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 37123,
+              "yielded": 37123
+            }
+          },
+          "memory_needed": 11923686,
+          "memory_needed_term_walks": {
+            "consumed": 37123,
+            "yielded": 37123
+          },
+          "memory_without_scratch": {
+            "bytes_written": 0,
+            "id": "invalid-input",
+            "kind": "InvalidInput",
+            "message": "a merge's memory budget holds only with a scratch directory: set Merge::scratch too (invalid-input)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 0,
+              "yielded": 0
+            }
+          },
+          "threads": 1,
+          "write_to_memory_needed": {
+            "info": {
+              "bytes": 1400120,
+              "columns": 0,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 12000,
+              "schema": {
+                "base": 0,
+                "paths": 0
+              }
+            },
+            "len": 1400120,
+            "ok": true,
+            "sha256": "419dd80867d4d7748d173d81b0af7c39f95253ee96e0332843c8d9fbb493c848",
+            "term_walks": {
+              "consumed": 74246,
+              "yielded": 74260
+            }
+          },
+          "write_to_no_scratch": {
+            "info": {
+              "bytes": 1400120,
+              "columns": 0,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 12000,
+              "schema": {
+                "base": 0,
+                "paths": 0
+              }
+            },
+            "len": 1400120,
+            "ok": true,
+            "sha256": "419dd80867d4d7748d173d81b0af7c39f95253ee96e0332843c8d9fbb493c848",
+            "term_walks": {
+              "consumed": 37123,
+              "yielded": 37137
+            }
+          },
+          "write_to_scratch": {
+            "info": {
+              "bytes": 1400120,
+              "columns": 0,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 12000,
+              "schema": {
+                "base": 0,
+                "paths": 0
+              }
+            },
+            "len": 1400120,
+            "ok": true,
+            "sha256": "419dd80867d4d7748d173d81b0af7c39f95253ee96e0332843c8d9fbb493c848",
+            "term_walks": {
+              "consumed": 37123,
+              "yielded": 37137
+            }
+          }
+        },
+        {
+          "budget_one_under": {
+            "bytes_written": 0,
+            "id": "merge-memory-budget",
+            "kind": "OutOfMemory",
+            "message": "this merge needs 13767104 bytes of memory, 13767103 given (merge-memory-budget)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 37123,
+              "yielded": 37123
+            }
+          },
+          "memory_needed": 13767104,
+          "memory_needed_term_walks": {
+            "consumed": 37123,
+            "yielded": 37123
+          },
+          "memory_without_scratch": {
+            "bytes_written": 0,
+            "id": "invalid-input",
+            "kind": "InvalidInput",
+            "message": "a merge's memory budget holds only with a scratch directory: set Merge::scratch too (invalid-input)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 0,
+              "yielded": 0
+            }
+          },
+          "threads": 4,
+          "write_to_memory_needed": {
+            "info": {
+              "bytes": 1400120,
+              "columns": 0,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 12000,
+              "schema": {
+                "base": 0,
+                "paths": 0
+              }
+            },
+            "len": 1400120,
+            "ok": true,
+            "sha256": "419dd80867d4d7748d173d81b0af7c39f95253ee96e0332843c8d9fbb493c848",
+            "term_walks": {
+              "consumed": 74246,
+              "yielded": 74308
+            }
+          },
+          "write_to_no_scratch": {
+            "info": {
+              "bytes": 1400120,
+              "columns": 0,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 12000,
+              "schema": {
+                "base": 0,
+                "paths": 0
+              }
+            },
+            "len": 1400120,
+            "ok": true,
+            "sha256": "419dd80867d4d7748d173d81b0af7c39f95253ee96e0332843c8d9fbb493c848",
+            "term_walks": {
+              "consumed": 37123,
+              "yielded": 37185
+            }
+          },
+          "write_to_scratch": {
+            "info": {
+              "bytes": 1400120,
+              "columns": 0,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 12000,
+              "schema": {
+                "base": 0,
+                "paths": 0
+              }
+            },
+            "len": 1400120,
+            "ok": true,
+            "sha256": "419dd80867d4d7748d173d81b0af7c39f95253ee96e0332843c8d9fbb493c848",
+            "term_walks": {
+              "consumed": 37123,
+              "yielded": 37185
+            }
+          }
+        }
+      ],
+      "what": "two one-field inputs (BuildOptions, no schema) of 6,000 rows each, merged with Merge::new"
+    },
+    {
+      "inputs": [
+        {
+          "ids": [
+            0,
+            3000
+          ],
+          "info": {
+            "bytes": 499376,
+            "columns": 0,
+            "fields": 1,
+            "format_version": 7,
+            "order_field": 0,
+            "positions": true,
+            "rows": 3000,
+            "schema": {
+              "base": 2002,
+              "paths": 0
+            }
+          },
+          "schema": {
+            "base": 2002,
+            "columns": 0,
+            "fields": 1,
+            "paths": 0
+          },
+          "seed": 3
+        },
+        {
+          "ids": [
+            3000,
+            6000
+          ],
+          "info": {
+            "bytes": 1163200,
+            "columns": 0,
+            "fields": 3,
+            "format_version": 7,
+            "order_field": 0,
+            "positions": true,
+            "rows": 3000,
+            "schema": {
+              "base": 2002,
+              "paths": 2
+            }
+          },
+          "schema": {
+            "base": 2002,
+            "columns": 0,
+            "fields": 3,
+            "paths": 2
+          },
+          "seed": 4
+        }
+      ],
+      "merge": {
+        "in_schema": {
+          "base": 2002,
+          "columns": 0,
+          "fields": 4,
+          "order_field": 0,
+          "paths": 3
+        }
+      },
+      "name": "promoted_keys",
+      "output_identical_across_paths_and_threads": true,
+      "runs": [
+        {
+          "budget_one_under": {
+            "bytes_written": 0,
+            "id": "merge-memory-budget",
+            "kind": "OutOfMemory",
+            "message": "this merge needs 12167203 bytes of memory, 12167202 given (merge-memory-budget)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 20906,
+              "yielded": 20906
+            }
+          },
+          "memory_needed": 12167203,
+          "memory_needed_term_walks": {
+            "consumed": 20906,
+            "yielded": 20906
+          },
+          "memory_without_scratch": {
+            "bytes_written": 0,
+            "id": "invalid-input",
+            "kind": "InvalidInput",
+            "message": "a merge's memory budget holds only with a scratch directory: set Merge::scratch too (invalid-input)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 0,
+              "yielded": 0
+            }
+          },
+          "threads": 1,
+          "write_to_memory_needed": {
+            "info": {
+              "bytes": 1352208,
+              "columns": 0,
+              "fields": 4,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 6000,
+              "schema": {
+                "base": 2002,
+                "paths": 3
+              }
+            },
+            "len": 1352208,
+            "ok": true,
+            "sha256": "45cc82a6b458924912649aef1b1c248a4f05e1916522e8c1a995369553cef6f4",
+            "term_walks": {
+              "consumed": 41812,
+              "yielded": 41823
+            }
+          },
+          "write_to_no_scratch": {
+            "info": {
+              "bytes": 1352208,
+              "columns": 0,
+              "fields": 4,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 6000,
+              "schema": {
+                "base": 2002,
+                "paths": 3
+              }
+            },
+            "len": 1352208,
+            "ok": true,
+            "sha256": "45cc82a6b458924912649aef1b1c248a4f05e1916522e8c1a995369553cef6f4",
+            "term_walks": {
+              "consumed": 20906,
+              "yielded": 20917
+            }
+          },
+          "write_to_scratch": {
+            "info": {
+              "bytes": 1352208,
+              "columns": 0,
+              "fields": 4,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 6000,
+              "schema": {
+                "base": 2002,
+                "paths": 3
+              }
+            },
+            "len": 1352208,
+            "ok": true,
+            "sha256": "45cc82a6b458924912649aef1b1c248a4f05e1916522e8c1a995369553cef6f4",
+            "term_walks": {
+              "consumed": 20906,
+              "yielded": 20917
+            }
+          }
+        },
+        {
+          "budget_one_under": {
+            "bytes_written": 0,
+            "id": "merge-memory-budget",
+            "kind": "OutOfMemory",
+            "message": "this merge needs 26686545 bytes of memory, 26686544 given (merge-memory-budget)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 20906,
+              "yielded": 20906
+            }
+          },
+          "memory_needed": 26686545,
+          "memory_needed_term_walks": {
+            "consumed": 20906,
+            "yielded": 20906
+          },
+          "memory_without_scratch": {
+            "bytes_written": 0,
+            "id": "invalid-input",
+            "kind": "InvalidInput",
+            "message": "a merge's memory budget holds only with a scratch directory: set Merge::scratch too (invalid-input)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 0,
+              "yielded": 0
+            }
+          },
+          "threads": 4,
+          "write_to_memory_needed": {
+            "info": {
+              "bytes": 1352208,
+              "columns": 0,
+              "fields": 4,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 6000,
+              "schema": {
+                "base": 2002,
+                "paths": 3
+              }
+            },
+            "len": 1352208,
+            "ok": true,
+            "sha256": "45cc82a6b458924912649aef1b1c248a4f05e1916522e8c1a995369553cef6f4",
+            "term_walks": {
+              "consumed": 41812,
+              "yielded": 41861
+            }
+          },
+          "write_to_no_scratch": {
+            "info": {
+              "bytes": 1352208,
+              "columns": 0,
+              "fields": 4,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 6000,
+              "schema": {
+                "base": 2002,
+                "paths": 3
+              }
+            },
+            "len": 1352208,
+            "ok": true,
+            "sha256": "45cc82a6b458924912649aef1b1c248a4f05e1916522e8c1a995369553cef6f4",
+            "term_walks": {
+              "consumed": 20906,
+              "yielded": 20955
+            }
+          },
+          "write_to_scratch": {
+            "info": {
+              "bytes": 1352208,
+              "columns": 0,
+              "fields": 4,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 6000,
+              "schema": {
+                "base": 2002,
+                "paths": 3
+              }
+            },
+            "len": 1352208,
+            "ok": true,
+            "sha256": "45cc82a6b458924912649aef1b1c248a4f05e1916522e8c1a995369553cef6f4",
+            "term_walks": {
+              "consumed": 20906,
+              "yielded": 20955
+            }
+          }
+        }
+      ],
+      "what": "a one-field input (schema 2002/0) and a three-field input (schema 2002/2) of 3,000 rows each, merged under a four-field schema (2002/3): keys promoted"
+    },
+    {
+      "inputs": [
+        {
+          "ids": [
+            0,
+            2000
+          ],
+          "info": {
+            "bytes": 373672,
+            "columns": 0,
+            "fields": 1,
+            "format_version": 7,
+            "order_field": 0,
+            "positions": true,
+            "rows": 2000,
+            "schema": {
+              "base": 2003,
+              "paths": 0
+            }
+          },
+          "schema": {
+            "base": 2003,
+            "columns": 0,
+            "fields": 1,
+            "paths": 0
+          },
+          "seed": 5
+        },
+        {
+          "ids": [
+            2000,
+            4000
+          ],
+          "info": {
+            "bytes": 378232,
+            "columns": 0,
+            "fields": 1,
+            "format_version": 7,
+            "order_field": 0,
+            "positions": true,
+            "rows": 2000,
+            "schema": {
+              "base": 2003,
+              "paths": 0
+            }
+          },
+          "schema": {
+            "base": 2003,
+            "columns": 0,
+            "fields": 1,
+            "paths": 0
+          },
+          "seed": 6
+        }
+      ],
+      "merge": {
+        "in_schema": {
+          "base": 2003,
+          "columns": 0,
+          "fields": 1001,
+          "order_field": 0,
+          "paths": 1000
+        }
+      },
+      "name": "extra_fields_1000",
+      "output_identical_across_paths_and_threads": true,
+      "runs": [
+        {
+          "budget_one_under": {
+            "bytes_written": 0,
+            "id": "merge-memory-budget",
+            "kind": "OutOfMemory",
+            "message": "this merge needs 9505590 bytes of memory, 9505589 given (merge-memory-budget)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 11168,
+              "yielded": 11168
+            }
+          },
+          "memory_needed": 9505590,
+          "memory_needed_term_walks": {
+            "consumed": 11168,
+            "yielded": 11168
+          },
+          "memory_without_scratch": {
+            "bytes_written": 0,
+            "id": "invalid-input",
+            "kind": "InvalidInput",
+            "message": "a merge's memory budget holds only with a scratch directory: set Merge::scratch too (invalid-input)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 0,
+              "yielded": 0
+            }
+          },
+          "threads": 1,
+          "write_to_memory_needed": {
+            "info": {
+              "bytes": 9413400,
+              "columns": 0,
+              "fields": 1001,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2003,
+                "paths": 1000
+              }
+            },
+            "len": 9413400,
+            "ok": true,
+            "sha256": "4adb98749ed84c69d512ed8210d20ad83f7a669d1f395dde99513b14c05fd1fd",
+            "term_walks": {
+              "consumed": 22336,
+              "yielded": 22350
+            }
+          },
+          "write_to_no_scratch": {
+            "info": {
+              "bytes": 9413400,
+              "columns": 0,
+              "fields": 1001,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2003,
+                "paths": 1000
+              }
+            },
+            "len": 9413400,
+            "ok": true,
+            "sha256": "4adb98749ed84c69d512ed8210d20ad83f7a669d1f395dde99513b14c05fd1fd",
+            "term_walks": {
+              "consumed": 11168,
+              "yielded": 11182
+            }
+          },
+          "write_to_scratch": {
+            "info": {
+              "bytes": 9413400,
+              "columns": 0,
+              "fields": 1001,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2003,
+                "paths": 1000
+              }
+            },
+            "len": 9413400,
+            "ok": true,
+            "sha256": "4adb98749ed84c69d512ed8210d20ad83f7a669d1f395dde99513b14c05fd1fd",
+            "term_walks": {
+              "consumed": 11168,
+              "yielded": 11182
+            }
+          }
+        },
+        {
+          "budget_one_under": {
+            "bytes_written": 0,
+            "id": "merge-memory-budget",
+            "kind": "OutOfMemory",
+            "message": "this merge needs 10129348 bytes of memory, 10129347 given (merge-memory-budget)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 11168,
+              "yielded": 11168
+            }
+          },
+          "memory_needed": 10129348,
+          "memory_needed_term_walks": {
+            "consumed": 11168,
+            "yielded": 11168
+          },
+          "memory_without_scratch": {
+            "bytes_written": 0,
+            "id": "invalid-input",
+            "kind": "InvalidInput",
+            "message": "a merge's memory budget holds only with a scratch directory: set Merge::scratch too (invalid-input)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 0,
+              "yielded": 0
+            }
+          },
+          "threads": 4,
+          "write_to_memory_needed": {
+            "info": {
+              "bytes": 9413400,
+              "columns": 0,
+              "fields": 1001,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2003,
+                "paths": 1000
+              }
+            },
+            "len": 9413400,
+            "ok": true,
+            "sha256": "4adb98749ed84c69d512ed8210d20ad83f7a669d1f395dde99513b14c05fd1fd",
+            "term_walks": {
+              "consumed": 22336,
+              "yielded": 22398
+            }
+          },
+          "write_to_no_scratch": {
+            "info": {
+              "bytes": 9413400,
+              "columns": 0,
+              "fields": 1001,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2003,
+                "paths": 1000
+              }
+            },
+            "len": 9413400,
+            "ok": true,
+            "sha256": "4adb98749ed84c69d512ed8210d20ad83f7a669d1f395dde99513b14c05fd1fd",
+            "term_walks": {
+              "consumed": 11168,
+              "yielded": 11230
+            }
+          },
+          "write_to_scratch": {
+            "info": {
+              "bytes": 9413400,
+              "columns": 0,
+              "fields": 1001,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2003,
+                "paths": 1000
+              }
+            },
+            "len": 9413400,
+            "ok": true,
+            "sha256": "4adb98749ed84c69d512ed8210d20ad83f7a669d1f395dde99513b14c05fd1fd",
+            "term_walks": {
+              "consumed": 11168,
+              "yielded": 11230
+            }
+          }
+        }
+      ],
+      "what": "two one-field inputs (schema 2003/0) of 2,000 rows each, merged under a schema of 1,001 fields (2003/1000): 1,000 extra fields"
+    },
+    {
+      "inputs": [
+        {
+          "ids": [
+            0,
+            2000
+          ],
+          "info": {
+            "bytes": 412304,
+            "columns": 2,
+            "fields": 1,
+            "format_version": 7,
+            "order_field": 0,
+            "positions": true,
+            "rows": 2000,
+            "schema": {
+              "base": 2004,
+              "paths": 0
+            }
+          },
+          "schema": {
+            "base": 2004,
+            "columns": 2,
+            "fields": 1,
+            "paths": 0
+          },
+          "seed": 7
+        },
+        {
+          "ids": [
+            2000,
+            4000
+          ],
+          "info": {
+            "bytes": 409328,
+            "columns": 2,
+            "fields": 1,
+            "format_version": 7,
+            "order_field": 0,
+            "positions": true,
+            "rows": 2000,
+            "schema": {
+              "base": 2004,
+              "paths": 0
+            }
+          },
+          "schema": {
+            "base": 2004,
+            "columns": 2,
+            "fields": 1,
+            "paths": 0
+          },
+          "seed": 8
+        }
+      ],
+      "merge": {
+        "in_schema": {
+          "base": 2004,
+          "columns": 2000,
+          "fields": 1,
+          "order_field": 0,
+          "paths": 1
+        }
+      },
+      "name": "columns_2000_extra",
+      "output_identical_across_paths_and_threads": true,
+      "runs": [
+        {
+          "budget_one_under": {
+            "bytes_written": 0,
+            "id": "merge-memory-budget",
+            "kind": "OutOfMemory",
+            "message": "this merge needs 10834756 bytes of memory, 10834755 given (merge-memory-budget)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 11137,
+              "yielded": 11137
+            }
+          },
+          "memory_needed": 10834756,
+          "memory_needed_term_walks": {
+            "consumed": 11137,
+            "yielded": 11137
+          },
+          "memory_without_scratch": {
+            "bytes_written": 0,
+            "id": "invalid-input",
+            "kind": "InvalidInput",
+            "message": "a merge's memory budget holds only with a scratch directory: set Merge::scratch too (invalid-input)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 0,
+              "yielded": 0
+            }
+          },
+          "threads": 1,
+          "write_to_memory_needed": {
+            "info": {
+              "bytes": 6558368,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2004,
+                "paths": 1
+              }
+            },
+            "len": 6558368,
+            "ok": true,
+            "sha256": "102e860d845ad3cc5b929a6d4117972247dd9c8798addcb1ba2120b768d67f5b",
+            "term_walks": {
+              "consumed": 22274,
+              "yielded": 22288
+            }
+          },
+          "write_to_no_scratch": {
+            "info": {
+              "bytes": 6558368,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2004,
+                "paths": 1
+              }
+            },
+            "len": 6558368,
+            "ok": true,
+            "sha256": "102e860d845ad3cc5b929a6d4117972247dd9c8798addcb1ba2120b768d67f5b",
+            "term_walks": {
+              "consumed": 11137,
+              "yielded": 11151
+            }
+          },
+          "write_to_scratch": {
+            "info": {
+              "bytes": 6558368,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2004,
+                "paths": 1
+              }
+            },
+            "len": 6558368,
+            "ok": true,
+            "sha256": "102e860d845ad3cc5b929a6d4117972247dd9c8798addcb1ba2120b768d67f5b",
+            "term_walks": {
+              "consumed": 11137,
+              "yielded": 11151
+            }
+          }
+        },
+        {
+          "budget_one_under": {
+            "bytes_written": 0,
+            "id": "merge-memory-budget",
+            "kind": "OutOfMemory",
+            "message": "this merge needs 11427666 bytes of memory, 11427665 given (merge-memory-budget)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 11137,
+              "yielded": 11137
+            }
+          },
+          "memory_needed": 11427666,
+          "memory_needed_term_walks": {
+            "consumed": 11137,
+            "yielded": 11137
+          },
+          "memory_without_scratch": {
+            "bytes_written": 0,
+            "id": "invalid-input",
+            "kind": "InvalidInput",
+            "message": "a merge's memory budget holds only with a scratch directory: set Merge::scratch too (invalid-input)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 0,
+              "yielded": 0
+            }
+          },
+          "threads": 4,
+          "write_to_memory_needed": {
+            "info": {
+              "bytes": 6558368,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2004,
+                "paths": 1
+              }
+            },
+            "len": 6558368,
+            "ok": true,
+            "sha256": "102e860d845ad3cc5b929a6d4117972247dd9c8798addcb1ba2120b768d67f5b",
+            "term_walks": {
+              "consumed": 22274,
+              "yielded": 22336
+            }
+          },
+          "write_to_no_scratch": {
+            "info": {
+              "bytes": 6558368,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2004,
+                "paths": 1
+              }
+            },
+            "len": 6558368,
+            "ok": true,
+            "sha256": "102e860d845ad3cc5b929a6d4117972247dd9c8798addcb1ba2120b768d67f5b",
+            "term_walks": {
+              "consumed": 11137,
+              "yielded": 11199
+            }
+          },
+          "write_to_scratch": {
+            "info": {
+              "bytes": 6558368,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 4000,
+              "schema": {
+                "base": 2004,
+                "paths": 1
+              }
+            },
+            "len": 6558368,
+            "ok": true,
+            "sha256": "102e860d845ad3cc5b929a6d4117972247dd9c8798addcb1ba2120b768d67f5b",
+            "term_walks": {
+              "consumed": 11137,
+              "yielded": 11199
+            }
+          }
+        }
+      ],
+      "what": "two inputs of one field and columns (int, keyword) (schema 2004/0), 2,000 rows each, merged under a schema of one field and 2,000 columns (2004/1): 1,998 extra keyword columns"
+    },
+    {
+      "inputs": [
+        {
+          "ids": [
+            0,
+            500
+          ],
+          "info": {
+            "bytes": 5873304,
+            "columns": 2000,
+            "fields": 1,
+            "format_version": 7,
+            "order_field": 0,
+            "positions": true,
+            "rows": 500,
+            "schema": {
+              "base": 2005,
+              "paths": 0
+            }
+          },
+          "schema": {
+            "base": 2005,
+            "columns": 2000,
+            "fields": 1,
+            "paths": 0
+          },
+          "seed": 9
+        },
+        {
+          "ids": [
+            500,
+            1000
+          ],
+          "info": {
+            "bytes": 5871616,
+            "columns": 2000,
+            "fields": 1,
+            "format_version": 7,
+            "order_field": 0,
+            "positions": true,
+            "rows": 500,
+            "schema": {
+              "base": 2005,
+              "paths": 0
+            }
+          },
+          "schema": {
+            "base": 2005,
+            "columns": 2000,
+            "fields": 1,
+            "paths": 0
+          },
+          "seed": 10
+        }
+      ],
+      "merge": {
+        "in_schema": {
+          "base": 2005,
+          "columns": 2000,
+          "fields": 1,
+          "order_field": 0,
+          "paths": 0
+        }
+      },
+      "name": "columns_2000_inputs",
+      "output_identical_across_paths_and_threads": true,
+      "runs": [
+        {
+          "budget_one_under": {
+            "bytes_written": 0,
+            "id": "merge-memory-budget",
+            "kind": "OutOfMemory",
+            "message": "this merge needs 10109784 bytes of memory, 10109783 given (merge-memory-budget)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 6534,
+              "yielded": 6534
+            }
+          },
+          "memory_needed": 10109784,
+          "memory_needed_term_walks": {
+            "consumed": 6534,
+            "yielded": 6534
+          },
+          "memory_without_scratch": {
+            "bytes_written": 0,
+            "id": "invalid-input",
+            "kind": "InvalidInput",
+            "message": "a merge's memory budget holds only with a scratch directory: set Merge::scratch too (invalid-input)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 0,
+              "yielded": 0
+            }
+          },
+          "threads": 1,
+          "write_to_memory_needed": {
+            "info": {
+              "bytes": 11201952,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 1000,
+              "schema": {
+                "base": 2005,
+                "paths": 0
+              }
+            },
+            "len": 11201952,
+            "ok": true,
+            "sha256": "5f4537fd9cc46be91de48c8375107e2e736b1cf15f73f91b48de16cc7051ffc1",
+            "term_walks": {
+              "consumed": 13068,
+              "yielded": 13082
+            }
+          },
+          "write_to_no_scratch": {
+            "info": {
+              "bytes": 11201952,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 1000,
+              "schema": {
+                "base": 2005,
+                "paths": 0
+              }
+            },
+            "len": 11201952,
+            "ok": true,
+            "sha256": "5f4537fd9cc46be91de48c8375107e2e736b1cf15f73f91b48de16cc7051ffc1",
+            "term_walks": {
+              "consumed": 6534,
+              "yielded": 6548
+            }
+          },
+          "write_to_scratch": {
+            "info": {
+              "bytes": 11201952,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 1000,
+              "schema": {
+                "base": 2005,
+                "paths": 0
+              }
+            },
+            "len": 11201952,
+            "ok": true,
+            "sha256": "5f4537fd9cc46be91de48c8375107e2e736b1cf15f73f91b48de16cc7051ffc1",
+            "term_walks": {
+              "consumed": 6534,
+              "yielded": 6548
+            }
+          }
+        },
+        {
+          "budget_one_under": {
+            "bytes_written": 0,
+            "id": "merge-memory-budget",
+            "kind": "OutOfMemory",
+            "message": "this merge needs 10274659 bytes of memory, 10274658 given (merge-memory-budget)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 6534,
+              "yielded": 6534
+            }
+          },
+          "memory_needed": 10274659,
+          "memory_needed_term_walks": {
+            "consumed": 6534,
+            "yielded": 6534
+          },
+          "memory_without_scratch": {
+            "bytes_written": 0,
+            "id": "invalid-input",
+            "kind": "InvalidInput",
+            "message": "a merge's memory budget holds only with a scratch directory: set Merge::scratch too (invalid-input)",
+            "ok": false,
+            "term_walks": {
+              "consumed": 0,
+              "yielded": 0
+            }
+          },
+          "threads": 4,
+          "write_to_memory_needed": {
+            "info": {
+              "bytes": 11201952,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 1000,
+              "schema": {
+                "base": 2005,
+                "paths": 0
+              }
+            },
+            "len": 11201952,
+            "ok": true,
+            "sha256": "5f4537fd9cc46be91de48c8375107e2e736b1cf15f73f91b48de16cc7051ffc1",
+            "term_walks": {
+              "consumed": 13068,
+              "yielded": 13130
+            }
+          },
+          "write_to_no_scratch": {
+            "info": {
+              "bytes": 11201952,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 1000,
+              "schema": {
+                "base": 2005,
+                "paths": 0
+              }
+            },
+            "len": 11201952,
+            "ok": true,
+            "sha256": "5f4537fd9cc46be91de48c8375107e2e736b1cf15f73f91b48de16cc7051ffc1",
+            "term_walks": {
+              "consumed": 6534,
+              "yielded": 6596
+            }
+          },
+          "write_to_scratch": {
+            "info": {
+              "bytes": 11201952,
+              "columns": 2000,
+              "fields": 1,
+              "format_version": 7,
+              "order_field": 0,
+              "positions": true,
+              "rows": 1000,
+              "schema": {
+                "base": 2005,
+                "paths": 0
+              }
+            },
+            "len": 11201952,
+            "ok": true,
+            "sha256": "5f4537fd9cc46be91de48c8375107e2e736b1cf15f73f91b48de16cc7051ffc1",
+            "term_walks": {
+              "consumed": 6534,
+              "yielded": 6596
+            }
+          }
+        }
+      ],
+      "what": "two inputs of one field and 2,000 columns (int and keyword alternating; row i holds column c iff (i + c) % 40 = 0) (schema 2005/0), 500 rows each, merged under that schema"
+    }
+  ],
+  "create_index": {
+    "fixture_notes": "each row holds 40 distinct words of a 5,000-word vocabulary; builds merge unbudgeted (build.rs merge_files, Merge::new, threads 1), so W0 has no admission walk here",
+    "fixture_sql": [
+      "CREATE TABLE w0_build (id int, body text);",
+      "INSERT INTO w0_build SELECT g, array_to_string(ARRAY(SELECT 'w' || ((g * 7919 + k * 104729) % 5000) FROM generate_series(1, 40) k ORDER BY k), ' ') FROM generate_series(1, 10000) g ORDER BY g;",
+      "SET max_parallel_maintenance_workers = 0;",
+      "CREATE INDEX w0_build_idx ON w0_build USING bitbm25 (body) WITH (tokenizer = 'whitespace');"
+    ],
+    "measured_by": "freeze_w0_walks.patch: Merge::write_to prints `bitbm25-w0-walks pid=.. consumed=.. yielded=.. ok=..` to the server log per merge; summed over the CREATE INDEX backend's lines",
+    "runs": [
+      {
+        "maintenance_work_mem": "1MB",
+        "merges": 1,
+        "note": "the builder cut files at 1MB; one merge of inputs holding 15,000 term entries (15,000 = 3 x 5,000: inferred three files, each holding the whole vocabulary) into one segment",
+        "result": {
+          "bytes": 1472528,
+          "rows": 10000,
+          "segments": 1
+        },
+        "term_walks": {
+          "consumed": 15000,
+          "yielded": 15021
+        }
+      },
+      {
+        "maintenance_work_mem": "64MB (default)",
+        "merges": 0,
+        "note": "one file, no merge",
+        "result": {
+          "bytes": 1472528,
+          "rows": 10000,
+          "segments": 1
+        },
+        "term_walks": {
+          "consumed": 0,
+          "yielded": 0
+        }
+      }
+    ],
+    "what": "term-dictionary entries visited by the merges of one CREATE INDEX of the 10,000-row fixture (serial build, W0 = 3896a05, PG 18.7 pgrx-wp test build with injection points, debug profile)"
+  },
+  "definitions": {
+    "budget_one_under": "write_to with Merge::memory(memory_needed() - 1) and Merge::scratch",
+    "inputs.seed": "splitmix64 seed of the input's rows (freeze_w0.rs: Rng, text)",
+    "memory_needed": "Merge::memory_needed() on the merge as set up (threads set, nothing else)",
+    "memory_without_scratch": "write_to with Merge::memory(memory_needed()) and no scratch",
+    "sha256": "SHA-256 of the bytes write_to wrote",
+    "term_walks.consumed": "term-dictionary entries the merge's walks advanced past after processing them: each input entry once per walk, in merge_needs (lib.rs:2811) and in merged's batches (lib.rs:2999). This is TERM_WALKS.",
+    "term_walks.yielded": "every entry a TermIter::next returned in those walks (initial heads included): consumed plus the entries a batch read past its end and the next batch reads again",
+    "write_to_memory_needed": "write_to with Merge::memory(memory_needed()) and Merge::scratch: W0's admission walk (merge_needs) runs first",
+    "write_to_no_scratch": "write_to without scratch or memory: W0's in-memory path (lib.rs:2763-2766), the one Merge::finish extracts",
+    "write_to_scratch": "write_to with Merge::scratch, without memory"
+  },
+  "generator": ".superpowers/sdd/2026-12-14-write-path/freeze_w0.rs, with freeze_w0_walks.patch applied at W0",
+  "w0": "3896a05"
+}

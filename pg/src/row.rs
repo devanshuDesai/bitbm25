@@ -5,10 +5,10 @@
 use std::borrow::Cow;
 use std::io;
 
-use bitbm25::{Builder, ColumnKind, Decimal, RangeFlags, RangeValue, TextValue, Value};
+use bitbm25::{BoundedBuf, Builder, ColumnKind, Decimal, RangeFlags, RangeValue, TextValue, Value};
 use pgrx::prelude::*;
 
-use crate::descriptor::{Descriptor, JsonKind, PathDesc};
+use crate::descriptor::{ColKind, Descriptor, JsonKind, PathDesc};
 
 /// One row, converted.
 #[derive(Clone, Debug, PartialEq)]
@@ -376,75 +376,290 @@ impl OwnedRow {
         self.with_texts(|t| b.add_row(id, t, &self.values))
     }
 
-    // ---- bytes (pending entry format 2's body) ----
+    // ---- bytes (a pending record's body, write-path spec §4.1) ----
 
-    /// Sparse: the non-NULL texts as (field, value), the non-NULL values as (column, value),
-    /// then the impure columns.
-    pub(crate) fn encode(&self, o: &mut Vec<u8>) {
+    /// The texts half: the non-NULL texts as (field, `many`, items).
+    fn put_texts(&self, o: &mut impl Put) -> io::Result<()> {
         let texts: Vec<_> = self.texts.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|t| (i, t))).collect();
-        varint(o, texts.len() as u64);
+        o.varint(texts.len() as u64)?;
         for (i, t) in texts {
-            varint(o, i as u64);
-            o.push(t.many as u8);
-            varint(o, t.items.len() as u64);
+            o.varint(i as u64)?;
+            o.put(&[t.many as u8])?;
+            o.varint(t.items.len() as u64)?;
             for s in &t.items {
-                bytes(o, s.as_bytes());
+                o.bytes(s.as_bytes())?;
             }
         }
-        let values: Vec<_> = self.values.iter().enumerate().filter(|(_, v)| **v != Value::Null).collect();
-        varint(o, values.len() as u64);
-        for (j, v) in values {
-            varint(o, j as u64);
-            value_out(o, v);
-        }
-        varint(o, self.impure.len() as u64);
-        for &c in &self.impure {
-            varint(o, c as u64);
-        }
+        Ok(())
     }
 
-    /// The row `encode` wrote, for a descriptor with `desc`'s fields and columns (an entry written
-    /// under fewer paths reads NULL past them).
-    pub(crate) fn decode(desc: &Descriptor, mut b: &[u8]) -> Option<OwnedRow> {
+    /// The values half: the non-NULL values as (column, value), then the impure columns.
+    fn put_values(&self, o: &mut impl Put) -> io::Result<()> {
+        let values: Vec<_> = self.values.iter().enumerate().filter(|(_, v)| **v != Value::Null).collect();
+        o.varint(values.len() as u64)?;
+        for (j, v) in values {
+            o.varint(j as u64)?;
+            value_put(o, v)?;
+        }
+        o.varint(self.impure.len() as u64)?;
+        for &c in &self.impure {
+            o.varint(c as u64)?;
+        }
+        Ok(())
+    }
+
+    /// The texts half into `out` (`row-too-large` past its limit).
+    pub(crate) fn encode_texts(&self, out: &mut BoundedBuf) -> io::Result<()> {
+        self.put_texts(out)
+    }
+
+    /// The values half into `out` (`row-too-large` past its limit).
+    pub(crate) fn encode_values(&self, out: &mut BoundedBuf) -> io::Result<()> {
+        self.put_values(out)
+    }
+
+    /// The values half's length, exactly.
+    pub(crate) fn values_len(&self) -> usize {
+        let mut n = Count(0);
+        self.put_values(&mut n).expect("counting never fails");
+        n.0
+    }
+
+    /// The raw body's length (both halves), exactly.
+    pub(crate) fn encoded_len(&self) -> usize {
+        let mut n = Count(0);
+        self.put_texts(&mut n).expect("counting never fails");
+        n.0 + self.values_len()
+    }
+
+    /// The raw body (both halves): W0's `encode`, for the tests that compare bodies with it.
+    #[cfg(any(test, feature = "pg_test"))]
+    pub(crate) fn encode(&self, o: &mut Vec<u8>) {
+        self.put_texts(o).expect("a Vec takes every byte");
+        self.put_values(o).expect("a Vec takes every byte");
+    }
+
+    /// The raw body `encode_texts` and `encode_values` wrote, read strictly (write-path I9) for a
+    /// record written under the descriptor's first `record_paths` paths: field numbers strictly
+    /// ascending and below `desc.field_count_for(record_paths)`, each field's `many` byte its own
+    /// multiplicity (`desc.text_multi`: one item when single, any count when an array), then the
+    /// values half through `decode_values`; every byte consumed. Fields and columns past the
+    /// record's prefix read NULL.
+    pub(crate) fn decode(desc: &Descriptor, record_paths: usize, mut b: &[u8]) -> Option<OwnedRow> {
         let r = &mut b;
-        let mut row = OwnedRow { texts: vec![None; desc.field_count()], values: vec![Value::Null; desc.column_count()], impure: Vec::new(), new_paths: Vec::new() };
+        let fields = desc.field_count_for(record_paths)?;
+        let mut texts = vec![None; desc.field_count()];
+        let mut last = None;
         for _ in 0..read_varint(r)? {
-            let i = read_varint(r)? as usize;
-            let many = take(r, 1)?[0] != 0;
+            let i = usize::try_from(read_varint(r)?).ok()?;
+            if i >= fields || last.is_some_and(|l| i <= l) {
+                return None;
+            }
+            last = Some(i);
+            let many = match take(r, 1)?[0] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
             let n = read_varint(r)?;
-            let mut items = Vec::new();
+            if many != desc.text_multi(i) || (!many && n != 1) || n > r.len() as u64 {
+                return None;
+            }
+            let mut items = Vec::with_capacity(n as usize);
             for _ in 0..n {
                 items.push(String::from_utf8(read_bytes(r)?.to_vec()).ok()?);
             }
-            *row.texts.get_mut(i)? = Some(TextOwned { many, items });
+            texts[i] = Some(TextOwned { many, items });
         }
-        for _ in 0..read_varint(r)? {
-            let j = read_varint(r)? as usize;
-            // (a jsonb path's column, past the base columns, holds no numeric, range or array)
-            *row.values.get_mut(j)? = value_in(r, 0, desc.base.columns.get(j).map(|c| &c.kind))?;
-        }
-        for _ in 0..read_varint(r)? {
-            row.impure.push(u16::try_from(read_varint(r)?).ok()?);
-        }
-        r.is_empty().then_some(row)
+        let (values, impure) = decode_values(desc, record_paths, r)?;
+        r.is_empty().then_some(OwnedRow { texts, values, impure, new_paths: Vec::new() })
     }
-
-
 }
 
-fn varint(o: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        o.push(v as u8 | 0x80);
-        v >>= 7;
+/// The values half, shared by both record kinds (write-path I9), for a record written under the
+/// descriptor's first `record_paths` paths: columns strictly ascending and below
+/// `columns().count_for(record_paths)`, each value valid for its column (`value_in_strict`); the
+/// impure references distinct, below that count and of columns that may be impure (a jsonb
+/// path's typed column). Columns past the record's prefix are NULL. The caller checks that
+/// nothing follows.
+pub(crate) fn decode_values(desc: &Descriptor, record_paths: usize, r: &mut &[u8]) -> Option<(Vec<Value<'static>>, Vec<u16>)> {
+    let cols = desc.columns();
+    let count = cols.count_for(record_paths)?;
+    let mut values = vec![Value::Null; desc.column_count()];
+    let mut last = None;
+    for _ in 0..read_varint(r)? {
+        let j = usize::try_from(read_varint(r)?).ok()?;
+        if j >= count || last.is_some_and(|l| j <= l) {
+            return None;
+        }
+        last = Some(j);
+        values[j] = value_in_strict(r, cols.kind(j)?)?;
     }
-    o.push(v as u8);
+    let n = read_varint(r)?;
+    if n > count as u64 {
+        return None;
+    }
+    let (mut impure, mut seen) = (Vec::with_capacity(n as usize), vec![false; count]);
+    for _ in 0..n {
+        let c = usize::try_from(read_varint(r)?).ok()?;
+        if c >= count || !cols.kind(c)?.impure_ok || std::mem::replace(&mut seen[c], true) {
+            return None;
+        }
+        impure.push(c as u16);
+    }
+    Some((values, impure))
 }
 
-fn read_varint(r: &mut &[u8]) -> Option<u64> {
+/// `value_in` for a column of shape `kind`, strictly: the tag must be one the column's kind
+/// takes; an array column holds NULL or a Multi whose elements are of its element kind or NULL
+/// (no Multi inside), a scalar column no Multi; a Bool byte is 0 or 1; a range has no flag bit
+/// above 4, and its bound is NULL exactly when the range is empty or that bound infinite.
+fn value_in_strict(r: &mut &[u8], kind: &ColKind) -> Option<Value<'static>> {
+    if !kind.multi {
+        return scalar_in_strict(r, &kind.element);
+    }
+    match take(r, 1)?[0] {
+        0 => Some(Value::Null),
+        13 => {
+            let n = read_varint(r)?;
+            if n > r.len() as u64 {
+                return None;
+            }
+            Some(Value::Multi(Cow::Owned((0..n).map(|_| scalar_in_strict(r, &kind.element)).collect::<Option<Vec<_>>>()?)))
+        }
+        _ => None,
+    }
+}
+
+/// One value of `kind` (or NULL), as `value_in_strict` takes it.
+fn scalar_in_strict(r: &mut &[u8], kind: &ColumnKind) -> Option<Value<'static>> {
+    use ColumnKind as K;
+    let tag = take(r, 1)?[0];
+    Some(match (tag, kind) {
+        (0, _) => Value::Null,
+        (1, K::Int) => Value::Int(i64::from_le_bytes(take(r, 8)?.try_into().ok()?)),
+        (2, K::Float) => Value::Float(f64::from_bits(u64::from_le_bytes(take(r, 8)?.try_into().ok()?))),
+        (3, K::Numeric { .. } | K::NumericAny) => {
+            let digits = i128::from_le_bytes(take(r, 16)?.try_into().ok()?);
+            let scale = i16::from_le_bytes(take(r, 2)?.try_into().ok()?);
+            Value::Numeric(Decimal::Finite { digits, scale })
+        }
+        (4, K::Numeric { .. } | K::NumericAny) => Value::Numeric(Decimal::NaN),
+        (5, K::Numeric { .. } | K::NumericAny) => Value::Numeric(Decimal::PosInf),
+        (6, K::Numeric { .. } | K::NumericAny) => Value::Numeric(Decimal::NegInf),
+        (7, K::Bool) => match take(r, 1)?[0] {
+            0 => Value::Bool(false),
+            1 => Value::Bool(true),
+            _ => return None,
+        },
+        (8, K::Uuid) => Value::Uuid(take(r, 16)?.try_into().ok()?),
+        (9, K::Date) => Value::Date(i32::from_le_bytes(take(r, 4)?.try_into().ok()?)),
+        (10, K::Timestamp | K::TimestampTz) => Value::Time(i64::from_le_bytes(take(r, 8)?.try_into().ok()?)),
+        (11, K::Keyword) => Value::Keyword(Cow::Owned(read_bytes(r)?.to_vec())),
+        (12, K::Range(inner)) => {
+            let f = take(r, 1)?[0];
+            if f >> 5 != 0 {
+                return None;
+            }
+            let flags = RangeFlags { empty: f & 1 != 0, lower_inc: f & 2 != 0, upper_inc: f & 4 != 0, lower_inf: f & 8 != 0, upper_inf: f & 16 != 0 };
+            let bound = |r: &mut &[u8], null: bool| {
+                let v = scalar_in_strict(r, inner)?;
+                ((v == Value::Null) == null && !matches!(v, Value::Range(_))).then_some(v)
+            };
+            let lower = bound(r, flags.empty || flags.lower_inf)?;
+            let upper = bound(r, flags.empty || flags.upper_inf)?;
+            Value::Range(Box::new(RangeValue { lower, upper, flags }))
+        }
+        (14, K::Numeric { .. } | K::NumericAny) => {
+            let scale = match kind {
+                K::Numeric { scale } => Some(*scale),
+                _ => None,
+            };
+            match Value::numeric_from_text(std::str::from_utf8(read_bytes(r)?).ok()?, scale)? {
+                v @ Value::WideNumeric(_) => v,
+                _ => return None, // (a narrow one is tag 3)
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Where a body's bytes go: a Vec, a `BoundedBuf` (refusing past its limit), or a count.
+trait Put {
+    fn put(&mut self, b: &[u8]) -> io::Result<()>;
+
+    fn varint(&mut self, mut v: u64) -> io::Result<()> {
+        let (mut b, mut n) = ([0u8; 10], 0);
+        while v >= 0x80 {
+            b[n] = v as u8 | 0x80;
+            v >>= 7;
+            n += 1;
+        }
+        b[n] = v as u8;
+        self.put(&b[..=n])
+    }
+
+    fn bytes(&mut self, b: &[u8]) -> io::Result<()> {
+        self.varint(b.len() as u64)?;
+        self.put(b)
+    }
+}
+
+impl Put for Vec<u8> {
+    fn put(&mut self, b: &[u8]) -> io::Result<()> {
+        self.extend_from_slice(b);
+        Ok(())
+    }
+}
+
+impl Put for BoundedBuf {
+    fn put(&mut self, b: &[u8]) -> io::Result<()> {
+        self.extend(b)
+    }
+}
+
+/// Counts the bytes put.
+struct Count(usize);
+
+impl Put for Count {
+    fn put(&mut self, b: &[u8]) -> io::Result<()> {
+        self.0 += b.len();
+        Ok(())
+    }
+}
+
+/// The bytes of `v`'s varint.
+pub(crate) fn varint_len(v: u64) -> usize {
+    let mut n = Count(0);
+    n.varint(v).expect("counting never fails");
+    n.0
+}
+
+/// Writes `v` as a LEB128 varint over all of `o`, which is `varint_len(v)` bytes long.
+pub(crate) fn put_varint_into(o: &mut [u8], v: u64) {
+    /// The bytes put, from the start of a slice.
+    struct Fill<'a>(&'a mut [u8], usize);
+    impl Put for Fill<'_> {
+        fn put(&mut self, b: &[u8]) -> io::Result<()> {
+            self.0[self.1..self.1 + b.len()].copy_from_slice(b);
+            self.1 += b.len();
+            Ok(())
+        }
+    }
+    let mut at = Fill(o, 0);
+    at.varint(v).expect("a slice of the varint's length takes it");
+    assert_eq!(at.1, at.0.len(), "a varint of {} bytes into {}", at.1, at.0.len());
+}
+
+/// A LEB128 varint: at most 10 bytes, the tenth 0 or 1 (no bit past 64 dropped).
+pub(crate) fn read_varint(r: &mut &[u8]) -> Option<u64> {
     let mut v = 0u64;
-    for shift in (0..64).step_by(7) {
+    for i in 0..10 {
         let b = take(r, 1)?[0];
-        v |= ((b & 0x7f) as u64) << shift;
+        if i == 9 && b > 1 {
+            return None;
+        }
+        v |= ((b & 0x7f) as u64) << (7 * i);
         if b < 0x80 {
             return Some(v);
         }
@@ -458,10 +673,6 @@ fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     Some(h)
 }
 
-fn bytes(o: &mut Vec<u8>, b: &[u8]) {
-    varint(o, b.len() as u64);
-    o.extend_from_slice(b);
-}
 
 fn read_bytes<'a>(r: &mut &'a [u8]) -> Option<&'a [u8]> {
     let n = read_varint(r)? as usize;
@@ -469,61 +680,65 @@ fn read_bytes<'a>(r: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 pub(crate) fn value_out(o: &mut Vec<u8>, v: &Value) {
+    value_put(o, v).expect("a Vec takes every byte")
+}
+
+fn value_put(o: &mut impl Put, v: &Value) -> io::Result<()> {
     match v {
-        Value::Null => o.push(0),
+        Value::Null => o.put(&[0]),
         Value::Int(i) => {
-            o.push(1);
-            o.extend_from_slice(&i.to_le_bytes())
+            o.put(&[1])?;
+            o.put(&i.to_le_bytes())
         }
         Value::Float(f) => {
-            o.push(2);
-            o.extend_from_slice(&f.to_bits().to_le_bytes())
+            o.put(&[2])?;
+            o.put(&f.to_bits().to_le_bytes())
         }
         Value::Numeric(d) => match d {
             Decimal::Finite { digits, scale } => {
-                o.push(3);
-                o.extend_from_slice(&digits.to_le_bytes());
-                o.extend_from_slice(&scale.to_le_bytes())
+                o.put(&[3])?;
+                o.put(&digits.to_le_bytes())?;
+                o.put(&scale.to_le_bytes())
             }
-            Decimal::NaN => o.push(4),
-            Decimal::PosInf => o.push(5),
-            Decimal::NegInf => o.push(6),
+            Decimal::NaN => o.put(&[4]),
+            Decimal::PosInf => o.put(&[5]),
+            Decimal::NegInf => o.put(&[6]),
         },
-        Value::Bool(b) => o.extend_from_slice(&[7, *b as u8]),
+        Value::Bool(b) => o.put(&[7, *b as u8]),
         Value::Uuid(u) => {
-            o.push(8);
-            o.extend_from_slice(u)
+            o.put(&[8])?;
+            o.put(u)
         }
         Value::Date(d) => {
-            o.push(9);
-            o.extend_from_slice(&d.to_le_bytes())
+            o.put(&[9])?;
+            o.put(&d.to_le_bytes())
         }
         Value::Time(t) => {
-            o.push(10);
-            o.extend_from_slice(&t.to_le_bytes())
+            o.put(&[10])?;
+            o.put(&t.to_le_bytes())
         }
         Value::Keyword(k) => {
-            o.push(11);
-            bytes(o, k)
+            o.put(&[11])?;
+            o.bytes(k)
         }
         Value::Range(r) => {
             let f = r.flags;
-            o.push(12);
-            o.push(f.empty as u8 | (f.lower_inc as u8) << 1 | (f.upper_inc as u8) << 2 | (f.lower_inf as u8) << 3 | (f.upper_inf as u8) << 4);
-            value_out(o, &r.lower);
-            value_out(o, &r.upper)
+            o.put(&[12, f.empty as u8 | (f.lower_inc as u8) << 1 | (f.upper_inc as u8) << 2 | (f.lower_inf as u8) << 3 | (f.upper_inf as u8) << 4])?;
+            value_put(o, &r.lower)?;
+            value_put(o, &r.upper)
         }
         Value::Multi(vs) => {
-            o.push(13);
-            varint(o, vs.len() as u64);
+            o.put(&[13])?;
+            o.varint(vs.len() as u64)?;
             for v in vs.iter() {
-                value_out(o, v);
+                value_put(o, v)?;
             }
+            Ok(())
         }
         // its text at its display scale (decoded at its column's: `value_in`)
         Value::WideNumeric(_) => {
-            o.push(14);
-            bytes(o, v.numeric_text().unwrap_or_else(|| row_error(format!("a wide numeric outside Postgres's bounds: {v:.80?}"))).as_bytes())
+            o.put(&[14])?;
+            o.bytes(v.numeric_text().unwrap_or_else(|| row_error(format!("a wide numeric outside Postgres's bounds: {v:.80?}"))).as_bytes())
         }
         _ => row_error("a value kind the encoding doesn't know".into()),
     }

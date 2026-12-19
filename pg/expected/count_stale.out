@@ -1,9 +1,9 @@
 Parsed test spec with 3 sessions
 
 starting permutation: s2_delete_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
-test_count_passes|test_heap_fetches
------------------+-----------------
-                0|                0
+test_count_passes|test_heap_fetches|measure_count_corrections
+-----------------+-----------------+-------------------------
+                0|                0|                        0
 (1 row)
 
 step s2_delete_k: DELETE FROM k WHERE id % 4 = 0;
@@ -21,10 +21,10 @@ count
  1500
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
-full_counts|heap_fetches
------------+------------
-          1|           0
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+full_counts|heap_fetches|corrections
+-----------+------------+-----------
+          1|           0|          1
 (1 row)
 
 step s2_segments: SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded;
@@ -40,9 +40,9 @@ injection_points_detach
 
 
 starting permutation: s2_delete_j s1_count_j s2_vacuum_j s3_wake s1_work s2_segments
-test_count_passes|test_heap_fetches
------------------+-----------------
-                0|                0
+test_count_passes|test_heap_fetches|measure_count_corrections
+-----------------+-----------------+-------------------------
+                0|                0|                        0
 (1 row)
 
 step s2_delete_j: DELETE FROM j WHERE id % 4 = 0;
@@ -60,10 +60,10 @@ count
  1500
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
-full_counts|heap_fetches
------------+------------
-          2|           0
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+full_counts|heap_fetches|corrections
+-----------+------------+-----------
+          2|           0|          0
 (1 row)
 
 step s2_segments: SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded;
@@ -79,9 +79,9 @@ injection_points_detach
 
 
 starting permutation: s2_churn_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
-test_count_passes|test_heap_fetches
------------------+-----------------
-                0|                0
+test_count_passes|test_heap_fetches|measure_count_corrections
+-----------------+-----------------+-------------------------
+                0|                0|                        0
 (1 row)
 
 step s2_churn_k: INSERT INTO k SELECT g, 'apple ' || g FROM generate_series(3001, 3100) g; DELETE FROM k WHERE id > 3000;
@@ -99,10 +99,10 @@ count
  2000
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
-full_counts|heap_fetches
------------+------------
-          2|           0
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+full_counts|heap_fetches|corrections
+-----------+------------+-----------
+          2|           0|          0
 (1 row)
 
 step s2_segments: SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded;
@@ -118,9 +118,9 @@ injection_points_detach
 
 
 starting permutation: s2_delete_ka s1_sum_ka s2_vacuum_ka s3_wake s1_work s1_truth_ka
-test_count_passes|test_heap_fetches
------------------+-----------------
-                0|                0
+test_count_passes|test_heap_fetches|measure_count_corrections
+-----------------+-----------------+-------------------------
+                0|                0|                        0
 (1 row)
 
 step s2_delete_ka: DELETE FROM ka WHERE id % 4 = 0;
@@ -138,10 +138,10 @@ step s1_sum_ka: <... completed>
 1500000| 1500
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
-full_counts|heap_fetches
------------+------------
-          1|           0
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+full_counts|heap_fetches|corrections
+-----------+------------+-----------
+          1|           0|          1
 (1 row)
 
 step s1_truth_ka: SELECT sum(v), count(*), min(v), max(v) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) s;
@@ -157,9 +157,9 @@ injection_points_detach
 
 
 starting permutation: s2_delete_ka s1_min_ka s2_vacuum_ka s3_wake s1_work s1_truth_ka
-test_count_passes|test_heap_fetches
------------------+-----------------
-                0|                0
+test_count_passes|test_heap_fetches|measure_count_corrections
+-----------------+-----------------+-------------------------
+                0|                0|                        0
 (1 row)
 
 step s2_delete_ka: DELETE FROM ka WHERE id % 4 = 0;
@@ -177,10 +177,10 @@ min| max|count
   1|1999| 1500
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
-full_counts|heap_fetches
------------+------------
-          2|           0
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+full_counts|heap_fetches|corrections
+-----------+------------+-----------
+          2|           0|          0
 (1 row)
 
 step s1_truth_ka: SELECT sum(v), count(*), min(v), max(v) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) s;
@@ -196,9 +196,9 @@ injection_points_detach
 
 
 starting permutation: s2_churn_ka s1_sum_ka s2_vacuum_ka s3_wake s1_work s1_truth_ka
-test_count_passes|test_heap_fetches
------------------+-----------------
-                0|                0
+test_count_passes|test_heap_fetches|measure_count_corrections
+-----------------+-----------------+-------------------------
+                0|                0|                        0
 (1 row)
 
 step s2_churn_ka: INSERT INTO ka SELECT g, 'apple ' || g, g FROM generate_series(3001, 3100) g; DELETE FROM ka WHERE id > 3000;
@@ -216,10 +216,10 @@ step s1_sum_ka: <... completed>
 2001000| 2000
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
-full_counts|heap_fetches
------------+------------
-          2|           0
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+full_counts|heap_fetches|corrections
+-----------+------------+-----------
+          2|           0|          0
 (1 row)
 
 step s1_truth_ka: SELECT sum(v), count(*), min(v), max(v) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) s;

@@ -394,11 +394,30 @@ pub(crate) fn resolve(p: &Picked, at: &Clause) -> Result<Analyzer, OptionError> 
 /// refused (ruling R21), its HINT naming `target_segment_count`, which sets a build's segments too.
 const REFUSED: [&str; 1] = ["initial_segment_count"];
 
+/// `max_mutable_segment_size`'s default: the pending bytes that trigger a flush.
+pub(crate) const FLUSH_BYTES_DEFAULT: i32 = 4 << 20;
+/// `pending_analyzed`'s default: inserts append raw records, except a row whose length doesn't
+/// bound its positions (pg/README.md, "How it stores and maintains the index").
+pub(crate) const PENDING_ANALYZED_DEFAULT: bool = false;
+/// `merge_on_insert`'s default: inserters leave merging to VACUUM.
+pub(crate) const MERGE_ON_INSERT_DEFAULT: bool = false;
+
 /// The index's `max_mutable_segment_size` alone (every insert asks; the rest needn't be decoded).
 pub(crate) fn flush_bytes(index: &PgRelation) -> u64 {
-    // SAFETY: as in `from_relation`.
-    let raw = unsafe { (*index.as_ptr()).rd_options }.cast::<Raw>();
-    if raw.is_null() { 4 << 20 } else { unsafe { (*raw).max_mutable_segment_size as u64 } }
+    // SAFETY: as in `index_raw`.
+    index_raw(index).map_or(FLUSH_BYTES_DEFAULT, |r| unsafe { (*r).max_mutable_segment_size }) as u64
+}
+
+/// Whether inserts append pre-analyzed records (`pending_analyzed`, write-path spec §4.1).
+pub(crate) fn pending_analyzed(index: &PgRelation) -> bool {
+    // SAFETY: as in `index_raw`.
+    index_raw(index).map_or(PENDING_ANALYZED_DEFAULT, |r| unsafe { (*r).pending_analyzed })
+}
+
+/// Whether a statement that flushed merges once at its end (`merge_on_insert`, write-path §4.3).
+pub(crate) fn merge_on_insert(index: &PgRelation) -> bool {
+    // SAFETY: as in `index_raw`.
+    index_raw(index).map_or(MERGE_ON_INSERT_DEFAULT, |r| unsafe { (*r).merge_on_insert })
 }
 
 /// The options as `build_reloptions` lays them out: numbers in place, strings as offsets from the
@@ -415,6 +434,8 @@ struct Raw {
     order_field: i32,
     positions: bool,
     retired: bool,
+    pending_analyzed: bool,
+    merge_on_insert: bool,
     score_stop_words: i32,
     refused: [i32; 1],
     target_segment_count: i32,
@@ -438,7 +459,7 @@ pub(crate) fn register() {
         pg_sys::add_real_reloption(kind, c"k1".as_ptr(), c"BM25 k1".as_ptr(), 1.2, 0.0, 1000.0, LOCK);
         pg_sys::add_real_reloption(kind, c"b".as_ptr(), c"BM25 b".as_ptr(), 0.75, 0.0, 1.0, LOCK);
         pg_sys::add_real_reloption(kind, c"dead_percent_threshold".as_ptr(), c"rewrite a segment once this share of it is deleted".as_ptr(), 0.2, 0.0, 1.0, LOCK);
-        pg_sys::add_int_reloption(kind, c"max_mutable_segment_size".as_ptr(), c"pending-list size that triggers a flush, in bytes".as_ptr(), 4194304, 131072, i32::MAX, LOCK);
+        pg_sys::add_int_reloption(kind, c"max_mutable_segment_size".as_ptr(), c"pending-list size that triggers a flush, in bytes".as_ptr(), FLUSH_BYTES_DEFAULT, 131072, i32::MAX, LOCK);
         let string = |name: &CStr, desc: &CStr, default: Option<&CStr>, check: pg_sys::validate_string_relopt| {
             pg_sys::add_string_reloption(kind, name.as_ptr(), desc.as_ptr(), default.map_or(std::ptr::null(), CStr::as_ptr), check, LOCK)
         };
@@ -453,6 +474,11 @@ pub(crate) fn register() {
         pg_sys::add_bool_reloption(kind, c"positions".as_ptr(), c"store term positions (phrases need them)".as_ptr(), false, LOCK);
         // Takes the index out of planning with no rebuild (spec "Index choice"); reads may go on.
         pg_sys::add_bool_reloption(kind, c"retired".as_ptr(), c"leave this index out of planning".as_ptr(), false, pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE);
+        // How inserts write the pending list (write-path spec §4.1): records of either kind read
+        // alike, so it changes with no rebuild.
+        pg_sys::add_bool_reloption(kind, c"pending_analyzed".as_ptr(), c"inserts append analyzed pending records".as_ptr(), PENDING_ANALYZED_DEFAULT, pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE);
+        // Read by each statement's cleanup, never stored in the index: no rebuild.
+        pg_sys::add_bool_reloption(kind, c"merge_on_insert".as_ptr(), c"a statement that flushed merges once at its end".as_ptr(), MERGE_ON_INSERT_DEFAULT, pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE);
         // Read by `score`'s options at each scan, never stored in the index: no rebuild either.
         pg_sys::add_string_reloption(kind, c"score_stop_words".as_ptr(), c"terms score(dense_ratio => ...) leaves out, comma-separated".as_ptr(), std::ptr::null(), None, pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE);
         // Read by builds and merges only, never stored in the index: no rebuild (spec §9). Their
@@ -691,6 +717,8 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
         elt(c"order_field", RELOPT_TYPE_STRING, offset_of!(Raw, order_field)),
         elt(c"positions", RELOPT_TYPE_BOOL, offset_of!(Raw, positions)),
         elt(c"retired", RELOPT_TYPE_BOOL, offset_of!(Raw, retired)),
+        elt(c"pending_analyzed", RELOPT_TYPE_BOOL, offset_of!(Raw, pending_analyzed)),
+        elt(c"merge_on_insert", RELOPT_TYPE_BOOL, offset_of!(Raw, merge_on_insert)),
         elt(c"score_stop_words", RELOPT_TYPE_STRING, offset_of!(Raw, score_stop_words)),
     ];
     for (i, name) in [c"initial_segment_count"].into_iter().enumerate() {

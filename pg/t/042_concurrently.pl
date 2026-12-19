@@ -24,7 +24,10 @@ $q->(q{
 
 # Two writers, each on its own rows (ids of its parity, and the ids it inserts): every round inserts
 # 10 rows, changes the text of 5 (not HOT: the text is indexed), bumps n on 5 (HOT) and deletes 5.
-# They run for 20 s and until the builds are done.
+# They run for 20 s and until the builds are done. Deletes reach only ids up to 20001, and the text
+# changes start above it, so the rows above 20001 and the first round's changed rows outlive any
+# number of rounds: every one of the 50 queries below matches rows however fast the writers run
+# (with deletes over every id, a writer past about 2975 rounds left c74 matching nothing).
 my @writers;
 for my $i (0 .. 1)
 {
@@ -35,9 +38,9 @@ DECLARE t0 timestamptz := clock_timestamp(); r int := 0;
 BEGIN
 	WHILE clock_timestamp() < t0 + interval '20 s' OR NOT EXISTS (SELECT FROM writers_stop) LOOP
 		INSERT INTO d (id, body) SELECT 1000000 * ($i + 1) + r * 10 + g, 'a' || (g % 5) || ' fresh s$i r' || r FROM generate_series(1, 10) g;
-		UPDATE d SET body = body || ' upd$i' WHERE id IN (SELECT 2 * ((r * 5 + g) * 7 % 14900) + $i + 2 FROM generate_series(1, 5) g);
+		UPDATE d SET body = body || ' upd$i' WHERE id IN (SELECT 2 * (((r * 5 + g) * 7 + 10000) % 14900) + $i + 2 FROM generate_series(1, 5) g);
 		UPDATE d SET n = n + 1 WHERE id IN (SELECT 2 * ((r * 5 + g) * 11 % 14900) + $i + 2 FROM generate_series(1, 5) g);
-		DELETE FROM d WHERE id IN (SELECT 2 * ((r * 5 + g) * 13 % 14900) + $i + 2 FROM generate_series(1, 5) g);
+		DELETE FROM d WHERE id IN (SELECT 2 * ((r * 5 + g) * 13 % 10000) + $i + 2 FROM generate_series(1, 5) g);
 		COMMIT;
 		r := r + 1;
 		PERFORM pg_sleep(0.005);

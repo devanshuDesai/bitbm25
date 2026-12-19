@@ -1,25 +1,34 @@
 //! VACUUM (spec "VACUUM"): `ambulkdelete` excludes the rows the heap is about to remove, through
 //! the engine's `Exclusion`, under the structure lock; `amvacuumcleanup` flushes, merges what the
-//! engine's `merge_plan` says, and recycles pages. Both open the index's view as a VACUUM
-//! (`open_view_for_vacuum`): a cache file missing they build themselves, so no query ever waits for
-//! an autovacuum worker's build, which would cancel the worker (review round 2, I1).
+//! engine's `merge_plan` says, and recycles pages. Both read the index as a VACUUM
+//! (`open_for_maintenance`) and use only verified mappings (R31, `vacuum_part`): a cache file
+//! missing they build themselves, so no query ever waits for an autovacuum worker's build, which
+//! would cancel the worker (review round 2, I1).
 
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
+use crate::cache::Scope;
 use crate::ids::unpack;
 use crate::inject::injection_point;
 use crate::page::chain::{write_exact, ChainWriter, WriteMode};
-use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, SegmentEntry};
+use crate::merge::{candidates, trim, Groups, MergeGuard, Who};
+use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, ExclusionUpdate, MergeInput, SegmentEntry};
 use crate::page::meta::{new_chain_id, read_meta};
 use crate::page::stamp::Kind;
 
 /// `ambulkdelete`: asks `callback` about every row the index holds that isn't excluded yet, and
-/// excludes those it says are dead. It holds the structure lock throughout:
-/// 1. flushes the pending list, so every row is in a segment;
-/// 2. has the engine extend each segment's exclusion (rows already excluded stay so, which makes
+/// excludes those it says are dead. Under the merge lock:
+/// 1. verifies what the exclusion reads of each segment's mapping, its header and ids (R31,
+///    `Scope::Exclude`), before the structure lock: with the merge lock held no entry or exclusion
+///    changes (a flush only adds segments), so the structure lock's hold pays only for the
+///    segments its own flush adds (F6);
+/// 2. under the structure lock, flushes the pending list, so every row is in a segment, and
+///    verifies what the flush added (an entry whose exclusion changed meanwhile, which only a
+///    bypassed merge lock allows, is verified again);
+/// 3. has the engine extend each segment's exclusion (rows already excluded stay so, which makes
 ///    the several rounds of one VACUUM idempotent);
-/// 3. writes the exclusions that grew as new chains and publishes them in one swap.
+/// 4. writes the exclusions that grew as new chains and publishes them in one swap.
 ///
 /// A callback that never says dead (the validation pass of CREATE INDEX CONCURRENTLY, which
 /// collects every TID) publishes nothing.
@@ -29,17 +38,49 @@ pub(crate) unsafe fn bulk_delete(
     callback: pg_sys::IndexBulkDeleteCallback,
     state: *mut std::ffi::c_void,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
+    // SAFETY: Postgres's arguments, passed on; the index is open and locked for VACUUM.
+    unsafe {
+        #[cfg(feature = "measure")]
+        let traced = PgRelation::from_pg((*info).index);
+        #[cfg(feature = "measure")]
+        crate::maintenance::begin(&traced, crate::maintenance::Callback::BulkDelete);
+        let out = excluded(info, stats, callback, state);
+        #[cfg(feature = "measure")]
+        crate::maintenance::finish(&traced, crate::maintenance::Callback::BulkDelete, out);
+        out
+    }
+}
+
+/// `bulk_delete`'s work.
+unsafe fn excluded(
+    info: *mut pg_sys::IndexVacuumInfo,
+    stats: *mut pg_sys::IndexBulkDeleteResult,
+    callback: pg_sys::IndexBulkDeleteCallback,
+    state: *mut std::ffi::c_void,
+) -> *mut pg_sys::IndexBulkDeleteResult {
+    #[cfg(feature = "measure")]
+    let _who = crate::measure::Claimant::Vacuum.enter();
     // SAFETY: Postgres's arguments: the index open and locked for VACUUM, and its callback.
     unsafe {
         let index = PgRelation::from_pg((*info).index);
         let callback = callback.expect("ambulkdelete has a callback");
+        // the merge lock first, waited for (R6): no merge replaces a segment under this delete
+        let _merging = take_merge_lock(&index);
+        // exclusions are built only over mappings proved to hold the bytes an exclusion reads of
+        // their segments (R31), verified before the structure lock: under the merge lock they
+        // stay the index's
+        let before = crate::view::open_for_maintenance(&index);
+        let mut verified: std::collections::HashMap<MergeInput, bitbm25::Part> = before.entries.iter().map(|e| (MergeInput::of(e), crate::view::vacuum_part(&index, before.incarnation, e, Scope::Exclude))).collect();
+        drop(before);
         let guard = structure_lock(&index, true).expect("waited for");
         let dirs = crate::pending::flush_all(&index, &guard);
         injection_point(c"bitbm25-bulkdelete-after-flush");
 
-        let view = crate::view::open_view_for_vacuum(&index);
+        let view = crate::view::open_for_maintenance(&index);
+        let parts: Vec<bitbm25::Part> = view.entries.iter().map(|e| verified.remove(&MergeInput::of(e)).unwrap_or_else(|| crate::view::vacuum_part(&index, view.incarnation, e, Scope::Exclude))).collect();
+        drop(verified);
         let (mut grown, mut claims, mut live, mut removed) = (Vec::new(), Vec::new(), 0u64, 0u64);
-        for (entry, part) in view.entries.iter().zip(&view.parts) {
+        for (entry, part) in view.entries.iter().zip(&parts) {
             let mut asked = 0u32;
             let dead = |id: u64| {
                 asked += 1;
@@ -55,15 +96,27 @@ pub(crate) unsafe fn bulk_delete(
                 let mut bytes = Vec::new();
                 ex.write_to(&mut bytes).expect("writing to memory");
                 let (chain, crc, claim) = write_exact(&index, Kind::Exclusion, &bytes, || ());
-                grown.push((entry.chain.chain_id, chain, ex.excluded(), crc));
+                grown.push(ExclusionUpdate { segment: entry.chain.chain_id, replaces: entry.exclusion.map(|c| c.chain_id), chain, excluded: ex.excluded(), crc });
                 claims.push(claim);
                 removed += ex.excluded() - entry.excluded;
             }
             live += entry.rows - ex.excluded();
         }
         injection_point(c"bitbm25-bulkdelete-before-swap");
-        if !grown.is_empty() {
-            swap(&index, Delta::ReplaceExclusions { exclusions: grown, claims });
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        let guard = if crate::mutations::TEST_UNLOCK_BEFORE_EXCLUSION_SWAP.get() {
+            crate::mutations::mark("bitbm25-mutation:test_unlock_before_exclusion_swap");
+            drop(guard);
+            injection_point(c"bitbm25-bulkdelete-unlocked");
+            structure_lock(&index, true).expect("waited for")
+        } else {
+            guard
+        };
+        if !grown.is_empty() && swap(&index, Delta::ReplaceExclusions { exclusions: grown, claims }).refused {
+            drop(guard);
+            crate::diag::Diag::new("exclusions-refused", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25 index {}: the exclusions of this bulk delete were refused: a segment or its exclusion changed while they were written", index.name()))
+                .hint("Run VACUUM again; nothing was published.")
+                .raise();
         }
         drop(guard);
         dirs.sync();
@@ -81,17 +134,36 @@ pub(crate) unsafe fn bulk_delete(
 /// alone). It flushes the pending list, merges, then moves retired chains past their horizon to
 /// the free list (deleting their segments' cache files) and frees what dead writers had claimed.
 pub(crate) unsafe fn cleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
-    // SAFETY: Postgres's arguments: the index open and locked for VACUUM.
+    // SAFETY: Postgres's arguments, passed on; the index is open and locked for VACUUM.
     unsafe {
+        // ANALYZE alone does no maintenance, so it is no operation
         if (*info).analyze_only {
             return stats;
         }
+        #[cfg(feature = "measure")]
+        let traced = PgRelation::from_pg((*info).index);
+        #[cfg(feature = "measure")]
+        crate::maintenance::begin(&traced, crate::maintenance::Callback::Cleanup);
+        let out = cleaned(info, stats);
+        #[cfg(feature = "measure")]
+        crate::maintenance::finish(&traced, crate::maintenance::Callback::Cleanup, out);
+        out
+    }
+}
+
+/// `cleanup`'s work.
+unsafe fn cleaned(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
+    #[cfg(feature = "measure")]
+    let _who = crate::measure::Claimant::Vacuum.enter();
+    // SAFETY: Postgres's arguments: the index open and locked for VACUUM.
+    unsafe {
         let index = PgRelation::from_pg((*info).index);
         let dirs = {
             let guard = structure_lock(&index, true).expect("waited for");
             crate::pending::flush_all(&index, &guard)
         };
         dirs.sync();
+        injection_point(c"bitbm25-cleanup-before-merge");
         merge_all(&index);
         let meta = {
             let _guard = structure_lock(&index, true).expect("waited for");
@@ -112,6 +184,23 @@ pub(crate) unsafe fn cleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_
         (*stats).pages_free = m.free.len() as u32;
         stats
     }
+}
+
+/// The merge lock, waited for (R6), unless a test build's `bitbm25.test_skip_merge_lock` bypasses it.
+fn take_merge_lock(index: &PgRelation) -> Option<MergeGuard<'_>> {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if crate::mutations::TEST_SKIP_MERGE_LOCK.get() {
+        crate::mutations::mark("bitbm25-mutation:test_skip_merge_lock");
+        return None;
+    }
+    // R30's negative control: a package that keeps this branch and its marker, exporting nothing
+    // (t/054 must fail on it, naming the marker)
+    #[cfg(all(feature = "negative_control", not(any(test, feature = "pg_test", feature = "injection_points"))))]
+    if std::hint::black_box(false) {
+        std::hint::black_box("bitbm25-mutation:test_skip_merge_lock");
+        return None;
+    }
+    crate::merge::merge_lock(index, true)
 }
 
 /// The memory a VACUUM's merge may use: `maintenance_work_mem`, or `autovacuum_work_mem` in an
@@ -143,73 +232,69 @@ fn budget() -> usize {
 /// With `partition_by` (execution-scale spec §5) the plan is made for each merge group apart
 /// (`merge_groups`), so no merge spans two of them, and `target_segment_count` (the range count)
 /// stops no merge: a group's segments merge as they would alone.
+///
+/// R31 (F6): merge inputs, and with `partition_by` the grouping bounds, are read from verified
+/// mappings. Without `partition_by` only a run's members are verified, just before they merge, so
+/// a cleanup with nothing to merge checksums nothing; with it every segment is, for its bounds.
 fn merge_all(index: &PgRelation) {
+    let _merging = take_merge_lock(index);
     let o = crate::options::from_relation(index);
     let (budget, threshold) = (budget(), o.dead_percent_threshold);
     let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
     let mut skipped = std::collections::HashSet::new();
     loop {
-        let view = crate::view::open_view_for_vacuum(index);
+        let mut view = crate::view::open_for_maintenance(index);
+        if view.desc.ranges.is_some() {
+            crate::view::verify_view(index, &mut view);
+        }
         let target = match (&view.desc.ranges, o.target_segment_count) {
             (None, Some(t)) => usize::try_from(t).expect("a u32 fits usize"),
             _ => 0,
         };
         let mut count = view.entries.len();
         let mut merged = false;
-        // the engine's plan for each set of segments that may merge, in view positions
-        let mut plan: Vec<Vec<usize>> = Vec::new();
-        for members in merge_groups(&view) {
-            let stats: Vec<_> = members.iter().map(|&i| view.entries[i].stats()).collect();
-            plan.extend(bitbm25::merge_plan(&stats, threshold).into_iter().map(|g| g.into_iter().map(|j| members[j]).collect::<Vec<usize>>()));
-        }
-        for group in plan.iter().rev() {
-            let runs: Vec<&[usize]> = if group.len() == 1 {
-                vec![&group[..]]
-            } else {
-                let bytes: Vec<u64> = group.iter().map(|&i| view.entries[i].chain.bytes).collect();
-                crate::build::split_by_cap(&bytes, cap).into_iter().filter(|r| r.len() >= 2).map(|r| &group[r]).collect()
+        for run in candidates(&view.entries, &merge_groups(&view), cap, threshold, target, Who::Vacuum, || false).expect("asked never to stop") {
+            // keep `target` segments: VACUUM trims each run at its own count, which its merges lower
+            let Ok(members) = trim(&run.members, run.live, count, target) else { continue };
+            let inputs: Vec<MergeInput> = members.iter().map(|&i| MergeInput::of(&view.entries[i])).collect();
+            if skipped.contains(&inputs) {
+                continue;
+            }
+            let live: u64 = members.iter().map(|&i| view.entries[i].rows - view.entries[i].excluded).sum();
+            // (a run with no row left is dropped, not merged, and nothing of it is read)
+            let parts = || members.iter().map(|&i| if view.parts.is_empty() { crate::view::vacuum_part(index, view.incarnation, &view.entries[i], Scope::File) } else { view.parts[i].clone() }).collect();
+            let Some((output, claims, tee)) = (if live == 0 { Some((None, Vec::new(), None)) } else { merge(index, &view.desc, parts(), budget).map(|(e, c, t)| (Some(e), c, Some(t))) }) else {
+                skipped.insert(inputs);
+                continue;
             };
-            for run in runs.into_iter().rev() {
-                let live = |run: &[usize]| -> u64 { run.iter().map(|&i| view.entries[i].rows - view.entries[i].excluded).sum() };
-                let run = if run.len() >= 2 && live(run) > 0 && count + 1 - run.len() < target {
-                    // keep `target` segments: merge the newest `count + 1 - target` of the run
-                    let keep = (count + 1).saturating_sub(target);
-                    if keep < 2 {
-                        continue;
-                    }
-                    &run[run.len() - keep..]
-                } else {
-                    run
-                };
-                let inputs: Vec<u64> = run.iter().map(|&i| view.entries[i].chain.chain_id).collect();
-                if skipped.contains(&inputs) {
-                    continue;
-                }
-                let live = live(run);
-                let parts = run.iter().map(|&i| view.parts[i].clone()).collect();
-                // (a run with no row left is dropped, not merged)
-                let Some((output, claims, tee)) = (if live == 0 { Some((None, Vec::new(), None)) } else { merge(index, &view.desc, parts, budget).map(|(e, c, t)| (Some(e), c, Some(t))) }) else {
+            let shrink = members.len() - usize::from(output.is_some());
+            let output_id = output.as_ref().map(|o| o.chain.chain_id);
+            // the merge's file finished and synced, and the WAL of its chain id flushed, before
+            // the structure lock; renamed into place under it, just before the swap
+            let draft = tee.map(|d| d.finish(index));
+            let wal = crate::cache::flush_wal(index);
+            injection_point(c"bitbm25-merge-before-swap");
+            injection_point(c"bitbm25-vacuum-merge-before-swap");
+            let dirs = {
+                let guard = structure_lock(index, true).expect("waited for");
+                injection_point(c"bitbm25-merge-locked");
+                let installed = crate::cache::install(&guard, &wal, output.iter().zip(draft)); // so no query builds it
+                injection_point(c"bitbm25-merge-installed");
+                if swap(index, Delta::ReplaceSegments { inputs: inputs.clone(), output, claims }).refused {
+                    // R8, I13: an input changed; its claims went back unused, the file goes with
+                    // `installed`, the count stays, and the inputs wait for the next VACUUM
+                    drop(installed);
+                    drop(guard);
+                    pgrx::log!("{}", refused_line(&index.name(), output_id));
                     skipped.insert(inputs);
                     continue;
-                };
-                count -= run.len() - usize::from(output.is_some());
-                // the merge's file finished and synced, and the WAL of its chain id flushed, before
-                // the structure lock; renamed into place under it, just before the swap
-                let draft = tee.map(|d| d.finish(index));
-                let wal = crate::cache::flush_wal(index);
-                injection_point(c"bitbm25-merge-before-swap");
-                let dirs = {
-                    let guard = structure_lock(index, true).expect("waited for");
-                    injection_point(c"bitbm25-merge-locked");
-                    let installed = crate::cache::install(&guard, &wal, output.iter().zip(draft)); // so no query builds it
-                    injection_point(c"bitbm25-merge-installed");
-                    swap(index, Delta::ReplaceSegments { inputs, output, claims });
-                    installed.published()
-                };
-                dirs.sync();
-                injection_point(c"bitbm25-merge-after-swap");
-                merged = true;
-            }
+                }
+                installed.published()
+            };
+            count -= shrink;
+            dirs.sync();
+            injection_point(c"bitbm25-merge-after-swap");
+            merged = true;
         }
         if !merged {
             return;
@@ -217,23 +302,31 @@ fn merge_all(index: &PgRelation) {
     }
 }
 
+/// The LOG line of a merge whose swap was refused: the index, and the chain id of the output it
+/// wrote (its cache file is never installed, and no file named for it stays; None: the run had
+/// no row left).
+pub(crate) fn refused_line(index: &str, output: Option<u64>) -> String {
+    let output = output.map_or_else(|| "none".to_string(), |id| id.to_string());
+    format!("bitbm25 index {index}: a merge's swap was refused (an input or its exclusion changed); its inputs stay output={output}")
+}
+
 /// The segments of `view` that may merge together, each set in manifest order: every segment,
 /// or with `partition_by` those of one merge group (`Ranges::group`, R31: by their key columns'
-/// bounds, so a merge's output stays in its inputs' ranges), a segment whose bounds tell no group
-/// alone.
-fn merge_groups(view: &crate::view::View) -> Vec<Vec<usize>> {
-    let Some(r) = &view.desc.ranges else { return vec![(0..view.entries.len()).collect()] };
+/// bounds, read from the verified mappings, so a merge's output stays in its inputs' ranges), a
+/// segment whose bounds tell no group alone.
+fn merge_groups(view: &crate::view::View) -> Groups {
+    let Some(r) = &view.desc.ranges else { return Groups::all(view.entries.len()) };
     let cols = view.desc.key_columns();
     let mut groups: std::collections::BTreeMap<crate::descriptor::Group, Vec<usize>> = std::collections::BTreeMap::new();
     let mut alone = Vec::new();
     for (i, p) in view.parts.iter().enumerate() {
-        let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| p.segment.column_bounds(c as u16)).collect();
+        let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| p.segment.column_bounds_with(c as u16, &crate::diag::engine_interrupt).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other))).collect();
         match r.group(&bounds) {
             Some(g) => groups.entry(g).or_default().push(i),
             None => alone.push(vec![i]),
         }
     }
-    groups.into_values().chain(alone).collect()
+    Groups { members: groups.into_values().chain(alone).collect(), barriers: Vec::new() }
 }
 
 /// One group merged into a new chain, written straight into claimed pages and into a draft of its

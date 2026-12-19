@@ -62,6 +62,18 @@ impl<'a> Packer<'a> {
     }
 }
 
+/// R7: the most units of work (postings, positions, bytes, elements) between two stop polls of a
+/// prepared merge.
+pub(crate) const TICK: usize = 1 << 20;
+
+/// Where an encoder or decoder may stop: `tick(n)` reports `n` more units of work (at most
+/// `TICK`) and says whether to stop. A prepared merge's polls its stop at most every `TICK`
+/// units. W0's encoders keep their own unticked code (I27): routing them through the ticked
+/// copies with a never-stopping ticker cost W0's merge 0.7% more instructions (task 9's A/B).
+pub(crate) trait Ticker {
+    fn tick(&mut self, n: usize) -> bool;
+}
+
 /// An ascending sequence of `n` values below `universe`, in Elias-Fano form: each value's low `l`
 /// bits packed, and its high part as the position of a one in a bit vector (value `i` sets bit
 /// `(value >> l) + i`), so the ones between two zeros are one *bucket* of `2^l` values. The starting
@@ -101,6 +113,7 @@ impl<'a> Ef<'a> {
     }
 
     /// Appends the sequence to `out`, sampling every `2^s`-th bucket.
+    /// W0's, its code unchanged (I27); `write_ticked` is the prepared merge's copy.
     pub(crate) fn write(values: &[u32], universe: usize, l: u32, s: u32, out: &mut Vec<u64>) {
         let (lw, hw, sw) = Self::words(values.len(), universe, l, s);
         let low_at = out.len();
@@ -136,6 +149,66 @@ impl<'a> Ef<'a> {
         for (j, s) in samples.iter().enumerate() {
             out[high_at + hw + j / 2] |= (*s as u64) << (32 * (j % 2));
         }
+    }
+
+    /// `write`, reporting its work to `t` at most `TICK` units at a time; true if `t` said stop
+    /// (`out` then holds a partial sequence, for the caller to discard). The samples are written
+    /// in place as they are found, so nothing is allocated beyond `out`.
+    pub(crate) fn write_ticked(values: &[u32], universe: usize, l: u32, s: u32, out: &mut Vec<u64>, t: &mut impl Ticker) -> bool {
+        let (lw, hw, sw) = Self::words(values.len(), universe, l, s);
+        let low_at = out.len();
+        if l > 0 {
+            let mut p = Packer::new(out);
+            for chunk in values.chunks(TICK) {
+                if t.tick(chunk.len()) {
+                    return true;
+                }
+                for &v in chunk {
+                    p.push(v & ((1u64 << l) - 1) as u32, l);
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), low_at + lw);
+        let high_at = out.len();
+        out.resize(high_at + hw + sw, 0);
+        let buckets = ((universe.max(1) - 1) >> l) + 1;
+        let (mut bucket, mut samples) = (0usize, 0usize);
+        let start_of = |bucket: usize, i: usize| (bucket + i) as u32; // bucket b starts after b zeros and i ones
+        let mut sample = |out: &mut Vec<u64>, v: u32| {
+            out[high_at + hw + samples / 2] |= (v as u64) << (32 * (samples % 2));
+            samples += 1;
+        };
+        let mut i = 0;
+        for chunk in values.chunks(TICK) {
+            if t.tick(chunk.len()) {
+                return true;
+            }
+            for &v in chunk {
+                let h = (v >> l) as usize;
+                while bucket <= h {
+                    if bucket % (1 << s) == 0 {
+                        sample(out, start_of(bucket, i));
+                    }
+                    bucket += 1;
+                }
+                let pos = h + i;
+                out[high_at + (pos >> 6)] |= 1 << (pos & 63);
+                i += 1;
+            }
+        }
+        while bucket < buckets {
+            let end = buckets.min(bucket + TICK);
+            if t.tick(end - bucket) {
+                return true;
+            }
+            while bucket < end {
+                if bucket % (1 << s) == 0 {
+                    sample(out, start_of(bucket, values.len()));
+                }
+                bucket += 1;
+            }
+        }
+        false
     }
 
     /// The sequence of `n` values below `universe` stored at the start of `words`.

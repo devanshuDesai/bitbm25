@@ -210,6 +210,8 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `b` | 0 to 1 | 0.75 |
 | `positions` | `true`, `false` (also per field, as an opclass parameter) | `false` |
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
+| `pending_analyzed` | `true`: inserts store each row's analyzed terms in the pending list, so queries and flushes don't analyze it again; `false`: they store its text, except a row whose length doesn't bound its positions, stored analyzed when its analyzed record fits (see "How it stores and maintains the index") (`ALTER INDEX ... SET` takes effect at the next insert, with no rebuild) | `false` |
+| `merge_on_insert` | `true`: a statement whose rows flushed the pending list merges once at its end, one run of segments within `max_merged_segment_size` and four times `max_mutable_segment_size`, admitted under `maintenance_work_mem` (see "How it stores and maintains the index"); `false`: merging is left to VACUUM (`ALTER INDEX ... SET` takes effect at the next statement, with no rebuild) | `false` |
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
 | `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
@@ -365,6 +367,45 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
 - Inserts append to a pending list. Queries search it like any other segment. Once it passes
   `max_mutable_segment_size` bytes or 16,384 rows, the inserting backend flushes it into a new
   segment.
+- Past four times that, an insert waits to flush (backpressure), and an insert that brings a new
+  jsonb path waits to publish it. Both wait for the index's structure lock, which VACUUM holds
+  while it excludes dead rows, without joining Postgres's lock queue: the insert tries the lock,
+  and while another backend holds it, sleeps on its latch (1 ms, doubling to 10 ms) and tries
+  again, as VACUUM's own heap truncation polls for its lock. So neither wait has the deadlock
+  check cancel an autovacuum worker (the next item says which waits still can). The wait shows in
+  `pg_stat_activity` as wait event `Bitbm25StructureLock` (type `Extension`), not in `pg_locks`.
+  A cancel, `statement_timeout` or `transaction_timeout` ends it; `lock_timeout` does not apply.
+  Each sleep is at most 10 ms plus however late the
+  system wakes the backend, and the waiter has no place in a queue: each time the lock is
+  released, another backend can take it first, any number of times.
+- That covers the extension's own locks: the structure lock, and a cache file's builder lock,
+  which a VACUUM never takes. Postgres's own locks still queue: while VACUUM truncates empty pages
+  off the end of the table it holds an `AccessExclusiveLock` on it, and an INSERT waits for that
+  in the lock queue before the index sees the row, where its deadlock check can cancel the
+  VACUUM if an autovacuum worker runs it. `vacuum_truncate = off` on the table avoids it.
+- Each pending row is one record: its text and covered values, or under `pending_analyzed` its
+  analyzed terms and covered values. A list can hold both kinds, so changing the option needs no
+  rebuild. Without `pending_analyzed`, a row whose text length doesn't bound its positions within
+  the builder's limits (below) is analyzed in full to check it and, when its analyzed record fits,
+  stored analyzed, so no flush or query analyzes it again: an index with the option off can hold
+  analyzed records too. An insert that analyzes a row holds, while it runs, the row's converted
+  text, the analysis of the field it is on (about 8 bytes a term occurrence and 80 a distinct term,
+  plus the term's bytes) and the record it writes (at most the record body's limit, below); an
+  insert that doesn't, the text and the record. A backend keeps at most 1 MiB of the analysis's
+  buffers and 256 KiB of the record's between inserts. A record's body holds at most 2^31 - 1 bytes;
+  a row whose record would be longer is refused before anything of it is written
+  (`pending-record-too-large`), and an analyzed record can pass that where the row's text would not.
+  Every read of a record checks it whole, and a damaged one is refused as `index-corrupted`, never
+  read past.
+- An insert checks a row against the builder's limits (positions in a field below 2^32 - 1, terms
+  below 2^32) before writing it, so every pending row can be flushed. Upgrading from an earlier
+  release: a row that release stored past those limits is refused wherever it is read (a query, a
+  flush, VACUUM) with `row-positions-over-limit`, naming the row's TID; REINDEX refuses it too
+  while it is live, so delete it, then REINDEX. Under physical replication, upgrade standbys before
+  the primary: an earlier release refuses an analyzed record (`index-corrupted`) rather than read
+  it. For the same reason, before going back to an earlier release, whatever an index's
+  `pending_analyzed`: stop writes to it, then flush it (VACUUM), then downgrade. A row inserted
+  after the VACUUM can leave an analyzed record that release refuses.
 - VACUUM excludes dead rows, flushes, merges segments as the engine's merge plan says within
   `maintenance_work_mem` (a merge that needs more is skipped), and frees pages no snapshot can
   read. The index does not shrink except through REINDEX.
@@ -448,10 +489,17 @@ the switchover.
 `EXPLAIN (ANALYZE)` of a bitbm25 scan (rows, counts and aggregates) shows what the search and the
 heap did: `Segments`, `Segments Pruned`, `Blocks Scored`, `Blocks Skipped By Bound`, `Blocks
 Skipped By Filter`, `Rows Scored`, `Searches`, `Heap Fetches`, `Heap Pages`, `Cache Files Mapped`,
-`Cache Files Built` and `Pending Rows Searched`, typed in every format. They are counted only under
-`ANALYZE`. A role that may not see the table's statistics (row-level security, or no `SELECT` on
-the index's columns, `pg_stats`' rule) sees `Engine Counters: hidden (row-level security)` in place
-of the row and block counts.
+`Cache Files Built` and `Pending Rows Searched`, typed in every format. Beside them, the pending
+rows' preparation: `Pending Prepared` (pending parts built from the list as the scan's views were
+opened), `Pending Built` (pending segments parallel participants built from the leader's range of
+the list), `Pending Claims` (pending parts a parallel participant searched), `Pending
+Bytes` (the parts' serialized bytes the participants held), `Pending Peak` (the most serialized
+bytes one compaction held: its inputs, the other parts and its output) and `Pending Rewritten` (rows
+compactions copied). A parallel leader adds `Pending Accounting: complete`, or `incomplete` when it
+finished before every worker reported (a `LIMIT` reached). They are counted only under `ANALYZE`.
+A role that may not see the table's statistics (row-level security, or no `SELECT` on the index's
+columns, `pg_stats`' rule) sees `Engine Counters: hidden (row-level security)` in place of the row
+and block counts and of the data-dependent pending counters (all but `Pending Prepared`).
 
 Five switches change how a scan reads the heap and how it is planned. Each is a `Userset` GUC, off
 by default this round:
@@ -461,7 +509,7 @@ by default this round:
 | `bitbm25.enable_read_stream` | Scans of heap tables that fetch rows in score order, or in the heap's order, read the rows' pages through Postgres' read stream (17+), the batch's blocks queued ahead, up to `effective_io_concurrency` (the tablespace's, where it sets one) at a time | `Heap Pages` |
 | `bitbm25.enable_index_only` | A scan whose outputs and filters are all covered columns of the index (exact types: integers, floats, `bool`, `uuid`, dates and timestamps, `numeric` with a typmod, `text` and `varchar` keywords, integer, date and timestamp ranges; not a plain `numeric` or `numrange`), with `ctid` read only as `score`'s or `score_bound`'s argument, returns them from the index for rows on all-visible pages, reading the heap only for the rest, as an index-only scan does | `Output From Index: ...`, `Heap Fetches` |
 | `bitbm25.enable_join_limit_hint` | A `LIMIT` above a join to tables reached through validated, enforced, non-deferrable foreign keys over `NOT NULL` columns (so each row joins exactly once) sizes the scan's first batch for the limit | `Join Limit Hint: n` |
-| `bitbm25.enable_pending_reuse` | A backend keeps the segment it built of an index's pending rows; after more inserts it builds only the rows appended since, while the list's head and the index are unchanged | `Pending Rows Searched` |
+| `bitbm25.enable_pending_reuse` | A backend keeps the segments it built of an index's pending rows as parts over runs of the list: after more inserts it builds only the rows appended since, after a flush only the run of the part the new head cut through (the parts after it stay), and it merges a part into the one before it once it holds as many rows, so it keeps about log₂ of the pending rows' parts. Off, a backend reuses its pending segment while the list's endpoints are unchanged and builds the whole list again when they move | `Pending Rows Searched`, `Pending Built`, `Pending Rewritten` |
 | `bitbm25.enable_generic_order_pushdown` | A generic plan whose estimate comes from a parameter is planned without the unordered scans (one index's, and those over several indexes) when an ordered scan gives the query's whole `ORDER BY` under a constant `LIMIT` (and `OFFSET`): one table (a partitioned one too), no `GROUP BY`, `DISTINCT`, aggregate, set-returning function, `WITH TIES` or `FOR UPDATE`. The estimate is the parameter's when the most selective condition holding a `==>` (outside `NOT`) reads a parameter, as `$1`, `lower($1)`, `$1::text` or `ANY ($1)` do; a rarer literal `==>` beside it keeps both scans. A window `count(*) OVER ()` beside such a top k is answered by the count beside the ordered scan alone; a window with its own `ORDER BY` is left as it is. Generic plans: a prepared statement's after its custom plans, or under `plan_cache_mode = force_generic_plan`; PL/pgSQL's likewise (its custom plans read the variables' values); a `LANGUAGE sql` function's statements on every call on Postgres 17, which plans them without the arguments' values, and once its plan cache makes a generic plan on 18. A generic plan estimates a parameter's matches at Postgres's default selectivity (0.5% of the rows) and so may sort an unordered scan of many thousands; the ordered scan bounded by the `LIMIT` is several times faster there, and up to 0.6 ms slower where the query matches only a few thousand rows | `Sort Keys`, no `Sort` above the scan |
 
 A single-index scan (rows in any order, a top k, a matcher) can run in parallel under Gather or
@@ -473,8 +521,9 @@ for the table's pages (none when an index expression or the index's predicate ca
 marked `PARALLEL SAFE`: its participants compute them for each row), when the scan is expected to
 read at least `bitbm25.parallel_min_matches` (45,000, calibrated) matches, or rows for a matcher. The leader
 opens the index once and passes its view (each segment by its place in the index), its statistics
-and its pending rows' segment (up to `bitbm25.parallel_pending_bytes`, 64 MB; a larger one is built
-by the participant that claims it) to the workers through the query's shared memory: every
+and its pending rows' parts (framed together up to `bitbm25.parallel_pending_bytes`, 64 MB; past
+that, the range of the list they cover, from which each participant that needs the pending rows
+builds them once as one segment) to the workers through the query's shared memory: every
 participant searches the leader's parts with the leader's statistics, whatever commits meanwhile, so
 a parallel answer is the serial one, rows and scores bit for bit. Rows equal on every key of an
 `ORDER BY` may come in another order, and a `LIMIT` inside such a tie may keep other tied rows: add

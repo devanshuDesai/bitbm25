@@ -38,6 +38,7 @@ pub(crate) fn bitbm25_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys
     am.ambuildempty = Some(ambuildempty);
     am.ambuildphasename = Some(crate::build::ambuildphasename);
     am.aminsert = Some(aminsert);
+    am.aminsertcleanup = Some(crate::insert_merge::aminsertcleanup);
     am.ambulkdelete = Some(ambulkdelete);
     am.amvacuumcleanup = Some(amvacuumcleanup);
     am.amcostestimate = Some(amcostestimate);
@@ -189,7 +190,7 @@ unsafe extern "C-unwind" fn aminsert(
     _heap: pg_sys::Relation,
     _unique: pg_sys::IndexUniqueCheck::Type,
     _index_unchanged: bool,
-    _info: *mut pg_sys::IndexInfo,
+    info: *mut pg_sys::IndexInfo,
 ) -> bool {
     // SAFETY: Postgres's arguments for one row: the index, its key columns, the row's TID.
     unsafe {
@@ -206,11 +207,14 @@ unsafe extern "C-unwind" fn aminsert(
                 desc = crate::descriptor::extend(&index, &row.new_paths);
                 row = crate::row::OwnedRow::from_datums(&desc, values, isnull, &types);
             }
-            row.is_indexed(&desc).then(|| crate::pending::append(&index, *tid, &row, desc.id()))
+            // analyzed (or, raw, checked against the position limits) under the final descriptor
+            row.is_indexed(&desc).then(|| crate::pending::append(&index, *tid, &row, &desc, crate::options::pending_analyzed(&index)))
         });
         drop(cx);
         if let Some(pending) = pending {
-            crate::pending::maybe_flush(&index, &pending);
+            if crate::pending::maybe_flush(&index, &pending) {
+                crate::insert_merge::flushed(&index, info);
+            }
         }
     }
     false

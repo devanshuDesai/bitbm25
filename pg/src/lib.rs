@@ -7,6 +7,32 @@
 
 use pgrx::prelude::*;
 
+/// R14's AM sites (A1 to A6): `let _site = am_site!(A3);` holds the class's site open while it
+/// lives, in measure builds; nothing in the others. The heap the site holds above the level it
+/// began at is the class's measured peak (`measure::site`).
+#[cfg(feature = "measure")]
+macro_rules! am_site {
+    ($class:ident) => {
+        crate::measure::site(crate::measure::Am::$class)
+    };
+}
+#[cfg(not(feature = "measure"))]
+macro_rules! am_site {
+    ($class:ident) => {
+        crate::NoSite
+    };
+}
+
+/// What `am_site!` is without the `measure` feature: nothing, but a value that drops, so a site
+/// closed with `drop` is no call on a unit.
+#[cfg(not(feature = "measure"))]
+pub(crate) struct NoSite;
+
+#[cfg(not(feature = "measure"))]
+impl Drop for NoSite {
+    fn drop(&mut self) {}
+}
+
 mod am;
 mod build;
 mod descriptor;
@@ -31,6 +57,14 @@ mod functions_tests;
 mod shape_tests;
 mod ids;
 mod inspect;
+#[cfg(feature = "measure")]
+mod maintenance;
+#[cfg(feature = "measure")]
+mod measure;
+mod merge;
+mod insert_merge;
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+mod mutations;
 mod inject;
 mod options;
 mod pending;
@@ -72,6 +106,16 @@ mod scale_tests;
 mod vacuum;
 #[cfg(any(test, feature = "pg_test"))]
 mod vacuum_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod merge_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod insert_merge_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod insert_merge_limits_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod insert_merge_claims_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod insert_merge_errors_tests;
 mod verify;
 mod view;
 #[cfg(any(test, feature = "pg_test"))]
@@ -79,8 +123,72 @@ mod view_tests;
 mod cache;
 #[cfg(any(test, feature = "pg_test"))]
 mod cache_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod test_helpers;
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 mod testing;
+#[cfg(any(test, feature = "pg_test"))]
+mod write_path_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod maintenance_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod insert_merge_trace_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod measure_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod block_access_tests;
+
+/// The test harness's allocator: the system's, noting each thread's largest single request, so a
+/// decoder test can show a corrupt count is refused before anything is sized by it (task 2 review,
+/// Important 3). The harness process only; the extension never has it.
+#[cfg(test)]
+pub(crate) mod alloc_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static BIGGEST: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct Probe;
+
+    fn note(bytes: usize) {
+        let _ = BIGGEST.try_with(|b| b.set(b.get().max(bytes)));
+    }
+
+    // SAFETY: the system allocator's calls, unchanged; `note` neither allocates nor unwinds.
+    unsafe impl GlobalAlloc for Probe {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            note(l.size());
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            note(l.size());
+            unsafe { System.alloc_zeroed(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+            note(size);
+            unsafe { System.realloc(p, l, size) }
+        }
+    }
+
+    #[global_allocator]
+    static PROBE: Probe = Probe;
+
+    /// `f`'s result (Err: the message and code of the error it raised) and the largest single
+    /// allocation this thread asked for while it ran.
+    pub(crate) fn raised<T>(f: impl FnOnce() -> T) -> (Result<T, (String, pgrx::PgSqlErrorCode)>, usize) {
+        BIGGEST.with(|b| b.set(0));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| match p.downcast_ref::<crate::diag::Diag>() {
+            Some(e) => (e.message().to_string(), e.code()),
+            None => (format!("a panic: {:?}", p.downcast_ref::<String>().map(String::as_str).or(p.downcast_ref::<&str>().copied())), pgrx::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR),
+        });
+        (r, BIGGEST.with(Cell::get))
+    }
+}
 
 ::pgrx::pg_module_magic!(name, version);
 
@@ -97,6 +205,10 @@ pub extern "C-unwind" fn _PG_init() {
     tinql::register_gucs();
     scan::shape::register_gucs();
     scale::register_gucs();
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    mutations::register_gucs();
+    #[cfg(feature = "measure")]
+    measure::register_gucs();
     // every bitbm25 setting is defined above: a misspelt one is an error, not a silent no-op
     // SAFETY: a static NUL-terminated prefix, in _PG_init after the definitions.
     unsafe { pg_sys::MarkGUCPrefixReserved(c"bitbm25".as_ptr()) };
@@ -180,7 +292,9 @@ mod tests {
 pub mod pg_test {
     pub fn setup(_options: Vec<&str>) {}
 
+    /// Worker slots for the parallel workers of the tests running at once on the one server (8 by
+    /// default, which they used up: `parallel_tests` saw no worker launched).
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        vec![]
+        vec!["max_worker_processes = 32", "max_parallel_workers = 32"]
     }
 }

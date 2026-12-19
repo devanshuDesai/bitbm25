@@ -82,9 +82,12 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
         pos += inc.min(1) as i64; // collapsed, as `matches` places a row's terms
         terms.push(term.to_string());
         spans.push(span);
-        at.push(pos as u32);
+        at.push(pos as u32); // read only where tokens stack: within the prefix's STACKED_TOKENS
     });
-    let matched = if stacked { q.matcher().is_ok_and(|m| m.matches(analyzer, text)) } else { q.matches(&terms) };
+    // tokens stack only under a stacking analyzer, whose prefix holds at most STACKED_TOKENS
+    // positions, far below the builder's limit: `matches` refuses it only under a test's lowered
+    // limit (`oracle::set_position_limit`), and that is no match
+    let matched = if stacked { q.matcher().and_then(|m| m.matches(analyzer, text)).unwrap_or(false) } else { q.matches(&terms) };
     let (mut single, mut phrases, mut patterns) = (HashSet::new(), Vec::new(), Vec::new());
     if matched {
         leaves(q, &mut single, &mut phrases, &mut patterns); // `matches` has checked the nesting, so this can't run deep
@@ -240,9 +243,10 @@ pub struct Highlights {
 ///   marks, in each element it touches, from its first token there to its last, the bytes at its
 ///   ends taken from the tokens a slot matched.
 ///
-/// Fails as `Query::matcher` fails.
+/// Fails as `Query::matcher` fails, and with `row-positions-over-limit` where the value's
+/// positions pass the builder's limit (I21).
 pub fn highlights(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, qs: &[Query]) -> io::Result<Highlights> {
-    Ok(Highlighter::new(qs)?.highlights(analyzer, gaps, value))
+    Highlighter::new(qs)?.highlights(analyzer, gaps, value)
 }
 
 /// `highlights` for one set of queries, prepared once (their matchers built) for many rows.
@@ -260,9 +264,9 @@ impl Highlighter {
     }
 
     /// `highlights` of one value.
-    pub fn highlights(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> Highlights {
-        let read = place(analyzer, gaps, value);
-        // the matchers read the tokens just placed: `field_tokens` of the elements read
+    pub fn highlights(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> io::Result<Highlights> {
+        let read = place(analyzer, gaps, value)?;
+        // the matchers read the tokens just placed: `try_field_tokens` of the elements read
         let terms = crate::query::Row::of(read.toks.iter().map(|t| (t.term.as_str(), t.pos)));
         let matched = self.matchers.iter().any(|m| m.matches_row(&terms));
         let row = Row::of(&read.toks);
@@ -273,7 +277,7 @@ impl Highlighter {
         let (marks, parts) = (w.finish(), w.parts);
         drop((terms, row));
         let tokens = read.toks.into_iter().map(|t| (t.element, t.range)).collect();
-        Highlights { marks, parts, truncated: read.truncated, read_bytes: read.read_bytes, tokens }
+        Ok(Highlights { marks, parts, truncated: read.truncated, read_bytes: read.read_bytes, tokens })
     }
 }
 
@@ -489,14 +493,14 @@ struct Read {
     read_bytes: usize,
 }
 
-/// `analyzer::place` with byte ranges (ruling R5: `placement_equals_field_tokens` pins it to
-/// `field_tokens`). A stacking analyzer reads at most `STACKED_TOKENS / stack_width()` bytes, as
-/// `words` does, shared by the elements in order (R19).
-fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue) -> Read {
+/// `analyzer::try_place` with byte ranges (ruling R5: `placement_equals_field_tokens` pins it to
+/// `try_field_tokens`). A stacking analyzer reads at most `STACKED_TOKENS / stack_width()` bytes,
+/// as `words` does, shared by the elements in order (R19).
+fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue) -> io::Result<Read> {
     let (elements, truncated, read_bytes) = read_elements(a, value);
     let mut toks = Vec::new();
-    place_each(a, gaps, &elements, |term, pos, element, range| toks.push(Placed { term: term.to_string(), pos, element, range }));
-    Read { toks, truncated, read_bytes }
+    place_each(a, gaps, &elements, |term, pos, element, range| toks.push(Placed { term: term.to_string(), pos, element, range }))?;
+    Ok(Read { toks, truncated, read_bytes })
 }
 
 /// Each element of `value` as highlights read it: whole, unless the analyzer stacks tokens, when
@@ -518,32 +522,20 @@ fn read_elements<'v>(a: &Analyzer, value: TextValue<'v>) -> (Vec<&'v str>, bool,
     (elements, read_bytes < total, read_bytes)
 }
 
-/// Calls `f` with each token of `value` as the index places it (`field_tokens`: positions with
-/// increment-0 stacking and, under `Preserve`, kept gaps), its array element and its byte range in
-/// that element, over the prefix highlights read (a stacking analyzer's input is capped, so the
-/// tokens are bounded whatever the text). Returns whether the cap cut the value, and the bytes
-/// read.
-pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32, u32, Range<usize>)) -> (bool, usize) {
+/// Calls `f` with each token of `value` as the index places it (`try_field_tokens`: positions
+/// with increment-0 stacking and, under `Preserve`, kept gaps), its array element and its byte
+/// range in that element, over the prefix highlights read (a stacking analyzer's input is capped,
+/// so the tokens are bounded whatever the text). Returns whether the cap cut the value, and the
+/// bytes read; `row-positions-over-limit` where the positions pass the builder's limit (I21).
+pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32, u32, Range<usize>)) -> io::Result<(bool, usize)> {
     let (elements, truncated, read_bytes) = read_elements(a, value);
-    place_each(a, gaps, &elements, f);
-    (truncated, read_bytes)
+    place_each(a, gaps, &elements, f)?;
+    Ok((truncated, read_bytes))
 }
 
-/// `analyzer::place`, with each token's element and byte range.
-fn place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32, u32, Range<usize>)) {
-    let mut last = -1i64;
-    for (k, text) in elements.iter().enumerate() {
-        let mut first = true;
-        a.for_each_token(text, |term, range, inc| {
-            last += match gaps {
-                PositionGaps::Collapse => inc.min(1) as i64,
-                PositionGaps::Preserve if first && k > 0 => inc as i64 + 99,
-                PositionGaps::Preserve => inc as i64,
-            };
-            first = false;
-            f(term, last as u32, k as u32, range);
-        });
-    }
+/// `analyzer::try_place`, with each token's element and byte range.
+fn place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], f: impl FnMut(&str, u32, u32, Range<usize>)) -> io::Result<()> {
+    crate::analyzer::try_place_each(a, gaps, elements, f).map_err(|_| crate::analyzer::positions_over_limit(crate::analyzer::position_overflow_text()))
 }
 
 /// A row's tokens indexed for marking.
@@ -852,8 +844,8 @@ mod tests {
             let a: Analyzer = forms[i % forms.len()].parse().unwrap();
             for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
                 let mut want = Vec::new();
-                crate::analyzer::field_tokens(&a, gaps, TextValue::Many(&els), |t, p| want.push((t.to_string(), p)));
-                let got: Vec<(String, u32)> = place(&a, gaps, TextValue::Many(&els)).toks.into_iter().map(|t| (t.term, t.pos)).collect();
+                crate::analyzer::try_field_tokens(&a, gaps, TextValue::Many(&els), |t, p| want.push((t.to_string(), p))).unwrap();
+                let got: Vec<(String, u32)> = place(&a, gaps, TextValue::Many(&els)).unwrap().toks.into_iter().map(|t| (t.term, t.pos)).collect();
                 assert_eq!(got, want, "{v:?} {gaps:?} {}", forms[i % forms.len()]);
             }
         }
@@ -872,7 +864,7 @@ mod tests {
                 text = text.repeat(5_000);
             }
             let a: Analyzer = forms[i % forms.len()].parse().unwrap();
-            let h = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(&text));
+            let h = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(&text)).unwrap();
             let mut want = Vec::new();
             a.for_each_token(&text[..h.read_bytes], |_, range, _| want.push((0, range)));
             assert_eq!(h.tokens, want, "{text:?} {}", forms[i % forms.len()]);
@@ -1206,11 +1198,11 @@ mod tests {
     /// spans, turned into bytes by its own loop (R28). Whether the row matches is the
     /// `Matcher`'s (`Query::matches` ignores `Preserve` gaps).
     pub(crate) fn brute_marks(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, q: &Query) -> Vec<(u32, Range<usize>)> {
-        let read = place(analyzer, gaps, value);
+        let read = place(analyzer, gaps, value).unwrap();
         let toks = &read.toks;
         // the matcher analyzes the elements read itself, apart from `place`
         let (elements, _, _) = read_elements(analyzer, value);
-        if !q.matcher().unwrap().matches_value(analyzer, gaps, TextValue::Many(&elements)) {
+        if !q.matcher().unwrap().matches_value(analyzer, gaps, TextValue::Many(&elements)).unwrap() {
             return Vec::new();
         }
         let mut out = std::collections::BTreeSet::new();
