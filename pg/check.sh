@@ -36,9 +36,13 @@ taps_ran() { # <log> <TAP files found>: prove's "Files=N,"
   echo "check.sh: TAP ran $n of $2 files"
   (( n > 0 && n == $2 )) || fail "TAP ran $n files, not $2"
 }
-pgrx_port() { # <pgrx home> <major>: the port `cargo pgrx start` uses, config.toml's base_port (default 28800) + major
-  local base; base=$(sed -n '/^\[/q; s/^base_port *= *\([0-9][0-9]*\).*/\1/p' "$1/config.toml")
-  echo $(( ${base:-28800} + $2 ))
+# <pgrx home> <major>: the port of the server `cargo pgrx start` runs in <pgrx home>/data-<major>, as
+# that server wrote it on its postmaster.pid's fourth line (Postgres's LOCK_FILE_LINE_PORT, which
+# pg_upgrade reads too), whatever config.toml spells or PGRX_PG_CONFIG_PATH overrides
+pgrx_port() {
+  local p; p=$(sed -n 4p "$1/data-$2/postmaster.pid" 2>/dev/null)
+  [[ $p =~ ^[0-9]+$ ]] || fail "no port in $1/data-$2/postmaster.pid: pgrx's server for $2 isn't running"
+  echo "$p"
 }
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0 # sourced by test-check.sh for the checks alone
 
