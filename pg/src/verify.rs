@@ -34,6 +34,10 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
     let index = crate::am::open_bitbm25_index(oid);
     let meta = read_meta(&index);
     let m = read_manifest(&index, &meta);
+    // an index of another format is old, not damaged: reindex-required, as a query says, before
+    // any checksum below (read_pending reads the descriptor through read_descriptor, which
+    // refuses another analysis version, before it reads the list)
+    crate::view::require_current_format(&m.segments);
     crate::pending::read_pending(&index, &meta.pending); // raises on a bad stamp or CRC
     // the descriptor's chain, read and decoded (a bad stamp raises; a bad body is corrupt)
     let bytes = read_chain(&index, &meta.schema, Kind::Schema).unwrap_or_else(|err| corrupt(&index, "schema", &meta.schema, err.summary()));
@@ -66,7 +70,11 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
             if crc32fast::hash(b.as_ref()) != e.exclusion_crc {
                 corrupt(&index, "exclusion", &c, "its bytes differ from what was written (CRC)".into());
             }
-            seg.exclusion_from_bytes(b.as_ref()).unwrap_or_else(|err| corrupt(&index, "exclusion", &c, err.to_string()));
+            // another exclusion format is old too, as the query's view raises it
+            seg.exclusion_from_bytes(b.as_ref()).unwrap_or_else(|err| match bitbm25::diagnostic(&err) {
+                Some(bitbm25::Diagnostic::Incompatible(_)) => crate::diag::raise_engine(err, crate::diag::EngineAt::Other),
+                _ => corrupt(&index, "exclusion", &c, err.to_string()),
+            });
         }
     }
 }
