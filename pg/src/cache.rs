@@ -105,6 +105,7 @@ impl<W: Write> Write for Crc<W> {
 /// DETAIL the step and the OS error), and a file whose bytes are damaged is rebuilt from the pages,
 /// as Postgres rebuilds its relcache init file.
 pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Segment {
+    crate::view::require_current_format([e]); // another format is old, not corrupt
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
     let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
