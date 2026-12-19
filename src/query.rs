@@ -879,7 +879,7 @@ struct Edits {
 
 /// Most cells a term's rows may take before it is tested alone, in three rows, instead of kept
 /// for the terms after it (a long literal against a long term at a large distance).
-const MAX_EDIT_CELLS: u64 = 1 << 22;
+pub(crate) const MAX_EDIT_CELLS: u64 = 1 << 22;
 
 impl Edits {
     fn new(term: &str, max: u32, transpositions: bool) -> Edits {
@@ -966,7 +966,8 @@ impl Edits {
             at += self.chars[keep].len_utf8();
             keep += 1;
         }
-        let width = (self.hi(m) - self.lo(m) + 1) as u64;
+        // every row is at most the band's width (the last row's may be narrower: fixes-fr2 F2)
+        let width = (n as u64 + 1).min(2 * u64::from(self.max) + 1);
         if width * (m as u64 + 1) > MAX_EDIT_CELLS {
             return self.alone(text); // ponytail: no reuse for huge rows; the work stays n·m
         }

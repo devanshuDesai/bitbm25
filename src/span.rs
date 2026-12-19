@@ -324,21 +324,23 @@ impl Prog {
     /// disjoint form its orders' (each an antichain) before they are minimized, an unordered node
     /// an event per kid's interval, an ordered one a cursor per kid. Lists grow by doubling (three
     /// times their items while they move) and are kept for reuse (`Scratch`): summed over nodes.
+    /// Saturating, as the heap bound is.
     pub(crate) fn heap(&self) -> (u64, u64) {
-        let iv = std::mem::size_of::<Iv>() as u64;
-        let per_position = self.nodes.iter().map(|n| match n {
-            N::Or(ks) => 3 * iv * ks.len() as u64,
-            N::Disjoint(os) => 3 * iv * (os.len() as u64 + 1),
-            N::Unordered(gs) => 3 * iv + 3 * 16 * gs.len() as u64,
-            _ => 3 * iv,
+        use std::num::Saturating as S;
+        let (iv, n) = (S(std::mem::size_of::<Iv>() as u64), |k: usize| S(k as u64));
+        let per_position = self.nodes.iter().map(|node| match node {
+            N::Or(ks) => S(3) * iv * n(ks.len()),
+            N::Disjoint(os) => S(3) * iv * (n(os.len()) + S(1)),
+            N::Unordered(gs) => S(3) * iv + S(3 * 16) * n(gs.len()),
+            _ => S(3) * iv,
         });
-        let fixed = self.nodes.iter().map(|n| match n {
-            N::Ordered(ks) | N::Or(ks) | N::AllAt(ks) => 64 + 40 * ks.len() as u64,
-            N::Disjoint(os) => 64 + os.iter().map(|o| 40 * o.len() as u64 + 24).sum::<u64>(),
-            N::Unordered(gs) => 64 + 48 * gs.len() as u64,
-            _ => 64,
+        let fixed = self.nodes.iter().map(|node| match node {
+            N::Ordered(ks) | N::Or(ks) | N::AllAt(ks) => S(64) + S(40) * n(ks.len()),
+            N::Disjoint(os) => S(64) + os.iter().map(|o| S(40) * n(o.len()) + S(24)).fold(S(0), |a, b| a + b),
+            N::Unordered(gs) => S(64) + S(48) * n(gs.len()),
+            _ => S(64),
         });
-        (per_position.sum(), fixed.sum::<u64>() + 24 * self.nodes.len() as u64)
+        (per_position.fold(S(0), |a, b| a + b).0, (fixed.fold(S(0), |a, b| a + b) + S(24) * n(self.nodes.len())).0)
     }
 
     fn push(&mut self, n: N) -> usize {

@@ -13,8 +13,13 @@
 //! up to twice its items, three times while it moves; a hash table up to its bucket count, twice
 //! while it grows. Its terms are proved in the comments beside them; `tests/memory.rs` measures
 //! the real peak against it on adversarial inputs.
+//!
+//! Every sum and product saturates (`S`), and a saturated value stays saturated through a
+//! division (`ceil_div`): a bound that would pass u64::MAX is u64::MAX, past any budget, whatever
+//! the inputs (a fuzzy distance of 4294967295, say).
 
 use std::mem::size_of;
+use std::num::Saturating;
 use std::ops::Range;
 
 use crate::analysis::{Long, Tokenizer};
@@ -65,6 +70,27 @@ impl Most {
     pub(crate) const UNBOUNDED: Most = Most { tokens: usize::MAX, term_bytes: usize::MAX, proven: true };
 }
 
+/// Bytes and counts, saturating.
+type S = Saturating<u64>;
+
+const fn s(n: u64) -> S {
+    Saturating(n)
+}
+
+fn size<T>() -> S {
+    s(size_of::<T>() as u64)
+}
+
+/// `x / d` rounded up, saturated if `x` is.
+fn ceil_div(x: S, d: u64) -> S {
+    if x.0 == u64::MAX { x } else { s(x.0.div_ceil(d)) }
+}
+
+/// `x / d` rounded down, saturated if `x` is.
+fn floor_div(x: S, d: u64) -> S {
+    if x.0 == u64::MAX { x } else { s(x.0 / d) }
+}
+
 impl Analyzer {
     /// The most tokens and distinct-term bytes `text` bytes of tokenized text yield (the value
     /// read, or under `convert=` its conversion: `tokenized_len`); None where that can't be shown.
@@ -86,57 +112,57 @@ impl Analyzer {
     pub(crate) fn most(&self, text: u64, elements: u64) -> Option<Most> {
         let (t, d) = self.f.stem.and_then(|i| crate::analysis::lang::LANGUAGES[i].stem).map_or((0, 0), crate::analysis::lang::Stem::growth);
         let (c, den) = crate::analyzer::stemmed_bytes(t);
+        let (c, d, text, elements) = (s(c), s(d), s(text), s(elements));
         // W and H, H None for reading forms (their bytes unbounded); stacked grams: neither
-        let (w, h): (u64, Option<u64>) = match self.tok {
-            Tokenizer::Ngram { .. } | Tokenizer::EdgeNgram { .. } => (u64::MAX, None),
-            Tokenizer::Whitespace | Tokenizer::Simple => ((text + elements) / 2, Some(text)),
-            Tokenizer::Literal => (elements, Some(text)),
+        let (w, h): (Option<S>, Option<S>) = match self.tok {
+            Tokenizer::Ngram { .. } | Tokenizer::EdgeNgram { .. } => (None, None),
+            Tokenizer::Whitespace | Tokenizer::Simple => (Some(floor_div(text + elements, 2)), Some(text)),
+            Tokenizer::Literal => (Some(elements), Some(text)),
             #[cfg(feature = "jieba")]
-            Tokenizer::Jieba { search: true, .. } => (2 * text, Some(6 * text)),
+            Tokenizer::Jieba { search: true, .. } => (Some(s(2) * text), Some(s(6) * text)),
             #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
-            Tokenizer::Lindera { reading: true, nfkc, .. } => (if nfkc { 11 * text } else { text }, None),
+            Tokenizer::Lindera { reading: true, nfkc, .. } => (Some(if nfkc { s(11) * text } else { text }), None),
             #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
-            Tokenizer::Lindera { nfkc: true, .. } => (11 * text, Some(11 * text)),
-            _ => (text, Some(text)),
+            Tokenizer::Lindera { nfkc: true, .. } => (Some(s(11) * text), Some(s(11) * text)),
+            _ => (Some(text), Some(text)),
         };
         let split = match self.f.max_token {
             Some(m) if self.f.long == Long::Split => Some(m as u64),
             _ => None,
         };
-        let mut tokens = self.tokens_per_byte().map(|k| k.saturating_mul(text));
+        let mut tokens = self.tokens_per_byte().map(|k| s(k) * text);
         if let Tokenizer::Ngram { min, max, .. } = self.tok {
             // `max - min + 1` grams at each character of the folded value, which has at most one
             // character per byte, two under ASCII folding (`folding_keeps_a_character_per_byte`)
-            tokens = Some((u64::from(max - min) + 1) * ngram_chars(self, text));
+            tokens = Some(s(u64::from(max - min) + 1) * ngram_chars(self, text));
         }
-        match (split, h) {
+        match (split, w, h) {
             // unsplit: W
-            (None, _) if w != u64::MAX => tokens = Some(tokens.map_or(w, |k| k.min(w))),
-            (Some(m), Some(h)) => {
+            (None, Some(w), _) => tokens = Some(tokens.map_or(w, |k| k.min(w))),
+            (Some(m), Some(w), Some(h)) => {
                 // the filtered bytes of every token, times den
-                let f = (c * h).saturating_add(d.saturating_mul(den).saturating_mul(w));
-                let mut most = f.div_ceil(den);
+                let f = c * h + d * s(den) * w;
+                let mut most = ceil_div(f, den);
                 if m > 2 {
-                    let p = m - 2;
-                    most = most.min(w.saturating_add((2 * f).div_ceil(p * den)));
+                    most = most.min(w + ceil_div(s(2) * f, (m - 2).saturating_mul(den)));
                 }
                 tokens = Some(tokens.map_or(most, |k| k.min(most)));
             }
             _ => {}
         }
         let tokens = tokens?;
-        let words: Option<u64> = match self.tok {
+        let words: Option<S> = match self.tok {
             Tokenizer::Ngram { .. } => None,
-            Tokenizer::EdgeNgram { .. } => Some(self.stack_width() as u64 * text),
+            Tokenizer::EdgeNgram { .. } => Some(s(self.stack_width() as u64) * text),
             _ => h,
         };
-        let filtered = words.map(|w| (c * w).div_ceil(den).saturating_add(d.saturating_mul(tokens)));
-        let cut = self.max_term_bytes().map(|m| (m as u64).saturating_mul(tokens));
+        let filtered = words.map(|w| ceil_div(c * w, den) + d * tokens);
+        let cut = self.max_term_bytes().map(|m| s(m as u64) * tokens);
         let term_bytes = match (filtered, cut) {
             (Some(f), Some(m)) => f.min(m),
             (f, m) => f.or(m)?,
         };
-        Some(Most { tokens: cap(tokens), term_bytes: cap(term_bytes), proven: true })
+        Some(Most { tokens: cap(tokens.0), term_bytes: cap(term_bytes.0), proven: true })
     }
 
     /// The analyzer's own heap while it runs over one element of at most `bytes` bytes (`text`
@@ -144,23 +170,23 @@ impl Analyzer {
     /// `most`), a few at once; an `ngram` value's folded copy and character map (24 bytes a
     /// character, at most 2 characters a byte, grown by doubling); OpenCC's converted copy;
     /// Lindera's and Jieba's token lists for the element, a few words a token.
-    pub(crate) fn transient(&self, bytes: u64, text: u64, m: &Most) -> u64 {
+    fn transient(&self, bytes: S, text: S, m: &Most) -> S {
         let (t, d) = self.f.stem.and_then(|i| crate::analysis::lang::LANGUAGES[i].stem).map_or((0, 0), crate::analysis::lang::Stem::growth);
         let (c, den) = crate::analyzer::stemmed_bytes(t);
-        let word = (c * text.max(bytes)).div_ceil(den) + d;
-        let map = |chars: u64| 3 * chars * (1 + size_of::<(usize, Range<usize>)>() as u64);
-        let tokens = m.tokens as u64;
-        4 * word.min(m.term_bytes as u64 + d)
-            + 3 * text
+        let word = ceil_div(s(c) * text.max(bytes), den) + s(d);
+        let map = |chars: S| s(3) * chars * (s(1) + size::<(usize, Range<usize>)>());
+        let tokens = s(m.tokens as u64);
+        s(4) * word.min(s(m.term_bytes as u64) + s(d))
+            + s(3) * text
             + match self.tok {
                 Tokenizer::Ngram { .. } => map(ngram_chars(self, bytes)),
                 #[cfg(feature = "jieba")]
-                Tokenizer::Jieba { .. } => 3 * 64 * tokens,
+                Tokenizer::Jieba { .. } => s(3 * 64) * tokens,
                 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
-                Tokenizer::Lindera { .. } => 3 * 256 * tokens + map(text),
+                Tokenizer::Lindera { .. } => s(3 * 256) * tokens + map(text),
                 _ => {
                     let _ = tokens;
-                    0
+                    s(0)
                 }
             }
     }
@@ -168,8 +194,8 @@ impl Analyzer {
 
 /// The most characters an `ngram` analyzer's folded value has for `bytes` bytes: one a byte,
 /// two under ASCII folding (`folding_keeps_a_character_per_byte`, `folding_at_most_doubles`).
-fn ngram_chars(a: &Analyzer, bytes: u64) -> u64 {
-    if a.f.accents == crate::analysis::Accents::Ascii { 2 * bytes } else { bytes }
+fn ngram_chars(a: &Analyzer, bytes: S) -> S {
+    if a.f.accents == crate::analysis::Accents::Ascii { s(2) * bytes } else { bytes }
 }
 
 fn cap(n: u64) -> usize {
@@ -180,30 +206,33 @@ fn cap(n: u64) -> usize {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Shape {
     /// Distinct parts, and the bytes of their texts.
-    parts: u64,
-    part_bytes: u64,
-    longest: u64,
+    parts: S,
+    part_bytes: S,
+    longest: S,
     /// The most times one term is a term part's leaf: a term's tokens are marked once each time.
-    term_times: u64,
+    term_times: S,
     /// Pattern and fuzzy parts, each counted by its leaves: each leaf marks each token once at most.
-    pattern_leaves: u64,
+    pattern_leaves: S,
     /// The most leaves one pattern or fuzzy part's walk appends (its temporary token list).
-    pattern_temp: u64,
-    /// The most one compiled pattern and its state take, of every pattern leaf the queries hold
-    /// (the matcher and the walk each use one at a time: `pattern_heap`).
-    pattern_heap: u64,
+    pattern_temp: S,
+    /// The most one compiled pattern other than a fuzzy term and its state take, of every such
+    /// leaf the queries hold, and each fuzzy leaf's literal characters and distance, whose state
+    /// depends on the longest term the value can hold (`pattern_heap`, `fuzzy_heap`); the
+    /// matcher and the walk each use one pattern at a time.
+    pattern_heap: S,
+    fuzzy: Vec<(S, S)>,
     /// Over every interval walk of every phrase and span part: the most slot leaves and slots one
     /// has, its program's heap per position (`Prog::heap`), and its fixed bytes (the program's,
     /// the witness span's).
-    span_leaves: u64,
-    span_slots: u64,
-    span_lists: u64,
-    span_bytes: u64,
+    span_leaves: S,
+    span_slots: S,
+    span_lists: S,
+    span_bytes: S,
     /// For the matcher: over every span the queries hold, the most slot leaves, and its program's
     /// heap per position and fixed; a phrase copies one position list.
-    match_leaves: u64,
-    match_lists: u64,
-    match_bytes: u64,
+    match_leaves: S,
+    match_lists: S,
+    match_bytes: S,
 }
 
 impl Shape {
@@ -211,21 +240,21 @@ impl Shape {
     pub(crate) fn of(qs: &[Query]) -> Shape {
         let mut s = Shape::default();
         let mut parts: Vec<String> = Vec::new();
-        let mut terms: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+        let mut terms: std::collections::HashMap<&str, S> = std::collections::HashMap::new();
         for q in qs {
             s.walk(q, &mut parts, &mut terms);
             s.matcher(q);
             s.patterns(q);
         }
-        s.parts = parts.len() as u64;
-        s.part_bytes = parts.iter().map(|p| p.len() as u64).sum();
-        s.longest = parts.iter().map(|p| p.len() as u64).max().unwrap_or(0);
-        s.term_times = terms.values().copied().max().unwrap_or(0);
+        s.parts = sz(parts.len());
+        s.part_bytes = parts.iter().map(|p| sz(p.len())).fold(S::default(), |a, b| a + b);
+        s.longest = parts.iter().map(|p| sz(p.len())).max().unwrap_or_default();
+        s.term_times = terms.values().copied().max().unwrap_or_default();
         s
     }
 
     pub(crate) fn parts_size(&self) -> (usize, usize, usize) {
-        (self.parts as usize, self.part_bytes as usize, self.longest as usize)
+        (cap(self.parts.0), cap(self.part_bytes.0), cap(self.longest.0))
     }
 
     fn part(parts: &mut Vec<String>, text: String) {
@@ -234,7 +263,7 @@ impl Shape {
         }
     }
 
-    fn walk<'q>(&mut self, q: &'q Query, parts: &mut Vec<String>, terms: &mut std::collections::HashMap<&'q str, u64>) {
+    fn walk<'q>(&mut self, q: &'q Query, parts: &mut Vec<String>, terms: &mut std::collections::HashMap<&'q str, S>) {
         match q {
             Query::Term(t) => {
                 Self::part(parts, t.clone());
@@ -243,7 +272,7 @@ impl Shape {
             Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => {
                 Self::part(parts, crate::explain::render(q));
                 self.pattern_leaves += 1;
-                self.pattern_temp = self.pattern_temp.max(1);
+                self.pattern_temp = self.pattern_temp.max(s(1));
             }
             Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.walk(inner, parts, terms),
             Query::Or(qs) if crate::explain::fuzzy_literal(qs).is_some() => {
@@ -272,11 +301,11 @@ impl Shape {
     fn interval_walk(&mut self, part: &Span) -> std::io::Result<()> {
         let slots = part.slot_queries();
         let (lists, fixed) = program(part);
-        self.span_slots = self.span_slots.max(slots.len() as u64);
-        self.span_leaves = self.span_leaves.max(slots.iter().map(|q| leaves(q)).sum());
+        self.span_slots = self.span_slots.max(sz(slots.len()));
+        self.span_leaves = self.span_leaves.max(slots.iter().map(|q| leaves(q)).fold(S::default(), |a, b| a + b));
         self.span_lists = self.span_lists.max(lists);
         // the program, the witness span (a clone of the part under it), the slot queries' list
-        self.span_bytes = self.span_bytes.max(fixed + part.nodes() as u64 * 2 * size_of::<Span>() as u64 + slots.len() as u64 * 8);
+        self.span_bytes = self.span_bytes.max(fixed + sz(part.nodes()) * s(2) * size::<Span>() + sz(slots.len()) * s(8));
         Ok(())
     }
 
@@ -285,11 +314,11 @@ impl Shape {
         match q {
             Query::Span(sp) => {
                 let (lists, fixed) = program(sp);
-                self.match_leaves = self.match_leaves.max(sp.slot_queries().iter().map(|q| leaves(q)).sum());
+                self.match_leaves = self.match_leaves.max(sp.slot_queries().iter().map(|q| leaves(q)).fold(S::default(), |a, b| a + b));
                 self.match_lists = self.match_lists.max(lists);
                 self.match_bytes = self.match_bytes.max(fixed);
             }
-            Query::Phrase(_) => self.match_leaves = self.match_leaves.max(1),
+            Query::Phrase(_) => self.match_leaves = self.match_leaves.max(s(1)),
             Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| self.matcher(q)),
             Query::Not(q) | Query::Unscored { inner: q, .. } | Query::Boost(q, _) => self.matcher(q),
             _ => {}
@@ -304,72 +333,96 @@ impl Shape {
             Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| self.patterns(q)),
             Query::Not(q) | Query::Unscored { inner: q, .. } | Query::Boost(q, _) => self.patterns(q),
             Query::Span(sp) => sp.slot_queries().into_iter().for_each(|q| self.patterns(q)),
+            Query::Fuzzy { term, distance, .. } => self.fuzzy.push((sz(term.chars().count()), s(u64::from(*distance)))),
             q => self.pattern_heap = self.pattern_heap.max(pattern_heap(q)),
         }
+    }
+
+    /// The most one pattern and its state take, for a value whose terms are at most `longest`
+    /// bytes.
+    fn pattern(&self, longest: S) -> S {
+        self.fuzzy.iter().map(|&(l, m)| fuzzy_heap(l, m, longest)).fold(self.pattern_heap, S::max)
     }
 }
 
 /// One compiled pattern and the state it builds as it tests terms (`Query::pattern`,
-/// `Pattern::matches`): a regex's program and caches, under the `regex` crate's default limits
-/// (`size_limit` 10 MiB, `dfa_size_limit` 2 MiB; counted twice over for its meta engine's other
-/// caches); a fuzzy term's edit rows (`Edits`), one row of at most 2m + 1 cells per character
-/// read of a term, and reading stops past L + m characters (no cell within m then), with the
-/// characters and bytes read, grown; a prefix, wildcard or range's bytes (`glob` allocates
-/// nothing).
-fn pattern_heap(q: &Query) -> u64 {
+/// `Pattern::matches`), a fuzzy term's aside (`fuzzy_heap`): a regex's program and caches, under
+/// the `regex` crate's default limits (`size_limit` 10 MiB, `dfa_size_limit` 2 MiB; counted twice
+/// over for its meta engine's other caches); a prefix, wildcard or range's bytes (`glob`
+/// allocates nothing).
+fn pattern_heap(q: &Query) -> S {
     match q {
-        Query::Regex(p) => 24 * (1 << 20) + 4 * p.len() as u64,
-        Query::Fuzzy { term, distance, .. } => {
-            let (l, m) = (term.chars().count() as u64, u64::from(*distance).min(u64::from(u32::MAX)));
-            let read = l + m + 1;
-            3 * (4 * read * (2 * m + 1) + 8 * read + 4 * read) + 8 * l + 256
-        }
-        Query::Prefix(t) | Query::Wildcard(t) => 3 * t.len() as u64 + 256,
-        Query::Range { lower, upper } => 2 * (lower.as_ref().map_or(0, String::len) + upper.as_ref().map_or(0, String::len)) as u64 + 256,
-        _ => 0,
+        Query::Regex(p) => s(24 << 20) + s(4) * sz(p.len()),
+        Query::Prefix(t) | Query::Wildcard(t) => s(3) * sz(t.len()) + s(256),
+        Query::Range { lower, upper } => s(2) * (sz(lower.as_ref().map_or(0, String::len)) + sz(upper.as_ref().map_or(0, String::len))) + s(256),
+        _ => s(0),
     }
+}
+
+/// A fuzzy term's state (`Edits`) for a literal of `l` characters at distance `m`, testing terms
+/// of at most `longest` bytes: a row holds the cells within m of its diagonal that the literal's
+/// l + 1 columns have, at most min(2m + 1, l + 1); a term is read to at most min(l + m, its
+/// characters) characters (one longer by more than m is refused by its length alone), and its
+/// rows are kept only while a row's most cells times its rows fit `MAX_EDIT_CELLS`, past which it
+/// is tested alone in three rows of l + 1; each kept row with its character (4 bytes), its bytes
+/// (at most 4) and its start (8); grown; and the literal's characters.
+fn fuzzy_heap(l: S, m: S, longest: S) -> S {
+    let cells = s(crate::query::MAX_EDIT_CELLS);
+    let width = (s(2) * m + s(1)).min(l + s(1));
+    let read = (l + m).min(longest) + s(1);
+    let kept = (width * read).min(cells);
+    let rows = read.min(s(cells.0 / width.0));
+    s(3) * (s(4) * kept + s(16) * rows) + s(12) * (l + s(1)) + s(8) * l + s(256)
 }
 
 /// A span's program's heap (`Prog::heap`): per position, and fixed. One that doesn't compile is
 /// never evaluated (the matcher refuses it when built; the walk marks nothing for it).
-fn program(s: &Span) -> (u64, u64) {
+fn program(span: &Span) -> (S, S) {
     let mut n = 0;
-    s.compile(&mut |_| {
+    span.compile(&mut |_| {
         n += 1;
         n - 1
     })
-    .map_or((0, 0), |p| p.heap())
+    .map_or((s(0), s(0)), |p| {
+        let (per, fixed) = p.heap();
+        (s(per), s(fixed))
+    })
 }
 
 /// A slot query's leaves: each appends a term's or a pattern's tokens.
-fn leaves(q: &Query) -> u64 {
+fn leaves(q: &Query) -> S {
     match q {
-        Query::Or(qs) | Query::And(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().map(leaves).sum(),
+        Query::Or(qs) | Query::And(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().map(leaves).fold(S::default(), |a, b| a + b),
         Query::Unscored { inner, .. } | Query::Boost(inner, _) | Query::Not(inner) => leaves(inner),
-        _ => 1,
+        _ => s(1),
     }
+}
+
+fn sz(n: usize) -> S {
+    s(n as u64)
 }
 
 /// A hash table of `n` entries of `entry` bytes, as hashbrown sizes it: buckets a power of two
 /// at most 7/8 full (4 or 8 for few), a control byte each plus a group's width. While it grows to
 /// that, the table half its size is live too: 3/2 of this.
-fn table(n: u64, entry: u64) -> u64 {
-    if n == 0 {
-        return 0;
+fn table(n: S, entry: S) -> S {
+    if n.0 == 0 {
+        return s(0);
     }
-    let buckets = if n < 4 {
-        4
-    } else if n < 8 {
-        8
+    let buckets = if n.0 < 4 {
+        s(4)
+    } else if n.0 < 8 {
+        s(8)
     } else {
-        (n * 8 / 7).next_power_of_two()
+        s(floor_div(n * s(8), 7).0.checked_next_power_of_two().unwrap_or(u64::MAX))
     };
-    buckets * (entry + 1) + 16
+    buckets * (entry + s(1)) + s(16)
 }
 
-/// A vector of `n` items of `size` grown by doubling: twice its items, three times as it moves.
-fn grown(n: u64, size: usize) -> u64 {
-    3 * (n + 4) * size as u64
+/// A vector of `n` items of `size` bytes grown by doubling: twice its items, three times as it
+/// moves.
+fn grown(n: S, size: S) -> S {
+    s(3) * (n + s(4)) * size
 }
 
 /// The bound of one highlight that reads `bytes` bytes (`text` once tokenized: `tokenized_len`)
@@ -378,7 +431,7 @@ fn grown(n: u64, size: usize) -> u64 {
 /// the placement holds it to. Where `Analyzer::most` shows no bound, the most is taken from the
 /// budget (`budget` bytes): the largest the bound fits in, refused past it as the budget is.
 pub(crate) fn bound(a: &Analyzer, shape: &Shape, bytes: usize, text: u64, elements: usize, with_tokens: bool, then: &Downstream, budget: u64) -> (u64, Most) {
-    let cost = |m: &Most| cost(a, shape, bytes as u64, text, elements as u64, with_tokens, then, m);
+    let cost = |m: &Most| cost(a, shape, sz(bytes), s(text), sz(elements), with_tokens, then, m).0;
     if let Some(m) = a.most(text, elements as u64) {
         return (cost(&m), m);
     }
@@ -407,45 +460,48 @@ pub(crate) fn bound(a: &Analyzer, shape: &Shape, bytes: usize, text: u64, elemen
 /// - after: the marks, the parts, the tokens kept (and the placed ones they are copied from),
 ///   and what the caller builds from them.
 #[allow(clippy::too_many_arguments)]
-fn cost(a: &Analyzer, shape: &Shape, bytes: u64, text: u64, n: u64, with_tokens: bool, then: &Downstream, most: &Most) -> u64 {
-    let (t, e) = (most.tokens as u64, most.term_bytes as u64);
+fn cost(a: &Analyzer, shape: &Shape, bytes: S, text: S, n: S, with_tokens: bool, then: &Downstream, most: &Most) -> S {
+    let (t, e) = (s(most.tokens as u64), s(most.term_bytes as u64));
     let d = t.min(e);
-    let placed = 2 * t * size_of::<Placed>() as u64;
-    let terms = table(d, size_of::<(Box<str>, u32)>() as u64) * 3 / 2 + e;
+    let placed = s(2) * t * size::<Placed>();
+    let terms = floor_div(table(d, size::<(Box<str>, u32)>()) * s(3), 2) + e;
     let held = placed + terms;
-    let place = held + n * size_of::<&str>() as u64 + a.transient(bytes, text, most);
-    let names = d * size_of::<&str>() as u64;
+    let place = held + n * size::<&str>() + a.transient(bytes, text, most);
+    let names = d * size::<&str>();
+    // one pattern, testing terms of at most `max_term_bytes`, and of at most every distinct
+    // term's bytes together
+    let pattern_heap = shape.pattern(a.max_term_bytes().map_or(e, |m| e.min(sz(m))));
     // Row::of_numbered: counts, each term's list (exact), the sequence (exact), the table (one
     // reservation of D entries)
-    let row = 4 * d + d * size_of::<Vec<u32>>() as u64 + 4 * t + 2 * t * size_of::<&str>() as u64 + table(d, (size_of::<&str>() + size_of::<Vec<u32>>()) as u64);
+    let row = s(4) * d + d * size::<Vec<u32>>() + s(4) * t + s(2) * t * size::<&str>() + table(d, size::<&str>() + size::<Vec<u32>>());
     // Query::eval: a span's slot lists (each leaf's positions, grown, all kept) and its program's
     // lists; a phrase's copied first list; one pattern
-    let eval = 3 * 4 * shape.match_leaves * t + shape.match_lists * t + shape.match_bytes + 4 * t + shape.pattern_heap;
+    let eval = s(3 * 4) * shape.match_leaves * t + shape.match_lists * t + shape.match_bytes + s(4) * t + pattern_heap;
     let matching = held + names + row + eval;
     // Row::of: counts, each term's tokens (exact)
-    let marker = 4 * d + d * size_of::<Vec<u32>>() as u64 + 4 * t;
-    let parts = grown(shape.parts, size_of::<String>()) + 2 * shape.part_bytes;
+    let marker = s(4) * d + d * size::<Vec<u32>>() + s(4) * t;
+    let parts = grown(shape.parts, size::<String>()) + s(2) * shape.part_bytes;
     let r = t * (shape.term_times + shape.pattern_leaves);
-    let h = if with_tokens { r } else { 0 };
-    let raw = grown(r, size_of::<RawMark>()) + grown(h, 4);
-    let pattern = grown(shape.pattern_temp * t, 4) + shape.pattern_heap;
+    let h = if with_tokens { r } else { s(0) };
+    let raw = grown(r, size::<RawMark>()) + grown(h, s(4));
+    let pattern = grown(shape.pattern_temp * t, s(4)) + pattern_heap;
     // slot_lists: one slot's leaf tokens (grown), each slot's positions (exact, a leaf's tokens
     // each), every matched token (grown), the lists (grown); the program's node lists (an OR's
     // kids' intervals, grown); the intervals (grown); a pattern; the witness span and program
     let st = shape.span_leaves * t;
-    let span = if shape.span_slots == 0 { 0 } else { grown(st, 4) + 4 * st + grown(st, 4) + grown(shape.span_slots, size_of::<Vec<u32>>()) + shape.span_lists * t + grown(t, 8) + shape.pattern_heap + shape.span_bytes };
+    let span = if shape.span_slots.0 == 0 { s(0) } else { grown(st, s(4)) + s(4) * st + grown(st, s(4)) + grown(shape.span_slots, size::<Vec<u32>>()) + shape.span_lists * t + grown(t, s(8)) + pattern_heap + shape.span_bytes };
     let marking = held + names + marker + parts + raw + pattern.max(span);
-    let marks = r * (size_of::<Mark>() as u64 + 4);
-    let finish = held + names + marker + parts + raw + marks + grown(h, 4);
-    let tokens = if with_tokens { t * size_of::<(u32, Range<usize>)>() as u64 + placed } else { 0 };
-    let after = marks + parts + tokens + then.fixed + then.per_token * t + then.per_mark * r;
+    let marks = r * (size::<Mark>() + s(4));
+    let finish = held + names + marker + parts + raw + marks + grown(h, s(4));
+    let tokens = if with_tokens { t * size::<(u32, Range<usize>)>() + placed } else { s(0) };
+    let after = marks + parts + tokens + s(then.fixed) + s(then.per_token) * t + s(then.per_mark) * r;
     place.max(matching).max(marking).max(finish).max(after)
 }
 
 /// The cost of one mark the walk adds past the bound (a phrase or span part's), charged before
 /// it is added: its raw mark (grown), the mark built from it and its part, and the caller's.
 pub(crate) fn mark_charge(then: &Downstream) -> u64 {
-    3 * size_of::<RawMark>() as u64 + size_of::<Mark>() as u64 + 4 + then.per_mark
+    (s(3) * size::<RawMark>() + size::<Mark>() + s(4) + s(then.per_mark)).0
 }
 
 /// The cost of one token a phrase or span mark holds, for a snippet's marks: its entry in the
@@ -455,7 +511,7 @@ pub(crate) const HELD_CHARGE: u64 = 3 * 4 + 3 * 4;
 /// The cost of one term copied into a mark (a snippet's): the string and its bytes, and the
 /// caller's.
 pub(crate) fn term_charge(len: usize, then: &Downstream) -> u64 {
-    size_of::<String>() as u64 + len as u64 + then.per_term + then.per_term_byte * len as u64
+    (size::<String>() + sz(len) + s(then.per_term) + s(then.per_term_byte) * sz(len)).0
 }
 
 use crate::highlight::{Mark, Placed, RawMark};
