@@ -3,7 +3,9 @@
 # libpq. A copy of check.sh runs with a fake cargo and a stand-in for the suites: a Makefile whose
 # installcheck asks, through libpq as pg_regress does, which server it reached. Each run exports
 # PGHOSTADDR, PGSERVICE or PGPORT toward a decoy server or a port where none listens, or spells
-# config.toml's base_port as TOML allows but a line-by-line reading misses.
+# config.toml's base_port as TOML allows but a line-by-line reading misses. And check.sh refuses,
+# before cargo runs, PGRX_PG_CONFIG_PATH (pgrx would test and install with another Postgres) and
+# PGRX_TEST_SKIP (pgrx would skip its SQL tests and count them passed).
 # Usage: (cd pg && ./test-check-target.sh <Postgres bin directory>)
 set -u
 bin=${1:?usage: ./test-check-target.sh <Postgres bin directory>}
@@ -29,7 +31,8 @@ case $1 in --configure) echo "'--enable-injection-points' '--enable-tap-tests'" 
 EOF
 cat > "$t/cargo/bin/cargo" <<'EOF'
 #!/bin/sh
-# cargo pgrx test, install, start: the test starts the pgrx server itself
+# cargo pgrx test, install, start: the test starts the pgrx server itself; each call is logged
+echo "$*" >> "$CARGO_HOME/calls"
 [ "$2" = test ] && echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
 exit 0
 EOF
@@ -72,4 +75,18 @@ run PGPORT=$bogus
 # pgrx reads config.toml as TOML: digit separators, an indented key (the same port either way)
 conf "base_port = ${base:0:2}_${base:2}" && run
 conf "  base_port = $base" && run
+
+refuses() { # <VAR=value>: exported to check.sh, which must stop, naming it, before cargo runs
+  local var=${1%%=*}
+  rm -f "$t/cargo/calls"
+  (cd "$t/pg" && env "$1" PGRX_HOME="$t/pgrx" CARGO_HOME="$t/cargo" RUSTUP_HOME="$t" PERL5LIB="$t" PATH="$bin:$PATH" ./check.sh "$v") > "$t/out" 2>&1
+  local status=$?
+  if [[ $status != 0 && ! -e $t/cargo/calls ]] && grep -q "unset $var" "$t/out"; then
+    echo "ok     $1: refused before cargo ran"
+  else
+    echo "WRONG  $1: check.sh exited $status, cargo ran: $(tr '\n' ';' < "$t/cargo/calls" 2>/dev/null)"; tail -3 "$t/out"; wrong=1
+  fi
+}
+refuses PGRX_PG_CONFIG_PATH="$t/pgrx/$v.0/pgrx-install/bin/pg_config"
+refuses PGRX_TEST_SKIP=1
 exit "$wrong"
