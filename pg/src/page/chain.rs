@@ -284,6 +284,8 @@ fn walk_until(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, stop_at: &
             // between a chain's first page and its second, with no page locked: where the tests
             // pause a reader while the pages ahead of it are reused
             crate::inject::injection_point(c"bitbm25-chain-after-first-page");
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            crate::mutations::pause_chain(r.chain_id, block);
         }
         block = w.read(rel, block, |page, s| {
             // SAFETY: the page `read` checked and holds locked.

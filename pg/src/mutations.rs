@@ -20,6 +20,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_pending_alloc_blocks",
     "bitbm25-mutation:test_pending_target_block",
     "bitbm25-mutation:test_pause_worker",
+    "bitbm25-mutation:test_pause_chain",
     "bitbm25-mutation:test_hold_worker_report",
     "bitbm25-mutation:test_fail_reservation",
     "bitbm25-mutation:test_cancel_in_expansion",
@@ -249,6 +250,32 @@ pub(crate) fn walk_stride() -> Option<u32> {
         mark("bitbm25-mutation:test_walk_stride");
         n as u32
     })
+}
+
+/// `bitbm25.test_pause_chain`: the chain id whose walk runs `bitbm25-chain-after-first-page-of`
+/// between its first page and its second, in the process `test_pause_worker` names (0: none). A
+/// chain id above 2^31 - 1 can't be named.
+pub(crate) static TEST_PAUSE_CHAIN: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// Between a chain's first page and its second, with no page locked: when `chain_id` is
+/// `test_pause_chain` and this process is the one `test_pause_worker` names (0: any; n: parallel
+/// worker n alone, so a leader that serialized the setting never pauses itself), logs
+/// `bitbm25 chain pause: pid=<p> chain=<id> next=<block>` (the block the walk reads next: where a
+/// recycled page would be read) and runs `bitbm25-chain-after-first-page-of`.
+pub(crate) fn pause_chain(chain_id: u64, next: pg_sys::BlockNumber) {
+    let want = TEST_PAUSE_CHAIN.get();
+    if want <= 0 || chain_id != want as u64 {
+        return;
+    }
+    mark("bitbm25-mutation:test_pause_chain");
+    let who = TEST_PAUSE_WORKER.get();
+    // SAFETY: plain reads of this process's id and parallel worker number (-1: not a worker).
+    let (pid, worker) = unsafe { (pg_sys::MyProcPid, pg_sys::ParallelWorkerNumber + 1) };
+    if who != 0 && who != worker {
+        return;
+    }
+    pgrx::log!("bitbm25 chain pause: pid={pid} chain={chain_id} next={next}");
+    crate::inject::injection_point(c"bitbm25-chain-after-first-page-of");
 }
 
 /// `bitbm25.test_stamp_mismatch`: '' | 'plan' | 'draft': `cache::stamp_matches` fails at that
@@ -594,6 +621,16 @@ pub(crate) fn register_gucs() {
         &TEST_PAUSE_WORKER,
         0,
         RELEASE_SLOTS as i32 - 1,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"bitbm25.test_pause_chain",
+        c"Test builds: the chain id whose walk pauses after its first page.",
+        c"0: none. The point bitbm25-chain-after-first-page-of runs there, in the process bitbm25.test_pause_worker names (0: any).",
+        &TEST_PAUSE_CHAIN,
+        0,
+        i32::MAX,
         GucContext::Suset,
         GucFlags::default(),
     );
