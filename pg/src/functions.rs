@@ -692,6 +692,8 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             }
         }
         let chars = |r: std::ops::Range<usize>| document[r].chars().count();
+        // a run's last line feed, by byte: a line feed is never part of a longer UTF-8 sequence
+        let feed = |r: std::ops::Range<usize>| document.as_bytes()[r].iter().rposition(|&b| b == b'\n');
         // a mark is never split: a break replaces only the run's whitespace outside marks (a
         // regex or n-gram token can hold whitespace, so a mark can end or start inside the run),
         // and the whitespace a mark holds stays on its line, so it counts there. The marks are
@@ -723,29 +725,39 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             }
             b
         };
-        let mut line = 0usize;
-        // the run before this unit, its last line feed, and what of it a break replaces
-        let mut run: Option<(std::ops::Range<usize>, Option<usize>, std::ops::Range<usize>)> = None;
-        for (n, u) in joined.iter().enumerate() {
-            if n % 4096 == 0 {
-                pgrx::check_for_interrupts();
-            }
-            let (gap, nl, replaced) = run.take().unwrap_or_else(|| (0..u.start, document[..u.start].rfind('\n'), u.start..u.start));
-            run = joined.get(n + 1).map(|v| (u.end..v.start, document[u.end..v.start].rfind('\n'), cut(u.end..v.start)));
-            // the whitespace a mark holds after this unit stays on its line when the next run breaks
-            let tail = match &run {
-                Some((_, None, after)) => chars(u.end..after.start),
-                _ => 0,
-            };
-            let w = chars(u.clone());
-            if let Some(nl) = nl {
-                line = chars(gap.start + nl + 1..gap.end) + w;
-            } else if n > 0 && line + chars(gap.clone()) + w + tail > width && line > 0 {
-                reserve(&mut breaks, 1, total);
-                line = chars(replaced.end..gap.end) + w;
-                breaks.push(replaced);
-            } else {
-                line += chars(gap) + w;
+        if let Some(first) = joined.first() {
+            let mut line = 0usize;
+            // the run before this unit, its last line feed, and what of it a break replaces
+            let (mut gap, mut nl, mut replaced) = (0..first.start, feed(0..first.start), first.start..first.start);
+            for (n, u) in joined.iter().enumerate() {
+                if n % 4096 == 0 {
+                    pgrx::check_for_interrupts();
+                }
+                let w = chars(u.clone());
+                // the run after this unit, as the run before: the whitespace a mark holds at its
+                // start stays on this unit's line when it breaks (`tail`)
+                let (after, after_nl, after_replaced, tail) = match joined.get(n + 1) {
+                    Some(v) => {
+                        let (r, f) = (cut(u.end..v.start), feed(u.end..v.start));
+                        let tail = if f.is_none() && r.start > u.end { chars(u.end..r.start) } else { 0 };
+                        (u.end..v.start, f, r, tail)
+                    }
+                    None => (u.end..u.end, None, u.end..u.end, 0),
+                };
+                match nl {
+                    Some(nl) => line = chars(gap.start + nl + 1..gap.end) + w,
+                    None => {
+                        let g = chars(gap.clone());
+                        if line > 0 && line + g + w + tail > width {
+                            reserve(&mut breaks, 1, total);
+                            line = chars(replaced.end..gap.end) + w;
+                            breaks.push(replaced);
+                        } else {
+                            line += g + w;
+                        }
+                    }
+                }
+                (gap, nl, replaced) = (after, after_nl, after_replaced);
             }
         }
     }
