@@ -264,18 +264,19 @@ pub fn highlights(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, qs:
 /// its tokens are kept, the budget and what the host builds), so values of few sizes compute few
 /// bounds, and a run of short values pays a lookup each (fixes-fr2 F2: the budget check costs
 /// under 0.1% of any highlight). Exact: a remembered bound is the bound of every value with its
-/// inputs. One remembered per slot: a one-element value under `SHORT` bytes has its length's own,
-/// so short values of varied lengths (titles) miss once a length (fixes-fr3 Minor 2); others
-/// share `BOUNDS` slots chosen by their sizes.
+/// inputs. One remembered per slot, a value's slot chosen by its sizes among `BOUNDS`. Once a
+/// one-element value under `SHORT` bytes has displaced another's, each such value has its length's
+/// own slot (`short`), so short values of varied lengths (titles) miss once a length (fixes-fr3
+/// Minor 2); a field highlighter that never sees two collide never builds those.
 pub struct FieldHighlighter {
     hl: Highlighter,
     analyzer: Analyzer,
     gaps: PositionGaps,
-    short: Box<[Cell<Option<Bounded>>]>,
     bounds: [Cell<Option<Bounded>>; BOUNDS],
+    short: std::cell::OnceCell<Box<[Cell<Option<Bounded>>]>>,
 }
 
-/// `FieldHighlighter`'s remembered bounds of values other than one element under `SHORT` bytes.
+/// `FieldHighlighter`'s shared remembered bounds.
 const BOUNDS: usize = 64;
 
 /// The byte lengths under which a one-element value has a remembered bound of its own length.
@@ -302,7 +303,7 @@ struct BoundKey {
 
 impl FieldHighlighter {
     pub fn new(hl: Highlighter, analyzer: Analyzer, gaps: PositionGaps) -> FieldHighlighter {
-        FieldHighlighter { hl, analyzer, gaps, short: (0..SHORT).map(|_| Cell::new(None)).collect(), bounds: std::array::from_fn(|_| Cell::new(None)) }
+        FieldHighlighter { hl, analyzer, gaps, bounds: std::array::from_fn(|_| Cell::new(None)), short: std::cell::OnceCell::new() }
     }
 
     /// `Highlighter::highlights_within` with this field's analyzer and gaps.
@@ -325,11 +326,18 @@ impl FieldHighlighter {
     fn bound_of(&self, value: &TextValue, with_tokens: bool, then: &Downstream, budget: u64) -> (u64, Most) {
         let (bytes, text, elements) = read_size(&self.analyzer, value);
         let key = BoundKey { bytes, text, elements, with_tokens, budget, then: *then };
-        let slot = if elements == 1 && bytes < SHORT { &self.short[bytes] } else { &self.bounds[bytes.wrapping_add(elements.wrapping_mul(7)) % BOUNDS] };
-        if let Some(b) = slot.get().filter(|b| b.key == key) {
+        let short = elements == 1 && bytes < SHORT;
+        let slot = match self.short.get() {
+            Some(own) if short => &own[bytes],
+            _ => &self.bounds[bytes.wrapping_add(elements.wrapping_mul(7)) % BOUNDS],
+        };
+        let held = slot.get();
+        if let Some(b) = held.filter(|b| b.key == key) {
             return (b.need, b.most);
         }
         let (need, most) = crate::heap_bound::bound(&self.analyzer, &self.hl.shape, bytes, text, elements, with_tokens, then, budget);
+        // a short value displacing another's: short values get their own slots from here on
+        let slot = if short && held.is_some() && self.short.get().is_none() { &self.short.get_or_init(|| (0..SHORT).map(|_| Cell::new(None)).collect())[bytes] } else { slot };
         slot.set(Some(Bounded { key, need, most }));
         (need, most)
     }
