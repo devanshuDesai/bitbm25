@@ -475,11 +475,12 @@ mod cost {
     /// (`explain::label`: at most 2 bytes a byte) and a space, once per part of the mark (each
     /// part of a merged mark is one raw mark's); the array's elements and outputs.
     pub(super) fn tags(hl: &bitbm25::Highlighter, begin: &str, end: &str, bytes: usize, elements: usize) -> Downstream {
+        use std::num::Saturating as S;
+        let n = |k: usize| S(k as u64);
         let (parts, _, longest) = hl.parts_size();
-        let longest = longest as u64;
-        let count = |p: &str| (begin.matches(p).count() + end.matches(p).count()) as u64;
-        let tags = (begin.len() + end.len()) as u64 + count("$QUERY_PART") * (1 + 6 * longest) + count("$QUERY_LABEL") * (1 + 2 * longest);
-        Downstream { fixed: 3 * bytes as u64 + 2 * longest + elements as u64 * 56 + parts as u64 / 8 + 64, per_mark: MERGED + 3 * tags, ..Downstream::default() }
+        let count = |p: &str| n(begin.matches(p).count()) + n(end.matches(p).count());
+        let tags = n(begin.len()) + n(end.len()) + count("$QUERY_PART") * (S(1) + S(6) * n(longest)) + count("$QUERY_LABEL") * (S(1) + S(2) * n(longest));
+        Downstream { fixed: (S(3) * n(bytes) + S(2) * n(longest) + n(elements) * S(56) + n(parts / 8) + S(64)).0, per_mark: (S(MERGED) + S(3) * tags).0, ..Downstream::default() }
     }
 
     /// `ansi`: each merged range (grown), its two events and 9 bytes of escapes; the document;
@@ -1020,11 +1021,13 @@ fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitb
 /// the call's heap so far (`heap`, which counted the fragments). A fragment can be longer than
 /// `max_num_chars` (one mark longer than it), so this is known only once they are cut.
 fn html_room(f: &[&bitbm25::Fragment], start: &str, end: &str, heap: u64, bytes: usize) {
-    let need: u64 = f.iter().map(|f| 3 * (6 * f.range.len() as u64 + f.marks.len() as u64 * (start.len() + end.len()) as u64) + 24).sum();
+    use std::num::Saturating as S;
+    let n = |k: usize| S(k as u64);
+    let need = f.iter().map(|f| S(3) * (S(6) * n(f.range.len()) + n(f.marks.len()) * (n(start.len()) + n(end.len()))) + S(24)).fold(S(0), |a, b| a + b).0;
     if heap.saturating_add(need) > memory_limit() {
         over_limit(bytes, heap, Some(("rendering its fragments", need)))
     }
-    noted(heap + need);
+    noted(heap.saturating_add(need));
 }
 
 /// NULL for text that is empty or only whitespace (pg_search's rule, R9).
