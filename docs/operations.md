@@ -418,7 +418,8 @@ rows, segments, bytes, workers and seconds.
   limits. This is not corruption. Cache files are in the data directory. A build's scratch files are
   in the index's tablespace.
 - **SQLSTATE 55000, error id `reindex-required`.** The index uses a format that this version of
-  pg_bitbm25 can't read, or an `ALTER INDEX ... SET` changed an option that the build recorded. See
+  pg_bitbm25 can't read, which `verify`, `prewarm` and `index_info` report too, or an
+  `ALTER INDEX ... SET` changed an option that the build recorded. See
   [Rebuild without downtime](#rebuild-without-downtime) and [docs/versioning.md](versioning.md).
 - **A rising rate of SQLSTATE 40001 on standbys.** See [Replicas](#replicas).
 - **The log line `bitbm25: rebuilding damaged cache file`.** A cache file failed the checks that a

@@ -43,7 +43,8 @@ changelog.
 ### The on-disk format
 
 Every index records the formats it was written in, and the extension refuses an index whose
-formats it can't read. A query on such an index fails with `reindex-required`:
+formats it can't read. A query on such an index fails with `reindex-required`, and so do
+`bitbm25.verify`, `bitbm25.prewarm` and `bitbm25.index_info`:
 `the index was built by another version of pg_bitbm25; run REINDEX`. These are the versions it
 checks:
 

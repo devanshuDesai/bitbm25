@@ -26,4 +26,4 @@ SELECT bitbm25.verify('posts_body_idx', deep => false);
 
 ## Errors
 
-`index-corrupted` for damage, `io-error` when a cache file can't be read or built, `reindex-required` for an index in a format this version can't read, `not-a-bitbm25-index`, `permission-denied` (needs SELECT on the table or the index's columns).
+`index-corrupted` for damage, `io-error` when a cache file can't be read or built, `reindex-required` for an index in a format this version can't read (it checks each segment's pages and existing cache file against their checksums first, so damage found there is reported as `index-corrupted` before the format), `not-a-bitbm25-index`, `permission-denied` (needs SELECT on the table or the index's columns).

@@ -24,4 +24,4 @@ SELECT bitbm25.index_info('posts_body_idx') -> 'segments';
 
 ## Errors
 
-`not-a-bitbm25-index`, `permission-denied` (needs SELECT on the table or every indexed column).
+`not-a-bitbm25-index`, `permission-denied` (needs SELECT on the table or every indexed column), `reindex-required` (a segment in a format this version can't read, among those it opens: the first 64 it lists, or every one with `partition_by` ranges).
