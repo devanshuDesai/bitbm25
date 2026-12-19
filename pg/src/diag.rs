@@ -568,7 +568,7 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
     let all = format!("{check}{create}{body}");
     let tag = (0..).map(|n| if n == 0 { "$swap$".to_string() } else { format!("$swap{n}$") }).find(|t| !all.contains(t.as_str())).expect("a free tag");
     format!(
-        "DO {tag}{check}{tag}; {create} DO {tag}{body}{tag}; DROP INDEX CONCURRENTLY IF EXISTS {}.{}; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>",
+        "DO {tag}{check}{tag}; {create} DO {tag}{body}{tag}; DROP INDEX CONCURRENTLY IF EXISTS {}.{}; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d '<connection string of the writable primary>' -f <file>",
         d.schema, d.retired
     )
 }
