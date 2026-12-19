@@ -78,12 +78,14 @@ cargo pgrx init --pg17 download --pg18 download \
 
 pgrx keeps each source tree under `$PGRX_HOME`, which is `~/.pgrx` by default, and installs it with
 `make install-world-bin`, which leaves out the test modules. Install them from each tree.
-`cargo pgrx info path 18` prints the install directory, `pgrx-install`, inside that tree. The block
-stops at the first error:
+`cargo pgrx info path 18` prints the install directory, `pgrx-install`, inside that tree. pgrx
+gives `PGRX_PG_CONFIG_PATH` precedence over those trees, so the block unsets it. It stops at the
+first error:
 
 ```sh
 (
 	set -eu
+	unset PGRX_PG_CONFIG_PATH
 	for v in 17 18; do
 		prefix=$(cargo pgrx info path "$v")
 		tree=$(dirname "$prefix")
@@ -96,8 +98,11 @@ stops at the first error:
 
 ## Run the extension's tests
 
-Run the tests only on the disposable pgrx installations set up above. `check.sh` clears libpq's
-environment variables and runs the isolation specs on the server that pgrx starts. The TAP tests
+Run the tests only on the disposable pgrx installations set up above. `check.sh` refuses to start
+while `PGRX_PG_CONFIG_PATH` is set, which would send pgrx to another Postgres, or `PGRX_TEST_SKIP`
+is nonempty, which makes pgrx skip its in-backend tests. It names the variable and says to unset
+it. It also clears libpq's environment variables and runs the isolation specs on the server that
+pgrx starts. The TAP tests
 make their own clusters, and the Lead tests among them also connect to the Lead server that
 `LEAD_PORT` names. The commands below that run TAP tests clear `LEAD_PORT`, or set it to the port
 of a Lead container that you started.
@@ -133,11 +138,12 @@ These steps leave out two groups of tests:
 
 - The in-backend tests of the large-data tokenizers, which run only with their cargo features.
   pgrx drops and creates its `pgrx_tests` database with `dropdb` and `createdb`, and `PGHOSTADDR`
-  or a service that `PGSERVICE` names can send them to another server, so unset both:
+  or a service that `PGSERVICE` names can send them to another server, so unset both. This block
+  also unsets the two variables that `check.sh` refuses, which pgrx reads here too:
 
   ```sh
   (
-  	unset PGHOSTADDR PGSERVICE
+  	unset PGHOSTADDR PGSERVICE PGRX_PG_CONFIG_PATH PGRX_TEST_SKIP
   	cd pg && cargo pgrx test pg18 \
   		--features "icu jieba chinese-convert lindera-ja lindera-ko lindera-zh"
   )
@@ -152,7 +158,7 @@ isolation specs. The block first installs the test build with injection points, 
 ```sh
 (
 	set -eu
-	unset LEAD_PORT
+	unset LEAD_PORT PGRX_PG_CONFIG_PATH
 	cd pg
 	PG_CONFIG=$(cargo pgrx info pg-config 18)
 	cargo pgrx install --features "pg18 injection_points" --no-default-features \
@@ -188,6 +194,7 @@ behind. Run them against a Lead container that you start for them and remove aft
    ```sh
    (
    	set -eu
+   	unset PGRX_PG_CONFIG_PATH
    	cd pg
    	PG_CONFIG=$(cargo pgrx info pg-config 18)
    	LEAD_PORT=55432 make installcheck PG_CONFIG="$PG_CONFIG" ISOLATION= \
