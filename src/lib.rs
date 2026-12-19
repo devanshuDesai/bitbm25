@@ -4240,8 +4240,13 @@ mod tests {
         assert!(with(&|_| {}).unwrap().verify().is_ok());
     }
 
+    /// Batched builds make temporary directories named by the process; a test that counts them
+    /// runs alone among the tests that make them.
+    static BATCHED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_build_in_batches_is_the_build_in_one() {
+        let _turn = BATCHED.lock().unwrap_or_else(|e| e.into_inner());
         // Small batches on several threads, merged to a file: the same bytes as one builder makes.
         let docs = corpus(3_000, 31, 60);
         let file = TempPath::new("batched");
@@ -4277,6 +4282,7 @@ mod tests {
 
     #[test]
     fn a_build_never_writes_through_a_file_it_did_not_create() {
+        let _turn = BATCHED.lock().unwrap_or_else(|e| e.into_inner());
         let docs = corpus(300, 5, 30);
         let builder = || Builder::raw(Params::default(), Analyzer::whitespace());
         let rows = || docs.iter().enumerate().map(|(i, d)| Ok((i as u64, d.clone())));
