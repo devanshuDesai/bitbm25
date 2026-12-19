@@ -355,3 +355,23 @@ fn highlight_bound_of_far_fuzzy_terms() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// fixes-fr2 F2 (the review of 77ae644): a fuzzy term's kept edit rows stay within
+/// `MAX_EDIT_CELLS` (4 Mi cells, 16 MiB) for every row, not only the last: a 256-letter literal at
+/// distance 99,744 against a term of 100,000 letters, whose last row is one cell wide and whose
+/// others are 257, tests the term alone in three rows.
+#[test]
+fn fuzzy_rows_within_their_cap() {
+    use bitbm25::{Budget, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap();
+    let a: Analyzer = "whitespace maxtoken=none".parse().unwrap();
+    let text = "x".repeat(100_000);
+    let query = format!("{}~99744", "a".repeat(256));
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, &query, &Default::default()).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let h = hl.highlights_within(&a, PositionGaps::Collapse, TextValue::One(&text), false, &Budget::NONE).unwrap();
+    let peak = PEAK.load(Relaxed) - before;
+    assert!(peak < 32 << 20, "highlighting one 100,000-letter term with a fuzzy literal peaked at {peak} bytes ({} marks)", h.marks.len());
+}
