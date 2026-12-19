@@ -623,15 +623,17 @@ failing query again for a fresh HINT. A change to the old index that commits bet
 block's checks and its swap is not compared. Until the `DROP` finishes, keep other sessions from
 changing either index, their table's definition and the generated names.
 
-Save the SQL to a file and run it on that primary, outside a transaction block. Set `CONNINFO` to
-the primary's connection string, with its host, port and database. Clear `PGSERVICE` and
+Save the SQL to a file and run it on that primary, outside a transaction block. The HINT's own
+line reads `env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d '<connection string of
+the writable primary>' -f <file>`: replace the placeholder with the primary's connection string,
+with its host, port and database, and `<file>` with the saved file. Clear `PGSERVICE` and
 `PGHOSTADDR` first, because libpq fills any setting the string leaves out from them
 ([environment variables](https://www.postgresql.org/docs/18/libpq-envars.html)), and a
 `hostaddr` can send the connection to another server, such as a writable copy, that passes the
 first block's checks:
 
 ```sh
-(unset PGSERVICE PGHOSTADDR; psql -X -v ON_ERROR_STOP=1 -d "$CONNINFO" -f <file>)
+env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d "$CONNINFO" -f <file>
 ```
 
 A failed `DO` block or `CREATE` then stops the script before the swap. Once the

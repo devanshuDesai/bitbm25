@@ -463,8 +463,9 @@ index out of planning. For positions on one field, the
 [phrase-needs-positions](docs/errors/phrase-needs-positions.md) HINT writes this switchover from
 the catalog. A standby can raise the HINT but can't run it, and shares the primary's system
 identifier: get the HINT on the writable primary, and run it there. Save it to a file and run it
-with `psql -X -v ON_ERROR_STOP=1 -d "$CONNINFO" -f <file>`, with `PGSERVICE` and `PGHOSTADDR`
-unset so that they can't redirect it. Its first
+with the line the HINT ends with, `env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d
+'<connection string of the writable primary>' -f <file>`, once you fill in the placeholders. It
+clears `PGSERVICE` and `PGHOSTADDR` so that they can't redirect it. Its first
 `DO` block refuses unless it runs in the HINT's database and cluster and the old index is still
 valid and not retired. Once its second `DO` block commits, the new index serves queries, even if
 the final `DROP` fails.
