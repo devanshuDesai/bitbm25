@@ -4,11 +4,14 @@
 # installcheck asks, through libpq as pg_regress does, which server it reached. Each run exports
 # PGHOSTADDR, PGSERVICE or PGPORT toward a decoy server or a port where none listens, or spells
 # config.toml's base_port as TOML allows but a line-by-line reading misses. And check.sh refuses,
-# before cargo runs, PGRX_PG_CONFIG_PATH (pgrx would test and install with another Postgres) and
-# PGRX_TEST_SKIP (pgrx would skip its SQL tests and count them passed).
-# Usage: (cd pg && ./test-check-target.sh <Postgres bin directory>)
+# before cargo builds anything, PGRX_PG_CONFIG_PATH (pgrx would test and install with another
+# Postgres), PGRX_TEST_SKIP (pgrx would skip its SQL tests and count them passed), and a config.toml
+# that registers another pg_config for the version than the one check.sh validated (as `cargo pgrx
+# init --pg18 <another pg_config>` leaves it), as the real cargo-pgrx reads it.
+# Usage: (cd pg && ./test-check-target.sh <Postgres bin directory>), with cargo-pgrx on PATH
 set -u
 bin=${1:?usage: ./test-check-target.sh <Postgres bin directory>}
+pgrx=$(command -v cargo-pgrx) || { echo "test-check-target.sh: cargo-pgrx is not on PATH" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 for x in $(compgen -e); do case $x in PG[A-Z]*) unset "$x" ;; esac; done # this test's own psql goes where it says
 t=$(mktemp -d)
@@ -21,22 +24,29 @@ trap stop EXIT
 base=29760 v=18
 port=$((base + v)) bogus=$((base + v + 1))
 
-mkdir -p "$t/pgrx/$v.0/pgrx-install/bin" "$t/cargo/bin" "$t/pg/specs" "$t/pg/t"
-conf() { # <the base_port line>: pgrx's config.toml
-  printf '%s\n\n[configs]\npg%s = "%s"\n' "$1" "$v" "$t/pgrx/$v.0/pgrx-install/bin/pg_config" > "$t/pgrx/config.toml"
+# check.sh validates the pgrx home's own install (the glob below); another is a second Postgres 18
+own_pc=$t/pgrx/$v.0/pgrx-install/bin/pg_config other_pc=$t/other/bin/pg_config
+mkdir -p "${own_pc%/*}" "${other_pc%/*}" "$t/cargo/bin" "$t/pg/specs" "$t/pg/t"
+conf() { # <the base_port line> [the pg_config registered for the version]: pgrx's config.toml
+  printf '%s\n\n[configs]\npg%s = "%s"\n' "$1" "$v" "${2:-$own_pc}" > "$t/pgrx/config.toml"
 }
-cat > "$t/pgrx/$v.0/pgrx-install/bin/pg_config" <<'EOF'
+cat > "$own_pc" <<EOF
 #!/bin/sh
-case $1 in --configure) echo "'--enable-injection-points' '--enable-tap-tests'" ;; *) echo "PostgreSQL (stand-in)" ;; esac
+case \$1 in --configure) echo "'--enable-injection-points' '--enable-tap-tests'" ;; *) echo "PostgreSQL $v.0" ;; esac
 EOF
-cat > "$t/cargo/bin/cargo" <<'EOF'
-#!/bin/sh
+cp "$own_pc" "$other_pc"
+{
+  echo '#!/bin/sh'
+  echo "# cargo pgrx info: pgrx's own answer, from PGRX_HOME's config.toml"
+  echo "[ \"\$1 \$2\" = 'pgrx info' ] && exec '$pgrx' \"\$@\""
+  cat <<'EOF'
 # cargo pgrx test, install, start: the test starts the pgrx server itself; each call is logged
 echo "$*" >> "$CARGO_HOME/calls"
 [ "$2" = test ] && echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
 exit 0
 EOF
-chmod +x "$t/pgrx/$v.0/pgrx-install/bin/pg_config" "$t/cargo/bin/cargo"
+} > "$t/cargo/bin/cargo"
+chmod +x "$own_pc" "$other_pc" "$t/cargo/bin/cargo"
 cp "$here/check.sh" "$t/pg/" && touch "$t/pg/specs/a.spec" "$t/pg/t/a.pl"
 cat > "$t/pg/Makefile" <<'EOF'
 # installcheck as PGXS runs it: the isolation runner reaches the server through libpq, in the
@@ -76,17 +86,22 @@ run PGPORT=$bogus
 conf "base_port = ${base:0:2}_${base:2}" && run
 conf "  base_port = $base" && run
 
-refuses() { # <VAR=value>: exported to check.sh, which must stop, naming it, before cargo runs
-  local var=${1%%=*}
+refuses() { # <VAR=value, or ''> <text>...: check.sh, with VAR exported, must stop before cargo builds
+  # or starts anything, printing each <text>
+  local set=$1 text missing='' what; shift
+  what=${set:-"config.toml's pg$v = $(sed -n "s/^pg$v = //p" "$t/pgrx/config.toml")"}
   rm -f "$t/cargo/calls"
-  (cd "$t/pg" && env "$1" PGRX_HOME="$t/pgrx" CARGO_HOME="$t/cargo" RUSTUP_HOME="$t" PERL5LIB="$t" PATH="$bin:$PATH" ./check.sh "$v") > "$t/out" 2>&1
+  (cd "$t/pg" && env ${set:+"$set"} PGRX_HOME="$t/pgrx" CARGO_HOME="$t/cargo" RUSTUP_HOME="$t" PERL5LIB="$t" PATH="$bin:$PATH" ./check.sh "$v") > "$t/out" 2>&1
   local status=$?
-  if [[ $status != 0 && ! -e $t/cargo/calls ]] && grep -q "unset $var" "$t/out"; then
-    echo "ok     $1: refused before cargo ran"
+  for text; do grep -qF -- "$text" "$t/out" || missing+=" '$text'"; done
+  if [[ $status != 0 && ! -e $t/cargo/calls && -z $missing ]]; then
+    echo "ok     $what: refused before cargo built anything"
   else
-    echo "WRONG  $1: check.sh exited $status, cargo ran: $(tr '\n' ';' < "$t/cargo/calls" 2>/dev/null)"; tail -3 "$t/out"; wrong=1
+    echo "WRONG  $what: check.sh exited $status, cargo ran: $(tr '\n' ';' < "$t/cargo/calls" 2>/dev/null)${missing:+; it never printed$missing}"; tail -3 "$t/out"; wrong=1
   fi
 }
-refuses PGRX_PG_CONFIG_PATH="$t/pgrx/$v.0/pgrx-install/bin/pg_config"
-refuses PGRX_TEST_SKIP=1
+refuses PGRX_PG_CONFIG_PATH="$own_pc" "unset PGRX_PG_CONFIG_PATH"
+refuses PGRX_TEST_SKIP=1 "unset PGRX_TEST_SKIP"
+# the pgrx home's config.toml registers another Postgres 18: the refusal names both
+conf "base_port = $base" "$other_pc" && refuses '' "$other_pc" "$own_pc"
 exit "$wrong"
