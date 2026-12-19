@@ -876,6 +876,25 @@ mod tests {
         );
     }
 
+    /// An index whose manifest records a segment of another format (left from another version of
+    /// the extension, not REINDEXed) is not damaged, it is old: `bitbm25.verify`, `prewarm` and
+    /// `index_info` say reindex-required, as a query does, not index-corrupted.
+    #[pg_test]
+    fn other_format_is_reindex_required_at_every_entry_point() {
+        Spi::run("CREATE TABLE fm (id int, body text); INSERT INTO fm SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX fm_idx ON fm USING bitbm25 (body)").unwrap();
+        let old = ::bitbm25::SEGMENT_FORMATS.start() - 1;
+        Spi::run(&format!("SELECT bitbm25.test_replace_segment_format('fm_idx'::regclass, {old})")).unwrap();
+        crate::view::forget(&crate::testing::open_named("fm_idx"));
+        let got: Vec<_> = ["SELECT bitbm25.verify('fm_idx')", "SELECT bitbm25.prewarm('fm_idx')", "SELECT bitbm25.index_info('fm_idx')", "SELECT count(*) FROM fm WHERE body ==> 'apple'"]
+            .iter()
+            .map(|sql| {
+                let f = fields(sql);
+                (id_of(&f).to_string(), f[3].starts_with("Run REINDEX INDEX on the index"))
+            })
+            .collect();
+        assert_eq!(got, vec![("reindex-required".to_string(), true); 4], "{got:?}");
+    }
+
     #[pg_test]
     fn verify_oid_form_gone() {
         assert_eq!(text("SELECT to_regprocedure('bitbm25.verify(oid)')::text"), None);
