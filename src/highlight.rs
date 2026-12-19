@@ -358,16 +358,19 @@ impl Highlighter {
 
     /// The most heap a highlight of `value` can use (`highlights` with tokens and marks' terms,
     /// or `marks` without), with what the caller builds from its result (`then`): the bound
-    /// `heap_bound` derives from the value's bytes and elements, the analyzer and the queries.
-    /// A phrase or span part's marks and a snippet's mark terms are charged past it as they come.
+    /// `heap_bound` derives from the value's bytes and elements, the analyzer's worst case and the
+    /// queries. A phrase or span part's marks and a snippet's mark terms are charged past it as
+    /// they come.
     pub fn bound(&self, analyzer: &Analyzer, value: &TextValue, with_tokens: bool, then: &Downstream) -> u64 {
         let (bytes, text, elements) = read_size(analyzer, value);
         crate::heap_bound::bound(analyzer, &self.shape, bytes, text, elements, with_tokens, then, u64::MAX).0
     }
 
-    /// `highlights` (`with_tokens`) or `marks` within `budget`: `QuotaExceeded` before anything is
-    /// allocated when the bound passes it, and before a phrase or span mark or a mark's term is
-    /// added past what it leaves (fixes-fr2 F2).
+    /// `highlights` (`with_tokens`) or `marks` within `budget`: `QuotaExceeded` before a phrase or
+    /// span mark or a mark's term is added past what the bound leaves (fixes-fr2 F2). Where the
+    /// bound (`bound`) passes the budget, the value is held to the budget as it is read instead:
+    /// refused before anything is allocated if even none of its tokens fit, and as they come past
+    /// what fits (fixes-fr3 I1).
     pub fn highlights_within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget) -> io::Result<Highlights> {
         let (bytes, text, elements) = read_size(analyzer, &value);
         let bound = crate::heap_bound::bound(analyzer, &self.shape, bytes, text, elements, with_tokens, &budget.then, budget.bytes);
@@ -379,7 +382,7 @@ impl Highlighter {
         if need > budget.bytes {
             return Err(crate::analyzed::over_budget());
         }
-        self.highlights_of(analyzer, gaps, value, with_tokens, most, need, budget.bytes - need, &budget.then)
+        self.highlights_of(analyzer, gaps, value, with_tokens, most, need, budget)
     }
 
     /// The query parts' number, their texts' bytes, and the longest's bytes (what a caller's
@@ -389,9 +392,19 @@ impl Highlighter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn highlights_of(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, most: Most, bound: u64, left: u64, then: &Downstream) -> io::Result<Highlights> {
+    fn highlights_of(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, most: Most, bound: u64, budget: &Budget) -> io::Result<Highlights> {
         let _pass = pass();
+        let then = &budget.then;
         let read = place(analyzer, gaps, value, most)?;
+        // held to the budget as it was read: the rest is held to the bound of what was placed
+        let bound = if most.held() {
+            let (bytes, text, elements) = read_size(analyzer, &value);
+            crate::heap_bound::placed(analyzer, &self.shape, bytes, text, elements, with_tokens, then, &most, read.toks.len(), read.term_bytes)
+        } else {
+            bound
+        };
+        // at most the budget: `placed` is at most `most`'s bound, which fits it
+        let left = budget.bytes - bound;
         let (marks, parts, charged) = {
             let names = read.names()?;
             // the matchers read the tokens just placed: `try_field_tokens` of the elements read
@@ -407,7 +420,7 @@ impl Highlighter {
             }
             (w.finish()?, std::mem::take(&mut w.parts), w.charged)
         };
-        let Read { toks, terms, truncated, read_bytes } = read;
+        let Read { toks, terms, truncated, read_bytes, .. } = read;
         drop(terms);
         // a buffer of its own, not the placed tokens' (whose elements are larger)
         let mut tokens = Vec::new();
@@ -826,8 +839,9 @@ pub(crate) struct Placed {
 struct Read {
     /// Ascending by position (the index's order).
     toks: Vec<Placed>,
-    /// Each distinct term, and its number.
+    /// Each distinct term, and its number; their bytes.
     terms: HashMap<Box<str>, u32>,
+    term_bytes: usize,
     truncated: bool,
     read_bytes: usize,
 }
@@ -866,7 +880,7 @@ fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::
     });
     refused?;
     placed?;
-    Ok(Read { toks, terms, truncated, read_bytes })
+    Ok(Read { toks, terms, term_bytes, truncated, read_bytes })
 }
 
 /// A placed token added, its term numbered (a new one copied); every buffer grown fallibly, and
@@ -878,7 +892,7 @@ fn add(toks: &mut Vec<Placed>, terms: &mut HashMap<Box<str>, u32>, term_bytes: &
         None => {
             *term_bytes += term.len();
             if *term_bytes > most.term_bytes {
-                return Err(past_bound("its distinct terms' bytes", most));
+                return Err(past_bound("its distinct terms' bytes", most.terms_proven, most));
             }
             if terms.len() == terms.capacity() {
                 reserve_map(terms, 1, Reserve::Terms)?;
@@ -890,7 +904,7 @@ fn add(toks: &mut Vec<Placed>, terms: &mut HashMap<Box<str>, u32>, term_bytes: &
     };
     if toks.len() == toks.capacity() {
         if toks.len() >= most.tokens {
-            return Err(past_bound("its tokens", most));
+            return Err(past_bound("its tokens", most.tokens_proven, most));
         }
         let to = (2 * toks.capacity()).max(4).min(most.tokens);
         reserve_exact(toks, to - toks.len(), Reserve::Placed)?;
@@ -899,11 +913,11 @@ fn add(toks: &mut Vec<Placed>, terms: &mut HashMap<Box<str>, u32>, term_bytes: &
     Ok(())
 }
 
-/// An analyzer that yielded more than its most (`Most`), refused before anything past the bound
-/// is stored: a bitbm25 bug where `Analyzer::most` proved it, past the budget where the budget
-/// set it.
-fn past_bound(what: &str, most: Most) -> io::Error {
-    if !most.proven {
+/// An analyzer that yielded more than its most (`Most`) of `what`, refused before anything past
+/// the bound is stored: a bitbm25 bug where `Analyzer::most` proved it (`proven`), past the budget
+/// where the budget set it.
+fn past_bound(what: &str, proven: bool, most: Most) -> io::Error {
+    if !proven {
         return crate::analyzed::over_budget();
     }
     crate::refused(io::ErrorKind::Other, "highlight-analysis-past-bound", format!("the analyzer yielded more than the highlight's heap bound allows for {what}, {} tokens and {} bytes of distinct terms (a bitbm25 bug)", most.tokens, most.term_bytes), None)
@@ -1738,7 +1752,7 @@ mod tests {
             for (i, t) in terms.iter().enumerate() {
                 add(&mut toks, &mut ids, &mut bytes, Most::UNBOUNDED, t, i as u32, 0, 0..1).unwrap();
             }
-            let read = Read { toks, terms: ids, truncated: false, read_bytes: 0 };
+            let read = Read { toks, terms: ids, term_bytes: bytes, truncated: false, read_bytes: 0 };
             let names = read.names().unwrap();
             let row = Row::of(&read.toks, &names, &read.terms, true).unwrap();
             let mut at = Vec::new();

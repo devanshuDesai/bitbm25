@@ -55,19 +55,28 @@ impl Budget {
 
 /// The most an analyzer yields for a value read: tokens, and bytes over its distinct terms. The
 /// placement holds the value to both (a token or a term past them is refused, never stored), so
-/// the bound's own premises hold however the analyzer behaves: as a bitbm25 bug where they were
-/// proved (`proven`), as past the budget where they were taken from it.
+/// the bound's own premises hold however the analyzer behaves: as a bitbm25 bug where each was
+/// proved of the analyzer (`tokens_proven`, `terms_proven`), as past the budget where it was taken
+/// from the budget.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Most {
     pub(crate) tokens: usize,
     pub(crate) term_bytes: usize,
-    pub(crate) proven: bool,
+    pub(crate) tokens_proven: bool,
+    pub(crate) terms_proven: bool,
 }
 
 impl Most {
     /// No most (a caller that holds the analyzer to nothing).
     #[cfg(test)]
-    pub(crate) const UNBOUNDED: Most = Most { tokens: usize::MAX, term_bytes: usize::MAX, proven: true };
+    pub(crate) const UNBOUNDED: Most = Most { tokens: usize::MAX, term_bytes: usize::MAX, tokens_proven: true, terms_proven: true };
+
+    /// Whether the value is held to its budget as it is read (a most taken from the budget): a
+    /// refusal there is the budget's, and what the highlight goes on to need is the bound of what
+    /// it placed (`placed`).
+    pub(crate) fn held(&self) -> bool {
+        !(self.tokens_proven && self.terms_proven)
+    }
 }
 
 /// Bytes and counts, saturating.
@@ -162,7 +171,7 @@ impl Analyzer {
             (Some(f), Some(m)) => f.min(m),
             (f, m) => f.or(m)?,
         };
-        Some(Most { tokens: cap(tokens.0), term_bytes: cap(term_bytes.0), proven: true })
+        Some(Most { tokens: cap(tokens.0), term_bytes: cap(term_bytes.0), tokens_proven: true, terms_proven: true })
     }
 
     /// The analyzer's own heap while it runs over one element of at most `bytes` bytes (`text`
@@ -428,22 +437,47 @@ fn grown(n: S, size: S) -> S {
 /// The bound of one highlight that reads `bytes` bytes (`text` once tokenized: `tokenized_len`)
 /// in `elements` elements with `a` over the queries of `shape`, with marks' tokens and terms kept
 /// or not (`with_tokens`), and the caller's `then`; and the most the analyzer may yield, which
-/// the placement holds it to. Where `Analyzer::most` shows no bound, the most is taken from the
-/// budget (`budget` bytes): the largest the bound fits in, refused past it as the budget is.
+/// the placement holds it to.
+/// Where `Analyzer::most`'s worst case fits the budget (`budget` bytes), its bound. Where it
+/// passes it, or no worst case is shown, the value is held to the budget as it is read (fixes-fr3
+/// I1): the most is the most tokens whose bound fits the budget, over the proven distinct terms'
+/// bytes (or, with none proven, a term of at most `max_term_bytes` a token, 1 KiB without one), and
+/// the analyzer's buffers as its worst case has them; a value whose tokens pass it is refused as
+/// the budget is, as they come. A worst case counts a token a byte or so, where English text has
+/// one in six, so this serves the documents of a few megabytes that the worst case refuses.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bound(a: &Analyzer, shape: &Shape, bytes: usize, text: u64, elements: usize, with_tokens: bool, then: &Downstream, budget: u64) -> (u64, Most) {
-    let cost = |m: &Most| cost(a, shape, sz(bytes), s(text), sz(elements), with_tokens, then, m).0;
-    if let Some(m) = a.most(text, elements as u64) {
-        return (cost(&m), m);
+    let worst = a.most(text, elements as u64);
+    let cost = |m: &Most| cost(a, shape, sz(bytes), s(text), sz(elements), with_tokens, then, m, &worst.unwrap_or(*m)).0;
+    if let Some(w) = worst {
+        let need = cost(&w);
+        if need <= budget {
+            return (need, w);
+        }
     }
     // the bound grows with the tokens: the most it allows within the budget, at least none
-    let at = |k: u64| Most { tokens: cap(k), term_bytes: cap(k.saturating_mul(a.max_term_bytes().unwrap_or(1 << 10) as u64)), proven: false };
-    let (mut lo, mut hi) = (0u64, text.max(1).saturating_mul(1 << 10));
+    let at = |k: u64| match worst {
+        Some(w) => Most { tokens: cap(k), term_bytes: w.term_bytes, tokens_proven: false, terms_proven: true },
+        None => Most { tokens: cap(k), term_bytes: cap(k.saturating_mul(a.max_term_bytes().unwrap_or(1 << 10) as u64)), tokens_proven: false, terms_proven: false },
+    };
+    let (mut lo, mut hi) = (0u64, worst.map_or(text.max(1).saturating_mul(1 << 10), |w| w.tokens as u64));
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if cost(&at(mid)) <= budget { lo = mid } else { hi = mid - 1 }
     }
     let m = at(lo);
     (cost(&m), m)
+}
+
+/// The bound of a value held to its budget as it was read (`Most::held`), once placed: `tokens`
+/// tokens holding `term_bytes` bytes of distinct terms, the analyzer's buffers as `held` counted
+/// them. The rest of the highlight is a function of what was placed, so it is held to this, which
+/// is at most `held`'s bound (the bound grows with both), and what the budget leaves past it is
+/// the marks' (fixes-fr3 I1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn placed(a: &Analyzer, shape: &Shape, bytes: usize, text: u64, elements: usize, with_tokens: bool, then: &Downstream, held: &Most, tokens: usize, term_bytes: usize) -> u64 {
+    let buffers = a.most(text, elements as u64).unwrap_or(*held);
+    cost(a, shape, sz(bytes), s(text), sz(elements), with_tokens, then, &Most { tokens, term_bytes, ..*held }, &buffers).0
 }
 
 /// The bound for `most`. Its phases, each the heap live at its peak (T tokens, D distinct terms
@@ -459,14 +493,17 @@ pub(crate) fn bound(a: &Analyzer, shape: &Shape, bytes: usize, text: u64, elemen
 /// - finish: those, the R marks built and the scratch of their tokens;
 /// - after: the marks, the parts, the tokens kept (and the placed ones they are copied from),
 ///   and what the caller builds from them.
+///
+/// The analyzer's own buffers are counted for the most `buffers` (its worst case, where it has
+/// one: they hold words the placement never sees, dropped or split).
 #[allow(clippy::too_many_arguments)]
-fn cost(a: &Analyzer, shape: &Shape, bytes: S, text: S, n: S, with_tokens: bool, then: &Downstream, most: &Most) -> S {
+fn cost(a: &Analyzer, shape: &Shape, bytes: S, text: S, n: S, with_tokens: bool, then: &Downstream, most: &Most, buffers: &Most) -> S {
     let (t, e) = (s(most.tokens as u64), s(most.term_bytes as u64));
     let d = t.min(e);
     let placed = s(2) * t * size::<Placed>();
     let terms = floor_div(table(d, size::<(Box<str>, u32)>()) * s(3), 2) + e;
     let held = placed + terms;
-    let place = held + n * size::<&str>() + a.transient(bytes, text, most);
+    let place = held + n * size::<&str>() + a.transient(bytes, text, buffers);
     let names = d * size::<&str>();
     // one pattern, testing terms of at most `max_term_bytes`, and of at most every distinct
     // term's bytes together

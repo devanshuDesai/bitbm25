@@ -203,8 +203,11 @@ fn highlight_heap_per_document_byte() {
 /// intervals overlap, grams stacked at each character, one huge word, words split at the
 /// smallest `maxtoken` (stemmed too), distinct terms throughout, folded and stemmed terms, and an
 /// array of many elements; with each mark's terms and tokens (a snippet's) and without (marks).
-/// A budget under the bound is refused before anything is allocated, and one that leaves too
-/// little for the proximity's marks is refused as they come, within it.
+/// A budget under the bound holds the highlight to it as the value is read (fixes-fr3 I1): it
+/// gives the same marks within the budget, or is refused having used at most the budget and
+/// holding nothing; one-letter tokens, as many as the worst case has, are refused. A budget no
+/// value fits is refused before anything is allocated, and one that leaves too little for the
+/// proximity's marks is refused as they come, within it.
 #[test]
 fn highlight_heap_within_its_bound() {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
@@ -269,14 +272,40 @@ fn highlight_heap_within_its_bound() {
             if h.marks.is_empty() {
                 wrong.push(format!("{name} ({form}): marked nothing, so measured nothing"));
             }
+            // a budget under the bound, a byte and an eighth: held to it as the value is read
+            for budget in [bound - 1, bound / 8] {
+                let before = LIVE.load(Relaxed);
+                PEAK.store(before, Relaxed);
+                let r = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget { bytes: budget, then: Downstream::default() });
+                // held after: the analyzer's lent buffers (a thread's few terms' worth) may come back smaller
+                let (peak, live) = ((PEAK.load(Relaxed) - before) as u64, LIVE.load(Relaxed) as i64 - before as i64);
+                let what = format!("{name} ({form}, tokens {with_tokens}) within {budget} of its bound {bound}");
+                match r {
+                    Ok(held) => {
+                        eprintln!("{what}: admitted, peak {peak}, heap {}", held.heap);
+                        if peak > held.heap || held.heap > budget || held.marks != h.marks || held.tokens != h.tokens {
+                            wrong.push(format!("{what}: peak {peak}, heap {}, marks equal: {}", held.heap, held.marks == h.marks));
+                        }
+                        if name == "one letter, several parts" {
+                            wrong.push(format!("{what}: admitted as many tokens as its worst case has"));
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{what}: refused, peak {peak}");
+                        if e.kind() != std::io::ErrorKind::QuotaExceeded || peak > budget || live > 0 {
+                            wrong.push(format!("{what}: {:?} after a peak of {peak}, {live} bytes held", e.kind()));
+                        }
+                    }
+                }
+            }
             drop(h);
-            // a budget a byte under the bound: refused before anything is allocated
+            // a budget no value fits: refused before anything is allocated
             let before = LIVE.load(Relaxed);
             PEAK.store(before, Relaxed);
-            let e = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget { bytes: bound - 1, then: Downstream::default() }).unwrap_err();
+            let e = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget { bytes: 1, then: Downstream::default() }).unwrap_err();
             let peak = PEAK.load(Relaxed) - before;
             if e.kind() != std::io::ErrorKind::QuotaExceeded || peak != 0 {
-                wrong.push(format!("{name} ({form}, tokens {with_tokens}): under its bound, {:?} after a peak of {peak}", e.kind()));
+                wrong.push(format!("{name} ({form}, tokens {with_tokens}): within a byte, {:?} after a peak of {peak}", e.kind()));
             }
         }
     }
@@ -300,8 +329,9 @@ fn highlight_heap_within_its_bound() {
 
 /// fixes-fr2 F2 (the security review of 77ae644): TINQL takes any u32 fuzzy distance. A far
 /// fuzzy term's bound neither panics nor wraps: it is at least the same term's at distance 2,
-/// a budget under that still refuses it before anything is allocated, and the real peak of the
-/// highlight stays within its heap.
+/// a budget under that holds it to that budget as the value is read (fixes-fr3 I1: admitted
+/// within it, or refused having used at most it), and the real peak of the highlight stays
+/// within its heap.
 #[test]
 fn highlight_bound_of_far_fuzzy_terms() {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
@@ -333,10 +363,12 @@ fn highlight_bound_of_far_fuzzy_terms() {
         PEAK.store(before, Relaxed);
         let r = catch_unwind(AssertUnwindSafe(|| hl.highlights_within(&a, PositionGaps::Collapse, value, true, &small)));
         let peak = PEAK.load(Relaxed) - before;
+        // held to a budget under word~2's bound as the value is read (fixes-fr3 I1): within it
         match r {
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::QuotaExceeded && peak == 0 => {}
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::QuotaExceeded && peak as u64 <= small.bytes => {}
             Ok(Err(e)) => wrong.push(format!("{query}: a budget of {} bytes gave {:?} after a peak of {peak}", small.bytes, e.kind())),
-            Ok(Ok(h)) => wrong.push(format!("{query}: a budget of {} bytes admitted it: {} marks, heap {}, peak {peak}", small.bytes, h.marks.len(), h.heap)),
+            Ok(Ok(h)) if peak as u64 <= h.heap && h.heap <= small.bytes && !h.marks.is_empty() => {}
+            Ok(Ok(h)) => wrong.push(format!("{query}: a budget of {} bytes admitted it past it: {} marks, heap {}, peak {peak}", small.bytes, h.marks.len(), h.heap)),
             Err(_) => wrong.push(format!("{query}: highlighting within {} bytes panicked", small.bytes)),
         }
         let before = LIVE.load(Relaxed);

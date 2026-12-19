@@ -438,14 +438,15 @@ pub(crate) fn no_query() -> ! {
 
 /// `bitbm25.highlight_memory_limit` (fixes-fr2 F2), in kB: the most heap one highlight or snippet
 /// call may use, by the bound the engine derives from the document's bytes, its analyzer and its
-/// query, and what the call builds from the marks. A call past it is refused before it starts.
+/// query, and what the call builds from the marks. A call whose bound passes it is held to it as
+/// the document is read, and refused when its tokens or marks would pass it (fixes-fr3 I1).
 pub(crate) static HIGHLIGHT_MEMORY_LIMIT: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(1 << 20);
 
 pub(crate) fn register_guc() {
     pgrx::GucRegistry::define_int_guc(
         c"bitbm25.highlight_memory_limit",
         c"Sets the most memory one bitbm25 highlight or snippet call may use.",
-        c"A call whose memory bound, from its document's size, its analyzer and its query, passes this is refused with an error before it starts.",
+        c"A call whose memory bound, from its document's size, its analyzer and its query, passes this is held to it as it reads the document, and refused with an error when its tokens or marks would pass it.",
         &HIGHLIGHT_MEMORY_LIMIT,
         64,
         i32::MAX,
@@ -562,12 +563,13 @@ fn noted(_heap: u64) {
 }
 
 /// ERROR 53400 for a highlight of a document of `bytes` bytes whose heap passes
-/// `bitbm25.highlight_memory_limit`: its bound `need` passes it, or (`then`: what it would build
-/// next) what it ran into past the bound does.
+/// `bitbm25.highlight_memory_limit`: past its bound `need`, held to the limit, its tokens or marks
+/// did; or within it, its marks did; or (`then`: what it would build next) what it ran into past
+/// the bound does.
 fn over_limit(bytes: usize, need: u64, then: Option<(&str, u64)>) -> ! {
     let (limit, kb) = (memory_limit(), |b: u64| b.div_ceil(1024));
     let detail = match then {
-        None if need > limit => format!("Its memory bound, from the document's bytes, its analyzer and its query, is {} kB.", kb(need)),
+        None if need > limit => format!("Its memory bound, from the document's bytes, its analyzer and its query, is {} kB; held to the limit as it read the document, its tokens or marks needed more.", kb(need)),
         None => format!("Its memory bound is {} kB, and its phrase or span marks, or its marks' terms, need more than the {} kB left.", kb(need), kb(limit - need)),
         Some((what, more)) => format!("It uses up to {} kB, and {what} would take {} kB more.", kb(need), kb(more)),
     };

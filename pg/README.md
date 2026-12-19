@@ -193,7 +193,8 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
   tagged (TIN's rules: stemmed words whole, every part of `AND`/`OR`, phrases and spans as whole
   intervals, a relation's satisfying side, nothing under `NOT`). With no `query =>`, a call binds
   the statement's `==>` on the same column. A call whose memory bound passes
-  `bitbm25.highlight_memory_limit` (default 1GB, SUSET) is refused before it allocates.
+  `bitbm25.highlight_memory_limit` (default 1GB, SUSET) is held to it as it reads the document,
+  and refused when its tokens or marks would pass it.
 - `bitbm25.snippet(body)`, `snippets`, `snippet_positions`: pg_search's fragments (Tantivy's rule,
   windows in bytes, HTML-escaped).
 - `bitbm25.tokenize(text, ...)`, `bitbm25.maybe_quote(word)`: TIN's, with positions and byte
