@@ -261,4 +261,103 @@ pub(crate) mod tests {
         assert!(r.as_ref().is_err_and(|e| e.contains("extension-windows-overflowed") || e.contains("dropped later ones")), "{:?}", r.map(|w| w.len()));
         assert!(windows().is_empty(), "the failed call emptied the list");
     }
+
+    /// The AM sites' accounting: a site records the heap it held above the level it began at, the
+    /// most over its class's sites, and a site inside another is the inner class's own: what it
+    /// held while open and what it kept are not the outer site's. None counts outside an armed
+    /// attempt.
+    #[pg_test]
+    fn site_peaks_nest() {
+        use crate::measure::{site, site_peaks, sites_attempt, Am};
+        let grab = |n: usize| std::hint::black_box(Vec::<u8>::with_capacity(n));
+        let near = |got: usize, want: usize| assert!(got.abs_diff(want) <= 4096, "{got} is not within 4 KiB of {want}");
+        sites_attempt(true);
+        let kept;
+        {
+            let _a2 = site(Am::A2);
+            drop(grab(100_000)); // A2's own, freed
+            let held = grab(100_000); // A2's own, kept
+            {
+                let _a3 = site(Am::A3);
+                drop(grab(4 << 20)); // A3's, freed
+                kept = grab(50_000); // A3's, kept after it closes
+            }
+            let after = grab(200_000); // A2's own again, beside what it kept
+            drop((held, after));
+        }
+        let p = site_peaks();
+        near(p[Am::A3 as usize], 4 << 20);
+        near(p[Am::A2 as usize], 300_000); // what it kept and what it added after, never what A3 kept
+        assert_eq!((p[Am::A1 as usize], p[Am::A4 as usize], p[Am::A5 as usize], p[Am::A6 as usize]), (0, 0, 0, 0));
+        // the most over a class's sites, not their sum
+        {
+            let _a2 = site(Am::A2);
+            drop(grab(2 << 20));
+        }
+        near(site_peaks()[Am::A2 as usize], 2 << 20);
+        {
+            let _a2 = site(Am::A2);
+            drop(grab(1 << 10));
+        }
+        near(site_peaks()[Am::A2 as usize], 2 << 20);
+        drop(kept);
+        // a new attempt starts from zero; outside one nothing is measured
+        sites_attempt(true);
+        assert_eq!(site_peaks(), [0; 6]);
+        sites_attempt(false);
+        {
+            let _a1 = site(Am::A1);
+            drop(grab(1 << 20));
+        }
+        assert_eq!(site_peaks(), [0; 6], "no attempt, no measure");
+    }
+
+    /// An inserter merge's sites: each class of R14's table has its charge (the AM terms at the
+    /// planned manifest, which sum to the record's `am`) and the heap its sites held, each class's
+    /// site reached by a merge that maps its inputs, claims and swaps.
+    #[pg_test]
+    fn attempt_sites() {
+        table("st", &format!("{SMALL}, merge_on_insert = true"));
+        insert("st", 0, 4000, 200);
+        let r = crate::insert_merge::last();
+        assert_eq!(r.outcome, "merged", "{r:?}");
+        let rows: Vec<(String, Option<i64>, i64)> = Spi::connect(|c| {
+            c.select("SELECT class, charge, peak FROM bitbm25.test_last_merge_sites()", None, &[])
+                .unwrap()
+                .map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap(), r.get::<i64>(3).unwrap().unwrap()))
+                .collect()
+        });
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["A1", "A2", "A3", "A4", "A5", "A6"], "{rows:?}");
+        assert_eq!(rows.iter().map(|r| r.1.unwrap()).sum::<i64>(), r.am.unwrap(), "the charges are the AM terms: {rows:?}");
+        for (class, charge, peak) in &rows {
+            assert!(*peak > 0, "{class}'s site was reached: {rows:?}");
+            assert!(peak <= &charge.unwrap(), "{class} held {peak} bytes, past its charge {charge:?}: {rows:?}");
+        }
+        // an attempt that admitted no run has no charges
+        Spi::run("SELECT bitbm25.test_insert_merge('st_idx'::regclass)").unwrap();
+        let after = crate::insert_merge::last();
+        if after.am.is_none() {
+            assert!(after.site_charges.iter().all(Option::is_none), "{after:?}");
+        }
+    }
+
+    /// `test_segment_metadata` is `Segment::metadata_bytes` of the segment's header, read from its
+    /// cache file if the server has one and from its chain if not: the two agree.
+    #[pg_test]
+    fn segment_metadata_from_file_or_chain() {
+        table("sm", "max_mutable_segment_size = 67108864");
+        insert("sm", 0, 200, 80);
+        crate::test_helpers::flush_all("sm_idx");
+        let m = manifest_of("sm_idx");
+        let e = &m.segments[0];
+        let meta = meta_of("sm_idx");
+        let file = std::fs::read(crate::cache::segment_path(&open_named("sm_idx"), meta.incarnation, e)).expect("a flush installs its cache file");
+        let want = ::bitbm25::Segment::metadata_bytes(&file).unwrap() as i64;
+        let ask = || Spi::get_one::<i64>(&format!("SELECT bitbm25.test_segment_metadata('sm_idx'::regclass, {})", e.chain.chain_id)).unwrap().unwrap();
+        assert!(want > 0);
+        assert_eq!(ask(), want, "from the file");
+        Spi::run(&format!("SELECT bitbm25.test_remove_cache_file('sm_idx'::regclass, {})", e.chain.chain_id)).unwrap();
+        assert_eq!(ask(), want, "from the chain, the file gone");
+        assert!(crate::diag::catching(|| Spi::get_one::<i64>("SELECT bitbm25.test_segment_metadata('sm_idx'::regclass, 999999)")).is_err(), "a chain id the manifest lacks");
+    }
 }

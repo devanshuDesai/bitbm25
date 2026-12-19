@@ -431,6 +431,34 @@ mod bitbm25 {
         ))
     }
 
+    /// RC-I9: the last attempt's AM sites. For each class of R14's table, A1 to A6: its charge
+    /// (`am_terms` at the attempt's manifest size; NULL if the attempt admitted no run) and the heap
+    /// its sites held above the level they began at, the most over the class's sites (measure
+    /// builds). The attempt's whole is `test_last_merge().heap_peak`.
+    #[pg_extern]
+    fn test_last_merge_sites() -> TableIterator<'static, (name!(class, String), name!(charge, Option<i64>), name!(peak, i64))> {
+        let r = crate::insert_merge::last();
+        TableIterator::new(crate::measure::Am::ALL.iter().enumerate().map(|(k, c)| (c.name().to_string(), r.site_charges[k], r.site_peaks[k])).collect::<Vec<_>>())
+    }
+
+    /// `Segment::metadata_bytes` of the segment's header (I9): what an attempt that maps it holds
+    /// for it (A3), from its cache file if this server has one, else read from its chain.
+    #[pg_extern]
+    fn test_segment_metadata(index: pg_sys::Oid, chain_id: i64) -> i64 {
+        let rel = open(index);
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        let e = m.segments.iter().find(|s| s.chain.chain_id as i64 == chain_id).unwrap_or_else(|| pgrx::error!("test_segment_metadata: no segment has chain id {chain_id}"));
+        let n = match std::fs::read(crate::cache::segment_path(&rel, meta.incarnation, e)) {
+            Ok(bytes) => ::bitbm25::Segment::metadata_bytes(&bytes),
+            Err(_) => {
+                let bytes = crate::page::chain::read_chain(&rel, &e.chain, crate::page::stamp::Kind::Segment, meta.blocks).unwrap_or_else(|e| pgrx::error!("test_segment_metadata: {e:?}"));
+                ::bitbm25::Segment::metadata_bytes(bytes.as_ref())
+            }
+        };
+        i64::try_from(n.unwrap_or_else(|e| pgrx::error!("test_segment_metadata: {e:?}"))).unwrap_or(i64::MAX)
+    }
+
     /// The metapage's in-flight claims, in order: each owner's transaction id (`RELEASED_OWNER` is
     /// 1, the pending list's 0) and its pages, comma-separated.
     #[pg_extern]

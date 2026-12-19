@@ -384,7 +384,10 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
         if !admit(m.manifest.bytes) {
             return First::Grown(m.manifest.bytes);
         }
-        let mut pages = free_now(rel, m, n as usize);
+        let mut pages = {
+            let _site = (points == Points::Merge).then(|| am_site!(A4));
+            free_now(rel, m, n as usize)
+        };
         // A claim is recorded as runs of blocks. Free pages scattered into so many runs that
         // they would crowd the metapage are left for smaller claims: new blocks are one run.
         let mut with = m.clone();

@@ -80,12 +80,15 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 /// The attempt scope's own peak (C17), apart from `measure_heap_scope`'s, which it never resets.
 static ATTEMPT_PEAK: AtomicUsize = AtomicUsize::new(0);
+/// The most the heap held since the innermost AM site (`site`) last began or resumed.
+static SITE_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(not(test))]
 fn grew(n: usize) {
     let live = LIVE.fetch_add(n, Relaxed) + n;
     PEAK.fetch_max(live, Relaxed);
     ATTEMPT_PEAK.fetch_max(live, Relaxed);
+    SITE_PEAK.fetch_max(live, Relaxed);
 }
 
 // SAFETY: forwards every call to System, counting sizes.
@@ -206,6 +209,128 @@ pub(crate) fn repair_step(n: u32) {
 /// A pending append that needed a new page read the file's length.
 pub(crate) fn append_size_read() {
     APPEND_SIZE_READS.fetch_add(1, Relaxed);
+}
+
+// ---- the AM's sites, A1 to A6 (R14's classes; RC-I9, I9) ----
+
+/// An AM memory class of R14's table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Am {
+    /// Planning's decoded manifest.
+    A1,
+    /// Planning's collections: groups, candidates and rejection keys.
+    A2,
+    /// The metadata the attempt's mappings hold, and their slots.
+    A3,
+    /// The merge claim's manifest decode in its first hold.
+    A4,
+    /// The claim retained and the output's page list.
+    A5,
+    /// The swap's working storage.
+    A6,
+}
+
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+impl Am {
+    pub(crate) const ALL: [Am; 6] = [Am::A1, Am::A2, Am::A3, Am::A4, Am::A5, Am::A6];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Am::A1 => "A1",
+            Am::A2 => "A2",
+            Am::A3 => "A3",
+            Am::A4 => "A4",
+            Am::A5 => "A5",
+            Am::A6 => "A6",
+        }
+    }
+}
+
+/// One open site: its class, the level its heap began at (raised by what the sites inside it kept),
+/// and the most above that level seen while it was the innermost.
+#[derive(Clone, Copy)]
+struct Frame {
+    class: Am,
+    base: usize,
+    peak: usize,
+}
+
+/// Sites nest at most this deep.
+const SITE_DEPTH: usize = 4;
+
+thread_local! {
+    /// Whether an inserter attempt is armed: sites outside one measure nothing.
+    static ATTEMPT_ON: Cell<bool> = const { Cell::new(false) };
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+    static FRAMES: [Cell<Frame>; SITE_DEPTH] = const { [const { Cell::new(Frame { class: Am::A1, base: 0, peak: 0 }) }; SITE_DEPTH] };
+    /// The most each class's sites held above their levels in the attempt, by class.
+    static SITES: [Cell<usize>; 6] = const { [const { Cell::new(0) }; 6] };
+}
+
+/// An attempt begins (`on`) or ends: its sites are zeroed and measured only while it lasts.
+pub(crate) fn sites_attempt(on: bool) {
+    ATTEMPT_ON.set(on);
+    DEPTH.set(0);
+    SITES.with(|s| s.iter().for_each(|c| c.set(0)));
+}
+
+/// What each class's sites held above their levels in the attempt that last ran, by class.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn site_peaks() -> [usize; 6] {
+    SITES.with(|s| std::array::from_fn(|i| s[i].get()))
+}
+
+/// An open site. Closing it (dropping it) records the heap it held above its level, if an attempt
+/// is armed, as its class's measured peak: the most over every site of the class.
+pub(crate) struct AmSite(bool);
+
+/// Opens a site of `class`. A site inside another is the inner class's own: what it kept
+/// (retained after it closed) and what it held while open are not the outer site's. At most four
+/// deep, and none outside an armed attempt.
+pub(crate) fn site(class: Am) -> AmSite {
+    let depth = DEPTH.get();
+    if !ATTEMPT_ON.get() || depth == SITE_DEPTH {
+        return AmSite(false);
+    }
+    let live = LIVE.load(Relaxed);
+    FRAMES.with(|f| {
+        if depth > 0 {
+            // the outer site is paused: its peak so far is banked
+            let mut o = f[depth - 1].get();
+            o.peak = o.peak.max(SITE_PEAK.load(Relaxed).saturating_sub(o.base));
+            f[depth - 1].set(o);
+        }
+        f[depth].set(Frame { class, base: live, peak: 0 });
+    });
+    DEPTH.set(depth + 1);
+    SITE_PEAK.store(live, Relaxed);
+    AmSite(true)
+}
+
+impl Drop for AmSite {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let depth = DEPTH.get() - 1;
+        let live = LIVE.load(Relaxed);
+        FRAMES.with(|f| {
+            let me = f[depth].get();
+            let peak = me.peak.max(SITE_PEAK.load(Relaxed).max(live).saturating_sub(me.base));
+            SITES.with(|s| {
+                let c = &s[me.class as usize];
+                c.set(c.get().max(peak));
+            });
+            if depth > 0 {
+                // the outer site resumes with what this one kept left out of its own level
+                let mut o = f[depth - 1].get();
+                o.base += live.saturating_sub(me.base);
+                f[depth - 1].set(o);
+                SITE_PEAK.store(live, Relaxed);
+            }
+        });
+        DEPTH.set(depth);
+    }
 }
 
 /// `bitbm25.trace_swaps`: a LOG line per swap (Task 3: flushes and exclusion swaps).

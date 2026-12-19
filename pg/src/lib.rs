@@ -7,6 +7,22 @@
 
 use pgrx::prelude::*;
 
+/// R14's AM sites (A1 to A6): `let _site = am_site!(A3);` holds the class's site open while it
+/// lives, in measure builds; nothing in the others. The heap the site holds above the level it
+/// began at is the class's measured peak (`measure::site`).
+#[cfg(feature = "measure")]
+macro_rules! am_site {
+    ($class:ident) => {
+        crate::measure::site(crate::measure::Am::$class)
+    };
+}
+#[cfg(not(feature = "measure"))]
+macro_rules! am_site {
+    ($class:ident) => {
+        ()
+    };
+}
+
 mod am;
 mod build;
 mod descriptor;

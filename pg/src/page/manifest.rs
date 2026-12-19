@@ -371,6 +371,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
 /// refusal alike (a swap that publishes nothing runs none). It must not raise or allocate: it runs
 /// once the swap is durable in the WAL buffers, before anything else can fail (write-path R7).
 pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swapped)) -> Swapped {
+    let _site = am_site!(A6);
     // (`Recycle` and `ReclaimInFlight` with nothing to do publish nothing: no new manifest)
     let meta = read_meta(rel);
     let mut m = read_manifest(rel, &meta);

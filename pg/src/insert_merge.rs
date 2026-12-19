@@ -400,6 +400,10 @@ pub(crate) struct Record {
     pub(crate) refusal: &'static str,
     pub(crate) limit_charge: i64,
     pub(crate) locked: String,
+    /// R14's AM classes A1 to A6 in the attempt: the charge of each at planning's manifest size
+    /// (None if no run was admitted) and the most heap its sites held above their levels.
+    pub(crate) site_charges: [Option<i64>; 6],
+    pub(crate) site_peaks: [i64; 6],
     /// Not a column of `test_last_merge` (it has its 32): what the engine said when assembly
     /// passed its limit, which names the limit that fired ("output" or "scratch"), else ''.
     /// Only the pg tests read it.
@@ -435,7 +439,10 @@ impl Attempt {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         crate::mutations::reset_ops();
         #[cfg(feature = "measure")]
-        crate::measure::gap_start();
+        {
+            crate::measure::gap_start();
+            crate::measure::sites_attempt(true);
+        }
         Attempt {
             outcome: None,
             committed: None,
@@ -565,6 +572,9 @@ impl Drop for Attempt {
         }
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         LAST.with(|l| *l.borrow_mut() = self.record(outcome));
+        // the sites are read by the record, then closed
+        #[cfg(feature = "measure")]
+        crate::measure::sites_attempt(false);
     }
 }
 
@@ -628,6 +638,20 @@ impl Attempt {
             limit_charge: i(p.limit_charge),
             locked: r.locked.borrow().iter().map(|(site, bytes, need, refusal)| format!("{site}:{bytes}:{}:{refusal}", need.map_or_else(|| "null".into(), |n| n.to_string()))).collect::<Vec<_>>().join(";"),
             over_cap: r.over_cap.clone(),
+            site_charges: {
+                #[cfg(feature = "measure")]
+                let terms = a.and_then(|a| a.terms(r.manifest_bytes));
+                #[cfg(not(feature = "measure"))]
+                let terms: Option<[(&str, u64); 6]> = None;
+                std::array::from_fn(|k| terms.map(|t| i(t[k].1)))
+            },
+            site_peaks: {
+                #[cfg(feature = "measure")]
+                let peaks = crate::measure::site_peaks();
+                #[cfg(not(feature = "measure"))]
+                let peaks = [0usize; 6];
+                std::array::from_fn(|k| i64::try_from(peaks[k]).unwrap_or(i64::MAX))
+            },
         }
     }
 }
@@ -764,8 +788,14 @@ pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: bitbm25::Assembl
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             crate::mutations::reach("claimed");
             let chain_id = c.chain_id.expect("the first admitted hold takes the chain id");
-            let writer = ChainWriter::with_pages(rel, Kind::Segment, chain_id, c.claim.pages.pages().collect());
-            let w = Writing { rel, writer, draft: Draft::stream_unrepaired(rel), claims: vec![c.claim], assembled, entry };
+            // A5: the output's page list and the claim kept for the swap (the writer's own page
+            // buffer is fixed, A7)
+            let (pages, claims) = {
+                let _site = am_site!(A5);
+                (c.claim.pages.pages().collect::<Vec<_>>(), vec![c.claim])
+            };
+            let writer = ChainWriter::with_pages(rel, Kind::Segment, chain_id, pages);
+            let w = Writing { rel, writer, draft: Draft::stream_unrepaired(rel), claims, assembled, entry };
             crate::inject::injection_point(c"bitbm25-insert-merge-after-claim");
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             crate::mutations::error_at("after-claim");

@@ -888,7 +888,11 @@ impl<'a> Examiner<'a> {
             return Err(Halt::Deferred(PlanningRefused::Header { chain_id: e.chain.chain_id, need: need.and_then(|n| n.checked_add(FIXED_BYTES)), budget: self.budget }));
         }
         self.stats.maps += 1;
-        let Ok(seg) = bitbm25::Segment::from_bytes(bytes) else { return Ok(Examined::Missing) };
+        let built = {
+            let _site = am_site!(A3);
+            bitbm25::Segment::from_bytes(bytes)
+        };
+        let Ok(seg) = built else { return Ok(Examined::Missing) };
         self.charge(e.chain.bytes)?;
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         self.checksumming(e.chain.chain_id);
@@ -900,7 +904,10 @@ impl<'a> Examiner<'a> {
                 Ok(Examined::Damaged)
             }
             Some(true) => {
-                crate::view::put_verified(self.index, self.incarnation, e, seg.clone(), file);
+                {
+                    let _site = am_site!(A3);
+                    crate::view::put_verified(self.index, self.incarnation, e, seg.clone(), file);
+                }
                 self.held_new = self.held_new.saturating_add(metadata);
                 let h = Held { seg, metadata, new: true };
                 self.seen[i] = Some(h.clone());
@@ -1023,7 +1030,10 @@ pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::pag
         return (Planned::Deferred(r), None);
     }
     crate::inject::injection_point(c"bitbm25-insert-merge-planning");
-    let m = crate::page::manifest::read_manifest_with(index, meta, stop);
+    let m = {
+        let _site = am_site!(A1);
+        crate::page::manifest::read_manifest_with(index, meta, stop)
+    };
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     {
         stats.record.walked_pages = crate::mutations::ops_done(crate::mutations::Op::Page);
@@ -1060,6 +1070,7 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
     if stop() {
         return (Planned::Interrupted, None);
     }
+    let collections = am_site!(A2);
     let mut ex = Examiner::new(index, incarnation, budget, (K_READ + K_PLAN).saturating_mul(manifest_bytes), cap, stop, entries.len(), stats);
     let (groups, mut limit) = match ex.groups(entries, desc, oid) {
         Ok(g) => g,
@@ -1087,6 +1098,7 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
     keys.sort_unstable();
     REJECTIONS.with(|r| r.borrow_mut().keep_runs(oid, incarnation, schema, &keys));
     drop(keys);
+    drop(collections);
     'runs: for k in 0..runs.len() {
         work();
         if ex.tick() {
