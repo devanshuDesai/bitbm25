@@ -356,4 +356,37 @@ pub(crate) mod tests {
         }
         assert_eq!(in_flight("md_idx", 1), "");
     }
+
+    // ---- the metapage filler (t/051's no-room and deferred-release cases) ----
+
+    /// `test_fill_in_flight(idx, 16)` leaves the metapage 16 to 23 bytes: no claim fits and `release`
+    /// has no room, the filler is one-page runs in this transaction's record, and no block is left
+    /// unaccounted (the blocks between the filler's are free, so VACUUM's `ReclaimInFlight` frees
+    /// exactly the filler once the transaction ends). A second call finds no room to fill, and a
+    /// request under 16 bytes is refused.
+    #[pg_test]
+    fn fill_in_flight_leaves_room() {
+        table("fi", &format!("{SMALL}, merge_on_insert = true"));
+        insert("fi", 0, 600, 200);
+        let rel = open_named("fi_idx");
+        let room = || CAPACITY - crate::page::meta::encoded_len(&meta_of("fi_idx"));
+        let before = room();
+        assert!(before > 4000, "a fixture with a nearly empty metapage: {before} bytes of room");
+        let fill = |leave: i32| pages_of(&Spi::get_one::<String>(&format!("SELECT bitbm25.test_fill_in_flight('fi_idx'::regclass, {leave})")).unwrap().unwrap());
+        let filler = fill(16);
+        assert!((16..24).contains(&room()), "room left {}", room());
+        assert_eq!(filler.len(), (before - 8 - room()) / 8, "one 8-byte run each, in a record of this transaction's");
+        let mine: Vec<u32> = all_in_flight("fi_idx").iter().flat_map(|(_, p)| pages_of(p)).collect();
+        assert!(filler.iter().all(|p| mine.contains(p)), "the filler is in flight");
+        assert!(filler.windows(2).all(|w| w[1] > w[0] + 1), "every filler page is its own run");
+        let r = alloc::try_claim(&rel, 1, &|| false, &|_| true, Points::Generic, &|_| {}, TakeId::No);
+        assert!(matches!(&r, Err(u) if u.why == alloc::NoClaim::Full), "no claim fits: {r:?}");
+        let one = Claim { owner: alloc::owner(), pages: Runs::from_pages([filler[0]]), unused: Runs::default() };
+        assert_eq!(alloc::release(&rel, &[one]), alloc::Released::Deferred, "release has no room either");
+        let acc = Spi::get_one::<i64>("SELECT unaccounted FROM bitbm25.test_page_accounting('fi_idx'::regclass)").unwrap().unwrap();
+        assert_eq!(acc, 0, "no block is left unaccounted");
+        assert!(fill(16).is_empty(), "no room left to fill");
+        let err = crate::diag::catching(|| fill(15)).expect_err("under 16 bytes is refused");
+        assert!(err.contains("16 or more"), "{err}");
+    }
 }

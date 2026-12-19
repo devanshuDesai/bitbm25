@@ -821,7 +821,12 @@ impl<'a> Writing<'a> {
         crate::mutations::at("copy");
         let r = {
             let mut out = Teed(CancelAfter::new(&mut self.writer), &mut self.draft);
-            self.assembled.copy_to(&mut out, &HeldInterrupts::pending)
+            let r = self.assembled.copy_to(&mut out, &HeldInterrupts::pending);
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            if r.is_ok() {
+                out.0.copy_point(true);
+            }
+            r
         };
         match r {
             Ok(()) => {
@@ -928,7 +933,14 @@ struct CancelAfter<'w, W: std::io::Write> {
     inner: &'w mut W,
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     written: u64,
+    /// Whether the point `bitbm25-insert-merge-copy` has run in this copy.
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    pointed: bool,
 }
+
+/// The bytes the copy has written when the point `bitbm25-insert-merge-copy` runs (R7: after 64 kB).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+const COPY_POINT_BYTES: u64 = 64 * 1024;
 
 impl<'w, W: std::io::Write> CancelAfter<'w, W> {
     fn new(inner: &'w mut W) -> Self {
@@ -936,6 +948,18 @@ impl<'w, W: std::io::Write> CancelAfter<'w, W> {
             inner,
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             written: 0,
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            pointed: false,
+        }
+    }
+
+    /// The point `bitbm25-insert-merge-copy`, once per copy: after the write that took it past
+    /// 64 kB, or, for an output of less, when the copy ends (so a test can park every copy).
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    fn copy_point(&mut self, ended: bool) {
+        if !self.pointed && (ended || self.written >= COPY_POINT_BYTES) {
+            self.pointed = true;
+            crate::inject::injection_point(c"bitbm25-insert-merge-copy");
         }
     }
 }
@@ -951,7 +975,10 @@ impl<W: std::io::Write> std::io::Write for CancelAfter<'_, W> {
             }
             self.written += b.len() as u64;
         }
-        self.inner.write(b)
+        let n = self.inner.write(b)?;
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        self.copy_point(false);
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -981,6 +1008,8 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
     let cap = admission.cap();
     #[cfg(feature = "measure")]
     crate::measure::selected(index, &p, admission, attempt.planned.0, attempt.planned.1);
+    // before the first stop of assembly, after the trace's `phase=selected` line (R7)
+    crate::inject::injection_point(c"bitbm25-insert-merge-assembly");
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::at("assemble");
     let assembled = match p.output_limit(cap).scratch_limit(crate::merge::scratch_limit(cap)).assemble() {
@@ -1026,6 +1055,8 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
         }
         false
     };
+    // after the claims and the copy, before anything asks for the structure lock (R7)
+    crate::inject::injection_point(c"bitbm25-insert-merge-before-lock");
     // measure builds: the publication gate (I16), just before the structure lock is asked for
     #[cfg(feature = "measure")]
     if !crate::measure::publication_gate(&HeldInterrupts::pending) {
@@ -1052,12 +1083,15 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
         return finished.cancel(Outcome::DeferredPlanning).release(index, attempt);
     }
     let inputs = admission.inputs().to_vec();
+    let output = finished.chain.chain_id;
     let published = finished.publish(&guard, attempt, |output, claims| Delta::ReplaceSegments { inputs: inputs.clone(), output: Some(output), claims });
     drop(guard);
     match published {
         Ok((swapped, dirs)) => {
             dirs.sync();
             if swapped.refused {
+                // as VACUUM's merge logs its refusal (R8): an input or its exclusion changed under the merge
+                pgrx::log!("{}", crate::vacuum::refused_line(&index.name(), Some(output)));
                 return Outcome::Refused;
             }
             // the inputs' mappings serve no manifest now (R19)

@@ -528,7 +528,10 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     publish(&mut after);
     check_runs(&after, &m, &own.pages).unwrap_or_else(|e| stamp_mismatch_error(e));
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-    crate::mutations::swap_error_at("before-meta");
+    {
+        crate::mutations::swap_point(c"bitbm25-insert-merge-in-publish");
+        crate::mutations::swap_error_at("before-meta");
+    }
     let (_, _lsn) = {
         #[cfg(feature = "measure")]
         let _window = crate::measure::open(crate::measure::Site::Swap);
@@ -537,7 +540,10 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     let swapped = Swapped { recycled, refused };
     on_commit(&swapped);
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-    crate::mutations::swap_error_at("after-meta");
+    {
+        crate::mutations::swap_error_at("after-meta");
+        crate::mutations::swap_point(c"bitbm25-insert-merge-after-swap");
+    }
     #[cfg(feature = "measure")]
     if let Some(t) = traced {
         t.log(rel, meta.incarnation, after.generation, _lsn, claimed.lsn, refused);

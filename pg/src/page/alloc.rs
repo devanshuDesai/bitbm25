@@ -153,7 +153,7 @@ pub(crate) const VACUUM_OWNER: pg_sys::TransactionId = pg_sys::FrozenTransaction
 const RESERVE: usize = 512;
 
 /// Who claims for this backend: its transaction, assigned an id if it has none.
-fn owner() -> pg_sys::TransactionId {
+pub(crate) fn owner() -> pg_sys::TransactionId {
     // SAFETY: plain reads of this backend's transaction state; an id is assigned outside
     // parallel mode only.
     unsafe {
@@ -818,7 +818,7 @@ pub(crate) fn release(rel: &PgRelation, claims: &[Claim]) -> Released {
 
 /// Adds `c` to the metapage's in-flight list, in its owner's one record: a transaction claims
 /// over and over as it writes, and a record per claim would fill the metapage.
-fn record(m: &mut Meta, c: &Claim) {
+pub(crate) fn record(m: &mut Meta, c: &Claim) {
     match m.in_flight.iter_mut().find(|r| r.owner == c.owner) {
         Some(r) => r.pages = r.pages.union(&c.pages),
         None if c.pages.is_empty() => {}

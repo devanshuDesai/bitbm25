@@ -870,6 +870,29 @@ pub(crate) mod tests {
         assert_ne!(twin_bits("k_a", "k_b", &["w1 OR w2"]), "ok");
     }
 
+    /// `test_twin_rows`: the same rows without `scores` (k1 doesn't change the matches), a score
+    /// difference with them, statistics judged first (a table with one more row), and a row
+    /// difference in either mode.
+    #[pg_test]
+    fn twin_rows_judges_rows_stats_and_scores() {
+        Spi::run(
+            "CREATE TABLE r (id int, body text); INSERT INTO r SELECT g, 'w' || g % 10 || ' w' || g % 3 FROM generate_series(1, 100) g;
+             CREATE INDEX r_a ON r USING bitbm25 (body) WITH (k1 = 1.2); CREATE INDEX r_b ON r USING bitbm25 (body) WITH (k1 = 1.3);
+             CREATE TABLE r2 (id int, body text); INSERT INTO r2 SELECT g, 'w' || g % 10 || ' w' || g % 3 FROM generate_series(1, 100) g;
+             INSERT INTO r2 VALUES (101, 'w1 extra');
+             CREATE INDEX r2_a ON r2 USING bitbm25 (body) WITH (k1 = 1.2)",
+        )
+        .unwrap();
+        let twin = |a: &str, b: &str, scores: bool| Spi::get_one::<String>(&format!("SELECT bitbm25.test_twin_rows('{a}'::regclass, '{b}'::regclass, ARRAY['w1 OR w2', 'w7']::text[], {scores})")).unwrap().unwrap();
+        assert_eq!(twin("r_a", "r_a", true), "ok");
+        assert_eq!(twin("r_a", "r_b", false), "ok", "k1 changes scores, not rows");
+        let scored = twin("r_a", "r_b", true);
+        assert!(scored.contains("differs") && !scored.starts_with("stats-differ"), "{scored}");
+        assert!(twin("r_a", "r2_a", true).starts_with("stats-differ"), "{}", twin("r_a", "r2_a", true));
+        let rows = twin("r_a", "r2_a", false);
+        assert!(rows != "ok" && !rows.starts_with("stats-differ"), "a row the other lacks: {rows}");
+    }
+
     #[pg_test]
     fn option_defaults_without_reloptions() {
         Spi::run("CREATE TABLE d (body text); CREATE INDEX d_idx ON d USING bitbm25 (body)").unwrap();

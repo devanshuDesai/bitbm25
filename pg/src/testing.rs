@@ -554,6 +554,60 @@ mod bitbm25 {
         freed.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
     }
 
+    /// Leaves the metapage `leave_bytes` bytes of room (at least 16, at most `leave_bytes + 7`; a
+    /// manifest swap needs 8 bytes more than a run for its own claim, and 8 for each page run it
+    /// takes, so a test that means a swap to succeed leaves it more) by
+    /// recording one-page runs in flight under this transaction, as a writer that has not yet
+    /// published would (`test_claim_private`'s claim, many times over): too little for any claim
+    /// or for `release` (`RESERVE` is 512). The runs' pages are every other block of a fresh
+    /// extension; the blocks between are freed at once as a dead writer's claim, so none is left
+    /// unaccounted and VACUUM's `ReclaimInFlight` frees exactly the filler once this transaction
+    /// ends. Returns the filler's pages, comma-separated (none when the metapage has less room
+    /// than asked).
+    #[pg_extern]
+    fn test_fill_in_flight(index: pg_sys::Oid, leave_bytes: i32) -> String {
+        use crate::page::alloc::{extend, owner, record, Claim, Runs};
+        use crate::page::manifest::{structure_lock, swap, Delta};
+        use crate::page::meta::{encoded_len, read_meta, update_meta};
+        crate::mutations::require_superuser("test_fill_in_flight");
+        crate::mutations::mark("bitbm25-mutation:test_fill_in_flight");
+        let rel = open(index);
+        // the dead record and the swap's own manifest claim (16 bytes) are in the metapage together
+        let leave = usize::try_from(leave_bytes).ok().filter(|&n| n >= 16).unwrap_or_else(|| pgrx::error!("test_fill_in_flight: {leave_bytes} bytes (16 or more)"));
+        let me = owner();
+        let meta = read_meta(&rel);
+        // 8 bytes a run, and 8 more for this transaction's first record
+        let fixed = if meta.in_flight.iter().any(|c| c.owner == me) { 0 } else { 8 };
+        let room = crate::page::CAPACITY - encoded_len(&meta);
+        let Some(runs) = room.checked_sub(fixed + leave).map(|r| (r / 8) as u32).filter(|&k| k > 0) else { return String::new() };
+        let lock = structure_lock(&rel, true).expect("waited for");
+        let dead = pg_sys::TransactionId::from(3u32);
+        let mine = crate::page::meta::update_meta(&rel, |m| {
+            let pages = extend(&rel, m, 2 * runs, 2 * runs).0;
+            let (mine, theirs): (Vec<u32>, Vec<u32>) = (pages.iter().copied().step_by(2).collect(), pages.iter().copied().skip(1).step_by(2).collect());
+            m.in_flight.push(Claim { owner: dead, pages: Runs::from_pages(theirs), unused: Default::default() });
+            mine
+        });
+        swap(&rel, Delta::ReclaimInFlight);
+        update_meta(&rel, |m| record(m, &Claim { owner: me, pages: Runs::from_pages(mine.iter().copied()), unused: Default::default() }));
+        drop(lock);
+        mine.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    }
+
+    /// VACUUM's `ReclaimInFlight` swap alone: frees the claims of writers that are no longer running
+    /// (a VACUUM with rows to exclude claims pages for their exclusions first, which a metapage
+    /// `test_fill_in_flight` has filled past `RESERVE` can't take). Returns how many pages are free
+    /// afterwards, as `test_recycle` does.
+    #[pg_extern]
+    fn test_reclaim_in_flight(index: pg_sys::Oid) -> i64 {
+        crate::mutations::require_superuser("test_reclaim_in_flight");
+        crate::mutations::mark("bitbm25-mutation:test_reclaim_in_flight");
+        let rel = open(index);
+        let _lock = crate::page::manifest::structure_lock(&rel, true);
+        crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReclaimInFlight);
+        crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).free.len() as i64
+    }
+
     /// RC-I1: the metapage's next chain id, read under a share lock.
     #[pg_extern]
     fn test_next_chain_id(index: pg_sys::Oid) -> i64 {
@@ -1318,6 +1372,49 @@ mod bitbm25 {
             if x != y {
                 let at = x.split(',').zip(y.split(',')).position(|(p, q)| p != q).unwrap_or(x.len().min(y.len()));
                 return format!("{q}: hit {at} differs: {} vs {}", x.split(',').nth(at).unwrap_or("none"), y.split(',').nth(at).unwrap_or("none"));
+            }
+        }
+        "ok".into()
+    }
+
+    /// I5, I17: 'ok' when the indexes `a` and `b` answer every query alike: the same rows, all of
+    /// them, and with `scores` the same score bits, after the same statistics (rows, summed
+    /// lengths and document frequencies of the query's terms; a difference is 'stats-differ'); else
+    /// the first difference. A query is TIN text on the index's first field (a multi-field twin
+    /// is judged one field at a time by the tests that need it).
+    #[pg_extern]
+    fn test_twin_rows(a: pg_sys::Oid, b: pg_sys::Oid, queries: Vec<String>, scores: bool) -> String {
+        let open_both = || {
+            let lock = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+            // SAFETY: the indexes by OID, share-locked until the relations drop.
+            unsafe { (pgrx::PgRelation::with_lock(a, lock), pgrx::PgRelation::with_lock(b, lock)) }
+        };
+        let (ra, rb) = open_both();
+        let (va, vb) = (crate::view::open_view(&ra), crate::view::open_view(&rb));
+        for text in &queries {
+            let (field, query) = (0u16, text.as_str());
+            let at = || crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None };
+            let run = |rel: &PgRelation, view: &crate::view::View| {
+                let q = ::bitbm25::Query::parse_tin(&crate::options::field_options(rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+                let leaf = ::bitbm25::Pred::Leaf { field, query: q, weight: ::bitbm25::Weighting::Bm25 };
+                let s = ::bitbm25::Search::in_schema(crate::descriptor::engine_schema_of(&view.desc), view.all_parts(), leaf).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+                let stats = s.stats().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+                let all = s.count(&mut ::bitbm25::AllVisible).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+                let hits = s.top_k(all as usize).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+                (stats, hits)
+            };
+            let ((sa, ha), (sb, hb)) = (run(&ra, &va), run(&rb, &vb));
+            if scores && sa != sb {
+                return format!("stats-differ: {text}: {sa:?} vs {sb:?}");
+            }
+            let key = |h: &(u64, f32)| if scores { format!("{}:{:08x}", h.0, h.1.to_bits()) } else { h.0.to_string() };
+            let (mut x, mut y): (Vec<String>, Vec<String>) = (ha.iter().map(key).collect(), hb.iter().map(key).collect());
+            if !scores {
+                (x.sort_unstable(), y.sort_unstable());
+            }
+            if x != y {
+                let at = x.iter().zip(&y).position(|(p, q)| p != q).unwrap_or(x.len().min(y.len()));
+                return format!("{text}: {} vs {} hits, hit {at} differs: {} vs {}", x.len(), y.len(), x.get(at).map_or("none", String::as_str), y.get(at).map_or("none", String::as_str));
             }
         }
         "ok".into()

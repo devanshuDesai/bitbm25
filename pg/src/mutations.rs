@@ -50,6 +50,8 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_claim_private",
     "bitbm25-mutation:test_insert_merge",
     "bitbm25-mutation:test_fragment_free",
+    "bitbm25-mutation:test_fill_in_flight",
+    "bitbm25-mutation:test_reclaim_in_flight",
     // R30's diagnostic build (`diag_skip_input_crc`): R31's input check compiled out
     "bitbm25-mutation:diag_skip_input_crc",
 ];
@@ -142,6 +144,16 @@ impl Drop for MergeSwap {
 pub(crate) fn swap_error_at(point: &str) {
     if MERGE_SWAP.get() {
         error_at(point);
+    }
+}
+
+/// The injection point `name` inside `swap_then`, only during the inserter merge's publication:
+/// `bitbm25-insert-merge-in-publish` (the manifest's chain written, the metapage not) and
+/// `-after-swap` (the metapage written and the attempt counted), so a flush's swap in the same
+/// statement never stops at them.
+pub(crate) fn swap_point(name: &std::ffi::CStr) {
+    if MERGE_SWAP.get() {
+        crate::inject::injection_point(name);
     }
 }
 
