@@ -87,18 +87,8 @@ impl Analyzer {
     /// position increment: 1 normally, 1 + the number of tokens dropped (stopwords) since the term
     /// before, 0 for a term at the previous one's position. Where terms go is `try_place`'s
     /// business. The builder, the matcher, the oracle and highlights all analyze through this.
-    pub fn for_each_token(&self, text: &str, mut f: impl FnMut(&str, Range<usize>, u32)) {
-        let _ = self.try_for_each_token::<false>(text, move |term, span, inc| {
-            f(term, span, inc);
-            std::ops::ControlFlow::Continue(())
-        });
-    }
-
-    /// `for_each_token` that stops when `f` says to, if `STOP` (fixes-fr2 F2: a highlight refused
-    /// part way stops its analysis there; without `STOP` nothing is checked). Whether it was
-    /// stopped.
-    pub(crate) fn try_for_each_token<const STOP: bool>(&self, text: &str, f: impl FnMut(&str, Range<usize>, u32) -> std::ops::ControlFlow<()>) -> std::ops::ControlFlow<()> {
-        let mut chain = Chain::<_, STOP>::new(&self.f, f);
+    pub fn for_each_token(&self, text: &str, f: impl FnMut(&str, Range<usize>, u32)) {
+        let mut chain = Chain::new(&self.f, f);
         match self.tok {
             Tokenizer::Standard => analysis::unicode::standard(text, self.f.graphemes, |w, span| chain.push(w, span)),
             Tokenizer::Whitespace => analysis::unicode::whitespace(text, |w, span| chain.push(w, span)),
@@ -122,7 +112,7 @@ impl Analyzer {
             Tokenizer::Icu => analysis::cjk::icu(text, |w, span| chain.push(w, span)),
             #[cfg(feature = "jieba")]
             Tokenizer::Jieba { search, convert } => {
-                let run = |text: &str, map: &dyn Fn(Range<usize>) -> Range<usize>, chain: &mut Chain<_, STOP>| {
+                let run = |text: &str, map: &dyn Fn(Range<usize>) -> Range<usize>, chain: &mut Chain<_>| {
                     analysis::cjk::jieba(text, search, |w, span, first| if search { chain.push_group(w, map(span), first) } else { chain.push(w, map(span)) })
                 };
                 match convert {
@@ -458,44 +448,31 @@ fn next_position(last: i64, inc: u32, gaps: PositionGaps, opens: bool, limit: u6
 /// limit and says so. The builder, the analyzed-row writer, the oracle, row rechecks and TIN all
 /// place terms through this, so they can't disagree.
 pub(crate) fn try_place(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32)) -> Result<(), PositionOverflow> {
-    try_place_each::<false>(a, gaps, elements, move |term, p, _, _| {
-        f(term, p);
-        std::ops::ControlFlow::Continue(())
-    })
+    try_place_each(a, gaps, elements, |term, p, _, _| f(term, p))
 }
 
-/// `try_place` with each token's element and byte range in it (what highlights read), and with
-/// `STOP`, the analysis stopped where `f` says to (a highlight refused part way: fixes-fr2 F2).
-pub(crate) fn try_place_each<const STOP: bool>(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32, u32, Range<usize>) -> std::ops::ControlFlow<()>) -> Result<(), PositionOverflow> {
-    use std::ops::ControlFlow;
+/// `try_place` with each token's element and byte range in it (what highlights read).
+pub(crate) fn try_place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32, u32, Range<usize>)) -> Result<(), PositionOverflow> {
     let limit = position_limit();
     let mut last = -1i64; // the last term's position
     let mut over = false;
     for (k, text) in elements.iter().enumerate() {
         let mut first = true;
-        let flow = a.try_for_each_token::<STOP>(text, |term, range, inc| {
-            // without `STOP` the analysis runs on past an overflow, placing nothing more
+        a.for_each_token(text, |term, range, inc| {
             if over {
-                return ControlFlow::Break(());
+                return;
             }
-            let flow = match next_position(last, inc, gaps, first && k > 0, limit) {
+            match next_position(last, inc, gaps, first && k > 0, limit) {
                 Ok(p) => {
                     last = i64::from(p);
-                    f(term, p, k as u32, range)
+                    f(term, p, k as u32, range);
                 }
-                Err(PositionOverflow) => {
-                    over = true;
-                    ControlFlow::Break(())
-                }
-            };
+                Err(PositionOverflow) => over = true,
+            }
             first = false;
-            flow
         });
         if over {
             return Err(PositionOverflow);
-        }
-        if flow.is_break() {
-            return Ok(());
         }
     }
     Ok(())

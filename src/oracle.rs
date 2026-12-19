@@ -863,6 +863,28 @@ pub(crate) fn append_panics(b: usize) {
     }
 }
 
+thread_local! {
+    /// The token a highlight places that panics, counted down on this thread (0: none).
+    static PANIC_PLACING: Cell<u64> = const { Cell::new(0) };
+}
+
+/// From now on, on this thread, the `n`th token a highlight places panics (None: none): a panic
+/// inside placement, which reaches the caller as it came (fixes-fr4 I1).
+pub fn panic_in_placement(n: Option<u64>) {
+    PANIC_PLACING.with(|p| p.set(n.unwrap_or(0)));
+}
+
+pub(crate) fn placing() {
+    PANIC_PLACING.with(|p| match p.get() {
+        0 => {}
+        1 => {
+            p.set(0);
+            panic!("injected panic in a highlight's placement");
+        }
+        n => p.set(n - 1),
+    });
+}
+
 /// Counts a worker while it lives.
 pub(crate) struct WorkerCount;
 

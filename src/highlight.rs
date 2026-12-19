@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::ops::{ControlFlow, Range};
+use std::ops::Range;
 
 use crate::analyzed::{copy_str, reserve, reserve_exact, reserve_map, Reserve};
 use crate::heap_bound::{Budget, Downstream, Most};
@@ -879,31 +879,48 @@ impl Read {
 /// The tokens are held to `most` (the bound's premise): the placed tokens' vector never grows
 /// past `most.tokens`, nor the distinct terms' bytes past `most.term_bytes`; an analyzer passing
 /// either is refused, as a bug where it was proved and as past the budget where the budget set it
-/// (fixes-fr2 F2). The first refusal lets go of what was placed, and holds every later token to
-/// nothing, refused at once with nothing stored; it is the error returned, whatever the analysis
-/// would have met later. It stops the analysis only for a value held to its budget
-/// (`Most::held`), where a refusal is the budget's: where the most was proved, one is an
-/// allocation failure or a bug, so the analysis checks nothing a token for it (fixes-fr3 I2).
+/// (fixes-fr2 F2). The first refusal lets go of what was placed; it is the error returned,
+/// whatever the analysis would have met later. A value held to its budget (`Most::held`), where a
+/// refusal is the budget's, stops its analysis there: the refusal unwinds to `place` (`HeldStop`),
+/// so no token is tested for a stop (fixes-fr4 I1). Where the most was proved, a refusal is an
+/// allocation failure or a bug: the analysis runs on, every later token refused at once with
+/// nothing stored (fixes-fr3 I2).
 fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::Result<Read> {
     let (elements, truncated, read_bytes) = read_elements(a, value)?;
     let (mut toks, mut terms, mut term_bytes) = (Vec::new(), HashMap::new(), 0);
     let (mut held, mut refused) = (most, Ok(()));
-    let f = |term: &str, pos: u32, element: u32, range: Range<usize>| match add(&mut toks, &mut terms, &mut term_bytes, held, term, pos, element, range) {
-        Ok(()) => ControlFlow::Continue(()),
-        Err(why) => {
+    let f = |term: &str, pos: u32, element: u32, range: Range<usize>| {
+        #[cfg(feature = "oracle")]
+        crate::oracle::placing();
+        if let Err(why) = add(&mut toks, &mut terms, &mut term_bytes, held, term, pos, element, range) {
             if refused.is_ok() {
                 refused = Err(why.error(most));
                 // no term fits: `add` refuses each later token before it stores anything
                 (toks, terms, term_bytes, held) = (Vec::new(), HashMap::new(), 1, Most { tokens: 0, term_bytes: 0, ..most });
+                if most.held() {
+                    std::panic::resume_unwind(Box::new(HeldStop));
+                }
             }
-            ControlFlow::Break(())
         }
     };
-    let placed = if most.held() { place_each::<true>(a, gaps, &elements, f) } else { place_each::<false>(a, gaps, &elements, f) };
+    let placed = if most.held() {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| place_each(a, gaps, &elements, f))) {
+            Ok(placed) => placed,
+            Err(p) if p.is::<HeldStop>() => Ok(()),
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    } else {
+        place_each(a, gaps, &elements, f)
+    };
     refused?;
     placed?;
     Ok(Read { toks, terms, term_bytes, truncated, read_bytes })
 }
+
+/// The unwind of a value held to its budget from the token its budget refused to `place`, which
+/// returns the refusal (`resume_unwind` skips the panic hook, and a zero-sized payload allocates
+/// nothing). Any other panic passes through as it came.
+struct HeldStop;
 
 /// A placed token added, its term numbered (a new one copied); every buffer grown fallibly, and
 /// held to `most`.
@@ -993,18 +1010,15 @@ fn read_elements<'v>(a: &Analyzer, value: TextValue<'v>) -> io::Result<(Vec<&'v 
 /// range in that element, over the prefix highlights read (a stacking analyzer's input is capped,
 /// so the tokens are bounded whatever the text). Returns whether the cap cut the value, and the
 /// bytes read; `row-positions-over-limit` where the positions pass the builder's limit (I21).
-pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, mut f: impl FnMut(&str, u32, u32, Range<usize>)) -> io::Result<(bool, usize)> {
+pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32, u32, Range<usize>)) -> io::Result<(bool, usize)> {
     let (elements, truncated, read_bytes) = read_elements(a, value)?;
-    place_each::<false>(a, gaps, &elements, move |term, pos, element, range| {
-        f(term, pos, element, range);
-        ControlFlow::Continue(())
-    })?;
+    place_each(a, gaps, &elements, f)?;
     Ok((truncated, read_bytes))
 }
 
-/// `analyzer::try_place`, with each token's element and byte range; stopped where `f` says to.
-fn place_each<const STOP: bool>(a: &Analyzer, gaps: PositionGaps, elements: &[&str], f: impl FnMut(&str, u32, u32, Range<usize>) -> ControlFlow<()>) -> io::Result<()> {
-    crate::analyzer::try_place_each::<STOP>(a, gaps, elements, f).map_err(|_| crate::analyzer::positions_over_limit(crate::analyzer::position_overflow_text()))
+/// `analyzer::try_place`, with each token's element and byte range.
+fn place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], f: impl FnMut(&str, u32, u32, Range<usize>)) -> io::Result<()> {
+    crate::analyzer::try_place_each(a, gaps, elements, f).map_err(|_| crate::analyzer::positions_over_limit(crate::analyzer::position_overflow_text()))
 }
 
 /// A row's tokens indexed for marking.

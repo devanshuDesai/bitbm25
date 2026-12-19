@@ -123,6 +123,7 @@ fn serial() -> MutexGuard<'static, ()> {
     bitbm25::negative::clear();
     oracle::fail_spawn(None);
     oracle::panic_in_append(None);
+    oracle::panic_in_placement(None);
     oracle::set_quota_mutant(false);
     oracle::set_overrun_batch(None);
     oracle::clear_holds();
@@ -2133,10 +2134,10 @@ fn highlight_reservations_fail_cleanly() {
 
 /// Finding 2 (fixes-fr2): a highlight refused inside its analysis reports that refusal, the first
 /// error. Placement refused at its first new term, while a position limit of 32 is passed later
-/// in the value (before finding 2: the analysis ran on, and its overflow was returned). Fix round
-/// 3 (I2): with a proved bound (no budget), the analysis runs on past the refusal storing nothing,
-/// reaches the overflow, and still returns the refusal; held to a budget under its bound, the
-/// analysis stops at the refusal.
+/// in the value (before finding 2: the analysis ran on, and its overflow was returned): the
+/// refusal is returned, not the overflow, with a proved bound (no budget) and held to a budget
+/// under its bound alike. (Whether the analysis stops at the refusal is
+/// `highlight_refusal_stops_the_analysis`'s.)
 #[test]
 fn highlight_refusal_keeps_the_first_error() {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
@@ -2158,6 +2159,31 @@ fn highlight_refusal_keeps_the_first_error() {
         let e = r.expect_err("refused");
         assert_eq!(e.kind(), io::ErrorKind::OutOfMemory, "{regime}: the refusal, not the overflow after it: {e}");
     }
+}
+
+/// Fix round 4 (I1): a value held to its budget stops at a refusal by unwinding from it to its
+/// placement's start; any other panic inside that placement reaches the caller as it came, not as
+/// a refusal. Held a byte under its bound, the highlight panics at its tenth token; unhooked, the
+/// same call is admitted.
+#[test]
+fn highlight_held_placement_passes_a_panic_on() {
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let _g = serial();
+    let a = Analyzer::whitespace();
+    let text: String = (0..64).map(|i| format!("w{i} ")).collect();
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "w1", &TinqlOptions::default()).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let value = TextValue::One(&text);
+    let budget = Budget { bytes: hl.bound(&a, &value, false, &Downstream::default()) - 1, then: Downstream::default() };
+    oracle::panic_in_placement(Some(10));
+    let r = catch_unwind(AssertUnwindSafe(|| hl.highlights_within(&a, PositionGaps::Collapse, value, false, &budget)));
+    oracle::panic_in_placement(None);
+    match r {
+        Err(p) => assert_eq!(p.downcast_ref::<&str>().copied(), Some("injected panic in a highlight's placement")),
+        Ok(r) => panic!("the panic came back as {:?}", r.map(|h| h.marks.len()).map_err(|e| e.kind())),
+    }
+    assert!(hl.highlights_within(&a, PositionGaps::Collapse, value, false, &budget).is_ok(), "admitted unhooked");
 }
 
 /// Finding 2 (fixes-fr2): the engine's out-of-memory error allocates nothing to report itself (a
