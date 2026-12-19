@@ -72,7 +72,7 @@
 - [index-settings-conflict](errors/index-settings-conflict.md): Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores
 - [internal](errors/internal.md): A state the extension never expects: a bug in pg_bitbm25
 - [invalid-input](errors/invalid-input.md): A value given to the engine is outside what it accepts, outside query text (for example engine_tuning)
-- [io-error](errors/io-error.md): A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath; or a cache build's copy failed the engine's checks (DETAIL starts `map:` or `verify:`), which is possible corruption
+- [io-error](errors/io-error.md): A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath
 - [json-path-not-indexed](errors/json-path-not-indexed.md): `==>` on a jsonb path past the index's discovery limits (depth 20, 1,000 paths)
 - [keyword-citext](errors/keyword-citext.md): A citext column under bitbm25_keyword_ops
 - [leaf-unbound](errors/leaf-unbound.md): bitbm25.leaf called outside the quals of the scan the planner wrote it into

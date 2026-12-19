@@ -10,7 +10,7 @@ XX001 / XX002
 
 ## Causes
 
-A page of the index does not hold what its reference says, or a cache file differs from its segment's pages: storage corruption, or a bug. A cache build that finds the pages don't match their recorded checksum raises it too, with the DETAIL `its bytes differ from what was written (CRC)`. A cache build whose copy fails the engine's later checks raises [io-error](io-error.md) instead, with a DETAIL that starts `map:` or `verify:`. It has the same fix.
+A page of the index does not hold what its reference says, or a cache file differs from its segment's pages: storage corruption, or a bug. A cache build that finds the pages don't match their recorded checksum raises it too, with the DETAIL `its bytes differ from what was written (CRC)`, and so does one whose copy fails the engine's checks of the header, a section, the layout or the padding. A cache build that the operating system stops raises [io-error](io-error.md) instead.
 
 ## Diagnose
 

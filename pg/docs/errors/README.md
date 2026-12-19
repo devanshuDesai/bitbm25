@@ -11,7 +11,7 @@ An error raised through pg_bitbm25's diagnostic catalog ends its HINT with `See 
 | [internal](internal.md) | XX000 | A state the extension never expects: a bug in pg_bitbm25 |
 | [values-without-locations](values-without-locations.md) | XX000 (reported as `internal`) | Covered values asked of a cursor whose search keeps no row locations: a bug in pg_bitbm25 |
 | [invalid-input](invalid-input.md) | 22023 | A value given to the engine is outside what it accepts, outside query text (for example engine_tuning) |
-| [io-error](io-error.md) | 58030 / 58P01 / 42501 / 53100 | A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath; or a cache build's copy failed the engine's checks (DETAIL starts `map:` or `verify:`), which is possible corruption |
+| [io-error](io-error.md) | 58030 / 58P01 / 42501 / 53100 | A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath |
 | [metapage-full](metapage-full.md) | 54000 | The metapage has no room for another page claim; running writers, the pending list and writers that died all hold claims |
 | [not-a-bitbm25-index](not-a-bitbm25-index.md) | 42809 | A bitbm25 function was given a relation that is not a bitbm25 index |
 | [operator-without-index](operator-without-index.md) | 42704 / 0A000 | `==>` is only answered by a bitbm25 index scan: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside a WHERE clause |

@@ -59,10 +59,9 @@ Damage in a cache file is on one server, and a backend that has mapped the file 
 map after the file is deleted or rebuilt. Damage in the pages can be on the primary and every
 standby. These signs show corruption:
 
-- A query or `verify` raises `index-corrupted`.
-- A query raises `io-error` with a DETAIL that starts `map:` or `verify:`. A cache build copied
-  the pages, and the engine's checks found the copy's header, section, layout or padding
-  corrupt. A page checksum mismatch found during that build raises `index-corrupted`.
+- A query, `verify`, `prewarm` or `index_info` raises `index-corrupted`. That includes a cache
+  build that copied the pages and found the copy's checksum wrong, or its header, section, layout
+  or padding corrupt by the engine's checks.
 - The server log shows `bitbm25: rebuilding damaged cache file`.
 
 When you see one, do these steps:
@@ -412,12 +411,12 @@ rows, segments, bytes, workers and seconds.
   writer's page claims. The claims of running writers, of the pending list and of writers that died
   all take room. Look for long-running writers, and run `VACUUM` on the table, which frees the
   claims of writers that died.
-- **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** If the DETAIL starts `map:` or
-  `verify:`, treat it as possible corruption: stop the queries that use the index and follow
-  [Recover from corruption](#recover-from-corruption). Otherwise a file couldn't be read or
-  written. Check the path in the server log for free space, permissions and removal on that
-  filesystem. Cache files are in the data directory. A build's scratch files are in the index's
-  tablespace.
+- **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** The operating system refused a
+  file operation, and the DETAIL names the step and its error. Check the path in the server log for
+  free space, permissions and removal on that filesystem. For a DETAIL that starts `map:`, the
+  system refused to open or map a cache file: also check the process's memory and address-space
+  limits. This is not corruption. Cache files are in the data directory. A build's scratch files are
+  in the index's tablespace.
 - **SQLSTATE 55000, error id `reindex-required`.** The index uses a format that this version of
   pg_bitbm25 can't read, or an `ALTER INDEX ... SET` changed an option that the build recorded. See
   [Rebuild without downtime](#rebuild-without-downtime) and [docs/versioning.md](versioning.md).
