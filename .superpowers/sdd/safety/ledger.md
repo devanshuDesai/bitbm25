@@ -39,3 +39,4 @@
 - safety: CHECK18 on 4f7770f (close-check18.log): PostgreSQL 18.7, pgrx 697 tests, isolation 10 of 10, TAP 30 of 30 (Tests=608), PASS; t/031_positions_hint and t/035_lead_database ok, t/030, 032, 033 skipped without LEAD_PORT.
 - safety: CHECK17 on 4f7770f (close-check17.log): PostgreSQL 17.12, pgrx 695 tests, isolation 10 of 10, TAP 30 of 30 (Tests=608), PASS; the same TAP lines.
 - safety: the scratch stand-in cluster (port 29791) is stopped and its data removed; the shared pgrx servers were running before the checks and were left running.
+- safety-r2: HINT and packaging fixes at ace22b6 (06659f9 verify HINT, ab4d1eb cache-file HINT, ace22b6 +x on four scripts); no test asserted either HINT, so none changed; CHECK18 (close2-check18.log) PG 18.7: pgrx 697, isolation 10 of 10, TAP 30 of 30 (Tests=608), PASS; CHECK17 (close2-check17.log, rerun after a restart cut the first) PG 17.12: pgrx 695, isolation 10 of 10, TAP 30 of 30 (Tests=608), PASS.
