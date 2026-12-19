@@ -2133,25 +2133,31 @@ fn highlight_reservations_fail_cleanly() {
 
 /// Finding 2 (fixes-fr2): a highlight refused inside its analysis reports that refusal, the first
 /// error. Placement refused at its first new term, while a position limit of 32 is passed later
-/// in the value: the analysis stops at the refusal, so the overflow never happens and never
-/// replaces it (before: the analysis ran on, and its overflow was returned).
+/// in the value (before finding 2: the analysis ran on, and its overflow was returned). Fix round
+/// 3 (I2): with a proved bound (no budget), the analysis runs on past the refusal storing nothing,
+/// reaches the overflow, and still returns the refusal; held to a budget under its bound, the
+/// analysis stops at the refusal.
 #[test]
 fn highlight_refusal_keeps_the_first_error() {
-    use bitbm25::{Highlighter, PositionGaps, Query, TinqlOptions};
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
     let _g = serial();
     let a = Analyzer::whitespace();
     let text: String = (0..64).map(|i| format!("w{i} ")).collect();
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "w1", &TinqlOptions::default()).unwrap().0;
     let hl = Highlighter::new(&[q]).unwrap();
-    oracle::set_position_limit(32);
-    let overflow = hl.marks(&a, PositionGaps::Collapse, TextValue::One(&text)).expect_err("64 positions pass 32");
-    oracle::fail_reservation(Some(("highlight", "terms", 1))).unwrap();
-    let r = hl.marks(&a, PositionGaps::Collapse, TextValue::One(&text));
-    oracle::fail_reservation(None).unwrap();
-    oracle::set_position_limit(0);
-    assert_ne!(overflow.kind(), io::ErrorKind::OutOfMemory, "{overflow}");
-    let e = r.expect_err("refused");
-    assert_eq!(e.kind(), io::ErrorKind::OutOfMemory, "the refusal, not the overflow after it: {e}");
+    let value = TextValue::One(&text);
+    let bound = hl.bound(&a, &value, false, &Downstream::default());
+    for (regime, budget) in [("proved", Budget::NONE), ("held to a budget", Budget { bytes: bound - 1, then: Downstream::default() })] {
+        oracle::set_position_limit(32);
+        let overflow = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &budget).expect_err("64 positions pass 32");
+        oracle::fail_reservation(Some(("highlight", "terms", 1))).unwrap();
+        let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &budget);
+        oracle::fail_reservation(None).unwrap();
+        oracle::set_position_limit(0);
+        assert_ne!(overflow.kind(), io::ErrorKind::OutOfMemory, "{regime}: {overflow}");
+        let e = r.expect_err("refused");
+        assert_eq!(e.kind(), io::ErrorKind::OutOfMemory, "{regime}: the refusal, not the overflow after it: {e}");
+    }
 }
 
 /// Finding 2 (fixes-fr2): the engine's out-of-memory error allocates nothing to report itself (a
@@ -2181,12 +2187,15 @@ fn highlight_out_of_memory_carries_no_payload() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Finding 2 (fixes-fr2): a refusal inside the analysis stops it. Refused at its first new term,
-/// a highlight of 2 MiB returns in a fraction of the time the whole highlight takes (before: the
-/// analysis ran to the value's end, storing nothing).
+/// Finding 2 (fixes-fr2): a refusal inside the analysis of a value held to its budget stops it
+/// (fix round 3, I2: only there can the budget refuse it; with a proved bound a refusal is an
+/// allocation failure or a bug, and the analysis runs on storing nothing). Held to a budget under
+/// its bound and refused at its first new term, a highlight of 2 MiB returns in a fraction of the
+/// time the whole highlight within that budget takes (before: the analysis ran to the value's end,
+/// storing nothing).
 #[test]
 fn highlight_refusal_stops_the_analysis() {
-    use bitbm25::{Highlighter, PositionGaps, Query, TinqlOptions};
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
     let _g = serial();
     let a: Analyzer = "standard stem=english".parse().unwrap();
     let words = ["running", "apples", "grower", "houses", "quickly", "seasons", "the", "of"];
@@ -2200,6 +2209,7 @@ fn highlight_refusal_stops_the_analysis() {
     }
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "apple", &TinqlOptions::default()).unwrap().0;
     let hl = Highlighter::new(&[q]).unwrap();
+    let budget = Budget { bytes: hl.bound(&a, &TextValue::One(&text), false, &Downstream::default()) - 1, then: Downstream::default() };
     let time = |refuse: bool| {
         (0..2)
             .map(|_| {
@@ -2207,7 +2217,7 @@ fn highlight_refusal_stops_the_analysis() {
                     oracle::fail_reservation(Some(("highlight", "terms", 1))).unwrap();
                 }
                 let t = std::time::Instant::now();
-                let r = hl.marks(&a, PositionGaps::Collapse, TextValue::One(&text));
+                let r = hl.highlights_within(&a, PositionGaps::Collapse, TextValue::One(&text), false, &budget);
                 let took = t.elapsed();
                 oracle::fail_reservation(None).unwrap();
                 assert_eq!(r.is_err(), refuse, "refused: {refuse}");

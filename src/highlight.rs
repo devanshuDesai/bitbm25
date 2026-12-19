@@ -864,20 +864,28 @@ impl Read {
 /// as `words` does, shared by the elements in order (R19).
 /// The tokens are held to `most` (the bound's premise): the placed tokens' vector never grows
 /// past `most.tokens`, nor the distinct terms' bytes past `most.term_bytes`; an analyzer passing
-/// either is refused as a bug (fixes-fr2 F2). The first refusal stops the analysis and lets go of
-/// what was placed; it is the error returned, whatever the analysis would have met later.
+/// either is refused, as a bug where it was proved and as past the budget where the budget set it
+/// (fixes-fr2 F2). The first refusal lets go of what was placed, and holds every later token to
+/// nothing, refused at once with nothing stored; it is the error returned, whatever the analysis
+/// would have met later. It stops the analysis only for a value held to its budget
+/// (`Most::held`), where a refusal is the budget's: where the most was proved, one is an
+/// allocation failure or a bug, so the analysis checks nothing a token for it (fixes-fr3 I2).
 fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::Result<Read> {
     let (elements, truncated, read_bytes) = read_elements(a, value)?;
     let (mut toks, mut terms, mut term_bytes) = (Vec::new(), HashMap::new(), 0);
-    let mut refused = Ok(());
-    let placed = place_each::<true>(a, gaps, &elements, |term, pos, element, range| match add(&mut toks, &mut terms, &mut term_bytes, most, term, pos, element, range) {
+    let (mut held, mut refused) = (most, Ok(()));
+    let f = |term: &str, pos: u32, element: u32, range: Range<usize>| match add(&mut toks, &mut terms, &mut term_bytes, held, term, pos, element, range) {
         Ok(()) => ControlFlow::Continue(()),
-        Err(e) => {
-            refused = Err(e);
-            (toks, terms) = (Vec::new(), HashMap::new());
+        Err(why) => {
+            if refused.is_ok() {
+                refused = Err(why.error(most));
+                // no term fits: `add` refuses each later token before it stores anything
+                (toks, terms, term_bytes, held) = (Vec::new(), HashMap::new(), 1, Most { tokens: 0, term_bytes: 0, ..most });
+            }
             ControlFlow::Break(())
         }
-    });
+    };
+    let placed = if most.held() { place_each::<true>(a, gaps, &elements, f) } else { place_each::<false>(a, gaps, &elements, f) };
     refused?;
     placed?;
     Ok(Read { toks, terms, term_bytes, truncated, read_bytes })
@@ -886,31 +894,50 @@ fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::
 /// A placed token added, its term numbered (a new one copied); every buffer grown fallibly, and
 /// held to `most`.
 #[allow(clippy::too_many_arguments)]
-fn add(toks: &mut Vec<Placed>, terms: &mut HashMap<Box<str>, u32>, term_bytes: &mut usize, most: Most, term: &str, pos: u32, element: u32, range: Range<usize>) -> io::Result<()> {
+fn add(toks: &mut Vec<Placed>, terms: &mut HashMap<Box<str>, u32>, term_bytes: &mut usize, most: Most, term: &str, pos: u32, element: u32, range: Range<usize>) -> Result<(), Refused> {
     let term = match terms.get(term) {
         Some(&k) => k,
         None => {
             *term_bytes += term.len();
             if *term_bytes > most.term_bytes {
-                return Err(past_bound("its distinct terms' bytes", most.terms_proven, most));
+                return Err(Refused::Terms);
             }
             if terms.len() == terms.capacity() {
-                reserve_map(terms, 1, Reserve::Terms)?;
+                reserve_map(terms, 1, Reserve::Terms).map_err(Refused::Alloc)?;
             }
             let k = terms.len() as u32;
-            terms.insert(copy_str(term, Reserve::Terms)?.into_boxed_str(), k);
+            terms.insert(copy_str(term, Reserve::Terms).map_err(Refused::Alloc)?.into_boxed_str(), k);
             k
         }
     };
     if toks.len() == toks.capacity() {
         if toks.len() >= most.tokens {
-            return Err(past_bound("its tokens", most.tokens_proven, most));
+            return Err(Refused::Tokens);
         }
         let to = (2 * toks.capacity()).max(4).min(most.tokens);
-        reserve_exact(toks, to - toks.len(), Reserve::Placed)?;
+        reserve_exact(toks, to - toks.len(), Reserve::Placed).map_err(Refused::Alloc)?;
     }
     toks.push(Placed { term, pos, element, range });
     Ok(())
+}
+
+/// Why `add` refused a token, allocating nothing (`place` makes the error of the first): past the
+/// most's tokens or its distinct terms' bytes, or a reservation the allocator refused.
+#[derive(Debug)]
+enum Refused {
+    Tokens,
+    Terms,
+    Alloc(io::Error),
+}
+
+impl Refused {
+    fn error(self, most: Most) -> io::Error {
+        match self {
+            Refused::Tokens => past_bound("its tokens", most.tokens_proven, most),
+            Refused::Terms => past_bound("its distinct terms' bytes", most.terms_proven, most),
+            Refused::Alloc(e) => e,
+        }
+    }
 }
 
 /// An analyzer that yielded more than its most (`Most`) of `what`, refused before anything past
