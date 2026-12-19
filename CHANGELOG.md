@@ -68,7 +68,8 @@ extension, whose reference is [pg/README.md](pg/README.md).
   rows PlanetScale's Lead returns.
 - Phrases, spans and positional filters need `positions = true`, which defaults to `false`.
   Without positions, such a query fails with `phrase-needs-positions`. Its HINT gives switchover
-  SQL for that field, to run as one file with `psql -X -v ON_ERROR_STOP=1 -f`. The SQL refuses
+  SQL for that field, to run as one file on the writable primary with the `psql` line the HINT
+  ends with, which names the target and clears `PGSERVICE` and `PGHOSTADDR`. The SQL refuses
   outside the HINT's database and cluster or when the old index is no longer valid and active, finds
   the old index by its OID and checks the new one before it swaps them. For an index attached to a
   partitioned index, the HINT names the partitioned index to build again.
