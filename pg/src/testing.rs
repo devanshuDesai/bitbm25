@@ -355,6 +355,26 @@ mod bitbm25 {
         publish(&rel, &[7; 100], format as u32, Some(first));
     }
 
+    /// Gives the index's first segment an exclusion (of no rows) written as of exclusion format
+    /// `format` (an index left from another version of the extension), its checksums sound.
+    #[pg_extern]
+    fn test_replace_exclusion_format(index: pg_sys::Oid, format: i32) {
+        let rel = open(index);
+        let _lock = crate::page::manifest::structure_lock(&rel, true);
+        let meta = crate::page::meta::read_meta(&rel);
+        let e = crate::page::manifest::read_manifest(&rel, &meta).segments[0].clone();
+        let ex = crate::cache::ensure(&rel, meta.incarnation, &e).exclude(None, |_| false).unwrap();
+        let mut b = Vec::new();
+        ex.write_to(&mut b).unwrap();
+        // the engine's layout (src/exclusion.rs): b"BBEX", the format, ..., a CRC32 of the rest
+        b[4..8].copy_from_slice(&(format as u32).to_le_bytes());
+        let body = b.len() - 4;
+        let crc = crc32fast::hash(&b[..body]);
+        b[body..].copy_from_slice(&crc.to_le_bytes());
+        let (chain, crc, claim) = crate::page::chain::write_exact(&rel, crate::page::stamp::Kind::Exclusion, &b, || ());
+        crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReplaceExclusions { exclusions: vec![(e.chain.chain_id, chain, ex.excluded(), crc)], claims: vec![claim] });
+    }
+
     /// Recycles what can be, and returns how many pages are free.
     #[pg_extern]
     fn test_recycle(index: pg_sys::Oid) -> i64 {

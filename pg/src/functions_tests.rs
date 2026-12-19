@@ -895,6 +895,42 @@ mod tests {
         assert_eq!(got, vec![("reindex-required".to_string(), true); 4], "{got:?}");
     }
 
+    /// `bitbm25.verify` says what a query says of an index left from another version, before any
+    /// checksum: reindex-required, not index-corrupted. Each index is old in one way: its
+    /// descriptor records another analysis version; its segment's exclusion, another exclusion
+    /// format; its manifest, a segment of another format whose cache file is one from before
+    /// (its CRC not the segment's).
+    #[pg_test]
+    fn verify_says_reindex_required_for_every_old_format() {
+        let make = |t: &str| {
+            Spi::run(&format!("CREATE TABLE {t} (id int, body text); INSERT INTO {t} SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX {t}_idx ON {t} USING bitbm25 (body)")).unwrap();
+            crate::testing::open_named(&format!("{t}_idx"))
+        };
+        let rel = make("oa");
+        let mut d = (*crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel))).clone();
+        d.base.fields[0].analysis_version += 1;
+        {
+            let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+            crate::descriptor::publish(&rel, &guard, &d);
+        }
+        make("ox");
+        Spi::run(&format!("SELECT bitbm25.test_replace_exclusion_format('ox_idx'::regclass, {})", ::bitbm25::EXCLUSION_FORMATS.start() - 1)).unwrap();
+        let rel = make("os");
+        Spi::run(&format!("SELECT bitbm25.test_replace_segment_format('os_idx'::regclass, {})", ::bitbm25::SEGMENT_FORMATS.start() - 1)).unwrap();
+        let meta = crate::page::meta::read_meta(&rel);
+        std::fs::write(crate::cache::segment_path(&rel, meta.incarnation, &crate::page::manifest::read_manifest(&rel, &meta).segments[0]), [9u8; 64]).unwrap();
+        // each table's verify and query errors, as (SQLSTATE, message, DETAIL, HINT)
+        let raised: Vec<_> = ["oa", "ox", "os"]
+            .iter()
+            .map(|t| {
+                crate::view::forget(&crate::testing::open_named(&format!("{t}_idx")));
+                (*t, fields(&format!("SELECT bitbm25.verify('{t}_idx')")), fields(&format!("SELECT count(*) FROM {t} WHERE body ==> 'apple'")))
+            })
+            .collect();
+        let got: Vec<_> = raised.iter().map(|(t, verify, query)| (*t, id_of(verify), id_of(query))).collect();
+        assert_eq!(got, [("oa", "reindex-required", "reindex-required"), ("ox", "reindex-required", "reindex-required"), ("os", "reindex-required", "reindex-required")], "{raised:?}");
+    }
+
     #[pg_test]
     fn verify_oid_form_gone() {
         assert_eq!(text("SELECT to_regprocedure('bitbm25.verify(oid)')::text"), None);
