@@ -43,8 +43,7 @@ changelog.
 ### The on-disk format
 
 Every index records the formats it was written in, and the extension refuses an index whose
-formats it can't read. A query on such an index fails with `reindex-required`, and so do
-`bitbm25.verify`, `bitbm25.prewarm` and `bitbm25.index_info`:
+formats it can't read. A query on such an index fails with `reindex-required`:
 `the index was built by another version of pg_bitbm25; run REINDEX`. These are the versions it
 checks:
 
@@ -57,6 +56,21 @@ checks:
 | Analysis | 2 | `src/analyzer.rs`, `ANALYSIS_VERSION` |
 
 `bitbm25.index_info(index) -> 'formats'` shows an index's layout, descriptor and segment versions.
+
+The inspection functions don't all read every format, so a success from one is not proof that the
+index is compatible. A function raises `reindex-required` only for a format it reads:
+
+| Format | `verify` | `prewarm` | `index_info` |
+|---|---|---|---|
+| Metapage layout, descriptor encoding | yes | yes | yes |
+| Analysis version | yes | yes | yes |
+| Segment | every segment, before any segment checksum | every segment | the first 64 segments, or every one with `partition_by` ranges |
+| Exclusion | each segment's exclusion, after that segment's checksums | no | no |
+
+`verify` and `prewarm` read the descriptor and every segment, so they find a layout, encoding,
+analysis or segment mismatch. Only `verify` reads exclusions, and it reports an exclusion it
+can't decode as `index-corrupted`. Follow the release's rebuild instructions even when an
+inspection function succeeds.
 
 A reader can read more than one version of a format. This one reads descriptor versions 4 and 5,
 and the segment versions in `SEGMENT_FORMATS`. A release is breaking for the indexes that use a

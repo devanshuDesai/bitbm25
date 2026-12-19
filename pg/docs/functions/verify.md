@@ -26,4 +26,4 @@ SELECT bitbm25.verify('posts_body_idx', deep => false);
 
 ## Errors
 
-`index-corrupted` for damage, `io-error` when a cache file can't be read or built, `reindex-required` for an index in a format this version can't read (it checks each segment's pages and existing cache file against their checksums first, so damage found there is reported as `index-corrupted` before the format), `not-a-bitbm25-index`, `permission-denied` (needs SELECT on the table or the index's columns).
+`index-corrupted` for damage, `io-error` when a cache file can't be read or built, `reindex-required` for an index in a format this version can't read: the metapage layout, every segment's version, then the descriptor's encoding and analysis version, all before any segment or cache-file checksum, so an old index with a stale cache file is not reported as damaged. An exclusion of another format is `reindex-required` too, but `verify` reaches it only after that segment's checksums, so earlier damage is reported as `index-corrupted` first; an exclusion it can't decode is `index-corrupted`, `not-a-bitbm25-index`, `permission-denied` (needs SELECT on the table or the index's columns).
