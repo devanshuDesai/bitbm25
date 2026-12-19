@@ -2582,9 +2582,28 @@ pub(crate) struct Assembler {
 /// A segment file being assembled: where it is written, where it goes when done, and a directory
 /// for the section that is copied in at the end.
 struct SegFile {
-    tmp: PathBuf,
+    tmp: Created,
     path: PathBuf,
     _spill: TempDir,
+}
+
+/// A file this process created, removed when dropped (a failed build leaves nothing for the next
+/// to refuse) unless it was published.
+struct Created(PathBuf);
+
+impl Created {
+    /// The file was renamed into place: nothing is left to remove.
+    fn published(mut self) {
+        self.0 = PathBuf::new();
+    }
+}
+
+impl Drop for Created {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 }
 
 /// A directory this process made for its own temporary files, removed with them when dropped.
@@ -2638,16 +2657,31 @@ impl Assembler {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
-        let file = |path: &Path, skip: usize| {
-            let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
+        // `path.tmp` is the caller's directory: it is created, never opened over, so a file or a
+        // link already there is neither truncated nor followed. The spill files are in `spill`,
+        // which this call just made.
+        let file = |path: &Path, skip: usize, fresh: bool| {
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true);
+            if fresh {
+                open.create_new(true);
+            } else {
+                open.create(true).truncate(true);
+            }
+            let f = open.open(path).map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists if fresh => io::Error::new(e.kind(), format!("{} exists and is not replaced; remove it if a crash left it", path.display())),
+                _ => e,
+            })?;
+            let mut w = BufWriter::with_capacity(1 << 20, f);
             w.write_all(&vec![0; skip])?; // the header's place, filled in at the end
             Ok::<_, io::Error>(Words::File { w, path: path.to_path_buf(), words: 0, crc: crc32fast::Hasher::new() })
         };
         // the header's size follows from the sections, which are known now
-        let first = file(&tmp, (header_layout(self.inputs.len(), self.columns.len(), self.section_count()).1 + 4).next_multiple_of(8))?;
+        let first = file(&tmp, (header_layout(self.inputs.len(), self.columns.len(), self.section_count()).1 + 4).next_multiple_of(8), true)?;
+        let tmp = Created(tmp);
         if self.pos.first().is_some_and(Option::is_some) {
             self.pos[0] = Some(first);
-            self.post = file(&spill.0.join("post"), 0)?;
+            self.post = file(&spill.0.join("post"), 0, false)?;
         } else {
             self.post = first;
         }
@@ -2773,6 +2807,7 @@ impl Assembler {
     /// place, then the header at the start; then it is synced and renamed into place.
     pub(crate) fn finish_file(mut self) -> io::Result<()> {
         let SegFile { tmp, path, _spill } = self.file.take().expect("finish_file is for an assembler made to_file");
+        let tmp_path = tmp.0.clone();
         let arrays = self.field_arrays();
         let ids = Column::new(self.ids.iter().copied(), 4);
         // The section written in place keeps its writer; the copied one is closed.
@@ -2781,7 +2816,7 @@ impl Assembler {
             match words {
                 None => Ok(Closed::None),
                 Some(Words::Mem(v)) => Ok(Closed::Mem(v)),
-                Some(Words::File { w: out, path, words, crc }) if path == tmp => {
+                Some(Words::File { w: out, path, words, crc }) if path == tmp_path => {
                     w = Some(out);
                     Ok(Closed::InPlace(words * 8, crc.finalize()))
                 }
@@ -2836,7 +2871,8 @@ impl Assembler {
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&h)?;
-        publish(f, &tmp, &path)?; // the copied file goes with its directory
+        publish(f, &tmp_path, &path)?; // the copied file goes with its directory
+        tmp.published();
         #[cfg(debug_assertions)]
         Index::open(&path)?.verify_deep().expect("a builder writes what verify_deep reads");
         Ok(())
