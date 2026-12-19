@@ -29,6 +29,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_publish_polls",
     "bitbm25-mutation:test_cancel_after_bytes",
     "bitbm25-mutation:test_stop_after",
+    "bitbm25-mutation:test_walk_stride",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -158,6 +159,19 @@ pub(crate) fn cancel_after_bytes() -> i32 {
     TEST_CANCEL_AFTER_BYTES.get()
 }
 
+/// `bitbm25.test_walk_stride`: the pages the planner's manifest walk reads between stops
+/// (0: `WALK_STRIDE`, 128), so a test's small manifest shows the walk's own interval (finding 2).
+pub(crate) static TEST_WALK_STRIDE: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// `test_walk_stride`, when set.
+pub(crate) fn walk_stride() -> Option<u32> {
+    let n = TEST_WALK_STRIDE.get();
+    (n > 0).then(|| {
+        mark("bitbm25-mutation:test_walk_stride");
+        n as u32
+    })
+}
+
 /// `bitbm25.test_stop_after`: '<probe|checksum|prepare>:<n>': the inserter merge's pending check
 /// (`HeldInterrupts::pending`) says stop once the attempt's n-th operation of that kind has
 /// completed, so an interrupted attempt carries known counts (I6); '': off.
@@ -169,15 +183,22 @@ pub(crate) enum Op {
     Probe,
     Checksum,
     Prepare,
+    /// A chain page walked (any chain: the attempt's first is its manifest's).
+    Page,
 }
 
 thread_local! {
-    static OPS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static OPS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
 }
 
 /// The attempt counts its operations afresh.
 pub(crate) fn reset_ops() {
-    OPS.set([0; 3]);
+    OPS.set([0; 4]);
+}
+
+/// The `op`s done since the attempt began.
+pub(crate) fn ops_done(op: Op) -> u64 {
+    OPS.get()[op as usize]
 }
 
 /// One more `op` completed.
@@ -195,6 +216,7 @@ pub(crate) fn stop_after_reached() -> bool {
         "probe" => Op::Probe,
         "checksum" => Op::Checksum,
         "prepare" => Op::Prepare,
+        "page" => Op::Page,
         _ => return false,
     };
     let reached = n.parse::<u64>().is_ok_and(|n| OPS.get()[op as usize] >= n);
@@ -262,6 +284,16 @@ pub(crate) fn register_gucs() {
         c"0: off; -1: at publication's last check; -2: at the check after the copy is finished.",
         &TEST_CANCEL_AFTER_BYTES,
         -2,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"bitbm25.test_walk_stride",
+        c"Test builds: the pages the planner's manifest walk reads between stops.",
+        c"0: 128.",
+        &TEST_WALK_STRIDE,
+        0,
         i32::MAX,
         GucContext::Suset,
         GucFlags::default(),

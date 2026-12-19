@@ -3436,11 +3436,16 @@ pub(crate) fn metadata_bytes(h: &[u8]) -> io::Result<Metadata> {
     if shift != SHIFT || flags & !0x31 != 0 {
         return Err(invalid(format!("index built with block shift {shift}, flags {flags}")));
     }
-    // each field's texts: the first texts section listed for it, two lengths and their bytes
+    // each field's texts: the first texts section listed for it, two lengths and their bytes, in
+    // one pass over the section table: work in sections, not sections times fields (the
+    // inserter's planning reads this under its hold-off with no stop inside: write-path finding 2)
+    let mut seen = [0u64; MAX_FIELDS / 64];
     let mut texts = 0usize;
-    for i in 0..n_fields {
-        let found = (0..n_secs).map(|k| table + SECTION_BYTES * k).find(|&e| u16_at(e) == S_TEXTS && u16_at(e + 2) as usize == i);
-        if let Some(e) = found {
+    for k in 0..n_secs {
+        let e = table + SECTION_BYTES * k;
+        let i = u16_at(e + 2) as usize;
+        if u16_at(e) == S_TEXTS && i < n_fields && seen[i / 64] & (1 << (i % 64)) == 0 {
+            seen[i / 64] |= 1 << (i % 64);
             let (off, len) = (u64_at(e + 8) as usize, u64_at(e + 16) as usize);
             let b = h.get(off..off.saturating_add(len)).unwrap_or(&[]);
             let n1 = b.get(..4).map_or(0, |x| u32::from_le_bytes(x.try_into().unwrap()) as usize).min(b.len().saturating_sub(4));

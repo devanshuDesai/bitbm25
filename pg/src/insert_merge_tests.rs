@@ -294,6 +294,31 @@ pub(crate) mod tests {
         assert_eq!(probes() - probed, 1, "one probe, then the stop");
     }
 
+    /// Finding 2: planning's own manifest walk takes the stop at its stride: with the flag set
+    /// once the walk's first page is read, it reads at most one stride more and stops before the
+    /// manifest's end, and the attempt is `interrupted` (RED: the walk's ordinary check is inert
+    /// under the hold-off, so it reads the whole chain).
+    #[pg_test]
+    fn planner_walk_stops_at_stride() {
+        table("pw", "max_mutable_segment_size = 67108864");
+        // 250 one-row segments: a manifest of three pages or more
+        for s in 0..250 {
+            insert("pw", s, 1, 16);
+            crate::test_helpers::flush_all("pw_idx");
+        }
+        let pages = crate::testing::meta_of("pw_idx").manifest.pages;
+        assert!(pages >= 3, "a manifest of {pages} pages");
+        let rel = crate::testing::open_named("pw_idx");
+        let before = merges();
+        Spi::run("SET bitbm25.test_walk_stride = 2; SET bitbm25.test_stop_after = 'page:1'").unwrap();
+        crate::insert_merge::attempt(&rel);
+        let walked = crate::mutations::ops_done(crate::mutations::Op::Page);
+        Spi::run("RESET bitbm25.test_walk_stride; RESET bitbm25.test_stop_after").unwrap();
+        let after = merges();
+        assert_eq!((after.attempts - before.attempts, after.interrupted - before.interrupted), (1, 1), "{after:?}");
+        assert!(1 < walked && walked <= 1 + 2 && u64::from(pages) > walked, "walked {walked} of the manifest's {pages} pages at a stride of 2");
+    }
+
     /// The counters' identity: `attempts` is the sum of the nine outcomes.
     #[pg_test]
     fn counters_invariant() {

@@ -257,9 +257,15 @@ pub(crate) static READ_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic:
 
 /// Calls `each` with every page's block and data in order, through `Walk::read`: links, stamps,
 /// terminators and the bytes each page may hold checked, nothing read past `bound`.
-pub(crate) fn walk(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, mut each: impl FnMut(pg_sys::BlockNumber, &[u8])) -> Result<(), ReadError> {
+pub(crate) fn walk(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, each: impl FnMut(pg_sys::BlockNumber, &[u8])) -> Result<(), ReadError> {
+    walk_until(rel, r, kind, bound, &mut |_| false, each).map(|_| ())
+}
+
+/// `walk`, asking `stop_at(ordinal)` before each page after the first: Ok(false) once it says
+/// stop (the inserter's planning, whose hold-off makes the ordinary check inert: finding 2).
+fn walk_until(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, stop_at: &mut dyn FnMut(u32) -> bool, mut each: impl FnMut(pg_sys::BlockNumber, &[u8])) -> Result<bool, ReadError> {
     if r.pages == 0 {
-        return if r.bytes == 0 { Ok(()) } else { Err(ReadError::Shape { why: "a chain of no pages holds bytes" }) };
+        return if r.bytes == 0 { Ok(true) } else { Err(ReadError::Shape { why: "a chain of no pages holds bytes" }) };
     }
     if r.pages >= bound {
         return Err(ReadError::Shape { why: "a chain of more pages than the index has" });
@@ -270,6 +276,9 @@ pub(crate) fn walk(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, mut e
     let mut w = Walk::chain(kind, r.chain_id, r.pages, bound);
     let (mut block, mut total) = (r.first, 0u64);
     for ordinal in 0..r.pages {
+        if ordinal > 0 && stop_at(ordinal) {
+            return Ok(false);
+        }
         pgrx::check_for_interrupts(); // (held off while the caller holds a buffer lock)
         if ordinal == 1 {
             // between a chain's first page and its second, with no page locked: where the tests
@@ -285,12 +294,14 @@ pub(crate) fn walk(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, mut e
             }
             s.next
         })?;
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::op_done(crate::mutations::Op::Page);
         if total > r.bytes {
             return Err(ReadError::Length { expected: r.bytes, found: total });
         }
     }
     match total == r.bytes {
-        true => Ok(()),
+        true => Ok(true),
         false => Err(ReadError::Length { expected: r.bytes, found: total }),
     }
 }
@@ -332,10 +343,15 @@ pub(crate) fn read_chain(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32)
 
 /// A chain's bytes and its pages (the manifest's, for `check_runs`).
 pub(crate) fn read_chain_pages(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32) -> Result<(AlignedBytes, Vec<pg_sys::BlockNumber>), ReadError> {
+    read_chain_pages_until(rel, r, kind, bound, &mut |_| false).map(|read| read.expect("never stopped"))
+}
+
+/// `read_chain_pages` through `walk_until`: None once `stop_at` says stop.
+pub(crate) fn read_chain_pages_until(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, stop_at: &mut dyn FnMut(u32) -> bool) -> Result<Option<(AlignedBytes, Vec<pg_sys::BlockNumber>)>, ReadError> {
     let mut pages = Vec::new();
     let mut words: Vec<u64> = Vec::with_capacity(r.bytes.min(UP_FRONT).div_ceil(8) as usize);
     let mut at = 0usize;
-    walk(rel, r, kind, bound, |block, data| {
+    let whole = walk_until(rel, r, kind, bound, stop_at, |block, data| {
         pages.push(block);
         let end = at + data.len();
         grow(&mut words, end, r.bytes);
@@ -344,7 +360,7 @@ pub(crate) fn read_chain_pages(rel: &PgRelation, r: &ChainRef, kind: Kind, bound
         out[at..end].copy_from_slice(data);
         at = end;
     })?;
-    Ok((AlignedBytes(words, r.bytes as usize), pages))
+    Ok(whole.then(|| (AlignedBytes(words, r.bytes as usize), pages)))
 }
 
 pub(crate) fn copy_chain(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, w: &mut impl Write) -> Result<io::Result<()>, ReadError> {

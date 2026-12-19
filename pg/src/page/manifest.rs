@@ -13,7 +13,7 @@ use pgrx::PgRelation;
 
 use super::alloc::{claim_for_swap, Claim, Runs, PENDING_OWNER, RELEASED_OWNER};
 use super::blocks::check_runs;
-use super::chain::{read_chain_pages, stamp_mismatch_error, walk, ChainRef, ChainWriter};
+use super::chain::{read_chain_pages, read_chain_pages_until, stamp_mismatch_error, walk, ChainRef, ChainWriter};
 use super::meta::{new_chain_id, read_meta, update_meta, Meta, PendingPos};
 use super::stamp::Kind;
 
@@ -236,6 +236,41 @@ pub(crate) fn entries_from_bytes(b: &[u8]) -> Vec<SegmentEntry> {
 /// The manifest `meta` points at, its runs checked (`check_runs`).
 pub(crate) fn read_manifest(rel: &PgRelation, meta: &Meta) -> Manifest {
     read_manifest_pages(rel, meta).0
+}
+
+/// The pages the inserter's planning walks between stops: 128 (1 MiB).
+pub(crate) const WALK_STRIDE: u32 = 128;
+
+/// The manifest `meta` points at, its runs checked, read for the inserter's planning under its
+/// hold-off (R7, finding 2): the walk asks `stop` every `WALK_STRIDE` pages and once after the
+/// decoding, which `INSERT_MANIFEST_BYTES` bounds; None once it says stop. Test builds log the
+/// chain and its pages, and pause at `bitbm25-insert-merge-walk`, after the first page: planning's
+/// walk alone, never a flush's.
+pub(crate) fn read_manifest_with(rel: &PgRelation, meta: &Meta, stop: fn() -> bool) -> Option<Manifest> {
+    if meta.manifest.pages == 0 && meta.manifest.bytes == 0 {
+        return Some(Manifest::default());
+    }
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    let stride = crate::mutations::walk_stride().unwrap_or(WALK_STRIDE);
+    #[cfg(not(any(test, feature = "pg_test", feature = "injection_points")))]
+    let stride = WALK_STRIDE;
+    let mut stop_at = |ordinal: u32| {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        if ordinal == 1 {
+            pgrx::log!("bitbm25: planning walks manifest chain {} of {} pages", meta.manifest.chain_id, meta.manifest.pages);
+            crate::inject::injection_point(c"bitbm25-insert-merge-walk");
+        }
+        ordinal % stride == 0 && stop()
+    };
+    let (bytes, pages) = match read_chain_pages_until(rel, &meta.manifest, Kind::Manifest, meta.blocks, &mut stop_at) {
+        Ok(Some(read)) => read,
+        Ok(None) => return None,
+        Err(e) => stamp_mismatch_error(e),
+    };
+    let m = decode(bytes.as_ref());
+    drop(bytes);
+    check_runs(meta, &m, &Runs::from_pages(pages)).unwrap_or_else(|e| stamp_mismatch_error(e));
+    (!stop()).then_some(m)
 }
 
 /// The manifest `meta` points at, and its own chain's pages.

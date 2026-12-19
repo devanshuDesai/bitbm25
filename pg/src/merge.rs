@@ -755,6 +755,10 @@ impl<'a> Examiner<'a> {
         if self.stats.examined.checked_add(e.chain.bytes).is_none_or(|n| n > examine_budget(self.cap)) {
             return Err(Halt::Limit(Limit::Examined));
         }
+        // the stop before each open and mapping (I2)
+        if (self.stop)() {
+            return Err(Halt::Stopped);
+        }
         self.stats.probes += 1;
         let mapped = crate::cache::map_raw(self.index, self.incarnation, e);
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -896,7 +900,8 @@ pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::pag
     if let Err(r) = planning(manifest_bytes, budget) {
         return (Planned::Deferred(r), None);
     }
-    let entries = crate::page::manifest::read_manifest(index, meta).segments;
+    let Some(m) = crate::page::manifest::read_manifest_with(index, meta, stop) else { return (Planned::Interrupted, None) };
+    let entries = m.segments;
     plan_entries(index, desc, meta.incarnation, &entries, manifest_bytes, budget, stop, stats)
 }
 
@@ -920,6 +925,11 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
     }
     // C18: what the manifest no longer holds goes from the slots and the rejections
     crate::cache::prune_slots(index, entries);
+    // pruning visits every slot this backend holds, of any index, so it takes no stop inside (a
+    // retain stopped halfway would leave the tables half pruned): the stop right after (I2)
+    if stop() {
+        return (Planned::Interrupted, None);
+    }
     let mut ex = Examiner::new(index, incarnation, budget, (K_READ + K_PLAN).saturating_mul(manifest_bytes), cap, stop, entries.len(), stats);
     let (groups, mut limit) = match ex.groups(entries, desc, oid) {
         Ok(g) => g,
