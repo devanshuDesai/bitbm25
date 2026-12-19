@@ -264,16 +264,22 @@ pub fn highlights(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, qs:
 /// its tokens are kept, the budget and what the host builds), so values of few sizes compute few
 /// bounds, and a run of short values pays a lookup each (fixes-fr2 F2: the budget check costs
 /// under 0.1% of any highlight). Exact: a remembered bound is the bound of every value with its
-/// inputs. One remembered per slot, a value's slot chosen by its sizes.
+/// inputs. One remembered per slot: a one-element value under `SHORT` bytes has its length's own,
+/// so short values of varied lengths (titles) miss once a length (fixes-fr3 Minor 2); others
+/// share `BOUNDS` slots chosen by their sizes.
 pub struct FieldHighlighter {
     hl: Highlighter,
     analyzer: Analyzer,
     gaps: PositionGaps,
+    short: Box<[Cell<Option<Bounded>>]>,
     bounds: [Cell<Option<Bounded>>; BOUNDS],
 }
 
-/// `FieldHighlighter`'s remembered bounds.
+/// `FieldHighlighter`'s remembered bounds of values other than one element under `SHORT` bytes.
 const BOUNDS: usize = 64;
+
+/// The byte lengths under which a one-element value has a remembered bound of its own length.
+const SHORT: usize = 1 << 10;
 
 /// A value's bound (`need`) and most, and the inputs they were computed from.
 #[derive(Clone, Copy)]
@@ -296,7 +302,7 @@ struct BoundKey {
 
 impl FieldHighlighter {
     pub fn new(hl: Highlighter, analyzer: Analyzer, gaps: PositionGaps) -> FieldHighlighter {
-        FieldHighlighter { hl, analyzer, gaps, bounds: std::array::from_fn(|_| Cell::new(None)) }
+        FieldHighlighter { hl, analyzer, gaps, short: (0..SHORT).map(|_| Cell::new(None)).collect(), bounds: std::array::from_fn(|_| Cell::new(None)) }
     }
 
     /// `Highlighter::highlights_within` with this field's analyzer and gaps.
@@ -319,7 +325,7 @@ impl FieldHighlighter {
     fn bound_of(&self, value: &TextValue, with_tokens: bool, then: &Downstream, budget: u64) -> (u64, Most) {
         let (bytes, text, elements) = read_size(&self.analyzer, value);
         let key = BoundKey { bytes, text, elements, with_tokens, budget, then: *then };
-        let slot = &self.bounds[bytes.wrapping_add(elements.wrapping_mul(7)) % BOUNDS];
+        let slot = if elements == 1 && bytes < SHORT { &self.short[bytes] } else { &self.bounds[bytes.wrapping_add(elements.wrapping_mul(7)) % BOUNDS] };
         if let Some(b) = slot.get().filter(|b| b.key == key) {
             return (b.need, b.most);
         }
