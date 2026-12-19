@@ -170,10 +170,104 @@ impl AttemptScope {
     }
 }
 
+/// What this process's claims did since it started (`measure_claims`; R14, I45): the blocks they
+/// extended outside any metapage hold, and inside holds, the most one hold extended, the blocks a
+/// hold had to repair (0 once the repair runs before the hold), the most one repair step added
+/// (one `ExtendBufferedRelBy` call), and the pending appends that read the file's length (only
+/// those that needed a new page).
+static PRE_EXTENDED: AtomicU64 = AtomicU64::new(0);
+static HOLD_EXTENDED: AtomicU64 = AtomicU64::new(0);
+static MAX_HOLD_EXTENDED: AtomicU64 = AtomicU64::new(0);
+static HOLD_REPAIRED: AtomicU64 = AtomicU64::new(0);
+static MAX_REPAIR_STEP: AtomicU64 = AtomicU64::new(0);
+static APPEND_SIZE_READS: AtomicU64 = AtomicU64::new(0);
+
+/// A claim extended the file by `n` blocks outside any hold.
+pub(crate) fn pre_extended(n: u32) {
+    PRE_EXTENDED.fetch_add(u64::from(n), Relaxed);
+}
+
+/// A hold of the metapage extended the file by `n` new blocks.
+pub(crate) fn hold_extended(n: u32) {
+    HOLD_EXTENDED.fetch_add(u64::from(n), Relaxed);
+    MAX_HOLD_EXTENDED.fetch_max(u64::from(n), Relaxed);
+}
+
+/// A hold of the metapage repaired a file shorter than its `blocks` by `n` blocks.
+pub(crate) fn hold_repaired(n: u32) {
+    HOLD_REPAIRED.fetch_add(u64::from(n), Relaxed);
+}
+
+/// One repair step (one extension call, outside any hold) added `n` blocks.
+pub(crate) fn repair_step(n: u32) {
+    MAX_REPAIR_STEP.fetch_max(u64::from(n), Relaxed);
+}
+
+/// A pending append that needed a new page read the file's length.
+pub(crate) fn append_size_read() {
+    APPEND_SIZE_READS.fetch_add(1, Relaxed);
+}
+
 /// `bitbm25.trace_swaps`: a LOG line per swap (Task 3: flushes and exclusion swaps).
 pub(crate) static TRACE_SWAPS: GucSetting<bool> = GucSetting::<bool>::new(false);
 
+/// `bitbm25.measure_publication_gate` (I16; an `i32` advisory key, M13): 0 is off. Just before the
+/// inserter merge's publication takes the structure lock it waits until it can take the advisory
+/// lock of this key shared (the benchmark's driver holds it exclusive), so a merge parks after its
+/// flush, assembly, claims and copy, and the competing hold starts then.
+pub(crate) static PUBLICATION_GATE: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// The publication gate, if one is set: polls `pg_try_advisory_lock_shared(key)` every 1 ms under
+/// the extension's wait event, `stop` asked after each failed try, and unlocks it once taken.
+/// False: the stop said so.
+pub(crate) fn publication_gate(stop: &dyn Fn() -> bool) -> bool {
+    let key = PUBLICATION_GATE.get();
+    if key == 0 {
+        return true;
+    }
+    let event = crate::cache::structure_wait_event();
+    // the tag `pg_try_advisory_lock_shared(bigint)` takes (SET_LOCKTAG_INT64)
+    let k = i64::from(key);
+    // SAFETY: a plain read of this backend's database.
+    let tag = pg_sys::LOCKTAG {
+        locktag_field1: unsafe { pg_sys::MyDatabaseId }.to_u32(),
+        locktag_field2: (k >> 32) as u32,
+        locktag_field3: k as u32,
+        locktag_field4: 1,
+        locktag_type: pg_sys::LockTagType::LOCKTAG_ADVISORY as u8,
+        locktag_lockmethodid: pg_sys::USER_LOCKMETHOD as u8,
+    };
+    const MODE: pg_sys::LOCKMODE = pg_sys::ShareLock as pg_sys::LOCKMODE;
+    loop {
+        // SAFETY: a session-level advisory lock tried without waiting, released at once.
+        unsafe {
+            if pg_sys::LockAcquire(&tag, MODE, true, true) != pg_sys::LockAcquireResult::LOCKACQUIRE_NOT_AVAIL {
+                pg_sys::LockRelease(&tag, MODE, true);
+                return true;
+            }
+        }
+        if stop() {
+            return false;
+        }
+        // SAFETY: this backend's latch, waited on and reset as the structure lock's polling does.
+        unsafe {
+            pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, 1, event);
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+        }
+    }
+}
+
 pub(crate) fn register_gucs() {
+    GucRegistry::define_int_guc(
+        c"bitbm25.measure_publication_gate",
+        c"Measurement builds: parks the inserter merge's publication on an advisory lock.",
+        c"Before an inserter merge's publication takes the structure lock it waits until it can take the advisory lock of this key shared; 0 is off.",
+        &PUBLICATION_GATE,
+        0,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
     GucRegistry::define_bool_guc(
         c"bitbm25.trace_swaps",
         c"Measurement builds: logs each swap of an index's manifest.",
@@ -184,31 +278,193 @@ pub(crate) fn register_gucs() {
     );
 }
 
-/// Who is swapping, for the trace: an inserter's flush, VACUUM, or anything else.
-#[derive(Clone, Copy)]
-pub(crate) enum Who {
+/// Who is claiming, or swapping: the kind of the work in progress, for the trace's `who=` and each
+/// extension window's `kind` (I44). An inserter's flush, an inserter's merge (its attempt, whole),
+/// a swap's own claim for its manifest, VACUUM, the pending append, the repair of a short file at
+/// the start of a claim, or anything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Claimant {
     Other,
-    Inserter,
+    Append,
+    Flush,
+    Merge,
+    Manifest,
     Vacuum,
+    Repair,
 }
 
 thread_local! {
-    static WHO: Cell<Who> = const { Cell::new(Who::Other) };
+    static CLAIMANT: Cell<Claimant> = const { Cell::new(Claimant::Other) };
 }
 
-impl Who {
-    /// Marks this process's swaps as `self`'s until the guard is dropped (an error's unwinding too).
-    pub(crate) fn enter(self) -> WhoGuard {
-        WhoGuard(WHO.replace(self))
+impl Claimant {
+    /// The kind a window names.
+    fn name(self) -> &'static str {
+        match self {
+            Claimant::Other => "other",
+            Claimant::Append => "append",
+            Claimant::Flush => "flush",
+            Claimant::Merge => "merge",
+            Claimant::Manifest => "manifest",
+            Claimant::Vacuum => "vacuum",
+            Claimant::Repair => "repair",
+        }
+    }
+
+    /// What a swap line's `who=` says of it: the inserter's flush and merge, VACUUM, or other.
+    fn who(self) -> &'static str {
+        match self {
+            Claimant::Flush | Claimant::Merge => "inserter",
+            Claimant::Vacuum => "vacuum",
+            _ => "other",
+        }
+    }
+
+    /// Marks this process's work as `self`'s until the guard is dropped (an error's unwinding too).
+    pub(crate) fn enter(self) -> ClaimantGuard {
+        ClaimantGuard(CLAIMANT.replace(self))
     }
 }
 
-pub(crate) struct WhoGuard(Who);
+pub(crate) struct ClaimantGuard(Claimant);
 
-impl Drop for WhoGuard {
+impl Drop for ClaimantGuard {
     fn drop(&mut self) {
-        WHO.set(self.0);
+        CLAIMANT.set(self.0);
     }
+}
+
+// ---- extension windows (`measure_extension_windows`; I15, I44, RC-I20) ----
+
+/// Where a window sits in a claim's or a swap's work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Site {
+    /// An `ExtendBufferedRelBy` step outside a hold (a claim's pre-extension, a repair).
+    Extend,
+    /// An exclusive metapage hold of a claim (its `free_now` and any in-hold extension), or the
+    /// pending append's, when it extended.
+    Hold,
+    /// The swap's metapage update.
+    Swap,
+    /// The structure lock, held from its take to its release (an inserter's merge, a flush,
+    /// VACUUM, a new jsonb path).
+    Publish,
+}
+
+impl Site {
+    fn name(self) -> &'static str {
+        match self {
+            Site::Extend => "extend",
+            Site::Hold => "hold",
+            Site::Swap => "swap",
+            Site::Publish => "publish",
+        }
+    }
+}
+
+/// One window: what kind of work held what site over which Unix microseconds, and the blocks it
+/// extended and (for a hold) the pages it recorded for its claim.
+#[derive(Clone, Copy)]
+struct Window {
+    kind: Claimant,
+    site: Site,
+    blocks: u32,
+    pages: u32,
+    start_us: i64,
+    end_us: i64,
+}
+
+impl Window {
+    const NONE: Window = Window { kind: Claimant::Other, site: Site::Extend, blocks: 0, pages: 0, start_us: 0, end_us: 0 };
+}
+
+/// The most windows kept between two reads: a static array, never the heap, so no attempt's scope
+/// counts it.
+const WINDOW_ROWS: usize = 8192;
+
+struct Windows {
+    len: usize,
+    overflowed: bool,
+    rows: [Window; WINDOW_ROWS],
+}
+
+static WINDOWS: std::sync::Mutex<Windows> = std::sync::Mutex::new(Windows { len: 0, overflowed: false, rows: [Window::NONE; WINDOW_ROWS] });
+
+/// The current time as Unix microseconds (`GetCurrentTimestamp` counts from 2000-01-01).
+fn unix_us() -> i64 {
+    // SAFETY: a plain read of the clock.
+    let now = unsafe { pg_sys::GetCurrentTimestamp() };
+    now + 946_684_800_000_000
+}
+
+/// A window being held: its kind is the current claimant's, its start now; it is recorded when
+/// dropped (an error's unwinding too), with its blocks and pages as set.
+pub(crate) struct Open {
+    kind: Claimant,
+    site: Site,
+    start_us: i64,
+    blocks: u32,
+    pages: u32,
+    /// Recorded only if it extended the file (the pending append's hold, which is most often not
+    /// one that grows it).
+    only_extending: bool,
+}
+
+/// Opens a window at `site` for the claimant now at work.
+pub(crate) fn open(site: Site) -> Open {
+    Open { kind: CLAIMANT.get(), site, start_us: unix_us(), blocks: 0, pages: 0, only_extending: false }
+}
+
+impl Open {
+    /// The window extended the file by `n` more blocks.
+    pub(crate) fn blocks(&mut self, n: u32) {
+        self.blocks += n;
+    }
+
+    /// The window's hold recorded `n` pages for its claim.
+    pub(crate) fn pages(&mut self, n: u32) {
+        self.pages = n;
+    }
+
+    /// Records the window only if it extended the file.
+    pub(crate) fn only_extending(mut self) -> Open {
+        self.only_extending = true;
+        self
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if self.only_extending && self.blocks == 0 {
+            return;
+        }
+        let w = Window { kind: self.kind, site: self.site, blocks: self.blocks, pages: self.pages, start_us: self.start_us, end_us: unix_us() };
+        // never poisoned: nothing under the lock can panic
+        let mut all = WINDOWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if all.len == WINDOW_ROWS {
+            all.overflowed = true;
+        } else {
+            let at = all.len;
+            all.rows[at] = w;
+            all.len += 1;
+        }
+    }
+}
+
+/// This process's windows since the last call, which empties the list; an ERROR (and the list
+/// emptied) if it overflowed.
+fn take_windows() -> Vec<Window> {
+    let mut all = WINDOWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (n, overflowed) = (all.len, all.overflowed);
+    let out = all.rows[..n].to_vec();
+    (all.len, all.overflowed) = (0, false);
+    drop(all);
+    if overflowed {
+        crate::diag::Diag::new("extension-windows-overflowed", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("bitbm25.measure_extension_windows kept {WINDOW_ROWS} windows and dropped later ones"))
+            .hint("Call bitbm25.measure_extension_windows() after every statement.")
+            .raise();
+    }
+    out
 }
 
 /// A swap the trace logs once it is published: its kind and its segment counts.
@@ -244,11 +500,7 @@ impl Traced {
     /// manifest's pages were claimed by the record ending at `claim_lsn`, and `refused` says it
     /// published its claims unused and changed nothing else.
     pub(crate) fn log(self, rel: &PgRelation, incarnation: u64, generation: u64, lsn: u64, claim_lsn: u64, refused: bool) {
-        let who = match WHO.get() {
-            Who::Other => "other",
-            Who::Inserter => "inserter",
-            Who::Vacuum => "vacuum",
-        };
+        let who = CLAIMANT.get().who();
         let Traced { kind, before, added, removed } = self;
         let index = rel.oid().to_u32();
         pgrx::log!(
@@ -295,6 +547,122 @@ pub(crate) fn claim_private(rel: &PgRelation, owner: u32, pages: &crate::page::a
     if TRACE_SWAPS.get() {
         pgrx::log!("bitbm25 claim: index={} owner={owner} pages={} lsn={}", rel.oid().to_u32(), pages.text(), lsn_text(lsn));
     }
+}
+
+// ---- the inserter merge's lines (`bitbm25 insert merge:`) ----
+
+/// `phase=selected`, before assembly: the run the attempt admitted. The inputs, and the estimate by
+/// class: the engine's E1 to E12 by name (`PreparedMerge::estimate_terms`; E13 is the apart
+/// `bound=`), then the AM's A1 to A6 at planning's manifest size. `generation` and `manifest` are
+/// planning's, recorded when it captured the metadata, never read again. No pages: assembly
+/// hasn't fixed them yet.
+pub(crate) fn selected(rel: &PgRelation, merge: &::bitbm25::PreparedMerge, a: &crate::merge::Admission, generation: u64, manifest_bytes: u64) {
+    if !TRACE_SWAPS.get() {
+        return;
+    }
+    let ids: Vec<String> = a.inputs().iter().map(|i| i.chain_id.to_string()).collect();
+    let (engine, bound) = a.engine();
+    let am = a.terms(manifest_bytes);
+    let estimate = am.and_then(|t| t.iter().try_fold(engine, |sum, &(_, b)| sum.checked_add(b))).map_or_else(|| "none".to_string(), |n| n.to_string());
+    // the engine names a class `E1 rows`: its code is the first word, which a line's value may hold
+    let class = |c: &str| c.split(' ').next().unwrap_or(c).to_string();
+    let terms: Vec<String> = merge.estimate_terms().into_iter().map(|(c, b)| format!("{}:{b}", class(c))).chain(am.into_iter().flatten().map(|(c, b)| format!("{c}:{b}"))).collect();
+    pgrx::log!(
+        "bitbm25 insert merge: index={} phase=selected inputs={} generation={generation} manifest={manifest_bytes} budget={} estimate={estimate} bound={bound} terms={}",
+        rel.oid().to_u32(),
+        ids.join(","),
+        a.budget(),
+        terms.join(",")
+    );
+}
+
+/// How an attempt's claim ended, for its `phase=claim` line.
+pub(crate) enum ClaimEnd<'a> {
+    /// Claimed these pages.
+    Pages(&'a crate::page::alloc::Runs),
+    /// No room on the metapage.
+    Full,
+    /// The manifest was this many encoded bytes, past what the admission allows.
+    Grown(u64),
+    /// The stop said so.
+    Stopped,
+}
+
+/// `phase=claim`, after `try_claim` returns and before `-after-claim`: the pages (or why there are
+/// none), its holds and free scans, the blocks it extended outside and inside holds, and the end
+/// of its last hold's record. An early end logs its work all the same.
+pub(crate) fn claim_phase(rel: &PgRelation, end: ClaimEnd<'_>, s: &crate::page::alloc::ClaimStats, lsn: u64) {
+    if !TRACE_SWAPS.get() {
+        return;
+    }
+    let what = match end {
+        ClaimEnd::Pages(p) => format!("pages={}", p.text()),
+        ClaimEnd::Full => "full".to_string(),
+        ClaimEnd::Grown(bytes) => format!("grown={bytes}"),
+        ClaimEnd::Stopped => "stopped".to_string(),
+    };
+    pgrx::log!(
+        "bitbm25 insert merge: index={} phase=claim {what} holds={} free_scans={} pre_extended={} hold_extended={} max_hold_extended={} claim_lsn={}",
+        rel.oid().to_u32(),
+        s.holds,
+        s.free_scans,
+        s.pre_extended,
+        s.hold_extended,
+        s.max_hold_extended,
+        lsn_text(lsn)
+    );
+}
+
+/// `phase=grown at=swap`: the swap's admission, under the structure lock, refused the manifest as
+/// it had grown to; the attempt ends `deferred_planning`.
+pub(crate) fn grown_at_swap(rel: &PgRelation, a: &crate::merge::Admission, manifest_bytes: u64) {
+    if !TRACE_SWAPS.get() {
+        return;
+    }
+    let estimate = a.am(manifest_bytes).and_then(|am| a.engine().0.checked_add(am)).map_or_else(|| "none".to_string(), |n| n.to_string());
+    pgrx::log!("bitbm25 insert merge: index={} phase=grown at=swap manifest={manifest_bytes} estimate={estimate} budget={}", rel.oid().to_u32(), a.budget());
+}
+
+/// `phase=end`, the attempt's last line: how it ended and the largest interval between two of its
+/// checks for a pending interrupt (`max_check_gap_us`, I29), its clock restarted whenever an
+/// injection point returned, so a park never counts as a gap.
+pub(crate) fn attempt_end(index: u32, outcome: &str) {
+    if TRACE_SWAPS.get() {
+        pgrx::log!("bitbm25 insert merge: index={index} phase=end outcome={outcome} max_check_gap_us={}", GAP_MAX.get());
+    }
+}
+
+thread_local! {
+    static GAP_LAST: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static GAP_MAX: Cell<u64> = const { Cell::new(0) };
+}
+
+/// An attempt begins: the gap clock starts, its largest interval zero.
+pub(crate) fn gap_start() {
+    GAP_MAX.set(0);
+    GAP_LAST.set(Some(std::time::Instant::now()));
+}
+
+/// The attempt checked for a pending interrupt: the interval since the last check (or since an
+/// injection point returned, or the start) is a gap.
+pub(crate) fn gap_check() {
+    if let Some(last) = GAP_LAST.get() {
+        let now = std::time::Instant::now();
+        GAP_MAX.set(GAP_MAX.get().max(u64::try_from(now.duration_since(last).as_micros()).unwrap_or(u64::MAX)));
+        GAP_LAST.set(Some(now));
+    }
+}
+
+/// An injection point returned: whatever it waited for isn't a gap, so the clock starts again.
+pub(crate) fn gap_restart() {
+    if GAP_LAST.get().is_some() {
+        GAP_LAST.set(Some(std::time::Instant::now()));
+    }
+}
+
+/// The attempt is over: the clock stops.
+pub(crate) fn gap_stop() {
+    GAP_LAST.set(None);
 }
 
 /// An LSN as Postgres 18 prints one.
@@ -526,12 +894,55 @@ mod bitbm25 {
     /// int8) and the pending list's head and tail as `view::position_key` gives them
     /// (measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
-    fn measure_manifest_state(index: PgRelation) -> TableIterator<'static, (name!(generation, i64), name!(segments, i64), name!(incarnation, i64), name!(head, i64), name!(tail, i64))> {
+    fn measure_manifest_state(index: PgRelation) -> TableIterator<'static, (name!(generation, i64), name!(segments, i64), name!(incarnation, i64), name!(head, i64), name!(tail, i64), name!(free_runs, i64))> {
         let rel = crate::am::open_bitbm25_index(index.oid());
         let meta = crate::page::meta::read_meta(&rel);
         let m = crate::page::manifest::read_manifest(&rel, &meta);
         let key = crate::view::position_key;
-        TableIterator::once((meta.generation as i64, m.segments.len() as i64, meta.incarnation as i64, key(meta.pending.head), key(meta.pending.tail)))
+        TableIterator::once((meta.generation as i64, m.segments.len() as i64, meta.incarnation as i64, key(meta.pending.head), key(meta.pending.tail), m.free.runs().len() as i64))
+    }
+
+    /// The same values as `measure_manifest_state`'s first three (the metapage's incarnation and
+    /// generation, the manifest's segments), logged as one `bitbm25 anchor:` line carrying `label`
+    /// (no whitespace) and returned: a quiescent reading the accounting replays the swap trace
+    /// between (R18; measurement builds).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_anchor(index: PgRelation, label: &str) -> TableIterator<'static, (name!(incarnation, i64), name!(generation, i64), name!(segments, i64))> {
+        if label.is_empty() || label.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.measure_anchor's label is {label:?}: it must be non-empty, with no whitespace"))
+                .hint("A label is one word the log line carries as label=<word>.")
+                .raise();
+        }
+        let rel = crate::am::open_bitbm25_index(index.oid());
+        let meta = crate::page::meta::read_meta(&rel);
+        let segments = crate::page::manifest::read_manifest(&rel, &meta).segments.len() as i64;
+        let (incarnation, generation) = (meta.incarnation as i64, meta.generation as i64);
+        pgrx::log!("bitbm25 anchor: label={label} index={} incarnation={incarnation} generation={generation} segments={segments}", rel.oid().to_u32());
+        TableIterator::once((incarnation, generation, segments))
+    }
+
+    /// This process's claims since it started, cumulative (R14, I45; measurement builds): blocks
+    /// extended outside any metapage hold, blocks extended inside holds, the most one hold
+    /// extended, blocks a hold had to repair (0: the repair runs before the hold), the most one
+    /// repair step added (one call, at most 64), and the pending appends that read the file's
+    /// length (only those that needed a new page).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_claims() -> TableIterator<'static, (name!(pre_extended, i64), name!(hold_extended, i64), name!(max_hold_extended, i64), name!(hold_repaired, i64), name!(max_repair_step, i64), name!(append_size_reads, i64))> {
+        let n = |a: &AtomicU64| a.load(Relaxed) as i64;
+        TableIterator::once((n(&PRE_EXTENDED), n(&HOLD_EXTENDED), n(&MAX_HOLD_EXTENDED), n(&HOLD_REPAIRED), n(&MAX_REPAIR_STEP), n(&APPEND_SIZE_READS)))
+    }
+
+    /// This backend's extension windows since the last call, which empties the list (I15, I44,
+    /// RC-I20; measurement builds). `kind` is the work's: append, flush, merge, manifest, vacuum,
+    /// repair or other. `site` is `extend` (an extension step outside a metapage hold: a claim's
+    /// pre-extension, a repair), `hold` (a claim's exclusive metapage hold, with its free scan and
+    /// any extension in it; `blocks` what it extended, `pages` what it recorded for its claim), `swap`
+    /// (the swap's metapage update) or `publish` (the structure lock, from its take to its
+    /// release). Times are Unix microseconds. A static array of 8,192 windows: a call that finds
+    /// it overflowed raises `extension-windows-overflowed`.
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_extension_windows() -> TableIterator<'static, (name!(kind, String), name!(site, String), name!(blocks, i64), name!(pages, i64), name!(start_us, i64), name!(end_us, i64))> {
+        TableIterator::new(take_windows().into_iter().map(|w| (w.kind.name().to_string(), w.site.name().to_string(), i64::from(w.blocks), i64::from(w.pages), w.start_us, w.end_us)).collect::<Vec<_>>())
     }
 
     /// This process's inserter waits for the structure lock and their microseconds, its inserter

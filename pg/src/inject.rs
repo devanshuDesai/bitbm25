@@ -16,7 +16,7 @@ mod imp {
         fn InjectionPointRun(name: *const std::ffi::c_char, arg: *mut std::ffi::c_void);
     }
 
-    pub(crate) fn injection_point(name: &CStr) {
+    pub(super) fn run(name: &CStr) {
         // SAFETY: a NUL-terminated name; Postgres runs whatever is attached to it, which may wait
         // or raise an error, which the FFI guard turns into a Rust panic and back.
         unsafe {
@@ -30,9 +30,14 @@ mod imp {
     }
 }
 
-#[cfg(feature = "injection_points")]
-pub(crate) use imp::injection_point;
-
-#[cfg(not(feature = "injection_points"))]
+/// Runs the injection point `name`, if one is attached. Measurement builds restart the merge
+/// attempt's check-gap clock when it returns, so a deliberate park never counts as a gap.
 #[allow(dead_code)]
-pub(crate) fn injection_point(_name: &std::ffi::CStr) {}
+pub(crate) fn injection_point(name: &std::ffi::CStr) {
+    #[cfg(feature = "injection_points")]
+    imp::run(name);
+    #[cfg(not(feature = "injection_points"))]
+    let _ = name;
+    #[cfg(feature = "measure")]
+    crate::measure::gap_restart();
+}

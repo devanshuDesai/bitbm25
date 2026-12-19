@@ -59,7 +59,7 @@ unsafe fn excluded(
     state: *mut std::ffi::c_void,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
     #[cfg(feature = "measure")]
-    let _who = crate::measure::Who::Vacuum.enter();
+    let _who = crate::measure::Claimant::Vacuum.enter();
     // SAFETY: Postgres's arguments: the index open and locked for VACUUM, and its callback.
     unsafe {
         let index = PgRelation::from_pg((*info).index);
@@ -154,7 +154,7 @@ pub(crate) unsafe fn cleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_
 /// `cleanup`'s work.
 unsafe fn cleaned(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
     #[cfg(feature = "measure")]
-    let _who = crate::measure::Who::Vacuum.enter();
+    let _who = crate::measure::Claimant::Vacuum.enter();
     // SAFETY: Postgres's arguments: the index open and locked for VACUUM.
     unsafe {
         let index = PgRelation::from_pg((*info).index);

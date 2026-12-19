@@ -368,15 +368,23 @@ pub(crate) fn admits(estimate: u64, budget: u64) -> bool {
 /// runs and output page list at the cap; None on overflow. A run's estimate is
 /// `PreparedMerge::estimate()` + this.
 pub(crate) fn am_bytes(inputs_metadata: u64, new_mappings: u64, manifest_bytes: u64, cap: u64) -> Option<u64> {
+    am_terms(inputs_metadata, new_mappings, manifest_bytes, cap)?.iter().try_fold(0u64, |sum, &(_, bytes)| sum.checked_add(bytes))
+}
+
+/// `am_bytes` by class, A1 to A6 (the `terms=` line, and the charge each class's site is held to):
+/// A1 `K_READ` × E, A2 `K_PLAN` × E, A3 the metadata of the mappings, A4 `K_CLAIM` × E, A5 12 B
+/// per page of the output's cap, A6 `K_SWAP` × E and 12 B per page of the manifest.
+pub(crate) fn am_terms(inputs_metadata: u64, new_mappings: u64, manifest_bytes: u64, cap: u64) -> Option<[(&'static str, u64); 6]> {
     let e = manifest_bytes;
-    let per_byte = K_READ.checked_add(K_PLAN)?.checked_add(K_CLAIM)?.checked_add(K_SWAP)?;
     let pages = |b: u64| b.div_ceil(CAPACITY as u64);
-    per_byte
-        .checked_mul(e)?
-        .checked_add(inputs_metadata)?
-        .checked_add(new_mappings)?
-        .checked_add(pages(cap).checked_mul(12)?)?
-        .checked_add(pages(e).checked_mul(12)?)
+    Some([
+        ("A1", K_READ.checked_mul(e)?),
+        ("A2", K_PLAN.checked_mul(e)?),
+        ("A3", inputs_metadata.checked_add(new_mappings)?),
+        ("A4", K_CLAIM.checked_mul(e)?),
+        ("A5", pages(cap).checked_mul(12)?),
+        ("A6", K_SWAP.checked_mul(e)?.checked_add(pages(e).checked_mul(12)?)?),
+    ])
 }
 
 /// I39: planning's own cost at a manifest of `manifest_bytes` encoded bytes (A1, A2), admitted
@@ -456,8 +464,15 @@ impl Admission {
         am_bytes(self.inputs_metadata, self.new_mappings, manifest_bytes, self.cap)
     }
 
-    /// The budget it was admitted under (test builds: the record).
-    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    /// The six AM terms by class, A1 to A6, at a manifest of `manifest_bytes` encoded bytes (None:
+    /// overflow): what the trace names and each class's site is held to (measure builds).
+    #[cfg(feature = "measure")]
+    pub(crate) fn terms(&self, manifest_bytes: u64) -> Option<[(&'static str, u64); 6]> {
+        am_terms(self.inputs_metadata, self.new_mappings, manifest_bytes, self.cap)
+    }
+
+    /// The budget it was admitted under (the record, the trace).
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points", feature = "measure"))]
     pub(crate) fn budget(&self) -> u64 {
         self.budget
     }

@@ -426,6 +426,8 @@ fn write_record(index: &PgRelation, tid: pg_sys::ItemPointerData, desc: &Arc<Des
 
 /// `text` as a new chain on exactly the pages it needs, claimed under this transaction.
 fn write_overflow(index: &PgRelation, text: &[u8]) -> (ChainRef, u32, Claim) {
+    #[cfg(feature = "measure")]
+    let _append = crate::measure::Claimant::Append.enter();
     write_exact(index, Kind::Overflow, text, || ())
 }
 
@@ -443,6 +445,8 @@ fn write_overflow(index: &PgRelation, text: &[u8]) -> (ChainRef, u32, Claim) {
 /// extensions aren't WAL-logged); if not, it releases the metapage, repairs the file as a claim
 /// does (`alloc::repair`), and starts again, so no hold of the metapage repairs.
 fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Claim>) -> PendingRef {
+    #[cfg(feature = "measure")]
+    let _append = crate::measure::Claimant::Append.enter();
     loop {
         if let Some(r) = link_once(index, entry, text_bytes, &overflow) {
             return r;
@@ -459,6 +463,9 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
 /// the metapage's `blocks`.
 fn link_once(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: &Option<Claim>) -> Option<PendingRef> {
     let rel = index.as_ptr();
+    // the append's hold, a window only if it grew the file
+    #[cfg(feature = "measure")]
+    let mut window = crate::measure::open(crate::measure::Site::Hold).only_extending();
     let meta_buf = Buf::read(rel, 0, Lock::Exclusive);
     // SAFETY: the metapage and the list's tail, locked exclusively in that order (every appender's
     // order) and changed through Generic WAL's copies. Everything that can raise an error (reading
@@ -470,8 +477,12 @@ fn link_once(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: &Optio
         let mut m = read.clone();
         let tail = m.pending.tail;
         let fits = tail.block != 0 && tail.offset as usize + entry.len() <= CAPACITY;
-        if !fits && pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) < m.blocks {
-            return None;
+        if !fits {
+            #[cfg(feature = "measure")]
+            crate::measure::append_size_read();
+            if pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) < m.blocks {
+                return None;
+            }
         }
         let new = (!fits).then(|| {
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -490,7 +501,12 @@ fn link_once(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: &Optio
                     return block;
                 }
             }
-            extend(index, &mut m, 1, 1).0[0]
+            let (pages, new) = extend(index, &mut m, 1, 1);
+            #[cfg(feature = "measure")]
+            window.blocks(new);
+            #[cfg(not(feature = "measure"))]
+            let _ = new;
+            pages[0]
         });
         let old = (tail.block != 0).then(|| Buf::read(rel, tail.block, Lock::Exclusive));
         if let Some(b) = &old {
@@ -617,6 +633,9 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) -> bool {
     if !over(pending, 1) {
         return false;
     }
+    // the flush's own work, from the structure lock's take (its `publish` window) to its release
+    #[cfg(feature = "measure")]
+    let _flush = crate::measure::Claimant::Flush.enter();
     let Some(guard) = (if over(pending, 4) { structure_lock_polling(index, Waiter::Threshold, None) } else { structure_lock(index, false) }) else { return false };
     // whoever held the lock may have flushed already
     let now = read_meta(index).pending;
@@ -624,7 +643,7 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) -> bool {
         return false;
     }
     #[cfg(feature = "measure")]
-    let (_who, started) = (crate::measure::Who::Inserter.enter(), std::time::Instant::now());
+    let started = std::time::Instant::now();
     let dirs = flush_all(index, &guard);
     drop(guard);
     dirs.sync();

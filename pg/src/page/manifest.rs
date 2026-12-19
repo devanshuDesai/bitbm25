@@ -528,7 +528,11 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     check_runs(&after, &m, &own.pages).unwrap_or_else(|e| stamp_mismatch_error(e));
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::swap_error_at("before-meta");
-    let (_, _lsn) = update_meta_lsn(rel, publish);
+    let (_, _lsn) = {
+        #[cfg(feature = "measure")]
+        let _window = crate::measure::open(crate::measure::Site::Swap);
+        update_meta_lsn(rel, publish)
+    };
     let swapped = Swapped { recycled, refused };
     on_commit(&swapped);
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -543,7 +547,12 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
 /// The structure lock (spec "Locks"): a heavyweight lock on the index's block 0, the mechanism GIN
 /// uses for its pending list. Every change to the segment list or the exclusions holds it. It must
 /// be taken before any buffer lock (lock order: structure lock, then buffers).
-pub(crate) struct StructureGuard<'a>(&'a PgRelation);
+pub(crate) struct StructureGuard<'a>(
+    &'a PgRelation,
+    /// Measure builds: the window of the lock's hold (`publish`), recorded as it is released.
+    #[cfg(feature = "measure")]
+    Option<crate::measure::Open>,
+);
 
 /// The structure locks this backend holds (`structure_lock`'s guards alive): the cache counts the
 /// syncs and WAL flushes it asks for while one is held (tests).
@@ -560,7 +569,11 @@ pub(crate) fn structure_lock(rel: &PgRelation, wait: bool) -> Option<StructureGu
         }
     }
     HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Some(StructureGuard(rel))
+    Some(StructureGuard(
+        rel,
+        #[cfg(feature = "measure")]
+        Some(crate::measure::open(crate::measure::Site::Publish)),
+    ))
 }
 
 /// Why an inserter waits for the structure lock (`measure_waits` counts each apart, through an
@@ -668,6 +681,8 @@ impl StructureGuard<'_> {
 impl Drop for StructureGuard<'_> {
     fn drop(&mut self) {
         HELD.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "measure")]
+        drop(self.1.take());
         // SAFETY: held since `structure_lock`.
         unsafe { pg_sys::UnlockPage(self.0.as_ptr(), 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) }
     }

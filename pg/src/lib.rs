@@ -105,6 +105,10 @@ mod testing;
 mod write_path_tests;
 #[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
 mod maintenance_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod insert_merge_trace_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod measure_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod block_access_tests;
 

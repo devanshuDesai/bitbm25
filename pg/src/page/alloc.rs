@@ -286,6 +286,8 @@ pub(crate) fn claim_full(rel: &PgRelation, n: u32) -> Claimed {
 /// A claim for a manifest swap's own pages, which may use the metapage's reserve; its work and
 /// record are the swap's `manifest claim` trace line's.
 pub(crate) fn claim_for_swap(rel: &PgRelation, n: u32) -> Claimed {
+    #[cfg(feature = "measure")]
+    let _manifest = crate::measure::Claimant::Manifest.enter();
     claim_or_raise(rel, n, 0)
 }
 
@@ -354,7 +356,12 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
     let none = Claim { owner, pages: Runs::default(), unused: Runs::default() };
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::at("claim-before-hold");
-    if !repair(rel, stop) {
+    let repaired = {
+        #[cfg(feature = "measure")]
+        let _repair = crate::measure::Claimant::Repair.enter();
+        repair(rel, stop)
+    };
+    if !repaired {
         return early(none, NoClaim::Stopped, stats, None);
     }
     crate::inject::injection_point(points.repaired());
@@ -371,6 +378,8 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
         Full,
         Held { pages: Runs, extended: u32, id: Option<u64>, watermark: pg_sys::BlockNumber },
     }
+    #[cfg(feature = "measure")]
+    let mut hold_window = crate::measure::open(crate::measure::Site::Hold);
     let (first, _first_lsn) = super::meta::update_meta_lsn(rel, |m| {
         if !admit(m.manifest.bytes) {
             return First::Grown(m.manifest.bytes);
@@ -396,6 +405,14 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
         record(m, &Claim { owner, pages: pages.clone(), unused: Runs::default() });
         First::Held { pages, extended, id, watermark: m.blocks }
     });
+    #[cfg(feature = "measure")]
+    {
+        if let First::Held { pages, extended, .. } = &first {
+            hold_window.blocks(*extended);
+            hold_window.pages(pages.len() as u32);
+        }
+        drop(hold_window);
+    }
     let (mut claim, mut watermark) = match first {
         First::Grown(manifest_bytes) => return early(none, NoClaim::Grown { manifest_bytes }, stats, None),
         First::Full => return early(none, NoClaim::Full, stats, None),
@@ -434,7 +451,15 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
             if want == 0 {
                 break;
             }
+            #[cfg(feature = "measure")]
+            let mut window = crate::measure::open(crate::measure::Site::Extend);
             let (_, got) = extend_by(rel, want, false);
+            #[cfg(feature = "measure")]
+            {
+                window.blocks(got);
+                drop(window);
+                crate::measure::pre_extended(got);
+            }
             stats.pre_extended += got;
             progress(Progress::Extended(got));
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -447,6 +472,8 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
             }
         }
         // a hold records them: blocks past `blocks` first, at most EXTEND_STEP more
+        #[cfg(feature = "measure")]
+        let mut hold_window = crate::measure::open(crate::measure::Site::Hold);
         let (held, _lsn) = super::meta::update_meta_lsn(rel, |m| {
             let mut with = m.clone();
             record(&mut with, &Claim { owner, pages: Runs::from_runs(vec![(u32::MAX - 1, 1)]), unused: Runs::default() });
@@ -458,6 +485,14 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
             record(m, &Claim { owner, pages: pages.clone(), unused: Runs::default() });
             Some((pages, extended, m.blocks))
         });
+        #[cfg(feature = "measure")]
+        {
+            if let Some((pages, extended, _)) = &held {
+                hold_window.blocks(*extended);
+                hold_window.pages(pages.len() as u32);
+            }
+            drop(hold_window);
+        }
         let Some((pages, extended, blocks)) = held else { return early(claim, NoClaim::Full, stats, chain_id) };
         watermark = blocks;
         stats.holds += 1;
@@ -526,7 +561,17 @@ pub(crate) fn repair(rel: &PgRelation, stop: &dyn Fn() -> bool) -> bool {
         if size >= blocks {
             return true;
         }
-        extend_by(rel, blocks - size, false);
+        #[cfg(feature = "measure")]
+        let mut window = crate::measure::open(crate::measure::Site::Extend);
+        let (_, got) = extend_by(rel, blocks - size, false);
+        #[cfg(feature = "measure")]
+        {
+            window.blocks(got);
+            drop(window);
+            crate::measure::repair_step(got);
+        }
+        #[cfg(not(feature = "measure"))]
+        let _ = got;
         if stop() {
             return false;
         }
@@ -794,7 +839,10 @@ pub(crate) fn extend(rel: &PgRelation, m: &mut Meta, n: u32, max_new: u32) -> (V
     crate::inject::injection_point(c"bitbm25-extend-sized");
     // a caller that didn't repair (none should): never hand out a block past the file's end
     while size < m.blocks {
-        size += extend_by(rel, m.blocks - size, true).1;
+        let got = extend_by(rel, m.blocks - size, true).1;
+        #[cfg(feature = "measure")]
+        crate::measure::hold_repaired(got);
+        size += got;
     }
     let mut pages: Vec<pg_sys::BlockNumber> = (m.blocks..size).take(n as usize).collect();
     let new = (n - pages.len() as u32).min(max_new);
@@ -808,5 +856,7 @@ pub(crate) fn extend(rel: &PgRelation, m: &mut Meta, n: u32, max_new: u32) -> (V
     // SAFETY: taken above.
     unsafe { pg_sys::UnlockRelationForExtension(rel.as_ptr(), pg_sys::ExclusiveLock as pg_sys::LOCKMODE) };
     m.blocks = pages.last().map_or(m.blocks, |&last| m.blocks.max(last + 1));
+    #[cfg(feature = "measure")]
+    crate::measure::hold_extended(new);
     (pages, new)
 }
