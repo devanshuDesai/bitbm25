@@ -190,7 +190,7 @@ mod unit {
              IF differs <> '' THEN RAISE EXCEPTION 'the new index is not the copy the HINT builds (%): nothing was swapped; drop it, then run the query again for a fresh HINT from the current index', differs; END IF; \
              EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); \
              EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, 'pt_idx_retired_16384'); END $swap$; \
-             DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>"
+             DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d '<connection string of the writable primary>' -f <file>"
         );
         // a jsonb path's field takes the index-level positions; text columns that inherited false keep it
         let d = def(vec![column("title x.bitbm25_text_ops", &[], true), column("tags x.bitbm25_text_array_ops", &[("k1", "'2'")], true), column("meta x.bitbm25_json_ops", &[], false)], &[("b", "'0.5'"), ("positions", "'false'")]);
