@@ -498,7 +498,9 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
     let rest = |o: &str| format!("ARRAY(SELECT x FROM pg_catalog.unnest({o}) x WHERE x !~ '^(positions|retired)=' ORDER BY x)");
     // whether options `o` retire the index, as Postgres reads them: reloptions keep the spelling
     // given ('on', 1, ...), and the cast parses it as the option's own parser does (parse_bool)
-    let retired = |o: &str| format!("EXISTS (SELECT FROM pg_catalog.pg_options_to_table({o}) WHERE option_name = 'retired' AND option_value::boolean)");
+    // (the cast is in the target list, so only the row the filter kept is cast: AND's evaluation
+    // order is not promised, and another option's value, `k1 = 1.2`, isn't a boolean)
+    let retired = |o: &str| format!("coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table({o}) WHERE option_name = 'retired'), false)");
     // each way the copy (i, c) can differ from the old index as it is now (o, oc), and its name
     let parts: [(String, &str); 13] = [
         ("i.indrelid <> o.indrelid".into(), "another table"),

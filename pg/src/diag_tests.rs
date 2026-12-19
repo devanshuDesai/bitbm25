@@ -163,13 +163,13 @@ mod unit {
              IF pg_catalog.current_database() <> 'postgres' OR (SELECT system_identifier FROM pg_catalog.pg_control_system()) <> 7000000000000000001 THEN \
              RAISE EXCEPTION 'this HINT is for database % of cluster %, and this is database % of cluster %: nothing was done; run it there, or run the query again here for a fresh HINT from the current index', \
              'postgres', 7000000000000000001, pg_catalog.current_database(), (SELECT system_identifier FROM pg_catalog.pg_control_system()); END IF; \
-             SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN EXISTS (SELECT FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired' AND option_value::boolean) THEN 'retired' END) INTO differs \
+             SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs \
              FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; \
              IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was done; run the query again for a fresh HINT from the current index'; END IF; \
              IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was done; run the query again for a fresh HINT from the current index', differs; END IF; END $swap$; \
              CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); \
              DO $swap$ DECLARE old_idx oid := 16384; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_16384'); differs text; BEGIN \
-             SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN EXISTS (SELECT FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired' AND option_value::boolean) THEN 'retired' END) INTO differs \
+             SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs \
              FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; \
              IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index'; END IF; \
              IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was swapped; drop the new index, then run the query again for a fresh HINT from the current index', differs; END IF; \
@@ -182,7 +182,7 @@ mod unit {
              AND ARRAY(SELECT x FROM pg_catalog.unnest(a.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(b.attoptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x)) THEN 'other column options' END, \
              CASE WHEN ARRAY(SELECT x FROM pg_catalog.unnest(c.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) IS DISTINCT FROM ARRAY(SELECT x FROM pg_catalog.unnest(oc.reloptions) x WHERE x !~ '^(positions|retired)=' ORDER BY x) THEN 'other options' END, \
              CASE WHEN c.reltablespace <> oc.reltablespace THEN 'another tablespace' END, CASE WHEN NOT i.indisvalid THEN 'not valid' END, \
-             CASE WHEN NOT EXISTS (SELECT FROM pg_catalog.pg_options_to_table(c.reloptions) WHERE option_name = 'retired' AND option_value::boolean) THEN 'not retired' END, \
+             CASE WHEN NOT coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(c.reloptions) WHERE option_name = 'retired'), false) THEN 'not retired' END, \
              CASE WHEN (EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = 2 AND 'positions=true' = ANY (a.attoptions))) IS NOT TRUE THEN 'no positions on the field' END) INTO differs \
              FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid, pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid \
              WHERE i.indexrelid = new_idx AND o.indexrelid = old_idx; \
