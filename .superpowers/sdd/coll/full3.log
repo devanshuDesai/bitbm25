@@ -1,0 +1,594 @@
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-coll)
+    Finished `release` profile [optimized + debuginfo] target(s) in 56.66s
+     Running unittests src/lib.rs (target/release/build/bitbm25/299d902c3e7e3b2d/out/bitbm25-299d902c3e7e3b2d)
+
+running 213 tests
+test agg::keys::tests::calendar ... ok
+test agg::keys::tests::date_trunc_is_postgres ... ok
+test agg::keys::tests::histograms_and_integer_division ... ok
+test agg::keys::tests::to_date_and_date_bin ... ok
+test agg::keys::tests::width_bucket_is_postgres ... ok
+test agg::reference::tests::exact_float_sums ... ok
+test agg::wide_tests::running_sums_refuse_impossible_scales ... ok
+test agg::wide_tests::negative_running_sums_stay_short ... ok
+test agg::wide_tests::percentile_cont_roundings ... ok
+test agg::wide_tests::running_moments_charge_what_they_hold ... ok
+test analysis::form::tests::percent ... ok
+test agg::wide_tests::unsummable_values_are_errors ... ok
+test analysis::fold::tests::latin1_table_is_the_general_fold ... ok
+test analysis::lang::tests::table ... ok
+test analysis::long::tests::cuts ... ok
+test agg::wide_tests::colliding_key_hashes_stay_apart ... ok
+test analyzer::positions::normalize_follows_accents ... ok
+test agg::wide_tests::wide_sums_with_mixed_signs ... ok
+test analyzer::tests::stemmer_needs_fold ... ok
+test analyzer::tests::emoji_are_terms ... ok
+test analyzer::tests::case_and_accent_switches ... ok
+test analyzer::tests::long_tokens_split ... ok
+test analyzer::tests::whitespace_is_todays_tokenizer ... ok
+test analyzer::positions::increments ... ok
+test analyzer::positions::field_tokens_places ... ok
+test bits::tests::fields_round_trip_at_every_width ... ok
+test bits::tests::select_finds_every_set_bit ... ok
+test analyzer::tests::standard_examples ... ok
+test analyzer::positions::literal ... ok
+test analyzer::tests::terms_come_with_the_bytes_of_their_words ... ok
+test agg::wide_tests::big_adds_in_place ... ok
+test analyzer::tests::whitespace_unchanged ... ok
+test analyzer::tests::text_form_round_trips ... ok
+test collection::tests::a_directory_without_a_manifest_is_refused_whatever_else_it_holds ... ok
+test bits::tests::elias_fano_matches_the_plain_list ... ok
+test collection::tests::a_directory_without_a_manifest_is_refused_whatever_kind_of_entry_has_a_collection_name ... ok
+test collection::tests::a_commit_whose_rename_fails_changes_nothing ... ok
+test collection::tests::a_fresh_directory_is_a_collection_from_its_first_open ... ok
+test collection::tests::an_open_removes_nothing_until_its_manifest_is_durable ... ok
+test collection::tests::a_crash_before_the_manifest_leaves_the_last_commit ... ok
+test collection::tests::a_commit_never_replaces_an_entry_it_did_not_make ... ok
+test column::tests::code_paths_refuse_other_kinds ... ok
+test collection::tests::old_manifest_refused_as_incompatible ... ok
+test column::tests::corrupt_columns_are_errors ... ok
+test column::tests::deep_sort_tuples_are_errors ... ok
+test collection::tests::a_commit_whose_directory_sync_fails_is_published_and_stops_writes ... ok
+test column::tests::encodings_round_trip_edges ... ok
+test collection::tests::a_commit_never_writes_through_a_link_at_its_temporary_name ... ok
+test collection::tests::a_crash_before_the_first_commit_keeps_the_directory_a_collection ... ok
+test column::tests::merge_refuses_corrupt_dictionaries ... ok
+test column::tests::packed_filter_reads_no_values ... ok
+test collection::tests::an_error_after_the_commit_point_is_not_the_commit_s ... ok
+test collection::tests::a_failed_commit_keeps_its_adds_and_deletes ... ok
+test collection::tests::deletes_touch_only_assigned_ids_and_open_only_its_own_files ... ok
+test column::tests::segments_carry_tags ... ok
+test highlight::tests::highlight_examples ... ok
+test highlight::tests::highlight_overlapping_ranges ... ok
+test column::tests::corrupt_encoded_columns_are_errors ... ok
+test column::tests::round_trip ... ok
+test column::tests::merge_equals_rebuild ... ok
+test highlight::tests::placement_equals_field_tokens ... ok
+test column::tests::plain_rows_walk_once ... ok
+test highlight::tests::snippet_examples ... ok
+test highlight::tests::repetitive_rows_take_linear_time ... ok
+test msm::tests::block_may_match_cases ... ok
+test msm::tests::needs_term_cases ... ok
+test highlight::tests::slot_positions_agree_with_matches ... ok
+test msm::tests::rows_equals_counting ... ok
+test query::matches_value::positions ... ok
+test highlight::tests::tokens_equal_the_analyzers_over_the_bytes_read ... ok
+test query::tests::additive_weights ... ok
+test query::tests::compatibility_forms_are_not_pattern_syntax ... ok
+test query::tests::deep_nesting_is_refused ... ok
+test query::tests::deep_span_refused ... ok
+test query::tests::edit_distances ... ok
+test query::tests::a_fuzzy_matcher_follows_its_terms ... ok
+test column::tests::streaming_merge_equals_build ... ok
+test highlight::tests::stacked_highlights_are_bounded ... ok
+test query::tests::huge_queries_take_linear_time ... ok
+test query::tests::matcher_agrees_with_matches ... ok
+test query::tests::matcher_spans ... ok
+test query::tests::matcher_unscored_patterns ... ok
+test query::tests::matches_rows ... ok
+test query::tests::parse_edge_cases ... ok
+test query::tests::parses_and_matches_phrases ... ok
+test query::tests::parses_patterns ... ok
+test query::tests::parses_the_grammar ... ok
+test query::tests::patterns_match_rows_and_nest_one_deeper ... ok
+test query::tests::long_words_split_in_linear_time ... ok
+test query::tests::pinned_terms_cases ... ok
+test query::tests::positive_terms_skip_unscored_and_negated ... ok
+test query::tests::query_words_split_like_the_analyzer ... ok
+test query::tests::regexes_match_whole_terms ... ok
+test query::tests::tin_alternatives ... ok
+test query::tests::tin_and_not ... ok
+test query::tests::tin_contains ... ok
+test query::tests::places_are_where_a_phrase_starts ... ok
+test query::tests::tin_empty ... ok
+test query::tests::tin_juxtaposition_is_and ... ok
+test query::tests::tin_deep_nesting_refused ... ok
+test query::tests::tin_lowercase_keywords_are_terms ... ok
+test query::tests::tin_minus_is_not_negation ... ok
+test query::tests::tin_multi_term_word_is_a_phrase ... ok
+test query::tests::tin_precedence ... ok
+test query::tests::tin_unsupported_constructs ... ok
+test query::tests::fuzzy_no_wrap ... ok
+test rescore::tests::dense_dropped_unless_pinned ... ok
+test rescore::tests::empty_row_scores_zero ... ok
+test query::tests::tin_linear_time ... ok
+test rescore::tests::index_equals_text ... ok
+test oracle::v2::generators_cover_the_edges ... ok
+test rescore::tests::stop_word_not_readded ... ok
+test rescore::tests::term_add_counts_once ... ok
+test scan::lanes_tests::each_row_has_its_own_lane ... ok
+test query::tests::wildcards ... ok
+test seg::fields::equal_positions ... ok
+test scan::lanes_tests::lanes_match_a_scalar_model ... ok
+test seg::fields::gaps_and_extents ... ok
+test seg::fields::one_field_add_row_is_add ... ok
+test query::tests::fuzzy_any_distance ... ok
+test seg::fields::refusals ... ok
+test seg::fields::order_field_kept ... ok
+test seg::tests::groups_of_one_prefix_are_skipped ... ok
+test seg::tests::length_classes_bound_from_below ... ok
+test seg::tests::postings_read_back ... ok
+test seg::fields::merge_equals_rebuild ... ok
+test seg::v7::bad_headers_are_errors ... ok
+test seg::v7::deep_checks_lengths_and_summaries ... ok
+test seg::v7::extents_checked_by_verify_not_open ... ok
+test seg::tests::terms_start_at_any_key ... ok
+test seg::v7::inline_positions_skip ... ok
+test seg::v7::fast_path_places_as_field_tokens ... ok
+test seg::v7::round_trip ... ok
+test seg::v7::v6_refused ... ok
+test seg::fields::two_field_build ... ok
+test column::tests::dict_rows_decode_within_their_bytes ... ok
+test seg::v7::wide_numeric_columns ... ok
+test span::tests::keep_groups_never_merges ... ok
+test seg::v7::verify_stays_cheap ... ok
+test span::tests::table_examples ... ok
+test span::tests::wide_spans_are_linear ... ok
+test span::tests::window_arithmetic_saturates ... ok
+test tests::a_buffer_that_moves_is_refused_not_misread ... ok
+test span::tests::regrouped_equals_written ... ok
+test rescore::tests::k1_only_keeps_each_b ... ok
+test span::tests::eval_equals_brute ... ok
+test tests::at_least_needs_term ... ok
+test collection::tests::matches_brute_force_through_adds_deletes_merges_and_reopens ... ok
+test tests::cursor_is_the_ranked_list ... ok
+test tests::a_build_never_writes_through_a_file_it_did_not_create ... ok
+test tests::empty_and_unicode_docs ... ok
+test tests::damaged_files_are_rejected ... ok
+test tests::empty_query_matches_nothing ... ok
+test tests::errors_and_edges ... ok
+test tests::huge_tree_queries_plan_in_linear_time ... ok
+test tests::k1_and_b_out_of_range_are_refused ... ok
+test tests::k_edges ... ok
+test tests::ids_in_any_order_and_custom_params ... ok
+test tests::ands_over_segments_of_very_different_lengths ... ok
+test tests::merges_leave_the_scratch_directory_as_they_found_it ... ok
+test tests::opens_from_any_buffer ... ok
+test highlight::tests::highlights_and_snippets_match_brute_force ... ok
+test seg::v7::resealed_damage_is_invalid_data_never_a_panic ... ok
+test tests::short_exclusion_bitsets_are_refused ... ok
+test highlight::tests::marks_equal_brute ... ok
+test tests::ties_go_to_the_lowest_ids_in_any_order ... ok
+test tests::ties_go_to_the_lowest_rows ... ok
+test tests::pattern_limits ... ok
+test tests::block_bounds_never_underestimate ... ok
+test tin::outline::tests::outline_spans ... ok
+test tin::tests::at_least_forms ... ok
+test tests::ties_survive_rounding_over_thousands_of_terms ... ok
+test tin::tests::boost_numbers ... ok
+test tin::tests::boost_placements ... ok
+test tin::tests::constant_forms ... ok
+test tin::tests::error_spans ... ok
+test tin::tests::escapes ... ok
+test tin::tests::keywords_and_terms ... ok
+test tin::tests::lists_and_commas ... ok
+test tin::tests::literals_are_not_stemmed_and_stopwords_drop ... ok
+test tin::tests::lowering_at_least ... ok
+test tin::tests::lowering_at_least_in_spans ... ok
+test tin::tests::lowering_boosts ... ok
+test tin::tests::lowering_constants ... ok
+test tin::tests::lowering_patterns ... ok
+test tin::tests::lowering_phrases ... ok
+test tin::tests::lowering_spans ... ok
+test tin::tests::lowering_words ... ok
+test tin::tests::matches_lexing ... ok
+test tin::tests::numbers_and_suffixes ... ok
+test tin::tests::numbers_at_u32_max ... ok
+test tin::tests::pathological_text_is_refused ... ok
+test tin::tests::precedence_table ... ok
+test tin::tests::shape_error_spans ... ok
+test tests::stretch_skips_keep_exact_results ... ok
+test tin::tests::stacked_tokens_follow_positions ... ok
+test tin::tests::weights_examples ... ok
+test value::tests::crafted_wide_bytes_are_errors ... ok
+test tests::a_build_in_batches_is_the_build_in_one ... ok
+test value::tests::edges ... ok
+test value::tests::numeric_text_round_trips ... ok
+test value::tests::range_order ... ok
+test value::tests::ranges ... ok
+test value::tests::wide_order_matches_a_text_reference ... ok
+test value::tests::decimal_order_matches_the_text_reference ... ok
+test tin::tests::at_least_too_wide_agrees_with_compile ... ok
+test tin::tests::span_at_least_equals_brute ... ok
+test tests::patterns_match_among_similar_words ... ok
+test rescore::tests::rescore_equals_oracle ... ok
+test tests::patterns_match_brute_force ... ok
+test tests::tree_queries_match_brute_force ... ok
+test tests::matches_brute_force ... ok
+test collection::tests::collection_shrinking_commits_stay_logarithmic ... ok
+
+test result: ok. 213 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.39s
+
+     Running tests/analysis.rs (target/release/build/bitbm25/dc9fc38435aa94f3/out/analysis-dc9fc38435aa94f3)
+
+running 37 tests
+test chinese_compatible_chars ... ok
+test combining_mark_words ... ok
+test case_fold_is_per_character ... ok
+test ascii_folding ... ok
+test drop_filters ... ok
+test edge_ngram_prefixes ... ok
+test graphemes_policies ... ok
+test literal_whole_value ... ok
+test long_tokens_policies ... ok
+test nfc_before_stemming_only ... ok
+test ngram_positions ... ok
+test czech_and_polish ... ok
+test ngram_refusals ... ok
+test simple_runs ... ok
+test source_code_words ... ok
+test stoplist_canonical ... ok
+test synonyms::directed_rules_and_no_chaining ... ok
+test synonyms::arguments_and_limits ... ok
+test synonyms::dropped_and_empty_words ... ok
+test stopwords_before_stemming ... ok
+test synonyms::longest_match_and_union ... ok
+test synonyms::no_run_is_empty_in_both_modes ... ok
+test synonyms::rule_syntax ... ok
+test synonyms::spec_example ... ok
+test every_filter_on_every_tokenizer ... ok
+test synonyms::words_split_by_the_analyzer_stay_one_phrase ... ok
+test synonyms::long_left_sides_are_bounded ... ok
+test tokenizers_not_built_say_which_feature ... ok
+test synonyms::synonyms_against_brute_force ... ok
+test pdb_cases ... ok
+test lead_matrix ... ok
+test synonyms::huge_alternative_lists_refuse_quickly ... ok
+test every_tokenizer_survives_degenerate_text ... ok
+test synonyms::many_rules_take_linear_time ... ok
+test synonyms::interrupt_stops_an_expansion ... ok
+test regex_matches ... ok
+test text_forms_round_trip_every_option ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.45s
+
+     Running tests/contract.rs (target/release/build/bitbm25/d1e9fd8ee88a4ee4/out/contract-d1e9fd8ee88a4ee4)
+
+running 50 tests
+test errors::kinds ... ok
+test bytes::miri_flipped_bytes ... ok
+test bytes::wrong_version_incompatible ... ok
+test bytes::unverified_no_ub ... ok
+test bytes::flips_and_truncation ... ok
+test exclusions::bytes_round_trip ... ok
+test exclusions::idempotent_and_cumulative ... ok
+test empty::everything_on_nothing ... ok
+test exclusions::panicking_dead_unwinds ... ok
+test exclusions::other_segment_refused ... ok
+test exclusions::dead_called_once_per_live_row ... ok
+test cursor::outlives_handles ... ok
+test matching::empty_queries ... ok
+test interrupts::search ... ok
+test exclusions::live_is_added_minus_excluded ... ok
+test merges::keeps_tuning ... ok
+test bytes::failing_writer ... ok
+test merges::interrupted ... ok
+test merges::plan_rewrites_excluded ... ok
+test merges::refuses_mixed ... ok
+test merges::plan_bounds ... ok
+test merges::out_of_memory_first ... ok
+test oracle_ref::hand_computed_bm25 ... ok
+test cursor::for_each_once_and_breaks ... ok
+test panics::host_closures ... ok
+test cursor::prefixes_equal_top_k ... ok
+test review_fixes::memory_budget_needs_scratch ... ok
+test merges::scratch_left_empty ... ok
+test segments::interrupt_build ... ok
+test segments::options_recorded ... ok
+test merges::threads_same_bytes ... ok
+test segments::tuning_text ... ok
+test segments::unaligned_refused ... ok
+test segments::round_trip ... ok
+test text::analyzer_text_forms ... ok
+test text::default_analysis_matches_lead ... ok
+test text::tin_parser ... ok
+test types::send_sync ... ok
+test review_fixes::threaded_merge_with_panicking_interrupt_unwinds ... ok
+test review_fixes::interrupt_that_fires_once_is_never_partial ... ok
+test splitting::same_rows_any_parts ... ok
+test matching::matcher_agrees_with_search ... ok
+test review_fixes::count_ranges_end_at_matching_rows ... ok
+test visibility::fickle_host ... ok
+test excluded_rows::not_returned_but_counted ... ok
+test ids::extreme_and_reused ... ok
+test visibility::all_visible_is_plain_count ... ok
+test merges::equals_oracle_over_live_rows ... ok
+test visibility::exact_under_random_maps ... ok
+test exactness::random ... ok
+
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.20s
+
+     Running tests/covering.rs (target/release/build/bitbm25/9feafde27166fdea/out/covering-9feafde27166fdea)
+
+running 41 tests
+test aggs::unsupported_inputs_are_refused ... ok
+test aggs::facet_buckets ... ok
+test aggs::moments_exact ... ok
+test aggs::distinct_canonical ... ok
+test aggs::subtract_rules ... ok
+test aggs::bool_and_or ... ok
+test filters::array_filters_table ... ok
+test filters::range_filters_table ... ok
+test encoded::dict_constants_absent_from_a_segment ... ok
+test groups::subtract_matches_whole_key_tuple ... ok
+test keys::invisible_rows_never_raise ... ok
+test numeric_any::fixed_scale_moments_take_wide_values ... ok
+test numeric_any::float_sums_carry_their_range ... ok
+test groups::visibility_path_equals_reference ... ok
+test numeric_any::moments_at_mixed_scales ... ok
+test groups::aggregate_is_aggregate_by ... ok
+test numeric_any::percentile_cont_casts_as_float8in ... ok
+test numeric_any::running_scale_sums ... ok
+test numeric_any::running_scale_sums_by_decimal_text ... ok
+test filtered_codes::filters_gate_code_counts ... ok
+test order::numeric_any_kinds ... ok
+test numeric_any::wide_values_are_charged ... ok
+test ordered::collect_by_score_is_the_cursors_order ... ok
+test groups::budget_refuses_before_output ... ok
+test order::range_sort_keys_equal_oracle ... ok
+test ordered::percentile_cont_matches_postgres ... ok
+test review::deep_wrappers_are_refused ... ok
+test review::huge_fraction_lists_are_charged ... ok
+test review::nested_coalesce_is_postgres ... ok
+test review::numeric_percentiles_raise_float8_range_errors ... ok
+test review::ordered_states_never_subtract_and_facets_reorder ... ok
+test zero_fields::zero_field_segments ... ok
+test keys::expression_keys_equal_reference ... ok
+test ordered::ordered_aggregates_equal_reference ... ok
+test numeric_any::numeric_any_columns ... ok
+test groups::group_by_many_keys_equal_reference ... ok
+test aggs::new_aggregates_equal_reference ... ok
+test filters::new_filters_equal_oracle ... ok
+test numeric_any::moments_at_a_large_running_scale ... ok
+test encoded::encoded_filters_equal_plain ... ok
+test ordered::percentile_budget ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.52s
+
+     Running tests/covering_memory.rs (target/release/build/bitbm25/c0583ad81f453c2e/out/covering_memory-c0583ad81f453c2e)
+
+running 1 test
+test merge_peak_is_bounded ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.54s
+
+     Running tests/execution_scale.rs (target/release/build/bitbm25/bc3483e4e858566d/out/execution_scale-bc3483e4e858566d)
+
+running 20 tests
+test accessors::values_across_parts ... ok
+test bounds::column_bounds_cases ... ok
+test accessors::values_without_locations_refused ... ok
+test accessors::buffered_never_refills ... ok
+test bounds::filter_truth_is_what_a_search_skips ... ok
+test accessors::for_each_at_locations ... ok
+test accessors::one_part_at_a_time ... ok
+test accessors::values_equal_rows ... ok
+test bounds::search_tree_skips_segments ... ok
+test counters::counters_blocks_skipped_by_filter ... ok
+test counters::counters_after_count_and_aggregate ... ok
+test counters::counters_column_limit ... ok
+test counters::counters_count_blocks ... ok
+test bounds::segment_keep_arms ... ok
+test counters::counters_off_by_default ... ok
+test counters::counters_segments_pruned ... ok
+test accessors::cursor_from_first_refill ... ok
+test counters::counters_leave_answers ... ok
+test accessors::locations_leave_answers ... ok
+test bounds::pruning_leaves_answers ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+
+     Running tests/foundation.rs (target/release/build/bitbm25/985aa60e54b4c856/out/foundation-985aa60e54b4c856)
+
+running 62 tests
+test columns::impure_merges ... ok
+test errors::every_refusal_has_an_id ... ok
+test agg::edges ... ok
+test errors::syntax_spans_and_ids ... ok
+test agg::wide_numerics ... ok
+test filter::missing_column_reads_null ... ok
+test agg::visibility ... ok
+test agg::subtract ... ok
+test fields::bound_scale_per_field ... ok
+test fused::cancellation_within_the_contributions_bound ... ok
+test fused::constant_rows_tie_across_parts ... ok
+test filter::summary_exact ... ok
+test columns::column_only_index ... ok
+test fused::deep_trees_are_refused ... ok
+test fused::empty_merge_keeps_its_schema ... ok
+test fused::empty_folds ... ok
+test fused::fold_never_deepens_past_the_limit ... ok
+test fused::leaf_and_filters ... ok
+test fused::oracle_accumulates_per_term ... ok
+test filter::ranges_and_arrays ... ok
+test fused::or_of_term_leaves ... ok
+test fused::cross_field_or ... ok
+test fused::wide_and_fold_numbers_every_leaf ... ok
+test fused::written_segments_verify ... ok
+test limit_zero::k_zero_is_empty ... ok
+test oracle_ref::hand_computed ... ok
+test order::bounded_threshold ... ok
+test order::exact_score_tie_column ... ok
+test fused::paths_score_bit_for_bit ... ok
+test fused::same_field_leaves ... ok
+test order::nulls_and_nan ... ok
+test order::search_after_ties ... ok
+test pred::not_leaf_null_vs_empty ... ok
+test order::grouped_batches_are_prefixes ... ok
+test pred::residual_true_fast_path ... ok
+test pred::true_and_filter_only ... ok
+test score_range::non_finite_weights_are_refused ... ok
+test score_range::outside_statistics_are_checked ... ok
+test scoring::all_only_at_root ... ok
+test fused::whole_column_filters ... ok
+test scoring::leaf_anywhere ... ok
+test scoring::leaf_truths ... ok
+test scoring::or_filter_zero_rows ... ok
+test scoring::non_positive_enumerates ... ok
+test scoring::shared_term_two_leaves ... ok
+test scoring::single_accumulator ... ok
+test scoring::single_leaf_boost_fast_path ... ok
+test scoring::weight_overflow ... ok
+test scoring::zero_threshold_many_blocks ... ok
+test stubs::default_visible ... ok
+test stubs::query_is_a_leaf ... ok
+test stubs::sort_tuple_bytes ... ok
+test stubs::stats_bytes_round_trip ... ok
+test fused::additive_weights ... ok
+test fields::per_field_params ... ok
+test fields::leaf_per_field ... ok
+test fields::prefix_compatible_parts ... ok
+test filter::edges ... ok
+test agg::random ... ok
+test order::random_orders ... ok
+test pred::random_counts ... ok
+test scoring::random_pruned_equals_exhaustive ... ok
+
+test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.86s
+
+     Running tests/functions.rs (target/release/build/bitbm25/cf150d13279ed6d2/out/functions-cf150d13279ed6d2)
+
+running 41 tests
+test array_marks_per_element ... ok
+test after_marks_witnesses ... ok
+test before_marks_satisfying_side ... ok
+test at_least_marks_every_kid ... ok
+test encloses_marks_contained ... ok
+test at_least_renders_and_reads_back ... ok
+test gap_phrase_marks_whole_interval ... ok
+test html_escapes_five ... ok
+test label_values ... ok
+test merge_touching_unites_parts ... ok
+test negated_relation_marks_kept_side ... ok
+test not_marks_nothing ... ok
+test or_of_and_marks_both ... ok
+test overlapping_marks_merge_scores ... ok
+test pattern_marks_expanded_words ... ok
+test phrase_marks_one_interval ... ok
+test phrase_marks_only_adjacent ... ok
+test query_label_placeholder ... ok
+test query_part_is_escaped ... ok
+test query_part_placeholder ... ok
+test quote_term_values ... ok
+test stacked_marks_matched_grams ... ok
+test standalone_scores_count_terms ... ok
+test star_marks_nothing ... ok
+test top_fragments_order ... ok
+test touching_marks_stay_two ... ok
+test unmatched_row_has_no_marks ... ok
+test stemmed_word_marked_whole ... ok
+test window_is_bytes ... ok
+test render_values ... ok
+test explain_expands_with_counts ... ok
+test explain_tree_kinds ... ok
+test explain_at_least_node ... ok
+test explain_weights_additive ... ok
+test explain_stats_equal_search ... ok
+test without_scoring::without_scoring_drops_terms ... ok
+test untruncated_reads_everything ... ok
+test fragments_equal_tantivy_rule ... ok
+test without_scoring::without_scoring_same_matches ... ok
+test without_scoring::without_scoring_pruned_equals_exhaustive ... ok
+test truncated_past_cap ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/golden.rs (target/release/build/bitbm25/bc2e7326498dbf31/out/golden-bc2e7326498dbf31)
+
+running 2 tests
+test one_field_bytes ... ok
+test one_field_answers ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running tests/memory.rs (target/release/build/bitbm25/379ceb7d8e5507ac/out/memory-379ceb7d8e5507ac)
+
+running 5 tests
+test builder_memory_bytes_counts_columns ... ok
+test builder_memory_bytes_tracks_heap ... ok
+test tinql_leaf_parse_allocates_a_few_times_a_word ... ok
+test merge_heap_within_budget ... ok
+test clone_is_cheap ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+
+     Running tests/query_language.rs (target/release/build/bitbm25/9255dc85d5145a52/out/query_language-9255dc85d5145a52)
+
+running 18 tests
+test review::colliding_children_regroup_in_one_pass ... ok
+test hand_built_patterns_are_bounded ... ok
+test review::equal_children_by_shape_before_expansion ... ok
+test engine::any_term_without_positions ... ok
+test engine::is_positional_is_the_positions_refusal ... ok
+test tinql::preserve_and_arrays_agree ... ok
+test tinql::adjacent_equals_gaps_zero ... ok
+test tinql::scoring_rules ... ok
+test tinql::whole_row_equivalent ... ok
+test review::wide_unordered_is_linear ... ok
+test engine::build_errors_name_their_leaf ... ok
+test engine::wide_expansion_limits ... ok
+test engine::scoring_patterns_in_spans ... ok
+test review::many_terms_window_by_window ... ok
+test review::patterns_counted_before_compiling ... ok
+test engine::unscored_only_in_id_order ... ok
+test engine::engine_equals_oracle_spans has been running for over 60 seconds
+test tinql::random_tinql_equals_oracle has been running for over 60 seconds
+test tinql::random_tinql_equals_oracle ... ok
+test engine::engine_equals_oracle_spans ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 95.45s
+
+     Running tests/query_shape.rs (target/release/build/bitbm25/6b578bb0e571d87b/out/query_shape-6b578bb0e571d87b)
+
+running 13 tests
+test at_least_checks ... ok
+test contributions_of_constant_and_untrue ... ok
+test boosted_repeats_group_as_written ... ok
+test pinned_terms_through_tinql ... ok
+test constant_leaf_and_boosted_and_agree ... ok
+test at_least_matches_as_counting ... ok
+test tinql_weights_equal_lead_walk ... ok
+test contributions_replay_to_the_score ... ok
+test boost_in_slot_matches_as_unboosted ... ok
+test dismax_tie_breaker_engine_equals_oracle ... ok
+test at_least_hand_built_random_equals_oracle ... ok
+test random_tinql_with_shape_equals_oracle ... ok
+test may_match_never_skips_a_match has been running for over 60 seconds
+test may_match_never_skips_a_match ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 241.49s
+
+     Running tests/stats.rs (target/release/build/bitbm25/59f8f6b13eb34e53/out/stats-59f8f6b13eb34e53)
+
+running 2 tests
+test two_field_split_parts ... ok
+test split_segments_score_as_one_index ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+   Doc-tests bitbm25
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
