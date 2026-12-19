@@ -369,6 +369,38 @@ fn highlight_token_past_its_most_stores_nothing() {
     assert_eq!(new_peak, repeat_peak, "refused at token {}: a new term peaked at {new_peak} bytes, a repeated one at {repeat_peak}", n + 1);
 }
 
+/// fixes-fr4 (the round 3 review's test gap): a snippet copies its marks' terms before charging
+/// them only where all of them fit what the budget leaves (4bad9a6); where they don't, each is
+/// charged before it is copied, so a snippet refused part way through the copies holds at most
+/// its budget. A phrase of 100 words of 2,000 bytes, over a value of 300 such words, marks each
+/// start with 100 tokens, so the copies are tens of times the value, and half of them is more than
+/// the bound's room past the heap the snippet uses. Held to a budget that leaves room for half of
+/// their charge, the snippet is refused within it (copied all at once, it peaks past it).
+#[test]
+fn snippet_refused_while_copying_terms_within_budget() {
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap();
+    let a: Analyzer = "whitespace maxtoken=2692".parse().unwrap();
+    let word = format!("x{}", "y".repeat(1999));
+    let text = format!("{word} ").repeat(300);
+    let phrase = format!("\"{}\"", vec![word.as_str(); 100].join(" "));
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, &phrase, &Default::default()).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let value = TextValue::One(&text);
+    let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::Collapse, value, true, &Budget { bytes, then: Downstream::default() });
+    // a byte under the worst case's bound: held to the bound of what it placed, and admitted
+    let held = within(hl.bound(&a, &value, true, &Downstream::default()) - 1).expect("admitted");
+    let copies: u64 = held.marks.iter().flat_map(|m| &m.terms).map(|t| (std::mem::size_of::<String>() + t.len()) as u64).sum();
+    assert!(copies > 40 * text.len() as u64, "the copies, {copies} bytes, are many times the value's {}", text.len());
+    let budget = held.heap - copies / 2;
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let e = within(budget).expect_err("no room for half the copies");
+    let peak = (PEAK.load(Relaxed) - before) as u64;
+    assert_eq!(e.kind(), std::io::ErrorKind::QuotaExceeded, "{e}");
+    assert!(peak <= budget, "refused copying the terms past a budget of {budget} after a peak of {peak} (copies {copies}, heap admitted {})", held.heap);
+}
+
 /// fixes-fr2 F2 (the security review of 77ae644): TINQL takes any u32 fuzzy distance. A far
 /// fuzzy term's bound neither panics nor wraps: it is at least the same term's at distance 2,
 /// a budget under that holds it to that budget as the value is read (fixes-fr3 I1: admitted
