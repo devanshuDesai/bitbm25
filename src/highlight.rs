@@ -923,9 +923,14 @@ fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::
 struct HeldStop;
 
 /// A placed token added, its term numbered (a new one copied); every buffer grown fallibly, and
-/// held to `most`.
+/// held to `most`. The token past `most.tokens` is refused before its term is looked up, so it
+/// stores nothing, a new term included (fixes-fr4).
 #[allow(clippy::too_many_arguments)]
 fn add(toks: &mut Vec<Placed>, terms: &mut HashMap<Box<str>, u32>, term_bytes: &mut usize, most: Most, term: &str, pos: u32, element: u32, range: Range<usize>) -> Result<(), Refused> {
+    let full = toks.len() == toks.capacity();
+    if full && toks.len() >= most.tokens {
+        return Err(Refused::Tokens);
+    }
     let term = match terms.get(term) {
         Some(&k) => k,
         None => {
@@ -941,10 +946,7 @@ fn add(toks: &mut Vec<Placed>, terms: &mut HashMap<Box<str>, u32>, term_bytes: &
             k
         }
     };
-    if toks.len() == toks.capacity() {
-        if toks.len() >= most.tokens {
-            return Err(Refused::Tokens);
-        }
+    if full {
         let to = (2 * toks.capacity()).max(4).min(most.tokens);
         reserve_exact(toks, to - toks.len(), Reserve::Placed).map_err(Refused::Alloc)?;
     }
