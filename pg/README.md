@@ -254,8 +254,11 @@ an estimate far too high (run `ANALYZE`) can leave fewer, and `max_merged_segmen
 since no merge of several segments passes it. The cap doesn't limit a planned VACUUM rewrite of
 one segment, but VACUUM skips that rewrite, as any merge, when it needs more memory than
 `maintenance_work_mem`, or `autovacuum_work_mem` in an autovacuum worker when that is set. VACUUM
-drops a run of segments with no live row even below the target. Results never depend on either
-option.
+drops a run of segments with no live row even below the target. Neither option changes which rows
+match. Over the same indexed row versions, neither changes a score. Deleted and replaced row
+versions count in BM25 statistics until a VACUUM merge or rewrite drops them, and the options decide
+which merges run. So after updates or deletes, the options can change scores and the rows that a
+ranked `LIMIT` keeps.
 
 `partition_by` (ParadeDB's option of that name) clusters the index by a key: the build splits the
 keys into at most `target_segment_count` ranges (else max(8, 2 × `max_parallel_workers_per_gather`))
@@ -272,7 +275,9 @@ is one range, so no segment spans two ranges. With several key columns a group f
 column's bounds and can cover neighbouring ranges. A filter on the key settles whole segments
 (EXPLAIN ANALYZE's `Segments Pruned`), and the planner counts only the segments such a filter (a
 constant at planning) can match, and their share of the postings, for a user who may see the key's
-statistics. Rows and scores never depend on it.
+statistics. It never changes which rows match, and over the same indexed row versions it never
+changes a score. Its merge groups decide which merges VACUUM runs, so after updates or deletes it
+can change scores, as the merge options can.
 
 `CREATE INDEX` and `REINDEX` use the parallel workers Postgres plans for them
 (`max_parallel_maintenance_workers`, or the table's `parallel_workers`): the leader and each worker
@@ -555,8 +560,10 @@ one-column key (for several key columns, see Index options), so a filter on the 
 (`tenant = 7`, a range of `at`) skips searching the segments outside it: EXPLAIN ANALYZE counts them
 as `Segments Pruned`. Opening the index still maps every segment's cache file, and builds a missing
 one. The planner estimates the scan from the segments such a filter can match, when the filter is a
-constant at planning and the user may see the key's statistics. Rows and scores equal the same index without `partition_by`:
-statistics are the whole index's. A filter on a column outside the key rarely settles a segment
+constant at planning and the user may see the key's statistics. Rows equal the same index without
+`partition_by`, and so do scores over the same indexed row versions: statistics are the whole
+index's. After updates or deletes, scores can differ, since the merge groups change when VACUUM
+drops old row versions from the statistics. A filter on a column outside the key rarely settles a segment
 (each segment holds that column's whole spread): the scan scores and filters every match, as over an
 index without the option (a 10% range filter cost 1.87x the search alone, measured before this
 round). Choose the key the selective filters use; a key with a few very common values leaves ranges
