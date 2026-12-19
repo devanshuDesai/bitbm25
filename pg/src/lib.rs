@@ -142,6 +142,8 @@ mod scratch_server_tests;
 #[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
 mod insert_merge_pruned_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod merge_twin_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod block_access_tests;
 
 /// The test harness's allocator: the system's, noting each thread's largest single request, so a

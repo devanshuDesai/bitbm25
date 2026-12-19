@@ -36,6 +36,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_claim_trace",
     "bitbm25-mutation:test_skip_scratch_attach",
     "bitbm25-mutation:test_skip_pruned_credit",
+    "bitbm25-mutation:test_merge_relabel_tid",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -121,6 +122,44 @@ pub(crate) fn skip_pruned_credit() -> bool {
         mark("bitbm25-mutation:test_skip_pruned_credit");
     }
     on
+}
+
+/// `bitbm25.test_merge_relabel_tid`: `<from>=<to>`, two packed ids in decimal (`ids::pack`): the next
+/// inserter merge writes the live row `<from>` under `<to>`, an id no row holds, between
+/// `<from>`'s neighbours so the ids stay sorted and unique, the statistics unchanged (the twin
+/// oracles' negative control, I5, I26). Applied only through the engine's
+/// `oracle::set_merge_relabel`, set just before assembly and cleared just after it; '': off.
+pub(crate) static TEST_MERGE_RELABEL_TID: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// The relabel `test_merge_relabel_tid` names, if any (a value that isn't `<from>=<to>` in decimal
+/// raises).
+fn merge_relabel() -> Option<(u64, u64)> {
+    let v = text(&TEST_MERGE_RELABEL_TID)?;
+    mark("bitbm25-mutation:test_merge_relabel_tid");
+    let parsed = v.split_once('=').and_then(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)));
+    Some(parsed.unwrap_or_else(|| pgrx::error!("bitbm25.test_merge_relabel_tid = '{v}': expected '<from>=<to>', two packed ids in decimal")))
+}
+
+/// The engine's relabel hook, set from `test_merge_relabel_tid` for as long as this lives: the
+/// inserter merge holds it across `assemble` alone, so no other assembly sees it.
+pub(crate) struct Relabel(bool);
+
+pub(crate) fn relabel() -> Relabel {
+    match merge_relabel() {
+        Some(r) => {
+            bitbm25::oracle::set_merge_relabel(Some(r));
+            Relabel(true)
+        }
+        None => Relabel(false),
+    }
+}
+
+impl Drop for Relabel {
+    fn drop(&mut self) {
+        if self.0 {
+            bitbm25::oracle::set_merge_relabel(None);
+        }
+    }
 }
 
 /// `bitbm25.test_unlock_before_exclusion_swap`: `bulk_delete` releases the structure lock at
@@ -511,6 +550,14 @@ pub(crate) fn register_gucs() {
         c"Test builds: the inserter merge's planning credits nothing to its heap scope for what pruning freed.",
         c"The control that shows a missing credit is seen (the attempt's peak reads low by what pruning freed).",
         &TEST_SKIP_PRUNED_CREDIT,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_merge_relabel_tid",
+        c"Test builds: the next inserter merge writes one live row under another id (the twin oracles' negative control).",
+        c"'<from>=<to>': two packed ids in decimal; empty: off.",
+        &TEST_MERGE_RELABEL_TID,
         GucContext::Suset,
         GucFlags::default(),
     );

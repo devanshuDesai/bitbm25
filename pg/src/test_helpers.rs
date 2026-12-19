@@ -118,7 +118,11 @@ pub(crate) fn twin_bits(a: &str, b: &str, queries: &[&str]) -> String {
 }
 
 /// Every statement of `sqls`, with `{t}` replaced by each table, gives the same rows on both
-/// (each row as text, in the statement's order); the first difference otherwise.
+/// (each row as text, in the statement's order); the first difference otherwise. Before either
+/// runs, its plan is checked (I5): a statement that scans the table must scan it with that table's
+/// bitbm25 index and its scan node, so a twin that silently fell back to a heap scan can't pass for
+/// an index that answers; a statement with no scan of the table (`SELECT bitbm25.index_info(..)`)
+/// is compared as metadata.
 pub(crate) fn twin_tables(a: &str, b: &str, sqls: &[&str]) -> Result<(), String> {
     let run = |sql: &str| -> Vec<String> {
         Spi::connect(|c| {
@@ -127,9 +131,43 @@ pub(crate) fn twin_tables(a: &str, b: &str, sqls: &[&str]) -> Result<(), String>
         })
     };
     for s in sqls {
+        for t in [a, b] {
+            plan_uses_index(t, &s.replace("{t}", t))?;
+        }
         let (x, y) = (run(&s.replace("{t}", a)), run(&s.replace("{t}", b)));
         if x != y {
-            return Err(format!("{s}: {a} gives {x:?}, {b} gives {y:?}"));
+            let at = x.iter().zip(&y).position(|(p, q)| p != q).unwrap_or(x.len().min(y.len()));
+            return Err(format!("{s}: {a} has {} rows and {b} {}; the first difference, at row {at}: {a} gives {:?}, {b} gives {:?}", x.len(), y.len(), x.get(at), y.get(at)));
+        }
+    }
+    Ok(())
+}
+
+/// `table`'s bitbm25 index: the one index of the table that uses the access method.
+fn bitbm25_index_of(table: &str) -> String {
+    let sql = format!("SELECT c.relname::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am m ON m.oid = c.relam WHERE i.indrelid = '{table}'::regclass AND m.amname = 'bitbm25'");
+    Spi::get_one::<String>(&sql).unwrap().unwrap_or_else(|| panic!("{table} has no bitbm25 index"))
+}
+
+/// `EXPLAIN (FORMAT JSON)` of `sql`: every node that scans `table` is a bitbm25 scan on `table`'s
+/// bitbm25 index (a plan with no scan of it passes).
+fn plan_uses_index(table: &str, sql: &str) -> Result<(), String> {
+    fn scans<'a>(node: &'a serde_json::Value, table: &str, found: &mut Vec<&'a serde_json::Value>) {
+        if node["Relation Name"] == table {
+            found.push(node);
+        }
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            scans(child, table, found);
+        }
+    }
+    let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) {sql}")).unwrap().unwrap().0;
+    let mut found = Vec::new();
+    scans(&plan[0]["Plan"], table, &mut found);
+    let index = bitbm25_index_of(table);
+    for node in found {
+        let ours = node["Custom Plan Provider"].as_str().is_some_and(|p| p.starts_with("bitbm25")) && node["Index"] == index.as_str();
+        if !ours {
+            return Err(format!("{sql}: the plan scans {table} with {} {}, not with its bitbm25 index {index}", node["Node Type"], node["Index Name"]));
         }
     }
     Ok(())

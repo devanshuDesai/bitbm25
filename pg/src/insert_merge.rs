@@ -1048,19 +1048,24 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
     crate::inject::injection_point(c"bitbm25-insert-merge-assembly");
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::at("assemble");
-    let assembled = match p.output_limit(cap).scratch_limit(crate::merge::scratch_limit(cap)).assemble() {
-        Ok(a) => a,
-        Err(e) => match assemble_failure(&e) {
-            AssembleFailure::OverCap => {
-                #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-                {
-                    attempt.rec.over_cap = e.to_string();
+    let assembled = {
+        // test builds: the twin oracles' negative control relabels one row while this assembles
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        let _relabel = crate::mutations::relabel();
+        match p.output_limit(cap).scratch_limit(crate::merge::scratch_limit(cap)).assemble() {
+            Ok(a) => a,
+            Err(e) => match assemble_failure(&e) {
+                AssembleFailure::OverCap => {
+                    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+                    {
+                        attempt.rec.over_cap = e.to_string();
+                    }
+                    return Outcome::OutputOverCap;
                 }
-                return Outcome::OutputOverCap;
-            }
-            AssembleFailure::Interrupted => return Outcome::Interrupted,
-            AssembleFailure::Raise => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
-        },
+                AssembleFailure::Interrupted => return Outcome::Interrupted,
+                AssembleFailure::Raise => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+            },
+        }
     };
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     {
