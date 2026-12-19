@@ -315,12 +315,13 @@ mod bitbm25 {
     }
 
     /// The inserter's prepared merge of the segments of chains `inputs` (M12, F2), from verified
-    /// mappings, admitted under `budget` with `output_limit` as its cap, then `merge_run` (Task
-    /// 9's test-only bridge), under the merge lock (none with `bitbm25.test_skip_merge_lock`).
+    /// mappings, admitted under `budget` with `output_limit` as its cap, then the inserter's
+    /// `merge_run` (through `merge_run_taken`), under the merge lock (none with
+    /// `bitbm25.test_skip_merge_lock`).
     /// With `stale_exclusions` the inputs name exclusions that aren't theirs, so the swap refuses
     /// it (R8). Returns the outcome (`merged`, `no_run` when the admission refused it,
     /// `deferred_planning`, `output_over_cap`, `refused`), the chain ids and claimed pages it took,
-    /// the run's whole estimate (engine + AM + the bridge's buffer) and the attempt scope's heap
+    /// the run's whole estimate (engine + AM) and the attempt scope's heap
     /// peak (C17).
     #[pg_extern]
     #[allow(clippy::type_complexity)]

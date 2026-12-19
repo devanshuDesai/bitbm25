@@ -435,9 +435,13 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     let mut after = read_meta(rel);
     publish(&mut after);
     check_runs(&after, &m, &own.pages).unwrap_or_else(|e| stamp_mismatch_error(e));
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::swap_error_at("before-meta");
     update_meta(rel, publish);
     let swapped = Swapped { recycled, refused };
     on_commit(&swapped);
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::swap_error_at("after-meta");
     #[cfg(feature = "measure")]
     if let Some(t) = traced {
         t.log(rel, meta.incarnation, after.generation, claim_lsn);

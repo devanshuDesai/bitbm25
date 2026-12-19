@@ -419,11 +419,6 @@ pub(crate) struct Admission {
     inputs: Vec<MergeInput>,
 }
 
-/// Task 9's bridge: `merge_run` copies the assembled output into memory before W0's
-/// `write_exact` writes it, a buffer of up to the cap, charged with the run (F2). Task 10's
-/// streaming copy (`Writing::copy`, 1 MiB at a time) removes the term.
-const BRIDGE_OUTPUT: bool = true;
-
 impl Admission {
     /// `new_mappings`: the metadata of the attempt's other new mappings (not the run's inputs,
     /// which `inputs_metadata` counts whoever opened them).
@@ -431,13 +426,9 @@ impl Admission {
         Admission { budget, cap, estimate, inputs_metadata, new_mappings, inputs }
     }
 
-    /// The bridge's output buffer (at most the cap), while `merge_run` copies into memory.
-    fn bridge(&self) -> u64 {
-        if BRIDGE_OUTPUT {
-            self.cap
-        } else {
-            0
-        }
+    /// The budget it was admitted under.
+    pub(crate) fn budget(&self) -> u64 {
+        self.budget
     }
 
     pub(crate) fn inputs(&self) -> &[MergeInput] {
@@ -450,12 +441,12 @@ impl Admission {
     }
 
     /// The check, at a manifest of `manifest_bytes` encoded bytes: Ok with the run's whole
-    /// estimate (engine + AM + the bridge's buffer, without FIXED_BYTES).
+    /// estimate (engine + AM, without FIXED_BYTES; the copy streams, so no output-sized buffer).
     pub(crate) fn check(&self, manifest_bytes: u64) -> Result<u64, Refused> {
         if manifest_bytes > INSERT_MANIFEST_BYTES {
             return Err(Refused::ManifestTooLarge { manifest_bytes });
         }
-        let need = am_bytes(self.inputs_metadata, self.new_mappings, manifest_bytes, self.cap).and_then(|a| a.checked_add(self.estimate)).and_then(|n| n.checked_add(self.bridge()));
+        let need = am_bytes(self.inputs_metadata, self.new_mappings, manifest_bytes, self.cap).and_then(|a| a.checked_add(self.estimate));
         match need {
             Some(n) if admits(n, self.budget) => Ok(n),
             _ => Err(Refused::OverBudget { need }),
@@ -991,7 +982,7 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
     (Planned::Runs { runs, prepares, admitted: None, limit, examined: ex.examined }, None)
 }
 
-// ---- the prepared path (test builds: Task 10's attempt replaces this bridge) ----
+// ---- outcomes, and the test builds' run of named inputs ----
 
 /// How an inserter's merge attempt ended (`backend_merges` counts each).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1041,79 +1032,29 @@ pub(crate) struct Taken {
 }
 
 /// How an assembly's failure ends: the output past its limit (`merge-scratch-limit`, by its
-/// refusal id) is `OutputOverCap`; anything else (a full disk, an allocation refused, a batch
-/// past its bound) is raised by kind (F12).
+/// refusal id) is `OutputOverCap`; the engine's stop (its `interrupted` refusal) is `Interrupted`;
+/// anything else (a full disk, an allocation refused, a batch past its bound) is raised by kind
+/// (F12, RC-I16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AssembleFailure {
     OverCap,
+    Interrupted,
     Raise,
 }
 
 pub(crate) fn assemble_failure(e: &std::io::Error) -> AssembleFailure {
     match bitbm25::diagnostic(e) {
         Some(bitbm25::Diagnostic::Refused { id, .. }) if *id == "merge-scratch-limit" => AssembleFailure::OverCap,
+        Some(bitbm25::Diagnostic::Refused { id, .. }) if *id == "interrupted" => AssembleFailure::Interrupted,
         _ => AssembleFailure::Raise,
     }
 }
 
 #[cfg(any(test, feature = "pg_test"))]
 thread_local! {
-    /// Tests: run by `merge_run` after its output is written, before it takes the structure lock
-    /// (a manifest grown in between).
+    /// Tests: run by `insert_merge::merge_run` after its output is finished, before it takes the
+    /// structure lock (a manifest grown in between).
     pub(crate) static BEFORE_SWAP: std::cell::Cell<Option<fn(&PgRelation)>> = const { std::cell::Cell::new(None) };
-}
-
-/// The inserter's merge of an admitted run, in test builds only (P6: VACUUM keeps W0's unprepared
-/// entry; Task 10 replaces this bridge with `try_claim` and a streaming copy):
-/// 1. assembles the prepared merge, its output limit the admission's cap and its scratch limit
-///    twice that (`merge-scratch-limit` is `OutputOverCap`, nothing taken);
-/// 2. copies the output into memory, a buffer the admission charges (`Admission::bridge`);
-/// 3. checks the admission at the manifest's size before it takes a chain id or a claim (R14);
-/// 4. writes it through W0's `write_exact` (a chain id and a claim);
-/// 5. under the structure lock checks the admission again (I37): refused, the claim stays in this
-///    transaction's in-flight record for `ReclaimInFlight` (R7's `Released::Deferred`; Task 10's
-///    `alloc::release` returns it), and the manifest is not rewritten; else it publishes a
-///    `ReplaceSegments` of the admission's inputs, which the swap refuses if any changed (R8),
-///    its claim then published unused.
-pub(crate) fn merge_run(index: &PgRelation, desc: &Arc<Descriptor>, prepared: Prepared, admission: &Admission, _guard: &MergeGuard) -> (Outcome, Taken) {
-    let _ = desc;
-    let raise = |e: std::io::Error| -> ! { crate::diag::raise_engine(e, crate::diag::EngineAt::Other) };
-    let Prepared { merge: p, scratch: _scratch } = prepared;
-    let cap = admission.cap();
-    let assembled = match p.output_limit(cap).scratch_limit(scratch_limit(cap)).assemble() {
-        Ok(a) => a,
-        Err(e) => match assemble_failure(&e) {
-            AssembleFailure::OverCap => return (Outcome::OutputOverCap, Taken::default()),
-            AssembleFailure::Raise => raise(e),
-        },
-    };
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(assembled.len() as usize).unwrap_or_else(|_| crate::diag::out_of_memory(format!("bitbm25 index {}: a merge's output of {} bytes", index.name(), assembled.len())));
-    let info = assembled.info().clone();
-    assembled.copy_to(&mut bytes, &crate::diag::engine_interrupt).unwrap_or_else(|e| raise(e));
-    drop(assembled);
-    if admission.check(crate::page::meta::read_meta(index).manifest.bytes).is_err() {
-        return (Outcome::DeferredPlanning, Taken::default());
-    }
-    let (chain, crc, claim) = crate::page::chain::write_exact(index, crate::page::stamp::Kind::Segment, &bytes, || ());
-    drop(bytes);
-    let taken = Taken { chain_ids: 1, pages: claim.pages.clone() };
-    #[cfg(any(test, feature = "pg_test"))]
-    if let Some(f) = BEFORE_SWAP.with(|h| h.take()) {
-        f(index);
-    }
-    let output = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claim.written() };
-    let guard = crate::page::manifest::structure_lock(index, true).expect("waited for");
-    let meta = crate::page::meta::read_meta(index);
-    if admission.check(meta.manifest.bytes).is_err() {
-        drop(guard);
-        // R7's `Released::Deferred`: the claim stays in this transaction's in-flight record for
-        // `ReclaimInFlight`, the manifest untouched (Task 10: `alloc::release`)
-        return (Outcome::DeferredPlanning, taken);
-    }
-    let swapped = crate::page::manifest::swap(index, crate::page::manifest::Delta::ReplaceSegments { inputs: admission.inputs().to_vec(), output: Some(output), claims: vec![claim] });
-    drop(guard);
-    (if swapped.refused { Outcome::Refused } else { Outcome::Merged }, taken)
 }
 
 /// What `run_inputs` reports (`test_merge_run`'s columns).
@@ -1122,7 +1063,7 @@ pub(crate) fn merge_run(index: &PgRelation, desc: &Arc<Descriptor>, prepared: Pr
 pub(crate) struct Report {
     pub(crate) outcome: Outcome,
     pub(crate) taken: Taken,
-    /// The run's whole estimate (engine + AM + the bridge's buffer), admitted or refused at.
+    /// The run's whole estimate (engine + AM), admitted or refused at.
     pub(crate) estimate: u64,
     /// The attempt scope's peak above its base (C17).
     pub(crate) heap_peak: u64,
@@ -1263,7 +1204,7 @@ pub(crate) fn run_inputs(index: &PgRelation, chain_ids: &[u64], stale_exclusions
         Err(Refused::OverBudget { need }) => (Outcome::NoRun, Taken::default(), need.unwrap_or(u64::MAX)),
         Err(Refused::ManifestTooLarge { .. }) => (Outcome::DeferredPlanning, Taken::default(), u64::MAX),
         Ok(estimate) => {
-            let (o, t) = merge_run(index, &desc, Prepared { merge: prepared, scratch }, &admission, guard);
+            let (o, t) = crate::insert_merge::merge_run_taken(index, Prepared { merge: prepared, scratch }, &admission, guard);
             (o, t, estimate)
         }
     };

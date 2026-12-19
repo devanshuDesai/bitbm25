@@ -165,6 +165,73 @@ pub(crate) mod tests {
         assert_eq!(take_chain_id(&mut m, None), next + 2);
     }
 
+    /// The chain ids of `index`'s segments, oldest first, as an SQL array.
+    fn chain_ids(index: &str) -> String {
+        let ids: Vec<String> = manifest_of(index).segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
+        format!("ARRAY[{}]::int8[]", ids.join(","))
+    }
+
+    /// `test_merge_run`'s row: outcome, chain ids taken, claimed pages, heap peak.
+    fn merge_run_row(index: &str, ids: &str, budget: u64, cap: u64) -> (String, i64, i64, i64) {
+        Spi::connect(|c| {
+            let r = c.select(&format!("SELECT outcome, chain_ids_taken, claims, heap_peak FROM bitbm25.test_merge_run('{index}'::regclass, {ids}, false, {budget}, {cap})"), None, &[]).unwrap().first();
+            (r.get::<String>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap(), r.get::<i64>(3).unwrap().unwrap(), r.get::<i64>(4).unwrap().unwrap())
+        })
+    }
+
+    /// RC-I2: the copy streams, so a run's need is its estimate (engine + AM terms) and
+    /// FIXED_BYTES, nothing for an output-sized buffer: refused at need − 1 with nothing taken,
+    /// merged at need. A copy of nearly the cap then merges at its own need, its heap peak within
+    /// the need and under the output's size. The cap there is max_merged_segment_size's (the
+    /// insert cap's other bound), so a cap-sized copy is a few MiB, not 256.
+    #[pg_test]
+    fn streaming_admits_without_bridge() {
+        const CAP: u64 = 256 << 20;
+        table("sb", "max_mutable_segment_size = 67108864");
+        for s in 0..2 {
+            insert("sb", s * 50, 50, 256);
+            crate::test_helpers::flush_all("sb_idx");
+        }
+        let ids = chain_ids("sb_idx");
+        let need = |ids: &str| Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('sb_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
+        let n = need(&ids);
+        let next = crate::testing::meta_of("sb_idx").next_chain_id;
+        assert_eq!(merge_run_row("sb_idx", &ids, n - 1, CAP).0, "no_run", "refused at need - 1");
+        assert_eq!(crate::testing::meta_of("sb_idx").next_chain_id, next, "nothing taken");
+        let (outcome, taken, claims, _) = merge_run_row("sb_idx", &ids, n, CAP);
+        assert_eq!((outcome.as_str(), taken), ("merged", 1), "merged at need {n}");
+        assert!(claims > 0);
+
+        // a copy of nearly the cap: few rows of many distinct terms, so the output (a posting per
+        // row and term) is large beside what assembling it holds (6,000 rows of 2,000 words drawn
+        // from 20,000). A twin merged first, under a wide cap, gives the output's size, so the
+        // cap can be set just above it.
+        let twin = |t: &str| {
+            Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864); SELECT setseed(0.25)")).unwrap();
+            for _ in 0..2 {
+                Spi::run(&format!("INSERT INTO {t} (body) SELECT (SELECT string_agg('w' || floor(random() * 20000)::int, ' ') FROM generate_series(1, 2000) w WHERE r > 0) FROM generate_series(1, 3000) r")).unwrap();
+                crate::test_helpers::flush_all(&format!("{t}_idx"));
+            }
+        };
+        let prepare = |t: &str, ids: &str| Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('{t}_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
+        twin("sc1");
+        let ids = chain_ids("sc1_idx");
+        assert_eq!(merge_run_row("sc1_idx", &ids, prepare("sc1", &ids), CAP).0, "merged");
+        let output = manifest_of("sc1_idx").segments[0].chain.bytes;
+        twin("sc2");
+        let kb = output.div_ceil(1024) + 256;
+        Spi::run(&format!("ALTER INDEX sc2_idx SET (max_merged_segment_size = {kb})")).unwrap();
+        let cap = kb * 1024;
+        let ids = chain_ids("sc2_idx");
+        let n = prepare("sc2", &ids);
+        let (outcome, _, _, peak) = merge_run_row("sc2_idx", &ids, n, cap);
+        assert_eq!(outcome, "merged", "merged at its need {n}");
+        assert_eq!(manifest_of("sc2_idx").segments[0].chain.bytes, output, "the twins merge alike");
+        assert!(cap - output < 1 << 20, "the output ({output} bytes) is within 1 MiB of the cap ({cap})");
+        assert!(peak as u64 <= n && (peak as u64) < output, "heap peak {peak}: within the need {n}, under the output's {output} bytes");
+    }
+
+
     /// The counters' identity: `attempts` is the sum of the nine outcomes.
     #[pg_test]
     fn counters_invariant() {

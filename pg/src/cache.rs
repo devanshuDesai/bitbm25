@@ -245,6 +245,14 @@ pub(crate) fn current_stamp() -> String {
     }
 }
 
+/// R19's stamp rule, read-only: the cache's STAMP names this cluster history and durability. It
+/// never writes and never wipes (the next `check_stamp_file` does): the inserter's merge asks it,
+/// and a mismatch leaves the cache alone. Test builds: `bitbm25.test_stamp_mismatch` fails it at
+/// the check it names ('plan', 'draft'), the file untouched.
+pub(crate) fn stamp_matches() -> bool {
+    fs::read_to_string(Path::new(ROOT).join("STAMP")).ok().as_deref() == Some(&current_stamp())
+}
+
 /// Wipes the cache if it was made by another cluster history or under other durability, and
 /// stamps it as this one's.
 pub(crate) fn check_stamp_file() {
@@ -603,7 +611,21 @@ impl Draft {
     /// A draft for `rel` written as the publisher streams its bytes (`write`, `Teed`), made ready by
     /// `finish` (a merge's).
     pub(crate) fn stream(rel: &PgRelation) -> Draft {
-        Draft(match Temp::create(rel) {
+        Draft::writing(Temp::create(rel))
+    }
+
+    /// `stream` for the inserter's merge, which never repairs the cache's stamp (I3): a stamp that
+    /// isn't this cluster's (`stamp_matches`) leaves the draft failed and the cache untouched;
+    /// `install` then places no file, and the first query that needs it wipes, stamps and builds.
+    pub(crate) fn stream_unrepaired(rel: &PgRelation) -> Draft {
+        if !stamp_matches() {
+            return Draft(DraftState::Failed(io::Error::other("the cache's stamp is not this cluster's")));
+        }
+        Draft::writing(Temp::create_in(rel))
+    }
+
+    fn writing(created: io::Result<(Temp, File)>) -> Draft {
+        Draft(match created {
             Ok((temp, f)) => DraftState::Writing(temp, Crc(BufWriter::with_capacity(1 << 20, Reported(f)), crc32fast::Hasher::new())),
             Err(e) => DraftState::Failed(e),
         })
@@ -726,9 +748,20 @@ impl Installed<'_> {
     /// (`DirSync::sync`) once the structure lock is released.
     pub(crate) fn published(mut self) -> DirSync {
         self.armed = false;
+        self.sync_list()
+    }
+
+    /// The directories to sync once the segments are published, allocated before the swap (I2).
+    pub(crate) fn sync_list(&self) -> DirSync {
         let mut dirs: Vec<PathBuf> = if self.permanent { self.paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect() } else { Vec::new() };
         dirs.dedup();
         DirSync(dirs)
+    }
+
+    /// The segments were published: their files stay. Clears a flag and allocates nothing, for a
+    /// swap's `on_commit` (I2).
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
     }
 }
 
@@ -785,6 +818,12 @@ impl Temp {
     fn create(rel: &PgRelation) -> io::Result<(Temp, File)> {
         register_events();
         check_stamp_file();
+        Temp::create_in(rel)
+    }
+
+    /// `create` without the stamp's repair: the caller checked `stamp_matches`.
+    fn create_in(rel: &PgRelation) -> io::Result<(Temp, File)> {
+        register_events();
         let dir = index_dir(rel, read_meta(rel).incarnation);
         let base = dir.join("draft.seg");
         at("create the directory", fs::create_dir_all(&dir).map_err(|e| vanished(&base, e)))?;

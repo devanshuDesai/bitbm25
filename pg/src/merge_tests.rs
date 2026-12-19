@@ -126,9 +126,8 @@ pub(crate) mod tests {
         assert!(a.check(1 << 20).is_ok());
         assert!(a.check(INSERT_MANIFEST_BYTES).is_ok());
         assert_eq!(a.check(INSERT_MANIFEST_BYTES + 1), Err(Refused::ManifestTooLarge { manifest_bytes: INSERT_MANIFEST_BYTES + 1 }));
-        // and the budget is the one it was admitted under
-        // (the bridge's buffer, the cap, charged with it: F2)
-        let tight = Admission::new(FIXED_BYTES + (10 << 20) + (64 << 20) + am_bytes(1 << 20, 0, 4096, 64 << 20).unwrap(), 64 << 20, 10 << 20, 1 << 20, 0, Vec::new());
+        // and the budget is the one it was admitted under (no output buffer: the copy streams)
+        let tight = Admission::new(FIXED_BYTES + (10 << 20) + am_bytes(1 << 20, 0, 4096, 64 << 20).unwrap(), 64 << 20, 10 << 20, 1 << 20, 0, Vec::new());
         assert!(tight.check(4096).is_ok());
         assert!(matches!(tight.check(4097), Err(Refused::OverBudget { .. })), "a larger manifest costs more");
     }
@@ -557,9 +556,8 @@ pub(crate) mod tests {
         let (p, prepared) = plan_now(1 << 40);
         let Planned::Runs { admitted: Some((_, admission)), .. } = p else { panic!("{p:?}") };
         let rel = open_named("m_idx");
-        let desc = crate::descriptor::read_descriptor(&rel, &meta_of("m_idx"));
         let guard = merge_lock(&rel, true).unwrap();
-        let (o, _) = merge_run(&rel, &desc, prepared.unwrap(), &admission, &guard);
+        let (o, _) = crate::insert_merge::merge_run_taken(&rel, prepared.unwrap(), &admission, &guard);
         drop(guard);
         assert_eq!(o, Outcome::Merged);
         assert!(manifest_of("m_idx").segments.len() < 3);
@@ -578,9 +576,8 @@ pub(crate) mod tests {
         crate::test_helpers::exclusion_swap("m_idx", "m");
         let before: Vec<_> = manifest_of("m_idx").segments.iter().map(|s| (s.chain.chain_id, s.exclusion.map(|c| c.chain_id))).collect();
         let rel = open_named("m_idx");
-        let desc = crate::descriptor::read_descriptor(&rel, &meta_of("m_idx"));
         let guard = merge_lock(&rel, true).unwrap();
-        let (o, taken) = merge_run(&rel, &desc, prepared.unwrap(), &admission, &guard);
+        let (o, taken) = crate::insert_merge::merge_run_taken(&rel, prepared.unwrap(), &admission, &guard);
         drop(guard);
         assert_eq!(o, Outcome::Refused);
         let after: Vec<_> = manifest_of("m_idx").segments.iter().map(|s| (s.chain.chain_id, s.exclusion.map(|c| c.chain_id))).collect();
@@ -595,7 +592,7 @@ pub(crate) mod tests {
         let Planned::Runs { admitted: Some((_, wide)), .. } = p else { panic!("{p:?}") };
         // the same inputs, the budget exactly what this manifest needs
         let e_now = manifest_bytes_of("m2_idx");
-        let need = am_bytes(0, 0, e_now, wide.cap()).unwrap() + (10 << 20) + wide.cap();
+        let need = am_bytes(0, 0, e_now, wide.cap()).unwrap() + (10 << 20);
         let tight = Admission::new(need + FIXED_BYTES, wide.cap(), 10 << 20, 0, 0, wide.inputs().to_vec());
         assert!(tight.check(e_now).is_ok());
         Spi::run("INSERT INTO m2 (body) SELECT 'late ' || i FROM generate_series(1, 30) i").unwrap();
@@ -604,9 +601,8 @@ pub(crate) mod tests {
         let before: Vec<_> = manifest_of("m2_idx").segments.iter().map(|s| s.chain.chain_id).collect();
         let (gen, next) = (meta_of("m2_idx").generation, meta_of("m2_idx").next_chain_id);
         let rel = open_named("m2_idx");
-        let desc = crate::descriptor::read_descriptor(&rel, &meta_of("m2_idx"));
         let guard = merge_lock(&rel, true).unwrap();
-        let (o, taken) = merge_run(&rel, &desc, prepared.unwrap(), &tight, &guard);
+        let (o, taken) = crate::insert_merge::merge_run_taken(&rel, prepared.unwrap(), &tight, &guard);
         drop(guard);
         assert_eq!(o, Outcome::DeferredPlanning, "the manifest grew past what the admission holds");
         // the plan's refusal before the claim: no chain id, no claim, the manifest as it was
@@ -617,14 +613,14 @@ pub(crate) mod tests {
 
         // the swap's check (I37, C16): admitted at the manifest's size when the output was
         // written, the manifest grown before the structure lock. The plan's refusal there: a chain
-        // id and a claim taken, the claim left to `ReclaimInFlight` (Task 10: under
-        // RELEASED_OWNER), no manifest written, the generation unchanged
+        // id and a claim taken, the claim given back under RELEASED_OWNER (`alloc::release`), no
+        // manifest written, the generation unchanged
         segments_in("m3", 3, 50);
         let (p, prepared) = plan_of("m3_idx", 1 << 40);
         let Planned::Runs { admitted: Some((_, wide)), .. } = p else { panic!("{p:?}") };
         let e_now = manifest_bytes_of("m3_idx");
         let engine = 10 << 20;
-        let at = |e: u64| am_bytes(0, 0, e, wide.cap()).unwrap() + engine + wide.cap();
+        let at = |e: u64| am_bytes(0, 0, e, wide.cap()).unwrap() + engine;
         let tight = Admission::new(at(e_now) + FIXED_BYTES, wide.cap(), engine, 0, 0, wide.inputs().to_vec());
         assert!(tight.check(e_now).is_ok());
         fn grow(rel: &pgrx::PgRelation) {
@@ -634,10 +630,9 @@ pub(crate) mod tests {
         }
         BEFORE_SWAP.with(|h| h.set(Some(grow)));
         let rel = open_named("m3_idx");
-        let desc = crate::descriptor::read_descriptor(&rel, &meta_of("m3_idx"));
         let (gen, next) = (meta_of("m3_idx").generation, meta_of("m3_idx").next_chain_id);
         let guard = merge_lock(&rel, true).unwrap();
-        let (o, taken) = merge_run(&rel, &desc, prepared.unwrap(), &tight, &guard);
+        let (o, taken) = crate::insert_merge::merge_run_taken(&rel, prepared.unwrap(), &tight, &guard);
         drop(guard);
         assert_eq!(o, Outcome::DeferredPlanning);
         let m = meta_of("m3_idx");
@@ -647,6 +642,7 @@ pub(crate) mod tests {
         assert!(m.next_chain_id > next + 1, "the merge's chain id and the flush's: {next} then {}", m.next_chain_id);
         let mine: Vec<_> = m.in_flight.iter().filter(|c| taken.pages.pages().all(|b| c.pages.contains(b))).collect();
         assert_eq!(mine.len(), 1, "the claim stays in flight: {:?}", m.in_flight);
+        assert_eq!(mine[0].owner, crate::page::alloc::RELEASED_OWNER, "given back, for the next publishing swap to free");
         assert!(taken.pages.pages().all(|b| !manifest_of("m3_idx").free.contains(b)), "not freed by a manifest write");
     }
 
@@ -845,9 +841,8 @@ pub(crate) mod tests {
         let (p, prepared) = plan_of(index, budget);
         let Planned::Runs { admitted: Some((_, admission)), .. } = p else { return None };
         let rel = open_named(index);
-        let desc = crate::descriptor::read_descriptor(&rel, &meta_of(index));
         let guard = merge_lock(&rel, true).unwrap();
-        let (o, _) = merge_run(&rel, &desc, prepared.unwrap(), &admission, &guard);
+        let (o, _) = crate::insert_merge::merge_run_taken(&rel, prepared.unwrap(), &admission, &guard);
         drop(guard);
         Some(o)
     }
@@ -1430,11 +1425,10 @@ pub(crate) mod tests {
         (r.0.unwrap(), r.1.unwrap() as u64, r.2.unwrap() as u64)
     }
 
-    /// F2, Sonnet I2: the bridge's output buffer is charged, and the run's measured heap peak
-    /// stays within its estimate and FIXED_BYTES on the wide case (1,000 new paths over two small
-    /// segments), at an output limit just above the real output, so the bridge's term leaves
-    /// little slack; the same run admitted without the engine's term passes that bound (a
-    /// negative control: the check fails for an undercharge). Each step on a copy of the case.
+    /// F2, Sonnet I2: the run's measured heap peak stays within its estimate and FIXED_BYTES on
+    /// the wide case (1,000 new paths over two small segments), at an output limit just above the
+    /// real output; the same run admitted without the engine's term passes that bound (a negative
+    /// control: the check fails for an undercharge). Each step on a copy of the case.
     #[pg_test]
     fn wide_schema_over_budget() {
         // the real output's size, merged under the insert cap (4 × the 64 MiB flush threshold)
@@ -1442,11 +1436,11 @@ pub(crate) mod tests {
         assert_eq!(wide_run("ws0", &ids, 1 << 40, 256 << 20).0, "merged");
         let out = manifest_of("ws0_idx").segments[0].chain.bytes;
         let cap = (out + out / 16).next_multiple_of(1 << 16);
-        // the estimate at that limit, the bridge's buffer (the cap) in it
+        // the estimate at that limit
         let ids = wide_case("ws1");
         let (o, estimate, _) = wide_run("ws1", &ids, 1 << 40, cap);
         assert_eq!(o, "merged");
-        assert!(estimate > cap && cap < 64 << 20, "estimate {estimate}, cap {cap}");
+        assert!(cap < 64 << 20, "estimate {estimate}, cap {cap}");
         // a byte short refused; exactly admitted, merged within it
         let ids = wide_case("ws2");
         assert_eq!(wide_run("ws2", &ids, estimate + FIXED_BYTES - 1, cap).0, "no_run");
@@ -1454,7 +1448,7 @@ pub(crate) mod tests {
         assert_eq!((o.as_str(), admitted), ("merged", estimate));
         assert!(peak <= estimate + FIXED_BYTES, "heap peak {peak} past the estimate {estimate} + FIXED_BYTES");
         // the negative control: admitted without the engine's term, the run's peak passes the
-        // bound (at the insert cap's 256 MiB bridge it did not: Sonnet I2)
+        // bound
         let ids = wide_case("ws3");
         DROP_TERM.with(|d| d.set(Some("engine")));
         let (o, short, peak) = wide_run("ws3", &ids, 1 << 40, cap);

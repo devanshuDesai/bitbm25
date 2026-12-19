@@ -26,6 +26,8 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_skip_merge_lock",
     "bitbm25-mutation:test_unlock_before_exclusion_swap",
     "bitbm25-mutation:test_error_at",
+    "bitbm25-mutation:test_publish_polls",
+    "bitbm25-mutation:test_cancel_after_bytes",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -105,6 +107,56 @@ pub(crate) fn error_at(point: &str) {
     }
 }
 
+thread_local! {
+    /// The swap in progress is the inserter merge's publication: `swap_then`'s points
+    /// ('before-meta', 'after-meta') apply to it alone, not to a flush's swap in the same statement.
+    static MERGE_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the inserter merge's publication until dropped (an error's unwinding too).
+pub(crate) struct MergeSwap(());
+
+impl MergeSwap {
+    pub(crate) fn enter() -> MergeSwap {
+        MERGE_SWAP.set(true);
+        MergeSwap(())
+    }
+}
+
+impl Drop for MergeSwap {
+    fn drop(&mut self) {
+        MERGE_SWAP.set(false);
+    }
+}
+
+/// `error_at` for a point inside `swap_then`, only during the inserter merge's publication.
+pub(crate) fn swap_error_at(point: &str) {
+    if MERGE_SWAP.get() {
+        error_at(point);
+    }
+}
+
+/// `bitbm25.test_publish_polls`: replaces INSERT_PUBLISH_POLLS (0: the constant).
+pub(crate) static TEST_PUBLISH_POLLS: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// The publication's poll bound the setting asks for, if any.
+pub(crate) fn publish_polls() -> Option<u32> {
+    let n = TEST_PUBLISH_POLLS.get();
+    (n > 0).then(|| {
+        mark("bitbm25-mutation:test_publish_polls");
+        n as u32
+    })
+}
+
+/// `bitbm25.test_cancel_after_bytes`: the inserter merge's copy reports a stop once it has written
+/// that many bytes; -1: the stop is reported at publication's last check, -2: at the check after
+/// `Writing::finish` (RC-I16); 0: off.
+pub(crate) static TEST_CANCEL_AFTER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+pub(crate) fn cancel_after_bytes() -> i32 {
+    TEST_CANCEL_AFTER_BYTES.get()
+}
+
 /// The setting's text, None when unset or empty.
 fn text(g: &GucSetting<Option<CString>>) -> Option<String> {
     g.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty())
@@ -147,6 +199,26 @@ pub(crate) fn expansion_cancel() -> bool {
 }
 
 pub(crate) fn register_gucs() {
+    GucRegistry::define_int_guc(
+        c"bitbm25.test_publish_polls",
+        c"Test builds: the inserter merge's publication polls this many times for the structure lock.",
+        c"0: INSERT_PUBLISH_POLLS (16).",
+        &TEST_PUBLISH_POLLS,
+        0,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"bitbm25.test_cancel_after_bytes",
+        c"Test builds: the inserter merge's copy reports a stop after this many bytes.",
+        c"0: off; -1: at publication's last check; -2: at the check after the copy is finished.",
+        &TEST_CANCEL_AFTER_BYTES,
+        -2,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
     GucRegistry::define_string_guc(
         c"bitbm25.test_error_at",
         c"Test builds: an ERROR at one named point of the inserter merge's path.",

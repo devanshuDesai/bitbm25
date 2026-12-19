@@ -315,7 +315,7 @@ pub(crate) fn try_claim(rel: &PgRelation, n: u32, stop: &dyn Fn() -> bool, admit
 fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> bool, admit: &dyn Fn(u64) -> bool, points: Points, progress: &dyn Fn(Progress), take_id: TakeId) -> Result<Claimed, Unclaimed> {
     let owner = owner();
     let mut stats = ClaimStats::default();
-    let mut chain_id = None;
+    let chain_id;
     let early = |claim: Claim, why: NoClaim, stats: ClaimStats, chain_id: Option<u64>| Err(Unclaimed { claim, why, stats, chain_id });
     let none = Claim { owner, pages: Runs::default(), unused: Runs::default() };
     if !repair(rel, stop) {

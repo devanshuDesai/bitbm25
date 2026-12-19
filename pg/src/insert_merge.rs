@@ -8,7 +8,12 @@ use std::cell::Cell;
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::merge::{MergeGuard, Outcome, Planned, Reason};
+use crate::cache::{DirSync, Draft, Installed, Teed, WalFlushed};
+use crate::merge::{assemble_failure, Admission, AssembleFailure, MergeGuard, Outcome, Planned, Prepared, Reason};
+use crate::page::alloc::{try_claim, Claim, NoClaim, Points, Progress, Released, TakeId};
+use crate::page::chain::{ChainRef, ChainWriter};
+use crate::page::manifest::{Delta, SegmentEntry, StructureGuard, Swapped, Waiter};
+use crate::page::stamp::Kind;
 
 /// What `aminsert` leaves in the statement's `IndexInfo.ii_AmCache` (allocated in `ii_Context`,
 /// which lives as long as the statement's executor state, R5): whether a flush of the index
@@ -64,7 +69,7 @@ fn attempt(index: &PgRelation) {
         return;
     };
     let held = HeldInterrupts::enter();
-    let outcome = run(index, &mut attempt, &guard);
+    let outcome = run(index, &mut attempt, &held, &guard);
     attempt.end(outcome);
     drop(guard);
     drop(held);
@@ -83,7 +88,7 @@ fn merge_guard(index: &PgRelation) -> Option<MergeGuard<'_>> {
 }
 
 /// Steps 5–9: the metadata captured once, the plan, the merge.
-fn run(index: &PgRelation, attempt: &mut Attempt, guard: &MergeGuard<'_>) -> Outcome {
+fn run(index: &PgRelation, attempt: &mut Attempt, held: &HeldInterrupts, guard: &MergeGuard<'_>) -> Outcome {
     let meta = crate::page::meta::read_meta(index);
     let desc = crate::descriptor::read_descriptor(index, &meta);
     if HeldInterrupts::pending() {
@@ -103,7 +108,7 @@ fn run(index: &PgRelation, attempt: &mut Attempt, guard: &MergeGuard<'_>) -> Out
                 }
             }
             match (admitted, prepared) {
-                (Some((_, admission)), Some(p)) => crate::merge::merge_run(index, &desc, p, &admission, guard).0,
+                (Some((_, admission)), Some(p)) => merge_run(index, p, &admission, held, guard, attempt),
                 _ if limit.is_some() => Outcome::DeferredPlanning,
                 _ => Outcome::NoRun,
             }
@@ -155,7 +160,7 @@ impl Drop for HeldInterrupts {
         }
         // SAFETY: this backend's hold-off count, lowered as RESUME_INTERRUPTS does.
         unsafe {
-            assert_eq!(pg_sys::InterruptHoldoffCount, self.entry, "interrupts held off by the merge attempt are balanced");
+            assert_eq!(std::ptr::read(&raw const pg_sys::InterruptHoldoffCount), self.entry, "interrupts held off by the merge attempt are balanced");
             pg_sys::InterruptHoldoffCount -= 1;
         }
     }
@@ -195,8 +200,55 @@ pub(crate) struct Counters {
     pub(crate) plan_us: u64,
 }
 
+impl Counters {
+    const ZERO: Counters = Counters {
+        attempts: 0,
+        merges: 0,
+        no_run: 0,
+        deferred_planning: 0,
+        skipped_busy: 0,
+        output_over_cap: 0,
+        interrupted: 0,
+        publish_busy: 0,
+        refused: 0,
+        errored: 0,
+        left_over_cap: 0,
+        left_excluded: 0,
+        left_barrier: 0,
+        left_under_target: 0,
+        left_singleton: 0,
+        left_not_cached: 0,
+        left_damaged: 0,
+        left_over_budget: 0,
+        release_deferred: 0,
+        probes: 0,
+        maps: 0,
+        prepares: 0,
+        examined_bytes: 0,
+        extended_blocks: 0,
+        publish_wait_us: 0,
+        plan_us: 0,
+    };
+
+    /// The counter of outcome `o`.
+    fn outcome(&mut self, o: Outcome) -> &mut u64 {
+        match o {
+            Outcome::Merged => &mut self.merges,
+            Outcome::NoRun => &mut self.no_run,
+            Outcome::DeferredPlanning => &mut self.deferred_planning,
+            Outcome::SkippedBusy => &mut self.skipped_busy,
+            Outcome::OutputOverCap => &mut self.output_over_cap,
+            Outcome::Interrupted => &mut self.interrupted,
+            Outcome::PublishBusy => &mut self.publish_busy,
+            Outcome::Refused => &mut self.refused,
+            Outcome::Errored => &mut self.errored,
+        }
+    }
+}
+
 thread_local! {
-    static COUNTERS: Cell<Counters> = Cell::new(Counters::default());
+    // const-initialized: `commit` reads and writes it in a swap's `on_commit`, which allocates nothing
+    static COUNTERS: Cell<Counters> = const { Cell::new(Counters::ZERO) };
 }
 
 /// This backend's counters now.
@@ -204,13 +256,29 @@ pub(crate) fn counters() -> Counters {
     COUNTERS.get()
 }
 
-/// One attempt, from `arm` to its Drop, which adds its counts to the backend's once, on every
-/// exit: the outcome `end` set, or `errored` if an ERROR unwound through it.
+/// One attempt, from `arm` to its Drop. Every counter has one producer on every exit (I6):
+/// - `commit(o)` runs in the swap's `on_commit` and adds `attempts` and `o` (merged or refused);
+/// - Drop adds the rest once, from what the attempt accumulated in place: the outcome `end` set
+///   (or `errored`, if neither `end` nor `commit` ran), the runs planning left, the timings, the
+///   blocks its claim extended, and `release_deferred` if a claim is still outstanding.
+///
+/// So an ERROR after `commit` still adds the planning counts and timings, once. The recorder
+/// (`progress`) and Drop touch only cells and the thread-local counters: neither can raise.
 pub(crate) struct Attempt {
     outcome: Option<Outcome>,
+    committed: bool,
+    /// A hold recorded pages that no swap has published and no release has given back.
+    outstanding: Cell<bool>,
+    /// The chain id a claim took (I5).
+    took: Cell<Option<u64>>,
+    extended: Cell<u64>,
     left: Counters,
     plan_us: u64,
+    publish_wait_us: u64,
     scope: Scope,
+    /// What the attempt claimed, for Task 9's tests (`merge_run_taken`).
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    claimed: crate::page::alloc::Runs,
     #[cfg(feature = "measure")]
     _who: crate::measure::WhoGuard,
 }
@@ -220,7 +288,7 @@ pub(crate) struct Attempt {
 enum Scope {
     Unopened,
     #[cfg(feature = "measure")]
-    Open(crate::measure::AttemptScope),
+    Open { _scope: crate::measure::AttemptScope },
     #[cfg(not(feature = "measure"))]
     Open,
 }
@@ -229,9 +297,16 @@ impl Attempt {
     pub(crate) fn arm() -> Attempt {
         Attempt {
             outcome: None,
-            left: Counters::default(),
+            committed: false,
+            outstanding: Cell::new(false),
+            took: Cell::new(None),
+            extended: Cell::new(0),
+            left: Counters::ZERO,
             plan_us: 0,
+            publish_wait_us: 0,
             scope: Scope::Unopened,
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            claimed: crate::page::alloc::Runs::default(),
             #[cfg(feature = "measure")]
             _who: crate::measure::Who::Inserter.enter(),
         }
@@ -242,7 +317,7 @@ impl Attempt {
         assert!(matches!(self.scope, Scope::Unopened), "the attempt's scope opens once");
         #[cfg(feature = "measure")]
         {
-            self.scope = Scope::Open(crate::measure::AttemptScope::open());
+            self.scope = Scope::Open { _scope: crate::measure::AttemptScope::open() };
         }
         #[cfg(not(feature = "measure"))]
         {
@@ -266,6 +341,43 @@ impl Attempt {
         *n += 1;
     }
 
+    /// A claim's progress, as each hold completes and each extension outside a hold happens
+    /// (finding 3): the chain id a hold took, whether it recorded pages, the blocks extended.
+    /// Cells only: it can't raise.
+    fn progress(&self, p: Progress) {
+        match p {
+            Progress::Hold { chain_id, pages, extended } => {
+                if chain_id.is_some() {
+                    self.took.set(chain_id);
+                }
+                if pages > 0 {
+                    self.outstanding.set(true);
+                }
+                self.extended.set(self.extended.get() + u64::from(extended));
+            }
+            Progress::Extended(n) => self.extended.set(self.extended.get() + u64::from(n)),
+        }
+    }
+
+    /// The pages a claim returned (test builds keep them for `merge_run_taken`).
+    fn claimed(&mut self, _c: &Claim) {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        {
+            self.claimed = self.claimed.union(&_c.pages);
+        }
+    }
+
+    /// The swap published as `o` (merged, or refused with its claims published unused): counted
+    /// now, in `on_commit`, which allocates nothing and can't raise (I13).
+    fn commit(&mut self, o: Outcome) {
+        let mut c = COUNTERS.get();
+        c.attempts += 1;
+        *c.outcome(o) += 1;
+        COUNTERS.set(c);
+        self.committed = true;
+        self.outstanding.set(false);
+    }
+
     /// The attempt ended as `o`; dropping it counts.
     pub(crate) fn end(mut self, o: Outcome) {
         self.outcome = Some(o);
@@ -275,20 +387,11 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         let mut c = COUNTERS.get();
+        if !self.committed {
+            c.attempts += 1;
+            *c.outcome(self.outcome.unwrap_or(Outcome::Errored)) += 1;
+        }
         let a = &self.left;
-        c.attempts += 1;
-        let o = match self.outcome.unwrap_or(Outcome::Errored) {
-            Outcome::Merged => &mut c.merges,
-            Outcome::NoRun => &mut c.no_run,
-            Outcome::DeferredPlanning => &mut c.deferred_planning,
-            Outcome::SkippedBusy => &mut c.skipped_busy,
-            Outcome::OutputOverCap => &mut c.output_over_cap,
-            Outcome::Interrupted => &mut c.interrupted,
-            Outcome::PublishBusy => &mut c.publish_busy,
-            Outcome::Refused => &mut c.refused,
-            Outcome::Errored => &mut c.errored,
-        };
-        *o += 1;
         c.left_over_cap += a.left_over_cap;
         c.left_excluded += a.left_excluded;
         c.left_barrier += a.left_barrier;
@@ -298,6 +401,359 @@ impl Drop for Attempt {
         c.left_damaged += a.left_damaged;
         c.left_over_budget += a.left_over_budget;
         c.plan_us = c.plan_us.saturating_add(self.plan_us);
+        c.publish_wait_us = c.publish_wait_us.saturating_add(self.publish_wait_us);
+        c.extended_blocks += self.extended.get();
+        c.release_deferred += u64::from(self.outstanding.get());
         COUNTERS.set(c);
     }
+}
+// ---- the merge, through R7's states ----
+
+/// Publication's polls of the structure lock before it gives up (`publish_busy`): 16 sleeps
+/// (1, 2, 4, 8, then 10 ms each: about 135 ms), and no 17th. A flush past four times its threshold
+/// and a new jsonb path keep polling until cancelled; a merge can wait for a later statement.
+pub(crate) const INSERT_PUBLISH_POLLS: u32 = 16;
+
+fn publish_polls() -> u32 {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if let Some(n) = crate::mutations::publish_polls() {
+        return n;
+    }
+    INSERT_PUBLISH_POLLS
+}
+
+/// What the output's manifest entry needs from its assembly.
+struct OutputEntry {
+    rows: u64,
+    format_version: u32,
+}
+
+/// Claimed and copying: the chain writer over the claim's pages, the cache file's draft, and the
+/// assembled output they copy.
+pub(crate) struct Writing<'a> {
+    rel: &'a PgRelation,
+    writer: ChainWriter<'a>,
+    draft: Draft,
+    claims: Vec<Claim>,
+    assembled: bitbm25::Assembled,
+    entry: OutputEntry,
+}
+
+/// Written: the chain, its bytes' CRC, the claims, the ready draft, and the WAL of the chain id
+/// flushed, all before the structure lock.
+pub(crate) struct Finished<'a> {
+    rel: &'a PgRelation,
+    chain: ChainRef,
+    crc: u32,
+    claims: Vec<Claim>,
+    draft: Draft,
+    entry: OutputEntry,
+    wal: WalFlushed,
+}
+
+/// Leaving the merge: the claims to give back, the draft (its temporary file goes when it drops),
+/// and what the attempt ends as, decided where it stopped: a pending interrupt is `Interrupted`
+/// whichever check saw it, publication's poll bound `PublishBusy`, a full metapage or a locked
+/// admission check `DeferredPlanning`.
+pub(crate) struct Cancelling {
+    claims: Vec<Claim>,
+    _draft: Option<Draft>,
+    outcome: Outcome,
+}
+
+impl Cancelling {
+    /// Gives the claims back (`alloc::release`) in normal control flow, never in a Drop; a
+    /// release the metapage has no room for leaves them to `ReclaimInFlight` after the transaction
+    /// ends (`release_deferred`).
+    pub(crate) fn release(self, rel: &PgRelation, attempt: &Attempt) -> Outcome {
+        if crate::page::alloc::release(rel, &self.claims) == Released::Released {
+            attempt.outstanding.set(false);
+        }
+        self.outcome
+    }
+}
+
+/// How a copy's failure ends: the engine's stop (`Assembled::copy_to` asks it before each read) or
+/// the AM writer's cancel is `Interrupted`; any other error is raised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyFailure {
+    Interrupted,
+    Raise,
+}
+
+pub(crate) fn copy_failure(e: &std::io::Error) -> CopyFailure {
+    match e.kind() {
+        std::io::ErrorKind::Interrupted => CopyFailure::Interrupted,
+        _ if e.get_ref().is_some_and(|i| i.is::<Cancelled>()) => CopyFailure::Interrupted,
+        _ => CopyFailure::Raise,
+    }
+}
+
+/// The AM writer's stop (`bitbm25.test_cancel_after_bytes`).
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the merge's copy was cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// The claim of the assembled output's exact page count (`try_claim`): the stop, the admission
+/// asked with the manifest's encoded size in the first hold, the merge's points, the attempt's
+/// progress recorder, and the chain id taken in the first admitted hold. An early end is
+/// `Cancelling` with what earlier holds recorded.
+pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: bitbm25::Assembled, admission: &Admission, attempt: &mut Attempt) -> Result<Writing<'a>, Cancelling> {
+    let n = assembled.len().div_ceil(crate::page::CAPACITY as u64).max(1) as u32;
+    let admit = |bytes: u64| admission.check(bytes).is_ok();
+    let progress = |p: Progress| attempt.progress(p);
+    let r = try_claim(rel, n, &HeldInterrupts::pending, &admit, Points::Merge, &progress, TakeId::InFirstAdmittedHold);
+    let info = assembled.info().clone();
+    let entry = OutputEntry { rows: info.rows, format_version: info.format_version };
+    match r {
+        Ok(c) => {
+            attempt.claimed(&c.claim);
+            let chain_id = c.chain_id.expect("the first admitted hold takes the chain id");
+            let writer = ChainWriter::with_pages(rel, Kind::Segment, chain_id, c.claim.pages.pages().collect());
+            let w = Writing { rel, writer, draft: Draft::stream_unrepaired(rel), claims: vec![c.claim], assembled, entry };
+            crate::inject::injection_point(c"bitbm25-insert-merge-after-claim");
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            crate::mutations::error_at("after-claim");
+            Ok(w)
+        }
+        Err(u) => {
+            attempt.claimed(&u.claim);
+            let outcome = match u.why {
+                NoClaim::Stopped => Outcome::Interrupted,
+                NoClaim::Full | NoClaim::Grown { .. } => Outcome::DeferredPlanning,
+            };
+            Err(Cancelling { claims: vec![u.claim], _draft: None, outcome })
+        }
+    }
+}
+
+impl<'a> Writing<'a> {
+    /// The output copied into the chain and the draft, 1 MiB at a time, the stop asked before each.
+    pub(crate) fn copy(mut self) -> Result<Writing<'a>, Cancelling> {
+        let r = {
+            let mut out = Teed(CancelAfter::new(&mut self.writer), &mut self.draft);
+            self.assembled.copy_to(&mut out, &HeldInterrupts::pending)
+        };
+        match r {
+            Ok(()) => Ok(self),
+            Err(e) => match copy_failure(&e) {
+                CopyFailure::Interrupted => Err(self.cancel(Outcome::Interrupted)),
+                CopyFailure::Raise => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+            },
+        }
+    }
+
+    /// The chain's last page, the draft synced, and the WAL of the chain id flushed, all before the
+    /// structure lock; then the point `bitbm25-insert-merge-finished` and an explicit check.
+    pub(crate) fn finish(self) -> Result<Finished<'a>, Cancelling> {
+        let Writing { rel, writer, draft, claims, assembled, entry } = self;
+        let (chain, crc, _) = writer.finish().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        drop(assembled);
+        let draft = draft.finish(rel);
+        let wal = crate::cache::flush_wal(rel);
+        crate::inject::injection_point(c"bitbm25-insert-merge-finished");
+        let f = Finished { rel, chain, crc, claims, draft, entry, wal };
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::error_at("finish");
+        if HeldInterrupts::pending() || cancel_at(-2) {
+            return Err(f.cancel(Outcome::Interrupted));
+        }
+        Ok(f)
+    }
+
+    pub(crate) fn cancel(self, outcome: Outcome) -> Cancelling {
+        Cancelling { claims: self.claims, _draft: Some(self.draft), outcome }
+    }
+}
+
+impl Finished<'_> {
+    /// Installs the cache file and swaps (R8), under the caller's structure lock:
+    /// - the file installed (`cache::install`), its directory sync taken, then the last check for
+    ///   a cancel (pending: the file removed, no swap, `Interrupted`);
+    /// - `swap_then`, whose `on_commit` counts the attempt (`commit`): published, the file stays
+    ///   (`disarm`) and its directory is synced by the caller after the lock; refused (an input or
+    ///   its exclusion changed), the swap published the claims unused and advanced the generation,
+    ///   and the file is removed here, still under the lock;
+    /// - an ERROR before `on_commit` removes the file as it unwinds; after it, a publication's is
+    ///   disarmed and a refusal's removed.
+    pub(crate) fn publish(self, guard: &StructureGuard<'_>, attempt: &mut Attempt, delta: impl FnOnce(SegmentEntry, Vec<Claim>) -> Delta) -> Result<(Swapped, DirSync), Cancelling> {
+        let Finished { rel, chain, crc, claims, draft, entry, wal } = self;
+        let pages = crate::page::alloc::written(&claims);
+        let seg = SegmentEntry { chain, rows: entry.rows, format_version: entry.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages };
+        let mut installed = Some(crate::cache::install(guard, &wal, [(&seg, draft)]));
+        crate::inject::injection_point(c"bitbm25-insert-merge-installed");
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::error_at("installed");
+        if HeldInterrupts::pending() || cancel_at(-1) {
+            drop(installed);
+            return Err(Cancelling { claims, _draft: None, outcome: Outcome::Interrupted });
+        }
+        let dirs = installed.as_ref().map_or_else(DirSync::none, Installed::sync_list);
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        let merge_swap = crate::mutations::MergeSwap::enter();
+        let swapped = crate::page::manifest::swap_then(rel, delta(seg, claims), |s| {
+            if s.refused {
+                attempt.commit(Outcome::Refused);
+            } else {
+                attempt.commit(Outcome::Merged);
+                if let Some(i) = installed.take() {
+                    i.disarm();
+                }
+            }
+        });
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        drop(merge_swap);
+        // a refusal's file goes here, under the structure lock still
+        drop(installed);
+        if swapped.refused {
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            crate::mutations::error_at("refusal");
+            return Ok((swapped, DirSync::none()));
+        }
+        Ok((swapped, dirs))
+    }
+
+    pub(crate) fn cancel(self, outcome: Outcome) -> Cancelling {
+        Cancelling { claims: self.claims, _draft: Some(self.draft), outcome }
+    }
+}
+
+/// The AM writer's stop in test builds (`bitbm25.test_cancel_after_bytes`: past that many bytes the
+/// copy is cancelled); in other builds the writer itself.
+struct CancelAfter<'w, W: std::io::Write> {
+    inner: &'w mut W,
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    written: u64,
+}
+
+impl<'w, W: std::io::Write> CancelAfter<'w, W> {
+    fn new(inner: &'w mut W) -> Self {
+        CancelAfter {
+            inner,
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            written: 0,
+        }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for CancelAfter<'_, W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        {
+            let limit = crate::mutations::cancel_after_bytes();
+            if limit > 0 && self.written >= limit as u64 {
+                return Err(std::io::Error::other(Cancelled));
+            }
+            self.written += b.len() as u64;
+        }
+        self.inner.write(b)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Test builds: whether `bitbm25.test_cancel_after_bytes` asks for a stop at the check it names
+/// (-1: publication's last check; -2: the check after `finish`).
+fn cancel_at(_which: i32) -> bool {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if crate::mutations::cancel_after_bytes() == _which {
+        crate::mutations::mark("bitbm25-mutation:test_cancel_after_bytes");
+        return true;
+    }
+    false
+}
+
+/// The inserter's merge of the admitted run (§4.3, R7, R8): assembled under the cap, claimed,
+/// copied, finished, then published under the structure lock if publication gets it within its
+/// polls and the admission still holds at the manifest's size. Every early end gives its claims
+/// back and is the attempt's outcome. It owns `prepared`, whose scratch directory goes once the
+/// copy has finished.
+pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admission, _held: &HeldInterrupts, _guard: &MergeGuard<'_>, attempt: &mut Attempt) -> Outcome {
+    let Prepared { merge: p, scratch } = prepared;
+    let cap = admission.cap();
+    let assembled = match p.output_limit(cap).scratch_limit(crate::merge::scratch_limit(cap)).assemble() {
+        Ok(a) => a,
+        Err(e) => match assemble_failure(&e) {
+            AssembleFailure::OverCap => return Outcome::OutputOverCap,
+            AssembleFailure::Interrupted => return Outcome::Interrupted,
+            AssembleFailure::Raise => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+        },
+    };
+    crate::inject::injection_point(c"bitbm25-insert-merge-before-claim-lock");
+    let finished = begin_writing(index, assembled, admission, attempt).and_then(Writing::copy).and_then(Writing::finish);
+    drop(scratch);
+    let finished = match finished {
+        Ok(f) => f,
+        Err(c) => return c.release(index, attempt),
+    };
+    #[cfg(any(test, feature = "pg_test"))]
+    if let Some(f) = crate::merge::BEFORE_SWAP.with(|h| h.take()) {
+        f(index);
+    }
+    let (abandoned, polls, limit) = (Cell::new(None), Cell::new(0u32), publish_polls());
+    let abandon = || {
+        if HeldInterrupts::pending() {
+            abandoned.set(Some(Outcome::Interrupted));
+            return true;
+        }
+        polls.set(polls.get() + 1);
+        if polls.get() >= limit {
+            abandoned.set(Some(Outcome::PublishBusy));
+            return true;
+        }
+        false
+    };
+    let started = std::time::Instant::now();
+    let guard = crate::page::manifest::structure_lock_polling(index, Waiter::Publication, Some(&abandon));
+    attempt.publish_wait_us += micros(started);
+    let Some(guard) = guard else {
+        let why = abandoned.get().expect("abandon says why it gave up");
+        return finished.cancel(why).release(index, attempt);
+    };
+    // the swap's admission, at the manifest's size while the lock holds it (R14)
+    if admission.check(crate::page::meta::read_meta(index).manifest.bytes).is_err() {
+        drop(guard);
+        return finished.cancel(Outcome::DeferredPlanning).release(index, attempt);
+    }
+    let inputs = admission.inputs().to_vec();
+    let published = finished.publish(&guard, attempt, |output, claims| Delta::ReplaceSegments { inputs: inputs.clone(), output: Some(output), claims });
+    drop(guard);
+    match published {
+        Ok((swapped, dirs)) => {
+            dirs.sync();
+            if swapped.refused {
+                return Outcome::Refused;
+            }
+            // the inputs' mappings serve no manifest now (R19)
+            let incarnation = crate::page::meta::read_meta(index).incarnation;
+            for i in &inputs {
+                crate::view::drop_slot(index, incarnation, i.chain_id);
+            }
+            Outcome::Merged
+        }
+        Err(c) => c.release(index, attempt),
+    }
+}
+
+/// Test builds: Task 9's callers keep `(Outcome, Taken)`. Arms an attempt (no scope of its own:
+/// the caller's stays the only one, I1) and holds interrupts off, as `aminsertcleanup` does, then
+/// `merge_run`; `Taken` is what the attempt's claim took.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn merge_run_taken(index: &PgRelation, prepared: Prepared, admission: &Admission, guard: &MergeGuard<'_>) -> (Outcome, crate::merge::Taken) {
+    let mut attempt = Attempt::arm();
+    let held = HeldInterrupts::enter();
+    let o = merge_run(index, prepared, admission, &held, guard, &mut attempt);
+    let taken = crate::merge::Taken { chain_ids: u64::from(attempt.took.get().is_some()), pages: attempt.claimed.clone() };
+    attempt.end(o);
+    drop(held);
+    (o, taken)
 }
