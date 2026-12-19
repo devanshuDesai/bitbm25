@@ -591,37 +591,44 @@ writes this switchover from the catalog. No other change has generated SQL.
 
 The generated SQL names the new index `<name>_positions_<oid>` and the old one, once retired,
 `<name>_retired_<oid>`, where `<name>` is the index's name cut to 40 bytes and `<oid>` is its OID.
-It runs three statements:
+It runs four statements:
 
-1. `CREATE INDEX CONCURRENTLY` of the new index, retired.
-2. A `DO` block that finds the old index by its OID. It checks that the new index is valid,
-   retired and stores positions on the field, and that the rest of its definition matches the old
-   index as it is when the block runs: the table, access method, key columns and expressions,
-   predicate, operator classes, collations, column orderings, column and index options other than
-   `positions` and `retired`, and tablespace. A refusal names every check that failed. Otherwise
-   the block switches the two `retired` settings and renames the old index to
-   `<name>_retired_<oid>`. If the old index is gone, a check fails or the name is taken, the block
-   changes nothing.
-3. `DROP INDEX CONCURRENTLY IF EXISTS` of the index named `<name>_retired_<oid>`, found by name
+1. A `DO` block that checks that it runs in the database and the cluster (by system identifier)
+   where the HINT was made, and that the old index, found by its OID, is valid and not retired.
+   It builds nothing. A physical copy of the cluster has the same system identifier, so run the
+   SQL on the server that raised the HINT, not on a copy.
+2. `CREATE INDEX CONCURRENTLY` of the new index, retired.
+3. A `DO` block that checks the old index again. It checks that the new index is valid, retired
+   and stores positions on the field, and that the rest of its definition matches the old index as
+   it is when the block runs: the table, access method, key columns and expressions, predicate,
+   operator classes, collations, column orderings, column and index options other than
+   `positions` and `retired`, and tablespace. A refusal names every check that failed and says to
+   run the query again for a fresh HINT. Otherwise the block switches the two `retired` settings
+   and renames the old index to `<name>_retired_<oid>`. If a check fails or the name is taken, the
+   block changes nothing.
+4. `DROP INDEX CONCURRENTLY IF EXISTS` of the index named `<name>_retired_<oid>`, found by name
    alone.
 
-If the block refuses the new index because the old index changed after the error, drop the new
-index, then run the failing query again for a new HINT. A change to the old index that commits
-between the block's check and its swap is not compared. Until the `DROP` finishes, keep other
-sessions from changing either index and from taking either generated name.
+If a block refuses, drop the new index if the refusal comes after the `CREATE`, then run the
+failing query again for a fresh HINT. A change to the old index that commits between the second
+block's checks and its swap is not compared. Until the `DROP` finishes, keep other sessions from
+changing either index, their table's definition and the generated names.
 
 Save the SQL to a file and run it with `psql -X -v ON_ERROR_STOP=1 -f <file>`, outside a
-transaction block. A failed `CREATE` or `DO` block then stops the script with the old index still
-serving. Once the `DO` block commits, the new index serves queries, even if the `DROP` then fails.
-Don't paste the SQL into `psql` without `ON_ERROR_STOP`. If the `DO` block fails because another
-index already has the retired name, the `DROP` then removes that index.
+transaction block. A failed `DO` block or `CREATE` then stops the script before the swap. Once the
+second `DO` block commits, the new index serves queries, even if the `DROP` then fails. Don't paste
+the SQL into `psql` without `ON_ERROR_STOP`. If the second `DO` block fails because another index
+already has the retired name, the `DROP` then removes that index.
 
 After an error or a lost connection, read the catalog before you drop anything or run the SQL
-again. A failed `CREATE` can leave an invalid index under the new name. Postgres's
+again. Check both indexes' definitions, validity and `retired` settings, because the old index can
+already be retired or gone, and another replacement may have taken over. A failed `CREATE` can
+leave an invalid index under the new name. Postgres's
 [`CREATE INDEX`](https://www.postgresql.org/docs/18/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY)
-documentation says how to recover from that. If the index with OID `<oid>` is named
-`<name>_retired_<oid>` and is retired, the `DO` block committed, and only the `DROP` is left to
-run.
+documentation says how to recover from that. The swap committed, and only the `DROP` is left, when
+the index with OID `<oid>` is named `<name>_retired_<oid>` and is retired, and the index named
+`<name>_positions_<oid>` is valid and not retired. Drop the retired index only after you have
+confirmed that.
 
 Two indexes that are not retired and can answer the same `==>` make it fail with
 `index-settings-conflict` when the searched field's analyzer, search analyzer, `k1` or `b` differ.
