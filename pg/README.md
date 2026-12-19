@@ -275,8 +275,8 @@ is one range, so no segment spans two ranges. With several key columns a group f
 column's bounds and can cover neighbouring ranges. A filter on the key settles whole segments
 (EXPLAIN ANALYZE's `Segments Pruned`), and the planner counts only the segments such a filter (a
 constant at planning) can match, and their share of the postings, for a user who may see the key's
-statistics. It never changes which rows match, and over the same indexed row versions it never
-changes a score. Its merge groups decide which merges VACUUM runs, so after updates or deletes it
+statistics. `partition_by` never changes which rows match, and over the same indexed row versions
+it never changes a score. Its merge groups decide which merges VACUUM runs, so after updates or deletes it
 can change scores, as the merge options can.
 
 `CREATE INDEX` and `REINDEX` use the parallel workers Postgres plans for them
@@ -562,8 +562,9 @@ as `Segments Pruned`. Opening the index still maps every segment's cache file, a
 one. The planner estimates the scan from the segments such a filter can match, when the filter is a
 constant at planning and the user may see the key's statistics. Rows equal the same index without
 `partition_by`, and so do scores over the same indexed row versions: statistics are the whole
-index's. After updates or deletes, scores can differ, since the merge groups change when VACUUM
-drops old row versions from the statistics. A filter on a column outside the key rarely settles a segment
+index's. After updates or deletes, scores can differ. VACUUM merges only segments of one merge
+group, so it can drop old row versions from the statistics at other times than without the option.
+A filter on a column outside the key rarely settles a segment
 (each segment holds that column's whole spread): the scan scores and filters every match, as over an
 index without the option (a 10% range filter cost 1.87x the search alone, measured before this
 round). Choose the key the selective filters use; a key with a few very common values leaves ranges
