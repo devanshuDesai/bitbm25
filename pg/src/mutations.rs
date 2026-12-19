@@ -52,6 +52,8 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_fragment_free",
     "bitbm25-mutation:test_fill_in_flight",
     "bitbm25-mutation:test_reclaim_in_flight",
+    "bitbm25-mutation:test_write_claimed",
+    "bitbm25-mutation:test_pad_manifest",
     // R30's diagnostic build (`diag_skip_input_crc`): R31's input check compiled out
     "bitbm25-mutation:diag_skip_input_crc",
 ];

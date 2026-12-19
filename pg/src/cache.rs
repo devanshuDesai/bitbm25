@@ -92,7 +92,13 @@ static EVENT_IDS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 /// tried at the next start).
 fn register_events() {
     static TRIED: AtomicBool = AtomicBool::new(false);
-    if TRIED.load(Relaxed) || !crate::diag::can_catch() {
+    if TRIED.load(Relaxed) {
+        return;
+    }
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    // SAFETY: a plain read of this backend's hold-off count.
+    REGISTRATION_HOLDOFF.store(unsafe { std::ptr::read(&raw const pg_sys::InterruptHoldoffCount) } as i32, Relaxed);
+    if !crate::diag::can_catch() {
         return;
     }
     TRIED.store(true, Relaxed);
@@ -112,6 +118,22 @@ fn register_events() {
         }
         Err(e) => pgrx::log!("bitbm25: the extension's wait events are reported as Extension: {e}"),
     }
+}
+
+/// Test builds: this backend's hold-off count at the latest registration attempt that wasn't
+/// already done (-1: none yet), which `test_held_interrupts_registration` reads (RC-M1).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+static REGISTRATION_HOLDOFF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn registration_holdoff() -> i32 {
+    REGISTRATION_HOLDOFF.load(Relaxed)
+}
+
+/// Test builds: whether the extension's wait events are registered in this backend.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn events_registered() -> bool {
+    EVENT_IDS.iter().all(|id| id.load(Relaxed) != 0)
 }
 
 /// `e`'s wait event info: its id, or the generic `Extension` event while it isn't registered.

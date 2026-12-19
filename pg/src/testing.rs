@@ -522,6 +522,88 @@ mod bitbm25 {
         pages_text(&c.claim.pages)
     }
 
+    /// M4: `len` deterministic bytes through `try_claim` (the generic points, no chain id taken:
+    /// the writer's own, as every claim but the inserter merge's), `ChainWriter::with_pages` and a
+    /// read-back, then released (its pages stay in flight under `RELEASED_OWNER` until a swap).
+    /// Returns the claim's number in `test_claim_holds()`'s rows (kind `write_claimed`), its holds,
+    /// its pages, the blocks it extended (outside holds and in them, I30), and whether the read-back
+    /// matched. A cancel raises where the claim parks, as any other writer's does: its pages stay
+    /// in flight under this transaction for `ReclaimInFlight`.
+    #[pg_extern]
+    fn test_write_claimed(index: pg_sys::Oid, len: i64) -> TableIterator<'static, (name!(claim, i64), name!(holds, i32), name!(total, i64), name!(extended, i64), name!(readback_ok, bool))> {
+        use std::io::Write;
+
+        use crate::page::alloc::{try_claim, Points, TakeId};
+        use crate::page::chain::{read_chain, ChainWriter};
+        use crate::page::stamp::Kind;
+        crate::mutations::require_superuser("test_write_claimed");
+        crate::mutations::mark("bitbm25-mutation:test_write_claimed");
+        let rel = open(index);
+        let len = u64::try_from(len).ok().filter(|&n| n > 0).unwrap_or_else(|| pgrx::error!("test_write_claimed: {len} bytes (1 or more)"));
+        let n = crate::insert_merge::claim_pages(len);
+        let byte = |i: u64| (i.wrapping_mul(0x9E37_79B9).rotate_left(7) >> 3) as u8;
+        let id = crate::page::meta::new_chain_id(&rel);
+        let interrupts = || {
+            pgrx::check_for_interrupts();
+            false
+        };
+        let c = crate::page::alloc::trace::kind("write_claimed", || try_claim(&rel, n, &interrupts, &|_| true, Points::Generic, &|_| {}, TakeId::No)).unwrap_or_else(|u| pgrx::error!("test_write_claimed: the claim ended early ({:?}, {} pages claimed)", u.why, u.claim.pages.len()));
+        let number = crate::page::alloc::trace::claims() as i64;
+        let mut w = ChainWriter::with_pages(&rel, Kind::Segment, id, c.claim.pages.pages().collect());
+        let mut at = 0u64;
+        let mut chunk = Vec::with_capacity(1 << 16);
+        while at < len {
+            chunk.clear();
+            chunk.extend((at..len.min(at + (1 << 16))).map(byte));
+            w.write_all(&chunk).expect("writing pages");
+            at += chunk.len() as u64;
+        }
+        let (chain, _crc, _) = w.finish().expect("writing pages");
+        let back = read_chain(&rel, &chain, Kind::Segment, crate::page::meta::read_meta(&rel).blocks);
+        let ok = back.is_ok_and(|b| b.as_ref().len() as u64 == len && b.as_ref().iter().enumerate().all(|(i, &x)| x == byte(i as u64)));
+        crate::page::alloc::release(&rel, std::slice::from_ref(&c.claim));
+        TableIterator::once((number, c.stats.holds as i32, i64::from(n), i64::from(c.stats.extended()), ok))
+    }
+
+    /// RC-M1 (t/049 (j)): `HeldInterrupts::enter`, as the inserter's merge calls it, and what it
+    /// found: whether the extension's wait events were registered by the time interrupts were held
+    /// off, and the hold-off count at the registration's first attempt (0 where it is made before
+    /// the hold, as it must be: registration is skipped under hold-off). Meant as a new
+    /// connection's first statement, before any draft or flush registers them.
+    #[pg_extern]
+    fn test_held_interrupts_registration() -> TableIterator<'static, (name!(registered_before_hold, bool), name!(holdoff_at_registration, i32))> {
+        let held = crate::insert_merge::HeldInterrupts::enter();
+        let registered = crate::cache::events_registered();
+        drop(held);
+        TableIterator::once((registered, crate::cache::registration_holdoff()))
+    }
+
+    /// `entries` new blocks claimed under this transaction and published as retired chains of one
+    /// page each, in one swap (a REPEATABLE READ snapshot opened before holds them): the manifest
+    /// grows by about 33 bytes an entry, and the pages are neither free nor unaccounted. How the
+    /// manifest gets past 64 pages (t/051 (s)) without the quadratic blocks of
+    /// `test_fragment_free`. Returns the manifest's pages afterwards.
+    #[pg_extern]
+    fn test_pad_manifest(index: pg_sys::Oid, entries: i32) -> i32 {
+        use crate::page::alloc::{extend, owner, record, Claim, Runs};
+        use crate::page::manifest::{structure_lock, swap, Delta};
+        crate::mutations::require_superuser("test_pad_manifest");
+        crate::mutations::mark("bitbm25-mutation:test_pad_manifest");
+        let rel = open(index);
+        let n = u32::try_from(entries).ok().filter(|n| (1..=40_000).contains(n)).unwrap_or_else(|| pgrx::error!("test_pad_manifest: {entries} entries (1 to 40000)"));
+        let me = owner();
+        let lock = structure_lock(&rel, true).expect("waited for");
+        let pages = crate::page::meta::update_meta(&rel, |m| {
+            let pages = extend(&rel, m, n, n).0;
+            record(m, &Claim { owner: me, pages: Runs::from_pages(pages.iter().copied()), unused: Runs::default() });
+            pages
+        });
+        crate::page::manifest::PAD_RETIRED.set(pages.clone());
+        swap(&rel, Delta::AddSegments { segs: Vec::new(), flushed: None, claims: vec![Claim { owner: me, pages: Runs::from_pages(pages.iter().copied()), unused: Runs::default() }] });
+        drop(lock);
+        crate::page::meta::read_meta(&rel).manifest.pages as i32
+    }
+
     /// Leaves the free list as exactly `runs` one-page runs (C17): the pages free now (past the
     /// claims in flight) are claimed by this transaction first, then `2 × runs` new blocks are
     /// extended, every other one is freed as a dead writer's claim by a `ReclaimInFlight` swap, and

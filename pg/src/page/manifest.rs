@@ -338,6 +338,13 @@ pub(crate) fn chain_pages(rel: &PgRelation, c: &ChainRef, kind: Kind, bound: u32
     out
 }
 
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+thread_local! {
+    /// Pages the next swap retires, one entry each (`test_pad_manifest`: a manifest of many pages
+    /// without a block of its own for each, which t/051 (s) needs to claim more than 64).
+    pub(crate) static PAD_RETIRED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Retires these pages: theirs to read until no snapshot that could is open.
 fn retire_pages(m: &mut Manifest, pages: Runs, cache: Option<(u64, u32)>) {
     // SAFETY: a plain read of the transaction counter.
@@ -486,6 +493,11 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     // A published claim's written pages are in use now; its unwritten ones are free.
     for c in &published {
         m.free = m.free.minus(&c.written()).union(&c.unused);
+    }
+    // test builds: pages `test_pad_manifest` set aside, each retired on its own
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    for p in PAD_RETIRED.take() {
+        retire_pages(&mut m, Runs::from_pages([p]), None);
     }
     // The old manifest goes the way of every replaced chain.
     if meta.manifest.pages > 0 {

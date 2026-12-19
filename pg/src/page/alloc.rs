@@ -692,6 +692,11 @@ pub(crate) mod trace {
         Claim { claim, kind: KIND.get().unwrap_or(default) }
     }
 
+    /// The claims begun in this backend so far: the number of the last one.
+    pub(crate) fn claims() -> u64 {
+        CLAIMS.get()
+    }
+
     /// `f`, its claims of kind `kind`.
     pub(crate) fn kind<T>(kind: &'static str, f: impl FnOnce() -> T) -> T {
         let before = KIND.replace(Some(kind));
