@@ -338,7 +338,7 @@ pub(crate) fn error_in_cleanup(index: &pgrx::PgRelation) {
 /// the 1,024-row trace would overflow before any test read it (finding 9).
 pub(crate) static TEST_CLAIM_TRACE: GucSetting<bool> = GucSetting::<bool>::new(false);
 
-/// `bitbm25.test_stop_after`: '<probe|checksum|prepare>:<n>': the inserter merge's pending check
+/// `bitbm25.test_stop_after`: '<probe|checksum|prepare|page|prune>:<n>': the inserter merge's pending check
 /// (`HeldInterrupts::pending`) says stop once the attempt's n-th operation of that kind has
 /// completed, so an interrupted attempt carries known counts (I6); '': off.
 pub(crate) static TEST_STOP_AFTER: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
@@ -351,13 +351,15 @@ pub(crate) enum Op {
     Prepare,
     /// A chain page walked (any chain: the attempt's first is its manifest's).
     Page,
+    /// An entry pruning visited (a slot, a planner key, a miss or a refusal).
+    Prune,
 }
 
 thread_local! {
-    static OPS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
-    /// The inserter merge's check in progress (R7's names: descriptor, walk, decode, pruned, tick,
-    /// probe, checksum, prepare, assemble, claim-before-hold, claim-extend, copy, finished,
-    /// publish-poll, publish-last), and the first that saw a stop.
+    static OPS: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+    /// The inserter merge's check in progress (R7's names: descriptor, walk, decode, pruning,
+    /// pruned, tick, probe, checksum, prepare, assemble, claim-before-hold, claim-extend, copy,
+    /// finished, publish-poll, publish-last), and the first that saw a stop.
     static AT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     static STOPPED_AT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     /// The last state the inserter merge entered (planning, assembled, claimed, copied, finished,
@@ -367,7 +369,7 @@ thread_local! {
 
 /// The attempt counts its operations afresh.
 pub(crate) fn reset_ops() {
-    OPS.set([0; 4]);
+    OPS.set([0; 5]);
     AT.set("");
     STOPPED_AT.set("");
     REACHED.set("");
@@ -421,6 +423,7 @@ pub(crate) fn stop_after_reached() -> bool {
         "checksum" => Op::Checksum,
         "prepare" => Op::Prepare,
         "page" => Op::Page,
+        "prune" => Op::Prune,
         _ => return false,
     };
     let reached = n.parse::<u64>().is_ok_and(|n| OPS.get()[op as usize] >= n);
@@ -536,8 +539,8 @@ pub(crate) fn register_gucs() {
     );
     GucRegistry::define_string_guc(
         c"bitbm25.test_stop_after",
-        c"Test builds: the inserter merge stops once its n-th probe, checksum or prepare has completed.",
-        c"'<probe|checksum|prepare>:<n>'; empty: off.",
+        c"Test builds: the inserter merge stops once its n-th probe, checksum, prepare, page walked or entry pruned has completed.",
+        c"'<probe|checksum|prepare|page|prune>:<n>'; empty: off.",
         &TEST_STOP_AFTER,
         GucContext::Suset,
         GucFlags::default(),

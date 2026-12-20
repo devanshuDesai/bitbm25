@@ -319,6 +319,42 @@ pub(crate) mod tests {
         assert!(1 < walked && walked <= 1 + 2 && u64::from(pages) > walked, "walked {walked} of the manifest's {pages} pages at a stride of 2");
     }
 
+    /// Finding 2's pruning half (replacing ruling 655): pruning asks the stop every 1,024 entries
+    /// it visits. With 4,096 misses of chains no manifest holds and the stop raised once the first
+    /// entry is pruned, the attempt is interrupted inside the pass after one stride, having removed
+    /// no miss past it (RED with the stride's ask removed: the pass visits every entry and the stop
+    /// lands at `pruned`); the next attempt removes the rest.
+    #[pg_test]
+    fn pruning_stops_at_stride() {
+        table("ps", "max_mutable_segment_size = 67108864");
+        for s in 0..2 {
+            insert("ps", s * 10, 10, 64);
+            crate::test_helpers::flush_all("ps_idx");
+        }
+        let rel = crate::testing::open_named("ps_idx");
+        let inc = crate::testing::meta_of("ps_idx").incarnation;
+        let gone: Vec<u64> = (1u64 << 40..).take(4096).collect();
+        crate::merge::REJECTIONS.with(|r| {
+            let mut r = r.borrow_mut();
+            for &id in &gone {
+                r.miss(rel.oid(), inc, id);
+            }
+        });
+        let left = || crate::merge::REJECTIONS.with(|r| gone.iter().filter(|&&id| r.borrow().missed(rel.oid(), inc, id)).count());
+        let before = merges();
+        Spi::run("SET bitbm25.test_stop_after = 'prune:1'").unwrap();
+        crate::insert_merge::attempt(&rel);
+        let (pruned, at) = (crate::mutations::ops_done(crate::mutations::Op::Prune), crate::mutations::stopped_at());
+        Spi::run("RESET bitbm25.test_stop_after").unwrap();
+        let after = merges();
+        assert_eq!((after.attempts - before.attempts, after.interrupted - before.interrupted), (1, 1), "{after:?}");
+        assert_eq!((pruned, at), (1024, "pruning"), "one stride pruned, then the stop inside the pass");
+        let kept = left();
+        assert!(kept >= 4096 - 1024, "{kept} of the 4,096 dead misses kept: none removed past the stride");
+        crate::insert_merge::attempt(&rel);
+        assert_eq!(left(), 0, "the next attempt removes the rest");
+    }
+
     /// RC-I3, I3: no part of the inserter's merge repairs or wipes the cache. A mismatched stamp,
     /// injected with the file untouched: at planning, the attempt defers with nothing probed or
     /// mapped, while the statement's own flush made its file as usual; at the draft, the merge

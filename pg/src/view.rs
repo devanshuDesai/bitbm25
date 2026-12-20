@@ -533,12 +533,35 @@ pub(crate) fn put_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry,
     put_slot(k, seg, true, file, cache::segment_path(rel, incarnation, e))
 }
 
-/// Drops the slots the inserter's planning put for index `oid` (G4: the backend no longer keeps
-/// its rejections, so its planner mappings go with them; a query maps again what it reads).
-pub(crate) fn drop_planner_slots(oid: pg_sys::Oid) {
-    if let Some(keys) = PLANNER.with(|p| p.borrow_mut().remove(&oid)) {
-        SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !keys.contains(k)));
-    }
+/// A pruning pass's stop (finding 2), asked as the pass visits each entry: once it says stop, the
+/// pass keeps every entry it visits after. Each removal stands alone, so a pass stopped halfway
+/// leaves the tables consistent, and the next pass removes the rest.
+pub(crate) trait Halt {
+    fn halted(&mut self) -> bool;
+}
+
+/// Drops the slots the inserter's planning put for every index but those `remembered` names (G4:
+/// the backend no longer keeps their rejections, so their planner mappings go with them; a query
+/// maps again what it reads). What a stopped pass leaves stays under its index for the next.
+pub(crate) fn drop_planner_slots(remembered: &[pg_sys::Oid], halt: &mut impl Halt) {
+    PLANNER.with(|p| {
+        SEGMENTS.with(|c| {
+            let mut c = c.borrow_mut();
+            p.borrow_mut().retain(|oid, keys| {
+                if remembered.contains(oid) {
+                    return true;
+                }
+                keys.retain(|k| {
+                    if halt.halted() {
+                        return true;
+                    }
+                    c.remove(k);
+                    false
+                });
+                !keys.is_empty()
+            });
+        });
+    });
 }
 
 /// C18: drops `rel`'s SEGMENTS and EXCLUSIONS slots (at `incarnation`) whose chains `live` no
@@ -561,6 +584,35 @@ pub(crate) fn prune_slots_at(rel: &PgRelation, incarnation: u64, live: &[Segment
                         c.remove(k);
                         false
                     }
+                });
+            });
+        }
+    });
+}
+
+/// `prune_slots_at`'s pruning for the inserter's planning, `halt` asked at each entry (finding 2).
+/// A query prunes through `prune_slots_at`, which keeps no stop, so the query path is unchanged;
+/// the two prune by the same rules.
+pub(crate) fn prune_slots_with(rel: &PgRelation, incarnation: u64, live: &[SegmentEntry], halt: &mut impl Halt) {
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*rel.as_ptr()).rd_locator };
+    let live: std::collections::HashSet<u64> = live.iter().flat_map(|e| [Some(e.chain.chain_id), e.exclusion.map(|c| c.chain_id)]).flatten().collect();
+    let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
+    SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| halt.halted() || !mine(k) || (k.3 == incarnation && live.contains(&k.4))));
+    EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| halt.halted() || !mine(k) || (k.3 == incarnation && live.contains(&k.4))));
+    PLANNER.with(|p| {
+        if let Some(keys) = p.borrow_mut().get_mut(&rel.oid()) {
+            SEGMENTS.with(|c| {
+                let mut c = c.borrow_mut();
+                keys.retain(|k| {
+                    halt.halted()
+                        || match mine(k) {
+                            true => c.contains_key(k),
+                            false => {
+                                c.remove(k);
+                                false
+                            }
+                        }
                 });
             });
         }

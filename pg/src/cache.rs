@@ -499,12 +499,13 @@ pub(crate) fn map_raw(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> O
 }
 
 /// C18: drops this index's SEGMENTS and EXCLUSIONS slots whose chains `live` (the manifest now)
-/// no longer holds, and the backend's rejections no entry of `live` fixes (`Rejections::keep`).
-/// Planner slots past the 8 indexes planned most recently go as `Rejections::planned` adds one.
-pub(crate) fn prune_slots(rel: &PgRelation, live: &[SegmentEntry]) {
+/// no longer holds, and the backend's rejections no entry of `live` fixes (`Rejections::keep`),
+/// `halt` asked at each entry (finding 2). Planner slots past the 8 indexes planned most recently
+/// go first (`view::drop_planner_slots`).
+pub(crate) fn prune_slots(rel: &PgRelation, live: &[SegmentEntry], halt: &mut impl crate::view::Halt) {
     let incarnation = read_meta(rel).incarnation;
-    crate::view::prune_slots_at(rel, incarnation, live);
-    crate::merge::REJECTIONS.with(|r| r.borrow_mut().keep(rel.oid(), incarnation, live));
+    crate::view::prune_slots_with(rel, incarnation, live, halt);
+    crate::merge::REJECTIONS.with(|r| r.borrow_mut().keep(rel.oid(), incarnation, live, halt));
 }
 
 /// Removes entry `e`'s cache file, found damaged, and logs `cache-file-mismatch` naming it.

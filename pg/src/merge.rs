@@ -584,17 +584,16 @@ const REMEMBERED_INDEXES: usize = 8;
 
 impl Rejections {
     /// `index` planned now: the most recent; past the 8 most recent, the oldest one's rejections
-    /// go, and it is returned (its planner mappings go too: `view::drop_planner_slots`, G4).
-    pub(crate) fn planned(&mut self, index: pg_sys::Oid) -> Option<pg_sys::Oid> {
+    /// go (its planner mappings go too: `view::drop_planner_slots`, G4). The indexes remembered.
+    pub(crate) fn planned(&mut self, index: pg_sys::Oid) -> &[pg_sys::Oid] {
         self.recent.retain(|&o| o != index);
         self.recent.push(index);
         if self.recent.len() > REMEMBERED_INDEXES {
             let gone = self.recent.remove(0);
             self.misses.retain(|k, _| k.0 != gone);
             self.over.retain(|k, _| k.index != gone);
-            return Some(gone);
         }
-        None
+        &self.recent
     }
 
     pub(crate) fn miss(&mut self, index: pg_sys::Oid, incarnation: u64, chain_id: u64) {
@@ -613,15 +612,18 @@ impl Rejections {
     /// What `live` (the manifest at `incarnation`) no longer fixes goes (F5): a miss whose entry
     /// left it, a refused run any of whose inputs (chain id and exclusion) left it, and every
     /// rejection of the index's other incarnations. So `over` holds at most the runs the current
-    /// entries can form, however many flushes went by.
-    pub(crate) fn keep(&mut self, index: pg_sys::Oid, incarnation: u64, live: &[SegmentEntry]) {
+    /// entries can form, however many flushes went by. `halt` is asked at each miss and refusal.
+    pub(crate) fn keep(&mut self, index: pg_sys::Oid, incarnation: u64, live: &[SegmentEntry], halt: &mut impl crate::view::Halt) {
         let current: HashSet<(u64, u64)> = live.iter().map(|e| (e.chain.chain_id, e.exclusion.map_or(0, |c| c.chain_id))).collect();
         let chains: HashSet<u64> = current.iter().map(|c| c.0).collect();
         self.misses.retain(|k, m| {
-            m.retain(|id| k.0 != index || chains.contains(id));
-            k.0 != index || k.1 == incarnation
+            if k.0 != index {
+                return true;
+            }
+            m.retain(|id| halt.halted() || chains.contains(id));
+            k.1 == incarnation || halt.halted()
         });
-        self.over.retain(|k, _| k.index != index || (k.incarnation == incarnation && k.inputs.iter().all(|i| current.contains(i))));
+        self.over.retain(|k, _| halt.halted() || k.index != index || (k.incarnation == incarnation && k.inputs.iter().all(|i| current.contains(i))));
     }
 
     /// Keeps of `index`'s refused runs only those among the candidates now, at `incarnation` in
@@ -1047,6 +1049,34 @@ impl<'a> Examiner<'a> {
     }
 }
 
+/// Entries a pruning pass visits between two asks of the stop (finding 2): an ask is a few
+/// volatile reads, beside a thousand HashMap visits, each of which may unmap a file.
+const PRUNE_STRIDE: u64 = 1024;
+
+/// The inserter's pruning stop: `stop` asked once every PRUNE_STRIDE entries visited, and kept
+/// once it says stop (the pass then removes nothing more).
+struct PruneStop {
+    stop: fn() -> bool,
+    visited: u64,
+    stopped: bool,
+}
+
+impl crate::view::Halt for PruneStop {
+    fn halted(&mut self) -> bool {
+        if !self.stopped && self.visited > 0 && self.visited.is_multiple_of(PRUNE_STRIDE) {
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            crate::mutations::at("pruning");
+            self.stopped = (self.stop)();
+        }
+        if !self.stopped {
+            self.visited += 1;
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            crate::mutations::op_done(crate::mutations::Op::Prune);
+        }
+        self.stopped
+    }
+}
+
 /// Plans an inserter's merge of `index` at `meta` under `budget`, `stop` polled throughout (Task
 /// 10 passes its held region's pending check):
 /// 1. planning's own cost at the encoded manifest's size is admitted before it is decoded (A1,
@@ -1104,22 +1134,24 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
     // mappings with them (G4)
     #[cfg(feature = "measure")]
     let before = crate::measure::live_heap();
-    if let Some(gone) = REJECTIONS.with(|r| r.borrow_mut().planned(oid)) {
-        crate::view::drop_planner_slots(gone);
-    }
+    let mut prune = PruneStop { stop, visited: 0, stopped: false };
+    let remembered = REJECTIONS.with(|r| r.borrow_mut().planned(oid).to_vec());
+    crate::view::drop_planner_slots(&remembered, &mut prune);
     // C18: what the manifest no longer holds goes from the slots and the rejections
-    crate::cache::prune_slots(index, entries);
+    if !prune.stopped {
+        crate::cache::prune_slots(index, entries, &mut prune);
+    }
     // RC-I11: what pruning freed of what was live before the attempt (measure builds read the heap
     // before and after both; others pass 0): the attempt's scope lowers its base by it
     #[cfg(feature = "measure")]
     pruned(before.saturating_sub(crate::measure::live_heap()));
     #[cfg(not(feature = "measure"))]
     pruned(0);
-    // pruning visits every slot this backend holds, of any index, so it takes no stop inside (a
-    // retain stopped halfway would leave the tables half pruned): the stop right after (I2)
+    // pruning visits every slot this backend holds, of any index: the stop every PRUNE_STRIDE
+    // entries inside, and once right after (I2)
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::at("pruned");
-    if stop() {
+    if prune.stopped || stop() {
         return (Planned::Interrupted, None);
     }
     let collections = am_site!(A2);
