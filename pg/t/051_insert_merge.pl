@@ -1082,13 +1082,20 @@ if (want('l'))
 # (no lock of the claim's is held between extension calls), their claims taking the blocks the
 # merge extended. Each session's own claim rows, read in that session after its statement, show one
 # free scan per claim and every hold extending 64 blocks at most: the merge's too, whatever its
-# holds (a repeated round extends up to 64 in each, so its sum may pass 64; I42).
+# holds (a repeated round extends up to 64 in each, so its sum may pass 64; I42). The interference
+# itself: the merge parks past its first extension call, so the file runs past the metapage's
+# blocks; the eight statements take those blocks first, so the metapage's blocks grow by more than
+# the file does meanwhile (index_info's `blocks`); and once the merge completes no block is
+# unaccounted but the ten test_fragment_free leaves between its free pages.
 if (want('m'))
 {
 	my $t = fixture(name => 'tm', limit => 262144, segments => 1, merge => 0);    # the flush and S1: two inputs, as (j)'s
 	my $idx = 'tm_idx';
 	$q->("SELECT bitbm25.test_fragment_free('$idx'::regclass, 10)");
 	is(scalar(free_pages($t)), 10, '(m) the free list is ten one-page runs');
+	my $unaccounted = sub { $q->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)") };
+	my $between = $unaccounted->();
+	my $meta_blocks = sub { $q->("SELECT bitbm25.index_info('$idx')->'metapage'->>'blocks'") };
 	$q->("ALTER INDEX $idx SET (merge_on_insert = true)");
 	my $point = 'bitbm25-merge-claim-pre-extending';
 	my ($m, $mp) = session();
@@ -1097,9 +1104,12 @@ if (want('m'))
 	attach($m, $point);
 	start($m, unit_sql($t, 262144));
 	parked($mp, $point, '(m) the merge');
+	my ($file_park, $meta_park) = (file_blocks($t), $meta_blocks->());
+	cmp_ok($file_park, '>', $meta_park, "(m) the parked merge extended the file to $file_park blocks, past the metapage's $meta_park");
 	start($_, unit_sql($t, 262144)) for @f;
 	my @errs = map { (finish_out($_))[1] } @f;
 	is(join('', @errs), '', '(m) the eight flushing statements complete while the merge is parked');
+	my ($grown, $took) = (file_blocks($t) - $file_park, $meta_blocks->() - $meta_park);
 	# the pending list is shared: whichever statement takes the structure lock first flushes every
 	# record there is, so the eight statements flush (and make an attempt) once or a few times in all
 	my ($flushed, $attempts, $skipped, $merged) = (0, 0, 0, 0);
@@ -1134,9 +1144,11 @@ if (want('m'))
 	is($bad, 0, "(m) no hold extended more than 64 blocks (the most: $most)");
 	cmp_ok($l->{holds}, '>=', 2, "(m) the merge's claim took $l->{holds} holds, extending $l->{extended} blocks (max in a hold $l->{max_hold_extended})");
 	cmp_ok($l->{max_hold_extended}, '<=', 64, '(m) the merge\'s own record: no hold past 64');
+	cmp_ok($grown, '<', $took, "(m) the eight statements took $took blocks (the metapage's blocks grew by that) and the file grew by $grown, fewer: they took the blocks the parked merge had extended");
 	my $inputs = scalar(split /,/, $l->{inputs});
 	is($q->("SELECT count(*) FROM bitbm25.test_manifest('$idx'::regclass)"), 1 + 1 + $flushed - $inputs + 1, "(m) the flushes and the merge of its $inputs inputs are published");
 	$q->("SELECT bitbm25.test_recycle('$idx'::regclass)");
+	is($unaccounted->(), $between, "(m) and no block is left unaccounted but the $between test_fragment_free left between its free pages");
 	$q->("SELECT bitbm25.verify('$idx'::regclass)");
 	exact($t, 3, '(m)');
 	$_->quit for ($m, @f);

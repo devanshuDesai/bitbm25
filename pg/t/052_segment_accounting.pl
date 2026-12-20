@@ -838,8 +838,10 @@ sub warm_session
 }
 sub attempt { my ($s, $t) = @_; $s->query_safe("SELECT bitbm25.test_insert_merge('${t}_idx'::regclass)"); return last_merge($s) }
 sub state { my ($t) = @_; return $q->("SELECT row_to_json(r) FROM bitbm25.measure_manifest_state('${t}_idx'::regclass) r") }
-# an attempt's own peak is within the estimate it was admitted on and FIXED_BYTES
-sub within_estimate { my ($label, $l) = @_; cmp_ok($l->{heap_peak}, '<=', $l->{estimate} + $FIXED, "$label: the attempt's own peak ($l->{heap_peak}) is within its estimate ($l->{estimate}) + FIXED_BYTES") }
+# an attempt's own peak is within the estimate it was admitted on (R14 allows FIXED_BYTES more; these
+# cases' peaks, 2 to 24 MB, need none of it, and with it the check would pass mem_runs' and
+# mem_entries' peaks, under 4 MiB, at any estimate: M10)
+sub within_estimate { my ($label, $l) = @_; cmp_ok($l->{heap_peak}, '<=', $l->{estimate}, "$label: the attempt's own peak ($l->{heap_peak}) is within its estimate ($l->{estimate}), FIXED_BYTES aside") }
 
 # ---- manifest_runs_max (A1, A2, A4, A6 over runs) ----
 # a manifest at least 90% one-page free runs beside two eligible small segments, so there is a
@@ -1030,13 +1032,15 @@ if (want('mem_swap'))
 }
 
 # ---- manifest_at_cap (A1 at the bound) ----
-# A manifest grown to within one page under the manifest bound is planned and its A1 site's peak is
-# within its charge; grown past it, the next attempt ends deferred_planning with no page walked and
+# A manifest grown to within one page under the manifest bound is planned, its A1 site's peak within
+# its charge, and the attempt merges the seeded pair, its swap (A6) and its peak within their
+# charges and its estimate; grown past it, the next attempt ends deferred_planning with no page walked and
 # the refusal manifest-too-large, with maintenance_work_mem = 1 GB. The bound is INSERT_MANIFEST_BYTES
 # (4 MiB: about 120,000 retired chains, a 1 GB index file); T52_CAP=131072 shortens a development run.
 if (want('mem_cap'))
 {
 	my $t = fixture(name => 'mk1', segments => 2);
+	my $pair = chain_ids($t, 2);
 	my $CAP = $ENV{T52_CAP} // 4194304;
 	my ($snap) = session();
 	$snap->query_safe("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM $t");
@@ -1053,10 +1057,11 @@ if (want('mem_cap'))
 	my ($s) = warm_session($t, 1048576, cap => $CAP);
 	my $l = attempt($s, $t);
 	isnt($l->{refusal}, 'manifest-too-large', 'mem_cap: planned at the bound');
-	my $h = sites($s);
-	cmp_ok($h->{A1}{peak}, '>', 0, 'mem_cap: A1\'s site was reached');
-	cmp_ok($h->{A1}{peak}, '<=', $h->{A1}{charge}, "mem_cap: A1's peak ($h->{A1}{peak}) is within its charge ($h->{A1}{charge}) at the bound");
-	cmp_ok($h->{A1}{peak}, '>=', $E, 'mem_cap: and at least the manifest\'s bytes');
+	is($l->{outcome}, 'merged', "mem_cap: and the attempt merges ($l->{output_bytes} bytes out)");
+	is($l->{inputs}, $pair, 'mem_cap: the seeded pair');
+	check_sites('mem_cap', $s, { A1 => $E, A6 => 2 * $E });
+	within_estimate('mem_cap', $l);
+	$q->("SELECT bitbm25.verify('${t}_idx'::regclass)");
 	$q->("SELECT bitbm25.test_pad_manifest('${t}_idx'::regclass, 400)");
 	my $over = manifest_bytes($t);
 	cmp_ok($over, '>', $CAP, "mem_cap: grown past the bound ($over bytes)");
