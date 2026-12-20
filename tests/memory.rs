@@ -332,8 +332,8 @@ fn highlight_heap_within_its_bound() {
 /// fill a term table of 8,192 slots (7/8 of them), held to exactly their count by the least budget
 /// a byte under the one that admits a token more. Refused at that token, a value whose last token
 /// is a new term numbers it first, moving the table to twice its slots, which the held most's
-/// bound charges (`held_placement_charges_the_term_past_its_most`); one whose last token repeats a
-/// term stores nothing.
+/// bound charges as a token more (`held_bound_covers_the_token_past_its_most`); one whose last
+/// token repeats a term stores nothing.
 #[test]
 fn highlight_token_past_its_most_within_budget() {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};

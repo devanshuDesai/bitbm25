@@ -924,7 +924,7 @@ struct HeldStop;
 
 /// A placed token added, its term numbered (a new one copied); every buffer grown fallibly, and
 /// held to `most`. The token past `most.tokens` is refused after its term is numbered: a value
-/// held to its budget is charged for that term (`heap_bound::placed_terms`, fixes-fr4).
+/// held to its budget is bounded as a token more (`heap_bound::bound`, fixes-fr4).
 #[allow(clippy::too_many_arguments)]
 fn add(toks: &mut Vec<Placed>, terms: &mut HashMap<Box<str>, u32>, term_bytes: &mut usize, most: Most, term: &str, pos: u32, element: u32, range: Range<usize>) -> Result<(), Refused> {
     let term = match terms.get(term) {
