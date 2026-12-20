@@ -55,9 +55,14 @@ sub want { my $only = $ENV{T51_CASES} // ''; return $only eq '' || grep { $_ eq 
 my $tbl = 'vacuum_truncate = off, autovacuum_enabled = off';
 my $LIMIT = 131072;          # max_mutable_segment_size's least value: a flush at 128 KiB
 # statement_timeout of a timeout case: the time its cancel case took to reach the same park, three
-# times over and three seconds more, so the timer fires after the park and before the wake
+# times over and three seconds more, so the timer fires after the park and before the wake. No timer
+# is sure to: a machine that stalls for longer (other agents' builds stalled one for 3.8 s) fires it
+# before the park, and the statement ends 57014 without parking. That try is dropped and the case
+# runs again with twice the timer, `$TRIES` tries at most (`early_timeout`). The timer is SET LOCAL,
+# so that it ends with the statement's transaction and the session's later statements run without it.
 my %reach;     # seconds from the statement's start to each park, as the cancel cases saw it
 sub timeout_ms { int(3000 * ($reach{$_[0]} // 1)) + 3000 }
+my $TRIES = 4;
 my $PARK_SECS = $ENV{T51_PARK_SECS} // 30;    # a park that isn't seen within this is a failure, not a hang
 
 # One statement of the fixtures, a "unit": `n` rows of 2,000 bytes and a last row of `big` bytes of
@@ -175,6 +180,22 @@ sub parked
 	ok($seen, "$what: parked at $point (pg_stat_activity.wait_event)") or BAIL_OUT("$what: never parked at $point");
 }
 
+# A timeout case's statement, started in session `$s` (backend `$pid`) inside a transaction with a
+# timer of `$timer` ms, ended before it parked at `$point`: its transaction is aborted, the timer's
+# 57014 its error. True then, and the try's session ended, when try `$try` is not the last: the case
+# runs again with twice the timer. False once it parks (or when it does neither within PARK_SECS,
+# which `parked` then fails), on the last try, and for a cancel case.
+sub early_timeout
+{
+	my ($s, $pid, $point, $how, $try, $timer, $label) = @_;
+	return 0 unless $how eq 'timeout' && $try < $TRIES;
+	return 0 unless eventually("SELECT wait_event = '$point' OR state = 'idle in transaction (aborted)' FROM pg_stat_activity WHERE pid = $pid");
+	return 0 if $q->("SELECT state FROM pg_stat_activity WHERE pid = $pid") ne 'idle in transaction (aborted)';
+	like(finish($s), qr/ERROR:  57014: canceling statement due to statement timeout/, "$label: try $try: the timer ($timer ms) fired before the park; the case runs again with twice the timer");
+	$s->quit;
+	return 1;
+}
+
 # the point is detached (so it parks no more) and its parked backend woken; with `$n` backends
 # parked at one name, one by one (a wakeup wakes the one waiter whose slot it finds first, so the
 # next is sent once that one has left)
@@ -190,11 +211,11 @@ sub resume
 	}
 }
 
-# a polled condition (a SQL boolean on the main session), within PARK_SECS
+# a polled condition (a SQL boolean on the main session), within PARK_SECS (and `$more` seconds)
 sub eventually
 {
-	my ($sql) = @_;
-	my $until = time + $PARK_SECS;
+	my ($sql, $more) = @_;
+	my $until = time + $PARK_SECS + ($more // 0);
 	while (time < $until)
 	{
 		return 1 if $q->($sql) eq 't';
@@ -328,19 +349,26 @@ sub interrupt_case
 	my ($c, $how) = @_;
 	my $two = $c->{holds} eq 'two';
 	my $label = "(a) $c->{point}" . ($two ? ' (two holds)' : '') . " $how";
-	my $t = fixture(limit => $two ? 262144 : $LIMIT, retire => $two);
-	my $idx = "${t}_idx";
-	my ($s, $pid) = session();
-	attach($s, $c->{point});
 	my $key = $c->{point} . $c->{holds};
-	my $timeout_ms = timeout_ms($key);
-	$s->query_safe("SET statement_timeout = $timeout_ms") if $how eq 'timeout';
-	my $flushes0 = $s->query_safe('SELECT bitbm25.backend_flushes()');
-	my $xid = $s->query_safe('BEGIN; SELECT pg_current_xact_id()');
-	my ($segments0, $files0, $log0) = (segments($t), cache_files($t), -s $node->logfile);
-	is(in_flight($t, 1), '', "$label: nothing released before");
-	my $began = time;
-	start($s, unit_sql($t, $two ? 262144 : $LIMIT));
+	my ($t, $idx, $s, $pid, $timeout_ms, $flushes0, $xid, $segments0, $files0, $log0, $began);
+	for my $try (1 .. $TRIES)
+	{
+		$t = fixture(limit => $two ? 262144 : $LIMIT, retire => $two);
+		$idx = "${t}_idx";
+		($s, $pid) = session();
+		attach($s, $c->{point});
+		$timeout_ms = timeout_ms($key) * 2**($try - 1);
+		$flushes0 = $s->query_safe('SELECT bitbm25.backend_flushes()');
+		$xid = $s->query_safe('BEGIN; SELECT pg_current_xact_id()');
+		$s->query_safe("SET LOCAL statement_timeout = $timeout_ms") if $how eq 'timeout';
+		($segments0, $files0, $log0) = (segments($t), cache_files($t), -s $node->logfile);
+		is(in_flight($t, 1), '', "$label: nothing released before");
+		$began = time;
+		start($s, unit_sql($t, $two ? 262144 : $LIMIT));
+		last unless early_timeout($s, $pid, $c->{point}, $how, $try, $timeout_ms, $label);
+		$q->("SELECT bitbm25.verify('$idx'::regclass)");
+		$q->("DROP TABLE $t");
+	}
 	parked($pid, $c->{point}, $label);
 	$reach{$key} = time - $began if $how eq 'cancel';
 
@@ -384,7 +412,7 @@ sub interrupt_case
 	else
 	{
 		# the timer fires in the parked backend: wait until the statement is older than the timeout
-		ok(eventually("SELECT clock_timestamp() - query_start > interval '" . ($timeout_ms + 200) . " ms' FROM pg_stat_activity WHERE pid = $pid"), "$label: the statement has outlived statement_timeout ($timeout_ms ms) while parked");
+		ok(eventually("SELECT clock_timestamp() - query_start > interval '" . ($timeout_ms + 200) . " ms' FROM pg_stat_activity WHERE pid = $pid", $timeout_ms / 1000), "$label: the statement has outlived statement_timeout ($timeout_ms ms) while parked");
 	}
 	resume($c->{point});
 	my $err = finish($s);
@@ -445,20 +473,28 @@ for my $how (qw(cancel timeout))
 {
 	next unless want('walk');
 	my $label = "(a) the manifest walk $how";
-	my $t = fixture();
-	my $idx = "${t}_idx";
-	$q->("SELECT bitbm25.test_fragment_free('$idx'::regclass, 800)") for 1 .. 4;
-	my ($pages) = $q->("SELECT pages FROM bitbm25.test_chains('$idx'::regclass) WHERE kind = 'manifest'");
-	cmp_ok($pages, '>=', 4, "$label: the manifest has $pages pages");
-	my ($s, $pid) = session();
-	attach($s, 'bitbm25-insert-merge-walk');
-	$s->query_safe('SET bitbm25.test_walk_stride = 2');
-	$s->query_safe('SET statement_timeout = ' . timeout_ms('walk')) if $how eq 'timeout';
-	my $probes0 = merges($s)->{probes};
-	my $log0 = -s $node->logfile;
-	$s->query_safe('BEGIN');
-	my $began = time;
-	start($s, unit_sql($t));
+	my ($t, $idx, $pages, $s, $pid, $timer, $probes0, $log0, $began);
+	for my $try (1 .. $TRIES)
+	{
+		$t = fixture();
+		$idx = "${t}_idx";
+		$q->("SELECT bitbm25.test_fragment_free('$idx'::regclass, 800)") for 1 .. 4;
+		($pages) = $q->("SELECT pages FROM bitbm25.test_chains('$idx'::regclass) WHERE kind = 'manifest'");
+		cmp_ok($pages, '>=', 4, "$label: the manifest has $pages pages");
+		($s, $pid) = session();
+		attach($s, 'bitbm25-insert-merge-walk');
+		$s->query_safe('SET bitbm25.test_walk_stride = 2');
+		$timer = timeout_ms('walk') * 2**($try - 1);
+		$probes0 = merges($s)->{probes};
+		$log0 = -s $node->logfile;
+		$s->query_safe('BEGIN');
+		$s->query_safe("SET LOCAL statement_timeout = $timer") if $how eq 'timeout';
+		$began = time;
+		start($s, unit_sql($t));
+		last unless early_timeout($s, $pid, 'bitbm25-insert-merge-walk', $how, $try, $timer, $label);
+		$q->("SELECT bitbm25.verify('$idx'::regclass)");
+		$q->("DROP TABLE $t");
+	}
 	parked($pid, 'bitbm25-insert-merge-walk', $label);
 	$reach{walk} = time - $began if $how eq 'cancel';
 	if ($how eq 'cancel')
@@ -467,7 +503,7 @@ for my $how (qw(cancel timeout))
 	}
 	else
 	{
-		ok(eventually("SELECT clock_timestamp() - query_start > interval '" . (timeout_ms('walk') + 200) . " ms' FROM pg_stat_activity WHERE pid = $pid"), "$label: the statement has outlived statement_timeout");
+		ok(eventually("SELECT clock_timestamp() - query_start > interval '" . ($timer + 200) . " ms' FROM pg_stat_activity WHERE pid = $pid", $timer / 1000), "$label: the statement has outlived statement_timeout ($timer ms)");
 	}
 	resume('bitbm25-insert-merge-walk');
 	like(finish($s), qr/ERROR:  57014: canceling statement due to (user request|statement timeout)/, "$label: the statement ends with 57014");

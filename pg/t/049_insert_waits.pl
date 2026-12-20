@@ -213,14 +213,28 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 		cmp_ok($took, '<', 1, "(c) within 1 s (${\ sprintf('%.3f', $took)} s)");
 		is(join(' ', @{$waits->($c)}[0, 5]), '1 1', '(c) the wait the cancel ended still counts (measure_waits: waits, threshold_waits)');
 		$c->quit;    # its 10 s timer runs on while it idles, and quit checks it
-		my ($s) = $session->(10);
-		$s->query_safe(q{SET statement_timeout = '200ms'});
-		$t0 = time;
-		my (undef, $sret) = $s->query(q{INSERT INTO t VALUES (2003, 'statementtimeoutrow')});
-		$took = time - $t0;
-		like($s->{stderr}, qr/ERROR:  57014: canceling statement due to statement timeout/, '(c) statement_timeout ends a wait');
-		cmp_ok($took, '>=', 0.2, "(c) once it has run 200 ms (${\ sprintf('%.3f', $took)} s)");
-		$s->{stderr} = '';
+		# The timer must fire while the INSERT waits. It fires before the wait when the machine stalls
+		# for longer than the timer first (t/051's early_timeout): the INSERT then ends on its timer
+		# with no wait counted, never seen waiting. That try runs again in a new session with twice
+		# the timer, four tries at most; a try in which it was seen waiting, or counted a wait, stands.
+		# The SET and the INSERT are one request (psql's \;), one transaction, so the INSERT's error
+		# rolls the SET back and the session's later statements run without the timer.
+		my ($s, $spid, $timer, $serr);
+		for my $try (1 .. 4)
+		{
+			$timer = 200 * 2**($try - 1);
+			($s, $spid) = $session->(10);
+			$t0 = time;
+			$start->($s, qq{SET statement_timeout = '${timer}ms' \\; INSERT INTO t VALUES (2003, 'statementtimeoutrow')});
+			my $sseen = $seen->($spid, $timer / 1000 + 1);
+			(undef, $serr) = $finish->($s);
+			$took = time - $t0;
+			last if $sseen || $try == 4 || $serr !~ /57014: canceling statement due to statement timeout/ || $waits->($s)->[0] != 0;
+			note("(c) try $try: the timer ($timer ms) fired before the INSERT waited; again with twice the timer");
+			$s->quit;
+		}
+		like($serr, qr/ERROR:  57014: canceling statement due to statement timeout/, '(c) statement_timeout ends a wait');
+		cmp_ok($took, '>=', $timer / 1000, "(c) once it has run $timer ms (${\ sprintf('%.3f', $took)} s)");
 		is(join(' ', @{$waits->($s)}[0, 5]), '1 1', '(c) and that wait counts too');
 		$s->quit;
 		usleep(300_000);
