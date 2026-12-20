@@ -18,8 +18,12 @@
 #   obsolete  an attempt in a backend holding obsolete slots
 #   cold      cold planning at 200 and at 2,000 segments
 # Every park is confirmed from pg_stat_activity.wait_event (the point's own name) before the test
-# acts on it; the only waits are bounded polls. Development aid: T52_CASES=main,rounds,... runs
-# those blocks only. An injection point wakes one waiter of its name per injection_points_wakeup.
+# acts on it; the only waits are bounded polls. Development aids, unset in a full run:
+# T52_CASES=main,rounds,parallel,cancelled,validate,mem_runs,mem_entries,mem_meta,mem_claims,mem_swap,
+# mem_cap,mem_consec,mem_planner,obsolete,scratch,cold (or `memory` for every mem_*) runs those blocks
+# only; T52_COLD, T52_CAP and T52_SWAP shorten the three cases that run at the plan's size (2,000
+# segments, a 4 MiB manifest, a 2 MB manifest of retired chains). An injection point wakes one waiter
+# of its name per injection_points_wakeup, so `resume` takes the number parked at the name.
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -970,14 +974,18 @@ if (want('mem_claims'))
 # ---- swap_max (A6) ----
 # Retired one-page chains held by a REPEATABLE READ snapshot make the manifest at least 90% retired
 # entries (test_pad_manifest: 33 bytes an entry; the plan's 50 merge-and-VACUUM cycles retire a few
-# pages each); the run's estimate sets the budget (the need near the manifest's A6 terms).
+# pages each); the run's estimate sets the budget. 60,000 entries make a manifest of 2 MB and a need
+# near 100 MiB, as the plan sizes it; T52_SWAP=6000 shortens a development run.
 if (want('mem_swap'))
 {
 	my $t = fixture(name => 'ms1', segments => 2);
 	my $pair = chain_ids($t, 2);
 	my ($snap) = session();
 	$snap->query_safe("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM $t");
-	$q->("SELECT bitbm25.test_pad_manifest('${t}_idx'::regclass, 6000)");
+	for (my $left = $ENV{T52_SWAP} // 60000; $left > 0; $left -= 40000)
+	{
+		$q->("SELECT bitbm25.test_pad_manifest('${t}_idx'::regclass, " . ($left > 40000 ? 40000 : $left) . ')');
+	}
 	my $E = manifest_bytes($t);
 	cmp_ok($q->("SELECT count(*) FROM bitbm25.test_retired('${t}_idx'::regclass)") * 33, '>=', 0.9 * $E, "mem_swap: the manifest ($E bytes) is at least 90% retired entries");
 	my ($kb) = budget_kb($t, $pair, 2 << 20);
@@ -994,19 +1002,20 @@ if (want('mem_swap'))
 # ---- manifest_at_cap (A1 at the bound) ----
 # A manifest grown to within one page under the manifest bound is planned and its A1 site's peak is
 # within its charge; grown past it, the next attempt ends deferred_planning with no page walked and
-# the refusal manifest-too-large. Scaled: bitbm25.test_manifest_cap = 128 KiB stands for
-# INSERT_MANIFEST_BYTES (4 MiB: the same comparison at admission, whatever the size), the budget 1 GB.
+# the refusal manifest-too-large, with maintenance_work_mem = 1 GB. The bound is INSERT_MANIFEST_BYTES
+# (4 MiB: about 120,000 retired chains, a 1 GB index file); T52_CAP=131072 shortens a development run.
 if (want('mem_cap'))
 {
 	my $t = fixture(name => 'mk1', segments => 2);
-	my $CAP = 131072;
+	my $CAP = $ENV{T52_CAP} // 4194304;
 	my ($snap) = session();
 	$snap->query_safe("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM $t");
 	my $E = manifest_bytes($t);
-	for my $try (1 .. 6)
+	for my $try (1 .. 12)
 	{
 		last if $E > $CAP - 8192 && $E <= $CAP;
-		$q->("SELECT bitbm25.test_pad_manifest('${t}_idx'::regclass, " . int(($CAP - 4096 - $E) / 33) . ')');
+		my $n = int(($CAP - 4096 - $E) / 33);
+		$q->("SELECT bitbm25.test_pad_manifest('${t}_idx'::regclass, " . ($n > 40000 ? 40000 : $n) . ')');
 		$E = manifest_bytes($t);
 	}
 	cmp_ok($E, '>', $CAP - 8192, "mem_cap: the manifest ($E bytes) is within one page of the bound ($CAP)");
@@ -1285,13 +1294,12 @@ if (want('scratch'))
 }
 
 # ---- cold planning (I20) ----
-# With 200 and then 1,000 segments, a fresh backend's attempt keeps maps <= 64 and probes <= 256, and
+# With 200 and then 2,000 segments, a fresh backend's attempt keeps maps <= 64 and probes <= 256, and
 # its plan_ms is recorded at both sizes (the manifest walk grows linearly; the file maps do not).
-# Scaled: 1,000 segments, where the plan's 2,000 (a build of that many takes minutes here); the
-# limits are constants, so the gates run 2,000.
+# The sizes are the plan's; T52_COLD=200,1000 shortens a development run.
 if (want('cold'))
 {
-	for my $n (200, 1000)
+	for my $n (split /,/, $ENV{T52_COLD} // '200,2000')
 	{
 		my $t = "cp$n";
 		$q->("CREATE TABLE $t (id serial, body text) WITH ($tbl)");
