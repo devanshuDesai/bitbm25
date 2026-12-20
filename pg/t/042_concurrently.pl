@@ -3,8 +3,10 @@
 # built after the writes. Then the `retired` switchover: a new index built retired beside the old,
 # both flipped in one transaction, the old dropped concurrently.
 # Write-path Task 10: the concurrent indexes have merge_on_insert = true and a 128 KiB flush, so the
-# writers' flushing statements merge while the builds run, and validate_index's own IndexInfo
-# (one cleanup, whatever it inserted) makes at most one attempt. Each concurrent index answers as
+# writers' flushing statements merge while the builds run (their sessions' backend_merges count
+# them), and validate_index's own IndexInfo (one cleanup, whatever it inserted) makes at most one
+# attempt: an upper bound, met with none, since the writers insert their own rows once the index is
+# ready and validation inserts none of them (ruling 773). Each concurrent index answers as
 # the merge-off index built after the writes does: the same rows, since the builds' histories
 # differ (§4.3, I17), and its score bits only when the two indexes' statistics are the same.
 use strict;
@@ -59,7 +61,8 @@ END \$\$;
 
 # One build, its summary NOTICE captured (bitbm25.build_summary_min_duration = 0 reports every build),
 # and the build session's own merge attempts: validate_index inserts through one IndexInfo and
-# cleans up once, so the session makes at most one attempt, and its writes are the validation's alone.
+# cleans up once, so the session makes at most one attempt (an upper bound; the data guard is the
+# writers' merges and the twin comparisons below).
 sub build
 {
 	my ($workers, $sql) = @_;
@@ -70,14 +73,18 @@ sub build
 		on_error_die => 1);
 	like($err, qr/NOTICE:  bitbm25 build: \d+ rows, \d+ segments, \d+ bytes, $workers workers, /, "$sql: $workers workers");
 	cmp_ok($q->($written), '>', $before, "$sql: the writers committed rows while it ran");
-	cmp_ok($out, '<=', 1, "$sql: the build session's validation made at most one merge attempt ($out)");
+	cmp_ok($out, '<=', 1, "$sql: the build session made at most one merge attempt, an upper bound ($out)");
 }
 build(0, "CREATE INDEX CONCURRENTLY d_serial ON d USING bitbm25 (body) WITH ($merging)");
 build(2, 'REINDEX INDEX CONCURRENTLY d_serial');
 build(2, "CREATE INDEX CONCURRENTLY d_par ON d USING bitbm25 (body) WITH ($merging, retired = true)");
 build(0, 'REINDEX INDEX CONCURRENTLY d_par');
 $q->('INSERT INTO writers_stop DEFAULT VALUES');    # (the writers stop only after this: they wrote through every build)
+# each writer's counters, read in its own session once its loop has ended: the merges its flushing
+# statements made while the builds ran
+my @merged = map { $_->query_safe('SELECT merges FROM bitbm25.backend_merges()') } @writers;
 $_->quit for @writers;
+cmp_ok($merged[0] + $merged[1], '>=', 2, "the writers' sessions counted their merges during the builds (backend_merges: @merged)");
 my ($rounds) = $q->(q{SELECT string_agg(rounds::text, ' ' ORDER BY session) FROM writer_done});
 like($rounds, qr/^[1-9]\d* [1-9]\d*$/, "both writers finished ($rounds rounds)");
 
@@ -120,10 +127,6 @@ for my $idx ('d_serial', 'd_par')
 	my $scored = $q->("SELECT bitbm25.test_twin_rows('$idx'::regclass, 'd_fresh'::regclass, $answers, true)");
 	like($scored, qr/^(ok$|stats-differ: )/, "$idx: score bits equal wherever the statistics are (" . substr($scored, 0, 60) . ')');
 }
-# the writers' flushing statements merged while the builds ran: this file's merges are the inserters'
-# (the builds' own sessions made at most one attempt each, checked as each ended)
-my $merged = () = slurp_file($node->logfile) =~ /bitbm25 insert merge: index=\d+ phase=end outcome=merged/g;
-cmp_ok($merged, '>=', 2, "the writers' flushing statements merged during the builds ($merged merges)");
 
 # The switchover. A session prepares a statement against the live index first.
 $q->(q{ALTER INDEX d_fresh SET (retired = true); ALTER INDEX d_par SET (retired = true); ALTER INDEX d_serial SET (retired = false)});

@@ -589,6 +589,8 @@ if (want('b'))
 	my ($n, $big) = @{ $UNIT{$LIMIT} };
 	my ($from, $to) = ($next{$t}, $next{$t} + $n + 1);
 	$next{$t} = $to + 1;
+	# a word of the row the statement makes at $from + 3, from that row's own text (the heap will not hold it)
+	my $aborted = $q->("SELECT w FROM regexp_split_to_table(bitbm25.test_entropy_text($from + 3, 2000), ' ') w WHERE length(w) >= 5 LIMIT 1");
 	my $f0 = $s->query_safe('SELECT bitbm25.backend_flushes()');
 	$s->query(qq{INSERT INTO $t (body) SELECT bitbm25.test_entropy_text(i, CASE WHEN i = } . ($from + $n) . qq{ THEN $big ELSE 2000 END) || CASE WHEN i = $to THEN (1 \/ (i - $to))::text ELSE '' END FROM generate_series($from, $to) i});
 	like($s->{stderr}, qr/ERROR:  22012: division by zero/, '(b) the statement errors on its last row');
@@ -598,7 +600,8 @@ if (want('b'))
 	is($m->{attempts}, 0, '(b) no attempt was made');
 	is(segments($t), 4, '(b) the flush stays: its segment is published');
 	is($q->("SELECT count(*) FROM $t WHERE id >= $from"), '0', '(b) none of the aborted rows is in the table');
-	exact($t, $from + 3, '(b) an aborted row');
+	like($aborted, qr/^[a-z]{5,}$/, "(b) an aborted row's word, from its own text: $aborted");
+	is($q->("SELECT bitbm25.test_check('$idx'::regclass, '$aborted')"), 'ok', "(b) an aborted row: the index answers for its word as the heap does");
 	exact($t, 3, '(b) a committed row');
 	# the positive control: the next statement that flushes does make its attempt
 	$s->query_safe(unit_sql($t));

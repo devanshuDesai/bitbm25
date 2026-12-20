@@ -290,7 +290,11 @@ if (want('d'))
 	is($sql->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)"), '0', '(d) every page accounted for');
 	$sql->('VACUUM (INDEX_CLEANUP on) td');
 	is($sql->("SELECT sum(rows - excluded) FROM bitbm25.test_manifest('$idx'::regclass)"), 33 * 3 + 33 - 32, '(d) a normal VACUUM then leaves the merged output without the 32 rows');
-	is($count->('td', 'zzzzzzzz'), '0', '(d) and the index answers');
+	# a word of a surviving row and one of a deleted row, each from the row's own text
+	my ($kept, $gone) = map { $sql->("SELECT w FROM regexp_split_to_table(bitbm25.test_entropy_text($_, 2000), ' ') w WHERE length(w) >= 5 LIMIT 1") } (1, $lo);
+	cmp_ok($count->('td', $kept), '>=', 1, "(d) and the index answers: a surviving row's word ($kept) matches");
+	is($count->('td', $kept), $heap->('td', $kept), '(d) as many rows as the heap holds');
+	is($count->('td', $gone), $heap->('td', $gone), "(d) and a deleted row's word ($gone) as the heap does");
 	$sql->("SELECT bitbm25.verify('$idx'::regclass)");
 	$_->quit for ($s1, $s2);
 }
@@ -312,8 +316,12 @@ if (want('e'))
 	$sql->("ALTER INDEX $idx SET (target_segment_count = 1)");
 	my ($w) = session();
 	my ($r) = session();
+	# a word the rows hold (of row 50, which the cycles' deletes reach only after the reader's ten)
+	my $word = $sql->("SELECT w FROM regexp_split_to_table(bitbm25.test_entropy_text(50, 2000), ' ') w WHERE length(w) >= 5 LIMIT 1");
 	$r->query_safe("BEGIN ISOLATION LEVEL REPEATABLE READ");
-	$r->query_safe("DECLARE c CURSOR FOR SELECT id FROM te WHERE body ==> 'zzzzzzzz'");
+	my $n0 = $r->query_safe("SELECT count(*) FROM (SELECT id FROM te WHERE body ==> '$word') x");
+	cmp_ok($n0, '>=', 1, "(e) the reader's word ($word) matches $n0 rows");
+	$r->query_safe("DECLARE c CURSOR FOR SELECT id FROM te WHERE body ==> '$word'");
 	$r->query_safe("FETCH 1 FROM c");
 	my $reader0 = $r->query_safe("SELECT slots FROM bitbm25.measure_mappings('$idx'::regclass)");
 	cmp_ok($reader0, '>=', 1, "(e) the reader's cursor holds $reader0 mappings");
@@ -335,7 +343,7 @@ if (want('e'))
 		if ($cycle == 10)
 		{
 			cmp_ok($r->query_safe("SELECT slots FROM bitbm25.measure_mappings('$idx'::regclass)"), '>=', $reader0, "(e) the reader's mappings are still there after ten cycles of merges: a cursor keeps its own");
-			is($r->query_safe("SELECT count(*) FROM (SELECT id FROM te WHERE body ==> 'zzzzzzzz') x"), '0', "(e) and the reader's query still answers");
+			is($r->query_safe("SELECT count(*) FROM (SELECT id FROM te WHERE body ==> '$word') x"), $n0, "(e) and the reader's query still answers for its snapshot ($n0 rows)");
 			$r->query_safe('CLOSE c; COMMIT');
 			$r->quit;    # now: its timer runs on while it idles and quit checks it, and the cycles left can outlast it
 		}
