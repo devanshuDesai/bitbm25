@@ -234,7 +234,7 @@ pub(crate) fn page_accounting(rel: &PgRelation) -> (i64, i64, i64, i64, i64) {
 }
 
 /// One block of `page_map`: where it is, as `test_page_map` prints it.
-#[cfg(any(test, feature = "measure"))]
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MapRow {
     pub(crate) block: u32,
@@ -252,7 +252,7 @@ pub(crate) struct MapRow {
 }
 
 /// How many times `page_map` reads again before it gives up on a metapage that keeps changing.
-#[cfg(any(test, feature = "measure"))]
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 const MAP_ATTEMPTS: u32 = 50;
 
 /// Every block of [0, max(`meta.blocks`, the file's length)) by where it is (test and measurement
@@ -262,7 +262,7 @@ const MAP_ATTEMPTS: u32 = 50;
 /// as before it (a snapshot of one moment), failing after `MAP_ATTEMPTS` rounds of a writer that
 /// never pauses. A block in two places, or referenced past `meta.blocks`, is an error of the
 /// snapshot that found it. `disturb(round)` runs between the classification and the check (tests).
-#[cfg(any(test, feature = "measure"))]
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) fn page_map(rel: &PgRelation, disturb: &mut dyn FnMut(u32)) -> Result<Vec<MapRow>, String> {
     let _lock = super::manifest::structure_lock(rel, false).ok_or("the structure lock is busy: a merge or flush is publishing")?;
     let length = || {
@@ -282,7 +282,7 @@ pub(crate) fn page_map(rel: &PgRelation, disturb: &mut dyn FnMut(u32)) -> Result
 }
 
 /// What the structures say of one block.
-#[cfg(any(test, feature = "measure"))]
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 #[derive(Clone, Default)]
 struct Cell {
     live: Option<(&'static str, u64)>,
@@ -293,13 +293,13 @@ struct Cell {
 }
 
 /// The cells of a `page_map` classification, and the first fault found filling them.
-#[cfg(any(test, feature = "measure"))]
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 struct Cells {
     cells: Vec<Cell>,
     fault: Option<String>,
 }
 
-#[cfg(any(test, feature = "measure"))]
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 impl Cells {
     /// Changes `block`'s cell; `f` returns what is wrong with it, if anything.
     fn on(&mut self, block: u32, f: impl FnOnce(&mut Cell) -> Option<&'static str>) {
@@ -319,7 +319,7 @@ impl Cells {
 }
 
 /// `page_map`'s classification of one reading of the metapage and the file's length.
-#[cfg(any(test, feature = "measure"))]
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 fn classify(rel: &PgRelation, meta: &Meta, physical: u32) -> Result<Vec<MapRow>, String> {
     use super::alloc::{PENDING_OWNER, RELEASED_OWNER};
     use crate::page::manifest::chain_pages;
