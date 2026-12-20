@@ -430,9 +430,14 @@ pub(crate) mod tests {
 
     /// Two segments under a schema of 1,000 more paths: a run whose estimate is many MiB.
     fn wide(t: &str) -> (pgrx::PgRelation, String) {
+        wide_rows(t, 2000)
+    }
+
+    /// `wide` with `rows` rows in each of the two segments.
+    fn wide_rows(t: &str, rows: i64) -> (pgrx::PgRelation, String) {
         Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
         for s in 0..2 {
-            Spi::run(&format!("INSERT INTO {t} (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
+            Spi::run(&format!("INSERT INTO {t} (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, {rows}) i")).unwrap();
             crate::test_helpers::flush_all(&format!("{t}_idx"));
         }
         Spi::run(&format!("SELECT bitbm25.test_widen_paths('{t}_idx'::regclass, 1000)")).unwrap();
@@ -531,6 +536,73 @@ pub(crate) mod tests {
         let r = crate::insert_merge::last();
         assert_eq!((r.outcome, r.budget), ("merged", 67_108_864), "{r:?}");
         assert!(r.estimate.is_some_and(|e| e as u64 + crate::merge::FIXED_BYTES <= 67_108_864), "{r:?}");
+    }
+
+    /// R14's A7: what the attempt's fixed allocations can hold at once (`merge::fixed_items`, each
+    /// from the constant or `size_of` its code uses: the draft's writer, the copy's chunk, the
+    /// engine's `MERGE_FIXED`, the attempt's structs, GenericXLog's state, the metapage's copies)
+    /// is within FIXED_BYTES, and no item is empty. Growing one of them past it fails here.
+    #[pg_test]
+    fn fixed_bytes_itemized() {
+        let items = crate::merge::fixed_items();
+        let sum: u64 = items.iter().map(|i| i.1).sum();
+        assert!(items.iter().all(|i| i.1 > 0), "an item of nothing: {items:#?}");
+        assert!(items.iter().any(|i| i.1 == bitbm25::MERGE_FIXED), "the engine's share is its own constant: {items:#?}");
+        assert!(sum <= crate::merge::FIXED_BYTES, "the items sum to {sum} bytes, past FIXED_BYTES {}: {items:#?}", crate::merge::FIXED_BYTES);
+    }
+
+    /// C10, RC-I2, I7, M22: a wide output (1,000 new jsonb paths over two segments of 10,000 rows, at
+    /// a 256 MiB cap) is left over the budget at `maintenance_work_mem = 64MB` and merged at `1GB`.
+    /// Its need, the estimate and FIXED_BYTES alone (the copy streams: no bridge), is read first
+    /// and lies between 128 MiB and 512 MiB, a margin of two on each side of both budgets, and the
+    /// inputs' bytes are under the cap, so the run is a candidate.
+    #[pg_test]
+    fn wide_output_left() {
+        const CAP: u64 = 256 << 20;
+        let (rel, ids) = wide_rows("wo", 10_000);
+        let segs = manifest_of("wo_idx").segments;
+        let inputs: u64 = segs.iter().map(|e| e.chain.bytes).sum();
+        assert!(segs.len() == 2 && inputs <= CAP, "{} segments of {inputs} bytes against a cap of {CAP}", segs.len());
+        let need = Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('wo_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
+        assert!((128 << 20) < need && need <= 512 << 20, "need {need}");
+        let (before, over) = (merges(), counter("left_over_budget"));
+        Spi::run("SET maintenance_work_mem = '64MB'").unwrap();
+        crate::insert_merge::attempt(&rel);
+        let r = crate::insert_merge::last();
+        assert_eq!((merges().no_run - before.no_run, counter("left_over_budget") - over), (1, 1), "{r:?}");
+        assert_eq!((r.refusal, r.chain_ids_taken, r.claimed_pages.as_str(), r.budget), ("over-budget", 0, "", 64 << 20), "{r:?}");
+        assert!(r.need.is_some_and(|n| n as u64 > 64 << 20), "{r:?}");
+        Spi::run("SET maintenance_work_mem = '1GB'").unwrap();
+        let before = merges();
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        let r = crate::insert_merge::last();
+        assert_eq!(merges().merges - before.merges, 1, "{r:?}");
+        assert_eq!(r.inputs, segs.iter().map(|e| e.chain.chain_id.to_string()).collect::<Vec<_>>().join(","), "the two widened segments: {r:?}");
+        assert!(r.need.is_some_and(|n| n as u64 <= 1 << 30), "{r:?}");
+    }
+
+    /// R18, I4: a COPY that flushes 64 times is one statement, so one attempt. With a target of 128
+    /// segments, 64 are too few to merge: the attempt leaves its runs under the target
+    /// (`left_under_target` rises), merges nothing, and the 64 segments are all there, `segment_count`
+    /// the manifest's row count. Its rows are 64 "units" (32 rows of 2,000 bytes and a last of
+    /// 76,000, which pass the 128 KiB flush limit only with the last: one flush each, as t/051's
+    /// fixtures).
+    #[pg_test]
+    fn copy_64_flushes_target_128() {
+        table("cp", &format!("{SMALL}, pending_analyzed = false, target_segment_count = 128, merge_on_insert = true"));
+        let dir = Spi::get_one::<String>("SHOW data_directory").unwrap().unwrap();
+        let file = format!("{dir}/bitbm25_copy64.csv");
+        Spi::run(&format!("COPY (SELECT bitbm25.test_entropy_text(i, CASE WHEN i % 33 = 0 THEN 76000 ELSE 2000 END) FROM generate_series(1, 64 * 33) i) TO '{file}' (FORMAT csv)")).unwrap();
+        let (before, f, left) = (merges(), flushes(), counter("left_under_target"));
+        Spi::run(&format!("COPY cp (body) FROM '{file}' (FORMAT csv)")).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let after = merges();
+        assert_eq!(flushes() - f, 64, "one flush a unit");
+        assert_eq!((after.attempts - before.attempts, after.merges - before.merges), (1, 0), "one attempt for the statement, no merge: {after:?}");
+        assert!(counter("left_under_target") > left, "runs left under the target");
+        let n = Spi::get_one::<i64>("SELECT bitbm25.segment_count('cp_idx'::regclass)").unwrap().unwrap();
+        assert_eq!((n, manifest_of("cp_idx").segments.len()), (64, 64), "all 64 segments, as the manifest has them");
     }
 
     /// I20: with the manifest bound lowered under the manifest's size, the attempt defers before

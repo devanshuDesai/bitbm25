@@ -267,6 +267,50 @@ pub(crate) fn candidates(entries: &[SegmentEntry], groups: &Groups, cap: Option<
 /// slots, the held region's state, the stop closures, the metapage copies, allocator overhead and
 /// the engine's small structs (`bitbm25::MERGE_FIXED`, 1 MiB of it); itemized in Task 10.
 pub(crate) const FIXED_BYTES: u64 = 4 << 20;
+
+/// R14 class A7, itemized (`fixed_bytes_itemized`): what each fixed allocation of an attempt can
+/// hold at once, from the constant or `size_of` its code uses, so that growing one of them past
+/// `FIXED_BYTES` fails a test. Each is an upper bound read off the code:
+/// - GenericXLog's state, palloc'd by `GenericXLogStart` (`MAX_GENERIC_XLOG_PAGES` page images and
+///   as many deltas of at most `MAX_DELTA_SIZE`, generic_xlog.c:47, 64-69), freed by its `Finish`;
+///   a chain page's write and the metapage's update never overlap, but two states are counted;
+/// - the draft's writer (`cache::DRAFT_BUFFER`) and the copy's buffer (`bitbm25::COPY_CHUNK`);
+/// - two pages (the chain writer's data page and the metapage's encoded bytes);
+/// - the `EXTEND_STEP` buffer slots of one `ExtendBufferedRelBy` call;
+/// - the held region's and the attempt's own structs (the stop closures capture only references
+///   into the attempt);
+/// - the metapage's copies: the preview's, the locked update's, one for the claim and one in
+///   flight, each its encoded page and a decoded form of at most eight times its bytes (the room
+///   rule keeps the encoding within the page);
+/// - allocator overhead: each of at most sixteen fixed allocations rounds up to a page and keeps a
+///   16-byte header;
+/// - the engine's small structs (`bitbm25::MERGE_FIXED`).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn fixed_items() -> Vec<(&'static str, u64)> {
+    use std::mem::size_of;
+
+    const GENERIC_XLOG_STATES: u64 = 2;
+    const META_COPIES: u64 = 4;
+    const DECODED_FACTOR: u64 = 8;
+    const FIXED_ALLOCATIONS: u64 = 16;
+    const ALLOCATION_SLACK: u64 = 4096 + 16;
+    let page = pg_sys::BLCKSZ as u64;
+    let fragment_header = 2 * size_of::<pg_sys::OffsetNumber>() as u64;
+    let max_delta = page + 2 * fragment_header;
+    let capacity = crate::page::CAPACITY as u64;
+    vec![
+        ("GenericXLog states", GENERIC_XLOG_STATES * pg_sys::MAX_GENERIC_XLOG_PAGES as u64 * (page + max_delta)),
+        ("the draft's writer", crate::cache::DRAFT_BUFFER as u64),
+        ("the copy's buffer", bitbm25::COPY_CHUNK as u64),
+        ("two pages", 2 * page),
+        ("ExtendBufferedRelBy's buffer slots", u64::from(crate::page::alloc::EXTEND_STEP) * size_of::<pg_sys::Buffer>() as u64),
+        ("HeldInterrupts", size_of::<crate::insert_merge::HeldInterrupts>() as u64),
+        ("Attempt", size_of::<crate::insert_merge::Attempt>() as u64),
+        ("the metapage's copies", META_COPIES * (size_of::<crate::page::meta::Meta>() as u64 + capacity * (1 + DECODED_FACTOR))),
+        ("allocator overhead", FIXED_ALLOCATIONS * ALLOCATION_SLACK),
+        ("the engine's small structs (MERGE_FIXED)", bitbm25::MERGE_FIXED),
+    ]
+}
 /// Map probes per attempt, misses included (I20).
 pub(crate) const INSERT_PROBE_LIMIT: usize = 256;
 /// New mappings per attempt.

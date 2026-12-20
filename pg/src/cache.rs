@@ -638,6 +638,10 @@ impl Drop for Builder<'_> {
 /// builds it (`ensure`); a cache file is never needed for correctness.
 pub(crate) struct Draft(DraftState);
 
+/// The writer a draft streams through (R14 class A7: one of the attempt's fixed allocations,
+/// itemized by this constant in `merge::fixed_items`).
+pub(crate) const DRAFT_BUFFER: usize = 1 << 20;
+
 enum DraftState {
     Writing(Temp, Crc<BufWriter<Reported>>),
     Ready(Temp, u32),
@@ -663,7 +667,7 @@ impl Draft {
 
     fn writing(created: io::Result<(Temp, File)>) -> Draft {
         Draft(match created {
-            Ok((temp, f)) => DraftState::Writing(temp, Crc(BufWriter::with_capacity(1 << 20, Reported(f)), crc32fast::Hasher::new())),
+            Ok((temp, f)) => DraftState::Writing(temp, Crc(BufWriter::with_capacity(DRAFT_BUFFER, Reported(f)), crc32fast::Hasher::new())),
             Err(e) => DraftState::Failed(e),
         })
     }

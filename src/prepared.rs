@@ -20,6 +20,10 @@ use crate::{bad_input, column, interrupted, refuse, refused, Params, Part, Schem
 /// merge (threads, channels, paths, per-input tables). pg's `FIXED_BYTES` includes it.
 pub const MERGE_FIXED: u64 = 1 << 20;
 
+/// The bytes `Assembled::copy_to` reads and writes at a time, its one buffer (R14 class A7: a
+/// fixed allocation of the host's `FIXED_BYTES`, itemized there by this constant).
+pub const COPY_CHUNK: usize = 1 << 20;
+
 /// Terms between two polls of the stop (R7).
 const TERM_TICK: usize = 4096;
 
@@ -776,7 +780,7 @@ impl Assembled {
     /// soon as it returns true.
     pub fn copy_to(&self, out: &mut impl Write, stop: &dyn Fn() -> bool) -> io::Result<()> {
         let mut f = std::fs::File::open(&self.path)?;
-        let mut buf = vec![0u8; 1 << 20];
+        let mut buf = vec![0u8; COPY_CHUNK];
         loop {
             if stop() {
                 return Err(interrupted());
