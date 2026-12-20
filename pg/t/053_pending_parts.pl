@@ -218,6 +218,8 @@ for my $analyzed ('false', 'true') {
 	my ($some, $c1) = split /,/, $fresh->();
 	is($c1, 'true', 'and complete with A holding them');
 	cmp_ok(abs($some - $none), '<=', 64 * 1024, "its peak is the same within 64 kB ($none, $some)");
+	# A's last query comes after the measurement, which can outlast A's timer (quit checks it)
+	is($a->query_safe(q{SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr_idx'::regclass)}), $held, 'A held its parts throughout');
 	$a->quit;
 }
 

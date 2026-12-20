@@ -337,6 +337,7 @@ if (want('e'))
 			cmp_ok($r->query_safe("SELECT slots FROM bitbm25.measure_mappings('$idx'::regclass)"), '>=', $reader0, "(e) the reader's mappings are still there after ten cycles of merges: a cursor keeps its own");
 			is($r->query_safe("SELECT count(*) FROM (SELECT id FROM te WHERE body ==> 'zzzzzzzz') x"), '0', "(e) and the reader's query still answers");
 			$r->query_safe('CLOSE c; COMMIT');
+			$r->quit;    # now: its timer runs on while it idles and quit checks it, and the cycles left can outlast it
 		}
 	}
 	is($worst, 0, "(e) after each of the writer's $cycles attempts its slots are within the index's live segments and exclusions (the most it held: $maxslots)");
@@ -345,7 +346,7 @@ if (want('e'))
 	is(merges($w)->{attempts}, $cycles, '(e) one attempt per cycle');
 	cmp_ok(merges($w)->{merges}, '>', 0, '(e) the even ones merged');
 	$sql->("SELECT bitbm25.verify('$idx'::regclass)");
-	$_->quit for ($w, $r);
+	$w->quit;
 }
 
 # ---- (f) a refused VACUUM merge (Task 9's case, tightened; RC-I18)

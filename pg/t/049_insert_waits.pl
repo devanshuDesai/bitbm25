@@ -212,6 +212,7 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 		like($cerr, qr/ERROR:  57014: canceling statement due to user request/, '(c) a cancel ends its wait (57014)');
 		cmp_ok($took, '<', 1, "(c) within 1 s (${\ sprintf('%.3f', $took)} s)");
 		is(join(' ', @{$waits->($c)}[0, 5]), '1 1', '(c) the wait the cancel ended still counts (measure_waits: waits, threshold_waits)');
+		$c->quit;    # its 10 s timer runs on while it idles, and quit checks it
 		my ($s) = $session->(10);
 		$s->query_safe(q{SET statement_timeout = '200ms'});
 		$t0 = time;
@@ -221,6 +222,7 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 		cmp_ok($took, '>=', 0.2, "(c) once it has run 200 ms (${\ sprintf('%.3f', $took)} s)");
 		$s->{stderr} = '';
 		is(join(' ', @{$waits->($s)}[0, 5]), '1 1', '(c) and that wait counts too');
+		$s->quit;
 		usleep(300_000);
 		ok($seen->($lpid, 0.2), '(c) lock_timeout = 10ms has not ended the first wait 300 ms on');
 		is($q->("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker' AND wait_event = '$point'"), '1', '(c) the worker is still parked');
@@ -249,7 +251,7 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 		is($q->(q{SELECT count(*) FROM t WHERE body ==> 'cancelledrow'}), '0', '(c) the cancelled row is not');
 		is($q->(q{SELECT count(*) FROM t WHERE body ==> 'statementtimeoutrow'}), '0', '(c) nor the timed-out one');
 		ok(!$cancels->($log), '(a) and no autovacuum was cancelled at all');
-		$_->quit for ($l, $c, $s);
+		$l->quit;
 	}
 	$a->quit;
 	$node->psql('postgres', "SELECT injection_points_wakeup('$point')") unless $waiting;
