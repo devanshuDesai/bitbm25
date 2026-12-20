@@ -187,7 +187,8 @@ pub(crate) mod tests {
     /// short, each hold's extension within 64.
     #[pg_test]
     fn claim_exact_boundaries() {
-        for (n, runs) in [(1u32, 0), (64, 0), (65, 0), (128, 0), (129, 0), (64, 64), (65, 65), (65, 100), (130, 70), (200, 200)] {
+        // (4,100 pages, a 32 MB output: sixty-four extension calls outside any hold, then two holds)
+        for (n, runs) in [(1u32, 0), (64, 0), (65, 0), (128, 0), (129, 0), (64, 64), (65, 65), (65, 100), (130, 70), (200, 200), (4_100, 0)] {
             let t = format!("cb_{n}_{runs}");
             table(&t, SMALL);
             let index = format!("{t}_idx");
@@ -329,6 +330,166 @@ pub(crate) mod tests {
         assert!(pages_of(&r.claimed_pages).iter().all(|p| free.contains(p)), "the released pages are free");
         assert!(pages_of(&private).iter().all(|p| !free.contains(p)), "the private claim's pages are not");
         assert_eq!(owned("rp_idx", 1), "", "nothing left under RELEASED_OWNER");
+    }
+
+    // ---- released pages and the swaps that free them ----
+
+    /// A table of three flushed segments with a jsonb column, so that every arm of a swap has
+    /// something to do on it, and this backend's descriptor warm (an attempt takes only cached ones).
+    fn arms_fixture(t: &str) -> pgrx::PgRelation {
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        for s in 0..3 {
+            insert(t, s * 50, 50, 256);
+            flush_all(&format!("{t}_idx"));
+        }
+        let rel = open_named(&format!("{t}_idx"));
+        let d = crate::descriptor::read_descriptor(&rel, &meta_of(&format!("{t}_idx")));
+        crate::descriptor::engine_schema_of(&d);
+        rel
+    }
+
+    /// `pages` pages claimed and given back (`alloc::release`): they sit under `RELEASED_OWNER`,
+    /// in flight and so not free, until a swap that publishes. Their numbers.
+    fn released(rel: &pgrx::PgRelation, index: &str, pages: u32) -> Vec<u32> {
+        assert_eq!(in_flight(index, 1), "", "nothing released yet");
+        let c = alloc::claim(rel, pages);
+        assert_eq!(alloc::release(rel, &[c]), alloc::Released::Released);
+        let held = pages_of(&in_flight(index, 1));
+        assert_eq!(held.len() as u32, pages);
+        let free = effective_free(index);
+        assert!(held.iter().all(|p| !free.contains(p)), "released pages are not free yet: {held:?} in {free:?}");
+        held
+    }
+
+    /// After a swap: `held` are free, nothing is left under `RELEASED_OWNER`, and no block is
+    /// unaccounted.
+    fn freed(what: &str, index: &str, held: &[u32]) {
+        let free = effective_free(index);
+        assert!(held.iter().all(|p| free.contains(p)), "{what}: the released pages {held:?} are free: {free:?}");
+        assert_eq!(in_flight(index, 1), "", "{what}: nothing left under RELEASED_OWNER");
+        let lost = Spi::get_one::<i64>(&format!("SELECT unaccounted FROM bitbm25.test_page_accounting('{index}'::regclass)")).unwrap().unwrap();
+        assert_eq!(lost, 0, "{what}: no block unaccounted");
+    }
+
+    fn generation(index: &str) -> u64 {
+        meta_of(index).generation
+    }
+
+    /// I2: pages a cancelled writer gave back are freed by whichever swap publishes next, whatever
+    /// its arm: a flush, an exclusion swap, a schema swap, a recycle with nothing to recycle (one
+    /// transaction has nothing past its horizon), a reclaim of an aborted writer's pages, and an
+    /// inserter's merge. Each arm's own effect is as without released pages.
+    #[pg_test]
+    fn released_survive_every_arm() {
+        // a flush
+        let rel = arms_fixture("ra1");
+        let held = released(&rel, "ra1_idx", 3);
+        insert("ra1", 1_000, 50, 256);
+        flush_all("ra1_idx");
+        assert_eq!(manifest_of("ra1_idx").segments.len(), 4, "the flush's segment");
+        freed("flush", "ra1_idx", &held);
+
+        // an exclusion swap
+        let rel = arms_fixture("ra2");
+        let held = released(&rel, "ra2_idx", 3);
+        crate::test_helpers::exclusion_swap("ra2_idx", "ra2");
+        assert!(manifest_of("ra2_idx").segments[0].excluded > 0, "the exclusion");
+        freed("exclusion", "ra2_idx", &held);
+
+        // a schema swap
+        let rel = arms_fixture("ra3");
+        let held = released(&rel, "ra3_idx", 3);
+        let paths = |rel: &pgrx::PgRelation| crate::descriptor::read_descriptor(rel, &meta_of("ra3_idx")).paths.len();
+        let was = paths(&rel);
+        Spi::run("SELECT bitbm25.test_widen_paths('ra3_idx'::regclass, 2)").unwrap();
+        assert_eq!(paths(&rel), was + 2, "the schema's two paths");
+        freed("schema", "ra3_idx", &held);
+
+        // a recycle
+        let rel = arms_fixture("ra4");
+        let held = released(&rel, "ra4_idx", 3);
+        let g = generation("ra4_idx");
+        Spi::run("SELECT bitbm25.test_recycle('ra4_idx'::regclass)").unwrap();
+        assert_eq!(generation("ra4_idx"), g + 1, "published");
+        freed("recycle", "ra4_idx", &held);
+
+        // a reclaim: an aborted subtransaction's claim is freed with them
+        let rel = arms_fixture("ra5");
+        let held = released(&rel, "ra5_idx", 3);
+        let dead = std::cell::RefCell::new(Vec::new());
+        let aborted = crate::diag::catching::<()>(|| {
+            dead.borrow_mut().extend(alloc::claim(&rel, 2).pages.pages());
+            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "an aborted writer").raise()
+        });
+        assert!(aborted.is_err());
+        let dead = dead.into_inner();
+        assert_eq!(dead.len(), 2);
+        assert!(all_in_flight("ra5_idx").iter().any(|(_, p)| pages_of(p) == dead), "the aborted writer's claim is in flight");
+        Spi::run("SELECT bitbm25.test_reclaim_in_flight('ra5_idx'::regclass)").unwrap();
+        freed("reclaim", "ra5_idx", &held);
+        let free = effective_free("ra5_idx");
+        assert!(dead.iter().all(|p| free.contains(p)), "the aborted writer's pages are free too: {dead:?}");
+
+        // the inserter's merge
+        let rel = arms_fixture("ra6");
+        let held = released(&rel, "ra6_idx", 3);
+        crate::insert_merge::attempt(&rel);
+        let r = crate::insert_merge::last();
+        assert_eq!(r.outcome, "merged", "{r:?}");
+        assert_eq!(manifest_of("ra6_idx").segments.len(), 1, "the merged segment");
+        freed("merge", "ra6_idx", &held);
+    }
+
+    /// I2: a swap that would otherwise return early (a recycle with nothing past its horizon, a
+    /// reclaim with no dead writer) still publishes for released pages: the generation rises and
+    /// they are free. Called again, with nothing left, each publishes nothing.
+    #[pg_test]
+    fn released_survive_early_return() {
+        let rel = arms_fixture("rr");
+        let index = "rr_idx";
+        let g0 = generation(index);
+        Spi::run("SELECT bitbm25.test_recycle('rr_idx'::regclass); SELECT bitbm25.test_reclaim_in_flight('rr_idx'::regclass)").unwrap();
+        assert_eq!(generation(index), g0, "nothing released, nothing to recycle or reclaim: nothing published");
+        for arm in ["test_recycle", "test_reclaim_in_flight"] {
+            let held = released(&rel, index, 3);
+            let g = generation(index);
+            Spi::run(&format!("SELECT bitbm25.{arm}('rr_idx'::regclass)")).unwrap();
+            assert_eq!(generation(index), g + 1, "{arm}: published for the released pages alone");
+            freed(arm, index, &held);
+            Spi::run(&format!("SELECT bitbm25.{arm}('rr_idx'::regclass)")).unwrap();
+            assert_eq!(generation(index), g + 1, "{arm}: a second call publishes nothing");
+        }
+    }
+
+    /// M4, M9: `test_write_claimed` writes arbitrary bytes through a claim, a chain writer and a
+    /// read-back, at the lengths where a page ends: 1, a page less a byte, a page, a page and a byte,
+    /// 3 MB and 64 pages and a byte. Each takes max(1, ceil(len / CAPACITY)) pages, in one hold up to
+    /// 64 pages and two beyond, from an empty free list (all extended), and reads back. Given back,
+    /// the pages are in flight under `RELEASED_OWNER`, neither free nor live, and free after a swap.
+    #[pg_test]
+    fn writer_boundaries() {
+        let c = CAPACITY as u64;
+        for (k, (len, pages)) in [(1, 1u32), (c - 1, 1), (c, 1), (c + 1, 2), (3 << 20, (3u64 << 20).div_ceil(c) as u32), (64 * c + 1, 65)].into_iter().enumerate() {
+            let t = format!("wb{k}");
+            table(&t, SMALL);
+            let index = format!("{t}_idx");
+            assert!(effective_free(&index).is_empty(), "{t}: an empty free list");
+            let (holds, total, extended, ok) = Spi::connect(|cx| {
+                let r = cx.select(&format!("SELECT holds, total, extended, readback_ok FROM bitbm25.test_write_claimed('{index}'::regclass, {len})"), None, &[]).unwrap().first();
+                (r.get::<i32>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap(), r.get::<i64>(3).unwrap().unwrap(), r.get::<bool>(4).unwrap().unwrap())
+            });
+            let what = format!("{len} bytes");
+            assert_eq!((total, extended), (i64::from(pages), i64::from(pages)), "{what}: pages, all extended");
+            assert_eq!(holds, if pages <= 64 { 1 } else { 2 }, "{what}: holds");
+            assert!(ok, "{what}: read back");
+            let held = pages_of(&in_flight(&index, 1));
+            assert_eq!(held.len() as u32, pages, "{what}: in flight under RELEASED_OWNER");
+            assert!(held.iter().all(|p| !effective_free(&index).contains(p)), "{what}: not free");
+            assert!(manifest_of(&index).segments.is_empty(), "{what}: not live");
+            Spi::run(&format!("SELECT bitbm25.test_recycle('{index}'::regclass)")).unwrap();
+            assert!(held.iter().all(|p| effective_free(&index).contains(p)), "{what}: free after a swap");
+            assert_eq!(in_flight(&index, 1), "", "{what}");
+        }
     }
 
     // ---- the mappings of a published merge ----
