@@ -2623,18 +2623,44 @@ pub(crate) struct Held(#[cfg(feature = "measure")] Arc<std::sync::atomic::Atomic
 #[cfg(feature = "measure")]
 mod meter {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
 
     static LIVE: AtomicU64 = AtomicU64::new(0);
     static PEAK: AtomicU64 = AtomicU64::new(0);
+    /// The host's function told each change, on whatever thread makes it (`set_scratch_observer`).
+    static OBSERVER: OnceLock<fn(i64)> = OnceLock::new();
+
+    /// Installs `f`, which is told every change in the bytes scratch files hold: positive as a file
+    /// grows, negative as a directory's whole count is released. It runs on the thread that made the
+    /// change (a merge's workers included) and so must neither block nor call into the host. Once per
+    /// process: a second function, or `f` twice, is a host's mistake and panics.
+    pub fn set_scratch_observer(f: fn(i64)) {
+        if OBSERVER.set(f).is_err() {
+            panic!("the scratch observer is installed once per process");
+        }
+    }
+
+    fn observe(delta: i64) {
+        if let Some(f) = OBSERVER.get() {
+            f(delta);
+        }
+    }
 
     pub(super) fn grew(held: &super::Held, n: u64) {
         held.0.fetch_add(n, Relaxed);
         let live = LIVE.fetch_add(n, Relaxed) + n;
         PEAK.fetch_max(live, Relaxed);
+        if n > 0 {
+            observe(i64::try_from(n).unwrap_or(i64::MAX));
+        }
     }
 
     pub(super) fn released(held: &super::Held) {
-        LIVE.fetch_sub(held.0.swap(0, Relaxed), Relaxed);
+        let n = held.0.swap(0, Relaxed);
+        LIVE.fetch_sub(n, Relaxed);
+        if n > 0 {
+            observe(-i64::try_from(n).unwrap_or(i64::MAX));
+        }
     }
 
     /// The most bytes this process's scratch files held at once since the last call (or since the
@@ -2646,7 +2672,7 @@ mod meter {
 }
 
 #[cfg(feature = "measure")]
-pub use meter::take_scratch_peak;
+pub use meter::{set_scratch_observer, take_scratch_peak};
 
 /// A scratch file. With feature `measure`, its growth is counted against `held` (its directory's
 /// count) as it is written; seeking back and writing over bytes it holds adds nothing.

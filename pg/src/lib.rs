@@ -32,6 +32,8 @@ mod shape_tests;
 mod ids;
 #[cfg(feature = "measure")]
 mod measure;
+#[cfg(feature = "measure")]
+mod scratch_server;
 mod inspect;
 mod inject;
 mod options;
@@ -41,6 +43,8 @@ mod row;
 mod row_tests;
 #[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
 mod measure_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod scratch_server_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod pending_tests;
 #[cfg(any(test, feature = "pg_test"))]
@@ -101,6 +105,8 @@ pub extern "C-unwind" fn _PG_init() {
     tinql::register_gucs();
     scan::shape::register_gucs();
     scale::register_gucs();
+    #[cfg(all(feature = "measure", any(test, feature = "pg_test", feature = "injection_points")))]
+    scratch_server::register_gucs();
     // every bitbm25 setting is defined above: a misspelt one is an error, not a silent no-op
     // SAFETY: a static NUL-terminated prefix, in _PG_init after the definitions.
     unsafe { pg_sys::MarkGUCPrefixReserved(c"bitbm25".as_ptr()) };
@@ -111,6 +117,10 @@ pub extern "C-unwind" fn _PG_init() {
         PREV_CREATE_UPPER_PATHS = pg_sys::create_upper_paths_hook;
         pg_sys::create_upper_paths_hook = Some(create_upper_paths);
     }
+    // last: the library is fully loaded whatever the segment's attach does (measure builds: the
+    // server-wide scratch meter counts from before this process can write scratch)
+    #[cfg(feature = "measure")]
+    scratch_server::install();
 }
 
 /// The planner's hook for a base relation's paths. For now it only notes relations with a bitbm25

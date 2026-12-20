@@ -31,6 +31,8 @@ pub(crate) unsafe fn bulk_delete(
 ) -> *mut pg_sys::IndexBulkDeleteResult {
     // SAFETY: Postgres's arguments: the index open and locked for VACUUM, and its callback.
     unsafe {
+        #[cfg(feature = "measure")]
+        crate::scratch_server::scratch_server_attach();
         let index = PgRelation::from_pg((*info).index);
         let callback = callback.expect("ambulkdelete has a callback");
         let guard = structure_lock(&index, true).expect("waited for");
@@ -86,6 +88,8 @@ pub(crate) unsafe fn cleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_
         if (*info).analyze_only {
             return stats;
         }
+        #[cfg(feature = "measure")]
+        crate::scratch_server::scratch_server_attach();
         let index = PgRelation::from_pg((*info).index);
         let dirs = {
             let guard = structure_lock(&index, true).expect("waited for");

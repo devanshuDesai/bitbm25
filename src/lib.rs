@@ -77,7 +77,7 @@ pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
 /// temporary files, counted as they are written (feature `measure`, a host's measurement builds).
 #[cfg(feature = "measure")]
 #[doc(hidden)]
-pub use seg::take_scratch_peak;
+pub use seg::{set_scratch_observer, take_scratch_peak};
 pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
 pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
 pub(crate) use seg::{Index, Order};

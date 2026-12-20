@@ -276,6 +276,17 @@ mod bitbm25 {
         ::bitbm25::take_scratch_peak() as i64
     }
 
+    /// The server's scratch bytes (review M4; piece-wp's contract): every backend's and worker's
+    /// merge scratch files, summed in a named DSM segment. `live` is what is held now and `peak`
+    /// the most since the last reset. With `reset`, a new interval begins (peak := live) and this
+    /// is its first reading: it is defined against a quiescent state or a synchronized interval,
+    /// and clears the bytes the meter missed only when no counted scratch is held. Raises
+    /// `scratch-meter-incomplete` while any process wrote scratch it did not count.
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_scratch_server(reset: bool) -> TableIterator<'static, (name!(live, i64), name!(peak, i64))> {
+        TableIterator::once(crate::scratch_server::reading(reset))
+    }
+
     /// Takes the index's structure lock, waits for the advisory lock `signal_key` (which the
     /// caller's driver holds), releases the structure lock, then takes and releases it
     /// `reacquire` times, holding it 1 ms each. Returns when it released it first, in seconds
