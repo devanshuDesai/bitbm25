@@ -47,3 +47,15 @@ CREATE FUNCTION bitbm25."segment_count"(
 STRICT STABLE PARALLEL SAFE
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'segment_count_wrapper';
+
+-- The rule README's "Upgrading" gives, where the operator runs the update (review M5): the older
+-- library publishes a VACUUM merge without checking that its inputs are still listed, so a session
+-- that started before the install can publish again a merge another session's inserter made. A
+-- WARNING, since an extension script runs with client_min_messages at least WARNING.
+DO $$
+BEGIN
+	RAISE WARNING 'pg_bitbm25 0.1.1: reconnect every session that started before the new library was installed before you set merge_on_insert on any index'
+		USING DETAIL = 'Such a session still runs the older library, whose VACUUM can publish a merge of segments another session has already merged, which lists their rows twice until REINDEX.',
+			HINT = 'See "Upgrading" in the pg_bitbm25 README.';
+END
+$$;

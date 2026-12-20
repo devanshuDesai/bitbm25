@@ -37,7 +37,7 @@ my $more = sub { my ($from) = @_; "INSERT INTO t SELECT g, 'w' || g % 10 || ' la
 
 # (a) upgrade: W0 writes raw records, the new binary adds pre-analyzed ones beside them.
 SKIP: {
-	skip 'BITBM25_PREV_INSTALL is not set (the previous release install, R3)', 11 unless $prev;
+	skip 'BITBM25_PREV_INSTALL is not set (the previous release install, R3)', 12 unless $prev;
 	my $old = PostgreSQL::Test::Cluster->new('w0', install_path => $prev);
 	$old->init(allows_streaming => 1);
 	$old->append_conf('postgresql.conf', 'autovacuum = off');
@@ -64,8 +64,10 @@ SKIP: {
 	pass('verify is clean');
 	is($n->(q{SELECT count(*) FROM t WHERE body ==> 'needle'}), '1', 'the W0 overflow row is found');
 	# the catalog step: the version's functions arrive through ALTER EXTENSION .. UPDATE (R22)
-	$n->(q{ALTER EXTENSION pg_bitbm25 UPDATE});
+	my ($upd_out, $upd_err);
+	$new->psql('postgres', 'ALTER EXTENSION pg_bitbm25 UPDATE', stdout => \$upd_out, stderr => \$upd_err, on_error_die => 1);
 	is($n->(q{SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'}), '0.1.1', 'the catalog is at 0.1.1');
+	like($upd_err, qr/WARNING:  pg_bitbm25 0\.1\.1: reconnect every session that started before the new library was installed before you set merge_on_insert on any index/, 'the update tells the operator to reconnect older sessions before setting merge_on_insert (M5)');
 	# \df: the contract's signatures (the plan's Interface contract: the argument, the result, the volatility and the parallel safety)
 	my $sig = sub { $n->(qq{SELECT pg_get_function_identity_arguments(p.oid) || ' -> ' || pg_get_function_result(p.oid) || ' ' || p.provolatile::text || p.proparallel::text FROM pg_proc p WHERE p.pronamespace = 'bitbm25'::regnamespace AND p.proname = '$_[0]'}) };
 	is($sig->('segment_count'), 'index regclass -> bigint ss', 'segment_count(index regclass) bigint, stable and parallel safe');

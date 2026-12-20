@@ -471,9 +471,12 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   EXTENSION pg_bitbm25 UPDATE` in each database. The update adds `bitbm25.backend_merges()` and
   `bitbm25.segment_count(index)` and changes no index. The option and the merge come with the
   library, which a backend loads once, so a session that started before the install keeps the old
-  library: reconnect it before using the option or the two functions. The option is read from the
-  index's definition and written to no page, so no index is rebuilt, and turning it off (`ALTER
-  INDEX ... SET (merge_on_insert = false)`) stops further merges without touching a published one.
+  library: reconnect it before using the option or the two functions. The update says so in a
+  WARNING: the older library's VACUUM publishes its merge without checking that its inputs are still
+  listed, so an older session can publish again segments a newer session's inserter merged, and
+  their rows are then listed twice until REINDEX. The option is read from the index's definition and
+  written to no page, so no index is rebuilt, and turning it off (`ALTER INDEX ... SET
+  (merge_on_insert = false)`) stops further merges without touching a published one.
 - Each pending row is one record: its text and covered values, or under `pending_analyzed` its
   analyzed terms and covered values. A list can hold both kinds, so changing the option needs no
   rebuild. Without `pending_analyzed`, a row whose text length doesn't bound its positions within
