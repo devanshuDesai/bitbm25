@@ -37,7 +37,7 @@ my $more = sub { my ($from) = @_; "INSERT INTO t SELECT g, 'w' || g % 10 || ' la
 
 # (a) upgrade: W0 writes raw records, the new binary adds pre-analyzed ones beside them.
 SKIP: {
-	skip 'BITBM25_PREV_INSTALL is not set (the previous release install, R3)', 9 unless $prev;
+	skip 'BITBM25_PREV_INSTALL is not set (the previous release install, R3)', 11 unless $prev;
 	my $old = PostgreSQL::Test::Cluster->new('w0', install_path => $prev);
 	$old->init(allows_streaming => 1);
 	$old->append_conf('postgresql.conf', 'autovacuum = off');
@@ -66,6 +66,12 @@ SKIP: {
 	# the catalog step: the version's functions arrive through ALTER EXTENSION .. UPDATE (R22)
 	$n->(q{ALTER EXTENSION pg_bitbm25 UPDATE});
 	is($n->(q{SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'}), '0.1.1', 'the catalog is at 0.1.1');
+	# \df: the contract's signatures (the plan's Interface contract: the argument, the result, the volatility and the parallel safety)
+	my $sig = sub { $n->(qq{SELECT pg_get_function_identity_arguments(p.oid) || ' -> ' || pg_get_function_result(p.oid) || ' ' || p.provolatile::text || p.proparallel::text FROM pg_proc p WHERE p.pronamespace = 'bitbm25'::regnamespace AND p.proname = '$_[0]'}) };
+	is($sig->('segment_count'), 'index regclass -> bigint ss', 'segment_count(index regclass) bigint, stable and parallel safe');
+	my @cols = qw(attempts merges no_run deferred_planning skipped_busy output_over_cap interrupted publish_busy refused errored left_over_cap left_excluded left_barrier left_under_target left_singleton left_not_cached left_damaged left_over_budget release_deferred probes maps prepares examined_bytes extended_blocks publish_wait_ms plan_ms merge_lock_wait_ms flushed_segments flushed_bytes structure_waits structure_wait_ms);
+	my %real = map { $_ => 1 } qw(publish_wait_ms plan_ms merge_lock_wait_ms structure_wait_ms);
+	is($sig->('backend_merges'), ' -> TABLE(' . join(', ', map { "$_ " . ($real{$_} ? 'double precision' : 'bigint') } @cols) . ') vr', 'backend_merges() returns the contract\'s 31 columns, volatile and parallel restricted');
 	is($n->(q{SELECT bitbm25.segment_count('t_a'::regclass) = (bitbm25.index_info('t_a'::regclass)->'segments'->>'count')::int8}), 't', 'segment_count reads the manifest');
 	$n->(q{ALTER INDEX t_b SET (merge_on_insert = true)});
 	$n->($more->(5000) . q{; VACUUM t});
