@@ -342,13 +342,14 @@ sub account
 
 if (want('main'))
 {
+	my $main_from = Test::More->builder->current_test;
 	$q->("CREATE TABLE m (id bigserial, grp int, body text) WITH ($tbl)");
 	# the build's rows come from eight groups, so the index has eight key ranges
 	$q->("INSERT INTO m (grp, body) SELECT i % 8, 'w' || (i % 50) || ' x' || i FROM generate_series(1, 1600) i");
 	$q->("CREATE INDEX m_idx ON m USING bitbm25 (body, grp) WITH (partition_by = 'grp', target_segment_count = 8, max_mutable_segment_size = $LIMIT, max_merged_segment_size = 1024, merge_on_insert = true, pending_analyzed = false)");
 	$q->("CREATE INDEX m_b ON m USING bitbm25 (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
 	register_table('m', 'm_idx', 'm_b');
-	$q->('CREATE TABLE done (g int, backend_merges jsonb, claims jsonb)');
+	$q->('CREATE TABLE done (g int, first int, backend_merges jsonb, claims jsonb, waits jsonb)');
 	$q->('CREATE TABLE att AS SELECT 0 AS sess, 0 AS round, l.* FROM bitbm25.test_last_merge() l WHERE false');
 	cmp_ok($q->("SELECT bitbm25.segment_count('m_idx'::regclass)"), '>=', 8, 'main: the build made a segment per range');
 
@@ -374,7 +375,7 @@ BEGIN
     END IF;
     COMMIT;
   END LOOP;
-  INSERT INTO done SELECT $g, (SELECT to_jsonb(b) FROM bitbm25.backend_merges() b), (SELECT to_jsonb(c) FROM bitbm25.measure_claims() c);
+  INSERT INTO done SELECT $g, $first, (SELECT to_jsonb(b) FROM bitbm25.backend_merges() b), (SELECT to_jsonb(c) FROM bitbm25.measure_claims() c), (SELECT to_jsonb(w) FROM bitbm25.measure_waits() w);
 END \$\$
 SQL
 	};
@@ -433,6 +434,22 @@ SQL
 	my $cap = $q->("SELECT bitbm25.index_info('m_idx'::regclass)->'metapage'->>'capacity'");
 	my @att = map { [split /\|/, $_, -1] } split /\n/, $q->(q{SELECT outcome, claimed_pages, output_bytes, heap_peak, coalesce(estimate::text, ''), holds, extended, max_hold_extended FROM att});
 	my $attempts = @att;
+	# what the attempts ended as, per run, and each writer's own counters: noted, and printed once a
+	# check of this block has failed (a CI log keeps only the diagnostics)
+	my @phase = ('', 'the first run', 'the second run', 'the quiet pairs');
+	my $outcomes = join("\n",
+		(map { "main: $phase[$_->[0]]: attempts by outcome: $_->[1]" } map { [split /\|/] } split /\n/, $q->(q{SELECT f, string_agg(outcome || '=' || n, ' ' ORDER BY outcome) FROM (SELECT CASE WHEN round < 4 THEN 1 ELSE 2 END f, outcome, count(*) n FROM att GROUP BY 1, 2) h GROUP BY f ORDER BY f})),
+		(map { "main: unmerged attempts, outcome|reached|refusal|limit|count: $_" } split /\n/, $q->(q{SELECT outcome, reached, refusal, split_part("limit", ':', 1), count(*) FROM att WHERE outcome <> 'merged' GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4})),
+		(map { "main: writer (run from unit|session) and its nonzero backend_merges and measure_waits: $_" } split /\n/, $q->(q{SELECT first, g, (SELECT string_agg(key || '=' || value, ' ' ORDER BY key) FROM jsonb_each_text(backend_merges) WHERE value <> '0'), (SELECT string_agg(key || '=' || value, ' ' ORDER BY key) FROM jsonb_each_text(waits) WHERE value <> '0') FROM done ORDER BY first, g})));
+	note($outcomes);
+	my $shown = 0;
+	my $show = sub
+	{
+		my $tb = Test::More->builder;
+		return if $shown || !grep { !$_ } ($tb->summary)[$main_from .. $tb->current_test - 1];
+		diag($outcomes);
+		$shown = 1;
+	};
 	cmp_ok($attempts, '>=', 20, "main: $attempts attempts were recorded");
 	my %known = map { $_ => 1 } @OUTCOME_NAMES;
 	is(join(',', grep { !$known{$_} } map { $_->[0] } @att), '', 'main: every attempt ended in a counted outcome');
@@ -450,6 +467,7 @@ SQL
 	cmp_ok((sort { $b <=> $a } map { $_->{c}{max_hold_extended} } @done)[0], '<=', 64, 'main: and max_hold_extended <= 64 in every writer');
 	my @trace_max = log_since($from) =~ /max_hold_extended=(\d+)/g;
 	cmp_ok((sort { $b <=> $a } @trace_max)[0], '<=', 64, 'main: and in every claim line of the trace (' . scalar(@trace_max) . ' lines)');
+	$show->();
 
 	# the sampler opens no segment: with one cache file removed, a pass over both indexes leaves
 	# cache_bytes as it was (a sampler that opens the index's segments would build the file again)
@@ -552,6 +570,7 @@ SQL
 	my @beside = grep { $_->{type} eq 'swap' && $_->{index} == $IDX{m_idx} && $_->{n} > $sta->{n} && $_->{n} < $trm->{n} && $_->{op} == 0 && $_->{kind} eq 'flush' } @ev;
 	cmp_ok(scalar(@beside), '>=', 1, "main (3): an inserter's flush swap lies inside the VACUUM's operation, which reports its own contribution (added $own->{added}, removed $own->{removed}) beside the global identity");
 	note explain { map { $_ => $r->{report}{$_} } grep { $_ ne 'ops' } keys %{ $r->{report} } };
+	$show->();
 }
 
 # ---- rounds: a table of two bitbm25 indexes through two bulk-delete rounds ----
