@@ -1,0 +1,28 @@
+# c1: a49845416d40e010 whole binary; __text e07e03739a17cb71
+#   c1 	Section __text: 1604288
+#   c1 	Section __gcc_except_tab: 41288
+#   c1 	Section __const: 677312
+#   c1 	Section __cstring: 25098
+#   c1 	Section __eh_frame: 145520
+#   c1 	Section __const: 606944
+# gate: e90aa0b83748eab8 whole binary; __text a8e8ad93807e77b7
+#   gate 	Section __text: 1604160
+#   gate 	Section __gcc_except_tab: 41288
+#   gate 	Section __const: 677312
+#   gate 	Section __cstring: 25124
+#   gate 	Section __eh_frame: 145520
+#   gate 	Section __const: 606944
+# base: 64afa0eccd5df1b8 whole binary; __text 9915a19e6df46837
+#   base 	Section __text: 1588992
+#   base 	Section __const: 676964
+#   base 	Section __gcc_except_tab: 40900
+#   base 	Section __cstring: 24944
+#   base 	Section __eh_frame: 143712
+#   base 	Section __const: 606744
+# c1t: 4de4de24645e25ba whole binary; __text 3b56a3364b2bffbe
+#   c1t 	Section __text: 1604224
+#   c1t 	Section __gcc_except_tab: 41288
+#   c1t 	Section __const: 677312
+#   c1t 	Section __cstring: 25111
+#   c1t 	Section __eh_frame: 145520
+#   c1t 	Section __const: 606944

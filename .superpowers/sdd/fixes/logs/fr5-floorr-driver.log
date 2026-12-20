@@ -1,0 +1,14 @@
+37c37
+< HERE=$(cd "$(dirname "$0")" && pwd)
+---
+> HERE=/Volumes/ExternalData/exp/bitbm25-fixes/bench/pg_ab
+81a82
+> 	[ -z "${AB_KEEP:-}" ] || { mkdir -p "$AB_KEEP" && cp -R "$pkg" "$AB_KEEP/$LABEL-$name"; }
+119a121
+> 	for data in $STARTED; do "$BIN/pg_ctl" -D "$data" -l "$data/log" -m fast -w restart >/dev/null; done
+137a140
+> [ -z "${AB_DIGESTS:-}" ] || sh "$AB_DIGESTS" "$BIN" "$AB_PORT:$A" "$((AB_PORT + 1)):$B" >>"$OUT" || true
+run aa-1: waiting for the build lock 02:37:40
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floorr-aa-1-20261220-023740-MgOYnv.log
+run aa-1 rc=0 02:42:06
+run ab-1: waiting for the build lock 02:42:06

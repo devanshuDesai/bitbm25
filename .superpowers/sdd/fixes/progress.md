@@ -775,3 +775,219 @@ Against 98eb1cb every case but one is within the bar. Dense `zz` is +0.147% (rul
 - CHECK18 (fr4-close-check18.log, BITBM25_PREV_INSTALL set, port 29718): pgrx 905 passed, 0 failed; isolation 9 of 9; TAP 1173 tests in 37 files, PASS; rc=0.
 - CHECK17 (fr4-close-check17.log, port 29717): pgrx 903 passed, 0 failed; isolation 9 of 9; TAP 1173 tests in 37 files, PASS; rc=0.
 - The checks ran in two parts (fr4-tools/checks.sh, PART=engine then PART=pg), both on b5360be with no tracked change, the Postgres part while the final A/B measured. The commit after b5360be (this ledger's) changes only this directory, which no check reads.
+
+## Fix round 5
+
+Brief: fr5-brief.md (independent review /Volumes/ExternalData/esd-logs/fixes-review4.md: ALIGNED; Minor 1, the dense `zz` case at +0.147% against 98eb1cb; Minor 2, no guard for `panic = "abort"`; and one test comment). Round start 4c3bc7c, last code commit b5360be. Logs are in logs/, named `fr5-*` and `ab-fr5-*`. Tools are in fr5-tools/: round 4's harnesses with their paths moved to the exp folder bitbm25-fr5-bench, and the new ones named below. Commits, in order: a7c1a42 (Minor 1, shape C1), 4ba5f27 (Minor 2), 97567b9 (the test comment), e92ef98 (Minor 1, shape C2, which replaces C1), and this ledger's. Variants are stash commits, for measurement only. fr5b-brief.md added the floor measurement of Postgres cases 17, 25 and 28 (below), this ledger, and the teardown of bitbm25-fr5-bench. That folder held the builds, clusters and kept packages; `exp done` removes it after this commit. Its load.log is kept here as logs/fr5-load.log, which overlap.py reads once the folder is gone.
+
+### Fixed
+
+- Fixed: Minor 1, a7c1a42 and then e92ef98.
+  - C1, a7c1a42. The catch for a held value's stop moved from `place` to `Highlighter::within`, around `highlights_of`, only when `most.held()`. `place` calls `place_each` once, as F7 did. The refusal travels in a thread-local, `HELD_REFUSAL: Cell<Option<io::Error>>`, set before the unwind and taken where it is caught, because unwinding out of `place` drops its `refused`. The payload stays the zero-sized `HeldStop`.
+  - Thread-local or payload, two variants on b5360be: C1t 214c4b8 (thread-local) and C1b d2e40ac (`HeldStop(io::Error)`). Bench-binary instruction counts, one batch (fr5-disasm-count1.log, fr5-tools/batch1.sh, 3 alternating rounds, against 98eb1cb):
+
+  | Case | b5360be | C1t | C1b |
+  |---|---|---|---|
+  | dense `zz` | +0.133% | -0.006% | +0.080% |
+  | dense `a OR q` | +0.060% | +0.038% | +0.011% |
+  | `tion OR "the house"` (en) | +0.087% | +0.041% | +0.177% |
+  | `@many` (distinct) | -0.173% | -0.153% | -0.196% |
+
+  - The payload's box adds an allocation and its failure path to the refusal arm, and the counts put C1b above C1t on `zz` and English. C1t went on.
+  - C1t against 98eb1cb, round 4's harnesses, both sides fresh, alternating, 6 rounds (fr5-tools/batch2.sh): ab-stop `a OR q` +0.032%, `zz` +0.016% (ab-fr5-stop-C1t-98eb1cb-*); ab-ana `zz` +0.036%, `a OR q` +0.018%, English +0.052%, `@many` -0.161%, n-gram `3,3` -0.555%, n-gram `1,2` dense -2.429%, every `analyze` case within 0.022% (ab-fr5-analysis-98eb1cb-C1t-*); case 30 -3.872%, case 31 +0.040% (ab-fr5-held-C1t-98eb1cb-*, fr5-ab-held-cases.txt). C1 was within the bar on every case item 1 names, and was committed. Tests: fr5-c1-tests.log.
+  - C1's final A/B (head 97567b9; ab-fr5-*-final-*.log, kept) found what item 1's cases did not. Against 98eb1cb: case 28 +0.268% and case 23 +0.247%; mixed case 2 +0.383% and case 6 +0.147%. Cases 28, mixed 2 and mixed 6 are `snippet(title, max_num_chars => 30)` over short titles. Against b5360be most highlight cases were +0.1% to +0.4%.
+  - Where the loop went (fr5-tools/pgdylib.sh: each commit's Postgres library built under one path; sizes from nm). b5360be: `functions::highlights_of` 11,952 bytes, the loop in an out-of-line `place_each` instance, 6,632. C1: the engine's `Highlighter::highlights_of` out of line, 17,744 bytes, with `place` and the loop folded into it; the Postgres function 1,612. The catch gave `highlights_of` two callers, so LLVM kept it out of line and inlined `place` into it.
+  - C2, a99b548 (stash on 97567b9): the catch in `highlights_of`, around `place`, only when held. `place` then has two callers and stays a function of its own with the loop: Postgres `highlights_of` 11,508 bytes, `place` 7,596, b5360be's structure. Against 98eb1cb (fr5-tools/batch3.sh, 6 rounds): ab-stop `zz` -0.123%, `a OR q` -0.152%; ab-ana every case within +0.027%, n-gram `3,3` -0.639%, `1,2` dense -2.713%; Postgres highlight within +0.085% on every case but case 28, +0.339% (case 30 -4.099%, case 31 -0.200%); mixed case 2 +0.257%, the rest below zero. Tests: fr5-c2-tests.log.
+  - The placement closure (`try_place_each`'s closure for `place`; otool, padding left out) was 615 instructions in C2 and in C1 to b5360be's 567. The refusal arm made the error before its branch, so both branches carried `why.error`'s formatting (`format_inner` and `io::Error::new` twice each) beside the inline thread-local set, and the loop's registers moved.
+  - C2h, 4ec600f: the set and the unwind in a `#[cold] #[inline(never)] fn held_stop(e)`. Closure 611. Cases 23, 28 and 29 (fr5-ab-layout-cases.txt, fr5-tools/ab-layout.sh): +0.102%, -0.097%, +0.126% against b5360be; -0.016%, +0.126%, -2.593% against 98eb1cb. ab-stop `zz` -0.111%, `a OR q` -0.139%. Tests: fr5-c2h-tests.log.
+  - C2r, 30c944d, committed as e92ef98 with its docs: the arm stores the refusal in `refused` first, as b5360be's arm did, and `held_stop(&mut refused)` moves it to the thread-local and unwinds. Closure 559 instructions to b5360be's 567: the same code but for register assignment, two spills placed elsewhere, and `mov x0, x21; bl held_stop` where b5360be set up `resume_unwind`'s two arguments and called it. Cases 23, 28 and 29: -0.095%, +0.188%, +0.135% against b5360be; -0.020%, -0.121%, -2.631% against 98eb1cb.
+  - Tests on e92ef98's tree (fr5-c2r-tests.log): merge_memory with the oracle features 47 passed (`highlight_refusal_stops_the_analysis`, `highlight_held_placement_passes_a_panic_on`, `highlight_refusal_keeps_the_first_error` among them), every memory test (11), and the highlight and heap_bound unit tests (13).
+  - Release features (fr5-tools/ab-rel.sh: bench/analysis_ab/ab.sh with one line changed, the bench crate's dependency given packaging/build.sh's features `icu jieba chinese-convert lindera-ja lindera-ko`; e92ef98 against 98eb1cb, 6 rounds, the analysis A/B's default cases and dense `zz`; ab-fr5-rel-98eb1cb-clean-*.log, clean): dense `zz` +0.000%, dense `a OR q` -0.035%, English -0.046%, `@many` -0.218%, n-gram `3,3` -0.677%, n-gram `1,2` dense -2.304%. Every `analyze` case is within +0.041% (Greek), the rest within 0.005%. The shipped tokenizer set changes nothing the default build measured. An earlier run, overlapped by another agent's build (ab-fr5-rel-98eb1cb-last-*.log), read the same within 0.04 points on every case but n-gram `1,2` dense (-2.004%).
+- Fixed: Minor 2, 4ba5f27. The unwind is gated on `cfg!(panic = "unwind")`. Built with abort, a held value reads on past its refusal as a proved value does, storing nothing, and returns the same error round 3 returned.
+  - Program: fr5-tools/heldabort-main.rs, built by fr5-tools/heldabort.sh against a commit under each strategy (`CARGO_PROFILE_RELEASE_PANIC=unwind` and `=abort`, release profile). Its value has 2,000 distinct words. It finds the least budget that admits it, holds it a byte under, and requires QuotaExceeded.
+  - RED at a7c1a42 (fr5-m2-red-a7c1a42.log): unwind, exit 0 with QuotaExceeded at 826,879 bytes; abort, the process died with SIGABRT (exit status 134) at the first held refusal of the search.
+  - GREEN at 4ba5f27 (fr5-m2-green-4ba5f27.log): both strategies exit 0, find the same least budget (826,880 bytes), and are refused with QuotaExceeded a byte under it. On the final code commit, e92ef98, the same (fr5-m2-final-e92ef98.log).
+  - Cost under unwind, none: a7c1a42 and 4ba5f27, built in turn under one path, give byte-identical `__TEXT,__text` (fr5-m2-samepath.log, fr5-tools/samepath.sh: digest 80c591f29bc2ae76, 1,604,160 bytes each). On e92ef98, against 674c0e0 (a stash commit of e92ef98 without the gate), the whole binaries are byte-identical (fr5-m2-samepath-e92ef98.log, fr5-tools/batch5.sh: digest 1185c45eb740f900, `__text` 1,603,584 bytes).
+- Fixed: the test comment, 97567b9. `highlight_token_past_its_most_within_budget`'s comment says that it guards the real heap at a refusal, that it passes with the bound before fixes-fr4, and that `heap_bound::tests::held_bound_covers_the_token_past_its_most` pins the k + 1 charge.
+  - Checked before the edit (fr5-t3-mut-old-bound.log, fr5-tools/mut-comment.sh): with `bound()` as it was at 210fdc3, the memory test passes and the unit test fails.
+
+### Rulings
+
+- fixes-fr5: Minor 1 is closed by e92ef98 (C2r). C1 (a7c1a42) was within the bar on every case item 1 named, and was committed. Its final A/B then put case 28 at +0.268%, case 23 at +0.247%, and mixed cases 2 and 6 at +0.383% and +0.147%. The catch gave the engine's `highlights_of` a second caller, so LLVM kept it out of line and folded `place` and its loop into it. C2r keeps b5360be's structure. `place` is a function of its own with the loop, and its placement closure is b5360be's code apart from register assignment (559 instructions to 567). On e92ef98's clean A/B against 98eb1cb: dense `zz` -0.105%, dense `a OR q` -0.159%, n-gram `3,3` -0.822%, n-gram `1,2` dense -2.574%, case 30 -4.080%, case 31 -0.154%. Every engine `analyze` case is within +0.011%.
+- fixes-fr5b: Postgres cases 25 and 28 are within the bar against 98eb1cb. The clean run read them at +0.113% and +0.229%. Measured on one footing, five A/A runs against five A/B runs (below), case 25's D is +0.048% (SE 0.014%). Case 28's is -0.081% (SE 0.076%), and +0.089% (SE 0.064%) again with every round on a fresh server start.
+- fixes-fr5b: Ruling the owner must accept: case 17, the EXPLAIN that the clean run read at +0.600%, is unresolved by the brief's rule. It is not shown to be a regression, and not shown to be within the bar. Its D is +0.251% (SE 0.286%) on the 6-round footing and +0.203% (SE 0.145%) with each of 12 rounds on a fresh server start. Both are above +0.1% and within 2 SE. 98eb1cb against itself moved from -0.822% to +0.504% across five runs. Read by build (fr5-tools/pool.py), the two footings put e92ef98's median at +0.068% (SE 0.137%) and +0.308% (SE 0.204%), and its least round at +0.044% (SE 0.124%) and -0.044% (SE 0.098%). A rank-sum over every round gives z +1.09 and +0.99, so no shift is detected. Each build's least round leaves out an upper tail of extra work that some rounds carry, whose source was not found. The case plans the query and runs no highlight, at 8.3M instructions. No code changed for it.
+- fixes-fr5b: A run's offset is not the code change. It comes from the server start. With one library and one cluster's files, case 28 moved by up to 0.35% between postmaster starts and by at most 0.045% within one. The build path moves the code as well: two builds of 98eb1cb in one run differ in 79 functions. The clusters are identical apart from the index's random incarnation. Details are under the floor measurement below. This round's earlier claim, that one commit's count moves by up to 0.30% between runs because each run builds under a fresh path, had the right size but only part of the cause. A fresh path does change the code, through the crates' hashes rather than the path's length. But one build moves as far across server starts alone.
+- fixes-fr5: Ruling the owner must accept: mixed case 2 is +0.260% in the clean run, and it was not measured on the floor's footing. It is case 28's workload, `snippet(max_num_chars => 30)` over short titles, on jsonb. The overlapped run measured it at -0.130%. e92ef98's four builds in this round's mixed runs (clean and `last`, against each base) read 284.84M, 284.88M, 285.63M and 284.30M (mean 284.91M). 98eb1cb's four (the clean, `last`, `final` and C2 runs) read 284.12M, 284.10M, 285.61M and 285.25M (mean 284.77M). That is +0.05%, with the same per-run swing as case 28. Inferred to be within the bar by the same mechanism, not measured.
+- fixes-fr5: Against b5360be, the clean run puts highlight cases 7 to 17 at +0.04% to +0.29%, and mixed cases 1 and 2 at +0.217% and +0.284%. b5360be is not the bar. Against 98eb1cb, highlight cases 7 to 16 are -0.09% to -2.92% and mixed case 1 is -4.514%; case 17 and mixed case 2 have their own rulings. The same commit, e92ef98, built in both clean runs, moved by up to +0.194% between them (case 13, 7578.52M and 7593.24M). So gaps of that size between two builds sit inside what a build and a server start move on their own.
+- fixes-fr5: The `last` runs (head e92ef98, ab-fr5-*-last-*.log) overlapped other agents' builds, checks and regression runs (overlap.py), or ran before load.log existed. Each stage was rerun with the build lock held around its whole A/B (fr5-tools/run-clean.sh), and every rerun's window is clean. No verdict rests on a `last` run. They are listed apart below. The `final` runs (head 97567b9, C1) predate load.log, and only C1's ruling uses them.
+- fixes-fr5: Ruling the owner must accept: under `panic = "abort"`, a held value's refusal no longer stops its placement early. It reads on to the value's end, storing nothing, and returns the same QuotaExceeded that round 3 returned. The cost is time on a refused value, not memory. Under unwind the gate costs nothing, since the two trees build to byte-identical code (Minor 2, above).
+
+### A/Bs (head e92ef98; both sides built fresh by the round's harnesses, alternating order, 6 rounds; instructions, median [min-max])
+
+Each table comes from the clean reruns. Each stage ran with the build lock held around its whole A/B, build and measurement (fr5-tools/run-clean.sh, logs/fr5-clean-driver.log). overlap.py found no other build, check or regression run in any measuring window, from fr5-tools/loadlog.sh's sample every 15 s. Each table shows the head's change against each base, its percentages recomputed from the medians (`RUNS=clean fr5-tools/abtable.py`), and the medians of its first column. Every run's results are equal in every round, between the sides and across rounds. The bar is 98eb1cb. b5360be is round 4's head.
+
+#### Highlight generation in Postgres (bench/pg_ab/ab.sh via fr5-tools/ab-pg.sh, release packages; setup fr3-ab-highlight-setup.sql, cases fr3-ab-highlight-cases.txt)
+
+logs: ab-fr5-highlight-98eb1cb-clean-20261220-005109-3CChLt.log (head e92ef98), ab-fr5-highlight-b5360be-clean-20261220-005744-QdEdLM.log (head e92ef98)
+
+| Case | 98eb1cb run clean | b5360be run clean | base, head (first column) |
+|---|---|---|---|
+| case 1 | -1.992% | +0.058% | 2078.64M [2078.59-2078.68], 2037.24M [2037.20-2037.93] |
+| case 2 | -1.465% | +0.082% | 1851.56M [1851.54-1852.07], 1824.43M [1824.03-1825.92] |
+| case 3 | -2.006% | +0.072% | 1865.07M [1864.76-1865.56], 1827.66M [1827.64-1827.87] |
+| case 4 | -12.106% | -0.052% | 1229.29M [1229.07-1229.40], 1080.47M [1080.08-1080.84] |
+| case 5 | -3.934% | +0.180% | 28.98M [28.95-29.32], 27.84M [27.83-28.09] |
+| case 6 | -0.708% | +0.083% | 1791.83M [1791.79-1791.94], 1779.14M [1779.06-1779.46] |
+| case 7 | -2.717% | +0.220% | 304.06M [304.03-304.53], 295.80M [295.76-295.96] |
+| case 8 | -2.921% | +0.275% | 473.39M [473.32-473.60], 459.56M [459.54-460.29] |
+| case 9 | -2.156% | +0.225% | 8649.68M [8649.53-8650.48], 8463.16M [8462.82-8463.52] |
+| case 10 | -2.043% | +0.035% | 432.21M [432.19-432.43], 423.38M [423.35-423.54] |
+| case 11 | -0.152% | +0.177% | 7311.76M [7311.68-7312.70], 7300.63M [7300.55-7300.87] |
+| case 12 | -0.087% | +0.130% | 7127.58M [7126.35-7128.42], 7121.38M [7121.30-7121.61] |
+| case 13 | -0.101% | +0.293% | 7586.16M [7586.09-7586.51], 7578.52M [7578.38-7578.72] |
+| case 14 | -1.584% | +0.206% | 6665.46M [6665.40-6668.75], 6559.88M [6559.75-6561.76] |
+| case 15 | -2.030% | +0.058% | 716.58M [716.53-718.67], 702.03M [701.96-702.18] |
+| case 16 | -0.455% | +0.169% | 83.53M [83.52-83.67], 83.15M [83.12-83.34] |
+| case 17 | +0.600% | +0.240% | 8.33M [8.33-8.51], 8.38M [8.37-8.56] |
+| case 18 | -11.424% | -0.159% | 3514.42M [3513.99-3515.69], 3112.93M [3112.29-3114.11] |
+| case 19 | -2.520% | -0.164% | 3415.69M [3415.13-3416.41], 3329.60M [3328.78-3330.83] |
+| case 20 | -0.386% | +0.016% | 1698.72M [1698.67-1699.46], 1692.17M [1692.08-1692.46] |
+| case 21 | -1.451% | +0.074% | 1063.64M [1063.54-1063.71], 1048.21M [1048.16-1048.27] |
+| case 22 | -0.036% | +0.061% | 1562.84M [1561.37-1576.80], 1562.27M [1561.90-1577.46] |
+| case 23 | +0.031% | -0.002% | 3831.35M [3829.13-3856.60], 3832.53M [3829.79-3855.55] |
+| case 24 | +0.043% | +0.029% | 3925.51M [3923.45-3939.42], 3927.21M [3924.66-3940.68] |
+| case 25 | +0.113% | -0.010% | 7738.98M [7736.85-7762.77], 7747.74M [7738.94-7762.84] |
+| case 26 | -0.204% | -0.179% | 3051.48M [3050.90-3052.41], 3045.24M [3044.84-3045.96] |
+| case 27 | -0.184% | -0.187% | 3050.57M [3050.18-3053.36], 3044.97M [3044.19-3045.86] |
+| case 28 | +0.229% | +0.114% | 462.39M [462.38-462.42], 463.45M [463.44-463.47] |
+| case 29 | -2.643% | +0.090% | 432.15M [432.14-432.32], 420.73M [420.72-420.76] |
+| case 30 | -4.080% | -0.165% | 2380.35M [2377.06-2381.55], 2283.23M [2280.45-2284.68] |
+| case 31 | -0.154% | -0.149% | 2368.49M [2366.11-2369.99], 2364.85M [2363.77-2366.12] |
+
+largest change against 98eb1cb: +0.600% (case 17, 98eb1cb run clean)
+
+Against 98eb1cb, three cases read over the bar in this run: 17 (+0.600%), 25 (+0.113%) and 28 (+0.229%). The floor measurement below puts all three within it. Every other case is at most +0.043% (case 24). Cases 26 and 27, snippets of long documents with few marks (`zz`), are -0.204% and -0.184%. Against b5360be, cases 7 to 17 read +0.04% to +0.29%. That is per-run movement (see the rulings).
+
+#### Mixed queries in Postgres (fr5-tools/ab-mixed.sh; setup fr3-ab-mixed-setup.sql, cases fr3-ab-mixed-cases.txt)
+
+logs: ab-fr5-mixed-98eb1cb-clean-20261220-010413-g2qAAh.log (head e92ef98), ab-fr5-mixed-b5360be-clean-20261220-010836-GyTE8Z.log (head e92ef98)
+
+| Case | 98eb1cb run clean | b5360be run clean | base, head (first column) |
+|---|---|---|---|
+| case 1 | -4.514% | +0.217% | 257.19M [257.17-257.36], 245.58M [245.57-245.70] |
+| case 2 | +0.260% | +0.284% | 284.10M [284.08-284.31], 284.84M [284.81-284.95] |
+| case 3 | -2.756% | +0.061% | 773.10M [773.05-773.26], 751.79M [751.58-755.72] |
+| case 4 | -34.277% | -0.229% | 6.71M [6.71-6.71], 4.41M [4.37-4.51] |
+| case 5 | -3.014% | +0.032% | 96.23M [96.20-96.52], 93.33M [93.22-93.59] |
+| case 6 | -0.045% | -0.018% | 487.68M [487.66-487.86], 487.46M [487.37-487.80] |
+| case 7 | -2.786% | +0.054% | 454.43M [454.42-454.61], 441.77M [441.72-441.83] |
+
+largest change against 98eb1cb: +0.260% (case 2, 98eb1cb run clean)
+
+Case 2 is case 28's workload on jsonb short titles, at +0.260%. It was not measured on the floor's footing (see its ruling). Every other case is below zero against 98eb1cb.
+
+#### Analysis and engine highlight (bench/analysis_ab/ab.sh via fr5-tools/ab-ana.sh; the default cases and a dense highlight that marks nothing)
+
+logs: ab-fr5-analysis-98eb1cb-clean-20261220-003301-YH6nDZ.log (head e92ef98), ab-fr5-analysis-b5360be-clean-20261220-004359-z7tpHC.log (head e92ef98)
+
+| Case | 98eb1cb run clean | b5360be run clean | base, head (first column) |
+|---|---|---|---|
+| analyze:standard_stem=english:en | +0.000% | +0.000% | 2.6076G [2.6075-2.6082], 2.6076G [2.6076-2.6086] |
+| analyze:standard_stem=greek:el | +0.000% | +0.002% | 8.7589G [8.7548-8.7598], 8.7589G [8.7586-8.7598] |
+| analyze:standard:en | +0.000% | +0.000% | 0.3831G [0.3831-0.3832], 0.3831G [0.3831-0.3832] |
+| highlight:standard_stem=english:tion_OR_"the_house":en | -0.129% | -0.033% | 3.8890G [3.8876-3.8910], 3.8840G [3.8824-3.8858] |
+| analyze:standard:dense | +0.000% | +0.000% | 1.6069G [1.6069-1.6070], 1.6069G [1.6069-1.6072] |
+| highlight:standard:a_OR_q:dense | -0.159% | -0.235% | 3.4510G [3.4501-3.4527], 3.4455G [3.4447-3.4460] |
+| analyze:standard_stem=english:distinct | +0.000% | +0.000% | 2.1785G [2.1785-2.1807], 2.1785G [2.1785-2.1795] |
+| highlight:standard_stem=english:@many:distinct | -0.233% | -0.049% | 5.7192G [5.7190-5.7195], 5.7059G [5.7057-5.7066] |
+| analyze:ngram_ngram=2,4:en | +0.004% | +0.000% | 2.7561G [2.7561-2.7563], 2.7562G [2.7561-2.7563] |
+| analyze:edge_ngram_ngram=1,5:en | +0.011% | +0.000% | 0.9034G [0.9034-0.9035], 0.9035G [0.9034-0.9064] |
+| highlight:ngram_ngram=3,3:house:en | -0.822% | -0.212% | 11.0826G [11.0823-11.0829], 10.9915G [10.9913-10.9943] |
+| highlight:ngram_ngram=1,2:a_b:dense | -2.574% | -0.169% | 9.4254G [9.4170-9.4366], 9.1828G [9.1805-9.1840] |
+| highlight:standard:zz:dense | -0.105% | -0.230% | 2.8641G [2.8639-2.8648], 2.8611G [2.8607-2.8620] |
+
+largest change against 98eb1cb: +0.011% (analyze:edge_ngram_ngram=1,5:en, 98eb1cb run clean)
+
+Against 98eb1cb, every case is within the bar. Dense `zz`, round 4's +0.147%, is -0.105%. Dense `a OR q` is -0.159%. Every `analyze` case is within +0.011%.
+
+#### Postgres cases 17, 25 and 28 on one footing (fixes-fr5b: fr5-tools/ab-floor.sh, floor.py; setup fr3-ab-highlight-setup.sql, cases fr5-ab-floor-cases.txt)
+
+The clean run read cases 17, 25 and 28 over the bar against 98eb1cb. Each was measured again against its own noise floor. There were five A/A runs (98eb1cb on both sides) and five A/B runs (base 98eb1cb, head e92ef98), interleaved AA, AB, AA, AB, and so on. Each run built both sides fresh at its own path and measured cases 17, 23 (a control), 25 and 28 for 6 rounds, with the build lock held around the whole run. The harness is bench/pg_ab/ab.sh with three lines added (ab-floor.sh prints the diff). HERE points at the repo's harness, each side's package is kept, and digests.sh runs after the rounds. Each run's delta is the harness's head median against its base median. D = mean(A/B deltas) - mean(A/A deltas), and its SE is sqrt(s_AB^2/5 + s_AA^2/5). By the brief's rule, D <= +0.1% is within the bar, D > +0.1% beyond 2 SE is a regression, and anything else is unresolved. Every run's results are equal in every round. The load logger had stopped at 01:13, before these runs, so overlap.py reports their windows as unrecorded. Each held the build lock throughout.
+
+| Case | A/A deltas | A/B deltas | mean A/A | mean A/B | D | SE | D/SE | verdict |
+|---|---|---|---|---|---|---|---|---|
+| 17 (EXPLAIN) | -0.583%, -0.268%, +0.504%, -0.822%, +0.352% | +0.554%, +0.022%, +0.046%, -0.017%, -0.167% | -0.163% | +0.088% | +0.251% | 0.286% | +0.88 | unresolved |
+| 23 (DDL, control) | +0.111%, +0.116%, -0.006%, +0.102%, +0.137% | +0.016%, +0.160%, -0.033%, -0.044%, +0.140% | +0.092% | +0.048% | -0.044% | 0.050% | -0.89 | within the bar |
+| 25 (DDL) | -0.040%, -0.038%, +0.020%, -0.015%, -0.022% | +0.028%, +0.039%, -0.006%, +0.050%, +0.036% | -0.019% | +0.029% | +0.048% | 0.014% | +3.35 | within the bar |
+| 28 (snippet, short titles) | -0.041%, +0.129%, -0.054%, +0.026%, +0.122% | +0.189%, -0.204%, -0.071%, -0.112%, -0.023% | +0.036% | -0.044% | -0.081% | 0.076% | -1.06 | within the bar |
+
+Each side's median per run (M instructions; base is 98eb1cb in every run, head is 98eb1cb in A/A and e92ef98 in A/B):
+
+| Case | aa-1 | ab-1 | aa-2 | ab-2 | aa-3 | ab-3 | aa-4 | ab-4 | aa-5 | ab-5 | spread of 98eb1cb (max/min - 1) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 17 (EXPLAIN) | 8.37 / 8.32 | 8.32 / 8.37 | 8.35 / 8.33 | 8.32 / 8.32 | 8.34 / 8.38 | 8.35 / 8.35 | 8.38 / 8.31 | 8.36 / 8.36 | 8.33 / 8.36 | 8.38 / 8.37 | 0.842% over 15 builds |
+| 23 (DDL, control) | 3829.76 / 3834.02 | 3835.33 / 3835.93 | 3829.99 / 3834.44 | 3830.11 / 3836.22 | 3835.46 / 3835.21 | 3836.07 / 3834.79 | 3831.91 / 3835.80 | 3838.48 / 3836.79 | 3830.71 / 3835.96 | 3831.22 / 3836.57 | 0.228% over 15 builds |
+| 25 (DDL) | 7746.77 / 7743.69 | 7743.73 / 7745.90 | 7745.18 / 7742.27 | 7743.75 / 7746.74 | 7745.64 / 7747.16 | 7746.57 / 7746.14 | 7749.75 / 7748.56 | 7749.55 / 7753.46 | 7746.49 / 7744.82 | 7746.44 / 7749.25 | 0.097% over 15 builds |
+| 28 (snippet, short titles) | 463.05 / 462.87 | 462.57 / 463.45 | 462.29 / 462.89 | 462.30 / 461.36 | 462.54 / 462.29 | 462.66 / 462.33 | 463.03 / 463.15 | 462.96 / 462.44 | 462.77 / 463.34 | 462.80 / 462.70 | 0.227% over 15 builds |
+
+- Case 28 is within the bar, with D -0.081% and SE 0.076%. 98eb1cb's own 15 builds spread over 0.227% (462.29M to 463.34M), the size of the clean run's +0.229%. e92ef98's five read 461.36M to 463.45M.
+- Case 25 is within the bar, with D +0.048% and SE 0.014%. It is a real difference (3.4 SE) and below the bar.
+- Case 23, the control, is within, with D -0.044% and SE 0.050%.
+- Case 17 is unresolved on this footing, with D +0.251% and SE 0.286%. Its A/A deltas alone run from -0.822% to +0.504%, so 6 rounds of one server start cannot resolve 0.1% on an EXPLAIN of 8.3M instructions.
+- Where a run's offset comes from, settled in three parts.
+  - The library. Run aa-1 built 98eb1cb twice, at its run's base/ and head/ (ab-fr5-floor-aa-1-*.log; libraries kept in the bench folder until its teardown, compared with fr5-tools/libhash.sh and fr5-tools/fndiff.py, whose output is logs/fr5-fndiff-aa1.txt). The two differ. `__text` is 4,892,736 bytes against 4,892,992 (sha256 fe3e9f64fe67f075 and 4aea26ba2cf0c4d8 of `otool -t`). `__cstring` differs too, since it holds the run's path in panic locations, at equal length. The path enters the crate disambiguators of `bitbm25` and `pg_bitbm25` (`CshZVOCAUov98` against `CsclkssRqtF1w`, and `CsaRn5ZvdOvUO` against `Csg4tK9myTqwd`); std, core and hashbrown keep theirs. So every symbol of the two crates is renamed, and the fat-LTO build compiles differently. With addresses, LTO's numbered copies, the outliner's numbering and each crate's hash blanked, 79 of about 6,480 functions still differ in their instructions. Among them are `core::unicode::white_space::lookup` (46 against 40 instructions), `analysis::fold::fold_into` and `tin::Lower::word`, which the analysis runs. The highlight functions themselves (`Highlighter::highlights_of`, the placement closure, `Walk::span`) are the same. At one path the build is reproducible, since two trees whose code is the same gave byte-identical `__text` (fr5-m2-samepath.log). This round's earlier claim, that a fresh path moves the code, is shown. Which inlining choice a renamed symbol tips is inferred, not traced.
+  - The cluster. digests.sh, after each run's rounds, hashes the pages of ht, ht_idx, hs and hs_idx through the buffer cache, from byte 11 on, and the planner statistics of ht and hs. The heaps and statistics are equal in every cluster. The indexes are not. ab-restart.sh compared two clusters page by page. One block differs, the metapage, in 10 bytes. Bytes 8 and 9 are the page checksum. Bytes 32 to 39 are the index's incarnation, which `random_incarnation()` draws from `pg_strong_random` at build time by design (pg/src/page/meta.rs). Nothing else in the clusters differs.
+  - The server start. ab-restart.sh (ab-fr5-restart-aa1base-*.log) served one library, aa-1's base build, from two clusters at once, each started three times, with 3 rounds per start in ab.sh's protocol and order. Case 28 read 462.98M, 464.57M and 464.36M in cluster 1, and 464.61M, 463.07M and 464.14M in cluster 2. That is up to 0.35% between starts of one cluster, with one library and the same files. Within a start, its rounds agree to 0.045%. Starts measured at the same moment, alternating, differ just as much (c1s2 464.57M against c2s2 463.07M), so the cause is not drift. Case 17 does the same. Each start's rounds sit near one level, from 8.32M to 8.36M, apart from a high first round now and then. So the offset belongs to the postmaster's lifetime, to state every backend inherits from it at fork (its address layout and its shared memory, inferred). It is not the data load, ANALYZE's sample or the index (equal but for its random incarnation). In ab.sh each side has its own cluster and postmaster, so each side of every run carries an independent offset of this size.
+
+#### Case 17 again, every round on a fresh server start (fixes-fr5b step 4: fr5-tools/ab-floor-restart.sh, floor.py, pool.py; cases fr5-ab-floorr-cases.txt)
+
+Case 17 came out unresolved, and step 2 had found that a run's offset comes from the server start. A run measures one start per side, so that start's offset rides on all of its rounds. ab-floor-restart.sh is ab-floor.sh with one line more in the generated harness. Before each round, each side's postmaster restarts, and one unmeasured backend runs the round's statements once. The measured backends then find warm buffers, as in ab-floor.sh, and a run's 12 rounds sample 12 starts per side. It measures cases 17 and 28. There were five A/A and five A/B runs again, interleaved, each building both sides fresh with the build lock held throughout (logs/ab-fr5-floorp-*.log, logs/fr5-floorp-driver.log). Every round's results are equal. The load logger was running again, and overlap.py rates every window clean. A first form without the unmeasured backend measured each start's first, cold backend (logs/ab-fr5-floorr-aa-1-*.log). It was stopped after one run and is not used.
+
+| Case | A/A deltas | A/B deltas | mean A/A | mean A/B | D | SE | D/SE | verdict |
+|---|---|---|---|---|---|---|---|---|
+| 17 (EXPLAIN) | -0.092%, +0.090%, -0.229%, -0.144%, -0.247% | -0.246%, +0.546%, -0.027%, +0.128%, -0.008% | -0.124% | +0.079% | +0.203% | 0.145% | +1.40 | unresolved |
+| 28 (snippet, short titles) | +0.033%, -0.008%, -0.070%, +0.026%, -0.094% | +0.091%, -0.098%, +0.252%, -0.009%, +0.098% | -0.023% | +0.067% | +0.089% | 0.064% | +1.40 | within the bar |
+
+Each side's median per run (M instructions; base is 98eb1cb in every run, head is 98eb1cb in A/A and e92ef98 in A/B):
+
+| Case | aa-1 | ab-1 | aa-2 | ab-2 | aa-3 | ab-3 | aa-4 | ab-4 | aa-5 | ab-5 | spread of 98eb1cb (max/min - 1) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 17 (EXPLAIN) | 8.37 / 8.37 | 8.44 / 8.42 | 8.36 / 8.37 | 8.36 / 8.41 | 8.39 / 8.37 | 8.40 / 8.39 | 8.36 / 8.35 | 8.36 / 8.37 | 8.41 / 8.39 | 8.46 / 8.46 | 1.317% over 15 builds |
+| 28 (snippet, short titles) | 462.87 / 463.02 | 462.38 / 462.80 | 462.13 / 462.10 | 463.23 / 462.78 | 462.39 / 462.06 | 461.79 / 462.95 | 462.78 / 462.90 | 462.73 / 462.69 | 462.85 / 462.42 | 462.34 / 462.80 | 0.312% over 15 builds |
+
+Read by build instead of by run (fr5-tools/pool.py). Each side of each run is one build, so each footing has 15 builds of 98eb1cb and 5 of e92ef98. Each figure is e92ef98 against 98eb1cb.
+
+| Case | footing | mean of build medians | mean of build minimums | every round pooled |
+|---|---|---|---|---|
+| 17 (EXPLAIN) | 6 rounds, one start (floor) | +0.068% (SE 0.137%) | +0.044% (SE 0.124%) | Hodges-Lehmann +0.078%, rank-sum z +1.09 |
+| 17 (EXPLAIN) | 12 starts (floorp) | +0.308% (SE 0.204%) | -0.044% (SE 0.098%) | +0.133%, z +0.99 |
+| 28 (snippet) | 6 rounds, one start (floor) | -0.068% (SE 0.075%) | -0.082% (SE 0.075%) | -0.064%, z -2.33 |
+| 28 (snippet) | 12 starts (floorp) | +0.058% (SE 0.025%) | +0.012% (SE 0.036%) | +0.055%, z +2.83 |
+
+- Case 28 is within the bar on both footings. Its D is +0.089% (SE 0.064%) here and -0.081% (SE 0.076%) on the 6-round footing. Every estimate in the table is under +0.1%. The pooled rank-sums point opposite ways on the two footings (z -2.33 and +2.83). Rounds of one build share its code, so pooling counts each build's offset many times.
+- Case 17 is still unresolved, with D +0.203% and SE 0.145% (1.4 SE). A fresh start per round halved the SE, from 0.286%, but D did not fall under +0.1% or rise past 2 SE. Within one build, its rounds range over about 5% (8.29M to 8.78M), with a long upper tail. Some rounds do that extra work and others do not, and its source was not found. Each build's least round leaves the tail out, and on it the two commits agree, at -0.044% (SE 0.098%) here and +0.044% (SE 0.124%) on the 6-round footing.
+- Each of the 6-round footing's 20 builds has its own code (sha256 of `otool -t`, logs/fr5-texthash.txt). 98eb1cb's 15 have `__text` of 4,892,672 to 4,893,312 bytes, and e92ef98's 5 have 4,910,016 to 4,910,336.
+
+#### Runs listed apart: overlapped or unrecorded (not used for any verdict)
+
+The first A/Bs of e92ef98 (`last`, logs ab-fr5-*-last-*.log) ran while another agent built and tested. overlap.py's verdicts are below. Each was rerun as a clean stage above.
+
+| Run | overlap.py | Largest change against 98eb1cb |
+|---|---|---|
+| highlight 98eb1cb last | UNRECORDED (before load.log); fr5-m2-samepath-e92ef98.log written inside | +0.103% (case 25); case 28 -0.060%, case 17 -0.975% |
+| highlight b5360be last | OVERLAPPED: 14 of 14 samples busy (rustc 2, cargo 2, check.sh 3) | - |
+| mixed 98eb1cb last | OVERLAPPED: 2 of 2 samples busy (rustc 1, cargo 1, regress 2) | -0.130% (case 2) |
+| mixed b5360be last | OVERLAPPED: 4 of 4 samples busy | - |
+| analysis 98eb1cb last | OVERLAPPED: 8 of 8 samples busy (rustc 1, cargo 1, regress 2) | +0.025% (`ngram 2,4`, `analyze`) |
+| analysis b5360be last | OVERLAPPED: 7 of 7 samples busy | - |
+| release features 98eb1cb last | OVERLAPPED: 6 of 6 samples busy; t10-close-driver.log written inside | +0.021% (dense `zz`) |
+
+### Close (e92ef98, the final code commit; fr5-close-head.txt: no tracked changes at start or end)
+
+- Engine `cargo test` (fr5-close-engine-test.log): 544 passed, 0 failed, 1 ignored, rc=0. Round 4 had 544; this round adds no test (the abort evidence is a program, fr5-tools/heldabort-main.rs).
+- merge_memory, `--features oracle,fail_reservation,negative_control -- --test-threads=1` (fr5-close-merge-memory.log): 47 passed, rc=0, as in round 4.
+- Warnings (fr5-close-warnings.log, warnings-fr5/): engine 0 in all six feature sets; pg 11, 10, 11, 21, 11, 11, 11, and 11 with `--tests`. Equal to the baseline.
+- CHECK18 (fr5-close-check18.log, BITBM25_PREV_INSTALL set, port 29718): pgrx 905 passed, 0 failed; isolation 9 of 9; TAP 1173 tests in 37 files, PASS; rc=0.
+- CHECK17 (fr5-close-check17.log, port 29717): pgrx 903 passed, 0 failed; isolation 9 of 9; TAP 1173 tests in 37 files, PASS; rc=0.
+- The checks ran through fr5-tools/checks.sh on e92ef98 with no tracked change. The newest tracked source file is src/highlight.rs at 22:19:58, and every close log is later. The commit after e92ef98 (this ledger's) changes only this directory, which no check reads.
+- C1's close (fr5-close-c1-97567b9-*.log), run before C2 replaced C1, also passed. It is superseded.

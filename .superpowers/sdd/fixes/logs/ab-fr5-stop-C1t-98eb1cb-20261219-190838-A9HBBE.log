@@ -1,0 +1,31 @@
+# analysis A/B fr5-stop-C1t-98eb1cb: base=98eb1cb vs head=214c4b896736b7ceeeeb4092bacd0d629d8191cc, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fixes (bench/analysis_ab/ab.sh), rustc 1.100.0 (0ef1bc386 2026-11-09)
+# base=98eb1cb:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261219-190838-A9HBBE/base/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261219-190838-A9HBBE/base); Finished `release` profile [optimized] target(s) in 40.58s; binary Dec 19 19:09:28 2026; 32 registry packages, each as its Cargo.lock pins: aho-corasick 1.1.5, cfg-if 1.0.5, crc32fast 1.5.5, itoa 1.0.19, lazy_static 1.5.1, libc 0.2.191, memchr 2.8.3, memmap2 0.9.12, precis-core 0.1.11, precis-profiles 0.1.13, precis-tools 0.1.10, proc-macro2 1.0.107, quote 1.0.47, regex 1.13.2, regex-automata 0.4.19, regex-lite 0.1.9, regex-syntax 0.8.12, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, stop-words 0.10.1, syn 3.0.10, tantivy-stemmers 0.4.0, tantivy-tokenizer-api 0.3.0, tinyvec 1.13.3, ucd-parse 0.1.14, unicode-ident 1.0.27, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, zmij 1.0.23
+# head=214c4b8:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261219-190838-A9HBBE/head/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261219-190838-A9HBBE/head); Finished `release` profile [optimized] target(s) in 40.68s; binary Dec 19 19:12:06 2026; 32 registry packages, each as its Cargo.lock pins: aho-corasick 1.1.5, cfg-if 1.0.5, crc32fast 1.5.5, itoa 1.0.19, lazy_static 1.5.1, libc 0.2.191, memchr 2.8.3, memmap2 0.9.12, precis-core 0.1.11, precis-profiles 0.1.13, precis-tools 0.1.10, proc-macro2 1.0.107, quote 1.0.47, regex 1.13.2, regex-automata 0.4.19, regex-lite 0.1.9, regex-syntax 0.8.12, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, stop-words 0.10.1, syn 3.0.10, tantivy-stemmers 0.4.0, tantivy-tokenizer-api 0.3.0, tinyvec 1.13.3, ucd-parse 0.1.14, unicode-ident 1.0.27, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, zmij 1.0.23
+# load at start: 19:12  up 1 day,  3:43, 1 user, load averages: 3.15 3.55 3.64
+round=1 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1273 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3450735740
+round=1 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1280 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3451252769
+round=1 variant=base case=highlight:standard:zz:dense seconds=0.1033 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864358926
+round=1 variant=head case=highlight:standard:zz:dense seconds=0.1029 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864610560
+round=2 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1303 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3452663968
+round=2 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1273 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3450048833
+round=2 variant=head case=highlight:standard:zz:dense seconds=0.1035 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2865015555
+round=2 variant=base case=highlight:standard:zz:dense seconds=0.1031 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864088732
+round=3 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1271 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3450760531
+round=3 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1267 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3451076116
+round=3 variant=base case=highlight:standard:zz:dense seconds=0.1038 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864283758
+round=3 variant=head case=highlight:standard:zz:dense seconds=0.1067 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864966106
+round=4 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1297 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3451208488
+round=4 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1269 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3449410621
+round=4 variant=head case=highlight:standard:zz:dense seconds=0.1037 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864315110
+round=4 variant=base case=highlight:standard:zz:dense seconds=0.1034 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864369020
+round=5 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1271 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3449404877
+round=5 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1271 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3451563309
+round=5 variant=base case=highlight:standard:zz:dense seconds=0.1033 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2863940879
+round=5 variant=head case=highlight:standard:zz:dense seconds=0.1077 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2865589767
+round=6 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1301 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3451303200
+round=6 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1295 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3450287371
+round=6 variant=head case=highlight:standard:zz:dense seconds=0.1031 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864383983
+round=6 variant=base case=highlight:standard:zz:dense seconds=0.1033 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864431674
+# load at end: 19:12  up 1 day,  3:43, 1 user, load averages: 3.14 3.54 3.63
+# median highlight:standard:a_OR_q:dense head vs base: instructions 3.4502G [3.4494-3.4508] vs 3.4513G [3.4511-3.4527] (+0.032%); results equal
+# median highlight:standard:zz:dense head vs base: instructions 2.8643G [2.8639-2.8644] vs 2.8648G [2.8643-2.8656] (+0.016%); results equal
