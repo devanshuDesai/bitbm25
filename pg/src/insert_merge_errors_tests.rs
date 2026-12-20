@@ -227,4 +227,109 @@ pub(crate) mod tests {
         assert_eq!((now.probes - was.probes, now.maps - was.maps, now.prepares - was.prepares, now.examined_bytes - was.examined_bytes), (r.probes as u64, r.maps as u64, r.prepares as u64, r.examined_bytes as u64), "planning's counts added once: {r:?}");
         assert!(r.prepares == 1 && now.plan_us > was.plan_us, "{r:?}");
     }
+
+    // ---- the hold-off and the engine's refusals ----
+
+    fn holdoff() -> i32 {
+        Spi::get_one::<i32>("SELECT bitbm25.test_holdoff_count()").unwrap().unwrap()
+    }
+
+    /// I3: the interrupts an attempt holds off are balanced on every ending, so the count between
+    /// statements is Postgres's own, 0: after `merged`, `interrupted`, `deferred_planning` and
+    /// `no_run`, after `refused` returned, and, in `DO` blocks with `EXCEPTION`, after `errored` and
+    /// after `refused` followed by an ERROR (`publish_busy` needs a second session: t/049 (i)). An
+    /// ERROR resets the count where it is raised, so a guard that lowered it again as the error
+    /// unwinds would wrap it below zero.
+    #[pg_test]
+    fn held_balanced() {
+        use crate::insert_merge_tests::tests::segments;
+        assert_eq!(holdoff(), 0, "outside any attempt");
+        let end = |what: &str, want: &str| {
+            let r = crate::insert_merge::last();
+            assert_eq!(r.outcome, want, "{what}: {r:?}");
+            assert_eq!(holdoff(), 0, "{what}: the hold-off count after an attempt that ended {want}");
+        };
+        let rel = segments("hb_m", 3);
+        crate::insert_merge::attempt(&rel);
+        end("merged", "merged");
+        // the stop after the first probe, from cold slots
+        let rel = segments("hb_i", 4);
+        crate::view::forget(&rel);
+        Spi::run("SET bitbm25.test_stop_after = 'probe:1'").unwrap();
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET bitbm25.test_stop_after").unwrap();
+        end("interrupted", "interrupted");
+        // a budget under planning's floor
+        let rel = segments("hb_d", 3);
+        Spi::run("SET maintenance_work_mem = '1MB'").unwrap();
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        end("deferred_planning", "deferred_planning");
+        let rel = segments("hb_n", 1);
+        crate::insert_merge::attempt(&rel);
+        end("no_run", "no_run");
+        // a refusal, returned: stale exclusions through the adapter
+        segments("hb_r", 3);
+        let ids = chain_ids("hb_r_idx");
+        Spi::run(&format!("SELECT outcome FROM bitbm25.test_merge_run('hb_r_idx'::regclass, {ids}, true, 1::int8 << 40, 1::int8 << 30)")).unwrap();
+        end("refused", "refused");
+        // an ERROR in the attempt, caught by a block's EXCEPTION clause
+        segments("hb_e", 3);
+        let l = failing("hb_e_idx", "after-claim");
+        assert!(l.err.is_some(), "{:?}", l.r);
+        end("errored", "errored");
+        // a refusal, then an ERROR after on_commit
+        segments("hb_x", 3);
+        let ids = chain_ids("hb_x_idx");
+        Spi::run("SET bitbm25.test_error_at = 'refusal'").unwrap();
+        Spi::run(&format!("DO $$ BEGIN PERFORM * FROM bitbm25.test_merge_run('hb_x_idx'::regclass, {ids}, true, 1::int8 << 40, 1::int8 << 30); EXCEPTION WHEN OTHERS THEN NULL; END $$")).unwrap();
+        Spi::run("RESET bitbm25.test_error_at").unwrap();
+        end("refused, then raised", "refused");
+    }
+
+    /// I13, RC-I16: the engine's `merge-batch-bound` refusal, a batch that encoded past what its
+    /// sizing reserved (a bug, never a limit of the run), is raised by the attempt as XX000 and
+    /// counted `errored`: not `deferred_planning`, not `output_over_cap`, and nothing taken, claimed
+    /// or left behind (the engine's hook sizes one batch of the merge a word short). With the hook
+    /// off, the same merge publishes. The copy's own stops are told apart by kind: the engine's
+    /// `Interrupted` and the writer's `Cancelled` end the attempt `interrupted`, any other error
+    /// is raised (by its kind: `engine_kinds_mapped`); an interrupt in `assemble` is t/051 (a)'s
+    /// `-assembly` case.
+    #[pg_test]
+    fn batch_bound_is_errored() {
+        use std::io::{Error, ErrorKind};
+
+        use crate::insert_merge::{copy_failure, Cancelled, CopyFailure};
+        // terms of many postings (w0 to w6 in every row of three), which a batch reserved no room
+        // for cannot be encoded
+        table("bb", "max_mutable_segment_size = 67108864");
+        for s in 0..3 {
+            Spi::run(&format!("INSERT INTO bb (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 200) i")).unwrap();
+            flush_all("bb_idx");
+        }
+        let (was, counters) = (merges(), crate::insert_merge::counters());
+        Spi::run("SELECT set_config('t10.state', '', false)").unwrap();
+        bitbm25::oracle::set_overrun_batch(Some(0));
+        Spi::run("DO $$ BEGIN PERFORM bitbm25.test_insert_merge('bb_idx'::regclass); EXCEPTION WHEN OTHERS THEN PERFORM set_config('t10.state', SQLSTATE, false); END $$").unwrap();
+        bitbm25::oracle::set_overrun_batch(None);
+        assert_eq!(Spi::get_one::<String>("SELECT current_setting('t10.state')").unwrap().unwrap(), "XX000", "raised as an internal error: {:?}", crate::insert_merge::last());
+        let now = merges();
+        let r = crate::insert_merge::last();
+        assert_eq!(
+            (now.attempts - was.attempts, now.errored - was.errored, now.deferred_planning - was.deferred_planning, now.output_over_cap - was.output_over_cap, now.merges - was.merges),
+            (1, 1, 0, 0, 0),
+            "{r:?}"
+        );
+        assert_eq!((r.outcome, r.chain_ids_taken, r.claimed_pages.as_str()), ("errored", 0, ""), "refused in assembly, before any chain id or claim: {r:?}");
+        assert_eq!(crate::insert_merge::counters().release_deferred, counters.release_deferred, "nothing outstanding");
+        assert_eq!(crate::insert_merge_limits_tests::tests::scratch_dirs(), Vec::<String>::new(), "scratch empty");
+        // the hook off, the attempt merges
+        crate::insert_merge::attempt(&crate::testing::open_named("bb_idx"));
+        assert_eq!(crate::insert_merge::last().outcome, "merged");
+        // the copy's stops
+        assert_eq!(copy_failure(&Error::from(ErrorKind::Interrupted)), CopyFailure::Interrupted, "the engine's stop");
+        assert_eq!(copy_failure(&Error::other(Cancelled)), CopyFailure::Interrupted, "the writer's cancel");
+        assert_eq!(copy_failure(&Error::from(ErrorKind::StorageFull)), CopyFailure::Raise, "a full disk is raised");
+        assert_eq!(copy_failure(&Error::other("a bug")), CopyFailure::Raise);
+    }
 }

@@ -13,7 +13,7 @@ pub(crate) mod tests {
 
     use crate::descriptor::Descriptor;
     use crate::insert_merge_tests::tests::{chain_ids, flushes, merge_run_row, merges, seg_files, set_budget, stamp_state, table};
-    use crate::merge::{admits, am_bytes, insert_cap, PlanStats, Planned, RejectionKey, Run, FIXED_BYTES, K_PLAN, K_READ, REJECTIONS};
+    use crate::merge::{admits, am_bytes, examine_budget, insert_cap, PlanStats, Planned, RejectionKey, Run, FIXED_BYTES, K_PLAN, K_READ, REJECTIONS};
     use crate::page::manifest::SegmentEntry;
     use crate::test_helpers::{flush_all, row_ids};
     use crate::testing::{manifest_of, meta_of, open_named};
@@ -94,6 +94,59 @@ pub(crate) mod tests {
         assert_eq!(stamp_state(), stamp, "STAMP untouched");
     }
 
+    // ---- the examination limit ----
+
+    /// I20, I8, finding 6: warm (every entry mapped by a query, none verified) and partitioned, so
+    /// grouping checksums each entry for its bounds, newest first, and the checksums reach the
+    /// examination budget (twice the cap) after a few segments, before any probe or mapping (the
+    /// slots serve them): `limit` 'examined', and since the newest entries lie in distinct ranges
+    /// and the ones past the limit are barriers, no run is admitted, so prepares 0, nothing taken or
+    /// claimed, `deferred_planning`. I8: the charge refuses before it passes the budget: the bytes
+    /// examined are within it, and with the refused entry's bytes past it.
+    #[pg_test]
+    fn insert_examined_limit_reached() {
+        // eight ranges, a 128 KiB flush (a cap of 512 KiB, so an examination budget of 1 MiB), and
+        // flushes of about 150 kB each, one in each range in turn
+        ranged("ex", 8, 131_072, "");
+        let built = manifest_of("ex_idx").segments.len();
+        let text = "bitbm25.test_entropy_text(i, 200)";
+        let size = || manifest_of("ex_idx").segments.last().unwrap().chain.bytes;
+        flush_rows("ex", 0, 100_000, 100, text);
+        let rows = (150_000 * 100 / size()).clamp(20, 500) as i64;
+        let rel = open_named("ex_idx");
+        let cap = insert_cap(crate::options::flush_bytes(&rel), crate::options::from_relation(&rel).max_merged_segment_kb);
+        let budget = examine_budget(cap);
+        assert_eq!(budget, 1 << 20, "twice the cap of {cap}");
+        let (mut k, mut total) = (1i64, size());
+        while total < 2 * budget {
+            flush_rows("ex", ((k % 8) * 8) as i32, 100_000 + 1_000 * k, rows, text);
+            total += size();
+            k += 1;
+            assert!(k < 80, "{total} bytes of flushes after {k}");
+        }
+        let segs = manifest_of("ex_idx").segments;
+        let sizes: Vec<u64> = segs[built + 1..].iter().map(|e| e.chain.bytes).collect();
+        assert!(sizes.iter().all(|&b| b > 40_000 && b <= cap / 2), "each flush a segment of 40 kB to half the cap: {sizes:?}");
+        // warm: every segment mapped by a query, none verified
+        crate::view::forget(&rel);
+        Spi::run("SELECT bitbm25.test_search('ex_idx'::regclass, 'x', 1)").unwrap();
+        for e in &segs {
+            let state = Spi::get_one::<String>(&format!("SELECT state FROM bitbm25.test_mapping_state('ex_idx'::regclass, {})", e.chain.chain_id)).unwrap().unwrap();
+            assert_eq!(state, "unverified", "segment {}", e.chain.chain_id);
+        }
+        let (before, meta) = (merges(), meta_of("ex_idx"));
+        crate::insert_merge::attempt(&rel);
+        let r = crate::insert_merge::last();
+        let after = merges();
+        assert_eq!((r.outcome, r.limit, r.probes, r.maps, r.prepares), ("deferred_planning", "examined", 0, 0, 0), "{r:?}");
+        assert_eq!(after.deferred_planning - before.deferred_planning, 1);
+        assert!(r.checksummed.split(',').count() >= 2, "several entries were examined first: {r:?}");
+        assert!(r.examined_bytes as u64 <= budget && budget < (r.examined_bytes + r.limit_charge) as u64, "examined {} within {budget}, and {} more past it", r.examined_bytes, r.limit_charge);
+        assert_eq!((r.chain_ids_taken, r.claimed_pages.as_str()), (0, ""), "{r:?}");
+        let now = meta_of("ex_idx");
+        assert_eq!((now.next_chain_id, now.in_flight, now.generation), (meta.next_chain_id, meta.in_flight, meta.generation), "nothing taken, claimed or published");
+    }
+
     // ---- the output's limit ----
 
     /// An older segment of one document of 70,000 terms and two short rows (lengths past u16),
@@ -109,7 +162,7 @@ pub(crate) mod tests {
     }
 
     /// This process's scratch directories now (`pgsql_tmp<pid>.bitbm25.<n>`).
-    fn scratch_dirs() -> Vec<String> {
+    pub(crate) fn scratch_dirs() -> Vec<String> {
         let probe = crate::build::scratch_dir(pg_sys::InvalidOid);
         let base = probe.0.parent().unwrap().to_path_buf();
         let own = probe.0.file_name().unwrap().to_owned();
