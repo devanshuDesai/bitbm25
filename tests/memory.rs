@@ -331,9 +331,11 @@ fn highlight_heap_within_its_bound() {
 /// past its most within the budget, a new term as well as a repeated one. 7,168 distinct terms
 /// fill a term table of 8,192 slots (7/8 of them), held to exactly their count by the least budget
 /// a byte under the one that admits a token more. Refused at that token, a value whose last token
-/// is a new term numbers it first, moving the table to twice its slots, which the held most's
-/// bound charges as a token more (`held_bound_covers_the_token_past_its_most`); one whose last
-/// token repeats a term stores nothing.
+/// is a new term numbers it first, moving the table to twice its slots; one whose last token
+/// repeats a term stores nothing. This guards the real heap at a refusal. It passes with the bound
+/// as it was before fixes-fr4 too, whose later phases already leave room for the doubled table
+/// here. The unit test `heap_bound::tests::held_bound_covers_the_token_past_its_most` pins the
+/// bound's charge for the token past a held most (a most of k tokens bounded as k + 1).
 #[test]
 fn highlight_token_past_its_most_within_budget() {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
