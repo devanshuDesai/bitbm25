@@ -361,6 +361,33 @@ pub(crate) mod tests {
         Spi::run("RESET maintenance_work_mem").unwrap();
     }
 
+    /// Finding 4 (M3): a dynamic rejection made first is counted when it is made. planning_reaches_
+    /// fifth's five runs at its budget: none is left statically, the newest is prepared and left
+    /// over the budget at its estimate, and the stop after that first preparation ends the attempt
+    /// `interrupted` in the next run's. Its one rejection is already counted, and nothing else.
+    #[pg_test]
+    fn dynamic_rejection_counted_first() {
+        five_runs("pd", 100, "'w' || (i % 7) || ' f' || i", 12_000, "'w' || (i % 7) || ' g' || (i % 50)", "");
+        let rel = open_named("pd_idx");
+        let c = Candidates::of("pd_idx");
+        assert!(c.runs.len() == 5 && c.runs.iter().all(|r| r.rejected.is_none()), "five candidates, none left statically: {:?}", c.runs);
+        let needs: Vec<u64> = c.runs.iter().map(|r| need("pd_idx", &c.ids(r))).collect();
+        let budget = ((needs[4] + *needs[..4].iter().min().unwrap()) / 2) & !1023;
+        crate::view::forget(&rel);
+        set_budget(budget);
+        let was = crate::insert_merge::counters();
+        Spi::run("SET bitbm25.test_stop_after = 'prepare:1'").unwrap();
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET bitbm25.test_stop_after; RESET maintenance_work_mem").unwrap();
+        let r = crate::insert_merge::last();
+        let now = crate::insert_merge::counters();
+        assert_eq!((now.attempts - was.attempts, now.interrupted - was.interrupted), (1, 1), "{r:?}");
+        let left = |c: &crate::insert_merge::Counters| [c.left_over_cap, c.left_excluded, c.left_barrier, c.left_under_target, c.left_singleton, c.left_not_cached, c.left_damaged, c.left_over_budget];
+        let delta: Vec<u64> = left(&now).iter().zip(left(&was)).map(|(n, w)| n - w).collect();
+        assert_eq!(delta, [0, 0, 0, 0, 0, 0, 0, 1], "only the newest run, left over the budget, is counted: {r:?}");
+        assert!(r.prepared.starts_with(&format!("{{{}}}", list(&c.ids(&c.runs[0])))), "the newest run was the one prepared first: {r:?}");
+    }
+
     /// I20, RC-I14, finding 6: a refusal at the engine's lower bound uses no prepare slot. At a
     /// budget above planning's cost and the headers (A3) and short of every run's bound, all five
     /// runs are refused: more than the four a prepare may spend, none prepared, `limit` unset
