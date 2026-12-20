@@ -596,3 +596,182 @@ Against 36812b9 the largest change is +0.011%. Against 98eb1cb every case is wit
 - CHECK17 (BITBM25_PREV_INSTALL unset): pgrx 903/903, isolation 9/9, TAP Files=37 Tests=1173 PASS, rc=0 (logs/fr3-close-check17.log).
 - Warnings: every count equals the baseline (logs/fr3-close-warnings.log): engine 0 in all six; pg 11, 10, 11, 21, 11, 11, 11, and 11 with --tests (each check's output in logs/warnings-fr3/).
 - The checks ran in two parts (fr3-tools/checks.sh, PART=engine then PART=pg), both on daebcec with no tracked change. The commit after daebcec (this ledger's) changes only this directory, which no check reads.
+
+## Fix round 4
+
+Brief: fr4-brief.md (independent review /Volumes/ExternalData/esd-logs/fixes-review3.md: NOT ALIGNED, Important 1, Minors 2 and 3, a test gap, and case 17's reason), from ba57177. Logs in logs/, named `fr4-*` and `ab-fr4-*`. Tools in fr4-tools/. Commits, in order: 210fdc3 (Important 1), f00c89d (RED, Minor 3), c9fdbc8 (Minor 3), a50ca21 (Minor 2), e36984f (the test gap), 3261b26 and b5360be (Minor 3 again), and this ledger's.
+
+### Fixed
+
+- Fixed: Important 1, 210fdc3. A value held to its budget stops at its refusal by unwinding from it, with no per-token test.
+  - The brief's two prototypes were measured against 98eb1cb as variants (stash commits, never on the branch). (B) a1e4f55 returns the callback's ControlFlow through emit, put and push in a register. (A) 9e656b9 runs a held value's placement under `catch_unwind` and unwinds from the refusal with `resume_unwind(Box::new(HeldStop))`.
+  - The rule picks (B) only if every case is within +0.1% of 98eb1cb. (B) failed it: case 31 +0.439%, dense `zz` +0.135%. The pick is (A). See the table and the rulings.
+  - 210fdc3 is (A) as the brief specifies it. `place` runs a held value's placement under `catch_unwind(AssertUnwindSafe(..))`. On the first refusal, the callback records the refusal, lets go of the tokens and terms placed, and resumes the unwind with the zero-sized `HeldStop`: no allocation, and `resume_unwind` skips the panic hook. `place` returns the refusal for that payload and resumes any other panic as it came.
+  - The STOP parameter is gone from Chain, try_for_each_token (deleted), try_place_each and place_each, and so is the stop test in Long::Split. Every tokenizer file and Chain are back to 98eb1cb's exact text (`git diff 98eb1cb 210fdc3 -- src/analysis` is empty). The proved path calls the same `place_each` with no unwind around it, as d85f110 left it.
+  - Unwinding is sound here. Every profile of both crates sets `panic = "unwind"` (Cargo.toml and pg/Cargo.toml, dev and release). No `extern "C"` frame sits between a tokenizer's callback and `place`: Lindera, Jieba, ICU, regex and the n-gram tokenizers call it from Rust loops, and zstd-sys appears only behind include-flate's dictionary load. Chain's Drop restores the thread's buffers, so an unwind leaves them as a return does.
+  - Tests:
+    - `highlight_refusal_stops_the_analysis` still passes (fr4-i1-merge-memory-highlight.log).
+    - New, `highlight_held_placement_passes_a_panic_on`: an oracle hook (`panic_in_placement`, oracle feature only) panics at a held placement's tenth token. The caller must get that panic, payload intact. Unhooked, the same call is admitted. Passes (same log). With `Err(_) => Ok(())` in `place` (every panic taken for a refusal), it fails with "the panic came back as Ok(1)" (fr4-i1-mut-every-panic-a-refusal.log).
+    - `highlight_refusal_keeps_the_first_error`'s comment now claims only what it asserts: the refusal is returned, not the later overflow, in both regimes. The stop is `highlight_refusal_stops_the_analysis`'s.
+  - The subtraction also fixes a base problem: `cargo check --features jieba --tests` failed at ba57177 (src/analyzer.rs:1201 and 1203: the jieba tests' closures returned () where try_for_each_token wanted ControlFlow). At 210fdc3, `cargo check --features jieba,lindera-zh,icu,oracle,fail_reservation,negative_control --tests` is clean, with no warnings.
+- Fixed: Minor 3, f00c89d, c9fdbc8, 3261b26 and b5360be. The token past a held most numbers its term before it is refused, and the bound now charges that. A held most of k tokens is admitted only if a most of k + 1 fits, and its bound is that of k + 1 (`heap_bound::bound`). The brief's literal form, testing first, was built and measured, then replaced. See the ruling.
+  - f00c89d added `highlight_token_past_its_most_stores_nothing` (tests/memory.rs, counting allocator). 7,168 distinct terms fill a term table of 8,192 slots. The value is held to exactly that many tokens by the least budget a byte under the one that admits a token more. A value whose next token is a new term must peak no higher than one whose next token repeats a term. RED at 210fdc3 (fr4-m3-red-210fdc3.log): "refused at token 7169: a new term peaked at 886816 bytes, a repeated one at 589854". The 296,962 bytes are the table doubled (8,192 to 16,384 slots) and the term's copy. (The second test in that run failed only on the lock the first poisoned.)
+  - c9fdbc8 is the brief's form. `add` tests a full token vector against `most.tokens` before the term lookup, so the token past the most stores nothing. GREEN (fr4-m3-green.log). It cost every placed token. The final A/B of e36984f put every Postgres highlight case 0.2% to 0.9% above 98eb1cb (ab-fr4-highlight-98eb1cb-e36984f-*.log, the run stopped there). The bisect from 210fdc3 to e36984f over round 3's cases 11, 26, 27, 30 and 31 measured +0.615%, +0.821%, +0.786%, +0.548% and +0.639% (ab-fr4-bisect-i2-*.log). Docs and tests change nothing a case runs, so the cost is c9fdbc8's.
+  - Every other place for the test in `add` was counted on the engine's dense highlights against 98eb1cb (fr4-disasm-count1-4.log, binaries built by fr4-tools/disasm-build.sh and counted by disasm-count.sh, stash commits, measurement only). The test first in the new-term arm (I2b ac400c6) cost +0.27% on `zz` and +0.02% to +0.19% in Postgres (ab-fr4-bisect-i2b-*.log). Placed after the term-bytes test (I2f a09a486), or inside the table's growth (I2d 6773783), it cost +0.29% to +0.31%. A cold out-of-line new-term arm (I2c 8776061) cost +0.73% on `en`. The test never runs on a dense value, and it still costs about 0.15% wherever it reads the token vector or the most in the new-term arm, through the registers it keeps live across the arm.
+  - 3261b26 put `add` back to 210fdc3's and charged the held most's term table for one term more in `cost()`. That branch ran in `cost()` for every value placed, about 0.1% on dense (fr4-disasm-count5.log and -count7.log: `zz` +0.237% and +0.247%, against 210fdc3's +0.153% and +0.129% in the same runs). Keeping `placed()` as it was (R2 c827c3b) or writing the charge without a branch (V3 e56cd53) counted the same (count6, count7).
+  - b5360be moves the charge to `bound()`, which picks a held most once per value read. `cost()` and `placed()` are 210fdc3's again. Its code alone (V2 3225a21) counted against 98eb1cb (fr4-disasm-count7.log): `zz` +0.113% and `a OR q` +0.048%, with 210fdc3 at +0.129% and +0.074% in the same runs. Correction to its commit message: the extra token's place in the vector is 64 bytes, not 48 (`Placed` is 32 bytes, charged twice), plus that token's share of the later phases. The charge stays on the safe side either way.
+  - Tests:
+    - New unit test `held_bound_covers_the_token_past_its_most` (src/heap_bound.rs). It pins hashbrown's step (7,168 terms fill the table, and one more moves it to 14,336). It finds the least budget held to 7,168 tokens and requires that budget's bound to cover placing 7,169. With `bound()` as it was at 210fdc3 it fails (fr4-m3c-unit-mut-head-bound.log): "a most of 7,168 tokens bounded at 386641960 bytes; placing 7,169 takes up to 386949224". It passes at b5360be (fr4-m3c-unit.log).
+    - The f00c89d test is now `highlight_token_past_its_most_within_budget`. A new term and a repeated one must each peak within the budget at the refusal. All 11 memory tests pass (fr4-m3c-memory.log).
+  - maxdoc rerun at b5360be (fr4-m2-maxdoc-b5360be.log): the same figures to the byte, so the docs stand.
+- Fixed: Minor 2, a50ca21. fr4-tools/maxdoc-main.rs (crate fr4-tools/maxdoc-Cargo.toml, serde_json pinned to pg's 1.0.154) finds the largest English document the default 1GB admits. It measures each of pg's functions with its own downstream costs, copied from pg/src/functions.rs `cost::tags`, `ansi`, `info` and `snippet`. The analyzer is pg's default field (`standard case=fold accents=fold maxtoken=256`), the document is the pgrx test's 383-byte paragraph repeated, and the queries are `river` (2 of the paragraph's 67 tokens marked) and `the OR river OR bridge` (16 of 67). Results (fr4-m2-maxdoc.log):
+
+  | Function | `river` | `the OR river OR bridge` |
+  |---|---|---|
+  | highlight | 15.1 MB (63 B/byte counted) | 15.1 MB |
+  | highlight_ansi(body, 0) | 15.1 MB (49 B/byte) | 15.1 MB |
+  | highlight_ansi(body, 80) | 9.0 MB (119 B/byte) | 9.0 MB |
+  | highlight_info | 8.2 MB (131 B/byte) | 8.0 MB (135 B/byte) |
+  | snippet | 11.1 MB (97 B/byte) | 8.2 MB (130 B/byte) |
+
+  highlight and unwrapped highlight_ansi stop at the held most's tokens, before the limit (63 and 49 B/byte of 1 GiB), so their marks never bind. The others stop at the limit itself. The error page now lists every function's size with this premise (default field analyzer, the two query densities). The highlight page and the README give the sizes for their own functions.
+- Fixed: the test gap, e36984f. Test `snippet_refused_while_copying_terms_within_budget`: a phrase of 100 words of 2,000 bytes, over a value of 300 such words, copies 40,682,400 bytes of mark terms (over 40 times the value). Held to a budget that leaves room for half of their charge, the snippet must be refused with a heap peak within that budget.
+  - Passes at c9fdbc8 (fr4-t4-test-c9fdbc8.log) and at b5360be (fr4-m3c-memory.log).
+  - With `all_terms_fit` always true it fails: "refused copying the terms past a budget of 32309136 after a peak of 41230744" (fr4-t4-mut-always-fits-c9fdbc8.log).
+  - Smaller designs (200-byte terms with 40 words, 2,000-byte terms over 500 words with 40) passed under the mutation (fr4-t4-*.log at ba57177). The bound's slack past the heap a snippet uses is about 19 bytes a value byte and does not grow with the phrase, so the copies must pass it before the mutation can show. That takes a phrase of at least 80 words here.
+
+### Rulings
+
+- fixes-fr4: Important 1, the pick is (A), by the brief's rule. Against 98eb1cb (ab-fr4-highlight-98eb1cb-varB-*.log, -varA-*.log, ab-fr4-stop-varB-*.log, -varA-*.log):
+
+  | Variant | case 30 | case 31 | dense `a OR q` | dense `zz` |
+  |---|---|---|---|---|
+  | (B) a1e4f55, the flow in a register | -3.512% | +0.439% | +0.089% | +0.135% |
+  | (A) 9e656b9, unwind from the refusal | -3.961% | -0.159% | +0.081% | +0.138% |
+  | ba57177 (round 3's head, measured again) | -3.426% (round 3) | +0.418% (round 3) | -0.133% | -0.105% |
+
+  - (B)'s case 31 is round 3's (+0.418%) within noise. So the cost was never where the stop's flag lived, a field reloaded each token or a value returned in a register. The cost is the test and branch in every tokenizer's loop, and the loop's second compiled copy.
+  - (A)'s case 31 has no test per token: its held placement runs the proved loop. Its head counted 2366.56M against round 3's 2379.00M, 12.4M instructions fewer over the document's 610,772 tokens, 20 a token. That matches round 3's measurement of the stop alone (17.7 a token, ab-fr3-attr-w12-vs-head-*.log) and the review's estimate of about -0.04% against 98eb1cb, within the build noise below.
+  - The two dense cases run no held value, so neither prototype changes what they execute. Both moved 0.2% against ba57177. That is code layout, examined in the next ruling.
+- fixes-fr4: Important 1, the shape of (A). The dense highlights' 0.2% against ba57177 came from how the compiler laid out `place`, not from work done. Variants measured against 98eb1cb (ab-fr4-stop-F*-98eb1cb-*.log, stash commits, measurement only):
+
+  | Variant | dense `a OR q` | dense `zz` |
+  |---|---|---|
+  | F1 91e1414: (A) with the STOP plumbing deleted (committed as 210fdc3) | -0.003% | +0.093% |
+  | F2 80cf29c: every placement under `catch_unwind` | +0.063% | +0.124% |
+  | F3 f4336cf: `place` generic over whether it is held | +3.130% | +3.762% |
+  | F4 3db7395: F1 with the held branch in a function never inlined | +0.074% | +0.135% |
+  | F5 abed147: F4 with its own copy of `place_each` | +0.525% | +0.757% |
+  | F7 be8c228: F1 with no unwind at all (a held value reads to its end; wrong, measurement only) | +0.033% | +0.035% |
+
+  - In the release LTO bench binaries, ba57177 inlines both `place_each` copies into a 15 KB `place`. The tokenizer's emit there calls `place`'s closure, which holds `add`.
+  - In F1, `place_each` is a 6.6 KB function of its own. Emit calls try_place_each's closure, with `place`'s closure and `add` inlined into it.
+  - Counted directly (fr4-disasm-count*.log, three alternating runs), F1 runs `zz` in 6.5M instructions more than ba57177, about 5 a token over dense's 1.2M tokens.
+  - F7 places the same tokens with no held branch at all and sits 0.14% above ba57177. So most of ba57177's lead was the layout its plumbing happened to give, and the held branch's call site costs F1 about 0.06% more on `zz`.
+  - A second copy of the loop (F3, F5) makes the proved path slower, not faster. F1 is the shape the brief describes and measured best of the shapes that stop a held value (-0.003% and +0.093% here). It is what 210fdc3 commits. The final A/B measured its `zz` at +0.147%: see the dense ruling.
+- fixes-fr4: Ruling the owner must accept: 210fdc3 deletes more than the brief's list. Besides the STOP parameter on the four functions and the stop test in Long::Split, it removes the ControlFlow every tokenizer callback returned (`Chain::push`'s return, `put`, `emit`'s Break) and restores each tokenizer's callback to `FnMut(&str, Range<usize>)` returning nothing. Nothing reads a callback's flow once STOP is gone, so keeping the plumbing would leave a return value every loop computes and nobody uses. The diff of src/analysis against 98eb1cb is empty.
+- fixes-fr4: Ruling the owner must accept: Minor 3 is closed in the bound, not in `add`. The brief asks `add` to test the token count before the term lookup, so the token past a held most stores nothing. That form (c9fdbc8) cost +0.55% to +0.82% on round 3's highlight cases in Postgres. Every other place for the test in `add` cost at least +0.13% on the dense highlights, past the round's +0.1% bar. b5360be leaves `add` as 210fdc3 had it, so the token past the most still numbers its term: one copy within `term_bytes`, and a term table that can double while it moves. The bound charges both, by bounding a held most as a most of one token more. No value passes the limit. The price is at most one token of reach on a held value, against charging the table alone, and a bound 64 bytes plus one token's later phases higher.
+- fixes-fr4: Ruling the owner must accept: the engine bench's dense `zz` highlight is +0.147% against 98eb1cb, over the bar. Every other measured case is within it. The cost, explained down to instruction counts:
+  - It is per token. The dense corpus is 20 values of 60,000 one-letter tokens. On half the tokens per value, the difference halves (fr4-disasm-slope.log, 5 alternating rounds). b5360be's code runs 795.74 instructions a token, against 98eb1cb's 794.40: +1.34 a token, nothing per value.
+  - `Chain::push` and `Chain::emit` are instruction-identical to 98eb1cb's (address-normalized disassembly). The placement closure carries round 2's held-most bookkeeping, and it is identical to F7's. F7, which has no held branch at all, costs +0.15 a token.
+  - The other +1.19 a token comes from where LLVM compiles the tokenizer loop (the Unicode word iteration, trim, and the call to push). 98eb1cb and F7 compile it into `highlights_of`. b5360be compiles it into the outlined `place_each`, because the held placement under `catch_unwind` is that function's second call site. The two loops differ in register allocation (stack reloads at different points), not in work.
+  - Every shape that stops a held value measured higher on `zz` than F1 (F2 to F5, above). The Postgres cases run the same placement on real documents and are all within +0.056%. Dense `a OR q` is +0.087%.
+- fixes-fr4: Against ba57177, the n-gram highlights are +0.743% (`ngram 3,3`, English) and +1.992% (`ngram 1,2`, dense). Counted directly (fr4-disasm-ngram.log, 3 alternating rounds), (A) 9e656b9 measures the same (+0.78% and +2.01%), and it keeps ba57177's tokenizer text and STOP plumbing. F7 measures the same too. So deleting the plumbing is not the cause. (A), F1 and F7 share one compiled placement loop. ba57177 compiled a second copy (STOP = true) for the held path and inlined both copies into `place`, and there the proved copy's n-gram loop ran 2% faster. Shapes with a second copy (F3, F5) measured slower on the dense highlights. Against 98eb1cb, the bar, both n-gram cases are faster: -0.588% and -2.464%.
+- fixes-fr4: Minor 2's sizes are measured with the pg extension's own cost functions, copied into the tool (they are private to pg/src/functions.rs). A change to those costs would make the tool's figures stale. The pgrx test `highlight_serves_documents_of_a_few_megabytes` still pins a 3.5 MB document through all five functions.
+- fixes-fr4: Case 17's ruling, corrected (round 3 gave the wrong reason). Round 3 said both sides' counts fell in two clusters, so the +1.078% was noise. The clusters don't explain it: in that run each side had one round in the high cluster (base 8.661M, head 8.725M), so they don't move the medians. The +1.08% came from the head's low rounds (8.360M to 8.449M) sitting above the base's (8.309M to 8.392M) in that run alone. The same head daebcec measured its low rounds at 8.334M to 8.337M in the next run (against 36812b9, ab-fr3-highlight-36812b9-1-20261219-102807-NdEN6m.log), about 1.2% lower. One build moving that much between runs, on an EXPLAIN that runs no highlight and whose code round 3 did not touch, is noise. No code changed for it.
+- fixes-fr4: engine_ab was not run. The only change this round makes on the build path is the analysis and placement every path shares: the tokenizers, Chain, `for_each_token`, `try_place` and `try_place_each`. Their source is now 98eb1cb's exactly (`git diff 98eb1cb b5360be -- src/analysis` is empty, and src/analyzer.rs differs from 98eb1cb only by a `pub(crate)` and a test). The analysis A/B's `analyze` cases measure that path against both bases below. No build, merge or scoring code outside it changed.
+
+### A/Bs (head b5360be; both sides built fresh by the round's harnesses, alternating order, 6 rounds; instructions, median [min-max])
+
+Each table shows the head's change against each base, its percentages recomputed from the medians (fr4-tools/abtable.py), and the medians of its first column. Every run's results are equal in every round, between the sides and across rounds (checked per case in each log). The bar is 98eb1cb. ba57177 is round 3's head, shown so the round's own movement is visible.
+
+#### Highlight generation in Postgres (bench/pg_ab/ab.sh via fr4-tools/ab-pg.sh, release packages; setup fr3-ab-highlight-setup.sql, cases fr3-ab-highlight-cases.txt)
+
+logs: ab-fr4-highlight-98eb1cb-final-20261219-162744-ozgUof.log (head b5360be), ab-fr4-highlight-ba57177-final-20261219-164522-c1qQDK.log (head b5360be)
+
+| Case | 98eb1cb run final | ba57177 run final | base, head (first column) |
+|---|---|---|---|
+| case 1 | -2.008% | -0.117% | 2080.54M [2079.51-2082.55], 2038.77M [2037.53-2041.59] |
+| case 2 | -1.478% | -0.117% | 1852.91M [1851.45-1859.63], 1825.52M [1823.82-1828.22] |
+| case 3 | -1.985% | -0.112% | 1865.23M [1864.71-1871.60], 1828.20M [1827.28-1830.67] |
+| case 4 | -12.072% | -0.186% | 1230.31M [1229.82-1233.98], 1081.79M [1081.26-1082.29] |
+| case 5 | -3.796% | +0.108% | 29.24M [29.02-29.63], 28.13M [27.75-28.30] |
+| case 6 | -0.798% | -0.149% | 1792.95M [1792.53-1801.72], 1778.64M [1778.10-1779.81] |
+| case 7 | -2.712% | -0.118% | 304.53M [304.19-306.79], 296.27M [295.91-297.09] |
+| case 8 | -2.986% | +0.070% | 473.83M [473.54-474.23], 459.68M [459.41-460.15] |
+| case 9 | -2.531% | -0.099% | 8683.57M [8678.04-8701.71], 8463.76M [8459.10-8526.94] |
+| case 10 | -2.219% | -0.245% | 433.17M [432.47-436.74], 423.56M [423.44-424.49] |
+| case 11 | -0.217% | +0.110% | 7313.60M [7312.46-7331.44], 7297.72M [7297.02-7309.55] |
+| case 12 | -0.380% | -0.067% | 7138.95M [7136.93-7141.30], 7111.79M [7110.51-7117.30] |
+| case 13 | -0.231% | +0.124% | 7589.82M [7589.67-7592.66], 7572.31M [7571.53-7574.26] |
+| case 14 | -1.792% | +0.003% | 6679.12M [6678.80-6679.69], 6559.43M [6558.93-6560.83] |
+| case 15 | -1.998% | -0.040% | 717.07M [716.89-717.34], 702.74M [702.53-703.32] |
+| case 16 | -0.633% | +0.000% | 83.73M [83.62-84.35], 83.20M [83.01-83.62] |
+| case 17 | -1.069% | +0.480% | 8.42M [8.37-8.54], 8.33M [8.29-8.76] |
+| case 18 | -11.221% | +0.170% | 3514.42M [3513.98-3523.41], 3120.06M [3118.13-3129.88] |
+| case 19 | -2.342% | +0.175% | 3416.19M [3415.46-3430.80], 3336.19M [3335.18-3339.50] |
+| case 20 | -0.261% | -0.077% | 1696.85M [1696.69-1702.82], 1692.42M [1692.24-1714.09] |
+| case 21 | -1.556% | -0.112% | 1064.56M [1064.27-1070.29], 1048.00M [1047.69-1050.47] |
+| case 22 | -0.020% | +0.058% | 1563.71M [1561.87-1582.74], 1563.39M [1560.82-1576.82] |
+| case 23 | +0.056% | +0.049% | 3838.00M [3830.39-3846.14], 3840.15M [3829.96-3858.62] |
+| case 24 | +0.056% | -0.008% | 3928.84M [3926.02-3938.74], 3931.04M [3926.64-3948.71] |
+| case 25 | +0.012% | -0.077% | 7748.35M [7737.99-7790.23], 7749.25M [7737.69-7838.82] |
+| case 26 | -0.014% | +0.191% | 3052.27M [3051.52-3069.37], 3051.85M [3051.30-3057.00] |
+| case 27 | +0.006% | +0.213% | 3052.18M [3051.16-3054.88], 3052.36M [3050.83-3059.72] |
+| case 28 | -0.207% | +0.110% | 463.25M [462.91-464.71], 462.29M [462.10-467.06] |
+| case 29 | -2.653% | +0.010% | 433.05M [432.62-435.85], 421.56M [420.33-422.57] |
+| case 30 | -3.990% | -0.537% | 2379.72M [2376.25-2392.03], 2284.78M [2281.33-2297.04] |
+| case 31 | +0.008% | -0.473% | 2371.62M [2364.93-2380.19], 2371.81M [2360.47-2377.44] |
+
+largest change against 98eb1cb: +0.056% (case 23, 98eb1cb run final)
+
+Against 98eb1cb every case is within the bar. The largest are the DDL cases 23 and 24 at +0.056%. Case 31, round 3's +0.418%, is +0.008%. Cases 11 to 13, which c9fdbc8 had moved to between +0.23% and +0.36%, are -0.22% to -0.38%. Case 17's -1.07% is the EXPLAIN noise its ruling describes. Against ba57177, cases 26 and 27 are +0.19% and +0.21%. That is the layout ba57177 happened to give the placement loop (see the n-gram ruling), and both cases are -0.014% and +0.006% against 98eb1cb.
+
+#### Mixed queries in Postgres (fr4-tools/ab-mixed.sh; setup fr3-ab-mixed-setup.sql, cases fr3-ab-mixed-cases.txt)
+
+logs: ab-fr4-mixed-98eb1cb-final-20261219-170214-XxDJNt.log (head b5360be), ab-fr4-mixed-ba57177-final-20261219-172207-KqvysS.log (head b5360be)
+
+| Case | 98eb1cb run final | ba57177 run final | base, head (first column) |
+|---|---|---|---|
+| case 1 | -4.854% | -0.224% | 257.70M [257.53-257.90], 245.19M [245.07-245.75] |
+| case 2 | -0.060% | +0.183% | 285.01M [284.81-285.41], 284.84M [284.79-285.10] |
+| case 3 | -3.074% | +0.011% | 774.22M [774.11-775.15], 750.42M [750.10-750.65] |
+| case 4 | -34.068% | -0.229% | 6.81M [6.71-7.15], 4.49M [4.34-4.94] |
+| case 5 | -3.109% | +0.086% | 96.49M [96.38-96.94], 93.49M [93.19-93.73] |
+| case 6 | -0.409% | -0.014% | 489.03M [488.64-493.34], 487.03M [486.83-487.58] |
+| case 7 | -2.993% | -0.093% | 455.33M [455.14-456.14], 441.70M [441.23-442.08] |
+
+largest change against 98eb1cb: -0.060% (case 2, 98eb1cb run final)
+
+#### Analysis and engine highlight (bench/analysis_ab/ab.sh via fr4-tools/ab-ana.sh; the default cases and a dense highlight that marks nothing)
+
+logs: ab-fr4-analysis-98eb1cb-final-20261219-175030-BQiegZ.log (head b5360be), ab-fr4-analysis-ba57177-final-20261219-175348-3Tkmpz.log (head b5360be)
+
+| Case | 98eb1cb run final | ba57177 run final | base, head (first column) |
+|---|---|---|---|
+| analyze:standard_stem=english:en | +0.000% | +0.000% | 2.6075G [2.6075-2.6077], 2.6075G [2.6075-2.6076] |
+| analyze:standard_stem=greek:el | -0.001% | -0.001% | 8.7549G [8.7547-8.7558], 8.7548G [8.7545-8.7549] |
+| analyze:standard:en | +0.000% | -0.026% | 0.3831G [0.3831-0.3831], 0.3831G [0.3831-0.3831] |
+| highlight:standard_stem=english:tion_OR_"the_house":en | +0.080% | +0.131% | 3.8878G [3.8873-3.8897], 3.8909G [3.8894-3.8916] |
+| analyze:standard:dense | +0.000% | +0.000% | 1.6069G [1.6069-1.6070], 1.6069G [1.6069-1.6069] |
+| highlight:standard:a_OR_q:dense | +0.087% | +0.223% | 3.4503G [3.4496-3.4517], 3.4533G [3.4527-3.4543] |
+| analyze:standard_stem=english:distinct | +0.000% | -0.005% | 2.1785G [2.1785-2.1785], 2.1785G [2.1785-2.1786] |
+| highlight:standard_stem=english:@many:distinct | -0.154% | +0.058% | 5.7194G [5.7190-5.7200], 5.7106G [5.7103-5.7108] |
+| analyze:ngram_ngram=2,4:en | +0.000% | +0.004% | 2.7561G [2.7561-2.7589], 2.7561G [2.7561-2.7563] |
+| analyze:edge_ngram_ngram=1,5:en | +0.000% | +0.000% | 0.9034G [0.9034-0.9035], 0.9034G [0.9034-0.9035] |
+| highlight:ngram_ngram=3,3:house:en | -0.588% | +0.743% | 11.0831G [11.0821-11.0834], 11.0179G [11.0157-11.0194] |
+| highlight:ngram_ngram=1,2:a_b:dense | -2.464% | +1.992% | 9.4290G [9.4149-9.4332], 9.1967G [9.1957-9.1988] |
+| highlight:standard:zz:dense | +0.147% | +0.259% | 2.8648G [2.8639-2.8651], 2.8690G [2.8680-2.8705] |
+
+largest change against 98eb1cb: +0.147% (highlight:standard:zz:dense, 98eb1cb run final)
+
+Against 98eb1cb every case but one is within the bar. Dense `zz` is +0.147% (ruling below). Every `analyze` case is within 0.001%: the tokenizers are 98eb1cb's text. Against ba57177 the n-gram highlights are +0.743% and +1.992% (ruling below), and they remain -0.588% and -2.464% against 98eb1cb.
+
+### Close (b5360be, the final code commit; fr4-close-head.txt: no tracked changes at start or end)
+
+- Engine `cargo test` (fr4-close-engine-test.log): 544 passed, 0 failed, 1 ignored, rc=0. Round 3 had 541; this round adds `held_bound_covers_the_token_past_its_most`, `highlight_token_past_its_most_within_budget` and `snippet_refused_while_copying_terms_within_budget`.
+- merge_memory, `--features oracle,fail_reservation,negative_control -- --test-threads=1` (fr4-close-merge-memory.log): 47 passed, rc=0. Round 3 had 46; this round adds `highlight_held_placement_passes_a_panic_on`.
+- Warnings (fr4-close-warnings.log, warnings-fr4/): engine 0 in all six feature sets; pg 11, 10, 11, 21, 11, 11, 11, and 11 with `--tests`. Equal to the baseline.
+- CHECK18 (fr4-close-check18.log, BITBM25_PREV_INSTALL set, port 29718): pgrx 905 passed, 0 failed; isolation 9 of 9; TAP 1173 tests in 37 files, PASS; rc=0.
+- CHECK17 (fr4-close-check17.log, port 29717): pgrx 903 passed, 0 failed; isolation 9 of 9; TAP 1173 tests in 37 files, PASS; rc=0.
+- The checks ran in two parts (fr4-tools/checks.sh, PART=engine then PART=pg), both on b5360be with no tracked change, the Postgres part while the final A/B measured. The commit after b5360be (this ledger's) changes only this directory, which no check reads.

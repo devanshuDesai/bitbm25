@@ -1,0 +1,16 @@
+[package]
+name = "maxdoc"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+bitbm25 = { path = "/Volumes/ExternalData/exp/bitbm25-fixes" }
+serde_json = "=1.0.154" # pg's version and features (no preserve_order): the size of its Value
+
+[patch.crates-io]
+rust-stemmers = { path = "/Volumes/ExternalData/exp/bitbm25-fixes/vendor/rust-stemmers" }
+
+[profile.release]
+panic = "unwind"
+
+[workspace]
