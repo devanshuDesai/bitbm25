@@ -391,20 +391,10 @@ impl Highlighter {
         self.within(analyzer, gaps, value, with_tokens, budget, bound)
     }
 
-    /// `highlights_within` with the value's bound and most (`heap_bound::bound`) given. A value
-    /// held to its budget is highlighted under `catch_unwind`: its refusal unwinds from the
-    /// placement loop to here (`HeldStop`). Above `highlights_of`, so the proved path enters no
-    /// catch and the placement loop has one caller (fixes-fr5).
+    /// `highlights_within` with the value's bound and most (`heap_bound::bound`) given.
     fn within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget, (need, most): (u64, Most)) -> io::Result<Highlights> {
         if need > budget.bytes {
             return Err(crate::analyzed::over_budget());
-        }
-        if most.held() {
-            return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.highlights_of(analyzer, gaps, value, with_tokens, most, need, budget))) {
-                Ok(h) => h,
-                Err(p) if p.is::<HeldStop>() => Err(HELD_REFUSAL.take().expect("a held stop leaves its refusal")),
-                Err(p) => std::panic::resume_unwind(p),
-            };
         }
         self.highlights_of(analyzer, gaps, value, with_tokens, most, need, budget)
     }
@@ -415,11 +405,22 @@ impl Highlighter {
         self.shape.parts_size()
     }
 
+    /// A value held to its budget is placed under `catch_unwind`: its refusal unwinds from the
+    /// placement loop to here (`HeldStop`). `place` then has two callers and is compiled on its
+    /// own, holding the loop, and the proved path enters no catch (fixes-fr5).
     #[allow(clippy::too_many_arguments)]
     fn highlights_of(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, most: Most, bound: u64, budget: &Budget) -> io::Result<Highlights> {
         let _pass = pass();
         let then = &budget.then;
-        let read = place(analyzer, gaps, value, most)?;
+        let read = if most.held() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| place(analyzer, gaps, value, most))) {
+                Ok(read) => read?,
+                Err(p) if p.is::<HeldStop>() => return Err(HELD_REFUSAL.take().expect("a held stop leaves its refusal")),
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        } else {
+            place(analyzer, gaps, value, most)?
+        };
         // held to the budget as it was read: the rest is held to the bound of what was placed
         let bound = if most.held() {
             let (bytes, text, elements) = read_size(analyzer, &value);
@@ -891,12 +892,12 @@ impl Read {
 /// either is refused, as a bug where it was proved and as past the budget where the budget set it
 /// (fixes-fr2 F2). The first refusal lets go of what was placed; it is the error returned,
 /// whatever the analysis would have met later. A value held to its budget (`Most::held`), where a
-/// refusal is the budget's, stops its analysis there: the refusal unwinds to
-/// `Highlighter::within` (`HeldStop`), so no token is tested for a stop (fixes-fr4 I1). Built with
-/// `panic = "abort"`, where that unwind would abort the process, it reads on as a proved value
-/// does and returns the same refusal (fixes-fr5). Where the most was proved, a refusal is an
-/// allocation failure or a bug: the analysis runs on, every later token refused at once with
-/// nothing stored (fixes-fr3 I2).
+/// refusal is the budget's, stops its analysis there: the refusal unwinds to its caller,
+/// `Highlighter::highlights_of` (`HeldStop`), so no token is tested for a stop (fixes-fr4 I1).
+/// Built with `panic = "abort"`, where that unwind would abort the process, it reads on as a
+/// proved value does and returns the same refusal (fixes-fr5). Where the most was proved, a
+/// refusal is an allocation failure or a bug: the analysis runs on, every later token refused at
+/// once with nothing stored (fixes-fr3 I2).
 fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::Result<Read> {
     let (elements, truncated, read_bytes) = read_elements(a, value)?;
     let (mut toks, mut terms, mut term_bytes) = (Vec::new(), HashMap::new(), 0);
@@ -906,14 +907,12 @@ fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::
         crate::oracle::placing();
         if let Err(why) = add(&mut toks, &mut terms, &mut term_bytes, held, term, pos, element, range) {
             if refused.is_ok() {
-                let e = why.error(most);
+                refused = Err(why.error(most));
                 // no term fits: `add` refuses each later token before it stores anything
                 (toks, terms, term_bytes, held) = (Vec::new(), HashMap::new(), 1, Most { tokens: 0, term_bytes: 0, ..most });
                 if most.held() && cfg!(panic = "unwind") {
-                    HELD_REFUSAL.set(Some(e));
-                    std::panic::resume_unwind(Box::new(HeldStop));
+                    held_stop(&mut refused);
                 }
-                refused = Err(e);
             }
         }
     };
@@ -924,10 +923,21 @@ fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::
 }
 
 /// The unwind of a value held to its budget from the token its budget refused to
-/// `Highlighter::within`, which returns the refusal (`HELD_REFUSAL`; `resume_unwind` skips the
-/// panic hook, and a zero-sized payload allocates nothing). Any other panic passes through as it
-/// came.
+/// `Highlighter::highlights_of`, which returns the refusal (`HELD_REFUSAL`; `resume_unwind` skips
+/// the panic hook, and a zero-sized payload allocates nothing). Any other panic passes through as
+/// it came.
 struct HeldStop;
+
+/// The unwind from a held value's refusal (`HeldStop`), its error moved from `refused` to
+/// `HELD_REFUSAL`. Out of line and cold, so the placement closure carries one call for it and its
+/// code is otherwise the proved path's (fixes-fr5: the thread-local's access inline there cost
+/// the short values' snippets).
+#[cold]
+#[inline(never)]
+fn held_stop(refused: &mut io::Result<()>) -> ! {
+    HELD_REFUSAL.set(std::mem::replace(refused, Ok(())).err());
+    std::panic::resume_unwind(Box::new(HeldStop))
+}
 
 thread_local! {
     /// The refusal a `HeldStop` unwinds from, set before it unwinds and taken where it is caught:
