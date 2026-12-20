@@ -391,10 +391,20 @@ impl Highlighter {
         self.within(analyzer, gaps, value, with_tokens, budget, bound)
     }
 
-    /// `highlights_within` with the value's bound and most (`heap_bound::bound`) given.
+    /// `highlights_within` with the value's bound and most (`heap_bound::bound`) given. A value
+    /// held to its budget is highlighted under `catch_unwind`: its refusal unwinds from the
+    /// placement loop to here (`HeldStop`). Above `highlights_of`, so the proved path enters no
+    /// catch and the placement loop has one caller (fixes-fr5).
     fn within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget, (need, most): (u64, Most)) -> io::Result<Highlights> {
         if need > budget.bytes {
             return Err(crate::analyzed::over_budget());
+        }
+        if most.held() {
+            return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.highlights_of(analyzer, gaps, value, with_tokens, most, need, budget))) {
+                Ok(h) => h,
+                Err(p) if p.is::<HeldStop>() => Err(HELD_REFUSAL.take().expect("a held stop leaves its refusal")),
+                Err(p) => std::panic::resume_unwind(p),
+            };
         }
         self.highlights_of(analyzer, gaps, value, with_tokens, most, need, budget)
     }
@@ -881,10 +891,10 @@ impl Read {
 /// either is refused, as a bug where it was proved and as past the budget where the budget set it
 /// (fixes-fr2 F2). The first refusal lets go of what was placed; it is the error returned,
 /// whatever the analysis would have met later. A value held to its budget (`Most::held`), where a
-/// refusal is the budget's, stops its analysis there: the refusal unwinds to `place` (`HeldStop`),
-/// so no token is tested for a stop (fixes-fr4 I1). Where the most was proved, a refusal is an
-/// allocation failure or a bug: the analysis runs on, every later token refused at once with
-/// nothing stored (fixes-fr3 I2).
+/// refusal is the budget's, stops its analysis there: the refusal unwinds to
+/// `Highlighter::within` (`HeldStop`), so no token is tested for a stop (fixes-fr4 I1). Where the
+/// most was proved, a refusal is an allocation failure or a bug: the analysis runs on, every
+/// later token refused at once with nothing stored (fixes-fr3 I2).
 fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::Result<Read> {
     let (elements, truncated, read_bytes) = read_elements(a, value)?;
     let (mut toks, mut terms, mut term_bytes) = (Vec::new(), HashMap::new(), 0);
@@ -894,33 +904,34 @@ fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::
         crate::oracle::placing();
         if let Err(why) = add(&mut toks, &mut terms, &mut term_bytes, held, term, pos, element, range) {
             if refused.is_ok() {
-                refused = Err(why.error(most));
+                let e = why.error(most);
                 // no term fits: `add` refuses each later token before it stores anything
                 (toks, terms, term_bytes, held) = (Vec::new(), HashMap::new(), 1, Most { tokens: 0, term_bytes: 0, ..most });
                 if most.held() {
+                    HELD_REFUSAL.set(Some(e));
                     std::panic::resume_unwind(Box::new(HeldStop));
                 }
+                refused = Err(e);
             }
         }
     };
-    let placed = if most.held() {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| place_each(a, gaps, &elements, f))) {
-            Ok(placed) => placed,
-            Err(p) if p.is::<HeldStop>() => Ok(()),
-            Err(p) => std::panic::resume_unwind(p),
-        }
-    } else {
-        place_each(a, gaps, &elements, f)
-    };
+    let placed = place_each(a, gaps, &elements, f);
     refused?;
     placed?;
     Ok(Read { toks, terms, term_bytes, truncated, read_bytes })
 }
 
-/// The unwind of a value held to its budget from the token its budget refused to `place`, which
-/// returns the refusal (`resume_unwind` skips the panic hook, and a zero-sized payload allocates
-/// nothing). Any other panic passes through as it came.
+/// The unwind of a value held to its budget from the token its budget refused to
+/// `Highlighter::within`, which returns the refusal (`HELD_REFUSAL`; `resume_unwind` skips the
+/// panic hook, and a zero-sized payload allocates nothing). Any other panic passes through as it
+/// came.
 struct HeldStop;
+
+thread_local! {
+    /// The refusal a `HeldStop` unwinds from, set before it unwinds and taken where it is caught:
+    /// unwinding out of `place` drops its locals.
+    static HELD_REFUSAL: Cell<Option<io::Error>> = const { Cell::new(None) };
+}
 
 /// A placed token added, its term numbered (a new one copied); every buffer grown fallibly, and
 /// held to `most`. The token past `most.tokens` is refused after its term is numbered: a value
