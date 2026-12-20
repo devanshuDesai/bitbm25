@@ -278,6 +278,12 @@ pub(crate) mod tests {
         let l = failing("hb_e_idx", "after-claim");
         assert!(l.err.is_some(), "{:?}", l.r);
         end("errored", "errored");
+        // an ERROR of Postgres's own inside the held region (a refused allocation): errfinish has
+        // reset the count before the frames unwind, so the guard must leave it alone
+        segments("hb_p", 3);
+        let l = failing("hb_p_idx", "native:after-claim");
+        assert!(l.err.as_ref().is_some_and(|e| e.contains("invalid memory alloc request")), "{:?}", l.err);
+        end("errored by Postgres", "errored");
         // a refusal, then an ERROR after on_commit
         segments("hb_x", 3);
         let ids = chain_ids("hb_x_idx");

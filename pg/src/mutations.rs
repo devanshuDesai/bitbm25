@@ -171,11 +171,21 @@ pub(crate) static TEST_UNLOCK_BEFORE_EXCLUSION_SWAP: GucSetting<bool> = GucSetti
 /// raised (`error_at`), to test how each ending cleans up (write-path I2). '': none.
 pub(crate) static TEST_ERROR_AT: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
-/// Raises an ERROR here if `bitbm25.test_error_at` names `point`.
+/// Raises an ERROR here if `bitbm25.test_error_at` names `point`, or `native:<point>`: one of
+/// Postgres's own (an allocation request it refuses), raised by C below the Rust frames, so that
+/// `errfinish` has reset the hold-off count before they unwind, as it has for any ERROR Postgres
+/// raises inside a held region. The Rust raise leaves the count to be reset after the unwind.
 pub(crate) fn error_at(point: &str) {
-    if text(&TEST_ERROR_AT).as_deref() == Some(point) {
+    let Some(set) = text(&TEST_ERROR_AT) else { return };
+    if set == point {
         mark("bitbm25-mutation:test_error_at");
         pgrx::error!("bitbm25.test_error_at: an error at {point}");
+    }
+    if set.strip_prefix("native:") == Some(point) {
+        mark("bitbm25-mutation:test_error_at");
+        // SAFETY: a request past MaxAllocSize (1 GB): palloc raises an ERROR and allocates nothing.
+        unsafe { pg_sys::palloc(0x4000_0001) };
+        unreachable!("palloc refused a request past MaxAllocSize");
     }
 }
 
