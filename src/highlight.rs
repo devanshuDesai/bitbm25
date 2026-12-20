@@ -892,9 +892,11 @@ impl Read {
 /// (fixes-fr2 F2). The first refusal lets go of what was placed; it is the error returned,
 /// whatever the analysis would have met later. A value held to its budget (`Most::held`), where a
 /// refusal is the budget's, stops its analysis there: the refusal unwinds to
-/// `Highlighter::within` (`HeldStop`), so no token is tested for a stop (fixes-fr4 I1). Where the
-/// most was proved, a refusal is an allocation failure or a bug: the analysis runs on, every
-/// later token refused at once with nothing stored (fixes-fr3 I2).
+/// `Highlighter::within` (`HeldStop`), so no token is tested for a stop (fixes-fr4 I1). Built with
+/// `panic = "abort"`, where that unwind would abort the process, it reads on as a proved value
+/// does and returns the same refusal (fixes-fr5). Where the most was proved, a refusal is an
+/// allocation failure or a bug: the analysis runs on, every later token refused at once with
+/// nothing stored (fixes-fr3 I2).
 fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::Result<Read> {
     let (elements, truncated, read_bytes) = read_elements(a, value)?;
     let (mut toks, mut terms, mut term_bytes) = (Vec::new(), HashMap::new(), 0);
@@ -907,7 +909,7 @@ fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::
                 let e = why.error(most);
                 // no term fits: `add` refuses each later token before it stores anything
                 (toks, terms, term_bytes, held) = (Vec::new(), HashMap::new(), 1, Most { tokens: 0, term_bytes: 0, ..most });
-                if most.held() {
+                if most.held() && cfg!(panic = "unwind") {
                     HELD_REFUSAL.set(Some(e));
                     std::panic::resume_unwind(Box::new(HeldStop));
                 }
