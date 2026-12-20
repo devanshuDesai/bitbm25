@@ -747,6 +747,35 @@ mod tests {
         }
     }
 
+    /// Harness finding 16: `index_info`'s `metapage.blocks` is the metapage's `blocks`, the file's
+    /// length as the index accounts for it (a claim may have extended the file past it), so a
+    /// reader can judge growth against it rather than against the file. Finding 17:
+    /// `metapage.free_runs` is the free list's run count, its fragmentation (release builds have
+    /// no other window on it).
+    #[pg_test]
+    fn index_info_reports_blocks() {
+        Spi::run(
+            "CREATE TABLE ib (id int, body text);
+             CREATE INDEX ib_idx ON ib USING bitbm25 (body) WITH (max_mutable_segment_size = 131072);
+             INSERT INTO ib SELECT g, bitbm25.test_entropy_text(g, 2000) FROM generate_series(1, 200) g",
+        )
+        .unwrap();
+        let blocks = || jsonb("SELECT bitbm25.index_info('ib_idx')")["metapage"]["blocks"].clone();
+        let meta = crate::testing::meta_of("ib_idx").blocks;
+        assert!(meta > 1, "a weak setup: meta.blocks {meta}");
+        assert_eq!(blocks(), serde_json::json!(meta));
+        assert!(meta as i64 <= one("SELECT pg_relation_size('ib_idx') / 8192"), "within the file");
+        Spi::run("INSERT INTO ib SELECT g, bitbm25.test_entropy_text(g, 2000) FROM generate_series(201, 400) g").unwrap();
+        let grown = crate::testing::meta_of("ib_idx").blocks;
+        assert!(grown > meta, "the flushes grew it: {meta} to {grown}");
+        assert_eq!(blocks(), serde_json::json!(grown), "and index_info follows");
+        let free_runs = || jsonb("SELECT bitbm25.index_info('ib_idx')")["metapage"]["free_runs"].clone();
+        assert_eq!(free_runs(), serde_json::json!(crate::testing::manifest_of("ib_idx").free.runs().len()), "the free list's runs");
+        Spi::run("SELECT bitbm25.test_fragment_free('ib_idx'::regclass, 7)").unwrap();
+        assert_eq!(crate::testing::manifest_of("ib_idx").free.runs().len(), 7, "a weak setup: the free list fragmented");
+        assert_eq!(free_runs(), serde_json::json!(7), "seven one-page runs free");
+    }
+
     #[pg_test]
     fn index_info_lists_fields_and_columns() {
         bound_tables();

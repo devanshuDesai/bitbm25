@@ -280,7 +280,7 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
         "segments": {"count": m.segments.len(), "rows": rows, "excluded": excluded, "bytes": bytes, "first": first},
         "pending": {"rows": meta.pending.rows, "bytes": meta.pending.bytes, "max_mutable_segment_size": o.max_mutable_segment_size},
         "merge_debt": {"excluded_fraction": if rows == 0 { 0.0 } else { excluded as f64 / rows as f64 }, "dead_percent_threshold": o.dead_percent_threshold},
-        "metapage": {"claims": meta.in_flight.len(), "bytes": crate::page::meta::encoded_len(&meta), "capacity": crate::page::CAPACITY},
+        "metapage": {"claims": meta.in_flight.len(), "bytes": crate::page::meta::encoded_len(&meta), "capacity": crate::page::CAPACITY, "blocks": meta.blocks, "free_runs": m.free.runs().len()},
         "cache": {"files": files.len(), "bytes": files.iter().sum::<u64>()},
     }))
 }
