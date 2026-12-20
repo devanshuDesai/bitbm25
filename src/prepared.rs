@@ -1613,6 +1613,12 @@ impl Segment {
         seg::metadata_bytes(bytes).map(seg::Metadata::peak)
     }
 
+    /// The length of the bytes this segment was opened from (what `checksum` reads of a mapped
+    /// file); None for a segment built in memory.
+    pub fn held_len(&self) -> Option<u64> {
+        self.0.held_bytes().map(|b| b.len() as u64)
+    }
+
     /// `metadata_bytes` of the bytes this segment was opened from (a mapped file's header); a
     /// segment built in memory has none to read: Err(InvalidInput).
     pub fn held_metadata_bytes(&self) -> io::Result<u64> {

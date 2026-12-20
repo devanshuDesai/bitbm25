@@ -1560,6 +1560,41 @@ pub(crate) mod tests {
         assert!(!put.exists(), "removed as damaged");
     }
 
+    /// Finding 21's slot path (M1): a query mapped the wrong-length file first, so planning finds
+    /// it in the backend's slot, unverified, not on disk. The slot is refused before a byte of it is
+    /// checksummed (RED: the whole longer mapping was read, then refused), dropped, and its file
+    /// removed as damaged.
+    #[pg_test]
+    fn wrong_length_slot_refused_unread() {
+        Spi::run("CREATE TABLE wq (id serial, body text); CREATE INDEX wq_idx ON wq USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("INSERT INTO wq (body) SELECT 'w1 longer ' || repeat('x', 400) || i FROM generate_series(1, 200) i").unwrap();
+        flush_all("wq_idx");
+        for s in 0..2 {
+            Spi::run(&format!("INSERT INTO wq (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 20) i")).unwrap();
+            flush_all("wq_idx");
+        }
+        let rel = open_named("wq_idx");
+        let inc = meta_of("wq_idx").incarnation;
+        let segs = manifest_of("wq_idx").segments;
+        let (big, small) = (&segs[0], &segs[1]);
+        Spi::run(&format!("SELECT bitbm25.test_put_cache_file('wq_idx'::regclass, {}, false)", small.chain.chain_id)).unwrap();
+        let put = crate::cache::segment_path(&rel, inc, small);
+        crate::view::forget(&rel);
+        Spi::run("SELECT count(*) FROM wq WHERE body ==> 'w1'").unwrap();
+        let (seg, verified, _) = crate::view::slot_segment(&rel, inc, small.chain.chain_id).expect("the query mapped the file");
+        assert_eq!((verified, seg.held_len()), (false, Some(big.chain.bytes)), "the slot holds the larger segment's bytes, unverified");
+        drop(seg);
+        let checksummed = crate::cache::CHECKSUMMED.load(std::sync::atomic::Ordering::Relaxed);
+        let (p, _, stats) = plan_stats_of("wq_idx", 1 << 40);
+        let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
+        assert!(runs.iter().any(|r| r.rejected == Some(Reason::Damaged)), "{runs:?}");
+        let read = crate::cache::CHECKSUMMED.load(std::sync::atomic::Ordering::Relaxed) - checksummed;
+        assert!(!stats.record.checksummed.contains(&small.chain.chain_id), "the slot was checksummed: {:?}", stats.record.checksummed);
+        assert!(read <= stats.examined, "checksums read {read} bytes, past the {} examined: the wrong mapping was read", stats.examined);
+        assert!(crate::view::slot_segment(&rel, inc, small.chain.chain_id).is_none(), "the slot is dropped");
+        assert!(!put.exists(), "removed as damaged");
+    }
+
     /// F7: a checksum the stop cut short is never taken for verified: planning returns
     /// Interrupted, and leaves the slot unverified.
     #[pg_test]
