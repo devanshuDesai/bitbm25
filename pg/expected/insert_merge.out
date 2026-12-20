@@ -174,7 +174,7 @@ attempts|merges|flushed_several
 (1 row)
 
 
-starting permutation: s1_attach s2_attach_bulkdelete s1_insert_m5 s2_vacuum_m5 s3_wake_assembly s3_s2_at s3_wake_bulkdelete s3_verify_m5 s3_search_m5
+starting permutation: s1_attach s2_attach_bulkdelete s1_insert_m5 s2_vacuum_m5 s3_wake_assembly s3_s2_at s3_verify_m5 s3_twin_m5 s3_wake_bulkdelete s3_verify_m5 s3_twin_m5 s3_search_m5
 step s1_attach: SELECT injection_points_attach('bitbm25-insert-merge-assembly', 'wait');
 injection_points_attach
 -----------------------
@@ -207,6 +207,18 @@ wait_event
 bitbm25-bulkdelete-after-flush
 (1 row)
 
+step s3_verify_m5: SELECT bitbm25.verify('m5_idx'::regclass);
+verify
+------
+      
+(1 row)
+
+step s3_twin_m5: SELECT bitbm25.test_twin_rows('m5_idx'::regclass, 'm5_off'::regclass, ARRAY[(SELECT '[' || string_agg(DISTINCT split_part(body, ' ', 1), ' ') || ']' FROM m5)] || ARRAY(SELECT w FROM m5, regexp_split_to_table(body, ' ') w WHERE w <> '' GROUP BY w ORDER BY count(DISTINCT id) DESC, w LIMIT 5), true) AS twin;
+twin
+----
+ok  
+(1 row)
+
 step s3_wake_bulkdelete: SELECT injection_points_detach('bitbm25-bulkdelete-after-flush'), injection_points_wakeup('bitbm25-bulkdelete-after-flush');
 injection_points_detach|injection_points_wakeup
 -----------------------+-----------------------
@@ -218,6 +230,12 @@ step s3_verify_m5: SELECT bitbm25.verify('m5_idx'::regclass);
 verify
 ------
       
+(1 row)
+
+step s3_twin_m5: SELECT bitbm25.test_twin_rows('m5_idx'::regclass, 'm5_off'::regclass, ARRAY[(SELECT '[' || string_agg(DISTINCT split_part(body, ' ', 1), ' ') || ']' FROM m5)] || ARRAY(SELECT w FROM m5, regexp_split_to_table(body, ' ') w WHERE w <> '' GROUP BY w ORDER BY count(DISTINCT id) DESC, w LIMIT 5), true) AS twin;
+twin
+----
+ok  
 (1 row)
 
 step s3_search_m5: SELECT (SELECT count(*) FROM m5_dead d WHERE bitbm25.test_search('m5_idx'::regclass, d.w, 100) <> '') AS dead_found, (SELECT count(*) FROM m5_live d WHERE bitbm25.test_search('m5_idx'::regclass, d.w, 100) <> '') AS live_found;

@@ -27,6 +27,8 @@ setup
 		EXECUTE format('ALTER INDEX %I SET (merge_on_insert = true)', t || '_idx');
 	END $$;
 	SELECT fixture('m1'), fixture('m2'), fixture('m3'), fixture('m4'), fixture('m5');
+	-- m5's merge-off twin, built on the same rows before any is deleted
+	CREATE INDEX m5_off ON m5 USING bitbm25 (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false);
 	-- rows of the newest segment, deleted and committed before any session starts (m1, m5); the
 	-- words of five of them, and of five that stay, for m5's search
 	CREATE TABLE m5_dead AS SELECT split_part(body, ' ', 2) AS w FROM m5 WHERE id BETWEEN 67 AND 98 AND id % 6 = 0;
@@ -81,6 +83,9 @@ step s3_verify_m1	{ SELECT bitbm25.verify('m1_idx'::regclass); }
 step s3_verify_m2	{ SELECT bitbm25.verify('m2_idx'::regclass); }
 step s3_verify_m3	{ SELECT bitbm25.verify('m3_idx'::regclass); }
 step s3_verify_m5	{ SELECT bitbm25.verify('m5_idx'::regclass); }
+# m5's merging index answers as its merge-off twin does on every row (M9): any of each row's first
+# word, and the five commonest words, compared by rows and score bits
+step s3_twin_m5	{ SELECT bitbm25.test_twin_rows('m5_idx'::regclass, 'm5_off'::regclass, ARRAY[(SELECT '[' || string_agg(DISTINCT split_part(body, ' ', 1), ' ') || ']' FROM m5)] || ARRAY(SELECT w FROM m5, regexp_split_to_table(body, ' ') w WHERE w <> '' GROUP BY w ORDER BY count(DISTINCT id) DESC, w LIMIT 5), true) AS twin; }
 # none of m5's deleted rows is found, and the live ones are
 step s3_search_m5	{ SELECT (SELECT count(*) FROM m5_dead d WHERE bitbm25.test_search('m5_idx'::regclass, d.w, 100) <> '') AS dead_found, (SELECT count(*) FROM m5_live d WHERE bitbm25.test_search('m5_idx'::regclass, d.w, 100) <> '') AS live_found; }
 
@@ -102,5 +107,6 @@ permutation s2_attach_merge s2_vacuum_m3 s1_insert_m3 s1_counters s3_wake_merge 
 permutation s1_attach s1_copy_m4 s3_wake_assembly s1_counters_m4
 
 # 5. an inserter merge raced against an ambulkdelete whose rows it covers: s2's bulk delete waits for
-#    the merge, then excludes the dead rows from the merged output; none is found
-permutation s1_attach s2_attach_bulkdelete s1_insert_m5 s2_vacuum_m5 s3_wake_assembly s3_s2_at s3_wake_bulkdelete s3_verify_m5 s3_search_m5
+#    the merge, then excludes the dead rows from the merged output; none is found. After the merge
+#    (s2 parked in its bulk delete) and after the VACUUM, the index verifies and answers as its twin
+permutation s1_attach s2_attach_bulkdelete s1_insert_m5 s2_vacuum_m5 s3_wake_assembly s3_s2_at s3_verify_m5 s3_twin_m5 s3_wake_bulkdelete s3_verify_m5 s3_twin_m5 s3_search_m5

@@ -240,6 +240,20 @@ sub selected { my ($log, $oid) = @_; return $log =~ /bitbm25 insert merge: index
 sub oid { $q->("SELECT '$_[0]_idx'::regclass::oid") }
 # one word of row `$id`, a term the index and the heap can be compared on (test_check)
 sub term { $q->("SELECT split_part(body, ' ', 2) FROM $_[0] WHERE id = $_[1]") }
+# The queries an equality check reads (M9): one that matches every row of `$t`, any of each row's
+# first word, and the table's five commonest words, which rank the most rows. Read with scores, a
+# row the index lost, or holds under another id, is a hit one side lacks. Run by `$run` (a
+# session's, for its snapshot) or on a new connection.
+sub checked
+{
+	my ($t, $run) = @_;
+	$run //= $q;
+	return split /\n/, $run->("SELECT (SELECT '[' || string_agg(DISTINCT split_part(body, ' ', 1), ' ') || ']' FROM $t) UNION ALL (SELECT w FROM $t, regexp_split_to_table(body, ' ') w WHERE w <> '' GROUP BY w ORDER BY count(DISTINCT id) DESC, w LIMIT 5)");
+}
+sub tin_array { 'ARRAY[' . join(',', map { "'$_'" } @_) . ']' }
+# '' when index `$idx` answers each query as the heap does (test_check: its rows, and the top ten's
+# scores), else what differs
+sub exact_all { my ($idx, $run, @queries) = @_; $run //= $q; return join('; ', grep { $_ ne 'ok' } map { $run->("SELECT bitbm25.test_check('$idx'::regclass, '$_')") } @queries) }
 sub exact { my ($t, $id, $what) = @_; is($q->("SELECT bitbm25.test_check('${t}_idx'::regclass, '" . term($t, $id) . "')"), 'ok', "$what: the index answers as the heap does (a word of row $id)") }
 
 # ---- helpers of (l) to (u) ----
@@ -624,8 +638,7 @@ if (want('c'))
 	is(segments($t), 3, '(c) the merge stays after the rollback: 3 segments and the flush merged with one');
 	is($q->("SELECT bitbm25.segment_count('${t}_off'::regclass)"), 4, '(c) the merge-off index on the table has all 4');
 	$q->("SELECT bitbm25.verify('$idx'::regclass)");
-	my $words = $q->("SELECT string_agg(quote_literal(split_part(body, ' ', 2)), ',') FROM $t WHERE id IN (1, 40, 80, 120, 140)");
-	is($q->("SELECT bitbm25.test_twin_rows('$idx'::regclass, '${t}_off'::regclass, ARRAY[$words], true)"), 'ok', '(c) the merged index answers as its merge-off twin does: rows and score bits (I5)');
+	is($q->("SELECT bitbm25.test_twin_rows('$idx'::regclass, '${t}_off'::regclass, " . tin_array(checked($t)) . ", true)"), 'ok', '(c) the merged index answers as its merge-off twin does on every row: rows and score bits (I5)');
 	$s->quit;
 }
 
@@ -768,7 +781,7 @@ if (want('f'))
 	is($live, 3 * ($n + 1) + ($n + 1) - $n, "(f) a normal VACUUM then leaves the merged output without the $n rows (" . manifest('tf') . ')');
 	is(join('+', map { $q->("SELECT count(*) FROM tf WHERE body ==> '$_'") } @words), join('+', map { 0 } @words), '(f) and a query for their words finds no row');
 	$q->("SELECT bitbm25.verify('$idx'::regclass)");
-	exact('tf', 2, '(f)');
+	is(exact_all($idx, undef, checked('tf')), '', '(f) the index answers as the heap does on every row: its rows, and the top ten\'s scores');
 	$_->quit for ($s1, $s2);
 }
 
@@ -810,7 +823,8 @@ if (want('g'))
 	my %still = map { $_ => 1 } map { expand((split /\|/)[1]) } split /\n/, $retired->();
 	is(scalar(grep { !$still{$_} } map { expand($_) } values %pages), 0, '(g) two VACUUMs leave every input page retired: A\'s snapshot holds the horizon');
 	is($a->query_safe("SELECT count(*) FROM tg WHERE body ==> '$word'"), $before, '(g) A answers as it did');
-	is($a->query_safe("SELECT bitbm25.test_check('$idx'::regclass, '$word')"), 'ok', '(g) A answers exactly, as the heap does under its snapshot');
+	my $in_a = sub { $a->query_safe($_[0]) };
+	is(exact_all($idx, $in_a, checked('tg', $in_a)), '', '(g) A answers exactly on every row it sees, as the heap does under its snapshot');
 	$a->query_safe('COMMIT');
 	my %free0 = map { $_ => 1 } split /,/, $q->("SELECT bitbm25.test_free_pages('$idx'::regclass)");
 	$q->("VACUUM tg");

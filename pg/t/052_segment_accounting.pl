@@ -37,6 +37,15 @@ $node->init;
 $node->append_conf('postgresql.conf', "shared_preload_libraries = 'injection_points'\nautovacuum = off\nbitbm25.trace_swaps = on\nmax_parallel_maintenance_workers = 2\nmax_worker_processes = 16");
 $node->start;
 my $q = sub { $node->safe_psql('postgres', $_[0]) };
+# The queries an equality check reads (M9): one that matches every row of `$t`, any of each row's
+# first word, and the table's five commonest words, which rank the most rows. Read with scores, a
+# row the index lost, or holds under another id, is a hit one side lacks.
+sub checked
+{
+	my ($t) = @_;
+	return split /\n/, $q->("SELECT (SELECT '[' || string_agg(DISTINCT split_part(body, ' ', 1), ' ') || ']' FROM $t) UNION ALL (SELECT w FROM $t, regexp_split_to_table(body, ' ') w WHERE w <> '' GROUP BY w ORDER BY count(DISTINCT id) DESC, w LIMIT 5)");
+}
+sub tin_array { 'ARRAY[' . join(',', map { "'$_'" } @_) . ']' }
 $q->('CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points;');
 my $data = $node->data_dir;
 
@@ -391,11 +400,28 @@ SQL
 		is(finish($_), '', 'main: a writer ends without an error') for @s;
 		$_->quit for @s;
 	};
+	# after each merging step (M9): both indexes verify, every page of the merging one is accounted
+	# for, and it answers as the merge-off index does on every row: the same rows, and the same score
+	# bits (`scored`), or wherever the two indexes' statistics are the same once VACUUMs have merged
+	# and excluded each its own way (I17)
+	my $judge = sub
+	{
+		my ($step, $scored) = @_;
+		$q->("SELECT bitbm25.verify('m_idx'::regclass); SELECT bitbm25.verify('m_b'::regclass)");
+		is($q->("SELECT unaccounted FROM bitbm25.test_page_accounting('m_idx'::regclass)"), '0', "main, $step: every page of m_idx accounted for");
+		my $queries = tin_array(checked('m'));
+		is($q->("SELECT bitbm25.test_twin_rows('m_idx'::regclass, 'm_b'::regclass, $queries, false)"), 'ok', "main, $step: m_idx answers as m_b does, every row");
+		my $bits = $q->("SELECT bitbm25.test_twin_rows('m_idx'::regclass, 'm_b'::regclass, $queries, true)");
+		if ($scored) { is($bits, 'ok', "main, $step: and with the same score bits") }
+		else { like($bits, qr/^(ok$|stats-differ: )/, "main, $step: and score bits equal wherever the statistics are (" . substr($bits, 0, 60) . ')') }
+	};
 	my $flushed0 = 0;
 	$run->(1, 3);
+	$judge->('after the first run', 1);
 	my ($segs_a, $gen_a) = split /\|/, $q->("SELECT segments, generation FROM bitbm25.measure_manifest_state('m_idx'::regclass)");
 	my $flushes_a = () = log_since($from) =~ /bitbm25 swap: index=$IDX{m_idx} .*? kind=flush /g;
 	$run->(4, 15);
+	$judge->('after the second run', 1);
 	my ($segs_b) = split /\|/, $q->("SELECT segments FROM bitbm25.measure_manifest_state('m_idx'::regclass)");
 	my $flushes_b = () = log_since($from) =~ /bitbm25 swap: index=$IDX{m_idx} .*? kind=flush /g;
 	cmp_ok($flushes_b, '>=', 4 * $flushes_a, "main: $flushes_b flushes in all, at least four times the first run's $flushes_a");
@@ -446,6 +472,7 @@ SQL
 	is($p_b, 'start cleanup-start cleanup-end end', 'main (1): and m_b');
 	is($op_a, $op_b, 'main (1): the two index operations share one op id');
 	like($op_a, qr/^\d+$/, 'main (1): the op id is one decimal');
+	$judge->('(1)', 1);
 
 	# (2) an ordinary VACUUM: rows deleted, one bulk-delete pair per index
 	my $deleted = $q->("WITH d AS (DELETE FROM m WHERE id % 5 = 0 RETURNING 1) SELECT count(*) FROM d");
@@ -464,6 +491,7 @@ SQL
 		is(join(',', sort keys %swap_ops), $op, "main (2): ${n}'s VACUUM swaps (an exclusion, a merge, a recycle) all carry its op id (I14)");
 	}
 	unlike($text, qr/failsafe/, 'main (2): no failsafe ran');
+	$judge->('(2)', 0);
 
 	# (3) a VACUUM beside an INSERT: parked at its first cleanup (its operation open, the pending
 	# list flushed), a session inserts a unit that flushes; the operation's own swaps are its alone
@@ -484,6 +512,7 @@ SQL
 	$ops = $ops_since->($l);
 	my ($op_c, $p_c) = $phases->($ops, 'm_idx');
 	is($p_c, 'start cleanup-start cleanup-end end', 'main (3): the VACUUM beside the INSERT, m_idx: cleanup only, one terminal record');
+	$judge->('(3)', 0);
 
 	# (4) a VACUUM cancelled at the same point: its operation ends `abort`, nothing of it reaches
 	# the census, and the next VACUUM opens a new operation
@@ -510,6 +539,7 @@ SQL
 	my ($op_e, $p_e) = $phases->($ops, 'm_idx');
 	is($p_e, 'start cleanup-start cleanup-end end', 'main (5): the next VACUUM is a complete operation');
 	isnt($op_e, $op_d, 'main (5): with an op id of its own, not the cancelled one\'s');
+	$judge->('(5)', 0);
 
 	my $c1 = anchor('end', 'm');
 	my $r = account($from, $c0, $c1, \@samples, 'm');

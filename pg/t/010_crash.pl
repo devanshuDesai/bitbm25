@@ -19,6 +19,20 @@ $node->init;
 $node->append_conf('postgresql.conf', "autovacuum = off\nshared_preload_libraries = 'injection_points'\nbitbm25.trace_swaps = on\nrestart_after_crash = on");
 $node->start;
 my $sql = sub { $node->safe_psql('postgres', $_[0]) };
+# The queries an equality check reads (M9): one that matches every row of `$t`, any of each row's
+# first word, and the table's five commonest words, which rank the most rows. Read with scores, a
+# row the index lost, or holds under another id, is a hit one side lacks. Run by `$run` (a
+# session's, for its snapshot) or on a new connection.
+sub checked
+{
+	my ($t, $run) = @_;
+	$run //= $sql;
+	return split /\n/, $run->("SELECT (SELECT '[' || string_agg(DISTINCT split_part(body, ' ', 1), ' ') || ']' FROM $t) UNION ALL (SELECT w FROM $t, regexp_split_to_table(body, ' ') w WHERE w <> '' GROUP BY w ORDER BY count(DISTINCT id) DESC, w LIMIT 5)");
+}
+sub tin_array { 'ARRAY[' . join(',', map { "'$_'" } @_) . ']' }
+# '' when index `$idx` answers each query as the heap does (test_check: its rows, and the top ten's
+# scores), else what differs
+sub exact_all { my ($idx, $run, @queries) = @_; $run //= $sql; return join('; ', grep { $_ ne 'ok' } map { $run->("SELECT bitbm25.test_check('$idx'::regclass, '$_')") } @queries) }
 $sql->(q{CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points; CREATE TABLE wal_flush (x int);});
 my $rows = q{g, 'a' || (g % 5) || ' b' || (g % 11) || ' c' || (g % 300)};
 my @queries = ('a1', 'a2 b3', 'a0 OR c7', 'big', 'c250 OR c251');
@@ -188,7 +202,6 @@ sub crash_case
 	fixture($c->{k}, free => $c->{free}, leave => $c->{leave});
 	my $oid = $sql->(q{SELECT 't_idx'::regclass::oid});
 	my $committed = $sql->('SELECT count(*) FROM t');
-	my @words = map { $sql->("SELECT split_part(body, ' ', 2) FROM t WHERE id = $_") } (1, 40, 70);
 	my $filepath = $sql->(q{SELECT pg_relation_filepath('t_idx')});
 	$sql->('ALTER INDEX t_idx SET (merge_on_insert = true)') unless $c->{private};
 	my ($s, $pid) = session();
@@ -344,8 +357,9 @@ sub crash_case
 	}
 
 	# ---- the results are exact ----
-	is(join('; ', grep { $_ ne 'ok' } map { $sql->("SELECT bitbm25.test_check('t_idx'::regclass, '$_')") } @words), '', "$label: results are exact");
-	is(join('; ', grep { $_ !~ /^ok/ } map { $sql->("SELECT bitbm25.test_reference_check('t_idx'::regclass, '$_')") } @words), '', "$label: the pending representation agrees with the exactness reference");
+	my @checked = checked('t');
+	is(exact_all('t_idx', undef, @checked), '', "$label: results are exact on every row");
+	is(join('; ', grep { $_ !~ /^ok/ } map { $sql->("SELECT bitbm25.test_reference_check('t_idx'::regclass, '$_')") } @checked), '', "$label: the pending representation agrees with the exactness reference");
 	$sql->(q{SELECT bitbm25.verify('t_idx'::regclass)});
 	pass("$label: verify is clean");
 
@@ -368,12 +382,12 @@ sub crash_case
 	is(scalar(grep { exists $want{$_} } blocks_in($S2, qr/^retired\|/)), 0, "$label: and none of the swap's retired pages (the inputs', the old manifest's) is still retired") if $swapped;
 	$sql->(q{SELECT bitbm25.verify('t_idx'::regclass)});
 	$sql->("CREATE INDEX t_off ON t USING bitbm25 (body) WITH (max_mutable_segment_size = $UNIT_OF->{$c->{k}}[0], pending_analyzed = false)");
-	my $arr = 'ARRAY[' . join(',', map { "'$_'" } @words) . ']';
-	is($sql->("SELECT bitbm25.test_twin_rows('t_idx'::regclass, 't_off'::regclass, $arr, false)"), 'ok', "$label: it answers as a merge-off index built on the committed rows does (I5)");
+	@checked = checked('t');
+	is($sql->("SELECT bitbm25.test_twin_rows('t_idx'::regclass, 't_off'::regclass, " . tin_array(@checked) . ", false)"), 'ok', "$label: it answers as a merge-off index built on the committed rows does, every row (I5)");
 	$sql->('DROP INDEX t_off');
 	$sql->(q{INSERT INTO t (body) SELECT bitbm25.test_entropy_text(i, 500) FROM generate_series(900000, 900300) i; DELETE FROM t WHERE id % 7 = 0; VACUUM t});
 	is($sql->(q{SELECT unaccounted FROM bitbm25.test_page_accounting('t_idx'::regclass)}), '0', "$label: after more work still no block is unaccounted");
-	is(join('; ', grep { $_ ne 'ok' } map { $sql->("SELECT bitbm25.test_check('t_idx'::regclass, '$_')") } @words), '', "$label: and results are exact");
+	is(exact_all('t_idx', undef, checked('t')), '', "$label: and results are exact on every row");
 }
 
 my @crashes = (

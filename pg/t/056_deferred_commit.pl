@@ -17,6 +17,20 @@ $node->init;
 $node->append_conf('postgresql.conf', "autovacuum = off\nbitbm25.trace_swaps = on");
 $node->start;
 my $q = sub { $node->safe_psql('postgres', $_[0]) };
+# The queries an equality check reads (M9): one that matches every row of `$t`, any of each row's
+# first word, and the table's five commonest words, which rank the most rows. Read with scores, a
+# row the index lost, or holds under another id, is a hit one side lacks. Run by `$run` (a
+# session's, for its snapshot) or on a new connection.
+sub checked
+{
+	my ($t, $run) = @_;
+	$run //= $q;
+	return split /\n/, $run->("SELECT (SELECT '[' || string_agg(DISTINCT split_part(body, ' ', 1), ' ') || ']' FROM $t) UNION ALL (SELECT w FROM $t, regexp_split_to_table(body, ' ') w WHERE w <> '' GROUP BY w ORDER BY count(DISTINCT id) DESC, w LIMIT 5)");
+}
+sub tin_array { 'ARRAY[' . join(',', map { "'$_'" } @_) . ']' }
+# '' when index `$idx` answers each query as the heap does (test_check: its rows, and the top ten's
+# scores), else what differs
+sub exact_all { my ($idx, $run, @queries) = @_; $run //= $q; return join('; ', grep { $_ ne 'ok' } map { $run->("SELECT bitbm25.test_check('$idx'::regclass, '$_')") } @queries) }
 my $with = 'max_mutable_segment_size = 131072, pending_analyzed = false';
 $q->(qq{
 	CREATE EXTENSION pg_bitbm25;
@@ -67,9 +81,9 @@ is($segments->('t_off'), 4, "the twin that never merges holds the flush's segmen
 is($segments->('t_idx'), 4 - ($n - 1), "the merged index's segment_count is lower by its $n inputs less one: " . (4 - ($n - 1)));
 $q->(q{SELECT bitbm25.verify('t_idx'::regclass)});
 $q->(q{SELECT bitbm25.verify('t_off'::regclass)});
-my $words = $q->(q{SELECT string_agg(quote_literal(split_part(body, ' ', 2)), ',') FROM t WHERE id IN (1, 40, 80, 120, 140)});
-is($q->("SELECT bitbm25.test_twin_rows('t_idx'::regclass, 't_off'::regclass, ARRAY[$words], true)"), 'ok', 'the merged index answers as its merge-off twin does: rows and score bits (I5)');
-is($q->(q{SELECT bitbm25.test_check('t_idx'::regclass, split_part(body, ' ', 2)) FROM t WHERE id = 2}), 'ok', 'and as the heap does');
+my @checked = checked('t');
+is($q->("SELECT bitbm25.test_twin_rows('t_idx'::regclass, 't_off'::regclass, " . tin_array(@checked) . ", true)"), 'ok', 'the merged index answers as its merge-off twin does on every row: rows and score bits (I5)');
+is(exact_all('t_idx', undef, @checked), '', 'and as the heap does: its rows, and the top ten\'s scores');
 # the failed transaction's flush stays published (the rows it flushed are dead: VACUUM drops them),
 # so the next statement that flushes merges as before
 my $before = $segments->('t_idx');
