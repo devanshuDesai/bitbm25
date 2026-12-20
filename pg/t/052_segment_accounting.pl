@@ -6,7 +6,8 @@
 #   main      eight concurrent inserters on a partition_by index, anchored: the operation shapes
 #             (cleanup only, an ordinary VACUUM beside an INSERT, one cancelled at its first point),
 #             the exact census, the manifest sampler, the global identity, the claims, every
-#             attempt's own peak, and that the segment count has no constant bound
+#             attempt's own peak, and that the segment count has no constant bound; then four quiet
+#             pairs of units, one fresh session each, that each merge at least once
 #   rounds    a table of two bitbm25 indexes through two bulk-delete rounds: one operation each
 #   parallel  VACUUM (PARALLEL 2) beside a serial VACUUM of the same data
 #   cancelled a VACUUM cancelled in heap truncation: the census cannot tell, so the harness says so
@@ -356,12 +357,14 @@ if (want('main'))
 	my $from = -s $node->logfile;
 	my $c0 = anchor('start', 'm');
 
-	# `units` statements of session `$g`, each recording the attempt it made (the backend's own
-	# record, read right after the statement), and at its end the session's counters and claims
+	# `units` statements of session `$sess`, each a unit into range `$g` that records the attempt it
+	# made (the backend's own record, read right after the statement), and at its end (`$report`) the
+	# session's counters and claims
 	my $writer = sub
 	{
-		my ($g, $first, $units) = @_;
+		my ($sess, $g, $first, $units, $report) = @_;
 		my $last = $first + $units - 1;
+		my $done = $report ? "INSERT INTO done SELECT $g, $first, (SELECT to_jsonb(b) FROM bitbm25.backend_merges() b), (SELECT to_jsonb(c) FROM bitbm25.measure_claims() c), (SELECT to_jsonb(w) FROM bitbm25.measure_waits() w);" : '';
 		return <<"SQL";
 DO \$\$
 DECLARE a0 bigint; a1 bigint; r int;
@@ -371,11 +374,11 @@ BEGIN
     INSERT INTO m (grp, body) SELECT $g, bitbm25.test_entropy_text($g * 1000000 + r * 40 + k, CASE WHEN k = 32 THEN 76000 ELSE 2000 END) FROM generate_series(0, 32) k;
     SELECT attempts INTO a1 FROM bitbm25.backend_merges();
     IF a1 > a0 THEN
-      INSERT INTO att SELECT $g, r, l.* FROM bitbm25.test_last_merge() l;
+      INSERT INTO att SELECT $sess, r, l.* FROM bitbm25.test_last_merge() l;
     END IF;
     COMMIT;
   END LOOP;
-  INSERT INTO done SELECT $g, $first, (SELECT to_jsonb(b) FROM bitbm25.backend_merges() b), (SELECT to_jsonb(c) FROM bitbm25.measure_claims() c), (SELECT to_jsonb(w) FROM bitbm25.measure_waits() w);
+  $done
 END \$\$
 SQL
 	};
@@ -386,7 +389,7 @@ SQL
 		my ($first, $units) = @_;
 		my @s = map { (session())[0] } 0 .. 7;
 		my $done0 = $q->('SELECT count(*) FROM done');
-		start($s[$_], $writer->($_, $first, $units)) for 0 .. 7;
+		start($s[$_], $writer->($_, $_, $first, $units, 1)) for 0 .. 7;
 		my $until = time + 600;
 		while (time < $until)
 		{
@@ -429,6 +432,26 @@ SQL
 	cmp_ok($segs_b, '>', $segs_a, "main: over four times the flushes the segment count grew ($segs_a to $segs_b): the scheduler gives no constant bound");
 	note("main: " . scalar(@samples) . " samples of the manifests");
 
+	# The quiet pairs. How often the concurrent runs merge is their schedule's: an attempt plans
+	# within twice the cap of new bytes, which a flush of eight ranges nearly fills, and publishes
+	# within 16 polls, which one flush's hold can outlast, so a slow machine can merge none (R14,
+	# R4). The claims need merges to judge, so with every writer gone four fresh sessions each insert
+	# two units into one range, each statement flushing and attempting. A first attempt that defers
+	# at the examined limit has verified the newest entries, its own flush's first, and remembers
+	# the older ones it could not afford as misses; the second attempt then pays only for its own
+	# flush and finds the two units side by side in its range, a run under the cap: each pair
+	# merges at least once.
+	for my $p (0 .. 3)
+	{
+		my ($s) = session();
+		$s->query_safe($writer->(8 + $p, $p, 101, 2, 0));
+		$s->quit;
+	}
+	my %pair = map { split /\|/ } split /\n/, $q->(q{SELECT sess, string_agg(outcome, ',' ORDER BY round) FROM att WHERE sess >= 8 GROUP BY sess});
+	is(join(' ', map { scalar(split /,/, $pair{$_} // '') } 8 .. 11), '2 2 2 2', 'main: each quiet pair made two attempts (' . join(' ', map { $pair{$_} // 'none' } 8 .. 11) . ')');
+	is(join(',', grep { ($pair{$_} // '') !~ /\bmerged\b/ } 8 .. 11), '', 'main: each quiet pair merged at least once (the sessions that did not are listed)');
+	$judge->('after the quiet pairs', 1);
+
 	# every attempt: its own peak within the estimate it was admitted on and FIXED_BYTES, an outcome
 	# among the nine, and a merge's claim the exact length of its output (R14, C15, C17)
 	my $cap = $q->("SELECT bitbm25.index_info('m_idx'::regclass)->'metapage'->>'capacity'");
@@ -438,7 +461,7 @@ SQL
 	# check of this block has failed (a CI log keeps only the diagnostics)
 	my @phase = ('', 'the first run', 'the second run', 'the quiet pairs');
 	my $outcomes = join("\n",
-		(map { "main: $phase[$_->[0]]: attempts by outcome: $_->[1]" } map { [split /\|/] } split /\n/, $q->(q{SELECT f, string_agg(outcome || '=' || n, ' ' ORDER BY outcome) FROM (SELECT CASE WHEN round < 4 THEN 1 ELSE 2 END f, outcome, count(*) n FROM att GROUP BY 1, 2) h GROUP BY f ORDER BY f})),
+		(map { "main: $phase[$_->[0]]: attempts by outcome: $_->[1]" } map { [split /\|/] } split /\n/, $q->(q{SELECT f, string_agg(outcome || '=' || n, ' ' ORDER BY outcome) FROM (SELECT CASE WHEN sess >= 8 THEN 3 WHEN round < 4 THEN 1 ELSE 2 END f, outcome, count(*) n FROM att GROUP BY 1, 2) h GROUP BY f ORDER BY f})),
 		(map { "main: unmerged attempts, outcome|reached|refusal|limit|count: $_" } split /\n/, $q->(q{SELECT outcome, reached, refusal, split_part("limit", ':', 1), count(*) FROM att WHERE outcome <> 'merged' GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4})),
 		(map { "main: writer (run from unit|session) and its nonzero backend_merges and measure_waits: $_" } split /\n/, $q->(q{SELECT first, g, (SELECT string_agg(key || '=' || value, ' ' ORDER BY key) FROM jsonb_each_text(backend_merges) WHERE value <> '0'), (SELECT string_agg(key || '=' || value, ' ' ORDER BY key) FROM jsonb_each_text(waits) WHERE value <> '0') FROM done ORDER BY first, g})));
 	note($outcomes);
