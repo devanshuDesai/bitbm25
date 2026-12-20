@@ -17,7 +17,7 @@ use crate::ids::pack;
 use crate::row::OwnedRow;
 use crate::page::alloc::{extend, free_now, hold_for_pending, Claim};
 use crate::page::chain::{read_chain, stamp_mismatch_error, write_exact, ChainRef, ReadError};
-use crate::page::manifest::{structure_lock, swap, Delta, Flushed, SegmentEntry, StructureGuard};
+use crate::page::manifest::{structure_lock, structure_lock_waiting, swap, Delta, Flushed, SegmentEntry, StructureGuard};
 use crate::page::meta::{self, read_meta, PendingPos, PendingRef};
 use crate::page::stamp::{self, Kind, Stamp};
 use crate::page::{format_page, page_data, Buf, CAPACITY, DATA_START};
@@ -160,12 +160,16 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) {
     if !over(pending, 1) {
         return;
     }
-    let Some(guard) = structure_lock(index, over(pending, 4)) else { return };
+    let Some(guard) = (if over(pending, 4) { Some(structure_lock_waiting(index)) } else { structure_lock(index, false) }) else { return };
     // whoever held the lock may have flushed already
     if over(&read_meta(index).pending, 1) {
+        #[cfg(feature = "measure")]
+        let started = std::time::Instant::now();
         let dirs = flush_all(index, &guard);
         drop(guard);
         dirs.sync();
+        #[cfg(feature = "measure")]
+        crate::measure::flushed(started.elapsed());
     }
 }
 
@@ -272,6 +276,12 @@ pub(crate) fn pages(index: &PgRelation, r: &PendingRef) -> Vec<pg_sys::BlockNumb
     pages.extend((r.tail.block != 0).then_some(r.tail.block));
     pages.extend(s.overflow.iter().flat_map(|c| crate::page::manifest::chain_pages(index, c, Kind::Overflow)));
     pages
+}
+
+/// The row of each entry between `r`'s head and tail, in list order (`measure_pending_ids`).
+#[cfg(feature = "measure")]
+pub(crate) fn tids(index: &PgRelation, r: &PendingRef) -> Vec<u64> {
+    scan(index, r).rows.into_iter().map(|(id, _, _)| id).collect()
 }
 
 /// A stretch of the list: its entries, and the pages only it uses (the pending pages before its

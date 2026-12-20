@@ -373,6 +373,24 @@ pub(crate) fn structure_lock(rel: &PgRelation, wait: bool) -> Option<StructureGu
     Some(StructureGuard(rel))
 }
 
+/// The structure lock an inserter waits for (past four times the flush threshold, or to publish a
+/// descriptor's new paths): `structure_lock(rel, true)`, its wait timed in measure builds
+/// (`measure_waits`: a lock taken at once is no wait).
+pub(crate) fn structure_lock_waiting(rel: &PgRelation) -> StructureGuard<'_> {
+    #[cfg(feature = "measure")]
+    {
+        if let Some(g) = structure_lock(rel, false) {
+            return g;
+        }
+        let started = std::time::Instant::now();
+        let g = structure_lock(rel, true).expect("waited for");
+        crate::measure::waited(started.elapsed());
+        g
+    }
+    #[cfg(not(feature = "measure"))]
+    structure_lock(rel, true).expect("waited for")
+}
+
 impl StructureGuard<'_> {
     /// The index whose structure lock this is.
     pub(crate) fn rel(&self) -> &PgRelation {

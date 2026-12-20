@@ -889,7 +889,7 @@ pub(crate) static PUBLISHES: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// session's paths first: rows are converted again under it.
 pub(crate) fn extend(index: &PgRelation, new: &[PathDesc]) -> Arc<Descriptor> {
     {
-        let guard = crate::page::manifest::structure_lock(index, true).expect("waited for");
+        let guard = crate::page::manifest::structure_lock_waiting(index);
         let current = read_descriptor(index, &crate::page::meta::read_meta(index));
         let next = current.with_paths(new);
         if next.paths.len() != current.paths.len() {

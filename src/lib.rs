@@ -73,6 +73,11 @@ pub use span::{PosFilter, Span};
 pub use tin::outline::{outline, Outline, OutlineNode, Word as OutlineWord};
 pub use tin::TinqlOptions;
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
+/// The most bytes this process's scratch files held at once since the last call: a merge's
+/// temporary files, counted as they are written (feature `measure`, a host's measurement builds).
+#[cfg(feature = "measure")]
+#[doc(hidden)]
+pub use seg::{set_scratch_observer, take_scratch_peak};
 pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
 pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
 pub(crate) use seg::{Index, Order};
@@ -2593,7 +2598,7 @@ pub(crate) fn merge(segs: &[SegView]) -> io::Result<Index> {
 /// few batches of terms per thread in memory rather than the whole result. `scratch` is a directory
 /// for its temporary files. The file is the same whatever the number of threads.
 pub(crate) fn merge_to(segs: &[SegView], scratch: &Path, path: &Path, threads: usize) -> io::Result<()> {
-    merged(segs, None, Some((scratch, path)), threads, NEVER)?.finish_file()
+    merged(segs, None, Some((scratch, path, None)), threads, NEVER)?.finish_file()
 }
 
 /// The segment byte formats this build reads (`SegmentInfo::format_version`).
@@ -2769,7 +2774,7 @@ impl Merge {
         // which needs a seek), then copied to `out` front to back; the directory goes with it.
         let tmp = seg::TempDir::new_in(dir, "merge")?;
         let path = tmp.0.join("merged.seg");
-        merged(&views, self.schema.as_deref(), Some((&tmp.0, &path)), self.threads, &*stop)?.finish_file()?;
+        merged(&views, self.schema.as_deref(), Some((&tmp.0, &path, Some(&tmp.1))), self.threads, &*stop)?.finish_file()?;
         let info = Segment::open(&path)?.info();
         io::copy(&mut File::open(&path)?, out)?;
         Ok(info)
@@ -2827,7 +2832,7 @@ fn merge_needs(segs: &[SegView], threads: usize) -> usize {
 /// Terms of about this many bytes of input are merged as one batch.
 const MERGE_BATCH: u64 = 16 << 20;
 
-fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
+fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path, Option<&seg::Held>)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
     let Some(&(first, _)) = segs.first() else {
         // no rows: the schema's segment (its identity, fields and columns), else today's one field
         let field = |cfg: seg::FieldCfg| seg::FieldInput { cfg, dl: Vec::new(), nulls: None, ext: Vec::new() };
@@ -2844,7 +2849,7 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
         };
         let asm = seg::Assembler::new(Order::default(), meta, inputs, columns, Vec::new());
         return match file {
-            Some((scratch, path)) => asm.to_file(scratch, path),
+            Some((scratch, path, out)) => asm.to_file(scratch, path, out),
             None => Ok(asm),
         };
     };
@@ -2919,7 +2924,7 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
     }
     let mut columns = Vec::with_capacity(nc);
     let dir = match file {
-        Some((scratch, _)) if nc > 0 => Some(Arc::new(seg::TempDir::new_in(scratch, "columns")?)),
+        Some((scratch, _, _)) if nc > 0 => Some(Arc::new(seg::TempDir::new_in(scratch, "columns")?)),
         _ => None,
     };
     for c in 0..nc {
@@ -2941,8 +2946,8 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
         }
     }
     let mut asm = seg::Assembler::new(order, meta, inputs, columns, ids);
-    if let Some((scratch, path)) = file {
-        asm = asm.to_file(scratch, path)?;
+    if let Some((scratch, path, out)) = file {
+        asm = asm.to_file(scratch, path, out)?;
     }
 
     // The terms come in batches, cut at terms of the largest lexicon: batch i runs from cut i - 1

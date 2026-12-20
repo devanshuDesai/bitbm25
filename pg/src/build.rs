@@ -503,6 +503,8 @@ fn prepass_limit() -> i64 {
 /// it (and `bitbm25.enable_parallel_build`), the scan is a parallel one; with none launched, or no
 /// DSM segment to give them, it is serial, as Postgres's own builds fall back.
 pub(crate) fn build(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: Descriptor) -> (f64, u64) {
+    #[cfg(feature = "measure")]
+    crate::scratch_server::scratch_server_attach();
     // SAFETY: the build's IndexInfo.
     let planned = unsafe { (*info).ii_ParallelWorkers };
     let workers = if planned > 0 && crate::scale::ENABLE_PARALLEL_BUILD.get() { planned } else { 0 };
@@ -1074,6 +1076,8 @@ fn participant_files(dir: &Path) -> Vec<(PathBuf, u16)> {
 #[no_mangle]
 #[allow(clippy::unnecessary_cast)] // the query id is int64 on 18, uint64 on 17
 pub unsafe extern "C-unwind" fn bitbm25_parallel_build_main(_seg: *mut pg_sys::dsm_segment, toc: *mut pg_sys::shm_toc) {
+    #[cfg(feature = "measure")]
+    crate::scratch_server::scratch_server_attach();
     // SAFETY: the toc the leader filled; the relations it holds open and locked.
     unsafe {
         let query = pg_sys::shm_toc_lookup(toc, KEY_QUERY, true);
