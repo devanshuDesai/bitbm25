@@ -1,0 +1,95 @@
+head=bb1f95c
+engine cargo check --tests features=[] warning lines=0 rc=0
+engine cargo check --tests features=[oracle] warning lines=0 rc=0
+engine cargo check --tests features=[measure] warning lines=0 rc=0
+engine cargo check --tests features=[negative_control] warning lines=0 rc=0
+engine cargo check --tests features=[fail_reservation] warning lines=0 rc=0
+engine cargo check --tests features=[oracle,fail_reservation,negative_control] warning lines=0 rc=0
+pg cargo check features=[pg18] warning lines=11 (includes the summary line) rc=0
+      --> src/am.rs:61:15
+       --> src/build.rs:227:15
+      --> src/functions.rs:60:16
+      --> src/ids.rs:20:15
+       --> src/scan/exec.rs:854:22
+        --> src/scan/exec.rs:2664:4
+       --> src/scan/exec/parallel.rs:951:8
+        --> src/scan/pred.rs:1523:19
+       --> src/view.rs:367:15
+       --> src/view.rs:378:16
+pg cargo check features=[pg18,measure] warning lines=10 (includes the summary line) rc=0
+      --> src/am.rs:61:15
+       --> src/build.rs:227:15
+      --> src/functions.rs:60:16
+      --> src/ids.rs:20:15
+       --> src/scan/exec.rs:854:22
+        --> src/scan/exec.rs:2664:4
+       --> src/scan/exec/parallel.rs:951:8
+        --> src/scan/pred.rs:1523:19
+       --> src/view.rs:378:16
+pg cargo check features=[pg18,pg_test] warning lines=11 (includes the summary line) rc=0
+      --> src/view_tests.rs:17:9
+      --> src/view_tests.rs:39:22
+      --> src/testing.rs:62:5
+      --> src/am.rs:61:15
+       --> src/build.rs:227:15
+      --> src/functions.rs:60:16
+       --> src/scan/exec.rs:854:22
+        --> src/scan/exec.rs:2664:4
+        --> src/scan/pred.rs:1523:19
+       --> src/view.rs:378:16
+pg cargo check features=[pg18,injection_points] warning lines=21 (includes the summary line) rc=0
+      --> src/testing.rs:62:5
+      --> src/am.rs:61:15
+       --> src/build.rs:227:15
+      --> src/functions.rs:60:16
+      --> src/ids.rs:20:15
+       --> src/scan/exec.rs:854:22
+        --> src/scan/exec.rs:2664:4
+       --> src/scan/exec/parallel.rs:951:8
+        --> src/scan/pred.rs:1523:19
+       --> src/view.rs:378:16
+     --> src/testing.rs:9:8
+      --> src/testing.rs:11:15
+      --> src/testing.rs:15:15
+      --> src/testing.rs:20:8
+      --> src/testing.rs:22:15
+      --> src/testing.rs:26:15
+      --> src/testing.rs:61:15
+      --> src/testing.rs:66:15
+      --> src/testing.rs:77:15
+      --> src/testing.rs:82:15
+pg cargo check features=[pg18,negative_control] warning lines=11 (includes the summary line) rc=0
+      --> src/am.rs:61:15
+       --> src/build.rs:227:15
+      --> src/functions.rs:60:16
+      --> src/ids.rs:20:15
+       --> src/scan/exec.rs:854:22
+        --> src/scan/exec.rs:2664:4
+       --> src/scan/exec/parallel.rs:951:8
+        --> src/scan/pred.rs:1523:19
+       --> src/view.rs:367:15
+       --> src/view.rs:378:16
+pg cargo check features=[pg18,diag_skip_input_crc] warning lines=11 (includes the summary line) rc=0
+      --> src/am.rs:61:15
+       --> src/build.rs:227:15
+      --> src/functions.rs:60:16
+      --> src/ids.rs:20:15
+       --> src/scan/exec.rs:854:22
+        --> src/scan/exec.rs:2664:4
+       --> src/scan/exec/parallel.rs:951:8
+        --> src/scan/pred.rs:1523:19
+       --> src/view.rs:367:15
+       --> src/view.rs:378:16
+pg cargo check features=[pg18,pg_test,injection_points] warning lines=11 (includes the summary line) rc=0
+      --> src/view_tests.rs:17:9
+      --> src/view_tests.rs:39:22
+      --> src/testing.rs:62:5
+      --> src/am.rs:61:15
+       --> src/build.rs:227:15
+      --> src/functions.rs:60:16
+       --> src/scan/exec.rs:854:22
+        --> src/scan/exec.rs:2664:4
+        --> src/scan/pred.rs:1523:19
+       --> src/view.rs:378:16
+pg cargo check --tests features=[pg18,pg_test] warning lines=11 (includes the summary line) rc=0
+done
