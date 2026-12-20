@@ -117,6 +117,44 @@ pub(crate) mod tests {
         assert!(merges().merges > m0.merges, "and merges happened along the way");
     }
 
+    /// M11: a FOR EACH ROW trigger whose nested statement flushes. Each firing runs its statement
+    /// with an `IndexInfo` of its own, so each makes its own attempt as it ends: three rows, three
+    /// attempts. The outer statement writes no row of the index and makes none.
+    #[pg_test]
+    fn row_trigger_nested_flushes() {
+        table("rt", &format!("{SMALL}, merge_on_insert = true"));
+        Spi::run(
+            "CREATE TABLE rt_src (n int);
+             CREATE FUNCTION rt_each() RETURNS trigger LANGUAGE plpgsql AS $f$
+             BEGIN
+               INSERT INTO rt (body) SELECT bitbm25.test_entropy_text(NEW.n * 10 + i, 50000) FROM generate_series(1, 3) i;
+               RETURN NULL;
+             END $f$;
+             CREATE TRIGGER rt_t AFTER INSERT ON rt_src FOR EACH ROW EXECUTE FUNCTION rt_each()",
+        )
+        .unwrap();
+        let (was, f) = (merges(), flushes());
+        Spi::run("INSERT INTO rt_src SELECT g FROM generate_series(1, 3) g").unwrap();
+        let (now, r) = (merges(), crate::insert_merge::last());
+        assert!(flushes() - f >= 3, "each firing's statement flushed: {} flushes", flushes() - f);
+        assert_eq!(now.attempts - was.attempts, 3, "one attempt for each firing's statement: {r:?}");
+    }
+
+    /// M11: a non-HOT UPDATE that flushes (the indexed text changes, so every new row version goes
+    /// through aminsert) makes one attempt as it ends, as an INSERT does.
+    #[pg_test]
+    fn update_flushes_one_attempt() {
+        table("up", &format!("{SMALL}, merge_on_insert = true"));
+        insert("up", 0, 40, 200);
+        let (was, f) = (merges(), flushes());
+        Spi::run("UPDATE up SET body = bitbm25.test_entropy_text(id + 100000, 5000)").unwrap();
+        let (now, r) = (merges(), crate::insert_merge::last());
+        assert!(flushes() > f, "the UPDATE flushed");
+        assert_eq!(now.attempts - was.attempts, 1, "one attempt at its end: {r:?}");
+        let hot = Spi::get_one::<i64>("SELECT n_tup_hot_upd FROM pg_stat_xact_user_tables WHERE relname = 'up'").unwrap().unwrap();
+        assert_eq!(hot, 0, "no row was updated HOT");
+    }
+
     // ---- every index a statement flushed ----
 
     /// R5: one statement that flushes two merging indexes makes two attempts and two merges (the

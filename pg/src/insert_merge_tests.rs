@@ -74,14 +74,22 @@ pub(crate) mod tests {
         }
     }
 
-    /// With the option off, a flushing statement makes no attempt; on, it makes one.
+    /// With the option off, a flushing statement makes no attempt, no merge claim and no cache file
+    /// but its flushes' own; on, it makes one attempt.
     #[pg_test]
     fn insert_merge_off() {
         table("mf", SMALL);
-        let (before, f) = (merges(), flushes());
-        insert("mf", 0, 2000, 200);
+        let chains = |index: &str| manifest_of(index).segments.iter().map(|e| e.chain.chain_id).collect::<std::collections::BTreeSet<u64>>();
+        let (before, f, files, had) = (merges(), flushes(), seg_files("mf_idx"), chains("mf_idx"));
+        let ((), holds) = crate::insert_merge_claims_tests::tests::traced(|| insert("mf", 0, 2000, 200));
         assert!(flushes() > f, "the statement flushed");
         assert_eq!(merges().attempts, before.attempts, "off: no attempt");
+        assert!(!holds.is_empty() && holds.iter().all(|h| h.kind != "merge"), "off: the flushes' claims, none a merge's: {holds:?}");
+        let now = chains("mf_idx");
+        assert!(had.is_subset(&now), "off: no segment merged away");
+        let flushed: std::collections::BTreeSet<u64> = now.difference(&had).copied().collect();
+        let added: std::collections::BTreeSet<u64> = seg_files("mf_idx").difference(&files).map(|n| n.split('-').next().unwrap().parse().unwrap()).collect();
+        assert!(added.is_subset(&flushed), "off: no cache file but the flushes' outputs' ({flushed:?}): {added:?}");
         Spi::run("ALTER INDEX mf_idx SET (merge_on_insert = true)").unwrap();
         let (before, f) = (merges(), flushes());
         insert("mf", 2000, 2000, 200);
@@ -656,11 +664,15 @@ pub(crate) mod tests {
         assert_eq!(crate::insert_merge::last().outcome, "merged", "the bound off, it merges");
     }
 
-    /// The `.seg` files in `index`'s cache directory.
+    /// The `.seg` files in `index`'s cache directory (none before the directory is made).
     pub(crate) fn seg_files(index: &str) -> std::collections::BTreeSet<String> {
         let rel = crate::testing::open_named(index);
         let dir = crate::cache::index_dir(&rel, crate::testing::meta_of(index).incarnation);
-        std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".seg")).collect()
+        match std::fs::read_dir(&dir) {
+            Ok(d) => d.map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".seg")).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => panic!("{}: {e}", dir.display()),
+        }
     }
 
     /// The cache's STAMP: size and times.
