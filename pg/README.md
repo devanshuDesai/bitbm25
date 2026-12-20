@@ -201,6 +201,10 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
   never changes. `bitbm25.max_score(ctid)`, `bitbm25.explain_score(ctid)` and
   `bitbm25.score_inspect(index, query)` follow the relation's scoring policy.
 - `bitbm25.more_like_this(index, document)`: ParadeDB's, as TINQL for a `==>`.
+- `bitbm25.backend_flushes()`, `bitbm25.backend_merges()`: this backend's pending-list flushes, and
+  its inserter merges (`merge_on_insert`) by outcome with its flushes' segments and bytes, read in
+  one session before and after a statement. `bitbm25.segment_count(index)`: the segments the
+  index's manifest lists now.
 
 ## Index options
 
@@ -222,8 +226,17 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 The defaults are TIN's default analysis. After `ALTER INDEX ... SET` changes `k1`, `b` or an
 analysis option, queries fail with `run REINDEX after changing k1, b or analysis options` until the
 index is rebuilt; inserts and VACUUM go on with the options it was built with.
+
+`merge_on_insert` stores nothing in the index: each statement reads it when it ends, so `ALTER INDEX
+... SET` takes effect at the next statement. With it on, the statement that flushed pays for the
+merge, once, so its latency includes it; `bitbm25.backend_merges()` counts how often that happened
+and how else each attempt ended. It does not bound the number of segments between VACUUMs (at most
+one merge a statement, none while another backend merges the index, none over a segment with
+deleted rows): read `bitbm25.segment_count(index)`. What it merges, within what memory, and what
+it changes in scores is under "How it stores and maintains the index".
+
 `target_segment_count` and `max_merged_segment_size` change no stored byte: `ALTER INDEX ... SET`
-takes effect at the next build or VACUUM, with no rebuild. A build into T segments also cuts a file
+takes effect at the next build, VACUUM or inserter merge, with no rebuild. A build into T segments also cuts a file
 every 1/T of the planner's row estimate, then merges the files into T groups of about equal rows;
 an estimate far too high (run `ANALYZE`) can leave fewer, and `max_merged_segment_size` more,
 since no merge's inputs pass it. Results never depend on either option.
@@ -378,11 +391,89 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   Each sleep is at most 10 ms plus however late the
   system wakes the backend, and the waiter has no place in a queue: each time the lock is
   released, another backend can take it first, any number of times.
-- That covers the extension's own locks: the structure lock, and a cache file's builder lock,
-  which a VACUUM never takes. Postgres's own locks still queue: while VACUUM truncates empty pages
-  off the end of the table it holds an `AccessExclusiveLock` on it, and an INSERT waits for that
-  in the lock queue before the index sees the row, where its deadlock check can cancel the
-  VACUUM if an autovacuum worker runs it. `vacuum_truncate = off` on the table avoids it.
+- That covers the extension's own locks: the structure lock, a cache file's builder lock, which a
+  VACUUM never takes, and the merge lock. The merge lock is a page lock on block -1 of the index
+  (`pg_locks` shows `locktype = page`, `page = -1`, `ExclusiveLock`), which a merge holds from
+  before it plans to after it publishes, and every merge takes it before the structure lock, never
+  after. An inserter's merge only tries it: when a VACUUM or another inserter's merge holds it, the
+  merge is skipped (`skipped_busy`) and the insert never waits for it. VACUUM's bulk delete and its
+  merges wait for it, in Postgres's lock queue (wait event `Lock:page`, and `lock_timeout` applies),
+  for the length of one inserter's attempt at most: its planning, assembly and copy, then
+  publication's wait. Publication takes the structure lock by polling, as the item above describes,
+  but gives up after 16 sleeps (1, 2, 4 and 8 ms, then 10 ms each: about 135 ms) where the other two
+  waits go on until cancelled. It then discards its output, gives the pages it claimed back and
+  leaves the merge to a later statement (`publish_busy`), so a competing holder that keeps winning
+  the structure lock cannot keep the merge lock held. No inserter queues behind a lock a VACUUM
+  holds, so the deadlock check has no inserter to cancel an autovacuum worker for. Postgres's own
+  locks still queue: while VACUUM truncates empty pages off the end of the table it holds an
+  `AccessExclusiveLock` on it, and an INSERT waits for that in the lock queue before the index sees
+  the row, where its deadlock check can cancel the VACUUM if an autovacuum worker runs it.
+  `vacuum_truncate = off` on the table avoids it.
+- With `merge_on_insert`, a statement whose rows flushed the pending list merges once, at its end,
+  where the index method's cleanup runs, not at each flush: a `COPY` that crosses the flush
+  threshold many times merges once. The merge takes the newest run of two or more segments that the
+  engine's merge plan allows (it respects `target_segment_count`, the `partition_by` ranges and
+  `max_merged_segment_size`) and whose bytes fit the cap, the smaller of four times
+  `max_mutable_segment_size` and `max_merged_segment_size`. It never takes a segment above the cap
+  or one with excluded (deleted) rows, so VACUUM keeps both. A statement that flushed nothing merges
+  nothing, even when an earlier one left segments to merge. The merge runs outside the structure
+  lock, writes the output's cache file, then publishes the output in place of its inputs with one
+  swap, WAL-logged as a flush is. The pages of the replaced segments are retired and freed by VACUUM
+  as before, so no page is reused while a query on an older manifest could read it, on the primary
+  or on a standby. A merge left undone is never an error: the statement succeeds and the segments
+  wait for a later statement or VACUUM. A cancel or timeout during the attempt makes it leave its
+  merge and give its claimed pages back; the statement then ends with that error as it would at any
+  other check. Any other error in the attempt is an error of the statement.
+- That merge is admitted against `maintenance_work_mem`, read at each attempt, before it takes a
+  chain id or claims a page, so a merge that would not fit is left, not started. Its estimate counts
+  every buffer whose size grows with the data or the schema: the engine's, sized from the index's
+  current fields and columns (the output's schema, which can be wider than its inputs'), and the
+  access method's own (the manifest's decoded and encoded copies, the claim's page lists and the
+  inputs' mappings), plus 4 MiB of fixed buffers. Planning has an admission of its own at the
+  manifest's size, and a manifest over 4 MiB encoded defers the merge whatever the setting. A run
+  whose estimate doesn't fit is left (`left_over_budget`) and an older one tried. An attempt also
+  maps at most 64 segments, probes at most 256, prepares at most four runs and reads at most twice
+  the cap in bytes; its output may not pass the cap, nor its scratch files twice it
+  (`output_over_cap`). Like Postgres's own accounting of `work_mem` and `maintenance_work_mem`, this
+  is an estimate made at admission, not a limit on the process's allocator. It applies to the
+  inserter's merge: VACUUM's merges keep the earlier check, which sizes a merge from its inputs
+  alone, so a current schema wider than they were can take them past `maintenance_work_mem`. The
+  merge also needs this backend to hold the index's current descriptor in memory, as the rows it
+  inserts leave it: after another backend publishes a new jsonb path, this backend's attempts are
+  deferred (`deferred_planning`) until a row it inserts has used the new descriptor. It merges only
+  segments whose cache files this backend can map, and builds none.
+- Merging on insert changes no score by itself. Two indexes given the same statements, one with the
+  option and one without, return the same rows with the same score bits, until a VACUUM rewrites a
+  segment of either to drop its deleted rows: the statistics sum over the same rows however they are
+  grouped in segments, and an inserter's merge drops none. A VACUUM that only excludes deleted rows
+  changes no score. A rewrite happens when a segment's deleted share passes
+  `dead_percent_threshold`, and two indexes whose segments are grouped differently reach it at
+  different times, so afterwards they can score the same visible rows differently. Two indexes whose
+  flushes or VACUUMs fell at different times already differ this way. Statistics that exclude
+  deleted rows exactly are a different design, not this one.
+- Each backend counts its attempts in memory (`bitbm25.backend_merges()`; nothing is shared or
+  stored, and a pooled connection keeps its count). Every attempt is counted once, however it ends:
+  merged, no run, deferred, skipped, over the cap, interrupted, publication busy, refused or
+  errored, so `attempts` is the sum of the nine. A refused swap, one whose inputs or their
+  exclusions changed since planning (a VACUUM's bulk delete), also logs at `LOG`: `a merge's swap
+  was refused`. Read before and after a statement in one session, the difference is what that
+  statement did. `bitbm25.segment_count(index)` reads the segments the manifest lists now.
+- The mark that a flush happened, and the merge it asks for, belong to one `IndexInfo`, the
+  executor's handle for the index in one execution of a statement. Each cleanup takes the mark
+  first, so it merges at most once however many rows flushed, and a statement that opens the index
+  twice (a trigger's nested statement does) cleans up each handle apart, without one handle's flush
+  or error leaving a mark on the other. A statement that errors before the index's cleanup merges
+  nothing for it. A merge the cleanup published stays published whatever fails afterwards: a later
+  index's cleanup, a deferred constraint, or the transaction's abort, as GIN's cleanup does, since
+  it reorganizes only rows already in the index. With several bitbm25 indexes on a table, each one
+  that flushed merges at its own cleanup.
+- Upgrading from the release before `merge_on_insert`: install the new files, then run `ALTER
+  EXTENSION pg_bitbm25 UPDATE` in each database. The update adds `bitbm25.backend_merges()` and
+  `bitbm25.segment_count(index)` and changes no index. The option and the merge come with the
+  library, which a backend loads once, so a session that started before the install keeps the old
+  library: reconnect it before using the option or the two functions. The option is read from the
+  index's definition and written to no page, so no index is rebuilt, and turning it off (`ALTER
+  INDEX ... SET (merge_on_insert = false)`) stops further merges without touching a published one.
 - Each pending row is one record: its text and covered values, or under `pending_analyzed` its
   analyzed terms and covered values. A list can hold both kinds, so changing the option needs no
   rebuild. Without `pending_analyzed`, a row whose text length doesn't bound its positions within
