@@ -28,7 +28,7 @@ $p->(qq{
 $primary->backup('base');
 my $standby = PostgreSQL::Test::Cluster->new('standby');
 $standby->init_from_backup($primary, 'base', has_streaming => 1);
-$standby->append_conf('postgresql.conf', "hot_standby_feedback = off\nwal_receiver_status_interval = 1s\nmax_standby_streaming_delay = 600s");
+$standby->append_conf('postgresql.conf', "hot_standby_feedback = off\nwal_receiver_status_interval = 1s\nmax_standby_streaming_delay = 600s\nlog_recovery_conflict_waits = on");
 $standby->start;
 my $s = sub { $standby->safe_psql('postgres', $_[0]) };
 my @queries = ('a1', 'a2 b3', 'a0 OR c7', '[b1, b2] AND NOT a3', 'c250 OR c251');
@@ -51,14 +51,71 @@ for my $round (1 .. 6) {
 }
 $s->(q{SELECT bitbm25.verify('t_idx'::regclass)});
 
-# A query on the standby, started in the background and paused at an injection point of its own.
+# Where the primary's WAL and the standby's log stood when a standby query parked: catchup_parked
+# reports from there.
+sub park_mark { return { lsn => $primary->lsn('insert'), log => -s $standby->logfile } }
+# What replay may be waiting on since the park `$mark`: the standby's conflict lines, its conflict
+# counts and the xmin of each of its backends that has one, and the primary's WAL to `$to` in the
+# Heap, Heap2, Standby and Btree resource managers: counted by record type, then the records that
+# carry a conflict horizon or take a standby lock, counted by type, relation and horizon (a horizon
+# at or past a parked backend's xmin is a recovery conflict with it).
+sub park_report
+{
+	my ($mark, $to) = @_;
+	my @log = grep { /recovery|conflict|still waiting|terminat|cancel|WAL redo/i } split /\n/, slurp_file($standby->logfile, $mark->{log});
+	my $conflicts = $s->("SELECT row_to_json(c)::text FROM pg_stat_database_conflicts c WHERE datname = 'postgres'");
+	my $xmins = $s->("SELECT string_agg(pid || ' ' || backend_type || ' xmin ' || backend_xmin, '; ') FROM pg_stat_activity WHERE backend_xmin IS NOT NULL");
+	my @dump = ($primary->installed_command('pg_waldump'), '-p', $primary->data_dir . '/pg_wal', '-s', $mark->{lsn}, '-e', $to, map { ('-r', $_) } qw(Heap Heap2 Standby Btree));
+	my ($stats, $stats_err) = run_command([ @dump, '--stats=record' ]);
+	my ($records, $records_err) = run_command(\@dump);
+	my (%n, %first);
+	for (grep { /snapshotConflictHorizon|desc: LOCK/ } split /\n/, $records)
+	{
+		my ($rmgr, $lsn, $type) = /rmgr: (\S+) .*?lsn: ([^,]+), .*?desc: (\S+)/;
+		my ($horizon) = /snapshotConflictHorizon: (\d+)/;
+		my ($catalog) = /isCatalogRel: (\S)/;
+		my ($node) = /blkref #0: rel \d+\/\d+\/(\d+)/;
+		my ($xid, $oid) = /desc: LOCK xid (\d+) db \d+ rel (\d+)/;
+		my $rel = defined $node ? $p->("SELECT coalesce(pg_filenode_relation(0, $node)::text, 'filenode $node')")
+		  : defined $oid ? $p->("SELECT coalesce((SELECT relname FROM pg_class WHERE oid = $oid), 'oid $oid')") : '?';
+		my $key = "$rmgr/$type on $rel" . (defined $horizon ? " horizon $horizon" : '') . (defined $catalog ? " catalog $catalog" : '') . (defined $xid ? " xid $xid" : '');
+		$first{$key} //= $lsn;
+		$n{$key}++;
+	}
+	return join("\n", "replay waits from the park at $mark->{lsn} to $to", 'standby log since the park:', @log,
+		"pg_stat_database_conflicts: $conflicts", "standby backends with an xmin: $xmins",
+		"pg_waldump --stats=record $mark->{lsn}..$to:", $stats, $stats_err,
+		'records with a conflict horizon or a standby lock:', (map { "$n{$_} x $_, first at $first{$_}" } sort { $first{$a} cmp $first{$b} } keys %n), $records_err);
+}
+# Waits for the standby to replay what the primary has flushed while a standby query is parked
+# since `$mark`; on a timeout, prints park_report before dying (CI keeps the job's text log).
+# No case writes the catalogs while a standby query is parked: an ALTER INDEX leaves a dead pg_class
+# row newer than the parked snapshot, and with hot_standby_feedback off replaying its removal waits
+# for the query (max_standby_streaming_delay = 600s, past the poll). Each case sets its options and
+# lets the standby catch up before it parks, so they commit before the parked snapshot. Whether the
+# primary removes such a row on access depends on how full its page is, so a write here stalled
+# replay on Linux and not on macOS. VACUUM of pg_class removes it every time, so such a write fails
+# here on every platform; the wait runs to the insert LSN, as VACUUM commits without an xid and
+# leaves its WAL to the WAL writer, so the flush LSN can still be short of it.
+sub catchup_parked
+{
+	my ($mark) = @_;
+	$p->('VACUUM (INDEX_CLEANUP off, TRUNCATE off) pg_class');
+	my $to = $primary->lsn('insert');
+	return if eval { $primary->wait_for_catchup($standby, 'replay', $to); 1 };
+	my $err = $@;
+	diag(park_report($mark, $to));
+	die $err;
+}
+# A query on the standby, started in the background and paused at an injection point of its own:
+# its session and park_mark.
 sub paused {
 	my ($point, $query) = @_;
 	my $session = $standby->background_psql('postgres', on_error_stop => 0);
 	$session->query_safe("SELECT injection_points_set_local(); SELECT injection_points_attach('$point', 'wait');");
 	$session->query_until(qr/started/, "\\echo started\n$query;\n");
 	$standby->wait_for_event('client backend', $point);
-	return $session;
+	return ($session, park_mark());
 }
 # Wakes it and returns (its output, its errors).
 sub resumed {
@@ -74,11 +131,12 @@ sub resumed {
 # conflicts with the paused query's snapshot in Postgres's own eyes: VACUUM only sees rows that
 # snapshot sees too, and the rows inserted afterwards are flushed by their inserts, not vacuumed.
 sub reuse_pages {
+	my ($mark) = @_;
 	$p->('VACUUM u');                       # flushes, and merges every segment: the old chains are retired
 	$p->('SELECT pg_current_xact_id()');
 	$p->('VACUUM u');                       # recycles them, if no snapshot it knows of may read them
 	$p->("INSERT INTO u SELECT $rows FROM generate_series(90001, 130000) g");    # flushes take the free pages
-	$primary->wait_for_replay_catchup($standby);
+	catchup_parked($mark);
 }
 my $search = q{SELECT count(*) FROM (SELECT id FROM u WHERE body ==> 'a1' OFFSET 0) x};
 for my $feedback ('off', 'on') {
@@ -95,10 +153,10 @@ for my $feedback ('off', 'on') {
 	# the standby's first read of a segment copies its chain to a cache file: paused after one page
 	# (a generic plan: its ==> has a parameter, so planning reads no segment statistics and the
 	# first read is the execution's, under its snapshot)
-	my $session = paused('bitbm25-chain-after-first-page', "\\set VERBOSITY verbose\nSET plan_cache_mode = force_generic_plan;\nPREPARE s(text) AS SELECT count(*) FROM (SELECT id FROM u WHERE body ==> \$1 OFFSET 0) x;\nEXECUTE s('a1')");
+	my ($session, $mark) = paused('bitbm25-chain-after-first-page', "\\set VERBOSITY verbose\nSET plan_cache_mode = force_generic_plan;\nPREPARE s(text) AS SELECT count(*) FROM (SELECT id FROM u WHERE body ==> \$1 OFFSET 0) x;\nEXECUTE s('a1')");
 	my $wanted = $feedback eq 'on' ? 'IS NOT NULL' : 'IS NULL';
 	$primary->poll_query_until('postgres', "SELECT backend_xmin $wanted FROM pg_stat_replication") or die "feedback is not $feedback";
-	reuse_pages();
+	reuse_pages($mark);
 	my ($out, $err) = resumed($session, 'bitbm25-chain-after-first-page');
 	if ($feedback eq 'off') {
 		like($err, qr/ERROR:\s+40001: replay reused pages this query was reading; retry/, 'reuse cancels: the standby query fails with SQLSTATE 40001');
@@ -187,21 +245,20 @@ sub pause_line
 	my @all = slurp_file($standby->logfile, $from) =~ /bitbm25 chain pause: pid=(\d+) chain=$chain next=(\d+)/g;
 	return @all;
 }
-# the primary's session of an inserter merge: the statement's trace says what it merged
+# the primary's session of an inserter merge (merge_on_insert set before the park): the statement's
+# trace says what it merged
 sub merge_statement
 {
 	my ($t, $sql) = @_;
 	my $log0 = -s $primary->logfile;
-	$p->("ALTER INDEX ${t}_idx SET (merge_on_insert = true)");
 	$p->($sql);
 	my $log = slurp_file($primary->logfile, $log0);
 	my ($inputs) = $log =~ /bitbm25 insert merge: index=\d+ phase=selected inputs=([\d,]+)/;
 	my $swaps = () = $log =~ /bitbm25 swap: index=\d+ .* kind=merge /g;
-	$p->("ALTER INDEX ${t}_idx SET (merge_on_insert = false, target_segment_count = 4096)");    # the rest only flushes, and VACUUM merges nothing
 	return (split(/,/, $inputs // ''), $swaps);
 }
-# inserts (merging off) until `$block` is in use again, the units' pending pages taking free pages first and
-# their flush then retiring them: its state and chain id then
+# inserts until `$block` is in use again, the units' pending pages taking free pages first and their
+# flush (and merge, if the index merges) then retiring them: its state and chain id then
 sub reuse_block
 {
 	my ($t, $block) = @_;
@@ -225,6 +282,7 @@ sub serial_case
 	my $S1 = merged_segment($t);
 	my $word = $p->("SELECT split_part(body, ' ', 2) FROM $t WHERE id = 1");
 	my $n0 = $p->("SELECT count(*) FROM $t WHERE body ==> '$word'");
+	$p->("ALTER INDEX ${t}_idx SET (merge_on_insert = true)");
 	standby_feedback($feedback);
 	$primary->poll_query_until('postgres', 'SELECT backend_xmin ' . ($feedback eq 'on' ? 'IS NOT NULL' : 'IS NULL') . ' FROM pg_stat_replication') or die "feedback is not $feedback";
 	# (the standby has no cache file for S1: its first read copies S1's chain, parked after the first page)
@@ -235,6 +293,7 @@ sub serial_case
 	$r->query_safe("PREPARE s(text) AS SELECT count(*) FROM (SELECT id FROM $t WHERE body ==> \$1 OFFSET 0) x");
 	$r->query_until(qr/started/, "\\echo started\nEXECUTE s('$word');\n");
 	$standby->wait_for_event('client backend', $OF);
+	my $mark = park_mark();
 	my ($ppid, $nextblock) = pause_line($log0, $S1);
 	is($ppid, $rpid, "(serial, feedback $feedback) the pause line is the reader's, in S1's chain: next block $nextblock");
 	my ($map_state, $map_chain) = page_row($t, $nextblock);
@@ -253,7 +312,7 @@ sub serial_case
 	{
 		$p->("VACUUM $t") for 1 .. 2;
 		is(retired_pages($t, $S1), $pages, "(serial, feedback on) two VACUUMs leave S1's pages retired: the standby's xmin holds the horizon");
-		$primary->wait_for_replay_catchup($standby);
+		catchup_parked($mark);
 		($out, $err) = resumed($r, $OF);
 		is("$out|$err", "$n0|", "(serial, feedback on) the reader resumes exactly: the count its snapshot had ($n0)");
 		# (the standby reports an xmin of its own while idle: it passes S1's horizon once the reader has ended)
@@ -271,7 +330,7 @@ sub serial_case
 		my @row = reuse_block($t, $nextblock);
 		isnt($row[0], 'free', "(serial, feedback off) inserts reused exactly the logged block $nextblock: it is " . join('|', @row) . ', no longer free');
 		isnt($row[1], $S1, '(serial, feedback off) and not in S1\'s chain');
-		$primary->wait_for_replay_catchup($standby);
+		catchup_parked($mark);
 		($out, $err) = resumed($r, $OF);
 		like($err, qr/ERROR:\s+40001: replay reused pages this query was reading; retry/, '(serial, feedback off) the reader fails with SQLSTATE 40001');
 		like($err, qr/HINT:.*replica-page-reused/s, '(serial, feedback off) whose HINT names replica-page-reused');
@@ -303,6 +362,7 @@ sub worker_case
 	my $S1 = merged_segment($t);
 	my $count = "SELECT count(*) FROM (SELECT id FROM $t WHERE body ==> 'common' OFFSET 0) x";
 	my $n0 = $p->("SELECT count(*) FROM $t WHERE body ==> 'common'");
+	$p->("ALTER INDEX ${t}_idx SET (merge_on_insert = true)");
 	standby_feedback('off');
 	my ($l, $lpid) = leader_session();
 	like($l->query_safe("EXPLAIN (COSTS OFF) $count"), qr/Gather.*Parallel Custom Scan \(bitbm25\)/s, '(worker) the standby plans a parallel scan');
@@ -316,6 +376,7 @@ sub worker_case
 	$s->("SELECT bitbm25.test_remove_cache_file('${t}_idx'::regclass, $S1)");
 	$s->("SELECT injection_points_detach('bitbm25-parallel-after-dsm'); SELECT injection_points_wakeup('bitbm25-parallel-after-dsm')");
 	$standby->wait_for_event('parallel worker', $OF);
+	my $mark = park_mark();
 	my ($wpid, $nextblock) = pause_line($log0, $S1);
 	is($s->("SELECT backend_type || '|' || leader_pid FROM pg_stat_activity WHERE pid = $wpid"), "parallel worker|$lpid", "(worker) the pause line is the parallel worker's, its leader the session that started the query: S1's next block is $nextblock");
 	is(join('|', page_row($t, $nextblock)), "live:segment|$S1", '(worker) the logged block is S1\'s second page in the primary\'s page map');
@@ -328,7 +389,7 @@ sub worker_case
 	my @row = reuse_block($t, $nextblock);
 	isnt($row[0], 'free', "(worker) inserts reused exactly the logged block $nextblock: it is " . join('|', @row) . ', no longer free');
 	isnt($row[1], $S1, '(worker) and not in S1\'s chain');
-	$primary->wait_for_replay_catchup($standby);
+	catchup_parked($mark);
 	$s->("SELECT injection_points_detach('$OF'); SELECT injection_points_wakeup('$OF')");
 	$l->query_until(qr/finished/, "\\echo finished\n");
 	my $err = $l->{stderr};
@@ -359,6 +420,7 @@ sub overflow_case
 	ok($overflow, "(kind 2, feedback $feedback) the pending list holds an overflow record: chain $overflow");
 	my $count = "SELECT count(*) FROM (SELECT id FROM $t WHERE body ==> 'common' OFFSET 0) x";
 	my $n0 = $p->("SELECT count(*) FROM $t WHERE body ==> 'common'");
+	$p->("ALTER INDEX ${t}_idx SET (merge_on_insert = false, target_segment_count = 4096)");    # the flush below merges nothing, nor do VACUUMs
 	standby_feedback($feedback);
 	my ($l, $lpid) = leader_session();
 	$l->query_safe('SET bitbm25.parallel_pending_bytes = 0');
@@ -369,18 +431,18 @@ sub overflow_case
 	my $log0 = -s $standby->logfile;
 	$l->query_until(qr/started/, "\\echo started\nEXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) $count;\n");
 	$standby->wait_for_event('parallel worker', $OF);
+	my $mark = park_mark();
 	my ($wpid, $nextblock) = pause_line($log0, $overflow);
 	is($s->("SELECT backend_type || '|' || leader_pid FROM pg_stat_activity WHERE pid = $wpid"), "parallel worker|$lpid", "(kind 2, feedback $feedback) the paused process is the parallel worker of the leader session; its overflow walk reads block $nextblock next");
 	is(join('|', page_row($t, $nextblock)), 'pending|0', "(kind 2, feedback $feedback) the logged block is a page of the pending overflow record's chain before the flush");
 	# the primary flushes the pending list: the overflow chain is retired (chain id 0)
-	$p->("ALTER INDEX ${t}_idx SET (merge_on_insert = false, target_segment_count = 4096)");
 	$p->(unit_sql($t));
 	is(join('|', page_row($t, $nextblock)), 'retired|0', "(kind 2, feedback $feedback) the flush retired the overflow chain: the logged block is retired under chain id 0");
 	if ($feedback eq 'on')
 	{
 		$p->("VACUUM $t") for 1 .. 2;
 		is(join('|', page_row($t, $nextblock)), 'retired|0', '(kind 2, feedback on) two VACUUMs leave it retired: the standby\'s xmin holds the horizon');
-		$primary->wait_for_replay_catchup($standby);
+		catchup_parked($mark);
 		$s->("SELECT injection_points_detach('$OF'); SELECT injection_points_wakeup('$OF')");
 		my $out = $l->query_until(qr/finished/, "\\echo finished\n");
 		my $err = $l->{stderr};
@@ -402,7 +464,7 @@ sub overflow_case
 		cmp_ok($calls, '<=', 2, "(kind 2, feedback off) at most two recycling swaps free the overflow chain's pages ($calls)");
 		my @row = reuse_block($t, $nextblock);
 		isnt($row[0], 'free', "(kind 2, feedback off) inserts reused exactly the logged block $nextblock: it is " . join('|', @row) . ', no longer free');
-		$primary->wait_for_replay_catchup($standby);
+		catchup_parked($mark);
 		$s->("SELECT injection_points_detach('$OF'); SELECT injection_points_wakeup('$OF')");
 		$l->query_until(qr/finished/, "\\echo finished\n");
 		my $err = $l->{stderr};
@@ -426,6 +488,7 @@ sub conflict_case
 	merge_table($t);
 	my $S1 = (chain_ids($t))[0];
 	my $word = $p->("SELECT split_part(body, ' ', 2) FROM $t WHERE id = 50");
+	$p->("ALTER INDEX ${t}_idx SET (target_segment_count = 4096)");    # VACUUM merges nothing: the conflict is the heap's alone
 	standby_feedback('off');
 	$standby->append_conf('postgresql.conf', 'max_standby_streaming_delay = 0');
 	$standby->reload;
@@ -435,10 +498,10 @@ sub conflict_case
 	$r->query_safe("PREPARE s(text) AS SELECT count(*) FROM (SELECT id FROM $t WHERE body ==> \$1 OFFSET 0) x");
 	$r->query_until(qr/started/, "\\echo started\nEXECUTE s('$word');\n");
 	$standby->wait_for_event('client backend', $OF);
-	$p->("ALTER INDEX ${t}_idx SET (target_segment_count = 4096)");
+	my $mark = park_mark();
 	$p->("DELETE FROM $t WHERE id <= 20");
 	$p->("VACUUM $t");
-	$primary->wait_for_replay_catchup($standby);
+	catchup_parked($mark);
 	# (the conflict cancels the reader inside its wait, so there may be no waiter left to wake)
 	$standby->psql('postgres', "SELECT injection_points_detach('$OF')");
 	$r->query_until(qr/finished/, "\\echo finished\n");
@@ -461,11 +524,11 @@ sub overtaken
 	my $word = $p->("SELECT split_part(body, ' ', 2) FROM $t WHERE id = 1");
 	(my $sql = $select) =~ s/WORD/$word/;
 	my $old = $p->($sql);
-	standby_feedback('off');
-	my $session = paused('bitbm25-count-before-vm', "\\set VERBOSITY sqlstate\n$sql");
 	$p->("ALTER INDEX ${t}_idx SET (merge_on_insert = true)");
+	standby_feedback('off');
+	my ($session, $mark) = paused('bitbm25-count-before-vm', "\\set VERBOSITY sqlstate\n$sql");
 	$p->(unit_sql($t, $word));
-	$primary->wait_for_replay_catchup($standby);
+	catchup_parked($mark);
 	my ($out, $err) = resumed($session, 'bitbm25-count-before-vm');
 	my $new = $p->($sql);
 	isnt($new, $old, "($what) the primary's statement changed the answer: $old, then $new");
@@ -586,9 +649,9 @@ sub stale_count {
 	my ($table, $before, $during) = @_;
 	$p->($before);
 	$primary->wait_for_replay_catchup($standby);
-	my $session = paused('bitbm25-count-before-vm', "\\set VERBOSITY sqlstate\nSELECT count(*) FROM $table WHERE body ==> 'apple'");
+	my ($session, $mark) = paused('bitbm25-count-before-vm', "\\set VERBOSITY sqlstate\nSELECT count(*) FROM $table WHERE body ==> 'apple'");
 	$p->($during);
-	$primary->wait_for_replay_catchup($standby);
+	catchup_parked($mark);
 	return resumed($session, 'bitbm25-count-before-vm');
 }
 my ($out, $err) = stale_count('k', 'DELETE FROM k WHERE id % 4 = 0', 'VACUUM k');
@@ -609,9 +672,9 @@ $p->(qq{
 $p->('VACUUM ka');
 $p->('DELETE FROM ka WHERE id % 4 = 0');
 $primary->wait_for_replay_catchup($standby);
-my $agg = paused('bitbm25-count-before-vm', "\\set VERBOSITY sqlstate\nSELECT sum(v), count(*) FROM ka WHERE body ==> 'apple'");
+my ($agg, $agg_mark) = paused('bitbm25-count-before-vm', "\\set VERBOSITY sqlstate\nSELECT sum(v), count(*) FROM ka WHERE body ==> 'apple'");
 $p->('VACUUM ka');
-$primary->wait_for_replay_catchup($standby);
+catchup_parked($agg_mark);
 ($out, $err) = resumed($agg, 'bitbm25-count-before-vm');
 my $want = $s->(q{SELECT sum(v) || '|' || count(*) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) x});
 ok($err =~ /ERROR:\s+40001/ || "$out" eq $want, "aggregate on standby during VACUUM: exact or 40001 ($out$err vs $want)");
