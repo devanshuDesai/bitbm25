@@ -304,6 +304,10 @@ if (want('d'))
 # the index merging down to one segment (target_segment_count = 1): on odd cycles the writer's budget
 # (6 MB) lets its attempt examine, map and checksum the newest run but leaves it over budget, and
 # VACUUM, in the other session, then merges that run away; on even cycles the writer merges (64 MB).
+# VACUUM runs with 1 GB: its merges are admitted as the inserter's are (Task 10 fix 5, E2), and the
+# whole index's merge stops fitting 64 MB a few dozen cycles in, which would leave every run to
+# pile up (55 segments by cycle 190); with 1 GB the index holds at most 6 after any VACUUM, and the
+# case allows 10.
 # After each of the writer's attempts, its mappings hold no obsolete segment of the index: slots at
 # most its live segments and exclusions (pruning drops what the manifest no longer holds), none of
 # them a mapping of a file unlinked since. A reader's cursor over a part, open for the first ten
@@ -325,7 +329,7 @@ if (want('e'))
 	$r->query_safe("FETCH 1 FROM c");
 	my $reader0 = $r->query_safe("SELECT slots FROM bitbm25.measure_mappings('$idx'::regclass)");
 	cmp_ok($reader0, '>=', 1, "(e) the reader's cursor holds $reader0 mappings");
-	my ($worst, $maxslots, $unlinked, $examined) = (0, 0, 0, 0);
+	my ($worst, $maxslots, $unlinked, $examined, $most) = (0, 0, 0, 0, 0);
 	for my $cycle (1 .. $cycles)
 	{
 		$w->query_safe("SET maintenance_work_mem = '" . ($cycle % 2 ? '6MB' : '64MB') . "'");
@@ -339,7 +343,9 @@ if (want('e'))
 		$maxslots = $slots if $slots > $maxslots;
 		$unlinked += $unl;
 		$sql->("DELETE FROM te WHERE id IN (SELECT id FROM te ORDER BY id LIMIT 4)");
-		$sql->('VACUUM te');
+		$sql->("SET maintenance_work_mem = '1GB'; VACUUM te");
+		my $left = $sql->("SELECT count(*) FROM bitbm25.test_manifest('$idx'::regclass)");
+		$most = $left if $left > $most;
 		if ($cycle == 10)
 		{
 			cmp_ok($r->query_safe("SELECT slots FROM bitbm25.measure_mappings('$idx'::regclass)"), '>=', $reader0, "(e) the reader's mappings are still there after ten cycles of merges: a cursor keeps its own");
@@ -350,6 +356,7 @@ if (want('e'))
 	}
 	is($worst, 0, "(e) after each of the writer's $cycles attempts its slots are within the index's live segments and exclusions (the most it held: $maxslots)");
 	is($unlinked, 0, '(e) and none of its mappings was of an unlinked file');
+	cmp_ok($most, '<=', 10, "(e) VACUUM merged the runs away: at most $most segments after any VACUUM");
 	cmp_ok($examined, '>=', int($cycles / 4), "(e) on the odd cycles the attempt mostly examined its run and left it over budget ($examined of " . int($cycles / 2) . ' times)');
 	is(merges($w)->{attempts}, $cycles, '(e) one attempt per cycle');
 	cmp_ok(merges($w)->{merges}, '>', 0, '(e) the even ones merged');
