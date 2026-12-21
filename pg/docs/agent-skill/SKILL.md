@@ -5,7 +5,7 @@ description: Search, rank, highlight and diagnose full-text queries in Postgres 
 
 # pg_bitbm25 for agents
 
-When results look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`.
+When results look wrong, run `explain_query`. When a query is slow, start with plain `EXPLAIN` and `index_info`. Run `EXPLAIN (ANALYZE)` only on a statement that is safe to run again: it executes the statement, writes included (an `UPDATE`, a `DELETE`, or a `SELECT` whose `WITH` writes), and psql commits it. To time a write without keeping its effect, run it between `BEGIN` and `ROLLBACK`, as Postgres's EXPLAIN page shows ([18](https://www.postgresql.org/docs/18/sql-explain.html), [17](https://www.postgresql.org/docs/17/sql-explain.html)).
 
 ## Querying
 
