@@ -308,13 +308,17 @@ impl FieldHighlighter {
 
     /// `Highlighter::highlights_within` with this field's analyzer and gaps.
     pub fn highlights_within(&self, value: TextValue, with_tokens: bool, budget: &Budget) -> io::Result<Highlights> {
-        let bound = self.bound_of(&value, with_tokens, &budget.then, budget.bytes);
-        self.hl.within(&self.analyzer, self.gaps, value, with_tokens, budget, bound)
+        let size = size_within(&self.analyzer, &value, budget)?;
+        let bound = self.bound_of(size, with_tokens, &budget.then, budget.bytes);
+        self.hl.within(&self.analyzer, self.gaps, value, with_tokens, budget, bound, size)
     }
 
     /// `Highlighter::bound` with this field's analyzer.
     pub fn bound(&self, value: &TextValue, with_tokens: bool, then: &Downstream) -> u64 {
-        self.bound_of(value, with_tokens, then, u64::MAX).0
+        match read_size(&self.analyzer, value, &|| false) {
+            Ok(size) => self.bound_of(size, with_tokens, then, u64::MAX).0,
+            Err(_) => u64::MAX, // a stop that never says so: unreachable
+        }
     }
 
     /// `Highlighter::parts_size`.
@@ -323,8 +327,7 @@ impl FieldHighlighter {
     }
 
     /// `heap_bound::bound` of `value`, remembered.
-    fn bound_of(&self, value: &TextValue, with_tokens: bool, then: &Downstream, budget: u64) -> (u64, Most) {
-        let (bytes, text, elements) = read_size(&self.analyzer, value);
+    fn bound_of(&self, (bytes, text, elements): Size, with_tokens: bool, then: &Downstream, budget: u64) -> (u64, Most) {
         let key = BoundKey { bytes, text, elements, with_tokens, budget, then: *then };
         let short = elements == 1 && bytes < SHORT;
         let slot = match self.short.get() {
@@ -395,7 +398,9 @@ impl Highlighter {
     /// queries. A phrase or span part's marks and a snippet's mark terms are charged past it as
     /// they come.
     pub fn bound(&self, analyzer: &Analyzer, value: &TextValue, with_tokens: bool, then: &Downstream) -> u64 {
-        let (bytes, text, elements) = read_size(analyzer, value);
+        let Ok((bytes, text, elements)) = read_size(analyzer, value, &|| false) else {
+            return u64::MAX; // a stop that never says so: unreachable
+        };
         crate::heap_bound::bound(analyzer, &self.shape, bytes, text, elements, with_tokens, then, u64::MAX).0
     }
 
@@ -405,17 +410,20 @@ impl Highlighter {
     /// refused before anything is allocated if even none of its tokens fit, and as they come past
     /// what fits (fixes-fr3 I1).
     pub fn highlights_within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget) -> io::Result<Highlights> {
-        let (bytes, text, elements) = read_size(analyzer, &value);
+        let size = size_within(analyzer, &value, budget)?;
+        let (bytes, text, elements) = size;
         let bound = crate::heap_bound::bound(analyzer, &self.shape, bytes, text, elements, with_tokens, &budget.then, budget.bytes);
-        self.within(analyzer, gaps, value, with_tokens, budget, bound)
+        self.within(analyzer, gaps, value, with_tokens, budget, bound, size)
     }
 
-    /// `highlights_within` with the value's bound and most (`heap_bound::bound`) given.
-    fn within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget, (need, most): (u64, Most)) -> io::Result<Highlights> {
+    /// `highlights_within` with the value's bound and most (`heap_bound::bound`) and its sizes
+    /// (`read_size`, computed once a call) given.
+    #[allow(clippy::too_many_arguments)]
+    fn within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget, (need, most): (u64, Most), size: Size) -> io::Result<Highlights> {
         if need > budget.bytes {
             return Err(crate::analyzed::over_budget());
         }
-        self.highlights_of(analyzer, gaps, value, with_tokens, most, need, budget)
+        self.highlights_of(analyzer, gaps, value, with_tokens, most, need, budget, size)
     }
 
     /// The query parts' number, their texts' bytes, and the longest's bytes (what a caller's
@@ -438,7 +446,7 @@ impl Highlighter {
     /// placement loop to here (`HeldStop`). `place` then has two callers and is compiled on its
     /// own, holding the loop, and the proved path enters no catch (fixes-fr5).
     #[allow(clippy::too_many_arguments)]
-    fn highlights_of(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, most: Most, bound: u64, budget: &Budget) -> io::Result<Highlights> {
+    fn highlights_of(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, most: Most, bound: u64, budget: &Budget, (bytes, text, elements): Size) -> io::Result<Highlights> {
         let _pass = pass();
         let then = &budget.then;
         let read = if most.held() {
@@ -452,7 +460,6 @@ impl Highlighter {
         };
         // held to the budget as it was read: the rest is held to the bound of what was placed
         let bound = if most.held() {
-            let (bytes, text, elements) = read_size(analyzer, &value);
             crate::heap_bound::placed(analyzer, &self.shape, bytes, text, elements, with_tokens, then, &most, read.toks.len(), read.term_bytes)
         } else {
             bound
@@ -486,20 +493,48 @@ impl Highlighter {
     }
 }
 
-/// The bytes a highlight reads of `value` (all of it, unless a stacking analyzer's cap cuts it,
-/// as `read_elements` cuts it), the bytes the analyzer tokenizes of them (`tokenized_len`: under
-/// `convert=` their conversion's), and its elements. Allocates nothing.
-fn read_size(a: &Analyzer, value: &TextValue) -> (usize, u64, usize) {
+/// A value's sizes for its bound: `read_size`'s.
+type Size = (usize, u64, usize);
+
+/// The bytes a highlight reads of `value`, the bytes the analyzer tokenizes of them
+/// (`tokenized_len`: under `convert=` their conversion's, exact, counted a chunk at a time and
+/// `stop` polled before each), and its elements. Allocates nothing past OpenCC's work on a chunk
+/// (`heap_bound::opencc_work`). A highlight computes it once a call and carries it through
+/// placement (fixes-fr6 M2). PONYTAIL (fixes-fr6 M2, until phase 2): the count is a second
+/// conversion past the placement's; phase 2's scan of every OpenCC dictionary entry proves
+/// each mode's ratio, the bound charges that ratio instead, and the count goes.
+fn read_size(a: &Analyzer, value: &TextValue, stop: &dyn Fn() -> bool) -> io::Result<Size> {
     let all = crate::analyzer::elements(value);
-    let mut left = if a.stacks() { STACKED_TOKENS / a.stack_width() } else { usize::MAX };
     let (mut bytes, mut text) = (0, 0);
-    for &t in all {
+    for p in read_prefixes(a, all) {
+        bytes += p.len();
+        text += a.tokenized_len_polled(p, stop)?;
+    }
+    Ok((bytes, text, all.len()))
+}
+
+/// `read_size` of a value a highlight reads within `budget`: under `convert=`, refused
+/// (`QuotaExceeded`) before it converts where OpenCC's work on a chunk alone passes the budget
+/// (the bound charges that work, so it would pass too), and the count polling `budget.stop`.
+fn size_within(a: &Analyzer, value: &TextValue, budget: &Budget) -> io::Result<Size> {
+    if a.conversion().is_some() {
+        let longest = read_prefixes(a, crate::analyzer::elements(value)).map(str::len).max().unwrap_or(0);
+        if crate::heap_bound::opencc_work(longest) > budget.bytes {
+            return Err(crate::analyzed::over_budget());
+        }
+    }
+    read_size(a, value, &budget.stop)
+}
+
+/// The prefixes of `all` a highlight reads: the whole of each element, unless a stacking
+/// analyzer's cap cuts them (as `read_elements` cuts them).
+fn read_prefixes<'v>(a: &Analyzer, all: &'v [&'v str]) -> impl ExactSizeIterator<Item = &'v str> + 'v {
+    let mut left = if a.stacks() { STACKED_TOKENS / a.stack_width() } else { usize::MAX };
+    all.iter().map(move |&t| {
         let p = prefix(t, left);
         left -= p.len();
-        bytes += p.len();
-        text += a.tokenized_len(p);
-    }
-    (bytes, text, all.len())
+        p
+    })
 }
 
 /// TIN's merge: within one element, marks that overlap or touch (`next.start <= last.end`)
@@ -1467,7 +1502,7 @@ mod tests {
 
     /// The most `a` yields for `value`, as a highlight holds it to.
     fn most_of(a: &Analyzer, value: TextValue) -> Most {
-        let (_, text, elements) = read_size(a, &value);
+        let (_, text, elements) = read_size(a, &value, &|| false).unwrap();
         a.most(text, elements as u64).expect("a proved bound")
     }
 
@@ -1510,7 +1545,7 @@ mod tests {
                     for with_tokens in [false, true] {
                         assert_eq!(fh.bound(&value, with_tokens, &then), hl.bound(&a, &value, with_tokens, &then), "{form}: {v:?}");
                         for bytes in [u64::MAX, 1 << 16, 1 << 13] {
-                            let budget = Budget { bytes, then };
+                            let budget = Budget { bytes, then, ..Budget::NONE };
                             match (fh.highlights_within(value, with_tokens, &budget), hl.highlights_within(&a, PositionGaps::default(), value, with_tokens, &budget)) {
                                 (Ok(got), Ok(want)) => assert_eq!(got, want, "{form}: {v:?}"),
                                 (Err(got), Err(want)) => {
@@ -1758,7 +1793,7 @@ mod tests {
         let q = Query::parse_tin_leaf(&a, PositionGaps::default(), "a OR abcdefghijklmnop OR \"a b\"", &Default::default()).unwrap().0;
         let hl = Highlighter::new(&[q]).unwrap();
         let then = Downstream { per_mark: 64, per_term: 40, per_term_byte: 2, ..Downstream::default() };
-        let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::default(), TextValue::One(&text), true, &Budget { bytes, then });
+        let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::default(), TextValue::One(&text), true, &Budget { bytes, then, ..Budget::NONE });
         let all = within(u64::MAX).unwrap();
         assert!(all.marks.iter().any(|m| m.terms.len() > 1), "a phrase mark holds two terms");
         let exact = within(all.heap).map(|h| (h.heap, h.marks == all.marks));

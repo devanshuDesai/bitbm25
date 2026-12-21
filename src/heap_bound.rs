@@ -41,16 +41,26 @@ pub struct Downstream {
     pub per_term_byte: u64,
 }
 
-/// A host's budget for one highlight: its bytes, and what the host builds from the result.
+/// A host's budget for one highlight: its bytes, what the host builds from the result, and its
+/// interrupt check.
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
     pub bytes: u64,
     pub then: Downstream,
+    /// Polled before each chunk of OpenCC's conversion a highlight counts to size its bound
+    /// under `convert=` (fixes-fr6 M2): true ends the highlight `Interrupted`, so a cancel waits
+    /// for one chunk.
+    pub stop: fn() -> bool,
 }
 
 impl Budget {
-    /// No limit (a caller with no budget of its own).
-    pub const NONE: Budget = Budget { bytes: u64::MAX, then: Downstream { fixed: 0, per_token: 0, per_mark: 0, per_term: 0, per_term_byte: 0 } };
+    /// No limit (a caller with no budget of its own), and a stop that never says so.
+    pub const NONE: Budget = Budget { bytes: u64::MAX, then: Downstream { fixed: 0, per_token: 0, per_mark: 0, per_term: 0, per_term_byte: 0 }, stop: never };
+}
+
+/// A stop that never says so.
+fn never() -> bool {
+    false
 }
 
 /// The most an analyzer yields for a value read: tokens, and bytes over its distinct terms. The

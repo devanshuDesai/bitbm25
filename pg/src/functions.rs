@@ -539,7 +539,7 @@ fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm
     };
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::arm_expansion();
-    let budget = bitbm25::Budget { bytes: memory_limit(), then };
+    let budget = bitbm25::Budget { bytes: memory_limit(), then, stop: crate::diag::engine_interrupt };
     let h = p.hl.highlights_within(value, cut, &budget).unwrap_or_else(|e| match e.kind() {
         std::io::ErrorKind::QuotaExceeded => over_limit(total, p.hl.bound(&value, cut, &then), None),
         _ => engine::<bitbm25::Highlights>(Err(e), total),

@@ -85,7 +85,7 @@ pub(crate) const OPENCC_CHUNK: usize = 4000;
 #[cfg(feature = "chinese-convert")]
 pub(crate) fn convert(text: &str, mode: Convert) -> super::ngram::SourceMap {
     let mut map = super::ngram::SourceMap { text: String::with_capacity(text.len()), chars: Vec::new() };
-    convert_pieces(text, mode, |converted, from| {
+    convert_pieces(text, mode, &|| false, |converted, from| {
         for (i, _) in converted.char_indices() {
             map.chars.push((map.text.len() + i, from.clone()));
         }
@@ -95,18 +95,19 @@ pub(crate) fn convert(text: &str, mode: Convert) -> super::ngram::SourceMap {
 }
 
 /// The length of `convert`'s text for `text`, keeping none of it: the same pieces, converted
-/// alike, only counted.
+/// alike, only counted, one chunk at a time; None where `stop`, polled before each chunk, says
+/// so.
 #[cfg(feature = "chinese-convert")]
-pub(crate) fn converted_len(text: &str, mode: Convert) -> u64 {
+pub(crate) fn converted_len(text: &str, mode: Convert, stop: &dyn Fn() -> bool) -> Option<u64> {
     let mut n = 0u64;
-    convert_pieces(text, mode, |converted, _| n += converted.len() as u64);
-    n
+    convert_pieces(text, mode, stop, |converted, _| n += converted.len() as u64).then_some(n)
 }
 
 /// `convert`'s pieces of `text`, in order: each converted piece with the source bytes it was
-/// converted from.
+/// converted from. `stop` is polled before each chunk; false where it said so, the rest left
+/// unconverted.
 #[cfg(feature = "chinese-convert")]
-fn convert_pieces(text: &str, mode: Convert, mut each: impl FnMut(&str, std::ops::Range<usize>)) {
+fn convert_pieces(text: &str, mode: Convert, stop: &dyn Fn() -> bool, mut each: impl FnMut(&str, std::ops::Range<usize>)) -> bool {
     use std::sync::{Mutex, OnceLock};
     #[cfg(any(test, feature = "oracle"))]
     crate::oracle::count_conversion();
@@ -114,6 +115,9 @@ fn convert_pieces(text: &str, mode: Convert, mut each: impl FnMut(&str, std::ops
     let cc = OPENCC.get_or_init(|| Mutex::new(opencc_jieba_rs::OpenCC::new())).lock().unwrap_or_else(|e| e.into_inner());
     let mut at = 0;
     while at < text.len() {
+        if stop() {
+            return false;
+        }
         // ponytail: chunks of at most `OPENCC_CHUNK` bytes, cut after whitespace or punctuation
         // when there is some; a longer run of ideographs is cut mid-run, which can split a phrase
         let mut end = (at + OPENCC_CHUNK).min(text.len());
@@ -138,4 +142,5 @@ fn convert_pieces(text: &str, mode: Convert, mut each: impl FnMut(&str, std::ops
         }
         at = end;
     }
+    true
 }

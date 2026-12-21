@@ -2148,7 +2148,7 @@ fn highlight_refusal_keeps_the_first_error() {
     let hl = Highlighter::new(&[q]).unwrap();
     let value = TextValue::One(&text);
     let bound = hl.bound(&a, &value, false, &Downstream::default());
-    for (regime, budget) in [("proved", Budget::NONE), ("held to a budget", Budget { bytes: bound - 1, then: Downstream::default() })] {
+    for (regime, budget) in [("proved", Budget::NONE), ("held to a budget", Budget { bytes: bound - 1, then: Downstream::default(), ..Budget::NONE })] {
         oracle::set_position_limit(32);
         let overflow = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &budget).expect_err("64 positions pass 32");
         oracle::fail_reservation(Some(("highlight", "terms", 1))).unwrap();
@@ -2175,7 +2175,7 @@ fn highlight_held_placement_passes_a_panic_on() {
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "w1", &TinqlOptions::default()).unwrap().0;
     let hl = Highlighter::new(&[q]).unwrap();
     let value = TextValue::One(&text);
-    let budget = Budget { bytes: hl.bound(&a, &value, false, &Downstream::default()) - 1, then: Downstream::default() };
+    let budget = Budget { bytes: hl.bound(&a, &value, false, &Downstream::default()) - 1, then: Downstream::default(), ..Budget::NONE };
     oracle::panic_in_placement(Some(10));
     let r = catch_unwind(AssertUnwindSafe(|| hl.highlights_within(&a, PositionGaps::Collapse, value, false, &budget)));
     oracle::panic_in_placement(None);
@@ -2235,7 +2235,7 @@ fn highlight_refusal_stops_the_analysis() {
     }
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "apple", &TinqlOptions::default()).unwrap().0;
     let hl = Highlighter::new(&[q]).unwrap();
-    let budget = Budget { bytes: hl.bound(&a, &TextValue::One(&text), false, &Downstream::default()) - 1, then: Downstream::default() };
+    let budget = Budget { bytes: hl.bound(&a, &TextValue::One(&text), false, &Downstream::default()) - 1, then: Downstream::default(), ..Budget::NONE };
     let time = |refuse: bool| {
         (0..2)
             .map(|_| {
