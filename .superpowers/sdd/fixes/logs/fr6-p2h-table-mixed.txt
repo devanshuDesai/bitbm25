@@ -1,0 +1,15 @@
+log: ab-fr6-mixed-98eb1cb-final-20261221-112853-MPvMWO.log (base 98eb1cb, head 4019f6f); # bench lock /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr6-bench.lock taken Mon Dec 21 11:28:53 PST 2026, lock scope run
+round 5: ab-fr5-mixed-98eb1cb-clean-20261220-010413-g2qAAh.log
+
+| Case | base 98eb1cb | head 4019f6f | head vs base | round 5 (e92ef98 vs 98eb1cb) | verdict |
+|---|---|---|---|---|---|
+| case 1 | 256.93M [256.83-257.32] | 243.59M [243.53-243.78] | -5.192% | -4.514% | within |
+| case 2 | 284.42M [284.33-284.54] | 283.15M [283.00-283.28] | -0.447% | +0.260% | within |
+| case 3 | 772.94M [772.79-773.06] | 747.01M [746.91-747.07] | -3.355% | -2.756% | within |
+| case 4 | 6.75M [6.67-6.92] | 4.38M [4.34-4.59] | -35.111% | -34.277% | within |
+| case 5 | 96.18M [96.09-96.39] | 93.19M [93.12-93.39] | -3.109% | -3.014% | within |
+| case 6 | 488.60M [488.44-488.71] | 485.48M [485.24-485.60] | -0.639% | -0.045% | within |
+| case 7 | 454.42M [454.19-454.45] | 439.50M [439.27-439.54] | -3.283% | -2.786% | within |
+
+largest change: -0.447% (case 2); every result equal: True
+

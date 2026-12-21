@@ -1,5 +1,5 @@
 #!/bin/sh
-# fixes-fr6 (fr5-tools/loadlog.sh with this round's folder): every 15 s, one line of what runs on
+# fixes-fr6 (fr5-tools/loadlog.sh with this round's folder): every 15 s (FR6_LOAD_EVERY), one line of what runs on
 # the machine, for the A/Bs' overlap record (fr6-overlap.py). rustc and cargo are counted as this
 # round's (their command line or working directory in the exp folder bitbm25-fr6-bench, where the
 # A/B harnesses build) or another's, with the other cargos' working directories; then check.sh, and
@@ -19,5 +19,5 @@ while :; do
 	k=$(grep -c 'check\.sh' $f)
 	t=$(grep -E 'pg_regress|pg_isolation_regress|/prove ' $f | sed -E 's/^ *[0-9]+ //' | cut -c1-80 | tr '\n' '|')
 	echo "$(date '+%F %T') rustc=$rm_/$ro cargo=$cm/$co[$cw] check.sh=$k regress=[$t]"
-	sleep 15
+	sleep ${FR6_LOAD_EVERY:-15}
 done
