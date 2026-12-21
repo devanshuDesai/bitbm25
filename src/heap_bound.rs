@@ -323,6 +323,12 @@ struct LinderaDict {
 ///   reading of 96 bytes (中央ＳＳ３０住友生命仙台中央ビル);
 /// - ko-dic: P_max 61 (한다니까요: 한 30, 한다 12, 한다니 7, 한다니까 6, 한다니까요 6), U_max 4;
 ///   64/3 edges a byte (한: 61 and 3); 12 columns, a reading of 51 bytes.
+///
+/// A token's details are reserved at the larger of its own fields and the schema's custom field
+/// count (lindera 6.2 `Token::ensure_details`), unknown words' from their unk.def rows: IPADIC's
+/// schema has 13 fields and its unk.def rows 11 columns, ko-dic's 12 and 12, so `details` (the
+/// lexicon's columns less 4) is the most for every row, known or unknown (fixes-fr6, the
+/// controller's check of the review of 36698a0).
 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 fn lindera_dict(lang: crate::analysis::Lindera) -> LinderaDict {
     use crate::analysis::Lindera;

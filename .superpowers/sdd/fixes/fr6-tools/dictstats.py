@@ -78,6 +78,12 @@ for name in members:
                 if rb / sb > best_ratio[0]: best_ratio = (rb / sb, (surf, r))
                 if rb > max_read[0]: max_read = (rb, (surf, r))
 print('rows', sum_rows, 'surfaces', len(count), 'cols min/max', mincols, maxcols)
+# a token's details (lindera 6.2 token.rs `ensure_details`): Vec::with_capacity(max(its fields,
+# the schema's custom field count)), its fields the row's columns past the four Lindera reads,
+# known rows and unk.def rows alike; the schema's count is the lindera-<dict> crate's
+# metadata.json `dictionary_schema.fields` less 4 (ipadic 13, ko-dic 12: the lexicon's columns)
+unkcols = max((len(l.split(',')) for l in read('unk.def').splitlines() if l.strip()), default=0)
+print('details (fields past 4, known and unk.def rows) =', max(maxcols, unkcols) - 4, '; known cols max', maxcols, 'unk.def cols max', unkcols)
 most = max(count.values())  # once: taken per surface, the line was quadratic (hours on IPADIC)
 print('max entries per surface', most, [s for s,c in count.items() if c == most][:3])
 print('max surface chars', max(len(s) for s in count), 'max surface bytes', max(len(s.encode()) for s in count))
