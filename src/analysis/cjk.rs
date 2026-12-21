@@ -152,14 +152,65 @@ pub(crate) fn jieba(text: &str, search: bool, mut emit: impl FnMut(&str, Range<u
     }
 }
 
-/// The most source bytes OpenCC converts at once (`convert_pieces`): under its parallel
-/// threshold, so it starts no thread, and the most its work on a value grows with
+/// The most source bytes OpenCC cuts at once (`convert_pieces`): under its parallel
+/// threshold, so its Jieba cut starts no thread, and the most its work on a value grows with
 /// (`heap_bound`'s `convert_heap`).
 pub(crate) const OPENCC_CHUNK: usize = 4000;
 
+/// OpenCC's parallel threshold: a round whose input has this many bytes or more converts on
+/// rayon's threads (opencc-jieba-rs 9dd99ec src/opencc.rs:195, `PARALLEL_THRESHOLD`, private;
+/// `use_parallel`), and a later round reads the text the round before grew.
+#[cfg(feature = "chinese-convert")]
+const OPENCC_PARALLEL: usize = 5000;
+
+/// The most bytes OpenCC converts at once: the most every round of every mode reads under
+/// `OPENCC_PARALLEL`, so it starts no thread. A round reads at most the converted bytes times the
+/// growths of the rounds before it (`Round::growth`), a whole number of bytes, so a part of `b`
+/// bytes stays under the threshold T in a round after rounds growing by n/d when b n < T d; the
+/// least such most over every mode's rounds (2,142: tw2sp's third round, after 7/3).
+#[cfg(feature = "chinese-convert")]
+const OPENCC_PIECE: usize = {
+    let (mut least, mut i) = (usize::MAX, 0);
+    while i < CONVERTS.len() {
+        let rounds = CONVERTS[i].1.rounds();
+        let (mut g, mut r) = ((1u64, 1u64), 0);
+        while r < rounds.len() {
+            let most = ((OPENCC_PARALLEL as u64 * g.1 - 1) / g.0) as usize;
+            if most < least {
+                least = most;
+            }
+            g = (g.0 * rounds[r].growth.0, g.1 * rounds[r].growth.1);
+            r += 1;
+        }
+        i += 1;
+    }
+    least
+};
+
+/// `piece` in consecutive parts of at most `OPENCC_PIECE` bytes, cut at character boundaries:
+/// the piece itself where it is no longer, as words are (a long run of letters or digits, or
+/// a chunk converted whole, may not be).
+#[cfg(feature = "chinese-convert")]
+fn sub_pieces(piece: &str) -> impl Iterator<Item = &str> {
+    let mut rest = piece;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut end = rest.len().min(OPENCC_PIECE);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (part, tail) = rest.split_at(end);
+        rest = tail;
+        Some(part)
+    })
+}
+
 /// `text` converted by OpenCC, with each converted piece's source bytes. Converted piece by
-/// piece along OpenCC's own segmentation, in chunks under its parallel threshold, so no thread
-/// is ever started (a host such as Postgres must not see one).
+/// piece along OpenCC's own segmentation, in chunks under its parallel threshold, a piece in
+/// parts none of whose rounds reaches it (`OPENCC_PIECE`), so no thread is ever started (a host
+/// such as Postgres must not see one).
 #[cfg(feature = "chinese-convert")]
 pub(crate) fn convert(text: &str, mode: Convert) -> super::ngram::SourceMap {
     let mut map = super::ngram::SourceMap { text: String::with_capacity(text.len()), chars: Vec::new() };
@@ -209,10 +260,12 @@ fn convert_pieces(text: &str, mode: Convert, mut each: impl FnMut(&str, std::ops
             pieces = vec![chunk.to_string()]; // pieces that don't rebuild the chunk: convert it whole
         }
         let mut from = at;
-        for piece in pieces {
-            let len = piece.len();
-            each(&cc.convert(&piece, mode.name(), false), from..from + len);
-            from += len;
+        for piece in &pieces {
+            for part in sub_pieces(piece) {
+                let len = part.len();
+                each(&cc.convert(part, mode.name(), false), from..from + len);
+                from += len;
+            }
         }
         at = end;
     }
