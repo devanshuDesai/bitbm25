@@ -331,7 +331,9 @@ pub(crate) mod tests {
     /// it visits. With 4,096 misses of chains no manifest holds and the stop raised once the first
     /// entry is pruned, the attempt is interrupted inside the pass after one stride, having removed
     /// no miss past it (RED with the stride's ask removed: the pass visits every entry and the stop
-    /// lands at `pruned`); the next attempt removes the rest.
+    /// lands at `pruned`); the next attempt removes the rest. Codex M1: every visit counts, and the
+    /// pass visits only the one at which it hears the stop past the stride (RED: the pass, a
+    /// `retain`, visited every miss left after the stop).
     #[pg_test]
     fn pruning_stops_at_stride() {
         table("ps", "max_mutable_segment_size = 67108864");
@@ -356,11 +358,38 @@ pub(crate) mod tests {
         Spi::run("RESET bitbm25.test_stop_after").unwrap();
         let after = merges();
         assert_eq!((after.attempts - before.attempts, after.interrupted - before.interrupted), (1, 1), "{after:?}");
-        assert_eq!((pruned, at), (1024, "pruning"), "one stride pruned, then the stop inside the pass");
+        assert_eq!((pruned, at), (1025, "pruning"), "one stride visited, then the stop heard inside the pass, and nothing visited after");
         let kept = left();
         assert!(kept >= 4096 - 1024, "{kept} of the 4,096 dead misses kept: none removed past the stride");
         crate::insert_merge::attempt(&rel);
         assert_eq!(left(), 0, "the next attempt removes the rest");
+    }
+
+    /// Codex M1: pruning returns within a stride of the stop however many slots of other indexes
+    /// the backend holds. SEGMENTS filled with at least 50,000 copies of a real slot under keys of no
+    /// index; the stop raised once the first entry is visited: the attempt is interrupted inside
+    /// SEGMENTS's pass, having visited 1,025 entries (RED: the pass, a `retain`, visited every slot
+    /// after the stop), and every slot is kept.
+    #[pg_test]
+    fn pruning_returns_within_stride_of_large_cache() {
+        table("pu", "max_mutable_segment_size = 67108864");
+        for s in 0..2 {
+            insert("pu", s * 10, 10, 64);
+            crate::test_helpers::flush_all("pu_idx");
+        }
+        let rel = crate::testing::open_named("pu_idx");
+        Spi::run("SELECT bitbm25.test_search('pu_idx'::regclass, 'x', 1)").unwrap();
+        let (slots, _) = crate::view::fill_slots(50_000, 0);
+        assert!(slots >= 50_000, "{slots} slots");
+        let before = merges();
+        Spi::run("SET bitbm25.test_stop_after = 'prune:1'").unwrap();
+        crate::insert_merge::attempt(&rel);
+        let (visited, at) = (crate::mutations::ops_done(crate::mutations::Op::Prune), crate::mutations::stopped_at());
+        Spi::run("RESET bitbm25.test_stop_after").unwrap();
+        let after = merges();
+        assert_eq!((after.attempts - before.attempts, after.interrupted - before.interrupted), (1, 1), "{after:?}");
+        assert_eq!((visited, at), (1025, "pruning"), "one stride visited, then the stop heard, and nothing visited after");
+        assert_eq!(crate::view::slot_table().0, slots, "every slot kept");
     }
 
     /// RC-I3, I3: no part of the inserter's merge repairs or wipes the cache. A mismatched stamp,

@@ -1074,7 +1074,8 @@ impl<'a> Examiner<'a> {
 const PRUNE_STRIDE: u64 = 1024;
 
 /// The inserter's pruning stop: `stop` asked once every PRUNE_STRIDE entries visited, and kept
-/// once it says stop (the pass then removes nothing more).
+/// once it says stop (the pass then removes nothing more). Every visit counts, those after the
+/// stop too (Codex M1: what a pass does after the stop is seen).
 struct PruneStop {
     stop: fn() -> bool,
     visited: u64,
@@ -1088,11 +1089,9 @@ impl crate::view::Halt for PruneStop {
             crate::mutations::at("pruning");
             self.stopped = (self.stop)();
         }
-        if !self.stopped {
-            self.visited += 1;
-            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-            crate::mutations::op_done(crate::mutations::Op::Prune);
-        }
+        self.visited += 1;
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::op_done(crate::mutations::Op::Prune);
         self.stopped
     }
 }
