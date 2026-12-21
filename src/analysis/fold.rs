@@ -16,6 +16,14 @@ pub(crate) fn fold_into(text: &str, case: bool, accent: bool, out: &mut String) 
         }
         return;
     }
+    fold_wide(text, case, accent, out);
+}
+
+/// `fold_into` of text that isn't all ASCII. Out of line, so a call on ASCII text saves only the
+/// registers its own path needs: with the normalizer inlined here, every call paid for its
+/// registers (fixes-fr6 phase 2g).
+#[inline(never)]
+fn fold_wide(text: &str, case: bool, accent: bool, out: &mut String) {
     match (case, accent) {
         (false, false) => out.push_str(text),
         (true, false) => out.extend(text.chars().flat_map(char::to_lowercase)),
