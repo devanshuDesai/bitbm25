@@ -327,6 +327,57 @@ fn highlight_heap_within_its_bound() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// fixes-fr6 C1: a word is folded, stop-tested and stemmed whole before the long-token policy cuts
+/// it, and unicode-normalization holds a run of combining marks (8 bytes a mark) until a starter
+/// ends it: `literal maxtoken=4` stores at most 4 bytes, but a value of marks held their whole run.
+/// Within its bound and within 64 KiB, a highlight of such a value peaks within what it admits,
+/// or is refused within the budget: marks alone (U+0344, two marks of class 230 each), a long run
+/// after a starter, and each normalizing filter (accent fold, stopwords, stemmer).
+#[test]
+fn folding_a_word_holds_no_run_of_marks() {
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap();
+    let marks = "\u{344}".repeat(10_000);
+    let after = format!("a{}", "\u{301}".repeat(10_000));
+    let cases: [(&str, &str); 5] = [
+        ("literal maxtoken=4 long=discard", &marks),
+        ("literal maxtoken=4 long=discard", &after),
+        ("literal maxtoken=4 long=truncate accents=fold case=preserve", &after),
+        ("literal maxtoken=4 long=discard accents=preserve stop=english", &after),
+        ("literal maxtoken=4 long=discard accents=preserve stem=english", &after),
+    ];
+    let mut wrong = Vec::new();
+    for (form, text) in cases {
+        let a: Analyzer = form.parse().unwrap();
+        let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "x", &Default::default()).unwrap().0;
+        let hl = Highlighter::new(&[q]).unwrap();
+        let value = TextValue::One(text);
+        let bound = hl.bound(&a, &value, false, &Downstream::default());
+        for budget in [bound, 64 << 10] {
+            let before = LIVE.load(Relaxed);
+            PEAK.store(before, Relaxed);
+            let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &Budget { bytes: budget, then: Downstream::default() });
+            let peak = (PEAK.load(Relaxed) - before) as u64;
+            let what = format!("{form}, {} bytes within {budget} (bound {bound})", text.len());
+            match r {
+                Ok(h) => {
+                    eprintln!("{what}: admitted, peak {peak}, heap {}", h.heap);
+                    if peak > h.heap || h.heap > budget {
+                        wrong.push(format!("{what}: admitted, peak {peak} past its heap {}", h.heap));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{what}: refused, peak {peak}");
+                    if e.kind() != std::io::ErrorKind::QuotaExceeded || peak > budget {
+                        wrong.push(format!("{what}: {:?} after a peak of {peak}", e.kind()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// fixes-fr4 (the round 3 review's Minor 3): a value held to its budget is refused at the token
 /// past its most within the budget, a new term as well as a repeated one. 7,168 distinct terms
 /// fill a term table of 8,192 slots (7/8 of them), held to exactly their count by the least budget
