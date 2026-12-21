@@ -893,6 +893,32 @@ pub(crate) mod tests {
         assert!(rows != "ok" && !rows.starts_with("stats-differ"), "a row the other lacks: {rows}");
     }
 
+    /// Codex M5: a statistics difference on one query does not hide a score difference on a later
+    /// one. Twin tables whose last row differs in one word ('alpha', 'bravo': same row count and
+    /// summed lengths) give the same rows, and the same scores on 'w7', but the statistics of 'w1 OR
+    /// alpha' differ. With k1 and b changed on one side, 'w7''s scores differ too, and that is the
+    /// answer (RED: the first query's stats-differ was returned before 'w7' was scored).
+    #[pg_test]
+    fn twin_rows_scores_past_stats_difference() {
+        Spi::run(
+            "CREATE TABLE s1 (id int, body text); INSERT INTO s1 SELECT g, 'w' || g % 10 || repeat(' w' || g % 3, g % 5) FROM generate_series(1, 100) g;
+             INSERT INTO s1 VALUES (101, 'w1 alpha');
+             CREATE TABLE s2 (id int, body text); INSERT INTO s2 SELECT g, 'w' || g % 10 || repeat(' w' || g % 3, g % 5) FROM generate_series(1, 100) g;
+             INSERT INTO s2 VALUES (101, 'w1 bravo');
+             CREATE INDEX s1_a ON s1 USING bitbm25 (body) WITH (k1 = 1.2); CREATE INDEX s2_a ON s2 USING bitbm25 (body) WITH (k1 = 1.2);
+             CREATE INDEX s2_k ON s2 USING bitbm25 (body) WITH (k1 = 100, b = 0.1)",
+        )
+        .unwrap();
+        let twin = |a: &str, b: &str, scores: bool| Spi::get_one::<String>(&format!("SELECT bitbm25.test_twin_rows('{a}'::regclass, '{b}'::regclass, ARRAY['w1 OR alpha', 'w7']::text[], {scores})")).unwrap().unwrap();
+        // positive controls: the rows agree, and only the first query's statistics differ
+        assert_eq!(twin("s1_a", "s2_a", false), "ok", "the same rows for both queries");
+        let alike = twin("s1_a", "s2_a", true);
+        assert!(alike.starts_with("stats-differ: w1 OR alpha: "), "{alike}");
+        // negative control: the second query's scores differ, and they are reported
+        let scored = twin("s1_a", "s2_k", true);
+        assert!(!scored.starts_with("stats-differ") && scored.starts_with("w7: ") && scored.contains("differs"), "{scored}");
+    }
+
     #[pg_test]
     fn option_defaults_without_reloptions() {
         Spi::run("CREATE TABLE d (body text); CREATE INDEX d_idx ON d USING bitbm25 (body)").unwrap();
