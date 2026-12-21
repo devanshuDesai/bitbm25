@@ -743,11 +743,12 @@ fn packaged_cases() -> Vec<(String, String)> {
     cases
 }
 
-/// fixes-fr6 M2: a highlight under `convert=` converts its value once, as 98eb1cb's did: sizing
-/// it for its bound, a remembered bound's lookup, a held value's placed bound and its placement
-/// each converted it whole before. Proven and held to half its bound, through a highlighter and
-/// a field highlighter (twice: the second a remembered bound), each call converts once, admitted
-/// or refused.
+/// fixes-fr6 M2: a highlight under `convert=` converts its value at most once, as 98eb1cb's did:
+/// sizing it for its bound, a remembered bound's lookup, a held value's placed bound and its
+/// placement each converted it whole before. Through a highlighter and a field highlighter
+/// (twice: the second a remembered bound), proven, held to just under its bound, and refused
+/// under 1 KiB, each call converts once at most: a proven call once, and a call whose budget
+/// can't hold OpenCC's work on a chunk not at all (refused before it converts).
 #[cfg(feature = "chinese-convert")]
 #[test]
 fn a_highlight_converts_once() {
@@ -761,21 +762,22 @@ fn a_highlight_converts_once() {
     let value = TextValue::One(&text);
     let bound = hl.bound(&a, &value, true, &Downstream::default());
     let mut wrong = Vec::new();
-    for (what, bytes) in [("proven", u64::MAX), ("held", bound / 2)] {
+    // (budget, the conversions it allows, whether it must be served)
+    for (what, bytes, most, served) in [("proven", u64::MAX, 1, Some(true)), ("held", bound - 1, 1, None), ("refused", 1024, 0, Some(false))] {
         let budget = Budget { bytes, then: Downstream::default() };
+        let mut check = |who: String, h: std::io::Result<bitbm25::Highlights>, n: u64| {
+            let ok = h.as_ref().map(|h| h.marks.len()).map_err(|e| e.kind());
+            if n > most || (what == "proven" && n != 1) || served.is_some_and(|s| s != ok.is_ok()) {
+                wrong.push(format!("{what}, {who}: {n} conversions, {ok:?}"));
+            }
+        };
         oracle::take_conversions();
         let h = hl.highlights_within(&a, PositionGaps::Collapse, value, true, &budget);
-        let n = oracle::take_conversions();
-        if n != 1 {
-            wrong.push(format!("{what}, a highlighter: {n} conversions ({:?})", h.map(|h| h.marks.len())));
-        }
+        check("a highlighter".to_string(), h, oracle::take_conversions());
         for round in 0..2 {
             oracle::take_conversions();
             let h = fh.highlights_within(value, true, &budget);
-            let n = oracle::take_conversions();
-            if n != 1 {
-                wrong.push(format!("{what}, a field highlighter, call {round}: {n} conversions ({:?})", h.map(|h| h.marks.len())));
-            }
+            check(format!("a field highlighter, call {round}"), h, oracle::take_conversions());
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
