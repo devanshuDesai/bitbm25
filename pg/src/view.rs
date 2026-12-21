@@ -738,6 +738,29 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
     open(rel, true, Build::WaitForBuilder)
 }
 
+/// The index as `open_view` opens it, its pending rows built into nothing (fixes-fr6 I2):
+/// the view without them; the parts of them this backend's cache holds that R20's planner keeps
+/// for the view's list, under R16's rule (whatever `bitbm25.enable_pending_reuse` says: nothing is
+/// built), whose segments a search reads; and the ranges of the list those leave, which a reader
+/// streams (`pending::count_terms`). The cache is read, never changed.
+pub(crate) fn open_held(rel: &PgRelation) -> (View, Vec<PendingPart>, Vec<(PendingPos, PendingPos)>) {
+    let view = open(rel, false, Build::WaitForBuilder);
+    let (head, tail) = view.pending_at;
+    let now = (view.incarnation, view.generation, validity_blocks(view.capture.blocks));
+    let (validity, cached) = PENDING.with(|c| match c.borrow().get(&slot_key(rel, view.incarnation, 0)) {
+        Some(e) => (cache_validity(e.at, now), e.parts.clone()),
+        None => (Validity::Expired, Vec::new()),
+    });
+    // `pending_parts`' fast path: parts that cover exactly [head, tail) are all kept
+    if validity != Validity::Expired && cached.first().is_some_and(|f| f.from == head) && cached.last().is_some_and(|l| l.to == tail) {
+        return (view, cached, Vec::new());
+    }
+    let spans: Vec<_> = cached.iter().map(|p| (p.from, p.to)).collect();
+    let plan = plan_ranges(&spans, head, tail, validity);
+    let held = plan.keep.iter().map(|&i| cached[i].clone()).collect();
+    (view, held, plan.read)
+}
+
 
 /// Whether `v` still reads as the index does: the metapage's incarnation, generation and pending
 /// list are as they were when `v` was opened (a rescan keeps its view while they are).

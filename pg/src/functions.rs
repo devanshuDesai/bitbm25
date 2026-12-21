@@ -1002,19 +1002,30 @@ fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::o
     missing.dedup();
     if !missing.is_empty() && b.field != u16::MAX {
         let rel = crate::am::open_bitbm25_index(b.index);
-        let view = crate::view::open_view(&rel);
+        // fixes-fr6 I2: the segments and the pending parts this backend holds are searched,
+        // the rest of the pending list counted a record at a time: a backend holding none of it
+        // built the whole list, outside the call's budget
+        let (view, held, unheld) = crate::view::open_held(&rel);
         let schema = crate::descriptor::engine_schema_of(&view.desc);
         let mut terms = Vec::new();
         reserve(&mut terms, missing.len(), total);
         terms.extend(missing.iter().map(|t| bitbm25::Query::Term(copy(t, total))));
         let leaf = bitbm25::Pred::Leaf { field: b.field, query: bitbm25::Query::Or(terms), weight: bitbm25::Weighting::Bm25 };
-        let st = bitbm25::Search::in_schema(schema, view.all_parts(), leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let mut parts = view.all_parts();
+        reserve(&mut parts, held.len(), total);
+        parts.extend(held.into_iter().map(|p| bitbm25::Part::new(p.segment, None)));
+        let st = bitbm25::Search::in_schema(schema, parts, leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         let fs = st.fields.get(&b.field);
+        let mut df = Vec::new();
+        reserve(&mut df, missing.len(), total);
+        df.extend(missing.iter().map(|t| fs.and_then(|f| f.df.get(t)).copied().unwrap_or(0)));
+        for range in unheld {
+            crate::pending::count_terms(&rel, range, &view.desc, view.capture, b.field, &missing, &mut df);
+        }
         if site.df.try_reserve(missing.len()).is_err() {
             out_of_memory(total, &"its terms' df")
         }
-        for t in missing {
-            let df = fs.and_then(|f| f.df.get(&t)).copied().unwrap_or(0);
+        for (t, df) in missing.into_iter().zip(df) {
             site.df.insert(t, df);
         }
     }
