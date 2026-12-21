@@ -779,15 +779,16 @@ mod tests {
     /// Task 10 fix 4 (B): index_info's metapage counts its claims by owner as VACUUM's reclaim
     /// tells them apart: the pending list's, released by a cancelled writer, a writer still running
     /// (this transaction), and ended writers' (a dead writer's, and a dead VACUUM's), which the
-    /// reclaim frees. Each kind made, then a reclaim: exactly the ended ones go with the pending and
-    /// released records any swap publishes, and the running writer's stays.
+    /// reclaim frees. Each kind made (the pending list's by a long text, whose pages it holds until
+    /// a flush), then a reclaim: exactly the ended ones go with the pending and released records
+    /// any swap publishes, and the running writer's stays.
     #[pg_test]
     fn index_info_counts_claims_by_owner() {
         use crate::page::alloc::{extend, Claim, Runs, VACUUM_OWNER};
         Spi::run(
             "CREATE TABLE io (id int, body text);
-             CREATE INDEX io_idx ON io USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864);
-             INSERT INTO io SELECT g, bitbm25.test_entropy_text(g, 2000) FROM generate_series(1, 20) g",
+             CREATE INDEX io_idx ON io USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, pending_analyzed = false);
+             INSERT INTO io VALUES (1, repeat('long ', 4000))",
         )
         .unwrap();
         let kinds = || {
@@ -798,7 +799,7 @@ mod tests {
             k
         };
         let pending = kinds()[0];
-        assert!(pending >= 1, "a weak setup: the pending list's appends hold no claim ({pending})");
+        assert!(pending >= 1, "a weak setup: the long text's pages are not the pending list's claim ({pending})");
         Spi::run("SELECT * FROM bitbm25.test_write_claimed('io_idx'::regclass, 9000)").unwrap();
         Spi::run("SELECT bitbm25.test_claim_private('io_idx'::regclass, 2)").unwrap();
         let rel = crate::testing::open_named("io_idx");
