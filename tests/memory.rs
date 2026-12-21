@@ -812,13 +812,12 @@ fn a_highlight_converts_once() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// fixes-fr6 M2: a highlight sizes its value once a call, converting nothing (its bound charges
-/// the mode's proven growth, `Analyzer::tokenized_bound`), and carries the sizes through
-/// placement: a held value's placed bound converts nothing either, and a call whose budget can't
-/// hold OpenCC's work on a chunk is refused before it converts. So the placement's is the one
-/// conversion a call makes: at most one, through a highlighter and a field highlighter (the
-/// second call a remembered bound), proven and held to just under its bound; none refused under
-/// 1 KiB.
+/// fixes-fr6 M2: sizing a value converts nothing (its bound charges the mode's proven growth,
+/// `Analyzer::tokenized_bound`), so a held value's placed bound, which sizes it again, converts
+/// nothing either, and a call whose budget can't hold OpenCC's work on a chunk is refused before
+/// it converts. So the placement's is the one conversion a call makes: at most one, through a
+/// highlighter and a field highlighter (the second call a remembered bound), proven and held to
+/// just under its bound; none refused under 1 KiB.
 #[cfg(feature = "chinese-convert")]
 #[test]
 fn a_highlight_sizes_its_value_once() {
