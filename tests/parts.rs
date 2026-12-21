@@ -11,7 +11,7 @@ use bitbm25::{Analyzer, Budget, Highlighter, PositionGaps, Query, TextValue};
 
 struct Counting;
 static ALLOCS: AtomicUsize = AtomicUsize::new(0); // allocation calls (a realloc is one)
-static SERIAL: Mutex<()> = Mutex::new(());
+static SERIAL: Mutex<()> = Mutex::new(()); // taken poisoned too: a failed test leaves the other its own verdict
 
 // SAFETY: forwards to System, counting calls.
 unsafe impl GlobalAlloc for Counting {
@@ -42,7 +42,7 @@ fn copies(term: &str, n: usize) -> Query {
 /// two make the same.
 #[test]
 fn a_row_numbers_its_parts_without_copying_them() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a: Analyzer = "whitespace".parse().unwrap();
     let allocs = |q: Query| {
         let hl = Highlighter::new(&[q]).unwrap();
@@ -64,7 +64,7 @@ fn a_row_numbers_its_parts_without_copying_them() {
 /// one about 4. A timing test: phase 2 runs it on a quiet machine.
 #[test]
 fn many_distinct_parts_number_in_linear_time() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a: Analyzer = "whitespace".parse().unwrap();
     let time = |p: usize| {
         let q = Query::Or((0..p).flat_map(|i| [Query::Term(format!("w{i}")), Query::Phrase(vec![format!("w{i}"), format!("x{i}")])]).collect());
