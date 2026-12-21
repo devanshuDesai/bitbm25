@@ -1,0 +1,41 @@
+46c46
+< HERE=$(cd "$(dirname "$0")" && pwd)
+---
+> HERE=/Volumes/ExternalData/exp/bitbm25-fixes/bench/pg_ab
+98a99
+> 	[ -z "${AB_KEEP:-}" ] || { mkdir -p "$AB_KEEP" && cp -R "$pkg" "$AB_KEEP/$LABEL-$name"; }
+130a132
+> 	for data in $STARTED; do "$BIN/pg_ctl" -D "$data" -l "$data/log" -m fast -w restart >/dev/null; done; for p in $AB_PORT $((AB_PORT + 1)); do sed "s/$/;/" "$AB_CASES" | "$BIN/psql" -X -q -v ON_ERROR_STOP=1 -h localhost -p $p -d postgres >/dev/null; done
+149a152
+> [ -z "${AB_DIGESTS:-}" ] || sh "$AB_DIGESTS" "$BIN" "$AB_PORT:$A" "$((AB_PORT + 1)):$B" >>"$OUT" || true
+run aa-1: waiting for the build lock 07:44:27
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-floorp-aa-1-20261221-084223-CTb1xX.log
+run aa-1 rc=0 08:46:52
+run ab-1: waiting for the build lock 08:46:52
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-floorp-ab-1-20261221-084801-QnQPVr.log
+run ab-1 rc=0 08:52:54
+run aa-2: waiting for the build lock 08:52:54
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-floorp-aa-2-20261221-085300-skx7D2.log
+run aa-2 rc=0 08:57:35
+run ab-2: waiting for the build lock 08:57:36
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-floorp-ab-2-20261221-085741-idGdAV.log
+run ab-2 rc=0 09:02:31
+run aa-3: waiting for the build lock 09:02:31
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-floorp-aa-3-20261221-091101-m7LudS.log
+run aa-3 rc=0 09:15:33
+run ab-3: waiting for the build lock 09:15:33
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-floorp-ab-3-20261221-092408-B252sR.log
+run ab-3 rc=0 09:28:38
+run aa-4: waiting for the build lock 09:28:38
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-floorp-aa-4-20261221-092956-ln8ixn.log
+run aa-4 rc=0 09:35:15
+run ab-4: waiting for the build lock 09:35:15
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-floorp-ab-4-20261221-093515-2OWq8s.log
+run ab-4 rc=0 09:39:58
+run aa-5: waiting for the build lock 09:39:58
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-floorp-aa-5-20261221-093958-XfssPT.log
+run aa-5 rc=0 09:44:27
+run ab-5: waiting for the build lock 09:44:27
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-floorp-ab-5-20261221-094427-WTrlg6.log
+run ab-5 rc=0 09:49:00
+floor-restart done Mon Dec 21 09:49:00 PST 2026

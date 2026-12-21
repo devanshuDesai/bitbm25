@@ -1,0 +1,37 @@
+stage ana:98eb1cb: waiting for the build lock 02:22:25
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-analysis-98eb1cb-clean-20261221-022501-VmpkhL.log
+analysis 98eb1cb clean rc=0
+stage ana:98eb1cb rc=0 02:27:24
+stage rel:98eb1cb: waiting for the build lock 02:27:24
+48c48
+< HERE=$(cd "$(dirname "$0")" && pwd)
+---
+> HERE=/Volumes/ExternalData/exp/bitbm25-fixes/bench/analysis_ab
+124c124
+< bitbm25 = { path = "../$name", default-features = false }
+---
+> bitbm25 = { path = "../$name", default-features = false, features = ["icu", "jieba", "chinese-convert", "lindera-ja", "lindera-ko"] }
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-rel-98eb1cb-clean-20261221-023556-8Hydzp.log
+rel fr6-rel-98eb1cb-clean rc=0
+stage rel:98eb1cb rc=0 02:39:42
+stage pg:98eb1cb: waiting for the build lock 02:39:42
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-highlight-98eb1cb-clean-20261221-024059-n7Oi5z.log
+highlight 98eb1cb clean rc=0
+stage pg:98eb1cb rc=0 02:47:43
+stage mixed:98eb1cb: waiting for the build lock 02:47:43
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-mixed-98eb1cb-clean-20261221-025005-g7dysj.log
+mixed 98eb1cb clean rc=0
+stage mixed:98eb1cb rc=0 02:54:27
+stage stop:98eb1cb: waiting for the build lock 02:54:27
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-stop-98eb1cb-clean-20261221-025647-rBuPNk.log
+stop 98eb1cb clean rc=0
+stage stop:98eb1cb rc=0 02:58:20
+stage held:98eb1cb: waiting for the build lock 02:58:20
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-held-98eb1cb-clean-20261221-030016-Mir3Q5.log
+held 98eb1cb clean rc=0
+stage held:98eb1cb rc=0 03:04:38
+stage layout:98eb1cb: waiting for the build lock 03:04:38
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-layout-98eb1cb-clean-20261221-031559-Shyp7q.log
+layout 98eb1cb-clean 98eb1cb..9095dd3 rc=0
+stage layout:98eb1cb rc=0 03:20:30
+clean done Mon Dec 21 03:20:30 PST 2026

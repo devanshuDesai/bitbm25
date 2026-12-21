@@ -1,0 +1,138 @@
+# M5 analysis: limit +0.100%, confidence 0.95 two-sided, unit = the build pair, 108 measurements
+
+results: equal in every cell, on both sides, in every measurement
+
+### mixed2 full [DECIDES]
+
+measurements per build pair (base, head): 1: 6/6, 2: 6/6, 3: 6/6
+
+| pair | base build mean (M) | head build mean (M) | head vs base (mean) | head vs base (median, secondary) |
+|---|---|---|---|---|
+| 1 | 284.762 | 285.513 | +0.264% | +0.262% |
+| 2 | 285.110 | 285.415 | +0.107% | +0.055% |
+| 3 | 285.310 | 285.373 | +0.022% | +0.069% |
+
+unit: the build pair (K = 3). D = mean of the pair differences = +0.131%, sd 0.123 pp, SE 0.071 pp, t(2, 0.95 two-sided) = 4.303, interval [-0.174%, +0.435%]
+decision: upper limit +0.435% > +0.100% -> FAIL
+  inconclusive or a cost: the interval holds values at or below the limit (lower end -0.174%)
+  builds per side that would end the interval at or below the limit if D and sd held: none (D is at or above the limit, or the spread is zero)
+unpaired sensitivity (Welch, builds as the samples): +0.131% [-0.093%, +0.354%], df 2.3
+
+tails, per build (nothing is dropped; the largest values and where they ran):
+
+| build | n | min (M) | median (M) | mean (M) | max (M) | max/median - 1 | values over median + 2% | largest 3 (epoch.block) |
+|---|---|---|---|---|---|---|---|---|
+| base-1 | 6 | 284.210 | 284.764 | 284.762 | 285.313 | +0.193% | 0 | 285.313 (1.3), 285.311 (1.1), 285.309 (1.2) |
+| head-1 | 6 | 284.968 | 285.509 | 285.513 | 286.087 | +0.203% | 0 | 286.087 (1.1), 286.034 (1.2), 286.023 (1.3) |
+| base-2 | 6 | 284.889 | 285.178 | 285.110 | 285.231 | +0.018% | 0 | 285.231 (1.1), 285.216 (1.3), 285.213 (1.2) |
+| head-2 | 6 | 284.948 | 285.335 | 285.415 | 285.955 | +0.217% | 0 | 285.955 (2.2), 285.930 (2.1), 285.671 (2.3) |
+| base-3 | 6 | 284.704 | 285.228 | 285.310 | 286.217 | +0.347% | 0 | 286.217 (1.2), 285.774 (1.3), 285.714 (1.1) |
+| head-3 | 6 | 284.621 | 285.423 | 285.373 | 286.011 | +0.206% | 0 | 286.011 (2.3), 285.999 (2.2), 285.998 (2.1) |
+
+server-start offsets: each epoch's mean against its build's mean (the epoch's two servers are fresh starts)
+
+| build | epoch 1 | epoch 2 |
+|---|---|---|
+| base-1 | +0.193% | -0.193% |
+| head-1 | +0.188% | -0.188% |
+| base-2 | +0.039% | -0.039% |
+| head-2 | -0.153% | +0.153% |
+| base-3 | +0.207% | -0.207% |
+| head-3 | -0.221% | +0.221% |
+
+order effect (the run second against the run first in a block, sides mixed by the randomization): -0.032% +- 0.077 pp over 18 blocks
+
+### mixed2 exec_only [diagnostic]
+
+measurements per build pair (base, head): 1: 6/6, 2: 6/6, 3: 6/6
+
+| pair | base build mean (M) | head build mean (M) | head vs base (mean) | head vs base (median, secondary) |
+|---|---|---|---|---|
+| 1 | 287.591 | 288.325 | +0.255% | +0.245% |
+| 2 | 287.951 | 288.230 | +0.097% | +0.046% |
+| 3 | 288.067 | 288.362 | +0.102% | +0.117% |
+
+unit: the build pair (K = 3). D = mean of the pair differences = +0.151%, sd 0.090 pp, SE 0.052 pp, t(2, 0.95 two-sided) = 4.303, interval [-0.072%, +0.375%]
+unpaired sensitivity (Welch, builds as the samples): +0.151% [-0.045%, +0.348%], df 2.3
+
+tails, per build (nothing is dropped; the largest values and where they ran):
+
+| build | n | min (M) | median (M) | mean (M) | max (M) | max/median - 1 | values over median + 2% | largest 3 (epoch.block) |
+|---|---|---|---|---|---|---|---|---|
+| base-1 | 6 | 287.035 | 287.593 | 287.591 | 288.164 | +0.199% | 0 | 288.164 (1.1), 288.119 (1.2), 288.117 (1.3) |
+| head-1 | 6 | 287.768 | 288.299 | 288.325 | 288.976 | +0.235% | 0 | 288.976 (1.1), 288.831 (1.3), 288.817 (1.2) |
+| base-2 | 6 | 287.704 | 288.000 | 287.951 | 288.092 | +0.032% | 0 | 288.092 (1.3), 288.023 (1.1), 288.014 (1.2) |
+| head-2 | 6 | 287.743 | 288.134 | 288.230 | 288.817 | +0.237% | 0 | 288.817 (2.2), 288.778 (2.1), 288.490 (2.3) |
+| base-3 | 6 | 287.501 | 288.018 | 288.067 | 288.692 | +0.234% | 0 | 288.692 (1.1), 288.671 (1.3), 288.517 (1.2) |
+| head-3 | 6 | 287.410 | 288.356 | 288.362 | 289.341 | +0.342% | 0 | 289.341 (2.2), 288.850 (2.3), 288.828 (2.1) |
+
+server-start offsets: each epoch's mean against its build's mean (the epoch's two servers are fresh starts)
+
+| build | epoch 1 | epoch 2 |
+|---|---|---|
+| base-1 | +0.189% | -0.189% |
+| head-1 | +0.191% | -0.191% |
+| base-2 | +0.032% | -0.032% |
+| head-2 | -0.161% | +0.161% |
+| base-3 | +0.194% | -0.194% |
+| head-3 | -0.224% | +0.224% |
+
+order effect (the run second against the run first in a block, sides mixed by the randomization): +0.054% +- 0.076 pp over 18 blocks
+
+### mixed2 plan_only [diagnostic]
+
+measurements per build pair (base, head): 1: 6/6, 2: 6/6, 3: 6/6
+
+| pair | base build mean (M) | head build mean (M) | head vs base (mean) | head vs base (median, secondary) |
+|---|---|---|---|---|
+| 1 | 3.089 | 3.053 | -1.144% | -0.441% |
+| 2 | 3.176 | 3.165 | -0.329% | -2.088% |
+| 3 | 3.089 | 3.115 | +0.850% | +2.301% |
+
+unit: the build pair (K = 3). D = mean of the pair differences = -0.208%, sd 1.003 pp, SE 0.579 pp, t(2, 0.95 two-sided) = 4.303, interval [-2.698%, +2.283%]
+unpaired sensitivity (Welch, builds as the samples): -0.209% [-4.106%, +3.689%], df 4.0
+
+tails, per build (nothing is dropped; the largest values and where they ran):
+
+| build | n | min (M) | median (M) | mean (M) | max (M) | max/median - 1 | values over median + 2% | largest 3 (epoch.block) |
+|---|---|---|---|---|---|---|---|---|
+| base-1 | 6 | 3.046 | 3.048 | 3.089 | 3.270 | +7.264% | 1 | 3.270 (1.3), 3.073 (2.2), 3.049 (1.2) |
+| head-1 | 6 | 3.025 | 3.035 | 3.053 | 3.148 | +3.717% | 1 | 3.148 (2.1), 3.052 (2.2), 3.035 (2.3) |
+| base-2 | 6 | 3.022 | 3.193 | 3.176 | 3.379 | +5.833% | 1 | 3.379 (2.2), 3.247 (2.3), 3.198 (2.1) |
+| head-2 | 6 | 3.054 | 3.126 | 3.165 | 3.364 | +7.606% | 2 | 3.364 (2.1), 3.222 (2.3), 3.126 (1.3) |
+| base-3 | 6 | 3.018 | 3.039 | 3.089 | 3.265 | +7.413% | 2 | 3.265 (2.1), 3.154 (1.2), 3.048 (1.1) |
+| head-3 | 6 | 3.050 | 3.109 | 3.115 | 3.254 | +4.654% | 1 | 3.254 (2.1), 3.118 (1.1), 3.118 (1.3) |
+
+server-start offsets: each epoch's mean against its build's mean (the epoch's two servers are fresh starts)
+
+| build | epoch 1 | epoch 2 |
+|---|---|---|
+| base-1 | +1.088% | -1.088% |
+| head-1 | -0.825% | +0.825% |
+| base-2 | -3.112% | +3.112% |
+| head-2 | -2.006% | +2.006% |
+| base-3 | -0.373% | +0.373% |
+| head-3 | -0.101% | +0.101% |
+
+order effect (the run second against the run first in a block, sides mixed by the randomization): +0.658% +- 0.816 pp over 18 blocks
+
+## In-planner stages (bitbm25.debug_timing; set_rel_pathlist only, not the planner support)
+
+Plans 2 to 4 of each stage backend (cache hits), by build pair; head minus base in instructions. Diagnostic, no decision.
+
+### mixed2 plan_only
+
+| stage | base mean | head mean | head - base | interval over builds | % of the cell's base total |
+|---|---|---|---|---|---|
+| (total of the stages) | 130,085 | 129,957 | -128 | [-6,633, +6,377] | -0.004% |
+| bind | 12,858 | 13,068 | +210 | [+13, +406] | +0.007% |
+| build | 12,426 | 12,492 | +66 | [-2,865, +2,996] | +0.002% |
+| check | 10,211 | 10,215 | +4 | [-46, +55] | +0.000% |
+| choose | 28,970 | 29,759 | +789 | [-2,469, +4,047] | +0.025% |
+| desc | 9,537 | 9,549 | +12 | [-16, +39] | +0.000% |
+| estimate | 21,725 | 21,372 | -352 | [-2,624, +1,920] | -0.011% |
+| multi | 6,181 | 6,161 | -21 | [-39, -3] | -0.001% |
+| paths | 28,177 | 27,342 | -835 | [-1,732, +62] | -0.027% |
+
+M5 VERDICT: NOT CLEARED (mixed2 full: fail)
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/m5-fr6-m5bis-r6-20261221-052628.log

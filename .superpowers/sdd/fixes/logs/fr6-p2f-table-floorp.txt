@@ -1,0 +1,24 @@
+runs: aa-1, ab-1, aa-2, ab-2, aa-3, ab-3, aa-4, ab-4, aa-5, ab-5
+
+| Case | A/A deltas | A/B deltas | mean A/A | mean A/B | D | SE | D/SE | verdict |
+|---|---|---|---|---|---|---|---|---|
+| 17 (EXPLAIN) | +0.473%, +0.006%, +0.226%, -0.132%, +0.957% | -0.567%, +0.188%, +0.422%, +0.451%, -0.265% | +0.306% | +0.046% | -0.260% | 0.277% | -0.94 | within the bar |
+| 28 (snippet, short titles) | -0.108%, -0.061%, -0.001%, +0.030%, -0.053% | +0.008%, -0.083%, +0.097%, -0.047%, -0.202% | -0.039% | -0.045% | -0.007% | 0.055% | -0.12 | within the bar |
+
+Each side's median per run (M instructions; base is 98eb1cb in every run, head is 98eb1cb in A/A and the A/B head in A/B):
+
+| Case | aa-1 | ab-1 | aa-2 | ab-2 | aa-3 | ab-3 | aa-4 | ab-4 | aa-5 | ab-5 | spread of 98eb1cb (max/min - 1) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 17 (EXPLAIN) | 8.33 / 8.37 | 8.40 / 8.36 | 8.33 / 8.33 | 8.32 / 8.34 | 8.33 / 8.35 | 8.38 / 8.42 | 8.35 / 8.34 | 8.37 / 8.41 | 8.34 / 8.42 | 8.36 / 8.34 | 1.202% over 15 builds |
+| 28 (snippet, short titles) | 463.22 / 462.72 | 462.53 / 462.56 | 462.96 / 462.67 | 462.95 / 462.57 | 462.87 / 462.86 | 462.69 / 463.14 | 462.65 / 462.79 | 462.60 / 462.38 | 462.87 / 462.63 | 463.00 / 462.06 | 0.149% over 15 builds |
+
+aa-1: ab-fr6-floorp-aa-1-20261221-084223-CTb1xX.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=9f88001be127 ht=434e343e3416 ht_idx=b0c9d1bdfd05 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=20414e731f49 ht=434e343e3416 ht_idx=8874ed284158 stats=9b1d8f44c423
+ab-1: ab-fr6-floorp-ab-1-20261221-084801-QnQPVr.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=d9a62c33ca29 ht=434e343e3416 ht_idx=67f9d641b6c1 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=7bd74988cb7a ht=434e343e3416 ht_idx=a1d6362e652b stats=9b1d8f44c423
+aa-2: ab-fr6-floorp-aa-2-20261221-085300-skx7D2.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=9913bef6a756 ht=434e343e3416 ht_idx=284d1eff6e02 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=1495e74ee9d2 ht=434e343e3416 ht_idx=3127a1c5bbc9 stats=9b1d8f44c423
+ab-2: ab-fr6-floorp-ab-2-20261221-085741-idGdAV.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=f9bdb30f2d2a ht=434e343e3416 ht_idx=988ef4a99140 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=385183723861 ht=434e343e3416 ht_idx=301cc747812e stats=9b1d8f44c423
+aa-3: ab-fr6-floorp-aa-3-20261221-091101-m7LudS.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=92c821ce7dcd ht=434e343e3416 ht_idx=01201464b915 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=dff45ff95596 ht=434e343e3416 ht_idx=79b10fd1f82b stats=9b1d8f44c423
+ab-3: ab-fr6-floorp-ab-3-20261221-092408-B252sR.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=e8450bcccd9d ht=434e343e3416 ht_idx=e012074b0ea3 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=46ba86bcfa4c ht=434e343e3416 ht_idx=4e172d576cfe stats=9b1d8f44c423
+aa-4: ab-fr6-floorp-aa-4-20261221-092956-ln8ixn.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=dfbb7b2e3380 ht=434e343e3416 ht_idx=e11f20558fdb stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=40ba555dcbd2 ht=434e343e3416 ht_idx=5dc18d19e72f stats=9b1d8f44c423
+ab-4: ab-fr6-floorp-ab-4-20261221-093515-2OWq8s.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=81cdf6dea0c7 ht=434e343e3416 ht_idx=a700628b1472 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=550d3af95721 ht=434e343e3416 ht_idx=6fb28fe5e629 stats=9b1d8f44c423
+aa-5: ab-fr6-floorp-aa-5-20261221-093958-XfssPT.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=9f46194d875b ht=434e343e3416 ht_idx=e0ed17f5e352 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=6b8da85e6394 ht=434e343e3416 ht_idx=841cc0430ac8 stats=9b1d8f44c423
+ab-5: ab-fr6-floorp-ab-5-20261221-094427-WTrlg6.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=9dfc75fad27d ht=434e343e3416 ht_idx=57ab5d9c5898 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=708847d7cc8d ht=434e343e3416 ht_idx=03a0ccaf3b84 stats=9b1d8f44c423

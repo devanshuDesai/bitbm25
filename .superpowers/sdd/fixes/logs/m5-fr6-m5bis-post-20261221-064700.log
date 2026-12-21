@@ -1,0 +1,395 @@
+# M5 paired measurement fr6-m5bis-post: base f28607052faf733ed00c4847fa3c1052a595f40f, head 9095dd3d1b9dd257ed962225355ad688200a8dcd (from /Volumes/ExternalData/exp/bitbm25-fixes), started Mon Dec 21 06:47:00 PST 2026
+# decision limit_pct=0.10 conf=0.95 unit=build statistic=mean-over-pairs-of-build-mean-ratio; pass iff the upper end of the two-sided interval of that mean is at or below limit_pct; fixed here, before any measurement
+# params K=3 epochs=2 blocks=3 seed=60612 port=29766/29767 workloads="mixed2" limit_pct=0.10 conf=0.95
+# files m5-paired.sh 1d01fe5292acb1fe, m5-ci.py 92a2b52cca6b0aab, m5-cells.txt cf5a0e44bee62871, instructions.py b3890365ab17b86e
+# measurements per build and cell: 6; no measurement is discarded; a refusal ends the run
+# ports 29766 and 29767; bench.lock is not taken
+# cell mixed2 full timed,decide
+# cell-sql mixed2 full: SELECT id, bitbm25.snippet(meta->>'title', max_num_chars => 30) FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id
+# cell mixed2 plan_only timed,stage
+# cell-sql mixed2 plan_only: EXPLAIN (COSTS OFF) SELECT id, bitbm25.snippet(meta->>'title', max_num_chars => 30) FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id
+# cell mixed2 exec_only timed
+# cell-sql mixed2 exec_only: EXECUTE m2
+# cell-pre mixed2 exec_only: PREPARE m2 AS SELECT id, bitbm25.snippet(meta->>'title', max_num_chars => 30) FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id;
+# sched # plan seed=60612 k=3 epochs=2 blocks=3 workloads=mixed2
+# sched B 1 head
+# sched B 2 head
+# sched B 3 base
+# sched E mixed2 1 1 head
+# sched M mixed2 1 1 1 exec_only base
+# sched M mixed2 1 1 1 plan_only head
+# sched M mixed2 1 1 1 full head
+# sched M mixed2 1 1 2 full base
+# sched M mixed2 1 1 2 exec_only base
+# sched M mixed2 1 1 2 plan_only head
+# sched M mixed2 1 1 3 exec_only base
+# sched M mixed2 1 1 3 plan_only base
+# sched M mixed2 1 1 3 full head
+# sched S mixed2 1 1 head plan_only
+# sched E mixed2 1 2 base
+# sched M mixed2 1 2 1 full base
+# sched M mixed2 1 2 1 plan_only head
+# sched M mixed2 1 2 1 exec_only head
+# sched M mixed2 1 2 2 exec_only head
+# sched M mixed2 1 2 2 plan_only base
+# sched M mixed2 1 2 2 full head
+# sched M mixed2 1 2 3 exec_only head
+# sched M mixed2 1 2 3 plan_only base
+# sched M mixed2 1 2 3 full base
+# sched S mixed2 1 2 head plan_only
+# sched E mixed2 2 1 base
+# sched M mixed2 2 1 1 exec_only head
+# sched M mixed2 2 1 1 full head
+# sched M mixed2 2 1 1 plan_only base
+# sched M mixed2 2 1 2 plan_only base
+# sched M mixed2 2 1 2 exec_only head
+# sched M mixed2 2 1 2 full head
+# sched M mixed2 2 1 3 plan_only head
+# sched M mixed2 2 1 3 full base
+# sched M mixed2 2 1 3 exec_only base
+# sched S mixed2 2 1 head plan_only
+# sched E mixed2 2 2 head
+# sched M mixed2 2 2 1 full base
+# sched M mixed2 2 2 1 exec_only head
+# sched M mixed2 2 2 1 plan_only base
+# sched M mixed2 2 2 2 full base
+# sched M mixed2 2 2 2 plan_only head
+# sched M mixed2 2 2 2 exec_only base
+# sched M mixed2 2 2 3 plan_only head
+# sched M mixed2 2 2 3 full head
+# sched M mixed2 2 2 3 exec_only base
+# sched S mixed2 2 2 base plan_only
+# sched E mixed2 3 1 head
+# sched M mixed2 3 1 1 plan_only base
+# sched M mixed2 3 1 1 exec_only base
+# sched M mixed2 3 1 1 full base
+# sched M mixed2 3 1 2 full base
+# sched M mixed2 3 1 2 plan_only head
+# sched M mixed2 3 1 2 exec_only head
+# sched M mixed2 3 1 3 plan_only head
+# sched M mixed2 3 1 3 exec_only head
+# sched M mixed2 3 1 3 full head
+# sched S mixed2 3 1 base plan_only
+# sched E mixed2 3 2 base
+# sched M mixed2 3 2 1 full base
+# sched M mixed2 3 2 1 exec_only base
+# sched M mixed2 3 2 1 plan_only base
+# sched M mixed2 3 2 2 exec_only head
+# sched M mixed2 3 2 2 full head
+# sched M mixed2 3 2 2 plan_only base
+# sched M mixed2 3 2 3 exec_only base
+# sched M mixed2 3 2 3 plan_only head
+# sched M mixed2 3 2 3 full head
+# sched S mixed2 3 2 head plan_only
+# build side=head k=1 commit=9095dd3d1b9dd257ed962225355ad688200a8dcd seconds=122 library_sha256=3e0ef38a9be28afa text_sha256=497f02ac3c872197 text_bytes=4946176
+# build side=base k=1 commit=f28607052faf733ed00c4847fa3c1052a595f40f seconds=129 library_sha256=2b9a35b7e8caa810 text_sha256=4aa071960546746c text_bytes=4937792
+# pair w=mixed2 k=1: clusters made 06:51:19
+# preflight mixed2: every statement ran on both sides
+# build side=head k=2 commit=9095dd3d1b9dd257ed962225355ad688200a8dcd seconds=123 library_sha256=5cc0b4c0ad219ac2 text_sha256=497f02ac3c872197 text_bytes=4946176
+# build side=base k=2 commit=f28607052faf733ed00c4847fa3c1052a595f40f seconds=128 library_sha256=fcebb36c696f6d74 text_sha256=4aa071960546746c text_bytes=4937792
+# build side=base k=3 commit=f28607052faf733ed00c4847fa3c1052a595f40f seconds=122 library_sha256=d7b08d24babfd4ea text_sha256=4aa071960546746c text_bytes=4937792
+# build side=head k=3 commit=9095dd3d1b9dd257ed962225355ad688200a8dcd seconds=127 library_sha256=55ace5d1b9a67005 text_sha256=497f02ac3c872197 text_bytes=4946176
+# load at start of measuring:  6:59  up 2 days, 15:30, 1 user, load averages: 4.32 5.28 5.22
+# pair w=mixed2 k=1: clusters made 06:59:50
+# epoch w=mixed2 k=1 epoch=1 restarted head first, 06:59:50, load averages: 4.14 5.22 5.20
+m w=mixed2 cell=exec_only k=1 epoch=1 block=1 side=base order=1 instructions=286827420 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=1 epoch=1 block=1 side=head order=2 instructions=287817455 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=1 epoch=1 block=1 side=head order=1 instructions=3060153 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=1 epoch=1 block=1 side=base order=2 instructions=3107620 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=full k=1 epoch=1 block=1 side=head order=1 instructions=285122871 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=1 epoch=1 block=1 side=base order=2 instructions=283887112 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=1 epoch=1 block=2 side=base order=1 instructions=285588216 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=1 epoch=1 block=2 side=head order=2 instructions=285023250 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=1 epoch=1 block=2 side=base order=1 instructions=286683880 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=1 epoch=1 block=2 side=head order=2 instructions=287968150 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=1 epoch=1 block=2 side=head order=1 instructions=3019772 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=1 epoch=1 block=2 side=base order=2 instructions=3019501 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=exec_only k=1 epoch=1 block=3 side=base order=1 instructions=286682483 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=1 epoch=1 block=3 side=head order=2 instructions=287917031 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=1 epoch=1 block=3 side=base order=1 instructions=3036443 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=1 epoch=1 block=3 side=head order=2 instructions=3019919 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=full k=1 epoch=1 block=3 side=head order=1 instructions=284988440 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=1 epoch=1 block=3 side=base order=2 instructions=283883219 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+n w=mixed2 cell=plan_only k=1 epoch=1 side=head seq=1 stages=choose 8 41961, check 64 513417, desc 65 522958, build 68 540162, bind 384 3307060, estimate 396 3381997, paths 402 3414762, multi 403 3420885
+n w=mixed2 cell=plan_only k=1 epoch=1 side=head seq=2 stages=choose 5 30035, check 6 40227, desc 7 49733, build 9 68197, bind 11 80844, estimate 12 102372, paths 15 128605, multi 16 134773
+n w=mixed2 cell=plan_only k=1 epoch=1 side=head seq=3 stages=choose 2 28324, check 3 38491, desc 3 48022, build 4 59175, bind 5 71774, estimate 7 93030, paths 9 118649, multi 9 124791
+n w=mixed2 cell=plan_only k=1 epoch=1 side=head seq=4 stages=choose 2 28347, check 2 38514, desc 3 48045, build 4 59037, bind 4 71634, estimate 6 92937, paths 9 125549, multi 9 131719
+n w=mixed2 cell=plan_only k=1 epoch=1 side=base seq=1 stages=choose 9 56874, check 59 529385, desc 60 538907, build 63 555988, bind 370 3301016, estimate 381 3386508, paths 388 3430896, multi 390 3442923
+n w=mixed2 cell=plan_only k=1 epoch=1 side=base seq=2 stages=choose 3 28765, check 3 38931, desc 4 48458, build 5 59576, bind 7 72101, estimate 8 93638, paths 11 120167, multi 11 126287
+n w=mixed2 cell=plan_only k=1 epoch=1 side=base seq=3 stages=choose 4 28741, check 5 38907, desc 6 48434, build 8 67109, bind 9 79701, estimate 10 100843, paths 12 126639, multi 13 132754
+n w=mixed2 cell=plan_only k=1 epoch=1 side=base seq=4 stages=choose 4 28079, check 5 38245, desc 5 47755, build 6 58736, bind 7 71278, estimate 8 92425, paths 10 118236, multi 10 124358
+# epoch w=mixed2 k=1 epoch=2 restarted base first, 06:59:53, load averages: 3.97 5.17 5.18
+m w=mixed2 cell=full k=1 epoch=2 block=1 side=base order=1 instructions=285147414 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=1 epoch=2 block=1 side=head order=2 instructions=284983376 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=1 epoch=2 block=1 side=head order=1 instructions=3398689 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=1 epoch=2 block=1 side=base order=2 instructions=3070940 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=exec_only k=1 epoch=2 block=1 side=head order=1 instructions=288001900 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=1 epoch=2 block=1 side=base order=2 instructions=287869029 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=1 epoch=2 block=2 side=head order=1 instructions=287845943 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=1 epoch=2 block=2 side=base order=2 instructions=287902792 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=1 epoch=2 block=2 side=base order=1 instructions=3161141 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=1 epoch=2 block=2 side=head order=2 instructions=3255302 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=full k=1 epoch=2 block=2 side=head order=1 instructions=285043154 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=1 epoch=2 block=2 side=base order=2 instructions=284901071 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=1 epoch=2 block=3 side=head order=1 instructions=287964364 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=1 epoch=2 block=3 side=base order=2 instructions=287554927 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=1 epoch=2 block=3 side=base order=1 instructions=3259813 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=1 epoch=2 block=3 side=head order=2 instructions=3222171 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=full k=1 epoch=2 block=3 side=base order=1 instructions=285108001 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=1 epoch=2 block=3 side=head order=2 instructions=285285368 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+n w=mixed2 cell=plan_only k=1 epoch=2 side=head seq=1 stages=choose 8 41494, check 64 514903, desc 65 524427, build 69 541616, bind 375 3278977, estimate 385 3352821, paths 392 3393927, multi 393 3400097
+n w=mixed2 cell=plan_only k=1 epoch=2 side=head seq=2 stages=choose 2 27680, check 3 37873, desc 4 47404, build 5 58540, bind 6 71333, estimate 8 92657, paths 10 119859, multi 11 126034
+n w=mixed2 cell=plan_only k=1 epoch=2 side=head seq=3 stages=choose 4 27653, check 5 37844, desc 5 47375, build 6 58551, bind 7 71319, estimate 8 92682, paths 10 119557, multi 11 125739
+n w=mixed2 cell=plan_only k=1 epoch=2 side=head seq=4 stages=choose 2 27665, check 2 37859, desc 3 47390, build 3 58566, bind 4 71334, estimate 5 92663, paths 8 127109, multi 9 133309
+n w=mixed2 cell=plan_only k=1 epoch=2 side=base seq=1 stages=choose 11 51321, check 67 524857, desc 69 534414, build 72 551529, bind 385 3289181, estimate 396 3363226, paths 404 3408734, multi 405 3420742
+n w=mixed2 cell=plan_only k=1 epoch=2 side=base seq=2 stages=choose 5 36163, check 6 46391, desc 6 55901, build 8 67140, bind 9 80293, estimate 11 102008, paths 13 129989, multi 13 136094
+n w=mixed2 cell=plan_only k=1 epoch=2 side=base seq=3 stages=choose 6 35827, check 7 46059, desc 8 55552, build 9 66903, bind 10 80013, estimate 11 101322, paths 14 134981, multi 15 141156
+n w=mixed2 cell=plan_only k=1 epoch=2 side=base seq=4 stages=choose 2 27098, check 2 37293, desc 3 46778, build 4 58006, bind 4 71145, estimate 6 92442, paths 9 125688, multi 9 131853
+# pair w=mixed2 k=2: clusters made 07:00:03
+# epoch w=mixed2 k=2 epoch=1 restarted base first, 07:00:03, load averages: 5.58 5.48 5.29
+m w=mixed2 cell=exec_only k=2 epoch=1 block=1 side=head order=1 instructions=287796421 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=2 epoch=1 block=1 side=base order=2 instructions=286904486 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=2 epoch=1 block=1 side=head order=1 instructions=284870497 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=2 epoch=1 block=1 side=base order=2 instructions=284133031 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=2 epoch=1 block=1 side=base order=1 instructions=3040401 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=2 epoch=1 block=1 side=head order=2 instructions=4341223 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=2 epoch=1 block=2 side=base order=1 instructions=3041437 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=2 epoch=1 block=2 side=head order=2 instructions=3063672 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=exec_only k=2 epoch=1 block=2 side=head order=1 instructions=287685684 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=2 epoch=1 block=2 side=base order=2 instructions=286906151 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=2 epoch=1 block=2 side=head order=1 instructions=284969538 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=2 epoch=1 block=2 side=base order=2 instructions=284113000 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=2 epoch=1 block=3 side=head order=1 instructions=3030253 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=2 epoch=1 block=3 side=base order=2 instructions=3116034 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=full k=2 epoch=1 block=3 side=base order=1 instructions=284093363 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=2 epoch=1 block=3 side=head order=2 instructions=285265612 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=2 epoch=1 block=3 side=base order=1 instructions=287131223 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=2 epoch=1 block=3 side=head order=2 instructions=287974731 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+n w=mixed2 cell=plan_only k=2 epoch=1 side=head seq=1 stages=choose 8 40937, check 61 513122, desc 62 522661, build 65 539865, bind 381 3277587, estimate 393 3351215, paths 400 3383579, multi 401 3389684
+n w=mixed2 cell=plan_only k=2 epoch=1 side=head seq=2 stages=choose 2 29110, check 3 39324, desc 4 48855, build 5 60299, bind 6 73456, estimate 7 94969, paths 10 121520, multi 10 127674
+n w=mixed2 cell=plan_only k=2 epoch=1 side=head seq=3 stages=choose 2 29042, check 3 39209, desc 3 48740, build 4 60201, bind 5 73056, estimate 7 94587, paths 9 121113, multi 9 127263
+n w=mixed2 cell=plan_only k=2 epoch=1 side=head seq=4 stages=choose 2 28474, check 2 38642, desc 3 48173, build 4 59658, bind 5 72489, estimate 6 94020, paths 8 119919, multi 8 126040
+n w=mixed2 cell=plan_only k=2 epoch=1 side=base seq=1 stages=choose 7 35933, check 64 509592, desc 65 519117, build 68 536205, bind 369 3273891, estimate 383 3363009, paths 391 3408346, multi 392 3420354
+n w=mixed2 cell=plan_only k=2 epoch=1 side=base seq=2 stages=choose 2 29918, check 3 40101, desc 3 49611, build 4 60945, bind 5 74086, estimate 7 95466, paths 9 123107, multi 9 129237
+n w=mixed2 cell=plan_only k=2 epoch=1 side=base seq=3 stages=choose 3 36354, check 3 46587, desc 4 56080, build 5 67312, bind 6 80443, estimate 7 101729, paths 10 135637, multi 10 141837
+n w=mixed2 cell=plan_only k=2 epoch=1 side=base seq=4 stages=choose 1 27760, check 2 37951, desc 2 47453, build 3 58656, bind 4 71788, estimate 5 93102, paths 7 118088, multi 8 124208
+# epoch w=mixed2 k=2 epoch=2 restarted head first, 07:00:06, load averages: 5.58 5.48 5.29
+m w=mixed2 cell=full k=2 epoch=2 block=1 side=base order=1 instructions=285197263 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=2 epoch=2 block=1 side=head order=2 instructions=285148380 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=2 epoch=2 block=1 side=head order=1 instructions=287983376 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=2 epoch=2 block=1 side=base order=2 instructions=287783951 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=2 epoch=2 block=1 side=base order=1 instructions=3012091 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=2 epoch=2 block=1 side=head order=2 instructions=3017597 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=full k=2 epoch=2 block=2 side=base order=1 instructions=284944369 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=2 epoch=2 block=2 side=head order=2 instructions=285277722 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=2 epoch=2 block=2 side=head order=1 instructions=3017142 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=2 epoch=2 block=2 side=base order=2 instructions=3015978 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=exec_only k=2 epoch=2 block=2 side=base order=1 instructions=287774631 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=2 epoch=2 block=2 side=head order=2 instructions=288002474 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=2 epoch=2 block=3 side=head order=1 instructions=3017190 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=2 epoch=2 block=3 side=base order=2 instructions=3013072 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=full k=2 epoch=2 block=3 side=head order=1 instructions=285157461 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=2 epoch=2 block=3 side=base order=2 instructions=284957933 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=2 epoch=2 block=3 side=base order=1 instructions=287787279 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=2 epoch=2 block=3 side=head order=2 instructions=287989301 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+n w=mixed2 cell=plan_only k=2 epoch=2 side=base seq=1 stages=choose 7 35955, check 58 507331, desc 59 516850, build 62 534080, bind 374 3271677, estimate 387 3356628, paths 395 3401181, multi 396 3413197
+n w=mixed2 cell=plan_only k=2 epoch=2 side=base seq=2 stages=choose 4 28551, check 5 38749, desc 5 48227, build 6 59420, bind 7 72327, estimate 9 93600, paths 11 119336, multi 12 125445
+n w=mixed2 cell=plan_only k=2 epoch=2 side=base seq=3 stages=choose 4 28490, check 5 38664, desc 5 48174, build 6 59385, bind 7 72261, estimate 8 93524, paths 10 119241, multi 10 125391
+n w=mixed2 cell=plan_only k=2 epoch=2 side=base seq=4 stages=choose 4 28540, check 5 38707, desc 5 48217, build 6 59421, bind 7 72292, estimate 8 93595, paths 10 119369, multi 10 125490
+n w=mixed2 cell=plan_only k=2 epoch=2 side=head seq=1 stages=choose 5 41386, check 56 512727, desc 58 522275, build 61 539486, bind 371 3284935, estimate 383 3358712, paths 389 3391583, multi 390 3397708
+n w=mixed2 cell=plan_only k=2 epoch=2 side=head seq=2 stages=choose 2 29767, check 3 39960, desc 3 49466, build 4 60936, bind 5 73533, estimate 7 95146, paths 9 121803, multi 9 127953
+n w=mixed2 cell=plan_only k=2 epoch=2 side=head seq=3 stages=choose 2 28563, check 2 38735, desc 3 48266, build 4 59545, bind 4 72116, estimate 6 93407, paths 8 119167, multi 8 125317
+n w=mixed2 cell=plan_only k=2 epoch=2 side=head seq=4 stages=choose 1 28529, check 2 38696, desc 3 48227, build 3 59514, bind 4 72099, estimate 5 93348, paths 8 126666, multi 9 132841
+# pair w=mixed2 k=3: clusters made 07:00:12
+# epoch w=mixed2 k=3 epoch=1 restarted head first, 07:00:12, load averages: 5.21 5.40 5.26
+m w=mixed2 cell=plan_only k=3 epoch=1 block=1 side=base order=1 instructions=3366809 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=3 epoch=1 block=1 side=head order=2 instructions=3204163 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=exec_only k=3 epoch=1 block=1 side=base order=1 instructions=286941118 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=3 epoch=1 block=1 side=head order=2 instructions=287678872 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=3 epoch=1 block=1 side=base order=1 instructions=284396424 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=3 epoch=1 block=1 side=head order=2 instructions=285100095 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=3 epoch=1 block=2 side=base order=1 instructions=284042734 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=3 epoch=1 block=2 side=head order=2 instructions=285039842 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=3 epoch=1 block=2 side=head order=1 instructions=3066766 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=3 epoch=1 block=2 side=base order=2 instructions=3005780 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=exec_only k=3 epoch=1 block=2 side=head order=1 instructions=287690941 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=3 epoch=1 block=2 side=base order=2 instructions=286898054 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=3 epoch=1 block=3 side=head order=1 instructions=3045797 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=3 epoch=1 block=3 side=base order=2 instructions=3013188 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=exec_only k=3 epoch=1 block=3 side=head order=1 instructions=287912372 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=3 epoch=1 block=3 side=base order=2 instructions=287183824 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=3 epoch=1 block=3 side=head order=1 instructions=285201084 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=3 epoch=1 block=3 side=base order=2 instructions=284030027 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+n w=mixed2 cell=plan_only k=3 epoch=1 side=base seq=1 stages=choose 4 35027, check 56 507304, desc 58 516851, build 61 533942, bind 368 3279101, estimate 381 3364559, paths 389 3416016, multi 391 3428792
+n w=mixed2 cell=plan_only k=3 epoch=1 side=base seq=2 stages=choose 4 27393, check 5 37587, desc 6 47089, build 7 58239, bind 8 70764, estimate 9 92051, paths 11 117940, multi 12 124090
+n w=mixed2 cell=plan_only k=3 epoch=1 side=base seq=3 stages=choose 4 27402, check 5 37601, desc 5 47082, build 7 65345, bind 8 77920, estimate 9 99184, paths 11 125033, multi 12 131154
+n w=mixed2 cell=plan_only k=3 epoch=1 side=base seq=4 stages=choose 4 26851, check 5 37011, desc 5 46532, build 6 57551, bind 7 70076, estimate 8 91344, paths 10 116792, multi 10 122930
+n w=mixed2 cell=plan_only k=3 epoch=1 side=head seq=1 stages=choose 6 41785, check 62 513011, desc 66 522555, build 69 539773, bind 382 3277566, estimate 398 3368276, paths 405 3401298, multi 406 3407430
+n w=mixed2 cell=plan_only k=3 epoch=1 side=head seq=2 stages=choose 4 30102, check 5 40270, desc 6 49818, build 7 61319, bind 8 74442, estimate 9 96235, paths 11 123503, multi 12 129629
+n w=mixed2 cell=plan_only k=3 epoch=1 side=head seq=3 stages=choose 5 29348, check 5 39518, desc 6 49049, build 7 60385, bind 9 81163, estimate 11 102839, paths 14 137050, multi 14 143225
+n w=mixed2 cell=plan_only k=3 epoch=1 side=head seq=4 stages=choose 2 29261, check 2 39428, desc 3 48959, build 5 68112, bind 6 81044, estimate 7 102348, paths 9 127397, multi 9 133538
+# epoch w=mixed2 k=3 epoch=2 restarted base first, 07:00:15, load averages: 4.87 5.33 5.24
+m w=mixed2 cell=full k=3 epoch=2 block=1 side=base order=1 instructions=284134793 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=3 epoch=2 block=1 side=head order=2 instructions=285278139 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=3 epoch=2 block=1 side=base order=1 instructions=286942812 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=3 epoch=2 block=1 side=head order=2 instructions=288027841 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=3 epoch=2 block=1 side=base order=1 instructions=3042660 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=3 epoch=2 block=1 side=head order=2 instructions=3044925 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=exec_only k=3 epoch=2 block=2 side=head order=1 instructions=288560195 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=3 epoch=2 block=2 side=base order=2 instructions=287107324 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=3 epoch=2 block=2 side=head order=1 instructions=285404392 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=3 epoch=2 block=2 side=base order=2 instructions=284366625 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=3 epoch=2 block=2 side=base order=1 instructions=3139869 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=3 epoch=2 block=2 side=head order=2 instructions=3211071 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=exec_only k=3 epoch=2 block=3 side=base order=1 instructions=287244004 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=exec_only k=3 epoch=2 block=3 side=head order=2 instructions=288512313 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=plan_only k=3 epoch=2 block=3 side=head order=1 instructions=3042987 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=plan_only k=3 epoch=2 block=3 side=base order=2 instructions=3187805 result=b2:43d00c061cfcad4293a6004bfb6c9936:6
+m w=mixed2 cell=full k=3 epoch=2 block=3 side=head order=1 instructions=285772368 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+m w=mixed2 cell=full k=3 epoch=2 block=3 side=base order=2 instructions=284346447 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+n w=mixed2 cell=plan_only k=3 epoch=2 side=head seq=1 stages=choose 7 41122, check 67 525964, desc 68 535564, build 72 552617, bind 407 3305905, estimate 420 3380045, paths 426 3413583, multi 427 3419708
+n w=mixed2 cell=plan_only k=3 epoch=2 side=head seq=2 stages=choose 4 36241, check 6 46476, desc 6 55990, build 8 67190, bind 9 79983, estimate 11 101290, paths 15 128565, multi 15 134704
+n w=mixed2 cell=plan_only k=3 epoch=2 side=head seq=3 stages=choose 3 27517, check 4 37713, desc 4 47216, build 6 58486, bind 7 71281, estimate 9 92597, paths 13 119731, multi 13 125892
+n w=mixed2 cell=plan_only k=3 epoch=2 side=head seq=4 stages=choose 2 27568, check 3 37724, desc 3 47266, build 4 58740, bind 5 71509, estimate 7 92877, paths 9 119361, multi 10 125539
+n w=mixed2 cell=plan_only k=3 epoch=2 side=base seq=1 stages=choose 8 56720, check 69 542338, desc 70 551960, build 74 569073, bind 392 3306340, estimate 405 3380886, paths 413 3426189, multi 414 3438217
+n w=mixed2 cell=plan_only k=3 epoch=2 side=base seq=2 stages=choose 2 29321, check 3 39500, desc 4 49046, build 5 60418, bind 6 73261, estimate 8 94789, paths 12 129327, multi 13 135521
+n w=mixed2 cell=plan_only k=3 epoch=2 side=base seq=3 stages=choose 7 35804, check 8 46065, desc 8 55600, build 11 74605, bind 12 87469, estimate 13 108655, paths 16 134971, multi 16 141122
+n w=mixed2 cell=plan_only k=3 epoch=2 side=base seq=4 stages=choose 2 26026, check 3 36197, desc 3 45743, build 4 56779, bind 6 77125, estimate 8 98131, paths 10 122829, multi 11 128967
+# load at end:  7:00  up 2 days, 15:31, 1 user, load averages: 4.87 5.33 5.24
+# report: # M5 analysis: limit +0.100%, confidence 0.95 two-sided, unit = the build pair, 108 measurements
+# report: 
+# report: results: equal in every cell, on both sides, in every measurement
+# report: 
+# report: ### mixed2 full [DECIDES]
+# report: 
+# report: measurements per build pair (base, head): 1: 6/6, 2: 6/6, 3: 6/6
+# report: 
+# report: | pair | base build mean (M) | head build mean (M) | head vs base (mean) | head vs base (median, secondary) |
+# report: |---|---|---|---|---|
+# report: | 1 | 284.753 | 285.074 | +0.113% | +0.010% |
+# report: | 2 | 284.573 | 285.115 | +0.190% | +0.216% |
+# report: | 3 | 284.220 | 285.299 | +0.380% | +0.351% |
+# report: 
+# report: unit: the build pair (K = 3). D = mean of the pair differences = +0.228%, sd 0.137 pp, SE 0.079 pp, t(2, 0.95 two-sided) = 4.303, interval [-0.113%, +0.569%]
+# report: decision: upper limit +0.569% > +0.100% -> FAIL
+# report:   inconclusive or a cost: the interval holds values at or below the limit (lower end -0.113%)
+# report:   builds per side that would end the interval at or below the limit if D and sd held: none (D is at or above the limit, or the spread is zero)
+# report: unpaired sensitivity (Welch, builds as the samples): +0.228% [+0.026%, +0.429%], df 2.8
+# report: 
+# report: tails, per build (nothing is dropped; the largest values and where they ran):
+# report: 
+# report: | build | n | min (M) | median (M) | mean (M) | max (M) | max/median - 1 | values over median + 2% | largest 3 (epoch.block) |
+# report: |---|---|---|---|---|---|---|---|---|
+# report: | base-1 | 6 | 283.883 | 285.005 | 284.753 | 285.588 | +0.205% | 0 | 285.588 (1.2), 285.147 (2.1), 285.108 (2.3) |
+# report: | head-1 | 6 | 284.983 | 285.033 | 285.074 | 285.285 | +0.088% | 0 | 285.285 (2.3), 285.123 (1.1), 285.043 (2.2) |
+# report: | base-2 | 6 | 284.093 | 284.539 | 284.573 | 285.197 | +0.231% | 0 | 285.197 (2.1), 284.958 (2.3), 284.944 (2.2) |
+# report: | head-2 | 6 | 284.870 | 285.153 | 285.115 | 285.278 | +0.044% | 0 | 285.278 (2.2), 285.266 (1.3), 285.157 (2.3) |
+# report: | base-3 | 6 | 284.030 | 284.241 | 284.220 | 284.396 | +0.055% | 0 | 284.396 (1.1), 284.367 (2.2), 284.346 (2.3) |
+# report: | head-3 | 6 | 285.040 | 285.240 | 285.299 | 285.772 | +0.187% | 0 | 285.772 (2.3), 285.404 (2.2), 285.278 (2.1) |
+# report: 
+# report: server-start offsets: each epoch's mean against its build's mean (the epoch's two servers are fresh starts)
+# report: 
+# report: | build | epoch 1 | epoch 2 |
+# report: |---|---|---|
+# report: | base-1 | -0.105% | +0.105% |
+# report: | head-1 | -0.010% | +0.010% |
+# report: | base-2 | -0.162% | +0.162% |
+# report: | head-2 | -0.028% | +0.028% |
+# report: | base-3 | -0.022% | +0.022% |
+# report: | head-3 | -0.065% | +0.065% |
+# report: 
+# report: order effect (the run second against the run first in a block, sides mixed by the randomization): -0.081% +- 0.070 pp over 18 blocks
+# report: 
+# report: ### mixed2 exec_only [diagnostic]
+# report: 
+# report: measurements per build pair (base, head): 1: 6/6, 2: 6/6, 3: 6/6
+# report: 
+# report: | pair | base build mean (M) | head build mean (M) | head vs base (mean) | head vs base (median, secondary) |
+# report: |---|---|---|---|---|
+# report: | 1 | 287.253 | 287.919 | +0.232% | +0.261% |
+# report: | 2 | 287.381 | 287.905 | +0.182% | +0.183% |
+# report: | 3 | 287.053 | 288.064 | +0.352% | +0.329% |
+# report: 
+# report: unit: the build pair (K = 3). D = mean of the pair differences = +0.255%, sd 0.087 pp, SE 0.050 pp, t(2, 0.95 two-sided) = 4.303, interval [+0.038%, +0.472%]
+# report: unpaired sensitivity (Welch, builds as the samples): +0.255% [+0.136%, +0.374%], df 3.0
+# report: 
+# report: tails, per build (nothing is dropped; the largest values and where they ran):
+# report: 
+# report: | build | n | min (M) | median (M) | mean (M) | max (M) | max/median - 1 | values over median + 2% | largest 3 (epoch.block) |
+# report: |---|---|---|---|---|---|---|---|---|
+# report: | base-1 | 6 | 286.682 | 287.191 | 287.253 | 287.903 | +0.248% | 0 | 287.903 (2.2), 287.869 (2.1), 287.555 (2.3) |
+# report: | head-1 | 6 | 287.817 | 287.941 | 287.919 | 288.002 | +0.021% | 0 | 288.002 (2.1), 287.968 (1.2), 287.964 (2.3) |
+# report: | base-2 | 6 | 286.904 | 287.453 | 287.381 | 287.787 | +0.116% | 0 | 287.787 (2.3), 287.784 (2.1), 287.775 (2.2) |
+# report: | head-2 | 6 | 287.686 | 287.979 | 287.905 | 288.002 | +0.008% | 0 | 288.002 (2.2), 287.989 (2.3), 287.983 (2.1) |
+# report: | base-3 | 6 | 286.898 | 287.025 | 287.053 | 287.244 | +0.076% | 0 | 287.244 (2.3), 287.184 (1.3), 287.107 (2.2) |
+# report: | head-3 | 6 | 287.679 | 287.970 | 288.064 | 288.560 | +0.205% | 0 | 288.560 (2.2), 288.512 (2.3), 288.028 (2.1) |
+# report: 
+# report: server-start offsets: each epoch's mean against its build's mean (the epoch's two servers are fresh starts)
+# report: 
+# report: | build | epoch 1 | epoch 2 |
+# report: |---|---|---|
+# report: | base-1 | -0.182% | +0.182% |
+# report: | head-1 | -0.006% | +0.006% |
+# report: | base-2 | -0.139% | +0.139% |
+# report: | head-2 | -0.030% | +0.030% |
+# report: | base-3 | -0.016% | +0.016% |
+# report: | head-3 | -0.105% | +0.105% |
+# report: 
+# report: order effect (the run second against the run first in a block, sides mixed by the randomization): +0.050% +- 0.071 pp over 18 blocks
+# report: 
+# report: ### mixed2 plan_only [diagnostic]
+# report: 
+# report: measurements per build pair (base, head): 1: 6/6, 2: 6/6, 3: 6/6
+# report: 
+# report: | pair | base build mean (M) | head build mean (M) | head vs base (mean) | head vs base (median, secondary) |
+# report: |---|---|---|---|---|
+# report: | 1 | 3.109 | 3.163 | +1.718% | +1.679% |
+# report: | 2 | 3.040 | 3.248 | +6.843% | -0.141% |
+# report: | 3 | 3.126 | 3.103 | -0.749% | -1.132% |
+# report: 
+# report: unit: the build pair (K = 3). D = mean of the pair differences = +2.604%, sd 3.872 pp, SE 2.236 pp, t(2, 0.95 two-sided) = 4.303, interval [-7.016%, +12.224%]
+# report: unpaired sensitivity (Welch, builds as the samples): +2.566% [-2.254%, +7.387%], df 3.4
+# report: 
+# report: tails, per build (nothing is dropped; the largest values and where they ran):
+# report: 
+# report: | build | n | min (M) | median (M) | mean (M) | max (M) | max/median - 1 | values over median + 2% | largest 3 (epoch.block) |
+# report: |---|---|---|---|---|---|---|---|---|
+# report: | base-1 | 6 | 3.020 | 3.089 | 3.109 | 3.260 | +5.520% | 2 | 3.260 (2.3), 3.161 (2.2), 3.108 (1.1) |
+# report: | head-1 | 6 | 3.020 | 3.141 | 3.163 | 3.399 | +8.198% | 3 | 3.399 (2.1), 3.255 (2.2), 3.222 (2.3) |
+# report: | base-2 | 6 | 3.012 | 3.028 | 3.040 | 3.116 | +2.901% | 1 | 3.116 (1.3), 3.041 (1.2), 3.040 (1.1) |
+# report: | head-2 | 6 | 3.017 | 3.024 | 3.248 | 4.341 | +43.563% | 1 | 4.341 (1.1), 3.064 (1.2), 3.030 (1.3) |
+# report: | base-3 | 6 | 3.006 | 3.091 | 3.126 | 3.367 | +8.914% | 2 | 3.367 (1.1), 3.188 (2.3), 3.140 (2.2) |
+# report: | head-3 | 6 | 3.043 | 3.056 | 3.103 | 3.211 | +5.065% | 2 | 3.211 (2.2), 3.204 (1.1), 3.067 (1.2) |
+# report: 
+# report: server-start offsets: each epoch's mean against its build's mean (the epoch's two servers are fresh starts)
+# report: 
+# report: | build | epoch 1 | epoch 2 |
+# report: |---|---|---|
+# report: | base-1 | -1.760% | +1.760% |
+# report: | head-1 | -4.091% | +4.091% |
+# report: | base-2 | +0.859% | -0.859% |
+# report: | head-2 | +7.098% | -7.098% |
+# report: | base-3 | +0.082% | -0.082% |
+# report: | head-3 | +0.095% | -0.095% |
+# report: 
+# report: order effect (the run second against the run first in a block, sides mixed by the randomization): +2.152% +- 2.504 pp over 18 blocks
+# report: 
+# report: ## In-planner stages (bitbm25.debug_timing; set_rel_pathlist only, not the planner support)
+# report: 
+# report: Plans 2 to 4 of each stage backend (cache hits), by build pair; head minus base in instructions. Diagnostic, no decision.
+# report: 
+# report: ### mixed2 plan_only
+# report: 
+# report: | stage | base mean | head mean | head - base | interval over builds | % of the cell's base total |
+# report: |---|---|---|---|---|---|
+# report: | (total of the stages) | 130,439 | 129,777 | -662 | [-5,816, +4,492] | -0.021% |
+# report: | bind | 13,266 | 13,220 | -47 | [-700, +607] | -0.002% |
+# report: | build | 12,434 | 12,136 | -298 | [-1,811, +1,216] | -0.010% |
+# report: | check | 10,192 | 10,182 | -10 | [-15, -5] | -0.000% |
+# report: | choose | 29,838 | 29,068 | -770 | [-5,399, +3,859] | -0.025% |
+# report: | desc | 9,510 | 9,527 | +17 | [-8, +42] | +0.001% |
+# report: | estimate | 21,306 | 21,422 | +116 | [-157, +390] | +0.004% |
+# report: | multi | 6,140 | 6,159 | +18 | [-27, +64] | +0.001% |
+# report: | paths | 27,751 | 28,062 | +311 | [-720, +1,341] | +0.010% |
+# report: 
+# report: M5 VERDICT: NOT CLEARED (mixed2 full: fail)
