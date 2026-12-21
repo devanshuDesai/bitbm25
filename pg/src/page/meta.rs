@@ -180,9 +180,21 @@ pub(crate) fn recovery_in_progress() -> bool {
     unsafe { pg_sys::RecoveryInProgress() }
 }
 
-/// The metapage's content, copied out under a share lock.
+/// The metapage's content, copied out under a share lock, with whether recovery was in progress
+/// before it was read (a reader on a standby can be).
 pub(crate) fn read_meta(rel: &PgRelation) -> Meta {
-    let read_in_recovery = recovery_in_progress();
+    read_meta_as(rel, recovery_in_progress())
+}
+
+/// `read_meta` for a backend writing the index (`aminsert`): a backend in recovery writes no
+/// index, so recovery is not in progress and is not read (fixes-fr6 M4: 98eb1cb's insert read
+/// no recovery state; `read_meta` added a `RecoveryInProgress()` to every row).
+pub(crate) fn read_meta_writing(rel: &PgRelation) -> Meta {
+    read_meta_as(rel, false)
+}
+
+/// The metapage's content, read with the recovery state the caller established before it.
+fn read_meta_as(rel: &PgRelation, read_in_recovery: bool) -> Meta {
     let b = Buf::read(rel.as_ptr(), 0, Lock::Share);
     // SAFETY: the locked metapage.
     unsafe {

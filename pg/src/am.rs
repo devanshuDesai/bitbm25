@@ -199,7 +199,7 @@ unsafe extern "C-unwind" fn aminsert(
         let cx = PgMemoryContexts::new("bitbm25 insert");
         let pending = PgMemoryContexts::For(cx.value()).switch_to(|_| {
             let types = crate::row::key_types(&index);
-            let mut desc = crate::descriptor::read_descriptor(&index, &crate::page::meta::read_meta(&index));
+            let mut desc = crate::descriptor::read_descriptor(&index, &crate::page::meta::read_meta_writing(&index));
             let mut row = crate::row::OwnedRow::from_datums(&desc, values, isnull, &types);
             if !row.new_paths.is_empty() {
                 crate::inject::injection_point(c"bitbm25-discover-before-lock");
