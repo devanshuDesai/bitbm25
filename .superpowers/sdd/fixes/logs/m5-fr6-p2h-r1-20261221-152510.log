@@ -1,0 +1,2288 @@
+# M5 paired measurement fr6-p2h-r1: base 98eb1cb36528014a65cd9c49d144b2df71e86973, head 4019f6f97ad2afb8a83dd2a2369cac5609adfe69 (from /Volumes/ExternalData/exp/bitbm25-fixes), started Mon Dec 21 15:25:10 PST 2026
+# decision limit_pct=0.10 conf=0.95 unit=build statistic=mean-over-pairs-of-build-mean-ratio; pass iff the upper end of the two-sided interval of that mean is at or below limit_pct; fixed here, before any measurement
+# params K=8 epochs=8 blocks=3 seed=61221 port=29766/29767 workloads="c17 mixed2" limit_pct=0.10 conf=0.95
+# files m5-paired.sh 0b4808cd58061471, m5-ci.py b34ecceb9aa70a27, m5-cells.txt cf5a0e44bee62871, instructions.py b3890365ab17b86e
+# measurements per build and cell: 24; no measurement is discarded; a refusal ends the run
+# ports 29766 and 29767; bench.lock is not taken
+# cell c17 full timed,stage,decide
+# cell-sql c17 full: EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(title), bitbm25.highlight(body), bitbm25.snippet(body), bitbm25.highlight_info(body) FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'
+# cell c17 nocalls timed,stage
+# cell-sql c17 nocalls: EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'
+# cell c17 call1 timed
+# cell-sql c17 call1: EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(body) FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'
+# cell c17 calls_explicit timed
+# cell-sql c17 calls_explicit: EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(title, query => 't3'), bitbm25.highlight(body, query => 'apple'), bitbm25.snippet(body, query => 'apple'), bitbm25.highlight_info(body, query => 'apple') FROM hs WHERE id < 100
+# cell c17 nopath timed
+# cell-sql c17 nopath: EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE id < 100
+# cell c17 leaf1 timed
+# cell-sql c17 leaf1: EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE body ==> 'apple'
+# cell c17 leaf2 timed
+# cell-sql c17 leaf2: EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE title ==> 't3' AND body ==> 'apple'
+# cell mixed2 full timed,decide
+# cell-sql mixed2 full: SELECT id, bitbm25.snippet(meta->>'title', max_num_chars => 30) FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id
+# cell mixed2 plan_only timed,stage
+# cell-sql mixed2 plan_only: EXPLAIN (COSTS OFF) SELECT id, bitbm25.snippet(meta->>'title', max_num_chars => 30) FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id
+# cell mixed2 exec_only timed
+# cell-sql mixed2 exec_only: EXECUTE m2
+# cell-pre mixed2 exec_only: PREPARE m2 AS SELECT id, bitbm25.snippet(meta->>'title', max_num_chars => 30) FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id;
+# sched # plan seed=61221 k=8 epochs=8 blocks=3 workloads=c17 mixed2
+# sched B 1 head
+# sched B 2 head
+# sched B 3 head
+# sched B 4 base
+# sched B 5 head
+# sched B 6 base
+# sched B 7 head
+# sched B 8 head
+# sched E c17 1 1 head
+# sched M c17 1 1 1 nocalls head
+# sched M c17 1 1 1 calls_explicit head
+# sched M c17 1 1 1 full base
+# sched M c17 1 1 1 leaf1 base
+# sched M c17 1 1 1 leaf2 base
+# sched M c17 1 1 1 nopath head
+# sched M c17 1 1 1 call1 base
+# sched M c17 1 1 2 calls_explicit head
+# sched M c17 1 1 2 full head
+# sched M c17 1 1 2 call1 base
+# sched M c17 1 1 2 nopath base
+# sched M c17 1 1 2 nocalls head
+# sched M c17 1 1 2 leaf1 head
+# sched M c17 1 1 2 leaf2 head
+# sched M c17 1 1 3 leaf1 base
+# sched M c17 1 1 3 call1 base
+# sched M c17 1 1 3 leaf2 base
+# sched M c17 1 1 3 nopath head
+# sched M c17 1 1 3 calls_explicit head
+# sched M c17 1 1 3 full head
+# sched M c17 1 1 3 nocalls base
+# sched S c17 1 1 head full
+# sched S c17 1 1 base nocalls
+# sched E c17 1 2 base
+# sched M c17 1 2 1 full base
+# sched M c17 1 2 1 nocalls head
+# sched M c17 1 2 1 call1 head
+# sched M c17 1 2 1 leaf1 head
+# sched M c17 1 2 1 leaf2 head
+# sched M c17 1 2 1 nopath head
+# sched M c17 1 2 1 calls_explicit base
+# sched M c17 1 2 2 full head
+# sched M c17 1 2 2 leaf2 head
+# sched M c17 1 2 2 nocalls head
+# sched M c17 1 2 2 call1 base
+# sched M c17 1 2 2 leaf1 head
+# sched M c17 1 2 2 nopath base
+# sched M c17 1 2 2 calls_explicit head
+# sched M c17 1 2 3 call1 base
+# sched M c17 1 2 3 leaf1 head
+# sched M c17 1 2 3 calls_explicit head
+# sched M c17 1 2 3 nocalls head
+# sched M c17 1 2 3 nopath base
+# sched M c17 1 2 3 full base
+# sched M c17 1 2 3 leaf2 base
+# sched S c17 1 2 head full
+# sched S c17 1 2 head nocalls
+# sched E c17 1 3 head
+# sched M c17 1 3 1 full head
+# sched M c17 1 3 1 call1 base
+# sched M c17 1 3 1 leaf1 base
+# sched M c17 1 3 1 leaf2 head
+# sched M c17 1 3 1 calls_explicit head
+# sched M c17 1 3 1 nopath head
+# sched M c17 1 3 1 nocalls base
+# sched M c17 1 3 2 nocalls base
+# sched M c17 1 3 2 full base
+# sched M c17 1 3 2 calls_explicit head
+# sched M c17 1 3 2 nopath base
+# sched M c17 1 3 2 leaf2 base
+# sched M c17 1 3 2 leaf1 base
+# sched M c17 1 3 2 call1 head
+# sched M c17 1 3 3 calls_explicit base
+# sched M c17 1 3 3 leaf1 base
+# sched M c17 1 3 3 nocalls base
+# sched M c17 1 3 3 nopath base
+# sched M c17 1 3 3 call1 head
+# sched M c17 1 3 3 leaf2 base
+# sched M c17 1 3 3 full base
+# sched S c17 1 3 base full
+# sched S c17 1 3 head nocalls
+# sched E c17 1 4 base
+# sched M c17 1 4 1 nocalls base
+# sched M c17 1 4 1 call1 base
+# sched M c17 1 4 1 leaf2 base
+# sched M c17 1 4 1 full base
+# sched M c17 1 4 1 nopath head
+# sched M c17 1 4 1 calls_explicit base
+# sched M c17 1 4 1 leaf1 head
+# sched M c17 1 4 2 nocalls base
+# sched M c17 1 4 2 leaf2 base
+# sched M c17 1 4 2 leaf1 base
+# sched M c17 1 4 2 call1 head
+# sched M c17 1 4 2 nopath base
+# sched M c17 1 4 2 calls_explicit base
+# sched M c17 1 4 2 full base
+# sched M c17 1 4 3 leaf1 base
+# sched M c17 1 4 3 nopath base
+# sched M c17 1 4 3 nocalls head
+# sched M c17 1 4 3 leaf2 base
+# sched M c17 1 4 3 call1 base
+# sched M c17 1 4 3 full head
+# sched M c17 1 4 3 calls_explicit base
+# sched S c17 1 4 base full
+# sched S c17 1 4 base nocalls
+# sched E c17 1 5 head
+# sched M c17 1 5 1 leaf1 base
+# sched M c17 1 5 1 call1 head
+# sched M c17 1 5 1 leaf2 head
+# sched M c17 1 5 1 nocalls head
+# sched M c17 1 5 1 calls_explicit head
+# sched M c17 1 5 1 nopath base
+# sched M c17 1 5 1 full head
+# sched M c17 1 5 2 leaf1 base
+# sched M c17 1 5 2 call1 head
+# sched M c17 1 5 2 nocalls head
+# sched M c17 1 5 2 leaf2 base
+# sched M c17 1 5 2 full head
+# sched M c17 1 5 2 calls_explicit head
+# sched M c17 1 5 2 nopath head
+# sched M c17 1 5 3 nocalls base
+# sched M c17 1 5 3 calls_explicit head
+# sched M c17 1 5 3 call1 head
+# sched M c17 1 5 3 full head
+# sched M c17 1 5 3 leaf1 head
+# sched M c17 1 5 3 leaf2 head
+# sched M c17 1 5 3 nopath head
+# sched S c17 1 5 head full
+# sched S c17 1 5 base nocalls
+# sched E c17 1 6 base
+# sched M c17 1 6 1 call1 head
+# sched M c17 1 6 1 leaf1 head
+# sched M c17 1 6 1 nocalls base
+# sched M c17 1 6 1 full base
+# sched M c17 1 6 1 leaf2 head
+# sched M c17 1 6 1 calls_explicit base
+# sched M c17 1 6 1 nopath base
+# sched M c17 1 6 2 calls_explicit base
+# sched M c17 1 6 2 full base
+# sched M c17 1 6 2 nocalls head
+# sched M c17 1 6 2 leaf2 head
+# sched M c17 1 6 2 nopath head
+# sched M c17 1 6 2 call1 base
+# sched M c17 1 6 2 leaf1 base
+# sched M c17 1 6 3 calls_explicit base
+# sched M c17 1 6 3 leaf2 base
+# sched M c17 1 6 3 call1 head
+# sched M c17 1 6 3 full head
+# sched M c17 1 6 3 leaf1 head
+# sched M c17 1 6 3 nopath head
+# sched M c17 1 6 3 nocalls head
+# sched S c17 1 6 head full
+# sched S c17 1 6 head nocalls
+# sched E c17 1 7 head
+# sched M c17 1 7 1 calls_explicit head
+# sched M c17 1 7 1 nopath head
+# sched M c17 1 7 1 nocalls base
+# sched M c17 1 7 1 full base
+# sched M c17 1 7 1 call1 base
+# sched M c17 1 7 1 leaf2 head
+# sched M c17 1 7 1 leaf1 base
+# sched M c17 1 7 2 call1 base
+# sched M c17 1 7 2 nocalls base
+# sched M c17 1 7 2 calls_explicit base
+# sched M c17 1 7 2 full base
+# sched M c17 1 7 2 leaf1 base
+# sched M c17 1 7 2 nopath head
+# sched M c17 1 7 2 leaf2 base
+# sched M c17 1 7 3 full head
+# sched M c17 1 7 3 calls_explicit base
+# sched M c17 1 7 3 nocalls base
+# sched M c17 1 7 3 nopath base
+# sched M c17 1 7 3 leaf2 head
+# sched M c17 1 7 3 call1 head
+# sched M c17 1 7 3 leaf1 head
+# sched S c17 1 7 base full
+# sched S c17 1 7 base nocalls
+# sched E c17 1 8 base
+# sched M c17 1 8 1 calls_explicit base
+# sched M c17 1 8 1 leaf2 base
+# sched M c17 1 8 1 call1 base
+# sched M c17 1 8 1 nocalls head
+# sched M c17 1 8 1 full head
+# sched M c17 1 8 1 leaf1 head
+# sched M c17 1 8 1 nopath head
+# sched M c17 1 8 2 nopath base
+# sched M c17 1 8 2 leaf1 head
+# sched M c17 1 8 2 full base
+# sched M c17 1 8 2 call1 head
+# sched M c17 1 8 2 nocalls head
+# sched M c17 1 8 2 leaf2 head
+# sched M c17 1 8 2 calls_explicit head
+# sched M c17 1 8 3 full head
+# sched M c17 1 8 3 calls_explicit base
+# sched M c17 1 8 3 nopath base
+# sched M c17 1 8 3 leaf2 head
+# sched M c17 1 8 3 nocalls base
+# sched M c17 1 8 3 call1 head
+# sched M c17 1 8 3 leaf1 head
+# sched S c17 1 8 head full
+# sched S c17 1 8 head nocalls
+# sched E mixed2 1 1 base
+# sched M mixed2 1 1 1 full base
+# sched M mixed2 1 1 1 plan_only base
+# sched M mixed2 1 1 1 exec_only head
+# sched M mixed2 1 1 2 exec_only base
+# sched M mixed2 1 1 2 plan_only head
+# sched M mixed2 1 1 2 full head
+# sched M mixed2 1 1 3 exec_only head
+# sched M mixed2 1 1 3 plan_only head
+# sched M mixed2 1 1 3 full head
+# sched S mixed2 1 1 head plan_only
+# sched E mixed2 1 2 head
+# sched M mixed2 1 2 1 full base
+# sched M mixed2 1 2 1 plan_only base
+# sched M mixed2 1 2 1 exec_only head
+# sched M mixed2 1 2 2 plan_only base
+# sched M mixed2 1 2 2 exec_only base
+# sched M mixed2 1 2 2 full head
+# sched M mixed2 1 2 3 plan_only base
+# sched M mixed2 1 2 3 full base
+# sched M mixed2 1 2 3 exec_only base
+# sched S mixed2 1 2 head plan_only
+# sched E mixed2 1 3 base
+# sched M mixed2 1 3 1 full base
+# sched M mixed2 1 3 1 plan_only base
+# sched M mixed2 1 3 1 exec_only head
+# sched M mixed2 1 3 2 plan_only base
+# sched M mixed2 1 3 2 full base
+# sched M mixed2 1 3 2 exec_only head
+# sched M mixed2 1 3 3 plan_only base
+# sched M mixed2 1 3 3 full base
+# sched M mixed2 1 3 3 exec_only base
+# sched S mixed2 1 3 head plan_only
+# sched E mixed2 1 4 head
+# sched M mixed2 1 4 1 exec_only base
+# sched M mixed2 1 4 1 plan_only head
+# sched M mixed2 1 4 1 full head
+# sched M mixed2 1 4 2 exec_only head
+# sched M mixed2 1 4 2 full head
+# sched M mixed2 1 4 2 plan_only base
+# sched M mixed2 1 4 3 full base
+# sched M mixed2 1 4 3 exec_only head
+# sched M mixed2 1 4 3 plan_only head
+# sched S mixed2 1 4 base plan_only
+# sched E mixed2 1 5 base
+# sched M mixed2 1 5 1 exec_only head
+# sched M mixed2 1 5 1 plan_only head
+# sched M mixed2 1 5 1 full base
+# sched M mixed2 1 5 2 exec_only base
+# sched M mixed2 1 5 2 full base
+# sched M mixed2 1 5 2 plan_only base
+# sched M mixed2 1 5 3 exec_only base
+# sched M mixed2 1 5 3 plan_only base
+# sched M mixed2 1 5 3 full base
+# sched S mixed2 1 5 base plan_only
+# sched E mixed2 1 6 head
+# sched M mixed2 1 6 1 full base
+# sched M mixed2 1 6 1 exec_only base
+# sched M mixed2 1 6 1 plan_only base
+# sched M mixed2 1 6 2 plan_only head
+# sched M mixed2 1 6 2 full head
+# sched M mixed2 1 6 2 exec_only base
+# sched M mixed2 1 6 3 full head
+# sched M mixed2 1 6 3 plan_only head
+# sched M mixed2 1 6 3 exec_only base
+# sched S mixed2 1 6 base plan_only
+# sched E mixed2 1 7 base
+# sched M mixed2 1 7 1 full head
+# sched M mixed2 1 7 1 exec_only head
+# sched M mixed2 1 7 1 plan_only head
+# sched M mixed2 1 7 2 exec_only base
+# sched M mixed2 1 7 2 full base
+# sched M mixed2 1 7 2 plan_only head
+# sched M mixed2 1 7 3 full head
+# sched M mixed2 1 7 3 plan_only head
+# sched M mixed2 1 7 3 exec_only head
+# sched S mixed2 1 7 head plan_only
+# sched E mixed2 1 8 head
+# sched M mixed2 1 8 1 exec_only base
+# sched M mixed2 1 8 1 full head
+# sched M mixed2 1 8 1 plan_only head
+# sched M mixed2 1 8 2 full head
+# sched M mixed2 1 8 2 plan_only base
+# sched M mixed2 1 8 2 exec_only head
+# sched M mixed2 1 8 3 plan_only head
+# sched M mixed2 1 8 3 full head
+# sched M mixed2 1 8 3 exec_only head
+# sched S mixed2 1 8 base plan_only
+# sched E c17 2 1 base
+# sched M c17 2 1 1 calls_explicit base
+# sched M c17 2 1 1 nocalls base
+# sched M c17 2 1 1 call1 base
+# sched M c17 2 1 1 full head
+# sched M c17 2 1 1 nopath head
+# sched M c17 2 1 1 leaf2 head
+# sched M c17 2 1 1 leaf1 head
+# sched M c17 2 1 2 nocalls base
+# sched M c17 2 1 2 full head
+# sched M c17 2 1 2 leaf1 head
+# sched M c17 2 1 2 leaf2 head
+# sched M c17 2 1 2 nopath head
+# sched M c17 2 1 2 calls_explicit head
+# sched M c17 2 1 2 call1 head
+# sched M c17 2 1 3 full base
+# sched M c17 2 1 3 nocalls base
+# sched M c17 2 1 3 nopath head
+# sched M c17 2 1 3 call1 base
+# sched M c17 2 1 3 leaf1 head
+# sched M c17 2 1 3 calls_explicit head
+# sched M c17 2 1 3 leaf2 base
+# sched S c17 2 1 head full
+# sched S c17 2 1 base nocalls
+# sched E c17 2 2 head
+# sched M c17 2 2 1 nopath base
+# sched M c17 2 2 1 leaf2 head
+# sched M c17 2 2 1 call1 base
+# sched M c17 2 2 1 full base
+# sched M c17 2 2 1 calls_explicit base
+# sched M c17 2 2 1 leaf1 base
+# sched M c17 2 2 1 nocalls base
+# sched M c17 2 2 2 nopath base
+# sched M c17 2 2 2 full base
+# sched M c17 2 2 2 leaf2 base
+# sched M c17 2 2 2 call1 base
+# sched M c17 2 2 2 calls_explicit base
+# sched M c17 2 2 2 nocalls base
+# sched M c17 2 2 2 leaf1 base
+# sched M c17 2 2 3 nopath head
+# sched M c17 2 2 3 leaf1 base
+# sched M c17 2 2 3 call1 head
+# sched M c17 2 2 3 full head
+# sched M c17 2 2 3 calls_explicit base
+# sched M c17 2 2 3 nocalls head
+# sched M c17 2 2 3 leaf2 head
+# sched S c17 2 2 head full
+# sched S c17 2 2 base nocalls
+# sched E c17 2 3 base
+# sched M c17 2 3 1 call1 base
+# sched M c17 2 3 1 full head
+# sched M c17 2 3 1 nopath base
+# sched M c17 2 3 1 leaf2 head
+# sched M c17 2 3 1 leaf1 head
+# sched M c17 2 3 1 nocalls head
+# sched M c17 2 3 1 calls_explicit base
+# sched M c17 2 3 2 full base
+# sched M c17 2 3 2 leaf2 head
+# sched M c17 2 3 2 leaf1 base
+# sched M c17 2 3 2 nopath head
+# sched M c17 2 3 2 call1 head
+# sched M c17 2 3 2 calls_explicit base
+# sched M c17 2 3 2 nocalls head
+# sched M c17 2 3 3 leaf2 head
+# sched M c17 2 3 3 nocalls head
+# sched M c17 2 3 3 call1 base
+# sched M c17 2 3 3 nopath base
+# sched M c17 2 3 3 full base
+# sched M c17 2 3 3 leaf1 head
+# sched M c17 2 3 3 calls_explicit base
+# sched S c17 2 3 head full
+# sched S c17 2 3 head nocalls
+# sched E c17 2 4 head
+# sched M c17 2 4 1 nopath base
+# sched M c17 2 4 1 leaf2 base
+# sched M c17 2 4 1 full head
+# sched M c17 2 4 1 calls_explicit head
+# sched M c17 2 4 1 leaf1 head
+# sched M c17 2 4 1 call1 head
+# sched M c17 2 4 1 nocalls base
+# sched M c17 2 4 2 full base
+# sched M c17 2 4 2 call1 head
+# sched M c17 2 4 2 leaf2 head
+# sched M c17 2 4 2 leaf1 base
+# sched M c17 2 4 2 nocalls base
+# sched M c17 2 4 2 nopath head
+# sched M c17 2 4 2 calls_explicit head
+# sched M c17 2 4 3 calls_explicit head
+# sched M c17 2 4 3 full head
+# sched M c17 2 4 3 leaf1 base
+# sched M c17 2 4 3 nocalls head
+# sched M c17 2 4 3 leaf2 base
+# sched M c17 2 4 3 nopath head
+# sched M c17 2 4 3 call1 head
+# sched S c17 2 4 base full
+# sched S c17 2 4 base nocalls
+# sched E c17 2 5 base
+# sched M c17 2 5 1 leaf2 base
+# sched M c17 2 5 1 full head
+# sched M c17 2 5 1 nocalls head
+# sched M c17 2 5 1 nopath head
+# sched M c17 2 5 1 call1 head
+# sched M c17 2 5 1 leaf1 head
+# sched M c17 2 5 1 calls_explicit head
+# sched M c17 2 5 2 nocalls head
+# sched M c17 2 5 2 leaf1 head
+# sched M c17 2 5 2 nopath base
+# sched M c17 2 5 2 calls_explicit base
+# sched M c17 2 5 2 leaf2 base
+# sched M c17 2 5 2 full base
+# sched M c17 2 5 2 call1 head
+# sched M c17 2 5 3 nopath base
+# sched M c17 2 5 3 call1 base
+# sched M c17 2 5 3 calls_explicit head
+# sched M c17 2 5 3 leaf1 base
+# sched M c17 2 5 3 full head
+# sched M c17 2 5 3 nocalls head
+# sched M c17 2 5 3 leaf2 head
+# sched S c17 2 5 base full
+# sched S c17 2 5 base nocalls
+# sched E c17 2 6 head
+# sched M c17 2 6 1 nocalls base
+# sched M c17 2 6 1 leaf1 head
+# sched M c17 2 6 1 call1 base
+# sched M c17 2 6 1 leaf2 base
+# sched M c17 2 6 1 full base
+# sched M c17 2 6 1 nopath base
+# sched M c17 2 6 1 calls_explicit base
+# sched M c17 2 6 2 calls_explicit head
+# sched M c17 2 6 2 nopath head
+# sched M c17 2 6 2 nocalls base
+# sched M c17 2 6 2 full base
+# sched M c17 2 6 2 leaf1 head
+# sched M c17 2 6 2 leaf2 base
+# sched M c17 2 6 2 call1 base
+# sched M c17 2 6 3 call1 head
+# sched M c17 2 6 3 nopath base
+# sched M c17 2 6 3 leaf1 head
+# sched M c17 2 6 3 full head
+# sched M c17 2 6 3 nocalls base
+# sched M c17 2 6 3 calls_explicit head
+# sched M c17 2 6 3 leaf2 head
+# sched S c17 2 6 base full
+# sched S c17 2 6 base nocalls
+# sched E c17 2 7 base
+# sched M c17 2 7 1 nopath base
+# sched M c17 2 7 1 calls_explicit base
+# sched M c17 2 7 1 leaf2 base
+# sched M c17 2 7 1 call1 head
+# sched M c17 2 7 1 leaf1 base
+# sched M c17 2 7 1 full base
+# sched M c17 2 7 1 nocalls head
+# sched M c17 2 7 2 leaf2 base
+# sched M c17 2 7 2 calls_explicit head
+# sched M c17 2 7 2 call1 head
+# sched M c17 2 7 2 full head
+# sched M c17 2 7 2 leaf1 base
+# sched M c17 2 7 2 nopath head
+# sched M c17 2 7 2 nocalls head
+# sched M c17 2 7 3 full base
+# sched M c17 2 7 3 leaf2 base
+# sched M c17 2 7 3 nocalls base
+# sched M c17 2 7 3 calls_explicit base
+# sched M c17 2 7 3 nopath head
+# sched M c17 2 7 3 leaf1 head
+# sched M c17 2 7 3 call1 base
+# sched S c17 2 7 head full
+# sched S c17 2 7 base nocalls
+# sched E c17 2 8 head
+# sched M c17 2 8 1 nopath base
+# sched M c17 2 8 1 leaf2 base
+# sched M c17 2 8 1 full head
+# sched M c17 2 8 1 calls_explicit head
+# sched M c17 2 8 1 leaf1 base
+# sched M c17 2 8 1 nocalls base
+# sched M c17 2 8 1 call1 base
+# sched M c17 2 8 2 nopath head
+# sched M c17 2 8 2 calls_explicit base
+# sched M c17 2 8 2 nocalls head
+# sched M c17 2 8 2 leaf2 head
+# sched M c17 2 8 2 full head
+# sched M c17 2 8 2 call1 base
+# sched M c17 2 8 2 leaf1 base
+# sched M c17 2 8 3 nocalls head
+# sched M c17 2 8 3 calls_explicit head
+# sched M c17 2 8 3 leaf1 base
+# sched M c17 2 8 3 leaf2 head
+# sched M c17 2 8 3 nopath base
+# sched M c17 2 8 3 call1 head
+# sched M c17 2 8 3 full base
+# sched S c17 2 8 base full
+# sched S c17 2 8 base nocalls
+# sched E mixed2 2 1 base
+# sched M mixed2 2 1 1 exec_only base
+# sched M mixed2 2 1 1 full head
+# sched M mixed2 2 1 1 plan_only base
+# sched M mixed2 2 1 2 plan_only head
+# sched M mixed2 2 1 2 full head
+# sched M mixed2 2 1 2 exec_only base
+# sched M mixed2 2 1 3 plan_only head
+# sched M mixed2 2 1 3 full head
+# sched M mixed2 2 1 3 exec_only base
+# sched S mixed2 2 1 base plan_only
+# sched E mixed2 2 2 head
+# sched M mixed2 2 2 1 exec_only base
+# sched M mixed2 2 2 1 full head
+# sched M mixed2 2 2 1 plan_only head
+# sched M mixed2 2 2 2 plan_only head
+# sched M mixed2 2 2 2 exec_only head
+# sched M mixed2 2 2 2 full base
+# sched M mixed2 2 2 3 exec_only head
+# sched M mixed2 2 2 3 plan_only base
+# sched M mixed2 2 2 3 full base
+# sched S mixed2 2 2 head plan_only
+# sched E mixed2 2 3 base
+# sched M mixed2 2 3 1 exec_only head
+# sched M mixed2 2 3 1 full base
+# sched M mixed2 2 3 1 plan_only base
+# sched M mixed2 2 3 2 full base
+# sched M mixed2 2 3 2 exec_only base
+# sched M mixed2 2 3 2 plan_only base
+# sched M mixed2 2 3 3 exec_only base
+# sched M mixed2 2 3 3 full base
+# sched M mixed2 2 3 3 plan_only base
+# sched S mixed2 2 3 head plan_only
+# sched E mixed2 2 4 head
+# sched M mixed2 2 4 1 plan_only head
+# sched M mixed2 2 4 1 exec_only head
+# sched M mixed2 2 4 1 full base
+# sched M mixed2 2 4 2 exec_only base
+# sched M mixed2 2 4 2 full base
+# sched M mixed2 2 4 2 plan_only head
+# sched M mixed2 2 4 3 plan_only head
+# sched M mixed2 2 4 3 exec_only head
+# sched M mixed2 2 4 3 full base
+# sched S mixed2 2 4 base plan_only
+# sched E mixed2 2 5 base
+# sched M mixed2 2 5 1 full base
+# sched M mixed2 2 5 1 exec_only head
+# sched M mixed2 2 5 1 plan_only base
+# sched M mixed2 2 5 2 exec_only base
+# sched M mixed2 2 5 2 plan_only base
+# sched M mixed2 2 5 2 full base
+# sched M mixed2 2 5 3 plan_only head
+# sched M mixed2 2 5 3 full head
+# sched M mixed2 2 5 3 exec_only head
+# sched S mixed2 2 5 base plan_only
+# sched E mixed2 2 6 head
+# sched M mixed2 2 6 1 exec_only base
+# sched M mixed2 2 6 1 full base
+# sched M mixed2 2 6 1 plan_only head
+# sched M mixed2 2 6 2 exec_only base
+# sched M mixed2 2 6 2 plan_only base
+# sched M mixed2 2 6 2 full head
+# sched M mixed2 2 6 3 plan_only head
+# sched M mixed2 2 6 3 exec_only head
+# sched M mixed2 2 6 3 full head
+# sched S mixed2 2 6 head plan_only
+# sched E mixed2 2 7 base
+# sched M mixed2 2 7 1 plan_only base
+# sched M mixed2 2 7 1 exec_only head
+# sched M mixed2 2 7 1 full head
+# sched M mixed2 2 7 2 exec_only base
+# sched M mixed2 2 7 2 full head
+# sched M mixed2 2 7 2 plan_only head
+# sched M mixed2 2 7 3 plan_only base
+# sched M mixed2 2 7 3 exec_only head
+# sched M mixed2 2 7 3 full head
+# sched S mixed2 2 7 head plan_only
+# sched E mixed2 2 8 head
+# sched M mixed2 2 8 1 exec_only head
+# sched M mixed2 2 8 1 full head
+# sched M mixed2 2 8 1 plan_only head
+# sched M mixed2 2 8 2 plan_only base
+# sched M mixed2 2 8 2 full base
+# sched M mixed2 2 8 2 exec_only base
+# sched M mixed2 2 8 3 plan_only base
+# sched M mixed2 2 8 3 exec_only head
+# sched M mixed2 2 8 3 full head
+# sched S mixed2 2 8 base plan_only
+# sched E c17 3 1 head
+# sched M c17 3 1 1 full base
+# sched M c17 3 1 1 nopath head
+# sched M c17 3 1 1 leaf1 head
+# sched M c17 3 1 1 leaf2 base
+# sched M c17 3 1 1 calls_explicit head
+# sched M c17 3 1 1 nocalls head
+# sched M c17 3 1 1 call1 head
+# sched M c17 3 1 2 nocalls head
+# sched M c17 3 1 2 nopath base
+# sched M c17 3 1 2 call1 head
+# sched M c17 3 1 2 full head
+# sched M c17 3 1 2 calls_explicit head
+# sched M c17 3 1 2 leaf1 head
+# sched M c17 3 1 2 leaf2 base
+# sched M c17 3 1 3 nopath head
+# sched M c17 3 1 3 full base
+# sched M c17 3 1 3 call1 base
+# sched M c17 3 1 3 nocalls base
+# sched M c17 3 1 3 leaf2 head
+# sched M c17 3 1 3 calls_explicit head
+# sched M c17 3 1 3 leaf1 head
+# sched S c17 3 1 base full
+# sched S c17 3 1 base nocalls
+# sched E c17 3 2 base
+# sched M c17 3 2 1 leaf1 head
+# sched M c17 3 2 1 calls_explicit head
+# sched M c17 3 2 1 nocalls base
+# sched M c17 3 2 1 full base
+# sched M c17 3 2 1 leaf2 base
+# sched M c17 3 2 1 call1 head
+# sched M c17 3 2 1 nopath base
+# sched M c17 3 2 2 full head
+# sched M c17 3 2 2 calls_explicit base
+# sched M c17 3 2 2 leaf1 base
+# sched M c17 3 2 2 nopath head
+# sched M c17 3 2 2 call1 base
+# sched M c17 3 2 2 nocalls base
+# sched M c17 3 2 2 leaf2 base
+# sched M c17 3 2 3 calls_explicit head
+# sched M c17 3 2 3 call1 head
+# sched M c17 3 2 3 leaf1 head
+# sched M c17 3 2 3 leaf2 head
+# sched M c17 3 2 3 nocalls head
+# sched M c17 3 2 3 full head
+# sched M c17 3 2 3 nopath base
+# sched S c17 3 2 head full
+# sched S c17 3 2 head nocalls
+# sched E c17 3 3 head
+# sched M c17 3 3 1 leaf2 base
+# sched M c17 3 3 1 nopath head
+# sched M c17 3 3 1 call1 base
+# sched M c17 3 3 1 full head
+# sched M c17 3 3 1 nocalls head
+# sched M c17 3 3 1 calls_explicit head
+# sched M c17 3 3 1 leaf1 base
+# sched M c17 3 3 2 nocalls base
+# sched M c17 3 3 2 full head
+# sched M c17 3 3 2 leaf2 head
+# sched M c17 3 3 2 call1 head
+# sched M c17 3 3 2 calls_explicit head
+# sched M c17 3 3 2 leaf1 base
+# sched M c17 3 3 2 nopath head
+# sched M c17 3 3 3 leaf1 head
+# sched M c17 3 3 3 nopath head
+# sched M c17 3 3 3 leaf2 head
+# sched M c17 3 3 3 call1 base
+# sched M c17 3 3 3 nocalls base
+# sched M c17 3 3 3 calls_explicit base
+# sched M c17 3 3 3 full base
+# sched S c17 3 3 head full
+# sched S c17 3 3 head nocalls
+# sched E c17 3 4 base
+# sched M c17 3 4 1 nopath base
+# sched M c17 3 4 1 leaf1 base
+# sched M c17 3 4 1 nocalls head
+# sched M c17 3 4 1 call1 base
+# sched M c17 3 4 1 calls_explicit base
+# sched M c17 3 4 1 leaf2 base
+# sched M c17 3 4 1 full base
+# sched M c17 3 4 2 leaf2 head
+# sched M c17 3 4 2 nocalls base
+# sched M c17 3 4 2 call1 base
+# sched M c17 3 4 2 leaf1 head
+# sched M c17 3 4 2 calls_explicit base
+# sched M c17 3 4 2 full base
+# sched M c17 3 4 2 nopath base
+# sched M c17 3 4 3 calls_explicit head
+# sched M c17 3 4 3 nocalls base
+# sched M c17 3 4 3 nopath head
+# sched M c17 3 4 3 full head
+# sched M c17 3 4 3 leaf2 head
+# sched M c17 3 4 3 call1 base
+# sched M c17 3 4 3 leaf1 base
+# sched S c17 3 4 base full
+# sched S c17 3 4 base nocalls
+# sched E c17 3 5 head
+# sched M c17 3 5 1 nocalls head
+# sched M c17 3 5 1 full head
+# sched M c17 3 5 1 nopath head
+# sched M c17 3 5 1 call1 base
+# sched M c17 3 5 1 leaf1 head
+# sched M c17 3 5 1 calls_explicit base
+# sched M c17 3 5 1 leaf2 head
+# sched M c17 3 5 2 leaf1 head
+# sched M c17 3 5 2 full head
+# sched M c17 3 5 2 leaf2 base
+# sched M c17 3 5 2 calls_explicit base
+# sched M c17 3 5 2 nopath base
+# sched M c17 3 5 2 call1 base
+# sched M c17 3 5 2 nocalls head
+# sched M c17 3 5 3 full head
+# sched M c17 3 5 3 nocalls base
+# sched M c17 3 5 3 call1 head
+# sched M c17 3 5 3 nopath base
+# sched M c17 3 5 3 leaf2 head
+# sched M c17 3 5 3 leaf1 head
+# sched M c17 3 5 3 calls_explicit base
+# sched S c17 3 5 head full
+# sched S c17 3 5 head nocalls
+# sched E c17 3 6 base
+# sched M c17 3 6 1 leaf1 base
+# sched M c17 3 6 1 leaf2 head
+# sched M c17 3 6 1 calls_explicit head
+# sched M c17 3 6 1 nocalls head
+# sched M c17 3 6 1 call1 head
+# sched M c17 3 6 1 nopath base
+# sched M c17 3 6 1 full base
+# sched M c17 3 6 2 nopath base
+# sched M c17 3 6 2 leaf2 head
+# sched M c17 3 6 2 calls_explicit base
+# sched M c17 3 6 2 call1 head
+# sched M c17 3 6 2 full base
+# sched M c17 3 6 2 leaf1 head
+# sched M c17 3 6 2 nocalls base
+# sched M c17 3 6 3 full base
+# sched M c17 3 6 3 leaf1 base
+# sched M c17 3 6 3 call1 head
+# sched M c17 3 6 3 leaf2 base
+# sched M c17 3 6 3 nopath head
+# sched M c17 3 6 3 nocalls base
+# sched M c17 3 6 3 calls_explicit base
+# sched S c17 3 6 base full
+# sched S c17 3 6 head nocalls
+# sched E c17 3 7 head
+# sched M c17 3 7 1 leaf1 base
+# sched M c17 3 7 1 nopath head
+# sched M c17 3 7 1 full head
+# sched M c17 3 7 1 nocalls head
+# sched M c17 3 7 1 calls_explicit base
+# sched M c17 3 7 1 call1 base
+# sched M c17 3 7 1 leaf2 base
+# sched M c17 3 7 2 call1 base
+# sched M c17 3 7 2 full head
+# sched M c17 3 7 2 leaf1 base
+# sched M c17 3 7 2 leaf2 base
+# sched M c17 3 7 2 nopath head
+# sched M c17 3 7 2 nocalls base
+# sched M c17 3 7 2 calls_explicit head
+# sched M c17 3 7 3 leaf1 base
+# sched M c17 3 7 3 nopath base
+# sched M c17 3 7 3 full base
+# sched M c17 3 7 3 nocalls head
+# sched M c17 3 7 3 leaf2 base
+# sched M c17 3 7 3 calls_explicit base
+# sched M c17 3 7 3 call1 base
+# sched S c17 3 7 head full
+# sched S c17 3 7 base nocalls
+# sched E c17 3 8 base
+# sched M c17 3 8 1 leaf2 head
+# sched M c17 3 8 1 leaf1 base
+# sched M c17 3 8 1 nocalls head
+# sched M c17 3 8 1 full base
+# sched M c17 3 8 1 calls_explicit head
+# sched M c17 3 8 1 nopath base
+# sched M c17 3 8 1 call1 head
+# sched M c17 3 8 2 leaf2 head
+# sched M c17 3 8 2 nopath base
+# sched M c17 3 8 2 full head
+# sched M c17 3 8 2 leaf1 head
+# sched M c17 3 8 2 calls_explicit head
+# sched M c17 3 8 2 call1 head
+# sched M c17 3 8 2 nocalls base
+# sched M c17 3 8 3 nopath head
+# sched M c17 3 8 3 nocalls head
+# sched M c17 3 8 3 leaf2 base
+# sched M c17 3 8 3 full base
+# sched M c17 3 8 3 call1 head
+# sched M c17 3 8 3 leaf1 base
+# sched M c17 3 8 3 calls_explicit base
+# sched S c17 3 8 head full
+# sched S c17 3 8 base nocalls
+# sched E mixed2 3 1 head
+# sched M mixed2 3 1 1 exec_only head
+# sched M mixed2 3 1 1 plan_only head
+# sched M mixed2 3 1 1 full head
+# sched M mixed2 3 1 2 full head
+# sched M mixed2 3 1 2 plan_only head
+# sched M mixed2 3 1 2 exec_only head
+# sched M mixed2 3 1 3 exec_only base
+# sched M mixed2 3 1 3 plan_only base
+# sched M mixed2 3 1 3 full head
+# sched S mixed2 3 1 head plan_only
+# sched E mixed2 3 2 base
+# sched M mixed2 3 2 1 exec_only head
+# sched M mixed2 3 2 1 plan_only head
+# sched M mixed2 3 2 1 full base
+# sched M mixed2 3 2 2 plan_only base
+# sched M mixed2 3 2 2 exec_only base
+# sched M mixed2 3 2 2 full base
+# sched M mixed2 3 2 3 plan_only head
+# sched M mixed2 3 2 3 full base
+# sched M mixed2 3 2 3 exec_only base
+# sched S mixed2 3 2 base plan_only
+# sched E mixed2 3 3 head
+# sched M mixed2 3 3 1 full head
+# sched M mixed2 3 3 1 plan_only base
+# sched M mixed2 3 3 1 exec_only head
+# sched M mixed2 3 3 2 plan_only head
+# sched M mixed2 3 3 2 full head
+# sched M mixed2 3 3 2 exec_only base
+# sched M mixed2 3 3 3 exec_only base
+# sched M mixed2 3 3 3 full head
+# sched M mixed2 3 3 3 plan_only base
+# sched S mixed2 3 3 base plan_only
+# sched E mixed2 3 4 base
+# sched M mixed2 3 4 1 exec_only base
+# sched M mixed2 3 4 1 plan_only base
+# sched M mixed2 3 4 1 full base
+# sched M mixed2 3 4 2 plan_only base
+# sched M mixed2 3 4 2 exec_only base
+# sched M mixed2 3 4 2 full head
+# sched M mixed2 3 4 3 full base
+# sched M mixed2 3 4 3 exec_only head
+# sched M mixed2 3 4 3 plan_only head
+# sched S mixed2 3 4 base plan_only
+# sched E mixed2 3 5 head
+# sched M mixed2 3 5 1 full head
+# sched M mixed2 3 5 1 plan_only base
+# sched M mixed2 3 5 1 exec_only head
+# sched M mixed2 3 5 2 plan_only head
+# sched M mixed2 3 5 2 exec_only base
+# sched M mixed2 3 5 2 full head
+# sched M mixed2 3 5 3 plan_only head
+# sched M mixed2 3 5 3 full base
+# sched M mixed2 3 5 3 exec_only base
+# sched S mixed2 3 5 base plan_only
+# sched E mixed2 3 6 base
+# sched M mixed2 3 6 1 full base
+# sched M mixed2 3 6 1 exec_only head
+# sched M mixed2 3 6 1 plan_only base
+# sched M mixed2 3 6 2 full head
+# sched M mixed2 3 6 2 exec_only head
+# sched M mixed2 3 6 2 plan_only base
+# sched M mixed2 3 6 3 plan_only base
+# sched M mixed2 3 6 3 full base
+# sched M mixed2 3 6 3 exec_only base
+# sched S mixed2 3 6 base plan_only
+# sched E mixed2 3 7 head
+# sched M mixed2 3 7 1 full base
+# sched M mixed2 3 7 1 exec_only base
+# sched M mixed2 3 7 1 plan_only head
+# sched M mixed2 3 7 2 full base
+# sched M mixed2 3 7 2 plan_only head
+# sched M mixed2 3 7 2 exec_only base
+# sched M mixed2 3 7 3 plan_only base
+# sched M mixed2 3 7 3 full base
+# sched M mixed2 3 7 3 exec_only head
+# sched S mixed2 3 7 head plan_only
+# sched E mixed2 3 8 base
+# sched M mixed2 3 8 1 full base
+# sched M mixed2 3 8 1 plan_only base
+# sched M mixed2 3 8 1 exec_only head
+# sched M mixed2 3 8 2 exec_only head
+# sched M mixed2 3 8 2 plan_only head
+# sched M mixed2 3 8 2 full head
+# sched M mixed2 3 8 3 plan_only head
+# sched M mixed2 3 8 3 full head
+# sched M mixed2 3 8 3 exec_only head
+# sched S mixed2 3 8 base plan_only
+# sched E c17 4 1 base
+# sched M c17 4 1 1 call1 base
+# sched M c17 4 1 1 calls_explicit base
+# sched M c17 4 1 1 nopath base
+# sched M c17 4 1 1 leaf1 base
+# sched M c17 4 1 1 full base
+# sched M c17 4 1 1 leaf2 head
+# sched M c17 4 1 1 nocalls base
+# sched M c17 4 1 2 leaf1 head
+# sched M c17 4 1 2 call1 head
+# sched M c17 4 1 2 full head
+# sched M c17 4 1 2 nopath head
+# sched M c17 4 1 2 calls_explicit base
+# sched M c17 4 1 2 leaf2 head
+# sched M c17 4 1 2 nocalls head
+# sched M c17 4 1 3 full base
+# sched M c17 4 1 3 nocalls head
+# sched M c17 4 1 3 nopath base
+# sched M c17 4 1 3 leaf1 base
+# sched M c17 4 1 3 leaf2 head
+# sched M c17 4 1 3 call1 head
+# sched M c17 4 1 3 calls_explicit base
+# sched S c17 4 1 head full
+# sched S c17 4 1 base nocalls
+# sched E c17 4 2 head
+# sched M c17 4 2 1 leaf2 base
+# sched M c17 4 2 1 call1 head
+# sched M c17 4 2 1 nocalls head
+# sched M c17 4 2 1 leaf1 base
+# sched M c17 4 2 1 calls_explicit base
+# sched M c17 4 2 1 nopath head
+# sched M c17 4 2 1 full base
+# sched M c17 4 2 2 calls_explicit base
+# sched M c17 4 2 2 nocalls base
+# sched M c17 4 2 2 call1 head
+# sched M c17 4 2 2 nopath head
+# sched M c17 4 2 2 leaf1 head
+# sched M c17 4 2 2 leaf2 head
+# sched M c17 4 2 2 full head
+# sched M c17 4 2 3 leaf1 head
+# sched M c17 4 2 3 calls_explicit head
+# sched M c17 4 2 3 call1 head
+# sched M c17 4 2 3 nopath base
+# sched M c17 4 2 3 full base
+# sched M c17 4 2 3 leaf2 base
+# sched M c17 4 2 3 nocalls head
+# sched S c17 4 2 base full
+# sched S c17 4 2 head nocalls
+# sched E c17 4 3 base
+# sched M c17 4 3 1 leaf1 base
+# sched M c17 4 3 1 full head
+# sched M c17 4 3 1 leaf2 head
+# sched M c17 4 3 1 call1 base
+# sched M c17 4 3 1 calls_explicit head
+# sched M c17 4 3 1 nocalls head
+# sched M c17 4 3 1 nopath base
+# sched M c17 4 3 2 leaf2 head
+# sched M c17 4 3 2 leaf1 head
+# sched M c17 4 3 2 call1 base
+# sched M c17 4 3 2 calls_explicit base
+# sched M c17 4 3 2 full base
+# sched M c17 4 3 2 nopath base
+# sched M c17 4 3 2 nocalls base
+# sched M c17 4 3 3 full head
+# sched M c17 4 3 3 leaf1 base
+# sched M c17 4 3 3 nopath base
+# sched M c17 4 3 3 leaf2 head
+# sched M c17 4 3 3 nocalls head
+# sched M c17 4 3 3 calls_explicit base
+# sched M c17 4 3 3 call1 head
+# sched S c17 4 3 base full
+# sched S c17 4 3 head nocalls
+# sched E c17 4 4 head
+# sched M c17 4 4 1 calls_explicit head
+# sched M c17 4 4 1 leaf1 base
+# sched M c17 4 4 1 call1 base
+# sched M c17 4 4 1 nocalls base
+# sched M c17 4 4 1 leaf2 head
+# sched M c17 4 4 1 full base
+# sched M c17 4 4 1 nopath head
+# sched M c17 4 4 2 nocalls head
+# sched M c17 4 4 2 calls_explicit head
+# sched M c17 4 4 2 leaf2 base
+# sched M c17 4 4 2 nopath base
+# sched M c17 4 4 2 leaf1 base
+# sched M c17 4 4 2 call1 head
+# sched M c17 4 4 2 full base
+# sched M c17 4 4 3 leaf2 base
+# sched M c17 4 4 3 nocalls base
+# sched M c17 4 4 3 call1 base
+# sched M c17 4 4 3 calls_explicit head
+# sched M c17 4 4 3 leaf1 base
+# sched M c17 4 4 3 nopath head
+# sched M c17 4 4 3 full base
+# sched S c17 4 4 base full
+# sched S c17 4 4 base nocalls
+# sched E c17 4 5 base
+# sched M c17 4 5 1 leaf1 head
+# sched M c17 4 5 1 calls_explicit base
+# sched M c17 4 5 1 leaf2 base
+# sched M c17 4 5 1 full head
+# sched M c17 4 5 1 call1 base
+# sched M c17 4 5 1 nopath head
+# sched M c17 4 5 1 nocalls head
+# sched M c17 4 5 2 calls_explicit base
+# sched M c17 4 5 2 full head
+# sched M c17 4 5 2 leaf1 base
+# sched M c17 4 5 2 nopath head
+# sched M c17 4 5 2 leaf2 head
+# sched M c17 4 5 2 call1 head
+# sched M c17 4 5 2 nocalls head
+# sched M c17 4 5 3 calls_explicit head
+# sched M c17 4 5 3 full head
+# sched M c17 4 5 3 leaf2 base
+# sched M c17 4 5 3 leaf1 head
+# sched M c17 4 5 3 nocalls base
+# sched M c17 4 5 3 nopath base
+# sched M c17 4 5 3 call1 head
+# sched S c17 4 5 head full
+# sched S c17 4 5 base nocalls
+# sched E c17 4 6 head
+# sched M c17 4 6 1 nopath base
+# sched M c17 4 6 1 nocalls base
+# sched M c17 4 6 1 full head
+# sched M c17 4 6 1 call1 base
+# sched M c17 4 6 1 leaf1 head
+# sched M c17 4 6 1 leaf2 base
+# sched M c17 4 6 1 calls_explicit head
+# sched M c17 4 6 2 calls_explicit base
+# sched M c17 4 6 2 full head
+# sched M c17 4 6 2 call1 base
+# sched M c17 4 6 2 leaf2 head
+# sched M c17 4 6 2 nopath head
+# sched M c17 4 6 2 nocalls base
+# sched M c17 4 6 2 leaf1 head
+# sched M c17 4 6 3 call1 head
+# sched M c17 4 6 3 leaf2 head
+# sched M c17 4 6 3 calls_explicit base
+# sched M c17 4 6 3 full base
+# sched M c17 4 6 3 leaf1 head
+# sched M c17 4 6 3 nopath head
+# sched M c17 4 6 3 nocalls head
+# sched S c17 4 6 base full
+# sched S c17 4 6 base nocalls
+# sched E c17 4 7 base
+# sched M c17 4 7 1 nopath head
+# sched M c17 4 7 1 nocalls head
+# sched M c17 4 7 1 calls_explicit head
+# sched M c17 4 7 1 leaf2 base
+# sched M c17 4 7 1 call1 head
+# sched M c17 4 7 1 full base
+# sched M c17 4 7 1 leaf1 base
+# sched M c17 4 7 2 leaf1 head
+# sched M c17 4 7 2 nopath base
+# sched M c17 4 7 2 nocalls head
+# sched M c17 4 7 2 leaf2 base
+# sched M c17 4 7 2 full head
+# sched M c17 4 7 2 call1 base
+# sched M c17 4 7 2 calls_explicit base
+# sched M c17 4 7 3 leaf1 head
+# sched M c17 4 7 3 nopath base
+# sched M c17 4 7 3 full base
+# sched M c17 4 7 3 leaf2 base
+# sched M c17 4 7 3 call1 head
+# sched M c17 4 7 3 nocalls base
+# sched M c17 4 7 3 calls_explicit head
+# sched S c17 4 7 head full
+# sched S c17 4 7 base nocalls
+# sched E c17 4 8 head
+# sched M c17 4 8 1 leaf2 base
+# sched M c17 4 8 1 leaf1 head
+# sched M c17 4 8 1 nopath head
+# sched M c17 4 8 1 calls_explicit head
+# sched M c17 4 8 1 nocalls base
+# sched M c17 4 8 1 full base
+# sched M c17 4 8 1 call1 base
+# sched M c17 4 8 2 nopath base
+# sched M c17 4 8 2 call1 base
+# sched M c17 4 8 2 calls_explicit head
+# sched M c17 4 8 2 leaf1 base
+# sched M c17 4 8 2 nocalls base
+# sched M c17 4 8 2 leaf2 base
+# sched M c17 4 8 2 full head
+# sched M c17 4 8 3 call1 base
+# sched M c17 4 8 3 calls_explicit head
+# sched M c17 4 8 3 leaf2 head
+# sched M c17 4 8 3 nopath head
+# sched M c17 4 8 3 nocalls base
+# sched M c17 4 8 3 full head
+# sched M c17 4 8 3 leaf1 base
+# sched S c17 4 8 head full
+# sched S c17 4 8 base nocalls
+# sched E mixed2 4 1 head
+# sched M mixed2 4 1 1 full base
+# sched M mixed2 4 1 1 exec_only head
+# sched M mixed2 4 1 1 plan_only head
+# sched M mixed2 4 1 2 exec_only base
+# sched M mixed2 4 1 2 full base
+# sched M mixed2 4 1 2 plan_only base
+# sched M mixed2 4 1 3 exec_only base
+# sched M mixed2 4 1 3 full head
+# sched M mixed2 4 1 3 plan_only head
+# sched S mixed2 4 1 base plan_only
+# sched E mixed2 4 2 base
+# sched M mixed2 4 2 1 full head
+# sched M mixed2 4 2 1 exec_only head
+# sched M mixed2 4 2 1 plan_only base
+# sched M mixed2 4 2 2 exec_only head
+# sched M mixed2 4 2 2 plan_only base
+# sched M mixed2 4 2 2 full head
+# sched M mixed2 4 2 3 full head
+# sched M mixed2 4 2 3 exec_only base
+# sched M mixed2 4 2 3 plan_only base
+# sched S mixed2 4 2 base plan_only
+# sched E mixed2 4 3 head
+# sched M mixed2 4 3 1 exec_only base
+# sched M mixed2 4 3 1 full base
+# sched M mixed2 4 3 1 plan_only base
+# sched M mixed2 4 3 2 exec_only base
+# sched M mixed2 4 3 2 full base
+# sched M mixed2 4 3 2 plan_only head
+# sched M mixed2 4 3 3 full head
+# sched M mixed2 4 3 3 plan_only base
+# sched M mixed2 4 3 3 exec_only head
+# sched S mixed2 4 3 head plan_only
+# sched E mixed2 4 4 base
+# sched M mixed2 4 4 1 plan_only head
+# sched M mixed2 4 4 1 full head
+# sched M mixed2 4 4 1 exec_only base
+# sched M mixed2 4 4 2 full base
+# sched M mixed2 4 4 2 plan_only head
+# sched M mixed2 4 4 2 exec_only head
+# sched M mixed2 4 4 3 plan_only head
+# sched M mixed2 4 4 3 exec_only base
+# sched M mixed2 4 4 3 full head
+# sched S mixed2 4 4 head plan_only
+# sched E mixed2 4 5 head
+# sched M mixed2 4 5 1 exec_only head
+# sched M mixed2 4 5 1 plan_only base
+# sched M mixed2 4 5 1 full base
+# sched M mixed2 4 5 2 exec_only base
+# sched M mixed2 4 5 2 plan_only base
+# sched M mixed2 4 5 2 full head
+# sched M mixed2 4 5 3 exec_only head
+# sched M mixed2 4 5 3 full head
+# sched M mixed2 4 5 3 plan_only base
+# sched S mixed2 4 5 head plan_only
+# sched E mixed2 4 6 base
+# sched M mixed2 4 6 1 full base
+# sched M mixed2 4 6 1 exec_only base
+# sched M mixed2 4 6 1 plan_only base
+# sched M mixed2 4 6 2 plan_only head
+# sched M mixed2 4 6 2 exec_only base
+# sched M mixed2 4 6 2 full head
+# sched M mixed2 4 6 3 plan_only head
+# sched M mixed2 4 6 3 full head
+# sched M mixed2 4 6 3 exec_only head
+# sched S mixed2 4 6 base plan_only
+# sched E mixed2 4 7 head
+# sched M mixed2 4 7 1 full base
+# sched M mixed2 4 7 1 plan_only base
+# sched M mixed2 4 7 1 exec_only head
+# sched M mixed2 4 7 2 plan_only base
+# sched M mixed2 4 7 2 exec_only head
+# sched M mixed2 4 7 2 full base
+# sched M mixed2 4 7 3 plan_only head
+# sched M mixed2 4 7 3 full base
+# sched M mixed2 4 7 3 exec_only head
+# sched S mixed2 4 7 base plan_only
+# sched E mixed2 4 8 base
+# sched M mixed2 4 8 1 full base
+# sched M mixed2 4 8 1 plan_only head
+# sched M mixed2 4 8 1 exec_only base
+# sched M mixed2 4 8 2 full head
+# sched M mixed2 4 8 2 exec_only base
+# sched M mixed2 4 8 2 plan_only head
+# sched M mixed2 4 8 3 plan_only head
+# sched M mixed2 4 8 3 full base
+# sched M mixed2 4 8 3 exec_only head
+# sched S mixed2 4 8 base plan_only
+# sched E c17 5 1 head
+# sched M c17 5 1 1 nopath base
+# sched M c17 5 1 1 leaf2 head
+# sched M c17 5 1 1 nocalls head
+# sched M c17 5 1 1 full head
+# sched M c17 5 1 1 call1 head
+# sched M c17 5 1 1 leaf1 head
+# sched M c17 5 1 1 calls_explicit head
+# sched M c17 5 1 2 calls_explicit base
+# sched M c17 5 1 2 nocalls base
+# sched M c17 5 1 2 full base
+# sched M c17 5 1 2 call1 base
+# sched M c17 5 1 2 leaf1 base
+# sched M c17 5 1 2 nopath base
+# sched M c17 5 1 2 leaf2 base
+# sched M c17 5 1 3 nopath head
+# sched M c17 5 1 3 leaf1 base
+# sched M c17 5 1 3 leaf2 base
+# sched M c17 5 1 3 calls_explicit base
+# sched M c17 5 1 3 call1 head
+# sched M c17 5 1 3 full base
+# sched M c17 5 1 3 nocalls head
+# sched S c17 5 1 head full
+# sched S c17 5 1 base nocalls
+# sched E c17 5 2 base
+# sched M c17 5 2 1 calls_explicit base
+# sched M c17 5 2 1 nopath base
+# sched M c17 5 2 1 leaf1 head
+# sched M c17 5 2 1 nocalls base
+# sched M c17 5 2 1 call1 base
+# sched M c17 5 2 1 full base
+# sched M c17 5 2 1 leaf2 base
+# sched M c17 5 2 2 nopath base
+# sched M c17 5 2 2 nocalls base
+# sched M c17 5 2 2 leaf2 base
+# sched M c17 5 2 2 call1 base
+# sched M c17 5 2 2 full head
+# sched M c17 5 2 2 leaf1 head
+# sched M c17 5 2 2 calls_explicit base
+# sched M c17 5 2 3 nopath head
+# sched M c17 5 2 3 nocalls head
+# sched M c17 5 2 3 full head
+# sched M c17 5 2 3 calls_explicit head
+# sched M c17 5 2 3 call1 base
+# sched M c17 5 2 3 leaf2 base
+# sched M c17 5 2 3 leaf1 head
+# sched S c17 5 2 base full
+# sched S c17 5 2 base nocalls
+# sched E c17 5 3 head
+# sched M c17 5 3 1 nocalls head
+# sched M c17 5 3 1 nopath head
+# sched M c17 5 3 1 call1 head
+# sched M c17 5 3 1 leaf2 base
+# sched M c17 5 3 1 calls_explicit base
+# sched M c17 5 3 1 leaf1 base
+# sched M c17 5 3 1 full base
+# sched M c17 5 3 2 nocalls head
+# sched M c17 5 3 2 leaf2 head
+# sched M c17 5 3 2 call1 base
+# sched M c17 5 3 2 full head
+# sched M c17 5 3 2 calls_explicit head
+# sched M c17 5 3 2 nopath head
+# sched M c17 5 3 2 leaf1 head
+# sched M c17 5 3 3 nocalls head
+# sched M c17 5 3 3 leaf2 head
+# sched M c17 5 3 3 nopath head
+# sched M c17 5 3 3 full head
+# sched M c17 5 3 3 calls_explicit head
+# sched M c17 5 3 3 leaf1 head
+# sched M c17 5 3 3 call1 head
+# sched S c17 5 3 head full
+# sched S c17 5 3 head nocalls
+# sched E c17 5 4 base
+# sched M c17 5 4 1 leaf2 head
+# sched M c17 5 4 1 call1 head
+# sched M c17 5 4 1 leaf1 base
+# sched M c17 5 4 1 full head
+# sched M c17 5 4 1 nopath head
+# sched M c17 5 4 1 calls_explicit head
+# sched M c17 5 4 1 nocalls base
+# sched M c17 5 4 2 leaf1 head
+# sched M c17 5 4 2 nopath base
+# sched M c17 5 4 2 full head
+# sched M c17 5 4 2 nocalls head
+# sched M c17 5 4 2 leaf2 base
+# sched M c17 5 4 2 call1 base
+# sched M c17 5 4 2 calls_explicit head
+# sched M c17 5 4 3 nopath base
+# sched M c17 5 4 3 leaf1 base
+# sched M c17 5 4 3 full base
+# sched M c17 5 4 3 calls_explicit base
+# sched M c17 5 4 3 nocalls base
+# sched M c17 5 4 3 leaf2 base
+# sched M c17 5 4 3 call1 base
+# sched S c17 5 4 base full
+# sched S c17 5 4 base nocalls
+# sched E c17 5 5 head
+# sched M c17 5 5 1 nocalls head
+# sched M c17 5 5 1 leaf2 base
+# sched M c17 5 5 1 calls_explicit base
+# sched M c17 5 5 1 call1 head
+# sched M c17 5 5 1 nopath head
+# sched M c17 5 5 1 full base
+# sched M c17 5 5 1 leaf1 head
+# sched M c17 5 5 2 full head
+# sched M c17 5 5 2 calls_explicit head
+# sched M c17 5 5 2 leaf1 base
+# sched M c17 5 5 2 leaf2 head
+# sched M c17 5 5 2 nocalls base
+# sched M c17 5 5 2 nopath base
+# sched M c17 5 5 2 call1 head
+# sched M c17 5 5 3 leaf2 base
+# sched M c17 5 5 3 nocalls head
+# sched M c17 5 5 3 full base
+# sched M c17 5 5 3 call1 head
+# sched M c17 5 5 3 leaf1 head
+# sched M c17 5 5 3 nopath base
+# sched M c17 5 5 3 calls_explicit head
+# sched S c17 5 5 head full
+# sched S c17 5 5 base nocalls
+# sched E c17 5 6 base
+# sched M c17 5 6 1 calls_explicit base
+# sched M c17 5 6 1 leaf2 head
+# sched M c17 5 6 1 nopath base
+# sched M c17 5 6 1 call1 base
+# sched M c17 5 6 1 full base
+# sched M c17 5 6 1 nocalls head
+# sched M c17 5 6 1 leaf1 base
+# sched M c17 5 6 2 full base
+# sched M c17 5 6 2 leaf1 head
+# sched M c17 5 6 2 call1 base
+# sched M c17 5 6 2 leaf2 head
+# sched M c17 5 6 2 nopath base
+# sched M c17 5 6 2 calls_explicit base
+# sched M c17 5 6 2 nocalls base
+# sched M c17 5 6 3 calls_explicit head
+# sched M c17 5 6 3 call1 base
+# sched M c17 5 6 3 nopath base
+# sched M c17 5 6 3 leaf1 base
+# sched M c17 5 6 3 full head
+# sched M c17 5 6 3 leaf2 base
+# sched M c17 5 6 3 nocalls base
+# sched S c17 5 6 base full
+# sched S c17 5 6 head nocalls
+# sched E c17 5 7 head
+# sched M c17 5 7 1 leaf2 head
+# sched M c17 5 7 1 call1 base
+# sched M c17 5 7 1 calls_explicit base
+# sched M c17 5 7 1 full base
+# sched M c17 5 7 1 leaf1 base
+# sched M c17 5 7 1 nocalls base
+# sched M c17 5 7 1 nopath base
+# sched M c17 5 7 2 calls_explicit base
+# sched M c17 5 7 2 leaf2 base
+# sched M c17 5 7 2 call1 head
+# sched M c17 5 7 2 full base
+# sched M c17 5 7 2 nocalls head
+# sched M c17 5 7 2 nopath head
+# sched M c17 5 7 2 leaf1 base
+# sched M c17 5 7 3 full head
+# sched M c17 5 7 3 leaf1 base
+# sched M c17 5 7 3 leaf2 head
+# sched M c17 5 7 3 call1 head
+# sched M c17 5 7 3 calls_explicit head
+# sched M c17 5 7 3 nocalls base
+# sched M c17 5 7 3 nopath head
+# sched S c17 5 7 base full
+# sched S c17 5 7 head nocalls
+# sched E c17 5 8 base
+# sched M c17 5 8 1 calls_explicit head
+# sched M c17 5 8 1 nocalls base
+# sched M c17 5 8 1 leaf2 head
+# sched M c17 5 8 1 leaf1 base
+# sched M c17 5 8 1 nopath head
+# sched M c17 5 8 1 call1 base
+# sched M c17 5 8 1 full head
+# sched M c17 5 8 2 leaf2 head
+# sched M c17 5 8 2 nopath head
+# sched M c17 5 8 2 call1 head
+# sched M c17 5 8 2 calls_explicit head
+# sched M c17 5 8 2 nocalls head
+# sched M c17 5 8 2 leaf1 head
+# sched M c17 5 8 2 full head
+# sched M c17 5 8 3 call1 head
+# sched M c17 5 8 3 nopath head
+# sched M c17 5 8 3 nocalls base
+# sched M c17 5 8 3 full base
+# sched M c17 5 8 3 leaf1 head
+# sched M c17 5 8 3 calls_explicit base
+# sched M c17 5 8 3 leaf2 head
+# sched S c17 5 8 head full
+# sched S c17 5 8 base nocalls
+# sched E mixed2 5 1 base
+# sched M mixed2 5 1 1 plan_only base
+# sched M mixed2 5 1 1 full base
+# sched M mixed2 5 1 1 exec_only head
+# sched M mixed2 5 1 2 plan_only head
+# sched M mixed2 5 1 2 full base
+# sched M mixed2 5 1 2 exec_only base
+# sched M mixed2 5 1 3 plan_only head
+# sched M mixed2 5 1 3 full base
+# sched M mixed2 5 1 3 exec_only base
+# sched S mixed2 5 1 head plan_only
+# sched E mixed2 5 2 head
+# sched M mixed2 5 2 1 exec_only head
+# sched M mixed2 5 2 1 plan_only head
+# sched M mixed2 5 2 1 full base
+# sched M mixed2 5 2 2 full head
+# sched M mixed2 5 2 2 plan_only base
+# sched M mixed2 5 2 2 exec_only head
+# sched M mixed2 5 2 3 plan_only base
+# sched M mixed2 5 2 3 full head
+# sched M mixed2 5 2 3 exec_only head
+# sched S mixed2 5 2 head plan_only
+# sched E mixed2 5 3 base
+# sched M mixed2 5 3 1 plan_only base
+# sched M mixed2 5 3 1 exec_only base
+# sched M mixed2 5 3 1 full head
+# sched M mixed2 5 3 2 plan_only head
+# sched M mixed2 5 3 2 exec_only base
+# sched M mixed2 5 3 2 full base
+# sched M mixed2 5 3 3 full head
+# sched M mixed2 5 3 3 exec_only head
+# sched M mixed2 5 3 3 plan_only head
+# sched S mixed2 5 3 base plan_only
+# sched E mixed2 5 4 head
+# sched M mixed2 5 4 1 full base
+# sched M mixed2 5 4 1 exec_only head
+# sched M mixed2 5 4 1 plan_only head
+# sched M mixed2 5 4 2 plan_only base
+# sched M mixed2 5 4 2 full head
+# sched M mixed2 5 4 2 exec_only base
+# sched M mixed2 5 4 3 plan_only base
+# sched M mixed2 5 4 3 full base
+# sched M mixed2 5 4 3 exec_only head
+# sched S mixed2 5 4 head plan_only
+# sched E mixed2 5 5 base
+# sched M mixed2 5 5 1 plan_only base
+# sched M mixed2 5 5 1 full base
+# sched M mixed2 5 5 1 exec_only head
+# sched M mixed2 5 5 2 full base
+# sched M mixed2 5 5 2 exec_only base
+# sched M mixed2 5 5 2 plan_only head
+# sched M mixed2 5 5 3 plan_only base
+# sched M mixed2 5 5 3 full head
+# sched M mixed2 5 5 3 exec_only head
+# sched S mixed2 5 5 head plan_only
+# sched E mixed2 5 6 head
+# sched M mixed2 5 6 1 full head
+# sched M mixed2 5 6 1 exec_only base
+# sched M mixed2 5 6 1 plan_only head
+# sched M mixed2 5 6 2 full head
+# sched M mixed2 5 6 2 plan_only head
+# sched M mixed2 5 6 2 exec_only head
+# sched M mixed2 5 6 3 full base
+# sched M mixed2 5 6 3 plan_only base
+# sched M mixed2 5 6 3 exec_only base
+# sched S mixed2 5 6 head plan_only
+# sched E mixed2 5 7 base
+# sched M mixed2 5 7 1 exec_only head
+# sched M mixed2 5 7 1 plan_only base
+# sched M mixed2 5 7 1 full head
+# sched M mixed2 5 7 2 full head
+# sched M mixed2 5 7 2 exec_only base
+# sched M mixed2 5 7 2 plan_only base
+# sched M mixed2 5 7 3 full base
+# sched M mixed2 5 7 3 plan_only head
+# sched M mixed2 5 7 3 exec_only base
+# sched S mixed2 5 7 head plan_only
+# sched E mixed2 5 8 head
+# sched M mixed2 5 8 1 full head
+# sched M mixed2 5 8 1 plan_only head
+# sched M mixed2 5 8 1 exec_only base
+# sched M mixed2 5 8 2 full base
+# sched M mixed2 5 8 2 plan_only base
+# sched M mixed2 5 8 2 exec_only head
+# sched M mixed2 5 8 3 plan_only head
+# sched M mixed2 5 8 3 exec_only base
+# sched M mixed2 5 8 3 full head
+# sched S mixed2 5 8 head plan_only
+# sched E c17 6 1 head
+# sched M c17 6 1 1 nocalls head
+# sched M c17 6 1 1 leaf2 base
+# sched M c17 6 1 1 call1 base
+# sched M c17 6 1 1 nopath base
+# sched M c17 6 1 1 leaf1 base
+# sched M c17 6 1 1 full head
+# sched M c17 6 1 1 calls_explicit head
+# sched M c17 6 1 2 full head
+# sched M c17 6 1 2 calls_explicit base
+# sched M c17 6 1 2 leaf1 head
+# sched M c17 6 1 2 nocalls head
+# sched M c17 6 1 2 leaf2 head
+# sched M c17 6 1 2 call1 base
+# sched M c17 6 1 2 nopath base
+# sched M c17 6 1 3 nopath base
+# sched M c17 6 1 3 full head
+# sched M c17 6 1 3 leaf2 base
+# sched M c17 6 1 3 nocalls head
+# sched M c17 6 1 3 call1 base
+# sched M c17 6 1 3 calls_explicit head
+# sched M c17 6 1 3 leaf1 base
+# sched S c17 6 1 base full
+# sched S c17 6 1 base nocalls
+# sched E c17 6 2 base
+# sched M c17 6 2 1 nopath base
+# sched M c17 6 2 1 call1 head
+# sched M c17 6 2 1 calls_explicit head
+# sched M c17 6 2 1 leaf2 base
+# sched M c17 6 2 1 leaf1 head
+# sched M c17 6 2 1 full base
+# sched M c17 6 2 1 nocalls base
+# sched M c17 6 2 2 full base
+# sched M c17 6 2 2 call1 head
+# sched M c17 6 2 2 calls_explicit base
+# sched M c17 6 2 2 leaf1 base
+# sched M c17 6 2 2 nopath base
+# sched M c17 6 2 2 leaf2 base
+# sched M c17 6 2 2 nocalls head
+# sched M c17 6 2 3 full head
+# sched M c17 6 2 3 call1 base
+# sched M c17 6 2 3 leaf1 head
+# sched M c17 6 2 3 nopath head
+# sched M c17 6 2 3 leaf2 head
+# sched M c17 6 2 3 calls_explicit base
+# sched M c17 6 2 3 nocalls head
+# sched S c17 6 2 head full
+# sched S c17 6 2 head nocalls
+# sched E c17 6 3 head
+# sched M c17 6 3 1 leaf1 head
+# sched M c17 6 3 1 nopath head
+# sched M c17 6 3 1 nocalls base
+# sched M c17 6 3 1 calls_explicit head
+# sched M c17 6 3 1 full head
+# sched M c17 6 3 1 leaf2 head
+# sched M c17 6 3 1 call1 base
+# sched M c17 6 3 2 leaf2 head
+# sched M c17 6 3 2 nocalls base
+# sched M c17 6 3 2 calls_explicit head
+# sched M c17 6 3 2 call1 base
+# sched M c17 6 3 2 nopath head
+# sched M c17 6 3 2 full head
+# sched M c17 6 3 2 leaf1 base
+# sched M c17 6 3 3 call1 base
+# sched M c17 6 3 3 full head
+# sched M c17 6 3 3 nocalls base
+# sched M c17 6 3 3 calls_explicit base
+# sched M c17 6 3 3 leaf2 head
+# sched M c17 6 3 3 nopath head
+# sched M c17 6 3 3 leaf1 base
+# sched S c17 6 3 head full
+# sched S c17 6 3 base nocalls
+# sched E c17 6 4 base
+# sched M c17 6 4 1 full base
+# sched M c17 6 4 1 nopath head
+# sched M c17 6 4 1 call1 head
+# sched M c17 6 4 1 leaf2 base
+# sched M c17 6 4 1 leaf1 base
+# sched M c17 6 4 1 nocalls head
+# sched M c17 6 4 1 calls_explicit base
+# sched M c17 6 4 2 call1 base
+# sched M c17 6 4 2 nocalls head
+# sched M c17 6 4 2 nopath head
+# sched M c17 6 4 2 full base
+# sched M c17 6 4 2 leaf2 head
+# sched M c17 6 4 2 leaf1 head
+# sched M c17 6 4 2 calls_explicit head
+# sched M c17 6 4 3 full base
+# sched M c17 6 4 3 leaf1 base
+# sched M c17 6 4 3 calls_explicit base
+# sched M c17 6 4 3 nocalls base
+# sched M c17 6 4 3 call1 head
+# sched M c17 6 4 3 nopath base
+# sched M c17 6 4 3 leaf2 head
+# sched S c17 6 4 base full
+# sched S c17 6 4 base nocalls
+# sched E c17 6 5 head
+# sched M c17 6 5 1 nocalls base
+# sched M c17 6 5 1 full base
+# sched M c17 6 5 1 leaf2 base
+# sched M c17 6 5 1 calls_explicit base
+# sched M c17 6 5 1 leaf1 base
+# sched M c17 6 5 1 call1 head
+# sched M c17 6 5 1 nopath base
+# sched M c17 6 5 2 leaf2 base
+# sched M c17 6 5 2 nopath base
+# sched M c17 6 5 2 nocalls base
+# sched M c17 6 5 2 full base
+# sched M c17 6 5 2 leaf1 head
+# sched M c17 6 5 2 call1 head
+# sched M c17 6 5 2 calls_explicit base
+# sched M c17 6 5 3 nopath head
+# sched M c17 6 5 3 leaf2 base
+# sched M c17 6 5 3 leaf1 base
+# sched M c17 6 5 3 calls_explicit head
+# sched M c17 6 5 3 nocalls head
+# sched M c17 6 5 3 full base
+# sched M c17 6 5 3 call1 head
+# sched S c17 6 5 base full
+# sched S c17 6 5 head nocalls
+# sched E c17 6 6 base
+# sched M c17 6 6 1 nocalls head
+# sched M c17 6 6 1 call1 base
+# sched M c17 6 6 1 leaf2 base
+# sched M c17 6 6 1 leaf1 head
+# sched M c17 6 6 1 nopath head
+# sched M c17 6 6 1 full base
+# sched M c17 6 6 1 calls_explicit head
+# sched M c17 6 6 2 nopath base
+# sched M c17 6 6 2 full base
+# sched M c17 6 6 2 nocalls base
+# sched M c17 6 6 2 leaf2 base
+# sched M c17 6 6 2 calls_explicit head
+# sched M c17 6 6 2 call1 head
+# sched M c17 6 6 2 leaf1 head
+# sched M c17 6 6 3 calls_explicit head
+# sched M c17 6 6 3 leaf2 head
+# sched M c17 6 6 3 full head
+# sched M c17 6 6 3 nocalls base
+# sched M c17 6 6 3 nopath head
+# sched M c17 6 6 3 leaf1 head
+# sched M c17 6 6 3 call1 head
+# sched S c17 6 6 head full
+# sched S c17 6 6 base nocalls
+# sched E c17 6 7 head
+# sched M c17 6 7 1 calls_explicit base
+# sched M c17 6 7 1 nocalls base
+# sched M c17 6 7 1 leaf2 head
+# sched M c17 6 7 1 full head
+# sched M c17 6 7 1 call1 base
+# sched M c17 6 7 1 nopath head
+# sched M c17 6 7 1 leaf1 base
+# sched M c17 6 7 2 nocalls head
+# sched M c17 6 7 2 calls_explicit base
+# sched M c17 6 7 2 call1 head
+# sched M c17 6 7 2 full head
+# sched M c17 6 7 2 nopath base
+# sched M c17 6 7 2 leaf1 base
+# sched M c17 6 7 2 leaf2 base
+# sched M c17 6 7 3 full base
+# sched M c17 6 7 3 call1 head
+# sched M c17 6 7 3 nopath base
+# sched M c17 6 7 3 nocalls base
+# sched M c17 6 7 3 calls_explicit head
+# sched M c17 6 7 3 leaf1 base
+# sched M c17 6 7 3 leaf2 head
+# sched S c17 6 7 head full
+# sched S c17 6 7 head nocalls
+# sched E c17 6 8 base
+# sched M c17 6 8 1 full head
+# sched M c17 6 8 1 nocalls head
+# sched M c17 6 8 1 calls_explicit base
+# sched M c17 6 8 1 leaf1 head
+# sched M c17 6 8 1 call1 base
+# sched M c17 6 8 1 nopath head
+# sched M c17 6 8 1 leaf2 head
+# sched M c17 6 8 2 nocalls head
+# sched M c17 6 8 2 leaf2 base
+# sched M c17 6 8 2 full base
+# sched M c17 6 8 2 nopath base
+# sched M c17 6 8 2 call1 base
+# sched M c17 6 8 2 calls_explicit base
+# sched M c17 6 8 2 leaf1 head
+# sched M c17 6 8 3 leaf2 head
+# sched M c17 6 8 3 full head
+# sched M c17 6 8 3 nocalls base
+# sched M c17 6 8 3 call1 head
+# sched M c17 6 8 3 leaf1 head
+# sched M c17 6 8 3 nopath head
+# sched M c17 6 8 3 calls_explicit head
+# sched S c17 6 8 base full
+# sched S c17 6 8 base nocalls
+# sched E mixed2 6 1 base
+# sched M mixed2 6 1 1 full head
+# sched M mixed2 6 1 1 exec_only head
+# sched M mixed2 6 1 1 plan_only base
+# sched M mixed2 6 1 2 full base
+# sched M mixed2 6 1 2 exec_only base
+# sched M mixed2 6 1 2 plan_only base
+# sched M mixed2 6 1 3 exec_only base
+# sched M mixed2 6 1 3 full base
+# sched M mixed2 6 1 3 plan_only base
+# sched S mixed2 6 1 head plan_only
+# sched E mixed2 6 2 head
+# sched M mixed2 6 2 1 plan_only base
+# sched M mixed2 6 2 1 exec_only base
+# sched M mixed2 6 2 1 full base
+# sched M mixed2 6 2 2 exec_only head
+# sched M mixed2 6 2 2 full base
+# sched M mixed2 6 2 2 plan_only base
+# sched M mixed2 6 2 3 plan_only head
+# sched M mixed2 6 2 3 full head
+# sched M mixed2 6 2 3 exec_only head
+# sched S mixed2 6 2 base plan_only
+# sched E mixed2 6 3 base
+# sched M mixed2 6 3 1 exec_only head
+# sched M mixed2 6 3 1 plan_only base
+# sched M mixed2 6 3 1 full base
+# sched M mixed2 6 3 2 exec_only base
+# sched M mixed2 6 3 2 full base
+# sched M mixed2 6 3 2 plan_only base
+# sched M mixed2 6 3 3 plan_only base
+# sched M mixed2 6 3 3 exec_only base
+# sched M mixed2 6 3 3 full head
+# sched S mixed2 6 3 head plan_only
+# sched E mixed2 6 4 head
+# sched M mixed2 6 4 1 exec_only base
+# sched M mixed2 6 4 1 plan_only base
+# sched M mixed2 6 4 1 full head
+# sched M mixed2 6 4 2 plan_only base
+# sched M mixed2 6 4 2 exec_only head
+# sched M mixed2 6 4 2 full base
+# sched M mixed2 6 4 3 full base
+# sched M mixed2 6 4 3 plan_only base
+# sched M mixed2 6 4 3 exec_only head
+# sched S mixed2 6 4 head plan_only
+# sched E mixed2 6 5 base
+# sched M mixed2 6 5 1 exec_only head
+# sched M mixed2 6 5 1 full head
+# sched M mixed2 6 5 1 plan_only head
+# sched M mixed2 6 5 2 plan_only head
+# sched M mixed2 6 5 2 exec_only base
+# sched M mixed2 6 5 2 full head
+# sched M mixed2 6 5 3 exec_only base
+# sched M mixed2 6 5 3 full base
+# sched M mixed2 6 5 3 plan_only head
+# sched S mixed2 6 5 head plan_only
+# sched E mixed2 6 6 head
+# sched M mixed2 6 6 1 plan_only head
+# sched M mixed2 6 6 1 exec_only base
+# sched M mixed2 6 6 1 full base
+# sched M mixed2 6 6 2 exec_only head
+# sched M mixed2 6 6 2 plan_only head
+# sched M mixed2 6 6 2 full base
+# sched M mixed2 6 6 3 plan_only head
+# sched M mixed2 6 6 3 full head
+# sched M mixed2 6 6 3 exec_only base
+# sched S mixed2 6 6 head plan_only
+# sched E mixed2 6 7 base
+# sched M mixed2 6 7 1 exec_only head
+# sched M mixed2 6 7 1 full base
+# sched M mixed2 6 7 1 plan_only head
+# sched M mixed2 6 7 2 plan_only head
+# sched M mixed2 6 7 2 exec_only base
+# sched M mixed2 6 7 2 full head
+# sched M mixed2 6 7 3 exec_only head
+# sched M mixed2 6 7 3 plan_only base
+# sched M mixed2 6 7 3 full head
+# sched S mixed2 6 7 head plan_only
+# sched E mixed2 6 8 head
+# sched M mixed2 6 8 1 full head
+# sched M mixed2 6 8 1 exec_only head
+# sched M mixed2 6 8 1 plan_only head
+# sched M mixed2 6 8 2 exec_only base
+# sched M mixed2 6 8 2 plan_only head
+# sched M mixed2 6 8 2 full head
+# sched M mixed2 6 8 3 exec_only head
+# sched M mixed2 6 8 3 plan_only head
+# sched M mixed2 6 8 3 full head
+# sched S mixed2 6 8 head plan_only
+# sched E c17 7 1 base
+# sched M c17 7 1 1 calls_explicit head
+# sched M c17 7 1 1 leaf1 base
+# sched M c17 7 1 1 leaf2 base
+# sched M c17 7 1 1 call1 base
+# sched M c17 7 1 1 nopath base
+# sched M c17 7 1 1 full base
+# sched M c17 7 1 1 nocalls head
+# sched M c17 7 1 2 full base
+# sched M c17 7 1 2 leaf1 head
+# sched M c17 7 1 2 nopath head
+# sched M c17 7 1 2 calls_explicit base
+# sched M c17 7 1 2 leaf2 base
+# sched M c17 7 1 2 nocalls head
+# sched M c17 7 1 2 call1 base
+# sched M c17 7 1 3 calls_explicit base
+# sched M c17 7 1 3 nopath base
+# sched M c17 7 1 3 nocalls head
+# sched M c17 7 1 3 leaf2 head
+# sched M c17 7 1 3 full base
+# sched M c17 7 1 3 leaf1 base
+# sched M c17 7 1 3 call1 base
+# sched S c17 7 1 head full
+# sched S c17 7 1 head nocalls
+# sched E c17 7 2 head
+# sched M c17 7 2 1 nocalls head
+# sched M c17 7 2 1 full head
+# sched M c17 7 2 1 leaf2 head
+# sched M c17 7 2 1 call1 base
+# sched M c17 7 2 1 nopath head
+# sched M c17 7 2 1 leaf1 head
+# sched M c17 7 2 1 calls_explicit base
+# sched M c17 7 2 2 call1 base
+# sched M c17 7 2 2 leaf1 base
+# sched M c17 7 2 2 full base
+# sched M c17 7 2 2 calls_explicit head
+# sched M c17 7 2 2 nopath base
+# sched M c17 7 2 2 leaf2 head
+# sched M c17 7 2 2 nocalls base
+# sched M c17 7 2 3 nocalls head
+# sched M c17 7 2 3 calls_explicit base
+# sched M c17 7 2 3 leaf1 head
+# sched M c17 7 2 3 leaf2 head
+# sched M c17 7 2 3 full base
+# sched M c17 7 2 3 call1 head
+# sched M c17 7 2 3 nopath base
+# sched S c17 7 2 base full
+# sched S c17 7 2 base nocalls
+# sched E c17 7 3 base
+# sched M c17 7 3 1 leaf1 base
+# sched M c17 7 3 1 nopath head
+# sched M c17 7 3 1 leaf2 base
+# sched M c17 7 3 1 call1 head
+# sched M c17 7 3 1 full head
+# sched M c17 7 3 1 calls_explicit head
+# sched M c17 7 3 1 nocalls head
+# sched M c17 7 3 2 calls_explicit base
+# sched M c17 7 3 2 nocalls base
+# sched M c17 7 3 2 leaf1 base
+# sched M c17 7 3 2 full base
+# sched M c17 7 3 2 nopath base
+# sched M c17 7 3 2 leaf2 base
+# sched M c17 7 3 2 call1 head
+# sched M c17 7 3 3 call1 head
+# sched M c17 7 3 3 full base
+# sched M c17 7 3 3 calls_explicit head
+# sched M c17 7 3 3 nopath base
+# sched M c17 7 3 3 nocalls base
+# sched M c17 7 3 3 leaf2 head
+# sched M c17 7 3 3 leaf1 base
+# sched S c17 7 3 base full
+# sched S c17 7 3 head nocalls
+# sched E c17 7 4 head
+# sched M c17 7 4 1 nopath head
+# sched M c17 7 4 1 leaf1 head
+# sched M c17 7 4 1 call1 head
+# sched M c17 7 4 1 full head
+# sched M c17 7 4 1 nocalls base
+# sched M c17 7 4 1 calls_explicit head
+# sched M c17 7 4 1 leaf2 base
+# sched M c17 7 4 2 call1 head
+# sched M c17 7 4 2 nocalls head
+# sched M c17 7 4 2 calls_explicit head
+# sched M c17 7 4 2 full head
+# sched M c17 7 4 2 leaf1 base
+# sched M c17 7 4 2 leaf2 head
+# sched M c17 7 4 2 nopath base
+# sched M c17 7 4 3 leaf2 head
+# sched M c17 7 4 3 calls_explicit head
+# sched M c17 7 4 3 call1 head
+# sched M c17 7 4 3 nopath base
+# sched M c17 7 4 3 nocalls base
+# sched M c17 7 4 3 full base
+# sched M c17 7 4 3 leaf1 head
+# sched S c17 7 4 head full
+# sched S c17 7 4 head nocalls
+# sched E c17 7 5 base
+# sched M c17 7 5 1 nocalls base
+# sched M c17 7 5 1 call1 base
+# sched M c17 7 5 1 full head
+# sched M c17 7 5 1 leaf1 base
+# sched M c17 7 5 1 leaf2 head
+# sched M c17 7 5 1 calls_explicit head
+# sched M c17 7 5 1 nopath base
+# sched M c17 7 5 2 call1 head
+# sched M c17 7 5 2 full base
+# sched M c17 7 5 2 leaf2 head
+# sched M c17 7 5 2 calls_explicit head
+# sched M c17 7 5 2 nocalls head
+# sched M c17 7 5 2 leaf1 base
+# sched M c17 7 5 2 nopath head
+# sched M c17 7 5 3 full head
+# sched M c17 7 5 3 nocalls base
+# sched M c17 7 5 3 leaf1 head
+# sched M c17 7 5 3 calls_explicit base
+# sched M c17 7 5 3 leaf2 base
+# sched M c17 7 5 3 nopath head
+# sched M c17 7 5 3 call1 base
+# sched S c17 7 5 base full
+# sched S c17 7 5 head nocalls
+# sched E c17 7 6 head
+# sched M c17 7 6 1 nocalls base
+# sched M c17 7 6 1 nopath head
+# sched M c17 7 6 1 leaf1 head
+# sched M c17 7 6 1 calls_explicit base
+# sched M c17 7 6 1 full head
+# sched M c17 7 6 1 call1 base
+# sched M c17 7 6 1 leaf2 base
+# sched M c17 7 6 2 full base
+# sched M c17 7 6 2 call1 base
+# sched M c17 7 6 2 leaf1 base
+# sched M c17 7 6 2 nocalls base
+# sched M c17 7 6 2 nopath base
+# sched M c17 7 6 2 leaf2 base
+# sched M c17 7 6 2 calls_explicit base
+# sched M c17 7 6 3 leaf2 base
+# sched M c17 7 6 3 nocalls base
+# sched M c17 7 6 3 leaf1 base
+# sched M c17 7 6 3 full head
+# sched M c17 7 6 3 nopath base
+# sched M c17 7 6 3 call1 head
+# sched M c17 7 6 3 calls_explicit base
+# sched S c17 7 6 base full
+# sched S c17 7 6 head nocalls
+# sched E c17 7 7 base
+# sched M c17 7 7 1 full head
+# sched M c17 7 7 1 leaf2 base
+# sched M c17 7 7 1 call1 head
+# sched M c17 7 7 1 nocalls head
+# sched M c17 7 7 1 nopath head
+# sched M c17 7 7 1 calls_explicit base
+# sched M c17 7 7 1 leaf1 head
+# sched M c17 7 7 2 nopath head
+# sched M c17 7 7 2 call1 base
+# sched M c17 7 7 2 full base
+# sched M c17 7 7 2 calls_explicit base
+# sched M c17 7 7 2 leaf1 head
+# sched M c17 7 7 2 nocalls head
+# sched M c17 7 7 2 leaf2 head
+# sched M c17 7 7 3 full head
+# sched M c17 7 7 3 leaf2 head
+# sched M c17 7 7 3 nopath head
+# sched M c17 7 7 3 leaf1 head
+# sched M c17 7 7 3 nocalls head
+# sched M c17 7 7 3 calls_explicit base
+# sched M c17 7 7 3 call1 head
+# sched S c17 7 7 base full
+# sched S c17 7 7 base nocalls
+# sched E c17 7 8 head
+# sched M c17 7 8 1 nocalls head
+# sched M c17 7 8 1 calls_explicit head
+# sched M c17 7 8 1 leaf2 head
+# sched M c17 7 8 1 full head
+# sched M c17 7 8 1 call1 base
+# sched M c17 7 8 1 leaf1 head
+# sched M c17 7 8 1 nopath head
+# sched M c17 7 8 2 leaf1 base
+# sched M c17 7 8 2 call1 head
+# sched M c17 7 8 2 leaf2 base
+# sched M c17 7 8 2 full head
+# sched M c17 7 8 2 calls_explicit head
+# sched M c17 7 8 2 nocalls base
+# sched M c17 7 8 2 nopath base
+# sched M c17 7 8 3 calls_explicit head
+# sched M c17 7 8 3 nocalls base
+# sched M c17 7 8 3 full base
+# sched M c17 7 8 3 call1 base
+# sched M c17 7 8 3 leaf1 head
+# sched M c17 7 8 3 nopath head
+# sched M c17 7 8 3 leaf2 base
+# sched S c17 7 8 base full
+# sched S c17 7 8 head nocalls
+# sched E mixed2 7 1 head
+# sched M mixed2 7 1 1 full base
+# sched M mixed2 7 1 1 exec_only head
+# sched M mixed2 7 1 1 plan_only base
+# sched M mixed2 7 1 2 plan_only base
+# sched M mixed2 7 1 2 full base
+# sched M mixed2 7 1 2 exec_only head
+# sched M mixed2 7 1 3 plan_only head
+# sched M mixed2 7 1 3 full base
+# sched M mixed2 7 1 3 exec_only base
+# sched S mixed2 7 1 base plan_only
+# sched E mixed2 7 2 base
+# sched M mixed2 7 2 1 plan_only base
+# sched M mixed2 7 2 1 exec_only base
+# sched M mixed2 7 2 1 full base
+# sched M mixed2 7 2 2 exec_only base
+# sched M mixed2 7 2 2 plan_only head
+# sched M mixed2 7 2 2 full head
+# sched M mixed2 7 2 3 exec_only head
+# sched M mixed2 7 2 3 plan_only head
+# sched M mixed2 7 2 3 full head
+# sched S mixed2 7 2 base plan_only
+# sched E mixed2 7 3 head
+# sched M mixed2 7 3 1 full head
+# sched M mixed2 7 3 1 plan_only head
+# sched M mixed2 7 3 1 exec_only head
+# sched M mixed2 7 3 2 exec_only base
+# sched M mixed2 7 3 2 full base
+# sched M mixed2 7 3 2 plan_only head
+# sched M mixed2 7 3 3 plan_only base
+# sched M mixed2 7 3 3 exec_only head
+# sched M mixed2 7 3 3 full head
+# sched S mixed2 7 3 base plan_only
+# sched E mixed2 7 4 base
+# sched M mixed2 7 4 1 full head
+# sched M mixed2 7 4 1 exec_only base
+# sched M mixed2 7 4 1 plan_only head
+# sched M mixed2 7 4 2 plan_only base
+# sched M mixed2 7 4 2 full head
+# sched M mixed2 7 4 2 exec_only head
+# sched M mixed2 7 4 3 full base
+# sched M mixed2 7 4 3 exec_only base
+# sched M mixed2 7 4 3 plan_only head
+# sched S mixed2 7 4 base plan_only
+# sched E mixed2 7 5 head
+# sched M mixed2 7 5 1 full base
+# sched M mixed2 7 5 1 exec_only head
+# sched M mixed2 7 5 1 plan_only base
+# sched M mixed2 7 5 2 full head
+# sched M mixed2 7 5 2 exec_only base
+# sched M mixed2 7 5 2 plan_only head
+# sched M mixed2 7 5 3 plan_only base
+# sched M mixed2 7 5 3 full base
+# sched M mixed2 7 5 3 exec_only head
+# sched S mixed2 7 5 base plan_only
+# sched E mixed2 7 6 base
+# sched M mixed2 7 6 1 plan_only base
+# sched M mixed2 7 6 1 exec_only head
+# sched M mixed2 7 6 1 full head
+# sched M mixed2 7 6 2 plan_only head
+# sched M mixed2 7 6 2 exec_only base
+# sched M mixed2 7 6 2 full head
+# sched M mixed2 7 6 3 full base
+# sched M mixed2 7 6 3 exec_only base
+# sched M mixed2 7 6 3 plan_only base
+# sched S mixed2 7 6 base plan_only
+# sched E mixed2 7 7 head
+# sched M mixed2 7 7 1 plan_only base
+# sched M mixed2 7 7 1 exec_only base
+# sched M mixed2 7 7 1 full head
+# sched M mixed2 7 7 2 exec_only head
+# sched M mixed2 7 7 2 plan_only head
+# sched M mixed2 7 7 2 full base
+# sched M mixed2 7 7 3 plan_only head
+# sched M mixed2 7 7 3 exec_only base
+# sched M mixed2 7 7 3 full head
+# sched S mixed2 7 7 base plan_only
+# sched E mixed2 7 8 base
+# sched M mixed2 7 8 1 exec_only head
+# sched M mixed2 7 8 1 plan_only base
+# sched M mixed2 7 8 1 full base
+# sched M mixed2 7 8 2 plan_only head
+# sched M mixed2 7 8 2 full head
+# sched M mixed2 7 8 2 exec_only base
+# sched M mixed2 7 8 3 plan_only base
+# sched M mixed2 7 8 3 full base
+# sched M mixed2 7 8 3 exec_only head
+# sched S mixed2 7 8 base plan_only
+# sched E c17 8 1 head
+# sched M c17 8 1 1 nocalls base
+# sched M c17 8 1 1 leaf2 head
+# sched M c17 8 1 1 full head
+# sched M c17 8 1 1 leaf1 head
+# sched M c17 8 1 1 nopath head
+# sched M c17 8 1 1 call1 head
+# sched M c17 8 1 1 calls_explicit base
+# sched M c17 8 1 2 call1 head
+# sched M c17 8 1 2 nopath head
+# sched M c17 8 1 2 leaf1 base
+# sched M c17 8 1 2 full head
+# sched M c17 8 1 2 leaf2 base
+# sched M c17 8 1 2 nocalls base
+# sched M c17 8 1 2 calls_explicit base
+# sched M c17 8 1 3 call1 base
+# sched M c17 8 1 3 nopath head
+# sched M c17 8 1 3 leaf2 base
+# sched M c17 8 1 3 full base
+# sched M c17 8 1 3 leaf1 base
+# sched M c17 8 1 3 nocalls base
+# sched M c17 8 1 3 calls_explicit base
+# sched S c17 8 1 base full
+# sched S c17 8 1 base nocalls
+# sched E c17 8 2 base
+# sched M c17 8 2 1 full head
+# sched M c17 8 2 1 leaf1 head
+# sched M c17 8 2 1 nopath head
+# sched M c17 8 2 1 leaf2 head
+# sched M c17 8 2 1 calls_explicit head
+# sched M c17 8 2 1 nocalls head
+# sched M c17 8 2 1 call1 base
+# sched M c17 8 2 2 leaf2 head
+# sched M c17 8 2 2 call1 head
+# sched M c17 8 2 2 full head
+# sched M c17 8 2 2 nocalls head
+# sched M c17 8 2 2 nopath base
+# sched M c17 8 2 2 leaf1 head
+# sched M c17 8 2 2 calls_explicit head
+# sched M c17 8 2 3 nopath base
+# sched M c17 8 2 3 leaf2 base
+# sched M c17 8 2 3 full base
+# sched M c17 8 2 3 calls_explicit base
+# sched M c17 8 2 3 call1 head
+# sched M c17 8 2 3 leaf1 base
+# sched M c17 8 2 3 nocalls head
+# sched S c17 8 2 base full
+# sched S c17 8 2 base nocalls
+# sched E c17 8 3 head
+# sched M c17 8 3 1 leaf1 head
+# sched M c17 8 3 1 leaf2 base
+# sched M c17 8 3 1 calls_explicit head
+# sched M c17 8 3 1 nocalls head
+# sched M c17 8 3 1 nopath base
+# sched M c17 8 3 1 call1 head
+# sched M c17 8 3 1 full head
+# sched M c17 8 3 2 leaf1 head
+# sched M c17 8 3 2 calls_explicit head
+# sched M c17 8 3 2 nopath base
+# sched M c17 8 3 2 leaf2 head
+# sched M c17 8 3 2 nocalls head
+# sched M c17 8 3 2 full head
+# sched M c17 8 3 2 call1 base
+# sched M c17 8 3 3 leaf1 base
+# sched M c17 8 3 3 leaf2 base
+# sched M c17 8 3 3 nocalls head
+# sched M c17 8 3 3 full base
+# sched M c17 8 3 3 call1 base
+# sched M c17 8 3 3 nopath base
+# sched M c17 8 3 3 calls_explicit base
+# sched S c17 8 3 base full
+# sched S c17 8 3 base nocalls
+# sched E c17 8 4 base
+# sched M c17 8 4 1 full base
+# sched M c17 8 4 1 leaf1 base
+# sched M c17 8 4 1 call1 head
+# sched M c17 8 4 1 nocalls base
+# sched M c17 8 4 1 calls_explicit base
+# sched M c17 8 4 1 nopath base
+# sched M c17 8 4 1 leaf2 base
+# sched M c17 8 4 2 leaf2 base
+# sched M c17 8 4 2 leaf1 head
+# sched M c17 8 4 2 call1 base
+# sched M c17 8 4 2 nopath base
+# sched M c17 8 4 2 full base
+# sched M c17 8 4 2 calls_explicit base
+# sched M c17 8 4 2 nocalls base
+# sched M c17 8 4 3 full head
+# sched M c17 8 4 3 calls_explicit head
+# sched M c17 8 4 3 leaf2 base
+# sched M c17 8 4 3 leaf1 base
+# sched M c17 8 4 3 nocalls head
+# sched M c17 8 4 3 nopath base
+# sched M c17 8 4 3 call1 base
+# sched S c17 8 4 head full
+# sched S c17 8 4 base nocalls
+# sched E c17 8 5 head
+# sched M c17 8 5 1 full head
+# sched M c17 8 5 1 leaf2 base
+# sched M c17 8 5 1 nopath head
+# sched M c17 8 5 1 nocalls base
+# sched M c17 8 5 1 leaf1 base
+# sched M c17 8 5 1 calls_explicit head
+# sched M c17 8 5 1 call1 base
+# sched M c17 8 5 2 nocalls base
+# sched M c17 8 5 2 call1 head
+# sched M c17 8 5 2 full base
+# sched M c17 8 5 2 leaf1 head
+# sched M c17 8 5 2 calls_explicit head
+# sched M c17 8 5 2 nopath head
+# sched M c17 8 5 2 leaf2 head
+# sched M c17 8 5 3 leaf1 head
+# sched M c17 8 5 3 calls_explicit head
+# sched M c17 8 5 3 full head
+# sched M c17 8 5 3 nopath head
+# sched M c17 8 5 3 leaf2 base
+# sched M c17 8 5 3 call1 base
+# sched M c17 8 5 3 nocalls head
+# sched S c17 8 5 base full
+# sched S c17 8 5 base nocalls
+# sched E c17 8 6 base
+# sched M c17 8 6 1 calls_explicit head
+# sched M c17 8 6 1 leaf1 base
+# sched M c17 8 6 1 full head
+# sched M c17 8 6 1 nocalls base
+# sched M c17 8 6 1 leaf2 head
+# sched M c17 8 6 1 nopath head
+# sched M c17 8 6 1 call1 head
+# sched M c17 8 6 2 nocalls head
+# sched M c17 8 6 2 call1 base
+# sched M c17 8 6 2 leaf1 head
+# sched M c17 8 6 2 full base
+# sched M c17 8 6 2 calls_explicit base
+# sched M c17 8 6 2 nopath head
+# sched M c17 8 6 2 leaf2 head
+# sched M c17 8 6 3 call1 head
+# sched M c17 8 6 3 calls_explicit head
+# sched M c17 8 6 3 leaf1 base
+# sched M c17 8 6 3 nocalls head
+# sched M c17 8 6 3 nopath base
+# sched M c17 8 6 3 full head
+# sched M c17 8 6 3 leaf2 base
+# sched S c17 8 6 base full
+# sched S c17 8 6 base nocalls
+# sched E c17 8 7 head
+# sched M c17 8 7 1 full base
+# sched M c17 8 7 1 calls_explicit head
+# sched M c17 8 7 1 nocalls base
+# sched M c17 8 7 1 leaf2 head
+# sched M c17 8 7 1 call1 base
+# sched M c17 8 7 1 leaf1 head
+# sched M c17 8 7 1 nopath head
+# sched M c17 8 7 2 call1 base
+# sched M c17 8 7 2 calls_explicit base
+# sched M c17 8 7 2 leaf1 head
+# sched M c17 8 7 2 nopath base
+# sched M c17 8 7 2 nocalls head
+# sched M c17 8 7 2 full base
+# sched M c17 8 7 2 leaf2 base
+# sched M c17 8 7 3 nopath head
+# sched M c17 8 7 3 leaf2 head
+# sched M c17 8 7 3 leaf1 base
+# sched M c17 8 7 3 calls_explicit base
+# sched M c17 8 7 3 full head
+# sched M c17 8 7 3 nocalls base
+# sched M c17 8 7 3 call1 head
+# sched S c17 8 7 base full
+# sched S c17 8 7 base nocalls
+# sched E c17 8 8 base
+# sched M c17 8 8 1 nocalls head
+# sched M c17 8 8 1 calls_explicit head
+# sched M c17 8 8 1 leaf1 base
+# sched M c17 8 8 1 full base
+# sched M c17 8 8 1 nopath base
+# sched M c17 8 8 1 leaf2 head
+# sched M c17 8 8 1 call1 head
+# sched M c17 8 8 2 nocalls base
+# sched M c17 8 8 2 full base
+# sched M c17 8 8 2 calls_explicit base
+# sched M c17 8 8 2 leaf2 head
+# sched M c17 8 8 2 leaf1 head
+# sched M c17 8 8 2 call1 head
+# sched M c17 8 8 2 nopath base
+# sched M c17 8 8 3 full base
+# sched M c17 8 8 3 nopath head
+# sched M c17 8 8 3 leaf2 head
+# sched M c17 8 8 3 call1 base
+# sched M c17 8 8 3 leaf1 base
+# sched M c17 8 8 3 calls_explicit base
+# sched M c17 8 8 3 nocalls base
+# sched S c17 8 8 head full
+# sched S c17 8 8 head nocalls
+# sched E mixed2 8 1 head
+# sched M mixed2 8 1 1 exec_only base
+# sched M mixed2 8 1 1 full base
+# sched M mixed2 8 1 1 plan_only base
+# sched M mixed2 8 1 2 exec_only head
+# sched M mixed2 8 1 2 plan_only head
+# sched M mixed2 8 1 2 full head
+# sched M mixed2 8 1 3 full base
+# sched M mixed2 8 1 3 plan_only base
+# sched M mixed2 8 1 3 exec_only head
+# sched S mixed2 8 1 head plan_only
+# sched E mixed2 8 2 base
+# sched M mixed2 8 2 1 exec_only head
+# sched M mixed2 8 2 1 full base
+# sched M mixed2 8 2 1 plan_only base
+# sched M mixed2 8 2 2 plan_only head
+# sched M mixed2 8 2 2 exec_only base
+# sched M mixed2 8 2 2 full head
+# sched M mixed2 8 2 3 exec_only head
+# sched M mixed2 8 2 3 plan_only base
+# sched M mixed2 8 2 3 full base
+# sched S mixed2 8 2 base plan_only
+# sched E mixed2 8 3 head
+# sched M mixed2 8 3 1 plan_only head
+# sched M mixed2 8 3 1 exec_only base
+# sched M mixed2 8 3 1 full base
+# sched M mixed2 8 3 2 full base
+# sched M mixed2 8 3 2 plan_only base
+# sched M mixed2 8 3 2 exec_only base
+# sched M mixed2 8 3 3 exec_only base
+# sched M mixed2 8 3 3 plan_only head
+# sched M mixed2 8 3 3 full head
+# sched S mixed2 8 3 base plan_only
+# sched E mixed2 8 4 base
+# sched M mixed2 8 4 1 plan_only head
+# sched M mixed2 8 4 1 full base
+# sched M mixed2 8 4 1 exec_only head
+# sched M mixed2 8 4 2 exec_only head
+# sched M mixed2 8 4 2 full head
+# sched M mixed2 8 4 2 plan_only head
+# sched M mixed2 8 4 3 full head
+# sched M mixed2 8 4 3 plan_only head
+# sched M mixed2 8 4 3 exec_only head
+# sched S mixed2 8 4 head plan_only
+# sched E mixed2 8 5 head
+# sched M mixed2 8 5 1 plan_only base
+# sched M mixed2 8 5 1 full head
+# sched M mixed2 8 5 1 exec_only base
+# sched M mixed2 8 5 2 plan_only head
+# sched M mixed2 8 5 2 exec_only head
+# sched M mixed2 8 5 2 full head
+# sched M mixed2 8 5 3 exec_only head
+# sched M mixed2 8 5 3 plan_only head
+# sched M mixed2 8 5 3 full head
+# sched S mixed2 8 5 base plan_only
+# sched E mixed2 8 6 base
+# sched M mixed2 8 6 1 exec_only base
+# sched M mixed2 8 6 1 full head
+# sched M mixed2 8 6 1 plan_only base
+# sched M mixed2 8 6 2 exec_only head
+# sched M mixed2 8 6 2 plan_only base
+# sched M mixed2 8 6 2 full base
+# sched M mixed2 8 6 3 plan_only base
+# sched M mixed2 8 6 3 exec_only base
+# sched M mixed2 8 6 3 full base
+# sched S mixed2 8 6 head plan_only
+# sched E mixed2 8 7 head
+# sched M mixed2 8 7 1 plan_only head
+# sched M mixed2 8 7 1 exec_only base
+# sched M mixed2 8 7 1 full base
+# sched M mixed2 8 7 2 exec_only head
+# sched M mixed2 8 7 2 full base
+# sched M mixed2 8 7 2 plan_only head
+# sched M mixed2 8 7 3 full base
+# sched M mixed2 8 7 3 exec_only base
+# sched M mixed2 8 7 3 plan_only base
+# sched S mixed2 8 7 head plan_only
+# sched E mixed2 8 8 base
+# sched M mixed2 8 8 1 exec_only base
+# sched M mixed2 8 8 1 plan_only base
+# sched M mixed2 8 8 1 full head
+# sched M mixed2 8 8 2 full head
+# sched M mixed2 8 8 2 exec_only head
+# sched M mixed2 8 8 2 plan_only head
+# sched M mixed2 8 8 3 full head
+# sched M mixed2 8 8 3 exec_only base
+# sched M mixed2 8 8 3 plan_only base
+# sched S mixed2 8 8 head plan_only
+# build side=head k=1 commit=4019f6f97ad2afb8a83dd2a2369cac5609adfe69 dir=path-m5dMEG seconds=133 library_sha256=84a1568087d2642f text_sha256=0fc90e25d7484b1c text_bytes=4940928
+# build side=base k=1 commit=98eb1cb36528014a65cd9c49d144b2df71e86973 dir=path-m5dMEG seconds=129 library_sha256=826e5d16e8ac5fb6 text_sha256=47c52178c887b662 text_bytes=4892928
+# pair w=c17 k=1: clusters made 15:29:41
+# preflight c17: every statement ran on both sides
+# pair w=mixed2 k=1: clusters made 15:29:45
+# preflight mixed2: every statement ran on both sides
+# build side=head k=2 commit=4019f6f97ad2afb8a83dd2a2369cac5609adfe69 dir=path-degcH3 seconds=130 library_sha256=f8de4a35ad8fab0f text_sha256=d42bfae80067d921 text_bytes=4940992
+# build side=base k=2 commit=98eb1cb36528014a65cd9c49d144b2df71e86973 dir=path-degcH3 seconds=146 library_sha256=683507b44f881780 text_sha256=804cb2ca09b49c0d text_bytes=4892672
+# build side=head k=3 commit=4019f6f97ad2afb8a83dd2a2369cac5609adfe69 dir=path-HcLlqD seconds=153 library_sha256=8ed5799d71f5b2fb text_sha256=4a7debeebba3b34c text_bytes=4941056
+# build side=base k=3 commit=98eb1cb36528014a65cd9c49d144b2df71e86973 dir=path-HcLlqD seconds=147 library_sha256=bc5e90cdab85cc45 text_sha256=64aed2e393051f94 text_bytes=4892736
+# build side=base k=4 commit=98eb1cb36528014a65cd9c49d144b2df71e86973 dir=path-wGplQP seconds=158 library_sha256=5f563956d5c1b157 text_sha256=8d9ba9849bee90b8 text_bytes=4892736
+# build side=head k=4 commit=4019f6f97ad2afb8a83dd2a2369cac5609adfe69 dir=path-wGplQP seconds=165 library_sha256=fbda5d880b6b1bd2 text_sha256=e9397cbe7a732000 text_bytes=4940928

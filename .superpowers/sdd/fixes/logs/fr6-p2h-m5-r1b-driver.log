@@ -1,0 +1,8 @@
+# ruling (coordinator, via fr6, received 15:55 while r1b built, before it measured): run in sequence and
+# stop at the first conclusive answer; r1b decides case 17 alone when conclusive either way. Precedence
+# (b), (a), (c): (b) regression, interval excludes 0 with the head slower: stop, report at once;
+# (a) artifact, interval includes 0 and spread (max - min of the 8 D_k) >= 0.96%: stop; (c) inconclusive,
+# interval includes 0, spread < 0.96% and upper end >= +0.5%: only then r2 and r3, decided pooled by the
+# same rules; interval includes 0, spread < 0.96%, upper end < +0.5%: no slowdown of 0.5% or more, stop.
+# Beside the verdict: sd, the pre-registered +0.1% decision, mixed case 2's D and interval (same run).
+waiting for r1b (pid 49700) 15:56:39
