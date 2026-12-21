@@ -74,6 +74,11 @@ pub(crate) fn jieba(text: &str, search: bool, mut emit: impl FnMut(&str, Range<u
     }
 }
 
+/// The most source bytes OpenCC converts at once (`convert_pieces`): under its parallel
+/// threshold, so it starts no thread, and the most its work on a value grows with
+/// (`heap_bound`'s `convert_heap`).
+pub(crate) const OPENCC_CHUNK: usize = 4000;
+
 /// `text` converted by OpenCC, with each converted piece's source bytes. Converted piece by
 /// piece along OpenCC's own segmentation, in chunks under its parallel threshold, so no thread
 /// is ever started (a host such as Postgres must not see one).
@@ -107,9 +112,9 @@ fn convert_pieces(text: &str, mode: Convert, mut each: impl FnMut(&str, std::ops
     let cc = OPENCC.get_or_init(|| Mutex::new(opencc_jieba_rs::OpenCC::new())).lock().unwrap_or_else(|e| e.into_inner());
     let mut at = 0;
     while at < text.len() {
-        // ponytail: chunks of at most 4000 bytes, cut after whitespace or punctuation when there
-        // is some; a longer run of ideographs is cut mid-run, which can split a phrase
-        let mut end = (at + 4000).min(text.len());
+        // ponytail: chunks of at most `OPENCC_CHUNK` bytes, cut after whitespace or punctuation
+        // when there is some; a longer run of ideographs is cut mid-run, which can split a phrase
+        let mut end = (at + OPENCC_CHUNK).min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
         }

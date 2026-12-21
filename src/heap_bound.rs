@@ -175,32 +175,174 @@ impl Analyzer {
     }
 
     /// The analyzer's own heap while it runs over one element of at most `bytes` bytes (`text`
-    /// tokenized): its term buffers, each a word's filtered forms (at most c n + d bytes,
-    /// `most`), a few at once, for the longest word the tokenizer gives, as the filters hold it
-    /// before the long-token policy cuts it (fixes-fr6 C1: not the terms the placement keeps;
-    /// normalizing holds no more, `analysis::nf`); an `ngram` value's folded copy and character
-    /// map (24 bytes a character, at most 2 characters a byte, grown by doubling); OpenCC's
-    /// converted copy; Lindera's and Jieba's token lists for the element, a few words a token.
-    fn transient(&self, bytes: S, text: S, m: &Most) -> S {
+    /// tokenized), sized from the element and never from the tokens the placement keeps
+    /// (fixes-fr6 C2: a tokenizer holds what it holds before its first token is placed):
+    /// - its term buffers, each a word's filtered forms (at most c n + d bytes, `most`), a few at
+    ///   once, for the longest word the tokenizer gives, as the filters hold it before the
+    ///   long-token policy cuts it (fixes-fr6 C1; normalizing holds no more, `analysis::nf`): the
+    ///   element's text, or for Lindera a sentence or a reading (`lindera_word`);
+    /// - a copy or two of the text;
+    /// - an `ngram` value's folded copy and character map (`map`, at most 2 characters a byte);
+    /// - under `convert=`, OpenCC's converted copy, its map and its work (`convert_heap`);
+    /// - Jieba's lists for the text it cuts (`JIEBA_CUT_HEAP`, `JIEBA_SEARCH_HEAP`);
+    /// - Lindera's for one chunk, sentence and lattice (`lindera_heap`);
+    /// - ICU4X's for a complex-script run (`ICU_HEAP`).
+    ///
+    /// `_most` is unused: nothing here grows with the placement's cap.
+    fn transient(&self, bytes: S, text: S, _most: &Most) -> S {
         let (t, d) = self.f.stem.and_then(|i| crate::analysis::lang::LANGUAGES[i].stem).map_or((0, 0), crate::analysis::lang::Stem::growth);
         let (c, den) = crate::analyzer::stemmed_bytes(t);
-        let word = ceil_div(s(c) * text.max(bytes), den) + s(d);
-        let map = |chars: S| s(3) * chars * (s(1) + size::<(usize, Range<usize>)>());
-        let tokens = s(m.tokens as u64);
+        #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+        let longest = if let Tokenizer::Lindera { lang, nfkc, reading, .. } = self.tok { lindera_word(lang, nfkc, reading, bytes) } else { text.max(bytes) };
+        #[cfg(not(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko")))]
+        let longest = text.max(bytes);
+        let word = ceil_div(s(c) * longest, den) + s(d);
         s(4) * word
             + s(3) * text
             + match self.tok {
                 Tokenizer::Ngram { .. } => map(ngram_chars(self, bytes)),
+                Tokenizer::ChineseCompatible { convert: Some(_) } => convert_heap(bytes, text),
                 #[cfg(feature = "jieba")]
-                Tokenizer::Jieba { .. } => s(3 * 64) * tokens,
+                Tokenizer::Jieba { search, convert } => text * s(if search { JIEBA_SEARCH_HEAP } else { JIEBA_CUT_HEAP }) + if convert.is_some() { convert_heap(bytes, text) } else { s(0) },
                 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
-                Tokenizer::Lindera { .. } => s(3 * 256) * tokens + map(text),
-                _ => {
-                    let _ = tokens;
-                    s(0)
-                }
+                Tokenizer::Lindera { lang, nfkc, reading, .. } => lindera_heap(lang, nfkc, reading, bytes),
+                #[cfg(feature = "icu")]
+                Tokenizer::Icu => s(ICU_HEAP) * bytes + s(ICU_FIXED),
+                _ => s(0),
             }
     }
+}
+
+/// A rewritten text of `bytes` bytes and its character map (`analysis::ngram::SourceMap`: a
+/// character a byte at most, 24 bytes each), both grown by doubling, so three times each at a
+/// regrowth's peak.
+fn map(bytes: S) -> S {
+    s(3) * bytes * (s(1) + size::<(usize, Range<usize>)>())
+}
+
+/// OpenCC's work per byte of one chunk it converts (`analysis::cjk::convert_pieces`: its Jieba
+/// cut of the chunk, the pieces and their concatenation, each piece's conversion). PLACEHOLDER
+/// (fixes-fr6 C2): phase 2's `opencc_chunk_within_its_charge` pins it.
+const OPENCC_CHUNK_HEAP: u64 = 1024;
+
+/// Under `convert=`, OpenCC's heap over a value of `bytes` bytes that converts to `text`: the
+/// converted copy, reserved at `bytes` and grown past it, and its character map
+/// (`analysis::cjk::convert`, `map`), and its work on one chunk of at most `OPENCC_CHUNK` bytes.
+fn convert_heap(bytes: S, text: S) -> S {
+    bytes + map(text) + s(OPENCC_CHUNK_HEAP) * bytes.min(sz(crate::analysis::cjk::OPENCC_CHUNK))
+}
+
+/// The most dictionary words that are prefixes of the text at one position, in Jieba's
+/// dictionary (jieba-rs 0.10.3 `src/data/dict.txt`): a position's DAG edges. PLACEHOLDER
+/// (fixes-fr6 C2): phase 2's `fr6-tools/jiebastats.py` pins it.
+#[cfg(feature = "jieba")]
+const JIEBA_PREFIX_WORDS: u64 = 32;
+
+/// Jieba's own heap per byte of the text it cuts (jieba-rs 0.10.3 `Jieba::cut`, HMM on), its
+/// lists reserved from the whole text and grown by doubling, so three times a list at a
+/// regrowth's peak (L the text's bytes; a word, a token, a character each hold a byte at least):
+/// - a block's words (`&str`, 16 bytes; L/2 reserved, at most L): 24 a byte;
+/// - the tokens (`Token`, 48 bytes; L/2 reserved, at most L): 72;
+/// - the route (`(f64, usize)`; L/2 reserved, at most L + 1): 24;
+/// - the DAG: its edge array (8 bytes; 2L reserved, at most 32 MB, then K + 1 a character for K
+///   prefix words, `JIEBA_PREFIX_WORDS`), start table and touched list (8 bytes a byte each):
+///   16 + 24 (K + 1) + 48;
+/// - the HMM context of a run (`hmm::HmmContext`: 4 `f64`, 5 states and a `(usize, char)` a
+///   character, 53 bytes): 159, which the thread keeps past the call.
+#[cfg(feature = "jieba")]
+const JIEBA_CUT_HEAP: u64 = 24 + 72 + 24 + 16 + 24 * (JIEBA_PREFIX_WORDS + 1) + 48 + 159;
+
+/// Jieba's search mode (`analysis::cjk::jieba`): the default cut it keeps (48 a byte) while
+/// `cut_for_search` cuts again (`JIEBA_CUT_HEAP`), keeps that cut (48), and builds the search
+/// tokens, at most 2 a character (a word's 2- and 3-grams and itself) reserved at the cut's and
+/// grown by doubling (288 a byte at a regrowth's peak), with a word's character offsets (24).
+#[cfg(feature = "jieba")]
+const JIEBA_SEARCH_HEAP: u64 = 48 + JIEBA_CUT_HEAP + 48 + 288 + 24;
+
+/// ICU4X's word segmenter's heap per byte of the value (icu_segmenter 2.3, auto mode), and once:
+/// a complex-script run copied whole, its breaks, and the LSTM's scratch (108 bytes a character,
+/// of 3 bytes at least), grown by doubling. PLACEHOLDER read from the crate (fixes-fr6 C2):
+/// phase 2's `icu_within_its_charge` pins it.
+#[cfg(feature = "icu")]
+const ICU_HEAP: u64 = 64;
+#[cfg(feature = "icu")]
+const ICU_FIXED: u64 = 4096;
+
+/// Lindera's lattice per character of a sentence (lindera-dictionary 6.2 `viterbi::Lattice`):
+/// its per-position slot, character data, match head and code (`LATTICE_CHAR`), and an edge and
+/// a match for each word that starts there (`LATTICE_EDGE`), grown by doubling. Read from the
+/// crate (fixes-fr6 C2): phase 2's `lindera_within_its_charge` pins them.
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+const LATTICE_CHAR: u64 = 368;
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+const LATTICE_EDGE: u64 = 40;
+
+/// A Lindera backtrace entry, `(usize, WordId)`: at most 24 bytes.
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+const LINDERA_BACKTRACE: u64 = 24;
+
+/// What a Lindera dictionary decides of its heap: the most lattice edges that start at one
+/// position (`starts`: P dictionary words that are prefixes of the text there and U unknown-word
+/// candidates, `fr6-tools/dictstats.py`'s `P_max` and `U_max`), a known token's detail fields
+/// (`details`, 24 bytes each, loaded by the reading form) and its longest reading in bytes.
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+struct LinderaDict {
+    starts: u64,
+    details: u64,
+    reading: u64,
+}
+
+/// Each dictionary's `LinderaDict`. PLACEHOLDERS (fixes-fr6 C2): phase 2's `dictstats.py`
+/// (CC-CEDICT, IPADIC, ko-dic) pins them; CC-CEDICT has no reading form.
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+fn lindera_dict(lang: crate::analysis::Lindera) -> LinderaDict {
+    use crate::analysis::Lindera;
+    match lang {
+        #[cfg(feature = "lindera-zh")]
+        Lindera::Zh => LinderaDict { starts: 128, details: 0, reading: 0 },
+        Lindera::Ja => LinderaDict { starts: 128, details: 9, reading: 128 },
+        Lindera::Ko => LinderaDict { starts: 128, details: 8, reading: 128 },
+    }
+}
+
+/// The bytes of text Lindera reads of a value of `bytes` bytes: under `nfkc=on` its NFKC form,
+/// at most `NFKC_BYTES` a byte; else the value.
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+fn lindera_read(nfkc: bool, bytes: S) -> S {
+    if nfkc { s(crate::analyzer::NFKC_BYTES) * bytes } else { bytes }
+}
+
+/// The longest word Lindera gives a value of `bytes` bytes: a token lies within one sentence
+/// (`analysis::lindera::SENTENCE_BYTES`), and a reading form is at most the dictionary's
+/// longest reading.
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+fn lindera_word(lang: crate::analysis::Lindera, nfkc: bool, reading: bool, bytes: S) -> S {
+    let surface = lindera_read(nfkc, bytes).min(sz(crate::analysis::lindera::SENTENCE_BYTES));
+    if reading { surface.max(s(lindera_dict(lang).reading)) } else { surface }
+}
+
+/// Lindera's own heap over a value of `bytes` bytes (`analysis::lindera`). All of it is within
+/// one chunk of the text it reads (`lindera_read`), at most `CHUNK_BYTES`, and one sentence of
+/// it, at most `SENTENCE_BYTES`: n and m bytes, the least of those and the text.
+/// - under `nfkc=on`, the chunk's text and character map (`map`);
+/// - the chunk's tokens, a character each at least, so n (`lindera::token::Token` each), grown
+///   by doubling;
+/// - a sentence's backtrace (`LINDERA_BACKTRACE`, m at most), grown by doubling;
+/// - the lattice, reused sentence to sentence: m characters of `LATTICE_CHAR` and
+///   `LATTICE_EDGE` a starting edge (`LinderaDict::starts`);
+/// - under `reading_form=on`, each token's details and reading (`LinderaDict`).
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+fn lindera_heap(lang: crate::analysis::Lindera, nfkc: bool, reading: bool, bytes: S) -> S {
+    use crate::analysis::lindera::{CHUNK_BYTES, SENTENCE_BYTES};
+    let dict = lindera_dict(lang);
+    let n = lindera_read(nfkc, bytes).min(sz(CHUNK_BYTES));
+    let m = n.min(sz(SENTENCE_BYTES));
+    let text = if nfkc { map(n) } else { s(0) };
+    let tokens = s(3) * n * size::<lindera::token::Token<'static>>();
+    let backtrace = s(3) * m * s(LINDERA_BACKTRACE);
+    let lattice = m * (s(LATTICE_CHAR) + s(LATTICE_EDGE) * s(dict.starts));
+    let readings = if reading { n * (s(dict.details) * size::<std::borrow::Cow<'static, str>>() + s(dict.reading)) } else { s(0) };
+    text + tokens + backtrace + lattice + readings
 }
 
 /// The most characters an `ngram` analyzer's folded value has for `bytes` bytes: one a byte,

@@ -302,7 +302,7 @@ const JIEBA_SEARCH_BYTES: u64 = 6;
 /// scalar's is at most 11 times its bytes (U+FDFA, 3 bytes, makes 33). `nfkc_bound_constants`
 /// checks both over every scalar value.
 #[cfg_attr(not(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko")), allow(dead_code))]
-const NFKC_BYTES: u64 = 11;
+pub(crate) const NFKC_BYTES: u64 = 11;
 
 /// A stemmed word's bytes, for `long=split`'s chunk count (`positions_per_byte`): a word of n
 /// bytes leaves `Chain::filter` (case fold, NFC, stemmer, accent fold) with at most c n + d
