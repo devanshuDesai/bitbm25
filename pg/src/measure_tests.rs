@@ -360,4 +360,57 @@ pub(crate) mod tests {
         assert_eq!(ask(), want, "from the chain, the file gone");
         assert!(crate::diag::catching(|| Spi::get_one::<i64>("SELECT bitbm25.test_segment_metadata('sm_idx'::regclass, 999999)")).is_err(), "a chain id the manifest lacks");
     }
+
+    /// Codex I2: admission counts the growth of the backend's slot tables. Twin indexes of two
+    /// fresh segments each; SEGMENTS filled with copies of a real slot (keys of no index) to at
+    /// least 28,672 slots. With room for 64 more, the first twin's attempt maps both its segments
+    /// and merges: its estimate. With no room, a put grows the table, a replacement of several MiB
+    /// allocated in the attempt: at that estimate plus FIXED_BYTES and 1 MiB, the second twin's
+    /// attempt defers at planning, refusal 'slot-growth', with nothing probed, taken or claimed
+    /// and the table as it was. With 16 MiB more it merges, the growth measured in A3's site and
+    /// within A3's charge, the attempt's peak within its estimate (RED: the attempt merged at the
+    /// first budget, the replacement uncharged, A3's peak past its charge).
+    #[pg_test]
+    fn slot_growth_admitted() {
+        use crate::insert_merge_tests::tests::set_budget;
+        use crate::merge::FIXED_BYTES;
+        let twin = |t: &str| {
+            table(t, "max_mutable_segment_size = 67108864");
+            for s in 0..2 {
+                insert(t, s * 50, 50, 256);
+                crate::test_helpers::flush_all(&format!("{t}_idx"));
+            }
+            open_named(&format!("{t}_idx"))
+        };
+        let (a, b) = (twin("ga"), twin("gb"));
+        // a real slot to copy, then each twin cold: its attempt maps both its segments
+        Spi::run("SELECT bitbm25.test_search('ga_idx'::regclass, 'x', 1)").unwrap();
+        crate::view::fill_slots(28_672, 64);
+        crate::view::forget(&a);
+        crate::view::forget(&b);
+        set_budget(1 << 30);
+        crate::insert_merge::attempt(&a);
+        let r = crate::insert_merge::last();
+        assert_eq!((r.outcome, r.maps), ("merged", 2), "{r:?}");
+        let e0 = r.estimate.expect("an estimate") as u64;
+        // no room: the next put grows the table
+        let (len, cap) = crate::view::fill_slots(28_672, 0);
+        assert!(cap >= 28_672 && len == cap, "{len} slots in a table of {cap}");
+        set_budget(e0 + FIXED_BYTES + (1 << 20));
+        crate::insert_merge::attempt(&b);
+        let r = crate::insert_merge::last();
+        assert_eq!((r.outcome, r.refusal, r.probes, r.chain_ids_taken, r.claimed_pages.as_str()), ("deferred_planning", "slot-growth", 0, 0, ""), "{r:?}");
+        assert_eq!(crate::view::slot_table(), (len, cap), "the table neither grown nor rebuilt");
+        set_budget(e0 + FIXED_BYTES + (16 << 20));
+        crate::insert_merge::attempt(&b);
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        let r = crate::insert_merge::last();
+        assert_eq!((r.outcome, r.maps), ("merged", 2), "{r:?}");
+        let grown = crate::view::slot_table().1;
+        assert!(grown > cap, "the table grew in the attempt: {cap} to {grown}");
+        let (charge, peak) = (r.site_charges[2].unwrap_or(0), r.site_peaks[2]);
+        assert!(peak >= 2 << 20 && peak <= charge, "A3: the growth measured ({peak} bytes) and within its charge ({charge}): {r:?}");
+        let estimate = r.estimate.expect("an estimate") as u64;
+        assert!(r.heap_peak as u64 <= estimate + FIXED_BYTES, "the attempt's peak {} within its estimate {estimate} + FIXED_BYTES", r.heap_peak);
+    }
 }

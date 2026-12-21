@@ -674,6 +674,44 @@ pub(crate) fn slot_counts(oid: pg_sys::Oid) -> (usize, usize) {
     (SEGMENTS.with(|c| c.borrow().len()), PLANNER.with(|p| p.borrow().get(&oid).map_or(0, |k| k.len())))
 }
 
+/// Tests (Codex I2): SEGMENTS rebuilt fresh (no deleted entries) to hold at least `capacity`
+/// slots, then filled with copies of one of its slots under keys of no index (relfilenumber 0,
+/// which neither a query's pruning nor planning's touches) until it has room for exactly `room`
+/// more: the put after those grows it. Its length and capacity after.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn fill_slots(capacity: usize, room: usize) -> (usize, usize) {
+    SEGMENTS.with(|c| {
+        let mut c = c.borrow_mut();
+        #[allow(unused_mut)]
+        let mut copy = c.values().next().cloned().expect("a slot to copy");
+        #[cfg(feature = "measure")]
+        {
+            copy.file = None;
+        }
+        let old = std::mem::take(&mut *c);
+        let mut t = HashMap::with_capacity(capacity.max(old.len() + room));
+        t.extend(old);
+        let full = t.capacity() - room;
+        let mut id = 0;
+        while t.len() < full {
+            id += 1;
+            t.insert((0, 0, 0, 0, id), copy.clone());
+        }
+        assert_eq!(t.capacity() - t.len(), room, "{} slots in a table of {}", t.len(), t.capacity());
+        *c = t;
+        (c.len(), c.capacity())
+    })
+}
+
+/// Tests: SEGMENTS's length and capacity.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn slot_table() -> (usize, usize) {
+    SEGMENTS.with(|c| {
+        let c = c.borrow();
+        (c.len(), c.capacity())
+    })
+}
+
 /// Tests: re-keys this backend's mapped segments of `rel` under chain ids its manifest never
 /// holds, as the slots of segments another backend merged away are: `prune_slots` frees them (and
 /// their metadata). How many it moved.
