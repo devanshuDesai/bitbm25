@@ -378,6 +378,33 @@ fn folding_a_word_holds_no_run_of_marks() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// fixes-fr6 (the re-check's slot table): once a short value displaced another's remembered
+/// bound, a field highlighter built a table of a remembered bound for each short length, 1,024 of
+/// them (112 KiB), infallibly and outside every budget. Two one-element values whose lengths share
+/// a slot (1 and 65 bytes), highlighted within 64 KiB, each peak within it.
+#[test]
+fn field_highlighter_slots_within_budget() {
+    use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap();
+    let a = Analyzer::whitespace();
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "a", &Default::default()).unwrap().0;
+    let fh = FieldHighlighter::new(Highlighter::new(&[q]).unwrap(), a, PositionGaps::Collapse);
+    let budget = Budget { bytes: 64 << 10, then: Downstream::default() };
+    let long = format!("a{}", " b".repeat(32));
+    let mut wrong = Vec::new();
+    for value in ["a", long.as_str(), "a", long.as_str()] {
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let h = fh.highlights_within(TextValue::One(value), true, &budget);
+        let peak = (PEAK.load(Relaxed) - before) as u64;
+        match h {
+            Ok(h) if peak <= budget.bytes && h.marks.len() == 1 => {}
+            h => wrong.push(format!("{} bytes: peak {peak} of {}, {:?}", value.len(), budget.bytes, h.map(|h| h.marks.len()))),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// fixes-fr4 (the round 3 review's Minor 3): a value held to its budget is refused at the token
 /// past its most within the budget, a new term as well as a repeated one. 7,168 distinct terms
 /// fill a term table of 8,192 slots (7/8 of them), held to exactly their count by the least budget
