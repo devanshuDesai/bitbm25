@@ -228,7 +228,7 @@ fn take_merge_lock(index: &PgRelation) -> Option<MergeGuard<'_>> {
 
 /// The memory a VACUUM's merge may use: `maintenance_work_mem`, or `autovacuum_work_mem` in an
 /// autovacuum worker when it is set.
-fn budget() -> usize {
+fn budget() -> u64 {
     // SAFETY: plain reads of GUCs and of this process's kind.
     let kb = unsafe {
         if pg_sys::MyBackendType == pg_sys::BackendType::B_AUTOVAC_WORKER && pg_sys::autovacuum_work_mem != -1 {
@@ -237,7 +237,7 @@ fn budget() -> usize {
             pg_sys::maintenance_work_mem
         }
     };
-    kb as usize * 1024
+    (kb.max(0) as u64).saturating_mul(1024)
 }
 
 /// Merges the groups `merge_plan` names until it names none this VACUUM can afford. Each merge
@@ -352,30 +352,49 @@ fn merge_groups(view: &crate::view::View) -> Groups {
     Groups { members: groups.into_values().chain(alone).collect(), barriers: Vec::new() }
 }
 
-/// One group merged into a new chain, written straight into claimed pages and into a draft of its
-/// cache file (`cache::Draft`); None if the merge needs more memory than `budget` (the group waits,
-/// and its deleted rows with it).
+/// One group merged into a new chain: assembled under scratch by the prepared merge, then copied
+/// into claimed pages and a draft of its cache file (`cache::Draft`); None if it needs more memory
+/// than `budget` (the group waits, and its deleted rows with it).
+///
+/// Admitted with the inserter's rule (R14; Task 10 fix 5, E2), before it takes a chain id or
+/// claims a page: the engine's lower bound (E13) before the sizing pass and its estimate (E1–E12)
+/// after it, each with the access method's terms at the manifest's size then (`am_bytes`, A1–A6)
+/// and FIXED_BYTES (`admits`). The estimate sizes the output from the index's current fields and
+/// columns, so a schema widened since the inputs were built is charged. A3 is what the inputs
+/// hold: their mappings' metadata and their exclusions' bits. A5, the output's page list, is
+/// charged at the assembled segment's exact length, checked once more before the copy (VACUUM has
+/// no cap to charge before). The inserter's bound on the manifest's size (`INSERT_MANIFEST_BYTES`)
+/// is not VACUUM's.
+///
 /// The merge runs under the index's current descriptor, so it ORs its inputs' impurity and
 /// records the current schema identity.
-fn merge(index: &PgRelation, desc: &crate::descriptor::Descriptor, parts: Vec<bitbm25::Part>, budget: usize) -> Option<(SegmentEntry, Vec<crate::page::alloc::Claim>, crate::cache::Draft)> {
+fn merge(index: &PgRelation, desc: &crate::descriptor::Descriptor, parts: Vec<bitbm25::Part>, budget: u64) -> Option<(SegmentEntry, Vec<crate::page::alloc::Claim>, crate::cache::Draft)> {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
+    let held = parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap_or(0) + p.exclusion.as_ref().map_or(0, |_| 16 + 8 * p.segment.info().rows.div_ceil(64))).fold(0u64, u64::saturating_add);
+    let admitted = |engine: u64, output: u64| crate::merge::am_bytes(held, 0, read_meta(index).manifest.bytes, output).and_then(|am| am.checked_add(engine)).is_some_and(|need| crate::merge::admits(need, budget));
     let merge = bitbm25::Merge::in_schema(std::sync::Arc::new(desc.engine_schema()), parts).unwrap_or_else(raise);
-    if merge.memory_needed() > budget {
+    if !admitted(merge.prepare_bound().unwrap_or(u64::MAX), 0) {
         return None;
     }
     // SAFETY: the index's catalog row.
     let scratch = crate::build::scratch_dir(unsafe { (*(*index.as_ptr()).rd_rel).reltablespace });
+    let prepared = merge.scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).prepare().unwrap_or_else(raise);
+    let estimate = prepared.estimate().unwrap_or(u64::MAX);
+    if !admitted(estimate, 0) {
+        return None;
+    }
+    let assembled = prepared.assemble().unwrap_or_else(raise);
+    if !admitted(estimate, assembled.len()) {
+        return None;
+    }
     let id = new_chain_id(index);
     let mut tee = crate::cache::Draft::stream(index);
     let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
-    let info = match merge.memory(budget).scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).write_to(&mut crate::cache::Teed(&mut w, &mut tee)) {
-        Ok(info) => info,
-        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return None, // (it wrote nothing)
-        Err(e) => raise(e),
-    };
+    assembled.copy_to(&mut crate::cache::Teed(&mut w, &mut tee), &crate::diag::engine_interrupt).unwrap_or_else(raise);
     let (chain, crc, claims) = w.finish().unwrap_or_else(raise);
     injection_point(c"bitbm25-merge-after-write");
+    let info = assembled.info();
     Some((SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }, claims, tee))
 }

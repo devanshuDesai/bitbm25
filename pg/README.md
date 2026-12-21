@@ -442,9 +442,12 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   most 256, prepares at most four runs and reads at most twice
   the cap in bytes; its output may not pass the cap, nor its scratch files twice it
   (`output_over_cap`). Like Postgres's own accounting of `work_mem` and `maintenance_work_mem`, this
-  is an estimate made at admission, not a limit on the process's allocator. It applies to the
-  inserter's merge: VACUUM's merges keep the earlier check, which sizes a merge from its inputs
-  alone, so a current schema wider than they were can take them past `maintenance_work_mem`. The
+  is an estimate made at admission, not a limit on the process's allocator. VACUUM admits its
+  merges with the same estimate, against `maintenance_work_mem` (`autovacuum_work_mem` in an
+  autovacuum worker, when set), counting the inputs' exclusions too, which only VACUUM merges. It
+  has none of the inserter's limits: no bound on the manifest, no cap on the output, whose page
+  list is counted at its exact size once the segment is assembled, before VACUUM takes a chain id
+  or claims a page. A merge that does not fit is left for a VACUUM with more memory. The inserter's
   merge also needs this backend to hold the index's current descriptor in memory, as the rows it
   inserts leave it: after another backend publishes a new jsonb path, this backend's attempts are
   deferred (`deferred_planning`) until a row it inserts has used the new descriptor. It merges only
@@ -509,9 +512,9 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   `pending_analyzed`: stop writes to it, then flush it (VACUUM), then downgrade. A row inserted
   after the VACUUM can leave an analyzed record that release refuses.
 - VACUUM frees the page claims of writers that ended without publishing, then excludes dead rows,
-  flushes, merges segments as the engine's merge plan says within `maintenance_work_mem` (a merge
-  that needs more is skipped), and frees pages no snapshot can read. The index does not shrink
-  except through REINDEX.
+  flushes, merges segments as the engine's merge plan says within `maintenance_work_mem` (admitted
+  as the inserter's merge is; a merge that needs more is skipped), and frees pages no snapshot can
+  read. The index does not shrink except through REINDEX.
 - Deleted rows count toward BM25 statistics until VACUUM rewrites their segment
   (`dead_percent_threshold`).
 
