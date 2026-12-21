@@ -336,10 +336,29 @@ impl FieldHighlighter {
             return (b.need, b.most);
         }
         let (need, most) = crate::heap_bound::bound(&self.analyzer, &self.hl.shape, bytes, text, elements, with_tokens, then, budget);
-        // a short value displacing another's: short values get their own slots from here on
-        let slot = if short && held.is_some() && self.short.get().is_none() { &self.short.get_or_init(|| (0..SHORT).map(|_| Cell::new(None)).collect())[bytes] } else { slot };
+        // a short value displacing another's: short values get their own slots from here on,
+        // where the table fits the budget with the value's bound
+        let slot = match self.short.get() {
+            None if short && held.is_some() => self.short_slots(need, budget).map_or(slot, |own| &own[bytes]),
+            _ => slot,
+        };
         slot.set(Some(Bounded { key, need, most }));
         (need, most)
+    }
+
+    /// The short values' own slots, built where they and a highlight of `need` fit `budget`, and
+    /// fallibly (fixes-fr6: they are 1,024 remembered bounds); else None, and values keep sharing.
+    #[cold]
+    #[inline(never)]
+    fn short_slots(&self, need: u64, budget: u64) -> Option<&[Cell<Option<Bounded>>]> {
+        let bytes = (SHORT * std::mem::size_of::<Cell<Option<Bounded>>>()) as u64;
+        if need.saturating_add(bytes) > budget {
+            return None;
+        }
+        let mut own = Vec::new();
+        own.try_reserve_exact(SHORT).ok()?;
+        own.extend((0..SHORT).map(|_| Cell::new(None)));
+        Some(self.short.get_or_init(|| own.into_boxed_slice()))
     }
 }
 
