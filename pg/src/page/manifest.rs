@@ -222,6 +222,16 @@ impl In<'_> {
         let n = self.count(RUN_BYTES);
         Runs::from_runs((0..n).map(|_| (self.u32(), self.u32())).collect())
     }
+    /// `pages`, `ask` told before each run the bytes decoded of the `len` there are.
+    fn pages_asking(&mut self, len: usize, ask: &mut impl FnMut(usize) -> Result<(), Stopped>) -> Result<Runs, Stopped> {
+        let n = self.count(RUN_BYTES);
+        let mut runs = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            ask(len - self.0.len())?;
+            runs.push((self.u32(), self.u32()));
+        }
+        Ok(Runs::from_runs(runs))
+    }
 }
 
 /// Encoded sizes, the least each entry takes (`encode`): a run (start, length); a chain
@@ -278,11 +288,36 @@ fn every_stride(mut stop: impl FnMut() -> bool) -> impl FnMut(usize) -> Result<(
     }
 }
 
-/// `decode` for the inserter's planning: `ask` told the bytes decoded so far (Codex M1).
+/// `decode` for the inserter's planning: `ask` told the bytes decoded so far before each record
+/// (a segment entry, a retired entry, a run), an Err from it ending the decode (R7, Codex M1).
+/// The same reads in the same order as `decode`, each collection reserved at its count as there;
+/// every other reader decodes through `decode`, which asks nothing.
 fn decode_asking(b: &[u8], mut ask: impl FnMut(usize) -> Result<(), Stopped>) -> Result<Manifest, Stopped> {
-    let m = decode(b);
-    ask(b.len())?;
-    Ok(m)
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::page::alloc::work::add(|w| w.decodes += 1);
+    let len = b.len();
+    let mut i = In(b);
+    let n = i.count(SEGMENT_BYTES);
+    let mut segments = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        ask(len - i.0.len())?;
+        let (chain, rows, format_version) = (i.chain(), i.u64(), i.u32());
+        let (has, ex) = (i.u8() == 1, i.chain());
+        let (excluded, exclusion_crc, header_crc) = (i.u64(), i.u32(), i.u32());
+        let pages = i.pages_asking(len, &mut ask)?;
+        segments.push(SegmentEntry { chain, rows, format_version, exclusion: has.then_some(ex), excluded, exclusion_crc, header_crc, pages });
+    }
+    let n = i.count(RETIRED_BYTES);
+    let mut retired = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        ask(len - i.0.len())?;
+        let horizon = i.u64();
+        let (has, id, crc) = (i.u8() == 1, i.u64(), i.u32());
+        let pages = i.pages_asking(len, &mut ask)?;
+        retired.push(Retired { horizon, cache: has.then_some((id, crc)), pages });
+    }
+    let free = i.pages_asking(len, &mut ask)?;
+    Ok(Manifest { segments, retired, free })
 }
 
 /// Segment entries in the manifest's own encoding: what a parallel scan's leader hands its
@@ -312,8 +347,9 @@ pub(crate) fn read_manifest_free(rel: &PgRelation, meta: &Meta) -> (Manifest, Ru
 pub(crate) const WALK_STRIDE: u32 = 128;
 
 /// The manifest `meta` points at, its runs checked, read for the inserter's planning under its
-/// hold-off (R7, finding 2): the walk asks `stop` every `WALK_STRIDE` pages and once after the
-/// decoding, which `INSERT_MANIFEST_BYTES` bounds; None once it says stop. Test builds log the
+/// hold-off (R7, finding 2): the walk asks `stop` every `WALK_STRIDE` pages, the decoding every
+/// `DECODE_STRIDE` bytes (Codex M1), and once after `check_runs`, whose sorts
+/// `INSERT_MANIFEST_BYTES` bounds; None once it says stop. Test builds log the
 /// chain and its pages, and pause at `bitbm25-insert-merge-walk`, after the first page: planning's
 /// walk alone, never a flush's.
 pub(crate) fn read_manifest_with(rel: &PgRelation, meta: &Meta, stop: fn() -> bool) -> Option<Manifest> {
@@ -339,7 +375,7 @@ pub(crate) fn read_manifest_with(rel: &PgRelation, meta: &Meta, stop: fn() -> bo
         Ok(None) => return None,
         Err(e) => stamp_mismatch_error(e),
     };
-    let m = decode(bytes.as_ref());
+    let Ok(m) = decode_asking(bytes.as_ref(), every_stride(stop)) else { return None };
     drop(bytes);
     check_runs(meta, &m, &Runs::from_pages(pages)).unwrap_or_else(|e| stamp_mismatch_error(e));
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
