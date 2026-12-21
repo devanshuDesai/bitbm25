@@ -481,11 +481,17 @@ pub(crate) mod tests {
     /// G3 (Codex N3): a remembered refusal is asked again exactly as a fresh decision: under
     /// partition_by (grouping maps a run's inputs before its remembered refusal is asked), a run
     /// refused, its mappings dropped, and the budget then raised to exactly its need is admitted.
+    /// The need holds the slot tables' growth (Codex I2), charged only by an attempt that must
+    /// grow them: a first plan grows them for this backend, so the three plans after it all see
+    /// tables with room and charge the same growth, none.
     #[pg_test]
     fn remembered_admission_matches_fresh() {
         interleaved("ra", 6);
         let rel = open_named("ra_idx");
         crate::view::forget(&rel);
+        drop(plan_of("ra_idx", 1 << 40));
+        crate::view::forget(&rel);
+        assert_eq!(slot_growth("ra_idx"), 0, "the slot tables have room");
         let (p, _) = plan_of("ra_idx", 1 << 40);
         let Planned::Runs { runs, admitted: Some((k, a)), .. } = p else { panic!("{p:?}") };
         let members = runs[k].members.clone();
