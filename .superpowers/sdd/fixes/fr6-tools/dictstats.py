@@ -1,4 +1,4 @@
-import sys, tarfile, csv, io, collections
+import sys, csv, io, collections
 path, enc_name = sys.argv[1], sys.argv[2]   # extracted dictionary source directory, schema: ipadic|kodic|cedict
 import os
 members = {n: None for n in os.listdir(path)}
@@ -21,10 +21,11 @@ for line in read('char.def').splitlines():
     else:
         cats[f[0]] = tuple(int(x) for x in f[1:4])
         if f[0] not in order: order.append(f[0])
-# unk.def
+# unk.def, as lindera-dictionary 6.2's `parse_unk` reads it: each line split at commas, its first
+# field the category name, matched exactly
 unk = collections.Counter()
-for row in csv.reader(io.StringIO(read('unk.def'))):
-    if row: unk[row[0].strip()] += 1
+for line in read('unk.def').splitlines():
+    unk[line.split(',')[0]] += 1
 print('categories (invoke,group,length), unk entries:')
 for c in cats: print('  ', c, cats[c], unk[c])
 # per BMP codepoint category list (lindera: union over matching ranges in file order, DEFAULT if none)
@@ -42,6 +43,11 @@ for a, b in zip(bounds, bounds[1:]):
     U = sum(unk[c] * ((cats[c][2] + 1) if cats[c][2] > 0 else 1) for c in cl)
     if U > maxU: maxU, maxU_combo = U, t
     maxcats = max(maxcats, len(cl))
+# past the BMP: char.def's ranges are UCS-2 (lindera's `parse_hex_codepoint`), so every such
+# character takes the row past the last range, DEFAULT
+U = unk['DEFAULT'] * ((cats['DEFAULT'][2] + 1) if cats['DEFAULT'][2] > 0 else 1)
+combos[('DEFAULT',)] += 0x110000 - 0x10000
+if U > maxU: maxU, maxU_combo = U, ('DEFAULT',)
 print('max categories per char', maxcats)
 print('category combos:', dict(combos))
 print('U_max (unknown edges started at one position, upper bound) =', maxU, 'for', maxU_combo)
@@ -64,13 +70,16 @@ for name in members:
         count[surf] += 1; sum_rows += 1
         maxcols = max(maxcols, len(row)); mincols = min(mincols, len(row))
         if len(row) > reading_idx:
-            r = row[reading_idx].strip()
-            if r and r != '*':
+            # the field as lindera stores it (`write_words_files`: untrimmed, `normalize`d under
+            # IPADIC, which keeps every byte length) and its reading-form filters test it
+            r = row[reading_idx]
+            if r != '*':
                 rb, sb = len(r.encode()), len(surf.encode())
                 if rb / sb > best_ratio[0]: best_ratio = (rb / sb, (surf, r))
                 if rb > max_read[0]: max_read = (rb, (surf, r))
 print('rows', sum_rows, 'surfaces', len(count), 'cols min/max', mincols, maxcols)
-print('max entries per surface', max(count.values()), [s for s,c in count.items() if c == max(count.values())][:3])
+most = max(count.values())  # once: taken per surface, the line was quadratic (hours on IPADIC)
+print('max entries per surface', most, [s for s,c in count.items() if c == most][:3])
 print('max surface chars', max(len(s) for s in count), 'max surface bytes', max(len(s.encode()) for s in count))
 best = (0, None)
 for s in count:
