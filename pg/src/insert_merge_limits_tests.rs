@@ -94,6 +94,47 @@ pub(crate) mod tests {
         assert_eq!(stamp_state(), stamp, "STAMP untouched");
     }
 
+    /// Codex M2: every file mapped counts toward the map limit, one whose header then fails its
+    /// check included. Eight ranges, 72 flushes (80 entries with the build's), every cache file's
+    /// header corrupted in one byte its checksum covers (its length kept): cold, each probe maps a
+    /// file and finds its header bad, and the 65th mapping is refused: `probes` and `maps` 64,
+    /// `limit` 'maps', and `PROBES` (`map_raw`'s own count; each probe here maps a file) 64 too,
+    /// with nothing taken or claimed (RED: a bad header returned before its mapping was counted, so
+    /// the attempt mapped every entry).
+    #[pg_test]
+    fn insert_map_limit_counts_bad_headers() {
+        use std::sync::atomic::Ordering::Relaxed;
+        ranged("mb", 8, 67_108_864, "");
+        for k in 0..72i64 {
+            flush_rows("mb", ((k % 8) * 8 + (k / 8) % 8) as i32, 100_000 + 10 * k, 4, "'x' || i");
+        }
+        let rel = open_named("mb_idx");
+        crate::view::forget(&rel);
+        let meta = meta_of("mb_idx");
+        let segs = manifest_of("mb_idx").segments;
+        assert!(segs.len() > 64 + 8, "{} entries", segs.len());
+        for e in &segs {
+            let path = crate::cache::segment_path(&rel, meta.incarnation, e);
+            let mut bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            assert_eq!(bytes.len() as u64, e.chain.bytes, "{}: as long as its entry says", path.display());
+            // inside the header's checksummed bytes, past the fields checked before the checksum
+            bytes[24] ^= 0xff;
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        let header = std::fs::read(crate::cache::segment_path(&rel, meta.incarnation, &segs[0])).unwrap();
+        assert!(bitbm25::Segment::metadata_bytes(&header).is_err(), "the fixture's headers fail their check");
+        let (stamp, probed) = (stamp_state(), crate::cache::PROBES.load(Relaxed));
+        crate::insert_merge::attempt(&rel);
+        let r = crate::insert_merge::last();
+        assert_eq!(r.outcome, "deferred_planning", "{r:?}");
+        assert_eq!((r.probes, r.maps, r.limit, r.prepares), (64, 64, "maps", 0), "{r:?}");
+        assert_eq!(crate::cache::PROBES.load(Relaxed) - probed, 64, "64 files mapped, each counted: {r:?}");
+        assert_eq!((r.chain_ids_taken, r.claimed_pages.as_str()), (0, ""), "{r:?}");
+        let after = meta_of("mb_idx");
+        assert_eq!((after.next_chain_id, after.in_flight, after.generation), (meta.next_chain_id, meta.in_flight, meta.generation), "nothing taken, claimed or published");
+        assert_eq!(stamp_state(), stamp, "STAMP untouched");
+    }
+
     // ---- the examination limit ----
 
     /// I20, I8, finding 6: warm (every entry mapped by a query, none verified) and partitioned, so
