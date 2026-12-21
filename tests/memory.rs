@@ -815,13 +815,13 @@ fn a_conversions_length_within_one_chunks_work() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// fixes-fr6 M2: a highlight sizes its value once a call and carries the sizes through placement:
-/// a held value's placed bound no longer counts its conversion again, and a call whose budget
-/// can't hold OpenCC's work on a chunk is refused before it converts. Until phase 2's scan
-/// proves each mode's ratio, the sizing counts the conversion (one pass) and the placement
-/// converts (another): at most two a call, through a highlighter and a field highlighter (the
-/// second call a remembered bound), proven and held to just under its bound; none refused
-/// under 1 KiB. Phase 2 drops the count, and `a_highlight_converts_once` holds it to one.
+/// fixes-fr6 M2: a highlight sizes its value once a call, converting nothing (its bound charges
+/// the mode's proven growth, `Analyzer::tokenized_bound`), and carries the sizes through
+/// placement: a held value's placed bound converts nothing either, and a call whose budget can't
+/// hold OpenCC's work on a chunk is refused before it converts. So the placement's is the one
+/// conversion a call makes: at most one, through a highlighter and a field highlighter (the
+/// second call a remembered bound), proven and held to just under its bound; none refused under
+/// 1 KiB.
 #[cfg(feature = "chinese-convert")]
 #[test]
 fn a_highlight_sizes_its_value_once() {
@@ -836,7 +836,7 @@ fn a_highlight_sizes_its_value_once() {
     let value = TextValue::One(&text);
     let bound = hl.bound(&a, &value, true, &Downstream::default());
     let mut wrong = Vec::new();
-    for (what, bytes, most) in [("proven", u64::MAX, 2), ("held", bound - 1, 2), ("refused", 1024, 0)] {
+    for (what, bytes, most) in [("proven", u64::MAX, 1), ("held", bound - 1, 1), ("refused", 1024, 0)] {
         let budget = Budget { bytes, then: Downstream::default(), ..Budget::NONE };
         let mut check = |who: String, h: std::io::Result<bitbm25::Highlights>, n: u64| {
             let ok = h.as_ref().map(|h| h.marks.len()).map_err(|e| e.kind());

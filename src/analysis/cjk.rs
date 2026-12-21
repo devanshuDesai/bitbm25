@@ -144,3 +144,95 @@ fn convert_pieces(text: &str, mode: Convert, stop: &dyn Fn() -> bool, mut each: 
     }
     true
 }
+
+#[cfg(all(test, feature = "chinese-convert"))]
+mod tests {
+    use super::*;
+    use crate::Analyzer;
+
+    /// The conversion dictionary opencc-jieba-rs embeds (`Dictionary::new`: its
+    /// `dictionary.json.zst`), read from the uncompressed `dictionary.json` beside it in the
+    /// checkout Cargo resolved for this build: entry for entry the same maps, as
+    /// `fr6-tools/opencc_ratio.py` shows by decoding the embedded file (the crate exposes neither
+    /// its maps nor its decoder).
+    fn opencc_dictionary() -> serde_json::Value {
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let out = std::process::Command::new(env!("CARGO")).args(["metadata", "--format-version=1", "--offline", "--locked", "--features=chinese-convert", "--manifest-path", manifest]).output().expect("cargo metadata runs");
+        assert!(out.status.success(), "cargo metadata: {}", String::from_utf8_lossy(&out.stderr));
+        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let crate_toml = meta["packages"].as_array().unwrap().iter().find(|p| p["name"] == "opencc-jieba-rs").expect("opencc-jieba-rs resolved")["manifest_path"].as_str().unwrap().to_owned();
+        let json = std::path::Path::new(&crate_toml).parent().unwrap().join("src/dictionary_lib/dicts/dictionary.json");
+        serde_json::from_slice(&std::fs::read(&json).unwrap_or_else(|e| panic!("{}: {e}", json.display()))).unwrap()
+    }
+
+    /// fixes-fr6 M2: the bound a highlight charges for a converted value, its bytes times the
+    /// mode's growth (`Convert::growth`), holds over every entry OpenCC can apply. One round
+    /// writes each span of its input as a copied character or as the value of the entry whose key
+    /// is that span (`OpenCC::phrases_cut_convert`: a word's own entry, the longest entry at a
+    /// position of it, or a character's), so a round lengthens a text at most by its worst entry's
+    /// value bytes over key bytes, or 1, and a mode by the product over its rounds. Here:
+    /// - every entry of every map of each round is within the round's growth in the code, and
+    ///   each mode's growth is at least the product of its rounds' worst entries;
+    /// - every key and every value of every map, converted alone by each mode as a highlight
+    ///   converts it, is within `tokenized_bound`;
+    /// - each character entry of `s2t` and `t2s` (one round each) is what the runtime converts
+    ///   that character to, unless it is a delimiter OpenCC copies: the file is the runtime's.
+    #[test]
+    fn each_conversions_growth_holds_every_entry() {
+        let dict = opencc_dictionary();
+        let map = |name: &str| dict[name]["map"].as_object().unwrap_or_else(|| panic!("no map {name} in the dictionary"));
+        let mut wrong = Vec::new();
+        for (name, mode) in CONVERTS {
+            let mut worst_product = (1u128, 1u128);
+            for round in mode.rounds() {
+                let (num, den) = round.growth;
+                let mut worst = (1u64, 1u64, "", ""); // an unmatched character is copied: 1
+                for m in round.maps {
+                    let entries = map(m);
+                    assert!(!entries.is_empty(), "{m}: no entries");
+                    for (k, v) in entries {
+                        let v = v.as_str().unwrap();
+                        let (vb, kb) = (v.len() as u64, k.len() as u64);
+                        assert!(kb > 0, "{m}: an empty key");
+                        if u128::from(vb) * u128::from(worst.1) > u128::from(worst.0) * u128::from(kb) {
+                            worst = (vb, kb, k, v);
+                        }
+                        if u128::from(vb) * u128::from(den) > u128::from(num) * u128::from(kb) {
+                            wrong.push(format!("{name}: {m} {k:?} -> {v:?} grows {vb}/{kb}, past its round's {num}/{den}"));
+                        }
+                    }
+                }
+                eprintln!("{name}: round {:?} worst {}/{} at {:?} -> {:?}, in the code {num}/{den}", round.maps, worst.0, worst.1, worst.2, worst.3);
+                worst_product = (worst_product.0 * u128::from(worst.0), worst_product.1 * u128::from(worst.1));
+            }
+            let (num, den) = mode.growth();
+            if u128::from(num) * worst_product.1 < worst_product.0 * u128::from(den) {
+                wrong.push(format!("{name}: growth {num}/{den} under its rounds' worst entries' product {}/{}", worst_product.0, worst_product.1));
+            }
+            let a: Analyzer = format!("chinese_compatible convert={name}").parse().unwrap();
+            for entries in dict.as_object().unwrap().values().filter_map(|m| m["map"].as_object()) {
+                for (k, v) in entries {
+                    for text in [k.as_str(), v.as_str().unwrap()] {
+                        let (exact, bound) = (a.tokenized_len(text), a.tokenized_bound(text));
+                        if exact > bound {
+                            wrong.push(format!("{name}: {text:?} converts to {exact} bytes, past its bound {bound}"));
+                        }
+                    }
+                }
+            }
+        }
+        // a character is looked up in the round's maps in order, the first holding it wins
+        for mode in [Convert::S2t, Convert::T2s] {
+            let maps = mode.rounds()[0].maps;
+            let chars: std::collections::BTreeSet<&String> = maps.iter().flat_map(|m| map(m).keys()).filter(|k| k.chars().count() == 1).collect();
+            for k in chars {
+                let entry = maps.iter().find_map(|m| map(m).get(k.as_str())).unwrap().as_str().unwrap();
+                let got = convert(k, mode).text;
+                if got != entry && !opencc_jieba_rs::is_delimiter(k.chars().next().unwrap()) {
+                    wrong.push(format!("{}: {k:?} converts to {got:?}, not the dictionary's {entry:?}", mode.name()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}

@@ -1040,21 +1040,26 @@ mod positions {
         }
     }
 
-    /// `tokenized_len` is the length of the text `convert` makes, which it counts without keeping:
-    /// over several 4,000-byte chunks, mixed scripts and every conversion's form.
+    /// `tokenized_len` is the length of the text `convert` makes, which it counts without keeping,
+    /// and `tokenized_bound`, which converts nothing, is at least that (fixes-fr6 M2): over several
+    /// 4,000-byte chunks, mixed scripts and every conversion's form. Without `convert=` both are
+    /// the text's own length.
     #[cfg(feature = "chinese-convert")]
     #[test]
     fn tokenized_len_is_the_converted_length() {
         let long = "這是一個測試，漢字簡體與繁體。".repeat(800);
-        let texts = ["", "abc", "漢字簡體 繁體字", long.as_str(), "混合 mixed 文字 123 軟體 软件"];
-        for form in ["chinese_compatible convert=t2s", "chinese_compatible convert=s2t", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp", "chinese_compatible convert=tw2s"] {
+        let texts = ["", "abc", "漢字簡體 繁體字", long.as_str(), "混合 mixed 文字 123 軟體 软件", "外键 闪存 妥瑞症 㑮 㓆"];
+        for form in ["chinese_compatible convert=t2s", "chinese_compatible convert=s2t", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp", "chinese_compatible convert=tw2s", "chinese_compatible convert=s2tw"] {
             let a = form.parse::<Analyzer>().unwrap();
             let mode = a.conversion().expect("a convert= form");
             for t in texts {
-                assert_eq!(a.tokenized_len(t), analysis::cjk::convert(t, mode).text.len() as u64, "{form}: {} bytes", t.len());
+                let n = a.tokenized_len(t);
+                assert_eq!(n, analysis::cjk::convert(t, mode).text.len() as u64, "{form}: {} bytes", t.len());
+                assert!(a.tokenized_bound(t) >= n, "{form}: {} bytes convert to {n}, past the bound {}", t.len(), a.tokenized_bound(t));
             }
         }
-        assert_eq!("chinese_compatible".parse::<Analyzer>().unwrap().tokenized_len("漢字"), 6);
+        let plain: Analyzer = "chinese_compatible".parse().unwrap();
+        assert_eq!((plain.tokenized_len("漢字"), plain.tokenized_bound("漢字")), (6, 6));
     }
 
     #[test]
