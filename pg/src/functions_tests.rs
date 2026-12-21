@@ -432,10 +432,13 @@ mod tests {
         Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
         let closing = outcome("SELECT bitbm25.highlight(repeat('a ', 12), '<b>', repeat('$QUERY_PART', 100), query => 'a')");
         let opening = outcome("SELECT bitbm25.highlight('a b', repeat('$QUERY_PART', 2), '</b>', query => 'a')");
+        let both = outcome("SELECT bitbm25.highlight('a b', '<b title=\"$QUERY_PART\">', '$QUERY_PART</b>', query => 'a')");
         Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
         let want = format!("<b>a{end} ").repeat(12);
         assert_eq!(closing, want, "a literal closing tag under 64kB");
         assert!(!opening.starts_with("ERROR") && !opening.contains("$QUERY_PART"), "an opening tag's placeholders filled: {opening}");
+        // the same placeholder in both: the opening tag's filled, the closing tag's as written
+        assert!(both.starts_with("<b title=\"") && !both.starts_with("<b title=\"$") && both.matches("$QUERY_PART").count() == 1 && both.contains("a$QUERY_PART</b>"), "the same placeholder in both tags: {both}");
     }
 
     /// Finding 4 (fixes-fr2): the engine's merge of touching marks, behind highlight with tags
