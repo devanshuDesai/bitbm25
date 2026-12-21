@@ -168,9 +168,9 @@ pub(crate) mod tests {
     fn rejections_remember_every_over_budget() {
         segments(3, 200);
         let e = manifest_bytes();
-        // past planning's cost, the inputs' headers and the slot tables' growth (A3), short of
-        // every run's bound
-        let budget = (K_READ + K_PLAN) * e + FIXED_BYTES + slot_growth("m_idx") + headers("m_idx") + 1024;
+        // past planning's cost, the inputs' headers, the slot tables' growth and the refusals'
+        // memory (A3), short of every run's bound
+        let budget = (K_READ + K_PLAN) * e + FIXED_BYTES + slot_growth("m_idx") + headers("m_idx") + remembering("m_idx") + 1024;
         let (p, _, stats) = plan_stats_of("m_idx", budget);
         let prepares = stats.prepares;
         let Planned::Runs { runs, admitted, .. } = p else { panic!("planning admitted: {p:?}") };
@@ -621,7 +621,7 @@ pub(crate) mod tests {
         segments_in("br", 3, 200);
         let rel = open_named("br_idx");
         crate::view::forget(&rel);
-        let budget = planning_floor("br_idx") + headers("br_idx") + 1024;
+        let budget = planning_floor("br_idx") + headers("br_idx") + remembering("br_idx") + 1024;
         let (p, _, stats) = plan_stats_of("br_idx", budget);
         let examined = stats.examined;
         let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
@@ -963,6 +963,12 @@ pub(crate) mod tests {
         crate::cache::CHECKSUMMED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// What remembering a refusal of each of `index`'s runs (at most one an entry) grows the
+    /// continuation's tables by from their state now, as an attempt charges it (Task 10 fix 4).
+    fn remembering(index: &str) -> u64 {
+        REJECTIONS.with(|r| r.borrow().over_growth(manifest_of(index).segments.len()))
+    }
+
     /// Planning's own cost at the manifest's size now, the slot tables' growth an attempt admits
     /// with it (`slot_growth`), and FIXED_BYTES.
     fn planning_floor(index: &str) -> u64 {
@@ -1180,7 +1186,7 @@ pub(crate) mod tests {
         for k in 0..12 {
             Spi::run(&format!("INSERT INTO m (body) SELECT 'w' || (i % 7) || ' k{k} r' || i FROM generate_series(1, 200) i")).unwrap();
             flush_all("m_idx");
-            let (p, _) = plan_now(planning_floor("m_idx") + headers("m_idx") + 1024);
+            let (p, _) = plan_now(planning_floor("m_idx") + headers("m_idx") + remembering("m_idx") + 1024);
             let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
             refused = runs.iter().filter(|r| r.rejected == Some(Reason::OverBudget)).count();
         }

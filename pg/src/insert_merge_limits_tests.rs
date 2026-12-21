@@ -453,8 +453,9 @@ pub(crate) mod tests {
         let manifest_bytes = meta_of("pb_idx").manifest.bytes;
         let headers: u64 = c.entries.iter().map(|e| bitbm25::Segment::metadata_bytes(&std::fs::read(crate::cache::segment_path(&rel, c.incarnation, e)).unwrap()).unwrap()).sum();
         crate::view::forget(&rel);
-        // and the slot tables' growth (A3, Codex I2)
-        let budget = (K_READ + K_PLAN) * manifest_bytes + FIXED_BYTES + crate::view::Room::of(rel.oid(), crate::merge::INSERT_MAP_LIMIT).bytes() + headers + 1024;
+        // and the slot tables' growth (A3, Codex I2), and the five refusals' memory (Task 10 fix 4)
+        let room = crate::view::Room::of(rel.oid(), crate::merge::INSERT_MAP_LIMIT).bytes();
+        let budget = (K_READ + K_PLAN) * manifest_bytes + FIXED_BYTES + room + headers + REJECTIONS.with(|m| m.borrow().over_growth(5)) + 1024;
         set_budget(budget);
         let was = crate::insert_merge::counters();
         crate::insert_merge::attempt(&rel);

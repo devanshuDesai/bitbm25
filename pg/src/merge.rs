@@ -769,6 +769,21 @@ impl Rejections {
         self.misses_table()
     }
 
+    /// Test builds: what remembering `n` new refusals grows `over` by from its state now, each
+    /// charged as `growth` charges it (a budget's allowance for an attempt's refusals).
+    #[cfg(any(test, feature = "pg_test"))]
+    pub(crate) fn over_growth(&self, n: usize) -> u64 {
+        let (mut len, mut capacity, mut bytes) = (self.over.len(), self.over.capacity(), 0);
+        for _ in 0..n {
+            if len == capacity {
+                bytes += room_bytes(len, capacity, std::mem::size_of::<(RejectionKey, (u64, u64))>());
+                capacity = HashMap::<RejectionKey, (u64, u64)>::with_capacity(grown(len)).capacity();
+            }
+            len += 1;
+        }
+        bytes
+    }
+
     /// Test builds: `misses`' length and capacity.
     #[cfg(any(test, feature = "pg_test"))]
     pub(crate) fn misses_table(&self) -> (usize, usize) {
