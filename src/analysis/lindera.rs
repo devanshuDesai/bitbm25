@@ -79,9 +79,9 @@ fn ends_sentence(c: char, len: usize) -> bool {
 
 /// Each token Lindera gives `text` (nothing for text that is only whitespace), with its bytes.
 /// Lindera tokenizes sentence by sentence, each alone, so cutting its text at its own sentence
-/// ends changes no token: past `CHUNK` bytes it is given a chunk at a time, one lattice reused,
-/// and under `nfkc=on` the value is normalized (cluster by cluster, as `SourceMap::rewrite`)
-/// into one chunk at a time.
+/// ends changes no token: past `CHUNK` bytes it is given a chunk at a time, one lattice reused
+/// and released past each chunk (`release`), and under `nfkc=on` the value is normalized
+/// (cluster by cluster, as `SourceMap::rewrite`) into one chunk at a time.
 pub(crate) fn lindera(text: &str, lang: Lang, nfkc: bool, keep_ws: bool, reading: bool, mut emit: impl FnMut(&str, Range<usize>)) {
     if text.trim().is_empty() {
         return;
@@ -93,6 +93,7 @@ pub(crate) fn lindera(text: &str, lang: Lang, nfkc: bool, keep_ws: bool, reading
     // ponytail: Lindera's tokenize fails only on a dictionary error, which `loads` rules out
     // at parse; were it to fail, the value would have no terms (no error path from here)
     let tokenize = |chunk: &str, lattice: &mut Lattice, emit: &mut dyn FnMut(&str, Range<usize>)| {
+        release(lattice);
         let tokens = t.tokenize_with_lattice(chunk, lattice);
         debug_assert!(tokens.is_ok(), "Lindera failed on {chunk:?}");
         for tok in tokens.into_iter().flatten() {
@@ -143,6 +144,17 @@ pub(crate) fn lindera(text: &str, lang: Lang, nfkc: bool, keep_ws: bool, reading
     }
     if !map.text.is_empty() {
         flush(&mut map, &mut lattice);
+    }
+}
+
+/// Gives back what `lattice` grew past each position's 16 edges for the chunks before (Lindera's
+/// `Lattice::shrink_to` under its capacity; the positions and buffers it keeps are reused, and a
+/// position within its 16 edges is not reallocated), so a chunk's lattice holds no more edges
+/// than the chunk's own sentences leave (`heap_bound`'s `lindera_heap`). Nothing before the
+/// first chunk. The tokens are Lindera's either way (`chunks_tokenize_as_the_whole_text`).
+fn release(lattice: &mut Lattice) {
+    if let Some(below) = lattice.capacity().checked_sub(1) {
+        lattice.shrink_to(below);
     }
 }
 

@@ -51,6 +51,7 @@ dependencies = [
  "jieba-rs",
  "lindera",
  "lindera-analysis",
+ "lindera-dictionary",
  "memmap2",
  "opencc-jieba-rs",
  "pyo3",

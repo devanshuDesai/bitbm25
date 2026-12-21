@@ -647,9 +647,11 @@ fn icu_runs_within_budget() {
 }
 
 /// Values that make Lindera grow most, for each form of `lang`: its longest sentences (`run`,
-/// no delimiter, past 32 KiB), its prose, text NFKC lengthens most (U+FDFA) and half-width kana.
+/// no delimiter, past 32 KiB), its prose, text NFKC lengthens most (U+FDFA), half-width kana,
+/// and the surface whose first character starts the most lattice edges a byte in its dictionary
+/// (`dense`, `fr6-tools/dictstats.py`), in sentences and in one run.
 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
-fn lindera_cases(lang: &str, prose: &str, run: &str) -> Vec<(String, String)> {
+fn lindera_cases(lang: &str, prose: &str, run: &str, dense: &str) -> Vec<(String, String)> {
     let mut cases = Vec::new();
     let readings = lang != "zh";
     for opts in ["", " nfkc=on", " reading_form=on", " nfkc=on reading_form=on maxtoken=none"] {
@@ -660,7 +662,9 @@ fn lindera_cases(lang: &str, prose: &str, run: &str) -> Vec<(String, String)> {
         cases.push((form.clone(), prose.repeat((96 << 10) / prose.len() + 1)));
         cases.push((form.clone(), run.repeat((80 << 10) / run.len() + 1)));
         cases.push((form.clone(), "\u{FDFA}".repeat(8 << 10)));
-        cases.push((form, "ｶﾞｷﾞｸﾞｹﾞｺﾞ".repeat(4 << 10)));
+        cases.push((form.clone(), "ｶﾞｷﾞｸﾞｹﾞｺﾞ".repeat(4 << 10)));
+        cases.push((form.clone(), format!("{dense}\n").repeat((80 << 10) / (dense.len() + 1) + 1)));
+        cases.push((form, dense.repeat((80 << 10) / dense.len() + 1)));
     }
     cases
 }
@@ -719,11 +723,11 @@ fn tokenizer_heap_within_its_charge() {
 fn packaged_cases() -> Vec<(String, String)> {
     let mut cases: Vec<(String, String)> = Vec::new();
     #[cfg(feature = "lindera-ja")]
-    cases.extend(lindera_cases("ja", "東京都に住んでいる私は、毎日電車で会社に通っています。\n", "東京特許許可局"));
+    cases.extend(lindera_cases("ja", "東京都に住んでいる私は、毎日電車で会社に通っています。\n", "東京特許許可局", "上田原"));
     #[cfg(feature = "lindera-ko")]
-    cases.extend(lindera_cases("ko", "저는 서울에 살고 있으며, 매일 지하철로 회사에 다닙니다.\n", "대한민국서울특별시"));
+    cases.extend(lindera_cases("ko", "저는 서울에 살고 있으며, 매일 지하철로 회사에 다닙니다.\n", "대한민국서울특별시", "한다니까요"));
     #[cfg(feature = "lindera-zh")]
-    cases.extend(lindera_cases("zh", "我住在北京，每天坐地铁去公司上班。\n", "中华人民共和国"));
+    cases.extend(lindera_cases("zh", "我住在北京，每天坐地铁去公司上班。\n", "中华人民共和国", "PA部"));
     #[cfg(feature = "jieba")]
     for form in ["jieba", "jieba search_mode=off"] {
         cases.push((form.into(), "abc123".repeat((256 << 10) / 6)));

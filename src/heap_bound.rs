@@ -281,25 +281,18 @@ const ICU_HEAP: u64 = 160;
 #[cfg(feature = "icu")]
 const ICU_FIXED: u64 = 4096;
 
-/// Lindera's lattice per character of a sentence (lindera-dictionary 6.2 `viterbi::Lattice`),
-/// reused sentence to sentence, its lists three times their entries at a regrowth's peak (an
-/// `Edge` taken at 32 bytes at most, a match at 24):
-/// - `LATTICE_CHAR`: the position's edge slot, reserved for 16 edges (512, exact), and the
-///   slot's header, character data, character, code, match head and categories (24 + 16 + 4 +
-///   4 + 4 + 16, three times: 204): 716, rounded up;
-/// - `LATTICE_EDGE`, for each word that starts there: its edge past the slot's 16 (3 x 32) and
-///   its match, buffered and stored (2 x 3 x 24): 240.
-///
-/// Read from the crate, not measured (fixes-fr6 C2): `tokenizer_heap_within_its_charge` holds
-/// the measured peak to them.
+/// Lindera's lattice (lindera-dictionary 6.2 `viterbi::Lattice`) per character of a sentence,
+/// one a byte at most, its lists three times their entries at a regrowth's peak: the position's
+/// edge slot (its header, 3 x `Vec<Edge>`, and the 16 edges reserved for it, exact, made once a
+/// position and kept sentence to sentence), and its character data (3 x 16, `CharData`, which the
+/// crate asserts is 16 bytes), character, dictionary code and categories (a `CategoryId` at most:
+/// the BMP's are read from the dictionary's table, a character past it has DEFAULT's one).
 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
-const LATTICE_CHAR: u64 = 768;
-#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
-const LATTICE_EDGE: u64 = 240;
-
-/// A Lindera backtrace entry, `(usize, WordId)`: at most 24 bytes.
-#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
-const LINDERA_BACKTRACE: u64 = 24;
+fn lattice_char() -> S {
+    use lindera_dictionary::dictionary::character_definition::CategoryId;
+    use lindera_dictionary::viterbi::Edge;
+    s(3) * size::<Vec<Edge>>() + s(16) * size::<Edge>() + s(3) * (s(16) + size::<char>() + size::<u32>() + size::<CategoryId>())
+}
 
 /// What a Lindera dictionary decides of its heap, each scanned over its source by
 /// `fr6-tools/dictstats.py` (`tests::dictionary_values_at_least_scanned`):
@@ -308,31 +301,36 @@ const LINDERA_BACKTRACE: u64 = 24;
 ///   match is its prefix), and U_max, the most unknown-word candidates of one character's
 ///   categories (each category's unk.def entries, for the grouped word and each length of its
 ///   char.def `LENGTH` ladder);
+/// - `edges`, the most edges that start at a character c per byte of it, as a fraction: the
+///   most over characters of (P(c) + U(c)) / len(c), P(c) the most entries that are prefixes of
+///   one surface starting with c, U(c) c's categories' candidates;
 /// - `details`, a known token's detail fields (its CSV's columns past the four Lindera reads,
 ///   24 bytes each, loaded by the reading form);
 /// - `reading`, its longest reading in bytes, as stored (the field untrimmed).
 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 struct LinderaDict {
     starts: u64,
+    edges: (u64, u64),
     details: u64,
     reading: u64,
 }
 
 /// Each dictionary's `LinderaDict`, as scanned (the surfaces and readings that reach each):
-/// - CC-CEDICT: P_max 5 (中國人民解放軍海軍), U_max 5; no reading form, so no token's details
-///   are loaded;
+/// - CC-CEDICT: P_max 5 (中國人民解放軍海軍), U_max 5; 4 edges a byte (`P`: 3 entries to PA部,
+///   1 candidate); no reading form, so no token's details are loaded;
 /// - IPADIC: P_max 35 (上田原: 上 20 entries, 上田 10, 上田原 5), U_max 21 (a hiragana: 7
-///   entries, 3 lengths), 13 columns, a reading of 96 bytes (中央ＳＳ３０住友生命仙台中央ビル);
-/// - ko-dic: P_max 61 (한다니까요: 한 30, 한다 12, 한다니 7, 한다니까 6, 한다니까요 6), U_max 4,
-///   12 columns, a reading of 51 bytes.
+///   entries, 3 lengths); 53/3 edges a byte (上: 35 and 18 candidates, 3 bytes); 13 columns, a
+///   reading of 96 bytes (中央ＳＳ３０住友生命仙台中央ビル);
+/// - ko-dic: P_max 61 (한다니까요: 한 30, 한다 12, 한다니 7, 한다니까 6, 한다니까요 6), U_max 4;
+///   64/3 edges a byte (한: 61 and 3); 12 columns, a reading of 51 bytes.
 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 fn lindera_dict(lang: crate::analysis::Lindera) -> LinderaDict {
     use crate::analysis::Lindera;
     match lang {
         #[cfg(feature = "lindera-zh")]
-        Lindera::Zh => LinderaDict { starts: 5 + 5, details: 0, reading: 0 },
-        Lindera::Ja => LinderaDict { starts: 35 + 21, details: 13 - 4, reading: 96 },
-        Lindera::Ko => LinderaDict { starts: 61 + 4, details: 12 - 4, reading: 51 },
+        Lindera::Zh => LinderaDict { starts: 5 + 5, edges: (4, 1), details: 0, reading: 0 },
+        Lindera::Ja => LinderaDict { starts: 35 + 21, edges: (53, 3), details: 13 - 4, reading: 96 },
+        Lindera::Ko => LinderaDict { starts: 61 + 4, edges: (64, 3), details: 12 - 4, reading: 51 },
     }
 }
 
@@ -353,28 +351,39 @@ fn lindera_word(lang: crate::analysis::Lindera, nfkc: bool, reading: bool, bytes
 }
 
 /// Lindera's own heap over a value of `bytes` bytes (`analysis::lindera`). All of it is within
-/// one chunk of the text it reads (`lindera_read`), at most `CHUNK_BYTES`, and one sentence of
-/// it, at most `SENTENCE_BYTES`: n and m bytes, the least of those and the text.
+/// one chunk of the text it reads (`lindera_read`), at most `CHUNK_BYTES`, its lattice released
+/// past each chunk, and one sentence of it, at most `SENTENCE_BYTES`: n and m bytes, the least
+/// of those and the text.
 /// - under `nfkc=on`, the chunk's text and character map (`map`);
 /// - the chunk's tokens, a character each at least, so n (`lindera::token::Token` each), grown
 ///   by doubling;
-/// - a sentence's backtrace (`LINDERA_BACKTRACE`, m at most), grown by doubling;
-/// - the lattice, reused sentence to sentence: m characters of `LATTICE_CHAR` and
-///   `LATTICE_EDGE` a starting edge (`LinderaDict::starts`);
-/// - under `reading_form=on`, each token's details and reading (`LinderaDict`), each built at
-///   up to twice its length.
+/// - a sentence's backtrace, its characters' and its end's (`(usize, WordId)` each), grown by
+///   doubling;
+/// - the lattice's positions, a sentence's characters and its end (`lattice_char`);
+/// - its edges, past each position's 16: each sentence's are the edges its characters start
+///   (`LinderaDict::edges` a byte), its start's and its end's, and a position keeps the most
+///   any sentence of the chunk left at it, so the chunk's edges bound them all: n edges a byte,
+///   and one more a sentence (at most a character each) and once (the start's, always at
+///   position 0). A position holds at most twice its edges, and three times while it grows;
+/// - a position's dictionary matches (`(u32, WordEntry)` each, `LinderaDict::starts` at most),
+///   grown by doubling;
+/// - under `reading_form=on`, a known token's details and its reading (`LinderaDict`), each
+///   allocated at its length.
 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 fn lindera_heap(lang: crate::analysis::Lindera, nfkc: bool, reading: bool, bytes: S) -> S {
     use crate::analysis::lindera::{CHUNK_BYTES, SENTENCE_BYTES};
+    use lindera_dictionary::viterbi::{Edge, WordEntry};
     let dict = lindera_dict(lang);
     let n = lindera_read(nfkc, bytes).min(sz(CHUNK_BYTES));
     let m = n.min(sz(SENTENCE_BYTES));
     let text = if nfkc { map(n) } else { s(0) };
     let tokens = s(3) * n * size::<lindera::token::Token<'static>>();
-    let backtrace = s(3) * m * s(LINDERA_BACKTRACE);
-    let lattice = m * (s(LATTICE_CHAR) + s(LATTICE_EDGE) * s(dict.starts));
-    let readings = if reading { s(2) * n * (s(dict.details) * size::<std::borrow::Cow<'static, str>>() + s(dict.reading)) } else { s(0) };
-    text + tokens + backtrace + lattice + readings
+    let backtrace = s(3) * (m + s(1)) * size::<(usize, lindera::dictionary::WordId)>();
+    let positions = (m + s(1)) * lattice_char();
+    let edges = s(3) * size::<Edge>() * (ceil_div(n * s(dict.edges.0), dict.edges.1) + n + s(1));
+    let matches = s(3) * s(dict.starts) * size::<(u32, WordEntry)>();
+    let readings = if reading { n * (s(dict.details) * size::<std::borrow::Cow<'static, str>>() + s(dict.reading)) } else { s(0) };
+    text + tokens + backtrace + positions + edges + matches + readings
 }
 
 /// The most characters an `ngram` analyzer's folded value has for `bytes` bytes: one a byte,
@@ -829,14 +838,16 @@ mod tests {
         #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
         {
             use crate::analysis::Lindera;
-            // (dictionary, P_max + U_max, columns - 4, reading bytes)
+            // (dictionary, P_max + U_max, edges a byte, columns - 4, reading bytes)
             #[allow(unused_mut)]
-            let mut scanned = vec![(Lindera::Ja, 35 + 21, 13 - 4, 96), (Lindera::Ko, 61 + 4, 12 - 4, 51)];
+            let mut scanned = vec![(Lindera::Ja, 35 + 21, (53, 3), 13 - 4, 96), (Lindera::Ko, 61 + 4, (64, 3), 12 - 4, 51)];
             #[cfg(feature = "lindera-zh")]
-            scanned.push((Lindera::Zh, 5 + 5, 0, 0));
-            for (lang, starts, details, reading) in scanned {
+            scanned.push((Lindera::Zh, 5 + 5, (4, 1), 0, 0));
+            for (lang, starts, edges, details, reading) in scanned {
                 let d = lindera_dict(lang);
                 values.extend([(format!("{lang:?} starts"), d.starts, starts), (format!("{lang:?} details"), d.details, details), (format!("{lang:?} reading"), d.reading, reading)]);
+                // a/b at least c/d: a d at least c b
+                values.push((format!("{lang:?} edges a byte {}/{} (as cross products)", d.edges.0, d.edges.1), d.edges.0 * edges.1, edges.0 * d.edges.1));
             }
         }
         let under: Vec<String> = values.iter().filter(|v| v.1 < v.2).map(|(what, code, scan)| format!("{what}: {code}, under the scanned {scan}")).collect();

@@ -16,6 +16,7 @@ crc32fast = "1.5.5"
 icu_segmenter = { version = "=2.3.0", optional = true }
 lindera = { version = "=6.2.0", default-features = false, optional = true } # the version ParadeDB 0.26.6 ships
 lindera-analysis = { version = "=6.2.0", default-features = false, optional = true }
+lindera-dictionary = { version = "=6.2.0", default-features = false, optional = true } # Lindera's own, named for its lattice's types (heap_bound)
 jieba-rs = { version = "=0.10.3", optional = true } # the version ParadeDB 0.26.6 ships
 memmap2 = "0.9.12"
 # ParadeDB's fork (MIT): the crates.io release pins rayon =1.10, which conflicts with Lindera's
@@ -43,9 +44,9 @@ prof = [] # keeps hot functions out of line so a sampling profiler can tell them
 icu = ["dep:icu_segmenter"] # ICU4X word segmentation, Unicode-3.0 data
 jieba = ["dep:jieba-rs"] # Jieba and its dictionary, MIT
 chinese-convert = ["dep:opencc-jieba-rs"] # OpenCC conversion tables, Apache-2.0
-lindera-zh = ["dep:lindera", "dep:lindera-analysis", "lindera/embed-cc-cedict"] # CC-CEDICT: CC BY-SA 4.0, see README
-lindera-ja = ["dep:lindera", "dep:lindera-analysis", "lindera/embed-ipadic"] # IPADIC: its own permissive licence
-lindera-ko = ["dep:lindera", "dep:lindera-analysis", "lindera/embed-ko-dic"] # ko-dic: Apache-2.0
+lindera-zh = ["dep:lindera", "dep:lindera-analysis", "dep:lindera-dictionary", "lindera/embed-cc-cedict"] # CC-CEDICT: CC BY-SA 4.0, see README
+lindera-ja = ["dep:lindera", "dep:lindera-analysis", "dep:lindera-dictionary", "lindera/embed-ipadic"] # IPADIC: its own permissive licence
+lindera-ko = ["dep:lindera", "dep:lindera-analysis", "dep:lindera-dictionary", "lindera/embed-ko-dic"] # ko-dic: Apache-2.0
 
 [patch.crates-io]
 # rust-stemmers 1.2.0 (its licences beside it) with one fix, marked "bitbm25 patch" in
