@@ -753,6 +753,7 @@ fn packaged_cases() -> Vec<(String, String)> {
 #[test]
 fn a_highlight_converts_once() {
     use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let form = "chinese_compatible convert=t2s";
     let a: Analyzer = form.parse().unwrap();
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "汉", &Default::default()).unwrap().0;
@@ -825,6 +826,7 @@ fn a_conversions_length_within_one_chunks_work() {
 #[test]
 fn a_highlight_sizes_its_value_once() {
     use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let form = "chinese_compatible convert=t2s";
     let a: Analyzer = form.parse().unwrap();
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "汉", &Default::default()).unwrap().0;
