@@ -419,11 +419,16 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   nothing, even when an earlier one left segments to merge. The merge runs outside the structure
   lock, writes the output's cache file, then publishes the output in place of its inputs with one
   swap, WAL-logged as a flush is. The pages of the replaced segments are retired and freed by VACUUM
-  as before, so no page is reused while a query on an older manifest could read it, on the primary
-  or on a standby. A merge left undone is never an error: the statement succeeds and the segments
-  wait for a later statement or VACUUM. A cancel or timeout during the attempt makes it leave its
-  merge and give its claimed pages back; the statement then ends with that error as it would at any
-  other check. Any other error in the attempt is an error of the statement.
+  as before, so on the primary no page is reused while a snapshot that could read it is open. A
+  standby has that protection only through `hot_standby_feedback = on`, and only outside its lag:
+  without it, a standby query that reads a page the primary has since reused fails with SQLSTATE
+  40001 and must be retried. A merge left undone is never an error: the statement succeeds and the
+  segments wait for a later statement or VACUUM. A cancel or timeout that arrives before the
+  attempt's last check ahead of publication makes it leave its merge and give its claimed pages
+  back; the statement then ends with that error as it would at any other check. One that arrives
+  after that check ends the statement with its error too, but the merge is already published and
+  stays published, as a published merge does through any later failure (below). Any other error
+  in the attempt is an error of the statement.
 - That merge is admitted against `maintenance_work_mem`, read at each attempt, before it takes a
   chain id or claims a page, so a merge that would not fit is left, not started. Its estimate counts
   every buffer whose size grows with the data or the schema: the engine's, sized from the index's
@@ -465,8 +470,9 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   twice (a trigger's nested statement does) cleans up each handle apart, without one handle's flush
   or error leaving a mark on the other. A statement that errors before the index's cleanup merges
   nothing for it. A merge the cleanup published stays published whatever fails afterwards: a later
-  index's cleanup, a deferred constraint, or the transaction's abort, as GIN's cleanup does, since
-  it reorganizes only rows already in the index. With several bitbm25 indexes on a table, each one
+  index's cleanup, a deferred constraint, a cancel that arrived after the attempt's last check, or
+  the transaction's abort, as GIN's cleanup does, since it reorganizes only rows already in the
+  index. With several bitbm25 indexes on a table, each one
   that flushed merges at its own cleanup.
 - Upgrading from the release before `merge_on_insert`: install the new files, then run `ALTER
   EXTENSION pg_bitbm25 UPDATE` in each database. The update adds `bitbm25.backend_merges()` and
