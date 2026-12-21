@@ -1398,8 +1398,8 @@ pub(crate) mod tests {
         let left = rows_of("ad_idx");
         assert_eq!(left.iter().map(|r| r.0 - r.1).sum::<u64>(), 20, "{left:?}");
         assert!(left.iter().all(|r| r.0 > r.1), "no all-dead segment left: {left:?}");
-        // a skipped run: W0's admission (memory_needed over maintenance_work_mem) leaves it, and
-        // the loop ends with the manifest as it was
+        // a skipped run: admission (its need over maintenance_work_mem, which at 64 kB is under
+        // FIXED_BYTES alone) leaves it, and the loop ends with the manifest as it was
         segments_in("sk", 3, 200);
         let before = rows_of("sk_idx");
         Spi::run("SET maintenance_work_mem = '64kB'").unwrap();
@@ -1408,31 +1408,45 @@ pub(crate) mod tests {
         assert_eq!(rows_of("sk_idx"), before);
     }
 
-    /// F13 (I6, owner item 5): on the wide case at 64 MB, VACUUM merges exactly what W0's
-    /// unprepared admission merges, while the inserter's admission refuses it; prints the
-    /// allocator's measured peak.
+    /// Task 10 fix 5 (E2): VACUUM admits its merges with the inserter's rule. Two segments built
+    /// before the schema widened by 1000 paths (each a field and three columns): sized from the
+    /// inputs alone (W0's `memory_needed`) their merge is far under what it needs under the
+    /// current schema, the engine's estimate (E1–E12) with the access method's terms (A1–A6,
+    /// `am_bytes`) and FIXED_BYTES. With `maintenance_work_mem` between the two VACUUM leaves the
+    /// run, as the inserter does (RED: it merged, sized by the inputs); with 1 MiB over the need it
+    /// merges. Logs the numbers and VACUUM's measured peak.
     #[pg_test]
-    fn vacuum_admission_unchanged() {
+    fn vacuum_admission_widened() {
         Spi::run("CREATE TABLE wv (id serial, body text, doc jsonb); CREATE INDEX wv_idx ON wv USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for s in 0..2 {
-            Spi::run(&format!("INSERT INTO wv (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 10000) i")).unwrap();
+            Spi::run(&format!("INSERT INTO wv (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
             flush_all("wv_idx");
         }
         Spi::run("SELECT bitbm25.test_widen_paths('wv_idx'::regclass, 1000)").unwrap();
-        Spi::run("SET maintenance_work_mem = '64MB'").unwrap();
         let rel = open_named("wv_idx");
         let v = crate::view::open_view(&rel);
-        let w0 = bitbm25::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), v.parts.clone()).unwrap().memory_needed() as u64;
-        let w0_merges = w0 <= 64 << 20;
+        let merge = || bitbm25::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), v.parts.clone()).unwrap();
+        let w0 = merge().memory_needed() as u64;
+        // SAFETY: the index's catalog row.
+        let scratch = crate::build::scratch_dir(unsafe { (*(*rel.as_ptr()).rd_rel).reltablespace });
+        let estimate = merge().scratch(&scratch.0).prepare().unwrap().estimate().unwrap();
+        let inputs: u64 = v.parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap()).sum();
+        let need = estimate + am_bytes(inputs, 0, manifest_bytes_of("wv_idx"), 0).unwrap() + FIXED_BYTES;
+        drop(v);
+        assert!(w0 + (2 << 20) < need, "the inputs alone size it under its need: W0 {w0}, need {need}");
+        let between = (w0 + need) / 2;
+        Spi::run(&format!("SET maintenance_work_mem = '{}kB'", between / 1024)).unwrap();
         let (p, _) = plan_of("wv_idx", budget());
         assert!(matches!(&p, Planned::Deferred(_)) || matches!(&p, Planned::Runs { admitted: None, .. }), "the inserter refuses it: {p:?}");
-        drop(v);
+        crate::test_helpers::cleanup("wv_idx");
+        assert_eq!(manifest_of("wv_idx").segments.len(), 2, "VACUUM leaves it too, at {between} bytes (W0 {w0}, need {need})");
+        Spi::run(&format!("SET maintenance_work_mem = '{}kB'", (need + (1 << 20)).div_ceil(1024))).unwrap();
         Spi::run("SELECT bitbm25.measure_heap_scope(true)").unwrap();
         crate::test_helpers::cleanup("wv_idx");
         let peak = Spi::get_one::<i64>("SELECT peak - live FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
         Spi::run("RESET maintenance_work_mem").unwrap();
-        pgrx::log!("vacuum_admission_unchanged: W0 memory_needed {w0}, merges {w0_merges}, VACUUM's measured peak above live {peak}");
-        assert_eq!(manifest_of("wv_idx").segments.len(), if w0_merges { 1 } else { 2 }, "VACUUM merges what W0 merges");
+        pgrx::log!("vacuum_admission_widened: W0 memory_needed {w0}, engine estimate {estimate}, need {need}, left at {between}; VACUUM's measured peak above live {peak}");
+        assert_eq!(manifest_of("wv_idx").segments.len(), 1, "with 1 MiB over its need VACUUM merges it");
     }
 
     /// F13 (C13): a slot's verified mapping outlives its file's replacement; once evicted, the
