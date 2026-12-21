@@ -258,15 +258,6 @@ impl Analyzer {
         }
     }
 
-    /// At least `tokenized_len(text)`, without converting (fixes-fr6 M2: a highlight converts its
-    /// value once, to tokenize it): under `convert=`, `CONVERT_BYTES` a byte, else its own.
-    pub(crate) fn tokenized_bound(&self, text: &str) -> u64 {
-        match self.conversion() {
-            None => text.len() as u64,
-            Some(_) => CONVERT_BYTES * text.len() as u64,
-        }
-    }
-
     /// `positions_per_byte` per byte of the text the tokenizer reads: under `convert=`, the
     /// converted text, which `for_each_token` tokenizes as the same tokenizer without `convert=`
     /// tokenizes its value, through the same filters, so the same bound holds over its bytes.
@@ -304,14 +295,6 @@ impl Analyzer {
 const JIEBA_SEARCH_TOKENS: u64 = 2;
 #[cfg_attr(not(feature = "jieba"), allow(dead_code))]
 const JIEBA_SEARCH_BYTES: u64 = 6;
-
-/// The most bytes OpenCC's conversion (`convert=`, any mode) makes of one byte of its value:
-/// each piece converts to a dictionary value for its key, or to itself, through each of the
-/// mode's maps in turn, so the ratio is the product over the maps of each one's largest value
-/// over its key (`converts_within_their_bound`). PLACEHOLDER (fixes-fr6 M2): the dictionaries are
-/// unscanned; phase 2's `fr6-tools/c2-scans.sh` pins the products (the largest known single entry
-/// is about 2.25) before any GREEN claim.
-const CONVERT_BYTES: u64 = 4;
 
 /// The most bytes NFKC makes of one byte of a grapheme cluster (Lindera's `nfkc=on` rewrites the
 /// value cluster by cluster). NFKC(g) = NFC(NFKD(g)) is no longer than NFKD(g): composing never
@@ -1052,21 +1035,6 @@ mod positions {
     /// `tokenized_len` is the length of the text `convert` makes, which it counts without keeping:
     /// over several 4,000-byte chunks, mixed scripts and every conversion's form.
     #[cfg(feature = "chinese-convert")]
-    /// fixes-fr6 M2: `tokenized_bound` is at least what each mode converts, over text of
-    /// phrases each map rewrites and over text none does.
-    #[cfg(feature = "chinese-convert")]
-    #[test]
-    fn converts_within_their_bound() {
-        let texts = ["這是一個測試，漢字簡體與繁體。软件和軟體。U盘和隨身碟。", "abc 123 ...", "鼠标 内存 软件 硬盘 打印机 程序 网络 信息 数据库 服务器", "滑鼠 記憶體 軟體 硬碟 印表機 程式 網路 資訊 資料庫 伺服器"];
-        for form in ["chinese_compatible convert=t2s", "chinese_compatible convert=s2t", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp", "chinese_compatible convert=tw2s", "chinese_compatible convert=s2tw"] {
-            let a = form.parse::<Analyzer>().unwrap();
-            for t in texts {
-                let t = t.repeat(50);
-                assert!(a.tokenized_len(&t) <= a.tokenized_bound(&t), "{form}: {} bytes convert to {}, past {}", t.len(), a.tokenized_len(&t), a.tokenized_bound(&t));
-            }
-        }
-    }
-
     #[test]
     fn tokenized_len_is_the_converted_length() {
         let long = "這是一個測試，漢字簡體與繁體。".repeat(800);
