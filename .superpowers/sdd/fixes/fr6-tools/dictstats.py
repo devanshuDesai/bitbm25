@@ -95,3 +95,42 @@ for s in count:
     if n > bestl[0]: bestl = (n, s)
 print('max distinct prefix-match lengths at one position', bestl)
 print('reading bytes / surface bytes max', best_ratio, 'max reading bytes', max_read)
+# The most lattice edges a sentence's text starts, per byte of it (heap_bound's
+# `LinderaDict::edges`). The edges that start at a position whose character is c are the
+# dictionary words that are prefixes of the text there, at most P(c), the most dictionary
+# entries that are prefixes of one surface starting with c (the longest match is a surface and
+# every match is its prefix), and the unknown-word candidates of c's categories, U(c), as U_max
+# counts them; c takes len(c) bytes of the text, so a sentence of B bytes starts at most
+# B max_c (P(c) + U(c)) / len(c) edges. Characters that start no surface count U(c) alone, at the
+# shortest character of their category row.
+from fractions import Fraction
+def cats_of(cp):
+    if cp >= 0x10000:
+        return ['DEFAULT']
+    cl = []
+    for lo, hi, cs in ranges:
+        if lo <= cp <= hi:
+            for c in cs:
+                if c not in cl: cl.append(c)
+    return cl or ['DEFAULT']
+def u_of(cl):
+    return sum(unk[c] * ((cats[c][2] + 1) if cats[c][2] > 0 else 1) for c in cl)
+def utf8len(cp):
+    return 1 if cp < 0x80 else 2 if cp < 0x800 else 3 if cp < 0x10000 else 4
+first = {}  # first character -> (P(c), the surface reaching it)
+for s in count:
+    tot = sum(count.get(s[:k], 0) for k in range(1, len(s) + 1))
+    if tot > first.get(s[0], (0, None))[0]:
+        first[s[0]] = (tot, s)
+per = (Fraction(0), None)
+for c, (p, s) in first.items():
+    u = u_of(cats_of(ord(c)))
+    e = Fraction(p + u, utf8len(ord(c)))
+    if e > per[0]:
+        per = (e, 'char %r (%d bytes): P %d at surface %r, U %d' % (c, utf8len(ord(c)), p, s, u))
+for a in bounds[:-1] + [0x10000]:
+    u = u_of(cats_of(a))
+    e = Fraction(u, utf8len(a))
+    if e > per[0]:
+        per = (e, 'no surface, row at U+%04X (%d bytes): U %d' % (a, utf8len(a), u))
+print('edges per byte (max over characters c of (P(c) + U(c)) / len(c)) = %d/%d (%.3f) at %s' % (per[0].numerator, per[0].denominator, float(per[0]), per[1]))

@@ -35,4 +35,4 @@ for d in "lindera-ipadic mecab-ipadic-2.7.0-20250920.tar.gz ipadic" "lindera-ko-
     } > $L/$P-dictstats-$3.log
 done
 nice -n 19 python3 -I -u $T/jiebastats.py $R/src/data/dict.txt > $L/$P-jiebastats.log
-grep -h 'U_max\|P_max\|cols\|reading bytes\|JIEBA_PREFIX' $L/$P-dictstats-*.log $L/$P-jiebastats.log
+grep -h 'U_max\|P_max\|cols\|reading bytes\|edges per byte\|JIEBA_PREFIX' $L/$P-dictstats-*.log $L/$P-jiebastats.log
