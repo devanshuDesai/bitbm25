@@ -479,10 +479,12 @@ mod cost {
         use std::num::Saturating as S;
         let n = |k: usize| S(k as u64);
         let (parts, _, longest) = hl.parts_size();
-        let count = |p: &str| n(begin.matches(p).count()) + n(end.matches(p).count());
-        // a tag without `$` fills nothing, and one byte search says so: the four substring
+        // only the opening tag is filled (`render_tags`); the closing tag is charged as written
+        // (fixes-fr6 M1)
+        let count = |p: &str| n(begin.matches(p).count());
+        // a tag without `$` fills nothing, and one byte search says so: the two substring
         // searches would cost a short value's highlight more than the rest of its bound
-        let (fill, label) = if begin.contains('$') || end.contains('$') { (count("$QUERY_PART"), count("$QUERY_LABEL")) } else { (S(0), S(0)) };
+        let (fill, label) = if begin.contains('$') { (count("$QUERY_PART"), count("$QUERY_LABEL")) } else { (S(0), S(0)) };
         let tags = n(begin.len()) + n(end.len()) + fill * (S(1) + S(6) * n(longest)) + label * (S(1) + S(2) * n(longest));
         Downstream { fixed: (S(3) * n(bytes) + S(2) * n(longest) + n(elements) * S(56) + n(parts / 8) + S(64)).0, per_mark: (S(MERGED) + S(3) * tags).0, ..Downstream::default() }
     }
