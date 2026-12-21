@@ -11,7 +11,7 @@ struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static ALLOCS: AtomicUsize = AtomicUsize::new(0); // allocation calls (a realloc is one)
-static SERIAL: Mutex<()> = Mutex::new(());
+static SERIAL: Mutex<()> = Mutex::new(()); // taken poisoned too: a failed test leaves the rest their own verdicts
 
 // SAFETY: forwards to System, counting bytes.
 unsafe impl GlobalAlloc for Counting {
@@ -42,7 +42,7 @@ fn builder() -> Builder {
 
 #[test]
 fn builder_memory_bytes_tracks_heap() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let docs = oracle::corpus(20000, 3, 60);
     let before = LIVE.load(Relaxed);
     let mut b = builder();
@@ -63,7 +63,7 @@ fn builder_memory_bytes_tracks_heap() {
 #[test]
 fn builder_memory_bytes_counts_columns() {
     use bitbm25::{ColumnKind, ColumnSpec, FieldSpec, Schema, SchemaId, TextValue, Value};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut o = BuildOptions::default();
     o.schema = Some(Schema::new(SchemaId { base: 1, paths: 0 }, vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Keyword, false)]));
     let before = LIVE.load(Relaxed);
@@ -80,7 +80,7 @@ fn builder_memory_bytes_counts_columns() {
 
 #[test]
 fn clone_is_cheap() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut b = builder();
     for (i, d) in oracle::corpus(50000, 5, 20).iter().enumerate() {
         b.add(i as u64, d).unwrap();
@@ -95,7 +95,7 @@ fn clone_is_cheap() {
 
 #[test]
 fn merge_heap_within_budget() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let parts: Vec<Part> = (0..3)
         .map(|p| {
             let mut b = builder();
@@ -127,7 +127,7 @@ fn merge_heap_within_budget() {
 #[test]
 fn tinql_leaf_parse_allocates_a_few_times_a_word() {
     use bitbm25::{PositionGaps, Query, TinqlOptions};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (a, o) = (Analyzer::whitespace(), TinqlOptions::default());
     for (text, words) in [("w1", 1), ("w25 w258 w26", 3), ("w232 OR w26737 OR w504 OR w52 OR w8191", 5)] {
         let parse = || Query::parse_tin_leaf(&a, PositionGaps::Collapse, text, &o).unwrap();
@@ -149,7 +149,7 @@ fn tinql_leaf_parse_allocates_a_few_times_a_word() {
 #[test]
 fn highlight_heap_per_document_byte() {
     use bitbm25::{Highlighter, PositionGaps, Query, TextValue};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = move || {
         r ^= r << 13;
@@ -211,7 +211,7 @@ fn highlight_heap_per_document_byte() {
 #[test]
 fn highlight_heap_within_its_bound() {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = 0x2545_f491_4f6c_dd1du64;
     let mut next = move || {
         r ^= r << 13;
@@ -336,7 +336,7 @@ fn highlight_heap_within_its_bound() {
 #[test]
 fn folding_a_word_holds_no_run_of_marks() {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let marks = "\u{344}".repeat(10_000);
     let after = format!("a{}", "\u{301}".repeat(10_000));
     let cases: [(&str, &str); 5] = [
@@ -385,7 +385,7 @@ fn folding_a_word_holds_no_run_of_marks() {
 #[test]
 fn field_highlighter_slots_within_budget() {
     use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a = Analyzer::whitespace();
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "a", &Default::default()).unwrap().0;
     let fh = FieldHighlighter::new(Highlighter::new(&[q]).unwrap(), a, PositionGaps::Collapse);
@@ -417,7 +417,7 @@ fn field_highlighter_slots_within_budget() {
 #[test]
 fn highlight_token_past_its_most_within_budget() {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a = Analyzer::whitespace();
     // a query that marks nothing: past placement the highlight charges nothing
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "zz", &Default::default()).unwrap().0;
@@ -459,7 +459,7 @@ fn highlight_token_past_its_most_within_budget() {
 #[test]
 fn snippet_refused_while_copying_terms_within_budget() {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a: Analyzer = "whitespace maxtoken=2692".parse().unwrap();
     let word = format!("x{}", "y".repeat(1999));
     let text = format!("{word} ").repeat(300);
@@ -490,7 +490,7 @@ fn snippet_refused_while_copying_terms_within_budget() {
 fn highlight_bound_of_far_fuzzy_terms() {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let text: String = (0..1 << 17).map(|i| ["word ", "ward ", "wordy "][i % 3]).collect();
     let a = Analyzer::whitespace();
     let value = TextValue::One(&text);
@@ -549,7 +549,7 @@ fn highlight_bound_of_far_fuzzy_terms() {
 #[test]
 fn fuzzy_rows_within_their_cap() {
     use bitbm25::{Budget, Highlighter, PositionGaps, Query, TextValue};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a: Analyzer = "whitespace maxtoken=none".parse().unwrap();
     let text = "x".repeat(100_000);
     let query = format!("{}~99744", "a".repeat(256));
@@ -606,7 +606,7 @@ fn packaged_within(form: &str, text: &str, budgets: &[u64]) -> Vec<String> {
 #[cfg(feature = "lindera-ja")]
 #[test]
 fn lindera_nfkc_map_within_budget() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let wrong = packaged_within("lindera_ja reading_form=on nfkc=on", &"\u{FDFA}".repeat(4096), &[1 << 20]);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -617,7 +617,7 @@ fn lindera_nfkc_map_within_budget() {
 #[cfg(feature = "chinese-convert")]
 #[test]
 fn opencc_map_within_budget() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let wrong = packaged_within("chinese_compatible convert=t2s long=discard", &" ".repeat(1 << 20), &[24 << 20]);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -628,7 +628,7 @@ fn opencc_map_within_budget() {
 #[cfg(feature = "jieba")]
 #[test]
 fn jieba_lists_within_budget() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let text = "中华人民共和国北京大学我们是学生，今天天气很好。".repeat((256 << 10) / 72);
     let wrong = packaged_within("jieba", &text, &[8 << 20]);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -640,7 +640,7 @@ fn jieba_lists_within_budget() {
 #[cfg(feature = "icu")]
 #[test]
 fn icu_runs_within_budget() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let text = "ภาษาไทยเป็นภาษาที่ไม่มีการเว้นวรรคระหว่างคำ".repeat((24 << 10) / 126);
     let wrong = packaged_within("icu", &text, &[768 << 10]);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -676,7 +676,7 @@ fn lindera_cases(lang: &str, prose: &str, run: &str) -> Vec<(String, String)> {
 #[test]
 fn packaged_heap_within_their_charge() {
     use bitbm25::{Downstream, Highlighter, PositionGaps, Query, TextValue};
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut wrong = Vec::new();
     for (form, text) in &packaged_cases() {
         let a: Analyzer = form.parse().unwrap();
@@ -695,7 +695,7 @@ fn packaged_heap_within_their_charge() {
 #[cfg(any(feature = "icu", feature = "jieba", feature = "chinese-convert", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 #[test]
 fn tokenizer_heap_within_its_charge() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut wrong = Vec::new();
     for (form, text) in &packaged_cases() {
         let form = format!("{form} case=preserve accents=preserve");
@@ -791,7 +791,7 @@ fn a_highlight_converts_once() {
 #[cfg(feature = "chinese-convert")]
 #[test]
 fn a_conversions_length_within_one_chunks_work() {
-    let _one = SERIAL.lock().unwrap();
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let run = "漢字簡體與繁體字".repeat(8000);
     let mut texts: Vec<String> = packaged_cases().into_iter().filter(|(f, _)| f.contains("convert=")).map(|(_, t)| t).collect();
     texts.push(run);
