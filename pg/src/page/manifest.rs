@@ -686,8 +686,9 @@ pub(crate) enum Waiter {
 /// gives up (None).
 ///
 /// The caller holds no buffer lock and is in no critical section. A lock taken at once is no wait;
-/// every other call is one wait, counted in `pending::STRUCTURE_WAITS` and `STRUCTURE_WAIT_US` (in
-/// measure builds also by `path`, with its polls) however it ends.
+/// every other call is one wait, counted in `pending::STRUCTURE_WAITS` and `STRUCTURE_WAIT_US`, a
+/// publication's also in `pending::PUBLICATION_WAITS` and `PUBLICATION_WAIT_US` (in measure builds
+/// also by `path`, with its polls) however it ends.
 pub(crate) fn structure_lock_polling<'a>(rel: &'a PgRelation, path: Waiter, abandon: Option<&dyn Fn() -> bool>) -> Option<StructureGuard<'a>> {
     let event = crate::cache::structure_wait_event();
     if let Some(g) = structure_lock(rel, false) {
@@ -719,7 +720,6 @@ pub(crate) fn structure_lock_polling<'a>(rel: &'a PgRelation, path: Waiter, aban
 /// (a cancel) unwinding through it.
 struct Wait {
     started: std::time::Instant,
-    #[cfg(feature = "measure")]
     path: Waiter,
     #[cfg(feature = "measure")]
     polls: u64,
@@ -727,11 +727,8 @@ struct Wait {
 
 impl Wait {
     fn begin(path: Waiter) -> Wait {
-        #[cfg(not(feature = "measure"))]
-        let _ = path;
         Wait {
             started: std::time::Instant::now(),
-            #[cfg(feature = "measure")]
             path,
             #[cfg(feature = "measure")]
             polls: 0,
@@ -752,6 +749,10 @@ impl Drop for Wait {
         let us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         crate::pending::STRUCTURE_WAITS.fetch_add(1, Relaxed);
         crate::pending::STRUCTURE_WAIT_US.fetch_add(us, Relaxed);
+        if matches!(self.path, Waiter::Publication) {
+            crate::pending::PUBLICATION_WAITS.fetch_add(1, Relaxed);
+            crate::pending::PUBLICATION_WAIT_US.fetch_add(us, Relaxed);
+        }
         #[cfg(feature = "measure")]
         crate::measure::waited(self.path, us, self.polls);
     }

@@ -35,7 +35,9 @@ CREATE FUNCTION bitbm25."backend_merges"() RETURNS TABLE (
 	"flushed_segments" bigint,  /* i64 */
 	"flushed_bytes" bigint,  /* i64 */
 	"structure_waits" bigint,  /* i64 */
-	"structure_wait_ms" double precision  /* f64 */
+	"structure_wait_ms" double precision,  /* f64 */
+	"publication_waits" bigint,  /* i64 */
+	"publication_wait_ms" double precision  /* f64 */
 )
 STRICT VOLATILE PARALLEL RESTRICTED
 LANGUAGE c /* Rust */
