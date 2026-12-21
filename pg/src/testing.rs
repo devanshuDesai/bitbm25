@@ -1476,9 +1476,11 @@ mod bitbm25 {
 
     /// I5, I17: 'ok' when the indexes `a` and `b` answer every query alike: the same rows, all of
     /// them, and with `scores` the same score bits, after the same statistics (rows, summed
-    /// lengths and document frequencies of the query's terms; a difference is 'stats-differ'); else
-    /// the first difference. A query is TIN text on the index's first field (a multi-field twin
-    /// is judged one field at a time by the tests that need it).
+    /// lengths and document frequencies of the query's terms); else the first difference of rows
+    /// or scores. A query whose statistics differ is not compared further, and the first such is
+    /// the answer ('stats-differ: ...') only if no query differs in its rows or scores (Codex M5).
+    /// A query is TIN text on the index's first field (a multi-field twin is judged one field at a
+    /// time by the tests that need it).
     #[pg_extern]
     fn test_twin_rows(a: pg_sys::Oid, b: pg_sys::Oid, queries: Vec<String>, scores: bool) -> String {
         let open_both = || {
@@ -1488,6 +1490,7 @@ mod bitbm25 {
         };
         let (ra, rb) = open_both();
         let (va, vb) = (crate::view::open_view(&ra), crate::view::open_view(&rb));
+        let mut stats_differ = None;
         for text in &queries {
             let (field, query) = (0u16, text.as_str());
             let at = || crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None };
@@ -1502,7 +1505,8 @@ mod bitbm25 {
             };
             let ((sa, ha), (sb, hb)) = (run(&ra, &va), run(&rb, &vb));
             if scores && sa != sb {
-                return format!("stats-differ: {text}: {sa:?} vs {sb:?}");
+                stats_differ.get_or_insert_with(|| format!("stats-differ: {text}: {sa:?} vs {sb:?}"));
+                continue;
             }
             let key = |h: &(u64, f32)| if scores { format!("{}:{:08x}", h.0, h.1.to_bits()) } else { h.0.to_string() };
             let (mut x, mut y): (Vec<String>, Vec<String>) = (ha.iter().map(key).collect(), hb.iter().map(key).collect());
@@ -1514,7 +1518,7 @@ mod bitbm25 {
                 return format!("{text}: {} vs {} hits, hit {at} differs: {} vs {}", x.len(), y.len(), x.get(at).map_or("none", String::as_str), y.get(at).map_or("none", String::as_str));
             }
         }
-        "ok".into()
+        stats_differ.unwrap_or_else(|| "ok".into())
     }
 
     /// Raises a report with extra fields (DETAIL for the log, the table and index names) while an
