@@ -561,3 +561,151 @@ fn fuzzy_rows_within_their_cap() {
     let peak = PEAK.load(Relaxed) - before;
     assert!(peak < 32 << 20, "highlighting one 100,000-letter term with a fuzzy literal peaked at {peak} bytes ({} marks)", h.marks.len());
 }
+
+/// fixes-fr6 C2: highlights `text` under `form` within its bound and within each of `budgets`:
+/// each peaks within what it admits, or is refused within its budget. The analyzer runs once
+/// first, so its dictionary is loaded (once a process, outside every call) before measuring.
+#[cfg(any(feature = "icu", feature = "jieba", feature = "chinese-convert", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+fn packaged_within(form: &str, text: &str, budgets: &[u64]) -> Vec<String> {
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    let a: Analyzer = form.parse().unwrap();
+    a.for_each_token("warm 日本語 中文 한국어 ไทย", |_, _, _| {});
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "x", &Default::default()).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let value = TextValue::One(text);
+    let bound = hl.bound(&a, &value, false, &Downstream::default());
+    let mut wrong = Vec::new();
+    for budget in std::iter::once(bound).chain(budgets.iter().copied()) {
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &Budget { bytes: budget, then: Downstream::default() });
+        let peak = (PEAK.load(Relaxed) - before) as u64;
+        let what = format!("{form}, {} bytes within {budget} (bound {bound})", text.len());
+        match r {
+            Ok(h) => {
+                eprintln!("{what}: admitted, peak {peak}, heap {}", h.heap);
+                if peak > h.heap || h.heap > budget {
+                    wrong.push(format!("{what}: admitted, peak {peak} past its heap {}", h.heap));
+                }
+            }
+            Err(e) => {
+                eprintln!("{what}: refused, peak {peak}");
+                if e.kind() != std::io::ErrorKind::QuotaExceeded || peak > budget {
+                    wrong.push(format!("{what}: {:?} after a peak of {peak}", e.kind()));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+/// fixes-fr6 C2 (the re-check's Lindera example): under `nfkc=on` Lindera read the value's whole
+/// NFKC form and its source map (18 characters, 24 bytes each, for each U+FDFA), and its whole
+/// token list, while the model sized them from the tokens the budget let the value keep. 4,096
+/// U+FDFA under a reading form and the default split, within 1 MiB.
+#[cfg(feature = "lindera-ja")]
+#[test]
+fn lindera_nfkc_map_within_budget() {
+    let _one = SERIAL.lock().unwrap();
+    let wrong = packaged_within("lindera_ja reading_form=on nfkc=on", &"\u{FDFA}".repeat(4096), &[1 << 20]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// fixes-fr6 C2 (the re-check's OpenCC example): under `convert=` the converted copy and its
+/// character map (24 bytes a character) were not charged at all. 1 MiB of spaces, which convert
+/// to themselves and yield no word, within 24 MiB.
+#[cfg(feature = "chinese-convert")]
+#[test]
+fn opencc_map_within_budget() {
+    let _one = SERIAL.lock().unwrap();
+    let wrong = packaged_within("chinese_compatible convert=t2s long=discard", &" ".repeat(1 << 20), &[24 << 20]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// fixes-fr6 C2: Jieba reserves its words, tokens, route and DAG from the whole text before it
+/// yields a token (about 60 bytes a byte), and the model charged 192 bytes a token the budget let
+/// the value keep. 256 KiB of Chinese, within 8 MiB.
+#[cfg(feature = "jieba")]
+#[test]
+fn jieba_lists_within_budget() {
+    let _one = SERIAL.lock().unwrap();
+    let text = "中华人民共和国北京大学我们是学生，今天天气很好。".repeat((256 << 10) / 72);
+    let wrong = packaged_within("jieba", &text, &[8 << 20]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// fixes-fr6 C2: ICU4X copies a complex-script run whole and runs its LSTM over it (some 48 bytes
+/// a byte), which the model did not charge. 24 KiB of Thai with no space (one run), within 768
+/// KiB.
+#[cfg(feature = "icu")]
+#[test]
+fn icu_runs_within_budget() {
+    let _one = SERIAL.lock().unwrap();
+    let text = "ภาษาไทยเป็นภาษาที่ไม่มีการเว้นวรรคระหว่างคำ".repeat((24 << 10) / 126);
+    let wrong = packaged_within("icu", &text, &[768 << 10]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Values that make Lindera grow most, for each form of `lang`: its longest sentences (`run`,
+/// no delimiter, past 32 KiB), its prose, text NFKC lengthens most (U+FDFA) and half-width kana.
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+fn lindera_cases(lang: &str, prose: &str, run: &str) -> Vec<(String, String)> {
+    let mut cases = Vec::new();
+    let readings = lang != "zh";
+    for opts in ["", " nfkc=on", " reading_form=on", " nfkc=on reading_form=on maxtoken=none"] {
+        if opts.contains("reading") && !readings {
+            continue;
+        }
+        let form = format!("lindera_{lang}{opts}");
+        cases.push((form.clone(), prose.repeat((96 << 10) / prose.len() + 1)));
+        cases.push((form.clone(), run.repeat((80 << 10) / run.len() + 1)));
+        cases.push((form.clone(), "\u{FDFA}".repeat(8 << 10)));
+        cases.push((form, "ｶﾞｷﾞｸﾞｹﾞｺﾞ".repeat(4 << 10)));
+    }
+    cases
+}
+
+/// fixes-fr6 C2: each packaged tokenizer's own heap within what the model charges it, over
+/// values built to make each grow most: Lindera's (`lindera_cases`) for each built language;
+/// Jieba over one long Han-class block of letters and digits, over prose, over punctuation (a
+/// token a character) and over one repeated word, in both modes; OpenCC over prose in each
+/// direction and over letters; ICU4X over each complex script and over Chinese and Japanese.
+/// Within each value's bound, an eighth of it and 1 MiB: within what is admitted, or refused
+/// within the budget.
+#[cfg(any(feature = "icu", feature = "jieba", feature = "chinese-convert", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+#[test]
+fn packaged_heap_within_their_charge() {
+    use bitbm25::{Downstream, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap();
+    let mut cases: Vec<(String, String)> = Vec::new();
+    #[cfg(feature = "lindera-ja")]
+    cases.extend(lindera_cases("ja", "東京都に住んでいる私は、毎日電車で会社に通っています。\n", "東京特許許可局"));
+    #[cfg(feature = "lindera-ko")]
+    cases.extend(lindera_cases("ko", "저는 서울에 살고 있으며, 매일 지하철로 회사에 다닙니다.\n", "대한민국서울특별시"));
+    #[cfg(feature = "lindera-zh")]
+    cases.extend(lindera_cases("zh", "我住在北京，每天坐地铁去公司上班。\n", "中华人民共和国"));
+    #[cfg(feature = "jieba")]
+    for form in ["jieba", "jieba search_mode=off"] {
+        cases.push((form.into(), "abc123".repeat((256 << 10) / 6)));
+        cases.push((form.into(), "中华人民共和国北京大学我们是学生，今天天气很好。".repeat((256 << 10) / 72)));
+        cases.push((form.into(), "，".repeat(64 << 10)));
+        cases.push((form.into(), "的".repeat(64 << 10)));
+    }
+    #[cfg(feature = "chinese-convert")]
+    for form in ["chinese_compatible convert=t2s", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp"] {
+        cases.push((form.into(), "這是一個測試，漢字簡體與繁體。软件和軟體。".repeat((128 << 10) / 63)));
+        cases.push((form.into(), "a".repeat(64 << 10)));
+    }
+    #[cfg(feature = "icu")]
+    for text in ["ภาษาไทยเป็นภาษาที่ไม่มีการเว้นวรรคระหว่างคำ", "ພາສາລາວບໍ່ມີການຍະຫວ່າງລະຫວ່າງຄໍາ", "ភាសាខ្មែរមិនដកឃ្លារវាងពាក្យ", "မြန်မာဘာသာစကားသည်စကားလုံးများကြားတွင်", "中华人民共和国北京大学", "日本語の文章です"] {
+        cases.push(("icu".into(), text.repeat((12 << 10) / text.len() + 1)));
+    }
+    let mut wrong = Vec::new();
+    for (form, text) in &cases {
+        let a: Analyzer = form.parse().unwrap();
+        let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "x", &Default::default()).unwrap().0;
+        let bound = Highlighter::new(&[q]).unwrap().bound(&a, &TextValue::One(text), false, &Downstream::default());
+        wrong.extend(packaged_within(form, text, &[bound / 8, 1 << 20]));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
