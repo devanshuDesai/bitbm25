@@ -508,9 +508,10 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   it. For the same reason, before going back to an earlier release, whatever an index's
   `pending_analyzed`: stop writes to it, then flush it (VACUUM), then downgrade. A row inserted
   after the VACUUM can leave an analyzed record that release refuses.
-- VACUUM excludes dead rows, flushes, merges segments as the engine's merge plan says within
-  `maintenance_work_mem` (a merge that needs more is skipped), and frees pages no snapshot can
-  read. The index does not shrink except through REINDEX.
+- VACUUM frees the page claims of writers that ended without publishing, then excludes dead rows,
+  flushes, merges segments as the engine's merge plan says within `maintenance_work_mem` (a merge
+  that needs more is skipped), and frees pages no snapshot can read. The index does not shrink
+  except through REINDEX.
 - Deleted rows count toward BM25 statistics until VACUUM rewrites their segment
   (`dead_percent_threshold`).
 
@@ -815,7 +816,9 @@ a container's entrypoint) once it accepts connections.
 - Under `unicode`, a run of CJK ideographs is split into single ideographs, so a multi-ideograph
   word is a phrase and needs positions; `whitespace` keeps it whole.
 - A writer that runs out of room to record its pages (very many crashed writers since the last
-  VACUUM) fails with `bitbm25 metapage is full`; VACUUM clears it.
+  VACUUM) fails with `bitbm25 metapage is full`; VACUUM clears it, freeing those writers' claims
+  before it claims pages of its own. Only claims of writers that were running when it began can
+  refuse VACUUM.
 - Untested this round: temporary tables, `pg_upgrade`, databases created from a template that has
   an index. A logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`).
 - Not yet measured: write throughput under load, memory.

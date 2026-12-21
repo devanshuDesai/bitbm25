@@ -11,9 +11,10 @@ use pgrx::PgRelation;
 use crate::cache::Scope;
 use crate::ids::unpack;
 use crate::inject::injection_point;
+use crate::page::alloc::{owner_kind, OwnerKind};
 use crate::page::chain::{write_exact, ChainWriter, WriteMode};
 use crate::merge::{candidates, trim, Groups, MergeGuard, Who};
-use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, ExclusionUpdate, MergeInput, SegmentEntry};
+use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, ExclusionUpdate, MergeInput, SegmentEntry, StructureGuard};
 use crate::page::meta::{new_chain_id, read_meta};
 use crate::page::stamp::Kind;
 
@@ -23,9 +24,10 @@ use crate::page::stamp::Kind;
 ///    `Scope::Exclude`), before the structure lock: with the merge lock held no entry or exclusion
 ///    changes (a flush only adds segments), so the structure lock's hold pays only for the
 ///    segments its own flush adds (F6);
-/// 2. under the structure lock, flushes the pending list, so every row is in a segment, and
-///    verifies what the flush added (an entry whose exclusion changed meanwhile, which only a
-///    bypassed merge lock allows, is verified again);
+/// 2. under the structure lock, frees the claims of writers that ended (`reclaim_ended`), then
+///    flushes the pending list, so every row is in a segment, and verifies what the flush added
+///    (an entry whose exclusion changed meanwhile, which only a bypassed merge lock allows, is
+///    verified again);
 /// 3. has the engine extend each segment's exclusion (rows already excluded stay so, which makes
 ///    the several rounds of one VACUUM idempotent);
 /// 4. writes the exclusions that grew as new chains and publishes them in one swap.
@@ -75,6 +77,7 @@ unsafe fn excluded(
         let mut verified: std::collections::HashMap<MergeInput, bitbm25::Part> = before.entries.iter().map(|e| (MergeInput::of(e), crate::view::vacuum_part(&index, before.incarnation, e, Scope::Exclude))).collect();
         drop(before);
         let guard = structure_lock(&index, true).expect("waited for");
+        reclaim_ended(&index, &guard);
         let dirs = crate::pending::flush_all(&index, &guard);
         injection_point(c"bitbm25-bulkdelete-after-flush");
 
@@ -133,8 +136,9 @@ unsafe fn excluded(
 }
 
 /// `amvacuumcleanup`: every VACUUM that doesn't skip index cleanup ends here (nothing for ANALYZE
-/// alone). It flushes the pending list, merges, then moves retired chains past their horizon to
-/// the free list (deleting their segments' cache files) and frees what dead writers had claimed.
+/// alone). It frees what writers that ended had claimed (`reclaim_ended`), flushes the pending
+/// list, merges, then moves retired chains past their horizon to the free list (deleting their
+/// segments' cache files) and frees what writers that ended meanwhile had claimed.
 pub(crate) unsafe fn cleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
     // SAFETY: Postgres's arguments, passed on; the index is open and locked for VACUUM.
     unsafe {
@@ -164,6 +168,7 @@ unsafe fn cleaned(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexB
         let index = PgRelation::from_pg((*info).index);
         let dirs = {
             let guard = structure_lock(&index, true).expect("waited for");
+            reclaim_ended(&index, &guard);
             crate::pending::flush_all(&index, &guard)
         };
         dirs.sync();
@@ -187,6 +192,20 @@ unsafe fn cleaned(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexB
         (*stats).num_index_tuples = (m.segments.iter().map(|s| s.rows - s.excluded).sum::<u64>() + meta.pending.rows) as f64;
         (*stats).pages_free = m.free.len() as u32;
         stats
+    }
+}
+
+/// Frees the claims of writers that ended without publishing (`Delta::ReclaimInFlight`), if the
+/// metapage holds any, before this VACUUM claims a page of its own (Task 10 fix 5, E1). Only
+/// VACUUM frees them, and its flush, exclusions and merges claim with the metapage's reserve
+/// kept, so a metapage they crowd past it would refuse VACUUM itself and stay crowded. A running
+/// writer's claim stays (`owner_kind`). The caller holds the structure lock and has claimed
+/// nothing in this callback yet, so a claim under `VACUUM_OWNER` is a dead VACUUM's.
+fn reclaim_ended(index: &PgRelation, _guard: &StructureGuard) {
+    // SAFETY: a plain read of transaction state.
+    let me = unsafe { pg_sys::GetTopTransactionIdIfAny() };
+    if read_meta(index).in_flight.iter().any(|c| owner_kind(c.owner, me) == OwnerKind::Ended) {
+        swap(index, Delta::ReclaimInFlight);
     }
 }
 
