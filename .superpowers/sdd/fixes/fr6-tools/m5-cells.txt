@@ -1,0 +1,51 @@
+# m5-cells.txt: the statements m5-paired.sh measures, one cell a line, fields separated by ^^:
+#   workload^^name^^flags^^prologue^^statement
+# flags (comma list): timed = measured in the paired blocks; stage = also run under
+# bitbm25.debug_timing for the in-planner stage breakdown; decide = the cell the verdict rests on.
+# A statement `@FILE:LINE` is line LINE of $X/FILE (the cases files the earlier rounds measured).
+# The prologue (may be empty) runs before the statement in the same backend, its output unread.
+# Every cell is read-only, so no cell changes what another reads. Setups: c17 = fr3-ab-highlight-
+# setup.sql (table hs: id, title, body, tag, in one bitbm25 index over title, body, tag), mixed2 =
+# fr3-ab-mixed-setup.sql (table jk).
+#
+# What the c17 cells isolate (each is EXPLAIN (COSTS OFF), which parses, plans and renders the
+# plan, and executes nothing). The pieces of case 17 the review names:
+#   S  planner support: highlight_support/bind, pg/src/functions.rs:1150-1165 (the call), 1185-1205
+#      (Doc::of: index list, rd_opcintype, bind_key), 1555-1569 (found/holds); runs once per call
+#      while the planner simplifies expressions, before any path exists
+#   C  choose_index, pg/src/scan/plan.rs:411-413 (retired check, leaf_matches -> bind_on -> bind_key,
+#      pg/src/scan/pred.rs:1274-1282, 1324-1332), once per leaf per candidate index
+#   M  selectivity, pg/src/scan/cost.rs:159-163 (field_of -> bind_on) and 181-187 (read_meta, the
+#      metapage read, then read_descriptor), once per leaf, before the statistics cache is looked up
+# c17 full: case 17 itself: S x4 (implicit queries, so each call also collects the statement's
+#   ==>s) + C + M over three leaves + the rest of EXPLAIN.
+# c17 nocalls: the same WHERE, no highlight call: reaches index choice (C, M) and the rest of
+#   EXPLAIN without S. full - nocalls = S for four implicit-query calls (and parse/target-list work
+#   of the calls, which COSTS OFF without VERBOSE does not print).
+# c17 call1: one call, same WHERE: call1 - nocalls = S for one implicit-query call; (full - nocalls)/4
+#   against it checks that S is linear in the calls (a fixed part would show as a gap).
+# c17 calls_explicit: four calls with explicit query text and no ==> in the WHERE: S with
+#   Doc::of and bind_key but no collect_queries, and no C or M (set_rel_pathlist finds no leaf and
+#   takes the leaves.is_empty() branch, plan.rs about 597, which still runs join_only_paths and filter_only_paths). calls_explicit - nopath = S, explicit-query form.
+# c17 nopath: no ==> and no call: the fixed floor of EXPLAIN on this table (parse, plan, render) and
+#   the hook's early exit. Everything else is read against it.
+# c17 leaf1 / leaf2 / nocalls: one, two and three conditions on the index (nocalls adds tag =
+#   'k2'): leaf2 - leaf1 = C + M for one more leaf (a different field of the same index);
+#   nocalls - leaf2 = the tag condition. Each timed run is a statistics-cache hit (the warm run in
+#   the same backend filled the cache), so the slope is the metapage read, descriptor read and key
+#   resolution that cost.rs:181-187 runs even on a hit.
+c17^^full^^timed,stage,decide^^^^@fr3-ab-highlight-cases.txt:17
+c17^^nocalls^^timed,stage^^^^EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'
+c17^^call1^^timed^^^^EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(body) FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'
+c17^^calls_explicit^^timed^^^^EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(title, query => 't3'), bitbm25.highlight(body, query => 'apple'), bitbm25.snippet(body, query => 'apple'), bitbm25.highlight_info(body, query => 'apple') FROM hs WHERE id < 100
+c17^^nopath^^timed^^^^EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE id < 100
+c17^^leaf1^^timed^^^^EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE body ==> 'apple'
+c17^^leaf2^^timed^^^^EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE title ==> 't3' AND body ==> 'apple'
+# mixed2: mixed case 2 (a bound snippet over jsonb short titles). full runs the statement, plan and
+# rows. plan_only is its EXPLAIN (planning, support, index choice, selectivity, none of the rows).
+# exec_only prepares the statement once and executes the cached plan (a parameterless statement is
+# planned once and the plan reused), so it is the rows without the planning. The three are not an
+# exact sum: plan_only renders a plan, exec_only runs EXECUTE; they show which phase moves.
+mixed2^^full^^timed,decide^^^^@fr3-ab-mixed-cases.txt:2
+mixed2^^plan_only^^timed,stage^^^^EXPLAIN (COSTS OFF) SELECT id, bitbm25.snippet(meta->>'title', max_num_chars => 30) FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id
+mixed2^^exec_only^^timed^^PREPARE m2 AS SELECT id, bitbm25.snippet(meta->>'title', max_num_chars => 30) FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id;^^EXECUTE m2
