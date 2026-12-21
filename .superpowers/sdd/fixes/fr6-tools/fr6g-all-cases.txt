@@ -1,0 +1,24 @@
+# fixes-fr6 phase 2g: the round's other analysis and stop cases for the final floor: ab.sh's defaults, the
+# dense highlight that marks nothing (the stop A/B's second case), and C1's accented cases (fr6-ab-c1-cases.txt)
+analyze|standard stem=english|en
+analyze|standard stem=greek|el
+analyze|standard|en
+highlight|standard stem=english|tion OR "the house"|en
+analyze|standard|dense
+highlight|standard|a OR q|dense
+analyze|standard stem=english|distinct
+highlight|standard stem=english|@many|distinct
+analyze|ngram ngram=2,4|en
+analyze|edge_ngram ngram=1,5|en
+highlight|ngram ngram=3,3|house|en
+highlight|ngram ngram=1,2|a b|dense
+highlight|standard|zz|dense
+analyze|standard|fr
+analyze|standard accents=preserve stem=french|fr
+analyze|standard stem=french stop=english|fr
+highlight|standard stem=french stop=english|maison OR réponse|fr
+analyze|standard|vi
+analyze|standard stop=english|vinfd
+analyze|standard accents=preserve stop=english|vinfd
+highlight|standard stop=english|ba OR ca OR ma|vi
+highlight|standard stop=english|ba OR ca OR ma|vinfd

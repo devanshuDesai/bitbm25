@@ -1,0 +1,20 @@
+cargo: rc=0
+cargo: rc=0
+cargo: rc=0
+cargo: rc=0
+cargo: rc=0
+  features=[] warning lines=0 error lines=0
+cargo: rc=0
+  features=[oracle] warning lines=0 error lines=0
+cargo: rc=0
+  features=[measure] warning lines=0 error lines=0
+cargo: rc=0
+  features=[negative_control] warning lines=0 error lines=0
+cargo: rc=0
+  features=[fail_reservation] warning lines=0 error lines=0
+cargo: rc=0
+  features=[oracle,fail_reservation,negative_control] warning lines=0 error lines=0
+cargo: rc=0
+  features=[icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko] warning lines=0 error lines=0
+cargo: rc=0
+cargo: rc=0
