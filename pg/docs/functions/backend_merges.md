@@ -11,8 +11,7 @@ bitbm25.backend_merges() RETURNS TABLE (
     release_deferred bigint, probes bigint, maps bigint, prepares bigint, examined_bytes bigint,
     extended_blocks bigint, publish_wait_ms double precision, plan_ms double precision,
     merge_lock_wait_ms double precision, flushed_segments bigint, flushed_bytes bigint,
-    structure_waits bigint, structure_wait_ms double precision, publication_waits bigint,
-    publication_wait_ms double precision)
+    structure_waits bigint, structure_wait_ms double precision, publication_waits bigint)
 ```
 
 VOLATILE, PARALLEL RESTRICTED. Added in 0.1.1 (`ALTER EXTENSION pg_bitbm25 UPDATE`).
@@ -67,10 +66,10 @@ backend's time waiting for merge locks it blocks on (a `VACUUM`'s; an inserter n
 one). `flushed_segments` and `flushed_bytes` are the segments this backend's flushes published and
 their encoded size; `structure_waits` and `structure_wait_ms` its waits for an index's structure
 lock, which a flush past four times its threshold, an insert of a new jsonb path and a merge's
-publication each make; `publication_waits` and `publication_wait_ms` the merges' waits alone. A
-wait begins when the lock is busy at the first try: a lock taken at once is no wait (while
-`publish_wait_ms` also counts the time of that first try), and a wait counts however it ends,
-with the lock, given up, or cancelled.
+publication each make; `publication_waits` counts the merges' waits alone. A wait begins when
+the lock is busy at the first try: a lock taken at once is no wait (while `publish_wait_ms` also
+counts the time of that first try), and a wait counts however it ends, with the lock, given up,
+or cancelled.
 
 It reads counters in the backend's memory and no index: read before and after a statement in the
 same session, the difference is exactly what that statement did. They start at 0 with the backend,

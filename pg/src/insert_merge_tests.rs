@@ -488,12 +488,9 @@ pub(crate) mod tests {
         let rel = segments("pw", 2);
         let cols = ["merges", "publication_waits", "structure_waits"];
         let before = cols.map(counter);
-        let ms = || Spi::get_one::<f64>("SELECT publication_wait_ms FROM bitbm25.backend_merges()").unwrap().unwrap();
-        let ms0 = ms();
         crate::insert_merge::attempt(&rel);
         assert_eq!(crate::insert_merge::last().outcome, "merged");
         assert_eq!(cols.map(counter).iter().zip(before).map(|(a, b)| a - b).collect::<Vec<_>>(), [1, 0, 0], "{cols:?}: one merge, no wait");
-        assert_eq!(ms() - ms0, 0.0, "no wait, so no time waited");
     }
 
     /// C10, RC-I13: a budget under planning's floor defers at `planning()`: nothing probed,

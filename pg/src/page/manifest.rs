@@ -687,8 +687,8 @@ pub(crate) enum Waiter {
 ///
 /// The caller holds no buffer lock and is in no critical section. A lock taken at once is no wait;
 /// every other call is one wait, counted in `pending::STRUCTURE_WAITS` and `STRUCTURE_WAIT_US`, a
-/// publication's also in `pending::PUBLICATION_WAITS` and `PUBLICATION_WAIT_US` (in measure builds
-/// also by `path`, with its polls) however it ends.
+/// publication's also in `pending::PUBLICATION_WAITS` (in measure builds also by `path`, with its
+/// polls and time) however it ends.
 pub(crate) fn structure_lock_polling<'a>(rel: &'a PgRelation, path: Waiter, abandon: Option<&dyn Fn() -> bool>) -> Option<StructureGuard<'a>> {
     let event = crate::cache::structure_wait_event();
     if let Some(g) = structure_lock(rel, false) {
@@ -751,7 +751,6 @@ impl Drop for Wait {
         crate::pending::STRUCTURE_WAIT_US.fetch_add(us, Relaxed);
         if matches!(self.path, Waiter::Publication) {
             crate::pending::PUBLICATION_WAITS.fetch_add(1, Relaxed);
-            crate::pending::PUBLICATION_WAIT_US.fetch_add(us, Relaxed);
         }
         #[cfg(feature = "measure")]
         crate::measure::waited(self.path, us, self.polls);

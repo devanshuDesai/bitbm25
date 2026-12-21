@@ -546,7 +546,6 @@ for my $how ('publishes', 'cancelled')
 		cmp_ok($m->{publish_wait_ms}, '>', 0, "$label: publish_wait_ms is $m->{publish_wait_ms}");
 		is($w1->{publication_waits} - $w0->{publication_waits}, 1, "$label: measure_waits' publication_waits rose by 1");
 		is(join(' ', map { $m->{$_} - $m0->{$_} } qw(publication_waits structure_waits)), '1 1', "$label: backend_merges' publication_waits rose by 1, which every build counts (fix 4)");
-		cmp_ok($m->{publication_wait_ms} - $m0->{publication_wait_ms}, '>', 0, "$label: and its publication_wait_ms");
 		is(join(' ', $w1->{threshold_waits} - $w0->{threshold_waits}, $w1->{extend_waits} - $w0->{extend_waits}), '0 0', "$label: its threshold and extend columns are unchanged (M1, M8)");
 		cmp_ok($w1->{polls} - $w0->{polls}, '>', 1, "$label: having polled ($w1->{polls} - $w0->{polls})");
 	}

@@ -138,8 +138,9 @@ mod bitbm25 {
     /// This backend's inserter merges since it started (`merge_on_insert`): attempts, each
     /// outcome, the runs planning left by reason, planning's work, and the time spent waiting and
     /// planning; then its flushes' segments and bytes, its polling waits for the structure lock,
-    /// and of those its merges' waits to publish. `attempts` is the sum of the nine outcomes. Like
-    /// `backend_flushes`, it reads this backend's memory and no index.
+    /// and of those its merges' waits to publish (their time is in `measure_waits`: pgrx returns at
+    /// most 32 columns). `attempts` is the sum of the nine outcomes. Like `backend_flushes`, it
+    /// reads this backend's memory and no index.
     #[pg_extern(volatile, parallel_restricted)]
     #[allow(clippy::type_complexity)]
     fn backend_merges() -> TableIterator<
@@ -177,7 +178,6 @@ mod bitbm25 {
             name!(structure_waits, i64),
             name!(structure_wait_ms, f64),
             name!(publication_waits, i64),
-            name!(publication_wait_ms, f64),
         ),
     > {
         use std::sync::atomic::Ordering::Relaxed;
@@ -217,7 +217,6 @@ mod bitbm25 {
             n(crate::pending::STRUCTURE_WAITS.load(Relaxed)),
             ms(crate::pending::STRUCTURE_WAIT_US.load(Relaxed)),
             n(crate::pending::PUBLICATION_WAITS.load(Relaxed)),
-            ms(crate::pending::PUBLICATION_WAIT_US.load(Relaxed)),
         ))
     }
 

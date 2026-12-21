@@ -619,9 +619,8 @@ pub(crate) static FLUSHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// microseconds.
 pub(crate) static STRUCTURE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static STRUCTURE_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Of those, the waits to publish an inserter's merge, and their microseconds.
+/// Of those, the waits to publish an inserter's merge.
 pub(crate) static PUBLICATION_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static PUBLICATION_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// TIN's row threshold for a flush; the byte threshold is the index's `max_mutable_segment_size`.
 const FLUSH_ROWS: u64 = 16_384;
