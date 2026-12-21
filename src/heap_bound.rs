@@ -409,23 +409,75 @@ pub(crate) struct Shape {
     match_leaves: S,
     match_lists: S,
     match_bytes: S,
+    /// The parts, numbered as the walk first visits them (fixes-fr6 M3).
+    pub(crate) numbered: Parts,
+}
+
+/// The queries' parts, numbered in the order the marking walk first visits them (fixes-fr6 M3):
+/// their texts in that order, and the number of each part node in the order the walk visits the
+/// nodes, every row the same, so `highlight::Walk` reads a node's number by its place, with no
+/// rendering and no search a row.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Parts {
+    pub(crate) texts: Vec<String>,
+    pub(crate) ids: Vec<u32>,
+}
+
+/// The parts up to which a visited part's text is compared with each before it; past them, it is
+/// looked up in a table of their texts, so numbering P parts costs O(P) lookups, not P^2 / 2
+/// comparisons, while a query of a few parts builds no table.
+const SCANNED_PARTS: usize = 16;
+
+/// `Parts` as `Shape::of` numbers them, and past `SCANNED_PARTS` the table of their texts.
+#[derive(Default)]
+struct Numbering {
+    parts: Parts,
+    index: std::collections::HashMap<String, usize>,
+}
+
+impl Numbering {
+    /// A part node of text `text` visited: its part's number, a new one for a new text.
+    fn visit(&mut self, text: String) {
+        let Parts { texts, ids } = &mut self.parts;
+        let found = if texts.len() <= SCANNED_PARTS {
+            texts.iter().position(|p| *p == text)
+        } else {
+            if self.index.is_empty() {
+                self.index.extend(texts.iter().enumerate().map(|(i, t)| (t.clone(), i)));
+            }
+            self.index.get(text.as_str()).copied()
+        };
+        let id = match found {
+            Some(i) => i,
+            None => {
+                if !self.index.is_empty() {
+                    self.index.insert(text.clone(), texts.len());
+                }
+                texts.push(text);
+                texts.len() - 1
+            }
+        };
+        ids.push(id as u32);
+    }
 }
 
 impl Shape {
     /// The shape of `qs`, walked as `highlight::Walk` walks them.
     pub(crate) fn of(qs: &[Query]) -> Shape {
         let mut s = Shape::default();
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts = Numbering::default();
         let mut terms: std::collections::HashMap<&str, S> = std::collections::HashMap::new();
         for q in qs {
             s.walk(q, &mut parts, &mut terms);
             s.matcher(q);
             s.patterns(q);
         }
-        s.parts = sz(parts.len());
-        s.part_bytes = parts.iter().map(|p| sz(p.len())).fold(S::default(), |a, b| a + b);
-        s.longest = parts.iter().map(|p| sz(p.len())).max().unwrap_or_default();
+        let texts = &parts.parts.texts;
+        s.parts = sz(texts.len());
+        s.part_bytes = texts.iter().map(|p| sz(p.len())).fold(S::default(), |a, b| a + b);
+        s.longest = texts.iter().map(|p| sz(p.len())).max().unwrap_or_default();
         s.term_times = terms.values().copied().max().unwrap_or_default();
+        s.numbered = parts.parts;
         s
     }
 
@@ -433,26 +485,20 @@ impl Shape {
         (cap(self.parts.0), cap(self.part_bytes.0), cap(self.longest.0))
     }
 
-    fn part(parts: &mut Vec<String>, text: String) {
-        if !parts.contains(&text) {
-            parts.push(text);
-        }
-    }
-
-    fn walk<'q>(&mut self, q: &'q Query, parts: &mut Vec<String>, terms: &mut std::collections::HashMap<&'q str, S>) {
+    fn walk<'q>(&mut self, q: &'q Query, parts: &mut Numbering, terms: &mut std::collections::HashMap<&'q str, S>) {
         match q {
             Query::Term(t) => {
-                Self::part(parts, t.clone());
+                parts.visit(t.clone());
                 *terms.entry(t.as_str()).or_default() += 1;
             }
             Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => {
-                Self::part(parts, crate::explain::render(q));
+                parts.visit(crate::explain::render(q));
                 self.pattern_leaves += 1;
                 self.pattern_temp = self.pattern_temp.max(s(1));
             }
             Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.walk(inner, parts, terms),
             Query::Or(qs) if crate::explain::fuzzy_literal(qs).is_some() => {
-                Self::part(parts, crate::explain::render(q));
+                parts.visit(crate::explain::render(q));
                 let n = leaves(q);
                 self.pattern_leaves += n;
                 self.pattern_temp = self.pattern_temp.max(n);
@@ -460,14 +506,14 @@ impl Shape {
             Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| self.walk(q, parts, terms)),
             Query::Not(_) | Query::All | Query::AnyTerm => {}
             Query::Phrase(ws) => {
-                Self::part(parts, crate::explain::render(q));
+                parts.visit(crate::explain::render(q));
                 if !ws.is_empty() {
                     let s = crate::highlight::phrase_span(ws);
                     let _ = crate::highlight::for_each_witness(&s, &s, &mut |p| self.interval_walk(p));
                 }
             }
             Query::Span(sp) => {
-                Self::part(parts, crate::explain::render(q));
+                parts.visit(crate::explain::render(q));
                 let _ = crate::highlight::for_each_witness(sp, sp, &mut |p| self.interval_walk(p));
             }
         }
@@ -753,5 +799,63 @@ mod tests {
         let past = Most { tokens: 7169, ..most };
         let placing_past = cost(&a, &shape, sz(len), s(len as u64), sz(1), false, &then, &past, &a.most(len as u64, 1).unwrap_or(past)).0;
         assert!(need >= placing_past, "a most of 7,168 tokens bounded at {need} bytes; placing 7,169 takes up to {placing_past}");
+    }
+
+    /// The parts as the marking walk numbered them before fixes-fr6 M3, every row: each part node
+    /// in walk order, its text rendered, numbered by a search of the texts before it.
+    fn numbered_as_before(qs: &[Query]) -> Parts {
+        fn part(text: String, out: &mut Parts) {
+            let i = match out.texts.iter().position(|p| *p == text) {
+                Some(i) => i,
+                None => {
+                    out.texts.push(text);
+                    out.texts.len() - 1
+                }
+            };
+            out.ids.push(i as u32);
+        }
+        fn walk(q: &Query, out: &mut Parts) {
+            match q {
+                Query::Term(t) => part(t.clone(), out),
+                Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => part(crate::explain::render(q), out),
+                Query::Unscored { inner, .. } | Query::Boost(inner, _) => walk(inner, out),
+                Query::Or(qs) if crate::explain::fuzzy_literal(qs).is_some() => part(crate::explain::render(q), out),
+                Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| walk(q, out)),
+                Query::Not(_) | Query::All | Query::AnyTerm => {}
+                Query::Phrase(_) | Query::Span(_) => part(crate::explain::render(q), out),
+            }
+        }
+        let mut out = Parts::default();
+        qs.iter().for_each(|q| walk(q, &mut out));
+        out
+    }
+
+    /// fixes-fr6 M3: the parts numbered once, as `Shape::of` numbers them, are the texts and
+    /// numbers the walk gave every row before, for terms, phrases, patterns, fuzzy terms, repeated
+    /// parts, nested AND, OR and NEAR, several queries sharing parts, and queries past
+    /// `SCANNED_PARTS` (numbered by their table); and a highlight's parts are those texts.
+    #[test]
+    fn parts_numbered_once_as_the_walk_numbered_them() {
+        let a: Analyzer = "standard".parse().unwrap();
+        let parse = |t: &str| Query::parse_tin_leaf(&a, crate::PositionGaps::Collapse, t, &Default::default()).unwrap().0;
+        let many: String = (0..3 * SCANNED_PARTS).map(|i| format!("w{} OR \"w{} w{}\" OR w{}* OR ", i % (2 * SCANNED_PARTS), i, i + 1, i % 5)).collect::<String>() + "w0";
+        let sets: Vec<Vec<&str>> = vec![
+            vec!["a"],
+            vec!["a OR b OR a"],
+            vec!["\"a b\" OR a* OR b~1 OR c?d OR (MATCHES e.f) OR (b TO d) OR a"],
+            vec!["(a AND (b OR \"c d\")) OR a NEAR/3 b OR (a NEAR/2 (b OR c))"],
+            vec!["a b c", "c OR \"a b\"", "a"],
+            vec![&many],
+            vec![&many, "w3 OR \"w1 w2\" OR zz"],
+        ];
+        for set in sets {
+            let qs: Vec<Query> = set.iter().map(|t| parse(t)).collect();
+            let (got, want) = (Shape::of(&qs).numbered, numbered_as_before(&qs));
+            assert_eq!(got.texts, want.texts, "{set:?}: texts");
+            assert_eq!(got.ids, want.ids, "{set:?}: numbers");
+            let h = crate::Highlighter::new(&qs).unwrap().highlights(&a, crate::PositionGaps::Collapse, crate::TextValue::One("a b c d e f w0 w1 w2 w3 zz")).unwrap();
+            assert_eq!(h.parts, want.texts, "{set:?}: a highlight's parts");
+            assert!(h.marks.iter().all(|m| m.parts.iter().all(|&p| (p as usize) < want.texts.len())), "{set:?}: marks name parts");
+        }
     }
 }

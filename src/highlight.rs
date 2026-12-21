@@ -424,6 +424,16 @@ impl Highlighter {
         self.shape.parts_size()
     }
 
+    /// The query parts' texts by number (`Highlights::parts`): the result's own copy of what
+    /// `Shape::of` numbered once (fixes-fr6 M3).
+    fn part_texts(&self) -> io::Result<Vec<String>> {
+        let texts = &self.shape.numbered.texts;
+        let mut parts = Vec::new();
+        reserve_exact(&mut parts, texts.len(), Reserve::Marks)?;
+        parts.extend(texts.iter().cloned());
+        Ok(parts)
+    }
+
     /// A value held to its budget is placed under `catch_unwind`: its refusal unwinds from the
     /// placement loop to here (`HeldStop`). `place` then has two callers and is compiled on its
     /// own, holding the loop, and the proved path enters no catch (fixes-fr5).
@@ -458,11 +468,11 @@ impl Highlighter {
             };
             // a row that doesn't match marks nothing: its parts are numbered, no token looked up
             let row = Row::of(&read.toks, &names, &read.terms, matched)?;
-            let mut w = Walk { row: &row, parts: Vec::new(), raw: Vec::new(), held: Vec::new(), mark: matched, terms: with_tokens, left, charged: 0, then };
+            let mut w = Walk { row: &row, ids: &self.shape.numbered.ids, next: 0, raw: Vec::new(), held: Vec::new(), mark: matched, terms: with_tokens, left, charged: 0, then };
             for q in &self.queries {
                 w.query(q)?;
             }
-            (w.finish()?, std::mem::take(&mut w.parts), w.charged)
+            (w.finish()?, self.part_texts()?, w.charged)
         };
         let Read { toks, terms, truncated, read_bytes, .. } = read;
         drop(terms);
@@ -1160,10 +1170,12 @@ pub(crate) struct RawMark {
     toks: Range<usize>,
 }
 
-/// The query walk: numbers the parts and, in a matching row (`mark`), collects their marks.
+/// The query walk: in a matching row (`mark`), collects the parts' marks, each part numbered as
+/// `Shape::of` numbered its node (`ids`, read in the order the walk visits the nodes).
 struct Walk<'r> {
     row: &'r Row<'r>,
-    parts: Vec<String>,
+    ids: &'r [u32],
+    next: usize,
     raw: Vec<RawMark>,
     /// The tokens of each raw mark, one mark's after another's (kept only for marks' `terms`).
     held: Vec<u32>,
@@ -1178,14 +1190,12 @@ struct Walk<'r> {
 }
 
 impl Walk<'_> {
-    fn part(&mut self, text: String) -> u32 {
-        match self.parts.iter().position(|p| *p == text) {
-            Some(i) => i as u32,
-            None => {
-                self.parts.push(text);
-                (self.parts.len() - 1) as u32
-            }
-        }
+    /// The next part node's number: the walk visits the nodes as `Shape::of` did.
+    #[inline]
+    fn part(&mut self) -> u32 {
+        let id = self.ids[self.next];
+        self.next += 1;
+        id
     }
 
     /// `bytes` charged against what the budget leaves, before what they stand for is added.
@@ -1216,13 +1226,13 @@ impl Walk<'_> {
         let row = self.row;
         match q {
             Query::Term(t) => {
-                let p = self.part(t.clone());
+                let p = self.part();
                 if self.mark {
                     self.tokens(p, row.term_tokens(t))?;
                 }
             }
             Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => {
-                let p = self.part(crate::explain::render(q));
+                let p = self.part();
                 if self.mark {
                     let mut toks = Vec::new();
                     row.pattern_tokens(q, &mut toks)?;
@@ -1232,7 +1242,7 @@ impl Walk<'_> {
             Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.query(inner)?,
             Query::Or(qs) if crate::explain::fuzzy_literal(qs).is_some() => {
                 // QL's `t~N`: one part, marking `t` and its expansions
-                let p = self.part(crate::explain::render(q));
+                let p = self.part();
                 if self.mark {
                     let mut toks = Vec::new();
                     row.slot_tokens(q, &mut toks)?;
@@ -1247,14 +1257,14 @@ impl Walk<'_> {
             }
             Query::Not(_) | Query::All | Query::AnyTerm => {}
             Query::Phrase(ws) => {
-                let p = self.part(crate::explain::render(q));
-                let s = phrase_span(ws);
+                let p = self.part();
                 if self.mark && !ws.is_empty() {
+                    let s = phrase_span(ws);
                     self.span(&s, &s, p)?;
                 }
             }
             Query::Span(s) => {
-                let p = self.part(crate::explain::render(q));
+                let p = self.part();
                 if self.mark {
                     self.span(s, s, p)?;
                 }
