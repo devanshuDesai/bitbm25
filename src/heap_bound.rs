@@ -242,11 +242,12 @@ fn convert_heap(bytes: S, text: S) -> S {
 }
 
 /// The most dictionary words that are prefixes of the text at one position, in Jieba's
-/// dictionary (jieba-rs 0.10.3 `src/data/dict.txt`): a position's DAG edges. At most one word
-/// of each length starts there, and the longest word has 16 characters (侵华日军南京大屠杀遇难
-/// 同胞纪念馆), so 16; phase 2's `fr6-tools/jiebastats.py` gives the exact count.
+/// dictionary (jieba-rs 0.10.3 `src/data/dict.txt`): a position's DAG edges. The longest word
+/// that starts there is a word and every other is its prefix, so this is the most words that are
+/// prefixes of one word: 7 (加利福尼亚州立大学, 百分之十三点三), exact, scanned by
+/// `fr6-tools/jiebastats.py` (`tests::dictionary_values_at_least_scanned`).
 #[cfg(feature = "jieba")]
-const JIEBA_PREFIX_WORDS: u64 = 16;
+const JIEBA_PREFIX_WORDS: u64 = 7;
 
 /// Jieba's own heap per byte of the text it cuts (jieba-rs 0.10.3 `Jieba::cut`, HMM on), its
 /// lists reserved from the whole text and grown by doubling, so three times a list at a
@@ -300,10 +301,16 @@ const LATTICE_EDGE: u64 = 240;
 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 const LINDERA_BACKTRACE: u64 = 24;
 
-/// What a Lindera dictionary decides of its heap: the most lattice edges that start at one
-/// position (`starts`: P dictionary words that are prefixes of the text there and U unknown-word
-/// candidates, `fr6-tools/dictstats.py`'s `P_max` and `U_max`), a known token's detail fields
-/// (`details`, 24 bytes each, loaded by the reading form) and its longest reading in bytes.
+/// What a Lindera dictionary decides of its heap, each scanned over its source by
+/// `fr6-tools/dictstats.py` (`tests::dictionary_values_at_least_scanned`):
+/// - `starts`, the most lattice edges that start at one position: P_max, the most dictionary
+///   entries that are prefixes of one surface (the longest match there is a surface and every
+///   match is its prefix), and U_max, the most unknown-word candidates of one character's
+///   categories (each category's unk.def entries, for the grouped word and each length of its
+///   char.def `LENGTH` ladder);
+/// - `details`, a known token's detail fields (its CSV's columns past the four Lindera reads,
+///   24 bytes each, loaded by the reading form);
+/// - `reading`, its longest reading in bytes, as stored (the field untrimmed).
 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 struct LinderaDict {
     starts: u64,
@@ -311,20 +318,21 @@ struct LinderaDict {
     reading: u64,
 }
 
-/// Each dictionary's `LinderaDict`: `details` is its CSV's columns past the four Lindera reads
-/// (IPADIC 13, ko-dic 12); `starts` and `reading` are PLACEHOLDERS (fixes-fr6 C2), unscanned and
-/// so set well past what the dictionaries are thought to hold (IPADIC's unknown-word candidates
-/// at one position are 21): phase 2's `dictstats.py` (CC-CEDICT, IPADIC, ko-dic) pins them before
-/// any GREEN claim, and `tokenizer_heap_within_its_charge` holds the measured peak to them.
-/// CC-CEDICT has no reading form.
+/// Each dictionary's `LinderaDict`, as scanned (the surfaces and readings that reach each):
+/// - CC-CEDICT: P_max 5 (中國人民解放軍海軍), U_max 5; no reading form, so no token's details
+///   are loaded;
+/// - IPADIC: P_max 35 (上田原: 上 20 entries, 上田 10, 上田原 5), U_max 21 (a hiragana: 7
+///   entries, 3 lengths), 13 columns, a reading of 96 bytes (中央ＳＳ３０住友生命仙台中央ビル);
+/// - ko-dic: P_max 61 (한다니까요: 한 30, 한다 12, 한다니 7, 한다니까 6, 한다니까요 6), U_max 4,
+///   12 columns, a reading of 51 bytes.
 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 fn lindera_dict(lang: crate::analysis::Lindera) -> LinderaDict {
     use crate::analysis::Lindera;
     match lang {
         #[cfg(feature = "lindera-zh")]
-        Lindera::Zh => LinderaDict { starts: 256, details: 0, reading: 0 },
-        Lindera::Ja => LinderaDict { starts: 256, details: 9, reading: 256 },
-        Lindera::Ko => LinderaDict { starts: 256, details: 8, reading: 256 },
+        Lindera::Zh => LinderaDict { starts: 5 + 5, details: 0, reading: 0 },
+        Lindera::Ja => LinderaDict { starts: 35 + 21, details: 13 - 4, reading: 96 },
+        Lindera::Ko => LinderaDict { starts: 61 + 4, details: 12 - 4, reading: 51 },
     }
 }
 
@@ -801,6 +809,38 @@ mod tests {
         let past = Most { tokens: 7169, ..most };
         let placing_past = cost(&a, &shape, sz(len), s(len as u64), sz(1), false, &then, &past, &a.most(len as u64, 1).unwrap_or(past)).0;
         assert!(need >= placing_past, "a most of 7,168 tokens bounded at {need} bytes; placing 7,169 takes up to {placing_past}");
+    }
+
+    /// fixes-fr6 C2: each dictionary value a packaged tokenizer's charge rests on is at least what
+    /// its scan found, so a value set under its scan fails here (`tests/memory.rs`'s
+    /// `tokenizer_heap_within_its_charge` and `packaged_heap_within_their_charge` hold each
+    /// tokenizer's measured peak to its whole charge). The scans: `sh
+    /// .superpowers/sdd/fixes/fr6-tools/c2-scans.sh fr6-p2d` under the build lock (`dictstats.py`
+    /// over each Lindera dictionary's source, `jiebastats.py` over jieba-rs 0.10.3's
+    /// `src/data/dict.txt`), logs `.superpowers/sdd/fixes/logs/fr6-p2d-dictstats-cedict.log`,
+    /// `-ipadic.log`, `-kodic.log` and `fr6-p2d-jiebastats.log`.
+    #[test]
+    #[cfg(any(feature = "jieba", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+    fn dictionary_values_at_least_scanned() {
+        // (what, in the code, as the logs give it)
+        let mut values: Vec<(String, u64, u64)> = Vec::new();
+        #[cfg(feature = "jieba")]
+        values.push(("JIEBA_PREFIX_WORDS".into(), JIEBA_PREFIX_WORDS, 7));
+        #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+        {
+            use crate::analysis::Lindera;
+            // (dictionary, P_max + U_max, columns - 4, reading bytes)
+            #[allow(unused_mut)]
+            let mut scanned = vec![(Lindera::Ja, 35 + 21, 13 - 4, 96), (Lindera::Ko, 61 + 4, 12 - 4, 51)];
+            #[cfg(feature = "lindera-zh")]
+            scanned.push((Lindera::Zh, 5 + 5, 0, 0));
+            for (lang, starts, details, reading) in scanned {
+                let d = lindera_dict(lang);
+                values.extend([(format!("{lang:?} starts"), d.starts, starts), (format!("{lang:?} details"), d.details, details), (format!("{lang:?} reading"), d.reading, reading)]);
+            }
+        }
+        let under: Vec<String> = values.iter().filter(|v| v.1 < v.2).map(|(what, code, scan)| format!("{what}: {code}, under the scanned {scan}")).collect();
+        assert!(under.is_empty(), "{}", under.join("\n"));
     }
 
     /// The parts as the marking walk numbered them before fixes-fr6 M3, every row: each part node
