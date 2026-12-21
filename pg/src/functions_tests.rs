@@ -1071,6 +1071,83 @@ mod tests {
         assert_eq!(runs("SELECT bitbm25.snippet('common xxxxxxxxxx yyyyyyyyyy rare', max_num_chars => 10, query => 'rare OR common')"), "<b>common</b>", "standalone: equal scores, the first");
     }
 
+    /// fixes-fr6 I2: a bound snippet missing a term's df opened the index with its
+    /// pending rows, and a backend holding none of them built the whole pending list into a
+    /// segment for it, outside `bitbm25.highlight_memory_limit`: the call's heap grew with the
+    /// list. Behind one tiny document, with 0, 1,000 and 10,000 filler rows pending, raw and
+    /// analyzed, a call from a backend holding nothing of the index (`view::forget`) uses within
+    /// 64 KiB of the Rust heap (`measure_heap_scope`) it uses over the shortest list; and its
+    /// fragments rank by the df the rows give, 1/(1 + df) each: with no pending rows, cold, warmed
+    /// by a scan, and with rows appended since that scan.
+    #[pg_test]
+    fn snippet_df_holds_no_pending_list() {
+        let doc = "kiwi xxxxxxxxxx plum yyyyyyyyyy fig";
+        let call = format!("SELECT bitbm25.snippets_bound('{doc}', '<b>', '</b>', 10, 0, 0, 'score', ARRAY['kiwi OR plum OR fig'], 'sp_idx'::regclass, 1::int2, NULL)::text");
+        // each term its own fragment, the fewest rows first
+        let ranked = |kiwi: u32, plum: u32, fig: u32| {
+            let mut by = [(kiwi, "kiwi"), (plum, "plum"), (fig, "fig")];
+            by.sort();
+            format!("{{{}}}", by.map(|(_, t)| format!("<b>{t}</b>")).join(","))
+        };
+        let (mut wrong, mut seen) = (Vec::new(), Vec::new());
+        // the warming scan reads the index in this backend
+        Spi::run("SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0").unwrap();
+        for analyzed in [false, true] {
+            let mut shortest = None;
+            for filler in [0, 1_000, 10_000] {
+                let what = format!("pending_analyzed = {analyzed}, {filler} filler rows");
+                // the segment: kiwi in 6 rows, plum in 1, fig in 3 (the document's own row among them)
+                Spi::run(&format!(
+                    "DROP TABLE IF EXISTS sp; CREATE TABLE sp (id int, body text);
+                     INSERT INTO sp VALUES (1, '{doc}'), (2, 'kiwi'), (3, 'kiwi'), (4, 'kiwi kiwi'), (5, 'kiwi'), (6, 'kiwi fig'), (7, 'fig');
+                     CREATE INDEX sp_idx ON sp USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, pending_analyzed = {analyzed})"
+                ))
+                .unwrap();
+                let (got, want) = (outcome(&call), ranked(6, 1, 3));
+                if got != want {
+                    wrong.push(format!("{what}, none pending yet: {got}, want {want}"));
+                }
+                // pending: plum in 4 rows (twice in each: its df counts rows), fig in 1, the filler
+                // between them
+                Spi::run(&format!(
+                    "INSERT INTO sp VALUES (8, 'plum plum'), (9, 'plum plum');
+                     INSERT INTO sp SELECT 100 + g, 'filler ' || g || ' lorem ipsum dolor sit amet ' || md5(g::text) FROM generate_series(1, {filler}) g;
+                     INSERT INTO sp VALUES (10, 'plum plum'), (11, 'plum plum'), (12, 'fig')"
+                ))
+                .unwrap();
+                crate::view::forget(&crate::testing::open_named("sp_idx"));
+                let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+                let cold = outcome(&call);
+                let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+                let used = peak - base;
+                let least = *shortest.get_or_insert(used);
+                seen.push(format!("{what}: {used} bytes"));
+                if used > least + (64 << 10) {
+                    wrong.push(format!("{what}: a cold call used {used} bytes of heap, {} past the shortest list's", used - least));
+                }
+                let want = ranked(6, 5, 4);
+                if cold != want {
+                    wrong.push(format!("{what}, cold: {cold}, want {want}"));
+                }
+                Spi::run("SELECT id FROM sp WHERE body ==> 'kiwi OR plum OR fig'").unwrap();
+                if crate::view::cached_parts(&crate::testing::open_named("sp_idx")).is_empty() {
+                    wrong.push(format!("{what}: the scan left no pending parts, so no call below reads them"));
+                }
+                let warm = outcome(&call);
+                if warm != want {
+                    wrong.push(format!("{what}, warm: {warm}, want {want}"));
+                }
+                // three fig rows past the parts the scan built
+                Spi::run("INSERT INTO sp VALUES (13, 'fig'), (14, 'fig'), (15, 'fig')").unwrap();
+                let (appended, want) = (outcome(&call), ranked(6, 5, 7));
+                if appended != want {
+                    wrong.push(format!("{what}, three rows appended since the scan: {appended}, want {want}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}\nevery cold call: {}", wrong.join("\n"), seen.join("\n"));
+    }
+
     /// Under row-level security a bound snippet scores as a standalone one (`df = 1` per term):
     /// the index's df counts rows the caller can't see (security review, the dispatcher's
     /// ruling).
