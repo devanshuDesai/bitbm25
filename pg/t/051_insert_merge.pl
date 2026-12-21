@@ -578,10 +578,12 @@ if (want('deferred'))
 	# a VACUUM, not the swap alone: s1's rolled-back rows are in the index (its flush published),
 	# so the bulk delete claims pages for their exclusions, with the metapage's reserve kept
 	my $sxid = $q->("SELECT owner FROM bitbm25.test_in_flight('$idx'::regclass) WHERE owner NOT IN ($uxid, $fxid, 0, 1)");
-	my $excluded0 = $q->("SELECT coalesce(sum(excluded), 0) FROM bitbm25.test_manifest('$idx'::regclass)");
+	# the rows the index counts live: its segments' rows less their exclusions, and the pending list's
+	my $indexed = "SELECT (SELECT coalesce(sum(rows - excluded), 0) FROM bitbm25.test_manifest('$idx'::regclass)) + (bitbm25.index_info('$idx'::regclass)->'pending'->>'rows')::bigint - (SELECT count(*) FROM $t)";
+	cmp_ok($q->($indexed), '>', 0, "(a) deferred: the index holds s1's rolled-back rows");
 	my ($rc, $out, $err) = $node->psql('postgres', "VACUUM $t");
 	is($rc, 0, '(a) deferred: VACUUM succeeds on the metapage the dead writers filled') or diag $err;
-	cmp_ok($q->("SELECT coalesce(sum(excluded), 0) FROM bitbm25.test_manifest('$idx'::regclass)"), '>', $excluded0, "(a) deferred: and excluded s1's rolled-back rows");
+	is($q->($indexed), '0', "(a) deferred: and excluded s1's rolled-back rows (or merged them away): the index counts the table's rows");
 	is(all_in_flight($t), "$uxid:$upages", "(a) deferred: s1's ($sxid) and F's ($fxid) records left flight, U's claim is still listed");
 	is($q->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)"), '0', "(a) deferred: and every page is accounted for (s1's captured pages and F's filler free or reused)");
 	my %free1 = map { $_ => 1 } split /,/, $q->("SELECT bitbm25.test_free_pages('$idx'::regclass)");
