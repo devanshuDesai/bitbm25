@@ -11,7 +11,9 @@
       Orders are balanced: over one (workload, pair, cell) each side runs first as often as the
       other (one extra, at random, when the count is odd), in a shuffled sequence.
 
-  m5-ci.py analyze LOG [--exclude FILE]
+  m5-ci.py analyze LOG [LOG...] [--exclude FILE]
+      Several logs: their pairs pooled into one interval (pooled_lines), for independent runs of one
+      contrast, each with a fresh path a pair; an --exclude row counts the pooled log's `m` lines.
       The verdict and the tables from a run's log. The unit of every interval is the build pair.
       A build's value for a cell is the MEAN of its measurements (all of them: epochs x blocks); the
       pair's difference is 100 * (head build mean / base build mean - 1); the interval is the t
@@ -515,8 +517,46 @@ def analyze_lines(lines, exclude_path=None):
     return out, 0 if ok else 1
 
 
+def pooled_lines(paths):
+    """Several runs' logs as one: every run's pairs, renumbered in order (run 1's 1..K1, then run 2's),
+    each build's directory prefixed with its run. Valid only for runs of one contrast, one decision
+    line and one set of cells, each run with a fresh path a pair: then pairs from different runs are
+    independent draws just as pairs within a run are. Returns (lines, problem or None)."""
+    merged, off, first, contrast = [], 0, None, None
+    for i, path in enumerate(paths, 1):
+        lines = [l.rstrip("\n") for l in open(path, errors="replace")]
+        fixed = [l for l in lines if l.startswith("# decision ") or l.startswith("# cell ")]
+        head = next((re.search(r": base (\S+), head (\S+) ", l) for l in lines if l.startswith("# M5 paired measurement")), None)
+        if first is None:
+            first, contrast = fixed, head and head.groups()
+            merged.extend(fixed)
+        elif fixed != first:
+            return [], f"{path}: another decision line or set of cells than {paths[0]}"
+        elif not head or head.groups() != contrast:
+            return [], f"{path}: another base or head than {paths[0]}"
+        builds = [l for l in lines if l.startswith("# build side=")]
+        if not builds or any(" dir=" not in l for l in builds):
+            return [], f"{path}: no build directories (one path a run): its pairs are not independent of each other"
+        ks = [int(m.group(1)) for l in lines for m in [re.search(r" k=(\d+) ", l)] if m and (l.startswith("m ") or l.startswith("n ") or l.startswith("# build side="))]
+        merged.extend(l for l in lines if l.startswith("# refused"))
+        for l in lines:
+            if l.startswith("m ") or l.startswith("n ") or l.startswith("# build side="):
+                l = re.sub(r" k=(\d+) ", lambda m: f" k={int(m.group(1)) + off} ", l, count=1)
+                merged.append(re.sub(r" dir=(\S+)", rf" dir=run{i}/\1", l, count=1))
+        off += max(ks)
+    return merged, None
+
+
 def cmd_analyze(a):
-    out, rc = analyze_lines(open(a.log, errors="replace"), a.exclude)
+    if len(a.log) == 1:
+        out, rc = analyze_lines(open(a.log[0], errors="replace"), a.exclude)
+    else:
+        lines, problem = pooled_lines(a.log)
+        if problem:
+            print(f"M5 VERDICT: INVALID (pooling: {problem})")
+            return 2
+        out, rc = analyze_lines(lines, a.exclude)
+        out.insert(0, f"# pooled: {len(a.log)} runs, their pairs renumbered in order: " + ", ".join(p.rsplit('/', 1)[-1] for p in a.log))
     print("\n".join(out))
     return rc
 
@@ -606,6 +646,28 @@ def selftest_paths():
           f"a path a pair {cover[True]:.3f}, one path a run {cover[False]:.3f}")
     assert cover[True] >= 0.90, cover
     assert cover[False] <= 0.30, cover
+    # pooling: two runs of 3 pairs read as one of 6, pairs and directories renumbered; a one-path log refused
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths = []
+        for i, per_pair in enumerate((True, True, False)):
+            paths.append(os.path.join(d, f"r{i}.log"))
+            with open(paths[-1], "w") as f:
+                f.write("# M5 paired measurement t: base aaa, head bbb (from x), started now\n")
+                f.write("\n".join(synthetic_run(rng, 3, per_pair, 0.2, 0.0)) + "\n")
+        lines, problem = pooled_lines(paths[:2])
+        text = "\n".join(analyze_lines(lines)[0])
+        assert problem is None and "build paths: 6 pairs in 6 directories, one a pair" in text and "(K = 6)" in text, text
+        # a run at one path, pooled: its pairs share a directory, which the analysis refuses
+        lines, problem = pooled_lines(paths[1:])
+        out, rc = analyze_lines(lines)
+        assert problem is None and rc == 2 and "a path shared by pairs run2/path-000000: [4, 5, 6]" in "\n".join(out), "\n".join(out)
+        # a log of the old tool (no directories) is not pooled
+        with open(paths[2], "w") as f:
+            f.write("# M5 paired measurement t: base aaa, head bbb (from x), started now\n")
+            f.write("\n".join(l.replace(" dir=path-000000", "") for l in synthetic_run(rng, 3, False, 0.2, 0.0)) + "\n")
+        assert "no build directories" in (pooled_lines(paths)[1] or ""), pooled_lines(paths)[1]
 
 
 def main():
@@ -620,7 +682,7 @@ def main():
     p.add_argument("--cells", required=True)
     p.set_defaults(fn=cmd_plan)
     p = sub.add_parser("analyze")
-    p.add_argument("log")
+    p.add_argument("log", nargs="+", help="a run's log; several: their pairs pooled (runs with a fresh path a pair)")
     p.add_argument("--exclude")
     p.set_defaults(fn=cmd_analyze)
     p = sub.add_parser("selftest")
