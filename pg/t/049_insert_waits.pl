@@ -28,8 +28,8 @@
 # (d) the publication wait (write-path Task 10, R4): an inserter's merge, its claims made, parks at
 #     -before-lock; an autovacuum worker's cleanup flush parks holding the structure lock; the merge
 #     is woken and polls for the lock (pg_stat_activity: Bitbm25StructureLock, no autovacuum task
-#     cancelled), then publishes once the worker lets go, counted in publication_waits and
-#     publish_wait_ms. The same with pg_cancel_backend during the wait: the attempt is abandoned
+#     cancelled), then publishes once the worker lets go, counted in publication_waits (measure_waits'
+#     and backend_merges', which every build counts: fix 4) and publish_wait_ms. The same with pg_cancel_backend during the wait: the attempt is abandoned
 #     and interrupted (publish_busy unchanged), its pages released;
 # (i) publication gives up (R4, M7): with the lock held by a driver's holder past the bound, the
 #     merge polls exactly 16 times, ends publish_busy with its claims released and no swap, and a
@@ -531,6 +531,7 @@ for my $how ('publishes', 'cancelled')
 		is(join(',', grep { !$had{$_} && !$known{ (/^(\d+)-/)[0] // '' } } split /,/, $cache_files->($t)), '', "$label: no output cache file or draft remains");
 		is($s->query_safe('SELECT bitbm25.test_holdoff_count()'), '0', "$label: the hold-off count is 0");
 		is(join(' ', map { $pubwaits->($s)->{$_} - $w0->{$_} } qw(publication_waits)), '1', "$label: the wait counts in publication_waits");
+		is(join(' ', map { $m->{$_} - $m0->{$_} } qw(publication_waits structure_waits)), '1 1', "$label: and in backend_merges' publication_waits, which every build counts (fix 4)");
 		# only now the worker goes on: its flush's swap frees whatever sits under RELEASED_OWNER
 		$node->psql('postgres', "SELECT injection_points_wakeup('$fpoint')");
 	}
@@ -544,6 +545,8 @@ for my $how ('publishes', 'cancelled')
 		is(join(' ', map { $m->{$_} - $m0->{$_} } qw(attempts merges publish_busy)), '1 1 0', "$label: one attempt, merged");
 		cmp_ok($m->{publish_wait_ms}, '>', 0, "$label: publish_wait_ms is $m->{publish_wait_ms}");
 		is($w1->{publication_waits} - $w0->{publication_waits}, 1, "$label: measure_waits' publication_waits rose by 1");
+		is(join(' ', map { $m->{$_} - $m0->{$_} } qw(publication_waits structure_waits)), '1 1', "$label: backend_merges' publication_waits rose by 1, which every build counts (fix 4)");
+		cmp_ok($m->{publication_wait_ms} - $m0->{publication_wait_ms}, '>', 0, "$label: and its publication_wait_ms");
 		is(join(' ', $w1->{threshold_waits} - $w0->{threshold_waits}, $w1->{extend_waits} - $w0->{extend_waits}), '0 0', "$label: its threshold and extend columns are unchanged (M1, M8)");
 		cmp_ok($w1->{polls} - $w0->{polls}, '>', 1, "$label: having polled ($w1->{polls} - $w0->{polls})");
 	}
@@ -584,6 +587,7 @@ if (t49want('i'))
 	is($l->{outcome}, 'publish_busy', '(i) the outcome is publish_busy');
 	is(join(' ', map { $m->{$_} - $m0->{$_} } qw(attempts publish_busy merges interrupted)), '1 1 0 0', '(i) one attempt, counted publish_busy');
 	is($w1->{polls} - $w0->{polls}, 16, "(i) measure_waits' polls delta is exactly 16 (M7)");
+	is($m->{publication_waits} - $m0->{publication_waits}, 1, "(i) the wait it gave up counts in backend_merges' publication_waits (fix 4)");
 	cmp_ok($l->{claimed_pages}, 'ne', '', '(i) it had claimed its output');
 	is($in_flight->($t, 1), $l->{claimed_pages}, '(i) RELEASED_OWNER holds exactly its claims');
 	my %known = map { $_ => 1 } split /,/, $q->("SELECT coalesce(string_agg(chain_id::text, ','), '') FROM bitbm25.test_manifest('$idx'::regclass)");

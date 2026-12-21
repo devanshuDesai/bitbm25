@@ -480,6 +480,22 @@ pub(crate) mod tests {
         [r.probes, r.maps, r.prepares, r.examined_bytes]
     }
 
+    /// Task 10 fix 4 (A): `backend_merges` counts a merge's waits to publish in every build, apart
+    /// from the other structure-lock waits; a lock taken at once is no wait. An uncontended merge
+    /// publishes with no wait counted (t/049 (d) and (i) count the waits a held lock makes).
+    #[pg_test]
+    fn uncontended_publication_counts_no_wait() {
+        let rel = segments("pw", 2);
+        let cols = ["merges", "publication_waits", "structure_waits"];
+        let before = cols.map(counter);
+        let ms = || Spi::get_one::<f64>("SELECT publication_wait_ms FROM bitbm25.backend_merges()").unwrap().unwrap();
+        let ms0 = ms();
+        crate::insert_merge::attempt(&rel);
+        assert_eq!(crate::insert_merge::last().outcome, "merged");
+        assert_eq!(cols.map(counter).iter().zip(before).map(|(a, b)| a - b).collect::<Vec<_>>(), [1, 0, 0], "{cols:?}: one merge, no wait");
+        assert_eq!(ms() - ms0, 0.0, "no wait, so no time waited");
+    }
+
     /// C10, RC-I13: a budget under planning's floor defers at `planning()`: nothing probed,
     /// prepared, taken or claimed; the record (read through SQL here) shows the budget, no
     /// estimate and the floor's refusal with its need; the next chain id is the one captured; no
