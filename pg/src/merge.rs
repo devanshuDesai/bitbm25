@@ -928,6 +928,8 @@ impl<'a> Examiner<'a> {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         crate::mutations::op_done(crate::mutations::Op::Probe);
         let Some((bytes, file)) = mapped else { return Ok(Examined::Missing) };
+        // every file mapped counts toward the limit, whatever its checks find next (Codex M2)
+        self.stats.maps += 1;
         // a file of another length is no copy of this segment: refused before its header is
         // parsed or a byte checksummed, so the examination charged at the manifest's length is
         // the most it reads (finding 21)
@@ -941,7 +943,6 @@ impl<'a> Examiner<'a> {
         if !need.is_some_and(|n| admits(n, self.budget)) {
             return Err(Halt::Deferred(PlanningRefused::Header { chain_id: e.chain.chain_id, need: need.and_then(|n| n.checked_add(FIXED_BYTES)), budget: self.budget }));
         }
-        self.stats.maps += 1;
         let built = {
             let _site = am_site!(A3);
             bitbm25::Segment::from_bytes(bytes)

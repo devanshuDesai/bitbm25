@@ -432,7 +432,8 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   inputs' mappings), plus 4 MiB of fixed buffers. Planning has an admission of its own at the
   manifest's size, and a manifest over 4 MiB encoded defers the merge whatever the setting. A run
   whose estimate doesn't fit is left (`left_over_budget`) and an older one tried. An attempt also
-  maps at most 64 segments, probes at most 256, prepares at most four runs and reads at most twice
+  maps at most 64 cache files (a file that maps counts, whatever its checks then find), probes at
+  most 256, prepares at most four runs and reads at most twice
   the cap in bytes; its output may not pass the cap, nor its scratch files twice it
   (`output_over_cap`). Like Postgres's own accounting of `work_mem` and `maintenance_work_mem`, this
   is an estimate made at admission, not a limit on the process's allocator. It applies to the
