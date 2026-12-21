@@ -441,6 +441,47 @@ mod tests {
         assert!(both.starts_with("<b title=\"") && !both.starts_with("<b title=\"$") && both.matches("$QUERY_PART").count() == 1 && both.contains("a$QUERY_PART</b>"), "the same placeholder in both tags: {both}");
     }
 
+    /// fixes-fr6 I1: an array's preparation reserved a slice for every element, NULL or not, and
+    /// another for every element again, before the limit was consulted, and held both through the
+    /// highlight uncharged: at 64kB, an array of 10,000 NULLs reserved 320,000 bytes before its
+    /// refusal. Both entry points, standalone and bound, at 64kB: 10,000 NULLs, with and without
+    /// one present element, are refused 53400 (their 24-byte output slots alone pass it), and
+    /// 100 NULLs with one present element are served; the call's Rust heap peak (measured, not
+    /// only its SQLSTATE) stays within the limit every time.
+    #[pg_test]
+    fn array_preparation_within_its_limit() {
+        Spi::run("CREATE TABLE hn (body text); INSERT INTO hn VALUES ('a b'); CREATE INDEX hn_idx ON hn USING bitbm25 (body)").unwrap();
+        let nulls = ["NULL"; 23].join(", ");
+        let arrays = [
+            ("10,000 NULLs", "array_fill(NULL::text, ARRAY[10000])", None),
+            ("10,000 NULLs and one present", "array_fill(NULL::text, ARRAY[10000]) || ARRAY['a b']", None),
+            ("100 NULLs and one present", "array_fill(NULL::text, ARRAY[100]) || ARRAY['a b']", Some("1")),
+        ];
+        let mut wrong = Vec::new();
+        for (what, array, served) in arrays {
+            let calls = [
+                ("highlight", format!("SELECT coalesce(array_length(array_remove(bitbm25.highlight({array}, '<b>', '</b>', query => 'a'), NULL), 1), 0)::text")),
+                ("highlight_bound", format!("SELECT coalesce(array_length(array_remove(bitbm25.highlight_bound({array}, '<b>', '</b>', ARRAY['a'], 'hn_idx'::regclass, 1::int2, NULL, {nulls}), NULL), 1), 0)::text")),
+            ];
+            for (entry, sql) in &calls {
+                Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
+                let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+                let got = outcome(sql);
+                let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+                Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+                let used = peak - base;
+                let ok = match served {
+                    Some(want) => got == want,
+                    None => got.starts_with("ERROR 53400: ") && got.contains("bitbm25.highlight_memory_limit"),
+                };
+                if !ok || used > 64 << 10 {
+                    wrong.push(format!("{entry} of {what} at 64kB: {got}, its heap peaked {used} bytes past its start"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Finding 4 (fixes-fr2): the engine's merge of touching marks, behind highlight with tags
     /// and highlight_info, polled no interrupt, so a cancel waited for the whole merge. It polls
     /// every 4,096 marks: a cancel at its second poll (`bitbm25.test_cancel_in_expansion`, the
