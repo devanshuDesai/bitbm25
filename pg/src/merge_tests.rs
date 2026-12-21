@@ -168,8 +168,9 @@ pub(crate) mod tests {
     fn rejections_remember_every_over_budget() {
         segments(3, 200);
         let e = manifest_bytes();
-        // past planning's cost and the inputs' headers (A3), short of every run's bound
-        let budget = (K_READ + K_PLAN) * e + FIXED_BYTES + headers("m_idx") + 1024;
+        // past planning's cost, the inputs' headers and the slot tables' growth (A3), short of
+        // every run's bound
+        let budget = (K_READ + K_PLAN) * e + FIXED_BYTES + slot_growth("m_idx") + headers("m_idx") + 1024;
         let (p, _, stats) = plan_stats_of("m_idx", budget);
         let prepares = stats.prepares;
         let Planned::Runs { runs, admitted, .. } = p else { panic!("planning admitted: {p:?}") };
@@ -903,9 +904,15 @@ pub(crate) mod tests {
         crate::cache::CHECKSUMMED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Planning's own cost at the manifest's size now, and FIXED_BYTES.
+    /// Planning's own cost at the manifest's size now, the slot tables' growth an attempt admits
+    /// with it (`slot_growth`), and FIXED_BYTES.
     fn planning_floor(index: &str) -> u64 {
-        (K_READ + K_PLAN) * manifest_bytes_of(index) + FIXED_BYTES
+        (K_READ + K_PLAN) * manifest_bytes_of(index) + slot_growth(index) + FIXED_BYTES
+    }
+
+    /// What this backend's slot tables would grow by for an attempt on `index` now (Codex I2).
+    fn slot_growth(index: &str) -> u64 {
+        crate::view::Room::of(open_named(index).oid(), INSERT_MAP_LIMIT).bytes()
     }
 
     /// The admitted run of `index` under `budget`, merged through `merge_run` (the merge lock held).

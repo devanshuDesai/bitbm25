@@ -361,6 +361,22 @@ pub(crate) mod tests {
         assert!(crate::diag::catching(|| Spi::get_one::<i64>("SELECT bitbm25.test_segment_metadata('sm_idx'::regclass, 999999)")).is_err(), "a chain id the manifest lacks");
     }
 
+    /// Codex I2: `view::table_bytes` bounds what each slot table made `with_capacity(n)`
+    /// allocates, measured by the counting allocator, at sizes on both sides of a doubling, and
+    /// from 15 entries up (where hashbrown's bucket rule is the formula's) is within 32 bytes of it.
+    #[pg_test]
+    fn slot_table_bytes_bound() {
+        let mut bad = Vec::new();
+        for n in [1, 3, 7, 8, 14, 15, 16, 28, 29, 64, 100, 1000, 28_672, 28_673, 100_000] {
+            for (i, (measured, bound)) in crate::view::measured_tables(n).into_iter().enumerate() {
+                if measured > bound || (n >= 15 && bound - measured > 32) {
+                    bad.push(format!("table {i} at {n}: measured {measured}, bound {bound}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
     /// Codex I2: admission counts the growth of the backend's slot tables. Twin indexes of two
     /// fresh segments each; SEGMENTS filled with copies of a real slot (keys of no index) to at
     /// least 28,672 slots. With room for 64 more, the first twin's attempt maps both its segments

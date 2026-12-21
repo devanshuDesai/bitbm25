@@ -533,6 +533,97 @@ pub(crate) fn put_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry,
     put_slot(k, seg, true, file, cache::segment_path(rel, incarnation, e))
 }
 
+/// Room in the slot tables for the `add` slots an attempt's planning may put for index `oid`
+/// (Codex I2): for SEGMENTS, the index's PLANNER set and PLANNER itself, the capacity each must be
+/// rebuilt with when it can't take `add` more without reallocating (std's `capacity()`), None when
+/// it can. Planning admits `bytes` (A3) before it `make`s them, so no put of the attempt grows a
+/// table, a replacement allocation sized by every slot of every index the backend holds.
+pub(crate) struct Room {
+    segments: Option<usize>,
+    set: Option<usize>,
+    planner: Option<usize>,
+}
+
+impl Room {
+    pub(crate) fn of(oid: pg_sys::Oid, add: usize) -> Room {
+        let rebuild = |len: usize, capacity: usize, add: usize| (len + add > capacity).then_some(len + add);
+        let segments = SEGMENTS.with(|c| {
+            let c = c.borrow();
+            rebuild(c.len(), c.capacity(), add)
+        });
+        let (set, planner) = PLANNER.with(|p| {
+            let p = p.borrow();
+            match p.get(&oid) {
+                Some(keys) => (rebuild(keys.len(), keys.capacity(), add), None),
+                None => (Some(add), rebuild(p.len(), p.capacity(), 1)),
+            }
+        });
+        Room { segments, set, planner }
+    }
+
+    /// What the rebuilt tables allocate, at most (`table_bytes`).
+    pub(crate) fn bytes(&self) -> u64 {
+        use std::mem::size_of;
+        let table = |n: Option<usize>, entry: usize| n.map_or(0, |n| table_bytes(n, entry));
+        table(self.segments, size_of::<(Key, Slot)>()) + table(self.set, size_of::<Key>()) + table(self.planner, size_of::<(pg_sys::Oid, std::collections::HashSet<Key>)>())
+    }
+
+    /// Rebuilds each table without room at its new capacity, its entries moved over and the old
+    /// table freed after (the old one is what the backend held before the attempt).
+    pub(crate) fn make(self, oid: pg_sys::Oid) {
+        if let Some(n) = self.segments {
+            SEGMENTS.with(|c| {
+                let mut c = c.borrow_mut();
+                let mut t = HashMap::with_capacity(n);
+                t.extend(std::mem::take(&mut *c));
+                *c = t;
+            });
+        }
+        PLANNER.with(|p| {
+            let mut p = p.borrow_mut();
+            if let Some(n) = self.planner {
+                let mut t = HashMap::with_capacity(n);
+                t.extend(std::mem::take(&mut *p));
+                *p = t;
+            }
+            if let Some(n) = self.set {
+                let keys = p.entry(oid).or_default();
+                let mut t = std::collections::HashSet::with_capacity(n);
+                t.extend(std::mem::take(keys));
+                *keys = t;
+            }
+        });
+    }
+}
+
+/// What a std `HashMap` or `HashSet` made `with_capacity(n)` allocates for entries of `entry`
+/// bytes, at most: its buckets (16 below 15 entries, else the power of two at or above 8/7 of
+/// `n`) of entries, rounded up to 16 bytes, then a control byte a bucket and 16 more (hashbrown's
+/// layout; `slot_table_bytes_bound` measures it).
+pub(crate) fn table_bytes(n: usize, entry: usize) -> u64 {
+    let buckets = if n < 15 { 16 } else { (n * 8 / 7).next_power_of_two() };
+    ((buckets * entry).next_multiple_of(16) + buckets + 16) as u64
+}
+
+/// Tests (Codex I2): what a SEGMENTS table, a PLANNER set and PLANNER made `with_capacity(n)`
+/// allocate, measured by the counting allocator, each with its `table_bytes`.
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+pub(crate) fn measured_tables(n: usize) -> [(u64, u64); 3] {
+    use std::mem::size_of;
+    fn measured<T>(make: impl FnOnce() -> T) -> u64 {
+        let before = crate::measure::live_heap();
+        let t = make();
+        let bytes = crate::measure::live_heap().saturating_sub(before) as u64;
+        drop(t);
+        bytes
+    }
+    [
+        (measured(|| HashMap::<Key, Slot>::with_capacity(n)), table_bytes(n, size_of::<(Key, Slot)>())),
+        (measured(|| std::collections::HashSet::<Key>::with_capacity(n)), table_bytes(n, size_of::<Key>())),
+        (measured(|| HashMap::<pg_sys::Oid, std::collections::HashSet<Key>>::with_capacity(n)), table_bytes(n, size_of::<(pg_sys::Oid, std::collections::HashSet<Key>)>())),
+    ]
+}
+
 /// A pruning pass's stop (finding 2), asked as the pass visits each entry: once it says stop, the
 /// pass keeps every entry it visits after. Each removal stands alone, so a pass stopped halfway
 /// leaves the tables consistent, and the next pass removes the rest.

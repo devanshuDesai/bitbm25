@@ -433,9 +433,10 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   chain id or claims a page, so a merge that would not fit is left, not started. Its estimate counts
   every buffer whose size grows with the data or the schema: the engine's, sized from the index's
   current fields and columns (the output's schema, which can be wider than its inputs'), and the
-  access method's own (the manifest's decoded and encoded copies, the claim's page lists and the
-  inputs' mappings), plus 4 MiB of fixed buffers. Planning has an admission of its own at the
-  manifest's size, and a manifest over 4 MiB encoded defers the merge whatever the setting. A run
+  access method's own (the manifest's decoded and encoded copies, the claim's page lists, the
+  inputs' mappings, and the growth of the backend's tables of mappings, which hold every index's),
+  plus 4 MiB of fixed buffers. Planning has an admission of its own at the manifest's size and that
+  growth, and a manifest over 4 MiB encoded defers the merge whatever the setting. A run
   whose estimate doesn't fit is left (`left_over_budget`) and an older one tried. An attempt also
   maps at most 64 cache files (a file that maps counts, whatever its checks then find), probes at
   most 256, prepares at most four runs and reads at most twice

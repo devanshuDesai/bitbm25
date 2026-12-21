@@ -452,8 +452,9 @@ pub(crate) mod tests {
         assert_eq!(runs[4], vec![flushed[0], flushed[1]]);
         let manifest_bytes = meta_of("pb_idx").manifest.bytes;
         let headers: u64 = c.entries.iter().map(|e| bitbm25::Segment::metadata_bytes(&std::fs::read(crate::cache::segment_path(&rel, c.incarnation, e)).unwrap()).unwrap()).sum();
-        let budget = (K_READ + K_PLAN) * manifest_bytes + FIXED_BYTES + headers + 1024;
         crate::view::forget(&rel);
+        // and the slot tables' growth (A3, Codex I2)
+        let budget = (K_READ + K_PLAN) * manifest_bytes + FIXED_BYTES + crate::view::Room::of(rel.oid(), crate::merge::INSERT_MAP_LIMIT).bytes() + headers + 1024;
         set_budget(budget);
         let was = crate::insert_merge::counters();
         crate::insert_merge::attempt(&rel);

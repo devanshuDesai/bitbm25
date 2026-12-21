@@ -456,6 +456,13 @@ mod bitbm25 {
         TableIterator::new(crate::measure::Am::ALL.iter().enumerate().map(|(k, c)| (c.name().to_string(), r.site_charges[k], r.site_peaks[k])).collect::<Vec<_>>())
     }
 
+    /// What this backend's slot tables would grow by for an attempt on `index` now (Codex I2:
+    /// `view::Room` for the 64 slots an attempt may put), which A3 charges on top of the metadata.
+    #[pg_extern]
+    fn test_slot_growth(index: pg_sys::Oid) -> i64 {
+        crate::view::Room::of(index, crate::merge::INSERT_MAP_LIMIT).bytes() as i64
+    }
+
     /// `Segment::metadata_bytes` of the segment's header (I9): what an attempt that maps it holds
     /// for it (A3), from its cache file if this server has one, else read from its chain.
     #[pg_extern]

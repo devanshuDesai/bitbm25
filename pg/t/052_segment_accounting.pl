@@ -976,13 +976,15 @@ if (want('mem_meta'))
 	my $bytes = $q->("SELECT sum(bytes) FROM bitbm25.test_manifest('mw1_idx'::regclass)");
 	my ($kb, $est) = budget_kb('mw1', "$ids[0],$ids[1]", 2 << 20);
 	my ($s) = warm_session('mw1', $kb);
+	# the slot tables' growth the attempt admits beside the headers (A3, Codex I2)
+	my $growth = $s->query_safe("SELECT bitbm25.test_slot_growth('mw1_idx'::regclass)");
 	my $l = attempt($s, 'mw1');
 	is($l->{outcome}, 'merged', "mem_meta: the cold attempt merges the two wide segments ($bytes bytes in, $l->{output_bytes} out)");
 	cmp_ok($l->{output_bytes}, '<=', 256 << 20, 'mem_meta: the output is under the insert cap (256 MiB)');
 	my $sum = $headers[0] + $headers[1];
 	my $max = $headers[0] > $headers[1] ? $headers[0] : $headers[1];
 	my $h = check_sites('mem_meta', $s, { A3 => $max });
-	is($h->{A3}{charge}, $sum, 'mem_meta: A3\'s charge is the inputs\' summed metadata');
+	is($h->{A3}{charge}, $sum + $growth, "mem_meta: A3's charge is the inputs' summed metadata and the slot tables' growth ($growth bytes)");
 	cmp_ok($h->{A3}{peak}, '<', $sum, "mem_meta: and its peak ($h->{A3}{peak}) is under their sum: the openings are sequential, not at once (finding 7)");
 	within_estimate('mem_meta', $l);
 	$s->quit;

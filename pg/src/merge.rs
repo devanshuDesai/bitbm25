@@ -408,7 +408,7 @@ pub(crate) fn admits(estimate: u64, budget: u64) -> bool {
 }
 
 /// R14's AM classes A1–A6 for a run: its inputs' metadata (A3), the attempt's other new mappings
-/// (A3), and the manifest terms at `manifest_bytes` encoded (A1, A2, A4, A6), with A5's claim
+/// and the slot tables' growth to hold them (A3, Codex I2), and the manifest terms at `manifest_bytes` encoded (A1, A2, A4, A6), with A5's claim
 /// runs and output page list at the cap; None on overflow. A run's estimate is
 /// `PreparedMerge::estimate()` + this.
 pub(crate) fn am_bytes(inputs_metadata: u64, new_mappings: u64, manifest_bytes: u64, cap: u64) -> Option<u64> {
@@ -416,7 +416,8 @@ pub(crate) fn am_bytes(inputs_metadata: u64, new_mappings: u64, manifest_bytes: 
 }
 
 /// `am_bytes` by class, A1 to A6 (the `terms=` line, and the charge each class's site is held to):
-/// A1 `K_READ` × E, A2 `K_PLAN` × E, A3 the metadata of the mappings, A4 `K_CLAIM` × E, A5 12 B
+/// A1 `K_READ` × E, A2 `K_PLAN` × E, A3 the metadata of the mappings and the growth of their slot
+/// tables, A4 `K_CLAIM` × E, A5 12 B
 /// per page of the output's cap, A6 `K_SWAP` × E and 12 B per page of the manifest.
 pub(crate) fn am_terms(inputs_metadata: u64, new_mappings: u64, manifest_bytes: u64, cap: u64) -> Option<[(&'static str, u64); 6]> {
     let e = manifest_bytes;
@@ -444,6 +445,9 @@ pub(crate) enum PlanningRefused {
     /// (`Segment::metadata_bytes`, read from its bytes before anything is built), with
     /// FIXED_BYTES, over the budget.
     Header { chain_id: u64, need: Option<u64>, budget: u64 },
+    /// A3: planning's cost and the slot tables' growth to take every slot the attempt may put
+    /// (`view::Room`, Codex I2), with FIXED_BYTES, over the budget: refused before they grow.
+    Slots { need: Option<u64>, budget: u64 },
     /// The cache's STAMP isn't this cluster's (`cache::stamp_matches`): the probe never builds and
     /// never wipes, so nothing is probed (RC-I3).
     Stamp,
@@ -488,7 +492,7 @@ pub(crate) struct Admission {
 
 impl Admission {
     /// `new_mappings`: the metadata of the attempt's other new mappings (not the run's inputs,
-    /// which `inputs_metadata` counts whoever opened them).
+    /// which `inputs_metadata` counts whoever opened them), and the slot tables' growth.
     pub(crate) fn new(budget: u64, cap: u64, estimate: u64, inputs_metadata: u64, new_mappings: u64, inputs: Vec<MergeInput>) -> Admission {
         Admission { budget, cap, estimate, bound: 0, inputs_metadata, new_mappings, inputs }
     }
@@ -790,7 +794,8 @@ struct Examiner<'a> {
     cap: u64,
     stop: fn() -> bool,
     stats: &'a mut PlanStats,
-    /// The metadata of the mappings this attempt opened and holds (A3).
+    /// The metadata of the mappings this attempt opened and holds, from the growth of the slot
+    /// tables that hold them (A3).
     held_new: u64,
     /// Each entry's verified mapping once examined, a slot an entry (A2: reserved exactly).
     seen: Vec<Option<Held>>,
@@ -801,8 +806,8 @@ struct Examiner<'a> {
 
 impl<'a> Examiner<'a> {
     #[allow(clippy::too_many_arguments)]
-    fn new(index: &'a PgRelation, incarnation: u64, budget: u64, planning: u64, cap: u64, stop: fn() -> bool, entries: usize, stats: &'a mut PlanStats) -> Examiner<'a> {
-        Examiner { index, incarnation, budget, planning, cap, stop, stats, held_new: 0, seen: (0..entries).map(|_| None).collect(), polls: 0 }
+    fn new(index: &'a PgRelation, incarnation: u64, budget: u64, planning: u64, slots: u64, cap: u64, stop: fn() -> bool, entries: usize, stats: &'a mut PlanStats) -> Examiner<'a> {
+        Examiner { index, incarnation, budget, planning, cap, stop, stats, held_new: slots, seen: (0..entries).map(|_| None).collect(), polls: 0 }
     }
 
     /// A unit of planning's work polled: true once the stop, asked every 64th, says stop.
@@ -816,8 +821,9 @@ impl<'a> Examiner<'a> {
     }
 
     /// A3's other mappings for a run of `members`: the metadata of the mappings this attempt
-    /// opened that aren't the run's own (its inputs' count in its own term, whoever opened them).
-    /// One count for a remembered refusal and a fresh decision alike (G3).
+    /// opened that aren't the run's own (its inputs' count in its own term, whoever opened them),
+    /// and the slot tables' growth. One count for a remembered refusal and a fresh decision alike
+    /// (G3).
     fn others(&self, members: &[usize]) -> u64 {
         let own = members.iter().filter_map(|&i| self.seen[i].as_ref()).filter(|h| h.new).map(|h| h.metadata).fold(0u64, u64::saturating_add);
         self.held_new.saturating_sub(own)
@@ -1163,8 +1169,20 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
     if prune.stopped || stop() {
         return (Planned::Interrupted, None);
     }
+    // A3: the slot tables made to take every slot the attempt may put, admitted before they grow,
+    // so no put of the attempt replaces a table (Codex I2)
+    let room = crate::view::Room::of(oid, INSERT_MAP_LIMIT);
+    let slots = room.bytes();
+    let floor = (K_READ + K_PLAN).checked_mul(manifest_bytes).and_then(|p| p.checked_add(slots));
+    if !floor.is_some_and(|f| admits(f, budget)) {
+        return (Planned::Deferred(PlanningRefused::Slots { need: floor.and_then(|f| f.checked_add(FIXED_BYTES)), budget }), None);
+    }
+    {
+        let _site = am_site!(A3);
+        room.make(oid);
+    }
     let collections = am_site!(A2);
-    let mut ex = Examiner::new(index, incarnation, budget, (K_READ + K_PLAN).saturating_mul(manifest_bytes), cap, stop, entries.len(), stats);
+    let mut ex = Examiner::new(index, incarnation, budget, (K_READ + K_PLAN).saturating_mul(manifest_bytes), slots, cap, stop, entries.len(), stats);
     let (groups, mut limit) = match ex.groups(entries, desc, oid) {
         Ok(g) => g,
         Err(Halt::Deferred(r)) => return (Planned::Deferred(r), None),
@@ -1437,7 +1455,7 @@ fn held_members(ex: &mut Examiner, entries: &[SegmentEntry], members: &[usize], 
 #[cfg(any(test, feature = "pg_test", feature = "injection_points", feature = "measure"))]
 fn prepare_members(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::page::meta::Meta, entries: &[SegmentEntry], members: &[usize], cap: u64) -> (Prepared, u64, u64) {
     let mut stats = PlanStats::default();
-    let mut ex = Examiner::new(index, meta.incarnation, u64::MAX, 0, u64::MAX / 4, crate::diag::engine_interrupt, entries.len(), &mut stats);
+    let mut ex = Examiner::new(index, meta.incarnation, u64::MAX, 0, 0, u64::MAX / 4, crate::diag::engine_interrupt, entries.len(), &mut stats);
     let held = held_members(&mut ex, entries, members, "test_prepare_run").unwrap_or_else(|_| unreachable!("no header refused under an unbounded budget"));
     let metadata = held.iter().map(|h| h.metadata).sum::<u64>();
     let parts: Vec<bitbm25::Part> = held.iter().map(|h| bitbm25::Part::new(h.seg.clone(), None)).collect();
@@ -1473,7 +1491,7 @@ pub(crate) fn bound_of(index: &PgRelation, chain_ids: &[u64]) -> (u64, u64) {
     let desc = crate::descriptor::read_descriptor(index, &meta);
     let entries = crate::page::manifest::read_manifest(index, &meta).segments;
     let mut stats = PlanStats::default();
-    let mut ex = Examiner::new(index, meta.incarnation, u64::MAX, 0, u64::MAX / 4, crate::diag::engine_interrupt, entries.len(), &mut stats);
+    let mut ex = Examiner::new(index, meta.incarnation, u64::MAX, 0, 0, u64::MAX / 4, crate::diag::engine_interrupt, entries.len(), &mut stats);
     let members = positions_of(&entries, chain_ids);
     let held = held_members(&mut ex, &entries, &members, "bound_of").unwrap_or_else(|_| unreachable!("no header refused under an unbounded budget"));
     let metadata = members.iter().map(|&i| bitbm25::Segment::metadata_bytes(&std::fs::read(crate::cache::segment_path(index, meta.incarnation, &entries[i])).expect("the cache file reads")).expect("a header")).sum::<u64>();
@@ -1510,7 +1528,7 @@ pub(crate) fn run_inputs(index: &PgRelation, chain_ids: &[u64], stale_exclusions
         }
     }
     let mut stats = PlanStats::default();
-    let mut ex = Examiner::new(index, meta.incarnation, budget, (K_READ + K_PLAN).saturating_mul(e), u64::MAX / 4, crate::diag::engine_interrupt, entries.len(), &mut stats);
+    let mut ex = Examiner::new(index, meta.incarnation, budget, (K_READ + K_PLAN).saturating_mul(e), 0, u64::MAX / 4, crate::diag::engine_interrupt, entries.len(), &mut stats);
     let held = match held_members(&mut ex, &entries, &members, "test_merge_run") {
         Ok(h) => h,
         Err(need) => return refused(need),
