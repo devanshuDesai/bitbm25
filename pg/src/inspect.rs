@@ -280,9 +280,19 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
         "segments": {"count": m.segments.len(), "rows": rows, "excluded": excluded, "bytes": bytes, "first": first},
         "pending": {"rows": meta.pending.rows, "bytes": meta.pending.bytes, "max_mutable_segment_size": o.max_mutable_segment_size},
         "merge_debt": {"excluded_fraction": if rows == 0 { 0.0 } else { excluded as f64 / rows as f64 }, "dead_percent_threshold": o.dead_percent_threshold},
-        "metapage": {"claims": meta.in_flight.len(), "bytes": crate::page::meta::encoded_len(&meta), "capacity": crate::page::CAPACITY, "blocks": meta.blocks, "free_runs": m.free.runs().len()},
+        "metapage": {"claims": meta.in_flight.len(), "bytes": crate::page::meta::encoded_len(&meta), "capacity": crate::page::CAPACITY, "blocks": meta.blocks, "free_runs": m.free.runs().len(), "claims_by_owner": claims_by_owner(&meta.in_flight)},
         "cache": {"files": files.len(), "bytes": files.iter().sum::<u64>()},
     }))
+}
+
+/// `index_info`'s count of the metapage's claims by owner kind (`alloc::owner_kind`, which
+/// `Delta::ReclaimInFlight` frees the ended ones by), asked by this transaction.
+fn claims_by_owner(in_flight: &[crate::page::alloc::Claim]) -> Value {
+    use crate::page::alloc::{owner_kind, OwnerKind};
+    // SAFETY: a plain read of this backend's transaction state.
+    let me = unsafe { pg_sys::GetTopTransactionIdIfAny() };
+    let n = |k: OwnerKind| in_flight.iter().filter(|c| owner_kind(c.owner, me) == k).count();
+    json!({"pending": n(OwnerKind::Pending), "released": n(OwnerKind::Released), "live": n(OwnerKind::Live), "ended": n(OwnerKind::Ended)})
 }
 
 /// `index_info`'s `partition_by` (spec §5): its columns, then each key range's bounds (key

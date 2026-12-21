@@ -169,6 +169,33 @@ pub(crate) fn owner() -> pg_sys::TransactionId {
 /// next swap that publishes frees them. Never a running transaction's id (1 is the bootstrap's).
 pub(crate) const RELEASED_OWNER: pg_sys::TransactionId = pg_sys::BootstrapTransactionId;
 
+/// Whose a claim in flight is, as `Delta::ReclaimInFlight` tells owners apart: the pending
+/// list's, given back by a cancelled writer, a writer still running (`me` too), or one that ended
+/// without publishing, whose claim the reclaim frees (a dead VACUUM's under `VACUUM_OWNER`
+/// included). `index_info` counts the metapage's claims by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerKind {
+    Pending,
+    Released,
+    Live,
+    Ended,
+}
+
+/// `owner`'s kind, asked by the transaction `me` (its top-level id, or none).
+pub(crate) fn owner_kind(owner: pg_sys::TransactionId, me: pg_sys::TransactionId) -> OwnerKind {
+    // SAFETY: a plain read of transaction state.
+    let running = || unsafe { pg_sys::TransactionIdIsInProgress(owner) };
+    if owner == PENDING_OWNER {
+        OwnerKind::Pending
+    } else if owner == RELEASED_OWNER {
+        OwnerKind::Released
+    } else if owner == me || running() {
+        OwnerKind::Live
+    } else {
+        OwnerKind::Ended
+    }
+}
+
 /// The most blocks one extension call adds: Postgres's own bound for `ExtendBufferedRelBy`
 /// (bufmgr.c's MAX_BUFFERS_TO_EXTEND_BY), and the most a claim extends while it holds the
 /// metapage, so no hold waits on more than one call's worth of I/O.

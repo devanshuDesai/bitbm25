@@ -11,7 +11,7 @@ use std::io::Write;
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use super::alloc::{claim_for_swap, Claim, Runs, PENDING_OWNER, RELEASED_OWNER};
+use super::alloc::{claim_for_swap, owner_kind, Claim, OwnerKind, Runs, PENDING_OWNER, RELEASED_OWNER};
 use super::blocks::check_runs;
 use super::chain::{read_chain_pages, read_chain_pages_until, stamp_mismatch_error, walk, ChainRef, ChainWriter};
 use super::meta::{new_chain_id, read_meta, update_meta_lsn, Meta, PendingPos};
@@ -544,7 +544,7 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
             // SAFETY: plain reads of transaction state.
             let me = unsafe { pg_sys::GetTopTransactionIdIfAny() };
             for c in &meta.in_flight {
-                if c.owner != me && c.owner != PENDING_OWNER && c.owner != RELEASED_OWNER && !unsafe { pg_sys::TransactionIdIsInProgress(c.owner) } {
+                if owner_kind(c.owner, me) == OwnerKind::Ended {
                     m.free = m.free.union(&c.pages);
                     published.push(Claim { unused: c.pages.clone(), ..c.clone() });
                 }
