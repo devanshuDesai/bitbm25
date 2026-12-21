@@ -313,9 +313,11 @@ impl FieldHighlighter {
         self.hl.within(&self.analyzer, self.gaps, value, with_tokens, budget, bound, size)
     }
 
-    /// `Highlighter::bound` with this field's analyzer.
+    /// `Highlighter::bound` with this field's analyzer, not remembered: a refusal's DETAIL asks
+    /// for it with no budget, under which a short value displacing its own budgeted bound would
+    /// build the short slots past the limit it was refused at (fixes-fr6 phase 2).
     pub fn bound(&self, value: &TextValue, with_tokens: bool, then: &Downstream) -> u64 {
-        self.bound_of(read_size(&self.analyzer, value), with_tokens, then, u64::MAX).0
+        self.hl.bound(&self.analyzer, value, with_tokens, then)
     }
 
     /// `Highlighter::parts_size`.

@@ -405,6 +405,30 @@ fn field_highlighter_slots_within_budget() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// fixes-fr6 phase 2 (the slot table, found by pg's `array_preparation_within_its_limit`): a
+/// refusal's DETAIL asks the field highlighter for the value's bound with no budget, and that
+/// went through the remembered bounds: a short value displacing its own budgeted entry built the
+/// 1,024 short slots (112 KiB), the budget it checks them against being none. A short value
+/// refused within 64 KiB, then its bound for the DETAIL: together they peak within the 64 KiB.
+#[test]
+fn field_highlighter_refusal_bound_within_budget() {
+    use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let a = Analyzer::whitespace();
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "a", &Default::default()).unwrap().0;
+    let fh = FieldHighlighter::new(Highlighter::new(&[q]).unwrap(), a, PositionGaps::Collapse);
+    // what the caller builds passes the budget by itself: refused before the value is read
+    let then = Downstream { fixed: 1 << 20, ..Downstream::default() };
+    let budget = Budget { bytes: 64 << 10, then };
+    let value = TextValue::One("a b");
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let refused = fh.highlights_within(value, false, &budget).map(|_| ()).map_err(|e| e.kind());
+    let bound = fh.bound(&value, false, &then);
+    let peak = (PEAK.load(Relaxed) - before) as u64;
+    assert!(refused == Err(std::io::ErrorKind::QuotaExceeded) && bound > budget.bytes && peak <= budget.bytes, "{refused:?}, bound {bound}, peak {peak} of {}", budget.bytes);
+}
+
 /// fixes-fr4 (the round 3 review's Minor 3): a value held to its budget is refused at the token
 /// past its most within the budget, a new term as well as a repeated one. 7,168 distinct terms
 /// fill a term table of 8,192 slots (7/8 of them), held to exactly their count by the least budget
