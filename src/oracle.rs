@@ -20,6 +20,8 @@ thread_local! {
     static FIELDS_TOKENIZED: Cell<u64> = const { Cell::new(0) };
     /// This thread's lowered limit on a segment's distinct terms; `None`: the default.
     static DISTINCT_TERMS: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The values this thread ran OpenCC's conversion over (`convert=`), each a whole pass.
+    static CONVERSIONS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The heap the bound charges `a`'s tokenizer alone for `text` (`heap_bound`'s
@@ -43,6 +45,17 @@ pub fn set_distinct_term_limit(n: u64) {
 /// Counts a field value tokenized by `try_field_tokens` on this thread.
 pub(crate) fn count_field_tokenized() {
     FIELDS_TOKENIZED.with(|n| n.set(n.get() + 1));
+}
+
+/// Counts one conversion of a value by OpenCC (`analysis::cjk`).
+#[cfg_attr(not(feature = "chinese-convert"), allow(dead_code))]
+pub(crate) fn count_conversion() {
+    CONVERSIONS.with(|n| n.set(n.get() + 1));
+}
+
+/// The values this thread converted under `convert=` since the last call, which resets it.
+pub fn take_conversions() -> u64 {
+    CONVERSIONS.with(|n| n.replace(0))
 }
 
 /// The field values this thread tokenized for their positions (`try_field_tokens`: the row

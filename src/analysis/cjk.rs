@@ -108,6 +108,8 @@ pub(crate) fn converted_len(text: &str, mode: Convert) -> u64 {
 #[cfg(feature = "chinese-convert")]
 fn convert_pieces(text: &str, mode: Convert, mut each: impl FnMut(&str, std::ops::Range<usize>)) {
     use std::sync::{Mutex, OnceLock};
+    #[cfg(any(test, feature = "oracle"))]
+    crate::oracle::count_conversion();
     static OPENCC: OnceLock<Mutex<opencc_jieba_rs::OpenCC>> = OnceLock::new();
     let cc = OPENCC.get_or_init(|| Mutex::new(opencc_jieba_rs::OpenCC::new())).lock().unwrap_or_else(|e| e.into_inner());
     let mut at = 0;
