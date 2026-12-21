@@ -422,6 +422,22 @@ mod tests {
         assert!(wrong.is_empty(), "{}\nevery call: {}", wrong.join("\n"), seen.join("\n"));
     }
 
+    /// fixes-fr6 M1: a closing tag's placeholders were charged as if filled, but only the opening
+    /// tag is filled (`render_tags`): at 64kB, twelve marks with a closing tag of 100 literal
+    /// `$QUERY_PART`s were refused. Served now, the closing tag as written; an opening tag's
+    /// placeholders are still filled.
+    #[pg_test]
+    fn literal_closing_tag_charged_as_written() {
+        let end = "$QUERY_PART".repeat(100);
+        Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
+        let closing = outcome("SELECT bitbm25.highlight(repeat('a ', 12), '<b>', repeat('$QUERY_PART', 100), query => 'a')");
+        let opening = outcome("SELECT bitbm25.highlight('a b', repeat('$QUERY_PART', 2), '</b>', query => 'a')");
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        let want = format!("<b>a{end} ").repeat(12);
+        assert_eq!(closing, want, "a literal closing tag under 64kB");
+        assert!(!opening.starts_with("ERROR") && !opening.contains("$QUERY_PART"), "an opening tag's placeholders filled: {opening}");
+    }
+
     /// Finding 4 (fixes-fr2): the engine's merge of touching marks, behind highlight with tags
     /// and highlight_info, polled no interrupt, so a cancel waited for the whole merge. It polls
     /// every 4,096 marks: a cancel at its second poll (`bitbm25.test_cancel_in_expansion`, the
