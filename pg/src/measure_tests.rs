@@ -429,4 +429,50 @@ pub(crate) mod tests {
         let estimate = r.estimate.expect("an estimate") as u64;
         assert!(r.heap_peak as u64 <= estimate + FIXED_BYTES, "the attempt's peak {} within its estimate {estimate} + FIXED_BYTES", r.heap_peak);
     }
+
+    /// Task 10 fix 4 (C): admission counts the continuation's growth. An index of two fresh
+    /// segments whose cache files are gone, so its attempt remembers a miss; REJECTIONS' misses
+    /// filled with keys of no index until full, so remembering it grows the table, a replacement
+    /// of about 4 MiB. At planning's floor (its manifest and the slot tables' growth) plus 1 MiB the
+    /// attempt defers, refusal 'rejection-growth', with nothing probed past the miss and the table
+    /// as it was. With 16 MiB more it remembers the miss: the run left not cached, the growth
+    /// measured in A3's site and within the growth the refusal charged, the attempt's peak within
+    /// all it charged (RED: the run left not cached at the first budget, the growth uncharged).
+    #[pg_test]
+    fn rejection_growth_admitted() {
+        use crate::insert_merge_tests::tests::set_budget;
+        use crate::merge::{FIXED_BYTES, K_PLAN, K_READ, REJECTIONS};
+        table("rg", "max_mutable_segment_size = 67108864");
+        for s in 0..2 {
+            insert("rg", s * 50, 50, 256);
+            crate::test_helpers::flush_all("rg_idx");
+        }
+        let rel = open_named("rg_idx");
+        let ids: Vec<u64> = manifest_of("rg_idx").segments.iter().map(|e| e.chain.chain_id).collect();
+        for id in &ids {
+            Spi::run(&format!("SELECT bitbm25.test_remove_cache_file('rg_idx'::regclass, {id})")).unwrap();
+        }
+        crate::view::forget(&rel);
+        let (len, cap) = REJECTIONS.with(|r| r.borrow_mut().fill_misses(28_672));
+        assert!(cap >= 28_672 && len == cap, "{len} misses in a table of {cap}");
+        let floor = || (K_READ + K_PLAN) * meta_of("rg_idx").manifest.bytes + crate::view::Room::of(rel.oid(), crate::merge::INSERT_MAP_LIMIT).bytes() + FIXED_BYTES;
+        let floor0 = floor();
+        set_budget(floor0 + (1 << 20));
+        crate::insert_merge::attempt(&rel);
+        let r = crate::insert_merge::last();
+        assert_eq!((r.outcome, r.refusal, r.probes, r.chain_ids_taken), ("deferred_planning", "rejection-growth", 1, 0), "{r:?}");
+        assert_eq!(REJECTIONS.with(|r| r.borrow().misses_table()), (len, cap), "the table neither grown nor rebuilt");
+        let charged = r.need.expect("the refusal's need") as u64 - floor0;
+        assert!(charged >= 4 << 20, "the growth charged: {charged}");
+        let floor1 = floor();
+        set_budget(floor1 + (16 << 20));
+        crate::insert_merge::attempt(&rel);
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        let r = crate::insert_merge::last();
+        assert_eq!((r.outcome, r.chain_ids_taken), ("no_run", 0), "{r:?}");
+        assert!(REJECTIONS.with(|r| r.borrow().misses_table()).1 > cap, "the table grew in the attempt");
+        let peak = r.site_peaks[2] as u64;
+        assert!(peak >= 4 << 20 && peak <= charged, "A3: the growth measured ({peak} bytes) and within its charge ({charged}): {r:?}");
+        assert!(r.heap_peak as u64 <= floor1 + charged, "the attempt's peak {} within all it charged {}", r.heap_peak, floor1 + charged);
+    }
 }

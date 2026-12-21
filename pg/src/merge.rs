@@ -658,6 +658,24 @@ impl Rejections {
     pub(crate) fn over_count(&self, index: pg_sys::Oid) -> usize {
         self.over.keys().filter(|k| k.index == index).count()
     }
+
+    /// Test builds: `misses` filled with keys of no index (each an empty set) until it holds at
+    /// least `n` and has no room left; its length and capacity.
+    #[cfg(any(test, feature = "pg_test"))]
+    pub(crate) fn fill_misses(&mut self, n: usize) -> (usize, usize) {
+        let mut k = 0u32;
+        while self.misses.len() < n || self.misses.len() < self.misses.capacity() {
+            self.misses.insert((pg_sys::Oid::from(u32::MAX - k), 0), HashSet::new());
+            k += 1;
+        }
+        self.misses_table()
+    }
+
+    /// Test builds: `misses`' length and capacity.
+    #[cfg(any(test, feature = "pg_test"))]
+    pub(crate) fn misses_table(&self) -> (usize, usize) {
+        (self.misses.len(), self.misses.capacity())
+    }
 }
 
 thread_local! {

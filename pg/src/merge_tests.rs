@@ -342,6 +342,47 @@ pub(crate) mod tests {
         assert!(peak <= K_PLAN * e, "planning peaked at {peak}, charged {} ({} entries)", K_PLAN * e, entries.len());
     }
 
+    /// Task 10 fix 4 (C): pruning's sets are made at their entries' count, so each allocates what
+    /// `view::table_bytes` says: 20,000 entries, every other one with an exclusion (30,000 live
+    /// chain ids), pruned with a miss for the continuation's pass to keep, peak within the live
+    /// set's table and a pruning batch (RED: the set grew by doubling, its old table and its new
+    /// one held at once).
+    #[pg_test]
+    fn pruning_sets_reserved() {
+        struct Never;
+        impl crate::view::Halt for Never {
+            fn halted(&mut self) -> bool {
+                false
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+        }
+        segments_in("ps", 2, 20);
+        let rel = open_named("ps_idx");
+        let meta = meta_of("ps_idx");
+        let real = manifest_of("ps_idx").segments;
+        let entries: Vec<SegmentEntry> = (0..20_000u64)
+            .map(|k| {
+                let mut e = real[0].clone();
+                e.chain.chain_id = (1 << 42) + k;
+                e.exclusion = (k % 2 == 0).then(|| {
+                    let mut x = e.chain.clone();
+                    x.chain_id = (1 << 43) + k;
+                    x
+                });
+                e
+            })
+            .collect();
+        REJECTIONS.with(|r| r.borrow_mut().miss(rel.oid(), meta.incarnation, 1));
+        let scope = crate::measure::AttemptScope::open();
+        crate::cache::prune_slots(&rel, &entries, &mut Never);
+        let peak = scope.peak() as u64;
+        let bound = crate::view::table_bytes(30_000, std::mem::size_of::<u64>()) + crate::view::PRUNE_BATCH_BYTES;
+        assert!(peak <= bound, "pruning peaked at {peak}: the live set's table and a batch are {bound}");
+        assert!(!REJECTIONS.with(|r| r.borrow().missed(rel.oid(), meta.incarnation, 1)), "the miss no entry holds is gone");
+    }
+
     /// G2 (Codex N2), RC-I4: under partition_by, an entry past the cap (9 MiB at a 4 MiB cap) is a
     /// barrier decided before any probe: never mapped, never checksummed and never remembered as a
     /// miss; the affordable pair in front of it in the same range is selected.
