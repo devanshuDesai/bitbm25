@@ -21,11 +21,17 @@
       here changes them. No measurement is left out unless --exclude names its row (the order of the
       log's `m` lines, from 1) with a cause; the decision line always uses every measurement, and an
       exclusion-adjusted result is printed beneath it, labelled, for the owner to weigh.
+      The `# build` lines give each build's directory: each pair's two builds must share one, and no
+      two pairs may (m5-paired.sh makes a fresh path for each pair, so a path's effect on the layout
+      varies across pairs and is inside the interval); a log without directories (m5-paired.sh before
+      per-pair paths, every build at one path) is analyzed with that noted.
       Exit 0: every deciding cell passes and the data are valid; 1: not cleared; 2: invalid data
-      (a refusal in the log, results that differ in a deciding cell, a missing measurement, K < 2).
+      (a refusal in the log, results that differ in a deciding cell, a missing measurement, K < 2,
+      a pair built at two paths or a path shared by two pairs).
 
-  m5-ci.py selftest      the t quantiles against known values, the plan's reproducibility, and the
-                         analysis on a synthetic log
+  m5-ci.py selftest      the t quantiles against known values, the plan's reproducibility, the
+                         analysis on a synthetic log, the build-path check, and the interval's
+                         coverage when a path effect is drawn once a run against once a pair
 """
 import argparse
 import math
@@ -212,9 +218,13 @@ def cmd_plan(a):
 def parse_lines(lines):
     header = {"limit": None, "conf": None}
     cells = {}
-    rows, notes, refused = [], [], []
+    rows, notes, refused, builds = [], [], [], []
     for line in lines:
         line = line.rstrip("\n")
+        if line.startswith("# build side="):
+            kv = dict(x.split("=", 1) for x in line[len("# build "):].split() if "=" in x)
+            builds.append({"side": kv["side"], "k": int(kv["k"]), "dir": kv.get("dir"), "text": kv.get("text_sha256")})
+            continue
         m = re.match(r"# decision limit_pct=(\S+) conf=(\S+)", line)
         if m:
             header["limit"], header["conf"] = float(m.group(1)), float(m.group(2))
@@ -235,7 +245,7 @@ def parse_lines(lines):
             kv = dict(x.split("=", 1) for x in head.split())
             kv["stages"] = stages
             notes.append(kv)
-    return header, cells, rows, notes, refused
+    return header, cells, rows, notes, refused, builds
 
 
 def read_exclusions(path, nrows):
@@ -370,6 +380,32 @@ def cell_section(rows, w, cell, flags, drop, limit, conf, out, full):
     return True, verdict
 
 
+def path_check(builds):
+    """The build directories: (lines, problem or None). Each pair's two builds share one directory and
+    no two pairs share one, so a path's effect varies across pairs, inside the interval."""
+    if not builds:
+        return ["build paths: the log has no `# build` lines"], None
+    texts = {s: [b["text"] for b in builds if b["side"] == s] for s in SIDES}
+    distinct = ", ".join(f"{s} {len(set(texts[s]))} of {len(texts[s])}" for s in SIDES)
+    if any(b["dir"] is None for b in builds):
+        return [f"build paths: not recorded (m5-paired.sh before per-pair paths built every pair at one path, so a path's "
+                f"effect on the difference is common to every pair and outside the interval); distinct __text hashes: {distinct}"], None
+    dirs, owners = {}, {}
+    for b in builds:
+        dirs.setdefault(b["k"], set()).add(b["dir"])
+        owners.setdefault(b["dir"], set()).add(b["k"])
+    split = sorted(k for k, d in dirs.items() if len(d) > 1)
+    shared = sorted(d for d, ks in owners.items() if len(ks) > 1)
+    lines = [f"build paths: {len(dirs)} pairs in {len(owners)} directories, one a pair; distinct __text hashes: {distinct}"]
+    problem = None
+    if split or shared:
+        problem = ("pairs built at more than one path: " + ", ".join(map(str, split)) if split else "") + \
+                  ("; " if split and shared else "") + \
+                  ("a path shared by pairs " + "; ".join(f"{d}: {sorted(owners[d])}" for d in shared) if shared else "")
+        lines = [f"build paths: INVALID, {problem} (a path's effect would not vary across pairs as the interval assumes)"]
+    return lines, problem
+
+
 def results_check(rows, cells, drop):
     """Per cell: the set of result digests over both sides. Returns (lines, deciding_cell_differs)."""
     lines, bad = [], False
@@ -430,7 +466,7 @@ def stage_section(notes, rows, conf, out):
 
 
 def analyze_lines(lines, exclude_path=None):
-    header, cells, rows, notes, refused = parse_lines(lines)
+    header, cells, rows, notes, refused, builds = parse_lines(lines)
     out = []
     problems = []
     if header["limit"] is None:
@@ -445,7 +481,11 @@ def analyze_lines(lines, exclude_path=None):
     drop = read_exclusions(exclude_path, len(rows))
     res_lines, res_bad = results_check(rows, cells, drop)
     out.extend(res_lines)
+    path_lines, path_problem = path_check(builds)
+    out.extend(path_lines)
     out.append("")
+    if path_problem:
+        problems.append("build paths: " + path_problem)
     if res_bad:
         problems.append("results differ in a deciding cell")
     verdicts = {}
@@ -512,9 +552,60 @@ def cmd_selftest(a):
     out, rc = analyze_lines(lines)
     text = "\n".join(out)
     assert "M5 VERDICT" in text, text
+    assert "build paths: the log has no `# build` lines" in text, text
     print(text)
+    selftest_paths()
     print("selftest ok")
     return 0
+
+
+def synthetic_run(rng, k_builds, per_pair, path_sd, delta, noise=0.0002, n=4):
+    """A synthetic log of one run, K pairs: each build's directory (one for the whole run, or one a pair),
+    and n measurements a build of a deciding cell. A build path moves the head's count against the
+    base's by a draw from N(0, path_sd%) (the layout a path gives: symbol hashes, code placement),
+    drawn once for the run or once a pair as the directories say; the true head effect is delta%."""
+    lines = ["# decision limit_pct=0.10 conf=0.95", "# cell mixed2 full timed,decide"]
+    run_path = rng.gauss(0, path_sd)
+    for k in range(1, k_builds + 1):
+        path = rng.gauss(0, path_sd) if per_pair else run_path
+        d = f"path-{k:06d}" if per_pair else "path-000000"
+        for side in SIDES:
+            lines.append(f"# build side={side} k={k} commit=c dir={d} seconds=1 library_sha256=x text_sha256={d}{side} text_bytes=1")
+            for e in range(1, n + 1):
+                shift = (delta + path) / 100 if side == "head" else 0.0
+                v = 2.85e8 * (1 + shift + rng.gauss(0, noise))
+                lines.append(f"m w=mixed2 cell=full k={k} epoch={e} block=1 side={side} order=1 instructions={v:.0f} result=b2:x:1")
+    return lines
+
+
+def selftest_paths():
+    """Per-pair paths: the build-path check, and the interval's coverage of the true effect when a
+    path effect is drawn once a pair (inside the interval) against once a run (outside it)."""
+    rng = random.Random(60612)
+    shared = analyze_lines(synthetic_run(rng, 4, False, 0.2, 0.0))
+    assert shared[1] == 2 and "a path shared by pairs path-000000: [1, 2, 3, 4]" in "\n".join(shared[0]), "\n".join(shared[0])
+    split = synthetic_run(rng, 3, True, 0.2, 0.0)
+    split = [l.replace("k=2 commit=c dir=path-000002", "k=2 commit=c dir=path-000009") if "side=head k=2" in l else l for l in split]
+    out = analyze_lines(split)
+    assert out[1] == 2 and "pairs built at more than one path: 2" in "\n".join(out[0]), "\n".join(out[0])
+    old = [l.replace(" dir=path-000001", "") if l.startswith("# build") else l for l in synthetic_run(rng, 3, True, 0.0, 0.0)]
+    old = [l for l in old if not l.startswith("# build") or "k=1" in l]
+    assert "build paths: not recorded" in "\n".join(analyze_lines(old)[0])
+    ok = analyze_lines(synthetic_run(rng, 4, True, 0.2, 0.0))
+    assert "build paths: 4 pairs in 4 directories, one a pair; distinct __text hashes: base 4 of 4, head 4 of 4" in "\n".join(ok[0]), "\n".join(ok[0])
+    # coverage of the true effect (0) by the 95% interval, K = 6, path sd 0.2%, noise 0.02% a measurement
+    cover = {}
+    for per_pair in (True, False):
+        hit = 0
+        for _ in range(300):
+            text = "\n".join(analyze_lines(synthetic_run(rng, 6, per_pair, 0.2, 0.0))[0])
+            m = re.search(r"interval \[([-+][\d.]+)%, ([-+][\d.]+)%\]", text)
+            hit += float(m.group(1)) <= 0.0 <= float(m.group(2))
+        cover[per_pair] = hit / 300
+    print(f"selftest: coverage of the true effect by the 95% interval over 300 runs of K = 6 with a path effect of sd 0.2%: "
+          f"a path a pair {cover[True]:.3f}, one path a run {cover[False]:.3f}")
+    assert cover[True] >= 0.90, cover
+    assert cover[False] <= 0.30, cover
 
 
 def main():

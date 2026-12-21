@@ -11,15 +11,25 @@
 # hashes of this script, m5-ci.py and m5-cells.txt. m5-ci.py reads LIMIT and CONF back from that line.
 #
 # Protocol
-#  * Fixed build path. Every build, of either side, in any pair, is extracted to the same directory
-#    ($RUN/build) and built with the same command, with the same --out-dir ($RUN/pkgout), after both
-#    are removed. So source paths, panic-location strings and symbol hashes are the same bytes in
-#    every build. The package is then moved to pkg-<side>-<k> (the side names are four letters each,
-#    as are the data directories' names, so no path differs in length between the sides). What can
-#    still differ is the library's load path (pkg-base-1 against pkg-head-1), which no code reads.
+#  * One build path a pair, a fresh one for each pair. Both builds of pair k are extracted to the
+#    same directory, $RUN/path-XXXXXX/build (mktemp(1) makes the directory for that pair alone, so
+#    every pair's path has the same length and its own random name), and built with the same
+#    command, with the same --out-dir (path-XXXXXX/pkgout), after both are removed. So within a pair
+#    the two builds' source paths, panic-location strings and symbol hashes are the same bytes and
+#    the builds differ only by their code. Across pairs the path differs, and with it the crates'
+#    symbol hashes and where the linker places the code (fixes-fr5b), which moves a backend's
+#    instructions by tenths of a percent. A path's effect on the head-against-base difference is
+#    thus drawn afresh for each pair: it varies across pairs and enters the build-pair interval.
+#    (Before, every build of a run shared one path, so the whole run measured at one draw of that
+#    effect, outside the interval: phase 2f's three runs of one contrast for mixed case 2 gave D
+#    from -0.34% to +0.32%, each interval narrow.) The package is then moved to pkg-<side>-<k> (the
+#    side names are four letters each, as are the data directories' names, so no path differs in
+#    length between the sides of a pair). What can still differ within a pair is the library's load
+#    path (pkg-base-1 against pkg-head-1), which no code reads.
 #  * Independent rebuilds. Each side is built from clean K times; each build is one unit. The build
 #    order within a pair is random (seed), and all builds run before any measurement. Each build's
-#    library hash, __text hash and size are logged, so identical rebuilds show as identical.
+#    directory, library hash, __text hash and size are logged (m5-ci.py checks that each pair's two
+#    builds share a directory and that no two pairs do, and counts the distinct __text hashes a side).
 #  * Balanced server starts. For each build pair and workload, two clusters (base, head) are made
 #    once, then EPOCHS epochs run. Each epoch restarts both servers (the side restarted first
 #    alternates by epoch), runs every cell's statements once in an unmeasured backend (warm buffers
@@ -88,8 +98,10 @@ HEAD_SHA=$(git -C "$REPO" rev-parse "$HEAD_REV^{commit}")
 [ "$BASE_SHA" != "$HEAD_SHA" ] || { echo "base and head are one commit" >&2; exit 2; }
 mkdir -p "$M5_DIR" "$LOGS"
 RUN=$(mktemp -d "$M5_DIR/run-XXXXXX")
-SRC=$RUN/build
-PKGOUT=$RUN/pkgout
+# the build directory of the pair being built (new_pair), its source tree and package out-dir
+PAIR=
+SRC=
+PKGOUT=
 
 DATAS=
 CUR=
@@ -158,7 +170,13 @@ prep_cells() {
 	done 4<"$T/m5-cells.txt"
 }
 
-# ---- builds: always the same path, from clean
+# ---- builds: one path a pair, a fresh path for each pair, from clean
+new_pair() {
+	[ -z "$PAIR" ] || /bin/rm -rf "${PAIR:?}"
+	PAIR=$(mktemp -d "$RUN/path-XXXXXX")
+	SRC=$PAIR/build
+	PKGOUT=$PAIR/pkgout
+}
 build_one() { # side k
 	side=$1 k=$2
 	commit=$(commit_of "$side")
@@ -186,7 +204,7 @@ build_one() { # side k
 	whole=$(shasum -a 256 "$lib" | cut -c1-16)
 	text=$(otool -t "$lib" | tail -n +3 | shasum -a 256 | cut -c1-16)
 	size=$(size -m "$lib" | awk '/Section __text:/ { print $3; exit }')
-	echo "# build side=$side k=$k commit=$commit seconds=$secs library_sha256=$whole text_sha256=$text text_bytes=$size" >>"$OUT"
+	echo "# build side=$side k=$k commit=$commit dir=${PAIR##*/} seconds=$secs library_sha256=$whole text_sha256=$text text_bytes=$size" >>"$OUT"
 }
 
 # ---- clusters, one pair of servers (base on PORT, head on PORT + 1) for one workload and build pair
@@ -320,10 +338,13 @@ grep -E '^[ESM] ' "$RUN/sched" >"$RUN/sched-rest"
 
 # ---- every build first (the first pair's clusters are tried as soon as that pair is built)
 while read -r _ k first <&3; do
+	new_pair
 	build_one "$first" "$k"
 	build_one "$(other "$first")" "$k"
 	[ "$k" != 1 ] || preflight
 done 3<"$RUN/sched-B"
+# the last pair's build tree (each earlier one went when the next pair's path was made)
+/bin/rm -rf "${PAIR:?}"
 
 # ---- the measurements
 echo "# load at start of measuring: $(uptime)" >>"$OUT"

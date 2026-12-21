@@ -13,7 +13,21 @@ import glob, math, os, re, statistics as st, sys
 kind = sys.argv[1] if len(sys.argv) > 1 else 'floor'
 logs = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'logs')
 what = {17: 'EXPLAIN', 23: 'DDL, control', 25: 'DDL', 28: 'snippet, short titles'}
-full = [l.rstrip('\n') for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'fr3-ab-highlight-cases.txt'))]
+here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+full = [l.rstrip('\n') for l in open(os.path.join(here, 'fr3-ab-highlight-cases.txt'))]
+# a case of another workload (phase 2h: any case an A/B put over the bar) is named by its file and line
+others = [(k, [l.rstrip('\n') for l in open(os.path.join(here, f))]) for k, f in
+          (('mixed', 'fr3-ab-mixed-cases.txt'), ('i12', 'fr6-ab-i12-cases.txt'), ('cjkpg', 'fr6-ab-cjk-cases.txt'))]
+
+
+def case_name(stmt):
+    if stmt in full:
+        k = full.index(stmt) + 1
+        return f'{k} ({what.get(k, "")})'
+    for kind, lines in others:
+        if stmt in lines:
+            return f'{kind} {lines.index(stmt) + 1}'
+    return stmt[:50]
 names = {}
 med = re.compile(r'^# median case (\d+) instructions: base \S+?=\w+ (\S+)M \[[^\]]+\], head \S+?=(\w+) (\S+)M \[[^\]]+\], head vs base ([-+][\d.]+)%; results (\w+)')
 runs = {}
@@ -21,8 +35,7 @@ for f in glob.glob(os.path.join(logs, f'ab-fr6-{kind}-*-*-*.log')):
     m = re.match(rf'ab-fr6-{kind}-(aa|ab)-(\d+)-', os.path.basename(f))
     text = open(f, errors='replace').read()
     for n, stmt in re.findall(r'^# case (\d+): (.*)$', text, re.M):
-        k = full.index(stmt) + 1
-        names[n] = f'{k} ({what.get(k, "")})'
+        names[n] = case_name(stmt)
     r = {'file': os.path.basename(f), 'cases': {}, 'digests': dict(re.findall(r'^# digests (\w+): (.*?)\s*$', text, re.M)),
          'heads': dict(re.findall(r'^# (\w+)=(\w+): ', text, re.M))}
     for l in text.splitlines():

@@ -2,17 +2,20 @@
 """fr6-overlap.py RUN|FILE...: fixes-fr6 (fr5-tools/overlap.py): for each A/B log of the runs named
 (logs/ab-fr6-*-RUN-*.log), or each log named by path (an M5 log: its window starts at `# load at
 start of measuring`), its measuring window (from `# load at start` to the log's last write) and
-what else ran in it: the samples of fr6-loadlog.sh (bitbm25-fr6-bench/load.log, or its copy
-logs/fr6-load.log) with a rustc, cargo, check.sh or regress process, and the close logs of this
+what else ran in it: the samples of fr6-loadlog.sh ($FR6_D/load.log, default bitbm25-fr6-bench's,
+or FR6_LOAD, a kept copy) with a rustc, cargo, check.sh or regress process, and the close logs of this
 round and of the write-path worktree (t10-close-*) last written inside it. A window before the first sample, or with no sample inside it (the logger
 stopped), is reported as unrecorded."""
 import datetime as dt, glob, os, re, sys
 
 here = os.path.dirname(os.path.abspath(__file__))
 logs = os.path.join(here, '..', 'logs')
-load = '/Volumes/ExternalData/exp/bitbm25-fr6-bench/load.log'
+# FR6_D, the exp folder of the runs (fr6-env.sh), holds load.log; FR6_LOAD names a kept copy
+# (a torn-down folder's: logs/fr6-load.log for phase 2f, logs/fr6-p2h-load.log for phase 2h)
+load = os.environ.get('FR6_LOAD') or os.path.join(os.environ.get('FR6_D', '/Volumes/ExternalData/exp/bitbm25-fr6-bench'), 'load.log')
 if not os.path.exists(load):
     load = os.path.join(logs, 'fr6-load.log')  # its copy, kept when the bench folder was torn down
+print(f'load record: {load}')
 others = glob.glob(os.path.join(logs, 'fr6-close-*')) + \
     glob.glob('/Volumes/ExternalData/exp/bitbm25-wp/.superpowers/sdd/2026-12-14-write-path/t10-close-*')
 # a sample: (time, others' rustc, others' cargo, check.sh, regress, this round's rustc + cargo).
