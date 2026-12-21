@@ -638,7 +638,8 @@ pub(crate) trait Halt {
 /// however many entries the table holds.
 const PRUNE_BATCH: usize = 1024;
 
-/// A pruning pass's batch at its largest, of slot keys (A7).
+/// A pruning pass's batch at its largest, of slot keys (A7: `merge::fixed_items`).
+#[cfg(any(test, feature = "pg_test"))]
 pub(crate) const PRUNE_BATCH_BYTES: u64 = (PRUNE_BATCH * std::mem::size_of::<Key>()) as u64;
 
 /// One pruning pass over `map` (Codex M1): read-only scans, each ended by `halt` at the visit it
