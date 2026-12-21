@@ -41,26 +41,16 @@ pub struct Downstream {
     pub per_term_byte: u64,
 }
 
-/// A host's budget for one highlight: its bytes, what the host builds from the result, and its
-/// interrupt check.
+/// A host's budget for one highlight: its bytes, and what the host builds from the result.
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
     pub bytes: u64,
     pub then: Downstream,
-    /// Polled before each chunk of OpenCC's conversion a highlight counts to size its bound
-    /// under `convert=` (fixes-fr6 M2): true ends the highlight `Interrupted`, so a cancel waits
-    /// for one chunk.
-    pub stop: fn() -> bool,
 }
 
 impl Budget {
-    /// No limit (a caller with no budget of its own), and a stop that never says so.
-    pub const NONE: Budget = Budget { bytes: u64::MAX, then: Downstream { fixed: 0, per_token: 0, per_mark: 0, per_term: 0, per_term_byte: 0 }, stop: never };
-}
-
-/// A stop that never says so.
-fn never() -> bool {
-    false
+    /// No limit (a caller with no budget of its own).
+    pub const NONE: Budget = Budget { bytes: u64::MAX, then: Downstream { fixed: 0, per_token: 0, per_mark: 0, per_term: 0, per_term_byte: 0 } };
 }
 
 /// The most an analyzer yields for a value read: tokens, and bytes over its distinct terms. The
@@ -112,7 +102,8 @@ fn floor_div(x: S, d: u64) -> S {
 
 impl Analyzer {
     /// The most tokens and distinct-term bytes `text` bytes of tokenized text yield (the value
-    /// read, or under `convert=` its conversion: `tokenized_len`); None where that can't be shown.
+    /// read, or under `convert=` at least its conversion: `tokenized_bound`); None where that
+    /// can't be shown.
     ///
     /// Tokens: at most `tokens_per_byte` (proved there, per tokenizer and filter); and tighter,
     /// the tokenizer's own W tokens holding H bytes: one per byte holding the text (its words are
@@ -247,14 +238,7 @@ const OPENCC_CHUNK_HEAP: u64 = 2048;
 /// converted copy, reserved at `bytes` and grown past it, and its character map
 /// (`analysis::cjk::convert`, `map`), and its work on one chunk of at most `OPENCC_CHUNK` bytes.
 fn convert_heap(bytes: S, text: S) -> S {
-    bytes + map(text) + s(opencc_work(bytes.0.try_into().unwrap_or(usize::MAX)))
-}
-
-/// OpenCC's work converting a value of `bytes` bytes, one chunk of at most `OPENCC_CHUNK` at a
-/// time (`analysis::cjk::convert_pieces`): the conversion's own part of `convert_heap`, and all
-/// a highlight's count of its conversion's length holds (fixes-fr6 M2).
-pub(crate) fn opencc_work(bytes: usize) -> u64 {
-    OPENCC_CHUNK_HEAP.saturating_mul(bytes.min(crate::analysis::cjk::OPENCC_CHUNK) as u64)
+    bytes + map(text) + s(OPENCC_CHUNK_HEAP) * bytes.min(sz(crate::analysis::cjk::OPENCC_CHUNK))
 }
 
 /// The most dictionary words that are prefixes of the text at one position, in Jieba's
@@ -664,7 +648,8 @@ fn grown(n: S, size: S) -> S {
     s(3) * (n + s(4)) * size
 }
 
-/// The bound of one highlight that reads `bytes` bytes (`text` once tokenized: `tokenized_len`)
+/// The bound of one highlight that reads `bytes` bytes (`text` at least once tokenized:
+/// `tokenized_bound`)
 /// in `elements` elements with `a` over the queries of `shape`, with marks' tokens and terms kept
 /// or not (`with_tokens`), and the caller's `then`; and the most the analyzer may yield, which
 /// the placement holds it to.

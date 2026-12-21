@@ -276,7 +276,7 @@ fn highlight_heap_within_its_bound() {
             for budget in [bound - 1, bound / 8] {
                 let before = LIVE.load(Relaxed);
                 PEAK.store(before, Relaxed);
-                let r = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget { bytes: budget, then: Downstream::default(), ..Budget::NONE });
+                let r = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget { bytes: budget, then: Downstream::default() });
                 // held after: the analyzer's lent buffers (a thread's few terms' worth) may come back smaller
                 let (peak, live) = ((PEAK.load(Relaxed) - before) as u64, LIVE.load(Relaxed) as i64 - before as i64);
                 let what = format!("{name} ({form}, tokens {with_tokens}) within {budget} of its bound {bound}");
@@ -302,7 +302,7 @@ fn highlight_heap_within_its_bound() {
             // a budget no value fits: refused before anything is allocated
             let before = LIVE.load(Relaxed);
             PEAK.store(before, Relaxed);
-            let e = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget { bytes: 1, then: Downstream::default(), ..Budget::NONE }).unwrap_err();
+            let e = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget { bytes: 1, then: Downstream::default() }).unwrap_err();
             let peak = PEAK.load(Relaxed) - before;
             if e.kind() != std::io::ErrorKind::QuotaExceeded || peak != 0 {
                 wrong.push(format!("{name} ({form}, tokens {with_tokens}): within a byte, {:?} after a peak of {peak}", e.kind()));
@@ -316,7 +316,7 @@ fn highlight_heap_within_its_bound() {
     let hl = Highlighter::new(&[q]).unwrap();
     let value = TextValue::One(&letters);
     let bound = hl.bound(&a, &value, true, &Downstream::default());
-    let budget = Budget { bytes: bound + 4096, then: Downstream::default(), ..Budget::NONE };
+    let budget = Budget { bytes: bound + 4096, then: Downstream::default() };
     let before = LIVE.load(Relaxed);
     PEAK.store(before, Relaxed);
     let e = hl.highlights_within(&a, PositionGaps::Collapse, value, true, &budget).unwrap_err();
@@ -356,7 +356,7 @@ fn folding_a_word_holds_no_run_of_marks() {
         for budget in [bound, 64 << 10] {
             let before = LIVE.load(Relaxed);
             PEAK.store(before, Relaxed);
-            let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &Budget { bytes: budget, then: Downstream::default(), ..Budget::NONE });
+            let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &Budget { bytes: budget, then: Downstream::default() });
             let peak = (PEAK.load(Relaxed) - before) as u64;
             let what = format!("{form}, {} bytes within {budget} (bound {bound})", text.len());
             match r {
@@ -389,7 +389,7 @@ fn field_highlighter_slots_within_budget() {
     let a = Analyzer::whitespace();
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "a", &Default::default()).unwrap().0;
     let fh = FieldHighlighter::new(Highlighter::new(&[q]).unwrap(), a, PositionGaps::Collapse);
-    let budget = Budget { bytes: 64 << 10, then: Downstream::default(), ..Budget::NONE };
+    let budget = Budget { bytes: 64 << 10, then: Downstream::default() };
     let long = format!("a{}", " b".repeat(32));
     let mut wrong = Vec::new();
     for value in ["a", long.as_str(), "a", long.as_str()] {
@@ -425,7 +425,7 @@ fn highlight_token_past_its_most_within_budget() {
     let n = 7168;
     let held: String = (0..n).map(|i| format!("w{i:05} ")).collect();
     let (new, repeat) = (format!("{held}w{n:05}"), format!("{held}w{:05}", 0));
-    let within = |text: &str, bytes: u64| hl.highlights_within(&a, PositionGaps::Collapse, TextValue::One(text), false, &Budget { bytes, then: Downstream::default(), ..Budget::NONE });
+    let within = |text: &str, bytes: u64| hl.highlights_within(&a, PositionGaps::Collapse, TextValue::One(text), false, &Budget { bytes, then: Downstream::default() });
     // the least budget that admits all n + 1 tokens; a byte under it holds the value to n
     let (mut lo, mut hi) = (0, hl.bound(&a, &TextValue::One(&new), false, &Downstream::default()));
     assert!(within(&new, hi).is_ok(), "admitted within its bound");
@@ -467,7 +467,7 @@ fn snippet_refused_while_copying_terms_within_budget() {
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, &phrase, &Default::default()).unwrap().0;
     let hl = Highlighter::new(&[q]).unwrap();
     let value = TextValue::One(&text);
-    let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::Collapse, value, true, &Budget { bytes, then: Downstream::default(), ..Budget::NONE });
+    let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::Collapse, value, true, &Budget { bytes, then: Downstream::default() });
     // a byte under the worst case's bound: held to the bound of what it placed, and admitted
     let held = within(hl.bound(&a, &value, true, &Downstream::default()) - 1).expect("admitted");
     let copies: u64 = held.marks.iter().flat_map(|m| &m.terms).map(|t| (std::mem::size_of::<String>() + t.len()) as u64).sum();
@@ -512,7 +512,7 @@ fn highlight_bound_of_far_fuzzy_terms() {
         if bound < near {
             wrong.push(format!("{query}: bound {bound} below word~2's {near}"));
         }
-        let small = Budget { bytes: near - 1, then: Downstream::default(), ..Budget::NONE };
+        let small = Budget { bytes: near - 1, then: Downstream::default() };
         let before = LIVE.load(Relaxed);
         PEAK.store(before, Relaxed);
         let r = catch_unwind(AssertUnwindSafe(|| hl.highlights_within(&a, PositionGaps::Collapse, value, true, &small)));
@@ -578,7 +578,7 @@ fn packaged_within(form: &str, text: &str, budgets: &[u64]) -> Vec<String> {
     for budget in std::iter::once(bound).chain(budgets.iter().copied()) {
         let before = LIVE.load(Relaxed);
         PEAK.store(before, Relaxed);
-        let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &Budget { bytes: budget, then: Downstream::default(), ..Budget::NONE });
+        let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &Budget { bytes: budget, then: Downstream::default() });
         let peak = (PEAK.load(Relaxed) - before) as u64;
         let what = format!("{form}, {} bytes within {budget} (bound {bound})", text.len());
         match r {
@@ -765,7 +765,7 @@ fn a_highlight_converts_once() {
     let mut wrong = Vec::new();
     // (budget, the conversions it allows, whether it must be served)
     for (what, bytes, most, served) in [("proven", u64::MAX, 1, Some(true)), ("held", bound - 1, 1, None), ("refused", 1024, 0, Some(false))] {
-        let budget = Budget { bytes, then: Downstream::default(), ..Budget::NONE };
+        let budget = Budget { bytes, then: Downstream::default() };
         let mut check = |who: String, h: std::io::Result<bitbm25::Highlights>, n: u64| {
             let ok = h.as_ref().map(|h| h.marks.len()).map_err(|e| e.kind());
             if n > most || (what == "proven" && n != 1) || served.is_some_and(|s| s != ok.is_ok()) {
@@ -779,37 +779,6 @@ fn a_highlight_converts_once() {
             oracle::take_conversions();
             let h = fh.highlights_within(value, true, &budget);
             check(format!("a field highlighter, call {round}"), h, oracle::take_conversions());
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// fixes-fr6 M2, until phase 2's scan proves each mode's ratio: a highlight under `convert=`
-/// counts its conversion's length before its bound, keeping none of it, one OpenCC chunk at a
-/// time. That count's peak heap is inside the room the bound charges for OpenCC's work on a
-/// chunk (`heap_bound::opencc_work`), which a call holds before it converts: over prose cut at
-/// its punctuation, over ASCII, and over a run of ideographs cut mid-run.
-#[cfg(feature = "chinese-convert")]
-#[test]
-fn a_conversions_length_within_one_chunks_work() {
-    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let run = "漢字簡體與繁體字".repeat(8000);
-    let mut texts: Vec<String> = packaged_cases().into_iter().filter(|(f, _)| f.contains("convert=")).map(|(_, t)| t).collect();
-    texts.push(run);
-    let mut wrong = Vec::new();
-    for form in ["chinese_compatible convert=t2s", "chinese_compatible convert=s2t", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp", "chinese_compatible convert=tw2s", "chinese_compatible convert=s2tw"] {
-        let a: Analyzer = form.parse().unwrap();
-        oracle::tokenized_len(&a, "warm 漢字 软件");
-        for text in &texts {
-            let room = oracle::opencc_work(text.len());
-            let before = LIVE.load(Relaxed);
-            PEAK.store(before, Relaxed);
-            let n = oracle::tokenized_len(&a, text);
-            let peak = (PEAK.load(Relaxed) - before) as u64;
-            eprintln!("{form}, {} bytes to {n}: counting peak {peak}, room {room} ({:.3} of it)", text.len(), peak as f64 / room.max(1) as f64);
-            if peak > room {
-                wrong.push(format!("{form}, {} bytes: counting its conversion peaked at {peak}, past the {room} charged for a chunk's work", text.len()));
-            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -837,7 +806,7 @@ fn a_highlight_sizes_its_value_once() {
     let bound = hl.bound(&a, &value, true, &Downstream::default());
     let mut wrong = Vec::new();
     for (what, bytes, most) in [("proven", u64::MAX, 1), ("held", bound - 1, 1), ("refused", 1024, 0)] {
-        let budget = Budget { bytes, then: Downstream::default(), ..Budget::NONE };
+        let budget = Budget { bytes, then: Downstream::default() };
         let mut check = |who: String, h: std::io::Result<bitbm25::Highlights>, n: u64| {
             let ok = h.as_ref().map(|h| h.marks.len()).map_err(|e| e.kind());
             let refused = ok == Err(std::io::ErrorKind::QuotaExceeded);

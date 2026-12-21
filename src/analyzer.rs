@@ -249,20 +249,21 @@ impl Analyzer {
     /// The bytes of the text `for_each_token` tokenizes for `text`: under `convert=`, its
     /// conversion's (the conversion run as `for_each_token` runs it, only counted), else its own.
     pub(crate) fn tokenized_len(&self, text: &str) -> u64 {
-        // a stop that never says so: always counted whole
-        self.tokenized_len_polled(text, &|| false).unwrap_or(u64::MAX)
-    }
-
-    /// `tokenized_len`, under `convert=` polling `stop` before each chunk it converts to count
-    /// (fixes-fr6 M2): `Interrupted` where it says so.
-    #[cfg_attr(not(feature = "chinese-convert"), allow(unused_variables))]
-    pub(crate) fn tokenized_len_polled(&self, text: &str, stop: &dyn Fn() -> bool) -> io::Result<u64> {
         match self.conversion() {
-            None => Ok(text.len() as u64),
+            None => text.len() as u64,
             #[cfg(feature = "chinese-convert")]
-            Some(mode) => analysis::cjk::converted_len(text, mode, stop).ok_or_else(crate::interrupted),
+            Some(mode) => analysis::cjk::converted_len(text, mode),
             #[cfg(not(feature = "chinese-convert"))]
             Some(_) => unreachable!("convert= is refused without chinese-convert"),
+        }
+    }
+
+    /// At least `tokenized_len`, converting nothing: under `convert=`, `text`'s bytes times the
+    /// mode's proven growth, rounded up (`Convert::most_bytes`), else its own (fixes-fr6 M2).
+    pub(crate) fn tokenized_bound(&self, text: &str) -> u64 {
+        match self.conversion() {
+            None => text.len() as u64,
+            Some(mode) => mode.most_bytes(text.len() as u64),
         }
     }
 

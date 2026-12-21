@@ -22,7 +22,85 @@ impl Convert {
     pub(crate) fn name(self) -> &'static str {
         CONVERTS.iter().find(|c| c.1 == self).unwrap().0
     }
+
+    /// The rounds OpenCC applies, in order, each over the text the round before made
+    /// (opencc-jieba-rs 9dd99ec `OpenCC::s2t` .. `OpenCC::tw2sp`, punctuation off).
+    pub(crate) const fn rounds(self) -> &'static [Round] {
+        match self {
+            Convert::T2s => &[TS],
+            Convert::S2t => &[ST],
+            Convert::Tw2s => &[TW_VARIANTS_REV, TS],
+            Convert::Tw2sp => &[TW_VARIANTS_REV, TW_PHRASES_REV, TS],
+            Convert::S2tw => &[ST, TW_VARIANTS],
+            Convert::S2twp => &[ST, TW_PHRASES_VARIANTS],
+        }
+    }
+
+    /// The most the conversion lengthens a text, exact (numerator, denominator): the product of
+    /// its rounds' growths (t2s, s2t, tw2s and s2tw 4/3, tw2sp 28/9, s2twp 10/3).
+    pub(crate) const fn growth(self) -> (u64, u64) {
+        let (rounds, mut g, mut i) = (self.rounds(), (1, 1), 0);
+        while i < rounds.len() {
+            g = (g.0 * rounds[i].growth.0, g.1 * rounds[i].growth.1);
+            i += 1;
+        }
+        g
+    }
+
+    /// The most bytes `bytes` bytes convert to: `bytes` times `growth`, rounded up; u64::MAX
+    /// where the product saturates.
+    pub(crate) fn most_bytes(self, bytes: u64) -> u64 {
+        let (n, d) = self.growth();
+        let p = bytes.saturating_mul(n);
+        if p == u64::MAX { p } else { p.div_ceil(d) }
+    }
 }
+
+// every mode's growth evaluated when compiling: a product past u64 fails the build instead of
+// wrapping to a smaller bound at run time
+const _: () = {
+    let mut i = 0;
+    while i < CONVERTS.len() {
+        CONVERTS[i].1.growth();
+        i += 1;
+    }
+};
+
+/// One round of OpenCC's maps (`OpenCC::phrases_cut_convert`) and the most it lengthens a text.
+/// A round cuts its input at delimiters, cuts each piece with Jieba (a partition), and writes
+/// each word as itself (a delimiter), as the value of the entry whose key is the whole word, or,
+/// left to right, as the value of the longest entry whose key starts the rest (a character's own
+/// entry included), else as the character copied. Every byte it writes is a copied character or
+/// part of the value of an entry whose key is exactly the bytes it replaces, so a round lengthens
+/// a text at most by its worst entry's value bytes over key bytes, or by 1 where no entry
+/// lengthens its key. Nothing else in `OpenCC::convert` writes text: punctuation conversion is
+/// off, and the compat-ideograph, Unicode-compat and detofu tables run only from their own
+/// methods.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Round {
+    /// Its maps, in the order OpenCC looks them up, by their names in opencc-jieba-rs's
+    /// `Dictionary` (and its `dictionary.json`): what the test scans against `growth`.
+    #[cfg_attr(not(all(test, feature = "chinese-convert")), allow(dead_code))]
+    pub(crate) maps: &'static [&'static str],
+    /// The most it lengthens a text, exact (numerator, denominator): the largest value bytes
+    /// over key bytes of any entry of its maps, at least 1. Scanned over every entry of the
+    /// embedded dictionary by `fr6-tools/opencc_ratio.py`; `tests::each_conversions_growth_holds_every_entry`
+    /// fails if any entry passes it.
+    pub(crate) growth: (u64, u64),
+}
+
+/// Simplified to traditional: worst 4/3, st_characters 㓆 (3 bytes) to 𠗣 (4).
+const ST: Round = Round { maps: &["st_phrases", "st_characters"], growth: (4, 3) };
+/// Traditional to simplified: worst 4/3, ts_characters 㑮 (3 bytes) to 𫝈 (4).
+const TS: Round = Round { maps: &["ts_phrases", "ts_characters"], growth: (4, 3) };
+/// Taiwan's variants: no entry lengthens its key.
+const TW_VARIANTS: Round = Round { maps: &["tw_variants_phrases", "tw_variants"], growth: (1, 1) };
+/// Taiwan's phrases and variants: worst 5/2, tw_phrases 外鍵 (6 bytes) to 外部索引鍵 (15).
+const TW_PHRASES_VARIANTS: Round = Round { maps: &["tw_phrases", "tw_variants_phrases", "tw_variants"], growth: (5, 2) };
+/// Taiwan's variants reversed: no entry lengthens its key.
+const TW_VARIANTS_REV: Round = Round { maps: &["tw_variants_rev", "tw_variants_rev_phrases"], growth: (1, 1) };
+/// Taiwan's phrases reversed: worst 7/3, tw_phrases_rev 妥瑞症 (9 bytes) to 抽動穢語綜合徵 (21).
+const TW_PHRASES_REV: Round = Round { maps: &["tw_phrases_rev"], growth: (7, 3) };
 
 /// ICU4X's word segments (auto mode: dictionaries for Chinese, Japanese, Thai, Lao, Khmer,
 /// Burmese) that hold an alphanumeric character.
@@ -85,7 +163,7 @@ pub(crate) const OPENCC_CHUNK: usize = 4000;
 #[cfg(feature = "chinese-convert")]
 pub(crate) fn convert(text: &str, mode: Convert) -> super::ngram::SourceMap {
     let mut map = super::ngram::SourceMap { text: String::with_capacity(text.len()), chars: Vec::new() };
-    convert_pieces(text, mode, &|| false, |converted, from| {
+    convert_pieces(text, mode, |converted, from| {
         for (i, _) in converted.char_indices() {
             map.chars.push((map.text.len() + i, from.clone()));
         }
@@ -95,19 +173,18 @@ pub(crate) fn convert(text: &str, mode: Convert) -> super::ngram::SourceMap {
 }
 
 /// The length of `convert`'s text for `text`, keeping none of it: the same pieces, converted
-/// alike, only counted, one chunk at a time; None where `stop`, polled before each chunk, says
-/// so.
+/// alike, only counted.
 #[cfg(feature = "chinese-convert")]
-pub(crate) fn converted_len(text: &str, mode: Convert, stop: &dyn Fn() -> bool) -> Option<u64> {
+pub(crate) fn converted_len(text: &str, mode: Convert) -> u64 {
     let mut n = 0u64;
-    convert_pieces(text, mode, stop, |converted, _| n += converted.len() as u64).then_some(n)
+    convert_pieces(text, mode, |converted, _| n += converted.len() as u64);
+    n
 }
 
 /// `convert`'s pieces of `text`, in order: each converted piece with the source bytes it was
-/// converted from. `stop` is polled before each chunk; false where it said so, the rest left
-/// unconverted.
+/// converted from.
 #[cfg(feature = "chinese-convert")]
-fn convert_pieces(text: &str, mode: Convert, stop: &dyn Fn() -> bool, mut each: impl FnMut(&str, std::ops::Range<usize>)) -> bool {
+fn convert_pieces(text: &str, mode: Convert, mut each: impl FnMut(&str, std::ops::Range<usize>)) {
     use std::sync::{Mutex, OnceLock};
     #[cfg(any(test, feature = "oracle"))]
     crate::oracle::count_conversion();
@@ -115,9 +192,6 @@ fn convert_pieces(text: &str, mode: Convert, stop: &dyn Fn() -> bool, mut each: 
     let cc = OPENCC.get_or_init(|| Mutex::new(opencc_jieba_rs::OpenCC::new())).lock().unwrap_or_else(|e| e.into_inner());
     let mut at = 0;
     while at < text.len() {
-        if stop() {
-            return false;
-        }
         // ponytail: chunks of at most `OPENCC_CHUNK` bytes, cut after whitespace or punctuation
         // when there is some; a longer run of ideographs is cut mid-run, which can split a phrase
         let mut end = (at + OPENCC_CHUNK).min(text.len());
@@ -142,7 +216,6 @@ fn convert_pieces(text: &str, mode: Convert, stop: &dyn Fn() -> bool, mut each: 
         }
         at = end;
     }
-    true
 }
 
 #[cfg(all(test, feature = "chinese-convert"))]
@@ -202,7 +275,8 @@ mod tests {
                         }
                     }
                 }
-                eprintln!("{name}: round {:?} worst {}/{} at {:?} -> {:?}, in the code {num}/{den}", round.maps, worst.0, worst.1, worst.2, worst.3);
+                let at = if worst.2.is_empty() { "no entry above 1".to_string() } else { format!("{:?} -> {:?}", worst.2, worst.3) };
+                eprintln!("{name}: round {:?} worst {}/{} at {at}, in the code {num}/{den}", round.maps, worst.0, worst.1);
                 worst_product = (worst_product.0 * u128::from(worst.0), worst_product.1 * u128::from(worst.1));
             }
             let (num, den) = mode.growth();

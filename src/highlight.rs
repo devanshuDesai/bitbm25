@@ -308,17 +308,14 @@ impl FieldHighlighter {
 
     /// `Highlighter::highlights_within` with this field's analyzer and gaps.
     pub fn highlights_within(&self, value: TextValue, with_tokens: bool, budget: &Budget) -> io::Result<Highlights> {
-        let size = size_within(&self.analyzer, &value, budget)?;
+        let size = read_size(&self.analyzer, &value);
         let bound = self.bound_of(size, with_tokens, &budget.then, budget.bytes);
         self.hl.within(&self.analyzer, self.gaps, value, with_tokens, budget, bound, size)
     }
 
     /// `Highlighter::bound` with this field's analyzer.
     pub fn bound(&self, value: &TextValue, with_tokens: bool, then: &Downstream) -> u64 {
-        match read_size(&self.analyzer, value, &|| false) {
-            Ok(size) => self.bound_of(size, with_tokens, then, u64::MAX).0,
-            Err(_) => u64::MAX, // a stop that never says so: unreachable
-        }
+        self.bound_of(read_size(&self.analyzer, value), with_tokens, then, u64::MAX).0
     }
 
     /// `Highlighter::parts_size`.
@@ -400,9 +397,7 @@ impl Highlighter {
     /// queries. A phrase or span part's marks and a snippet's mark terms are charged past it as
     /// they come.
     pub fn bound(&self, analyzer: &Analyzer, value: &TextValue, with_tokens: bool, then: &Downstream) -> u64 {
-        let Ok((bytes, text, elements)) = read_size(analyzer, value, &|| false) else {
-            return u64::MAX; // a stop that never says so: unreachable
-        };
+        let (bytes, text, elements) = read_size(analyzer, value);
         crate::heap_bound::bound(analyzer, &self.shape, bytes, text, elements, with_tokens, then, u64::MAX).0
     }
 
@@ -412,7 +407,7 @@ impl Highlighter {
     /// refused before anything is allocated if even none of its tokens fit, and as they come past
     /// what fits (fixes-fr3 I1).
     pub fn highlights_within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget) -> io::Result<Highlights> {
-        let size = size_within(analyzer, &value, budget)?;
+        let size = read_size(analyzer, &value);
         let (bytes, text, elements) = size;
         let bound = crate::heap_bound::bound(analyzer, &self.shape, bytes, text, elements, with_tokens, &budget.then, budget.bytes);
         self.within(analyzer, gaps, value, with_tokens, budget, bound, size)
@@ -498,34 +493,20 @@ impl Highlighter {
 /// A value's sizes for its bound: `read_size`'s.
 type Size = (usize, u64, usize);
 
-/// The bytes a highlight reads of `value`, the bytes the analyzer tokenizes of them
-/// (`tokenized_len`: under `convert=` their conversion's, exact, counted a chunk at a time and
-/// `stop` polled before each), and its elements. Allocates nothing past OpenCC's work on a chunk
-/// (`heap_bound::opencc_work`). A highlight computes it once a call and carries it through
-/// placement (fixes-fr6 M2). PONYTAIL (fixes-fr6 M2, until phase 2): the count is a second
-/// conversion past the placement's; phase 2's scan of every OpenCC dictionary entry proves
-/// each mode's ratio, the bound charges that ratio instead, and the count goes.
-fn read_size(a: &Analyzer, value: &TextValue, stop: &dyn Fn() -> bool) -> io::Result<Size> {
+/// The bytes a highlight reads of `value`, at least the bytes the analyzer tokenizes of them
+/// (`tokenized_bound`: under `convert=` the bytes times the mode's proven growth, so sizing
+/// converts nothing and the placement's is a call's one conversion), and its elements. A
+/// highlight computes it once a call and carries it through placement (fixes-fr6 M2). Every term
+/// of the bound grows with the tokenized bytes, so charging more than the conversion makes keeps
+/// it a bound.
+fn read_size(a: &Analyzer, value: &TextValue) -> Size {
     let all = crate::analyzer::elements(value);
-    let (mut bytes, mut text) = (0, 0);
+    let (mut bytes, mut text) = (0, 0u64);
     for p in read_prefixes(a, all) {
         bytes += p.len();
-        text += a.tokenized_len_polled(p, stop)?;
+        text = text.saturating_add(a.tokenized_bound(p));
     }
-    Ok((bytes, text, all.len()))
-}
-
-/// `read_size` of a value a highlight reads within `budget`: under `convert=`, refused
-/// (`QuotaExceeded`) before it converts where OpenCC's work on a chunk alone passes the budget
-/// (the bound charges that work, so it would pass too), and the count polling `budget.stop`.
-fn size_within(a: &Analyzer, value: &TextValue, budget: &Budget) -> io::Result<Size> {
-    if a.conversion().is_some() {
-        let longest = read_prefixes(a, crate::analyzer::elements(value)).map(str::len).max().unwrap_or(0);
-        if crate::heap_bound::opencc_work(longest) > budget.bytes {
-            return Err(crate::analyzed::over_budget());
-        }
-    }
-    read_size(a, value, &budget.stop)
+    (bytes, text, all.len())
 }
 
 /// The prefixes of `all` a highlight reads: the whole of each element, unless a stacking
@@ -1504,7 +1485,7 @@ mod tests {
 
     /// The most `a` yields for `value`, as a highlight holds it to.
     fn most_of(a: &Analyzer, value: TextValue) -> Most {
-        let (_, text, elements) = read_size(a, &value, &|| false).unwrap();
+        let (_, text, elements) = read_size(a, &value);
         a.most(text, elements as u64).expect("a proved bound")
     }
 
@@ -1547,7 +1528,7 @@ mod tests {
                     for with_tokens in [false, true] {
                         assert_eq!(fh.bound(&value, with_tokens, &then), hl.bound(&a, &value, with_tokens, &then), "{form}: {v:?}");
                         for bytes in [u64::MAX, 1 << 16, 1 << 13] {
-                            let budget = Budget { bytes, then, ..Budget::NONE };
+                            let budget = Budget { bytes, then };
                             match (fh.highlights_within(value, with_tokens, &budget), hl.highlights_within(&a, PositionGaps::default(), value, with_tokens, &budget)) {
                                 (Ok(got), Ok(want)) => assert_eq!(got, want, "{form}: {v:?}"),
                                 (Err(got), Err(want)) => {
@@ -1795,7 +1776,7 @@ mod tests {
         let q = Query::parse_tin_leaf(&a, PositionGaps::default(), "a OR abcdefghijklmnop OR \"a b\"", &Default::default()).unwrap().0;
         let hl = Highlighter::new(&[q]).unwrap();
         let then = Downstream { per_mark: 64, per_term: 40, per_term_byte: 2, ..Downstream::default() };
-        let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::default(), TextValue::One(&text), true, &Budget { bytes, then, ..Budget::NONE });
+        let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::default(), TextValue::One(&text), true, &Budget { bytes, then });
         let all = within(u64::MAX).unwrap();
         assert!(all.marks.iter().any(|m| m.terms.len() > 1), "a phrase mark holds two terms");
         let exact = within(all.heap).map(|h| (h.heap, h.marks == all.marks));
