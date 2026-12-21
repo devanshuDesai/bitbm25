@@ -10,7 +10,10 @@ use unicode_normalization::char::{canonical_combining_class, compose, decompose_
 use unicode_normalization::{is_nfc_quick, IsNormalized};
 
 /// The marks of a run held in place; a longer run is read again from the text (`Run::end_long`).
+/// No scalar decomposes to more than 3 nonstarters (`tests::run_premises`), and text in UAX #15's
+/// Stream-Safe Text Format holds no run past 30, so such text is never read again.
 const RUN: usize = 32;
+const _: () = assert!(RUN >= 30, "RUN holds a stream-safe run");
 
 /// Which normal form: NFC (canonical decomposition, composed) or NFKC (compatibility
 /// decomposition, composed).
@@ -187,7 +190,8 @@ impl Run {
     /// once a class, ascending, to compose its leading marks with the starter (in canonical order
     /// a class's marks after the first that doesn't compose are blocked by it, and a lower
     /// class's never block a higher one); and, if any mark is kept, once a class to write those
-    /// kept. 256 flags and counts held, whatever the run's length.
+    /// kept: 1 + 2 K reads for K classes, at most 55 (`tests::run_premises`). 256 flags and counts
+    /// held, whatever the run's length.
     #[cold]
     #[inline(never)]
     fn end_long(&mut self, form: Form, text: &str, end: At, emit: &mut impl FnMut(char)) {
@@ -279,6 +283,27 @@ mod tests {
     fn nonstarters_are_marks() {
         let bad: Vec<String> = scalars().filter(|&c| canonical_combining_class(c) != 0 && !is_combining_mark(c)).map(|c| format!("U+{:04X}", c as u32)).collect();
         assert!(bad.is_empty(), "nonstarters that are not combining marks: {bad:?}");
+    }
+
+    /// The premises `RUN` and `Run::end_long` rest on, over every scalar from the crate's own
+    /// lookups (as `fr6-tools/nf_premises.py` scans them from its tables.rs:
+    /// `.superpowers/sdd/fixes/logs/fr6-p2d-nf-premises.log`): no scalar's canonical or
+    /// compatibility decomposition holds more than 3 nonstarters, under `RUN`, and 55 combining
+    /// classes are nonzero, so a run longer than `RUN` is read at most 1 + 2 x 55 times.
+    #[test]
+    fn run_premises() {
+        let (mut classes, mut most) = ([false; 256], 0);
+        for c in scalars() {
+            classes[usize::from(canonical_combining_class(c))] = true;
+            for form in [Form::Nfc, Form::Nfkc] {
+                let mut n = 0;
+                decompose(form, c, |d| n += usize::from(canonical_combining_class(d) != 0));
+                most = most.max(n);
+            }
+        }
+        let nonzero = classes[1..].iter().filter(|&&c| c).count();
+        assert_eq!(nonzero, 55, "nonzero combining classes");
+        assert!(most <= 3 && most < RUN, "a scalar decomposes to {most} nonstarters");
     }
 
     /// Strings built to reach every branch: starters that compose and don't, Hangul syllables and
