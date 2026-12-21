@@ -624,35 +624,108 @@ pub(crate) fn measured_tables(n: usize) -> [(u64, u64); 3] {
     ]
 }
 
-/// A pruning pass's stop (finding 2), asked as the pass visits each entry: once it says stop, the
-/// pass keeps every entry it visits after. Each removal stands alone, so a pass stopped halfway
-/// leaves the tables consistent, and the next pass removes the rest.
+/// A pruning pass's stop (finding 2), asked before the pass visits each entry: once it says stop,
+/// the pass ends there (Codex M1). Each removal stands alone, so a pass stopped halfway leaves the
+/// tables consistent, and the next pass removes the rest.
 pub(crate) trait Halt {
+    /// Asked before a visit: true once stopped.
     fn halted(&mut self) -> bool;
+    /// Whether it has said stop, asked between passes.
+    fn stopped(&self) -> bool;
+}
+
+/// The doomed keys a pruning scan gathers before it removes them, so a pass's scratch is bounded
+/// however many entries the table holds.
+const PRUNE_BATCH: usize = 1024;
+
+/// A pruning pass's batch at its largest, of slot keys (A7).
+pub(crate) const PRUNE_BATCH_BYTES: u64 = (PRUNE_BATCH * std::mem::size_of::<Key>()) as u64;
+
+/// One pruning pass over `map` (Codex M1): read-only scans, each ended by `halt` at the visit it
+/// stops at, gather at most PRUNE_BATCH of the keys `doomed` picks, which are then removed (each
+/// value handed to `gone`); a scan that walked the whole map ends the pass. True once halted: what
+/// the pass did not reach stays for the next. A scan after a full batch walks again what the last
+/// kept, so the visits grow past the map's size only with more than a batch to remove.
+pub(crate) fn prune_map<K: Clone + Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, halt: &mut impl Halt, mut doomed: impl FnMut(&K, &V) -> bool, mut gone: impl FnMut(&K, V)) -> bool {
+    let mut batch = Vec::with_capacity(PRUNE_BATCH);
+    loop {
+        let walked = scan(map.iter(), halt, &mut batch, |(k, v)| doomed(k, v).then(|| k.clone()));
+        for k in batch.drain(..) {
+            if let Some(v) = map.remove(&k) {
+                gone(&k, v);
+            }
+        }
+        if halt.stopped() {
+            return true;
+        }
+        if walked {
+            return false;
+        }
+    }
+}
+
+/// `prune_map` over a set.
+pub(crate) fn prune_set<K: Clone + Eq + std::hash::Hash>(set: &mut std::collections::HashSet<K>, halt: &mut impl Halt, mut doomed: impl FnMut(&K) -> bool, mut gone: impl FnMut(&K)) -> bool {
+    let mut batch = Vec::with_capacity(PRUNE_BATCH);
+    loop {
+        let walked = scan(set.iter(), halt, &mut batch, |k| doomed(k).then(|| k.clone()));
+        for k in batch.drain(..) {
+            if set.remove(&k) {
+                gone(&k);
+            }
+        }
+        if halt.stopped() {
+            return true;
+        }
+        if walked {
+            return false;
+        }
+    }
+}
+
+/// A pruning scan of `items`: `halt` asked before each is visited, the scan ending where it says
+/// stop; the keys `doomed` returns gathered into `batch`, the scan ending once it holds
+/// PRUNE_BATCH. True if it visited every item.
+fn scan<I, K>(items: impl Iterator<Item = I>, halt: &mut impl Halt, batch: &mut Vec<K>, mut doomed: impl FnMut(I) -> Option<K>) -> bool {
+    for item in items {
+        if halt.halted() {
+            return false;
+        }
+        if let Some(k) = doomed(item) {
+            batch.push(k);
+            if batch.len() == PRUNE_BATCH {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Drops the slots the inserter's planning put for every index but those `remembered` names (G4:
 /// the backend no longer keeps their rejections, so their planner mappings go with them; a query
-/// maps again what it reads). What a stopped pass leaves stays under its index for the next.
-pub(crate) fn drop_planner_slots(remembered: &[pg_sys::Oid], halt: &mut impl Halt) {
+/// maps again what it reads). What a stopped pass leaves stays under its index for the next. True
+/// once halted.
+pub(crate) fn drop_planner_slots(remembered: &[pg_sys::Oid], halt: &mut impl Halt) -> bool {
     PLANNER.with(|p| {
-        SEGMENTS.with(|c| {
-            let mut c = c.borrow_mut();
-            p.borrow_mut().retain(|oid, keys| {
-                if remembered.contains(oid) {
-                    return true;
-                }
-                keys.retain(|k| {
-                    if halt.halted() {
-                        return true;
-                    }
-                    c.remove(k);
-                    false
-                });
-                !keys.is_empty()
+        let mut p = p.borrow_mut();
+        // the remembered indexes and those a stopped pass left: a handful
+        let gone: Vec<pg_sys::Oid> = p.keys().filter(|oid| !remembered.contains(oid)).copied().collect();
+        for oid in gone {
+            let keys = p.get_mut(&oid).expect("an index just listed");
+            let halted = SEGMENTS.with(|c| {
+                prune_set(keys, halt, |_| true, |k| {
+                    c.borrow_mut().remove(k);
+                })
             });
-        });
-    });
+            if keys.is_empty() {
+                p.remove(&oid);
+            }
+            if halted {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// C18: drops `rel`'s SEGMENTS and EXCLUSIONS slots (at `incarnation`) whose chains `live` no
@@ -681,33 +754,38 @@ pub(crate) fn prune_slots_at(rel: &PgRelation, incarnation: u64, live: &[Segment
     });
 }
 
-/// `prune_slots_at`'s pruning for the inserter's planning, `halt` asked at each entry (finding 2).
-/// A query prunes through `prune_slots_at`, which keeps no stop, so the query path is unchanged;
-/// the two prune by the same rules.
-pub(crate) fn prune_slots_with(rel: &PgRelation, incarnation: u64, live: &[SegmentEntry], halt: &mut impl Halt) {
+/// `prune_slots_at`'s pruning for the inserter's planning, in passes `halt` can end at any entry
+/// (finding 2, Codex M1); true once halted, with no pass begun after. A query prunes through
+/// `prune_slots_at`, which keeps no stop, so the query path is unchanged; the two prune by the
+/// same rules.
+pub(crate) fn prune_slots_with(rel: &PgRelation, incarnation: u64, live: &[SegmentEntry], halt: &mut impl Halt) -> bool {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let live: std::collections::HashSet<u64> = live.iter().flat_map(|e| [Some(e.chain.chain_id), e.exclusion.map(|c| c.chain_id)]).flatten().collect();
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
-    SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| halt.halted() || !mine(k) || (k.3 == incarnation && live.contains(&k.4))));
-    EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| halt.halted() || !mine(k) || (k.3 == incarnation && live.contains(&k.4))));
+    let doomed = |k: &Key| mine(k) && !(k.3 == incarnation && live.contains(&k.4));
+    if SEGMENTS.with(|c| prune_map(&mut c.borrow_mut(), halt, |k, _| doomed(k), |_, _| {})) {
+        return true;
+    }
+    if EXCLUSIONS.with(|c| prune_map(&mut c.borrow_mut(), halt, |k, _| doomed(k), |_, _| {})) {
+        return true;
+    }
     PLANNER.with(|p| {
-        if let Some(keys) = p.borrow_mut().get_mut(&rel.oid()) {
-            SEGMENTS.with(|c| {
-                let mut c = c.borrow_mut();
-                keys.retain(|k| {
-                    halt.halted()
-                        || match mine(k) {
-                            true => c.contains_key(k),
-                            false => {
-                                c.remove(k);
-                                false
-                            }
-                        }
-                });
-            });
-        }
-    });
+        let mut p = p.borrow_mut();
+        let Some(keys) = p.get_mut(&rel.oid()) else { return false };
+        SEGMENTS.with(|c| {
+            prune_set(
+                keys,
+                halt,
+                |k| !mine(k) || !c.borrow().contains_key(k),
+                |k| {
+                    if !mine(k) {
+                        c.borrow_mut().remove(k);
+                    }
+                },
+            )
+        })
+    })
 }
 
 /// This backend's slot key for chain `id` of `rel` at `incarnation`.

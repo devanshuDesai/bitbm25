@@ -499,12 +499,14 @@ pub(crate) fn map_raw(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> O
 }
 
 /// C18: drops this index's SEGMENTS and EXCLUSIONS slots whose chains `live` (the manifest now)
-/// no longer holds, and the backend's rejections no entry of `live` fixes (`Rejections::keep`),
-/// `halt` asked at each entry (finding 2). Planner slots past the 8 indexes planned most recently
-/// go first (`view::drop_planner_slots`).
+/// no longer holds, and the backend's misses no entry of `live` fixes (`Rejections::keep`), in
+/// passes `halt` can end at any entry (finding 2, Codex M1): once it has, no pass begins. Planner
+/// slots past the 8 indexes planned most recently go first (`view::drop_planner_slots`).
 pub(crate) fn prune_slots(rel: &PgRelation, live: &[SegmentEntry], halt: &mut impl crate::view::Halt) {
     let incarnation = read_meta(rel).incarnation;
-    crate::view::prune_slots_with(rel, incarnation, live, halt);
+    if crate::view::prune_slots_with(rel, incarnation, live, halt) {
+        return;
+    }
     crate::merge::REJECTIONS.with(|r| r.borrow_mut().keep(rel.oid(), incarnation, live, halt));
 }
 
