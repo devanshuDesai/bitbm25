@@ -10,22 +10,22 @@ export AB_CASES="analyze|standard|en"
 : "${PG_CONFIG:=/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config}"
 export PG_CONFIG
 
-# KIND LABEL WANT...: the run's log (label LABEL) holds each WANT line, as a copied `# | ` line (or
+# WHAT LABEL WANT...: the run's log (label LABEL) holds each WANT line, as a copied `# | ` line (or
 # anywhere), the refusal printed where the log is, and no run directory is left behind
 check_kept() {
-	kind=$1 label=$2
+	what=$1 label=$2
 	shift 2
 	log=$(/bin/ls "$AB_LOGS"/ab-"$label"-*.log 2>/dev/null | head -1)
 	if [ -z "$log" ]; then
-		fail "$kind: no log of label $label"
+		fail "$what: no log of label $label"
 		return
 	fi
 	for want in "$@"; do
-		grep -q -- "^# | .*$want" "$log" || fail "$kind: the run log does not keep '$want': $(grep '^# ' "$log" | tail -4)"
+		grep -q -- "^# | .*$want" "$log" || fail "$what: the run log does not keep '$want': $(grep '^# ' "$log" | tail -4)"
 	done
-	grep -q "^# refused: " "$log" || fail "$kind: the run log records no refusal"
-	grep -q "diagnostics kept in $log\$" "$WORK/$label.out" || fail "$kind: the refusal does not say where the diagnostics are: $(tail -2 "$WORK/$label.out")"
-	! /bin/ls -d "$AB_DIR"/run-* >/dev/null 2>&1 || fail "$kind: a run directory is left behind"
+	grep -q "^# refused: " "$log" || fail "$what: the run log records no refusal"
+	grep -q "diagnostics kept in $log\$" "$WORK/$label.out" || fail "$what: the refusal does not say where the diagnostics are: $(tail -2 "$WORK/$label.out")"
+	! /bin/ls -d "$AB_DIR"/run-* >/dev/null 2>&1 || fail "$what: a run directory is left behind"
 }
 
 # a build that did not compile bitbm25 (a stale binary): the old message said "see <build.log>", in
