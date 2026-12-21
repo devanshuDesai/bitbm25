@@ -237,7 +237,14 @@ const OPENCC_CHUNK_HEAP: u64 = 2048;
 /// converted copy, reserved at `bytes` and grown past it, and its character map
 /// (`analysis::cjk::convert`, `map`), and its work on one chunk of at most `OPENCC_CHUNK` bytes.
 fn convert_heap(bytes: S, text: S) -> S {
-    bytes + map(text) + s(OPENCC_CHUNK_HEAP) * bytes.min(sz(crate::analysis::cjk::OPENCC_CHUNK))
+    bytes + map(text) + s(opencc_work(bytes.0.try_into().unwrap_or(usize::MAX)))
+}
+
+/// OpenCC's work converting a value of `bytes` bytes, one chunk of at most `OPENCC_CHUNK` at a
+/// time (`analysis::cjk::convert_pieces`): the conversion's own part of `convert_heap`, and all
+/// a highlight's count of its conversion's length holds (fixes-fr6 M2).
+pub(crate) fn opencc_work(bytes: usize) -> u64 {
+    OPENCC_CHUNK_HEAP.saturating_mul(bytes.min(crate::analysis::cjk::OPENCC_CHUNK) as u64)
 }
 
 /// The most dictionary words that are prefixes of the text at one position, in Jieba's

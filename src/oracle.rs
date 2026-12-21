@@ -31,6 +31,18 @@ pub fn tokenizer_heap(a: &Analyzer, text: &str) -> u64 {
     a.tokenizer_heap(std::num::Saturating(text.len() as u64), std::num::Saturating(a.tokenized_len(text))).0
 }
 
+/// The room the bound charges for OpenCC's work converting `bytes` bytes, a chunk at a time
+/// (`heap_bound::opencc_work`): the tests hold a conversion's measured peak to it (fixes-fr6 M2).
+pub fn opencc_work(bytes: usize) -> u64 {
+    crate::heap_bound::opencc_work(bytes)
+}
+
+/// The bytes `a` tokenizes of `text`, under `convert=` counted by converting it a chunk at a
+/// time and keeping none of it (`Analyzer::tokenized_len`).
+pub fn tokenized_len(a: &Analyzer, text: &str) -> u64 {
+    a.tokenized_len(text)
+}
+
 /// The limit on a segment's distinct terms this thread's test set (`None`: 2^32 - 1).
 pub(crate) fn distinct_term_limit() -> Option<u64> {
     DISTINCT_TERMS.with(Cell::get)

@@ -782,3 +782,75 @@ fn a_highlight_converts_once() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// fixes-fr6 M2, until phase 2's scan proves each mode's ratio: a highlight under `convert=`
+/// counts its conversion's length before its bound, keeping none of it, one OpenCC chunk at a
+/// time. That count's peak heap is inside the room the bound charges for OpenCC's work on a
+/// chunk (`heap_bound::opencc_work`), which a call holds before it converts: over prose cut at
+/// its punctuation, over ASCII, and over a run of ideographs cut mid-run.
+#[cfg(feature = "chinese-convert")]
+#[test]
+fn a_conversions_length_within_one_chunks_work() {
+    let _one = SERIAL.lock().unwrap();
+    let run = "漢字簡體與繁體字".repeat(8000);
+    let mut texts: Vec<String> = packaged_cases().into_iter().filter(|(f, _)| f.contains("convert=")).map(|(_, t)| t).collect();
+    texts.push(run);
+    let mut wrong = Vec::new();
+    for form in ["chinese_compatible convert=t2s", "chinese_compatible convert=s2t", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp", "chinese_compatible convert=tw2s", "chinese_compatible convert=s2tw"] {
+        let a: Analyzer = form.parse().unwrap();
+        oracle::tokenized_len(&a, "warm 漢字 软件");
+        for text in &texts {
+            let room = oracle::opencc_work(text.len());
+            let before = LIVE.load(Relaxed);
+            PEAK.store(before, Relaxed);
+            let n = oracle::tokenized_len(&a, text);
+            let peak = (PEAK.load(Relaxed) - before) as u64;
+            eprintln!("{form}, {} bytes to {n}: counting peak {peak}, room {room} ({:.3} of it)", text.len(), peak as f64 / room.max(1) as f64);
+            if peak > room {
+                wrong.push(format!("{form}, {} bytes: counting its conversion peaked at {peak}, past the {room} charged for a chunk's work", text.len()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// fixes-fr6 M2: a highlight sizes its value once a call and carries the sizes through placement:
+/// a held value's placed bound no longer counts its conversion again, and a call whose budget
+/// can't hold OpenCC's work on a chunk is refused before it converts. Until phase 2's scan
+/// proves each mode's ratio, the sizing counts the conversion (one pass) and the placement
+/// converts (another): at most two a call, through a highlighter and a field highlighter (the
+/// second call a remembered bound), proven and held to just under its bound; none refused
+/// under 1 KiB. Phase 2 drops the count, and `a_highlight_converts_once` holds it to one.
+#[cfg(feature = "chinese-convert")]
+#[test]
+fn a_highlight_sizes_its_value_once() {
+    use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    let form = "chinese_compatible convert=t2s";
+    let a: Analyzer = form.parse().unwrap();
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "汉", &Default::default()).unwrap().0;
+    let hl = Highlighter::new(std::slice::from_ref(&q)).unwrap();
+    let fh = FieldHighlighter::new(Highlighter::new(&[q]).unwrap(), form.parse().unwrap(), PositionGaps::Collapse);
+    let text = "漢字簡體與繁體。".repeat(2000);
+    let value = TextValue::One(&text);
+    let bound = hl.bound(&a, &value, true, &Downstream::default());
+    let mut wrong = Vec::new();
+    for (what, bytes, most) in [("proven", u64::MAX, 2), ("held", bound - 1, 2), ("refused", 1024, 0)] {
+        let budget = Budget { bytes, then: Downstream::default() };
+        let mut check = |who: String, h: std::io::Result<bitbm25::Highlights>, n: u64| {
+            let ok = h.as_ref().map(|h| h.marks.len()).map_err(|e| e.kind());
+            let refused = ok == Err(std::io::ErrorKind::QuotaExceeded);
+            if n > most || (what == "proven" && ok.is_err()) || (what == "refused" && !refused) {
+                wrong.push(format!("{what}, {who}: {n} conversions, {ok:?}"));
+            }
+        };
+        oracle::take_conversions();
+        let h = hl.highlights_within(&a, PositionGaps::Collapse, value, true, &budget);
+        check("a highlighter".to_string(), h, oracle::take_conversions());
+        for round in 0..2 {
+            oracle::take_conversions();
+            let h = fh.highlights_within(value, true, &budget);
+            check(format!("a field highlighter, call {round}"), h, oracle::take_conversions());
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
