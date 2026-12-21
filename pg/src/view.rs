@@ -600,7 +600,7 @@ impl Room {
 /// bytes, at most: its buckets (16 below 15 entries, else the power of two at or above 8/7 of
 /// `n`) of entries, rounded up to 16 bytes, then a control byte a bucket and 16 more (hashbrown's
 /// layout; `slot_table_bytes_bound` measures it).
-pub(crate) fn table_bytes(n: usize, entry: usize) -> u64 {
+pub(crate) const fn table_bytes(n: usize, entry: usize) -> u64 {
     let buckets = if n < 15 { 16 } else { (n * 8 / 7).next_power_of_two() };
     ((buckets * entry).next_multiple_of(16) + buckets + 16) as u64
 }
@@ -762,7 +762,11 @@ pub(crate) fn prune_slots_at(rel: &PgRelation, incarnation: u64, live: &[Segment
 pub(crate) fn prune_slots_with(rel: &PgRelation, incarnation: u64, live: &[SegmentEntry], halt: &mut impl Halt) -> bool {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
-    let live: std::collections::HashSet<u64> = live.iter().flat_map(|e| [Some(e.chain.chain_id), e.exclusion.map(|c| c.chain_id)]).flatten().collect();
+    // made at its count, so it allocates `table_bytes(ids, 8)` once (A2's pruning term)
+    let ids = live.iter().map(|e| 1 + usize::from(e.exclusion.is_some())).sum();
+    let mut set = std::collections::HashSet::with_capacity(ids);
+    set.extend(live.iter().flat_map(|e| [Some(e.chain.chain_id), e.exclusion.map(|c| c.chain_id)]).flatten());
+    let live = set;
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
     let doomed = |k: &Key| mine(k) && !(k.3 == incarnation && live.contains(&k.4));
     if SEGMENTS.with(|c| prune_map(&mut c.borrow_mut(), halt, |k, _| doomed(k), |_, _| {})) {

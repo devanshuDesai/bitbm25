@@ -475,4 +475,21 @@ pub(crate) mod tests {
         assert!(peak >= 4 << 20 && peak <= charged, "A3: the growth measured ({peak} bytes) and within its charge ({charged}): {r:?}");
         assert!(r.heap_peak as u64 <= floor1 + charged, "the attempt's peak {} within all it charged {}", r.heap_peak, floor1 + charged);
     }
+
+    /// Task 10 fix 4 (C): `Rejections::growth` bounds what remembering a miss or a refusal
+    /// allocates at its peak, measured by the counting allocator, from tables with no room left
+    /// at sizes on both sides of a doubling; where a table of 15 entries or more is rebuilt (and
+    /// no new set beside it) within 32 bytes of it, and nothing for what is already remembered.
+    #[pg_test]
+    fn rejection_growth_bound() {
+        let mut bad = Vec::new();
+        for n in [1, 3, 7, 14, 15, 16, 28, 29, 100, 1000, 28_672, 28_673] {
+            for (what, measured, charge, exact) in crate::merge::measured_rejections(n) {
+                if measured > charge || (exact && charge - measured > 32) {
+                    bad.push(format!("{what} at {n}: measured {measured}, charged {charge}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
 }

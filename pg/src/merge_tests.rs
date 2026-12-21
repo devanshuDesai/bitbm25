@@ -342,6 +342,18 @@ pub(crate) mod tests {
         assert!(peak <= K_PLAN * e, "planning peaked at {peak}, charged {} ({} entries)", K_PLAN * e, entries.len());
     }
 
+    /// Task 10 fix 4 (C): A2's pruning term holds pruning's sets at every manifest size: for n
+    /// entries (n × SEGMENT_BYTES encoded bytes at least), at most 2n live chain ids in a set made
+    /// at their count, within n × PRUNE_ENTRY_BYTES for every n up to the largest manifest's
+    /// entries; and K_PLAN holds the term.
+    #[pg_test]
+    fn prune_term_bounds_sets() {
+        let most = (INSERT_MANIFEST_BYTES as usize).div_ceil(crate::page::manifest::SEGMENT_BYTES);
+        let past: Vec<usize> = (1..=most).filter(|&n| crate::view::table_bytes(2 * n, std::mem::size_of::<u64>()) > n as u64 * PRUNE_ENTRY_BYTES).take(4).collect();
+        assert!(past.is_empty(), "past the term at {past:?} entries");
+        assert!(K_PLAN * crate::page::manifest::SEGMENT_BYTES as u64 >= PRUNE_ENTRY_BYTES, "K_PLAN holds the term");
+    }
+
     /// Task 10 fix 4 (C): pruning's sets are made at their entries' count, so each allocates what
     /// `view::table_bytes` says: 20,000 entries, every other one with an exclusion (30,000 live
     /// chain ids), pruned with a miss for the continuation's pass to keep, peak within the live

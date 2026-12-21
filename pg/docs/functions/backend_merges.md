@@ -31,8 +31,9 @@ once, however it ends:
 - `merges`: a run of segments was merged and published.
 - `no_run`: no run was worth merging, or none fit the memory budget.
 - `deferred_planning`: the attempt left its merge to a later statement without error: the
-  manifest is over 4 MiB encoded, planning's own estimate or the metadata of the segments it must
-  map doesn't fit `maintenance_work_mem`, the attempt reached its work limit (64 mapped segments,
+  manifest is over 4 MiB encoded, planning's own estimate, the metadata of the segments it must
+  map or the memory to remember the runs it leaves doesn't fit `maintenance_work_mem`, the
+  attempt reached its work limit (64 mapped segments,
   256 probes, 4 prepared runs, or twice the cap in bytes read), this backend doesn't hold the
   index's current descriptor in memory (another backend published a new jsonb path and none of
   this backend's rows has used it), the cache's stamp isn't this server's, or the manifest had

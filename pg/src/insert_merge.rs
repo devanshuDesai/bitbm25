@@ -145,6 +145,7 @@ fn run(index: &PgRelation, attempt: &mut Attempt, held: &HeldInterrupts, guard: 
                     P::OverBudget { need, .. } => ("planning-floor", need),
                     P::Header { need, .. } => ("header", need),
                     P::Slots { need, .. } => ("slot-growth", need),
+                    P::Rejections { need, .. } => ("rejection-growth", need),
                     P::ManifestTooLarge { .. } => ("manifest-too-large", None),
                     P::Stamp => ("", None),
                 };

@@ -285,7 +285,9 @@ pub(crate) const FIXED_BYTES: u64 = 4 << 20;
 /// - allocator overhead: each of at most sixteen fixed allocations rounds up to a page and keeps a
 ///   16-byte header;
 /// - the engine's small structs (`bitbm25::MERGE_FIXED`);
-/// - a pruning pass's batch of doomed keys (`view::PRUNE_BATCH_BYTES`, Codex M1).
+/// - a pruning pass's batch of doomed keys (`view::PRUNE_BATCH_BYTES`, Codex M1);
+/// - the continuation's list of the indexes it remembers (`Rejections::planned`: at most nine,
+///   so a capacity of at most 16, grown from 8 with both held) and planning's copy of it.
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn fixed_items() -> Vec<(&'static str, u64)> {
     use std::mem::size_of;
@@ -311,6 +313,7 @@ pub(crate) fn fixed_items() -> Vec<(&'static str, u64)> {
         ("allocator overhead", FIXED_ALLOCATIONS * ALLOCATION_SLACK),
         ("the engine's small structs (MERGE_FIXED)", bitbm25::MERGE_FIXED),
         ("a pruning pass's batch", crate::view::PRUNE_BATCH_BYTES),
+        ("the remembered indexes", ((16 + 8 + REMEMBERED_INDEXES + 1) * size_of::<pg_sys::Oid>()) as u64),
     ]
 }
 /// Map probes per attempt, misses included (I20).
@@ -350,12 +353,13 @@ const fn ceil_div(a: usize, b: usize) -> u64 {
 ///   decode (the largest in-memory to encoded ratio of an entry, a retired entry or a run) and
 ///   `check_runs`' two sorted copies of the runs (2);
 /// - A2 (`K_PLAN`): what planning holds a segment entry at its peak, every collection reserved
-///   at the entries' count (G1, G5): through the attempt the entry's mapping slot, its group
-///   member, its group and its barrier; then the larger of grouping's placement and a run and its
-///   member with the larger of the candidates' phase (over one stretch its stats, `merge_plan`'s
-///   copies and its plan grown by push, the run list, the bytes and the cap's ranges grown by
-///   push) and the runs' (a candidate's rejection key, and over one run its inputs thrice, its
-///   mapping and its parts twice);
+///   at the entries' count (G1, G5): the larger of pruning's sets (`PRUNE_ENTRY_BYTES`, made and
+///   freed before the rest) and the rest, which is through the attempt the entry's mapping slot,
+///   its group member, its group and its barrier; then the larger of grouping's placement and a
+///   run and its member with the larger of the candidates' phase (over one stretch its stats,
+///   `merge_plan`'s copies and its plan grown by push, the run list, the bytes and the cap's
+///   ranges grown by push) and the runs' (a candidate's rejection key, and over one run its
+///   inputs thrice, its mapping and its parts twice);
 /// - A4 (`K_CLAIM`): A1 at the size the claim's hold reads, plus `minus`' boundary cuts (2) and
 ///   its output (1), both reserved exactly (`Runs::combine`);
 /// - A6 (`K_SWAP`): the swap's decode and `claim_for_swap`'s (2 × A1), the replaced entries (1),
@@ -391,8 +395,16 @@ pub(crate) const K_PLAN: u64 = {
         + size_of::<u64>()
         + 2 * size_of::<std::ops::Range<usize>>();
     let runs = size_of::<Vec<(u64, u64)>>() + size_of::<(u64, u64)>() + 3 * size_of::<MergeInput>() + size_of::<Held>() + 2 * size_of::<bitbm25::Part>();
-    ceil_div(held + max(grouping, run + max(stretch, runs)), crate::page::manifest::SEGMENT_BYTES)
+    ceil_div(max(PRUNE_ENTRY_BYTES as usize, held + max(grouping, run + max(stretch, runs))), crate::page::manifest::SEGMENT_BYTES)
 };
+
+/// What pruning's sets hold an entry (`cache::prune_slots`, before planning's collections are
+/// made): `view::prune_slots_with`'s live chain ids (an entry's chain and its exclusion's), then
+/// `Rejections::keep`'s chain ids, one set at a time, each made `with_capacity` its count, so at
+/// most `table_bytes(2n, 8)` for n entries. That is at most n × `table_bytes(2, 8)` for every n:
+/// below 15 ids the table has 16 buckets; from 15 up, under 32n/7 buckets of 9 bytes and 16 more,
+/// under 42n + 16 bytes (`prune_term_bounds_sets` checks every n up to the largest manifest).
+pub(crate) const PRUNE_ENTRY_BYTES: u64 = crate::view::table_bytes(2, std::mem::size_of::<u64>());
 pub(crate) const K_CLAIM: u64 = K_READ + 3;
 pub(crate) const K_SWAP: u64 = 2 * K_READ + 8;
 
@@ -450,6 +462,10 @@ pub(crate) enum PlanningRefused {
     /// A3: planning's cost and the slot tables' growth to take every slot the attempt may put
     /// (`view::Room`, Codex I2), with FIXED_BYTES, over the budget: refused before they grow.
     Slots { need: Option<u64>, budget: u64 },
+    /// A3: planning's cost, the attempt's other mappings and the continuation's growth to remember
+    /// a miss or a refusal (`Rejections::growth`), with FIXED_BYTES, over the budget: refused
+    /// before it grows.
+    Rejections { need: Option<u64>, budget: u64 },
     /// The cache's STAMP isn't this cluster's (`cache::stamp_matches`): the probe never builds and
     /// never wipes, so nothing is probed (RC-I3).
     Stamp,
@@ -593,6 +609,50 @@ pub(crate) struct Rejections {
 /// Indexes whose rejections are kept.
 const REMEMBERED_INDEXES: usize = 8;
 
+/// A miss or a refusal for the continuation to remember (`Examiner::remember`).
+pub(crate) enum Remember {
+    Miss { index: pg_sys::Oid, incarnation: u64, chain_id: u64 },
+    Over { key: RejectionKey, estimate: u64, inputs_metadata: u64 },
+}
+
+/// The capacity a table of `len` entries with no room left is rebuilt at to take one more: twice
+/// its entries, and 3 for an empty one (hashbrown's own growth doubles its buckets alike).
+fn grown(len: usize) -> usize {
+    (2 * len).max(3)
+}
+
+/// What making room for one more entry in a table of `len` entries in `capacity` allocates: a
+/// table made `with_capacity(grown(len))` if it has no room left (`view::table_bytes`), else
+/// nothing.
+fn room_bytes(len: usize, capacity: usize, entry: usize) -> u64 {
+    if len == capacity {
+        crate::view::table_bytes(grown(len), entry)
+    } else {
+        0
+    }
+}
+
+/// `t` rebuilt at `grown` if it has no room for one more entry (`room_bytes`): the new table made
+/// `with_capacity`, the entries moved over, the old one freed after. An insert of a new key then
+/// allocates nothing (hashbrown reserves before it looks a key up, so a key already held is
+/// replaced through `get_mut`, never inserted).
+fn make_room<K: Eq + std::hash::Hash, V>(t: &mut HashMap<K, V>) {
+    if t.len() == t.capacity() {
+        let mut new = HashMap::with_capacity(grown(t.len()));
+        new.extend(t.drain());
+        *t = new;
+    }
+}
+
+/// `make_room` for a set.
+fn make_set_room<K: Eq + std::hash::Hash>(t: &mut HashSet<K>) {
+    if t.len() == t.capacity() {
+        let mut new = HashSet::with_capacity(grown(t.len()));
+        new.extend(t.drain());
+        *t = new;
+    }
+}
+
 impl Rejections {
     /// `index` planned now: the most recent; past the 8 most recent, the oldest one's rejections
     /// go (its planner mappings go too: `view::drop_planner_slots`, G4). The indexes remembered.
@@ -607,8 +667,42 @@ impl Rejections {
         &self.recent
     }
 
+    /// What remembering `what` allocates, exactly as `remember` makes room (`room_bytes`): a new
+    /// index's set and its slot in `misses`, room in a set for a new chain id, room in `over` for
+    /// a new key, and nothing for what is already remembered (a refusal's value is replaced). A
+    /// new key's inputs were allocated with it (A2's runs term).
+    pub(crate) fn growth(&self, what: &Remember) -> u64 {
+        use std::mem::size_of;
+        match what {
+            Remember::Miss { index, incarnation, chain_id } => match self.misses.get(&(*index, *incarnation)) {
+                Some(set) if set.contains(chain_id) => 0,
+                Some(set) => room_bytes(set.len(), set.capacity(), size_of::<u64>()),
+                None => room_bytes(self.misses.len(), self.misses.capacity(), size_of::<((pg_sys::Oid, u64), HashSet<u64>)>()) + room_bytes(0, 0, size_of::<u64>()),
+            },
+            Remember::Over { key, .. } if self.over.contains_key(key) => 0,
+            Remember::Over { .. } => room_bytes(self.over.len(), self.over.capacity(), size_of::<(RejectionKey, (u64, u64))>()),
+        }
+    }
+
+    /// Remembers `what`, allocating what `growth` says.
+    pub(crate) fn remember(&mut self, what: Remember) {
+        match what {
+            Remember::Miss { index, incarnation, chain_id } => self.miss(index, incarnation, chain_id),
+            Remember::Over { key, estimate, inputs_metadata } => self.over(key, estimate, inputs_metadata),
+        }
+    }
+
     pub(crate) fn miss(&mut self, index: pg_sys::Oid, incarnation: u64, chain_id: u64) {
-        self.misses.entry((index, incarnation)).or_default().insert(chain_id);
+        let k = (index, incarnation);
+        if !self.misses.contains_key(&k) {
+            make_room(&mut self.misses);
+            self.misses.insert(k, HashSet::new());
+        }
+        let set = self.misses.get_mut(&k).expect("a set made above");
+        if !set.contains(&chain_id) {
+            make_set_room(set);
+            set.insert(chain_id);
+        }
     }
 
     pub(crate) fn missed(&self, index: pg_sys::Oid, incarnation: u64, chain_id: u64) -> bool {
@@ -626,12 +720,11 @@ impl Rejections {
     /// `keep_runs`, which runs before any refusal is added in an attempt, so `over` holds at most
     /// the runs the current entries can form, however many flushes went by.
     pub(crate) fn keep(&mut self, index: pg_sys::Oid, incarnation: u64, live: &[SegmentEntry], halt: &mut impl crate::view::Halt) {
-        let others: Vec<(pg_sys::Oid, u64)> = self.misses.keys().filter(|k| k.0 == index && k.1 != incarnation).copied().collect();
-        for k in others {
-            self.misses.remove(&k);
-        }
+        self.misses.retain(|k, _| k.0 != index || k.1 == incarnation);
         let Some(m) = self.misses.get_mut(&(index, incarnation)) else { return };
-        let chains: HashSet<u64> = live.iter().map(|e| e.chain.chain_id).collect();
+        // made at its count, so it allocates `table_bytes(n, 8)` once (A2's pruning term)
+        let mut chains = HashSet::with_capacity(live.len());
+        chains.extend(live.iter().map(|e| e.chain.chain_id));
         crate::view::prune_set(m, halt, |id| !chains.contains(id), |_| {});
     }
 
@@ -644,6 +737,11 @@ impl Rejections {
     }
 
     pub(crate) fn over(&mut self, key: RejectionKey, estimate: u64, inputs_metadata: u64) {
+        if let Some(v) = self.over.get_mut(&key) {
+            *v = (estimate, inputs_metadata);
+            return;
+        }
+        make_room(&mut self.over);
         self.over.insert(key, (estimate, inputs_metadata));
     }
 
@@ -676,6 +774,51 @@ impl Rejections {
     pub(crate) fn misses_table(&self) -> (usize, usize) {
         (self.misses.len(), self.misses.capacity())
     }
+}
+
+/// Tests (Task 10 fix 4): what remembering allocates at its peak, measured by the counting
+/// allocator, beside `Rejections::growth`'s charge, from tables of at least `n` entries (`n` ≥ 1)
+/// with no room left: a new index's miss, a new chain id's, a new refusal, and a miss and a
+/// refusal already remembered (nothing). Each with whether the charge is exact (a table of 15
+/// entries or more rebuilt, and no new set's beside it: `table_bytes` bounds small ones).
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+pub(crate) fn measured_rejections(n: usize) -> Vec<(&'static str, u64, u64, bool)> {
+    fn measured(r: &mut Rejections, what: Remember) -> (u64, u64) {
+        let charge = r.growth(&what);
+        let scope = crate::measure::AttemptScope::open();
+        r.remember(what);
+        (scope.peak() as u64, charge)
+    }
+    /// `add` until the table `size` reads holds at least `n` and has no room left: the next k.
+    fn fill(r: &mut Rejections, n: usize, add: impl Fn(&mut Rejections, u64), size: impl Fn(&Rejections) -> (usize, usize)) -> u64 {
+        let mut k = 0;
+        while size(r).0 < n || size(r).0 < size(r).1 {
+            add(r, k);
+            k += 1;
+        }
+        k
+    }
+    let oid = |k: u64| pg_sys::Oid::from(k as u32 + 1);
+    let key = |k: u64| RejectionKey { index: oid(0), incarnation: 0, inputs: vec![(k, 0)], schema: bitbm25::SchemaId { base: 0, paths: 0 } };
+    let exact = n >= 15;
+    let mut out = Vec::new();
+    let mut r = Rejections::default();
+    let k = fill(&mut r, n, |r, k| r.miss(oid(k), 0, 1), |r| (r.misses.len(), r.misses.capacity()));
+    let (m, c) = measured(&mut r, Remember::Miss { index: oid(k), incarnation: 0, chain_id: 1 });
+    out.push(("a new index's miss", m, c, false));
+    let (m, c) = measured(&mut r, Remember::Miss { index: oid(0), incarnation: 0, chain_id: 1 });
+    out.push(("a miss remembered", m, c, true));
+    let mut r = Rejections::default();
+    let k = fill(&mut r, n, |r, k| r.miss(oid(0), 0, k), |r| r.misses.get(&(oid(0), 0)).map_or((0, 0), |s| (s.len(), s.capacity())));
+    let (m, c) = measured(&mut r, Remember::Miss { index: oid(0), incarnation: 0, chain_id: k });
+    out.push(("a new chain id's miss", m, c, exact));
+    let mut r = Rejections::default();
+    let k = fill(&mut r, n, |r, k| r.over(key(k), 1, 1), |r| (r.over.len(), r.over.capacity()));
+    let (m, c) = measured(&mut r, Remember::Over { key: key(k), estimate: 1, inputs_metadata: 1 });
+    out.push(("a new refusal", m, c, exact));
+    let (m, c) = measured(&mut r, Remember::Over { key: key(0), estimate: 2, inputs_metadata: 2 });
+    out.push(("a refusal remembered", m, c, true));
+    out
 }
 
 thread_local! {
@@ -818,7 +961,7 @@ struct Examiner<'a> {
     stop: fn() -> bool,
     stats: &'a mut PlanStats,
     /// The metadata of the mappings this attempt opened and holds, from the growth of the slot
-    /// tables that hold them (A3).
+    /// tables that hold them, and the continuation's growth (A3).
     held_new: u64,
     /// Each entry's verified mapping once examined, a slot an entry (A2: reserved exactly).
     seen: Vec<Option<Held>>,
@@ -851,6 +994,23 @@ impl<'a> Examiner<'a> {
         let own = members.iter().filter_map(|&i| self.seen[i].as_ref()).filter(|h| h.new).map(|h| h.metadata).fold(0u64, u64::saturating_add);
         self.held_new.saturating_sub(own)
     }
+    /// A3, the slot tables' rule for the continuation (Codex I2): `what` remembered, the growth
+    /// of REJECTIONS' tables it makes (`Rejections::growth`) admitted with planning's cost and
+    /// the attempt's other mappings before it is allocated, then held with them (`others`).
+    fn remember(&mut self, what: Remember) -> Result<(), PlanningRefused> {
+        let growth = REJECTIONS.with(|r| r.borrow().growth(&what));
+        if growth > 0 {
+            let need = self.planning.checked_add(self.held_new).and_then(|n| n.checked_add(growth));
+            if !need.is_some_and(|n| admits(n, self.budget)) {
+                return Err(PlanningRefused::Rejections { need: need.and_then(|n| n.checked_add(FIXED_BYTES)), budget: self.budget });
+            }
+            self.held_new = self.held_new.saturating_add(growth);
+        }
+        let _site = am_site!(A3);
+        REJECTIONS.with(|r| r.borrow_mut().remember(what));
+        Ok(())
+    }
+
     /// `bytes` more examined (checksums and sizing reads), within twice the cap.
     fn charge(&mut self, bytes: u64) -> Result<(), Halt> {
         match self.stats.examined.checked_add(bytes) {
@@ -1061,12 +1221,12 @@ impl<'a> Examiner<'a> {
                     placed.push((ranges.group(&bounds), i));
                 }
                 Ok(Examined::Missing | Examined::Damaged) => {
-                    REJECTIONS.with(|r| r.borrow_mut().miss(oid, incarnation, entries[i].chain.chain_id));
+                    self.remember(Remember::Miss { index: oid, incarnation, chain_id: entries[i].chain.chain_id }).map_err(Halt::Deferred)?;
                     barriers.push(i);
                 }
                 Err(Halt::Limit(Limit::Examined)) => {
                     limit.get_or_insert(Limit::Examined);
-                    REJECTIONS.with(|r| r.borrow_mut().miss(oid, incarnation, entries[i].chain.chain_id));
+                    self.remember(Remember::Miss { index: oid, incarnation, chain_id: entries[i].chain.chain_id }).map_err(Halt::Deferred)?;
                     barriers.push(i);
                 }
                 Err(Halt::Limit(l)) => {
@@ -1267,7 +1427,9 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
             match ex.examine(entries, i) {
                 Ok(Examined::Ready(h)) => held.push(h),
                 Ok(miss) => {
-                    REJECTIONS.with(|r| r.borrow_mut().miss(oid, incarnation, entries[i].chain.chain_id));
+                    if let Err(r) = ex.remember(Remember::Miss { index: oid, incarnation, chain_id: entries[i].chain.chain_id }) {
+                        return (Planned::Deferred(r), None);
+                    }
                     let why = if matches!(miss, Examined::Damaged) { Reason::Damaged } else { Reason::NotCached };
                     runs[k].rejected = Some(why);
                     ex.stats.left(why);
@@ -1295,7 +1457,9 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
         let bound = merge().prepare_bound().unwrap_or(u64::MAX);
         if let Err(r) = admission(bound).check(manifest_bytes) {
             ex.refused(&r);
-            REJECTIONS.with(|r| r.borrow_mut().over(key, bound, metadata));
+            if let Err(r) = ex.remember(Remember::Over { key, estimate: bound, inputs_metadata: metadata }) {
+                return (Planned::Deferred(r), None);
+            }
             runs[k].rejected = Some(Reason::OverBudget);
             ex.stats.left(Reason::OverBudget);
             continue;
@@ -1329,7 +1493,9 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
         let a = admission(estimate).with_bound(bound);
         if let Err(r) = a.check(manifest_bytes) {
             ex.refused(&r);
-            REJECTIONS.with(|r| r.borrow_mut().over(key, estimate, metadata));
+            if let Err(r) = ex.remember(Remember::Over { key, estimate, inputs_metadata: metadata }) {
+                return (Planned::Deferred(r), None);
+            }
             runs[k].rejected = Some(Reason::OverBudget);
             ex.stats.left(Reason::OverBudget);
             continue;
