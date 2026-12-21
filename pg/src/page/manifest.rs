@@ -254,6 +254,37 @@ fn decode(b: &[u8]) -> Manifest {
     Manifest { segments, retired, free: i.pages() }
 }
 
+/// The bytes the inserter's planning decodes between two asks of its stop (R7): 1 MiB.
+pub(crate) const DECODE_STRIDE: usize = 1 << 20;
+
+/// A decode ended by its stop, at the bytes decoded by then.
+#[derive(Debug)]
+pub(crate) struct Stopped(pub(crate) usize);
+
+/// Planning's ask for `decode_asking` (R7): `stop` once each DECODE_STRIDE bytes decoded.
+fn every_stride(mut stop: impl FnMut() -> bool) -> impl FnMut(usize) -> Result<(), Stopped> {
+    let mut next = DECODE_STRIDE;
+    move |decoded| {
+        if decoded < next {
+            return Ok(());
+        }
+        next = decoded + DECODE_STRIDE;
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::at("decode");
+        match stop() {
+            true => Err(Stopped(decoded)),
+            false => Ok(()),
+        }
+    }
+}
+
+/// `decode` for the inserter's planning: `ask` told the bytes decoded so far (Codex M1).
+fn decode_asking(b: &[u8], mut ask: impl FnMut(usize) -> Result<(), Stopped>) -> Result<Manifest, Stopped> {
+    let m = decode(b);
+    ask(b.len())?;
+    Ok(m)
+}
+
 /// Segment entries in the manifest's own encoding: what a parallel scan's leader hands its
 /// workers, so each opens exactly the leader's segments and exclusions (R13).
 pub(crate) fn entries_to_bytes(e: &[SegmentEntry]) -> Vec<u8> {
@@ -704,6 +735,37 @@ impl Drop for StructureGuard<'_> {
         drop(self.1.take());
         // SAFETY: held since `structure_lock`.
         unsafe { pg_sys::UnlockPage(self.0.as_ptr(), 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) }
+    }
+}
+
+#[cfg(test)]
+mod decode_stop_tests {
+    use super::*;
+
+    /// Codex M1: planning's decode asks its stop once every DECODE_STRIDE bytes, inside one large
+    /// run list too: a stop said at the first ask ends the decode within a stride and one record of
+    /// its start, and never stopped, it decodes what `decode` does (RED: the decode ran to the end
+    /// of more than 3 MiB before it asked).
+    #[test]
+    fn planning_decode_stops_each_stride() {
+        let chain = |id: u64| ChainRef { first: 1, chain_id: id, bytes: 8192, pages: 1 };
+        let entry = |k: u32| SegmentEntry { chain: chain(k.into()), rows: 1, format_version: 1, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: k, pages: Runs::from_runs(vec![(2 * k, 1)]) };
+        let entries = Manifest { segments: (0..40_000).map(entry).collect(), ..Default::default() };
+        let one_list = Manifest { free: Runs::from_runs((0..400_000u32).map(|k| (2 * k, 1)).collect()), ..Default::default() };
+        for (what, m) in [("segment entries", entries), ("one run list", one_list)] {
+            let b = encode(&m);
+            assert!(b.len() > 3 * DECODE_STRIDE, "{what}: {} bytes", b.len());
+            let mut asks = 0;
+            let r = decode_asking(&b, every_stride(|| {
+                asks += 1;
+                true
+            }));
+            let Err(Stopped(at)) = r else { panic!("{what}: decoded past the stop") };
+            assert_eq!(asks, 1, "{what}");
+            assert!((DECODE_STRIDE..DECODE_STRIDE + SEGMENT_BYTES + RUN_BYTES).contains(&at), "{what}: stopped at byte {at} of {}", b.len());
+            let all = decode_asking(&b, every_stride(|| false)).unwrap_or_else(|s| panic!("{what}: stopped unasked: {s:?}"));
+            assert!(all == decode(&b), "{what}: decoded otherwise than `decode`");
+        }
     }
 }
 
