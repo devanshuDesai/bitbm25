@@ -147,7 +147,7 @@ pub(crate) fn trim(members: &[usize], live: u64, count: usize, target: usize) ->
 #[cfg(any(test, feature = "pg_test"))]
 thread_local! {
     /// Tests: planning's units of work (an entry grouped, a member or barrier `candidates`
-    /// walks, a rejection key built, a run looked at), counted where each is done: the gaps
+    /// walks, a member walked into a rejection key, a run looked at), counted where each is done: the gaps
     /// `planning_polls_entries` measures between its stop's calls (F11).
     pub(crate) static PLAN_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -567,7 +567,12 @@ impl RejectionKey {
 
     /// A key's inputs: each member's chain id and its exclusion's (0: none).
     fn inputs_of(entries: &[SegmentEntry], run: &Run) -> Vec<(u64, u64)> {
-        run.members.iter().map(|&i| (entries[i].chain.chain_id, entries[i].exclusion.map_or(0, |c| c.chain_id))).collect()
+        run.members.iter().map(|&i| Self::input(&entries[i])).collect()
+    }
+
+    /// A key's input for entry `e`.
+    fn input(e: &SegmentEntry) -> (u64, u64) {
+        (e.chain.chain_id, e.exclusion.map_or(0, |c| c.chain_id))
     }
 }
 
@@ -1197,16 +1202,19 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
             ex.stats.left(why);
         }
     }
-    // the candidates' keys' inputs, sorted, reserved exactly (A2)
+    // the candidates' keys' inputs, sorted, reserved exactly (A2), each walked a member at a time
+    // between polls (R7: a tick every 64 members, Codex M1)
     let mut keys: Vec<Vec<(u64, u64)>> = Vec::with_capacity(runs.iter().filter(|r| r.rejected.is_none()).count());
     for r in runs.iter().filter(|r| r.rejected.is_none()) {
-        work();
-        if ex.tick() {
-            return (Planned::Interrupted, None);
+        let mut inputs = Vec::with_capacity(r.members.len());
+        for &i in &r.members {
+            work();
+            if ex.tick() {
+                return (Planned::Interrupted, None);
+            }
+            inputs.push(RejectionKey::input(&entries[i]));
         }
-        // a member walked into the key is a unit of work (Codex M1)
-        r.members.iter().for_each(|_| work());
-        keys.push(RejectionKey::inputs_of(entries, r));
+        keys.push(inputs);
     }
     keys.sort_unstable();
     REJECTIONS.with(|r| r.borrow_mut().keep_runs(oid, incarnation, schema, &keys));
