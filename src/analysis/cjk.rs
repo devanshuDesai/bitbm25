@@ -309,4 +309,45 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    /// fixes-fr6 phase 2: OpenCC converts a round in parallel, on rayon's threads, once the
+    /// round's input reaches `OPENCC_PARALLEL` bytes, and a later round reads the text the round
+    /// before grew, so a piece converts in parts of at most `OPENCC_PIECE` bytes: that size,
+    /// grown through each mode's rounds before any round, stays under the threshold (one byte more
+    /// reaches it in some mode), and `sub_pieces` cuts a piece into parts within it, at character
+    /// boundaries, rebuilding the piece, a piece no longer than it whole.
+    #[test]
+    fn no_round_reaches_opencc_parallel_threshold() {
+        // opencc-jieba-rs 9dd99ec src/opencc.rs:195, `const PARALLEL_THRESHOLD: usize = 5000;`
+        // (private), tested by `use_parallel` against each round's input length in bytes
+        assert_eq!(OPENCC_PARALLEL, 5000);
+        let reaches = |bytes: usize| {
+            CONVERTS.iter().any(|(_, mode)| {
+                let mut g = (1u64, 1u64);
+                mode.rounds().iter().any(|round| {
+                    let input = bytes as u64 * g.0 / g.1; // the most bytes this round reads
+                    g = (g.0 * round.growth.0, g.1 * round.growth.1);
+                    input >= OPENCC_PARALLEL as u64
+                })
+            })
+        };
+        assert!(!reaches(OPENCC_PIECE), "a part of {OPENCC_PIECE} bytes reaches the threshold in some round");
+        assert!(reaches(OPENCC_PIECE + 1), "{OPENCC_PIECE} is not the most bytes every round holds under the threshold");
+        let long = |c: &str, n: usize| c.repeat(n / c.len() + 1);
+        let mut pieces = vec![String::new(), "a".into(), "妥瑞症".into(), long("a", OPENCC_PIECE - 1), long("a", OPENCC_PIECE)[..OPENCC_PIECE].to_string()];
+        for c in ["a", "é", "妥", "𠗣", "a妥", "é𠗣妥"] {
+            for n in [OPENCC_PIECE + 1, 2 * OPENCC_PIECE + 3, OPENCC_CHUNK, 3 * OPENCC_PIECE] {
+                pieces.push(long(c, n));
+                pieces.push(format!("x{}", long(c, n)));
+            }
+        }
+        for piece in &pieces {
+            let parts: Vec<&str> = sub_pieces(piece).collect();
+            assert_eq!(parts.concat(), *piece);
+            assert!(parts.iter().all(|p| !p.is_empty() && p.len() <= OPENCC_PIECE), "{} bytes cut into {:?}", piece.len(), parts.iter().map(|p| p.len()).collect::<Vec<_>>());
+            if piece.len() <= OPENCC_PIECE {
+                assert!(parts.len() == usize::from(!piece.is_empty()), "a piece of {} bytes was cut", piece.len());
+            }
+        }
+    }
 }
