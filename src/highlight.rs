@@ -380,8 +380,10 @@ impl Highlighter {
         Ok(Highlighter { queries: qs.to_vec(), matchers: qs.iter().map(Query::matcher).collect::<io::Result<_>>()?, shape: crate::heap_bound::Shape::of(qs) })
     }
 
-    /// `highlights` of one value. Every buffer that grows with the value is reserved fallibly:
-    /// a refusal is `OutOfMemory`, never an abort.
+    /// `highlights` of one value. The buffers that grow with the value's tokens and marks are
+    /// reserved fallibly (`OutOfMemory` where the allocator refuses one); a few grow infallibly
+    /// within the bound (a span's slot lists and intervals, the matcher's positions), where an
+    /// allocator's refusal aborts (fixes-fr6 M6).
     pub fn highlights(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> io::Result<Highlights> {
         self.highlights_within(analyzer, gaps, value, true, &Budget::NONE)
     }

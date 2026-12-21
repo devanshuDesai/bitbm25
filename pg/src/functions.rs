@@ -580,13 +580,16 @@ fn noted(_heap: u64) {
 fn over_limit(bytes: usize, need: u64, then: Option<(&str, u64)>) -> ! {
     let (limit, kb) = (memory_limit(), |b: u64| b.div_ceil(1024));
     let detail = match then {
-        None if need > limit => format!("Its memory bound, from the document's bytes, its analyzer and its query, is {} kB; held to the limit as it read the document, its tokens or marks needed more.", kb(need)),
+        // the engine refuses before placement where the part of the bound no token changes
+        // passes the limit, else as tokens and marks come: this wording holds for both
+        // (fixes-fr6 M6)
+        None if need > limit => format!("Its memory bound, from the document's bytes, its analyzer and its query, is {} kB. Held to the limit, it was refused before it read the document, where the part of that bound its tokens don't change (its analyzer's buffers, its query's patterns: at least 24 MB for a regular expression) passes the limit, or as it read the document, where its tokens or marks did.", kb(need)),
         None => format!("Its memory bound is {} kB, and its phrase or span marks, or its marks' terms, need more than the {} kB left.", kb(need), kb(limit - need)),
         Some((what, more)) => format!("It uses up to {} kB, and {what} would take {} kB more.", kb(need), kb(more)),
     };
     Diag::new("highlight-memory-limit", PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, format!("highlighting a document of {bytes} bytes would pass bitbm25.highlight_memory_limit ({} kB)", kb(limit)))
         .detail(detail)
-        .hint("Highlight a shorter document, or have a superuser raise bitbm25.highlight_memory_limit.")
+        .hint("Highlight a shorter document or with a simpler query, or have a superuser raise bitbm25.highlight_memory_limit.")
         .raise()
 }
 
