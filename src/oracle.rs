@@ -31,8 +31,7 @@ pub fn tokenizer_heap(a: &Analyzer, text: &str) -> u64 {
     a.tokenizer_heap(std::num::Saturating(text.len() as u64), std::num::Saturating(a.tokenized_len(text))).0
 }
 
-/// The bound of one highlight that reads `bytes` bytes (`text` at least once tokenized:
-/// `tokenized_bound`)/// The limit on a segment's distinct terms this thread's test set (`None`: 2^32 - 1).
+/// The limit on a segment's distinct terms this thread's test set (`None`: 2^32 - 1).
 pub(crate) fn distinct_term_limit() -> Option<u64> {
     DISTINCT_TERMS.with(Cell::get)
 }
