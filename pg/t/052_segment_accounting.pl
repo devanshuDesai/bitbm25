@@ -350,21 +350,22 @@ if (want('main'))
 	$q->("CREATE INDEX m_idx ON m USING bitbm25 (body, grp) WITH (partition_by = 'grp', target_segment_count = 8, max_mutable_segment_size = $LIMIT, max_merged_segment_size = 1024, merge_on_insert = true, pending_analyzed = false)");
 	$q->("CREATE INDEX m_b ON m USING bitbm25 (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
 	register_table('m', 'm_idx', 'm_b');
-	$q->('CREATE TABLE done (g int, first int, backend_merges jsonb, claims jsonb, waits jsonb)');
-	$q->('CREATE TABLE att AS SELECT 0 AS sess, 0 AS round, l.* FROM bitbm25.test_last_merge() l WHERE false');
+	$q->('CREATE TABLE done (g int, first int, last int, backend_merges jsonb, claims jsonb, waits jsonb)');
+	$q->('CREATE TABLE att AS SELECT 0 AS sess, 0 AS round, 0::bigint AS delta, l.* FROM bitbm25.test_last_merge() l WHERE false');
 	cmp_ok($q->("SELECT bitbm25.segment_count('m_idx'::regclass)"), '>=', 8, 'main: the build made a segment per range');
 
 	my $from = -s $node->logfile;
 	my $c0 = anchor('start', 'm');
 
 	# `units` statements of session `$sess`, each a unit into range `$g` that records the attempt it
-	# made (the backend's own record, read right after the statement), and at its end (`$report`) the
-	# session's counters and claims
+	# made (the backend's own record, read right after the statement) with how many attempts the
+	# statement added to the backend's count (`delta`: one record keeps only the last of several),
+	# and at its end (`$report`) the session's counters and claims
 	my $writer = sub
 	{
 		my ($sess, $g, $first, $units, $report) = @_;
 		my $last = $first + $units - 1;
-		my $done = $report ? "INSERT INTO done SELECT $g, $first, (SELECT to_jsonb(b) FROM bitbm25.backend_merges() b), (SELECT to_jsonb(c) FROM bitbm25.measure_claims() c), (SELECT to_jsonb(w) FROM bitbm25.measure_waits() w);" : '';
+		my $done = $report ? "INSERT INTO done SELECT $g, $first, $last, (SELECT to_jsonb(b) FROM bitbm25.backend_merges() b), (SELECT to_jsonb(c) FROM bitbm25.measure_claims() c), (SELECT to_jsonb(w) FROM bitbm25.measure_waits() w);" : '';
 		return <<"SQL";
 DO \$\$
 DECLARE a0 bigint; a1 bigint; r int;
@@ -374,7 +375,7 @@ BEGIN
     INSERT INTO m (grp, body) SELECT $g, bitbm25.test_entropy_text($g * 1000000 + r * 40 + k, CASE WHEN k = 32 THEN 76000 ELSE 2000 END) FROM generate_series(0, 32) k;
     SELECT attempts INTO a1 FROM bitbm25.backend_merges();
     IF a1 > a0 THEN
-      INSERT INTO att SELECT $sess, r, l.* FROM bitbm25.test_last_merge() l;
+      INSERT INTO att SELECT $sess, r, a1 - a0, l.* FROM bitbm25.test_last_merge() l;
     END IF;
     COMMIT;
   END LOOP;
@@ -473,7 +474,13 @@ SQL
 		diag($outcomes);
 		$shown = 1;
 	};
-	cmp_ok($attempts, '>=', 20, "main: $attempts attempts were recorded");
+	# the concurrent runs' own sample, apart from the quiet pairs' (Codex M6): each statement added
+	# at most one attempt, so each record is one attempt, and each writer's records are as many as
+	# its own counter says it made
+	my $concurrent = $q->('SELECT count(*) FROM att WHERE sess < 8');
+	cmp_ok($concurrent, '>=', 20, "main: the concurrent runs recorded $concurrent attempts ($attempts with the quiet pairs')");
+	is($q->('SELECT count(*) FROM att WHERE delta <> 1'), '0', 'main: every statement made at most one attempt');
+	is($q->(q{SELECT string_agg(d.g || ' from ' || d.first || ': ' || (d.backend_merges->>'attempts') || ' counted, ' || a.n || ' recorded', '; ' ORDER BY d.first, d.g) FROM done d, LATERAL (SELECT count(*) n FROM att WHERE sess = d.g AND round BETWEEN d.first AND d.last) a WHERE (d.backend_merges->>'attempts')::bigint <> a.n}), '', 'main: each writer recorded as many attempts as its backend_merges counted (the writers that did not are listed)');
 	my %known = map { $_ => 1 } @OUTCOME_NAMES;
 	is(join(',', grep { !$known{$_} } map { $_->[0] } @att), '', 'main: every attempt ended in a counted outcome');
 	my @over = grep { length $_->[4] && $_->[3] > $_->[4] + $FIXED } @att;
