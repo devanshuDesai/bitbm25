@@ -22,6 +22,13 @@ thread_local! {
     static DISTINCT_TERMS: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
+/// The heap the bound charges `a`'s tokenizer alone for `text` (`heap_bound`'s
+/// `Analyzer::tokenizer_heap`, past the filters' buffers): the tests hold each packaged
+/// tokenizer's measured peak to it, so a constant under its tokenizer's peak fails (fixes-fr6 C2).
+pub fn tokenizer_heap(a: &Analyzer, text: &str) -> u64 {
+    a.tokenizer_heap(std::num::Saturating(text.len() as u64), std::num::Saturating(a.tokenized_len(text))).0
+}
+
 /// The limit on a segment's distinct terms this thread's test set (`None`: 2^32 - 1).
 pub(crate) fn distinct_term_limit() -> Option<u64> {
     DISTINCT_TERMS.with(Cell::get)

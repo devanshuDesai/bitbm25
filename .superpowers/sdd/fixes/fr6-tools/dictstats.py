@@ -1,0 +1,88 @@
+import sys, tarfile, csv, io, collections
+path, enc_name = sys.argv[1], sys.argv[2]   # extracted dictionary source directory, schema: ipadic|kodic|cedict
+import os
+members = {n: None for n in os.listdir(path)}
+def read(name):
+    return open(os.path.join(path, name), encoding='utf-8').read()
+# char.def
+cats = {}       # name -> (invoke, group, length)
+order = []
+ranges = []
+for line in read('char.def').splitlines():
+    line = line.split('#')[0].strip()
+    if not line: continue
+    f = line.split()
+    if line.startswith('0x'):
+        b = f[0].split('..')
+        lo = int(b[0],16); hi = int(b[1],16) if len(b)==2 else lo
+        ranges.append((lo, hi, f[1:]))
+        for c in f[1:]:
+            if c not in order: order.append(c)
+    else:
+        cats[f[0]] = tuple(int(x) for x in f[1:4])
+        if f[0] not in order: order.append(f[0])
+# unk.def
+unk = collections.Counter()
+for row in csv.reader(io.StringIO(read('unk.def'))):
+    if row: unk[row[0].strip()] += 1
+print('categories (invoke,group,length), unk entries:')
+for c in cats: print('  ', c, cats[c], unk[c])
+# per BMP codepoint category list (lindera: union over matching ranges in file order, DEFAULT if none)
+maxcats = 0; combos = collections.Counter(); maxU = 0; maxU_combo=None
+bounds = sorted({0, 0x10000} | {lo for lo,hi,cs in ranges} | {hi+1 for lo,hi,cs in ranges})
+for a, b in zip(bounds, bounds[1:]):
+    cp = a
+    cl = []
+    for lo, hi, cs in ranges:
+        if lo <= cp <= hi:
+            for c in cs:
+                if c not in cl: cl.append(c)
+    if not cl: cl = ['DEFAULT']
+    t = tuple(cl); combos[t] += b - a
+    U = sum(unk[c] * ((cats[c][2] + 1) if cats[c][2] > 0 else 1) for c in cl)
+    if U > maxU: maxU, maxU_combo = U, t
+    maxcats = max(maxcats, len(cl))
+print('max categories per char', maxcats)
+print('category combos:', dict(combos))
+print('U_max (unknown edges started at one position, upper bound) =', maxU, 'for', maxU_combo)
+# lexicon
+count = collections.Counter(); maxcols = 0; mincols = 99
+reading_idx = {'ipadic': 11, 'kodic': 7}.get(enc_name, 10**9)  # CC-CEDICT: no reading form
+best_ratio = (0, None); max_read = (0, None); sum_rows = 0
+for name in members:
+    if not name.endswith('.csv') or '/' in name: continue
+    for row in csv.reader(io.StringIO(read(name))):
+        if not row: continue
+        surf = row[0].strip()
+        if not surf: continue
+        try:
+            int(row[1]); int(row[2]); int(row[3])
+        except Exception:
+            continue
+        if enc_name == 'ipadic':
+            surf = surf.replace('\u2015', '\u2014').replace('\uff5e', '\u301c')
+        count[surf] += 1; sum_rows += 1
+        maxcols = max(maxcols, len(row)); mincols = min(mincols, len(row))
+        if len(row) > reading_idx:
+            r = row[reading_idx].strip()
+            if r and r != '*':
+                rb, sb = len(r.encode()), len(surf.encode())
+                if rb / sb > best_ratio[0]: best_ratio = (rb / sb, (surf, r))
+                if rb > max_read[0]: max_read = (rb, (surf, r))
+print('rows', sum_rows, 'surfaces', len(count), 'cols min/max', mincols, maxcols)
+print('max entries per surface', max(count.values()), [s for s,c in count.items() if c == max(count.values())][:3])
+print('max surface chars', max(len(s) for s in count), 'max surface bytes', max(len(s.encode()) for s in count))
+best = (0, None)
+for s in count:
+    tot = 0
+    for k in range(1, len(s)+1):
+        tot += count.get(s[:k], 0)
+    if tot > best[0]: best = (tot, s)
+print('P_max (dictionary edges started at one position) =', best[0], 'at surface', repr(best[1]), [ (best[1][:k], count.get(best[1][:k],0)) for k in range(1,len(best[1])+1) if count.get(best[1][:k],0)])
+# max number of distinct match lengths at one position
+bestl = (0, None)
+for s in count:
+    n = sum(1 for k in range(1, len(s)+1) if s[:k] in count)
+    if n > bestl[0]: bestl = (n, s)
+print('max distinct prefix-match lengths at one position', bestl)
+print('reading bytes / surface bytes max', best_ratio, 'max reading bytes', max_read)

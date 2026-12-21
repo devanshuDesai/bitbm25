@@ -677,6 +677,46 @@ fn lindera_cases(lang: &str, prose: &str, run: &str) -> Vec<(String, String)> {
 fn packaged_heap_within_their_charge() {
     use bitbm25::{Downstream, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap();
+    let mut wrong = Vec::new();
+    for (form, text) in &packaged_cases() {
+        let a: Analyzer = form.parse().unwrap();
+        let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "x", &Default::default()).unwrap().0;
+        let bound = Highlighter::new(&[q]).unwrap().bound(&a, &TextValue::One(text), false, &Downstream::default());
+        wrong.extend(packaged_within(form, text, &[bound / 8, 1 << 20]));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// fixes-fr6 C2 (the controller's review of the placeholders): each packaged tokenizer's own
+/// peak, its filters copying nothing (`case=preserve accents=preserve`), within the charge the
+/// bound gives it alone (`oracle::tokenizer_heap`), so a constant under its tokenizer's measured
+/// peak fails here, whatever slack the rest of the bound has. Prints each case's peak over its
+/// charge, for pinning the constants.
+#[cfg(any(feature = "icu", feature = "jieba", feature = "chinese-convert", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+#[test]
+fn tokenizer_heap_within_its_charge() {
+    let _one = SERIAL.lock().unwrap();
+    let mut wrong = Vec::new();
+    for (form, text) in &packaged_cases() {
+        let form = format!("{form} case=preserve accents=preserve");
+        let a: Analyzer = form.parse().unwrap();
+        a.for_each_token("warm 日本語 中文 한국어 ไทย", |_, _, _| {});
+        let charge = oracle::tokenizer_heap(&a, text);
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        a.for_each_token(text, |_, _, _| {});
+        let peak = (PEAK.load(Relaxed) - before) as u64;
+        eprintln!("{form}, {} bytes: tokenizer peak {peak}, charge {charge} ({:.3} of it)", text.len(), peak as f64 / charge.max(1) as f64);
+        if peak > charge {
+            wrong.push(format!("{form}, {} bytes: tokenizer peak {peak} past its charge {charge}", text.len()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Values built to make each packaged tokenizer grow most (`packaged_heap_within_their_charge`).
+#[cfg(any(feature = "icu", feature = "jieba", feature = "chinese-convert", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+fn packaged_cases() -> Vec<(String, String)> {
     let mut cases: Vec<(String, String)> = Vec::new();
     #[cfg(feature = "lindera-ja")]
     cases.extend(lindera_cases("ja", "東京都に住んでいる私は、毎日電車で会社に通っています。\n", "東京特許許可局"));
@@ -700,12 +740,5 @@ fn packaged_heap_within_their_charge() {
     for text in ["ภาษาไทยเป็นภาษาที่ไม่มีการเว้นวรรคระหว่างคำ", "ພາສາລາວບໍ່ມີການຍະຫວ່າງລະຫວ່າງຄໍາ", "ភាសាខ្មែរមិនដកឃ្លារវាងពាក្យ", "မြန်မာဘာသာစကားသည်စကားလုံးများကြားတွင်", "中华人民共和国北京大学", "日本語の文章です"] {
         cases.push(("icu".into(), text.repeat((12 << 10) / text.len() + 1)));
     }
-    let mut wrong = Vec::new();
-    for (form, text) in &cases {
-        let a: Analyzer = form.parse().unwrap();
-        let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "x", &Default::default()).unwrap().0;
-        let bound = Highlighter::new(&[q]).unwrap().bound(&a, &TextValue::One(text), false, &Downstream::default());
-        wrong.extend(packaged_within(form, text, &[bound / 8, 1 << 20]));
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    cases
 }
