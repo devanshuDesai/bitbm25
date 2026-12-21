@@ -1,0 +1,10 @@
+# fixes-fr6 phase 2g: the six cases phase 2's same-path floor put over the bar against 98eb1cb (C1's
+# fold, the dense highlights' stop stage), then C1's paths on ASCII text (no fold, case fold only)
+analyze|standard|en
+analyze|standard|dense
+analyze|ngram ngram=2,4|en
+analyze|edge_ngram ngram=1,5|en
+highlight|standard|a OR q|dense
+highlight|standard|zz|dense
+analyze|standard case=preserve accents=preserve|en
+analyze|standard accents=preserve|en
