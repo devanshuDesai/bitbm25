@@ -5,6 +5,9 @@
 # and two Postgres runs that share a label and a second.
 T=isolation
 . "$(dirname "$0")/common.sh"
+# these runs overlap on purpose, building and measuring at once; the default scope would hold each
+# one behind the previous run's whole run (lock.sh tests the default)
+export AB_LOCK_SCOPE=measure
 c1=e1f98c7 c2=8c2905c c3=fc557f3 c4=0ea9334
 # every run starts in the same second, by date(1)'s word
 mkdir "$WORK/bin"

@@ -3,6 +3,9 @@
 # commits, and a Postgres run stops and removes only the clusters it started.
 T=concurrent
 . "$(dirname "$0")/common.sh"
+# these runs overlap on purpose, building and measuring at once; the default scope would hold each
+# one behind the previous run's whole run (lock.sh tests the default)
+export AB_LOCK_SCOPE=measure
 c1=e1f98c7 c2=8c2905c c3=fc557f3 c4=0ea9334
 # analysis: the second run extracts its sides while the first one's builds read theirs
 FAKE_CARGO_SLEEP=3 "$REPO/bench/analysis_ab/ab.sh" one 1 a=$c1 b=$c2 >"$WORK/one.out" 2>&1 &
