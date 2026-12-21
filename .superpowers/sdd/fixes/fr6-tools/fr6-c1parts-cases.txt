@@ -1,0 +1,11 @@
+# fixes-fr6 phase 2: C1's analyze regression taken apart by path, on ASCII text (fr6-benchrun.py):
+# no fold (Chain::push's no-copy path: emit only), case fold only (fold_into's ASCII path), both
+# folds (the standard default), a stopword list (Chain::filter, outlined), and the same on dense
+analyze|standard case=preserve accents=preserve|en
+analyze|standard accents=preserve|en
+analyze|standard|en
+analyze|standard stop=english|en
+analyze|standard case=preserve accents=preserve|dense
+analyze|standard|dense
+analyze|ngram ngram=2,4 case=preserve accents=preserve|en
+analyze|ngram ngram=2,4|en

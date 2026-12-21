@@ -1,0 +1,4 @@
+SELECT id, bitbm25.highlight(arr) FROM hn WHERE arr ==> 'apple' ORDER BY id
+SELECT id, bitbm25.highlight(arr, query => 'apple') FROM hn ORDER BY id
+SELECT id, bitbm25.snippet(body) FROM hp WHERE body ==> 'apple OR w7' ORDER BY id LIMIT 500
+SELECT id, bitbm25.snippets(body, max_num_chars => 60, "limit" => 3) FROM hp WHERE body ==> 'apple OR w7' ORDER BY id LIMIT 500

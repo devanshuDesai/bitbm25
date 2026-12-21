@@ -1,0 +1,8 @@
+# fixes-fr6 phase 2: the engine cases over +0.1% against 98eb1cb in the clean run, for the same-path floor
+analyze|standard|en
+analyze|standard|dense
+analyze|ngram ngram=2,4|en
+highlight|standard|a OR q|dense
+highlight|standard|zz|dense
+highlight|ngram ngram=1,2|a b|dense
+analyze|edge_ngram ngram=1,5|en
