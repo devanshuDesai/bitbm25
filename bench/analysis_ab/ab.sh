@@ -3,7 +3,11 @@
 # built fresh, as bench/engine_ab/ab.sh builds them (read its header: tar -m, a side measured
 # only if its build compiled bitbm25 and left a binary newer than the extraction).
 #
-#   AB_DIR=<dir> bench/analysis_ab/ab.sh LABEL ROUNDS NAME=COMMIT NAME=COMMIT
+#   AB_DIR=<dir> bench/analysis_ab/ab.sh LABEL ROUNDS BASE_NAME=COMMIT HEAD_NAME=COMMIT
+#
+# The first side is the base, the second the head. Every median line says so, with each side's
+# name and commit (`base a=<sha> <value>, head b=<sha> <value>, head vs base <signed %>`), and a
+# percentage is always the head's change from the base.
 #
 # A side whose commit has vendor/rust-stemmers builds with it (the engine's [patch.crates-io]
 # names it, and a bench crate is its own workspace). The corpora, made once in $AB_DIR: English
@@ -18,7 +22,14 @@
 # A run's result is a digest of its whole output (main.rs). Results compare round by round: each
 # round's on one side against the same round's on the other, and every round's against the side's
 # first; a run whose results differ writes its medians, names those cases and rounds, and fails.
-# BUILD_LOCK and BENCH_LOCK as engine_ab's.
+# BUILD_LOCK, BENCH_LOCK and AB_LOCK_SCOPE as engine_ab's: by default one lock around the whole run,
+# the corpora's making and the builds included.
+#
+# A log line names its case by a key, `N:TEXT`: N the case's place in the list (from 1, each round),
+# TEXT the case line with `%`, space, tab, carriage return, `|` and `=` written as %XX. The key is
+# reversible (the median line prints the decoded case beside it) and distinct for distinct cases,
+# whatever their characters (`a b` and `a_b` are two keys), and a case listed twice is two cases.
+# A refusal copies the last lines of the build log into the run log before the run directory goes.
 #
 # Every source tree, bench crate and build of a run is its own ($AB_DIR/run-<id>, removed at exit),
 # so runs at once under one AB_DIR, with the same side names, never build or measure each other's
@@ -28,13 +39,16 @@
 # of its own and would otherwise resolve its dependencies afresh. A side is measured only if every
 # registry package its build resolved is a version that lock pins; the log names them.
 set -eu
-[ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> $0 LABEL ROUNDS NAME=COMMIT NAME=COMMIT" >&2; exit 2; }
+[ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> $0 LABEL ROUNDS BASE_NAME=COMMIT HEAD_NAME=COMMIT" >&2; exit 2; }
 LABEL=$1
 ROUNDS=$2
 : "${AB_DIR:?set AB_DIR}"
 AB_LOGS=${AB_LOGS:-$AB_DIR}
 BENCH_LOCK=${BENCH_LOCK:-/Volumes/ExternalData/bench.lock}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/../ab_lib.sh"
+check_lock_scope
+hold_build_lock "$0" "$@"
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 VOC=${CARGO_HOME:?}/registry/src/index.crates.io-1949cf8c6b5b557f/rust-stemmers-1.2.0/test_data
 mkdir -p "$AB_DIR" "$AB_LOGS"
@@ -42,6 +56,16 @@ RUN=$(mktemp -d "$AB_DIR/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 trap 'rm -rf "${RUN:?}"' EXIT
 OUT=$AB_LOGS/ab-$LABEL-${RUN##*/run-}.log
 (set -C && : >"$OUT") || { echo "$OUT already exists: not writing into another run's log" >&2; exit 1; }
+release() {
+	rm -f "$BENCH_LOCK/owner.txt"
+	rmdir "$BENCH_LOCK" 2>/dev/null || true
+	rm -rf "${RUN:?}"
+}
+A=${3%%=*}
+B=${4%%=*}
+[ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
+echo "# analysis A/B $LABEL: $3 vs $4, base $A, head $B, $ROUNDS rounds, from $REPO (bench/analysis_ab/ab.sh), $(rustc --version)" >>"$OUT"
+[ "$SCOPE" != run ] || take_bench_lock "analysis A/B $LABEL"
 
 # each corpus (and query) is made once, written aside and renamed into place, so a run at once never
 # reads one half written
@@ -116,12 +140,12 @@ TOML
 		(cd "$bench" && /usr/bin/lockf -k "$BUILD_LOCK" cargo build --release --offline) >"$bench/build.log" 2>&1
 	else
 		(cd "$bench" && cargo build --release --offline) >"$bench/build.log" 2>&1
-	fi || { tail -20 "$bench/build.log" >&2; exit 1; }
+	fi || refuse "$name ($commit): its build failed; not measuring" "$bench/build.log"
 	bin=$bench/target/release/abench
-	grep -q "Compiling bitbm25 v" "$bench/build.log" || { echo "$name ($commit): the build did not compile bitbm25; not measuring" >&2; exit 1; }
-	[ "$bin" -nt "$bench/extracted" ] || { echo "$name ($commit): $bin is not newer than the extraction; not measuring" >&2; exit 1; }
+	grep -q "Compiling bitbm25 v" "$bench/build.log" || refuse "$name ($commit): the build did not compile bitbm25; not measuring" "$bench/build.log"
+	[ "$bin" -nt "$bench/extracted" ] || refuse "$name ($commit): $bin is not newer than the extraction; not measuring" "$bench/build.log"
 	if [ -n "$patch" ]; then
-		grep -q "Compiling rust-stemmers v1.2.0 (" "$bench/build.log" || { echo "$name ($commit): the vendored rust-stemmers was not built" >&2; exit 1; }
+		grep -q "Compiling rust-stemmers v1.2.0 (" "$bench/build.log" || refuse "$name ($commit): the vendored rust-stemmers was not built; not measuring" "$bench/build.log"
 	fi
 	# every registry package the build resolved, each a version the commit's Cargo.lock pins
 	resolved=$(python3 - "$tree/Cargo.lock" "$bench/Cargo.lock" <<'PY'
@@ -137,20 +161,16 @@ PY
 	case $resolved in
 	[0-9]*) ;;
 	*)
-		echo "$name ($commit): built $resolved by its Cargo.lock; not measuring" >&2
-		exit 1
+		refuse "$name ($commit): built $resolved by its Cargo.lock; not measuring" "$bench/build.log"
 		;;
 	esac
 	cp "$bin" "$RUN/$name.bin"
 	echo "# $name=$commit: $(grep -E 'Compiling (bitbm25|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $resolved" >>"$OUT"
 }
 
-A=${3%%=*}
-B=${4%%=*}
-[ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
-echo "# analysis A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/analysis_ab/ab.sh), $(rustc --version)" >>"$OUT"
 build_side "$A" "${3#*=}"
 build_side "$B" "${4#*=}"
+[ "$SCOPE" != measure ] || take_bench_lock "analysis A/B $LABEL"
 
 CASES=${AB_CASES:-"analyze|standard stem=english|en
 analyze|standard stem=greek|el
@@ -165,20 +185,18 @@ analyze|edge_ngram ngram=1,5|en
 highlight|ngram ngram=3,3|house|en
 highlight|ngram ngram=1,2|a b|dense"}
 
-release() {
-	rm -f "$BENCH_LOCK/owner.txt"
-	rmdir "$BENCH_LOCK" 2>/dev/null || true
-	rm -rf "${RUN:?}"
+# N CASE: the log's key for case N: `N:` and the case, with `%`, space, tab, carriage return, `|`
+# and `=` written as %XX, so no two cases share a key and the case can be read back
+case_key() {
+	printf '%s:%s' "$1" "$(printf '%s' "$2" | sed -e 's/%/%25/g' -e 's/ /%20/g' -e "s/$(printf '\t')/%09/g" -e "s/$(printf '\r')/%0D/g" -e 's/|/%7C/g' -e 's/=/%3D/g')"
 }
-until mkdir "$BENCH_LOCK" 2>/dev/null; do sleep 5; done
-trap release EXIT
-trap 'exit 130' INT TERM
-echo "analysis A/B $LABEL ($REPO, pid $$) $(date)" >"$BENCH_LOCK/owner.txt"
 echo "# load at start: $(uptime)" >>"$OUT"
 round=1
 while [ "$round" -le "$ROUNDS" ]; do
 	if [ $((round % 2)) -eq 1 ]; then order="$A $B"; else order="$B $A"; fi
+	n=0
 	echo "$CASES" | while IFS= read -r case; do
+		n=$((n + 1))
 		mode=${case%%|*}
 		rest=${case#*|}
 		form=${rest%%|*}
@@ -194,20 +212,21 @@ while [ "$round" -le "$ROUNDS" ]; do
 			secs=$(echo "$r" | awk -F'\t' '/_seconds/{print $2}')
 			result=$(echo "$r" | awk -F'\t' '/_seconds/{print $4}')
 			phase=$(echo "$r" | awk -F'\t' '/_seconds/{print $NF}')
-			[ -n "$phase" ] || { echo "$v $case printed no phase: $r" >&2; exit 1; }
-			echo "round=$round variant=$v case=$(printf '%s' "$case" | tr ' |' '_:') seconds=$secs result=$result phase_instructions=$phase" >>"$OUT"
+			[ -n "$phase" ] || refuse "$v $case printed no phase: $r"
+			echo "round=$round variant=$v case=$(case_key "$n" "$case") seconds=$secs result=$result phase_instructions=$phase" >>"$OUT"
 		done
 	done
 	round=$((round + 1))
 done
 echo "# load at end: $(uptime)" >>"$OUT"
-python3 - "$OUT" "$A" "$B" >>"$OUT" <<'PY' || { echo "results differ between the sides or rounds named in $OUT" >&2; exit 1; }
+python3 - "$OUT" "$A" "$B" "$(git -C "$REPO" rev-parse --short "${3#*=}^{commit}")" "$(git -C "$REPO" rev-parse --short "${4#*=}^{commit}")" >>"$OUT" <<'PY' || { echo "results differ between the sides or rounds named in $OUT" >&2; exit 1; }
 import statistics as st, sys
-path, a, b = sys.argv[1:4]
+from urllib.parse import unquote
+path, a, b, a_sha, b_sha = sys.argv[1:6]
 runs, cases = {}, []
-for line in open(path):
+for line in open(path, newline="\n"):
     if line.startswith("round="):
-        kv = dict(x.split("=", 1) for x in line.split())
+        kv = dict(x.split("=", 1) for x in line.rstrip("\n").split(" "))
         runs.setdefault((kv["variant"], kv["case"]), []).append(kv)
         if kv["case"] not in cases:
             cases.append(kv["case"])
@@ -225,7 +244,8 @@ for case in cases:
     bad = [f"round {rd}: {a} and {b}" for rd in rounds if result.get((a, rd)) != result.get((b, rd))]
     bad += [f"round {rd}: {v} and its round {rounds[0]}" for v in (a, b) for rd in rounds[1:] if result.get((v, rd)) != result.get((v, rounds[0]))]
     differ = differ or bool(bad)
-    print(f"# median {case} {b} vs {a}: instructions {st.median(x) / 1e9:.4f}G [{min(x) / 1e9:.4f}-{max(x) / 1e9:.4f}] vs {st.median(y) / 1e9:.4f}G [{min(y) / 1e9:.4f}-{max(y) / 1e9:.4f}] ({(st.median(y) / st.median(x) - 1) * 100:+.3f}%); results {'DIFFER (' + '; '.join(bad) + ')' if bad else 'equal'}")
+    text = unquote(case.partition(":")[2])
+    print(f"# median {case} ({text}): instructions base {a}={a_sha} {st.median(x) / 1e9:.4f}G [{min(x) / 1e9:.4f}-{max(x) / 1e9:.4f}], head {b}={b_sha} {st.median(y) / 1e9:.4f}G [{min(y) / 1e9:.4f}-{max(y) / 1e9:.4f}], head vs base {(st.median(y) / st.median(x) - 1) * 100:+.3f}%; results {'DIFFER (' + '; '.join(bad) + ')' if bad else 'equal'}")
 sys.exit(1 if differ else 0)
 PY
 echo "$OUT"

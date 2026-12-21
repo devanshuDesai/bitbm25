@@ -1,16 +1,28 @@
 #!/bin/sh
 # Engine A/B: W0's build and merge (main.rs, binary t9bench) for two commits, each built fresh.
 #
-#   AB_DIR=<dir> bench/engine_ab/ab.sh LABEL ROUNDS NAME=COMMIT NAME=COMMIT
+#   AB_DIR=<dir> bench/engine_ab/ab.sh LABEL ROUNDS BASE_NAME=COMMIT HEAD_NAME=COMMIT
+#
+# The first side is the base, the second the head. Every median line says so, with each side's
+# name and commit (`base a=<sha> <value>, head b=<sha> <value>, head vs base <signed %>`), and a
+# percentage is always the head's change from the base.
 #
 # Every source tree, bench crate and build of a run is its own ($AB_DIR/run-<id>, removed at exit),
 # so runs at once under one AB_DIR, with the same side names, never build or measure each other's
 # sources. <id> is the run's start time and a suffix mktemp(1) makes unique; the log is
 # $AB_LOGS/ab-LABEL-<id>.log (AB_LOGS defaults to $AB_DIR), which the run creates, never writing
-# into another run's. BUILD_LOCK, if set, is a lockf(1) file each build holds. BENCH_LOCK (default
-# /Volumes/ExternalData/bench.lock) is a directory lock, with owner.txt inside, that the timed
-# rounds hold. cargo comes from the caller's environment. Do not run the script itself under
-# BUILD_LOCK: its builds take that lock.
+# into another run's. BENCH_LOCK (default /Volumes/ExternalData/bench.lock) is a directory lock,
+# with owner.txt inside. By default (AB_LOCK_SCOPE=run, bench/ab_lib.sh) the run holds it from
+# before its first build to its exit and, if BUILD_LOCK (a lockf(1) file) is set, holds that around
+# the whole run too, as fixes-fr5's run-clean.sh did: nothing else times while this run builds, and
+# no one else's build runs while it measures. AB_LOCK_SCOPE=measure takes BENCH_LOCK only for the
+# timed rounds and BUILD_LOCK only around each build, as before; its numbers carry no whole-run
+# claim. Do not run the script itself under BUILD_LOCK: it takes that lock itself. cargo comes from
+# the caller's environment.
+#
+# A refusal (a build that failed, left a stale binary or resolved unpinned versions) prints its
+# reason and copies the last lines of the build log into the run log before the run directory is
+# removed, and says so.
 #
 # Builds must not be reused. git archive stamps every file with its commit's time, and a plain tar
 # extraction keeps those times, so cargo can judge the sources older than the last build and keep
@@ -33,19 +45,27 @@
 # 600,000 rows, 1 and 4 threads. A line per run gives the phase's seconds and instructions (all
 # threads, around the timed call), the process's instructions and its peak RSS; the medians follow.
 set -eu
-[ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> $0 LABEL ROUNDS NAME=COMMIT NAME=COMMIT" >&2; exit 2; }
+[ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> $0 LABEL ROUNDS BASE_NAME=COMMIT HEAD_NAME=COMMIT" >&2; exit 2; }
 LABEL=$1
 ROUNDS=$2
 : "${AB_DIR:?set AB_DIR}"
 AB_LOGS=${AB_LOGS:-$AB_DIR}
 BENCH_LOCK=${BENCH_LOCK:-/Volumes/ExternalData/bench.lock}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/../ab_lib.sh"
+check_lock_scope
+hold_build_lock "$0" "$@"
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 mkdir -p "$AB_DIR" "$AB_LOGS"
 RUN=$(mktemp -d "$AB_DIR/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 trap 'rm -rf "${RUN:?}"' EXIT
 OUT=$AB_LOGS/ab-$LABEL-${RUN##*/run-}.log
 (set -C && : >"$OUT") || { echo "$OUT already exists: not writing into another run's log" >&2; exit 1; }
+release() {
+	rm -f "$BENCH_LOCK/owner.txt"
+	rmdir "$BENCH_LOCK" 2>/dev/null || true
+	rm -rf "${RUN:?}"
+}
 
 # NAME COMMIT: export, build, check, copy the binary into $RUN
 build_side() {
@@ -89,7 +109,7 @@ EOF
 		(cd "$bench" && /usr/bin/lockf -k "$BUILD_LOCK" cargo build --release --offline) >"$bench/build.log" 2>&1
 	else
 		(cd "$bench" && cargo build --release --offline) >"$bench/build.log" 2>&1
-	fi || { tail -20 "$bench/build.log" >&2; exit 1; }
+	fi || refuse "$name ($commit): its build failed; not measuring" "$bench/build.log"
 	pinned=$(python3 - "$tree/Cargo.lock" "$bench/Cargo.lock" <<'EOF'
 import re, sys
 def registry(path):
@@ -103,22 +123,18 @@ EOF
 	case $pinned in
 	[0-9]*) ;;
 	*)
-		echo "$name ($commit): built $pinned by its Cargo.lock; not measuring" >&2
-		exit 1
+		refuse "$name ($commit): built $pinned by its Cargo.lock; not measuring" "$bench/build.log"
 		;;
 	esac
 	bin=$bench/target/release/t9bench
 	if ! grep -q "Compiling bitbm25 v" "$bench/build.log"; then
-		echo "$name ($commit): the build did not compile bitbm25, so its binary may be an earlier one; not measuring (see $bench/build.log)" >&2
-		exit 1
+		refuse "$name ($commit): the build did not compile bitbm25, so its binary may be an earlier one; not measuring" "$bench/build.log"
 	fi
 	if [ ! "$bin" -nt "$bench/extracted" ]; then
-		echo "$name ($commit): $bin is not newer than the extraction; not measuring" >&2
-		exit 1
+		refuse "$name ($commit): $bin is not newer than the extraction; not measuring" "$bench/build.log"
 	fi
 	if [ -n "$patch" ] && ! grep -q "Compiling rust-stemmers v1.2.0 (" "$bench/build.log"; then
-		echo "$name ($commit): the vendored rust-stemmers was not built; not measuring" >&2
-		exit 1
+		refuse "$name ($commit): the vendored rust-stemmers was not built; not measuring" "$bench/build.log"
 	fi
 	cp "$bin" "$RUN/$name.bin"
 	echo "# $name=$commit: $(grep -E 'Compiling (bitbm25|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $pinned registry packages, each as its Cargo.lock pins" >>"$OUT"
@@ -127,19 +143,11 @@ EOF
 A=${3%%=*}
 B=${4%%=*}
 [ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
-echo "# engine A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/engine_ab/ab.sh), $(rustc --version)" >>"$OUT"
+echo "# engine A/B $LABEL: $3 vs $4, base $A, head $B, $ROUNDS rounds, from $REPO (bench/engine_ab/ab.sh), $(rustc --version)" >>"$OUT"
+[ "$SCOPE" != run ] || take_bench_lock "engine A/B $LABEL"
 build_side "$A" "${3#*=}"
 build_side "$B" "${4#*=}"
-
-release() {
-	rm -f "$BENCH_LOCK/owner.txt"
-	rmdir "$BENCH_LOCK" 2>/dev/null || true
-	rm -rf "${RUN:?}"
-}
-until mkdir "$BENCH_LOCK" 2>/dev/null; do sleep 5; done
-trap release EXIT
-trap 'exit 130' INT TERM
-echo "engine A/B $LABEL ($REPO, pid $$) $(date)" >"$BENCH_LOCK/owner.txt"
+[ "$SCOPE" != measure ] || take_bench_lock "engine A/B $LABEL"
 echo "# load at start: $(uptime)" >>"$OUT"
 round=1
 while [ "$round" -le "$ROUNDS" ]; do
@@ -152,16 +160,16 @@ while [ "$round" -le "$ROUNDS" ]; do
 			phase=$(echo "$r" | awk -F'\t' '/_seconds/{print $NF}')
 			ins=$(echo "$r" | awk '/instructions retired/{print $1}')
 			rss=$(echo "$r" | awk '/maximum resident set size/{print $1}')
-			[ -n "$phase" ] || { echo "$v $mode printed no phase: $r" >&2; exit 1; }
+			[ -n "$phase" ] || refuse "$v $mode printed no phase: $r"
 			echo "round=$round variant=$v mode=$(echo "$mode" | tr ' ' '_') seconds=$secs phase_instructions=$phase instructions=$ins maxrss=$rss" >>"$OUT"
 		done
 	done
 	round=$((round + 1))
 done
 echo "# load at end: $(uptime)" >>"$OUT"
-python3 - "$OUT" "$A" "$B" >>"$OUT" <<'EOF'
+python3 - "$OUT" "$A" "$B" "$(git -C "$REPO" rev-parse --short "${3#*=}^{commit}")" "$(git -C "$REPO" rev-parse --short "${4#*=}^{commit}")" >>"$OUT" <<'EOF'
 import statistics as st, sys
-path, a, b = sys.argv[1:4]
+path, a, b, a_sha, b_sha = sys.argv[1:6]
 runs = {}
 for line in open(path):
     if line.startswith("round="):
@@ -172,7 +180,7 @@ for mode in ("build_300000", "merge_600000_8_1", "merge_600000_8_4"):
     for key, unit in (("phase_instructions", 1e9), ("seconds", 1)):
         x = [float(r[key]) for r in runs[(a, mode)]]
         y = [float(r[key]) for r in runs[(b, mode)]]
-        row.append(f"{key} {st.median(x) / unit:.4f} [{min(x) / unit:.4f}-{max(x) / unit:.4f}] vs {st.median(y) / unit:.4f} [{min(y) / unit:.4f}-{max(y) / unit:.4f}] ({(st.median(y) / st.median(x) - 1) * 100:+.2f}%)")
-    print(f"# median {mode} {b} vs {a}: " + "; ".join(row))
+        row.append(f"{key}: base {a}={a_sha} {st.median(x) / unit:.4f} [{min(x) / unit:.4f}-{max(x) / unit:.4f}], head {b}={b_sha} {st.median(y) / unit:.4f} [{min(y) / unit:.4f}-{max(y) / unit:.4f}], head vs base {(st.median(y) / st.median(x) - 1) * 100:+.2f}%")
+    print(f"# median {mode}: " + "; ".join(row))
 EOF
 echo "$OUT"

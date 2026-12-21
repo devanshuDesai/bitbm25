@@ -4,7 +4,11 @@
 # side measured only if its build compiled pg_bitbm25 and left a library newer than the extraction).
 #
 #   AB_DIR=<dir> AB_SETUP=<sql file> AB_CASES=<file of statements, one a line> \
-#     bench/pg_ab/ab.sh LABEL ROUNDS NAME=COMMIT NAME=COMMIT
+#     bench/pg_ab/ab.sh LABEL ROUNDS BASE_NAME=COMMIT HEAD_NAME=COMMIT
+#
+# The first side is the base, the second the head. Every median line says so, with each side's
+# name and commit (`base a=<sha> <value>, head b=<sha> <value>, head vs base <signed %>`), and a
+# percentage is always the head's change from the base.
 #
 # Each side is packaged (`cargo pgrx package`) into pkg-NAME, never installed, and runs in a
 # cluster of its own (data-NAME, from PG_CONFIG's initdb, ports AB_PORT and AB_PORT + 1) that finds
@@ -24,10 +28,15 @@
 # result sets, rows, values and NULL can each be told apart, and its digest is the case's result
 # (instructions.py). Results compare round by round: each round's on one side against the same
 # round's on the other, and every round's against the side's first. A run whose results differ
-# writes its medians, names those cases and rounds, and fails. BUILD_LOCK and BENCH_LOCK as
-# engine_ab's.
+# writes its medians, names those cases and rounds, and fails. BUILD_LOCK, BENCH_LOCK and
+# AB_LOCK_SCOPE as engine_ab's: by default one lock around the whole run, the builds, the clusters'
+# start and AB_SETUP included.
+#
+# A refusal (a failed build, a server that did not start, a setup that failed, a statement not
+# measured) copies the last lines of the build, server or psql log into the run log before the run
+# directory, which holds them, is removed at exit, and says so.
 set -eu
-[ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> AB_SETUP=<sql> AB_CASES=<file> $0 LABEL ROUNDS NAME=COMMIT NAME=COMMIT" >&2; exit 2; }
+[ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> AB_SETUP=<sql> AB_CASES=<file> $0 LABEL ROUNDS BASE_NAME=COMMIT HEAD_NAME=COMMIT" >&2; exit 2; }
 LABEL=$1
 ROUNDS=$2
 : "${AB_DIR:?set AB_DIR}" "${AB_SETUP:?set AB_SETUP}" "${AB_CASES:?set AB_CASES}" "${PG_CONFIG:?set PG_CONFIG}"
@@ -35,6 +44,9 @@ AB_PORT=${AB_PORT:-29891}
 AB_LOGS=${AB_LOGS:-$AB_DIR}
 BENCH_LOCK=${BENCH_LOCK:-/Volumes/ExternalData/bench.lock}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/../ab_lib.sh"
+check_lock_scope
+hold_build_lock "$0" "$@"
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 BIN=$("$PG_CONFIG" --bindir)
 A=${3%%=*}
@@ -55,6 +67,11 @@ stop_all() {
 	STARTED=
 	rm -rf "${RUN:?}"
 }
+release() {
+	rm -f "$BENCH_LOCK/owner.txt"
+	rmdir "$BENCH_LOCK" 2>/dev/null || true
+	stop_all
+}
 trap stop_all EXIT
 
 build_side() {
@@ -74,10 +91,10 @@ build_side() {
 		(cd "$tree/pg" && /usr/bin/lockf -k "$BUILD_LOCK" $run) >"$tree/build.log" 2>&1
 	else
 		(cd "$tree/pg" && $run) >"$tree/build.log" 2>&1
-	fi || { tail -20 "$tree/build.log" >&2; exit 1; }
-	grep -q "Compiling pg_bitbm25 v" "$tree/build.log" || { echo "$name ($commit): the build did not compile pg_bitbm25; not measuring" >&2; exit 1; }
+	fi || refuse "$name ($commit): its build failed; not measuring" "$tree/build.log"
+	grep -q "Compiling pg_bitbm25 v" "$tree/build.log" || refuse "$name ($commit): the build did not compile pg_bitbm25; not measuring" "$tree/build.log"
 	lib=$(find "$pkg" -name 'pg_bitbm25.dylib' -o -name 'pg_bitbm25.so' | head -1)
-	[ -n "$lib" ] && [ "$lib" -nt "$tree/extracted" ] || { echo "$name ($commit): no library newer than the extraction; not measuring" >&2; exit 1; }
+	[ -n "$lib" ] && [ "$lib" -nt "$tree/extracted" ] || refuse "$name ($commit): no library newer than the extraction; not measuring" "$tree/build.log"
 	control=$(find "$pkg" -name pg_bitbm25.control | head -1)
 	sed -i '' "s|^module_pathname = .*|module_pathname = '${lib%.*}'|" "$control"
 	data=$RUN/data-$name
@@ -90,28 +107,22 @@ build_side() {
 		echo "max_parallel_workers_per_gather = 0"
 	} >>"$data/postgresql.conf"
 	if "$BIN/pg_isready" -q -h localhost -p "$3"; then
-		echo "$name: a server already answers on port $3; not measuring" >&2
-		exit 1
+		refuse "$name: a server already answers on port $3; not measuring"
 	fi
 	STARTED="$STARTED $data"
-	"$BIN/pg_ctl" -D "$data" -l "$data/log" -w start >/dev/null || { echo "$name: its server did not start on port $3 (see $data/log)" >&2; tail -3 "$data/log" >&2; exit 1; }
-	"$BIN/psql" -X -q -v ON_ERROR_STOP=1 -h localhost -p "$3" -d postgres -c "CREATE EXTENSION pg_bitbm25" -f "$AB_SETUP" >/dev/null
+	"$BIN/pg_ctl" -D "$data" -l "$data/log" -w start >/dev/null || refuse "$name: its server did not start on port $3" "$data/log"
+	"$BIN/psql" -X -q -v ON_ERROR_STOP=1 -h localhost -p "$3" -d postgres -c "CREATE EXTENSION pg_bitbm25" -f "$AB_SETUP" >/dev/null 2>"$data/setup.err" || {
+		cat "$data/log" "$data/setup.err" >"$data/setup.diag" 2>/dev/null
+		refuse "$name: CREATE EXTENSION or $AB_SETUP failed on port $3 (psql's error, after the server log's end, below)" "$data/setup.diag"
+	}
 	echo "# $name=$commit: $(grep -E 'Compiling pg_bitbm25|Finished' "$tree/build.log" | tr -s ' ' | tr '\n' ';') library $lib $(stat -f '%Sm' "$lib")" >>"$OUT"
 }
 
-echo "# Postgres A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/pg_ab/ab.sh)" >>"$OUT"
+echo "# Postgres A/B $LABEL: $3 vs $4, base $A, head $B, $ROUNDS rounds, from $REPO (bench/pg_ab/ab.sh)" >>"$OUT"
+[ "$SCOPE" != run ] || take_bench_lock "Postgres A/B $LABEL"
 build_side "$A" "${3#*=}" "$AB_PORT"
 build_side "$B" "${4#*=}" "$((AB_PORT + 1))"
-
-release() {
-	rm -f "$BENCH_LOCK/owner.txt"
-	rmdir "$BENCH_LOCK" 2>/dev/null || true
-	stop_all
-}
-until mkdir "$BENCH_LOCK" 2>/dev/null; do sleep 5; done
-trap release EXIT
-trap 'exit 130' INT TERM
-echo "Postgres A/B $LABEL ($REPO, pid $$) $(date)" >"$BENCH_LOCK/owner.txt"
+[ "$SCOPE" != measure ] || take_bench_lock "Postgres A/B $LABEL"
 echo "# load at start: $(uptime)" >>"$OUT"
 # psql's NULL in the framed results: no statement's value equals it
 NULL=ab-null-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
@@ -127,8 +138,9 @@ while [ "$round" -le "$ROUNDS" ]; do
 				"\\pset title '\\374'" "\\pset recordsep '\\376'" "\\pset fieldsep '\\377'" "\\pset null '$NULL'" \
 				"\\o '$RUN/result'" "$stmt;" "\\o /dev/null" \
 				"\\! python3 $HERE/instructions.py \$PID before" "$stmt;" "$stmt;" "$stmt;" "\\! python3 $HERE/instructions.py \$PID after" "$stmt;" |
-				"$BIN/psql" -X -q -A -v ON_ERROR_STOP=1 -h localhost -p "$port" -d postgres >"$RUN/out"
-			reading=$(python3 "$HERE/instructions.py" --read "$RUN/result" "$NULL" <"$RUN/out") || { echo "round $round, $v, case $n ($stmt): not measured" >&2; exit 1; }
+				"$BIN/psql" -X -q -A -v ON_ERROR_STOP=1 -h localhost -p "$port" -d postgres >"$RUN/out" 2>"$RUN/err" ||
+				refuse "round $round, $v, case $n ($stmt): psql failed" "$RUN/err"
+			reading=$(python3 "$HERE/instructions.py" --read "$RUN/result" "$NULL" <"$RUN/out" 2>"$RUN/err") || refuse "round $round, $v, case $n ($stmt): not measured: $(cat "$RUN/err")" "$RUN/out"
 			echo "round=$round variant=$v case=$n $reading" >>"$OUT"
 		done
 	done <"$AB_CASES"
@@ -137,9 +149,9 @@ done
 echo "# load at end: $(uptime)" >>"$OUT"
 n=0
 while IFS= read -r stmt; do n=$((n + 1)); printf '# case %s: %s\n' "$n" "$stmt" >>"$OUT"; done <"$AB_CASES"
-python3 - "$OUT" "$A" "$B" >>"$OUT" <<'PY' || { echo "results differ between the sides or rounds named in $OUT" >&2; exit 1; }
+python3 - "$OUT" "$A" "$B" "$(git -C "$REPO" rev-parse --short "${3#*=}^{commit}")" "$(git -C "$REPO" rev-parse --short "${4#*=}^{commit}")" >>"$OUT" <<'PY' || { echo "results differ between the sides or rounds named in $OUT" >&2; exit 1; }
 import statistics as st, sys
-path, a, b = sys.argv[1:4]
+path, a, b, a_sha, b_sha = sys.argv[1:6]
 runs, cases = {}, []
 for line in open(path):
     if line.startswith("round="):
@@ -161,7 +173,7 @@ for case in cases:
     bad = [f"round {rd}: {a} and {b}" for rd in rounds if result.get((a, rd)) != result.get((b, rd))]
     bad += [f"round {rd}: {v} and its round {rounds[0]}" for v in (a, b) for rd in rounds[1:] if result.get((v, rd)) != result.get((v, rounds[0]))]
     differ = differ or bool(bad)
-    print(f"# median case {case} {b} vs {a}: instructions {st.median(x) / 1e6:.2f}M [{min(x) / 1e6:.2f}-{max(x) / 1e6:.2f}] vs {st.median(y) / 1e6:.2f}M [{min(y) / 1e6:.2f}-{max(y) / 1e6:.2f}] ({(st.median(y) / st.median(x) - 1) * 100:+.3f}%); results {'DIFFER (' + '; '.join(bad) + ')' if bad else 'equal'}")
+    print(f"# median case {case} instructions: base {a}={a_sha} {st.median(x) / 1e6:.2f}M [{min(x) / 1e6:.2f}-{max(x) / 1e6:.2f}], head {b}={b_sha} {st.median(y) / 1e6:.2f}M [{min(y) / 1e6:.2f}-{max(y) / 1e6:.2f}], head vs base {(st.median(y) / st.median(x) - 1) * 100:+.3f}%; results {'DIFFER (' + '; '.join(bad) + ')' if bad else 'equal'}")
 sys.exit(1 if differ else 0)
 PY
 echo "$OUT"
