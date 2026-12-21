@@ -538,9 +538,10 @@ for my $how (qw(cancel timeout))
 # (a), the deferred case (I2): a session U holds a live claim; s1, in a savepoint, parks at
 # -finished with all its claims made; session F then fills the metapage's in-flight list, leaving
 # less than RESERVE, so release has no room. s1 is cancelled and woken: release_deferred = 1; the
-# savepoint rolls back and the transaction commits; F rolls back. The swap VACUUM ends with
-# (ReclaimInFlight, run alone: see below) frees exactly s1's captured pages and F's filler, and
-# U's claim stays listed and not free.
+# savepoint rolls back and the transaction commits; F rolls back. A VACUUM, with s1's rolled-back
+# rows to exclude, then succeeds on that metapage: it frees the claims of writers that ended before
+# it claims pages for its exclusions (Task 10 fix 5, E1), so exactly s1's and F's records leave
+# flight, every page is accounted for, and U's claim stays listed and not free.
 if (want('deferred'))
 {
 	my $t = fixture();
@@ -557,7 +558,7 @@ if (want('deferred'))
 	my $held = $q->("SELECT coalesce(string_agg(pages, ','), '') FROM bitbm25.test_in_flight('$idx'::regclass) WHERE owner NOT IN ($uxid, 0, 1)");
 	isnt($held, '', '(a) deferred: s1 holds its claim, in a subtransaction of its own');
 	my ($f) = session();
-	$f->query_safe('BEGIN');
+	my $fxid = $f->query_safe('BEGIN; SELECT pg_current_xact_id()');
 	# 128 bytes of room: under RESERVE (512), so no claim or release fits, and over what a manifest
 	# swap needs for its own claim (the free list's one-page runs make a two-page manifest: 24
 	# bytes), so VACUUM's swap can free the filler
@@ -574,19 +575,17 @@ if (want('deferred'))
 	$s->query_safe('COMMIT');
 	$f->query_safe('ROLLBACK');
 	is(in_flight($t, $uxid), $upages, "(a) deferred: U's claim is listed");
-	# the swap alone, not a VACUUM: with s1's rolled-back rows in the index, VACUUM's bulk delete
-	# claims pages for its exclusions first, and the metapage has no room for that either (the
-	# room a claim needs, RESERVE, is the room a release needs)
-	$q->("SELECT bitbm25.test_recycle('$idx'::regclass)");
-	my %free0 = map { $_ => 1 } split /,/, $q->("SELECT bitbm25.test_free_pages('$idx'::regclass)");
-	$q->("SELECT bitbm25.test_reclaim_in_flight('$idx'::regclass)");
+	# a VACUUM, not the swap alone: s1's rolled-back rows are in the index (its flush published),
+	# so the bulk delete claims pages for their exclusions, with the metapage's reserve kept
+	my $sxid = $q->("SELECT owner FROM bitbm25.test_in_flight('$idx'::regclass) WHERE owner NOT IN ($uxid, $fxid, 0, 1)");
+	my $excluded0 = $q->("SELECT coalesce(sum(excluded), 0) FROM bitbm25.test_manifest('$idx'::regclass)");
+	my ($rc, $out, $err) = $node->psql('postgres', "VACUUM $t");
+	is($rc, 0, '(a) deferred: VACUUM succeeds on the metapage the dead writers filled') or diag $err;
+	cmp_ok($q->("SELECT coalesce(sum(excluded), 0) FROM bitbm25.test_manifest('$idx'::regclass)"), '>', $excluded0, "(a) deferred: and excluded s1's rolled-back rows");
+	is(all_in_flight($t), "$uxid:$upages", "(a) deferred: s1's ($sxid) and F's ($fxid) records left flight, U's claim is still listed");
+	is($q->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)"), '0', "(a) deferred: and every page is accounted for (s1's captured pages and F's filler free or reused)");
 	my %free1 = map { $_ => 1 } split /,/, $q->("SELECT bitbm25.test_free_pages('$idx'::regclass)");
-	my $freed = join(',', sort { $a <=> $b } grep { !$free0{$_} } keys %free1);
-	is($freed, join(',', sort { $a <=> $b } split /,/, "$held,$filler"), "(a) deferred: ReclaimInFlight freed exactly s1's captured pages and F's filler");
-	is(in_flight($t, $uxid), $upages, "(a) deferred: and U's claim is still listed");
-	is(scalar(grep { $free1{$_} } split /,/, $upages), 0, "(a) deferred: and not free");
-	$q->("VACUUM $t");
-	is(in_flight($t, $uxid), $upages, "(a) deferred: a VACUUM now runs (the metapage has room again), U's claim still listed");
+	is(scalar(grep { $free1{$_} } split /,/, $upages), 0, "(a) deferred: and U's pages are not free");
 	$u->query_safe('ROLLBACK');
 	$_->quit for ($u, $s, $f);
 	$q->("VACUUM $t");
