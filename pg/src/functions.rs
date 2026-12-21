@@ -474,7 +474,8 @@ mod cost {
     /// mark's tags (grown: `fill` pushes past the exact reservation), a `$QUERY_PART` filling a
     /// part's text HTML-escaped (6 bytes a byte at most) and a space, a `$QUERY_LABEL` its label
     /// (`explain::label`: at most 2 bytes a byte) and a space, once per part of the mark (each
-    /// part of a merged mark is one raw mark's); the array's elements and outputs.
+    /// part of a merged mark is one raw mark's); an array's output slots (its present elements'
+    /// slices are held apart, `tagged_array`; fixes-fr6 I1).
     pub(super) fn tags(hl: &bitbm25::FieldHighlighter, begin: &str, end: &str, bytes: usize, elements: usize) -> Downstream {
         use std::num::Saturating as S;
         let n = |k: usize| S(k as u64);
@@ -486,7 +487,8 @@ mod cost {
         // searches would cost a short value's highlight more than the rest of its bound
         let (fill, label) = if begin.contains('$') { (count("$QUERY_PART"), count("$QUERY_LABEL")) } else { (S(0), S(0)) };
         let tags = n(begin.len()) + n(end.len()) + fill * (S(1) + S(6) * n(longest)) + label * (S(1) + S(2) * n(longest));
-        Downstream { fixed: (S(3) * n(bytes) + S(2) * n(longest) + n(elements) * S(56) + n(parts / 8) + S(64)).0, per_mark: (S(MERGED) + S(3) * tags).0, ..Downstream::default() }
+        let slot = S(size_of::<Option<String>>() as u64);
+        Downstream { fixed: (S(3) * n(bytes) + S(2) * n(longest) + n(elements) * slot + n(parts / 8) + S(64)).0, per_mark: (S(MERGED) + S(3) * tags).0, ..Downstream::default() }
     }
 
     /// `ansi`: each merged range (grown), its two events and 9 bytes of escapes; the document;
@@ -535,21 +537,28 @@ pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue, then: bitbm25::D
 
 /// `marks_of`, with the value's tokens and marks' terms when fragments are cut and scored (`cut`).
 fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm25::Downstream) -> bitbm25::Highlights {
+    highlights_holding(p, value, cut, then, 0)
+}
+
+/// `highlights_of` for a caller that holds `held` bytes of its own through the highlight (an
+/// array's present elements, fixes-fr6 I1), checked against the limit before it reserved them:
+/// the engine gets what the limit leaves past them, and the heap noted and refused counts them.
+fn highlights_holding(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm25::Downstream, held: u64) -> bitbm25::Highlights {
     let total = match value {
         bitbm25::TextValue::One(t) => t.len(),
         bitbm25::TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
     };
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::arm_expansion();
-    let budget = bitbm25::Budget { bytes: memory_limit(), then, stop: crate::diag::engine_interrupt };
+    let budget = bitbm25::Budget { bytes: memory_limit().saturating_sub(held), then, stop: crate::diag::engine_interrupt };
     let h = p.hl.highlights_within(value, cut, &budget).unwrap_or_else(|e| match e.kind() {
-        std::io::ErrorKind::QuotaExceeded => over_limit(total, p.hl.bound(&value, cut, &then), None),
+        std::io::ErrorKind::QuotaExceeded => over_limit(total, p.hl.bound(&value, cut, &then).saturating_add(held), None),
         _ => engine::<bitbm25::Highlights>(Err(e), total),
     });
     if h.truncated {
         notice_truncated(h.read_bytes, total, "highlighted");
     }
-    noted(h.heap);
+    noted(h.heap.saturating_add(held));
     h
 }
 
@@ -620,18 +629,29 @@ pub(crate) fn tagged(p: &Prepared, document: &str, begin: &str, end: &str) -> St
 }
 
 /// Each element tagged (NULL ones stay NULL), the elements placed as the field places an array.
-pub(crate) fn tagged_array(p: &Prepared, document: &[Option<&str>], begin: &str, end: &str) -> Vec<Option<String>> {
-    let total = document.iter().flatten().map(|t| t.len()).sum();
+/// The present elements' slices, held through the highlight, are counted first and checked
+/// against `bitbm25.highlight_memory_limit` before they are reserved, and the engine gets what
+/// the limit leaves past them; the output slots are charged with the rendering (`cost::tags`);
+/// a NULL element takes nothing until its output slot (fixes-fr6 I1).
+pub(crate) fn tagged_array(p: &Prepared, document: &pgrx::Array<'_, &str>, begin: &str, end: &str) -> Vec<Option<String>> {
+    let (mut present_n, mut total) = (0usize, 0usize);
+    for t in document.iter().flatten() {
+        (present_n, total) = (present_n + 1, total + t.len());
+    }
+    let held = (present_n as u64).saturating_mul(std::mem::size_of::<&str>() as u64);
+    if held > memory_limit() {
+        over_limit(total, 0, Some(("holding its non-NULL elements", held)));
+    }
     let mut present: Vec<&str> = Vec::new();
-    reserve(&mut present, document.len(), total);
+    reserve(&mut present, present_n, total);
     present.extend(document.iter().flatten());
-    let h = marks_of(p, bitbm25::TextValue::Many(&present), cost::tags(&p.hl, begin, end, total, document.len()));
+    let h = highlights_holding(p, bitbm25::TextValue::Many(&present), false, cost::tags(&p.hl, begin, end, total, document.len()), held);
     let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), total);
     let mut out = Vec::new();
     reserve(&mut out, document.len(), total);
     // the merged marks are ascending by element: each element's lead those left
     let (mut k, mut left) = (0, merged.as_slice());
-    for e in document {
+    for e in document.iter() {
         out.push(e.map(|t| {
             let (mine, rest) = left.split_at(left.partition_point(|m| m.element == k));
             (k, left) = (k + 1, rest);
@@ -811,20 +831,10 @@ pub(crate) fn highlight(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>
     Some(tagged(p, document, begin, end))
 }
 
-/// An array's elements, NULL ones None, reserved fallibly.
-fn elements_of<'b>(document: &'b pgrx::Array<'_, &str>) -> Vec<Option<&'b str>> {
-    let bytes = document.iter().map(|e| e.map_or(0, str::len)).sum();
-    let mut out = Vec::new();
-    reserve(&mut out, document.len(), bytes);
-    out.extend(document.iter());
-    out
-}
-
 pub(crate) fn highlight_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, query: Option<&str>, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
     let (document, begin, end) = (document?, begin?, end?);
     let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
-    let elements = elements_of(&document);
-    Some(tagged_array(p, &elements, begin, end))
+    Some(tagged_array(p, &document, begin, end))
 }
 
 pub(crate) fn highlight_ansi(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, wrap_to: Option<i32>, query: Option<&str>, args: AnalysisArgs) -> Option<String> {
@@ -936,8 +946,7 @@ pub(crate) fn highlight_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option
 pub(crate) fn highlight_bound_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, to: Bound, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
     let (document, begin, end) = (document?, begin?, end?);
     let site = bound(fcinfo, to, args);
-    let elements = elements_of(&document);
-    Some(tagged_array(site.prepared.as_ref().unwrap(), &elements, begin, end))
+    Some(tagged_array(site.prepared.as_ref().unwrap(), &document, begin, end))
 }
 
 #[allow(clippy::too_many_arguments)]
