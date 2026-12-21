@@ -267,9 +267,9 @@ fn decode(b: &[u8]) -> Manifest {
 /// The bytes the inserter's planning decodes between two asks of its stop (R7): 1 MiB.
 pub(crate) const DECODE_STRIDE: usize = 1 << 20;
 
-/// A decode ended by its stop, at the bytes decoded by then.
+/// A decode ended by its stop.
 #[derive(Debug)]
-pub(crate) struct Stopped(pub(crate) usize);
+pub(crate) struct Stopped;
 
 /// Planning's ask for `decode_asking` (R7): `stop` once each DECODE_STRIDE bytes decoded.
 fn every_stride(mut stop: impl FnMut() -> bool) -> impl FnMut(usize) -> Result<(), Stopped> {
@@ -282,7 +282,7 @@ fn every_stride(mut stop: impl FnMut() -> bool) -> impl FnMut(usize) -> Result<(
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         crate::mutations::at("decode");
         match stop() {
-            true => Err(Stopped(decoded)),
+            true => Err(Stopped),
             false => Ok(()),
         }
     }
@@ -791,13 +791,22 @@ mod decode_stop_tests {
         for (what, m) in [("segment entries", entries), ("one run list", one_list)] {
             let b = encode(&m);
             assert!(b.len() > 3 * DECODE_STRIDE, "{what}: {} bytes", b.len());
-            let mut asks = 0;
-            let r = decode_asking(&b, every_stride(|| {
+            let (mut asks, mut heard) = (0, None);
+            let mut stride = every_stride(|| {
                 asks += 1;
                 true
-            }));
-            let Err(Stopped(at)) = r else { panic!("{what}: decoded past the stop") };
+            });
+            let r = decode_asking(&b, |decoded| {
+                let r = stride(decoded);
+                if r.is_err() {
+                    heard.get_or_insert(decoded);
+                }
+                r
+            });
+            drop(stride);
+            assert!(r.is_err(), "{what}: decoded past the stop");
             assert_eq!(asks, 1, "{what}");
+            let at = heard.expect("the stop was heard");
             assert!((DECODE_STRIDE..DECODE_STRIDE + SEGMENT_BYTES + RUN_BYTES).contains(&at), "{what}: stopped at byte {at} of {}", b.len());
             let all = decode_asking(&b, every_stride(|| false)).unwrap_or_else(|s| panic!("{what}: stopped unasked: {s:?}"));
             assert!(all == decode(&b), "{what}: decoded otherwise than `decode`");
