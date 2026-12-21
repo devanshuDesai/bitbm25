@@ -1622,6 +1622,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// Codex M1: a candidate's rejection key is built a member at a time between polls: over one
+    /// candidate run of 200 members, no more than 64 units of planning's work (a member walked into
+    /// a key is one) pass between two of its stop's calls (RED: one poll a run, before its 200
+    /// members were walked).
+    #[pg_test]
+    fn planning_polls_key_members() {
+        many_segments("pk", 200);
+        let rel = open_named("pk_idx");
+        let meta = meta_of("pk_idx");
+        let desc = crate::descriptor::read_descriptor(&rel, &meta);
+        thread_local! {
+            static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            static GAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        fn gaps() -> bool {
+            let now = PLAN_WORK.with(|w| w.get());
+            GAP.with(|g| g.set(g.get().max(now - LAST.with(|l| l.get()))));
+            LAST.with(|l| l.set(now));
+            false
+        }
+        LAST.with(|l| l.set(PLAN_WORK.with(|w| w.get())));
+        let before = PLAN_WORK.with(|w| w.get());
+        let (p, _) = plan(&rel, &desc, &meta, 1 << 40, gaps, &mut PlanStats::default(), &mut |_| {});
+        assert!(matches!(&p, Planned::Runs { runs, .. } if runs.iter().any(|r| r.members.len() == 200)), "one run of every entry: {p:?}");
+        gaps();
+        let (gap, work) = (GAP.with(|g| g.get()), PLAN_WORK.with(|w| w.get()) - before);
+        assert!(work >= 2 * 200, "the members walked by the candidates and the key: {work} units");
+        assert!(gap <= 64, "{gap} units of planning's work between two stop calls");
+    }
+
     /// F11, G7: planning polls its stop every 64 units of its work, across grouping, the
     /// candidates, their keys and the runs, before any probe: over 100 entries (every one a
     /// remembered miss, so a barrier and a run of its own), a stop that says stop at its second

@@ -1204,6 +1204,8 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
         if ex.tick() {
             return (Planned::Interrupted, None);
         }
+        // a member walked into the key is a unit of work (Codex M1)
+        r.members.iter().for_each(|_| work());
         keys.push(RejectionKey::inputs_of(entries, r));
     }
     keys.sort_unstable();
