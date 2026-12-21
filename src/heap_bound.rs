@@ -229,10 +229,15 @@ fn map(bytes: S) -> S {
 /// three times its entries at a regrowth's peak: its dictionaries' scratch, about 1 MB a chunk
 /// (262 a byte of 4,000); its Jieba cut of the chunk, `JIEBA_CUT_HEAP`'s lists with K' prefix
 /// words of its own dictionary (343 + 24 (K' + 1)); the pieces and their concatenation and each
-/// piece's conversion (about 200). 2,048 holds K' up to 51. PLACEHOLDER (fixes-fr6 C2): K' is
-/// unscanned; phase 2's `c2-scans.sh` pins it and `tokenizer_heap_within_its_charge` holds the
-/// measured peak to it.
+/// piece's conversion (about 200). 2,048 holds K' up to 51; K' is 7 (`OPENCC_PREFIX_WORDS`), and
+/// `tokenizer_heap_within_its_charge` holds the measured peak to it.
 const OPENCC_CHUNK_HEAP: u64 = 2048;
+
+/// K', the most words of OpenCC's own Jieba dictionary that are prefixes of the text at one
+/// position, as scanned (fixes-fr6 C2: `fr6-tools/jiebastats.py` over opencc-jieba-rs 9dd99ec's
+/// `dict_hans_hant.txt.zst`, logs/fr6-p2d-opencc-jiebastats.log): 7, at 百分之八十五點.
+const OPENCC_PREFIX_WORDS: u64 = 7;
+const _: () = assert!(OPENCC_CHUNK_HEAP >= 262 + 343 + 24 * (OPENCC_PREFIX_WORDS + 1) + 200, "OPENCC_CHUNK_HEAP under its derivation at the scanned K'");
 
 /// Under `convert=`, OpenCC's heap over a value of `bytes` bytes that converts to `text`: the
 /// converted copy, reserved at `bytes` and grown past it, and its character map
