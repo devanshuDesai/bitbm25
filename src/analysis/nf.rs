@@ -303,7 +303,7 @@ mod tests {
         }
         let nonzero = classes[1..].iter().filter(|&&c| c).count();
         assert_eq!(nonzero, 55, "nonzero combining classes");
-        assert!(most <= 3 && most < RUN, "a scalar decomposes to {most} nonstarters");
+        assert!(most <= 3, "a scalar decomposes to {most} nonstarters, past the scanned 3 (RUN is at least 30)");
     }
 
     /// Strings built to reach every branch: starters that compose and don't, Hangul syllables and
