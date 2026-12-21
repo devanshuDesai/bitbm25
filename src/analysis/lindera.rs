@@ -59,7 +59,7 @@ pub(crate) fn lindera(text: &str, lang: Lang, nfkc: bool, keep_ws: bool, reading
     // corrupt build can fail, and the build's own tests load each one
     let Some(t) = tokenizer(lang, keep_ws, reading) else { return };
     if nfkc {
-        let map = super::ngram::SourceMap::rewrite(text, |g, out| out.extend(unicode_normalization::UnicodeNormalization::nfkc(g)));
+        let map = super::ngram::SourceMap::rewrite(text, |g, out| super::nf::normalize(super::nf::Form::Nfkc, g, |c| out.push(c)));
         let tokens = t.tokenize(&map.text);
         debug_assert!(tokens.is_ok(), "Lindera failed on {:?}", map.text);
         for tok in tokens.into_iter().flatten() {

@@ -176,16 +176,18 @@ impl Analyzer {
 
     /// The analyzer's own heap while it runs over one element of at most `bytes` bytes (`text`
     /// tokenized): its term buffers, each a word's filtered forms (at most c n + d bytes,
-    /// `most`), a few at once; an `ngram` value's folded copy and character map (24 bytes a
-    /// character, at most 2 characters a byte, grown by doubling); OpenCC's converted copy;
-    /// Lindera's and Jieba's token lists for the element, a few words a token.
+    /// `most`), a few at once, for the longest word the tokenizer gives, as the filters hold it
+    /// before the long-token policy cuts it (fixes-fr6 C1: not the terms the placement keeps;
+    /// normalizing holds no more, `analysis::nf`); an `ngram` value's folded copy and character
+    /// map (24 bytes a character, at most 2 characters a byte, grown by doubling); OpenCC's
+    /// converted copy; Lindera's and Jieba's token lists for the element, a few words a token.
     fn transient(&self, bytes: S, text: S, m: &Most) -> S {
         let (t, d) = self.f.stem.and_then(|i| crate::analysis::lang::LANGUAGES[i].stem).map_or((0, 0), crate::analysis::lang::Stem::growth);
         let (c, den) = crate::analyzer::stemmed_bytes(t);
         let word = ceil_div(s(c) * text.max(bytes), den) + s(d);
         let map = |chars: S| s(3) * chars * (s(1) + size::<(usize, Range<usize>)>());
         let tokens = s(m.tokens as u64);
-        s(4) * word.min(s(m.term_bytes as u64) + s(d))
+        s(4) * word
             + s(3) * text
             + match self.tok {
                 Tokenizer::Ngram { .. } => map(ngram_chars(self, bytes)),
