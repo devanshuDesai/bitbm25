@@ -1449,6 +1449,34 @@ pub(crate) mod tests {
         assert_eq!(manifest_of("wv_idx").segments.len(), 1, "with 1 MiB over its need VACUUM merges it");
     }
 
+    /// Task 10 fix 6 (F1): a run whose inputs' metadata already rule its merge out is refused
+    /// before the sizing pass. Two segments under a schema widened by 1000 paths: the engine's
+    /// floor (`estimate_floor`, from rows and fields alone) with the AM terms passes a budget the
+    /// sizing pass's own bound (E13) fits, and VACUUM at that budget walks no term and leaves both.
+    #[pg_test]
+    fn vacuum_floor_refuses_unsized() {
+        Spi::run("CREATE TABLE wf (id serial, body text, doc jsonb); CREATE INDEX wf_idx ON wf USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        for s in 0..2 {
+            Spi::run(&format!("INSERT INTO wf (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
+            flush_all("wf_idx");
+        }
+        Spi::run("SELECT bitbm25.test_widen_paths('wf_idx'::regclass, 1000)").unwrap();
+        let v = crate::view::open_view(&open_named("wf_idx"));
+        let merge = bitbm25::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), v.parts.clone()).unwrap();
+        let am = am_bytes(v.parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap()).sum(), 0, manifest_bytes_of("wf_idx"), 0).unwrap() + FIXED_BYTES;
+        let (floor, bound) = (merge.estimate_floor().unwrap() + am, merge.prepare_bound().unwrap() + am);
+        drop(v);
+        assert!(bound + (2 << 20) < floor, "the sizing pass's bound fits under the floor: bound {bound}, floor {floor}");
+        let budget = floor - (1 << 20);
+        Spi::run(&format!("SET maintenance_work_mem = '{}kB'", budget / 1024)).unwrap();
+        let walks = bitbm25::oracle::TERM_WALKS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::test_helpers::cleanup("wf_idx");
+        let walked = bitbm25::oracle::TERM_WALKS.load(std::sync::atomic::Ordering::Relaxed) - walks;
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        assert_eq!(walked, 0, "VACUUM at {budget} bytes ran no sizing pass (floor need {floor}, bound need {bound})");
+        assert_eq!(manifest_of("wf_idx").segments.len(), 2, "and left the run");
+    }
+
     /// F13 (C13): a slot's verified mapping outlives its file's replacement; once evicted, the
     /// replacement (one payload byte changed, header intact) is mapped again, checksummed and
     /// found damaged: the inserter's open returns Damaged and the file is removed.

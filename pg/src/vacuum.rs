@@ -359,7 +359,10 @@ fn merge_groups(view: &crate::view::View) -> Groups {
 /// Admitted with the inserter's rule (R14; Task 10 fix 5, E2), before it takes a chain id or
 /// claims a page: the engine's lower bound (E13) before the sizing pass and its estimate (E1–E12)
 /// after it, each with the access method's terms at the manifest's size then (`am_bytes`, A1–A6)
-/// and FIXED_BYTES (`admits`). The estimate sizes the output from the index's current fields and
+/// and FIXED_BYTES (`admits`). The pass is given the engine's share of `budget` (Task 10 fix 6,
+/// F1): a merge whose floor alone passes it (the inputs' rows, fields and columns:
+/// `estimate_floor`) is refused before the pass, and a pass stops as soon as what it has found
+/// does; the estimate would refuse either. The estimate sizes the output from the index's current fields and
 /// columns, so a schema widened since the inputs were built is charged. A3 is what the inputs
 /// hold: their mappings' metadata and their exclusions' bits. A5, the output's page list, is
 /// charged at the assembled segment's exact length, checked once more before the copy (VACUUM has
@@ -378,9 +381,12 @@ fn merge(index: &PgRelation, desc: &crate::descriptor::Descriptor, parts: Vec<bi
     if !admitted(merge.prepare_bound().unwrap_or(u64::MAX), 0) {
         return None;
     }
+    let limit = crate::merge::am_bytes(held, 0, read_meta(index).manifest.bytes, 0).map_or(0, |am| budget.saturating_sub(crate::merge::FIXED_BYTES).saturating_sub(am));
     // SAFETY: the index's catalog row.
     let scratch = crate::build::scratch_dir(unsafe { (*(*index.as_ptr()).rd_rel).reltablespace });
-    let prepared = merge.scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).prepare().unwrap_or_else(raise);
+    let bitbm25::Sized::Prepared(prepared) = merge.scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).prepare_within(limit).unwrap_or_else(raise) else {
+        return None;
+    };
     let estimate = prepared.estimate().unwrap_or(u64::MAX);
     if !admitted(estimate, 0) {
         return None;
