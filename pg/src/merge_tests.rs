@@ -1515,6 +1515,28 @@ pub(crate) mod tests {
         assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM vp WHERE body ==> 'common'").unwrap().unwrap(), 18_000);
     }
 
+    /// Task 10 fix 6 (F2): a part short of the run keeps merge_plan's rule, its oldest member
+    /// holding no more live rows than the rest of it, so VACUUM doesn't rewrite a segment to take
+    /// in newer ones a fraction of its size. Three segments of 12000 rows and two of 300, at a
+    /// budget halfway between what the merge of the newest three needs and what the merge of two
+    /// of the large ones needs: VACUUM merges the two small ones and leaves the large ones.
+    #[pg_test]
+    fn vacuum_parts_keep_the_plan_rule() {
+        Spi::run("CREATE TABLE vr (id serial, body text); CREATE INDEX vr_idx ON vr USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        for (s, rows) in [12000, 12000, 12000, 300, 300].into_iter().enumerate() {
+            Spi::run(&format!("INSERT INTO vr (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, {rows}) i")).unwrap();
+            flush_all("vr_idx");
+        }
+        let (three, large) = (vacuum_need("vr_idx", 2..5), vacuum_need("vr_idx", 1..3));
+        let budget = three + (large - three) / 2;
+        assert!(three + (1 << 20) < budget, "the newest three fit, with room: three {three}, two large {large}");
+        Spi::run(&format!("SET maintenance_work_mem = '{}kB'", budget / 1024)).unwrap();
+        crate::test_helpers::cleanup("vr_idx");
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        assert_eq!(rows_of("vr_idx"), vec![(12000, 0), (12000, 0), (12000, 0), (600, 0)], "the small ones merged, the large ones left");
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM vr WHERE body ==> 'common'").unwrap().unwrap(), 36_600);
+    }
+
     /// F13 (C13): a slot's verified mapping outlives its file's replacement; once evicted, the
     /// replacement (one payload byte changed, header intact) is mapped again, checksummed and
     /// found damaged: the inserter's open returns Damaged and the file is removed.

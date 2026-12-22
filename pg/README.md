@@ -450,8 +450,11 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   or claims a page. A merge the inputs' rows and fields alone show cannot fit is refused before
   its inputs' terms are read, and a sizing pass stops as soon as the terms it has read show the
   merge cannot fit. A run whose merge does not fit is merged in parts that do: its newest
-  segments, as many as fit, then the newest of those left, and so on; a segment whose merge with
-  the one before it does not fit is left for a VACUUM with more memory. A VACUUM runs at most four
+  segments, as many as fit, then the newest of those left, and so on. A part short of the run
+  keeps the merge plan's rule, its oldest segment holding no more live rows than the others
+  together, so a large segment is not rewritten to take in a few small new ones; a segment that
+  merges with none of its neighbours that way within the budget is left for a VACUUM with more
+  memory. A VACUUM runs at most four
   sizing passes whose merge then does not fit, and after the fourth it merges nothing more. The
   inserter's merge also needs this backend to hold the index's current descriptor in memory, as the rows it
   inserts leave it: after another backend publishes a new jsonb path, this backend's attempts are

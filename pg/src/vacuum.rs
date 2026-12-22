@@ -330,10 +330,10 @@ impl Sizer {
 
     /// How many of the newest of `parts` (a run's members still to merge, oldest first, `bytes`
     /// each) to size next: the most, `least` at fewest, whose lower bound (E13) fits, whose floor
-    /// with the excess per byte found so far (`MARGIN` over it) fits too, and that aren't
-    /// `skipped`. None when none are, or when no refused pass is left. Both tests grow with the
+    /// with the excess per byte found so far (`MARGIN` over it) fits too, and that `allowed`
+    /// allows. None when none are, or when no refused pass is left. Both tests grow with the
     /// members taken, so the most is searched.
-    fn take(&self, index: &PgRelation, schema: &std::sync::Arc<bitbm25::Schema>, parts: &[bitbm25::Part], bytes: &[u64], least: usize, skipped: impl Fn(usize) -> bool) -> Option<usize> {
+    fn take(&self, index: &PgRelation, schema: &std::sync::Arc<bitbm25::Schema>, parts: &[bitbm25::Part], bytes: &[u64], least: usize, allowed: impl Fn(usize) -> bool) -> Option<usize> {
         if self.refusals == 0 {
             return None;
         }
@@ -358,7 +358,7 @@ impl Sizer {
                 hi = mid - 1;
             }
         }
-        (least..=lo).rev().find(|&k| !skipped(k))
+        (least..=lo).rev().find(|&k| allowed(k))
     }
 
     /// What a whole pass sized: an estimate `engine` over a floor `floor` for inputs of `bytes`.
@@ -389,11 +389,13 @@ fn raise<T>(e: std::io::Error) -> T {
 
 /// Merges `members`, a run (oldest first), as far as the budget lets it (Task 10 fix 6, F2): the
 /// whole run if its merge fits; else its newest members, as many as fit, then the newest of
-/// those left, and so on, each part merged and published alone. A member that can't merge with
-/// the one before it is left as it is, and so is a run of one member that doesn't fit. A run
-/// with no row left is dropped whole, and nothing of it is read. Returns how many segments its
-/// merges removed. A part refused, by the estimate or at its swap, is `skipped` for the rest of
-/// the VACUUM.
+/// those left, and so on, each part merged and published alone. A part short of the members left
+/// keeps merge_plan's rule: its oldest member holds no more live rows than the rest of it, so no
+/// segment is rewritten to take in newer ones a fraction of its size, and each rewrite at least
+/// doubles what its oldest member held. A member that merges with none of those before it that
+/// way is left as it is, and so is a run of one member that doesn't fit. A run with no row left
+/// is dropped whole, and nothing of it is read. Returns how many segments its merges removed. A
+/// part refused, by the estimate or at its swap, is `skipped` for the rest of the VACUUM.
 fn merge_in_parts(index: &PgRelation, view: &crate::view::View, members: &[usize], sizer: &mut Sizer, skipped: &mut std::collections::HashSet<Vec<MergeInput>>) -> usize {
     let entries = &view.entries;
     let inputs_of = |m: &[usize]| -> Vec<MergeInput> { m.iter().map(|&i| MergeInput::of(&entries[i])).collect() };
@@ -411,12 +413,14 @@ fn merge_in_parts(index: &PgRelation, view: &crate::view::View, members: &[usize
     }
     let parts: Vec<bitbm25::Part> = members.iter().map(|&i| if view.parts.is_empty() { crate::view::vacuum_part(index, view.incarnation, &entries[i], Scope::File) } else { view.parts[i].clone() }).collect();
     let bytes: Vec<u64> = members.iter().map(|&i| entries[i].chain.bytes).collect();
+    let live: Vec<u64> = members.iter().map(|&i| entries[i].rows - entries[i].excluded).collect();
     let schema = std::sync::Arc::new(view.desc.engine_schema());
     let least = members.len().min(2);
     let (mut end, mut removed) = (members.len(), 0);
     while end >= least {
-        let Some(k) = sizer.take(index, &schema, &parts[..end], &bytes[..end], least, |k| skipped.contains(&inputs_of(&members[end - k..end]))) else {
-            // its newest member merges with none of those before it: left as it is
+        let allowed = |k: usize| (k == end || live[end - k] <= live[end - k + 1..end].iter().sum::<u64>()) && !skipped.contains(&inputs_of(&members[end - k..end]));
+        let Some(k) = sizer.take(index, &schema, &parts[..end], &bytes[..end], least, allowed) else {
+            // its newest member merges with none before it, within the budget and the rule: left as it is
             end -= 1;
             continue;
         };
