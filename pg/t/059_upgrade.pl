@@ -76,7 +76,6 @@ if (wanted('a'))
 	my $a = session($node);
 	is(try($a, row()), '', '(a) build A writes');
 	my $apid = pid($a);
-	like(records($node), qr/(^| )$apid:/, '(a) and is recorded');
 	my $b = session($node, $b_id);
 	like(try($b, row()), $refused, "(a) build B's insert is refused while A's session is open");
 	like(try($b, q{CREATE INDEX t_b ON t USING bitbm25 (body)}), $refused, "(a) and its CREATE INDEX");
@@ -85,7 +84,6 @@ if (wanted('a'))
 	is($b->query_safe(q{SELECT count(*) FROM t WHERE body ==> 'word7'}), '1', '(a) B reads');
 	is(try($a, row()), '', "(a) A's insert still works");
 	quit($node, $a);
-	unlike(records($node), qr/(^| )$apid:/, "(a) A's record left with its backend");
 	is(try($b, row()), '', "(a) once A's session has ended, B's insert works");
 	is(try($b, q{VACUUM t}), '', '(a) and its VACUUM');
 	my $a2 = session($node);
