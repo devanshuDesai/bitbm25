@@ -17,13 +17,16 @@ pub(crate) fn descriptor_reads() -> u64 {
 }
 
 /// Calls this backend made to Postgres's `RecoveryInProgress()` for a metapage read
-/// (`page::meta::recovery_in_progress`).
+/// (`page::meta::recovery_in_progress`; pg_test builds, where it counts).
+#[cfg(any(test, feature = "pg_test"))]
 static RECOVERY_READS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn count_recovery_read() {
     RECOVERY_READS.fetch_add(1, Relaxed);
 }
 
+#[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn recovery_reads() -> u64 {
     RECOVERY_READS.load(Relaxed)
 }
