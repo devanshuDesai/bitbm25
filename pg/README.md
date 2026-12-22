@@ -447,8 +447,13 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   autovacuum worker, when set), counting the inputs' exclusions too, which only VACUUM merges. It
   has none of the inserter's limits: no bound on the manifest, no cap on the output, whose page
   list is counted at its exact size once the segment is assembled, before VACUUM takes a chain id
-  or claims a page. A merge that does not fit is left for a VACUUM with more memory. The inserter's
-  merge also needs this backend to hold the index's current descriptor in memory, as the rows it
+  or claims a page. A merge the inputs' rows and fields alone show cannot fit is refused before
+  its inputs' terms are read, and a sizing pass stops as soon as the terms it has read show the
+  merge cannot fit. A run whose merge does not fit is merged in parts that do: its newest
+  segments, as many as fit, then the newest of those left, and so on; a segment whose merge with
+  the one before it does not fit is left for a VACUUM with more memory. A VACUUM runs at most four
+  sizing passes whose merge then does not fit, and after the fourth it merges nothing more. The
+  inserter's merge also needs this backend to hold the index's current descriptor in memory, as the rows it
   inserts leave it: after another backend publishes a new jsonb path, this backend's attempts are
   deferred (`deferred_planning`) until a row it inserts has used the new descriptor. It merges only
   segments whose cache files this backend can map, and builds none.
@@ -513,8 +518,8 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   after the VACUUM can leave an analyzed record that release refuses.
 - VACUUM frees the page claims of writers that ended without publishing, then excludes dead rows,
   flushes, merges segments as the engine's merge plan says within `maintenance_work_mem` (admitted
-  as the inserter's merge is; a merge that needs more is skipped), and frees pages no snapshot can
-  read. The index does not shrink except through REINDEX.
+  as the inserter's merge is; a run whose merge needs more is merged in parts that fit), and frees
+  pages no snapshot can read. The index does not shrink except through REINDEX.
 - Deleted rows count toward BM25 statistics until VACUUM rewrites their segment
   (`dead_percent_threshold`).
 

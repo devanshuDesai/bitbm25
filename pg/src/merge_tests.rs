@@ -1477,6 +1477,44 @@ pub(crate) mod tests {
         assert_eq!(manifest_of("wf_idx").segments.len(), 2, "and left the run");
     }
 
+    /// What VACUUM's merge of the entries `at` of `index` needs: the engine's estimate, the AM
+    /// terms (the inputs' metadata, the manifest now, no output) and FIXED_BYTES.
+    fn vacuum_need(index: &str, at: std::ops::Range<usize>) -> u64 {
+        let rel = open_named(index);
+        let v = crate::view::open_view(&rel);
+        let parts = v.parts[at].to_vec();
+        let held: u64 = parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap()).sum();
+        // SAFETY: the index's catalog row.
+        let scratch = crate::build::scratch_dir(unsafe { (*(*rel.as_ptr()).rd_rel).reltablespace });
+        let estimate = bitbm25::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), parts).unwrap().scratch(&scratch.0).prepare().unwrap().estimate().unwrap();
+        estimate + am_bytes(held, 0, manifest_bytes_of(index), 0).unwrap() + FIXED_BYTES
+    }
+
+    /// Task 10 fix 6 (F2): a run too big for the budget is merged in parts that each fit. Six
+    /// equal segments of distinct terms, at a budget that admits the merge of three of them but
+    /// not of four: VACUUM merges them in two or three parts, newest first, never above the
+    /// budget, and every row is still found.
+    #[pg_test]
+    fn vacuum_merges_in_parts() {
+        Spi::run("CREATE TABLE vp (id serial, body text); CREATE INDEX vp_idx ON vp USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        for s in 0..6 {
+            Spi::run(&format!("INSERT INTO vp (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, 3000) i")).unwrap();
+            flush_all("vp_idx");
+        }
+        let budget = vacuum_need("vp_idx", 3..6).max(vacuum_need("vp_idx", 0..3)) + (64 << 10);
+        let four = vacuum_need("vp_idx", 2..6).min(vacuum_need("vp_idx", 0..4));
+        assert!(budget < four, "three fit where four don't: budget {budget}, four {four}");
+        Spi::run(&format!("SET maintenance_work_mem = '{}kB'", budget / 1024)).unwrap();
+        Spi::run("SELECT bitbm25.measure_heap_scope(true)").unwrap();
+        crate::test_helpers::cleanup("vp_idx");
+        let peak = Spi::get_one::<i64>("SELECT peak - live FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        let left = rows_of("vp_idx");
+        assert!((2..=3).contains(&left.len()), "merged in parts that fit {} bytes: {left:?}", budget / 1024 * 1024);
+        assert!(peak as u64 <= budget / 1024 * 1024, "VACUUM's measured peak {peak} within the budget {}", budget / 1024 * 1024);
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM vp WHERE body ==> 'common'").unwrap().unwrap(), 18_000);
+    }
+
     /// F13 (C13): a slot's verified mapping outlives its file's replacement; once evicted, the
     /// replacement (one payload byte changed, header intact) is mapped again, checksummed and
     /// found damaged: the inserter's open returns Damaged and the file is removed.
