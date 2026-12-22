@@ -67,7 +67,7 @@ SKIP: {
 	my ($upd_out, $upd_err);
 	$new->psql('postgres', 'ALTER EXTENSION pg_bitbm25 UPDATE', stdout => \$upd_out, stderr => \$upd_err, on_error_die => 1);
 	is($n->(q{SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'}), '0.1.1', 'the catalog is at 0.1.1');
-	like($upd_err, qr/WARNING:  pg_bitbm25 0\.1\.1: reconnect every session that started before the new library was installed before you set merge_on_insert on any index/, 'the update tells the operator to reconnect older sessions before setting merge_on_insert (M5)');
+	like($upd_err, qr/WARNING:  pg_bitbm25 0\.1\.1: restart Postgres before any bitbm25 index is written, unless it was restarted after the new library was installed/, 'the update tells the operator to restart Postgres before any write (M5, item D)');
 	# \df: the contract's signatures (the plan's Interface contract: the argument, the result, the volatility and the parallel safety)
 	my $sig = sub { $n->(qq{SELECT pg_get_function_identity_arguments(p.oid) || ' -> ' || pg_get_function_result(p.oid) || ' ' || p.provolatile::text || p.proparallel::text FROM pg_proc p WHERE p.pronamespace = 'bitbm25'::regnamespace AND p.proname = '$_[0]'}) };
 	is($sig->('segment_count'), 'index regclass -> bigint ss', 'segment_count(index regclass) bigint, stable and parallel safe');

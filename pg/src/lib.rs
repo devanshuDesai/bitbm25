@@ -103,6 +103,7 @@ mod synonyms;
 mod tinql;
 #[cfg(any(test, feature = "pg_test"))]
 mod tinql_tests;
+mod upgrade;
 #[cfg(any(test, feature = "pg_test"))]
 mod scale_tests;
 mod vacuum;

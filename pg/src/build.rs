@@ -1094,6 +1094,9 @@ pub unsafe extern "C-unwind" fn bitbm25_parallel_build_main(_seg: *mut pg_sys::d
         pg_sys::pgstat_report_query_id(h.queryid as _, false);
         let heap = pg_sys::table_open(h.heap, heap_lock as pg_sys::LOCKMODE);
         let index_rel = pg_sys::index_open(h.index, index_lock as pg_sys::LOCKMODE);
+        // the worker loaded the library itself: the build installed when it started, not
+        // necessarily its leader's
+        crate::upgrade::check(index_rel);
         pg_sys::InstrStartParallelQuery();
         let info = pg_sys::BuildIndexInfo(index_rel);
         (*info).ii_Concurrent = h.concurrent;
