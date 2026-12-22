@@ -943,4 +943,23 @@ mod tests {
         assert!(p.contains("\"Custom Plan Provider\":\"bitbm25\"") && p.contains("\"Not Pushed Down\":[\"(id > $"), "{p}");
         assert_eq!(ids(correlated), [8, 7, 6]);
     }
+
+    /// Planning a query again asks Postgres for the recovery state no more once recovery is
+    /// over (fixes-fr6 phase 2i: each metapage read made a guarded `RecoveryInProgress()` call,
+    /// about 160 instructions, and a plan of case 17's WHERE reads the metapage about twelve times).
+    #[pg_test]
+    fn planning_again_reads_no_recovery_state() {
+        Spi::run(
+            "CREATE TABLE r AS SELECT g AS id, 't' || (g % 7) AS title, 'apple w' || g AS body, 'k' || (g % 5) AS tag FROM generate_series(1, 50) g;
+             CREATE INDEX r_idx ON r USING bitbm25 (title, body, tag bitbm25_keyword_ops)",
+        )
+        .unwrap();
+        let q = "EXPLAIN (COSTS OFF) SELECT id FROM r WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'";
+        Spi::run(q).unwrap();
+        let before = crate::testing::recovery_reads();
+        for _ in 0..10 {
+            Spi::run(q).unwrap();
+        }
+        assert_eq!(crate::testing::recovery_reads() - before, 0, "ten plans after the first asked for the recovery state");
+    }
 }

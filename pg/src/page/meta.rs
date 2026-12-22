@@ -176,6 +176,8 @@ pub(crate) fn recovery_in_progress() -> bool {
         crate::mutations::mark("bitbm25-mutation:test_metapage_in_recovery");
         return true;
     }
+    #[cfg(any(test, feature = "pg_test"))]
+    crate::testing::count_recovery_read();
     // SAFETY: a plain read of the recovery state.
     unsafe { pg_sys::RecoveryInProgress() }
 }

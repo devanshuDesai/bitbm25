@@ -16,6 +16,18 @@ pub(crate) fn descriptor_reads() -> u64 {
     DESCRIPTOR_READS.load(Relaxed)
 }
 
+/// Calls this backend made to Postgres's `RecoveryInProgress()` for a metapage read
+/// (`page::meta::recovery_in_progress`).
+static RECOVERY_READS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn count_recovery_read() {
+    RECOVERY_READS.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn recovery_reads() -> u64 {
+    RECOVERY_READS.load(Relaxed)
+}
+
 /// Engine schemas this backend built from descriptors (each parses the fields' analyzers).
 static ENGINE_SCHEMAS: AtomicU64 = AtomicU64::new(0);
 
