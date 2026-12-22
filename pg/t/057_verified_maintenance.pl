@@ -304,10 +304,9 @@ if (want('d'))
 # the index merging down to one segment (target_segment_count = 1): on odd cycles the writer's budget
 # (6 MB) lets its attempt examine, map and checksum the newest run but leaves it over budget, and
 # VACUUM, in the other session, then merges that run away; on even cycles the writer merges (64 MB).
-# VACUUM runs with 1 GB: its merges are admitted as the inserter's are (Task 10 fix 5, E2), and the
-# whole index's merge stops fitting 64 MB a few dozen cycles in, which would leave every run to
-# pile up (55 segments by cycle 190); with 1 GB the index holds at most 6 after any VACUUM, and the
-# case allows 10.
+# VACUUM runs at the session's 64 MB: its merges are admitted as the inserter's are (Task 10 fix 5,
+# E2), the whole index's merge stops fitting it a few dozen cycles in, and a run whose merge doesn't
+# fit is merged in parts that do (Task 10 fix 6, F2). The case allows 10 segments after any VACUUM.
 # After each of the writer's attempts, its mappings hold no obsolete segment of the index: slots at
 # most its live segments and exclusions (pruning drops what the manifest no longer holds), none of
 # them a mapping of a file unlinked since. A reader's cursor over a part, open for the first ten
@@ -343,7 +342,7 @@ if (want('e'))
 		$maxslots = $slots if $slots > $maxslots;
 		$unlinked += $unl;
 		$sql->("DELETE FROM te WHERE id IN (SELECT id FROM te ORDER BY id LIMIT 4)");
-		$sql->("SET maintenance_work_mem = '1GB'; VACUUM te");
+		$sql->('VACUUM te');
 		my $left = $sql->("SELECT count(*) FROM bitbm25.test_manifest('$idx'::regclass)");
 		$most = $left if $left > $most;
 		if ($cycle == 10)
