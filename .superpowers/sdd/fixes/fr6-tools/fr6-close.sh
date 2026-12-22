@@ -3,14 +3,20 @@
 # tokenizers' tests and warnings. Each command runs under the shared build lock with its output in
 # logs/fr6-close-<name>.log (a header names the head and its tracked changes; rc= ends it).
 # PART=engine runs the engine tests and warnings, PART=pg the Postgres checks; unset, both.
+# FR6_CLOSE_TAG (default empty) goes into every log name: logs/fr6-close<TAG>-<name>.log.
+# FR6_CLOSE_SKIP: step names not run (each logged as skipped), for a close resumed after a step
+# that finished under an earlier start. Never edit this file while a close runs it: sh reads it as
+# it goes.
 T=$(cd "$(dirname "$0")" && pwd)
 . $T/fr6-env.sh
 export PERL5LIB=/Volumes/ExternalData/XDG/perl5/lib/perl5
 PKG=icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko
 L=$X/logs
-H=$L/fr6-close-head.txt
+C=fr6-close${FR6_CLOSE_TAG:-}
+H=$L/$C-head.txt
 run() { # NAME DIR COMMAND
-	name=$1; log=$L/fr6-close-$1.log; dir=$2; shift 2
+	name=$1; log=$L/$C-$1.log; dir=$2; shift 2
+	case " ${FR6_CLOSE_SKIP:-} " in *" $name "*) echo "$name: skipped (FR6_CLOSE_SKIP)"; return ;; esac
 	room
 	echo "# $(git -C $W rev-parse --short HEAD) $(git -C $W status --porcelain --untracked-files=no | wc -l | tr -d ' ') tracked changes; $(date '+%F %T'); $*" > $log
 	/usr/bin/lockf -k $FR6_BUILD_LOCK sh -c "cd $dir && $* >>$log 2>&1; echo rc=\$? >>$log"
@@ -29,8 +35,8 @@ if part pg; then
 	run check17 $W/pg env -u PG_CONFIG -u BITBM25_PREV_INSTALL PGPORT=29717 ./check.sh 17
 fi
 if part engine; then
-	run warnings $W env OUTDIR=$L/warnings-fr6 sh $X/warnings.sh
+	run warnings $W env OUTDIR=$L/warnings-$C sh $X/warnings.sh
 	run warn-pkg $W cargo check --offline --tests --features $PKG
-	echo "  features=[$PKG] warning lines=$(grep -c '^warning' $L/fr6-close-warn-pkg.log) error lines=$(grep -c '^error' $L/fr6-close-warn-pkg.log)"
+	echo "  features=[$PKG] warning lines=$(grep -c '^warning' $L/$C-warn-pkg.log) error lines=$(grep -c '^error' $L/$C-warn-pkg.log)"
 fi
 echo "end ${PART:-all}: head=$(git -C $W rev-parse --short HEAD) status: $(git -C $W status --porcelain --untracked-files=no | wc -l | tr -d ' ') tracked changes; $(date '+%F %T')" >>$H
