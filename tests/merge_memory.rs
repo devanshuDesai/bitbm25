@@ -1208,6 +1208,29 @@ fn prepared_walks() {
     }
 }
 
+/// Task 10 fix 6: a prepared merge's walks find each output term's inputs in O(log n) key
+/// comparisons, the sizing pass and assembly alike, not in a scan of every input's next term (2n
+/// a term, which made a 153-input VACUUM's sizing pass take 32 s in pg's dev build).
+#[test]
+fn prepared_walk_compares_log_inputs() {
+    let _g = serial();
+    let n = 64usize;
+    let own = |id: u64, _: &mut Rng| (vec![Some(words(64, |k| format!("t{}", id as usize * 64 + k)))], vec![]);
+    let c = mcase("interleaved", (0..n as u64).map(|s| input(None, s..s + 1, 300 + s, own).part).collect(), None);
+    let terms = (64 * n) as u64;
+    let most = terms * 4 * n.ilog2() as u64;
+    for threads in [1, 4] {
+        let d = scratch("compares");
+        let k0 = oracle::KEY_COMPARES.load(Relaxed);
+        let p = merge_of(&c, threads).scratch(&d).prepare().unwrap();
+        let k1 = oracle::KEY_COMPARES.load(Relaxed);
+        drop(p.assemble().unwrap());
+        let k2 = oracle::KEY_COMPARES.load(Relaxed);
+        assert!(k1 - k0 <= most && k2 - k1 <= most, "threads {threads}: {terms} terms of {n} inputs: sizing compared {} keys, assembly {}, at most {most}", k1 - k0, k2 - k1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 #[test]
 fn output_limit_stops() {
     let _g = serial();
