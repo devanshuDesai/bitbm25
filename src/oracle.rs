@@ -1073,6 +1073,11 @@ pub fn estimate_charges(p: &crate::PreparedMerge) -> Vec<(u8, &'static str, u64)
     p.charges().unwrap_or_default().into_iter().map(|(c, b)| (c as u8, c.name(), b)).collect()
 }
 
+/// `Merge::estimate_floor` by class, as `estimate_charges` lists the estimate's.
+pub fn floor_charges(m: &crate::Merge) -> Vec<(u8, &'static str, u64)> {
+    m.floor_charges().unwrap_or_default().into_iter().map(|(c, b)| (c as u8, c.name(), b)).collect()
+}
+
 /// A column's four section tags (`PLAIN_TAG`, `DICT_TAG`, ...) and whether it keeps a
 /// dictionary; None for no such column.
 pub fn column_encoding(seg: &crate::Segment, column: u16) -> Option<([u16; 4], bool)> {

@@ -708,6 +708,81 @@ impl crate::Merge {
         sizing_bound(&crate::views(&self.parts), self.schema.as_deref(), self.threads)
     }
 
+    /// At most `PreparedMerge::estimate()` (E1–E12) for any queue quota, from the inputs'
+    /// metadata alone, before the sizing pass: a merge this refuses, the estimate refuses too
+    /// (Task 10 fix 6, F1). None on overflow.
+    pub fn estimate_floor(&self) -> Option<u64> {
+        self.floor_charges()?.iter().try_fold(0u64, |a, &(_, b)| a.checked_add(b))
+    }
+
+    /// Each class of `PreparedMerge::charges` at the least the sizing pass can make it, by
+    /// `Charge`: what the inputs' metadata fixes (rows, inputs, fields and their settings, columns,
+    /// key bounds, the cut table's length, threads, scratch path) at its value; what only the walk
+    /// knows (extents, a column's merge, the largest term, the output's terms, the cut keys, the
+    /// batches' bounds) at 0; the live rows as the rows less their exclusions' set bits.
+    pub(crate) fn floor_charges(&self) -> Option<Vec<(Charge, u64)>> {
+        let segs = crate::views(&self.parts);
+        let schema = self.schema.as_deref();
+        let first = segs.first()?.0;
+        let (n, threads) = (segs.len() as u64, self.threads as u64);
+        let nf = schema.map_or(first.fields.len(), |s| s.fields.len());
+        let nc = schema.map_or(first.columns.len(), |s| s.columns.len());
+        let all_rows = segs.iter().map(|s| s.0.rows() as u64).sum::<u64>();
+        let live = segs.iter().map(|(s, del)| (s.rows() as u64).saturating_sub(del.iter().map(|w| u64::from(w.count_ones())).sum())).sum::<u64>();
+        // each output field as `size` records it, with no extent
+        let fields: Vec<seg::FieldShape> = (0..nf)
+            .map(|f| {
+                let cfg = segs.iter().find_map(|s| s.0.fields.get(f)).map(|fd| fd.cfg.clone()).or_else(|| schema.map(|s| seg::FieldCfg::of(&s.fields[f])))?;
+                let nulls = segs.iter().any(|s| s.0.fields.get(f).is_none_or(|fd| fd.has_nulls()));
+                Some(seg::FieldShape { positions: cfg.positions, nulls, ext: 0, texts: seg::texts_len(&cfg) })
+            })
+            .collect::<Option<_>>()?;
+        let keys: Vec<u64> = segs.iter().map(|s| s.0.longest_key_bound() as u64).collect();
+        let longest = segs.iter().zip(&keys).map(|(s, &k)| k + 2 * u64::from(nf > 1 && !s.0.multi())).max().unwrap_or(0);
+        // the cut table's entries (`size`: one fewer than the batches at the largest lexicon's
+        // groups), each key at 0 bytes, and the batches' records
+        let groups = segs.iter().map(|s| s.0.terms_count()).max().unwrap_or(0).div_ceil(16);
+        let cuts = batch_count(&segs, self.threads)?.min(groups).saturating_sub(1) as u64;
+        let nb = cuts + 1;
+        let npf = fields.iter().filter(|f| f.positions).count() as u64;
+        let e1 = 12 * live + 20 * n;
+        let e2 = 4 * all_rows + 24 * n + 8;
+        let e3 = 16 * live;
+        let e4 = fields.iter().map(|f| 4 * live + if f.nulls { live } else { 0 } + f.texts as u64).sum::<u64>() + seg::field_inputs_bytes(nf);
+        let e5 = seg::field_copies_bytes(nf, live as usize);
+        let e6 = seg::finalization_bound(&fields, nc, live as usize);
+        let dir = self.scratch.as_ref().map_or(0, |d| d.as_os_str().len()) as u64 + 2 * 52;
+        let kept = std::mem::size_of::<column::Out>() as u64 + 4 * (dir + 1 + 16) + std::mem::size_of::<crate::ColumnKind>() as u64;
+        let nc64 = nc as u64;
+        let e7 = nc64 * kept + 16 + if nc > 0 { 64 * (n + 4) + dir + 64 } else { 0 };
+        let e8 = cuts * std::mem::size_of::<Vec<u8>>() as u64
+            + nb * std::mem::size_of::<BatchSize>() as u64
+            + nb * npf * std::mem::size_of::<(u16, u64)>() as u64
+            + 8 * nb
+            + nf as u64 * (std::mem::size_of::<seg::FieldShape>() as u64 + 8)
+            + 8 * n
+            + shape_bytes(fields.iter().map(|f| f.texts), nc, segs.len());
+        let e9 = threads.checked_mul(keys.iter().map(|&k| seg::TERM_ITER_BYTES as u64 + k + std::mem::size_of::<Option<Meta>>() as u64 + 4).sum::<u64>() + 16)?;
+        let e10 = threads.checked_mul(longest + 32 * (n + 1) + 8 * n)?;
+        let e11 = if self.threads == 1 { 0 } else { nb * std::mem::size_of::<Option<(Reserved<'static>, seg::Encoded)>>() as u64 };
+        let e12 = longest + seg::header_bytes(nf, nc, seg::sections_of(&fields, nc)) as u64 + 2 * seg::SECTION_WRITER_BYTES as u64;
+        let all = [
+            (Charge::E1Rows, e1),
+            (Charge::E2RowMaps, e2),
+            (Charge::E3Ids, e3),
+            (Charge::E4FieldRows, e4),
+            (Charge::E5FieldCopies, e5),
+            (Charge::E6Finalization, e6),
+            (Charge::E7Columns, e7),
+            (Charge::E8Cuts, e8),
+            (Charge::E9Iterators, e9),
+            (Charge::E10TermScratch, e10),
+            (Charge::E11Queue, e11),
+            (Charge::E12Assembler, e12),
+        ];
+        // a charge a negative control leaves out of the estimate is left out here too (C22)
+        Some(all.into_iter().map(|(c, b)| (c, if crate::kept(c.name()) { b } else { 0 })).collect())
+    }
 }
 
 impl PreparedMerge {

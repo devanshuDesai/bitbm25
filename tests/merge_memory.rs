@@ -924,6 +924,95 @@ fn prepare_bound_covers_sizing() {
     }
 }
 
+/// A generated merge for `estimate_floor_bounds_estimate`: a schema widened step by step from one
+/// field (each step a field, with or without positions, or an int or keyword column), one to five
+/// inputs each built at some step, merged under the schema at a step no earlier than theirs; rows
+/// with NULL fields and values, and rows excluded at random, an input wholly so now and then.
+fn generated(rng: &mut Rng, base: u64) -> MCase {
+    enum Step {
+        Field(bool),
+        Column(char),
+    }
+    let first = rng.next() % 2 == 0;
+    let steps: Vec<Step> = (0..rng.next() % 6).map(|_| if rng.next() % 2 == 0 { Step::Field(rng.next() % 2 == 0) } else { Step::Column(if rng.next() % 2 == 0 { 'i' } else { 'k' }) }).collect();
+    let at = |p: usize| {
+        let pos = std::iter::once(first).chain(steps[..p].iter().filter_map(|s| if let Step::Field(pos) = s { Some(*pos) } else { None }));
+        let fields = pos.map(|p| if p { field() } else { plain_field() }).collect();
+        let kinds = steps[..p].iter().filter_map(|s| if let Step::Column(k) = s { Some(*k) } else { None });
+        let mut s = Schema::new(SchemaId { base, paths: p as u32 }, fields, columns(kinds));
+        s.order_field = Some(0);
+        s
+    };
+    let (n, vocab) = (1 + rng.next() % 5, 50 + rng.next() % 5_000);
+    let mut built = Vec::new();
+    let mut start = 0;
+    for k in 0..n {
+        let s = at((rng.next() % (steps.len() as u64 + 1)) as usize);
+        let rows = 1 + rng.next() % 3_000;
+        let (nf, kinds): (usize, Vec<bool>) = (s.fields.len(), s.columns.iter().map(|c| c.kind == ColumnKind::Int).collect());
+        let row = move |id: u64, r: &mut Rng| {
+            let texts = (0..nf).map(|f| (f == 0 || (id + f as u64) % 3 != 0).then(|| text(r, vocab, "g"))).collect();
+            let values = kinds.iter().map(|&int| match (id % 4, int) {
+                (0, _) => Value::Null,
+                (_, true) => Value::Int(id as i64 * 3 - 70),
+                (_, false) => Value::Keyword(format!("k{}", id % 23).into_bytes().into()),
+            });
+            (texts, values.collect())
+        };
+        let part = input(Some(&s), start..start + rows, base * 8 + k, row).part;
+        let part = match rng.next() % 5 {
+            0 => part,
+            1 if n > 1 && k > 0 => excluding(part, |_| true),
+            m => excluding(part, move |id| id % (m + 1) == 0),
+        };
+        built.push((part, s.id.paths));
+        start += rows;
+    }
+    let latest = built.iter().map(|b| b.1 as usize).max().unwrap_or(0);
+    let schema = at(latest + (rng.next() % (steps.len() - latest + 1) as u64) as usize);
+    mcase(&format!("generated {base}"), built.into_iter().map(|b| b.0).collect(), Some(schema))
+}
+
+/// Task 10 fix 6, F1: `estimate_floor` is at most the estimate of the merge that runs, class by
+/// class, over generated merges (deletions, widened schemas, columns, several inputs) on 1 and 4
+/// threads at any queue quota, and with any one charge left out of both (C22's controls).
+#[test]
+fn estimate_floor_bounds_estimate() {
+    let _g = serial();
+    let mut rng = Rng(0xF1F1);
+    let names = oracle::charge_sites();
+    let mut over = Vec::new();
+    for case in 0..80u64 {
+        let c = generated(&mut rng, 7_000 + case);
+        let dropped = (case % 5 == 4).then(|| names[(rng.next() % 12) as usize].1);
+        for threads in [1, 4] {
+            let d = scratch("floor");
+            if let Some(name) = dropped {
+                bitbm25::negative::drop(name);
+            }
+            let m = merge_of(&c, threads).scratch(&d);
+            let (floor, total) = (oracle::floor_charges(&m), m.estimate_floor().unwrap());
+            let p = m.prepare().unwrap();
+            let largest = p.batch_bounds().iter().copied().max().unwrap_or(0);
+            let p = p.queue_bytes([0, largest, 16 << 20][(rng.next() % 3) as usize]);
+            let (est, estimate) = (oracle::estimate_charges(&p), p.estimate().unwrap());
+            bitbm25::negative::clear();
+            assert_eq!(floor.len(), est.len(), "{}: the floor has every class", c.name);
+            for (f, e) in floor.iter().zip(&est) {
+                if f.2 > e.2 {
+                    over.push(format!("{} threads {threads} (dropped {dropped:?}): {} floor {} past its charge {}", c.name, f.1, f.2, e.2));
+                }
+            }
+            if total > estimate {
+                over.push(format!("{} threads {threads}: floor {total} past the estimate {estimate}", c.name));
+            }
+            drop(p);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+    assert!(over.is_empty(), "{over:#?}");
+}
+
 /// A case whose batches' bounds are about equal: `vocab` terms (16 a lexicon group, one batch a
 /// group when there are at most 32 groups), each in as many rows.
 fn uniform(rows: u64, vocab: usize) -> MCase {
