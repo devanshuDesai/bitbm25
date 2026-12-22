@@ -3,19 +3,19 @@ round 5: ab-fr5-analysis-98eb1cb-clean-20261220-003301-YH6nDZ.log
 
 | Case | base 98eb1cb | head 4019f6f | head vs base | round 5 (e92ef98 vs 98eb1cb) | verdict |
 |---|---|---|---|---|---|
-| analyze:standard_stem=english:en | 2.6076G [2.6076-2.6078] | 2.6040G [2.6040-2.6041] | -0.138% | +0.000% | within |
-| analyze:standard_stem=greek:el | 8.7587G [8.7586-8.7627] | 7.7159G [7.7159-7.7177] | -11.906% | +0.000% | within |
-| analyze:standard:en | 0.3831G [0.3831-0.3833] | 0.3801G [0.3801-0.3801] | -0.783% | +0.000% | within |
-| highlight:standard_stem=english:tion_OR_"the_house":en | 3.8863G [3.8849-3.8911] | 3.8285G [3.8278-3.8319] | -1.487% | -0.129% | within |
-| analyze:standard:dense | 1.6069G [1.6069-1.6070] | 1.5889G [1.5889-1.5890] | -1.120% | +0.000% | within |
-| highlight:standard:a_OR_q:dense | 3.4503G [3.4494-3.4510] | 3.4190G [3.4187-3.4245] | -0.907% | -0.159% | within |
-| analyze:standard_stem=english:distinct | 2.1785G [2.1785-2.1785] | 2.1741G [2.1740-2.1745] | -0.202% | +0.000% | within |
+| analyze:standard_stem=english:en | 2.6076G [2.6076-2.6078] | 2.6040G [2.6040-2.6041] | -0.136% | +0.002% | within |
+| analyze:standard_stem=greek:el | 8.7587G [8.7586-8.7627] | 7.7159G [7.7159-7.7177] | -11.906% | -0.000% | within |
+| analyze:standard:en | 0.3831G [0.3831-0.3833] | 0.3801G [0.3801-0.3801] | -0.783% | +0.004% | within |
+| highlight:standard_stem=english:tion_OR_"the_house":en | 3.8863G [3.8849-3.8911] | 3.8285G [3.8278-3.8319] | -1.487% | -0.128% | within |
+| analyze:standard:dense | 1.6069G [1.6069-1.6070] | 1.5889G [1.5889-1.5890] | -1.120% | -0.001% | within |
+| highlight:standard:a_OR_q:dense | 3.4503G [3.4494-3.4510] | 3.4190G [3.4187-3.4245] | -0.907% | -0.158% | within |
+| analyze:standard_stem=english:distinct | 2.1785G [2.1785-2.1785] | 2.1741G [2.1740-2.1745] | -0.203% | -0.000% | within |
 | highlight:standard_stem=english:@many:distinct | 5.7198G [5.7192-5.7210] | 4.1854G [4.1852-4.1856] | -26.826% | -0.233% | within |
-| analyze:ngram_ngram=2,4:en | 2.7561G [2.7561-2.7572] | 2.7354G [2.7354-2.7356] | -0.751% | +0.004% | within |
-| analyze:edge_ngram_ngram=1,5:en | 0.9034G [0.9034-0.9036] | 0.8859G [0.8859-0.8859] | -1.937% | +0.011% | within |
+| analyze:ngram_ngram=2,4:en | 2.7561G [2.7561-2.7572] | 2.7354G [2.7354-2.7356] | -0.751% | +0.002% | within |
+| analyze:edge_ngram_ngram=1,5:en | 0.9034G [0.9034-0.9036] | 0.8859G [0.8859-0.8859] | -1.941% | +0.002% | within |
 | highlight:ngram_ngram=3,3:house:en | 11.0833G [11.0829-11.0866] | 10.9089G [10.9085-10.9141] | -1.574% | -0.822% | within |
 | highlight:ngram_ngram=1,2:a_b:dense | 9.4311G [9.4181-9.4342] | 9.1672G [9.1659-9.1689] | -2.798% | -2.574% | within |
-| highlight:standard:zz:dense | 2.8649G [2.8645-2.8663] | 2.8358G [2.8353-2.8368] | -1.016% | -0.105% | within |
+| highlight:standard:zz:dense | 2.8649G [2.8645-2.8663] | 2.8358G [2.8353-2.8368] | -1.013% | -0.107% | within |
 
-largest change: -0.138% (analyze:standard_stem=english:en); every result equal: True
+largest change: -0.136% (analyze:standard_stem=english:en); every result equal: True
 

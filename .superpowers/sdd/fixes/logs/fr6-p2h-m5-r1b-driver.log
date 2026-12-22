@@ -16,3 +16,12 @@ mixed2 full: K = 8, D = -0.283%, sd 0.180 pp, 0.95 interval [-0.434%, -0.132%], 
 ruling on r1b rc=0
 rerun of highlight (OVERLAPPED: a prove sample at the minute-rounded start) and held (UNRECORDED) 16:36:21
 stage pg:98eb1cb (head 4019f6f): waiting for the build lock 16:36:21
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-highlight-98eb1cb-final2-20261221-164759-Vkf9cV.log
+highlight 98eb1cb final2 rc=0
+stage pg:98eb1cb (head 4019f6f) rc=0 16:54:36
+stage held:98eb1cb (head 4019f6f): waiting for the build lock 16:54:36
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-held-98eb1cb-final2-20261221-165708-9XD0wD.log
+held 98eb1cb final2 rc=0
+stage held:98eb1cb (head 4019f6f) rc=0 17:01:35
+queue done Mon Dec 21 17:01:35 PST 2026
+after done 17:01:35

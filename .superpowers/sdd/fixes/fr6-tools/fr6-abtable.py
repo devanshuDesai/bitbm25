@@ -29,23 +29,21 @@ def name(key):
     return unquote(m.group(2)).replace('|', ':').replace(' ', '_')
 
 
-def num(v):
-    return float(re.sub('[A-Za-z]', '', v))
-
-
 def read(path):
-    """case -> (base, base range, head, head range, result, base sha, head sha), in log order"""
+    """case -> (base, base range, head, head range, result, base sha, head sha, head vs base %), in log order;
+    the % is the harness's own, from the unrounded medians (the printed medians carry two decimals, so a
+    ratio of them is off by up to 0.12 pp on an 8M-instruction case)"""
     out = {}
     for l in open(path, encoding='utf-8', errors='replace'):
         m = new.match(l)
         if m:
             g = m.groups()
-            out[name(g[0])] = (g[3], g[4], g[7], g[8], g[10], g[2], g[6])
+            out[name(g[0])] = (g[3], g[4], g[7], g[8], g[10], g[2], g[6], float(g[9]))
             continue
         m = old.match(l)
         if m:
             g = m.groups()
-            out[name(g[0])] = (g[1], g[2], g[3], g[4], g[6] or 'equal', '?', '?')
+            out[name(g[0])] = (g[1], g[2], g[3], g[4], g[6] or 'equal', '?', '?', float(g[5]))
     return out
 
 
@@ -76,12 +74,11 @@ for base in bases:
         print('|---|---|---|---|---|---|')
         worst = (-1e9, None)
         for case, g in rows.items():
-            a, b = num(g[0]), num(g[2])
-            ch = (b / a - 1) * 100
+            ch = g[7]
             if ch > worst[0]:
                 worst = (ch, case)
             p = r5.get(case)
-            prev = f'{(num(p[2]) / num(p[0]) - 1) * 100:+.3f}%' if p else '-'
+            prev = f'{p[7]:+.3f}%' if p else '-'
             res = '' if g[4] == 'equal' else f' (results {g[4]})'
             verdict = ('within' if ch <= BAR else f'over +{BAR}%: floor') + res
             print(f'| {case} | {g[0]} [{g[1]}] | {g[2]} [{g[3]}] | {ch:+.3f}% | {prev} | {verdict} |')
