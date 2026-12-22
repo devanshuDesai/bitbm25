@@ -460,9 +460,16 @@ fn shape_bytes(texts: impl Iterator<Item = usize>, nc: usize, n: usize) -> u64 {
     fields + (nc * (std::mem::size_of::<crate::ColumnSpec>() + std::mem::size_of::<crate::ColumnKind>() + 1)) as u64 + n as u64
 }
 
+/// Where a limited sizing pass stopped (`Sized::Over`): a bound on the estimate, and the share of
+/// the inputs' terms it had read.
+type Stopped = (u64, f64);
+
 /// The sizing pass (R14 item 1, C1): one walk over assembly's own output keys, cutting where
-/// assembly cuts.
-fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<Sizing> {
+/// assembly cuts. With `limit` (the estimate's floor, and the limit), every `TERM_TICK` output
+/// terms it adds what the walk has found so far of E10, E11 (the largest batch yet, the open one
+/// included) and E12 to the floor, and stops once that passes the limit: each is a sum or a
+/// maximum that only grows, so the bound is at most the estimate the whole pass would give.
+fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option<(u64, u64)>, stop: &dyn Fn() -> bool) -> io::Result<Result<Sizing, Stopped>> {
     let mut t = HostTicker::new(stop);
     if t.call() {
         return Err(interrupted());
@@ -553,6 +560,7 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn
     walk.reset((0..n).filter(|&s| heads[s].is_some()), |a, b| walks_before(&iters, &shape.pre, a, b));
     let mut name: Vec<u8> = Vec::with_capacity(longest);
     let (mut batch, mut n_max, mut p_max, mut terms, mut lex_bytes) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut read, all_terms) = (0u64, segs.iter().map(|s| s.0.terms_count() as u64).sum::<u64>());
     let flush = |b: &mut BatchSize, field_words: &mut [u64], pos_records: &mut Vec<(u16, u64)>| {
         let start = pos_records.len();
         for (f, w) in field_words.iter_mut().enumerate() {
@@ -616,6 +624,7 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn
             }
             heads[s] = iters[s].next();
             walk.advance(heads[s].is_some(), |a, b| walks_before(&iters, &shape.pre, a, b));
+            read += 1;
             #[cfg(feature = "oracle")]
             crate::oracle::term_walked();
         }
@@ -646,6 +655,16 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn
         n_max = n_max.max(post);
         p_max = p_max.max(if positions { pos } else { 0 });
         terms += 1;
+        if let Some((floor, limit)) = limit.filter(|_| terms % TERM_TICK == 0) {
+            let k = |c: Charge, b: u64| if crate::kept(c.name()) { b } else { 0 };
+            let e10 = (threads as u64).saturating_mul(24 * n_max as u64 + 8 * p_max as u64 + 32 * n_max.div_ceil(TICK) as u64);
+            let e11 = batches[..=batch].iter().map(BatchSize::bound).max().unwrap_or(0);
+            let e12 = lex_bytes as u64 + 4 * terms.div_ceil(16) as u64 + 8 * field_pos_words.iter().skip(1).map(|&w| w as u64).sum::<u64>();
+            let bound = floor.saturating_add(k(Charge::E10TermScratch, e10)).saturating_add(k(Charge::E11Queue, e11)).saturating_add(k(Charge::E12Assembler, e12));
+            if bound > limit {
+                return Ok(Err((bound, read as f64 / all_terms.max(1) as f64)));
+            }
+        }
     }
     flush(&mut batches[batch], &mut field_words, &mut pos_records);
     for b in &mut batches[batch + 1..] {
@@ -666,7 +685,16 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn
     drop(walk);
     drop(iters);
     drop(heads);
-    Ok(Sizing { shape, live, all_rows, keys, longest, cuts, batches, pos_records, bounds, n_max, p_max, terms, lex_bytes, field_pos_words, fields, columns })
+    Ok(Ok(Sizing { shape, live, all_rows, keys, longest, cuts, batches, pos_records, bounds, n_max, p_max, terms, lex_bytes, field_pos_words, fields, columns }))
+}
+
+/// How `Merge::prepare_within` ended.
+pub enum Sized {
+    /// Sized to the end of its walk.
+    Prepared(PreparedMerge),
+    /// Stopped: `bound`, at most the estimate the whole pass would give, passed the limit, after
+    /// reading `walked` (0 to 1) of the inputs' terms.
+    Over { bound: u64, walked: f64 },
 }
 
 /// A prepared merge (R14): sized, its estimate known, not yet assembled.
@@ -689,13 +717,36 @@ impl crate::Merge {
     /// (C8; class E10). It polls the Merge's `interrupt` at the stop intervals and checks no
     /// budget: admission is the caller's.
     pub fn prepare(self) -> io::Result<PreparedMerge> {
+        match self.sized(None)? {
+            Sized::Prepared(p) => Ok(p),
+            Sized::Over { .. } => unreachable!("a pass without a limit runs to its end"),
+        }
+    }
+
+    /// `prepare`, stopped as soon as what the sizing pass has found puts the estimate past
+    /// `limit` (Task 10 fix 6): a merge it stops, `estimate()` would refuse too, so a host that
+    /// admits by the estimate gives `limit` the engine's share of its budget and pays only the
+    /// part of the pass that proves the refusal. Before the pass, the floor alone may stop it
+    /// (`estimate_floor`). A merge it prepares can still have an estimate past `limit`.
+    pub fn prepare_within(self, limit: u64) -> io::Result<Sized> {
+        let floor = self.estimate_floor().unwrap_or(u64::MAX);
+        if floor > limit {
+            return Ok(Sized::Over { bound: floor, walked: 0.0 });
+        }
+        self.sized(Some((floor, limit)))
+    }
+
+    fn sized(self, limit: Option<(u64, u64)>) -> io::Result<Sized> {
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
         let s = {
             let views = crate::views(&self.parts);
-            size(&views, self.schema.as_deref(), self.threads, &*stop)?
+            match size(&views, self.schema.as_deref(), self.threads, limit, &*stop)? {
+                Ok(s) => s,
+                Err((bound, walked)) => return Ok(Sized::Over { bound, walked }),
+            }
         };
         let largest = s.bounds.iter().copied().max().unwrap_or(0);
-        Ok(PreparedMerge { parts: self.parts, schema: self.schema, threads: self.threads, scratch: self.scratch, stop: Some(stop), s, queue_bytes: (16u64 << 20).max(largest), scratch_limit: None, output_limit: None })
+        Ok(Sized::Prepared(PreparedMerge { parts: self.parts, schema: self.schema, threads: self.threads, scratch: self.scratch, stop: Some(stop), s, queue_bytes: (16u64 << 20).max(largest), scratch_limit: None, output_limit: None }))
     }
 
     /// R14 class E13: the sizing pass's own state, from the inputs' metadata (their lexicons'

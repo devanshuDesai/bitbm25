@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bitbm25::oracle;
-use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, RangeFlags, RangeValue, Schema, SchemaId, Segment, SegmentInfo, TextValue, Value, MERGE_FIXED};
+use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, RangeFlags, RangeValue, Schema, SchemaId, Segment, SegmentInfo, Sized, TextValue, Value, MERGE_FIXED};
 use serde_json::{json, Value as Json};
 
 // ---- the allocator ----
@@ -1011,6 +1011,43 @@ fn estimate_floor_bounds_estimate() {
         }
     }
     assert!(over.is_empty(), "{over:#?}");
+}
+
+/// Task 10 fix 6: `prepare_within` stops only a merge whose estimate passes its limit. At the
+/// estimate itself it stops nothing over generated merges and prepares what `prepare` does;
+/// under it, a stop's bound passes the limit and is at most the estimate. A merge of many terms
+/// at a third of its estimate stops after reading under half its terms.
+#[test]
+fn prepare_within_stops_only_past_the_estimate() {
+    let _g = serial();
+    let mut rng = Rng(0xF1F2);
+    for case in 0..40u64 {
+        let c = generated(&mut rng, 8_000 + case);
+        for threads in [1, 4] {
+            let d = scratch("within");
+            let estimate = merge_of(&c, threads).scratch(&d).prepare().unwrap().estimate().unwrap();
+            match merge_of(&c, threads).scratch(&d).prepare_within(estimate).unwrap() {
+                Sized::Prepared(p) => assert_eq!(p.estimate().unwrap(), estimate, "{} threads {threads}", c.name),
+                Sized::Over { bound, .. } => panic!("{} threads {threads}: stopped at {bound}, its estimate {estimate} within the limit", c.name),
+            }
+            let limit = rng.next() % estimate;
+            if let Sized::Over { bound, walked } = merge_of(&c, threads).scratch(&d).prepare_within(limit).unwrap() {
+                assert!(bound > limit && bound <= estimate && (0.0..=1.0).contains(&walked), "{} threads {threads}: stopped at {bound} ({walked} read) for limit {limit}, estimate {estimate}", c.name);
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+    let many = |id: u64, _: &mut Rng| (vec![Some(words(16, |k| format!("t{}", id as usize * 16 + k)))], vec![]);
+    let c = mcase("many_terms", vec![input(None, 0..8_192, 41, many).part, input(None, 8_192..16_384, 42, many).part], None);
+    let d = scratch("within");
+    let t0 = oracle::TERM_WALKS.load(Relaxed);
+    let estimate = merge_of(&c, 1).scratch(&d).prepare().unwrap().estimate().unwrap();
+    let t1 = oracle::TERM_WALKS.load(Relaxed);
+    let stopped = merge_of(&c, 1).scratch(&d).prepare_within(estimate / 3).unwrap();
+    let (full, part) = (t1 - t0, oracle::TERM_WALKS.load(Relaxed) - t1);
+    let Sized::Over { bound, walked } = stopped else { panic!("not stopped at a third of its estimate {estimate}") };
+    assert!(walked < 0.5 && part < full / 2 && bound <= estimate, "stopped at {bound} after {walked} of the terms ({part} of {full} walked), estimate {estimate}");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A case whose batches' bounds are about equal: `vocab` terms (16 a lexicon group, one batch a

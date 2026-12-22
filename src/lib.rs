@@ -112,7 +112,7 @@ pub use rescore::{check_params, LeafExplain, Policy, Rescore, ScoreExplain, Term
 pub use span::{PosFilter, Span};
 pub use tin::outline::{outline, Outline, OutlineNode, Word as OutlineWord};
 pub use tin::TinqlOptions;
-pub use prepared::{Assembled, PreparedMerge, COPY_CHUNK, MERGE_FIXED};
+pub use prepared::{Assembled, PreparedMerge, Sized, COPY_CHUNK, MERGE_FIXED};
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
 /// The most bytes this process's scratch files held at once since the last call: a merge's
 /// temporary files, counted as they are written (feature `measure`, a host's measurement builds).
