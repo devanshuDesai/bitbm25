@@ -55,6 +55,7 @@
 #   M5_LIMIT    the upper confidence limit, in percent, default 0.10
 #   M5_CONF     the two-sided confidence level of the interval, default 0.95
 #   M5_WORKLOADS  default "c17 mixed2"
+#   M5_CELLS    the cells file, default m5-cells.txt beside this script (phase 2i: fr6-plan-cells.txt)
 #   M5_LOGS     where the log goes, default $X/logs (X and the cargo/pgrx environment: fr5-tools/env.sh)
 #   M5_BUILD_LOCK  a file for lockf(1) to hold around the whole run (round 5 used the write-path
 #               build.lock, env.sh's BUILD_LOCK); unset: no lock is taken. This script never takes
@@ -76,6 +77,7 @@ K=${M5_K:-4}
 EPOCHS=${M5_EPOCHS:-4}
 BLOCKS=${M5_BLOCKS:-3}
 PORT=${M5_PORT:-29766}
+CELLS=${M5_CELLS:-$T/m5-cells.txt}
 LIMIT=${M5_LIMIT:-0.10}
 CONF=${M5_CONF:-0.95}
 WORKLOADS=${M5_WORKLOADS:-"c17 mixed2"}
@@ -167,7 +169,7 @@ prep_cells() {
 		echo "# cell $w $n $fl" >>"$OUT"
 		echo "# cell-sql $w $n: $stmt" >>"$OUT"
 		[ -z "$pre" ] || echo "# cell-pre $w $n: $pre" >>"$OUT"
-	done 4<"$T/m5-cells.txt"
+	done 4<"$CELLS"
 }
 
 # ---- builds: one path a pair, a fresh path for each pair, from clean
@@ -324,14 +326,14 @@ epoch_start() { # w k epoch startfirst
 	echo "# M5 paired measurement $LABEL: base $BASE_SHA, head $HEAD_SHA (from $REPO), started $(date)"
 	echo "# decision limit_pct=$LIMIT conf=$CONF unit=build statistic=mean-over-pairs-of-build-mean-ratio; pass iff the upper end of the two-sided interval of that mean is at or below limit_pct; fixed here, before any measurement"
 	echo "# params K=$K epochs=$EPOCHS blocks=$BLOCKS seed=$SEED port=$PORT/$((PORT + 1)) workloads=\"$WORKLOADS\" limit_pct=$LIMIT conf=$CONF"
-	echo "# files m5-paired.sh $(shasum -a 256 "$T/m5-paired.sh" | cut -c1-16), m5-ci.py $(shasum -a 256 "$T/m5-ci.py" | cut -c1-16), m5-cells.txt $(shasum -a 256 "$T/m5-cells.txt" | cut -c1-16), instructions.py $(shasum -a 256 "$INSTR" | cut -c1-16)"
+	echo "# files m5-paired.sh $(shasum -a 256 "$T/m5-paired.sh" | cut -c1-16), m5-ci.py $(shasum -a 256 "$T/m5-ci.py" | cut -c1-16), cells $(basename "$CELLS") $(shasum -a 256 "$CELLS" | cut -c1-16), instructions.py $(shasum -a 256 "$INSTR" | cut -c1-16)"
 	echo "# measurements per build and cell: $((EPOCHS * BLOCKS)); no measurement is discarded; a refusal ends the run"
 	echo "# ports $PORT and $((PORT + 1)); bench.lock is not taken"
 } >>"$OUT"
 NULL=m5-null-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 prep_cells
 # shellcheck disable=SC2086 # the workloads are words
-python3 "$T/m5-ci.py" plan --seed "$SEED" --k "$K" --epochs "$EPOCHS" --blocks "$BLOCKS" --workloads "$WORKLOADS" --cells "$T/m5-cells.txt" >"$RUN/sched"
+python3 "$T/m5-ci.py" plan --seed "$SEED" --k "$K" --epochs "$EPOCHS" --blocks "$BLOCKS" --workloads "$WORKLOADS" --cells "$CELLS" >"$RUN/sched"
 sed 's/^/# sched /' "$RUN/sched" >>"$OUT"
 grep '^B ' "$RUN/sched" >"$RUN/sched-B"
 grep -E '^[ESM] ' "$RUN/sched" >"$RUN/sched-rest"
