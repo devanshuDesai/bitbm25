@@ -349,6 +349,18 @@ done 3<"$RUN/sched-B"
 /bin/rm -rf "${PAIR:?}"
 
 # ---- the measurements
+# M5_QUIET_LOAD (phase 2i r2b): measuring waits, the lock held, until the 5-minute load average is
+# under it, at most M5_QUIET_WAIT seconds (default 1200), else the run is refused (exit 2, "quiet
+# gate"): r2 measured at a load average near 15 and its windows' tails were 5 to 20 times r1's
+if [ -n "${M5_QUIET_LOAD:-}" ]; then
+	waited=0
+	while [ "$(sysctl -n vm.loadavg | awk -v q="$M5_QUIET_LOAD" '{ print ($3 < q) }')" != 1 ]; do
+		[ "$waited" -lt "${M5_QUIET_WAIT:-1200}" ] || refuse "quiet gate: the 5-minute load average stayed at or over $M5_QUIET_LOAD for ${waited} s ($(sysctl -n vm.loadavg)): busiest $(ps -A -o %cpu=,comm= -r | head -5 | awk '{ n = $2; sub(/.*\//, "", n); printf "%s %s%%; ", n, $1 }')" /dev/null
+		echo "# quiet gate: waiting, load $(sysctl -n vm.loadavg) $(date '+%T')" >>"$OUT"
+		sleep 60
+		waited=$((waited + 60))
+	done
+fi
 echo "# load at start of measuring: $(uptime)" >>"$OUT"
 while read -r kind w k e f1 f2 f3 <&3; do
 	case $kind in
