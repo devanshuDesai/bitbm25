@@ -1259,7 +1259,13 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
             // each input already ascends by length: merge them (no sort)
             let mut heap = std::collections::BinaryHeap::with_capacity(segs.len());
             let mut next = vec![0usize; segs.len()];
-            let first_live = |k: usize, from: usize| (from..segs[k].0.rows()).find(|&r| is_live(segs[k].1, r));
+            let first_live = |k: usize, from: usize| {
+                (from..segs[k].0.rows()).find(|&r| {
+                    #[cfg(feature = "oracle")]
+                    crate::oracle::op(1);
+                    is_live(segs[k].1, r)
+                })
+            };
             let dl = |k: usize, r: usize| segs[k].0.fields.get(sh.by).map_or(0, |f| f.dl(r));
             for k in 0..segs.len() {
                 if let Some(r) = first_live(k, 0) {
@@ -1276,8 +1282,6 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
                         return Err(interrupted());
                     }
                     rows.push(x);
-                    #[cfg(feature = "oracle")]
-                    crate::oracle::op(1);
                     let Some(r) = first_live(k, next[k]) else { break };
                     next[k] = r + 1;
                     x = (dl(k, r), k as u32, r as u32);

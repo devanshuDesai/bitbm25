@@ -1447,6 +1447,22 @@ fn long_key_comparisons_poll() {
     assert!(gap <= 1 << 20, "{gap} operations between stop calls");
 }
 
+/// F3 (R7): the rows assembly looks at for an input's next live one count, not only those it takes:
+/// one live row before 2,500,000 excluded ones, and an input of 1,500,000 with none live, run at
+/// most TICK operations between two calls of the host's stop.
+#[test]
+fn excluded_rows_poll() {
+    let _g = serial();
+    let one = |_: u64, _: &mut Rng| (vec![Some("o".into())], vec![]);
+    let parts = vec![
+        excluding(input(None, 0..2_500_000, 91, one).part, |id| id > 0),
+        excluding(input(None, 2_500_000..4_000_000, 92, one).part, |_| true),
+        input(None, 4_000_000..4_000_100, 93, one).part,
+    ];
+    let gap = ops_gap(&mcase("excluded_runs", parts, None));
+    assert!(gap <= 1 << 20, "{gap} operations between stop calls");
+}
+
 /// F3: the output's rows are ordered by (length, input, row), as W0's are, whatever the inputs'
 /// lengths do: interleave, tie, lie apart in the inputs' order or against it, with rows excluded in
 /// any place and one input wholly.

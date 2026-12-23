@@ -69,6 +69,12 @@ fn cmp_rests(mut a: &[u8], mut b: &[u8], tick: &mut impl FnMut(usize) -> bool) -
     }
 }
 
+/// Tests only: a key read, a node played or a holder collected, for what a walk does between ticks.
+#[cfg(test)]
+fn done() {
+    tests::DONE.with(|d| d.set(d.get() + 1));
+}
+
 /// Both halves of a node hold its winner's key.
 const BOTH: u32 = 1;
 /// More than one input under a node holds its winner's key.
@@ -121,6 +127,8 @@ impl Walk {
     pub(crate) fn reset<'a>(&mut self, n: usize, key: impl Fn(usize) -> Option<Key<'a>>, mut tick: impl FnMut(usize) -> bool) -> Option<()> {
         for k in 0..n {
             self.codes[k] = key(k).map_or(END, |key| key.code);
+            #[cfg(test)]
+            done();
         }
         for node in (1..self.codes.len()).rev() {
             self.play(node, &key, &mut tick)?;
@@ -143,6 +151,8 @@ impl Walk {
         for place in &mut self.holders {
             self.codes[*place as usize] = key(*place as usize).map_or(END, |key| key.code);
             *place += size; // its leaf
+            #[cfg(test)]
+            done();
         }
         // each node above those leaves once, a level at a time, the level's nodes in the holders'
         // place: they ascend as the leaves do, so the two halves of a node stand side by side
@@ -167,6 +177,8 @@ impl Walk {
     fn play<'a>(&mut self, node: usize, key: &impl Fn(usize) -> Option<Key<'a>>, tick: &mut impl FnMut(usize) -> bool) -> Option<()> {
         #[cfg(feature = "oracle")]
         crate::oracle::key_compared();
+        #[cfg(test)]
+        done();
         let (l, r) = (self.nodes[2 * node], self.nodes[2 * node + 1]);
         let (a, b) = (self.codes[(l >> 2) as usize], self.codes[(r >> 2) as usize]);
         self.nodes[node] = if a != b {
@@ -195,6 +207,8 @@ impl Walk {
         let w = self.nodes[node];
         if w & TIED == 0 {
             self.holders.push(w >> 2);
+            #[cfg(test)]
+            done();
         } else if w & BOTH != 0 {
             self.gather_under(2 * node);
             self.gather_under(2 * node + 1);
@@ -257,6 +271,16 @@ impl Least {
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// What a walk may tell: something, and at most a piece.
+    fn told(n: usize) -> bool {
+        assert!((1..=PIECE).contains(&n), "told of {n}");
+        false
+    }
+
     type Inputs = [(bool, Vec<Vec<u8>>)];
 
     /// Walks `inputs` (each ascending, with whether its keys take the field) to the end: each output
@@ -266,14 +290,14 @@ mod tests {
         let mut out = Vec::new();
         let mut walk = Walk::new(inputs.len()).unwrap();
         let key = |at: &[usize], k: usize| inputs[k].1.get(at[k]).map(|t| Key::new(inputs[k].0, t));
-        walk.reset(inputs.len(), |k| key(&at, k), |_| false).unwrap();
+        walk.reset(inputs.len(), |k| key(&at, k), told).unwrap();
         while let Some(&first) = walk.holders().first() {
             let k = key(&at, first as usize).unwrap();
             out.push(([if k.pre { &[0, 0][..] } else { &[] }, k.term].concat(), walk.holders().to_vec()));
             for &k in walk.holders() {
                 at[k as usize] += 1;
             }
-            walk.advance(|k| key(&at, k), |_| false).unwrap();
+            walk.advance(|k| key(&at, k), told).unwrap();
         }
         out
     }
@@ -312,6 +336,72 @@ mod tests {
             for share in [1, 2, 8, 40] {
                 let inputs: Vec<(bool, Vec<Vec<u8>>)> = (0..n).map(|k| (n % 3 == 0 && k % 2 == 1, keys.iter().filter(|_| below(40) < share).cloned().collect())).collect();
                 assert_eq!(walked(&inputs), sorted(&inputs), "{n} inputs, each key in {share} of 40");
+            }
+        }
+    }
+
+    /// Long keys whose rests end about where a piece does: one the start of another, or apart at
+    /// their last byte or on either side of a piece's end, promoted and not. They come in a sort's
+    /// order, and no comparison is of no bytes (`told`).
+    #[test]
+    fn long_keys_end_about_a_piece() {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for rest in [PIECE - 1, PIECE, PIECE + 1, 2 * PIECE, 2 * PIECE + 1, 3 * PIECE + 5] {
+            // from the field's two zeros, which a promoted input's terms leave out
+            let mut key = vec![b'q'; 7 + rest];
+            key[..2].fill(0);
+            for at in [None, Some(6 + rest), Some(6 + PIECE), Some(7 + PIECE)] {
+                let mut key = key.clone();
+                if let Some(b) = at.and_then(|at| key.get_mut(at)) {
+                    *b = b'r';
+                }
+                keys.push(key);
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        for n in [2, 3, 5] {
+            for apart in [1, 2, 3] {
+                let inputs: Vec<(bool, Vec<Vec<u8>>)> = (0..n).map(|k| (k % 2 == 1, keys.iter().enumerate().filter(|(i, _)| (i + k) % apart == 0).map(|(_, key)| key[2 * (k % 2)..].to_vec()).collect())).collect();
+                assert!(walked(&inputs) == sorted(&inputs), "{n} inputs, each key in one of {apart}");
+            }
+        }
+    }
+
+    /// A walk of more inputs than a piece tells of its work inside its loops: between two ticks it
+    /// reads, plays and collects at most two pieces, whether the inputs share a term or few hold it.
+    /// It ends once told to stop.
+    #[test]
+    fn large_walk_ticks_in_its_loops() {
+        let n = 200_000;
+        for share in [1, 1_000] {
+            for stop in [usize::MAX, 0, 5] {
+                let mut at = vec![0; n];
+                let key = |at: &[usize], k: usize| if k % share == 0 { [b"a", b"b"].get(at[k]) } else { [b"c"].get(at[k]) }.map(|t| Key::new(false, *t));
+                let (most, calls) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+                let since = || most.set(most.get().max(DONE.take()));
+                let tick = |n: usize| {
+                    since();
+                    calls.set(calls.get() + 1);
+                    told(n) || calls.get() > stop
+                };
+                DONE.set(0);
+                let mut walk = Walk::new(n).unwrap();
+                let mut going = walk.reset(n, |k| key(&at, k), tick);
+                let mut out = Vec::new();
+                while going.is_some() && !walk.holders().is_empty() {
+                    out.push(walk.holders().len());
+                    for &k in walk.holders() {
+                        at[k as usize] += 1;
+                    }
+                    going = walk.advance(|k| key(&at, k), tick);
+                }
+                since();
+                assert!(most.get() <= 2 * PIECE, "each term in one of {share}: {} between two ticks", most.get());
+                assert_eq!(going.is_some(), stop == usize::MAX, "stopped at call {stop}");
+                if stop == usize::MAX {
+                    assert_eq!(out, if share == 1 { vec![n, n] } else { vec![200, 200, n - 200] });
+                }
             }
         }
     }
