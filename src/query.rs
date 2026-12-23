@@ -810,6 +810,12 @@ enum Kind {
 }
 
 impl Pattern {
+    /// Whether a regular expression may run on the backtracker, for tests of who it is compiled for.
+    #[cfg(test)]
+    pub(crate) fn backtracks(&self) -> bool {
+        matches!(&self.kind, Kind::Regex(regex) if regex.get_config().get_backtrack())
+    }
+
     /// What every matching term starts with: where they are in a sorted lexicon.
     pub(crate) fn prefix(&self) -> &[u8] {
         &self.prefix
@@ -1652,6 +1658,16 @@ mod tests {
         for none in ["ab.*|cd.*", "a?bc", ".*abc", "(?i)abc", "[a-c]x", ""] {
             assert_eq!(prefix(none), b"", "{none}");
         }
+    }
+
+    /// fixes-fr9: a search runs a regular expression on every engine the `regex` crate would, the
+    /// backtracker among them, so no search gets slower for a highlight's limit. A search's is what
+    /// `pattern` (the scan over an index's terms) and `matcher` (a host's recheck of a row) build.
+    #[test]
+    fn a_search_keeps_every_engine() {
+        let q = Regex(r"\b(\w+)e\b".into());
+        assert!(q.pattern().unwrap().unwrap().backtracks());
+        assert!(q.matcher().unwrap().patterns.iter().all(Pattern::backtracks));
     }
 
     /// fixes-fr9: a query's regular expression matches the terms it matched when the `regex` crate ran
