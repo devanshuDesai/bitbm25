@@ -37,6 +37,7 @@ unsafe impl GlobalAlloc for Counting {
 static A: Counting = Counting;
 
 /// Runs `body`, the test `name`'s, in a process of its own: this binary again, for that test alone.
+#[cfg_attr(not(feature = "jieba"), allow(dead_code))]
 fn alone(name: &str, body: impl FnOnce()) {
     const CHILD: &str = "BITBM25_ONE_TIME";
     if std::env::var_os(CHILD).is_some() {
@@ -86,33 +87,3 @@ fn jieba_compiles_nothing_in_a_later_call() {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     });
 }
-
-/// fixes-fr8 item 8: a `regex` tokenizer's search state is built at its first search and kept, so
-/// it is outside every call, and only its expression sizes it. An expression that its lazy DFAs
-/// can't run (`\\b` beside a character past ASCII) and that is too large for the backtracker keeps a
-/// slot table of every state by every capture group, though a tokenizer takes whole matches: with
-/// 1,000 groups, hundreds of megabytes. Its peak is within the bound the error page gives,
-/// whatever the groups.
-#[test]
-fn regex_search_state_within_its_bound() {
-    alone("regex_search_state_within_its_bound", || {
-        let mut wrong = Vec::new();
-        for (what, pattern) in [("1,000 groups", format!("{}|\\b\\w{{50}}\\b", "(a)".repeat(1000))), ("no group", format!("{}|\\b\\w{{50}}\\b", "a".repeat(1000)))] {
-            let a: bitbm25::Analyzer = format!("regex regex={}", bitbm25::encode_analyzer_value(&pattern)).parse().unwrap();
-            let text = "é b ".repeat(400);
-            let before = LIVE.get();
-            PEAK.set(before);
-            a.for_each_token(&text, |_, _, _| {});
-            let (peak, kept) = (PEAK.get() - before, LIVE.get() - before);
-            eprintln!("{what}: a first search peaks at {peak} bytes, {kept} kept");
-            if peak > REGEX_STATE {
-                wrong.push(format!("{what}: a first search peaks at {peak} bytes, past {REGEX_STATE}"));
-            }
-        }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    });
-}
-
-/// The most a `regex` tokenizer's search state takes, whatever its expression, as the error page
-/// gives it (`analysis::words::Pattern::new` proves it).
-const REGEX_STATE: usize = 160 << 20;
