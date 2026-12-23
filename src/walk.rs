@@ -1,5 +1,6 @@
-//! Which inputs of a prepared merge hold its next output key. Pure code with no use of the rest of
-//! the crate, so that `bench/merge_walk.rs` times it alone, against the scan and the heap it replaced.
+//! The two orderings of a prepared merge, as tournaments: `Walk`, which inputs hold the next output
+//! key, and `Least`, which run holds a term's next row. Pure code with no use of the rest of the
+//! crate, so that `bench/merge_walk.rs` times it alone, against the scans and heaps it replaced.
 
 use std::cmp::Ordering;
 use std::collections::TryReserveError;
@@ -167,6 +168,53 @@ impl Walk {
     }
 }
 
+/// The least of some integers that change one at a time: a tournament whose minima are taken
+/// without a branch. The integers are different, or equal ones are interchangeable.
+pub(crate) struct Least(Vec<u64>);
+
+impl Least {
+    /// What `new(n)` allocates.
+    pub(crate) fn bytes(n: usize) -> u64 {
+        16 * n as u64
+    }
+
+    /// For at most `n` integers.
+    pub(crate) fn new(n: usize) -> Result<Least, TryReserveError> {
+        let mut nodes = Vec::new();
+        nodes.try_reserve_exact(2 * n)?;
+        Ok(Least(nodes))
+    }
+
+    /// Starts over with `keys`, at least one.
+    pub(crate) fn reset(&mut self, keys: impl ExactSizeIterator<Item = u64>) {
+        let (nodes, n) = (&mut self.0, keys.len());
+        nodes.clear();
+        nodes.resize(n, u64::MAX);
+        nodes.extend(keys);
+        for i in (1..n).rev() {
+            nodes[i] = nodes[2 * i].min(nodes[2 * i + 1]);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> u64 {
+        self.0[1]
+    }
+
+    /// The `i`-th integer is now `key`.
+    #[inline]
+    pub(crate) fn set(&mut self, i: usize, mut key: u64) {
+        let nodes = &mut self.0[..];
+        let mut at = nodes.len() / 2 + i;
+        nodes[at] = key;
+        while at > 1 {
+            key = key.min(nodes[at ^ 1]);
+            at /= 2;
+            nodes[at] = key;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +275,28 @@ mod tests {
                 let inputs: Vec<(bool, Vec<Vec<u8>>)> = (0..n).map(|k| (n % 3 == 0 && k % 2 == 1, keys.iter().filter(|_| below(40) < share).cloned().collect())).collect();
                 assert_eq!(walked(&inputs), sorted(&inputs), "{n} inputs, each key in {share} of 40");
             }
+        }
+    }
+
+    /// `Least` merges ascending runs of any number: always the least of what is left.
+    #[test]
+    fn least_merges_runs() {
+        for n in 1..=33u64 {
+            let runs: Vec<Vec<u64>> = (0..n).map(|r| (0..1 + r * 5 % 7).map(|i| i * i * 64 + r).collect()).collect();
+            let mut want: Vec<u64> = runs.concat();
+            want.sort_unstable();
+            let mut at = vec![0; runs.len()];
+            let mut least = Least::new(runs.len()).unwrap();
+            least.reset(runs.iter().map(|r| r[0]));
+            let mut got = Vec::new();
+            while least.get() != u64::MAX {
+                let v = least.get();
+                got.push(v);
+                let r = v as usize % 64;
+                at[r] += 1;
+                least.set(r, runs[r].get(at[r]).copied().unwrap_or(u64::MAX));
+            }
+            assert_eq!(got, want, "{n} runs");
         }
     }
 }

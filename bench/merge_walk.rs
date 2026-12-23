@@ -1,5 +1,6 @@
 //! Candidates for a prepared merge's two orderings, timed alone: `walk`, which inputs hold the next output term;
-//! `rows`, a term's postings from every input put in the output's row order. One file, no dependency:
+//! `rows`, a term's postings from every input put in the output's row order. No dependency but src/walk.rs, which the
+//! engine runs (the candidates `engine`):
 //!     rustc -O --edition 2021 bench/merge_walk.rs -o merge_walk
 //!     ./merge_walk walk [n,..|-] [shape,..|-] [terms,..|-] [fields,..|-] [rounds] [entries]
 //!     ./merge_walk rows [n,..|-] [shape,..|-] [rounds]
@@ -8,6 +9,9 @@
 //! against the oldest one's. Pin it to one quiet core.
 use std::cmp::Ordering;
 use std::hint::black_box;
+#[path = "../src/walk.rs"]
+#[allow(dead_code)]
+mod engine;
 
 // ---------- times
 /// The median and half the interquartile range.
@@ -53,9 +57,9 @@ impl Lex {
         Lex { bytes, n: terms.len() }
     }
 }
-struct Iter<'a> { lex: &'a Lex, pos: usize, left: usize, term: Vec<u8>, head: bool, pre: bool, meta: u64 }
+struct Iter<'a> { lex: &'a Lex, pos: usize, left: usize, term: Vec<u8>, head: bool, pre: bool, meta: u64, first: u64 }
 impl<'a> Iter<'a> {
-    fn new(lex: &'a Lex, pre: bool) -> Self { let mut it = Iter { lex, pos: 0, left: lex.n, term: Vec::with_capacity(512), head: false, pre, meta: 0 }; it.next(); it }
+    fn new(lex: &'a Lex, pre: bool) -> Self { let mut it = Iter { lex, pos: 0, left: lex.n, term: Vec::with_capacity(512), head: false, pre, meta: 0, first: 0 }; it.next_coded(); it }
     #[inline]
     fn next(&mut self) {
         if self.left == 0 { self.head = false; return; }
@@ -69,6 +73,29 @@ impl<'a> Iter<'a> {
         self.meta = get(b, &mut self.pos) ^ get(b, &mut self.pos);
         self.pos += 1;
         self.head = true;
+    }
+    /// `next`, the term's first 8 bytes kept as an integer too, from the lexicon's bytes: reading them back from
+    /// `term` just after two copies wrote them can stall.
+    #[inline]
+    fn next_coded(&mut self) {
+        if self.left > 0 {
+            let (b, mut pos) = (&self.lex.bytes[..], self.pos);
+            let shared = get(b, &mut pos) as usize;
+            let len = get(b, &mut pos) as usize;
+            if shared < 8 {
+                let word = match b[pos..].first_chunk::<8>() { Some(w) => u64::from_be_bytes(*w), None => { let mut w = [0; 8]; w[..b.len() - pos].copy_from_slice(&b[pos..]); u64::from_be_bytes(w) } };
+                let word = if len < 8 { word & !(u64::MAX >> (8 * len)) } else { word };
+                self.first = if shared == 0 { word } else { self.first & !(u64::MAX >> (8 * shared)) | word >> (8 * shared) };
+            }
+        }
+        self.next();
+    }
+    #[inline]
+    fn engine_key(&self) -> Option<engine::Key<'_>> { if self.head { Some(engine::Key::new(self.pre, &self.term)) } else { None } }
+    #[inline]
+    fn lexicon_key(&self) -> Option<engine::Key<'_>> {
+        let f = 2 * self.pre as usize;
+        if self.head { Some(engine::Key { code: self.first >> (8 * f) & !0xff | 8.min(self.term.len() + f) as u64, pre: self.pre, term: &self.term }) } else { None }
     }
     #[inline]
     fn key(&self) -> Option<Key<'_>> { if self.head { Some(Key { pre: self.pre, term: &self.term }) } else { None } }
@@ -455,6 +482,20 @@ fn tree8<const M: bool, const D: bool>(its: &mut [Iter], s: &mut Sink) {
     }
 }
 
+/// What the engine runs (src/walk.rs), its integers read from the iterators' terms (LEX false) or the lexicons.
+fn engine_walk<const LEX: bool>(its: &mut [Iter], s: &mut Sink) {
+    let n = its.len();
+    let mut w = engine::Walk::new(n).unwrap();
+    if LEX { w.reset(n, |k| its[k].lexicon_key()) } else { w.reset(n, |k| its[k].engine_key()) }
+    let mut name: Vec<u8> = Vec::with_capacity(600);
+    while let Some(&first) = w.holders().first() {
+        name_of(&mut name, &its[first as usize]);
+        s.term(&name);
+        for &k in w.holders() { let k = k as usize; s.input(k, its[k].meta); if LEX { its[k].next_coded() } else { its[k].next() } }
+        if LEX { w.advance(|k| its[k].lexicon_key()) } else { w.advance(|k| its[k].engine_key()) }
+    }
+}
+
 // ---------- the inputs
 struct Rng(u64);
 impl Rng { fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0.wrapping_mul(0x2545F4914F6CDD1D) } fn below(&mut self, n: usize) -> usize { ((self.next() >> 32) as usize * n) >> 32 } fn unit(&mut self) -> f64 { (self.next() >> 11) as f64 / (1u64 << 53) as f64 } }
@@ -492,7 +533,7 @@ fn walks(args: &[String]) {
     let fields = pick(3, "1,3");
     let rounds: usize = args.get(4).map_or(9, |a| a.parse().unwrap());
     let entries: usize = args.get(5).map_or(100_000, |a| a.parse().unwrap());
-    let cands: Vec<(&str, fn(&mut [Iter], &mut Sink))> = vec![("iterate", iterate), ("scan_chain", scan_chain), ("scan_slice", scan_slice), ("heap_slice", heap_slice), ("scan8", scan8), ("heap8", heap8), ("loser8", loser8), ("group8", group8), ("tree8", tree8::<false, false>), ("tree8m", tree8::<true, false>), ("tree8d", tree8::<false, true>), ("tree8md", tree8::<true, true>)];
+    let cands: Vec<(&str, fn(&mut [Iter], &mut Sink))> = vec![("iterate", iterate), ("scan_chain", scan_chain), ("scan_slice", scan_slice), ("heap_slice", heap_slice), ("scan8", scan8), ("heap8", heap8), ("loser8", loser8), ("group8", group8), ("tree8", tree8::<false, false>), ("tree8m", tree8::<true, false>), ("tree8d", tree8::<false, true>), ("tree8md", tree8::<true, true>), ("engine", engine_walk::<false>), ("engine+lex", engine_walk::<true>)];
     let names: Vec<&str> = cands.iter().map(|c| c.0).collect();
     println!("walk: ns a term entry (one input's one term), its reading included; `iterate` only reads. Median +- half the IQR of {rounds} rounds");
     print!("{:>4} {:8} {:6} f {:>6} {:>7}", "n", "shape", "terms", "terms", "entries");
@@ -546,7 +587,7 @@ fn walks(args: &[String]) {
 struct Term { inputs: Vec<(u32, u32)>, rows: Vec<u32>, tfs: Vec<u32>, positions: Vec<u32> }
 /// A worker's buffers for one term, as `Worker` has them: `pairs`, `at`, `starts`, `runs`; then the output's.
 #[derive(Default)]
-struct Bufs { pairs: Vec<(u32, u32, usize)>, at: Vec<u32>, starts: Vec<usize>, runs: Vec<(usize, usize)>, rows: Vec<u32>, tfs: Vec<u32>, sorted: Vec<u32>, heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>>, nodes: Vec<u64>, polls: usize }
+struct Bufs { pairs: Vec<(u32, u32, usize)>, at: Vec<u32>, starts: Vec<usize>, runs: Vec<(usize, usize)>, rows: Vec<u32>, tfs: Vec<u32>, sorted: Vec<u32>, heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>>, nodes: Vec<u64>, least: Option<(engine::Least, usize)>, polls: usize }
 const TICK: usize = 1 << 20;
 impl Bufs {
     #[inline]
@@ -657,6 +698,30 @@ fn tree_min(b: &mut Bufs) {
         while i > 1 { v = v.min(b.nodes[i ^ 1]); i >>= 1; b.nodes[i] = v; }
     }
 }
+/// What the engine runs: nothing to order, or `Least` over the runs' heads.
+fn engine_rows(b: &mut Bufs) {
+    let n = b.pairs.len();
+    b.tick(n.min(TICK));
+    if b.pairs.is_sorted_by_key(|p| p.0) {
+        b.tick(n.min(TICK));
+        b.rows.extend(b.pairs.iter().map(|p| p.0));
+        b.tfs.extend(b.pairs.iter().map(|p| p.1));
+        std::mem::swap(&mut b.at, &mut b.sorted);
+        return;
+    }
+    b.sort_runs();
+    let mut least = b.least.take().filter(|l| l.1 >= b.runs.len()).unwrap_or_else(|| (engine::Least::new(b.runs.len()).unwrap(), b.runs.len()));
+    let head = |pairs: &[(u32, u32, usize)], a: usize, r: usize| (pairs[a].0 as u64) << 32 | r as u64;
+    least.0.reset(b.runs.iter().enumerate().map(|(r, &(a, _))| head(&b.pairs, a, r)));
+    for _ in 0..n {
+        let r = least.0.get() as u32 as usize;
+        let (a, e) = b.runs[r];
+        b.emit(a);
+        b.runs[r].0 = a + 1;
+        least.0.set(r, if a + 1 < e { head(&b.pairs, a + 1, r) } else { u64::MAX });
+    }
+    b.least = Some(least);
+}
 /// The terms of a merge of `n` segments of 1,000,000 / n rows of about 30 words from the 50,000 of F3, every
 /// `step`th word. `shape`: f3, every row of 30 words, so that the output's length order keeps each input's rows
 /// together; lengths, rows of log-normal length; random, the rows in no order of input.
@@ -705,7 +770,7 @@ fn rows(args: &[String]) {
     let pick = |i: usize, all: &str| -> Vec<String> { args.get(i).filter(|a| *a != "-").cloned().unwrap_or(all.to_string()).split(',').map(String::from).collect() };
     let (ns, shapes) = (pick(0, "2,8,61,153"), pick(1, "f3,lengths,random"));
     let rounds: usize = args.get(2).map_or(9, |a| a.parse().unwrap());
-    let cands: Vec<(&str, fn(&mut Bufs))> = vec![("read", |_| ()), ("sort_all", sort_all), ("heap_pop", heap_pop), ("heap_replace", heap_replace), ("stretches", stretches), ("tree_min", tree_min), ("sort_unst", sort_unstable), ("asc+heap", ascending::<0>), ("asc+stretch", ascending::<1>), ("asc+tree", ascending::<2>), ("asc+sort", ascending::<3>)];
+    let cands: Vec<(&str, fn(&mut Bufs))> = vec![("read", |_| ()), ("sort_all", sort_all), ("heap_pop", heap_pop), ("heap_replace", heap_replace), ("stretches", stretches), ("tree_min", tree_min), ("sort_unst", sort_unstable), ("asc+heap", ascending::<0>), ("asc+stretch", ascending::<1>), ("asc+tree", ascending::<2>), ("asc+sort", ascending::<3>), ("engine", engine_rows)];
     let names: Vec<&str> = cands.iter().map(|c| c.0).collect();
     println!("rows: ns a posting, its reading into the pairs included; `read` only reads. Median +- half the IQR of {rounds} rounds");
     print!("{:>4} {:8} {:>6} {:>8} {:>7}", "n", "shape", "terms", "postings", "stretch");

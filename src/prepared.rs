@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::bits::{Ticker, TICK};
 use crate::seg::{self, EncodeStop, Meta, Order, PositionsStop, SHIFT};
-use crate::walk::{Key, Walk};
+use crate::walk::{Key, Least, Walk};
 use crate::{bad_input, column, interrupted, refuse, refused, Params, Part, Schema, SchemaId, SegView, Segment, SegmentInfo};
 
 /// R14 class A7's engine share: the engine's small structs and allocator overhead in a prepared
@@ -816,8 +816,9 @@ impl PreparedMerge {
         // an input's iterator, its key buffer and its head, and the walk over them
         let iter = |k: usize| seg::TERM_ITER_BYTES as u64 + k as u64 + std::mem::size_of::<Option<Meta>>() as u64;
         let e9 = threads.checked_mul(s.keys.iter().map(|&k| iter(k)).sum::<u64>() + Walk::bytes(s.keys.len()) + 16)?;
-        let runs = (s.n_max.div_ceil(TICK) + s.keys.len() + 1) as u64;
-        let share = s.longest as u64 + 24 * s.n_max as u64 + 8 * s.p_max as u64 + 32 * runs + 8 * n;
+        // a term's sort runs, each a range of its postings and a place among the runs' heads
+        let runs = s.n_max.div_ceil(TICK) + s.keys.len() + 1;
+        let share = s.longest as u64 + 24 * s.n_max as u64 + 8 * s.p_max as u64 + 16 * runs as u64 + Least::bytes(runs) + 8 * n;
         let e10 = threads.checked_mul(share)?;
         let slots = s.batches.len() as u64 * std::mem::size_of::<Option<(Reserved<'static>, seg::Encoded)>>() as u64;
         let e11 = if self.threads == 1 { largest } else { self.queue_bytes.checked_add(largest)?.checked_add(slots)? };
@@ -971,7 +972,8 @@ struct Worker<'s> {
     tfs: Vec<u32>,
     sorted: Vec<u32>,
     runs: Vec<(usize, usize)>,
-    heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>>,
+    /// Each run's next posting, as its new row `<< 32` and the run.
+    run_heads: Least,
     starts: Vec<usize>,
 }
 
@@ -1020,7 +1022,7 @@ impl<'s> Worker<'s> {
             tfs: v(s.n_max)?,
             sorted: v(s.p_max)?,
             runs,
-            heap: std::collections::BinaryHeap::with_capacity(runs_cap),
+            run_heads: Least::new(runs_cap).map_err(oom("a merge worker's term buffers"))?,
             starts,
         })
     }
@@ -1049,7 +1051,6 @@ impl<'s> Worker<'s> {
             self.heads.push(it.next());
         }
         self.walk.reset(segs.len(), |k| next_key(&self.heads, &self.iters, &s.shape.pre, k));
-        let order = s.shape.order;
         while let Some(&first) = self.walk.holders().first() {
             let (field, term) = (prefix(s.shape.pre[first as usize]), self.iters[first as usize].term());
             self.name.clear();
@@ -1130,32 +1131,16 @@ impl<'s> Worker<'s> {
             self.term_rows.clear();
             self.tfs.clear();
             self.sorted.clear();
-            let positions = s.shape.out_pos[seg::key_field(&self.name, s.shape.nf > 1) as usize];
-            if order == Order::Length {
-                self.sort_runs(t)?;
-                self.merge_runs(positions, t)?;
+            if self.ascending(t)? {
+                // nothing to order: the postings' positions already stand in the term's order
+                pieces(self.pairs.len(), t, |p| {
+                    self.term_rows.extend(self.pairs[p.clone()].iter().map(|x| x.0));
+                    self.tfs.extend(self.pairs[p].iter().map(|x| x.1));
+                })?;
+                std::mem::swap(&mut self.at, &mut self.sorted);
             } else {
-                // in the order added, each input's rows follow the last's: already ascending
-                for &(row, tf, start) in &self.pairs {
-                    if t.tick(1) {
-                        return Err(interrupted());
-                    }
-                    self.term_rows.push(row);
-                    self.tfs.push(tf);
-                    #[cfg(feature = "oracle")]
-                    crate::oracle::op(1);
-                    if positions {
-                        // a row's positions copied a tick's worth at a time (F11)
-                        for chunk in self.at[start..start + tf as usize].chunks(TICK) {
-                            if t.tick(chunk.len()) {
-                                return Err(interrupted());
-                            }
-                            self.sorted.extend_from_slice(chunk);
-                            #[cfg(feature = "oracle")]
-                            crate::oracle::op(chunk.len());
-                        }
-                    }
-                }
+                self.sort_runs(t)?;
+                self.merge_runs(s.shape.out_pos[seg::key_field(&self.name, s.shape.nf > 1) as usize], t)?;
             }
             match enc.term_ticked(&mut out, &self.name, &self.term_rows, &self.tfs, &self.sorted, t) {
                 Ok(()) => {}
@@ -1167,6 +1152,14 @@ impl<'s> Worker<'s> {
             return Err(batch_bound(format!("batch {b} encoded {} bytes past its bound of {}", out.bytes(), s.bounds[b])));
         }
         Ok(out)
+    }
+
+    /// Whether the term's postings, input after input, already ascend by new row. They do in a
+    /// merge numbered as added, and in one ordered by length whose rows are all of one length.
+    fn ascending<T: TermTicker>(&self, t: &mut T) -> io::Result<bool> {
+        let (n, mut ascending) = (self.pairs.len(), true);
+        pieces(n, t, |p| ascending = ascending && self.pairs[p.start..n.min(p.end + 1)].is_sorted_by_key(|x| x.0))?;
+        Ok(ascending)
     }
 
     /// Each input's postings arrive ascending by new row (a part ordered by length keeps that
@@ -1198,19 +1191,15 @@ impl<'s> Worker<'s> {
     }
 
     /// Merges the sorted runs into the term's rows, tfs and positions, the ticker told of each row
-    /// first and of its positions a tick's worth at a time, as the insertion order copies them
-    /// (R7, G7).
+    /// first and of its positions a tick's worth at a time (R7, G7).
     fn merge_runs<T: TermTicker>(&mut self, positions: bool, t: &mut T) -> io::Result<()> {
-        self.heap.clear();
-        for (r, &(a, e)) in self.runs.iter().enumerate() {
-            if a < e {
-                self.heap.push(std::cmp::Reverse((self.pairs[a].0, r)));
-            }
-        }
-        while let Some(std::cmp::Reverse((_, r))) = self.heap.pop() {
+        let head = |pairs: &[(u32, u32, usize)], at: usize, run: usize| (pairs[at].0 as u64) << 32 | run as u64;
+        self.run_heads.reset(self.runs.iter().enumerate().map(|(r, &(a, _))| head(&self.pairs, a, r)));
+        for _ in 0..self.pairs.len() {
             if t.tick(1) {
                 return Err(interrupted());
             }
+            let r = self.run_heads.get() as u32 as usize;
             let (a, e) = self.runs[r];
             let (row, tf, start) = self.pairs[a];
             self.term_rows.push(row);
@@ -1228,9 +1217,7 @@ impl<'s> Worker<'s> {
                 }
             }
             self.runs[r].0 = a + 1;
-            if a + 1 < e {
-                self.heap.push(std::cmp::Reverse((self.pairs[a + 1].0, r)));
-            }
+            self.run_heads.set(r, if a + 1 < e { head(&self.pairs, a + 1, r) } else { u64::MAX });
         }
         Ok(())
     }
