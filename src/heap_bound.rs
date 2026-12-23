@@ -793,6 +793,12 @@ fn table(n: S, entry: S) -> S {
     buckets * (entry + s(1)) + s(16)
 }
 
+/// The heap of a `HashMap` that holds up to `capacity` entries (its `capacity()`) of `entry`
+/// bytes each: exact (`table`), for a host that charges a table it keeps between calls.
+pub fn table_heap(capacity: usize, entry: usize) -> u64 {
+    table(sz(capacity), sz(entry)).0
+}
+
 /// A vector of `n` items of `size` bytes grown by doubling: twice its items, three times as it
 /// moves.
 fn grown(n: S, size: S) -> S {

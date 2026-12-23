@@ -385,8 +385,44 @@ pub(crate) enum Key {
 pub(crate) struct Site {
     key: Option<Key>,
     prepared: Option<Prepared>,
-    /// For snippets: each term's `df` in the bound field, looked up once (R31).
-    pub(crate) df: std::collections::HashMap<String, u64>,
+    pub(crate) df: Dfs,
+}
+
+/// For snippets: the `df` in the bound field of each term the call site has looked up (R31). It
+/// grows with the terms of the documents seen, so it shares `bitbm25.highlight_memory_limit` with
+/// each call (fixes-fr8 item 3): where a call and what is kept here don't fit it together, this is
+/// let go whole (`Dfs::default()`) and its terms are looked up again, so no call is refused for
+/// it and no score changes.
+#[derive(Default)]
+pub(crate) struct Dfs {
+    of: std::collections::HashMap<String, u64>,
+    /// Its heap: the table's, exact, and its terms' bytes.
+    heap: u64,
+}
+
+impl Dfs {
+    /// The table's heap at `capacity`.
+    fn table(capacity: usize) -> u64 {
+        bitbm25::table_heap(capacity, std::mem::size_of::<(String, u64)>())
+    }
+
+    /// Its heap, at its most, while it takes `more` terms, whose own bytes their call counts
+    /// (`cost::snippet`): the table that holds them all, and the one it moves from.
+    fn growing(&self, more: usize) -> u64 {
+        let (n, capacity) = (self.of.len() + more, self.of.capacity());
+        self.heap + if n > capacity { Dfs::table(n.max(capacity + 1)) } else { 0 }
+    }
+
+    /// Takes `terms` and their `df`s; false where the allocator refuses the table.
+    fn take(&mut self, terms: Vec<String>, dfs: Vec<u64>) -> bool {
+        let before = Dfs::table(self.of.capacity());
+        if self.of.try_reserve(terms.len()).is_err() {
+            return false;
+        }
+        self.heap += Dfs::table(self.of.capacity()) - before + terms.iter().map(|t| t.capacity() as u64).sum::<u64>();
+        self.of.extend(terms.into_iter().zip(dfs));
+        true
+    }
 }
 
 /// The call site's cache, prepared for `key` (by `make`, when it was prepared for another key or
@@ -404,7 +440,7 @@ pub(crate) fn site(fcinfo: pg_sys::FunctionCallInfo, key: Key, make: impl FnOnce
     };
     if site.key.as_ref() != Some(&key) {
         (site.key, site.prepared) = (None, None);
-        site.df.clear();
+        site.df = Dfs::default();
         site.prepared = Some(make());
         site.key = Some(key);
     }
@@ -514,8 +550,9 @@ mod cost {
 
     /// The snippets: each mark's score, `fragments`' sorted marks, reaches, fragment marks
     /// (grown), merged marks and fragments (grown), `top_fragments`' order; a token not in a mark
-    /// (grown); a bound call's df lookup per term of a mark: its copy (grown), its query term, its
-    /// df entry (a table growing), the search's lookup of it, its pending rows' flag and index
+    /// (grown); a bound call's df lookup per term of a mark: its copy, its query term, its df
+    /// entry (a table of the call's own terms; one that keeps earlier calls' is charged apart,
+    /// `Dfs`), the search's lookup of it, its pending rows' flag and index
     /// (`pending::count_terms`). Their HTML is checked before it is built (`html_room`).
     pub(super) fn snippet() -> Downstream {
         let fragment = size_of::<bitbm25::Fragment>() as u64;
@@ -533,18 +570,16 @@ mod cost {
 /// The marks of one value (no `tokens`: nothing cuts fragments at them), the NOTICE raised when
 /// they stopped early; refused past `bitbm25.highlight_memory_limit` with `then` built from them.
 pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue, then: bitbm25::Downstream) -> bitbm25::Highlights {
-    highlights_of(p, value, false, then)
+    highlights_of(p, value, false, then, 0, None)
 }
 
 /// `marks_of`, with the value's tokens and marks' terms when fragments are cut and scored (`cut`).
-fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm25::Downstream) -> bitbm25::Highlights {
-    highlights_holding(p, value, cut, then, 0)
-}
-
-/// `highlights_of` for a caller that holds `held` bytes of its own through the highlight (an
-/// array's present elements, fixes-fr6 I1), checked against the limit before it reserved them:
-/// the engine gets what the limit leaves past them, and the heap noted and refused counts them.
-fn highlights_holding(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm25::Downstream, held: u64) -> bitbm25::Highlights {
+/// - `held`: bytes the caller holds through the highlight (an array's present elements, fixes-fr6
+///   I1), checked against the limit before it reserved them: the engine gets what the limit
+///   leaves past them, and the heap noted and refused counts them.
+/// - `df`: what a snippet's call site keeps, let go where it and the call don't fit the limit
+///   together, before the call is refused (fixes-fr8 item 3).
+fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm25::Downstream, held: u64, df: Option<&mut Dfs>) -> bitbm25::Highlights {
     let total = match value {
         bitbm25::TextValue::One(t) => t.len(),
         bitbm25::TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
@@ -552,7 +587,14 @@ fn highlights_holding(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: 
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::arm_expansion();
     let budget = bitbm25::Budget { bytes: memory_limit().saturating_sub(held), then };
-    let h = p.hl.highlights_within(value, cut, &budget).unwrap_or_else(|e| match e.kind() {
+    let mut found = p.hl.highlights_beside(value, cut, &budget, df.as_ref().map_or(0, |df| df.heap));
+    if let (Err(e), Some(df)) = (&found, df) {
+        if e.kind() == std::io::ErrorKind::QuotaExceeded && df.heap > 0 {
+            *df = Dfs::default();
+            found = p.hl.highlights_within(value, cut, &budget);
+        }
+    }
+    let h = found.unwrap_or_else(|e| match e.kind() {
         std::io::ErrorKind::QuotaExceeded => over_limit(total, p.hl.bound(&value, cut, &then).saturating_add(held), None),
         _ => engine::<bitbm25::Highlights>(Err(e), total),
     });
@@ -652,7 +694,7 @@ pub(crate) fn tagged_array(p: &Prepared, document: &pgrx::Array<'_, &str>, begin
     let mut present: Vec<&str> = Vec::new();
     reserve(&mut present, present_n, total);
     present.extend(document.iter().flatten());
-    let h = highlights_holding(p, bitbm25::TextValue::Many(&present), false, then, held);
+    let h = highlights_of(p, bitbm25::TextValue::Many(&present), false, then, held, None);
     let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), total);
     let mut out = Vec::new();
     reserve(&mut out, document.len(), total);
@@ -1007,17 +1049,19 @@ fn snippet_site(fcinfo: pg_sys::FunctionCallInfo, query: Option<&str>, bound_to:
 }
 
 /// Each mark's score (R7): standalone, each term counts as `df = 1`; bound, `1/(1+df)` of the
-/// field's terms over every part, each term looked up once per call site (R31); bound under
-/// row-level security, as standalone (the df would count hidden rows).
+/// field's terms over every part, each term looked up once per call site (R31), and again once the
+/// site has let its table go (`Dfs`); bound under row-level security, as standalone (the df would
+/// count hidden rows).
 fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::ops::Range<usize>, f32)> {
     let Some(b) = site.prepared.as_ref().filter(|p| p.uses_df).and_then(|p| p.bound.clone()) else { return engine(bitbm25::mark_scores(h, None), total) };
-    let mut missing: Vec<String> = Vec::new();
-    for t in h.marks.iter().flat_map(|m| &m.terms).filter(|t| !site.df.contains_key(*t)) {
-        reserve(&mut missing, 1, total);
-        missing.push(copy(t, total));
+    let mut missing = unseen(h, &site.df, total);
+    // the call's heap counts a table of its own terms: with one that keeps earlier calls' too, the
+    // two may not fit the limit while it grows, and it is let go
+    if !missing.is_empty() && !site.df.of.is_empty() && h.heap.saturating_add(site.df.growing(missing.len())) > memory_limit() {
+        site.df = Dfs::default();
+        drop(missing);
+        missing = unseen(h, &site.df, total);
     }
-    missing.sort_unstable();
-    missing.dedup();
     if !missing.is_empty() && b.field != u16::MAX {
         let rel = crate::am::open_bitbm25_index(b.index);
         // fixes-fr6 I2: the segments and the pending parts this backend holds are searched,
@@ -1040,22 +1084,33 @@ fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::o
         for range in unheld {
             crate::pending::count_terms(&rel, range, &view.desc, view.capture, b.field, &missing, &mut df);
         }
-        if site.df.try_reserve(missing.len()).is_err() {
+        if !site.df.take(missing, df) {
             out_of_memory(total, &"its terms' df")
         }
-        for (t, df) in missing.into_iter().zip(df) {
-            site.df.insert(t, df);
-        }
     }
-    let df = &site.df;
+    let df = &site.df.of;
     engine(bitbm25::mark_scores(h, Some(&|t: &str| df.get(t).copied().unwrap_or(1))), total)
+}
+
+/// The terms of `h`'s marks whose df isn't in `df`, each once, ascending.
+fn unseen(h: &bitbm25::Highlights, df: &Dfs, total: usize) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for t in h.marks.iter().flat_map(|m| &m.terms).filter(|t| !df.of.contains_key(*t)) {
+        if missing.is_empty() {
+            reserve(&mut missing, h.marks.iter().map(|m| m.terms.len()).sum(), total);
+        }
+        missing.push(copy(t, total));
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    missing
 }
 
 /// The fragments of `document` for the site's query: over the prefix the marks were read from;
 /// and the call's heap by its budget's count (`Highlights::heap`).
 fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str, u64) {
     let p = site.prepared.as_ref().expect("prepared");
-    let h = highlights_of(p, bitbm25::TextValue::One(document), true, cost::snippet());
+    let h = highlights_of(p, bitbm25::TextValue::One(document), true, cost::snippet(), 0, Some(&mut site.df));
     let marks = scored(site, &h, document.len());
     // the highlight's own tokens: the document is analyzed once
     (engine(bitbm25::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), document.len()), &document[..h.read_bytes], h.heap)
@@ -1064,13 +1119,17 @@ fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitb
 /// Refused past `bitbm25.highlight_memory_limit` before the fragments `f` are rendered: each
 /// fragment's text HTML-escaped (6 bytes a byte at most) and its marks' tags, grown, on top of
 /// the call's heap so far (`heap`, which counted the fragments). A fragment can be longer than
-/// `max_num_chars` (one mark longer than it), so this is known only once they are cut.
-fn html_room(f: &[&bitbm25::Fragment], start: &str, end: &str, heap: u64, bytes: usize) {
+/// `max_num_chars` (one mark longer than it), so this is known only once they are cut. What the
+/// call site keeps (`df`) is let go where it doesn't fit beside them.
+fn html_room(f: &[&bitbm25::Fragment], start: &str, end: &str, heap: u64, bytes: usize, df: &mut Dfs) {
     use std::num::Saturating as S;
     let n = |k: usize| S(k as u64);
     let need = f.iter().map(|f| S(3) * (S(6) * n(f.range.len()) + n(f.marks.len()) * (n(start.len()) + n(end.len()))) + S(24)).fold(S(0), |a, b| a + b).0;
     if heap.saturating_add(need) > memory_limit() {
         over_limit(bytes, heap, Some(("rendering its fragments", need)))
+    }
+    if heap.saturating_add(need).saturating_add(df.heap) > memory_limit() {
+        *df = Dfs::default();
     }
     noted(heap.saturating_add(need));
 }
@@ -1087,7 +1146,7 @@ pub(crate) fn snippet(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, 
     let site = snippet_site(fcinfo, query, bound_to);
     let (f, text, heap) = fragments_of(site, document, max);
     let best = bitbm25::best_fragment(&f)?;
-    html_room(&[best], start, end, heap, document.len());
+    html_room(&[best], start, end, heap, document.len(), &mut site.df);
     visible(engine(bitbm25::fragment_html(text, best, start, end), document.len()))
 }
 
@@ -1104,7 +1163,7 @@ pub(crate) fn snippets(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>,
     let site = snippet_site(fcinfo, query, bound_to);
     let (f, text, heap) = fragments_of(site, document, max);
     let top = engine(bitbm25::top_fragments(&f, limit, offset, by_score), document.len());
-    html_room(&top, start, end, heap, document.len());
+    html_room(&top, start, end, heap, document.len(), &mut site.df);
     let mut out = Vec::new();
     reserve(&mut out, top.len(), document.len());
     out.extend(top.into_iter().filter_map(|f| visible(engine(bitbm25::fragment_html(text, f, start, end), document.len()))));

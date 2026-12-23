@@ -106,7 +106,7 @@ pub use analyzer::{field_terms, row_limits, try_field_tokens, Analyzer, ANALYSIS
 pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use explain::{explain, label, quote_term, render, ExplainNode, Expansion, Explained, TermInfo};
-pub use heap_bound::{Budget, Downstream};
+pub use heap_bound::{table_heap, Budget, Downstream};
 pub use highlight::{best_fragment, fragment_html, fragments, highlight, highlights, mark_scores, merge_touching, placed_tokens, render_tags, snippet, top_fragments, FieldHighlighter, Fragment, Highlighter, Highlights, Mark};
 pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};
