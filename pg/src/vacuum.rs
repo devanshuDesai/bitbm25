@@ -249,14 +249,17 @@ fn budget() -> u64 {
 /// Segments with no row left are dropped first, all in one swap, and nothing of them is read. A
 /// merge runs only when what it needs fits the budget (`Merger::merge`), which often only a sizing
 /// pass can show, so a run of many segments can't have each of its parts tried. Which parts are,
-/// `MergeSearch` decides, within an allowance: refused passes read at most twice the bytes of the
-/// first plan's runs and one smallest part a run (about twice the bytes of equal segments, just
-/// under three times in a skewed run). A run that VACUUM searches ends unmerged only when its
-/// smallest legal part was refused. After a merge the plan is made again; a run of a later plan that
-/// the allowance no longer covers is left to the next VACUUM. So where a merge didn't fit, this
-/// VACUUM can leave one that does; the next goes on with it, and more maintenance_work_mem does more
-/// at once. A segment whose excluded share is past `dead_percent_threshold`, and that no merge took,
-/// is rewritten alone if that fits, whatever run holds it.
+/// `MergeSearch` decides, within an allowance: its refused sizing passes read less than twice the
+/// bytes of the first plan's runs. (Each input is checksummed once besides, and a merge refused
+/// only once its output's length is known was assembled too.) A run that VACUUM searches ends
+/// unmerged only when its smallest legal part was refused, one for all of that size. After a merge
+/// the plan is made again; a run of a later plan that the allowance no longer covers is left to the
+/// next VACUUM. So where a merge didn't fit, this VACUUM can leave one that does. The next goes on
+/// if this one merged something of the run, and otherwise tries the same again: then only more
+/// maintenance_work_mem helps.
+///
+/// Once no plan merges anything, each segment whose excluded share is past `dead_percent_threshold`
+/// is rewritten alone if that fits, whatever run holds it: one try each, which waits for no other.
 ///
 /// The maintenance options (spec §9): under `max_merged_segment_size` a group of several segments
 /// is merged in runs of consecutive members whose bytes fit it, a run of one left as it is (ruling
@@ -278,7 +281,6 @@ fn merge_all(index: &PgRelation) {
     let o = crate::options::from_relation(index);
     let threshold = o.dead_percent_threshold;
     let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
-    let rewrite = |e: &SegmentEntry| e.excluded as f64 > threshold * e.rows as f64;
     let mut merger = Merger { index, budget: budget(), files: HashMap::new() };
     let mut search = bitbm25::MergeSearch::default();
     let mut grouped = HashMap::new();
@@ -295,27 +297,24 @@ fn merge_all(index: &PgRelation) {
         let groups = merge_groups(&mut merger, &view, &mut grouped);
         let fields = std::cell::OnceCell::new(); // counted for the first run: a VACUUM with none builds no schema
         let mut count = view.entries.len();
-        let mut left = vec![true; count]; // in no run searched
         let mut merged = false;
-        let mut run = |members: &[usize]| {
-            let entries: Vec<&SegmentEntry> = members.iter().map(|&i| &view.entries[i]).collect();
-            let of = |e: &&SegmentEntry| bitbm25::RunMember { id: e.chain.chain_id, bytes: e.chain.bytes, live: e.rows - e.excluded, rewrite: rewrite(e) };
-            let group = grouped.get(&entries[0].chain.chain_id).copied().flatten();
-            let may_fit = merger.may_fit(*fields.get_or_init(|| view.desc.engine_schema().fields.len()), &entries);
-            let removed = search.run(group, &entries.iter().map(of).collect::<Vec<_>>(), may_fit, |part| merger.merge(&view, &members[part]));
-            merged |= removed.is_some();
-            removed.unwrap_or(0)
-        };
         for r in candidates(&view.entries, &groups, cap, threshold, target, Who::Vacuum, || false).expect("asked never to stop") {
             // keep `target` segments: VACUUM trims each run at its own count, which its merges lower
             let Ok(members) = trim(&r.members, r.live, count, target) else { continue };
-            members.iter().for_each(|&i| left[i] = false);
-            count -= run(members);
+            let entries: Vec<&SegmentEntry> = members.iter().map(|&i| &view.entries[i]).collect();
+            let run: Vec<_> = entries.iter().map(|e| bitbm25::RunMember { id: e.chain.chain_id, bytes: e.chain.bytes, live: e.rows - e.excluded }).collect();
+            let group = grouped.get(&run[0].id).copied().flatten();
+            let may_fit = merger.may_fit(*fields.get_or_init(|| view.desc.engine_schema().fields.len()), &entries);
+            if let Some(removed) = search.run(group, &run, may_fit, |part| merger.merge(&view, &members[part])) {
+                count -= removed;
+                merged = true;
+            }
         }
-        let mut alone: Vec<usize> = (0..view.entries.len()).filter(|&i| left[i] && rewrite(&view.entries[i])).collect();
-        alone.sort_by_key(|&i| view.entries[i].chain.bytes);
-        for i in alone {
-            run(&[i]);
+        if !merged {
+            for (i, e) in view.entries.iter().enumerate().filter(|(_, e)| e.excluded as f64 > threshold * e.rows as f64) {
+                let may_fit = merger.may_fit(*fields.get_or_init(|| view.desc.engine_schema().fields.len()), &[e]);
+                merged |= may_fit(0..1) && search.rewrite(e.chain.chain_id, || merger.merge(&view, &[i]));
+            }
         }
         if !merged {
             return;
