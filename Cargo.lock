@@ -55,6 +55,7 @@ dependencies = [
  "memmap2",
  "opencc-jieba-rs",
  "pyo3",
+ "rayon-core",
  "regex",
  "regex-automata",
  "regex-syntax",

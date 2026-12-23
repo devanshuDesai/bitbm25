@@ -264,8 +264,8 @@ fn convert_heap(mode: crate::analysis::cjk::Convert, bytes: S, text: S) -> S {
 ///   1412-1443): in each round, which reads I bytes (p times the growths of the rounds before
 ///   it, `Round::growth`), its ranges (at most I), its output (`ConversionOutput`,
 ///   opencc.rs:31-66: reserved at I, at most I times the round's growth), and the round
-///   before's output (kept at `vec_kept`); no round's input reaches OpenCC's parallel
-///   threshold (`analysis::cjk::convert_pieces`), so this is the serial path;
+///   before's output (kept at `vec_kept`); OpenCC runs on a pool of one thread
+///   (`analysis::cjk::serial_rayon`), so every round takes this, the serial path;
 /// - the Jieba scratch the thread keeps past the call (jieba_rs/mod.rs:71-107), grown to the
 ///   longest block it cut, L characters, at most the most a round reads: its characters
 ///   (`(u32, char)`, L), route (24 bytes, L + 1), DAG edges (`u64`, sparse_dag.rs:41-58, a word

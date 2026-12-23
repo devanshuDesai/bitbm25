@@ -152,65 +152,29 @@ pub(crate) fn jieba(text: &str, search: bool, mut emit: impl FnMut(&str, Range<u
     }
 }
 
-/// The most source bytes OpenCC cuts at once (`convert_pieces`): under its parallel
-/// threshold, so its Jieba cut starts no thread, and the most its work on a value grows with
-/// (`heap_bound`'s `convert_heap`).
+/// The most source bytes OpenCC cuts at once (`convert_pieces`), and the most its work on a value
+/// grows with (`heap_bound`'s `convert_heap`).
 pub(crate) const OPENCC_CHUNK: usize = 4000;
 
-/// OpenCC's parallel threshold: a round whose input has this many bytes or more converts on
-/// rayon's threads (opencc-jieba-rs 9dd99ec src/opencc.rs:195, `PARALLEL_THRESHOLD`, private;
-/// `use_parallel`), and a later round reads the text the round before grew.
+/// Puts the current thread in a pool of its own, of one thread, once a thread: rayon builds it on
+/// this thread and starts none (rayon-core 1.13.0 registry.rs:295-310, `use_current_thread`), and
+/// on it `rayon::current_num_threads()` is 1, so OpenCC converts every round serially
+/// (opencc-jieba-rs 9dd99ec src/opencc.rs:198-199, `use_parallel`), its output the parallel path's
+/// (opencc.rs:1412-1444: both convert each range of the round's input and join them in order)
+/// and no thread is ever started (a host such as Postgres must not see one). A thread already in
+/// a rayon pool keeps it: its threads are already started. The registry is kept for the thread's
+/// life, as rayon keeps its global one.
 #[cfg(feature = "chinese-convert")]
-const OPENCC_PARALLEL: usize = 5000;
-
-/// The most bytes OpenCC converts at once: the most every round of every mode reads under
-/// `OPENCC_PARALLEL`, so it starts no thread. A round reads at most the converted bytes times the
-/// growths of the rounds before it (`Round::growth`), a whole number of bytes, so a part of `b`
-/// bytes stays under the threshold T in a round after rounds growing by n/d when b n < T d; the
-/// least such most over every mode's rounds (2,142: tw2sp's third round, after 7/3).
-#[cfg(feature = "chinese-convert")]
-const OPENCC_PIECE: usize = {
-    let (mut least, mut i) = (usize::MAX, 0);
-    while i < CONVERTS.len() {
-        let rounds = CONVERTS[i].1.rounds();
-        let (mut g, mut r) = ((1u64, 1u64), 0);
-        while r < rounds.len() {
-            let most = ((OPENCC_PARALLEL as u64 * g.1 - 1) / g.0) as usize;
-            if most < least {
-                least = most;
-            }
-            g = (g.0 * rounds[r].growth.0, g.1 * rounds[r].growth.1);
-            r += 1;
-        }
-        i += 1;
+fn serial_rayon() {
+    thread_local! {
+        static POOL: Option<rayon_core::ThreadPool> = rayon_core::ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().ok();
     }
-    least
-};
-
-/// `piece` in consecutive parts of at most `OPENCC_PIECE` bytes, cut at character boundaries:
-/// the piece itself where it is no longer, as words are (a long run of letters or digits, or
-/// a chunk converted whole, may not be).
-#[cfg(feature = "chinese-convert")]
-fn sub_pieces(piece: &str) -> impl Iterator<Item = &str> {
-    let mut rest = piece;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        let mut end = rest.len().min(OPENCC_PIECE);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (part, tail) = rest.split_at(end);
-        rest = tail;
-        Some(part)
-    })
+    POOL.with(|_| ());
 }
 
 /// `text` converted by OpenCC, with each converted piece's source bytes. Converted piece by
-/// piece along OpenCC's own segmentation, in chunks under its parallel threshold, a piece in
-/// parts none of whose rounds reaches it (`OPENCC_PIECE`), so no thread is ever started (a host
-/// such as Postgres must not see one).
+/// piece along OpenCC's own segmentation, in chunks of at most `OPENCC_CHUNK` bytes, on a pool of
+/// the current thread alone (`serial_rayon`), so no thread is ever started.
 #[cfg(feature = "chinese-convert")]
 pub(crate) fn convert(text: &str, mode: Convert) -> super::ngram::SourceMap {
     let mut map = super::ngram::SourceMap { text: String::with_capacity(text.len()), chars: Vec::new() };
@@ -241,6 +205,7 @@ fn convert_pieces(text: &str, mode: Convert, mut each: impl FnMut(&str, std::ops
     crate::oracle::count_conversion();
     static OPENCC: OnceLock<Mutex<opencc_jieba_rs::OpenCC>> = OnceLock::new();
     let cc = OPENCC.get_or_init(|| Mutex::new(opencc_jieba_rs::OpenCC::new())).lock().unwrap_or_else(|e| e.into_inner());
+    serial_rayon();
     let mut at = 0;
     while at < text.len() {
         // ponytail: chunks of at most `OPENCC_CHUNK` bytes, cut after whitespace or punctuation
@@ -261,11 +226,8 @@ fn convert_pieces(text: &str, mode: Convert, mut each: impl FnMut(&str, std::ops
         }
         let mut from = at;
         for piece in &pieces {
-            for part in sub_pieces(piece) {
-                let len = part.len();
-                each(&cc.convert(part, mode.name(), false), from..from + len);
-                from += len;
-            }
+            each(&cc.convert(piece, mode.name(), false), from..from + piece.len());
+            from += piece.len();
         }
         at = end;
     }
@@ -361,47 +323,6 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    }
-
-    /// fixes-fr6 phase 2: OpenCC converts a round in parallel, on rayon's threads, once the
-    /// round's input reaches `OPENCC_PARALLEL` bytes, and a later round reads the text the round
-    /// before grew, so a piece converts in parts of at most `OPENCC_PIECE` bytes: that size,
-    /// grown through each mode's rounds before any round, stays under the threshold (one byte more
-    /// reaches it in some mode), and `sub_pieces` cuts a piece into parts within it, at character
-    /// boundaries, rebuilding the piece, a piece no longer than it whole.
-    #[test]
-    fn no_round_reaches_opencc_parallel_threshold() {
-        // opencc-jieba-rs 9dd99ec src/opencc.rs:195, `const PARALLEL_THRESHOLD: usize = 5000;`
-        // (private), tested by `use_parallel` against each round's input length in bytes
-        assert_eq!(OPENCC_PARALLEL, 5000);
-        let reaches = |bytes: usize| {
-            CONVERTS.iter().any(|(_, mode)| {
-                let mut g = (1u64, 1u64);
-                mode.rounds().iter().any(|round| {
-                    let input = bytes as u64 * g.0 / g.1; // the most bytes this round reads
-                    g = (g.0 * round.growth.0, g.1 * round.growth.1);
-                    input >= OPENCC_PARALLEL as u64
-                })
-            })
-        };
-        assert!(!reaches(OPENCC_PIECE), "a part of {OPENCC_PIECE} bytes reaches the threshold in some round");
-        assert!(reaches(OPENCC_PIECE + 1), "{OPENCC_PIECE} is not the most bytes every round holds under the threshold");
-        let long = |c: &str, n: usize| c.repeat(n / c.len() + 1);
-        let mut pieces = vec![String::new(), "a".into(), "妥瑞症".into(), long("a", OPENCC_PIECE - 1), long("a", OPENCC_PIECE)[..OPENCC_PIECE].to_string()];
-        for c in ["a", "é", "妥", "𠗣", "a妥", "é𠗣妥"] {
-            for n in [OPENCC_PIECE + 1, 2 * OPENCC_PIECE + 3, OPENCC_CHUNK, 3 * OPENCC_PIECE] {
-                pieces.push(long(c, n));
-                pieces.push(format!("x{}", long(c, n)));
-            }
-        }
-        for piece in &pieces {
-            let parts: Vec<&str> = sub_pieces(piece).collect();
-            assert_eq!(parts.concat(), *piece);
-            assert!(parts.iter().all(|p| !p.is_empty() && p.len() <= OPENCC_PIECE), "{} bytes cut into {:?}", piece.len(), parts.iter().map(|p| p.len()).collect::<Vec<_>>());
-            if piece.len() <= OPENCC_PIECE {
-                assert!(parts.len() == usize::from(!piece.is_empty()), "a piece of {} bytes was cut", piece.len());
-            }
-        }
     }
 
     /// fixes-fr7 M2: a piece of OpenCC's segmentation converts whole, as 98eb1cb converted it,
