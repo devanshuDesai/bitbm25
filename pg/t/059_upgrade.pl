@@ -6,8 +6,9 @@
 # restart, (c) a crashed backend and the crash restart, (e) a record whose backend exited without
 # removing it, (f) the first check's cost, (g) two builds in one backend, (h) a parallel worker that
 # loaded another build than its leader (bitbm25.test_worker_build_id), (i) the way back to 0.1.0 that
-# docs/upgrading.md gives (skipped without BITBM25_PREV_INSTALL, as t/050's cases), (j) an earlier build
-# (BITBM25_PREV_INSTALL's) writing this build's index in between. (d) swaps two real
+# docs/upgrading.md gives (skipped unless BITBM25_PREV_INSTALL is an install of 0.1.0), (j) an earlier
+# build writing this build's index in between (BITBM25_PREV_INSTALL's: 0.1.0, or any later one, so run it
+# with each that matters). (d) swaps two real
 # libraries that differ only in their build ID in a private install; it is skipped without
 # BITBM25_TWO_BUILDS, a directory holding that install (install/, a copy of pgrx's PG 18 install with
 # this tree installed into it) and the two libraries (a.<dylib|so>, b.<dylib|so>: install twice,
@@ -283,7 +284,8 @@ SKIP:
 SKIP:
 {
 	my $prev = $ENV{BITBM25_PREV_INSTALL};
-	skip 'BITBM25_PREV_INSTALL is not set (the previous release install)', 10 unless $prev && wanted('i');
+	my ($version) = $prev ? slurp_file(`$prev/bin/pg_config --sharedir` =~ s/\n//r . '/extension/pg_bitbm25.control') =~ /default_version = '(.*?)'/ : ();
+	skip 'BITBM25_PREV_INSTALL is not set to an install of 0.1.0', 10 unless ($version // '') eq '0.1.0' && wanted('i');
 	my $new = PostgreSQL::Test::Cluster->new('back_new');
 	$new->init(allows_streaming => 1);
 	$new->append_conf('postgresql.conf', 'autovacuum = off');
@@ -331,7 +333,7 @@ SKIP:
 SKIP:
 {
 	my $prev = $ENV{BITBM25_PREV_INSTALL};
-	skip 'BITBM25_PREV_INSTALL is not set (the previous release install)', 17 unless $prev && wanted('j');
+	skip 'BITBM25_PREV_INSTALL is not set (an earlier build install)', 17 unless $prev && wanted('j');
 	my $rows = sub { "INSERT INTO v SELECT g, 'w' || g % 10 || ' x' || g FROM generate_series($_[0], $_[0] + 1999) g; INSERT INTO v VALUES (0, 'flushed ' || repeat('pad ', 35000))" };
 	# `$node`'s index answers as its heap does, and verify finds nothing
 	my $sound = sub {
