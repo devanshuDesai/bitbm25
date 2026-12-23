@@ -44,7 +44,8 @@ step s2_delete_k	{ DELETE FROM k WHERE id % 4 = 0; }
 step s2_vacuum_k	{ VACUUM k; }
 step s2_delete_j	{ DELETE FROM j WHERE id % 4 = 0; }
 step s2_vacuum_j	{ VACUUM j; }
-# rows that die while still pending
+# rows that die while still pending, half of them or all
+step s2_churn_half_k	{ INSERT INTO k SELECT g, 'apple ' || g FROM generate_series(3001, 3100) g; DELETE FROM k WHERE id > 3000 AND id % 2 = 0; }
 step s2_churn_k	{ INSERT INTO k SELECT g, 'apple ' || g FROM generate_series(3001, 3100) g; DELETE FROM k WHERE id > 3000; }
 step s2_delete_ka	{ DELETE FROM ka WHERE id % 4 = 0; }
 step s2_vacuum_ka	{ VACUUM ka; }
@@ -58,7 +59,9 @@ step s3_wake	{ SELECT injection_points_wakeup('bitbm25-count-before-vm'); }
 permutation s2_delete_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
 # merge_during_count: VACUUM rewrites j's segment without its deleted quarter
 permutation s2_delete_j s1_count_j s2_vacuum_j s3_wake s1_work s2_segments
-# flush_by_vacuum
+# flush_by_vacuum: the flushed segment stays, with its dead half excluded
+permutation s2_churn_half_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
+# flush_and_drop_by_vacuum: no row of the flushed segment is alive, so the same VACUUM drops it
 permutation s2_churn_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
 # aggregates: sum while VACUUM excludes rows (subtract), min while it does (run again), sum across
 # a flush (run again); each equals the snapshot's answer (s1_truth_ka)

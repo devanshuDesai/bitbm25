@@ -132,6 +132,15 @@ now say, as pg/README.md does, that it limits the work it spends looking and can
 One conflict, in the write path's ledger, where both branches had added a block at the end. Both are kept,
 the redesign's first.
 
+## After the first full suites on 86d63aa
+
+Two tests failed on 17 and 18, neither for a fault in the code; tests only changed.
+
+- **pg/specs/count_stale.spec** expected VACUUM to keep a flushed segment whose rows were all dead. VACUUM
+  drops such a segment now. The count was right and ran again, as it should. The permutation keeps that
+  case with its new state, and a new one, whose flushed segment has a live half, keeps the case it was for.
+- **vacuum_admits_each_claim** needs an output past one claim's 64 pages; its two segments were too small.
+
 ## What ran here
 
 On merge 1: `cargo check` of the engine (plain, and all targets with the test features), of the

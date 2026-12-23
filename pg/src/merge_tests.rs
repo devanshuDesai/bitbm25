@@ -1827,7 +1827,7 @@ pub(crate) mod tests {
         for (n, t, grow) in late {
             let index = format!("{t}_idx");
             Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {index} ON {t} USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)")).unwrap();
-            distinct_segments(t, [8000, 8000]);
+            distinct_segments(t, [12_000, 12_000]); // an output past one claim's 64 pages
             let before = manifest_of(&index).segments;
             let budget = vacuum_need(&index, 0..2) + (32 << 10);
             crate::page::chain::test_claims::BEFORE.set(Some((n, grow)));
@@ -1839,7 +1839,7 @@ pub(crate) mod tests {
             assert_eq!(after.len(), 42);
             assert_eq!(meta_of(&index).in_flight, [], "{index}: and its pages went back");
             crate::test_helpers::cleanup(&index);
-            assert_eq!(rows_of(&index), [(16_040, 0)]);
+            assert_eq!(rows_of(&index), [(24_040, 0)]);
         }
     }
 
