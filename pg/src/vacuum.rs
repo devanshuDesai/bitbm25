@@ -293,7 +293,7 @@ fn merge_all(index: &PgRelation) {
             _ => 0,
         };
         let groups = merge_groups(&mut merger, &view, &mut grouped);
-        let fields = view.desc.engine_schema().fields.len();
+        let fields = std::cell::OnceCell::new(); // counted for the first run: a VACUUM with none builds no schema
         let mut count = view.entries.len();
         let mut left = vec![true; count]; // in no run searched
         let mut merged = false;
@@ -301,7 +301,7 @@ fn merge_all(index: &PgRelation) {
             let entries: Vec<&SegmentEntry> = members.iter().map(|&i| &view.entries[i]).collect();
             let of = |e: &&SegmentEntry| bitbm25::RunMember { id: e.chain.chain_id, bytes: e.chain.bytes, live: e.rows - e.excluded, rewrite: rewrite(e) };
             let group = grouped.get(&entries[0].chain.chain_id).copied().flatten();
-            let may_fit = merger.may_fit(fields, &entries);
+            let may_fit = merger.may_fit(*fields.get_or_init(|| view.desc.engine_schema().fields.len()), &entries);
             let removed = search.run(group, &entries.iter().map(of).collect::<Vec<_>>(), may_fit, |part| merger.merge(&view, &members[part]));
             merged |= removed.is_some();
             removed.unwrap_or(0)
@@ -412,7 +412,9 @@ impl Merger<'_> {
     /// The inserter's bound on the manifest's size (`INSERT_MANIFEST_BYTES`) is not VACUUM's.
     ///
     /// A refusal says whether its sizing pass read the inputs, and like a merge, how many bytes of
-    /// segments like these would fit, 1/16 kept back.
+    /// segments like these would fit, 1/16 kept back. One refused at 4, or under the lock, was
+    /// assembled as well, which the search's allowance doesn't count. That takes a budget that ends
+    /// within the output's page list (12 bytes for 8 kB of it) or what the manifest grew by since.
     fn merge(&mut self, view: &crate::view::View, members: &[usize]) -> bitbm25::Tried {
         use bitbm25::Tried::{Merged, Refused};
         pgrx::check_for_interrupts();
