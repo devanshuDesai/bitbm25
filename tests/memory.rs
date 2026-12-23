@@ -405,6 +405,42 @@ fn field_highlighter_slots_within_budget() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// fixes-fr7 (the re-check's short-slot overlap): a short value that displaced another's
+/// remembered bound built the short slots (112 KiB) where they fit the budget with the value's
+/// bound, and the walk then charged the value's phrase marks against the whole budget, not what
+/// the table left. Within 128 KiB, a phrase query `"a b"` whose caller writes a 30,000-byte
+/// closing tag for each mark, a 67-byte value that matches nothing and then `a b` (their lengths
+/// share a slot): each call peaks within the heap it reports, which is within the budget, or is
+/// refused within it, and `a b` is marked. Without the closing tag the table fits with the call's
+/// whole heap, and is counted in it.
+#[test]
+fn field_highlighter_slots_within_later_charges() {
+    use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let a = Analyzer::whitespace();
+    let nonmatch = format!("c{}", " c".repeat(33));
+    assert_eq!((nonmatch.len() + 7) % 64, (3 + 7) % 64, "the two values share a slot");
+    let mut wrong = Vec::new();
+    for per_mark in [3 * 30_000, 0] {
+        let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "\"a b\"", &Default::default()).unwrap().0;
+        let fh = FieldHighlighter::new(Highlighter::new(&[q]).unwrap(), a.clone(), PositionGaps::Collapse);
+        let budget = Budget { bytes: 128 << 10, then: Downstream { per_mark, ..Downstream::default() } };
+        for (value, marks) in [(nonmatch.as_str(), 0), ("a b", 1), (nonmatch.as_str(), 0), ("a b", 1)] {
+            let before = LIVE.load(Relaxed);
+            PEAK.store(before, Relaxed);
+            let h = fh.highlights_within(TextValue::One(value), false, &budget);
+            let peak = (PEAK.load(Relaxed) - before) as u64;
+            let what = format!("per mark {per_mark}, {} bytes", value.len());
+            match h {
+                Ok(h) if peak <= h.heap && h.heap <= budget.bytes && h.marks.len() == marks => eprintln!("{what}: peak {peak}, heap {}", h.heap),
+                Ok(h) => wrong.push(format!("{what}: peak {peak}, heap {} of {}, {} marks", h.heap, budget.bytes, h.marks.len())),
+                Err(e) => wrong.push(format!("{what}: {:?} after a peak of {peak}", e.kind())),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// fixes-fr6 phase 2 (the slot table, found by pg's `array_preparation_within_its_limit`): a
 /// refusal's DETAIL asks the field highlighter for the value's bound with no budget, and that
 /// went through the remembered bounds: a short value displacing its own budgeted entry built the
