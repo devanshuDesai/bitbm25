@@ -455,7 +455,8 @@ fn count_with(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], stop:
     let Some((plan, st, sps)) = prepare(segs, field, q, None)? else { return Ok(0) };
     let mut n = 0;
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
-        let keep = |b: u32, rows: u64| scan::filters_true(idx, b, filters, rows);
+        let placed = scan::SegFilters::new(filters);
+        let keep = |b: u32, rows: u64| placed.all_true(idx, b, rows);
         let Some(keep) = scan::segment_keep(idx, filters, &keep) else {
             scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
             continue; // no row passes
@@ -483,7 +484,8 @@ fn visit(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], sink: &mut
         if stop() {
             break;
         }
-        let keep = |b: u32, rows: u64| scan::filters_true(idx, b, filters, rows);
+        let placed = scan::SegFilters::new(filters);
+        let keep = |b: u32, rows: u64| placed.all_true(idx, b, rows);
         let Some(keep) = scan::segment_keep(idx, filters, &keep) else {
             scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
             continue; // no row passes
@@ -2290,7 +2292,8 @@ fn search(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], k: usize,
     let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
     for (part, (&(idx, del), sp)) in segs.iter().zip(&sps).enumerate().filter(|(_, (_, sp))| sp.live) {
         // the k-th score carries over, so later segments prune more
-        let keep = |b: u32, rows: u64| scan::filters_true(idx, b, filters, rows);
+        let placed = scan::SegFilters::new(filters);
+        let keep = |b: u32, rows: u64| placed.all_true(idx, b, rows);
         let Some(keep) = scan::segment_keep(idx, filters, &keep) else {
             scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
             continue; // no row passes

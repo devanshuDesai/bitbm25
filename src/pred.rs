@@ -267,7 +267,7 @@ pub(crate) fn count_leaves(p: &Pred) -> usize {
 #[derive(Clone, Debug)]
 pub(crate) enum PNode {
     Leaf(usize),
-    Filter(Filter),
+    Filter(usize),
     And(Vec<PNode>),
     Or(Vec<PNode>),
     Not(Box<PNode>),
@@ -290,6 +290,7 @@ pub(crate) struct LeafPlan {
 pub(crate) struct PredPlan {
     pub(crate) terms: Vec<(u16, String)>,
     pub(crate) leaves: Vec<LeafPlan>,
+    pub(crate) filters: Vec<Filter>,
     pub(crate) root: PNode,
     /// Every TRUE row holds some plan term, so only blocks where one occurs are read.
     pub(crate) needs_term: bool,
@@ -300,7 +301,7 @@ pub(crate) struct PredPlan {
 impl PredPlan {
     /// The plan of `p`, whose leaves' patterns are expanded already.
     pub(crate) fn new(p: &Pred) -> PredPlan {
-        let mut plan = PredPlan { terms: Vec::new(), leaves: Vec::new(), root: PNode::True, needs_term: false, upper: 0.0 };
+        let mut plan = PredPlan { terms: Vec::new(), leaves: Vec::new(), filters: Vec::new(), root: PNode::True, needs_term: false, upper: 0.0 };
         let mut slot: std::collections::HashMap<(u16, String), usize> = Default::default();
         plan.root = plan.node(p, &mut slot);
         plan.needs_term = plan.needs(&plan.root);
@@ -325,7 +326,10 @@ impl PredPlan {
                 self.leaves.push(LeafPlan { field: *field, node: node.remap(&|t| global[t]), weight: *weight, positive });
                 PNode::Leaf(self.leaves.len() - 1)
             }
-            Pred::Filter(f) => PNode::Filter(f.clone()),
+            Pred::Filter(f) => {
+                self.filters.push(f.clone());
+                PNode::Filter(self.filters.len() - 1)
+            }
             Pred::And(ps) => PNode::And(ps.iter().map(|p| self.node(p, slot)).collect()),
             Pred::Or(ps) => PNode::Or(ps.iter().map(|p| self.node(p, slot)).collect()),
             Pred::DisMax(ps) => PNode::DisMax(ps.iter().map(|p| self.node(p, slot)).collect()),

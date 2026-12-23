@@ -1331,27 +1331,15 @@ impl ColumnData {
     /// codes, three-valued as `filter_row`: TRUE if an element passes; else UNKNOWN if an element
     /// is NULL (or, for `IN` with a NULL constant, the row isn't empty); else FALSE. NULL rows are
     /// UNKNOWN. None for other filters (they go row by row).
-    fn array_code_filter(&self, c: &Coded, b: u32, f: &crate::Filter, valid: u64) -> Option<(u64, u64)> {
-        use crate::{CmpOp, Filter, RangeOp};
+    fn array_code_filter(&self, c: &Coded, b: u32, placed: &Placed, valid: u64) -> Option<(u64, u64)> {
         let starts = c.starts.as_ref()?;
-        // each test as code ranges [lo, hi), any of which passes; plus whether misses are UNKNOWN
-        let (sets, null_const): (Vec<(u128, u128)>, bool) = match f {
-            Filter::Cmp { op, value, .. } if *value != Value::Null => {
-                let (below, upto) = self.bounds(value)?;
-                (match op {
-                    CmpOp::Eq => vec![(below, upto)],
-                    CmpOp::Ne => vec![(0, below), (upto, u128::MAX)],
-                    CmpOp::Lt => vec![(0, below)],
-                    CmpOp::Le => vec![(0, upto)],
-                    CmpOp::Gt => vec![(upto, u128::MAX)],
-                    CmpOp::Ge => vec![(below, u128::MAX)],
-                }, false)
-            }
-            Filter::In { values, .. } if !values.is_empty() => (values.iter().filter(|v| **v != Value::Null).map(|v| self.bounds(v)).collect::<Option<_>>()?, values.contains(&Value::Null)),
-            Filter::RangeOp { op: RangeOp::Overlaps, value: Value::Multi(els), .. } => (els.iter().filter(|v| **v != Value::Null).map(|v| self.bounds(v)).collect::<Option<_>>()?, false),
-            _ => return None,
+        // the ranges, any of which passes; whether misses are UNKNOWN; && never reads a NULL element so
+        let (sets, null_const, overlap): (&[(u128, u128)], bool, bool) = match placed {
+            Placed::Cmp(ranges) => (ranges, false, false),
+            Placed::Any(ranges, null) => (ranges, *null, false),
+            Placed::Overlaps(ranges) => (ranges, false, true),
+            Placed::Nulls | Placed::Nothing => return None,
         };
-        let overlap = matches!(f, Filter::RangeOp { .. }); // && never reads a NULL element as UNKNOWN
         let (mut t, mut u) = (0u64, 0u64);
         let mut m = valid;
         while m != 0 {
@@ -1822,69 +1810,32 @@ impl ColumnData {
         Some((t, want & !present))
     }
 
-    /// Filter `f` over block `b` of an encoded scalar column, from the block's codes alone: the
-    /// rows TRUE and the rows UNKNOWN among `valid`. None when `f` or the column has no code path.
-    #[inline]
-    pub(crate) fn code_filter(&self, b: u32, f: &crate::Filter, valid: u64) -> Option<(u64, u64)> {
-        use crate::{CmpOp, Filter};
+    /// Filter `f` placed among this encoded column's codes, for `code_filter` over any of its blocks;
+    /// None when `f` or the column has no code path.
+    pub(crate) fn place(&self, f: &crate::Filter) -> Option<Placed> {
+        use crate::{CmpOp, Filter, RangeOp};
         let coded = self.code.as_ref()?;
-        if self.spec.multi {
-            return self.array_code_filter(coded, b, f, valid);
-        }
-        if let Filter::Cmp { op, value, .. } = f {
-            if !matches!(value, Value::Null) {
+        let sets = |values: &[Value]| values.iter().filter(|v| **v != Value::Null).map(|v| self.bounds(v)).collect::<Option<Vec<_>>>();
+        Some(match f {
+            Filter::Cmp { op, value, .. } if *value != Value::Null => {
                 let (below, upto) = self.bounds(value)?;
                 const TOP: u128 = u128::MAX;
-                let ranges = match op {
+                Placed::Cmp(match op {
                     CmpOp::Eq => [(below, upto), (0, 0)],
                     CmpOp::Ne => [(0, below), (upto, TOP)],
                     CmpOp::Lt => [(0, below), (0, 0)],
                     CmpOp::Le => [(0, upto), (0, 0)],
                     CmpOp::Gt => [(upto, TOP), (0, 0)],
                     CmpOp::Ge => [(below, TOP), (0, 0)],
-                };
-                return Some(self.cmp_block(coded, b as usize, valid, &ranges));
+                })
             }
-        }
-        let mut codes = [0u64; 64];
-        let present = self.codes_of(coded, b as usize, valid, &mut codes);
-        let nulls = valid & !present;
-        fn rows(codes: &[u64; 64], present: u64, test: impl Fn(u64) -> bool) -> u64 {
-            let (mut t, mut m) = (0u64, present);
-            while m != 0 {
-                let r = m.trailing_zeros();
-                m &= m - 1;
-                t |= (test(codes[r as usize]) as u64) << r;
-            }
-            t
-        }
-        match f {
-            Filter::IsNull(_) => Some((nulls, 0)),
-            Filter::Cmp { op, value, .. } if *value != Value::Null => {
-                let (below, upto) = self.bounds(value)?;
-                let t = match op {
-                    CmpOp::Eq => rows(&codes, present, |x| { let x = x as u128; below <= x && x < upto }),
-                    CmpOp::Ne => rows(&codes, present, |x| { let x = x as u128; x < below || x >= upto }),
-                    CmpOp::Lt => rows(&codes, present, |x| { let x = x as u128; x < below }),
-                    CmpOp::Le => rows(&codes, present, |x| { let x = x as u128; x < upto }),
-                    CmpOp::Gt => rows(&codes, present, |x| { let x = x as u128; x >= upto }),
-                    CmpOp::Ge => rows(&codes, present, |x| { let x = x as u128; x >= below }),
-                };
-                Some((t, nulls))
-            }
-            Filter::In { values, .. } if values.is_empty() => Some((0, 0)),
-            Filter::In { values, .. } => {
-                let sets: Vec<(u128, u128)> = values.iter().filter(|v| **v != Value::Null).map(|v| self.bounds(v)).collect::<Option<_>>()?;
-                let t = rows(&codes, present, |x| { let x = x as u128; sets.iter().any(|&(lo, hi)| lo <= x && x < hi) });
-                // a NULL among the constants: every non-matching row is UNKNOWN
-                let u = if values.contains(&Value::Null) { valid & !t } else { nulls };
-                Some((t, u))
-            }
-            Filter::Prefix { prefix, .. } => {
+            Filter::In { values, .. } if !values.is_empty() => Placed::Any(sets(values)?, values.contains(&Value::Null)),
+            Filter::RangeOp { op: RangeOp::Overlaps, value: Value::Multi(els), .. } if self.spec.multi => Placed::Overlaps(sets(els)?),
+            Filter::IsNull(_) if !self.spec.multi => Placed::Nulls,
+            Filter::In { .. } if !self.spec.multi => Placed::Nothing,
+            Filter::Prefix { prefix, .. } if !self.spec.multi => {
                 let d = coded.dict.as_ref()?;
-                let lo = match self.find(d, prefix) {
-                    Ok(i) | Err(i) => i as u128,
-                };
+                let at = |key: &[u8]| self.find(d, key).unwrap_or_else(|i| i) as u128;
                 // the first entry past every one starting with `prefix`
                 let mut next = prefix.clone();
                 while next.last() == Some(&0xff) {
@@ -1894,16 +1845,61 @@ impl ColumnData {
                     None => d.len() as u128,
                     Some(last) => {
                         *last += 1;
-                        match self.find(d, &next) {
-                            Ok(i) | Err(i) => i as u128,
-                        }
+                        at(&next)
                     }
                 };
-                Some((rows(&codes, present, |x| { let x = x as u128; lo <= x && x < hi }), nulls))
+                Placed::Any(vec![(at(prefix), hi)], false)
             }
-            _ => None,
-        }
+            _ => return None,
+        })
     }
+
+    /// The filter `placed` (`place`) over block `b` of this encoded column, from the block's codes
+    /// alone: the rows TRUE and the rows UNKNOWN among `valid`. None when it has no code path.
+    #[inline]
+    pub(crate) fn code_filter(&self, b: u32, placed: &Placed, valid: u64) -> Option<(u64, u64)> {
+        let coded = self.code.as_ref()?;
+        if self.spec.multi {
+            return self.array_code_filter(coded, b, placed, valid);
+        }
+        let ranges = match placed {
+            Placed::Cmp(ranges) => return Some(self.cmp_block(coded, b as usize, valid, ranges)),
+            Placed::Nothing => return Some((0, 0)),
+            Placed::Nulls => &[][..],
+            Placed::Any(ranges, _) | Placed::Overlaps(ranges) => &ranges[..],
+        };
+        let mut codes = [0u64; 64];
+        let present = self.codes_of(coded, b as usize, valid, &mut codes);
+        let nulls = valid & !present;
+        if let Placed::Nulls = placed {
+            return Some((nulls, 0));
+        }
+        let (mut t, mut m) = (0u64, present);
+        while m != 0 {
+            let r = m.trailing_zeros();
+            m &= m - 1;
+            let x = codes[r as usize] as u128;
+            t |= (ranges.iter().any(|&(lo, hi)| lo <= x && x < hi) as u64) << r;
+        }
+        // a NULL among the constants: every non-matching row is UNKNOWN
+        Some((t, if let Placed::Any(_, true) = placed { valid & !t } else { nulls }))
+    }
+}
+
+/// A filter's constants among an encoded column's codes (`ColumnData::place`), the same for each of
+/// its blocks. A range `[lo, hi)` holds codes for which the filter is TRUE.
+#[derive(Debug)]
+pub(crate) enum Placed {
+    /// A comparison's ranges ((0, 0): none).
+    Cmp([(u128, u128); 2]),
+    /// `IN`'s and a prefix's, and whether a NULL constant makes what none holds UNKNOWN.
+    Any(Vec<(u128, u128)>, bool),
+    /// An array's `&&`.
+    Overlaps(Vec<(u128, u128)>),
+    /// `IS NULL`.
+    Nulls,
+    /// `IN` of no values: FALSE in every row.
+    Nothing,
 }
 
 impl ColumnData {
@@ -2904,7 +2900,7 @@ mod tests {
             for op in [CmpOp::Eq, CmpOp::Lt, CmpOp::Ge] {
                 assert_eq!(c.cmp_few(0, op, &v, 0xff), None, "{v:?}");
                 let f = Filter::Cmp { col: 0, op, value: v.clone() };
-                assert_eq!(c.code_filter(0, &f, !0), None, "{v:?}");
+                assert!(c.place(&f).is_none(), "{v:?}");
             }
         }
         // the same kind and scale do take them

@@ -22,6 +22,7 @@
 //! up in f64, so their rounding stays far inside those margins however many terms a query has.
 
 use crate::seg::{FieldData, Index, PosCursor, Postings, EDGES, SHIFT, UNKNOWN};
+use crate::column::Placed;
 use crate::pred::{PNode, PredPlan};
 use crate::value::{pg_cmp, pg_eq, range_op};
 use crate::{CmpOp, Filter, Node, PosNode, RangeOp, Shape, Stats, TopK, Value};
@@ -554,6 +555,7 @@ struct Scan<'a, 's, const C: bool> {
     tf: Vec<u32>,     // each term's largest tf in the block at hand, when its list gave it
     positions: std::cell::RefCell<Adjacency>, // scratch for `adjacent`
     leaf_tri: std::cell::RefCell<Vec<Tri>>,   // the general path's leaves, in the block at hand
+    filters: SegFilters<'s>,                  // the general path's (none elsewhere)
     counted: std::cell::Cell<u64>,             // rank_tree's rows counted as scored in the block at hand
 }
 
@@ -571,7 +573,7 @@ impl<'a, 's, const C: bool> Scan<'a, 's, C> {
             }
         };
         let lists = (0..n).map(|_| None).collect();
-        Scan { seg, one, fp, fof, shape, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into(), leaf_tri: Default::default(), counted: Default::default() }
+        Scan { seg, one, fp, fof, shape, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into(), leaf_tri: Default::default(), filters: SegFilters::new(&[]), counted: Default::default() }
     }
 
     /// Plan term `j`'s field's constants.
@@ -1433,6 +1435,7 @@ fn run_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
     }
     let shape = Shape::Any;
     let mut s = Scan::<C>::new(seg, &shape);
+    s.filters = SegFilters::new(&plan.filters);
     let blocks = seg.idx.blocks();
     let mut any = [0u64; WINDOW as usize];
     for b0 in (0..blocks).step_by(WINDOW as usize) {
@@ -1468,6 +1471,7 @@ const MANY_TERMS: usize = 64;
 fn run_tree_windowed<const C: bool>(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
     let shape = Shape::Any;
     let mut s = Scan::<C>::new(seg, &shape);
+    s.filters = SegFilters::new(&plan.filters);
     let blocks = seg.idx.blocks();
     // (the window shrinks so the masks stay within 4 MB however many terms the plan has)
     let present = seg.terms.iter().flatten().count().max(1);
@@ -1535,7 +1539,7 @@ impl<const C: bool> Scan<'_, '_, C> {
                 }
                 x
             }
-            PNode::Filter(f) => self.filter_block(b, f),
+            PNode::Filter(i) => self.filter_block(b, *i),
             PNode::True => Tri { t: valid, u: 0 },
             PNode::And(ks) => ks.iter().fold(Tri { t: valid, u: 0 }, |a, k| a.and(self.tri(b, k, plan))),
             PNode::Or(ks) | PNode::DisMax(ks) => ks.iter().fold(Tri::default(), |a, k| a.or(self.tri(b, k, plan))),
@@ -1546,9 +1550,9 @@ impl<const C: bool> Scan<'_, '_, C> {
         }
     }
 
-    /// Filter `f` over block `b`'s rows, three-valued (piece 7 fills in its encodings' fast paths).
-    pub(crate) fn filter_block(&self, b: u32, f: &Filter) -> Tri {
-        filter_tri(self.seg.idx, b, f, !0)
+    /// The plan's filter `i` over block `b`'s rows, three-valued.
+    fn filter_block(&self, b: u32, i: usize) -> Tri {
+        self.filters.tri(self.seg.idx, b, i, !0)
     }
 }
 
@@ -1569,9 +1573,29 @@ fn valid_rows(idx: &Index, b: u32) -> u64 {
     if rows >= 64 { !0 } else { (1u64 << rows) - 1 }
 }
 
-/// The rows of block `b` every one of `filters` holds TRUE.
-pub(crate) fn filters_true(idx: &Index, b: u32, filters: &[Filter], rows: u64) -> u64 {
-    filters.iter().fold(rows, |m, f| if m == 0 { 0 } else { m & filter_tri(idx, b, f, m).t })
+/// A search's column filters over one segment, each with where its constants lie among its column's
+/// codes: the same for every block, so found once, when the first block asks (`ColumnData::place`).
+pub(crate) struct SegFilters<'a> {
+    filters: &'a [Filter],
+    placed: Vec<std::cell::OnceCell<Option<Placed>>>,
+}
+
+impl<'a> SegFilters<'a> {
+    pub(crate) fn new(filters: &'a [Filter]) -> SegFilters<'a> {
+        SegFilters { filters, placed: filters.iter().map(|_| Default::default()).collect() }
+    }
+
+    /// Filter `i` over block `b`'s rows of `idx` among `mask`, three-valued: summaries first, then
+    /// row by row.
+    fn tri(&self, idx: &Index, b: u32, i: usize, mask: u64) -> Tri {
+        let t = filter_tri_all(idx, b, &self.filters[i], &self.placed[i], mask);
+        Tri { t: t.t & mask, u: t.u & mask }
+    }
+
+    /// The rows of block `b` every one of the filters holds TRUE.
+    pub(crate) fn all_true(&self, idx: &Index, b: u32, rows: u64) -> u64 {
+        (0..self.filters.len()).fold(rows, |m, i| if m == 0 { 0 } else { m & self.tri(idx, b, i, m).t })
+    }
 }
 
 /// How column filters apply to segment `idx`, judged once from each column's bounds
@@ -1596,7 +1620,7 @@ pub(crate) fn tree_skips(idx: &Index, plan: &PredPlan) -> bool {
         PNode::And(kids) => kids.as_slice(),
         root => std::slice::from_ref(root),
     };
-    top.iter().any(|n| matches!(n, PNode::Filter(f) if segment_truth(idx, f) == Some(false)))
+    top.iter().any(|n| matches!(n, PNode::Filter(i) if segment_truth(idx, &plan.filters[*i]) == Some(false)))
 }
 
 /// Filter `f` over every row of segment `idx`, judged from its column's bounds (every comparison
@@ -1652,14 +1676,8 @@ fn range_truth(op: CmpOp, c: &Value, lo: &Value, hi: &Value) -> Option<(bool, bo
     })
 }
 
-/// Filter `f` over block `b`'s rows of `idx` among `mask`, three-valued: summaries first, then
-/// row by row.
-pub(crate) fn filter_tri(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
-    let t = filter_tri_all(idx, b, f, mask);
-    Tri { t: t.t & mask, u: t.u & mask }
-}
-
-fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
+/// `SegFilters::tri` for filter `f`, placed (`placed`) or not yet; rows outside `mask` may be in it.
+fn filter_tri_all(idx: &Index, b: u32, f: &Filter, placed: &std::cell::OnceCell<Option<Placed>>, mask: u64) -> Tri {
     {
         let valid = valid_rows(idx, b);
         let Some(col) = idx.columns.get(filter_col(f) as usize) else {
@@ -1686,7 +1704,7 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
                     }
                 }
             }
-            return coded_tri(col, b, f, valid, mask);
+            return coded_tri(col, b, f, placed, valid, mask);
         }
         // a comparison of a fixed-width number column with a constant: read the numbers in place
         if let (Filter::Cmp { op, value, .. }, false) = (f, col.spec.multi) {
@@ -1733,13 +1751,11 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
                 return out;
             }
         }
-        let col = Some(col);
         let (mut out, mut rows) = (Tri::default(), valid & mask);
         while rows != 0 {
             let r = rows.trailing_zeros();
             rows &= rows - 1;
-            let v = col.map_or(Value::Null, |c| c.value((b << SHIFT | r) as usize));
-            match filter_row(f, &v) {
+            match filter_row(f, &col.value_ref((b << SHIFT | r) as usize)) {
                 Some(true) => out.t |= 1 << r,
                 None => out.u |= 1 << r,
                 Some(false) => {}
@@ -1751,8 +1767,9 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
 
 /// Filter `f` over block `b` of an encoded column: from its codes when it can, else row by row.
 #[inline(never)]
-fn coded_tri(col: &crate::column::ColumnData, b: u32, f: &Filter, valid: u64, mask: u64) -> Tri {
-    if let Some((t, u)) = col.code_filter(b, f, valid & mask) {
+fn coded_tri(col: &crate::column::ColumnData, b: u32, f: &Filter, placed: &std::cell::OnceCell<Option<Placed>>, valid: u64, mask: u64) -> Tri {
+    let placed = placed.get_or_init(|| col.place(f)).as_ref();
+    if let Some((t, u)) = placed.and_then(|p| col.code_filter(b, p, valid & mask)) {
         return Tri { t, u };
     }
     let (mut out, mut rows) = (Tri::default(), valid & mask);
@@ -1987,6 +2004,7 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
     }
     let shape = Shape::Any;
     let mut s = Scan::<false>::new(seg, &shape);
+    s.filters = SegFilters::new(&plan.filters);
     *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
     let (idx, blocks) = (seg.idx, seg.idx.blocks());
     let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
