@@ -1418,3 +1418,28 @@ Not run: the equality test for queries with its terms corrected, the pgrx tests,
 7a7502b (RED), f268f02 (no groups, the bound), 609640e (the page), 59419b2 (the A/B's `search` mode), eab422f6 (RED for searches), 9b5e6351 (two configurations), 5bb43940 (the A/B's highlight case). Type checks pass at 5bb43940 (logs/fr7-r9-check3.log).
 
 With Fedora: the REDs at 7a7502b and eab422f6; --lib, memory, one_time and opencc_threads without Lindera; the pgrx tests on 17 and 18; plain `cargo test` and merge_memory; the A/B's `regex` stage against bacac3a. If the A/B shows `\b\w+e\b` slower in a highlight than at bacac3a, with the compile a row counted there, the tokenizer's rule (the backtracker where its stack stays small) can serve highlights too.
+
+## Fix round 10
+
+Brief: fr10-brief.md (the controller's message after the review of rounds 8 and 9: safe to merge, no critical or important finding). Four minor points, on top of 66395373. The rule for the first two: nothing slower than on main. I checked all four against the code, and all four are right.
+
+| point | what was wrong | what it does now |
+|---|---|---|
+| 1. A snippet's df table | A document whose worst case passes the limit is held to it, with a bound that fills it. `highlights_beside` compared that bound with what the table leaves, so such a row always let the table go and looked up its terms again. | The bound is computed again within what the table leaves, and the document is read held to that. The table goes only if that refuses. |
+| 2. A `regex` tokenizer's backtracker | Its stack was held to 8 MiB, which about 170 alternatives pass. | It keeps the backtracker as long as its whole search state is within the page's 100 MB, which leaves the stack about 57 MiB. |
+| 3. The page | It left out the site's own analyzer and what compiling an expression takes, gave no upper figure for a compiled expression, and said the short table needs two short documents. | It has all four. |
+| 4. Two comments | "At most 2 entries for each of those states" is false for `(?:ab\|a\|a\|...){1000}`: a literal trie pushes its end once for every repeated literal, with no state of its own. And a cleared term is looked up in the index as it is then. | `heap_bound::largest` has the argument: only a byte leads to a trie's node, so one closure meets one node's ends. `Dfs` says that one statement can see two counts for a term. |
+
+- **What still loses the backtracker:** an expression with over 1,200 pushes and, in a program of up to 100,000 states, more than one for every two states. A push is an alternative after the first, or an optional part, with repetitions counted out. No list of words of two letters or more is one. An example is `(?i)\b(?:a|b|...|z|é|ü|ñ|ø|ch|th){1,64}\b`.
+- The corrected argument also gives a smaller bound: without the backtracker, no expression's search state passes 66.1 MiB (99.5 before, with 8 MiB of it the stack).
+- A query's compiled expression keeps at most 33 MiB, proved at `regexes::QUERY_PROGRAM`. For a tokenizer's I proved no upper figure, since its literal prefilters aren't bounded, so the page gives none.
+- **Cost of point 1:** a document that fits the limit but not beside the table is now read twice, once until it is refused and once after the table is let go. Before, it was refused unread the first time. The table then starts again from that document's own terms.
+
+### Tests
+
+- RED 642ea11d: `a_held_value_fits_beside_what_its_host_keeps` and `a_list_of_words_keeps_the_backtracker` (--lib), and pg `snippet_df_looked_up_once_over_large_documents`, which counts the terms looked up.
+- tests/one_time.rs: `a_compiled_expression_is_what_the_page_says` holds the page's new figures; `a_regex_tokenizers_search_state_within_its_bound` has the list of words and the expression that loses the backtracker.
+- `a_regex_tokenizer_takes_the_regex_crates_whole_matches` has both too.
+- The engine A/B has both over the vocabulary (fr9-tools/fr10-ab-engine-cases.txt, the Linux kit's `words` stage).
+
+Not run: every one of these. This Mac only type-checked them (logs/fr7-r10-check.log). The page's 14 MB for compiling `\b\w{50}\b` isn't measured on this code: round 8 measured 11.0 MB, and round 9 compiles the programs once more while 2.7 MB are held, so at most 13.7. The test accepts 10 to 14 MB.

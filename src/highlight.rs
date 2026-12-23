@@ -319,13 +319,25 @@ impl FieldHighlighter {
     }
 
     /// `highlights_within` for a host that keeps `beside` bytes through the call which it can let
-    /// go: they and the call share the budget. `QuotaExceeded` where the two don't fit it, before
-    /// anything is allocated where the value's bound says so; the host lets go of what it keeps and
-    /// asks again, so a value is refused only where the whole budget refuses it (fixes-fr8 item 3).
+    /// go: they and the call share the budget. `QuotaExceeded` where the two don't fit it; the host
+    /// lets go of what it keeps and asks again, so a value is refused only where the whole budget
+    /// refuses it (fixes-fr8 item 3).
+    ///
+    /// A value whose bound passes what `beside` leaves is held to that as it is read. One held to
+    /// the whole budget has a bound that fills it, so it would never fit beside anything, whatever
+    /// it needs (fixes-fr10). That second bound isn't remembered: what a host keeps grows, and it
+    /// would displace the first, which a value this large takes far longer to read than to compute.
     pub fn highlights_beside(&self, value: TextValue, with_tokens: bool, budget: &Budget, beside: u64) -> io::Result<Highlights> {
-        let bound = self.bound_of(read_size(&self.analyzer, &value), with_tokens, &budget.then, budget.bytes);
+        let size = read_size(&self.analyzer, &value);
+        let bound = self.bound_of(size, with_tokens, &budget.then, budget.bytes);
         let left = Budget { bytes: budget.bytes.saturating_sub(beside), ..*budget };
-        self.hl.within(&self.analyzer, self.gaps, value, with_tokens, &left, (bound.need, bound.most))
+        let (need, most) = if bound.need > left.bytes {
+            let (bytes, text, elements) = size;
+            crate::heap_bound::bound(&self.analyzer, &self.hl.shape, bytes, text, elements, with_tokens, &budget.then, left.bytes)
+        } else {
+            (bound.need, bound.most)
+        };
+        self.hl.within(&self.analyzer, self.gaps, value, with_tokens, &left, (need, most))
     }
 
     /// `Highlighter::bound` with this field's analyzer, not remembered: a refusal's DETAIL asks
@@ -1574,6 +1586,24 @@ mod tests {
             assert!(fh.short.get().is_some(), "{form}: two short values collided, so the slots are built");
         }
         assert!(refused > 0, "no value refused: the budgets test nothing");
+    }
+
+    /// fixes-fr10: a value whose worst case passes the budget is held to it as it is read, so its
+    /// bound fills the budget; beside anything its host keeps, it was refused whatever it needed.
+    /// 40 kB of words, a third of what the budget holds: highlighted the same beside 100,000 bytes,
+    /// within what they leave, and refused only beside more than leaves it room.
+    #[test]
+    fn a_held_value_fits_beside_what_its_host_keeps() {
+        let fh = FieldHighlighter::new(Highlighter::new(&[Query::Term("wall".into())]).unwrap(), Analyzer::default(), PositionGaps::Collapse);
+        let text = "wall ".to_string() + &"lorem ipsum dolor sit amet ".repeat(1500);
+        let (value, budget) = (TextValue::One(&text), Budget { bytes: 6 << 20, ..Budget::NONE });
+        assert!(fh.bound(&value, true, &budget.then) > budget.bytes, "its worst case fits, so it isn't held");
+        let whole = fh.highlights_within(value, true, &budget).unwrap();
+        let beside = fh.highlights_beside(value, true, &budget, 100_000).unwrap();
+        assert_eq!((&beside.marks, &beside.tokens), (&whole.marks, &whole.tokens));
+        assert!(beside.marks.len() == 1 && beside.heap + 100_000 <= budget.bytes, "a heap of {} beside 100,000", beside.heap);
+        let e = fh.highlights_beside(value, true, &budget, budget.bytes - whole.heap / 2).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::QuotaExceeded);
     }
 
     #[test]

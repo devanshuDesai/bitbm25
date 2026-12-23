@@ -190,12 +190,16 @@ mod tests {
 
     /// fixes-fr9: a `regex` tokenizer's tokens are the whole matches the `regex` crate finds, groups
     /// or none, over texts shorter than one window (`MATCH_BYTES`), ASCII and past it, where word
-    /// boundaries stop the lazy DFA and another engine finds the match.
+    /// boundaries stop the lazy DFA and another engine finds the match: the backtracker for a list of
+    /// words, the PikeVM for words of letters with some of two (fixes-fr10).
     #[test]
     fn a_regex_tokenizer_takes_the_regex_crates_whole_matches() {
         let groups = format!(r"{}|\b\w{{5}}\b", "(a)".repeat(500));
         let long = format!(r"\b(?:{}|ก+|é)\b", (0..300).map(|i| format!("w{i}")).collect::<Vec<_>>().join("|"));
-        let patterns = [r"\w+", "(a)(b)?", r"\b(\w)(\w*)\b", "(?i)(FOO)|(bar)", r"(\d{4})-(\d{2})", "[^ ]+", r"\b\w+\b", r"é+|(b)|\p{Thai}+", groups.as_str(), long.as_str()];
+        let words = (0..200).map(|i| format!("{}{i}", ["foo", "w", "ab", "naïve"][i % 4])).collect::<Vec<_>>().join("|");
+        let letters = ('a'..='z').map(String::from).collect::<Vec<_>>().join("|");
+        let (words, letters) = (format!(r"(?i)\b(?:{words}|bar|café|b)\b"), format!(r"(?i)\b(?:{letters}|é|ü|ñ|ø|ch|th){{1,64}}\b"));
+        let patterns = [words.as_str(), letters.as_str(), r"\w+", "(a)(b)?", r"\b(\w)(\w*)\b", "(?i)(FOO)|(bar)", r"(\d{4})-(\d{2})", "[^ ]+", r"\b\w+\b", r"é+|(b)|\p{Thai}+", groups.as_str(), long.as_str()];
         let texts = ["", "a", "foo bar baz", "ab a abb é éé b", "2026-12-23 w17 w299 w300", "ก กก กกกกก ภาษา", "naïve café wörd, straße; w12é", "aéa bก_1 --ก-- é"];
         for pattern in patterns {
             let ours = Pattern::new(pattern).unwrap();

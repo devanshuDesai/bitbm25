@@ -18,6 +18,15 @@ use regex_syntax::hir::Hir;
 pub(crate) const CACHE: usize = 2 << 20;
 /// The most a program may account for: a query's expression (the `regex` crate's default), and a
 /// tokenizer's.
+///
+/// So a query's compiled expression keeps at most 33 MiB, the error page's figure:
+/// - its forward and its reverse program, 15 MiB each: a program is built from states of 32 bytes
+///   and their transitions and alternates, which account for at most 10 MiB, and keeps at most as
+///   many of 24 bytes in a list that doubles (48 each), and the same transitions and alternates in
+///   exact lists (nfa/thompson/builder.rs, `build`);
+/// - the one-pass DFA's table, at most 1 MiB (its default limit) in a list that doubles;
+/// - the dense DFA's, only for programs of up to 30 states and 40 KiB; and no prefilter, which an
+///   expression anchored at its start has none of (meta/strategy.rs, `new`).
 const QUERY_PROGRAM: usize = 10 << 20;
 pub(crate) const TOKENIZER_PROGRAM: usize = 8 << 20;
 
@@ -104,9 +113,9 @@ pub(crate) fn query_programs(whole: &str) -> Option<(Program, Program)> {
 }
 
 /// A tokenizer's expression, compiled to find whole matches: no group but the match itself, and the
-/// backtracker only where its stack over one window (`heap_bound::backtrack_stack`) is within
-/// `heap_bound::BACKTRACK`, so what the tokenizer keeps has a bound whatever its expression
-/// (`heap_bound::tokenizer_state`); the PikeVM finds the same matches where it is left out.
+/// backtracker as long as its search state holds with it to `heap_bound::TOKENIZER_STATE`, the most
+/// a tokenizer keeps whatever its expression (`heap_bound::backtracks`, which says what loses it);
+/// the PikeVM finds the same matches where it is left out.
 pub(crate) fn tokenizer(source: &str) -> Result<meta::Regex, meta::BuildError> {
     let program = syntax::parse(source).ok().and_then(|hir| Program::of(&hir, TOKENIZER_PROGRAM, true, WhichCaptures::Implicit, false));
     let config = meta::Config::new()
@@ -134,6 +143,25 @@ mod tests {
         let before = COMPILED.get();
         f();
         COMPILED.get() - before
+    }
+
+    /// `n` words that share no first letters, as alternatives.
+    fn words(n: usize) -> String {
+        (0..n).map(|i| format!("{}{i}", ["able", "bore", "cold", "dune"][i % 4])).collect::<Vec<_>>().join("|")
+    }
+
+    /// fixes-fr10: a `regex` tokenizer keeps the backtracker, which runs where a Unicode word boundary
+    /// meets a byte past ASCII, as long as its whole search state holds to the page's figure: a list
+    /// of 200 words or 500 in any case does. What still loses it: well over a thousand alternatives,
+    /// most of a single state, as in words of up to 64 letters with `ch` and `th` as one letter.
+    #[test]
+    fn a_list_of_words_keeps_the_backtracker() {
+        let backtracks = |pattern: &str| super::tokenizer(pattern).unwrap().get_config().get_backtrack();
+        for n in [20, 200, 500] {
+            assert!(backtracks(&format!(r"(?i)\b(?:{})\b", words(n))), "{n} words");
+        }
+        let letters = ('a'..='z').map(String::from).collect::<Vec<_>>().join("|");
+        assert!(!backtracks(&format!(r"(?i)\b(?:{letters}|é|ü|ñ|ø|ch|th){{1,64}}\b")));
     }
 
     /// fixes-fr9: a search compiles its regular expression once, whatever its segments and their
