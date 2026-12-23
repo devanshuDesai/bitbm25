@@ -609,7 +609,7 @@ fn out_of_memory(bytes: usize, what: &dyn std::fmt::Display) -> ! {
 }
 
 /// Room for `extra` more items in `v`, reserved fallibly, for a highlight of `bytes` bytes.
-fn reserve<T>(v: &mut Vec<T>, extra: usize, bytes: usize) {
+pub(crate) fn reserve<T>(v: &mut Vec<T>, extra: usize, bytes: usize) {
     if v.capacity() - v.len() < extra && v.try_reserve(extra).is_err() {
         out_of_memory(bytes, &format_args!("{extra} more of its {}", std::any::type_name::<T>()))
     }

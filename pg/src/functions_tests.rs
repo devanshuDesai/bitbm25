@@ -486,6 +486,19 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// fixes-fr8 item 6 (I1 of the fifth re-check): what a highlight's output counts for a list
+    /// is what its reservation takes, for one to three elements too, where a growing vector's
+    /// least capacity of four took 64 bytes for a slice charged 16.
+    #[pg_test]
+    fn reservations_take_what_they_count() {
+        for n in 0..=5 {
+            let (mut slices, mut slots): (Vec<&str>, Vec<Option<String>>) = (Vec::new(), Vec::new());
+            crate::functions::reserve(&mut slices, n, 0);
+            crate::functions::reserve(&mut slots, n, 0);
+            assert_eq!((slices.capacity(), slots.capacity()), (n, n), "room for {n}");
+        }
+    }
+
     /// Finding 4 (fixes-fr2): the engine's merge of touching marks, behind highlight with tags
     /// and highlight_info, polled no interrupt, so a cancel waited for the whole merge. It polls
     /// every 4,096 marks: a cancel at its second poll (`bitbm25.test_cancel_in_expansion`, the
