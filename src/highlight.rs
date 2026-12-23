@@ -392,7 +392,8 @@ impl Highlighter {
     /// One matcher per query, so several `==>` texts never add up past one query's limits. Fails
     /// as `Query::matcher` fails.
     pub fn new(qs: &[Query]) -> io::Result<Highlighter> {
-        let matchers: Vec<Matcher> = qs.iter().map(Query::matcher).collect::<io::Result<_>>()?;
+        // a highlight's expressions run on the engines its limit can count
+        let matchers: Vec<Matcher> = qs.iter().map(|q| q.matcher_for(crate::regexes::For::Highlight)).collect::<io::Result<_>>()?;
         let (mut regexes, mut shape) = (Vec::new(), crate::heap_bound::Shape::of(qs));
         matchers.iter().try_for_each(|m| m.regexes(&mut regexes))?;
         shape.regexes = regexes.iter().map(|(text, _)| crate::query::regex_programs(text)).collect::<io::Result<_>>()?;

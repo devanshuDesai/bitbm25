@@ -55,24 +55,37 @@ impl Program {
     }
 }
 
+/// What tests terms with a query's expression, which decides the engines it may run on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum For {
+    /// A search, and a host's recheck of its rows: every engine the `regex` crate uses, since no
+    /// limit covers what they take and no search may get slower.
+    Search,
+    /// A highlight, whose limit counts what its search state takes (`heap_bound::regex_state`): all
+    /// but the backtracker, whose stack has no useful bound for every expression.
+    Highlight,
+}
+
 /// How a query's expression is read: over bytes, as terms are tested.
 fn query_syntax() -> syntax::Config {
     syntax::Config::new().utf8(false)
 }
 
 /// `whole`, a query's expression between anchors, compiled to test whether a term matches it: the
-/// `regex` crate's `bytes::Regex` (its syntax, flags and limits) without groups, and without the
-/// backtracker, whose stack has no useful bound for every expression. Where the lazy DFA stops (a
-/// Unicode word boundary beside a byte past ASCII), the one-pass DFA runs where the expression has
-/// one, and the PikeVM otherwise. The error is the `regex` crate's text.
-pub(crate) fn query(whole: &str) -> Result<meta::Regex, String> {
+/// `regex` crate's `bytes::Regex` (its syntax, flags and limits) without groups, and with the
+/// engines `who` may run. Where the lazy DFA stops (a Unicode word boundary beside a byte past
+/// ASCII), the one-pass DFA runs where the expression has one; otherwise the backtracker, for a
+/// search over a term of up to 128 bytes, and the PikeVM. The error is the `regex` crate's text.
+pub(crate) fn query(whole: &str, who: For) -> Result<meta::Regex, String> {
+    #[cfg(test)]
+    tests::COMPILED.set(tests::COMPILED.get() + 1);
     let config = meta::Config::new()
         .match_kind(MatchKind::LeftmostFirst)
         .utf8_empty(false)
         .nfa_size_limit(Some(QUERY_PROGRAM))
         .hybrid_cache_capacity(CACHE)
         .which_captures(WhichCaptures::None)
-        .backtrack(false);
+        .backtrack(who == For::Search);
     meta::Builder::new().configure(config).syntax(query_syntax()).build(whole).map_err(|e| match (e.size_limit(), e.syntax_error()) {
         (Some(most), _) => format!("Compiled regex exceeds size limit of {most} bytes."),
         (None, Some(e)) => e.to_string(),
@@ -83,6 +96,8 @@ pub(crate) fn query(whole: &str) -> Result<meta::Regex, String> {
 /// `whole`'s programs, forward and in reverse, as `query` compiles them. None where one doesn't
 /// compile, which `query` refuses.
 pub(crate) fn query_programs(whole: &str) -> Option<(Program, Program)> {
+    #[cfg(test)]
+    tests::COMPILED.set(tests::COMPILED.get() + 1);
     let hir = syntax::parse_with(whole, &query_syntax()).ok()?;
     let of = |reverse| Program::of(&hir, QUERY_PROGRAM, false, WhichCaptures::None, reverse);
     Some((of(false)?, of(true)?))
@@ -102,4 +117,61 @@ pub(crate) fn tokenizer(source: &str) -> Result<meta::Regex, meta::BuildError> {
         .which_captures(WhichCaptures::Implicit)
         .backtrack(program.is_some_and(|p| crate::heap_bound::backtracks(&p)));
     meta::Regex::builder().configure(config).build(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Analyzer, BuildOptions, Builder, Highlighter, Part, PositionGaps, Query, Search, TextValue};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The query expressions this thread has compiled, or compiled to count (`query_programs`).
+        pub(super) static COMPILED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// What `f` compiles.
+    fn compiled(f: impl FnOnce()) -> usize {
+        let before = COMPILED.get();
+        f();
+        COMPILED.get() - before
+    }
+
+    /// fixes-fr9: a search compiles its regular expression once, whatever its segments and their
+    /// terms; and once a highlighter is made, no row it highlights compiles one, in a pattern of its
+    /// own or in a span's slot (each matching row did, before).
+    #[test]
+    fn an_expression_compiles_once_a_search_and_never_a_row() {
+        let a = Analyzer::whitespace();
+        let text = |i: usize| format!("foo{i}bar w{i}");
+        let regex = || Query::parse_tin(&a, "MATCHES foo.*bar").unwrap();
+        for segments in [1, 4] {
+            let part = |s: usize| {
+                let mut o = BuildOptions::default();
+                o.analyzer = a.clone();
+                let mut b = Builder::new(o).unwrap();
+                (0..50).for_each(|i| b.add((s * 50 + i) as u64, &text(s * 50 + i)).unwrap());
+                Part::new(b.finish().unwrap(), None)
+            };
+            let (parts, q, mut found) = ((0..segments).map(part).collect::<Vec<_>>(), regex(), 0);
+            let n = compiled(|| {
+                let search = Search::new(parts, q).unwrap();
+                search.for_each(|_| {
+                    found += 1;
+                    std::ops::ControlFlow::Continue(())
+                }).unwrap();
+            });
+            assert_eq!((n, found), (1, segments * 50), "{segments} segments");
+        }
+        let slot = crate::span::Span::Slot(Query::Regex("w[0-9]+".into()));
+        let mut hl = None;
+        assert!(compiled(|| hl = Some(Highlighter::new(&[regex(), Query::Span(Box::new(slot))]).unwrap())) > 0);
+        let hl = hl.unwrap();
+        let n = compiled(|| {
+            for i in 0..50 {
+                let h = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(&text(i))).unwrap();
+                assert_eq!(h.marks.len(), 2, "{}", text(i));
+            }
+        });
+        assert_eq!(n, 0);
+    }
 }

@@ -31,12 +31,12 @@ pub fn tokenizer_heap(a: &Analyzer, text: &str) -> u64 {
     a.tokenizer_heap(std::num::Saturating(text.len() as u64), std::num::Saturating(a.tokenized_len(text))).0
 }
 
-/// What the bound counts for one search state of a query's regular expression over `terms`, each
+/// What the bound counts for one search state of a highlight's regular expression over `terms`, each
 /// tested once (`heap_bound::regex_state`), and a function that tests them with a state of its own
 /// and gives how many match: the tests hold its measured peak to the count.
 pub fn regex_state<'t>(pattern: &str, terms: &'t [String]) -> (u64, impl FnOnce() -> usize + 't) {
     let (forward, reverse) = crate::query::regex_programs(pattern).expect("an expression that compiles");
-    let compiled = Query::Regex(pattern.into()).pattern().expect("it compiles").expect("a pattern");
+    let compiled = Query::Regex(pattern.into()).pattern_for(crate::regexes::For::Highlight).expect("it compiles").expect("a pattern");
     let bytes = terms.iter().map(|t| t.len() as u64).sum();
     let bound = crate::heap_bound::regex_state(&forward, &reverse, std::num::Saturating(terms.len() as u64), std::num::Saturating(bytes)).0;
     (bound, move || {

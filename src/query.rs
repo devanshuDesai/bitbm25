@@ -12,6 +12,7 @@ use std::io;
 
 use regex_syntax::hir::{literal::Extractor, Hir, Look};
 
+use crate::regexes::For;
 use crate::span::{Scratch, Span};
 use crate::{bad_input, Analyzer, Diagnostic, PositionGaps, TextValue};
 
@@ -223,10 +224,15 @@ impl Query {
     /// it has a row's text but no index. Its patterns are compiled once, here. It agrees with a
     /// search on every row, given the analyzer the row was indexed with. Fails as `check` does.
     pub fn matcher(&self) -> io::Result<Matcher> {
+        self.matcher_for(For::Search)
+    }
+
+    /// `matcher`, its regular expressions compiled for `who`.
+    pub(crate) fn matcher_for(&self, who: For) -> io::Result<Matcher> {
         self.check()?;
         let mut patterns = Vec::new();
         self.each_pattern(&mut |p| {
-            patterns.extend(p.pattern()?);
+            patterns.extend(p.pattern_for(who)?);
             Ok(())
         })?;
         // each span compiled once, in the order `eval` reaches them
@@ -576,6 +582,11 @@ impl Query {
     /// other kinds. Fails on a regex that doesn't compile and a
     /// wildcard longer than `MAX_WILDCARD`.
     pub(crate) fn pattern(&self) -> io::Result<Option<Pattern>> {
+        self.pattern_for(For::Search)
+    }
+
+    /// `pattern`, a regular expression compiled for `who`.
+    pub(crate) fn pattern_for(&self, who: For) -> io::Result<Option<Pattern>> {
         let (prefix, kind) = match self {
             Query::Prefix(start) => (start.as_str(), Kind::Prefix),
             Query::Wildcard(pattern) => {
@@ -598,7 +609,7 @@ impl Query {
                 let hir = regex_syntax::parse(pattern).map_err(|e| bad_regex(pattern, &e))?;
                 // every match starts with one of the regex's prefix literals, so with what they share
                 let prefix = Extractor::new().extract(&hir).longest_common_prefix().map_or(Vec::new(), <[u8]>::to_vec);
-                let regex = crate::regexes::query(&whole(hir)).map_err(|e| bad_regex(pattern, &e))?;
+                let regex = crate::regexes::query(&whole(hir), who).map_err(|e| bad_regex(pattern, &e))?;
                 return Ok(Some(Pattern { prefix, kind: Kind::Regex(regex) }));
             }
             Query::Range { lower, upper } => {
@@ -1661,19 +1672,24 @@ mod tests {
     }
 
     /// fixes-fr9: a search runs a regular expression on every engine the `regex` crate would, the
-    /// backtracker among them, so no search gets slower for a highlight's limit. A search's is what
-    /// `pattern` (the scan over an index's terms) and `matcher` (a host's recheck of a row) build.
+    /// backtracker among them, so no search gets slower for a highlight's limit; a highlight's has no
+    /// backtracker. A search's is what `pattern` (the scan over an index's terms) and `matcher` (a
+    /// host's recheck of a row) build. Neither compiles a group.
     #[test]
     fn a_search_keeps_every_engine() {
         let q = Regex(r"\b(\w+)e\b".into());
-        assert!(q.pattern().unwrap().unwrap().backtracks());
+        let no_group = |p: &Pattern| matches!(&p.kind, Kind::Regex(regex) if matches!(regex.get_config().get_which_captures(), regex_automata::nfa::thompson::WhichCaptures::None));
+        let (search, highlight) = (q.pattern().unwrap().unwrap(), q.pattern_for(For::Highlight).unwrap().unwrap());
+        assert!(search.backtracks() && !highlight.backtracks());
+        assert!(no_group(&search) && no_group(&highlight));
         assert!(q.matcher().unwrap().patterns.iter().all(Pattern::backtracks));
+        assert!(!q.matcher_for(For::Highlight).unwrap().patterns.iter().any(Pattern::backtracks));
     }
 
-    /// fixes-fr9: a query's regular expression matches the terms it matched when the `regex` crate ran
-    /// it: ordinary ones, groups (with flags, nested, repeated), word boundaries, long alternations,
-    /// a DFA of many states and 500 groups, over every string of up to 4 of six characters and words
-    /// made of longer pieces, ASCII and past it, up to 200 characters.
+    /// fixes-fr9: a query's regular expression, compiled for a search and for a highlight, matches the
+    /// terms it matched when the `regex` crate ran it: ordinary ones, groups (with flags, nested,
+    /// repeated), word boundaries, long alternations, a DFA of many states and 500 groups, over every
+    /// string of up to 4 of six characters and words made of longer pieces, ASCII and past it.
     #[test]
     fn regular_expressions_match_as_the_regex_crate_does() {
         let alternation = (0..200).map(|i| format!("foo{i}|bar{}é", i * 3)).collect::<Vec<_>>().join("|");
@@ -1694,17 +1710,19 @@ mod tests {
             }).collect::<String>()
         }));
         terms.extend([49, 50, 51].map(|n| "ก".repeat(n)));
-        terms.extend(["foo_bar", "aaaa", "word"].map(String::from));
+        terms.extend(["foo_bar", "fooébar", "aaaa", "word"].map(String::from));
+        // long enough for the DFA of many states
+        terms.extend((0..500u32).map(|i| (0..11 + i % 16).map(|k| if (i.wrapping_mul(2_654_435_761) >> k) & 1 == 1 { 'a' } else { 'b' }).collect::<String>()));
         let mut wrong = Vec::new();
         for pattern in patterns {
             let theirs = regex::bytes::Regex::new(&format!("^(?:{pattern})$")).unwrap();
-            let mut ours = Query::Regex(pattern.into()).pattern().unwrap().unwrap();
+            let mut ours = [For::Search, For::Highlight].map(|who| Query::Regex(pattern.into()).pattern_for(who).unwrap().unwrap());
             let mut matched = 0;
             for t in &terms {
-                let (got, want) = (ours.matches(t.as_bytes()), theirs.is_match(t.as_bytes()));
+                let (got, want) = (ours.each_mut().map(|m| m.matches(t.as_bytes())), theirs.is_match(t.as_bytes()));
                 matched += usize::from(want);
-                if got != want {
-                    wrong.push(format!("{pattern:.30}: {t:?} matches {got}, for the regex crate {want}"));
+                if got != [want; 2] {
+                    wrong.push(format!("{pattern:.30}: {t:?} matches {got:?} for a search and a highlight, for the regex crate {want}"));
                 }
             }
             assert!(matched > 0, "{pattern:.30} matches no term, so it tests nothing");

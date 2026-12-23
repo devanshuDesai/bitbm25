@@ -741,7 +741,7 @@ impl Shape {
 /// - the reverse one's, made with it and never searched (`Core::is_match` only runs forward);
 /// - the PikeVM's (`pike_vm`), made where the DFA stops and there is no one-pass DFA. That one's
 ///   cache is its groups' slots, of which there are none, and a dense DFA has no cache: both are
-///   the program's. The backtracker is off (`regexes::query`).
+///   the program's. The backtracker is off for a highlight (`regexes::For`).
 pub(crate) fn regex_state(forward: &Program, reverse: &Program, terms: S, bytes: S) -> S {
     s(PREFIX) + search_pool() + lazy_dfa(forward, terms + bytes + s(1)) + lazy_dfa(reverse, s(0)) + pike_vm(forward, s(0))
 }
