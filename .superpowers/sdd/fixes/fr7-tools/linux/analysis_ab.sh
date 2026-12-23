@@ -14,7 +14,9 @@
 # lines of rust-stemmers' test vocabulary, Greek lines of its vocabulary and of random Greek
 # words; large documents of one-letter tokens (dense); many distinct words (distinct). Each round
 # runs both sides in alternating order on every case of $AB_CASES, one a line:
-# `analyze|ANALYZER|CORPUS` or `highlight|ANALYZER|QUERY|CORPUS`, a QUERY of `@NAME` read from
+# `analyze|ANALYZER|CORPUS`, `highlight|ANALYZER|QUERY|CORPUS` or `search|ANALYZER|QUERY|CORPUS`
+# (starting a search over an index of the corpus's lines, which tests the index's terms against the
+# query's patterns: `vocab`, 60,000 distinct words, serves it), a QUERY of `@NAME` read from
 # $AB_DIR/query-NAME.txt (query-many: 200 distinct words OR'd). The default: English and Greek
 # stemming, the default analysis and a highlight of the English lines; analysis and a highlight of
 # dense and of distinct (with query-many); n-gram and edge n-gram analyzers (stacked tokens), and
@@ -97,6 +99,21 @@ if missing("corpus-distinct.txt", "query-many.txt"):
     words = ["".join(r.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(r.randint(5, 9))) for _ in range(200000)]
     write("corpus-distinct.txt", "".join(" ".join(words[i : i + 100]) + "\n" for i in range(0, len(words), 100)))
     write("query-many.txt", " OR ".join(r.sample(words, 200)))
+# a vocabulary for patterns: 60,000 distinct words, 10 a line; half start with `foo`, a third of
+# those end in `bar`, and a quarter of all hold a letter past ASCII
+if missing("corpus-vocab.txt"):
+    r = random.Random(28)
+    words = set()
+    while len(words) < 60000:
+        w = "".join(r.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(r.randint(4, 10)))
+        if r.random() < 0.25:
+            w = w[:2] + r.choice("éüñø") + w[2:]
+        if len(words) % 2:
+            w = "foo" + w + ("bar" if r.random() < 1 / 3 else "")
+        words.add(w)
+    words = sorted(words)
+    r.shuffle(words)
+    write("corpus-vocab.txt", "".join(" ".join(words[i : i + 10]) + "\n" for i in range(0, len(words), 10)))
 PY
 
 build_side() {
@@ -216,7 +233,7 @@ while [ "$round" -le "$ROUNDS" ]; do
 		form=${rest%%|*}
 		lang=${case##*|}
 		for v in $order; do
-			if [ "$mode" = highlight ]; then
+			if [ "$mode" != analyze ]; then
 				query=$(echo "$rest" | cut -d'|' -f2)
 				case $query in @*) query=$(cat "$AB_DIR/query-${query#@}.txt") ;; esac
 				r=$(run_bin "$RUN/$v.bin" "$mode" "$form" "$query" "$AB_DIR/corpus-$lang.txt" 2>&1) || refuse "$v $case exited with status $?: $r"

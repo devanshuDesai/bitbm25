@@ -7,6 +7,7 @@
 #   eng     the round's engine cases (fr7-ab-engine-cases.txt), the same features
 #   cjkeng  round 6's CJK engine cases without Lindera (linux/cjk-engine-cases.txt)
 #   ana     the analysis harness's default cases and a dense highlight that marks nothing
+#   regex   fix round 9's regular expressions over a vocabulary (fr9-tools/fr9-ab-engine-cases.txt)
 # The harnesses are this directory's Linux copies (make-linux.py writes them from the repo's):
 # perf_event_open or `perf stat` for macOS's proc_pid_rusage, and AB_COUNTER=callgrind for the
 # engine stages where perf_event_open is not allowed. Each stage waits for a 5-minute load average
@@ -74,6 +75,7 @@ for stage in "$@"; do
 		ana analysis "" "$cases
 highlight|standard|zz|dense" || rc=$?
 		;;
+	regex) ana regex "" "$(grep -v '^#' "$X/fr9-tools/fr9-ab-engine-cases.txt")" || rc=$? ;;
 	*) echo "unknown stage $stage"; rc=2 ;;
 	esac
 	echo "stage $stage rc=$rc $(cat /proc/loadavg) $(date '+%T')"

@@ -1,10 +1,13 @@
 //! Analysis A/B (bench/analysis_ab/ab.sh): the instructions of analyzing, or highlighting, every
-//! line of a corpus, counted in process around the passes (the corpus read and one warm pass left
-//! out). The result is a digest of the whole output, from one more pass after the counted ones:
-//! every token with its byte range and position, or every highlight's marks (element, range,
-//! parts, terms), parts, tokens, truncation and bytes read.
-//! usage: abench analyze <analyzer> <corpus> | highlight <analyzer> <query> <corpus>
-use bitbm25::{Analyzer, Highlighter, PositionGaps, TextValue};
+//! line of a corpus, or of starting a search over an index of them, counted in process around the
+//! passes (the corpus read and one warm pass left out). The result is a digest of the whole output,
+//! from one more pass after the counted ones: every token with its byte range and position; or
+//! every highlight's marks (element, range, parts, terms), parts, tokens, truncation and bytes
+//! read; or every line the search matches. Starting a search tests the index's terms against the
+//! query's patterns, so `search` counts a pattern's cost a term.
+//! usage: abench analyze <analyzer> <corpus> | highlight|search <analyzer> <query> <corpus>
+use bitbm25::{Analyzer, BuildOptions, Builder, Highlighter, Part, PositionGaps, Query, Search, TextValue};
+use std::ops::ControlFlow;
 use std::hash::{DefaultHasher, Hasher};
 use std::time::Instant;
 
@@ -87,31 +90,48 @@ impl Digest {
     }
 }
 
+/// What a pass does with the corpus.
+enum Work {
+    Analyze,
+    Highlight(Highlighter),
+    /// The index of the lines, each a row, and the query.
+    Search(Vec<Part>, Query),
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let a: Analyzer = args[2].parse().expect("an analyzer");
     let corpus = std::fs::read_to_string(args.last().unwrap()).expect("the corpus");
     let lines: Vec<&str> = corpus.lines().collect();
-    let hl = match args[1].as_str() {
-        "analyze" => None,
-        "highlight" => {
-            let q = bitbm25::Query::parse_tin_leaf(&a, PositionGaps::default(), &args[3], &Default::default()).expect("a query").0;
-            Some(Highlighter::new(&[q]).expect("a highlighter"))
+    let query = || Query::parse_tin_leaf(&a, PositionGaps::default(), &args[3], &Default::default()).expect("a query").0;
+    let work = match args[1].as_str() {
+        "analyze" => Work::Analyze,
+        "highlight" => Work::Highlight(Highlighter::new(&[query()]).expect("a highlighter")),
+        "search" => {
+            let mut o = BuildOptions::default();
+            o.analyzer = a.clone();
+            let mut b = Builder::new(o).expect("a builder");
+            lines.iter().enumerate().for_each(|(i, l)| b.add(i as u64, l).expect("a row"));
+            Work::Search(vec![Part::new(b.finish().expect("a segment"), None)], query())
         }
         m => panic!("unknown mode {m}"),
     };
     let pass = || {
         let mut n = 0u64;
-        match &hl {
-            None => {
+        match &work {
+            Work::Analyze => {
                 for l in &lines {
                     a.for_each_token(l, |t, _, _| n += t.len() as u64);
                 }
             }
-            Some(hl) => {
+            Work::Highlight(hl) => {
                 for l in &lines {
                     n += hl.highlights(&a, PositionGaps::default(), TextValue::One(l)).expect("highlights").marks.len() as u64;
                 }
+            }
+            Work::Search(parts, q) => {
+                std::hint::black_box(Search::new(parts.clone(), q.clone()).expect("a search"));
+                n += 1;
             }
         }
         n
@@ -127,16 +147,27 @@ fn main() {
     let (secs, ins) = (t.elapsed().as_secs_f64(), instructions() - i0);
     assert_eq!(out, warm);
     let mut d = Digest::new();
+    if let Work::Search(parts, q) = &work {
+        let found = Search::new(parts.clone(), q.clone()).expect("a search");
+        found
+            .for_each(|row| {
+                d.tag(6);
+                d.num(row as usize);
+                ControlFlow::Continue(())
+            })
+            .expect("the matches");
+    }
     for l in &lines {
-        match &hl {
-            None => a.for_each_token(l, |t, span, position| {
+        match &work {
+            Work::Search(..) => break,
+            Work::Analyze => a.for_each_token(l, |t, span, position| {
                 d.tag(1);
                 d.text(t);
                 d.num(span.start);
                 d.num(span.end);
                 d.num(position as usize);
             }),
-            Some(hl) => {
+            Work::Highlight(hl) => {
                 let h = hl.highlights(&a, PositionGaps::default(), TextValue::One(l)).expect("highlights");
                 for m in &h.marks {
                     d.tag(2);
