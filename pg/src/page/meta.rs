@@ -180,6 +180,8 @@ fn decode(b: &[u8], read_in_recovery: bool) -> Meta {
 /// registers aren't saved on every read (fixes-fr6 phase 2i: about 25 instructions a read).
 #[inline(always)]
 pub(crate) fn recovery_in_progress() -> bool {
+    #[cfg(any(test, feature = "pg_test"))]
+    crate::testing::count_recovery_check();
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if crate::mutations::TEST_METAPAGE_IN_RECOVERY.get() {
         crate::mutations::mark("bitbm25-mutation:test_metapage_in_recovery");

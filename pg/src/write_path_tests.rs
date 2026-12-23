@@ -1872,4 +1872,17 @@ pub(crate) mod tests {
         assert_eq!(caught(|| crate::page::chain::stamp_mismatch_error_in(e(), true)), Some(PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE));
         assert_eq!(caught(|| crate::view::accept_range(&rel, &at(true))), Some(PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE), "age {n} is past the window");
     }
+
+    /// fixes-fr7 M4 (the re-check: the recovery counters make the insert path testable): a
+    /// backend writing the index is not in recovery, so `aminsert` reads the metapage without
+    /// checking the recovery state (fixes-fr6 M4: `read_meta` added a check to every inserted
+    /// row; 98eb1cb's insert made none). 100 rows inserted after a first: no check.
+    #[pg_test]
+    fn an_insert_checks_no_recovery_state() {
+        Spi::run("CREATE TABLE ri (id int, body text); CREATE INDEX ri_idx ON ri USING bitbm25 (body); INSERT INTO ri VALUES (0, 'warm')").unwrap();
+        let before = crate::testing::recovery_checks();
+        Spi::run("INSERT INTO ri SELECT g, 'apple w' || g FROM generate_series(1, 100) g").unwrap();
+        assert_eq!(crate::testing::recovery_checks() - before, 0, "100 inserted rows checked the recovery state");
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM ri WHERE body ==> 'apple'").unwrap(), Some(100));
+    }
 }
