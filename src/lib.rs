@@ -81,6 +81,7 @@ pub(crate) fn kept(name: &str) -> bool {
         true
     }
 }
+mod merge_search;
 mod pred;
 mod prepared;
 mod msm;
@@ -106,6 +107,7 @@ pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use explain::{explain, label, quote_term, render, ExplainNode, Expansion, Explained, TermInfo};
 pub use highlight::{best_fragment, fragment_html, fragments, highlight, highlights, mark_scores, merge_touching, placed_tokens, render_tags, snippet, top_fragments, Fragment, Highlighter, Highlights, Mark};
+pub use merge_search::{MergeSearch, RunMember, Tried};
 pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};
 pub use rescore::{check_params, LeafExplain, Policy, Rescore, ScoreExplain, TermEdit, TermExplain};
