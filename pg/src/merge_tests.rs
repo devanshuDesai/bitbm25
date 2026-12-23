@@ -1474,13 +1474,14 @@ pub(crate) mod tests {
     }
 
     /// What VACUUM's merge of the entries `at` of `index` needs: the engine's estimate, the AM
-    /// terms (the inputs' metadata and their exclusions' bits, the manifest now, an output of the
-    /// inputs' size) and FIXED_BYTES.
+    /// terms (the schema, the inputs' metadata and their exclusions' bits, the manifest now, an
+    /// output of the inputs' size) and FIXED_BYTES.
     fn vacuum_need(index: &str, at: impl IntoIterator<Item = usize>) -> u64 {
         let rel = open_named(index);
         let v = crate::view::open_view(&rel);
         let parts: Vec<bitbm25::Part> = at.into_iter().map(|i| v.parts[i].clone()).collect();
         let held: u64 = parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap() + p.exclusion.as_ref().map_or(0, |_| 16 + 8 * p.segment.info().rows.div_ceil(64))).sum();
+        let held = held + v.desc.engine_schema_bytes();
         let bytes: u64 = parts.iter().map(|p| p.segment.held_len().unwrap()).sum();
         // SAFETY: the index's catalog row.
         let scratch = crate::build::scratch_dir(unsafe { (*(*rel.as_ptr()).rd_rel).reltablespace });

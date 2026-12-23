@@ -246,8 +246,8 @@ fn budget() -> u64 {
 /// the structure lock (only this VACUUM changes exclusions, and flushes only add segments, so its
 /// inputs can't change under it) and is published with a swap that replaces exactly its inputs.
 ///
-/// Segments with no row left are dropped first, all in one swap, and nothing of them is read. A
-/// merge runs only when what it needs fits the budget (`Merger::merge`), which often only a sizing
+/// Segments with no row left are dropped first, all in one swap: none of their contents is read,
+/// only their exclusions' pages, to free them. A merge runs only when what it needs fits the budget (`Merger::merge`), which often only a sizing
 /// pass can show, so a run of many segments can't have each of its parts tried. Which parts are,
 /// `MergeSearch` decides, within an allowance: its refused sizing passes read less than twice the
 /// bytes of the first plan's runs. (Each input is checksummed once besides, and a merge refused
@@ -410,9 +410,8 @@ impl Merger<'_> {
     /// pages and a draft of its cache file (`cache::Draft`). It runs under the index's current
     /// descriptor, so it ORs its inputs' impurity and records the current schema identity.
     ///
-    /// Admitted with the inserter's rule (R14; Task 10 fix 5, E2), each allocation before it is
-    /// made (`fits`, at the manifest's size then), and refused before it takes a chain id or claims
-    /// a page:
+    /// Admitted with the inserter's rule (R14; Task 10 fix 5, E2), in steps (`fits`, at the
+    /// manifest's size then), the first four before it takes a chain id or claims a page:
     /// 1. each input's header, and its exclusion as it is read, beside the inputs open before it and
     ///    the engine schema (`engine_schema_bytes`; built once for a descriptor, and kept by the
     ///    backend). What the backend's caches hold of the index's segments is dropped first, and
