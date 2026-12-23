@@ -376,7 +376,10 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
 - **Per-backend cache:** keys include the full relation locator, the incarnation, and the chain id.
   That covers opened segments, exclusions, and the pending list's in-memory segment (keyed
   by the pending list's head, tail and generation). Each scan reads the metapage and reuses whatever
-  still matches.
+  still matches. A query also keeps the segment list it read, one for an index, with the locator,
+  incarnation and generation it was read at: every swap raises the generation, so while they are the
+  metapage's a query reads no page of the manifest. VACUUM, every writer, `verify` and the inspection
+  functions read and check those pages each time.
 - **Cleanup:**
   - On the primary, VACUUM deletes the cache files of the segments it retired, when it recycles their
     pages.

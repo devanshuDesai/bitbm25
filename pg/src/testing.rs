@@ -1142,8 +1142,7 @@ mod bitbm25 {
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
         let meta = crate::page::meta::read_meta(&rel);
         let m = crate::page::manifest::read_manifest(&rel, &meta);
-        let keep: Vec<_> = m.segments.iter().map(|e| crate::cache::segment_path(&rel, meta.incarnation, e)).collect();
-        crate::cache::sweep(&rel, meta.incarnation, &keep, true);
+        crate::cache::sweep(&rel, meta.incarnation, &m.segments, true);
     }
 
     /// The index's cache directory now (its incarnation's), relative to the data directory.

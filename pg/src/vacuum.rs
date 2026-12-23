@@ -286,7 +286,7 @@ fn merge_all(index: &PgRelation) {
         let mut view = crate::view::open_for_maintenance(index);
         let dead: Vec<MergeInput> = view.entries.iter().filter(|e| e.excluded == e.rows).map(MergeInput::of).collect();
         if !dead.is_empty() && publish_merge(index, dead, None, || true) {
-            view.entries.retain(|e| e.excluded < e.rows);
+            std::sync::Arc::make_mut(&mut view.entries).retain(|e| e.excluded < e.rows);
         }
         let target = match (&view.desc.ranges, o.target_segment_count) {
             (None, Some(t)) => usize::try_from(t).expect("a u32 fits usize"),
@@ -370,7 +370,7 @@ impl Merger<'_> {
     /// Drops what the backend's caches hold of the index's segments, which no merge is charged for,
     /// keeping the mappings already verified (R31's slots).
     fn take_slots(&mut self, view: &crate::view::View) {
-        for e in &view.entries {
+        for e in view.entries.iter() {
             let slot = crate::view::slot_segment(self.index, view.incarnation, e.chain.chain_id);
             if let Some(bytes) = slot.filter(|(_, verified, _)| *verified).and_then(|(segment, ..)| segment.mapped()) {
                 self.files.entry(e.chain.chain_id).or_insert((bytes, true));

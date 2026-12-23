@@ -607,12 +607,12 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
 /// exclusion that leaves in only the rows excluded since `old` (none if no exclusion changed).
 /// None if the segments or the pending list differ.
 fn newly_excluded(old: &View, new: &View) -> Option<Vec<Part>> {
-    let same = old.pending_at == new.pending_at && old.entries.len() == new.entries.len() && old.entries.iter().zip(&new.entries).all(|(a, b)| a.chain.chain_id == b.chain.chain_id);
+    let same = old.pending_at == new.pending_at && old.entries.len() == new.entries.len() && old.entries.iter().zip(new.entries.iter()).all(|(a, b)| a.chain.chain_id == b.chain.chain_id);
     if !same {
         return None;
     }
     let mut grown = Vec::new();
-    for (i, (a, b)) in old.entries.iter().zip(&new.entries).enumerate() {
+    for (i, (a, b)) in old.entries.iter().zip(new.entries.iter()).enumerate() {
         if a.exclusion.map(|c| c.chain_id) == b.exclusion.map(|c| c.chain_id) {
             continue;
         }

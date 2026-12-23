@@ -1216,26 +1216,27 @@ fn relfilenumber_in_use(spc: pg_sys::Oid, relnum: u32) -> bool {
 }
 
 /// Removes this database's cache files nobody will use again: final files of this index absent
-/// from its manifest (`unlisted_now`), temporary files no process is writing (`stale_temp`), and
+/// from its manifest (whose segments are `listed`, as the caller read them; `unlisted_now`), temporary files no process is writing (`stale_temp`), and
 /// directories of old incarnations or of relations no transaction has or may still have
 /// (`relfilenumber_in_use`). At most once a minute per backend unless forced. Best effort, and
 /// never an error of the statement that ran it (review M5): it runs in an internal subtransaction
 /// (`diag::catching`), and whatever fails (a file system error, a lock or catalog read refused, a
 /// standby's recovery conflict) is logged and waits for the next sweep. A cancel or a
 /// `statement_timeout` that arrives during it still ends the statement (`catching` raises it again).
-pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, keep: &[PathBuf], force: bool) {
+pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry], force: bool) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if (!force && now.saturating_sub(LAST.load(Relaxed)) < 60) || !crate::diag::can_catch() {
         return;
     }
     LAST.store(now, Relaxed);
-    if let Err(e) = crate::diag::catching(|| sweep_now(rel, incarnation, keep)) {
+    if let Err(e) = crate::diag::catching(|| sweep_now(rel, incarnation, listed)) {
         pgrx::log!("bitbm25: could not sweep the cache of index {}: {e}", rel.name());
     }
 }
 
-fn sweep_now(rel: &PgRelation, incarnation: u64, keep: &[PathBuf]) {
+fn sweep_now(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry]) {
+    let keep: Vec<PathBuf> = listed.iter().map(|e| segment_path(rel, incarnation, e)).collect();
     let mine = index_dir(rel, incarnation);
     let Some(db_dir) = mine.parent() else { return };
     // SAFETY: an open relation's locator, the database's default tablespace, the server's start.

@@ -116,5 +116,35 @@ open($fh, '+<', $tsegs[0]) or die; print $fh "XXXXXXXX"; close($fh);
 is($node->safe_psql('postgres', $q), $want, 'a damaged cache file is rebuilt from the pages');
 ($ret, $out, $err) = $node->psql('postgres', q{SELECT bitbm25.verify('t_idx'::regclass)});
 is($ret, 0, 'and verifies');
+
+# a backend that keeps the segment list it read (`view::SegmentList`) sees what other backends do to
+# the index at its next query: a flush, deletes and a merge (VACUUM), a rebuild (REINDEX), a truncation
+$node->safe_psql('postgres', q{
+	CREATE TABLE k (id int, body text);
+	INSERT INTO k SELECT g, 'kept a' || (g % 5) FROM generate_series(1, 1000) g;
+	CREATE INDEX k_idx ON k USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
+});
+my $keeper = $node->background_psql('postgres');
+$keeper->query_safe('SET enable_seqscan = off');
+my $kept = sub { $keeper->query_safe(q{SELECT count(*) FROM k WHERE body ==> 'kept'}) };
+my $info = sub { $node->safe_psql('postgres', q{SELECT bitbm25.segment_count('k_idx'::regclass)}) };
+is($kept->(), '1000', 'a backend counts');
+is($kept->(), '1000', 'and counts again');
+for my $i (1 .. 3)
+{
+	$node->safe_psql('postgres', "INSERT INTO k VALUES (2000 + $i, 'kept ' || repeat('pad ', 35000))");
+	is($info->(), $i + 1, 'another backend flushed');
+	is($kept->(), 1000 + $i, 'and the first counts its row');
+}
+$node->safe_psql('postgres', 'DELETE FROM k WHERE id <= 500; VACUUM k');
+cmp_ok($info->(), '<', 4, 'another backend deleted, and VACUUM merged');
+is($kept->(), '503', 'the first counts what is left');
+$node->safe_psql('postgres', 'REINDEX INDEX k_idx');
+is($kept->(), '503', 'after another backend rebuilt the index');
+$node->safe_psql('postgres', q{TRUNCATE k; INSERT INTO k VALUES (1, 'kept one')});
+is($kept->(), '1', 'after it truncated the table');
+$node->safe_psql('postgres', q{DROP INDEX k_idx; CREATE INDEX k_idx ON k USING bitbm25 (body) WITH (tokenizer = 'whitespace')});
+is($kept->(), '1', 'and after it dropped the index and made another of its name');
+$keeper->quit;
 $node->stop;
 done_testing();

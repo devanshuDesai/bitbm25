@@ -185,3 +185,39 @@ two segments. Part B is the disk syncs, part A the segment list, part C the phra
   covers is in `wal_flush_covers_the_chain_ids_alone`, and t/047 (c) crashes a merge as well as a flush and
   checks that the orphan's chain id isn't handed out again. (d) is new: a crash that loses a file's entry, or
   the whole directory.
+
+### Part A: the segment list a query keeps
+
+`view::open_parts` walked, decoded and checked the whole manifest for every query (20,376 instructions
+against main's 4,249, `check_runs` 15,283 of them), then pruned the backend's slots (3,613).
+
+- **A backend keeps the segments it last read for a query** (`view::SegmentList`), one list for an index,
+  with the locator, incarnation and generation they were read at. `manifest::swap_then` is the only place
+  that points the metapage at a manifest, and it raises the generation in the same update, so the pair names
+  one manifest. The kept entries hold no pages, neither the free and retired runs nor their own.
+- **Only queries take it.** VACUUM (`open_for_maintenance`), every swap, an inserter's planning, `verify`,
+  `index_info` and `segment_count` read the pages, and `check_runs` runs at each of those reads, unchanged.
+- **Pruning goes with the reading.** Only another manifest or incarnation makes a slot obsolete.
+- **It goes with the slots**: `prune_slots_at` (which a VACUUM's merge calls before it charges anything),
+  the planning's `prune_slots_with`, `forget` and `make_obsolete` drop it. So neither charge needs a term.
+- **The sweep** gets the entries and builds their paths once a minute, not at every query.
+- **A manifest page damaged after a backend read it** is seen at that backend's next read of it, as with a
+  mapped cache file. The comment says so. No page of the docs promised otherwise.
+- Not changed: the planner's own count of segments (`cost::segments`, `estimate`) reads the manifest when
+  its cache for a generation is empty, as on main.
+
+### Part C: the phrase count
+
+- `pos_bits_between` is `#[inline(always)]` again (outside `prof`).
+- The same thing elsewhere: a script listed every function of the engine's read path (seg, bits, column,
+  query, scan, value, exclusion, pred, lib) that had one or two call sites at 6901bd8 and has more here.
+  None but `pos_bits_between` is on a posting's or a row's path of a query:
+  - `Value::decode_ref` (1 to 3): a wrapper of one line over `decode_at`, which is never inlined.
+  - `FieldData::extent` (2 to 4): a row's extent, a binary search; it had two callers already.
+  - `Index::groups_upto` (2 to 3): once for a term looked up.
+  - `has_nulls`, `terms_count`, `section_count`, `encoder`, `tuning_text`, `parts`, `cuts`, `impure`: once for
+    a merge or a segment.
+  - `varint_len`, `bound_byte`, `Packer::resume`, `assemble`: the write path.
+- `HeapVisibility::new` (+1,057 instructions): its source, `read_vm`'s and everything after them in
+  count.rs are byte for byte main's. So it is the compiler's layout of the same code, or another number of
+  heap or map blocks in the two clusters. Left alone.
