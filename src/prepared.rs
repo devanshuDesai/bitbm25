@@ -210,13 +210,13 @@ fn is_live(del: &[u64], row: usize) -> bool {
     del.get(row >> SHIFT).is_none_or(|w| w >> (row & 63) & 1 == 0)
 }
 
-static PREFIX: [u8; 2] = [0, 0];
+const PREFIX: &[u8] = &[0, 0];
 
-/// The field number an input's keys take in the output (`Shape::pre`), or no bytes. Those are no
-/// bytes of a static, never `&[]`: that is an unmapped address, and glibc's AVX-512 memcmp of no
-/// bytes there takes 52 ns on Zen 4, not 2 (`bench/merge_walk.rs`, `heap_empty` against `heap_slice`).
+/// The field number an input's keys take in the output (`Shape::pre`), or no bytes. Not to compare
+/// with: `&[]` is an unmapped address, and glibc's AVX-512 memcmp of no bytes there takes 52 ns on
+/// Zen 4, not 2 (`bench/merge_walk.rs empty`).
 fn prefix(pre: bool) -> &'static [u8] {
-    &PREFIX[..2 * pre as usize]
+    if pre { PREFIX } else { &[] }
 }
 
 /// Input `k`'s next output key, None if it has ended.
@@ -1037,11 +1037,12 @@ impl<'s> Worker<'s> {
         let (from, to) = (b.checked_sub(1).map(|i| &s.cuts[i][..]), s.cuts.get(b).map(|c| &c[..]));
         // the iterators, moved to the batch's start, their key buffers kept
         for (k, it) in self.iters.iter_mut().enumerate() {
-            let p = prefix(s.shape.pre[k]);
             match from {
                 None => it.restart(),
-                Some(f) if f.starts_with(p) => it.seek(&f[p.len()..]),
-                Some(f) if f < p => it.restart(),
+                Some(f) if !s.shape.pre[k] => it.seek(f),
+                // a promoted input's keys all start with the field: from there on, or all, or none
+                Some(f) if f.starts_with(PREFIX) => it.seek(&f[PREFIX.len()..]),
+                Some(f) if f < PREFIX => it.restart(),
                 Some(_) => it.finish(),
             }
         }
