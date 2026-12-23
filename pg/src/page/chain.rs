@@ -120,6 +120,8 @@ impl<'a> ChainWriter<'a> {
             WriteMode::Shared => {
                 if self.unused.is_empty() {
                     assert!(!self.preset, "a chain outgrew the pages given for it");
+                    #[cfg(any(test, feature = "pg_test"))]
+                    test_claims::before(self.claims.len());
                     let c = claim(self.rel, CLAIM.max(self.pages / 4));
                     self.unused.extend(c.pages.pages());
                     self.claims.push(c);
@@ -176,6 +178,30 @@ impl<'a> ChainWriter<'a> {
             c.unused = c.pages.both(&left);
         }
         Ok((r, crc, claims))
+    }
+}
+
+/// Tests: what else happens while a chain is written.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) mod test_claims {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Run once, before the claim a writer makes after this many.
+        pub(crate) static BEFORE: Cell<Option<(usize, fn())>> = const { Cell::new(None) };
+        /// The claims writers have asked for since it ran, that one included.
+        pub(crate) static SINCE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn before(made: usize) {
+        match BEFORE.get() {
+            Some((n, f)) if n == made => {
+                BEFORE.set(None);
+                f();
+                SINCE.set(1);
+            }
+            _ => SINCE.set(SINCE.get() + 1),
+        }
     }
 }
 
