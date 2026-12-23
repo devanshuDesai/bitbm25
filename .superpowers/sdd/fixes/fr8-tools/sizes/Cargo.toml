@@ -1,0 +1,16 @@
+[package]
+name = "sizes"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+bitbm25 = { path = "../../../../../.." }
+
+[patch.crates-io]
+rust-stemmers = { path = "../../../../../../vendor/rust-stemmers" }
+
+[profile.release]
+debug = false

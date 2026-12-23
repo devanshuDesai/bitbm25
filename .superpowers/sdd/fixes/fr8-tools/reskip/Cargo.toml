@@ -1,0 +1,14 @@
+[package]
+name = "reskip"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+regex = "=1.13.2"
+regex-automata = "=0.4.19"
+
+[profile.release]
+debug = false
