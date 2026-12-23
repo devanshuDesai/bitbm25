@@ -615,6 +615,8 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
         crate::mutations::swap_point(c"bitbm25-insert-merge-in-publish");
         crate::mutations::swap_error_at("before-meta");
     }
+    // every swap's: the new manifest written, the metapage still naming the old one
+    crate::inject::injection_point(c"bitbm25-swap-before-meta");
     let (_, _lsn) = {
         #[cfg(feature = "measure")]
         let _window = crate::measure::open(crate::measure::Site::Swap);
