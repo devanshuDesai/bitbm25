@@ -6,7 +6,8 @@
 # restart, (c) a crashed backend and the crash restart, (e) a record whose backend exited without
 # removing it, (f) the first check's cost, (g) two builds in one backend, (h) a parallel worker that
 # loaded another build than its leader (bitbm25.test_worker_build_id), (i) the way back to 0.1.0 that
-# docs/upgrading.md gives (skipped without BITBM25_PREV_INSTALL, as t/050's cases). (d) swaps two real
+# docs/upgrading.md gives (skipped without BITBM25_PREV_INSTALL, as t/050's cases), (j) an earlier build
+# (BITBM25_PREV_INSTALL's) writing this build's index in between. (d) swaps two real
 # libraries that differ only in their build ID in a private install; it is skipped without
 # BITBM25_TWO_BUILDS, a directory holding that install (install/, a copy of pgrx's PG 18 install with
 # this tree installed into it) and the two libraries (a.<dylib|so>, b.<dylib|so>: install twice,
@@ -321,5 +322,79 @@ SKIP:
 	is($old->safe_psql('postgres', q{SELECT id FROM t WHERE body ==> 'word7'}), '7', '(i) which finds a row from before');
 	is($old->safe_psql('postgres', q{SELECT id FROM t WHERE body ==> 'word101'}), '101', '(i) and one it wrote');
 	$old->stop;
+}
+
+# (j) an earlier build writes this build's index, and then this build does again. The manifest leaves the
+# horizon of the chains the last swap retired to the metapage, in a field that the earlier build neither
+# reads nor writes back. It must leave those chains' pages alone, and this build must free them after its
+# next swap and VACUUM. (An upgrade is one way: docs/upgrading.md. This shows what the format allows.)
+SKIP:
+{
+	my $prev = $ENV{BITBM25_PREV_INSTALL};
+	skip 'BITBM25_PREV_INSTALL is not set (the previous release install)', 17 unless $prev && wanted('j');
+	my $rows = sub { "INSERT INTO v SELECT g, 'w' || g % 10 || ' x' || g FROM generate_series($_[0], $_[0] + 1999) g; INSERT INTO v VALUES (0, 'flushed ' || repeat('pad ', 35000))" };
+	# `$node`'s index answers as its heap does, and verify finds nothing
+	my $sound = sub {
+		my ($node, $what) = @_;
+		my $n = sub { $node->safe_psql('postgres', $_[0]) };
+		is($n->(q{SELECT string_agg((SELECT count(*) FROM v WHERE body ==> w)::text, ' ') FROM unnest(ARRAY['w3', 'x17', 'x2017', 'x4017', 'x6017', 'flushed']) w}),
+			$n->(q{SET enable_indexscan = off; SELECT string_agg((SELECT count(*) FROM v WHERE body ~ ('\m' || w || '\M'))::text, ' ') FROM unnest(ARRAY['w3', 'x17', 'x2017', 'x4017', 'x6017', 'flushed']) w}), "(j) $what: the index answers as the heap does");
+		is($node->psql('postgres', q{SELECT bitbm25.verify('v_idx'::regclass)}), 0, "(j) $what: verify is clean");
+	};
+	# the pages of the chains `@ids` that are still retired
+	my $kept = sub { my ($node, @ids) = @_; $node->safe_psql('postgres', "SELECT string_agg(chain_id || ':' || pages, ' ' ORDER BY chain_id) FROM bitbm25.test_retired('v_idx'::regclass) WHERE chain_id IN (" . join(',', @ids) . ')') };
+	my $lost = sub { $_[0]->safe_psql('postgres', q{SELECT unaccounted FROM bitbm25.test_page_accounting('v_idx'::regclass)}) };
+	# a new server of `$install` (undef: this build's) on `$from`'s data
+	my $move = sub {
+		my ($from, $name, $install) = @_;
+		$from->backup($name);
+		$from->stop;
+		my $to = PostgreSQL::Test::Cluster->new($name, $install ? (install_path => $install) : ());
+		$to->init_from_backup($from, $name);
+		$to->start;
+		return $to;
+	};
+
+	my $one = PostgreSQL::Test::Cluster->new('there_new');
+	$one->init(allows_streaming => 1);
+	$one->append_conf('postgresql.conf', 'autovacuum = off');
+	$one->start;
+	$one->safe_psql('postgres', q{CREATE EXTENSION pg_bitbm25; CREATE TABLE v (id int, body text)});
+	$one->safe_psql('postgres', $rows->(1));
+	$one->safe_psql('postgres', q{CREATE INDEX v_idx ON v USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)});
+	$one->safe_psql('postgres', $rows->(2001));
+	my @merged = split /\n/, $one->safe_psql('postgres', q{SELECT chain_id FROM bitbm25.test_manifest('v_idx'::regclass)});
+	$one->safe_psql('postgres', 'VACUUM v');
+	my $pages = $kept->($one, @merged);
+	is(scalar(split / /, $pages), scalar(@merged), "(j) this build's VACUUM merged the segments and retired their chains ($pages)");
+	$sound->($one, 'this build');
+
+	my $two = $move->($one, 'there_old', $prev);
+	my $o = sub { $two->safe_psql('postgres', $_[0]) };
+	$sound->($two, "the earlier build, as it finds the index");
+	$o->(q{INSERT INTO v VALUES (4017, 'x4017 pending')});
+	is($o->(q{SELECT id FROM v WHERE body ==> 'pending'}), '4017', '(j) the earlier build inserts a row and finds it');
+	$o->($rows->(4001));
+	$o->('DELETE FROM v WHERE id % 7 = 0');
+	for (1 .. 2)
+	{
+		$o->('SELECT pg_current_xact_id()');
+		$o->('VACUUM v');
+	}
+	$sound->($two, 'the earlier build, after a flush, a bulk delete and VACUUMs');
+
+	my $three = $move->($two, 'back_again');
+	my $t = sub { $three->safe_psql('postgres', $_[0]) };
+	is($kept->($three, @merged), $pages, "(j) this build again: the earlier build's VACUUMs freed none of those pages");
+	$sound->($three, 'this build again, as it finds the index');
+	is($lost->($three), '0', '(j) and every page is accounted for');
+	$t->($rows->(6001));
+	is($kept->($three, @merged), $pages, "(j) this build's next swap keeps them retired");
+	$t->('SELECT pg_current_xact_id()');
+	$t->('VACUUM v');
+	is($kept->($three, @merged), '', '(j) and the next VACUUM frees them');
+	$sound->($three, 'this build again, after a flush and a VACUUM');
+	is($lost->($three), '0', '(j) with every page accounted for');
+	$three->stop;
 }
 done_testing();
