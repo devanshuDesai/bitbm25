@@ -449,13 +449,14 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   list is counted at its exact size once the segment is assembled, before VACUUM takes a chain id
   or claims a page. A merge the inputs' rows and fields alone show cannot fit is refused before
   its inputs' terms are read, and a sizing pass stops as soon as the terms it has read show the
-  merge cannot fit. A run whose merge does not fit is merged in parts that do: its newest
-  segments, as many as fit, then the newest of those left, and so on. A part short of the run
-  keeps the merge plan's rule, its oldest segment holding no more live rows than the others
-  together, so a large segment is not rewritten to take in a few small new ones; a segment that
-  merges with none of its neighbours that way within the budget is left for a VACUUM with more
-  memory. A VACUUM runs at most four
-  sizing passes whose merge then does not fit, and after the fourth it merges nothing more. The
+  merge cannot fit. VACUUM first drops the segments with no live row left, and reads nothing
+  of them. It merges a run that does not fit in parts, the newest segments first. After a part is
+  refused, the next one tried holds at most half its bytes, or is the smallest part the merge
+  plan's rule allows: its oldest segment holds no more live rows than its others together, so a
+  large segment is not rewritten to take in a few small new ones. A run whose segments are not
+  merged this way is left for a VACUUM with more memory, and never stops the merge of another. A
+  segment whose deleted share is past `dead_percent_threshold`, and that merged with no neighbour,
+  is rewritten alone if that fits. The
   inserter's merge also needs this backend to hold the index's current descriptor in memory, as the rows it
   inserts leave it: after another backend publishes a new jsonb path, this backend's attempts are
   deferred (`deferred_planning`) until a row it inserts has used the new descriptor. It merges only

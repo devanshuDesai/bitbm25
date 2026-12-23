@@ -496,11 +496,6 @@ pub(crate) fn vacuum_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, 
     }
 }
 
-/// Every part of a maintenance view (`open_for_maintenance`), each verified (`vacuum_part`).
-pub(crate) fn verify_view(rel: &PgRelation, view: &mut View) {
-    view.parts = view.entries.iter().map(|e| vacuum_part(rel, view.incarnation, e, cache::Scope::File)).collect();
-}
-
 /// Marks the slot `k` verified if it still holds the mapping of `token`.
 fn mark(k: Key, token: u64) {
     SEGMENTS.with(|c| {
@@ -1174,7 +1169,7 @@ fn with_exclusion(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &i
 
 /// The view a VACUUM's maintenance reads (F6, Codex I1): the manifest's entries under the
 /// descriptor, with `open`'s housekeeping, but no part built and no pending rows: maintenance
-/// builds each part it uses from a verified mapping (`vacuum_part`, `verify_view`), so no
+/// builds each part it uses from a verified mapping (`vacuum_part`), so no
 /// exclusion is ever read against bytes not yet proved the segment's, and nothing it doesn't use
 /// is checksummed.
 pub(crate) fn open_for_maintenance(rel: &PgRelation) -> View {

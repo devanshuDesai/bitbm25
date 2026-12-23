@@ -1479,10 +1479,10 @@ pub(crate) mod tests {
 
     /// What VACUUM's merge of the entries `at` of `index` needs: the engine's estimate, the AM
     /// terms (the inputs' metadata, the manifest now, no output) and FIXED_BYTES.
-    fn vacuum_need(index: &str, at: std::ops::Range<usize>) -> u64 {
+    fn vacuum_need(index: &str, at: impl IntoIterator<Item = usize>) -> u64 {
         let rel = open_named(index);
         let v = crate::view::open_view(&rel);
-        let parts = v.parts[at].to_vec();
+        let parts: Vec<bitbm25::Part> = at.into_iter().map(|i| v.parts[i].clone()).collect();
         let held: u64 = parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap()).sum();
         // SAFETY: the index's catalog row.
         let scratch = crate::build::scratch_dir(unsafe { (*(*rel.as_ptr()).rd_rel).reltablespace });
@@ -1535,6 +1535,125 @@ pub(crate) mod tests {
         Spi::run("RESET maintenance_work_mem").unwrap();
         assert_eq!(rows_of("vr_idx"), vec![(12000, 0), (12000, 0), (12000, 0), (600, 0)], "the small ones merged, the large ones left");
         assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM vr WHERE body ==> 'common'").unwrap().unwrap(), 36_600);
+    }
+
+    /// VACUUM's cleanup of `index` at a budget of `bytes` (whole kB of it), and its measured peak
+    /// above what was live before.
+    fn cleanup_at(index: &str, bytes: u64) -> u64 {
+        Spi::run(&format!("SET maintenance_work_mem = '{}kB'; SELECT bitbm25.measure_heap_scope(true)", bytes / 1024)).unwrap();
+        crate::test_helpers::cleanup(index);
+        let peak = Spi::get_one::<i64>("SELECT peak - live FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+        Spi::run("RESET maintenance_work_mem").unwrap();
+        peak as u64
+    }
+
+    /// Deletes the rows of `t` that `which` names from its index, as a VACUUM's bulk delete does.
+    fn delete_from(t: &str, which: &str) {
+        let dead: HashSet<u64> = row_ids(t, which).into_iter().collect();
+        bulk_delete(&format!("{t}_idx"), &dead);
+    }
+
+    /// Task 10 fix 7 (review finding 1): what one merge needed never decides another. An index with
+    /// a typed column, whose merge needs about 1 MiB whatever its size: VACUUM first merges a tail
+    /// of two small segments, whose need per byte is many times the old segment's, then rewrites
+    /// the old one, 30% deleted, since its rewrite fits the budget.
+    #[pg_test]
+    fn vacuum_rewrites_after_a_tail_merge() {
+        Spi::run("CREATE TABLE vt (id serial, body text, created_at timestamptz DEFAULT now()); CREATE INDEX vt_idx ON vt USING bitbm25 (body, created_at) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        for (s, rows) in [6000, 100, 100].into_iter().enumerate() {
+            Spi::run(&format!("INSERT INTO vt (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, {rows}) i")).unwrap();
+            flush_all("vt_idx");
+        }
+        delete_from("vt", "id <= 1800");
+        assert_eq!(rows_of("vt_idx"), [(6000, 1800), (100, 0), (100, 0)]);
+        let need = vacuum_need("vt_idx", 0..1);
+        assert!(vacuum_need("vt_idx", 1..3) < need, "the tail's merge fits too");
+        cleanup_at("vt_idx", need + (64 << 10));
+        assert_eq!(rows_of("vt_idx"), [(4200, 0), (200, 0)], "the tail merged, and the old segment rewritten, at 64 KiB over its need {need}");
+    }
+
+    /// Task 10 fix 7 (review finding 2): VACUUM holds no segment's metadata or exclusion past what
+    /// its merge is charged. Sixty segments with an exclusion each and a wide header (100 paths,
+    /// each field's analyzer text 1.5 KiB), at a budget that fits a merge of two: the run's
+    /// segments together hold more than that budget, and VACUUM's measured peak stays within it.
+    #[pg_test]
+    fn vacuum_holds_what_it_charges() {
+        wide_index("vh", 100, 60, 10);
+        delete_from("vh", "id % 5 = 0");
+        assert!(rows_of("vh_idx").iter().all(|&r| r == (10, 2)), "an exclusion each: {:?}", rows_of("vh_idx"));
+        let budget = vacuum_need("vh_idx", 58..60) + (256 << 10);
+        let rel = open_named("vh_idx");
+        let held: u64 = crate::view::open_view(&rel).parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap()).sum();
+        assert!(held > budget, "the run's metadata alone is past the budget: {held} bytes, budget {budget}");
+        crate::view::forget(&rel);
+        let peak = cleanup_at("vh_idx", budget);
+        let left = rows_of("vh_idx");
+        pgrx::log!("vacuum_holds_what_it_charges: budget {budget}, the run's metadata {held}, VACUUM's measured peak {peak}, segments left {}", left.len());
+        assert!(left.len() < 60, "VACUUM merged: {left:?}");
+        assert!(peak <= budget, "VACUUM's measured peak {peak} within its budget {budget}, the run's metadata {held}");
+    }
+
+    /// Task 10 fix 7 (review finding 3): in a run whose merges don't fit, a segment with no live
+    /// row is dropped and one past `dead_percent_threshold` rewritten alone, at a budget that fits
+    /// that rewrite and no merge of two.
+    #[pg_test]
+    fn vacuum_drops_dead_rows_over_budget() {
+        Spi::run("CREATE TABLE vd (id serial, body text); CREATE INDEX vd_idx ON vd USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        for s in 0..5 {
+            Spi::run(&format!("INSERT INTO vd (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, 3000) i")).unwrap();
+            flush_all("vd_idx");
+        }
+        delete_from("vd", "id BETWEEN 3001 AND 6000 OR id BETWEEN 9001 AND 10800");
+        assert_eq!(rows_of("vd_idx"), [(3000, 0), (3000, 3000), (3000, 0), (3000, 1800), (3000, 0)]);
+        let budget = vacuum_need("vd_idx", 3..4) + (64 << 10);
+        let two = vacuum_need("vd_idx", 3..5).min(vacuum_need("vd_idx", 1..3));
+        assert!(budget < two, "one rewrite fits where no merge does: budget {budget}, two {two}");
+        cleanup_at("vd_idx", budget);
+        assert_eq!(rows_of("vd_idx"), [(3000, 0), (3000, 0), (1200, 0), (3000, 0)]);
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM vd WHERE body ==> 'common'").unwrap().unwrap(), 10_200);
+    }
+
+    /// Task 10 fix 7 (review finding 1): under `partition_by` no group's merge decides another's.
+    /// The last range's two small segments merge first, at many times the need per byte of the
+    /// others (the typed column's fixed part); the middle range's two large ones don't fit; the
+    /// first range's run, which does, still merges.
+    #[pg_test]
+    fn vacuum_groups_admitted_apart() {
+        Spi::run(
+            "CREATE TABLE vg (id serial, tenant int, body text);
+             INSERT INTO vg (tenant, body) SELECT i % 3, 'w' || (i % 7) || ' t' || i FROM generate_series(1, 900) i;
+             CREATE INDEX vg_idx ON vg USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 3, max_mutable_segment_size = 67108864)",
+        )
+        .unwrap();
+        assert_eq!(rows_of("vg_idx"), [(300, 0); 3], "a segment a range");
+        for (s, (tenant, rows)) in [(0, 3000), (0, 3000), (1, 10000), (1, 10000), (2, 100), (2, 100)].into_iter().enumerate() {
+            Spi::run(&format!("INSERT INTO vg (tenant, body) SELECT {tenant}, 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, {rows}) i")).unwrap();
+            flush_all("vg_idx");
+        }
+        assert_eq!(rows_of("vg_idx").iter().map(|r| r.0).collect::<Vec<_>>(), [300, 300, 300, 3000, 3000, 10000, 10000, 100, 100]);
+        let (first, middle) = (vacuum_need("vg_idx", [0, 3, 4]), vacuum_need("vg_idx", [1, 5]));
+        assert!(first + (64 << 10) < middle, "the first range's run fits where nothing of the middle's does: {first}, {middle}");
+        cleanup_at("vg_idx", first + (64 << 10));
+        let mut left: Vec<u64> = rows_of("vg_idx").iter().map(|r| r.0).collect();
+        left.sort_unstable();
+        assert_eq!(left, [200, 300, 300, 6300, 10000, 10000], "the first range's run and the last's small pair merged, the middle's left");
+    }
+
+    /// Task 10 fix 7 (review finding 1): with `max_merged_segment_size` a plan's run is split in
+    /// two; the newest, two small segments with a typed column, merges first, and the older one,
+    /// two large segments whose merge fits, still merges.
+    #[pg_test]
+    fn vacuum_capped_runs_admitted_apart() {
+        Spi::run("CREATE TABLE vc (id serial, body text, created_at timestamptz DEFAULT now()); CREATE INDEX vc_idx ON vc USING bitbm25 (body, created_at) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        for (s, rows) in [4000, 4000, 100, 100].into_iter().enumerate() {
+            Spi::run(&format!("INSERT INTO vc (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, {rows}) i")).unwrap();
+            flush_all("vc_idx");
+        }
+        let large: u64 = manifest_of("vc_idx").segments[..2].iter().map(|e| e.chain.bytes).sum();
+        Spi::run(&format!("ALTER INDEX vc_idx SET (max_merged_segment_size = {})", large.div_ceil(1024))).unwrap();
+        let need = vacuum_need("vc_idx", 0..2);
+        cleanup_at("vc_idx", need + (64 << 10));
+        assert_eq!(rows_of("vc_idx"), [(8000, 0), (200, 0)], "both runs merged, at 64 KiB over the larger's need {need}");
     }
 
     /// F13 (C13): a slot's verified mapping outlives its file's replacement; once evicted, the

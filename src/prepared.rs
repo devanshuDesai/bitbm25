@@ -460,15 +460,17 @@ fn shape_bytes(texts: impl Iterator<Item = usize>, nc: usize, n: usize) -> u64 {
     fields + (nc * (std::mem::size_of::<crate::ColumnSpec>() + std::mem::size_of::<crate::ColumnKind>() + 1)) as u64 + n as u64
 }
 
-/// Where a limited sizing pass stopped (`Sized::Over`): a bound on the estimate, and the share of
-/// the inputs' terms it had read.
-type Stopped = (u64, f64);
+/// Where a limited sizing pass stopped (`Sized::Over`): a bound on the estimate, and the estimate
+/// it predicts.
+type Stopped = (u64, u64);
 
 /// The sizing pass (R14 item 1, C1): one walk over assembly's own output keys, cutting where
 /// assembly cuts. With `limit` (the estimate's floor, and the limit), every `TERM_TICK` output
 /// terms it adds what the walk has found so far of E10, E11 (the largest batch yet, the open one
 /// included) and E12 to the floor, and stops once that passes the limit: each is a sum or a
-/// maximum that only grows, so the bound is at most the estimate the whole pass would give.
+/// maximum that only grows, so the bound is at most the estimate the whole pass would give. E12
+/// counts the terms not yet read of the input without exclusions that has the most of them, each
+/// at the least a lexicon entry takes: the output holds them all.
 fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option<(u64, u64)>, stop: &dyn Fn() -> bool) -> io::Result<Result<Sizing, Stopped>> {
     let mut t = HostTicker::new(stop);
     if t.call() {
@@ -660,9 +662,14 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
             let e10 = (threads as u64).saturating_mul(24 * n_max as u64 + 8 * p_max as u64 + 32 * n_max.div_ceil(TICK) as u64);
             let e11 = batches[..=batch].iter().map(BatchSize::bound).max().unwrap_or(0);
             let e12 = lex_bytes as u64 + 4 * terms.div_ceil(16) as u64 + 8 * field_pos_words.iter().skip(1).map(|&w| w as u64).sum::<u64>();
-            let bound = floor.saturating_add(k(Charge::E10TermScratch, e10)).saturating_add(k(Charge::E11Queue, e11)).saturating_add(k(Charge::E12Assembler, e12));
+            let rest = iters.iter().zip(segs).filter(|(_, s)| s.1.is_empty()).map(|(it, _)| it.left()).max().unwrap_or(0);
+            let rest = (rest * seg::lex_entry_bound(0, 0)) as u64;
+            let bound = floor.saturating_add(k(Charge::E10TermScratch, e10)).saturating_add(k(Charge::E11Queue, e11)).saturating_add(k(Charge::E12Assembler, e12 + rest));
             if bound > limit {
-                return Ok(Err((bound, read as f64 / all_terms.max(1) as f64)));
+                let whole = |found: u64| (found as f64 * all_terms as f64 / read as f64) as u64;
+                let batched = batches[..=batch].iter().map(BatchSize::bound).sum::<u64>();
+                let predicted = floor.saturating_add(e10).saturating_add(e11.max(whole(batched) / nb as u64)).saturating_add(whole(e12));
+                return Ok(Err((bound, predicted)));
             }
         }
     }
@@ -692,9 +699,10 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
 pub enum Sized {
     /// Sized to the end of its walk.
     Prepared(PreparedMerge),
-    /// Stopped: `bound`, at most the estimate the whole pass would give, passed the limit, after
-    /// reading `walked` (0 to 1) of the inputs' terms.
-    Over { bound: u64, walked: f64 },
+    /// Stopped: `bound`, at most the estimate the whole pass would give, passed the limit.
+    /// `predicted` is that estimate if the terms not read are like those read: a guess, to choose
+    /// a smaller merge by.
+    Over { bound: u64, predicted: u64 },
 }
 
 /// A prepared merge (R14): sized, its estimate known, not yet assembled.
@@ -731,7 +739,7 @@ impl crate::Merge {
     pub fn prepare_within(self, limit: u64) -> io::Result<Sized> {
         let floor = self.estimate_floor().unwrap_or(u64::MAX);
         if floor > limit {
-            return Ok(Sized::Over { bound: floor, walked: 0.0 });
+            return Ok(Sized::Over { bound: floor, predicted: floor });
         }
         self.sized(Some((floor, limit)))
     }
@@ -742,7 +750,7 @@ impl crate::Merge {
             let views = crate::views(&self.parts);
             match size(&views, self.schema.as_deref(), self.threads, limit, &*stop)? {
                 Ok(s) => s,
-                Err((bound, walked)) => return Ok(Sized::Over { bound, walked }),
+                Err((bound, predicted)) => return Ok(Sized::Over { bound, predicted }),
             }
         };
         let largest = s.bounds.iter().copied().max().unwrap_or(0);
@@ -764,6 +772,13 @@ impl crate::Merge {
     /// (Task 10 fix 6, F1). None on overflow.
     pub fn estimate_floor(&self) -> Option<u64> {
         self.floor_charges()?.iter().try_fold(0u64, |a, &(_, b)| a.checked_add(b))
+    }
+
+    /// At most `estimate_floor()` for a merge of inputs of `rows` rows, `live` of them unexcluded,
+    /// into `fields` text fields, whatever they hold: the row terms of E1 to E4. A host refuses by
+    /// it a merge whose inputs it hasn't opened (Task 10 fix 7).
+    pub fn rows_floor(fields: usize, rows: u64, live: u64) -> u64 {
+        4 * rows + (12 + 16 + 4 * fields as u64) * live
     }
 
     /// Each class of `PreparedMerge::charges` at the least the sizing pass can make it, by

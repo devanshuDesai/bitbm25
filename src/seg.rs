@@ -3022,6 +3022,11 @@ impl TermIter<'_> {
         Some(Meta::read(lex, &mut self.pos, self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field))
     }
 
+    /// How many terms `next` has yet to give.
+    pub(crate) fn left(&self) -> usize {
+        self.left
+    }
+
     pub(crate) fn term(&self) -> &[u8] {
         &self.term
     }

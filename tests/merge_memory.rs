@@ -976,6 +976,7 @@ fn generated(rng: &mut Rng, base: u64) -> MCase {
 /// Task 10 fix 6, F1: `estimate_floor` is at most the estimate of the merge that runs, class by
 /// class, over generated merges (deletions, widened schemas, columns, several inputs) on 1 and 4
 /// threads at any queue quota, and with any one charge left out of both (C22's controls).
+/// `rows_floor` is at most the floor.
 #[test]
 fn estimate_floor_bounds_estimate() {
     let _g = serial();
@@ -1006,6 +1007,12 @@ fn estimate_floor_bounds_estimate() {
             if total > estimate {
                 over.push(format!("{} threads {threads}: floor {total} past the estimate {estimate}", c.name));
             }
+            let rows = c.parts.iter().map(|p| p.segment.info().rows).sum::<u64>();
+            let live = rows - c.parts.iter().filter_map(|p| p.exclusion.as_ref()).map(|x| x.excluded()).sum::<u64>();
+            let by_rows = Merge::rows_floor(c.schema.as_ref().map_or(1, |s| s.fields.len()), rows, live);
+            if dropped.is_none() && by_rows > total {
+                over.push(format!("{} threads {threads}: the floor by rows {by_rows} past the floor {total}", c.name));
+            }
             drop(p);
             let _ = std::fs::remove_dir_all(&d);
         }
@@ -1014,29 +1021,41 @@ fn estimate_floor_bounds_estimate() {
 }
 
 /// Task 10 fix 6: `prepare_within` stops only a merge whose estimate passes its limit. At the
-/// estimate itself it stops nothing over generated merges and prepares what `prepare` does;
-/// under it, a stop's bound passes the limit and is at most the estimate. A merge of many terms
-/// at a third of its estimate stops after reading under half its terms.
+/// estimate itself it stops nothing over generated merges and prepares what `prepare` does; at a
+/// limit between the floor and the estimate, near the floor more often than not (what a pass finds
+/// before its last term is a small part of the rest), a stop's bound passes the limit and is at
+/// most the estimate, and at least one merge in eight does stop after some of its terms. A merge
+/// of many terms at a third of its estimate stops after reading under half its terms, and predicts
+/// that estimate to within a third of it.
 #[test]
 fn prepare_within_stops_only_past_the_estimate() {
     let _g = serial();
     let mut rng = Rng(0xF1F2);
+    let (mut runs, mut stopped) = (0, 0);
     for case in 0..40u64 {
         let c = generated(&mut rng, 8_000 + case);
         for threads in [1, 4] {
             let d = scratch("within");
+            let walks = || oracle::TERM_WALKS.load(Relaxed);
+            let t0 = walks();
             let estimate = merge_of(&c, threads).scratch(&d).prepare().unwrap().estimate().unwrap();
+            let full = walks() - t0;
             match merge_of(&c, threads).scratch(&d).prepare_within(estimate).unwrap() {
                 Sized::Prepared(p) => assert_eq!(p.estimate().unwrap(), estimate, "{} threads {threads}", c.name),
                 Sized::Over { bound, .. } => panic!("{} threads {threads}: stopped at {bound}, its estimate {estimate} within the limit", c.name),
             }
-            let limit = rng.next() % estimate;
-            if let Sized::Over { bound, walked } = merge_of(&c, threads).scratch(&d).prepare_within(limit).unwrap() {
-                assert!(bound > limit && bound <= estimate && (0.0..=1.0).contains(&walked), "{} threads {threads}: stopped at {bound} ({walked} read) for limit {limit}, estimate {estimate}", c.name);
+            let floor = merge_of(&c, threads).scratch(&d).estimate_floor().unwrap();
+            let limit = floor + (estimate - floor) / (1 + rng.next() % 64);
+            let t1 = walks();
+            if let Sized::Over { bound, .. } = merge_of(&c, threads).scratch(&d).prepare_within(limit).unwrap() {
+                assert!(bound > limit && bound <= estimate, "{} threads {threads}: stopped at {bound} for limit {limit}, estimate {estimate}", c.name);
+                stopped += usize::from((1..full).contains(&(walks() - t1)));
             }
+            runs += 1;
             let _ = std::fs::remove_dir_all(&d);
         }
     }
+    assert!(stopped >= runs / 8, "{stopped} of {runs} generated merges stopped within their pass");
     let many = |id: u64, _: &mut Rng| (vec![Some(words(16, |k| format!("t{}", id as usize * 16 + k)))], vec![]);
     let c = mcase("many_terms", vec![input(None, 0..8_192, 41, many).part, input(None, 8_192..16_384, 42, many).part], None);
     let d = scratch("within");
@@ -1045,9 +1064,36 @@ fn prepare_within_stops_only_past_the_estimate() {
     let t1 = oracle::TERM_WALKS.load(Relaxed);
     let stopped = merge_of(&c, 1).scratch(&d).prepare_within(estimate / 3).unwrap();
     let (full, part) = (t1 - t0, oracle::TERM_WALKS.load(Relaxed) - t1);
-    let Sized::Over { bound, walked } = stopped else { panic!("not stopped at a third of its estimate {estimate}") };
-    assert!(walked < 0.5 && part < full / 2 && bound <= estimate, "stopped at {bound} after {walked} of the terms ({part} of {full} walked), estimate {estimate}");
+    let Sized::Over { bound, predicted } = stopped else { panic!("not stopped at a third of its estimate {estimate}") };
+    assert!(part < full / 2 && bound <= estimate, "stopped at {bound} after {part} of {full} terms walked, estimate {estimate}");
+    assert!(predicted.abs_diff(estimate) < estimate / 3, "predicted {predicted}, estimated at {estimate}");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Task 10 fix 7: a merge's estimate is at least that of the same merge without its oldest or its
+/// newest input, less a KiB, over generated merges. pg's VACUUM relies on it: it sizes no merge
+/// that holds one it was refused. Not exact: another input moves the batches' cuts, and the
+/// largest batch with them (51 bytes of 4.4 MB the most seen, in one of 1,288 merges).
+#[test]
+fn estimate_grows_with_inputs() {
+    let _g = serial();
+    let mut rng = Rng(0xF7F7);
+    for case in 0..80u64 {
+        let c = generated(&mut rng, 9_000 + case);
+        let n = c.parts.len();
+        let estimate = |at: std::ops::Range<usize>| {
+            let d = scratch("grows");
+            let part = MCase { name: c.name.clone(), parts: c.parts[at].to_vec(), schema: c.schema.clone() };
+            let e = merge_of(&part, 1).scratch(&d).prepare().unwrap().estimate().unwrap();
+            let _ = std::fs::remove_dir_all(&d);
+            e
+        };
+        let whole = estimate(0..n);
+        for at in [0..n - 1, 1..n].into_iter().filter(|at| !at.is_empty()) {
+            let part = estimate(at.clone());
+            assert!(part <= whole + 1024, "{}: inputs {at:?} estimated at {part}, all {n} at {whole}", c.name);
+        }
+    }
 }
 
 /// A case whose batches' bounds are about equal: `vocab` terms (16 a lexicon group, one batch a
