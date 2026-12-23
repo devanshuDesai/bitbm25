@@ -104,3 +104,16 @@ text or code went in instead of both.
 - **pg/README.md.** Chose pg/docs/upgrading.md's way back (drop the extension and build the indexes again,
   which t/059 runs) over the older sentence that told people to VACUUM and downgrade, which no script
   supports.
+
+## Merge 3: da1b7a8
+
+One test case in pg/t/057_verified_maintenance.pl, ledger notes and a timing script. No conflict, and
+no product code.
+
+## What ran here
+
+On merge 1: `cargo check` of the engine (plain, and all targets with the test features), of the
+extension on 18 (plain, and with `pg_test injection_points`), and the engine's 225 lib tests, all
+passing. pg/test-check.sh and pg/test-check-target.sh pass on merges 1 and 2, and the new cases of the
+latter fail on main's check.sh. The pgrx tests, the specs, the TAP files, Postgres 17 and the other
+feature sets were left to the full suites on another machine.

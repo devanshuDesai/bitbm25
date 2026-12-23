@@ -21,8 +21,10 @@
 #       merge lock merges the same segments first; VACUUM's swap is refused, one LOG line naming
 #       its output, no cache file for that output, the winner's one file for its own, exact page
 #       accounting, verify clean, and the winner's inputs' mappings dropped.
+#   (g) retention: a table that keeps its newest rows, its index over VACUUM's budget; over many
+#       VACUUMs the segments and the index's size stay bounded by the live rows.
 # Every park is confirmed from pg_stat_activity.wait_event before the test acts on it.
-# Development aids, unset in a full run: T57_CASES=a,b,c,d,e,f runs those cases only; T57_CYCLES=n is (e)'s cycles.
+# Development aids, unset in a full run: T57_CASES=a,b,c,d,e,f,g runs those cases only; T57_CYCLES=n is (e)'s cycles.
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -403,6 +405,43 @@ if (want('f'))
 	$sql->('VACUUM tf');
 	is($count->('tf', 'x2500'), '1', '(f) a later VACUUM leaves it exact');
 	$win->quit;
+}
+
+# ---- (g) retention (Task 10 fix 7, review finding 3)
+# Each cycle inserts a batch of rows, deletes as many of the oldest and VACUUMs, at a budget between
+# what the rewrite of one batch's segment needs and what a merge of two needs. The deletes cut a
+# segment in half, so at each VACUUM one segment has no live row left and the next is half dead:
+# the first is dropped and the second rewritten, though the index's whole run never fits. The index
+# holds the live rows' segments and nothing of the deleted ones, whatever was ever inserted.
+if (want('g'))
+{
+	my ($rows, $keep, $cycles) = (4000, 6, 40);
+	my $idx = 'tg_idx';
+	$sql->("CREATE TABLE tg (id int, body text) WITH (autovacuum_enabled = off, vacuum_index_cleanup = on); CREATE INDEX $idx ON tg USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)");
+	my $batch = sub { my ($n) = @_; $sql->("INSERT INTO tg SELECT i, 'x' || i || ' y' || i * 7 || ' z' || i * 13 || ' common' FROM generate_series($n * $rows + 1, ($n + 1) * $rows) i") };
+	my $segments = sub { $sql->("SELECT count(*) FROM bitbm25.test_manifest('$idx'::regclass)") };
+	for my $n (0 .. $keep - 1)
+	{
+		$batch->($n);
+		$sql->("SET maintenance_work_mem = '64kB'; VACUUM tg");    # flushed, nothing merged
+	}
+	is($segments->(), $keep, "(g) $keep segments of $rows rows each");
+	my ($one, $two) = map { $sql->("SELECT bitbm25.test_prepare_run('$idx'::regclass, (SELECT array_agg(chain_id) FROM (SELECT chain_id FROM bitbm25.test_manifest('$idx'::regclass) ORDER BY chain_id LIMIT $_) x))") } (1, 2);
+	my $kb = 4096 + int((3 * $one + $two) / 4 / 1024);
+	my ($most, @size) = (0);
+	for my $cycle (1 .. $cycles)
+	{
+		$batch->($keep - 1 + $cycle);
+		$sql->("DELETE FROM tg WHERE id <= $cycle * $rows - $rows / 2");
+		$sql->("SET maintenance_work_mem = '${kb}kB'; VACUUM tg");
+		my $left = $segments->();
+		$most = $left if $left > $most;
+		push @size, $sql->("SELECT pg_relation_size('$idx')");
+	}
+	cmp_ok($most, '<=', $keep + 1, "(g) at most $most segments after any of $cycles VACUUMs at $kb kB, for $keep batches of live rows (a merge of one estimated at $one bytes, of two at $two)");
+	cmp_ok($size[-1], '<=', 1.25 * $size[9], "(g) the index is $size[-1] bytes after $cycles VACUUMs, $size[9] after 10");
+	is($count->('tg', 'common'), $heap->('tg', 'common'), '(g) and answers as the heap does');
+	$sql->("SELECT bitbm25.verify('$idx'::regclass)");
 }
 
 done_testing();
