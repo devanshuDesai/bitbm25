@@ -148,3 +148,40 @@ extension on 18 (plain, and with `pg_test injection_points`), and the engine's 2
 passing. pg/test-check.sh and pg/test-check-target.sh pass on merges 1 and 2, and the new cases of the
 latter fail on main's check.sh. The pgrx tests, the specs, the TAP files, Postgres 17 and the other
 feature sets were left to the full suites on another machine.
+
+## F6: the landing must be no slower than main
+
+Measured on another machine (Zen 4, a million rows, release builds): the landing lost 2 to 7 us on warm
+counts, 0.04 to 0.11 ms on a phrase count, and 7 ms on an INSERT that flushes, 8 on a VACUUM that writes
+two segments. Part B is the disk syncs, part A the segment list, part C the phrase count.
+
+### Part B: the disk syncs
+
+- **No directory sync after a flush, a merge or a query's build of a file.** The bytes are synced before
+  the rename, so a lost entry is an absent file, which the first query builds again. main never synced
+  directories. CREATE INDEX and REINDEX keep one, at their end (`cache::sync_index_dir`): a lost entry there
+  costs a copy of the whole index. `DirSync`, `sync_list` and the ordering they needed are gone, and
+  `Installed` has one way to say the segments were published.
+- **The WAL flush waits for the chain ids alone.** `flush_wal` takes the LSN of the metapage update that
+  took them (`IdsTaken`, which only `page::meta` makes), not this backend's last record. A flush that finds
+  it passed returns at once. `XLogFlush` still writes everything inserted so far when it does flush, so a
+  publisher that isn't passed waits for one sync, as before.
+- **One update takes all the ids of a publication** (`new_chain_ids`): a `partition_by` flush's ranges, and a
+  build's segments, which had flushed WAL once for each segment under the structure lock. A build asks once
+  now, before the lock. An id that ends up unused costs nothing: a gap in a 64-bit counter.
+- **VACUUM's merges still take one id each**, so a VACUUM asks for one WAL flush for each segment it writes.
+  They run one after another, each published before the next is planned, so ids taken together would have to
+  be kept in the merger for merges that may never run. Its pending flush runs in another callback. The gain
+  is one sync for each merge after the first, in a VACUUM that has several. Not worth the state.
+- **VACUUM asked for a WAL flush when it dropped segments with no row left.** It writes no file then and
+  takes no id. It no longer asks.
+- **A merge's scratch file was made durable** (the engine's `finish_file`: a sync of the whole output, then
+  of its directory), and so were the merges inside CREATE INDEX, which go through the same
+  `Merge::write_to`. `finish_scratch_file` renames and syncs nothing. `finish_durable_file` is for a path of
+  the caller's, and `merge_to` is its one caller (a segment built in batches straight to a file).
+  `Collection` never used it: its merges go through `Merge::write_to` into `replace_file`, which syncs.
+- **pg/t/047** compared the flushed LSN with every page of the index. That holds no more, and needn't: a
+  segment's own pages may be flushed later. The WAL flush is counted in `cache_file_sync_requests`, what it
+  covers is in `wal_flush_covers_the_chain_ids_alone`, and t/047 (c) crashes a merge as well as a flush and
+  checks that the orphan's chain id isn't handed out again. (d) is new: a crash that loses a file's entry, or
+  the whole directory.

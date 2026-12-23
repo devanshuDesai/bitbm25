@@ -209,6 +209,17 @@ mod tests {
         let written = after.segments.iter().filter(|e| !ids_before.contains(&e.chain.chain_id)).count() as u64;
         assert!(after.segments.iter().all(|e| e.excluded < e.rows), "the dead segment is gone");
         assert_eq!((r[0], r[2]), (written, written), "{written} segments written by the cleanup's merges: {r:?}");
+        // a VACUUM that flushes pending rows and merges: two segments written, two files, two flushes
+        for k in 0..8 {
+            Spi::run(&format!("INSERT INTO t SELECT g, 'w1 small{k} ' || g FROM generate_series({}, {}) g", 10_000 + k * 100, 10_000 + k * 100 + 49)).unwrap();
+            let before = manifest_of("t_idx").segments.len();
+            let r = requests(|| cleanup("t_idx"));
+            if manifest_of("t_idx").segments.len() < before + 1 {
+                assert_eq!(r, [2, 1, 2, 1], "a flush, under the lock, and a merge, before it");
+                return;
+            }
+        }
+        panic!("no cleanup merged");
     }
 
     /// The WAL flush before a file's rename waits for the chain ids' allocation and nothing after
