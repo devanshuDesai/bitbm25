@@ -120,10 +120,29 @@ pub(crate) fn icu(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
     }
 }
 
+/// A text whose cut takes Jieba's one regular expression (jieba-rs 0.10.3 src/hmm.rs:11-13,
+/// `RE_SKIP`) through every state its lazy DFAs have over the characters Jieba gives it, so no
+/// later text adds one: `fr8-tools/reskip` tried every text of up to 5 of their kinds, and those
+/// of 5 added none that shorter ones had not (logs/fr7-r8-reskip.log).
+#[cfg(feature = "jieba")]
+const JIEBA_FIRST: &str = "a.+a%+a\u{3400}+a\u{20000}+a.0+a.\u{F900}+a.\u{20000}+a%0+a%\u{F900}+a%\u{20000}+a.0%";
+
+/// Jieba and its dictionary, loaded on the process's first use. On each thread's first use, one
+/// cut also builds what Jieba keeps for the thread: the regular expression, which its HMM would
+/// otherwise compile in the first later call to reach it (320,000 bytes for a moment: fixes-fr8
+/// item 1), and that expression's search cache. So everything Jieba builds once is built here,
+/// outside every call's bound.
 #[cfg(feature = "jieba")]
 fn jieba_rs() -> &'static jieba_rs::Jieba {
     static JIEBA: std::sync::OnceLock<jieba_rs::Jieba> = std::sync::OnceLock::new();
-    JIEBA.get_or_init(jieba_rs::Jieba::new)
+    thread_local! {
+        static USED: &'static jieba_rs::Jieba = {
+            let j = JIEBA.get_or_init(jieba_rs::Jieba::new);
+            j.cut(JIEBA_FIRST, true);
+            j
+        };
+    }
+    USED.with(|j| *j)
 }
 
 /// Jieba's words (HMM on), everything it yields, spaces and punctuation included, as ParadeDB

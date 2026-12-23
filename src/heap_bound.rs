@@ -356,9 +356,8 @@ fn jieba_cut(l: S) -> S {
 /// grows to its longest run of C <= l characters: their offsets (`(usize, char)`, C), the Viterbi
 /// table (`f64`, 4C), its back pointers (`Option<State>`, a byte, 4C), the path (`State`, a byte,
 /// C). Charged whole, as a call can grow it from nothing. The HMM's regular expression
-/// (hmm.rs:10-12, `RE_SKIP`) keeps its search cache with the thread from Jieba's first use on it,
-/// as the dictionary is kept: the lazy DFA of that one pattern, its states set by the pattern, not
-/// the text (the `regex` crate caps such a cache at 2 MiB a direction).
+/// (hmm.rs:11-13, `RE_SKIP`) and its search cache are no call's: the thread's first use of Jieba
+/// builds both whole (`analysis::cjk::jieba_rs`), as it loads the dictionary.
 #[cfg(feature = "jieba")]
 fn jieba_hmm(l: S) -> S {
     vec_peak(s(0), l, size::<(usize, char)>()) + vec_peak(s(0), s(4) * l, s(8)) + vec_peak(s(0), s(4) * l, s(1)) + vec_peak(s(0), l, s(1))

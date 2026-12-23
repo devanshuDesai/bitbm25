@@ -53,8 +53,8 @@ fn alone(name: &str, body: impl FnOnce()) {
 /// compiled the one regular expression it matches with, whose compiler holds a map of 320,000
 /// bytes for a moment, inside that call: `x` loads the dictionary and never reaches the HMM, and
 /// `zz` does. Within 64 KiB, each call after the thread's first use of Jieba peaks within the heap
-/// it reports: `zz`, and a number, a percentage and punctuation, which take the regular expression
-/// through its other states. On a second thread too, as a library's caller may have.
+/// it reports: `zz`, and each text that takes the regular expression to a state of its own
+/// (`fr8-tools/reskip`). On a second thread too, as a library's caller may have.
 #[cfg(feature = "jieba")]
 #[test]
 fn jieba_compiles_nothing_in_a_later_call() {
@@ -66,7 +66,8 @@ fn jieba_compiles_nothing_in_a_later_call() {
             let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "x", &Default::default()).unwrap().0;
             let hl = Highlighter::new(&[q]).unwrap();
             let mut wrong = Vec::new();
-            for text in ["zz", "a1", "z9.5%", "a.b", "\u{3400}a5\u{20000}7%", "x+y#z&1_2-3"] {
+            let states = ["a.", "a%", "a\u{3400}", "a\u{20000}", "a.0", "a.\u{F900}", "a.\u{20000}", "a%0", "a%\u{F900}", "a%\u{20000}", "a.0%"];
+            for text in ["zz", "z9.5%", "\u{3400}a5\u{20000}7%", "x+y#z&1_2-3"].into_iter().chain(states) {
                 let budget = Budget { bytes: 64 << 10, then: Downstream::default() };
                 let before = LIVE.get();
                 PEAK.set(before);
