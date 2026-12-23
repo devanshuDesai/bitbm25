@@ -1,8 +1,8 @@
 //! No search compares nothing once a term, a block or a row. An empty `Vec`'s address is unmapped, and
 //! glibc's AVX-512 `memcmp` of no bytes there takes about 52 ns on Zen 4, against 1.6 at a mapped one
 //! (`bench/empty_compares.rs`). This binary has its own `memcmp` and `bcmp`, which count such calls on
-//! the calling thread, so the test shows on any machine what only some are slow at. Builds, merges
-//! and aggregates of rows that hold '' still make them: what avoided those cost ordinary merges.
+//! the calling thread, so the test shows on any machine what only some are slow at. Builds
+//! and aggregates of rows that hold '' still make them (`bench/empty_compares.rs rows` and `keys`).
 
 use std::borrow::Cow;
 use std::cell::Cell;

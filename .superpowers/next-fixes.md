@@ -81,7 +81,18 @@ a filter with '' 12 a block of 64 rows over 1,000 entries.
   as its values reads each row's keyword where it is, not as a copy.
 - **Rows and keys that are '' (group 3), not done.** What is left: 30 calls for each '' row of a build, 2 a row
   of `min()` once '' is the least, a few for each '' row of `bitbm25.facet`, and one for each comparison of a
-  `partition_by` key with ''. Two ways were built and taken out, since both cost what isn't empty, in instructions:
-  - one comparison function that tests for no bytes: an ordinary build +0.5 to 1.2%, a map of text keys +3.4%;
-  - empty keys kept at a mapped address, comparisons unchanged: merges of a coded column +0.43%, a map of text
-    keys +0.35%. Builds, aggregates and merges of plain columns were equal or better.
+  `partition_by` key with ''. Two ways were built and taken out:
+  - One comparison function that tests for no bytes. It costs what isn't empty: an ordinary build +0.5 to 1.2%
+    in instructions, a map of text keys +3.4%.
+  - Empty keys kept at a mapped address, comparisons unchanged. It went out because merges of a column kept as
+    codes had grown by 0.43%, but it wasn't the cause (below). Alone it left aggregates and merges of plain
+    columns equal. Builds took 1.1 to 1.4% fewer instructions, as each row's keyword was then copied once and
+    not twice. A map of text keys took 0.35% more. So it can come back for everything but `bitbm25.facet`.
+
+**Cost of what isn't empty**, `bench/empty_compares.rs`, d21e1916 against this branch, instructions, the least of 6
+processes: patterns -0.2 to -13.6%, filters -30 to -61%, builds +0.02 and +0.03%, merges -0.06 and -0.19%,
+aggregates within 0.02%. Two traps on the way:
+- `malloc` takes 66 instructions a row more in some processes than in others, on both sides. One process a side
+  shows differences of 1 to 7% that aren't there.
+- A filter that read rows through `value_ref` gave `element_ref` a second caller. It was then compiled out of the
+  merge's loop: +43 instructions a row, in every process. The filter has its own reader now (`plain_ref`).

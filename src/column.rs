@@ -1900,7 +1900,6 @@ pub(crate) enum Placed {
 impl ColumnData {
     /// Row `row`'s value as `value` reads it, keywords borrowed from the column's bytes (a
     /// front-coded dictionary entry rebuilt: at most `BIG_ENTRY` bytes).
-    #[inline(always)] // into a merge's loop over rows, as when that was its one caller
     pub(crate) fn value_ref(&self, row: usize) -> Value<'_> {
         match &self.code {
             None => Value::decode_ref(&mut ColumnData::slice(&self.vals, &self.offs, row)).unwrap_or(Value::Null),
@@ -1910,6 +1909,13 @@ impl ColumnData {
             },
             Some(c) => self.element_ref(c, row),
         }
+    }
+
+    /// Row `row`'s value in a PLAIN column, its keywords borrowed from the column's bytes: a filter's
+    /// reader. `value_ref` is the merge's alone: with a second caller it was compiled out of the
+    /// merge's loop, 43 instructions a row (`bench/empty_compares.rs rows`).
+    pub(crate) fn plain_ref(&self, row: usize) -> Value<'_> {
+        Value::decode_ref(&mut ColumnData::slice(&self.vals, &self.offs, row)).unwrap_or(Value::Null)
     }
 
     fn element_ref(&self, c: &Coded, i: usize) -> Value<'_> {

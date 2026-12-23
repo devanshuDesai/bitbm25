@@ -1755,7 +1755,7 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, placed: &std::cell::OnceCell<
         while rows != 0 {
             let r = rows.trailing_zeros();
             rows &= rows - 1;
-            match filter_row(f, &col.value_ref((b << SHIFT | r) as usize)) {
+            match filter_row(f, &col.plain_ref((b << SHIFT | r) as usize)) {
                 Some(true) => out.t |= 1 << r,
                 None => out.u |= 1 << r,
                 Some(false) => {}
