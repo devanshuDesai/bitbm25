@@ -1262,16 +1262,26 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
             // each input already ascends by length: merge them (no sort)
             let mut heap = std::collections::BinaryHeap::with_capacity(segs.len());
             let mut next = vec![0usize; segs.len()];
-            let first_live = |k: usize, from: usize| {
-                (from..segs[k].0.rows()).find(|&r| {
+            // an input's next live row from `from` on: the ticker is told of the rows looked at, the
+            // excluded ones too, 2^16 at a time
+            let mut looked = 0usize;
+            let mut first_live = |k: usize, from: usize| -> io::Result<Option<usize>> {
+                for r in from..segs[k].0.rows() {
+                    if looked % (1 << 16) == 0 && t.tick(1 << 16) {
+                        return Err(interrupted());
+                    }
+                    looked += 1;
                     #[cfg(feature = "oracle")]
                     crate::oracle::op(1);
-                    is_live(segs[k].1, r)
-                })
+                    if is_live(segs[k].1, r) {
+                        return Ok(Some(r));
+                    }
+                }
+                Ok(None)
             };
             let dl = |k: usize, r: usize| segs[k].0.fields.get(sh.by).map_or(0, |f| f.dl(r));
             for k in 0..segs.len() {
-                if let Some(r) = first_live(k, 0) {
+                if let Some(r) = first_live(k, 0)? {
                     heap.push(std::cmp::Reverse((dl(k, r), k as u32, r as u32)));
                     next[k] = r + 1;
                 }
@@ -1281,11 +1291,8 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
                 // its rows of one length always do, so the heap turns once a stretch, not a row
                 let (k, until) = (x.1 as usize, heap.peek().map(|h| h.0));
                 loop {
-                    if rows.len() % (1 << 16) == 0 && t.tick(1 << 16) {
-                        return Err(interrupted());
-                    }
                     rows.push(x);
-                    let Some(r) = first_live(k, next[k]) else { break };
+                    let Some(r) = first_live(k, next[k])? else { break };
                     next[k] = r + 1;
                     x = (dl(k, r), k as u32, r as u32);
                     if until.is_some_and(|u| x > u) {
