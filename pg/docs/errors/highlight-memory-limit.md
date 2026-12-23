@@ -88,9 +88,14 @@ Built once at a call site, that is, once for each place in a statement that call
 - The prepared query, at the site's first call, and again when the query's text changes, after the
   last one is freed. The query sets its size, never a document: about 8 kB, and for a query of 1,000
   words 140 bytes a word. Each regular expression adds its compiled form: 70 kB for `\w+`, 2.7 MB for
-  `\b\w{50}\b`. A query holds at most 64 patterns.
+  `\b\w{50}\b`, and at most 33 MB for any expression in a query. A query holds at most 64 patterns.
+- The site's own analyzer, made with the prepared query. The call's options or the index's settings
+  set its size, never a document. It holds the analyzer's stop words, and a `regex` tokenizer adds its
+  compiled form, 2.7 MB for `\b\w{50}\b`.
+- While it compiles a regular expression, the site holds more than it keeps: up to 14 MB for
+  `\b\w{50}\b`, in a query or a tokenizer.
 - A table of 114,688 bytes that remembers the bounds of short documents. The site builds it the first
-  time that two documents under 1 kB, of different lengths, need the same place in its first table
+  time that a document under 1 kB needs a place that another document's bound has in its first table
   (7,168 bytes, in the 8 kB above). A limit under 112 kB builds none.
 - The search state of a `regex` tokenizer, at the first document. The expression sets its size,
   never a document: at most 100 MB for any expression, 60 kB for `\w+`, 2.1 MB for `\b\w{50}\b`.

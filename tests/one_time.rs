@@ -156,6 +156,49 @@ fn a_prepared_query_is_what_the_page_says() {
     }
 }
 
+/// fixes-fr10: what a regular expression's compiled form takes at a call site is what the error page
+/// says, in a query and in a `regex` tokenizer: what it keeps for `\b\w{50}\b`, the most it holds
+/// while that is made, and the most a query's keeps whatever the expression, tried with the longest
+/// `\w{n}` of a few that isn't refused.
+#[test]
+fn a_compiled_expression_is_what_the_page_says() {
+    use bitbm25::{Analyzer, FieldHighlighter, Highlighter, PositionGaps, Query};
+    alone("a_compiled_expression_is_what_the_page_says", || {
+        // the figure between two texts of the page, its lines joined
+        let page = include_str!("../pg/docs/errors/highlight-memory-limit.md").split_whitespace().collect::<Vec<_>>().join(" ");
+        let given = |start: &str, end: &str| -> f64 {
+            let rest = page.split_once(start).unwrap_or_else(|| panic!("the page has no {start:?}")).1;
+            let figure = rest.split_once(end).unwrap_or_else(|| panic!("the page has no {end:?} after {start:?}")).0;
+            figure.trim().parse().unwrap_or_else(|e| panic!("{start:?} {figure:?}: {e}"))
+        };
+        let (query, any) = (given("70 kB for `\\w+`,", "MB for `\\b\\w{50}\\b`"), given("and at most", "MB for any expression in a query"));
+        let (making, tokenizer) = (given("holds more than it keeps: up to", "MB for `\\b\\w{50}\\b`, in a query or a tokenizer"), given("`regex` tokenizer adds its compiled form,", "MB for `\\b\\w{50}\\b`"));
+        // (kept, most held) in MB, as the page counts them
+        let mb = |n: usize| n as f64 / f64::from(1 << 20);
+        let site = |pattern: String| {
+            let before = LIVE.get();
+            PEAK.set(before);
+            let hl = Highlighter::new(&[Query::Regex(pattern)]).ok()?;
+            let site = FieldHighlighter::new(hl, Analyzer::whitespace(), PositionGaps::Collapse);
+            let sizes = (mb(LIVE.get() - before), mb(PEAK.get() - before));
+            drop(site);
+            Some(sizes)
+        };
+        let q = site(r"\b\w{50}\b".into()).unwrap();
+        let before = LIVE.get();
+        PEAK.set(before);
+        let a: Analyzer = format!("regex regex={}", bitbm25::encode_analyzer_value(r"\b\w{50}\b")).parse().unwrap();
+        let t = (mb(LIVE.get() - before), mb(PEAK.get() - before));
+        drop(a);
+        let (n, largest) = [500, 400, 300, 200, 100].iter().find_map(|n| Some((n, site(format!(r"\w{{{n}}}"))?))).expect("one that isn't refused");
+        eprintln!("MB kept and held at most: a query's {q:?}, a tokenizer's {t:?}, a query's \\w{{{n}}} {largest:?}; the page gives {query}, {tokenizer}, {making} and {any}");
+        let near = |measured: f64, given: f64| measured <= given && given <= measured * 1.05 + 0.1;
+        assert!(near(q.0, query) && near(t.0, tokenizer), "kept: {q:?}, {t:?}");
+        assert!(q.1.max(t.1) <= making && making <= q.1.max(t.1) * 1.4, "at most: {q:?}, {t:?}");
+        assert!(largest.0 > 2.0 * q.0 && largest.0 <= any, "\\w{{{n}}}: {largest:?}");
+    });
+}
+
 /// fixes-fr9: a `regex` tokenizer's search state is built at its call site's first document, outside
 /// every call's limit, so it has a bound of its own whatever the expression, which the error page
 /// gives. 500 capture groups or 50 letters between word boundaries, over Thai letters (the lazy DFA

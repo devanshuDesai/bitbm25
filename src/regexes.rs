@@ -18,6 +18,15 @@ use regex_syntax::hir::Hir;
 pub(crate) const CACHE: usize = 2 << 20;
 /// The most a program may account for: a query's expression (the `regex` crate's default), and a
 /// tokenizer's.
+///
+/// So a query's compiled expression keeps at most 33 MiB, the error page's figure:
+/// - its forward and its reverse program, 15 MiB each: a program is built from states of 32 bytes
+///   and their transitions and alternates, which account for at most 10 MiB, and keeps at most as
+///   many of 24 bytes in a list that doubles (48 each), and the same transitions and alternates in
+///   exact lists (nfa/thompson/builder.rs, `build`);
+/// - the one-pass DFA's table, at most 1 MiB (its default limit) in a list that doubles;
+/// - the dense DFA's, only for programs of up to 30 states and 40 KiB; and no prefilter, which an
+///   expression anchored at its start has none of (meta/strategy.rs, `new`).
 const QUERY_PROGRAM: usize = 10 << 20;
 pub(crate) const TOKENIZER_PROGRAM: usize = 8 << 20;
 
