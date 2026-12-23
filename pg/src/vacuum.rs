@@ -1,8 +1,8 @@
 //! VACUUM (spec "VACUUM"): `ambulkdelete` excludes the rows the heap is about to remove, through
 //! the engine's `Exclusion`, under the structure lock; `amvacuumcleanup` flushes, merges what the
 //! engine's `merge_plan` says, and recycles pages. Both read the index as a VACUUM
-//! (`open_for_maintenance`) and use only verified mappings (R31, `vacuum_part`): a cache file
-//! missing they build themselves, so no query ever waits for an autovacuum worker's build, which
+//! (`open_for_maintenance`) and use only verified mappings (R31, `vacuum_part` and `Merger::open`):
+//! a cache file missing they build themselves, so no query ever waits for an autovacuum worker's build, which
 //! would cancel the worker (review round 2, I1).
 
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use crate::cache::Scope;
 use crate::ids::unpack;
 use crate::inject::injection_point;
 use crate::page::alloc::{owner_kind, OwnerKind};
-use crate::page::chain::{write_exact, ChainWriter, WriteMode};
+use crate::page::chain::{read_chain, stamp_mismatch_error, write_exact, ChainWriter, WriteMode};
 use crate::merge::{candidates, trim, Groups, MergeGuard, Who};
 use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, ExclusionUpdate, MergeInput, SegmentEntry, StructureGuard};
 use crate::page::meta::{new_chain_id, read_meta};
@@ -76,7 +76,7 @@ unsafe fn excluded(
         // their segments (R31), verified before the structure lock: under the merge lock they
         // stay the index's
         let before = crate::view::open_for_maintenance(&index);
-        let mut verified: std::collections::HashMap<MergeInput, bitbm25::Part> = before.entries.iter().map(|e| (MergeInput::of(e), crate::view::vacuum_part(&index, before.incarnation, e, Scope::Exclude))).collect();
+        let mut verified: std::collections::HashMap<MergeInput, bitbm25::Part> = before.entries.iter().map(|e| (MergeInput::of(e), crate::view::vacuum_part(&index, before.incarnation, e))).collect();
         drop(before);
         let guard = structure_lock(&index, true).expect("waited for");
         reclaim_ended(&index, &guard);
@@ -84,7 +84,7 @@ unsafe fn excluded(
         injection_point(c"bitbm25-bulkdelete-after-flush");
 
         let view = crate::view::open_for_maintenance(&index);
-        let parts: Vec<bitbm25::Part> = view.entries.iter().map(|e| verified.remove(&MergeInput::of(e)).unwrap_or_else(|| crate::view::vacuum_part(&index, view.incarnation, e, Scope::Exclude))).collect();
+        let parts: Vec<bitbm25::Part> = view.entries.iter().map(|e| verified.remove(&MergeInput::of(e)).unwrap_or_else(|| crate::view::vacuum_part(&index, view.incarnation, e))).collect();
         drop(verified);
         let (mut grown, mut claims, mut live, mut removed) = (Vec::new(), Vec::new(), 0u64, 0u64);
         for (entry, part) in view.entries.iter().zip(&parts) {
@@ -242,15 +242,21 @@ fn budget() -> u64 {
     (kb.max(0) as u64).saturating_mul(1024)
 }
 
-/// Merges the groups `merge_plan` names until it names none this VACUUM can afford. Each merge
-/// runs without the structure lock (only this VACUUM changes exclusions, and flushes only add
-/// segments, so its inputs can't change under it) and is published with a swap that replaces
-/// exactly its inputs.
+/// Merges the groups `merge_plan` names, as far as this VACUUM can afford. Each merge runs without
+/// the structure lock (only this VACUUM changes exclusions, and flushes only add segments, so its
+/// inputs can't change under it) and is published with a swap that replaces exactly its inputs.
 ///
-/// Segments with no row left are dropped first, all in one swap, and nothing of them is read
-/// (Task 10 fix 7). A run whose merge doesn't fit the budget is merged in parts that do
-/// (`merge_run`). Once no run merges any further, each segment left whose excluded share is past
-/// `dead_percent_threshold` is rewritten alone if that fits, whatever run holds it.
+/// Segments with no row left are dropped first, all in one swap, and nothing of them is read. A
+/// merge runs only when what it needs fits the budget (`Merger::merge`), which often only a sizing
+/// pass can show, so a run of many segments can't have each of its parts tried. Which parts are,
+/// `MergeSearch` decides, within an allowance: refused passes read at most twice the bytes of the
+/// first plan's runs and one smallest part a run (about twice the bytes of equal segments, just
+/// under three times in a skewed run). A run that VACUUM searches ends unmerged only when its
+/// smallest legal part was refused. After a merge the plan is made again; a run of a later plan that
+/// the allowance no longer covers is left to the next VACUUM. So where a merge didn't fit, this
+/// VACUUM can leave one that does; the next goes on with it, and more maintenance_work_mem does more
+/// at once. A segment whose excluded share is past `dead_percent_threshold`, and that no merge took,
+/// is rewritten alone if that fits, whatever run holds it.
 ///
 /// The maintenance options (spec §9): under `max_merged_segment_size` a group of several segments
 /// is merged in runs of consecutive members whose bytes fit it, a run of one left as it is (ruling
@@ -264,136 +270,220 @@ fn budget() -> u64 {
 /// stops no merge: a group's segments merge as they would alone.
 ///
 /// R31 (F6): merge inputs, and with `partition_by` the grouping bounds, are read from verified
-/// mappings. Without `partition_by` only the members of a part VACUUM sizes are verified, just
-/// before it, so a cleanup with nothing to merge checksums nothing; with it every segment is, for
-/// its bounds.
+/// mappings, each verified once (`Merger::open`). Without `partition_by` only the members of a part
+/// VACUUM tries are, just before it, so a cleanup with nothing to merge checksums nothing; with it
+/// every segment is, for its bounds.
 fn merge_all(index: &PgRelation) {
     let _merging = take_merge_lock(index);
     let o = crate::options::from_relation(index);
     let threshold = o.dead_percent_threshold;
     let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
-    let mut tries = Tries { budget: budget(), most: u64::MAX, refused: HashMap::new() };
+    let rewrite = |e: &SegmentEntry| e.excluded as f64 > threshold * e.rows as f64;
+    let mut merger = Merger { index, budget: budget(), files: HashMap::new() };
+    let mut search = bitbm25::MergeSearch::default();
     let mut grouped = HashMap::new();
     loop {
         let mut view = crate::view::open_for_maintenance(index);
         let dead: Vec<MergeInput> = view.entries.iter().filter(|e| e.excluded == e.rows).map(MergeInput::of).collect();
-        if !dead.is_empty() {
-            publish_merge(index, dead, None, Vec::new(), None);
+        if !dead.is_empty() && publish_merge(index, dead, None, Vec::new(), None, || true) {
             view.entries.retain(|e| e.excluded < e.rows);
         }
         let target = match (&view.desc.ranges, o.target_segment_count) {
             (None, Some(t)) => usize::try_from(t).expect("a u32 fits usize"),
             _ => 0,
         };
+        let groups = merge_groups(&mut merger, &view, &mut grouped);
+        let fields = view.desc.engine_schema().fields.len();
         let mut count = view.entries.len();
+        let mut left = vec![true; count]; // in no run searched
         let mut merged = false;
-        for run in candidates(&view.entries, &merge_groups(index, &view, &mut grouped), cap, threshold, target, Who::Vacuum, || false).expect("asked never to stop") {
+        let mut run = |members: &[usize]| {
+            let entries: Vec<&SegmentEntry> = members.iter().map(|&i| &view.entries[i]).collect();
+            let of = |e: &&SegmentEntry| bitbm25::RunMember { id: e.chain.chain_id, bytes: e.chain.bytes, live: e.rows - e.excluded, rewrite: rewrite(e) };
+            let group = grouped.get(&entries[0].chain.chain_id).copied().flatten();
+            let may_fit = merger.may_fit(fields, &entries);
+            let removed = search.run(group, &entries.iter().map(of).collect::<Vec<_>>(), may_fit, |part| merger.merge(&view, &members[part]));
+            merged |= removed.is_some();
+            removed.unwrap_or(0)
+        };
+        for r in candidates(&view.entries, &groups, cap, threshold, target, Who::Vacuum, || false).expect("asked never to stop") {
             // keep `target` segments: VACUUM trims each run at its own count, which its merges lower
-            let Ok(members) = trim(&run.members, run.live, count, target) else { continue };
-            if let Some(removed) = merge_run(index, &view, members, &mut tries) {
-                count -= removed;
-                merged = true;
-            }
+            let Ok(members) = trim(&r.members, r.live, count, target) else { continue };
+            members.iter().for_each(|&i| left[i] = false);
+            count -= run(members);
         }
-        if !merged {
-            for (i, _) in view.entries.iter().enumerate().filter(|(_, e)| e.excluded as f64 > threshold * e.rows as f64) {
-                merged |= merge_part(index, &view, &[i], &mut tries);
-            }
+        let mut alone: Vec<usize> = (0..view.entries.len()).filter(|&i| left[i] && rewrite(&view.entries[i])).collect();
+        alone.sort_by_key(|&i| view.entries[i].chain.bytes);
+        for i in alone {
+            run(&[i]);
         }
         if !merged {
             return;
         }
+        search.plan_again();
     }
 }
 
-/// What a VACUUM's merges are admitted against, and what its sizing passes have shown.
-struct Tries {
+/// What a VACUUM's merges share: their budget, and the cache files they have opened.
+struct Merger<'a> {
+    index: &'a PgRelation,
     budget: u64,
-    /// The most bytes of the next part to size: what the last pass predicts would fit. It chooses
-    /// a part and refuses none (`merge_run`).
-    most: u64,
-    /// The merges refused, each with the `most` its pass left.
-    refused: HashMap<Vec<MergeInput>, u64>,
+    /// By chain id, a file mapped, and whether its bytes were found to be its segment's. A mapping
+    /// takes no heap, so it is kept when the segment opened from it is dropped (the header's
+    /// structures and the exclusion, which do), until its segment is merged. So opening it again
+    /// needs no second checksum: it is the mapping whose bytes were checked, whatever became of
+    /// the file's name since, and no cache file is ever written in place.
+    files: HashMap<u64, (crate::cache::Bytes, bool)>,
 }
 
-/// Merges `members`, a run (oldest first), as far as the budget lets it, each part published
-/// alone: its newest members, as many as the last pass predicts would fit, then the newest of
-/// those left, and so on. `merge_all` plans again after that, so parts that came out small merge
-/// further. Returns how many segments its merges removed; None: nothing merged.
-///
-/// A part short of the run keeps merge_plan's rule: its oldest member holds no more live rows than
-/// the rest of it, so no segment is rewritten to take in newer ones a fraction of its size, and
-/// each rewrite at least doubles what its oldest member held.
-///
-/// Which parts are sized (Task 10 fix 7). The next part is the largest of at most `Tries::most`
-/// bytes, which is at most half those of a part just refused; when the rule allows none that
-/// small, it is the smallest the rule allows. So a prediction only orders the tries. A refusal is
-/// a proven lower bound's or the part's own sizing pass's (`merge_part`; `Merge::rows_floor`
-/// before its files are opened), and that pass stops at the budget. A run that merges nothing
-/// then holds no part that fits, but one that holds a refused part, and an estimate grows with its
-/// inputs (to within a few bytes: merge_memory's estimate_grows_with_inputs).
-fn merge_run(index: &PgRelation, view: &crate::view::View, members: &[usize], tries: &mut Tries) -> Option<usize> {
-    let (n, budget) = (members.len(), tries.budget);
-    let fields = view.desc.engine_schema().fields.len();
-    // the bytes, rows and live rows of the first i members
-    let mut sums = vec![(0u64, 0u64, 0u64)];
-    for &i in members {
-        let (e, &(bytes, rows, live)) = (&view.entries[i], sums.last().expect("pushed above"));
-        sums.push((bytes + e.chain.bytes, rows + e.rows, live + e.rows - e.excluded));
-    }
-    let bytes = |a: usize, b: usize| sums[b].0 - sums[a].0;
-    let live = |a: usize, b: usize| sums[b].2 - sums[a].2;
-    let may = |a: usize, b: usize| {
-        ((a, b) == (0, n) || (b - a > 1 && live(a, a + 1) <= live(a + 1, b))) && crate::merge::admits(bitbm25::Merge::rows_floor(fields, sums[b].1 - sums[a].1, live(a, b)), budget)
-    };
-    let (mut end, mut removed) = (n, None);
-    let mut over: Vec<(usize, usize)> = Vec::new();
-    while end > 0 {
-        pgrx::check_for_interrupts();
-        // past every refused part's oldest member, so that no part holds one
-        let from = over.iter().filter(|p| p.1 <= end).map(|p| p.0 + 1).max().unwrap_or(0);
-        let largest = (from..end).find(|&a| bytes(a, end) <= tries.most && may(a, end)).map(|a| (a, end));
-        let smallest = || (from..end).rev().find(|&a| may(a, end)).map(|a| (a, (a + 1..end).find(|&b| may(a, b)).unwrap_or(end)));
-        let Some((a, b)) = largest.or_else(smallest) else {
-            end -= 1;
-            continue;
-        };
-        if merge_part(index, view, &members[a..b], tries) {
-            *removed.get_or_insert(0) += b - a - 1;
-            end = a;
-        } else {
-            over.push((a, b));
+/// Whether a merge that needs `engine` bytes of the engine fits `budget`, beside what its inputs
+/// hold and its output's page list, at a manifest of `manifest` bytes: the inserter's rule (R14).
+fn fits(budget: u64, manifest: u64, held: u64, engine: u64, output: u64) -> bool {
+    crate::merge::am_bytes(held, 0, manifest, output).and_then(|am| am.checked_add(engine)).is_some_and(|need| crate::merge::admits(need, budget))
+}
+
+/// The bytes entry `e`'s exclusion holds once read (its bits, in their `Arc`), and at most while it
+/// is read: its chain's bytes, in a buffer that doubles as they come (`chain::grow`: the old one
+/// and the new), then those beside the bits.
+fn exclusion_bytes(e: &SegmentEntry) -> (u64, u64) {
+    e.exclusion.map_or((0, 0), |c| (16 + 8 * e.rows.div_ceil(64), c.bytes.saturating_mul(2)))
+}
+
+impl Merger<'_> {
+    /// Whether the merge of a part of `entries`, a run, may fit, going by the manifest alone: not
+    /// if its exclusions don't beside the engine's floor for its rows (`Merge::rows_floor`, which is
+    /// more than reading any one of them takes).
+    fn may_fit(&self, fields: usize, entries: &[&SegmentEntry]) -> impl Fn(std::ops::Range<usize>) -> bool {
+        let (budget, manifest) = (self.budget, read_meta(self.index).manifest.bytes);
+        // the rows, live rows and exclusions' bits of the first i members
+        let mut sums = vec![(0u64, 0u64, 0u64)];
+        for e in entries {
+            let &(rows, live, bits) = sums.last().expect("pushed above");
+            sums.push((rows + e.rows, live + e.rows - e.excluded, bits + exclusion_bytes(e).0));
+        }
+        move |part| {
+            let (a, b) = (sums[part.start], sums[part.end]);
+            fits(budget, manifest, b.2 - a.2, bitbm25::Merge::rows_floor(fields, b.0 - a.0, b.1 - a.1), 0)
         }
     }
-    removed
-}
 
-/// Merges `members` into one segment and publishes it; false if it was refused, now or earlier in
-/// this VACUUM: by its admission (`merge`) or at its swap.
-fn merge_part(index: &PgRelation, view: &crate::view::View, members: &[usize], tries: &mut Tries) -> bool {
-    let inputs: Vec<MergeInput> = members.iter().map(|&i| MergeInput::of(&view.entries[i])).collect();
-    if let Some(&most) = tries.refused.get(&inputs) {
-        tries.most = most;
-        return false;
+    /// Entry `e`'s segment, its bytes verified (R31), if `admits` what opening its header takes:
+    /// asked before anything is built from it. A file missing or damaged is built from the pages.
+    fn open(&mut self, view: &crate::view::View, e: &SegmentEntry, admits: impl Fn(u64) -> bool) -> Option<bitbm25::Segment> {
+        for _ in 0..2 {
+            let build = || crate::cache::map_or_build(self.index, view.incarnation, read_meta(self.index).blocks, e);
+            let (bytes, verified) = self.files.entry(e.chain.chain_id).or_insert_with(build);
+            let b: &[u8] = (**bytes).as_ref();
+            let header = bitbm25::Segment::metadata_bytes(b).ok().filter(|_| b.len() as u64 == e.chain.bytes);
+            if header.is_some_and(|h| !admits(h)) {
+                return None;
+            }
+            let segment = header.and_then(|_| bitbm25::Segment::from_bytes(bytes.clone()).ok());
+            // (None: the checksum was stopped, and nothing unchecked is ever used: F7)
+            let same = |s: &bitbm25::Segment| crate::cache::checksum_matches(s, e, Scope::File, &crate::diag::engine_interrupt).unwrap_or_else(|| crate::diag::canceled());
+            if segment.as_ref().is_some_and(|s| *verified || same(s)) {
+                *verified = true;
+                return segment;
+            }
+            self.files.remove(&e.chain.chain_id);
+            crate::cache::remove_damaged(self.index, view.incarnation, e);
+        }
+        crate::diag::raise_io(&format!("verify the cache file of segment {}", e.chain.chain_id), std::io::Error::new(std::io::ErrorKind::InvalidData, "its bytes differ from the segment's after a rebuild"))
     }
-    let (published, share) = match merge(index, view, members, tries.budget) {
-        Ok((output, claims, tee, share)) => (publish_merge(index, inputs.clone(), Some(output), claims, Some(tee)), share),
-        Err(share) => (false, share),
-    };
-    let bytes: u64 = members.iter().map(|&i| view.entries[i].chain.bytes).sum();
-    tries.most = (bytes as f64 * if published { share } else { share.min(0.5) }) as u64;
-    if !published {
-        tries.refused.insert(inputs, tries.most);
+
+    /// Merges the entries `members` of `view` into one segment and publishes it, if what that needs
+    /// fits the budget: assembled under scratch by the prepared merge, then copied into claimed
+    /// pages and a draft of its cache file (`cache::Draft`). It runs under the index's current
+    /// descriptor, so it ORs its inputs' impurity and records the current schema identity.
+    ///
+    /// Admitted with the inserter's rule (R14; Task 10 fix 5, E2), each allocation before it is
+    /// made (`fits`, at the manifest's size then), and refused before it takes a chain id or claims
+    /// a page:
+    /// 1. each input's header, and its exclusion as it is read, beside the inputs open before it.
+    ///    What this backend's caches hold of the index is dropped first, and VACUUM puts nothing
+    ///    there: what is held is what is charged (A3);
+    /// 2. the sizing pass's own state (E13), and the floor of the engine's estimate, which the
+    ///    inputs' metadata gives;
+    /// 3. the estimate (E1 to E12), by a sizing pass that stops as soon as what it has found is
+    ///    past the budget. It sizes the output from the index's current fields and columns, so a
+    ///    schema widened since the inputs were built is charged;
+    /// 4. the output's page list (A5), at the assembled segment's exact length.
+    ///
+    /// The inserter's bound on the manifest's size (`INSERT_MANIFEST_BYTES`) is not VACUUM's.
+    ///
+    /// A refusal says whether its sizing pass read the inputs, and like a merge, how many bytes of
+    /// segments like these would fit, 1/16 kept back.
+    fn merge(&mut self, view: &crate::view::View, members: &[usize]) -> bitbm25::Tried {
+        use bitbm25::Tried::{Merged, Refused};
+        pgrx::check_for_interrupts();
+        let (index, budget) = (self.index, self.budget);
+        let fits = |held: u64, engine: u64, output: u64| fits(budget, read_meta(index).manifest.bytes, held, engine, output);
+        let inputs: Vec<&SegmentEntry> = members.iter().map(|&i| &view.entries[i]).collect();
+        let bytes = inputs.iter().map(|e| e.chain.bytes).sum::<u64>();
+        let bound = Refused { read: false, fits: bytes / 2 };
+        crate::view::prune_slots_at(index, view.incarnation, &[]);
+        let (mut parts, mut held) = (Vec::with_capacity(inputs.len()), 0u64);
+        for e in &inputs {
+            let (bits, reading) = exclusion_bytes(e);
+            let Some(segment) = self.open(view, e, |header| fits(held.saturating_add(header).saturating_add(reading), 0, 0)) else { return bound };
+            held = held.saturating_add(segment.held_metadata_bytes().unwrap_or(0) + bits);
+            let exclusion = e.exclusion.map(|c| {
+                let read = read_chain(index, &c, Kind::Exclusion, read_meta(index).blocks).unwrap_or_else(|err| stamp_mismatch_error(err));
+                segment.exclusion_from_bytes(read.as_ref()).unwrap_or_else(raise)
+            });
+            parts.push(bitbm25::Part::new(segment, exclusion));
+        }
+        let merge = bitbm25::Merge::in_schema(std::sync::Arc::new(view.desc.engine_schema()), parts).unwrap_or_else(raise);
+        if !fits(held, merge.prepare_bound().unwrap_or(u64::MAX), 0) {
+            return bound;
+        }
+        // the most engine bytes that fit before the output is known
+        let am = crate::merge::am_bytes(held, 0, read_meta(index).manifest.bytes, 0).unwrap_or(u64::MAX);
+        let limit = budget.saturating_sub(crate::merge::FIXED_BYTES).saturating_sub(am);
+        let like = |need: u64| (bytes as f64 * limit as f64 / need as f64 * 15.0 / 16.0) as u64;
+        // SAFETY: the index's catalog row.
+        let scratch = crate::build::scratch_dir(unsafe { (*(*index.as_ptr()).rd_rel).reltablespace });
+        let prepared = match merge.scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).prepare_within(limit).unwrap_or_else(raise) {
+            bitbm25::Sized::Prepared(p) => p,
+            bitbm25::Sized::Over { predicted, read, .. } => return Refused { read, fits: like(predicted) },
+        };
+        let estimate = prepared.estimate().unwrap_or(u64::MAX);
+        let refused = Refused { read: true, fits: like(estimate) };
+        if !fits(held, estimate, 0) {
+            return refused;
+        }
+        let assembled = prepared.assemble().unwrap_or_else(raise);
+        let output = assembled.len();
+        if !fits(held, estimate, output) {
+            return refused;
+        }
+        let id = new_chain_id(index);
+        let mut tee = crate::cache::Draft::stream(index);
+        let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
+        assembled.copy_to(&mut crate::cache::Teed(&mut w, &mut tee), &crate::diag::engine_interrupt).unwrap_or_else(raise);
+        let (chain, crc, claims) = w.finish().unwrap_or_else(raise);
+        injection_point(c"bitbm25-merge-after-write");
+        let info = assembled.info();
+        let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
+        drop(assembled); // its scratch files, and the inputs' heap
+        if !publish_merge(index, inputs.iter().map(|e| MergeInput::of(e)).collect(), Some(entry), claims, Some(tee), || fits(held, estimate, output)) {
+            return refused;
+        }
+        for e in inputs {
+            self.files.remove(&e.chain.chain_id);
+        }
+        Merged { fits: like(estimate) }
     }
-    published
 }
 
 /// Publishes one merge: its file finished and synced, and the WAL of its chain id flushed, before
 /// the structure lock; renamed into place under it, just before a swap that replaces exactly
 /// `inputs` with `output` (None: they had no row left). False if the swap refused it (R8, I13: an
 /// input changed; its claims went back unused, the file goes with `installed`, and the inputs
-/// wait for the next VACUUM).
-fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<SegmentEntry>, claims: Vec<crate::page::alloc::Claim>, tee: Option<crate::cache::Draft>) -> bool {
+/// wait for the next VACUUM), or if under the lock it is no longer `admitted`: flushes may have
+/// grown the manifest, which the swap decodes, since the last check, and hold still now. That
+/// merge's claims go back at the end of this cleanup (`Delta::ReclaimInFlight`).
+fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<SegmentEntry>, claims: Vec<crate::page::alloc::Claim>, tee: Option<crate::cache::Draft>, admitted: impl FnOnce() -> bool) -> bool {
     let output_id = output.as_ref().map(|o| o.chain.chain_id);
     let draft = tee.map(|d| d.finish(index));
     let wal = crate::cache::flush_wal(index);
@@ -406,6 +496,9 @@ fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<Seg
     let dirs = {
         let guard = structure_lock(index, true).expect("waited for");
         injection_point(c"bitbm25-merge-locked");
+        if !admitted() {
+            return false;
+        }
         let installed = crate::cache::install(&guard, &wal, output.iter().zip(draft)); // so no query builds it
         injection_point(c"bitbm25-merge-installed");
         if swap(index, Delta::ReplaceSegments { inputs, output, claims }).refused {
@@ -421,6 +514,12 @@ fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<Seg
     true
 }
 
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// Tests: run once by the next merge just before it takes the structure lock.
+    pub(crate) static BEFORE_LOCK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
 /// The LOG line of a merge whose swap was refused: the index, and the chain id of the output it
 /// wrote (its cache file is never installed, and no file named for it stays; None: its inputs had
 /// no row left).
@@ -432,18 +531,20 @@ pub(crate) fn refused_line(index: &str, output: Option<u64>) -> String {
 /// The segments of `view` that may merge together, each set in manifest order: every segment,
 /// or with `partition_by` those of one merge group (`Ranges::group`, R31: by their key columns'
 /// bounds, read from the verified mappings, so a merge's output stays in its inputs' ranges), a
-/// segment whose bounds tell no group alone. `grouped` keeps each segment's group for the VACUUM,
-/// so its bounds are read once; what reading them opened isn't held past it.
-fn merge_groups(index: &PgRelation, view: &crate::view::View, grouped: &mut HashMap<u64, Option<crate::descriptor::Group>>) -> Groups {
+/// segment whose bounds tell no group alone, as is one whose header alone passes the budget, since
+/// no merge of it fits. `grouped` keeps each segment's group for the VACUUM, so its bounds are read
+/// once, and nothing of the segment stays open.
+fn merge_groups(merger: &mut Merger, view: &crate::view::View, grouped: &mut HashMap<u64, Option<crate::descriptor::Group>>) -> Groups {
     let Some(r) = &view.desc.ranges else { return Groups::all(view.entries.len()) };
     let cols = view.desc.key_columns();
     let mut groups: std::collections::BTreeMap<crate::descriptor::Group, Vec<usize>> = std::collections::BTreeMap::new();
     let mut alone = Vec::new();
+    crate::view::prune_slots_at(merger.index, view.incarnation, &[]);
     for (i, e) in view.entries.iter().enumerate() {
         let group = grouped.entry(e.chain.chain_id).or_insert_with(|| {
-            let part = crate::view::vacuum_part(index, view.incarnation, e, Scope::File);
-            let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| part.segment.column_bounds_with(c as u16, &crate::diag::engine_interrupt).unwrap_or_else(raise)).collect();
-            crate::view::prune_slots_at(index, view.incarnation, &[]);
+            let (budget, manifest) = (merger.budget, read_meta(merger.index).manifest.bytes);
+            let segment = merger.open(view, e, |header| fits(budget, manifest, header, 0, 0))?;
+            let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| segment.column_bounds_with(c as u16, &crate::diag::engine_interrupt).unwrap_or_else(raise)).collect();
             r.group(&bounds)
         });
         match group {
@@ -456,79 +557,4 @@ fn merge_groups(index: &PgRelation, view: &crate::view::View, grouped: &mut Hash
 
 fn raise<T>(e: std::io::Error) -> T {
     crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
-}
-
-/// The segments `members` merged into a new chain: assembled under scratch by the prepared merge,
-/// then copied into claimed pages and a draft of its cache file (`cache::Draft`); Err if that
-/// needs more memory than the budget (they wait, and their deleted rows with them). Both with the
-/// share of the members' bytes that would fit, 1/16 kept back, going by the engine's estimate or
-/// what a stopped pass predicts it at; half of them when no pass ran.
-///
-/// Admitted with the inserter's rule (R14; Task 10 fix 5, E2), before it takes a chain id or
-/// claims a page: the engine's lower bound (E13) before the sizing pass, and its estimate
-/// (E1–E12) after it, each with the access method's terms at the manifest's size then
-/// (`am_bytes`, A1–A6) and FIXED_BYTES (`admits`). The pass is given the engine's share of the
-/// budget (Task 10 fix 6, F1): a merge whose floor alone passes it (the inputs' rows, fields and
-/// columns: `estimate_floor`) is refused before the pass, and a pass stops as soon as what it has
-/// found does; the estimate would refuse either. The estimate sizes the output from the index's
-/// current fields and columns, so a schema widened since the inputs were built is charged. A3 is
-/// what the inputs hold: their mappings' metadata and their exclusions' bits. The backend keeps
-/// every mapping and exclusion it opened, so the index's others are dropped first, and an input is
-/// opened only while those before it fit (Task 10 fix 7): what is held is what is charged. A5, the
-/// output's page list, is charged at the assembled segment's exact length, checked once more before
-/// the copy (VACUUM has no cap to charge before). The inserter's bound on the manifest's size
-/// (`INSERT_MANIFEST_BYTES`) is not VACUUM's.
-///
-/// The merge runs under the index's current descriptor, so it ORs its inputs' impurity and
-/// records the current schema identity.
-fn merge(index: &PgRelation, view: &crate::view::View, members: &[usize], budget: u64) -> Result<(SegmentEntry, Vec<crate::page::alloc::Claim>, crate::cache::Draft, f64), f64> {
-    let am = |held: u64, output: u64| crate::merge::am_bytes(held, 0, read_meta(index).manifest.bytes, output);
-    let fits = |held: u64, engine: u64, output: u64| am(held, output).and_then(|am| am.checked_add(engine)).is_some_and(|need| crate::merge::admits(need, budget));
-    let inputs: Vec<SegmentEntry> = members.iter().map(|&i| view.entries[i].clone()).collect();
-    crate::view::prune_slots_at(index, view.incarnation, &inputs);
-    let (mut parts, mut held) = (Vec::with_capacity(inputs.len()), 0u64);
-    for e in &inputs {
-        let part = crate::view::vacuum_part(index, view.incarnation, e, Scope::File);
-        let bits = part.exclusion.as_ref().map_or(0, |_| 16 + 8 * e.rows.div_ceil(64));
-        held = held.saturating_add(part.segment.held_metadata_bytes().unwrap_or(0) + bits);
-        if !fits(held, 0, 0) {
-            return Err(0.5);
-        }
-        parts.push(part);
-    }
-    let merge = bitbm25::Merge::in_schema(std::sync::Arc::new(view.desc.engine_schema()), parts).unwrap_or_else(raise);
-    if !fits(held, merge.prepare_bound().unwrap_or(u64::MAX), 0) {
-        return Err(0.5);
-    }
-    // the most engine bytes that fit before the output is known
-    let limit = budget.saturating_sub(crate::merge::FIXED_BYTES).saturating_sub(am(held, 0).unwrap_or(u64::MAX));
-    let share = |need: u64| limit as f64 / need as f64 * 15.0 / 16.0;
-    // SAFETY: the index's catalog row.
-    let scratch = crate::build::scratch_dir(unsafe { (*(*index.as_ptr()).rd_rel).reltablespace });
-    let prepared = match merge.scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).prepare_within(limit).unwrap_or_else(raise) {
-        bitbm25::Sized::Prepared(p) => p,
-        bitbm25::Sized::Over { predicted, .. } => return Err(share(predicted)),
-    };
-    let estimate = prepared.estimate().unwrap_or(u64::MAX);
-    let share = share(estimate);
-    if !fits(held, estimate, 0) {
-        return Err(share);
-    }
-    let assembled = prepared.assemble().unwrap_or_else(raise);
-    if !fits(held, estimate, assembled.len()) {
-        return Err(share);
-    }
-    let id = new_chain_id(index);
-    let mut tee = crate::cache::Draft::stream(index);
-    let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
-    assembled.copy_to(&mut crate::cache::Teed(&mut w, &mut tee), &crate::diag::engine_interrupt).unwrap_or_else(raise);
-    let (chain, crc, claims) = w.finish().unwrap_or_else(raise);
-    injection_point(c"bitbm25-merge-after-write");
-    let info = assembled.info();
-    Ok((SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }, claims, tee, share))
-}
-
-#[cfg(any(test, feature = "pg_test"))]
-thread_local! {
-    pub(crate) static BEFORE_LOCK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
