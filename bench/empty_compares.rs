@@ -6,7 +6,7 @@
 //! `terms`: patterns that must look at each of 1,000,000 terms. `filters`: a keyword filter over
 //! 1,000,000 rows, in a column kept as codes and in one kept as its values. `rows`: builds, merges and
 //! aggregates of 200,000 rows, a quarter of them '' or none. `keys`: a map from text keys to counts,
-//! as `bitbm25.facet` keeps them, ordered by `Vec<u8>` and by `cmp_keywords`' rule.
+//! as `bitbm25.facet` keeps them: a `Vec` each, and as `bitbm25::keyword` keeps a key.
 //!
 //! Each line is a case: the median of the rounds in ms, half the range between the quartiles, its
 //! instructions on macOS, and what it found, which two builds must agree on. `case` runs only the
@@ -90,33 +90,37 @@ fn terms(c: &Cases) {
     }
 }
 
-/// `n` rows of a keyword column of about `kinds` values, every fourth '' if `empty`.
-fn keywords(from: u64, n: u64, kinds: u64, empty: bool) -> Builder {
+/// `n` rows of a keyword column of 1,000 values, every fourth '' if `empty`, as a segment that keeps
+/// them as codes, or as each row's value if `plain`.
+fn keywords(from: u64, n: u64, plain: bool, empty: bool) -> Segment {
+    bitbm25::force_plain_columns(plain);
     let mut o = BuildOptions::default();
     o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Keyword, false)]));
     let mut b = Builder::new(o).unwrap();
     for i in from..from + n {
-        let k = if empty && i % 4 == 0 { Vec::new() } else { format!("k{:06}", i.wrapping_mul(2_654_435_761) % kinds).into_bytes() };
+        let k = if empty && i % 4 == 0 { Vec::new() } else { format!("k{:06}", i * 7 % 1_000).into_bytes() };
         b.add_row(i, &[Some(TextValue::One("x"))], &[Value::Keyword(Cow::Owned(k))]).unwrap();
     }
-    b
+    let s = b.finish().unwrap();
+    bitbm25::force_plain_columns(false);
+    s
 }
 
-const KINDS: [(&str, u64); 2] = [("codes", 1_000), ("values", u64::MAX)];
+const KINDS: [(&str, bool); 2] = [("codes", false), ("values", true)];
 
 fn filters(c: &Cases) {
     let key = |k: &str| Value::Keyword(Cow::Owned(k.as_bytes().to_vec()));
     let cmp = |op, k: &str| Filter::Cmp { col: 0, op, value: key(k) };
-    for (kind, kinds) in KINDS {
-        let s = keywords(0, 1_000_000, kinds, true).finish().unwrap();
+    for (kind, plain) in KINDS {
+        let s = keywords(0, 1_000_000, plain, true);
         for (name, f) in [
             ("empty: = ''", cmp(CmpOp::Eq, "")),
             ("empty: <> ''", cmp(CmpOp::Ne, "")),
             ("empty: in ('', 'z')", Filter::In { col: 0, values: vec![key(""), key("z")] }),
             ("empty: prefix ''", Filter::Prefix { col: 0, prefix: Vec::new() }),
-            ("ordinary: = 'k000500'", cmp(CmpOp::Eq, "k000500")),
-            ("ordinary: > 'k000500'", cmp(CmpOp::Gt, "k000500")),
-            ("ordinary: in two", Filter::In { col: 0, values: vec![key("k000500"), key("k000900")] }),
+            ("ordinary: = 'k000501'", cmp(CmpOp::Eq, "k000501")),
+            ("ordinary: > 'k000501'", cmp(CmpOp::Gt, "k000501")),
+            ("ordinary: in two", Filter::In { col: 0, values: vec![key("k000501"), key("k000903")] }),
             ("ordinary: prefix 'k0005'", Filter::Prefix { col: 0, prefix: b"k0005".to_vec() }),
         ] {
             c.time(&format!("{kind}, {name}"), || count(&s, Pred::Filter(f.clone())));
@@ -126,10 +130,10 @@ fn filters(c: &Cases) {
 
 fn rows(c: &Cases) {
     for (what, empty) in [("empty", true), ("ordinary", false)] {
-        for (kind, kinds) in KINDS {
+        for (kind, plain) in KINDS {
             const N: u64 = 200_000;
-            c.time(&format!("{kind}, {what}: build"), || keywords(0, N, kinds, empty).finish().unwrap().info().bytes);
-            let parts: Vec<Part> = (0..2).map(|p| Part::new(keywords(p * N, N, kinds, empty).finish().unwrap(), None)).collect();
+            c.time(&format!("{kind}, {what}: build"), || keywords(0, N, plain, empty).info().bytes);
+            let parts: Vec<Part> = (0..2).map(|p| Part::new(keywords(p * N, N, plain, empty), None)).collect();
             c.time(&format!("{kind}, {what}: merge"), || Merge::new(parts.clone()).unwrap().write_to(&mut std::io::sink()).unwrap().bytes);
             for (name, agg, by) in [("min", Agg::Min(0), vec![]), ("facet", Agg::Facet(0), vec![]), ("group by", Agg::Count(None), vec![0u16])] {
                 c.time(&format!("{kind}, {what}: {name}"), || {
@@ -141,36 +145,24 @@ fn rows(c: &Cases) {
     }
 }
 
-/// A key ordered as `bitbm25::cmp_keywords` orders it (a copy, so that this file builds beside engines
-/// from before that function).
-#[derive(PartialEq, Eq)]
-struct Key(Vec<u8>);
-impl Ord for Key {
-    fn cmp(&self, o: &Key) -> std::cmp::Ordering {
-        match self.0.len().min(o.0.len()) {
-            0 => self.0.len().cmp(&o.0.len()),
-            _ => self.0.cmp(&o.0),
-        }
-    }
-}
-impl PartialOrd for Key {
-    fn partial_cmp(&self, o: &Key) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(o))
-    }
+/// `bitbm25::keyword` of a row's bytes (a copy, so that this file builds beside engines from before it).
+fn keyword(k: &[u8]) -> Cow<'static, [u8]> {
+    static NOTHING: [u8; 1] = [0];
+    if k.is_empty() { Cow::Borrowed(&NOTHING[..0]) } else { Cow::Owned(k.to_vec()) }
 }
 
 fn keys(c: &Cases) {
     for (what, empty) in [("empty", true), ("ordinary", false)] {
-        let row = |i: u64| if empty && i % 4 == 0 { Vec::new() } else { format!("k{:06}", i.wrapping_mul(2_654_435_761) % 1_000).into_bytes() };
+        let row = |i: u64| if empty && i % 4 == 0 { Vec::new() } else { format!("k{:06}", i * 7 % 1_000).into_bytes() };
         let rows: Vec<Vec<u8>> = (0..1_000_000).map(row).collect();
-        c.time(&format!("{what}: by Vec<u8>"), || {
+        c.time(&format!("{what}: a Vec a key"), || {
             let mut m: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
             rows.iter().for_each(|r| *m.entry(r.clone()).or_default() += 1);
             m.values().fold(0, |h, n| h.wrapping_mul(31).wrapping_add(*n))
         });
-        c.time(&format!("{what}: by cmp_keywords' rule"), || {
-            let mut m: BTreeMap<Key, u64> = BTreeMap::new();
-            rows.iter().for_each(|r| *m.entry(Key(r.clone())).or_default() += 1);
+        c.time(&format!("{what}: a keyword a key"), || {
+            let mut m: BTreeMap<Cow<'static, [u8]>, u64> = BTreeMap::new();
+            rows.iter().for_each(|r| *m.entry(keyword(r)).or_default() += 1);
             m.values().fold(0, |h, n| h.wrapping_mul(31).wrapping_add(*n))
         });
     }

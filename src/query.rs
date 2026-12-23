@@ -7,6 +7,7 @@
 //! A pattern (prefix, wildcard, fuzzy or regex) stands for the OR of the terms it matches: a search
 //! replaces it by those of its segments' terms that match, and each then scores with its own idf.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
 
@@ -14,7 +15,7 @@ use regex_syntax::hir::{literal::Extractor, Hir, Look};
 
 use crate::regexes::For;
 use crate::span::{Scratch, Span};
-use crate::{bad_input, Analyzer, Diagnostic, PositionGaps, TextValue};
+use crate::{bad_input, keyword, Analyzer, Diagnostic, PositionGaps, TextValue};
 
 /// Deepest nesting a query may have: deeper ones are refused rather than risk the stack.
 pub(crate) const MAX_DEPTH: usize = 64;
@@ -596,7 +597,7 @@ impl Query {
                 // the text before the first wildcard, what lies from there to the last one, the text after
                 let (start, rest) = pattern.split_at(pattern.find(['*', '?']).unwrap_or(pattern.len()));
                 let (middle, end) = rest.split_at(rest.rfind(['*', '?']).map_or(0, |last| last + 1));
-                (start, Kind::Wildcard(middle.into(), end.into()))
+                (start, Kind::Wildcard(middle.into(), keyword(end.as_bytes())))
             }
             Query::Fuzzy { term, distance, prefix, transpositions } => {
                 if term.chars().count() > MAX_FUZZY {
@@ -610,18 +611,18 @@ impl Query {
                 // every match starts with one of the regex's prefix literals, so with what they share
                 let prefix = Extractor::new().extract(&hir).longest_common_prefix().map_or(Vec::new(), <[u8]>::to_vec);
                 let regex = crate::regexes::query(&whole(hir), who).map_err(|e| bad_regex(pattern, &e))?;
-                return Ok(Some(Pattern { prefix, kind: Kind::Regex(regex) }));
+                return Ok(Some(Pattern { prefix: keyword(prefix), kind: Kind::Regex(regex) }));
             }
             Query::Range { lower, upper } => {
                 let (lo, hi) = (lower.as_deref().unwrap_or(""), upper.as_deref());
                 // what every term in range starts with: the bounds' shared start
                 let shared = hi.map_or(0, |hi| lo.bytes().zip(hi.bytes()).take_while(|(a, b)| a == b).count());
-                let kind = Kind::Range(lo.as_bytes().to_vec(), hi.map(|h| h.as_bytes().to_vec()));
-                return Ok(Some(Pattern { prefix: lo.as_bytes()[..shared].to_vec(), kind }));
+                let kind = Kind::Range(keyword(lo.as_bytes()), hi.map(|h| keyword(h.as_bytes())));
+                return Ok(Some(Pattern { prefix: keyword(&lo.as_bytes()[..shared]), kind }));
             }
             _ => return Ok(None),
         };
-        Ok(Some(Pattern { prefix: prefix.into(), kind }))
+        Ok(Some(Pattern { prefix: keyword(prefix.as_bytes()), kind }))
     }
 }
 
@@ -807,17 +808,17 @@ impl<'a> Row<'a> {
 /// A pattern ready to test terms against.
 #[derive(Clone)]
 pub(crate) struct Pattern {
-    prefix: Vec<u8>,
+    prefix: Cow<'static, [u8]>, // (its texts are `keyword`s: a term is compared with '' too)
     kind: Kind,
 }
 
 #[derive(Clone)]
 enum Kind {
     Prefix,
-    Wildcard(Vec<u8>, Vec<u8>), // the pattern from its first `*` or `?` to its last, and the text after that
+    Wildcard(Vec<u8>, Cow<'static, [u8]>), // the pattern from its first `*` or `?` to its last, and the text after that
     Fuzzy(Edits),
     Regex(regex_automata::meta::Regex),
-    Range(Vec<u8>, Option<Vec<u8>>), // inclusive bounds, the upper one open if none
+    Range(Cow<'static, [u8]>, Option<Cow<'static, [u8]>>), // inclusive bounds, the upper one open if none
 }
 
 impl Pattern {
@@ -833,27 +834,34 @@ impl Pattern {
     }
 
     pub(crate) fn matches(&mut self, term: &[u8]) -> bool {
-        match &self.kind {
-            Kind::Prefix | Kind::Wildcard(..) => starts_with(term, &self.prefix) && self.matches_in_walk(term),
+        match &mut self.kind {
+            Kind::Prefix => term.starts_with(&self.prefix),
+            Kind::Wildcard(pattern, end) => {
+                let middle = term.strip_prefix(&self.prefix[..]).and_then(|rest| rest.strip_suffix(&end[..]));
+                middle.is_some_and(|middle| glob(pattern, middle))
+            }
             // the distance first: it follows the terms as they come, so it must see each of them
-            Kind::Fuzzy(_) => self.matches_in_walk(term) && starts_with(term, &self.prefix),
-            Kind::Regex(_) => self.matches_in_walk(term),
-            Kind::Range(lo, hi) => (lo.is_empty() || term >= &lo[..]) && hi.as_ref().is_none_or(|hi| term <= &hi[..]),
+            Kind::Fuzzy(edits) => edits.within(term) && term.starts_with(&self.prefix),
+            Kind::Regex(regex) => regex.is_match(term),
+            Kind::Range(lo, hi) => term >= &lo[..] && hi.as_ref().is_none_or(|hi| term <= &hi[..]),
         }
     }
 
-    /// `matches` for a term that a walk of a sorted lexicon reaches from `seek`, in order, that
-    /// starts with `prefix` and isn't `past`: what those three show of it isn't asked again.
-    pub(crate) fn matches_in_walk(&mut self, term: &[u8]) -> bool {
-        match &mut self.kind {
-            Kind::Prefix | Kind::Range(..) => true,
+    /// What `term` is to a walk of a sorted lexicon from `seek`, in order, over the terms that start
+    /// with `prefix`: `matches` without asking again what the walk's order has shown.
+    pub(crate) fn reach(&mut self, term: &[u8]) -> Reached {
+        let hit = match &mut self.kind {
+            Kind::Prefix => true,
             Kind::Wildcard(pattern, end) => {
                 let rest = &term[self.prefix.len()..];
                 (end.is_empty() || rest.ends_with(end)) && glob(pattern, &rest[..rest.len() - end.len()])
             }
             Kind::Fuzzy(edits) => edits.within(term),
             Kind::Regex(regex) => regex.is_match(term),
-        }
+            Kind::Range(_, Some(hi)) if term > &hi[..] => return Reached::Past,
+            Kind::Range(..) => true,
+        };
+        if hit { Reached::Match } else { Reached::Miss }
     }
 
     /// Where in a sorted lexicon the first term that can match is: the prefix, or a range's lower
@@ -863,12 +871,6 @@ impl Pattern {
             Kind::Range(lo, _) => lo,
             _ => &self.prefix,
         }
-    }
-
-    /// Whether no term after `term` in a sorted lexicon can match (it passed a range's upper
-    /// bound).
-    pub(crate) fn past(&self, term: &[u8]) -> bool {
-        matches!(&self.kind, Kind::Range(_, Some(hi)) if term > &hi[..])
     }
 
     /// After a term that didn't match: how many of its leading bytes rule a term out, if reading
@@ -881,10 +883,12 @@ impl Pattern {
     }
 }
 
-/// `bytes.starts_with(prefix)`, no bytes compared where the prefix is empty (`value::cmp_keywords`).
-#[inline]
-pub(crate) fn starts_with(bytes: &[u8], prefix: &[u8]) -> bool {
-    prefix.is_empty() || bytes.starts_with(prefix)
+/// `Pattern::reach`'s answer.
+pub(crate) enum Reached {
+    Match,
+    Miss,
+    /// Past the last term that can match.
+    Past,
 }
 
 /// Whether `text` is `pattern`, in which `*` stands for any run of characters and `?` for any one.

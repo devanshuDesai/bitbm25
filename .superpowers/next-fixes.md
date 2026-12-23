@@ -36,8 +36,10 @@ is read while the lock that unlinks the page is held.
 - **Standby.** Nothing new to replay. With `hot_standby_feedback` on, the unprotected window shrinks from the
   swap's preparation to the moment between reading the id and inserting the record, as in nbtree. Such a
   reader gets `replica-page-reused` (40001), as every reader does with feedback off.
-- **Readers' cost.** One 8-byte read a metapage decode. I'll count instructions and pay for it in `decode` if it
-  shows.
+- **Readers' cost.** One 8-byte read a metapage decode. It doesn't show: `bench/pg_ab/ab.sh`, each statement 1,000
+  times (5,000 for the insert) in a loop, three loops a round, 9 rounds, d21e1916 against 061e7fb9, in
+  instructions: a warm count -0.04%, EXPLAIN of a count -0.05%, EXPLAIN of a search +0.07%, a one-row INSERT
+  +0.03%. Rounds of one side differ by as much.
 
 **Not chosen: a later swap stamps the entries.** It needs no metapage field and closes the standby's last window.
 But pages come free a swap later, and `Recycle` must publish a manifest only to stamp the last one, which
@@ -65,3 +67,21 @@ took before it read the metapage. Checked in the code, reader by reader:
 **Checked against older builds.** `t/059` (j) moves an index from this build to an older one (search, insert, flush,
 bulk delete, two VACUUMs, `verify`) and back. It passes with main (9df016a8) and with 0.1.0 in between. Neither
 frees the chains whose horizon is only in the metapage, and this build frees them after its next swap and VACUUM.
+
+## 2. Comparing no bytes at an unmapped address
+
+`tests/empty_compares.rs` has its own `memcmp`, which counts the calls that compare no bytes at an unmapped address.
+So it shows on any machine what only some are slow at. Before the fix: `*foo3*` 15,010 calls over 5,000 terms; a
+filter with '' 12 a block of 64 rows over 1,000 entries; a build 30 for each '' row; and `min()` 2 a row once ''
+is the least. The last two are new: the brief didn't list them.
+
+- **Patterns (group 1).** The walk of the lexicon starts at the pattern's lower bound and ends where the prefix
+  does, so `Pattern::reach` doesn't compare them again. A walk without a prefix compares nothing.
+- **Filters (group 2).** `ColumnData::place` finds a filter's constants among a column's codes once a segment, when
+  the first block asks. A prefix is one range of codes and takes a comparison's path.
+- **Keys (group 3).** Not by one comparison function. I built that first, and it cost what isn't empty: 2
+  instructions a comparison, 0.5 to 1.2% of an ordinary build, 3.4% of a map of text keys and about 8% of its
+  time. The address is what is slow, not the comparison, so `bitbm25::keyword` keeps an empty key at the address
+  of a static. It replaces a copy, which tests for no bytes anyway, and no comparison changes. Values read from
+  a segment, rows given to a build, a filter's constants, the extension's rows and records, and
+  `bitbm25.facet`'s keys are made by it.

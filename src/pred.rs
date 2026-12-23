@@ -90,6 +90,23 @@ pub enum Filter {
     RangeTest { col: u16, test: RangeTest },
 }
 
+impl Filter {
+    /// This filter with its constants kept as rows' values are (`keyword`): blocks and rows are
+    /// compared with them. A prefix of no bytes is `>= ''`, TRUE for the same values.
+    pub(crate) fn kept(self) -> Filter {
+        let all = |vs: Vec<Value<'static>>| vs.into_iter().map(Value::into_owned).collect();
+        match self {
+            Filter::Prefix { col, prefix } if prefix.is_empty() => Filter::Cmp { col, op: CmpOp::Ge, value: Value::Keyword(crate::keyword(prefix)) },
+            Filter::Cmp { col, op, value } => Filter::Cmp { col, op, value: value.into_owned() },
+            Filter::In { col, values } => Filter::In { col, values: all(values) },
+            Filter::RangeOp { col, op, value } => Filter::RangeOp { col, op, value: value.into_owned() },
+            Filter::ArrayAll { col, op, value } => Filter::ArrayAll { col, op, value: value.into_owned() },
+            Filter::ArrayOp { col, op, values } => Filter::ArrayOp { col, op, values: values.map(all) },
+            f @ (Filter::Prefix { .. } | Filter::IsNull(_) | Filter::RangeBound { .. } | Filter::RangeTest { .. }) => f,
+        }
+    }
+}
+
 /// The array operators beside `&&` (which is `RangeOp::Overlaps` on an array column).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArrayOp {

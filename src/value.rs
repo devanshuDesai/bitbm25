@@ -50,7 +50,7 @@ impl Value<'static> {
             Value::Uuid(v) => Value::Uuid(v),
             Value::Date(v) => Value::Date(v),
             Value::Time(v) => Value::Time(v),
-            Value::Keyword(v) => Value::Keyword(Cow::Owned(v.into_owned())),
+            Value::Keyword(v) => Value::Keyword(keyword(v)),
             Value::Range(r) => {
                 let RangeValue { lower, upper, flags } = *r;
                 Value::Range(Box::new(RangeValue { lower: lower.shorten(), upper: upper.shorten(), flags }))
@@ -72,13 +72,26 @@ impl Value<'_> {
             Value::Uuid(v) => Value::Uuid(v),
             Value::Date(v) => Value::Date(v),
             Value::Time(v) => Value::Time(v),
-            Value::Keyword(v) => Value::Keyword(Cow::Owned(v.into_owned())),
+            Value::Keyword(v) => Value::Keyword(keyword(v)),
             Value::Range(r) => {
                 let RangeValue { lower, upper, flags } = *r;
                 Value::Range(Box::new(RangeValue { lower: lower.into_owned(), upper: upper.into_owned(), flags }))
             }
             Value::Multi(vs) => Value::Multi(Cow::Owned(vs.into_owned().into_iter().map(Value::into_owned).collect())),
         }
+    }
+}
+
+/// `k` to keep, as a keyword's bytes. No bytes are borrowed from a static: an empty `Vec`'s address is
+/// unmapped, and glibc's AVX-512 `memcmp` takes 52 ns to compare no bytes there on Zen 4, against 1.6
+/// at a mapped one (`bench/empty_compares.rs`). So no comparison of keywords needs a test for it, and
+/// this one is a copy's own (of no bytes, no allocation).
+#[inline]
+pub fn keyword<'a>(k: impl Into<Cow<'a, [u8]>>) -> Cow<'static, [u8]> {
+    static NOTHING: [u8; 1] = [0];
+    match k.into() {
+        k if k.is_empty() => Cow::Borrowed(&NOTHING[..0]),
+        k => Cow::Owned(k.into_owned()),
     }
 }
 
@@ -349,7 +362,7 @@ impl Value<'_> {
     /// a column holds (an array of ranges of scalars), so corrupt bytes can't exhaust the stack, and
     /// no array is allocated for more elements than there are bytes left.
     pub(crate) fn decode(b: &mut &[u8]) -> io::Result<Value<'static>> {
-        Value::decode_at(b, 2, |k: &[u8]| Cow::Owned(k.to_vec()))
+        Value::decode_at(b, 2, |k: &[u8]| keyword(k))
     }
 
     /// `decode`, keywords borrowed from `b`.
@@ -689,17 +702,6 @@ impl Value<'_> {
     }
 }
 
-/// The order of two keywords, by their bytes (`Value::pg_cmp`'s), for a host that keeps keywords as
-/// bytes. Where either is empty it compares lengths alone: an empty `Vec`'s address is unmapped, and
-/// glibc's AVX-512 `memcmp` of no bytes there takes 52 ns on Zen 4 (`bench/empty_compares.rs`).
-#[inline]
-pub fn cmp_keywords(a: &[u8], b: &[u8]) -> Ordering {
-    match a.len().min(b.len()) {
-        0 => a.len().cmp(&b.len()),
-        _ => a.cmp(b),
-    }
-}
-
 /// SQL order of two non-NULL values of the same kind, as Postgres's default btree operators give
 /// it (the spec's frozen table): NaN equals NaN and sorts above every other float, `-0.0` equals
 /// `0.0`; numerics are exact, `-Infinity` < finite < `+Infinity` < `NaN`; keywords bytewise;
@@ -719,7 +721,7 @@ pub(crate) fn pg_cmp(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
         (Value::Date(a), Value::Date(b)) => a.cmp(b),
         (Value::Time(a), Value::Time(b)) => a.cmp(b),
-        (Value::Keyword(a), Value::Keyword(b)) => cmp_keywords(a, b),
+        (Value::Keyword(a), Value::Keyword(b)) => a.cmp(b),
         (Value::Range(a), Value::Range(b)) => range_cmp(a, b),
         _ => return None,
     })
@@ -943,7 +945,7 @@ pub(crate) fn filter_truth(f: &crate::Filter, row_values: &[Value]) -> Option<bo
         Filter::In { values, .. } if values.is_empty() => Some(false),
         Filter::In { values, .. } => any(v, &|e| values.iter().fold(Some(false), |t, c| or(t, cmp_one(e, CmpOp::Eq, c)))),
         Filter::Prefix { prefix, .. } => any(v, &|e| match e {
-            Value::Keyword(k) => Some(crate::query::starts_with(k, prefix)),
+            Value::Keyword(k) => Some(k.starts_with(prefix)),
             _ => None,
         }),
         Filter::RangeOp { op: RangeOp::Overlaps, value: Value::Multi(arg), .. } => match v {

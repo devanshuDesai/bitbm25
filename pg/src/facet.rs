@@ -25,22 +25,6 @@ pub(crate) fn register_guc() {
     );
 }
 
-/// A text key's bytes, in the engine's order of keywords.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Bytes(pub(crate) Vec<u8>);
-
-impl Ord for Bytes {
-    fn cmp(&self, other: &Bytes) -> std::cmp::Ordering {
-        ::bitbm25::cmp_keywords(&self.0, &other.0)
-    }
-}
-
-impl PartialOrd for Bytes {
-    fn partial_cmp(&self, other: &Bytes) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// A bucket's key, in Postgres's btree order for its kind (text by bytes, whatever the collation).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FacetKey {
@@ -49,7 +33,7 @@ pub(crate) enum FacetKey {
     Date(i32),
     Time(i64),
     Uuid([u8; 16]),
-    Text(Bytes),
+    Text(std::borrow::Cow<'static, [u8]>), // a `keyword`, as each row's key is compared with many
 }
 
 impl FacetKey {
@@ -63,7 +47,7 @@ impl FacetKey {
             Value::Date(d) => FacetKey::Date(*d),
             Value::Time(t) => FacetKey::Time(*t),
             Value::Uuid(u) => FacetKey::Uuid(*u),
-            Value::Keyword(k) => FacetKey::Text(Bytes(k.to_vec())),
+            Value::Keyword(k) => FacetKey::Text(::bitbm25::keyword(&k[..])),
             v => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("a facet bucket {v:?} of no kind facet counts")).raise(),
         })
     }
@@ -98,7 +82,7 @@ unsafe fn key_of(d: pg_sys::Datum, elem: pg_sys::Oid) -> FacetKey {
             DATEOID => FacetKey::Date(d.value() as i32),
             TIMESTAMPOID | TIMESTAMPTZOID => FacetKey::Time(d.value() as i64),
             UUIDOID => FacetKey::Uuid(*d.cast_mut_ptr::<[u8; 16]>()),
-            _ => FacetKey::Text(Bytes(<&[u8] as FromDatum>::from_polymorphic_datum(d, false, TEXTOID).unwrap_or_default().to_vec())),
+            _ => FacetKey::Text(::bitbm25::keyword(<&[u8] as FromDatum>::from_polymorphic_datum(d, false, TEXTOID).unwrap_or_default())),
         }
     }
 }
@@ -109,7 +93,7 @@ unsafe fn key_text(k: &FacetKey, elem: pg_sys::Oid, out: pg_sys::Oid) -> CString
     // SAFETY: a datum of type `elem` for its output function.
     unsafe {
         let d = match k {
-            FacetKey::Text(b) => return CString::new(b.0.clone()).expect("text holds no NUL"),
+            FacetKey::Text(b) => return CString::new(&b[..]).expect("text holds no NUL"),
             FacetKey::Int(i) if elem == INT2OID => Datum::from(*i as i16),
             FacetKey::Int(i) if elem == INT4OID => Datum::from(*i as i32),
             FacetKey::Int(i) => Datum::from(*i),

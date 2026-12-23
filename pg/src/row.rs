@@ -160,7 +160,7 @@ pub(crate) unsafe fn scalar(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind)
             }
             ColumnKind::Date => Value::Date(d.value() as i32),
             ColumnKind::Timestamp | ColumnKind::TimestampTz => Value::Time(d.value() as i64),
-            ColumnKind::Keyword => Value::Keyword(Cow::Owned(text_of(d).into_bytes())),
+            ColumnKind::Keyword => Value::Keyword(bitbm25::keyword(text_of(d).into_bytes())),
             ColumnKind::Range(inner) => range(d, t, |b, sub| Some(scalar(b, sub, inner))).expect("stored bounds always convert"),
             _ => row_error(format!("a column kind {kind:?} the descriptor never makes")),
         }
@@ -336,7 +336,7 @@ impl OwnedRow {
                     row.texts[field] = text.clone().map(|t| TextOwned { many: false, items: vec![t] });
                     let Some(text) = text else { continue }; // JSON null: NULL everywhere
                     if let Some(col) = desc.path_column(at, &ColumnKind::Keyword) {
-                        row.values[col as usize] = Value::Keyword(Cow::Owned(text.clone().into_bytes()));
+                        row.values[col as usize] = Value::Keyword(bitbm25::keyword(text.clone().into_bytes()));
                     }
                     let mut typed = |k: ColumnKind, v: Option<Value<'static>>| {
                         if let Some(col) = desc.path_column(at, &k) {
@@ -566,7 +566,7 @@ fn scalar_in_strict(r: &mut &[u8], kind: &ColumnKind) -> Option<Value<'static>> 
         (8, K::Uuid) => Value::Uuid(take(r, 16)?.try_into().ok()?),
         (9, K::Date) => Value::Date(i32::from_le_bytes(take(r, 4)?.try_into().ok()?)),
         (10, K::Timestamp | K::TimestampTz) => Value::Time(i64::from_le_bytes(take(r, 8)?.try_into().ok()?)),
-        (11, K::Keyword) => Value::Keyword(Cow::Owned(read_bytes(r)?.to_vec())),
+        (11, K::Keyword) => Value::Keyword(bitbm25::keyword(read_bytes(r)?)),
         (12, K::Range(inner)) => {
             let f = take(r, 1)?[0];
             if f >> 5 != 0 {
@@ -788,7 +788,7 @@ pub(crate) fn value_in(r: &mut &[u8], depth: u32, kind: Option<&ColumnKind>) -> 
         8 => Value::Uuid(take(r, 16)?.try_into().ok()?),
         9 => Value::Date(i32::from_le_bytes(take(r, 4)?.try_into().ok()?)),
         10 => Value::Time(i64::from_le_bytes(take(r, 8)?.try_into().ok()?)),
-        11 => Value::Keyword(Cow::Owned(read_bytes(r)?.to_vec())),
+        11 => Value::Keyword(bitbm25::keyword(read_bytes(r)?)),
         12 => {
             let f = take(r, 1)?[0];
             let flags = RangeFlags { empty: f & 1 != 0, lower_inc: f & 2 != 0, upper_inc: f & 4 != 0, lower_inf: f & 8 != 0, upper_inf: f & 16 != 0 };

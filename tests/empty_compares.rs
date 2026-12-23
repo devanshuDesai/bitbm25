@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::hint::black_box;
 
-use bitbm25::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Merge, Part, Pred, Query, Schema, SchemaId, Search, TextValue, Value};
+use bitbm25::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Merge, Part, Pred, Query, Schema, SchemaId, Search, Segment, TextValue, Value};
 
 thread_local! {
     static EMPTY: Cell<u64> = const { Cell::new(0) };
@@ -87,26 +87,33 @@ fn patterns_compare_nothing_a_term() {
     assert!(bad.is_empty(), "comparisons of nothing over {TERMS} terms: {bad:#?}");
 }
 
-/// Rows of one keyword column, every fourth '' and the others of `values` kinds.
-fn keywords(from: u64, values: u64) -> Builder {
+/// The encodings of a keyword column: codes into a dictionary, or each row's bytes.
+const KINDS: [(&str, bool); 2] = [("codes", false), ("values", true)];
+
+/// Rows of one keyword column, every fourth '' and the others of 1,000 kinds, as a segment kept as
+/// its values if `plain`.
+fn keywords(from: u64, plain: bool) -> Segment {
+    bitbm25::force_plain_columns(plain);
     let mut o = BuildOptions::default();
     o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Keyword, false)]));
     let mut b = Builder::new(o).unwrap();
     for i in from..from + ROWS {
-        let k = if i % 4 == 0 { Vec::new() } else { format!("k{:06}", i.wrapping_mul(2_654_435_761) % values).into_bytes() };
+        let k = if i % 4 == 0 { Vec::new() } else { format!("k{:06}", i * 7 % 1_000).into_bytes() };
         b.add_row(i, &[Some(TextValue::One("x"))], &[Value::Keyword(Cow::Owned(k))]).unwrap();
     }
-    b
+    let s = b.finish().unwrap();
+    bitbm25::force_plain_columns(false);
+    s
 }
 
-/// A filter's constant '' over a column kept as codes (1,000 kinds) and over one kept as its
-/// values (every row another): nothing is compared once a block, nor once a row.
+/// A filter's constant '' over a column of either encoding: nothing is compared once a block, nor
+/// once a row.
 #[test]
 fn filters_compare_nothing_a_block() {
     let nothing = || Value::Keyword(Cow::Owned(Vec::new()));
     let mut bad = Vec::new();
-    for (kind, values) in [("codes", 1_000), ("values", u64::MAX)] {
-        let part = Part::new(keywords(0, values).finish().unwrap(), None);
+    for (kind, plain) in KINDS {
+        let part = Part::new(keywords(0, plain), None);
         let cmp = |op| Filter::Cmp { col: 0, op, value: nothing() };
         for (f, rows) in [
             (cmp(CmpOp::Eq), ROWS / 4),
@@ -134,9 +141,9 @@ fn filters_compare_nothing_a_block() {
 #[test]
 fn rows_of_nothing_compare_nothing() {
     let mut bad = Vec::new();
-    for (kind, values) in [("codes", 1_000), ("values", u64::MAX)] {
-        let (n, one) = empty(|| keywords(0, values).finish().unwrap());
-        let two = keywords(ROWS, values).finish().unwrap();
+    for (kind, plain) in KINDS {
+        let (n, one) = empty(|| keywords(0, plain));
+        let two = keywords(ROWS, plain);
         let mut seen = vec![("a build", n)];
         let parts = || vec![Part::new(one.clone(), None), Part::new(two.clone(), None)];
         let (n, info) = empty(|| Merge::new(parts()).unwrap().write_to(&mut std::io::sink()).unwrap());

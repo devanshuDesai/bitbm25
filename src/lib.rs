@@ -132,7 +132,7 @@ pub use seg::take_scratch_peak;
 #[doc(hidden)]
 pub use seg::set_scratch_observer;
 pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
-pub use value::{cmp_keywords, ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
+pub use value::{keyword, ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
 pub(crate) use seg::{Index, Order};
 
 use scan::{QTerm, Seg, Sink};
@@ -702,7 +702,7 @@ impl Search {
         let (simple, filters): (Pred, Vec<Filter>) = match simple {
             Pred::And(ps) if ps.iter().filter(|p| matches!(p, Pred::Leaf { weight: Weighting::Bm25, .. })).count() == 1 && ps.iter().all(|p| matches!(p, Pred::Leaf { weight: Weighting::Bm25, .. } | Pred::Filter(_))) => {
                 let (leaf, fs): (Vec<Pred>, Vec<Pred>) = ps.into_iter().partition(|p| matches!(p, Pred::Leaf { .. }));
-                planned(&views, Pred::And(fs.clone()), fields, columns)?; // the filters' checks
+                let Pred::And(fs) = planned(&views, Pred::And(fs), fields, columns)? else { unreachable!("an AND stays one") }; // the filters' checks
                 let fs = fs.into_iter().map(|p| match p { Pred::Filter(f) => f, _ => unreachable!("partitioned") }).collect();
                 (leaf.into_iter().next().expect("one leaf"), fs)
             }
@@ -1970,7 +1970,7 @@ fn planned_at(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec], 
             if !ok {
                 return Err(refuse("filter-type-mismatch", format!("{f:?} doesn't fit column {col}, which is {:?}{}", spec.kind, if spec.multi { "[]" } else { "" })));
             }
-            Pred::Filter(f)
+            Pred::Filter(f.kept())
         }
         Pred::And(ps) => Pred::And(kids(ps, next)?),
         Pred::Or(ps) => Pred::Or(kids(ps, next)?),
@@ -2184,24 +2184,28 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
                 let mut start = from.clone();
                 from.extend_from_slice(pattern.prefix());
                 start.extend_from_slice(pattern.seek());
+                let every = from.is_empty(); // no field, no prefix: nothing to compare a term with
                 let mut terms = idx.terms_from(&start);
-                while terms.next().is_some() && query::starts_with(terms.term(), &from) {
+                while terms.next().is_some() && (every || terms.term().starts_with(&from)) {
                     let term = &terms.term()[skip..];
-                    if pattern.past(term) {
-                        break;
-                    }
-                    if pattern.matches_in_walk(term) {
+                    match pattern.reach(term) {
                         // a term is UTF-8 unless the file is corrupt; each new one is charged as found,
                         // to the budget every pattern of the query shares
-                        if std::str::from_utf8(term).is_ok_and(|t| !found.contains(t) && matches.insert(t.to_string())) {
-                            let room = if at.unscored { &mut w.unscored } else { &mut w.scored };
-                            *room = room.checked_sub(1).ok_or_else(|| {
-                                let limit = if at.unscored { MAX_UNSCORED_TERMS } else { MAX_TERMS };
-                                refused(io::ErrorKind::InvalidInput, "query-too-many-terms", format!("{q:?} takes the query's patterns past {limit} terms"), at.src.clone())
-                            })?;
+                        query::Reached::Match => {
+                            if std::str::from_utf8(term).is_ok_and(|t| !found.contains(t) && matches.insert(t.to_string())) {
+                                let room = if at.unscored { &mut w.unscored } else { &mut w.scored };
+                                *room = room.checked_sub(1).ok_or_else(|| {
+                                    let limit = if at.unscored { MAX_UNSCORED_TERMS } else { MAX_TERMS };
+                                    refused(io::ErrorKind::InvalidInput, "query-too-many-terms", format!("{q:?} takes the query's patterns past {limit} terms"), at.src.clone())
+                                })?;
+                            }
                         }
-                    } else if let Some(n) = pattern.dead() {
-                        terms.skip_groups(n + skip);
+                        query::Reached::Miss => {
+                            if let Some(n) = pattern.dead() {
+                                terms.skip_groups(n + skip);
+                            }
+                        }
+                        query::Reached::Past => break,
                     }
                 }
             }

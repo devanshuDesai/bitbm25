@@ -225,6 +225,10 @@ of it from `main` called themselves 0.1.0, and
   to their own segments, so a filter on the key can skip searching whole segments.
 - `bitbm25.prewarm(index, mode)` builds the missing cache files of the index's current segments and
   reads the files through.
+- A keyword filter looks its constants up in a segment's dictionary once a segment, not once for each
+  64 rows. Patterns that every term is tested against (such as `*foo*`), and filters, builds and facets
+  that meet the empty string, no longer compare empty strings, which glibc does slowly on processors
+  such as Zen 4.
 - x86-64 builds target x86-64-v2, which has POPCNT and SSE4.2. The ranked scan uses SSE on x86-64.
 
 ### Packaging
