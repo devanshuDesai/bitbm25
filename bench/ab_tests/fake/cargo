@@ -20,6 +20,8 @@
 # a copy of the log from the harness's own message). FAKE_CARGO_FAIL=1 makes a build fail after it;
 # FAKE_CARGO_NO_COMPILE=1 leaves out its `Compiling bitbm25` (`pg_bitbm25`) line, as a build that
 # kept an old binary does.
+# FAKE_BENCH_FAIL=1, as a bench binary runs: it prints `fake bench failure marker` to standard
+# error and exits with status 3, printing no timing.
 # FAKE_CARGO_LOCKLOG=FILE: each build, and each run of a bench binary (`cargo lockstate run`),
 # appends a line `build|run bench=held|free build=held|free|unset` to FILE: whether the directory
 # lock BENCH_LOCK is held then, and, when FAKE_CARGO_BUILDLOCK names the lockf(1) file, whether
@@ -76,6 +78,10 @@ case "$1 ${2:-}" in
 #!/bin/sh
 r=$result
 [ -z "\${FAKE_CARGO_LOCKLOG:-}" ] || cargo lockstate run
+if [ "\${FAKE_BENCH_FAIL:-}" = 1 ]; then
+	echo "fake bench failure marker" >&2
+	exit 3
+fi
 if [ -n "\${FAKE_RESULT_COUNTER:-}" ]; then
 	n=\$(cat "\$FAKE_RESULT_COUNTER" 2>/dev/null || echo 0)
 	echo \$((n + 1)) >"\$FAKE_RESULT_COUNTER"
