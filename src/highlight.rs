@@ -284,6 +284,9 @@ const BOUNDS: usize = 64;
 /// The byte lengths under which a one-element value has a remembered bound of its own length.
 const SHORT: usize = 1 << 10;
 
+/// The short values' slots' bytes, which the heap of the call that builds them counts.
+const SHORT_SLOTS: u64 = (SHORT * std::mem::size_of::<Cell<Option<Bounded>>>()) as u64;
+
 /// A value's bound (`need`) and most, and the inputs they were computed from.
 #[derive(Clone, Copy)]
 struct Bounded {
@@ -356,15 +359,14 @@ impl FieldHighlighter {
     #[cold]
     #[inline(never)]
     fn short_slots(&self, b: Bounded, room: u64) -> u64 {
-        let bytes = (SHORT * std::mem::size_of::<Cell<Option<Bounded>>>()) as u64;
         let mut own = Vec::new();
-        if bytes > room || own.try_reserve_exact(SHORT).is_err() {
+        if SHORT_SLOTS > room || own.try_reserve_exact(SHORT).is_err() {
             return 0;
         }
         own.extend((0..SHORT).map(|_| Cell::new(None)));
         own[b.key.bytes].set(Some(b));
         let _ = self.short.set(own.into_boxed_slice());
-        bytes
+        SHORT_SLOTS
     }
 }
 
@@ -1512,9 +1514,10 @@ mod tests {
     }
 
     /// A field highlighter's remembered bounds are its highlighter's, and so are its highlights
-    /// and refusals (fixes-fr2 F2): 300 values of 1-3 elements twice over (most share a slot with
-    /// others, their sizes apart by a multiple of the slots), with and without tokens, under
-    /// three budgets and three downstreams, through three analyzers.
+    /// and refusals (fixes-fr2 F2), but for the one call that builds its short values' slots,
+    /// whose heap counts them (fixes-fr7): 300 values of 1-3 elements twice over (most share a
+    /// slot with others, their sizes apart by a multiple of the slots), with and without tokens,
+    /// under three budgets and three downstreams, through three analyzers.
     #[test]
     fn field_highlighter_remembers_exact_bounds() {
         let mut r = Rng(0x9E3779B97F4A7C15);
@@ -1525,6 +1528,7 @@ mod tests {
             let hl = Highlighter::new(std::slice::from_ref(&q)).unwrap();
             let fh = FieldHighlighter::new(hl.clone(), a.clone(), PositionGaps::default());
             let values: Vec<Vec<String>> = (0..300).map(|_| random_value(&mut r)).collect();
+            let mut built = 0;
             for _ in 0..2 {
                 for (i, v) in values.iter().enumerate() {
                     let els: Vec<&str> = v.iter().map(String::as_str).collect();
@@ -1535,7 +1539,13 @@ mod tests {
                         for bytes in [u64::MAX, 1 << 16, 1 << 13] {
                             let budget = Budget { bytes, then };
                             match (fh.highlights_within(value, with_tokens, &budget), hl.highlights_within(&a, PositionGaps::default(), value, with_tokens, &budget)) {
-                                (Ok(got), Ok(want)) => assert_eq!(got, want, "{form}: {v:?}"),
+                                (Ok(mut got), Ok(want)) => {
+                                    if got.heap == want.heap + SHORT_SLOTS {
+                                        got.heap = want.heap;
+                                        built += 1;
+                                    }
+                                    assert_eq!(got, want, "{form}: {v:?}");
+                                }
                                 (Err(got), Err(want)) => {
                                     assert_eq!((got.kind(), got.to_string()), (want.kind(), want.to_string()), "{form}: {v:?}");
                                     refused += 1;
@@ -1546,6 +1556,7 @@ mod tests {
                     }
                 }
             }
+            assert_eq!(built, 1, "{form}: the short slots are built, and counted, once");
         }
         assert!(refused > 0, "no value refused: the budgets test nothing");
     }
