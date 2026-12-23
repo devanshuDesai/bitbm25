@@ -733,6 +733,35 @@ fn empty_elements_within_budget() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// fixes-fr8 item 5 (the fifth re-check's U+0130): `ngram`'s folded value and character map
+/// within their charge where folding lengthens the value: U+0130, two bytes, folds to three (`i`
+/// and U+0307) with its accents kept. Texts of it alone, their characters just past a power of two
+/// (the map's list at its largest, moving), each value within its bound and within 64 KiB, and the
+/// tokenizer's own peak within the charge it alone gets.
+#[test]
+fn folded_map_within_its_charge() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut wrong = Vec::new();
+    for form in ["ngram ngram=2,3 accents=preserve", "ngram ngram=2,3", "ngram ngram=2,3 accents=ascii"] {
+        let a: Analyzer = form.parse().unwrap();
+        a.for_each_token("warm \u{130}", |_, _, _| {});
+        for k in [1, 7, 10, 14] {
+            let text = "\u{130}".repeat((1 << k) + 1);
+            wrong.extend(value_within(form, bitbm25::TextValue::One(&text), &[64 << 10]));
+            let charge = oracle::tokenizer_heap(&a, &text);
+            let before = LIVE.get();
+            PEAK.set(before);
+            a.for_each_token(&text, |_, _, _| {});
+            let peak = (PEAK.get() - before) as u64;
+            eprintln!("{form}, {} bytes: tokenizer peak {peak}, charge {charge}", text.len());
+            if peak > charge {
+                wrong.push(format!("{form}, {} bytes: tokenizer peak {peak} past its charge {charge}", text.len()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// fixes-fr6 C2 (the re-check's Lindera example): under `nfkc=on` Lindera read the value's whole
 /// NFKC form and its source map (18 characters, 24 bytes each, for each U+FDFA), and its whole
 /// token list, while the model sized them from the tokens the budget let the value keep. 4,096
