@@ -40,27 +40,32 @@ impl<'a> Key<'a> {
 
     /// What follows the 7 bytes the code holds of a `LONG` key: a byte at least, so memcmp is never
     /// asked to compare no bytes, which can take it 52 ns (`bench/merge_walk.rs empty`).
+    #[inline]
     fn rest(self) -> &'a [u8] {
         &self.term[7 - 2 * self.pre as usize..]
     }
+}
 
-    /// Orders two `LONG` keys of one code. `tick` is told of the bytes first, a piece at a time;
-    /// None once it says stop.
-    fn cmp_long(self, o: Key, tick: &mut impl FnMut(usize) -> bool) -> Option<Ordering> {
-        let (a, b) = (self.rest(), o.rest());
-        for (x, y) in a.chunks(PIECE).zip(b.chunks(PIECE)) {
-            let n = x.len().min(y.len());
-            if tick(n) {
-                return None;
-            }
-            #[cfg(feature = "oracle")]
-            crate::oracle::key_bytes(n);
-            let o = x.cmp(y);
-            if o.is_ne() {
-                return Some(o);
-            }
+/// Orders the rests of two `LONG` keys of one code. `tick` is told of the bytes first, a piece at a
+/// time; None once it says stop.
+#[inline]
+fn cmp_rests(mut a: &[u8], mut b: &[u8], tick: &mut impl FnMut(usize) -> bool) -> Option<Ordering> {
+    loop {
+        let n = a.len().min(b.len()).min(PIECE);
+        if tick(n) {
+            return None;
         }
-        Some(a.len().cmp(&b.len()))
+        #[cfg(feature = "oracle")]
+        crate::oracle::key_bytes(n);
+        if n < PIECE {
+            return Some(a.cmp(b));
+        }
+        let (x, y);
+        ((x, a), (y, b)) = (a.split_at(n), b.split_at(n));
+        let o = x.cmp(y);
+        if o.is_ne() || a.is_empty() || b.is_empty() {
+            return Some(o.then(a.len().cmp(&b.len())));
+        }
     }
 }
 
@@ -165,8 +170,8 @@ impl Walk {
             (r ^ (l ^ r) & u32::from(a < b).wrapping_neg()) & !BOTH
         } else {
             // only a key has this code: not an input that ended, nor a leaf past the inputs
-            let long = |w: u32| key((w >> 2) as usize).expect("a LONG code is a key's");
-            match if a & 0xff == LONG { long(l).cmp_long(long(r), tick)? } else { Ordering::Equal } {
+            let rest = |w: u32| key((w >> 2) as usize).expect("a LONG code is a key's").rest();
+            match if a & 0xff == LONG { cmp_rests(rest(l), rest(r), tick)? } else { Ordering::Equal } {
                 Ordering::Less => l & !BOTH,
                 Ordering::Greater => r & !BOTH,
                 Ordering::Equal => l | BOTH | TIED,
