@@ -108,3 +108,9 @@ git reported no conflict. Read for hidden ones:
 - No name that the first landing removed (`flush_wal`, `WalFlushed`, `DirSync`, `unlisted_now`) is left.
 
 `cargo check` passes for the extension on 18 and 17, plain, with `pg_test injection_points` and with `measure`, and for the engine with its four test features. No test has run on this merge. The first landing gets a few more commits, merged after this one.
+
+## The first landing's final commit (9df016a8), merged after 3bbdc3c7
+
+No conflict. `cargo check` passes again for the extension on 18 and 17, plain, with
+`pg_test injection_points` and with `measure`, and for the engine with its four test features. No test
+has run on this merge yet.

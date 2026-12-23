@@ -64,6 +64,13 @@ impl Runs {
         after > 0 && block - self.0[after - 1].0 < self.0[after - 1].1
     }
 
+    /// The block after the run that holds `block`, if one does.
+    fn run_end(&self, block: pg_sys::BlockNumber) -> Option<pg_sys::BlockNumber> {
+        let after = self.0.partition_point(|&(start, _)| start <= block);
+        let (start, len) = *self.0.get(after.checked_sub(1)?)?;
+        (block - start < len).then(|| start + len)
+    }
+
     /// The first `n` blocks (all of them if there are fewer).
     pub(crate) fn first(&self, n: usize) -> Runs {
         // at most a run of each, and a block a run: reserved exactly (A4, A6)
@@ -623,6 +630,65 @@ pub(crate) fn free_now(rel: &PgRelation, m: &Meta, n: usize) -> Runs {
     super::manifest::read_manifest_free(rel, m).1.first(n)
 }
 
+/// The pages an index's manifest lists free, as this backend last read them for an append, and where:
+/// the index's locator, and its metapage's incarnation and generation (as `view` keeps a query's
+/// segments). The list alone says nothing: a page that an append or a claim takes stays on it for as
+/// long as the generation stands, and only the metapage's in-flight records tell that it is taken.
+/// They always do. A page is recorded in the same metapage update that hands it out, and its record
+/// leaves the metapage only in a swap (`take_done`; `hold_for_pending` and `release` move it to
+/// another owner), which raises the generation and writes the list anew. So under the metapage's
+/// exclusive lock, while its generation is the one read here, this list less the metapage's records is
+/// what reading the manifest again would give (`free_now`), whoever took pages since. No backend, and
+/// so no list, outlives a crash.
+struct FreeList {
+    at: (crate::view::Locator, u64, u64),
+    free: Runs,
+}
+
+thread_local! {
+    /// By index, one each: replaced when an append meets another manifest, dropped with the index's
+    /// segment list (`view::drop_list`).
+    static FREE_LISTS: std::cell::RefCell<std::collections::HashMap<pg_sys::Oid, FreeList>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Drops the free list this backend keeps of index `oid`.
+pub(crate) fn drop_free_list(oid: pg_sys::Oid) {
+    FREE_LISTS.with(|l| l.borrow_mut().remove(&oid));
+}
+
+/// The lowest page free right now, for an append: what `free_now(rel, m, 1)` finds, with the manifest
+/// read, and its runs checked (C11), only when it isn't the one this backend keeps the list of. The
+/// metapage's own runs, the in-flight ones, are checked every time (`check_claims`). For a caller that
+/// holds the metapage's exclusive lock, with `m` its content.
+pub(crate) fn free_page(rel: &PgRelation, m: &Meta) -> Option<pg_sys::BlockNumber> {
+    super::blocks::check_claims(m).unwrap_or_else(|e| super::chain::stamp_mismatch_error(e));
+    let at = (crate::view::locator(rel), m.incarnation, m.generation);
+    if !FREE_LISTS.with(|l| l.borrow().get(&rel.oid()).is_some_and(|f| f.at == at)) {
+        let free = super::manifest::read_manifest_free(rel, m).0.free;
+        FREE_LISTS.with(|l| l.borrow_mut().insert(rel.oid(), FreeList { at, free }));
+    }
+    let page = FREE_LISTS.with(|l| first_unclaimed(&l.borrow()[&rel.oid()].free, &m.in_flight))?;
+    // (what `check_runs` asks of the whole list, asked of the page as the metapage is now)
+    if page >= m.blocks || page == m.pending.head.block || page == m.pending.tail.block {
+        super::chain::stamp_mismatch_error(super::chain::ReadError::Shape { why: "a page in use is listed free or retired" });
+    }
+    Some(page)
+}
+
+/// The lowest page of `free` that no claim holds: a claimed run is passed in one step.
+fn first_unclaimed(free: &Runs, claims: &[Claim]) -> Option<pg_sys::BlockNumber> {
+    for &(start, len) in free.runs() {
+        let mut page = start;
+        while page < start + len {
+            match claims.iter().find_map(|c| c.pages.run_end(page)) {
+                Some(end) => page = end,
+                None => return Some(page),
+            }
+        }
+    }
+    None
+}
+
 /// Removes `done` from every in-flight record, dropping a record left with none: every record's
 /// runs gathered with their record's place and sorted once, then one sweep beside `done`'s sorted
 /// runs, at most R + D steps for R in-flight runs and D done ones (RC-I20). In-flight records hold
@@ -903,4 +969,44 @@ pub(crate) fn extend(rel: &PgRelation, m: &mut Meta, n: u32, max_new: u32) -> (V
     #[cfg(feature = "measure")]
     crate::measure::hold_extended(new);
     (pages, new)
+}
+
+#[cfg(test)]
+mod free_page_tests {
+    use super::*;
+
+    /// `first_unclaimed` is `free_now`'s first page: the list less every claim's pages, whatever runs
+    /// they make.
+    #[test]
+    fn first_unclaimed_is_the_first_free_now() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let claim = |pages: Vec<u32>| Claim { owner: pg_sys::TransactionId::from(3u32), pages: Runs::from_pages(pages), unused: Runs::default() };
+        let (mut some, mut none) = (0, 0);
+        for _ in 0..2_000 {
+            let blocks = 2 + rnd(40) as u32;
+            let mut free = Vec::new();
+            let mut held: [Vec<u32>; 3] = Default::default();
+            for p in 1..blocks {
+                let listed = rnd(3) > 0;
+                if listed {
+                    free.push(p);
+                }
+                // a claim holds pages of the list and others
+                if rnd(3) > 0 {
+                    held[rnd(3) as usize].push(p);
+                }
+            }
+            let (free, claims) = (Runs::from_pages(free), held.map(claim));
+            let want = claims.iter().fold(free.clone(), |f, c| f.minus(&c.pages)).pages().next();
+            assert_eq!(first_unclaimed(&free, &claims), want, "{free:?} {claims:?}");
+            *if want.is_some() { &mut some } else { &mut none } += 1;
+        }
+        assert!(some > 100 && none > 100, "both answers: {some}, {none}");
+    }
 }

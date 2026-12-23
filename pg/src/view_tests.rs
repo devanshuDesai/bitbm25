@@ -5,6 +5,7 @@ mod tests {
     use pgrx::prelude::*;
     use pgrx::PgRelation;
 
+    use crate::test_helpers::manifest_reads;
     use crate::testing::parts_of;
     use crate::view::open_view;
 
@@ -44,15 +45,6 @@ mod tests {
         let v = open_view(&idx());
         assert!(hits(v.all_parts(), "old").is_empty(), "no old segment is served");
         assert_eq!(hits(v.all_parts(), "new").len(), 50);
-    }
-
-    /// The manifests this backend decoded, and the pages of page chains it read, while `f` ran.
-    fn manifest_reads(f: impl FnOnce()) -> (u64, u64) {
-        use crate::mutations::{ops_done, Op};
-        crate::page::alloc::work::take();
-        let pages = ops_done(Op::Page);
-        f();
-        (crate::page::alloc::work::take().decodes, ops_done(Op::Page) - pages)
     }
 
     fn count(word: &str) -> i64 {

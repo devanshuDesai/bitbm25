@@ -23,7 +23,7 @@ use pgrx::PgRelation;
 
 use crate::descriptor::{with_row_analyzer, Descriptor};
 use crate::ids::{ctid_text, pack};
-use crate::page::alloc::{extend, free_now, hold_for_pending, Claim};
+use crate::page::alloc::{extend, free_page, hold_for_pending, Claim, Runs};
 use crate::page::blocks::{check_endpoints, check_tail, Walk};
 use crate::page::chain::{read_chain, stamp_mismatch_error, stamp_mismatch_error_in, write_exact, ChainRef};
 use crate::page::manifest::{structure_lock, structure_lock_polling, swap, Delta, Flushed, SegmentEntry, StructureGuard, Waiter};
@@ -339,18 +339,30 @@ fn checked_entry(a: &bitbm25::RowAnalyzer, scratch: &mut bitbm25::RowScratch, ro
     }
 }
 
-/// The raw record of `row` (at `tid`; `OwnedRow`'s encoding) in `buf`, from its start, written in one
-/// pass. A body past `limit` is refused as it is written, and only then measured.
+/// The raw record of `row` (at `tid`; `OwnedRow`'s encoding) in `buf`, from its start. A row's body is
+/// written in one pass, refused past `limit` as it is written, and only then measured. One whose texts
+/// and values pass what a backend's buffer keeps is measured first: refused before it is copied, and the
+/// buffer made at its size. (A smaller one can still grow the buffer, where the long lengths of its
+/// texts and its fields' numbers take more than the room left for them.)
 fn raw_entry(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &OwnedRow, limit: usize, buf: &mut Vec<u8>) {
     buf.clear();
     buf.resize(HEAD, 0);
-    // the texts, and some room for their lengths, the values and the CRC: a body of more grows it
-    buf.reserve(row.text_bytes().min(limit) + 64);
+    let refuse = || -> ! { too_large(index, tid, format!("Its record body takes {} bytes of the {limit} it may hold.", row.encoded_len())) };
+    let known = row.known_bytes();
+    if known <= ENTRY_KEPT {
+        buf.reserve(known + 64);
+    } else {
+        let len = row.encoded_len();
+        if len > limit {
+            refuse();
+        }
+        buf.reserve_exact(len + 4);
+    }
     let mut body = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + limit);
     let encoded = row.encode_texts(&mut body).and_then(|()| row.encode_values(&mut body));
     match encoded {
         Ok(()) => *buf = body.into_inner(),
-        Err(e) if refusal(&e) == Some("row-too-large") => too_large(index, tid, format!("Its record body takes {} bytes of the {limit} it may hold.", row.encoded_len())),
+        Err(e) if refusal(&e) == Some("row-too-large") => refuse(),
         Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
     }
 }
@@ -444,9 +456,9 @@ fn write_overflow(index: &PgRelation, text: &[u8]) -> (ChainRef, u32, Claim) {
 /// and the new one; an overflow chain's pages pass from their writer's claim to the list with it.
 ///
 /// The metapage's endpoints are checked first, then where the record goes is decided from the
-/// metapage alone (the manifest read, the file extended, while only the metapage is locked), and
-/// only then is the tail page locked and checked (C11: `check_tail`): nothing is written to a page
-/// that isn't the list's tail as the metapage describes it.
+/// metapage alone (a free page found, `alloc::free_page`, or the file extended, while only the
+/// metapage is locked), and only then is the tail page locked and checked (C11: `check_tail`):
+/// nothing is written to a page that isn't the list's tail as the metapage describes it.
 ///
 /// A record that fits the tail reads no file size. One that needs a new page first checks that the
 /// file reaches the metapage's `blocks` (a crash or a standby's promotion can leave it shorter:
@@ -480,10 +492,9 @@ fn link_once(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: &Optio
     // the manifest, extending the file, a full metapage, a tail that isn't one) happens before the
     // record is started.
     unsafe {
-        let read = meta::get(meta_buf.page());
-        check_endpoints(&read).unwrap_or_else(|e| stamp_mismatch_error(e));
-        let mut m = read.clone();
-        let tail = m.pending.tail;
+        let mut m = meta::get(meta_buf.page());
+        check_endpoints(&m.pending, m.blocks).unwrap_or_else(|e| stamp_mismatch_error(e));
+        let (tail, blocks) = (m.pending.tail, m.blocks);
         let fits = tail.block != 0 && tail.offset as usize + entry.len() <= CAPACITY;
         if !fits {
             #[cfg(feature = "measure")]
@@ -500,10 +511,9 @@ fn link_once(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: &Optio
             }
             // a free page, unless noting it would crowd the metapage: then a new block, which
             // needs no note (the manifest doesn't list it free)
-            let free = free_now(index, &m, 1);
-            if let Some(block) = free.pages().next() {
+            if let Some(block) = free_page(index, &m) {
                 let mut held = m.clone();
-                hold_for_pending(&mut held, &free, None);
+                hold_for_pending(&mut held, &Runs::from_pages([block]), None);
                 if meta::has_room(&held) {
                     m = held;
                     return block;
@@ -518,7 +528,7 @@ fn link_once(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: &Optio
         });
         let old = (tail.block != 0).then(|| Buf::read(rel, tail.block, Lock::Exclusive));
         if let Some(b) = &old {
-            check_tail(&*b.page().cast::<[u8; BLCKSZ]>(), &read).unwrap_or_else(|e| stamp_mismatch_error(e));
+            check_tail(&*b.page().cast::<[u8; BLCKSZ]>(), tail, blocks).unwrap_or_else(|e| stamp_mismatch_error(e));
         }
         if let Some(c) = overflow {
             hold_for_pending(&mut m, &c.pages, Some(c.owner));
@@ -587,7 +597,7 @@ fn test_alloc_block(index: &PgRelation, m: &Meta) -> Option<pg_sys::BlockNumber>
         t.1 - 1
     });
     let block = *blocks.get(i)?;
-    if !free_now(index, m, usize::MAX).pages().any(|b| b == block) {
+    if !crate::page::alloc::free_now(index, m, usize::MAX).pages().any(|b| b == block) {
         crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.test_pending_alloc_blocks names block {block}, which isn't free")).raise();
     }
     Some(block)

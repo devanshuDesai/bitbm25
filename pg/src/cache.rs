@@ -1341,7 +1341,7 @@ fn sweep_now(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry]) {
     let Some(db_dir) = mine.parent() else { return };
     // SAFETY: an open relation's locator, the database's default tablespace, the server's start.
     let (l, default_spc, server_start) = unsafe { ((*rel.as_ptr()).rd_locator, pg_sys::MyDatabaseTableSpace, pg_sys::PgStartTime) };
-    let mut gone = false;
+    let mut doomed = Vec::new();
     for entry in fs::read_dir(db_dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some((relnum, _inc)) = name.split_once('-') else { continue };
@@ -1366,12 +1366,17 @@ fn sweep_now(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry]) {
         }
         let spc = if l.spcOid == default_spc { pg_sys::InvalidOid } else { l.spcOid };
         if relnum == l.relNumber.to_u32() || !relfilenumber_in_use(spc, relnum) {
-            let _ = fs::remove_dir_all(&dir); // another incarnation of this index, or a dropped one
-            gone = true;
+            doomed.push(dir); // another incarnation of this index, or a dropped one
         }
     }
-    if gone {
-        sync_removal(db_dir); // (a relfilenumber can come back to a tablespace with its index's incarnation)
+    // The loop above reads the catalogue, which can raise or be cancelled; nothing from here on can. So
+    // what is removed is synced away too (a relfilenumber can come back to a tablespace with its index's
+    // incarnation), by one sync, however many partitions a dropped table had.
+    for dir in &doomed {
+        let _ = fs::remove_dir_all(dir);
+    }
+    if !doomed.is_empty() {
+        sync_removal(db_dir);
     }
 }
 
@@ -1398,11 +1403,14 @@ fn stale_temp(rest: &str, server_start: pg_sys::TimestampTz) -> bool {
 /// this read, so a file built for a segment published since the view's read is listed by it. With the
 /// lock busy (a publication under way) none goes: they wait for the next sweep.
 ///
-/// A removal is synced before the lock is released. A merge takes its chain id before the lock, so a
-/// stray of that very id can be here: its publisher will find nothing at its path and sync nothing
+/// A stray's removal is synced before the lock is released. A merge takes its chain id before the lock,
+/// so a stray of that very id can be here: its publisher will find nothing at its path and sync nothing
 /// (`clear`), and an unsynced removal could be undone by a crash of the operating system, under a
 /// listed name. A stray whose id is still to be handed out is left to the publisher that takes the id,
-/// so that a sync that fails here matters only to a merge under way.
+/// so that a sync that fails here matters only to a merge under way. A file the manifest names as a
+/// retired segment's is no stray and needs no sync: its id is spent on that very segment (`remove`).
+/// Those are what a VACUUM leaves behind, listed from the swap that retires them to the later
+/// VACUUM's that recycles their pages and removes the files itself.
 fn remove_unlisted(rel: &PgRelation, dir: &Path, files: &[PathBuf]) {
     if files.is_empty() {
         return;
@@ -1410,13 +1418,15 @@ fn remove_unlisted(rel: &PgRelation, dir: &Path, files: &[PathBuf]) {
     let Some(_guard) = structure_lock(rel, false) else { return };
     crate::inject::injection_point(c"bitbm25-sweep-reread");
     let meta = read_meta(rel);
-    let listed: Vec<PathBuf> = read_manifest(rel, &meta).segments.iter().map(|e| segment_path(rel, meta.incarnation, e)).collect();
+    let m = read_manifest(rel, &meta);
+    let listed: Vec<PathBuf> = m.segments.iter().map(|e| segment_path(rel, meta.incarnation, e)).collect();
+    let retired: Vec<PathBuf> = m.retired.iter().filter_map(|r| r.cache).map(|(id, crc)| file_path(rel, meta.incarnation, id, crc)).collect();
     let chain = |p: &Path| p.file_name()?.to_str()?.split_once('-')?.0.parse::<u64>().ok();
-    let mut removed = false;
+    let mut stray = false;
     for p in files.iter().filter(|p| !listed.contains(p) && chain(p).is_none_or(|id| id < meta.next_chain_id)) {
-        removed |= fs::remove_file(p).is_ok();
+        stray |= fs::remove_file(p).is_ok() && !retired.contains(p);
     }
-    if removed && permanent(rel) {
+    if stray && permanent(rel) {
         sync_removal(dir);
     }
 }

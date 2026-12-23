@@ -276,7 +276,10 @@ An index-level change that every field overrides with its own option changes not
 recorded and needs no rebuild.
 
 `merge_on_insert` stores nothing in the index: each statement reads it when it ends, so `ALTER INDEX
-... SET` takes effect at the next statement. With it on, the statement that flushed pays for the
+... SET` takes effect at the next statement. The merge takes only segments whose cache files are
+there. Turned on after a bulk load in one transaction, it passes over the segments whose files that
+load didn't write (`left_not_cached` in `bitbm25.backend_merges()`) until a search,
+`bitbm25.prewarm(index)`, or a VACUUM that finds dead rows or merges them builds them. With it on, the statement that flushed pays for the
 merge, once, so its latency includes it; `bitbm25.backend_merges()` counts how often that happened
 and how else each attempt ended. It does not bound the number of segments between VACUUMs (at most
 one merge a statement, none while another backend merges the index, none over a segment with

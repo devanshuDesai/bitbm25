@@ -70,5 +70,67 @@ $q->('VACUUM r');
 my $word = $q->(q{SELECT split_part(bitbm25.test_entropy_text(5, 100), ' ', 1)});
 is($q->("SELECT count(*) FROM r WHERE body ==> '$word'"), '1', 'and VACUUM then flushes it');
 
+# Appends over a free list that each backend keeps (F6): two sessions append in turn, each row taking a
+# page of its own, and each passes over the pages that the other took and that a third's open
+# transaction holds. A swap by another backend between two appends gives them a new list. After a
+# crash that loses appends whose commits were asynchronous, new sessions go on. No page ever has two
+# owners (`test_page_accounting` raises for one), and every committed row is found.
+$q->(q{
+	CREATE TABLE f (id serial, who text, body text);
+	CREATE INDEX f_idx ON f USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864, pending_analyzed = false);
+	INSERT INTO f (who, body) SELECT 'z', 'first' FROM generate_series(1, 10);
+	VACUUM f;
+});
+my $owners = q{SELECT in_flight, unaccounted FROM bitbm25.test_page_accounting('f_idx'::regclass)};
+my $list = sub { my @p = split /\n/, $q->(q{SELECT block FROM bitbm25.test_pending_pages('f_idx'::regclass) ORDER BY ordinal}); return @p };
+my %rows = (a => 0, b => 0);
+my $append = sub {
+	my ($s, $who) = @_;
+	$s->query_safe("INSERT INTO f (who, body) VALUES ('$who', 'big$who ' || repeat('y', 7800))");
+	$rows{$who}++;
+};
+my $found = sub {
+	my ($when) = @_;
+	is($q->("SELECT count(*) FROM f WHERE body ==> 'big$_'"), $rows{$_}, "$when: every row session $_ committed is found") for sort keys %rows;
+	unlike($q->($owners), qr/^$/, "$when: no page has two owners");
+	$q->(q{SELECT bitbm25.verify('f_idx'::regclass)});
+};
+my ($fa, $fb) = map { $node->background_psql('postgres') } 1 .. 2;
+for my $round (1, 2)
+{
+	# (a swap by this session, which is neither of theirs)
+	my %free = map { $_ => 1 } split /,/, $q->(q{SELECT bitbm25.test_fragment_free('f_idx'::regclass, 30)});
+	my $had = () = $list->();
+	my $open = $node->background_psql('postgres');
+	$append->($fa, 'a');
+	$append->($fb, 'b');
+	$open->query_safe(q{BEGIN; INSERT INTO f (who, body) VALUES ('c', 'bigc ' || repeat('y', 7800))});
+	for (1 .. 6) { $append->($fa, 'a'); $append->($fb, 'b') }
+	my @new = $list->();
+	@new = @new[$had .. $#new];
+	is(scalar(@new), 15, "round $round: each row took a page");
+	is(scalar(grep { $free{$_} } @new), 15, "round $round: of the free list");
+	my %once = map { $_ => 1 } @new;
+	is(scalar(keys %once), 15, "round $round: each page once");
+	$open->query_safe('ROLLBACK');
+	$open->quit;
+	$found->("round $round");
+	$q->('VACUUM f') if $round == 1;
+}
+$q->('CHECKPOINT');
+# commits that no one waited for, then a crash
+$fa->query_safe('SET synchronous_commit = off');
+$fa->query_safe("INSERT INTO f (who, body) VALUES ('d', 'bigd ' || repeat('y', 7800))") for 1 .. 5;
+$node->stop('immediate');
+for ($fa, $fb) { eval { $_->quit } }
+$node->start;
+($fa, $fb) = map { $node->background_psql('postgres') } 1 .. 2;
+$found->('after a crash');
+for (1 .. 8) { $append->($fa, 'a'); $append->($fb, 'b') }
+$found->('after more appends');
+$q->('VACUUM f');
+$found->('after a VACUUM');
+$_->quit for $fa, $fb;
+
 $node->stop;
 done_testing();

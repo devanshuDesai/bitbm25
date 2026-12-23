@@ -24,6 +24,10 @@ setup
 		PERFORM unit(t::regclass, 1);
 		PERFORM unit(t::regclass, 34);
 		PERFORM unit(t::regclass, 67);
+		-- the three units are one transaction, whose first flush alone writes its segment's cache file
+		-- while the option is off, and an inserter's merge takes only segments whose files are there:
+		-- the other files are built here
+		PERFORM bitbm25.prewarm((t || '_idx')::regclass);
 		EXECUTE format('ALTER INDEX %I SET (merge_on_insert = true)', t || '_idx');
 	END $$;
 	SELECT fixture('m1'), fixture('m2'), fixture('m3'), fixture('m4'), fixture('m5');

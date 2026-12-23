@@ -460,6 +460,44 @@ mod tests {
         std::fs::remove_file(at(next + 7)).unwrap();
     }
 
+    /// The files of the segments a VACUUM retired, which the first search after it sweeps away, need no
+    /// sync: their chain ids are spent. With a stray among them the directory is synced, once (F6).
+    #[pg_test]
+    fn a_sweep_after_a_vacuum_syncs_nothing() {
+        t_table();
+        analyze(TOP);
+        let (dir, _) = dir_and(0);
+        let retired_files = || {
+            let m = manifest_of("t_idx");
+            let named: Vec<_> = m.retired.iter().filter_map(|r| r.cache).map(|(id, crc)| dir.join(format!("{id}-{crc:08x}.seg"))).collect();
+            named.into_iter().filter(|p| p.exists()).collect::<Vec<_>>()
+        };
+        let mut rounds = 0;
+        for k in 0..16 {
+            Spi::run(&format!("INSERT INTO t SELECT g, 'w1 small{k} ' || g FROM generate_series({}, {}) g", 10_000 + k * 100, 10_000 + k * 100 + 49)).unwrap();
+            flush("t_idx");
+            let inputs: Vec<_> = (0..manifest_of("t_idx").segments.len()).map(file_of).collect();
+            if !cleanup_merged("t_idx") {
+                continue;
+            }
+            let left = retired_files();
+            assert!(!left.is_empty() && left.iter().all(|p| inputs.contains(p)), "the merge's inputs' files, retired: {left:?}");
+            // the second time with a stray, whose id was handed out and is no segment's
+            let stray = dir_and(0).1;
+            if rounds == 1 {
+                std::fs::write(&stray, b"x").unwrap();
+            }
+            let s = synced(sweep);
+            assert!(retired_files().is_empty() && !stray.exists(), "swept");
+            assert_eq!(s.iter().filter(|(d, _)| *d == dir).count(), rounds, "syncs of the directory");
+            rounds += 1;
+            if rounds == 2 {
+                return;
+            }
+        }
+        panic!("{rounds} cleanups merged");
+    }
+
     /// A merge takes its chain id long before it publishes, so the id is past while its segment is
     /// unlisted. A stray of that id that a sweep removes meanwhile is gone from the disk before the
     /// merge can take the structure lock: the merge, which finds nothing at its path, syncs nothing
@@ -495,20 +533,23 @@ mod tests {
         panic!("no cleanup merged");
     }
 
-    /// A sweep that removes a whole directory (another incarnation of the index's, here) syncs the one
-    /// that held it.
+    /// A sweep that removes whole directories (other incarnations of the index's, here) syncs the one
+    /// that held them, once for them all.
     #[pg_test]
     fn a_swept_directory_is_gone_for_good() {
         t_table();
         analyze(TOP);
         let (dir, _) = dir_and(0);
         let name = dir.file_name().unwrap().to_str().unwrap();
-        let old = dir.with_file_name(format!("{}-{:016x}", name.split_once('-').unwrap().0, 7));
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("3-00000000.seg"), b"x").unwrap();
+        swept("t_idx"); // (what other tests left)
+        let old = [7, 8, 9].map(|k| dir.with_file_name(format!("{}-{k:016x}", name.split_once('-').unwrap().0)));
+        for d in &old {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("3-00000000.seg"), b"x").unwrap();
+        }
         let s = synced(sweep);
-        assert!(!old.exists() && dir.exists());
-        assert!(s.contains(&(dir.parent().unwrap().to_path_buf(), false)), "{s:?}");
+        assert!(old.iter().all(|d| !d.exists()) && dir.exists());
+        assert_eq!(s.iter().filter(|(d, _)| d == dir.parent().unwrap()).count(), 1, "{s:?}");
     }
 
     /// A file damaged past its header, which queries can't see and a VACUUM finds, is removed for good

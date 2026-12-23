@@ -150,6 +150,93 @@ mod tests {
             m.manifest = chain;
             m.in_flight.retain(|c| c.owner != me && c.owner != crate::page::alloc::PENDING_OWNER);
         });
+        // (no swap points the metapage at another manifest under the same generation, as this does)
+        crate::view::forget(&rel);
+    }
+
+    /// The blocks of `c`'s pending list, in order.
+    fn pending_blocks() -> Vec<u32> {
+        Spi::connect(|c| c.select("SELECT block FROM bitbm25.test_pending_pages('c_idx'::regclass) ORDER BY ordinal", None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap() as u32).collect())
+    }
+
+    /// An append that needs a page finds a free one without reading the manifest, while its
+    /// generation is the one whose free list this backend read last (F6): none listed free, then a
+    /// list of single pages, which the appends take in order, each once. A swap between two appends
+    /// is seen by the next.
+    #[pg_test]
+    fn appends_read_the_free_list_once_a_generation() {
+        use crate::test_helpers::manifest_reads;
+        chained();
+        let rel = open_named("c_idx");
+        let page = |k: i32| move || Spi::run(&format!("INSERT INTO c VALUES ({k}, 'big {}')", "y".repeat(7800))).unwrap();
+        let accounted = || Spi::run("SELECT bitbm25.test_page_accounting('c_idx'::regclass)").unwrap(); // (raises for a page of two owners)
+        crate::view::forget(&rel);
+        fill_tail();
+        assert!(manifest_reads(page(-99)).0 >= 1, "the first page needed: the manifest is read");
+        let before = pending_blocks().len();
+        assert_eq!(manifest_reads(|| (0..5).for_each(|k| page(-100 - k)())), (0, 0), "five new pages, none listed free");
+        assert_eq!(pending_blocks().len(), before + 5);
+        accounted();
+        for round in 0..2 {
+            let freed: Vec<u32> = Spi::get_one::<String>("SELECT bitbm25.test_fragment_free('c_idx'::regclass, 12)").unwrap().unwrap().split(',').map(|b| b.parse().unwrap()).collect();
+            let had = pending_blocks().len();
+            assert!(manifest_reads(page(-200 - round)).0 >= 1, "round {round}: a swap came between, so the new manifest is read");
+            assert_eq!(manifest_reads(|| (1..8).for_each(|k| page(-200 - 10 * k - round)())), (0, 0), "round {round}: and then known");
+            assert_eq!(pending_blocks()[had..], freed[..8], "round {round}: the listed pages, lowest first, each once");
+            accounted();
+        }
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM c WHERE body ==> 'big'").unwrap(), Some(6 + 2 * 8));
+        flush_all("c_idx");
+        accounted();
+        Spi::run(&verify("c_idx")).unwrap();
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM c WHERE body ==> 'big'").unwrap(), Some(6 + 2 * 8), "flushed");
+    }
+
+    /// A metapage with a damaged in-flight run is refused by an append that needs a page, though it
+    /// knows the free list and reads no manifest: a run that wraps past the last block number would
+    /// send the search back, for ever, under the metapage's lock (F6).
+    #[pg_test]
+    fn appends_refuse_damaged_claims() {
+        use crate::page::alloc::{Claim, Runs};
+        use crate::page::meta::update_meta;
+        chained();
+        let rel = open_named("c_idx");
+        let page = |k: i32| format!("INSERT INTO c VALUES ({k}, 'big {}')", "y".repeat(7800));
+        fill_tail();
+        let freed: Vec<u32> = Spi::get_one::<String>("SELECT bitbm25.test_fragment_free('c_idx'::regclass, 12)").unwrap().unwrap().split(',').map(|b| b.parse().unwrap()).collect();
+        Spi::run(&page(-400)).unwrap();
+        let (next, blocks) = (freed[1], meta_of("c_idx").blocks);
+        for run in [(next, u32::MAX - next + 10), (next, 0), (0, 1), (blocks - 1, 2), (blocks, 1)] {
+            let damaged = Claim { owner: pg_sys::TransactionId::from(3u32), pages: Runs::from_runs(vec![run]), unused: Runs::default() };
+            update_meta(&rel, |m| m.in_flight.push(damaged));
+            let read = crate::test_helpers::manifest_reads(|| {
+                let f = corrupted(&page(-401));
+                assert!(f.iter().any(|f| f.contains("an allocation run is outside the index")), "{run:?}: {f:?}");
+            });
+            assert_eq!(read, (0, 0), "{run:?}: no manifest page read");
+            update_meta(&rel, |m| drop(m.in_flight.pop()));
+        }
+        Spi::run(&page(-402)).unwrap();
+        assert_eq!(pending_blocks().last(), Some(&next), "and goes on once it is whole");
+    }
+
+    /// Pages that claims hold are passed over by an append's kept free list, whoever claimed them
+    /// since it was read, and one given back stays taken until a swap (F6).
+    #[pg_test]
+    fn appends_pass_over_pages_claimed_since() {
+        chained();
+        let rel = open_named("c_idx");
+        let page = |k: i32| Spi::run(&format!("INSERT INTO c VALUES ({k}, 'big {}')", "y".repeat(7800))).unwrap();
+        fill_tail();
+        let freed: Vec<u32> = Spi::get_one::<String>("SELECT bitbm25.test_fragment_free('c_idx'::regclass, 12)").unwrap().unwrap().split(',').map(|b| b.parse().unwrap()).collect();
+        page(-300);
+        let claimed = crate::page::alloc::claim(&rel, 3);
+        assert_eq!(claimed.pages.pages().collect::<Vec<_>>(), freed[1..4], "a writer took the next three");
+        page(-301);
+        assert_eq!(crate::page::alloc::release(&rel, std::slice::from_ref(&claimed)), crate::page::alloc::Released::Released);
+        page(-302);
+        assert_eq!(pending_blocks().iter().rev().take(3).rev().copied().collect::<Vec<_>>(), [freed[0], freed[4], freed[5]]);
+        Spi::run("SELECT bitbm25.test_page_accounting('c_idx'::regclass)").unwrap();
     }
 
     #[pg_test]
