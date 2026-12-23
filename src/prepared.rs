@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use crate::bits::{Ticker, TICK};
 use crate::seg::{self, EncodeStop, Meta, Order, PositionsStop, SHIFT};
+use crate::walk::{Key, Least, Walk};
 use crate::{bad_input, column, interrupted, refuse, refused, Params, Part, Schema, SchemaId, SegView, Segment, SegmentInfo};
 
 /// R14 class A7's engine share: the engine's small structs and allocator overhead in a prepared
@@ -209,90 +210,18 @@ fn is_live(del: &[u64], row: usize) -> bool {
     del.get(row >> SHIFT).is_none_or(|w| w >> (row & 63) & 1 == 0)
 }
 
-const PREFIX: [u8; 2] = [0, 0];
+static PREFIX: [u8; 2] = [0, 0];
 
+/// The field number an input's keys take in the output (`Shape::pre`), or no bytes. Those are no
+/// bytes of a static, never `&[]`: that is an unmapped address, and glibc's AVX-512 memcmp of no
+/// bytes there takes 52 ns on Zen 4, not 2 (`bench/merge_walk.rs`, `heap_empty` against `heap_slice`).
 fn prefix(pre: bool) -> &'static [u8] {
-    if pre {
-        &PREFIX
-    } else {
-        &[]
-    }
+    &PREFIX[..2 * pre as usize]
 }
 
-/// Two output keys `[pre, term]` compared as the bytes they run to; with the same prefix, as
-/// their terms' slices.
-fn key_cmp(a: (&[u8], &[u8]), b: (&[u8], &[u8])) -> std::cmp::Ordering {
-    #[cfg(feature = "oracle")]
-    crate::oracle::key_compared();
-    if a.0 == b.0 {
-        return a.1.cmp(b.1);
-    }
-    a.0.iter().chain(a.1).cmp(b.0.iter().chain(b.1))
-}
-
-/// Whether input `pre`'s term `term` is the output key `name`.
-fn key_is(name: &[u8], pre: bool, term: &[u8]) -> bool {
-    let p = prefix(pre);
-    name.len() == p.len() + term.len() && name.starts_with(p) && &name[p.len()..] == term
-}
-
-/// Whether input `a`'s next output key comes before input `b`'s: the lesser key, or with equal
-/// keys the earlier input, so the inputs holding a term are walked in their order.
-fn walks_before(iters: &[seg::TermIter], pre: &[bool], a: usize, b: usize) -> bool {
-    key_cmp((prefix(pre[a]), iters[a].term()), (prefix(pre[b]), iters[b].term())).then(a.cmp(&b)).is_lt()
-}
-
-/// The inputs a term walk has yet to finish, as a binary heap on `walks_before`: the top is the
-/// input with the next output key, found in O(log n) comparisons where a scan of every input's
-/// head took n. Reserved once at the input count (E9, E13).
-struct Walk(Vec<u32>);
-
-impl Walk {
-    fn new(n: usize) -> io::Result<Walk> {
-        let mut v = Vec::new();
-        v.try_reserve_exact(n).map_err(oom("a merge's term walk"))?;
-        Ok(Walk(v))
-    }
-
-    /// Starts over with `inputs`, those whose iterators have a term.
-    fn reset(&mut self, inputs: impl Iterator<Item = usize>, before: impl Fn(usize, usize) -> bool) {
-        self.0.clear();
-        self.0.extend(inputs.map(|k| k as u32));
-        for i in (0..self.0.len() / 2).rev() {
-            self.sift(i, &before);
-        }
-    }
-
-    fn top(&self) -> Option<usize> {
-        self.0.first().map(|&k| k as usize)
-    }
-
-    /// The top input moved on: to its next term (`more`), or out of the walk.
-    fn advance(&mut self, more: bool, before: impl Fn(usize, usize) -> bool) {
-        if !more {
-            self.0.swap_remove(0);
-        }
-        self.sift(0, &before);
-    }
-
-    fn sift(&mut self, mut i: usize, before: &impl Fn(usize, usize) -> bool) {
-        let h = &mut self.0;
-        loop {
-            let (l, r) = (2 * i + 1, 2 * i + 2);
-            let mut least = i;
-            if l < h.len() && before(h[l] as usize, h[least] as usize) {
-                least = l;
-            }
-            if r < h.len() && before(h[r] as usize, h[least] as usize) {
-                least = r;
-            }
-            if least == i {
-                return;
-            }
-            h.swap(i, least);
-            i = least;
-        }
-    }
+/// Input `k`'s next output key, None if it has ended.
+fn next_key<'a>(heads: &[Option<Meta>], iters: &'a [seg::TermIter], pre: &[bool], k: usize) -> Option<Key<'a>> {
+    heads[k].map(|_| Key::new(pre[k], iters[k].term()))
 }
 
 /// The sizing pass's result: what the estimate and the assembly's reservations come from.
@@ -438,7 +367,7 @@ pub(crate) fn sizing_bound(segs: &[SegView], schema: Option<&Schema>, threads: u
     let batches = batch_count(segs, threads)? as u64;
     let npf = position_fields(segs, schema) as u64;
     let iters = keys.iter().try_fold(0u64, |a, &k| a.checked_add(seg::TERM_ITER_BYTES as u64 + k))?;
-    let heads = n * (std::mem::size_of::<Option<Meta>>() as u64 + 4);
+    let heads = n * std::mem::size_of::<Option<Meta>>() as u64 + Walk::bytes(segs.len());
     let cuts = batches.checked_mul(std::mem::size_of::<Vec<u8>>() as u64 + longest)?;
     let records = batches.checked_mul(std::mem::size_of::<BatchSize>() as u64 + 8 + npf * std::mem::size_of::<(u16, u64)>() as u64)?;
     let fields = nf * (std::mem::size_of::<seg::FieldShape>() as u64 + 3 * 8 + 4);
@@ -558,8 +487,8 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
         iters.push(idx.terms_in(buf));
     }
     let mut heads: Vec<Option<Meta>> = iters.iter_mut().map(|it| it.next()).collect();
-    let mut walk = Walk::new(n)?;
-    walk.reset((0..n).filter(|&s| heads[s].is_some()), |a, b| walks_before(&iters, &shape.pre, a, b));
+    let mut walk = Walk::new(n).map_err(oom("a merge's term walk"))?;
+    walk.reset(n, |s| next_key(&heads, &iters, &shape.pre, s));
     let mut name: Vec<u8> = Vec::with_capacity(longest);
     let (mut batch, mut n_max, mut p_max, mut terms, mut lex_bytes) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut read, all_terms) = (0u64, segs.iter().map(|s| s.0.terms_count() as u64).sum::<u64>());
@@ -573,8 +502,8 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
         }
         b.pos = (start, pos_records.len());
     };
-    loop {
-        let Some(first) = walk.top() else { break };
+    while let Some(&first) = walk.holders().first() {
+        let first = first as usize;
         name.clear();
         name.extend_from_slice(prefix(shape.pre[first]));
         name.extend_from_slice(iters[first].term());
@@ -585,8 +514,9 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
         let field = seg::key_field(&name, shape.nf > 1) as usize;
         let positions = shape.out_pos[field];
         let (mut post, mut pos, mut ones, mut big, mut max_tf) = (0usize, 0usize, true, 0usize, 0u32);
-        while let Some(s) = walk.top().filter(|&s| key_is(&name, shape.pre[s], iters[s].term())) {
-            let meta = heads[s].expect("an input in the walk has a term");
+        for &s in walk.holders() {
+            let s = s as usize;
+            let meta = heads[s].expect("a holder has a term");
             let (idx, del) = segs[s];
             let (o, b) = meta.tf_shape();
             if del.is_empty() && (!positions || o) {
@@ -625,11 +555,11 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
                 }
             }
             heads[s] = iters[s].next();
-            walk.advance(heads[s].is_some(), |a, b| walks_before(&iters, &shape.pre, a, b));
             read += 1;
             #[cfg(feature = "oracle")]
             crate::oracle::term_walked();
         }
+        walk.advance(|s| next_key(&heads, &iters, &shape.pre, s));
         if t.term() {
             return Err(interrupted());
         }
@@ -829,7 +759,7 @@ impl crate::Merge {
             + nf as u64 * (std::mem::size_of::<seg::FieldShape>() as u64 + 8)
             + 8 * n
             + shape_bytes(fields.iter().map(|f| f.texts), nc, segs.len());
-        let e9 = threads.checked_mul(keys.iter().map(|&k| seg::TERM_ITER_BYTES as u64 + k + std::mem::size_of::<Option<Meta>>() as u64 + 4).sum::<u64>() + 16)?;
+        let e9 = threads.checked_mul(keys.iter().map(|&k| seg::TERM_ITER_BYTES as u64 + k + std::mem::size_of::<Option<Meta>>() as u64).sum::<u64>() + Walk::bytes(segs.len()) + 16)?;
         let e10 = threads.checked_mul(longest + 32 * (n + 1) + 8 * n)?;
         let e11 = if self.threads == 1 { 0 } else { nb * std::mem::size_of::<Option<(Reserved<'static>, seg::Encoded)>>() as u64 };
         let e12 = longest + seg::header_bytes(nf, nc, seg::sections_of(&fields, nc)) as u64 + 2 * seg::SECTION_WRITER_BYTES as u64;
@@ -883,11 +813,12 @@ impl PreparedMerge {
             + nf * (std::mem::size_of::<seg::FieldShape>() as u64 + 8)
             + 8 * n
             + shape_bytes(s.fields.iter().map(|f| f.texts), s.shape.nc, s.shape.pre.len());
-        // an input's iterator, its key buffer, its head, and its place in the walk
-        let iter = |k: usize| seg::TERM_ITER_BYTES as u64 + k as u64 + std::mem::size_of::<Option<Meta>>() as u64 + 4;
-        let e9 = threads.checked_mul(s.keys.iter().map(|&k| iter(k)).sum::<u64>() + 16)?;
-        let runs = (s.n_max.div_ceil(TICK) + s.keys.len() + 1) as u64;
-        let share = s.longest as u64 + 24 * s.n_max as u64 + 8 * s.p_max as u64 + 32 * runs + 8 * n;
+        // an input's iterator, its key buffer and its head, and the walk over them
+        let iter = |k: usize| seg::TERM_ITER_BYTES as u64 + k as u64 + std::mem::size_of::<Option<Meta>>() as u64;
+        let e9 = threads.checked_mul(s.keys.iter().map(|&k| iter(k)).sum::<u64>() + Walk::bytes(s.keys.len()) + 16)?;
+        // a term's sort runs, each a range of its postings and a place among the runs' heads
+        let runs = s.n_max.div_ceil(TICK) + s.keys.len() + 1;
+        let share = s.longest as u64 + 24 * s.n_max as u64 + 8 * s.p_max as u64 + 16 * runs as u64 + Least::bytes(runs) + 8 * n;
         let e10 = threads.checked_mul(share)?;
         let slots = s.batches.len() as u64 * std::mem::size_of::<Option<(Reserved<'static>, seg::Encoded)>>() as u64;
         let e11 = if self.threads == 1 { largest } else { self.queue_bytes.checked_add(largest)?.checked_add(slots)? };
@@ -1041,7 +972,8 @@ struct Worker<'s> {
     tfs: Vec<u32>,
     sorted: Vec<u32>,
     runs: Vec<(usize, usize)>,
-    heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>>,
+    /// Each run's next posting, as its new row `<< 32` and the run.
+    run_heads: Least,
     starts: Vec<usize>,
 }
 
@@ -1062,7 +994,7 @@ impl<'s> Worker<'s> {
             site!(Charge::E9Iterators);
             let mut h = Vec::new();
             h.try_reserve_exact(n).map_err(oom("a merge worker's iterators"))?;
-            (h, Walk::new(n)?)
+            (h, Walk::new(n).map_err(oom("a merge's term walk"))?)
         };
         site!(Charge::E10TermScratch);
         let runs_cap = s.n_max.div_ceil(TICK) + n + 1;
@@ -1090,7 +1022,7 @@ impl<'s> Worker<'s> {
             tfs: v(s.n_max)?,
             sorted: v(s.p_max)?,
             runs,
-            heap: std::collections::BinaryHeap::with_capacity(runs_cap),
+            run_heads: Least::new(runs_cap).map_err(oom("a merge worker's term buffers"))?,
             starts,
         })
     }
@@ -1104,7 +1036,6 @@ impl<'s> Worker<'s> {
             seg::Encoded::reserved(rec.names as usize, rec.terms as usize, rec.post_words as usize, rec.inline as usize, &s.pos_records[rec.pos.0..rec.pos.1])?
         };
         let (from, to) = (b.checked_sub(1).map(|i| &s.cuts[i][..]), s.cuts.get(b).map(|c| &c[..]));
-        let n = segs.len();
         // the iterators, moved to the batch's start, their key buffers kept
         for (k, it) in self.iters.iter_mut().enumerate() {
             let p = prefix(s.shape.pre[k]);
@@ -1119,25 +1050,24 @@ impl<'s> Worker<'s> {
         for it in &mut self.iters {
             self.heads.push(it.next());
         }
-        let heads = &self.heads;
-        let (iters, pre) = (&self.iters, &s.shape.pre);
-        self.walk.reset((0..n).filter(|&k| heads[k].is_some()), |a, b| walks_before(iters, pre, a, b));
-        let order = s.shape.order;
-        loop {
-            let iters = &self.iters;
-            let key = |k: usize| (prefix(s.shape.pre[k]), iters[k].term());
-            let Some(first) = self.walk.top().filter(|&k| to.is_none_or(|to| key_cmp(key(k), (&[], to)).is_lt())) else { break };
+        self.walk.reset(segs.len(), |k| next_key(&self.heads, &self.iters, &s.shape.pre, k));
+        while let Some(&first) = self.walk.holders().first() {
+            let (field, term) = (prefix(s.shape.pre[first as usize]), self.iters[first as usize].term());
             self.name.clear();
-            if self.name.capacity() < key(first).0.len() + key(first).1.len() {
+            if self.name.capacity() < field.len() + term.len() {
                 return Err(batch_bound("a merged term's name passed its worker's share"));
             }
-            self.name.extend_from_slice(prefix(s.shape.pre[first]));
-            self.name.extend_from_slice(self.iters[first].term());
+            self.name.extend_from_slice(field);
+            self.name.extend_from_slice(term);
+            if to.is_some_and(|to| self.name[..] >= *to) {
+                break;
+            }
             self.pairs.clear();
             self.at.clear();
             self.starts.clear();
-            while let Some(k) = self.walk.top().filter(|&k| key_is(&self.name, s.shape.pre[k], self.iters[k].term())) {
-                let meta = self.heads[k].expect("an input in the walk has a term");
+            for &k in self.walk.holders() {
+                let k = k as usize;
+                let meta = self.heads[k].expect("a holder has a term");
                 self.starts.push(self.pairs.len());
                 let (idx, _) = segs[k];
                 let p = idx.postings(&meta);
@@ -1188,11 +1118,10 @@ impl<'s> Worker<'s> {
                     return Err(e);
                 }
                 self.heads[k] = self.iters[k].next();
-                let (iters, pre) = (&self.iters, &s.shape.pre);
-                self.walk.advance(self.heads[k].is_some(), |a, b| walks_before(iters, pre, a, b));
                 #[cfg(feature = "oracle")]
                 crate::oracle::term_walked();
             }
+            self.walk.advance(|k| next_key(&self.heads, &self.iters, &s.shape.pre, k));
             if t.term() {
                 return Err(interrupted());
             }
@@ -1202,32 +1131,16 @@ impl<'s> Worker<'s> {
             self.term_rows.clear();
             self.tfs.clear();
             self.sorted.clear();
-            let positions = s.shape.out_pos[seg::key_field(&self.name, s.shape.nf > 1) as usize];
-            if order == Order::Length {
-                self.sort_runs(t)?;
-                self.merge_runs(positions, t)?;
+            if self.ascending(t)? {
+                // nothing to order: the postings' positions already stand in the term's order
+                pieces(self.pairs.len(), t, |p| {
+                    self.term_rows.extend(self.pairs[p.clone()].iter().map(|x| x.0));
+                    self.tfs.extend(self.pairs[p].iter().map(|x| x.1));
+                })?;
+                std::mem::swap(&mut self.at, &mut self.sorted);
             } else {
-                // in the order added, each input's rows follow the last's: already ascending
-                for &(row, tf, start) in &self.pairs {
-                    if t.tick(1) {
-                        return Err(interrupted());
-                    }
-                    self.term_rows.push(row);
-                    self.tfs.push(tf);
-                    #[cfg(feature = "oracle")]
-                    crate::oracle::op(1);
-                    if positions {
-                        // a row's positions copied a tick's worth at a time (F11)
-                        for chunk in self.at[start..start + tf as usize].chunks(TICK) {
-                            if t.tick(chunk.len()) {
-                                return Err(interrupted());
-                            }
-                            self.sorted.extend_from_slice(chunk);
-                            #[cfg(feature = "oracle")]
-                            crate::oracle::op(chunk.len());
-                        }
-                    }
-                }
+                self.sort_runs(t)?;
+                self.merge_runs(s.shape.out_pos[seg::key_field(&self.name, s.shape.nf > 1) as usize], t)?;
             }
             match enc.term_ticked(&mut out, &self.name, &self.term_rows, &self.tfs, &self.sorted, t) {
                 Ok(()) => {}
@@ -1239,6 +1152,14 @@ impl<'s> Worker<'s> {
             return Err(batch_bound(format!("batch {b} encoded {} bytes past its bound of {}", out.bytes(), s.bounds[b])));
         }
         Ok(out)
+    }
+
+    /// Whether the term's postings, input after input, already ascend by new row. They do in a
+    /// merge numbered as added, and in one ordered by length whose rows are all of one length.
+    fn ascending<T: TermTicker>(&self, t: &mut T) -> io::Result<bool> {
+        let (n, mut ascending) = (self.pairs.len(), true);
+        pieces(n, t, |p| ascending = ascending && self.pairs[p.start..n.min(p.end + 1)].is_sorted_by_key(|x| x.0))?;
+        Ok(ascending)
     }
 
     /// Each input's postings arrive ascending by new row (a part ordered by length keeps that
@@ -1270,19 +1191,15 @@ impl<'s> Worker<'s> {
     }
 
     /// Merges the sorted runs into the term's rows, tfs and positions, the ticker told of each row
-    /// first and of its positions a tick's worth at a time, as the insertion order copies them
-    /// (R7, G7).
+    /// first and of its positions a tick's worth at a time (R7, G7).
     fn merge_runs<T: TermTicker>(&mut self, positions: bool, t: &mut T) -> io::Result<()> {
-        self.heap.clear();
-        for (r, &(a, e)) in self.runs.iter().enumerate() {
-            if a < e {
-                self.heap.push(std::cmp::Reverse((self.pairs[a].0, r)));
-            }
-        }
-        while let Some(std::cmp::Reverse((_, r))) = self.heap.pop() {
+        let head = |pairs: &[(u32, u32, usize)], at: usize, run: usize| (pairs[at].0 as u64) << 32 | run as u64;
+        self.run_heads.reset(self.runs.iter().enumerate().map(|(r, &(a, _))| head(&self.pairs, a, r)));
+        for _ in 0..self.pairs.len() {
             if t.tick(1) {
                 return Err(interrupted());
             }
+            let r = self.run_heads.get() as u32 as usize;
             let (a, e) = self.runs[r];
             let (row, tf, start) = self.pairs[a];
             self.term_rows.push(row);
@@ -1300,9 +1217,7 @@ impl<'s> Worker<'s> {
                 }
             }
             self.runs[r].0 = a + 1;
-            if a + 1 < e {
-                self.heap.push(std::cmp::Reverse((self.pairs[a + 1].0, r)));
-            }
+            self.run_heads.set(r, if a + 1 < e { head(&self.pairs, a + 1, r) } else { u64::MAX });
         }
         Ok(())
     }

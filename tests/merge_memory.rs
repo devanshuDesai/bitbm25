@@ -1354,8 +1354,47 @@ fn prepared_walks() {
     }
 }
 
-/// Task 10 fix 6: a prepared merge's walks find each output term's inputs in O(log n) key
-/// comparisons, the sizing pass and assembly alike, not in a scan of every input's next term (2n
+/// F3: assembly's bytes are W0's and each site is within its charge however the inputs' postings
+/// fall in the output's row order: rows of one length (each input's after the last's), of many
+/// lengths (interleaved), an input numbered as added among inputs ordered by length (its own
+/// postings out of order), and a merge numbered as added.
+#[test]
+fn postings_take_the_output_order() {
+    let _g = serial();
+    let many = |id: u64| words(1 + (id * 7919 % 41) as usize, |k| format!("o{}", (id as usize * 13 + k * k) % 97));
+    let one = |id: u64| words(24, |k| format!("o{}", (id as usize * 13 + k * k) % 97));
+    let by_length = |s: u64, row: &dyn Fn(u64) -> String| input(None, s * 1_000..s * 1_000 + 700, 500 + s, |id, _| (vec![Some(row(id))], vec![])).part;
+    let as_added = |s: u64| added(s * 1_000..s * 1_000 + 700, many);
+    let cases = [
+        mcase("one_length", (0..5).map(|s| by_length(s, &one)).collect(), None),
+        mcase("many_lengths", (0..5).map(|s| by_length(s, &many)).collect(), None),
+        mcase("added_among_lengths", vec![by_length(0, &many), as_added(1), by_length(2, &many), as_added(3)], None),
+        mcase("as_added", vec![as_added(0), by_length(1, &many), as_added(2)], None),
+    ];
+    for c in &cases {
+        for threads in [1, 4] {
+            let r = run(c, threads, |l| (16u64 << 20).max(l), Some(&w0_output(c, threads)));
+            assert!(r.violations.is_empty(), "{:#?}", r.violations);
+            assert_eq!(r.grows, 0, "{} threads {threads}: a buffer grew", c.name);
+        }
+    }
+}
+
+/// The keys a prepared merge of `c` compares to find its terms' inputs, in its sizing pass and in
+/// its assembly.
+fn key_compares(c: &MCase, threads: usize) -> [u64; 2] {
+    let d = scratch("compares");
+    let k0 = oracle::KEY_COMPARES.load(Relaxed);
+    let p = merge_of(c, threads).scratch(&d).prepare().unwrap();
+    let k1 = oracle::KEY_COMPARES.load(Relaxed);
+    drop(p.assemble().unwrap());
+    let k2 = oracle::KEY_COMPARES.load(Relaxed);
+    let _ = std::fs::remove_dir_all(&d);
+    [k1 - k0, k2 - k1]
+}
+
+/// Task 10 fix 6: terms each in one of 64 inputs cost a prepared merge's walks O(log n) key
+/// comparisons each, the sizing pass and assembly alike, not a scan of every input's next term (2n
 /// a term, which made a 153-input VACUUM's sizing pass take 32 s in pg's dev build).
 #[test]
 fn prepared_walk_compares_log_inputs() {
@@ -1366,14 +1405,24 @@ fn prepared_walk_compares_log_inputs() {
     let terms = (64 * n) as u64;
     let most = terms * 4 * n.ilog2() as u64;
     for threads in [1, 4] {
-        let d = scratch("compares");
-        let k0 = oracle::KEY_COMPARES.load(Relaxed);
-        let p = merge_of(&c, threads).scratch(&d).prepare().unwrap();
-        let k1 = oracle::KEY_COMPARES.load(Relaxed);
-        drop(p.assemble().unwrap());
-        let k2 = oracle::KEY_COMPARES.load(Relaxed);
-        assert!(k1 - k0 <= most && k2 - k1 <= most, "threads {threads}: {terms} terms of {n} inputs: sizing compared {} keys, assembly {}, at most {most}", k1 - k0, k2 - k1);
-        let _ = std::fs::remove_dir_all(&d);
+        let [sizing, assembly] = key_compares(&c, threads);
+        assert!(sizing <= most && assembly <= most, "threads {threads}: {terms} terms of {n} inputs: sizing compared {sizing} keys, assembly {assembly}, at most {most}");
+    }
+}
+
+/// F3: terms every one of 64 inputs holds cost those walks at most 2 key comparisons an input, not
+/// a sift from a heap's root for each, about 2 log2 n an input: 25 million in one pass over 61
+/// segments of a VACUUM's merge.
+#[test]
+fn prepared_walk_compares_shared_terms_once() {
+    let _g = serial();
+    let n = 64usize;
+    let same = |_: u64, _: &mut Rng| (vec![Some(words(256, |k| format!("t{k}")))], vec![]);
+    let c = mcase("shared", (0..n as u64).map(|s| input(None, s..s + 1, 400 + s, same).part).collect(), None);
+    let most = 2 * (256 * n) as u64;
+    for threads in [1, 4] {
+        let [sizing, assembly] = key_compares(&c, threads);
+        assert!(sizing <= most && assembly <= most, "threads {threads}: 256 terms, each in {n} inputs: sizing compared {sizing} keys, assembly {assembly}, at most {most}");
     }
 }
 

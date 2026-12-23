@@ -93,6 +93,7 @@ mod seg;
 mod span;
 mod synonym;
 mod value;
+mod walk;
 pub use agg::{agg_fits, key_fits, set_percentile_fma, Agg, AggOutput, AggState, BigSum, Group, GroupKey, IntWidth, Sum, TruncUnit};
 #[cfg(any(test, feature = "oracle"))]
 pub use agg::agg_reference_by;
