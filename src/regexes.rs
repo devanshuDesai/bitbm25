@@ -136,6 +136,25 @@ mod tests {
         COMPILED.get() - before
     }
 
+    /// `n` words that share no first letters, as alternatives.
+    fn words(n: usize) -> String {
+        (0..n).map(|i| format!("{}{i}", ["able", "bore", "cold", "dune"][i % 4])).collect::<Vec<_>>().join("|")
+    }
+
+    /// fixes-fr10: a `regex` tokenizer keeps the backtracker, which runs where a Unicode word boundary
+    /// meets a byte past ASCII, as long as its whole search state holds to the page's figure: a list
+    /// of 200 words or 500 in any case does. What still loses it: well over a thousand alternatives,
+    /// most of a single state, as in words of up to 64 letters with `ch` and `th` as one letter.
+    #[test]
+    fn a_list_of_words_keeps_the_backtracker() {
+        let backtracks = |pattern: &str| super::tokenizer(pattern).unwrap().get_config().get_backtrack();
+        for n in [20, 200, 500] {
+            assert!(backtracks(&format!(r"(?i)\b(?:{})\b", words(n))), "{n} words");
+        }
+        let letters = ('a'..='z').map(String::from).collect::<Vec<_>>().join("|");
+        assert!(!backtracks(&format!(r"(?i)\b(?:{letters}|é|ü|ñ|ø|ch|th){{1,64}}\b")));
+    }
+
     /// fixes-fr9: a search compiles its regular expression once, whatever its segments and their
     /// terms; and once a highlighter is made, no row it highlights compiles one, in a pattern of its
     /// own or in a span's slot (each matching row did, before).

@@ -1576,6 +1576,24 @@ mod tests {
         assert!(refused > 0, "no value refused: the budgets test nothing");
     }
 
+    /// fixes-fr10: a value whose worst case passes the budget is held to it as it is read, so its
+    /// bound fills the budget; beside anything its host keeps, it was refused whatever it needed.
+    /// 40 kB of words, a third of what the budget holds: highlighted the same beside 100,000 bytes,
+    /// within what they leave, and refused only beside more than leaves it room.
+    #[test]
+    fn a_held_value_fits_beside_what_its_host_keeps() {
+        let fh = FieldHighlighter::new(Highlighter::new(&[Query::Term("wall".into())]).unwrap(), Analyzer::default(), PositionGaps::Collapse);
+        let text = "wall ".to_string() + &"lorem ipsum dolor sit amet ".repeat(1500);
+        let (value, budget) = (TextValue::One(&text), Budget { bytes: 6 << 20, ..Budget::NONE });
+        assert!(fh.bound(&value, true, &budget.then) > budget.bytes, "its worst case fits, so it isn't held");
+        let whole = fh.highlights_within(value, true, &budget).unwrap();
+        let beside = fh.highlights_beside(value, true, &budget, 100_000).unwrap();
+        assert_eq!((&beside.marks, &beside.tokens), (&whole.marks, &whole.tokens));
+        assert!(beside.marks.len() == 1 && beside.heap + 100_000 <= budget.bytes, "a heap of {} beside 100,000", beside.heap);
+        let e = fh.highlights_beside(value, true, &budget, budget.bytes - whole.heap / 2).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::QuotaExceeded);
+    }
+
     #[test]
     fn placement_equals_field_tokens() {
         let mut r = Rng(0x2545F4914F6CDD1D);

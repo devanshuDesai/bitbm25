@@ -613,6 +613,12 @@ thread_local! {
     pub(crate) static LAST_HEAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// The terms bound snippets have looked up the df of, for tests (fixes-fr10).
+    pub(crate) static DF_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn noted(_heap: u64) {
     #[cfg(any(test, feature = "pg_test"))]
     LAST_HEAP.with(|h| h.set(_heap));
@@ -1068,6 +1074,8 @@ fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::o
         missing = unseen(h, &site.df, total);
     }
     if !missing.is_empty() && b.field != u16::MAX {
+        #[cfg(any(test, feature = "pg_test"))]
+        DF_LOOKUPS.with(|n| n.set(n.get() + missing.len()));
         let rel = crate::am::open_bitbm25_index(b.index);
         // fixes-fr6 I2: the segments and the pending parts this backend holds are searched,
         // the rest of the pending list counted a record at a time: a backend holding none of it

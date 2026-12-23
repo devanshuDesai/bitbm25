@@ -1294,6 +1294,34 @@ mod tests {
         assert!(many <= few + (64 << 10), "1,500 terms' df at 64 kB: a heap peak of {many} bytes, {} past 100 terms'", many - few);
     }
 
+    /// fixes-fr10: a snippet's call site looks each term up once over large documents too. A
+    /// document whose worst case passes the limit is held to it, with a bound that fills it, so it
+    /// never fitted beside the site's df table: every such row let the table go and looked its terms
+    /// up again. Five documents of 39 kB, each with the same 30 terms the query marks, at 6 MB (their
+    /// worst case is past it, what they need well within): 30 terms looked up, and the snippets the
+    /// default limit gives.
+    #[pg_test]
+    fn snippet_df_looked_up_once_over_large_documents() {
+        Spi::run(
+            "CREATE TABLE sl (id int, body text);
+             INSERT INTO sl SELECT g, (SELECT string_agg('w' || lpad(i::text, 2, '0'), ' ' ORDER BY i) FROM generate_series(0, 29) i) || ' ' || repeat('lorem ipsum dolor sit amet consectetur ', 1000) || g FROM generate_series(1, 5) g;
+             CREATE INDEX sl_idx ON sl USING bitbm25 (body);
+             SET LOCAL max_parallel_workers_per_gather = 0",
+        )
+        .unwrap();
+        let looked_up = || {
+            let before = crate::functions::DF_LOOKUPS.with(|n| n.get());
+            let got = outcome("SELECT string_agg(s, ',' ORDER BY id) FROM (SELECT id, bitbm25.snippet(body, query => 'w*') AS s FROM sl) q");
+            (got, crate::functions::DF_LOOKUPS.with(|n| n.get()) - before)
+        };
+        let want = looked_up();
+        assert!(want.0.contains("<b>w00</b>") && want.1 == 30, "under the default limit: {want:?}");
+        Spi::run("SET bitbm25.highlight_memory_limit = '6MB'").unwrap();
+        let got = looked_up();
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        assert_eq!(got, want, "at 6 MB");
+    }
+
     /// Under row-level security a bound snippet scores as a standalone one (`df = 1` per term):
     /// the index's df counts rows the caller can't see (security review, the dispatcher's
     /// ruling).
