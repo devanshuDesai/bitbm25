@@ -399,6 +399,10 @@ fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<Seg
     let wal = crate::cache::flush_wal(index);
     injection_point(c"bitbm25-merge-before-swap");
     injection_point(c"bitbm25-vacuum-merge-before-swap");
+    #[cfg(any(test, feature = "pg_test"))]
+    if let Some(f) = BEFORE_LOCK.take() {
+        f();
+    }
     let dirs = {
         let guard = structure_lock(index, true).expect("waited for");
         injection_point(c"bitbm25-merge-locked");
@@ -522,4 +526,9 @@ fn merge(index: &PgRelation, view: &crate::view::View, members: &[usize], budget
     injection_point(c"bitbm25-merge-after-write");
     let info = assembled.info();
     Ok((SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }, claims, tee, share))
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    pub(crate) static BEFORE_LOCK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
