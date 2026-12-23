@@ -1,0 +1,15 @@
+# fixes-fr6 phase 2 step 4 (b): accented text through the filters C1 rewrote (src/analysis/nf.rs: the
+# accent fold, the stemmer's and the stopword filter's normalization), as analysis A/B case lines
+# (bench/analysis_ab/ab.sh: analyze|ANALYZER|CORPUS or highlight|ANALYZER|QUERY|CORPUS) for
+# fr6-tools/fr6-ab-ana.sh (FR6_CASES). Corpora from fr6-tools/fr6-corpora.py: fr, French words;
+# vi, generated Vietnamese syllables (NFC); vinfd, the same in NFD (runs of combining marks).
+# `standard` folds case and accents unless told otherwise.
+analyze|standard|fr
+analyze|standard accents=preserve stem=french|fr
+analyze|standard stem=french stop=english|fr
+highlight|standard stem=french stop=english|maison OR réponse|fr
+analyze|standard|vi
+analyze|standard stop=english|vinfd
+analyze|standard accents=preserve stop=english|vinfd
+highlight|standard stop=english|ba OR ca OR ma|vi
+highlight|standard stop=english|ba OR ca OR ma|vinfd

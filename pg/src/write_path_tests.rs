@@ -1817,6 +1817,32 @@ pub(crate) mod tests {
         assert!(bracket_retained - bracket_live > 64 << 10, "negative control: a scope reopened per query calls {bracket_live} live, missing the retained parts' {bracket_retained}: {seen:?}");
     }
 
+    /// W7: a tail refused (C11) after `link` extended the file leaves the new block past the
+    /// metapage's size, which the accounting counts free and the next extension hands out first
+    /// (`alloc::extend`): never a lost page, nor one with two owners.
+    #[pg_test]
+    fn tail_refused_after_extending_leaves_slack_the_next_extension_takes() {
+        Spi::run("CREATE TABLE wt (id int, body text); CREATE INDEX wt_idx ON wt USING bitbm25 (body) WITH (tokenizer = 'whitespace'); INSERT INTO wt VALUES (1, repeat('a ', 2500))").unwrap();
+        let tail: i64 = Spi::get_one("SELECT block FROM bitbm25.test_pending_pages('wt_idx'::regclass) ORDER BY ordinal DESC LIMIT 1").unwrap().unwrap();
+        let sizes = || Spi::get_two::<i64, i64>("SELECT bitbm25.test_blocks('wt_idx'::regclass), pg_relation_size('wt_idx') / 8192").unwrap();
+        let (recorded, file) = sizes();
+        assert_eq!(recorded, file);
+        let free = accounting("wt_idx").1;
+        let flip = format!("SELECT bitbm25.test_corrupt_stamp('wt_idx'::regclass, {tail})");
+        Spi::run(&flip).unwrap();
+        let f = crate::diag_tests::tests::fields("INSERT INTO wt VALUES (2, repeat('b ', 2500))");
+        assert_eq!(f[0], "XX001", "the tail is refused: {f:?}");
+        assert_eq!(sizes(), (recorded, Some(file.unwrap() + 1)), "the file was extended past the recorded size");
+        Spi::run(&flip).unwrap(); // the stamp flipped back
+        let a = accounting("wt_idx");
+        assert_eq!((a.1, a.4), (free + 1, 0), "the new block counts free, none unaccounted");
+        Spi::run("INSERT INTO wt VALUES (2, repeat('b ', 2500))").unwrap();
+        assert_eq!(sizes(), (Some(recorded.unwrap() + 1), Some(file.unwrap() + 1)), "the next extension took that block");
+        let a = accounting("wt_idx");
+        assert_eq!((a.1, a.4), (free, 0), "every block accounted for");
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM wt WHERE body ==> 'a OR b'").unwrap(), Some(2));
+    }
+
     /// The SQLSTATE `f` raised, if any.
     fn caught(f: impl FnOnce()) -> Option<PgSqlErrorCode> {
         use pgrx::pg_sys::panic::CaughtError;
@@ -1857,5 +1883,18 @@ pub(crate) mod tests {
         assert_eq!(caught(|| crate::page::chain::stamp_mismatch_error_in(e(), false)), Some(PgSqlErrorCode::ERRCODE_DATA_CORRUPTED));
         assert_eq!(caught(|| crate::page::chain::stamp_mismatch_error_in(e(), true)), Some(PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE));
         assert_eq!(caught(|| crate::view::accept_range(&rel, &at(true))), Some(PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE), "age {n} is past the window");
+    }
+
+    /// fixes-fr7 M4 (the re-check: the recovery counters make the insert path testable): a
+    /// backend writing the index is not in recovery, so `aminsert` reads the metapage without
+    /// checking the recovery state (fixes-fr6 M4: `read_meta` added a check to every inserted
+    /// row; 98eb1cb's insert made none). 100 rows inserted after a first: no check.
+    #[pg_test]
+    fn an_insert_checks_no_recovery_state() {
+        Spi::run("CREATE TABLE ri (id int, body text); CREATE INDEX ri_idx ON ri USING bitbm25 (body); INSERT INTO ri VALUES (0, 'warm')").unwrap();
+        let before = crate::testing::recovery_checks();
+        Spi::run("INSERT INTO ri SELECT g, 'apple w' || g FROM generate_series(1, 100) g").unwrap();
+        assert_eq!(crate::testing::recovery_checks() - before, 0, "100 inserted rows checked the recovery state");
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM ri WHERE body ==> 'apple'").unwrap(), Some(100));
     }
 }

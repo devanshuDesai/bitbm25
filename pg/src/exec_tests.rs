@@ -1198,4 +1198,27 @@ mod tests {
         let sizes: Vec<usize> = log.iter().map(Vec::len).collect();
         assert!(sizes.iter().any(|&n| n == cap) && sizes.iter().all(|&n| n <= cap), "batches of at most {cap}: {sizes:?}");
     }
+
+    /// B2: the Greek stemmer panicked on "ισαισα", so building an index over it, flushing a row
+    /// holding it and searching for it all failed under `stemmer = 'el'`. Each runs, and the
+    /// search finds both rows.
+    #[pg_test]
+    fn greek_stemmer_indexes_and_finds_every_word() {
+        Spi::run(
+            "CREATE TABLE gr (id int, body text); INSERT INTO gr VALUES (1, 'το ισαισα εδώ'), (2, 'άλλο κείμενο');
+             CREATE INDEX gr_idx ON gr USING bitbm25 (body) WITH (stemmer = 'el');
+             INSERT INTO gr VALUES (3, 'ένα ισαισα ακόμα')",
+        )
+        .unwrap();
+        assert_eq!(Spi::get_one::<String>("SELECT string_agg(id::text, ',' ORDER BY id) FROM gr WHERE body ==> 'ισαισα'").unwrap().as_deref(), Some("1,3"));
+    }
+
+    /// The README's phrase prefix and regex phrase: a pattern in one place of a phrase.
+    #[pg_test]
+    fn phrase_prefix_and_regex_phrase() {
+        Spi::run("CREATE TABLE pz (id int, body text); INSERT INTO pz VALUES (1, 'big bad wolf'), (2, 'big bad dog'), (3, 'bad big wolf'); CREATE INDEX pz_idx ON pz USING bitbm25 (body) WITH (positions = true)").unwrap();
+        let ids = |q: &str| Spi::get_one::<String>(&format!("SELECT string_agg(id::text, ',' ORDER BY id) FROM pz WHERE body ==> {}", pgrx::spi::quote_literal(q))).unwrap();
+        assert_eq!(ids("\"big bad [wol*]\"").as_deref(), Some("1"));
+        assert_eq!(ids("\"[MATCHES b.g] wolf\"").as_deref(), Some("3"));
+    }
 }

@@ -138,7 +138,7 @@ documentation describes update scripts.
 | `pending_analyzed` | No | Takes effect at the next insert. Rows already in the pending list stay as they were stored. |
 | `merge_on_insert` | No | Takes effect at the next statement. |
 | `score_stop_words`, `retired` | No | Takes effect without a rebuild. |
-| A `bitbm25.*` setting | No | Settable per session, role or database. |
+| A `bitbm25.*` setting | No | Settable per session, role or database. Only a superuser can set `bitbm25.highlight_memory_limit`. |
 
 The tests check that the extension refuses an index with an old metapage layout
 (`old_layout_refused` in `pg/src/descriptor_tests.rs`). Given an installation of an earlier build,

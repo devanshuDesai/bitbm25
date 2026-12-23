@@ -1,0 +1,161 @@
+# analysis A/B fr2-analysis-36812b9-1: base=36812b9 vs head=3b787d0, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fr2-bench (bench/analysis_ab/ab.sh), rustc 1.100.0 (0ef1bc386 2026-11-09)
+# base=36812b9:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-analysis/run-20261218-173916-8Oheug/base/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-analysis/run-20261218-173916-8Oheug/base); Finished `release` profile [optimized] target(s) in 46.85s; binary Dec 18 17:42:13 2026; 32 registry packages, each as its Cargo.lock pins: aho-corasick 1.1.5, cfg-if 1.0.5, crc32fast 1.5.5, itoa 1.0.19, lazy_static 1.5.1, libc 0.2.191, memchr 2.8.3, memmap2 0.9.12, precis-core 0.1.11, precis-profiles 0.1.13, precis-tools 0.1.10, proc-macro2 1.0.107, quote 1.0.47, regex 1.13.2, regex-automata 0.4.19, regex-lite 0.1.9, regex-syntax 0.8.12, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, stop-words 0.10.1, syn 3.0.10, tantivy-stemmers 0.4.0, tantivy-tokenizer-api 0.3.0, tinyvec 1.13.3, ucd-parse 0.1.14, unicode-ident 1.0.27, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, zmij 1.0.23
+# head=3b787d0:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-analysis/run-20261218-173916-8Oheug/head/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-analysis/run-20261218-173916-8Oheug/head); Finished `release` profile [optimized] target(s) in 49.99s; binary Dec 18 17:55:47 2026; 32 registry packages, each as its Cargo.lock pins: aho-corasick 1.1.5, cfg-if 1.0.5, crc32fast 1.5.5, itoa 1.0.19, lazy_static 1.5.1, libc 0.2.191, memchr 2.8.3, memmap2 0.9.12, precis-core 0.1.11, precis-profiles 0.1.13, precis-tools 0.1.10, proc-macro2 1.0.107, quote 1.0.47, regex 1.13.2, regex-automata 0.4.19, regex-lite 0.1.9, regex-syntax 0.8.12, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, stop-words 0.10.1, syn 3.0.10, tantivy-stemmers 0.4.0, tantivy-tokenizer-api 0.3.0, tinyvec 1.13.3, ucd-parse 0.1.14, unicode-ident 1.0.27, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, zmij 1.0.23
+# load at start: 17:57  up  2:28, 1 user, load averages: 8.96 8.81 7.47
+round=1 variant=base case=analyze:standard_stem=english:en seconds=0.1474 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608126663
+round=1 variant=head case=analyze:standard_stem=english:en seconds=0.1486 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2616347147
+round=1 variant=base case=analyze:standard_stem=greek:el seconds=0.3706 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8762617978
+round=1 variant=head case=analyze:standard_stem=greek:el seconds=0.3687 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8767823899
+round=1 variant=base case=analyze:standard:en seconds=0.0194 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383137852
+round=1 variant=head case=analyze:standard:en seconds=0.0195 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=390339349
+round=1 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2395 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=4147464571
+round=1 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2156 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3894489440
+round=1 variant=base case=analyze:standard:dense seconds=0.0535 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1606985691
+round=1 variant=head case=analyze:standard:dense seconds=0.0578 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1650708095
+round=1 variant=base case=highlight:standard:a_OR_q:dense seconds=0.2168 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=5268874867
+round=1 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1326 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3503281816
+round=1 variant=base case=analyze:standard_stem=english:distinct seconds=0.1242 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179332968
+round=1 variant=head case=analyze:standard_stem=english:distinct seconds=0.1219 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2186234654
+round=1 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3495 result=01183b20817f2daed71654c62071706e phase_instructions=5945223797
+round=1 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3277 result=01183b20817f2daed71654c62071706e phase_instructions=5717411945
+round=1 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0926 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2756707059
+round=1 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0922 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2787443051
+round=1 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0386 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=903614284
+round=1 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0384 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=907015927
+round=1 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.6284 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=13174453230
+round=1 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.4805 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11042064054
+round=1 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.6854 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=16759158966
+round=1 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3520 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9268419715
+round=2 variant=head case=analyze:standard_stem=english:en seconds=0.1456 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2615733371
+round=2 variant=base case=analyze:standard_stem=english:en seconds=0.1465 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608116613
+round=2 variant=head case=analyze:standard_stem=greek:el seconds=0.3756 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8775098041
+round=2 variant=base case=analyze:standard_stem=greek:el seconds=0.3840 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8766745654
+round=2 variant=head case=analyze:standard:en seconds=0.0199 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=390259814
+round=2 variant=base case=analyze:standard:en seconds=0.0197 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383345785
+round=2 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2176 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3896488533
+round=2 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2606 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=4150242152
+round=2 variant=head case=analyze:standard:dense seconds=0.0657 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1650796988
+round=2 variant=base case=analyze:standard:dense seconds=0.0591 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1607501211
+round=2 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1415 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3503096256
+round=2 variant=base case=highlight:standard:a_OR_q:dense seconds=0.2439 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=5273634417
+round=2 variant=head case=analyze:standard_stem=english:distinct seconds=0.1261 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2186676072
+round=2 variant=base case=analyze:standard_stem=english:distinct seconds=0.1275 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179387162
+round=2 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3303 result=01183b20817f2daed71654c62071706e phase_instructions=5716322853
+round=2 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3532 result=01183b20817f2daed71654c62071706e phase_instructions=5945333067
+round=2 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0936 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2787376819
+round=2 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0938 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2756269699
+round=2 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0421 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=908998842
+round=2 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0387 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=903722660
+round=2 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.4851 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11039908578
+round=2 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.6815 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=13181908873
+round=2 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3594 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9272214213
+round=2 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.6989 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=16763822121
+round=3 variant=base case=analyze:standard_stem=english:en seconds=0.1472 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608639115
+round=3 variant=head case=analyze:standard_stem=english:en seconds=0.1437 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2615348481
+round=3 variant=base case=analyze:standard_stem=greek:el seconds=0.3719 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8764416634
+round=3 variant=head case=analyze:standard_stem=greek:el seconds=0.3629 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8767233590
+round=3 variant=base case=analyze:standard:en seconds=0.0196 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383310735
+round=3 variant=head case=analyze:standard:en seconds=0.0196 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=390282635
+round=3 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2407 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=4145240313
+round=3 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2132 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3896255438
+round=3 variant=base case=analyze:standard:dense seconds=0.0531 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1606969769
+round=3 variant=head case=analyze:standard:dense seconds=0.0570 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1650168020
+round=3 variant=base case=highlight:standard:a_OR_q:dense seconds=0.2070 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=5266312732
+round=3 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1318 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3503208445
+round=3 variant=base case=analyze:standard_stem=english:distinct seconds=0.1229 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2178881634
+round=3 variant=head case=analyze:standard_stem=english:distinct seconds=0.1243 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2186404625
+round=3 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3528 result=01183b20817f2daed71654c62071706e phase_instructions=5944596955
+round=3 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3233 result=01183b20817f2daed71654c62071706e phase_instructions=5716548826
+round=3 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0915 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2756284155
+round=3 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0937 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2787356517
+round=3 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0365 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=903516508
+round=3 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0393 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=906716855
+round=3 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.6250 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=13175431485
+round=3 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.4761 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11039847343
+round=3 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.7017 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=16731915608
+round=3 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3496 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9268769036
+round=4 variant=head case=analyze:standard_stem=english:en seconds=0.1486 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2616236984
+round=4 variant=base case=analyze:standard_stem=english:en seconds=0.1462 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608488908
+round=4 variant=head case=analyze:standard_stem=greek:el seconds=0.3657 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8767922917
+round=4 variant=base case=analyze:standard_stem=greek:el seconds=0.3706 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8763843361
+round=4 variant=head case=analyze:standard:en seconds=0.0194 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=390299394
+round=4 variant=base case=analyze:standard:en seconds=0.0192 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383162257
+round=4 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2151 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3897284112
+round=4 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2371 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=4146137994
+round=4 variant=head case=analyze:standard:dense seconds=0.0567 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1650342206
+round=4 variant=base case=analyze:standard:dense seconds=0.0540 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1607231653
+round=4 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1318 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3504159881
+round=4 variant=base case=highlight:standard:a_OR_q:dense seconds=0.2176 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=5264993901
+round=4 variant=head case=analyze:standard_stem=english:distinct seconds=0.1216 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2185789228
+round=4 variant=base case=analyze:standard_stem=english:distinct seconds=0.1238 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2178979993
+round=4 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3271 result=01183b20817f2daed71654c62071706e phase_instructions=5717485360
+round=4 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3482 result=01183b20817f2daed71654c62071706e phase_instructions=5944835883
+round=4 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0928 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2787484311
+round=4 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0926 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2756750602
+round=4 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0395 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=906928907
+round=4 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0375 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=903467386
+round=4 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.4815 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11041629727
+round=4 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.6476 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=13176077568
+round=4 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3504 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9268346804
+round=4 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.6766 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=16725653499
+round=5 variant=base case=analyze:standard_stem=english:en seconds=0.1512 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608640680
+round=5 variant=head case=analyze:standard_stem=english:en seconds=0.1431 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2615142615
+round=5 variant=base case=analyze:standard_stem=greek:el seconds=0.3646 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8760467722
+round=5 variant=head case=analyze:standard_stem=greek:el seconds=0.3668 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8767747995
+round=5 variant=base case=analyze:standard:en seconds=0.0191 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383187410
+round=5 variant=head case=analyze:standard:en seconds=0.0196 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=390353310
+round=5 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2451 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=4150645356
+round=5 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2139 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3896602275
+round=5 variant=base case=analyze:standard:dense seconds=0.0541 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1607117184
+round=5 variant=head case=analyze:standard:dense seconds=0.0567 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1650208906
+round=5 variant=base case=highlight:standard:a_OR_q:dense seconds=0.2106 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=5267453675
+round=5 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1313 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3502512644
+round=5 variant=base case=analyze:standard_stem=english:distinct seconds=0.1242 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179197409
+round=5 variant=head case=analyze:standard_stem=english:distinct seconds=0.1226 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2186476725
+round=5 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3484 result=01183b20817f2daed71654c62071706e phase_instructions=5944273539
+round=5 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3281 result=01183b20817f2daed71654c62071706e phase_instructions=5718554454
+round=5 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0924 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2756657214
+round=5 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0918 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2787358859
+round=5 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0395 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=904091209
+round=5 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0408 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=906819290
+round=5 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.6462 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=13176139526
+round=5 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.5037 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11043096508
+round=5 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.7118 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=16770245351
+round=5 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3511 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9268944362
+round=6 variant=head case=analyze:standard_stem=english:en seconds=0.1465 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2615575173
+round=6 variant=base case=analyze:standard_stem=english:en seconds=0.1495 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608268136
+round=6 variant=head case=analyze:standard_stem=greek:el seconds=0.3659 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8767988929
+round=6 variant=base case=analyze:standard_stem=greek:el seconds=0.3685 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8760804457
+round=6 variant=head case=analyze:standard:en seconds=0.0197 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=390411541
+round=6 variant=base case=analyze:standard:en seconds=0.0190 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383151637
+round=6 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2206 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3899896763
+round=6 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2484 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=4149449106
+round=6 variant=head case=analyze:standard:dense seconds=0.0570 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1650175515
+round=6 variant=base case=analyze:standard:dense seconds=0.0532 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1606998701
+round=6 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1312 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3502994008
+round=6 variant=base case=highlight:standard:a_OR_q:dense seconds=0.2099 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=5267909621
+round=6 variant=head case=analyze:standard_stem=english:distinct seconds=0.1281 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2189283477
+round=6 variant=base case=analyze:standard_stem=english:distinct seconds=0.1269 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2180319386
+round=6 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3272 result=01183b20817f2daed71654c62071706e phase_instructions=5717332032
+round=6 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3526 result=01183b20817f2daed71654c62071706e phase_instructions=5945893190
+round=6 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0934 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2787327261
+round=6 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0960 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2757226691
+round=6 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0427 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=907061467
+round=6 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0387 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=903938940
+round=6 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.5026 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11046777558
+round=6 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.8056 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=13188840688
+round=6 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3968 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9274253837
+round=6 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.7763 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=16769169075
+# load at end: 17:58  up  2:29, 1 user, load averages: 6.20 8.01 7.27
+# median analyze:standard_stem=english:en head vs base: instructions 2.6084G [2.6081-2.6086] vs 2.6157G [2.6151-2.6163] (+0.279%); results equal
+# median analyze:standard_stem=greek:el head vs base: instructions 8.7632G [8.7605-8.7667] vs 8.7679G [8.7672-8.7751] (+0.053%); results equal
+# median analyze:standard:en head vs base: instructions 0.3832G [0.3831-0.3833] vs 0.3903G [0.3903-0.3904] (+1.865%); results equal
+# median highlight:standard_stem=english:tion_OR_"the_house":en head vs base: instructions 4.1485G [4.1452-4.1506] vs 3.8965G [3.8945-3.8999] (-6.072%); results equal
+# median analyze:standard:dense head vs base: instructions 1.6071G [1.6070-1.6075] vs 1.6503G [1.6502-1.6508] (+2.689%); results equal
+# median highlight:standard:a_OR_q:dense head vs base: instructions 5.2677G [5.2650-5.2736] vs 3.5032G [3.5025-3.5042] (-33.497%); results equal
+# median analyze:standard_stem=english:distinct head vs base: instructions 2.1793G [2.1789-2.1803] vs 2.1864G [2.1858-2.1893] (+0.329%); results equal
+# median highlight:standard_stem=english:@many:distinct head vs base: instructions 5.9450G [5.9443-5.9459] vs 5.7174G [5.7163-5.7186] (-3.829%); results equal
+# median analyze:ngram_ngram=2,4:en head vs base: instructions 2.7567G [2.7563-2.7572] vs 2.7874G [2.7873-2.7875] (+1.113%); results equal
+# median analyze:edge_ngram_ngram=1,5:en head vs base: instructions 0.9037G [0.9035-0.9041] vs 0.9070G [0.9067-0.9090] (+0.366%); results equal
+# median highlight:ngram_ngram=3,3:house:en head vs base: instructions 13.1761G [13.1745-13.1888] vs 11.0418G [11.0398-11.0468] (-16.198%); results equal
+# median highlight:ngram_ngram=1,2:a_b:dense head vs base: instructions 16.7615G [16.7257-16.7702] vs 9.2689G [9.2683-9.2743] (-44.701%); results equal

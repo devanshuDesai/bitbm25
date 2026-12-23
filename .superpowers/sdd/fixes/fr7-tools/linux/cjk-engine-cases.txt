@@ -1,0 +1,4 @@
+# fixes-fr7 (Linux): fr6-ab-cjk-engine-cases.txt without its Lindera cases
+analyze|chinese_compatible convert=t2s|zh
+highlight|chinese_compatible convert=t2s|公|zh
+highlight|chinese_compatible convert=s2twp|公|zh

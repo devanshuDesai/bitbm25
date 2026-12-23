@@ -1,0 +1,879 @@
+2026-12-19 22:42:13 rustc=0 cargo=1 check.sh=1 regress=1 postgres=29717,29718,default,
+2026-12-19 22:42:28 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:42:43 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:42:58 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:43:07 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:43:22 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:43:37 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:43:52 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:44:07 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:44:22 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:44:38 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:44:53 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:45:08 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:45:23 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:45:38 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:45:53 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:46:08 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:46:23 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:46:38 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:46:53 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:47:08 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:47:23 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:47:38 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:47:53 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:48:08 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:48:23 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:48:38 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:48:54 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:49:09 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:49:24 rustc=0 cargo=0 check.sh=0 regress=1 postgres=29717,29718,default,
+2026-12-19 22:49:39 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 22:49:56 rustc=5 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:50:11 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:50:26 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:50:41 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:50:56 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:51:12 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:51:27 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:51:42 rustc=0 cargo=0 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:51:57 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:52:12 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:52:27 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:52:42 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:52:57 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 22:53:12 rustc=0 cargo=0 check.sh=1 regress=2 postgres=29717,29718,default,
+2026-12-19 22:53:27 rustc=6 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 22:53:42 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 22:53:58 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 22:54:13 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 22:54:29 rustc=2 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 22:54:44 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 22:54:59 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 22:55:14 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 22:55:29 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 22:55:44 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 22:55:59 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 22:56:14 rustc=1 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 22:56:29 rustc=2 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 22:56:45 rustc=0 cargo=2 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 22:57:00 rustc=0 cargo=2 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 22:57:15 rustc=0 cargo=2 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 22:57:30 rustc=1 cargo=2 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 22:57:45 rustc=2 cargo=2 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 22:58:01 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 22:58:16 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 22:58:31 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 22:58:46 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 22:59:01 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 22:59:16 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 22:59:31 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 22:59:47 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:00:02 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:00:18 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:00:33 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:00:48 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:01:03 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:01:18 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:01:33 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:01:48 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:02:03 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:02:18 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:02:33 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:02:48 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:03:03 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:03:18 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:03:33 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:03:49 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:04:04 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:04:19 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:04:34 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:04:49 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:05:04 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:05:19 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:05:34 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:05:49 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:06:04 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:06:20 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:06:35 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,64216,default,
+2026-12-19 23:06:50 rustc=1 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:07:05 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:07:20 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:07:37 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:07:52 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:08:09 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:08:25 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:08:40 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:08:56 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:09:11 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:09:26 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:09:41 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:09:56 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:10:11 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:10:26 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:10:41 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:10:57 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:11:12 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:11:27 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:11:42 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:11:57 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:12:12 rustc=8 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 23:12:29 rustc=4 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 23:12:44 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 23:12:59 rustc=0 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 23:13:15 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 23:13:30 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 23:13:45 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 23:14:00 rustc=1 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 23:14:15 rustc=0 cargo=1 check.sh=1 regress=0 postgres=29717,29718,default,
+2026-12-19 23:14:30 rustc=0 cargo=0 check.sh=1 regress=2 postgres=29717,29718,default,
+2026-12-19 23:14:45 rustc=0 cargo=0 check.sh=1 regress=2 postgres=29717,29718,default,
+2026-12-19 23:15:00 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:15:15 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:15:31 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:15:46 rustc=1 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:16:01 rustc=1 cargo=1 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:16:16 rustc=0 cargo=2 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:16:32 rustc=0 cargo=2 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:16:47 rustc=0 cargo=2 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:17:03 rustc=2 cargo=2 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:17:18 rustc=1 cargo=2 check.sh=3 regress=0 postgres=29717,29718,default,
+2026-12-19 23:17:33 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:17:48 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:18:03 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:18:18 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:18:33 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:18:48 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:19:03 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:19:18 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:19:33 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:19:49 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:20:04 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:20:19 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:20:34 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:20:49 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:21:04 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:21:19 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:21:34 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:21:49 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:22:04 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:22:19 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:22:34 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:22:49 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:23:04 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:23:19 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:23:34 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:23:50 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:24:05 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:24:20 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:24:35 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:24:50 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:25:05 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:25:20 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:25:35 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:25:50 rustc=0 cargo=1 check.sh=3 regress=0 postgres=29717,29718,50266,default,
+2026-12-19 23:26:05 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:26:22 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:26:37 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:26:53 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:27:08 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:27:23 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:27:40 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:27:55 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:28:12 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:28:27 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:28:42 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:28:57 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:29:12 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:29:27 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:29:42 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:29:57 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:30:12 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:30:27 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:30:43 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:30:58 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:31:13 rustc=0 cargo=0 check.sh=3 regress=2 postgres=29717,29718,default,
+2026-12-19 23:31:28 rustc=7 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:31:43 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:31:58 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:32:14 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:32:29 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:32:44 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:32:59 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:33:14 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:33:29 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:33:44 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:33:59 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:34:14 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:34:29 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:34:44 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:34:59 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:35:15 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:35:30 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:35:45 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:36:00 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:36:15 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:36:30 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:36:46 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:37:02 rustc=5 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:37:17 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:37:32 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:37:47 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:38:02 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:38:17 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:38:32 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:38:47 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:39:02 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:39:17 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:39:32 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:39:47 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:40:02 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:40:19 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:40:34 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:40:49 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:41:04 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:41:21 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:41:36 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:41:52 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:42:07 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:42:23 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:42:39 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:42:54 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:43:09 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:43:24 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:43:39 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:43:55 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:44:11 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:44:28 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:44:44 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:44:59 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:45:14 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:45:29 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:45:45 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:46:00 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:46:15 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:46:30 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:46:45 rustc=9 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:47:00 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:47:16 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:47:31 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:47:46 rustc=2 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:48:01 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:48:17 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:48:32 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:48:47 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:49:02 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:49:17 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:49:32 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:49:47 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:50:02 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:50:17 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:50:32 rustc=3 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:50:47 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:51:02 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:51:17 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:51:32 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:51:47 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:52:03 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:52:18 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:52:33 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:52:48 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:53:03 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:53:18 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:53:33 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:53:49 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:54:06 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:54:21 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:54:37 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:54:52 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:55:07 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:55:23 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:55:38 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:55:53 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:56:08 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:56:24 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:56:40 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:56:55 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:57:11 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:57:27 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:57:42 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:57:57 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:58:12 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:58:29 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:58:44 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:58:59 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-19 23:59:14 rustc=3 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:59:29 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:59:44 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-19 23:59:59 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:00:15 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:00:30 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:00:45 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:01:01 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:01:16 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:01:33 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:01:48 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:02:03 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:02:19 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:02:34 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:02:49 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:03:04 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:03:19 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:03:34 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:03:49 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:04:04 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:04:20 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:04:35 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:04:50 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:05:05 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:05:21 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:05:36 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:05:51 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:06:06 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:06:21 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:06:36 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:06:51 rustc=7 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:07:06 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:07:21 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:07:37 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:07:52 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:08:07 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:08:22 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:08:37 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:08:52 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:09:07 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:09:24 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:09:39 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:09:54 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:10:11 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:10:27 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:10:42 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:10:57 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:11:12 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:11:27 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:11:42 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:11:57 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:12:13 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:12:28 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:12:44 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:12:59 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:13:14 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:13:29 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:13:44 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:13:59 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:14:15 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:14:30 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:14:45 rustc=5 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:15:00 rustc=7 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:15:15 rustc=3 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:15:30 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:15:45 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:16:00 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:16:15 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:16:30 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:16:45 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:17:01 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:17:16 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:17:31 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:17:46 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:18:01 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:18:16 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:18:31 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:18:47 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:19:03 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:19:18 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:19:33 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:19:48 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:20:03 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:20:19 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:20:34 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:20:49 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:21:04 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:21:23 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:21:38 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:21:53 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:22:08 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:22:23 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:22:38 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:22:53 rustc=0 cargo=0 check.sh=0 regress=2 postgres=29717,29718,default,
+2026-12-20 00:23:08 rustc=6 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:23:25 rustc=8 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:23:40 rustc=3 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:23:56 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:24:11 rustc=1 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:24:26 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:24:41 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:24:56 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:25:11 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:25:26 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:25:41 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:25:56 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:26:12 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:26:27 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:26:42 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+2026-12-20 00:26:57 rustc=0 cargo=1 check.sh=0 regress=0 postgres=29717,29718,default,
+# loadlog v2 from here: rustc=ours/others cargo=ours/others[others' dirs]
+2026-12-20 00:27:04 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:27:19 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:27:34 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:27:49 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:28:04 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:28:19 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:28:34 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:28:50 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:29:05 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:29:20 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:29:35 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:29:50 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:30:05 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:30:20 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:30:35 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:30:50 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:31:05 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:31:20 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:31:35 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:31:50 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:32:06 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:32:21 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:32:36 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:32:51 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:33:06 rustc=4/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:33:21 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:33:36 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:33:51 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:34:06 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:34:21 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:34:37 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:34:52 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:35:07 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:35:22 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:35:37 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:35:52 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:36:07 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:36:22 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:36:37 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:36:52 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:37:07 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:37:22 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:37:37 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:37:53 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:38:08 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:38:23 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:38:38 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:38:53 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:39:08 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:39:23 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:39:38 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:39:53 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:40:08 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:40:23 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:40:38 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:40:54 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:41:09 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:41:24 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:41:39 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:41:54 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:42:09 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:42:24 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:42:39 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:42:54 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:43:09 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:43:24 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:43:39 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:43:55 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:44:10 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:44:25 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:44:40 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:44:55 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:45:10 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:45:25 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:45:40 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:45:55 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:46:10 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:46:25 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:46:40 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:46:55 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:47:11 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:47:26 rustc=0/0 cargo=0/1[bitbm25-wp,] check.sh=0 regress=[]
+2026-12-20 00:47:41 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:47:56 rustc=8/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:48:11 rustc=3/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:48:26 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:48:41 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:48:56 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:49:11 rustc=7/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:49:27 rustc=4/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:49:42 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:49:57 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:50:12 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:50:27 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:50:42 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:50:57 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:51:12 rustc=10/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:51:27 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:51:43 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:51:58 rustc=0/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:52:13 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:52:29 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:52:44 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:52:59 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:53:14 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:53:29 rustc=6/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:53:44 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:54:00 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:54:15 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:54:30 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:54:45 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:55:01 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:55:16 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:55:31 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:55:46 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:56:01 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:56:16 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:56:31 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:56:46 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:57:01 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:57:16 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:57:31 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 00:57:46 rustc=7/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:58:02 rustc=3/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:58:17 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:58:32 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:58:47 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:59:03 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:59:18 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:59:33 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 00:59:48 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:00:03 rustc=9/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:00:18 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:00:33 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:00:48 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:01:04 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:01:19 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:01:34 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:01:49 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:02:04 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:02:19 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:02:34 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:02:50 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:03:05 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:03:20 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:03:35 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:03:50 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:04:05 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:04:22 rustc=9/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:04:37 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:04:54 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:05:09 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:05:24 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:05:39 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:05:54 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:06:09 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:06:26 rustc=9/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:06:41 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:06:57 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:07:12 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:07:27 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:07:42 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:07:57 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:08:12 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:08:27 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:08:44 rustc=8/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:08:59 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:09:15 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:09:30 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:09:45 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:10:00 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:10:15 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:10:31 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:10:46 rustc=6/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:11:01 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:11:17 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:11:32 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:11:48 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:12:03 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:12:18 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:12:33 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 01:12:48 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 01:13:03 rustc=0/0 cargo=0/1[bitbm25-wp/pg,] check.sh=0 regress=[]
+2026-12-20 02:37:39 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 02:37:54 rustc=3/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:38:09 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:38:24 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:38:39 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:38:55 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:39:10 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:39:25 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:39:40 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:39:55 rustc=6/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:40:11 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:40:26 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:40:41 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:40:56 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:41:11 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:41:26 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:41:41 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:41:56 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 02:42:12 rustc=10/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:42:27 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:42:42 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:42:57 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:43:12 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:43:28 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:43:43 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:43:58 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:44:14 rustc=7/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:44:29 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:44:46 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:45:01 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 02:45:16 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 02:45:31 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 02:45:46 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 02:46:01 rustc=4/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:46:16 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:46:31 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:46:46 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:47:01 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:47:16 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:47:32 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:47:47 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:48:02 rustc=4/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:48:17 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:48:32 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:48:47 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:49:02 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:49:17 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:49:32 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:49:47 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 02:50:03 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 02:50:18 rustc=5/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:50:33 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:50:48 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:51:04 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:51:19 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:51:34 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:51:49 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:52:04 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:52:19 rustc=9/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:52:34 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:52:50 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:53:05 rustc=0/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:53:20 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:53:36 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:53:51 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:54:06 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:54:21 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 02:54:37 rustc=9/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:54:52 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:55:08 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:55:23 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:55:38 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:55:53 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:56:08 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:56:23 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:56:40 rustc=9/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:56:55 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:57:11 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:57:26 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:57:42 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:57:57 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:58:12 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:58:27 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:58:42 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 02:58:57 rustc=10/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:59:12 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:59:28 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:59:43 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 02:59:59 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:00:14 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:00:29 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:00:44 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:00:59 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:01:14 rustc=9/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:01:29 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:01:45 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:02:00 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:02:15 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:02:30 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:02:45 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:03:00 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:03:15 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 03:03:31 rustc=9/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:03:46 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:04:01 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:04:16 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:04:31 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:04:46 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:05:01 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:05:17 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:05:32 rustc=10/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:05:47 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:06:02 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:06:17 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:06:32 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:06:47 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:07:02 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:07:17 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:07:32 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:07:47 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 03:08:03 rustc=4/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:08:18 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:08:33 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:08:49 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:09:04 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:09:19 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:09:34 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:09:49 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:10:04 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:10:19 rustc=7/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:10:35 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:10:50 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:11:05 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:11:21 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:11:36 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:11:51 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:12:06 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:12:21 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 03:12:36 rustc=7/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:12:52 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:13:08 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:13:23 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:13:39 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:13:54 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:14:09 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:14:24 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:14:40 rustc=10/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:14:55 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:15:11 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:15:26 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:15:41 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:15:56 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:16:11 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:16:26 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:16:41 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 03:16:56 rustc=0/1 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:17:11 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:17:27 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:17:42 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:17:57 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:18:12 rustc=8/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:18:27 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:18:42 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:18:57 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:19:13 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:19:28 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:19:43 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:19:58 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:20:13 rustc=8/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:20:28 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:20:44 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:20:59 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:21:14 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:21:30 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:21:45 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:22:00 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:22:15 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:22:30 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 03:22:45 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:23:00 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:23:15 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:23:30 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:23:45 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:24:00 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:24:15 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:24:30 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:24:46 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:25:01 rustc=0/0 cargo=0/0[] check.sh=0 regress=[/bin/sh -c echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalDa|/usr/bin/perl /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-inst|]
+2026-12-20 03:25:17 rustc=0/10 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:25:32 rustc=0/0 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:25:48 rustc=0/0 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:26:03 rustc=0/0 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:26:18 rustc=0/1 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:26:34 rustc=0/1 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:26:49 rustc=0/1 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:27:04 rustc=0/1 cargo=0/2[bitbm25-w0m/pg,bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:27:19 rustc=0/0 cargo=0/2[bitbm25-w0m/pg,bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:27:34 rustc=0/0 cargo=0/2[bitbm25-w0m/pg,bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:27:49 rustc=0/2 cargo=0/2[bitbm25-w0m/pg,bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:28:04 rustc=0/1 cargo=0/2[bitbm25-w0m/pg,bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:28:19 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 03:28:35 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:28:50 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:29:05 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:29:21 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:29:36 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:29:51 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:30:06 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:30:21 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:30:37 rustc=8/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:30:53 rustc=3/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:31:08 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:31:23 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:31:38 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:31:53 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:32:08 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:32:23 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:32:39 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:32:54 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 03:33:09 rustc=0/1 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:33:24 rustc=0/0 cargo=0/2[bitbm25-w0m/pg,bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:33:39 rustc=0/0 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:33:54 rustc=0/0 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:34:09 rustc=0/1 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:34:25 rustc=0/1 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:34:40 rustc=0/1 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:34:55 rustc=0/1 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:35:10 rustc=0/1 cargo=0/1[bitbm25-w0m/pg,] check.sh=0 regress=[]
+2026-12-20 03:35:25 rustc=0/10 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:35:41 rustc=0/1 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:35:56 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:36:11 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:36:27 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:36:42 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:36:57 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:37:12 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:37:27 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:37:42 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:37:57 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:38:12 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:38:27 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:38:42 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:38:57 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:39:12 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:39:28 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:39:43 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:39:58 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:40:13 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:40:28 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:40:43 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:40:58 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:41:13 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:41:28 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:41:43 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:41:58 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:42:14 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:42:29 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:42:44 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:42:59 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:43:14 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:43:29 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:43:44 rustc=0/0 cargo=0/1[bitbm25-w0m,] check.sh=0 regress=[]
+2026-12-20 03:43:59 rustc=0/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:44:15 rustc=4/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:44:31 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:44:46 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:45:01 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:45:17 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:45:32 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:45:47 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:46:02 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:46:17 rustc=9/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:46:32 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:46:48 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:47:03 rustc=0/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:47:19 rustc=2/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:47:34 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:47:49 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:48:04 rustc=1/0 cargo=1/0[] check.sh=0 regress=[]
+2026-12-20 03:48:19 rustc=0/0 cargo=0/0[] check.sh=0 regress=[]
+2026-12-20 03:48:34 rustc=0/0 cargo=0/1[/private/tmp/claude-501/s/875142368987/scratchpad/t10f1/i1src/pg,] check.sh=0 regress=[]

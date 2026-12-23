@@ -1,10 +1,13 @@
 //! Highlights and snippets: the words of a text that make it match a query, found from the text
 //! alone. The host passes a row's text and the analyzer its index was built with; no index is read.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::ops::Range;
 
+use crate::analyzed::{copy_str, reserve, reserve_exact, reserve_map, Reserve};
+use crate::heap_bound::{Budget, Downstream, Most};
 use crate::query::{places, Pattern};
 use crate::{Analyzer, Matcher, PositionGaps, Query, Span, TextValue};
 
@@ -226,8 +229,14 @@ pub struct Highlights {
     /// The bytes read, over all elements (the whole value unless `truncated`).
     pub read_bytes: usize,
     /// Each token read: its element and byte range in that element, ascending by position
-    /// (what `fragments` cuts at, so the value is analyzed once).
+    /// (what `fragments` cuts at, so the value is analyzed once). Empty from
+    /// `Highlighter::marks`.
     pub tokens: Vec<(u32, Range<usize>)>,
+    /// The call's heap as its budget counts it: its bound (`Highlighter::bound`) and what was
+    /// charged past it as it ran, its phrase and span marks and its marks' terms (fixes-fr2 F2).
+    /// A caller that builds more from the result than its `Downstream` counted checks this
+    /// against its budget first.
+    pub heap: u64,
 }
 
 /// Marks in `value` for the OR of `qs` (each lowered with the field's search analyzer), the value
@@ -249,122 +258,516 @@ pub fn highlights(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, qs:
     Highlighter::new(qs)?.highlights(analyzer, gaps, value)
 }
 
+/// A `Highlighter` with the analyzer and gaps of the field it reads values of, for a host that
+/// highlights many values of one field: each value's bound (`heap_bound::bound`) is remembered
+/// by every input it is a function of (the value's bytes, tokenized bytes and elements, whether
+/// its tokens are kept, the budget and what the host builds), so values of few sizes compute few
+/// bounds, and a run of short values pays a lookup each (fixes-fr2 F2: the budget check costs
+/// under 0.1% of any highlight). Exact: a remembered bound is the bound of every value with its
+/// inputs. One remembered per slot, a value's slot chosen by its sizes among `BOUNDS`. Once a
+/// one-element value under `SHORT` bytes has displaced another's, each such value has its length's
+/// own slot (`short`), so short values of varied lengths (titles) miss once a length (fixes-fr3
+/// Minor 2); a field highlighter that never sees two collide never builds those.
+///
+/// The remembered bounds are the highlighter's own state, of a fixed size: no call's heap counts
+/// them, so none is refused for them, and a value gets the same answer whatever values came before
+/// it (fixes-fr8 item 2).
+pub struct FieldHighlighter {
+    hl: Highlighter,
+    analyzer: Analyzer,
+    gaps: PositionGaps,
+    bounds: [Cell<Option<Bounded>>; BOUNDS],
+    short: std::cell::OnceCell<Box<[Cell<Option<Bounded>>]>>,
+}
+
+/// `FieldHighlighter`'s shared remembered bounds.
+const BOUNDS: usize = 64;
+
+/// The byte lengths under which a one-element value has a remembered bound of its own length.
+const SHORT: usize = 1 << 10;
+
+/// The short values' slots' bytes (114,688: the error page lists them).
+const SHORT_SLOTS: u64 = (SHORT * std::mem::size_of::<Cell<Option<Bounded>>>()) as u64;
+
+/// A value's bound (`need`) and most, and the inputs they were computed from.
+#[derive(Clone, Copy)]
+struct Bounded {
+    key: BoundKey,
+    need: u64,
+    most: Most,
+}
+
+/// Every input of `heap_bound::bound` that a field's values differ in.
+#[derive(Clone, Copy, PartialEq)]
+struct BoundKey {
+    bytes: usize,
+    text: u64,
+    elements: usize,
+    with_tokens: bool,
+    budget: u64,
+    then: Downstream,
+}
+
+impl FieldHighlighter {
+    pub fn new(hl: Highlighter, analyzer: Analyzer, gaps: PositionGaps) -> FieldHighlighter {
+        FieldHighlighter { hl, analyzer, gaps, bounds: std::array::from_fn(|_| Cell::new(None)), short: std::cell::OnceCell::new() }
+    }
+
+    /// `Highlighter::highlights_within` with this field's analyzer and gaps.
+    pub fn highlights_within(&self, value: TextValue, with_tokens: bool, budget: &Budget) -> io::Result<Highlights> {
+        self.highlights_beside(value, with_tokens, budget, 0)
+    }
+
+    /// `highlights_within` for a host that keeps `beside` bytes through the call which it can let
+    /// go: they and the call share the budget. `QuotaExceeded` where the two don't fit it, before
+    /// anything is allocated where the value's bound says so; the host lets go of what it keeps and
+    /// asks again, so a value is refused only where the whole budget refuses it (fixes-fr8 item 3).
+    pub fn highlights_beside(&self, value: TextValue, with_tokens: bool, budget: &Budget, beside: u64) -> io::Result<Highlights> {
+        let bound = self.bound_of(read_size(&self.analyzer, &value), with_tokens, &budget.then, budget.bytes);
+        let left = Budget { bytes: budget.bytes.saturating_sub(beside), ..*budget };
+        self.hl.within(&self.analyzer, self.gaps, value, with_tokens, &left, (bound.need, bound.most))
+    }
+
+    /// `Highlighter::bound` with this field's analyzer, not remembered: a refusal's DETAIL asks
+    /// for it with no budget, which would displace the value's budgeted bound (fixes-fr6 phase 2).
+    pub fn bound(&self, value: &TextValue, with_tokens: bool, then: &Downstream) -> u64 {
+        self.hl.bound(&self.analyzer, value, with_tokens, then)
+    }
+
+    /// `Highlighter::parts_size`.
+    pub fn parts_size(&self) -> (usize, usize, usize) {
+        self.hl.parts_size()
+    }
+
+    /// `heap_bound::bound` of `value`, remembered.
+    fn bound_of(&self, (bytes, text, elements): Size, with_tokens: bool, then: &Downstream, budget: u64) -> Bounded {
+        let key = BoundKey { bytes, text, elements, with_tokens, budget, then: *then };
+        let short = elements == 1 && bytes < SHORT;
+        let slot = match self.short.get() {
+            Some(own) if short => &own[bytes],
+            _ => &self.bounds[bytes.wrapping_add(elements.wrapping_mul(7)) % BOUNDS],
+        };
+        let held = slot.get();
+        if let Some(b) = held.filter(|b| b.key == key) {
+            return b;
+        }
+        let (need, most) = crate::heap_bound::bound(&self.analyzer, &self.hl.shape, bytes, text, elements, with_tokens, then, budget);
+        let b = Bounded { key, need, most };
+        slot.set(Some(b));
+        if short && held.is_some() && self.short.get().is_none() {
+            self.build_short(b);
+        }
+        b
+    }
+
+    /// The short values' own slots, `b` in its own, built when a short value displaces another's:
+    /// before its call allocates anything, and only where the budget could hold them by itself, so
+    /// a small limit builds none. Fallibly: where the allocator refuses them, or they weren't
+    /// built, short values go on sharing the others' slots.
+    #[cold]
+    #[inline(never)]
+    fn build_short(&self, b: Bounded) {
+        let mut own = Vec::new();
+        if SHORT_SLOTS > b.key.budget || own.try_reserve_exact(SHORT).is_err() {
+            return;
+        }
+        own.extend((0..SHORT).map(|_| Cell::new(None)));
+        own[b.key.bytes].set(Some(b));
+        let _ = self.short.set(own.into_boxed_slice());
+    }
+}
+
 /// `highlights` for one set of queries, prepared once (their matchers built) for many rows.
 #[derive(Clone)]
 pub struct Highlighter {
     queries: Vec<Query>,
     matchers: Vec<Matcher>,
+    /// Each regular expression of the queries by its text, compiled: a call compiles none
+    /// (fixes-fr9).
+    regexes: Vec<(String, Pattern)>,
+    shape: crate::heap_bound::Shape,
 }
 
 impl Highlighter {
     /// One matcher per query, so several `==>` texts never add up past one query's limits. Fails
     /// as `Query::matcher` fails.
     pub fn new(qs: &[Query]) -> io::Result<Highlighter> {
-        Ok(Highlighter { queries: qs.to_vec(), matchers: qs.iter().map(Query::matcher).collect::<io::Result<_>>()? })
+        // a highlight's expressions run on the engines its limit can count
+        let matchers: Vec<Matcher> = qs.iter().map(|q| q.matcher_for(crate::regexes::For::Highlight)).collect::<io::Result<_>>()?;
+        let (mut regexes, mut shape) = (Vec::new(), crate::heap_bound::Shape::of(qs));
+        matchers.iter().try_for_each(|m| m.regexes(&mut regexes))?;
+        shape.regexes = regexes.iter().map(|(text, _)| crate::query::regex_programs(text)).collect::<io::Result<_>>()?;
+        Ok(Highlighter { queries: qs.to_vec(), matchers, regexes, shape })
     }
 
-    /// `highlights` of one value.
+    /// `highlights` of one value. The buffers that grow with the value's tokens and marks are
+    /// reserved fallibly (`OutOfMemory` where the allocator refuses one); a few grow infallibly
+    /// within the bound (a span's slot lists and intervals, the matcher's positions), where an
+    /// allocator's refusal aborts (fixes-fr6 M6).
     pub fn highlights(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> io::Result<Highlights> {
-        let read = place(analyzer, gaps, value)?;
-        // the matchers read the tokens just placed: `try_field_tokens` of the elements read
-        let terms = crate::query::Row::of(read.toks.iter().map(|t| (t.term.as_str(), t.pos)));
-        let matched = self.matchers.iter().any(|m| m.matches_row(&terms));
-        let row = Row::of(&read.toks);
-        let mut w = Walk { row: &row, parts: Vec::new(), raw: Vec::new(), mark: matched };
-        for q in &self.queries {
-            w.query(q);
-        }
-        let (marks, parts) = (w.finish(), w.parts);
-        drop((terms, row));
-        let tokens = read.toks.into_iter().map(|t| (t.element, t.range)).collect();
-        Ok(Highlights { marks, parts, truncated: read.truncated, read_bytes: read.read_bytes, tokens })
+        self.highlights_within(analyzer, gaps, value, true, &Budget::NONE)
     }
+
+    /// `highlights` without `tokens` (left empty) and without each mark's terms (left empty):
+    /// for a caller that cuts no fragments and scores no marks.
+    pub fn marks(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> io::Result<Highlights> {
+        self.highlights_within(analyzer, gaps, value, false, &Budget::NONE)
+    }
+
+    /// The most heap a highlight of `value` can use (`highlights` with tokens and marks' terms,
+    /// or `marks` without), with what the caller builds from its result (`then`): the bound
+    /// `heap_bound` derives from the value's bytes and elements, the analyzer's worst case and the
+    /// queries. A phrase or span part's marks and a snippet's mark terms are charged past it as
+    /// they come.
+    pub fn bound(&self, analyzer: &Analyzer, value: &TextValue, with_tokens: bool, then: &Downstream) -> u64 {
+        let (bytes, text, elements) = read_size(analyzer, value);
+        crate::heap_bound::bound(analyzer, &self.shape, bytes, text, elements, with_tokens, then, u64::MAX).0
+    }
+
+    /// `highlights` (`with_tokens`) or `marks` within `budget`: `QuotaExceeded` before a phrase or
+    /// span mark or a mark's term is added past what the bound leaves (fixes-fr2 F2). Where the
+    /// bound (`bound`) passes the budget, the value is held to the budget as it is read instead:
+    /// refused before anything is allocated if even none of its tokens fit, and as they come past
+    /// what fits (fixes-fr3 I1).
+    pub fn highlights_within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget) -> io::Result<Highlights> {
+        let (bytes, text, elements) = read_size(analyzer, &value);
+        let bound = crate::heap_bound::bound(analyzer, &self.shape, bytes, text, elements, with_tokens, &budget.then, budget.bytes);
+        self.within(analyzer, gaps, value, with_tokens, budget, bound)
+    }
+
+    /// `highlights_within` with the value's bound and most (`heap_bound::bound`) given.
+    fn within(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, budget: &Budget, (need, most): (u64, Most)) -> io::Result<Highlights> {
+        if need > budget.bytes {
+            return Err(crate::analyzed::over_budget());
+        }
+        self.highlights_of(analyzer, gaps, value, with_tokens, most, need, budget)
+    }
+
+    /// The query parts' number, their texts' bytes, and the longest's bytes (what a caller's
+    /// `Downstream` counts per part: a `$QUERY_PART` filled, a part in JSON).
+    pub fn parts_size(&self) -> (usize, usize, usize) {
+        self.shape.parts_size()
+    }
+
+    /// The query parts' texts by number (`Highlights::parts`): the result's own copy of what
+    /// `Shape::of` numbered once (fixes-fr6 M3).
+    fn part_texts(&self) -> io::Result<Vec<String>> {
+        let texts = &self.shape.numbered.texts;
+        let mut parts = Vec::new();
+        reserve_exact(&mut parts, texts.len(), Reserve::Marks)?;
+        parts.extend(texts.iter().cloned());
+        Ok(parts)
+    }
+
+    /// A value held to its budget is placed under `catch_unwind`: its refusal unwinds from the
+    /// placement loop to here (`HeldStop`). `place` then has two callers and is compiled on its
+    /// own, holding the loop, and the proved path enters no catch (fixes-fr5).
+    #[allow(clippy::too_many_arguments)]
+    fn highlights_of(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool, most: Most, bound: u64, budget: &Budget) -> io::Result<Highlights> {
+        let _pass = pass();
+        let then = &budget.then;
+        let read = if most.held() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| place(analyzer, gaps, value, most))) {
+                Ok(read) => read?,
+                Err(p) if p.is::<HeldStop>() => return Err(HELD_REFUSAL.take().expect("a held stop leaves its refusal")),
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        } else {
+            place(analyzer, gaps, value, most)?
+        };
+        // held to the budget as it was read: the rest is held to the bound of what was placed;
+        // sized again, which converts nothing (`read_size`), so the proved path carries no sizes
+        // across the placement (fixes-fr6 phase 2g)
+        let bound = if most.held() {
+            let (bytes, text, elements) = read_size(analyzer, &value);
+            crate::heap_bound::placed(analyzer, &self.shape, bytes, text, elements, with_tokens, then, &most, read.toks.len(), read.term_bytes)
+        } else {
+            bound
+        };
+        // at most the budget: `placed` is at most `most`'s bound, which fits it
+        let left = budget.bytes - bound;
+        let (marks, parts, charged) = {
+            let names = read.names()?;
+            // the matchers read the tokens just placed: `try_field_tokens` of the elements read
+            let matched = {
+                let terms = crate::query::Row::of_numbered(&names, read.toks.iter().map(|t| (t.term, t.pos)))?;
+                self.matchers.iter().any(|m| m.matches_row(&terms))
+            };
+            // a row that doesn't match marks nothing: its parts are numbered, no token looked up
+            let row = Row::of(&read.toks, &names, &read.terms, &self.regexes, matched)?;
+            let mut w = Walk { row: &row, ids: &self.shape.numbered.ids, next: 0, raw: Vec::new(), held: Vec::new(), mark: matched, terms: with_tokens, left, charged: 0, then };
+            for q in &self.queries {
+                w.query(q)?;
+            }
+            (w.finish()?, self.part_texts()?, w.charged)
+        };
+        let Read { toks, terms, truncated, read_bytes, .. } = read;
+        drop(terms);
+        // a buffer of its own, not the placed tokens' (whose elements are larger)
+        let mut tokens = Vec::new();
+        if with_tokens {
+            reserve_exact(&mut tokens, toks.len(), Reserve::Tokens)?;
+            tokens.extend(toks.iter().map(|t| (t.element, t.range.clone())));
+        }
+        Ok(Highlights { marks, parts, truncated, read_bytes, tokens, heap: bound + charged })
+    }
+}
+
+/// A value's sizes for its bound: `read_size`'s.
+type Size = (usize, u64, usize);
+
+/// The bytes a highlight reads of `value`, at least the bytes the analyzer tokenizes of them
+/// (`tokenized_bound`: under `convert=` each element's bytes times the mode's proven growth, so
+/// sizing converts nothing and the placement's is a call's one conversion; without, the bytes
+/// themselves), and its elements (fixes-fr6 M2). Every term of the bound grows with the
+/// tokenized bytes, so charging more than the conversion makes keeps it a bound.
+fn read_size(a: &Analyzer, value: &TextValue) -> Size {
+    let all = crate::analyzer::elements(value);
+    let bytes: usize = read_prefixes(a, all).map(str::len).sum();
+    let text = match a.conversion() {
+        None => bytes as u64,
+        Some(_) => read_prefixes(a, all).fold(0u64, |t, p| t.saturating_add(a.tokenized_bound(p))),
+    };
+    (bytes, text, all.len())
+}
+
+/// The prefixes of `all` a highlight reads: the whole of each element, unless a stacking
+/// analyzer's cap cuts them (as `read_elements` cuts them).
+fn read_prefixes<'v>(a: &Analyzer, all: &'v [&'v str]) -> impl ExactSizeIterator<Item = &'v str> + 'v {
+    let mut left = if a.stacks() { STACKED_TOKENS / a.stack_width() } else { usize::MAX };
+    all.iter().map(move |&t| {
+        let p = prefix(t, left);
+        left -= p.len();
+        p
+    })
 }
 
 /// TIN's merge: within one element, marks that overlap or touch (`next.start <= last.end`)
 /// become one, their parts united (ascending) and their terms too (each term as many times as
-/// the mark holding it most often has it). `marks` ascending by element and start.
-pub fn merge_touching(marks: &[Mark]) -> Vec<Mark> {
-    let mut out: Vec<Mark> = Vec::with_capacity(marks.len());
-    for m in marks {
+/// the mark holding it most often has it). `marks` ascending by element and start. Linear: a
+/// merged mark's parts are kept as a set as it grows and ordered once when it closes, and its
+/// count of each term is kept as it grows. `stop` runs every 4,096 marks (`Interrupted` when it
+/// says so).
+pub fn merge_touching(marks: &[Mark], stop: &dyn Fn() -> bool) -> io::Result<Vec<Mark>> {
+    let _pass = pass();
+    let mut out: Vec<Mark> = Vec::new();
+    reserve_exact(&mut out, marks.len(), Reserve::Marks)?;
+    // the merged mark's count of each term, from its first merge on (until then `first`, the
+    // mark that opened it, holds its terms); the count of each term of the mark merged into it
+    let (mut have, mut want): (HashMap<&str, usize>, HashMap<&str, usize>) = (HashMap::new(), HashMap::new());
+    let mut first: Option<usize> = None;
+    // whether the last mark out has merged another, and then the parts it holds (bit p of word
+    // p / 64 for part p): those it gains are added once each, ordered when it closes
+    let (mut merged, mut held): (bool, Vec<u64>) = (false, Vec::new());
+    for (i, m) in marks.iter().enumerate() {
+        if i % 4096 == 0 {
+            crate::analyzed::polled(stop)?;
+        }
         match out.last_mut() {
             Some(last) if last.element == m.element && m.range.start <= last.range.end => {
                 last.range.end = last.range.end.max(m.range.end);
-                last.parts.extend(&m.parts);
-                last.parts.sort_unstable();
-                last.parts.dedup();
-                let mut have: HashMap<&str, usize> = HashMap::new();
-                last.terms.iter().for_each(|t| *have.entry(t.as_str()).or_default() += 1);
-                let mut want: HashMap<&str, usize> = HashMap::new();
-                let add: Vec<String> = m.terms.iter().filter(|t| {
-                    let n = want.entry(t.as_str()).or_default();
+                if !merged {
+                    for &p in &last.parts {
+                        hold(&mut held, p)?;
+                    }
+                    merged = true;
+                }
+                for &p in &m.parts {
+                    if hold(&mut held, p)? {
+                        room(&mut last.parts, Reserve::Marks)?;
+                        last.parts.push(p);
+                    }
+                }
+                if let Some(f) = first.take() {
+                    have.clear();
+                    for t in &marks[f].terms {
+                        *count(&mut have, t)? += 1;
+                    }
+                }
+                want.clear();
+                for t in &m.terms {
+                    let n = count(&mut want, t)?;
                     *n += 1;
-                    *n > have.get(t.as_str()).copied().unwrap_or(0)
-                }).cloned().collect();
-                last.terms.extend(add);
+                    let n = *n;
+                    let h = count(&mut have, t)?;
+                    if n > *h {
+                        *h = n;
+                        room(&mut last.terms, Reserve::Marks)?;
+                        last.terms.push(copy_str(t, Reserve::Marks)?);
+                    }
+                }
             }
-            _ => out.push(m.clone()),
+            _ => {
+                close_parts(&mut out, &mut merged, &mut held);
+                first = Some(i);
+                out.push(copy_mark(m)?);
+            }
         }
     }
-    out
+    close_parts(&mut out, &mut merged, &mut held);
+    Ok(out)
+}
+
+/// Part `p` added to the set `held`; whether it is new (the set's room reserved fallibly).
+fn hold(held: &mut Vec<u64>, p: u32) -> io::Result<bool> {
+    let (word, bit) = (p as usize / 64, 1u64 << (p % 64));
+    if word >= held.len() {
+        reserve(held, word + 1 - held.len(), Reserve::Marks)?;
+        held.resize(word + 1, 0);
+    }
+    let new = held[word] & bit == 0;
+    held[word] |= bit;
+    Ok(new)
+}
+
+/// The last mark of `out` closed: if it merged others, its parts ascending, each once (the first
+/// mark's own may repeat), and the set emptied of them.
+fn close_parts(out: &mut [Mark], merged: &mut bool, held: &mut [u64]) {
+    if let (true, Some(last)) = (*merged, out.last_mut()) {
+        last.parts.sort_unstable();
+        last.parts.dedup();
+        for &p in &last.parts {
+            held[p as usize / 64] &= !(1u64 << (p % 64));
+        }
+    }
+    *merged = false;
+}
+
+/// `t`'s count in `m`, its entry made when new (the map's room reserved fallibly).
+fn count<'t, 'm>(m: &'m mut HashMap<&'t str, usize>, t: &'t str) -> io::Result<&'m mut usize> {
+    if m.len() == m.capacity() && !m.contains_key(t) {
+        reserve_map(m, 1, Reserve::Marks)?;
+    }
+    Ok(m.entry(t).or_default())
+}
+
+/// A copy of `m`, fallibly.
+fn copy_mark(m: &Mark) -> io::Result<Mark> {
+    let mut parts = Vec::new();
+    extend(&mut parts, &m.parts, Reserve::Marks)?;
+    let mut terms = Vec::new();
+    reserve_exact(&mut terms, m.terms.len(), Reserve::Marks)?;
+    for t in &m.terms {
+        terms.push(copy_str(t, Reserve::Marks)?);
+    }
+    Ok(Mark { element: m.element, range: m.range.clone(), parts, terms })
 }
 
 /// `text` (one element) with `begin` and `end` around each of `marks` (merged, ascending, as
 /// `merge_touching` gives them). In `begin`, `$QUERY_PART` becomes the mark's parts' texts
 /// (`parts`), each HTML-escaped (`&`, `<`, `>`, `"`, `'`, as `encode_minimal`), space-separated
 /// in part order, and `$QUERY_LABEL` their labels. The text itself is not escaped (TIN).
-pub fn render_tags(text: &str, marks: &[Mark], parts: &[String], begin: &str, end: &str) -> String {
-    let mut out = String::with_capacity(text.len() + marks.len() * (begin.len() + end.len()));
+pub fn render_tags(text: &str, marks: &[Mark], parts: &[String], begin: &str, end: &str) -> io::Result<String> {
+    let _pass = pass();
+    let mut out = String::new();
+    crate::analyzed::reservation(Reserve::Render)?;
+    out.try_reserve_exact(text.len() + marks.len() * (begin.len() + end.len())).map_err(|_| crate::analyzed::out_of_memory(Reserve::Render))?;
     let mut at = 0;
     for m in marks {
         if m.range.start < at || m.range.end > text.len() {
             continue; // not one of `text`'s merged marks
         }
-        out.push_str(&text[at..m.range.start]);
-        fill(&mut out, begin, m, parts);
-        out.push_str(&text[m.range.clone()]);
-        out.push_str(end);
+        put(&mut out, &text[at..m.range.start])?;
+        fill(&mut out, begin, m, parts)?;
+        put(&mut out, &text[m.range.clone()])?;
+        put(&mut out, end)?;
         at = m.range.end;
     }
-    out.push_str(&text[at..]);
-    out
+    put(&mut out, &text[at..])?;
+    Ok(out)
 }
 
 /// `tag` with its placeholders filled for mark `m`, in one pass (a part's text can't add one).
-fn fill(out: &mut String, tag: &str, m: &Mark, parts: &[String]) {
+fn fill(out: &mut String, tag: &str, m: &Mark, parts: &[String]) -> io::Result<()> {
     let mut rest = tag;
     while let Some(i) = rest.find('$') {
-        out.push_str(&rest[..i]);
+        put(out, &rest[..i])?;
         let after = &rest[i..];
         let texts = || m.parts.iter().filter_map(|&p| parts.get(p as usize));
         if let Some(r) = after.strip_prefix("$QUERY_PART") {
-            out.push_str(&texts().map(|t| html_escape(t)).collect::<Vec<_>>().join(" "));
+            for (k, t) in texts().enumerate() {
+                if k > 0 {
+                    put(out, " ")?;
+                }
+                escape_into(out, t)?;
+            }
             rest = r;
         } else if let Some(r) = after.strip_prefix("$QUERY_LABEL") {
-            out.push_str(&texts().map(|t| crate::explain::label(t)).collect::<Vec<_>>().join(" "));
+            for (k, t) in texts().enumerate() {
+                if k > 0 {
+                    put(out, " ")?;
+                }
+                put(out, &crate::explain::label(t))?;
+            }
             rest = r;
         } else {
-            out.push('$');
+            put(out, "$")?;
             rest = &after[1..];
         }
     }
-    out.push_str(rest);
+    put(out, rest)
 }
 
-/// htmlescape 0.3.1's `encode_minimal`, which Tantivy's snippets use: the five entities.
-pub(crate) fn html_escape(t: &str) -> String {
-    let mut out = String::with_capacity(t.len());
-    for c in t.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            c => out.push(c),
-        }
+/// htmlescape 0.3.1's `encode_minimal` of `t`, which Tantivy's snippets use (the five
+/// entities), appended to `out`.
+fn escape_into(out: &mut String, mut t: &str) -> io::Result<()> {
+    while let Some(i) = t.find(['&', '<', '>', '"', '\'']) {
+        put(out, &t[..i])?;
+        put(out, match t.as_bytes()[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => "&#x27;",
+        })?;
+        t = &t[i + 1..];
     }
-    out
+    put(out, t)
+}
+
+/// The reservation hook's highlight pass, for the length of a call (tests).
+#[cfg(feature = "fail_reservation")]
+fn pass() -> crate::oracle::Pass {
+    crate::oracle::Pass::enter(crate::oracle::PASS_HIGHLIGHT)
+}
+
+/// Without the hook: nothing to enter.
+#[cfg(not(feature = "fail_reservation"))]
+struct NoPass;
+
+#[cfg(not(feature = "fail_reservation"))]
+fn pass() -> NoPass {
+    NoPass
+}
+
+/// Room for one more item in `v`, reserved fallibly when it is full (amortized growth).
+#[inline]
+fn room<T>(v: &mut Vec<T>, site: Reserve) -> io::Result<()> {
+    if v.len() == v.capacity() {
+        reserve(v, 1, site)?;
+    }
+    Ok(())
+}
+
+/// `xs` appended to `v`, the room reserved fallibly when it lacks it.
+#[inline]
+fn extend<T: Copy>(v: &mut Vec<T>, xs: &[T], site: Reserve) -> io::Result<()> {
+    if v.capacity() - v.len() < xs.len() {
+        reserve(v, xs.len(), site)?;
+    }
+    v.extend_from_slice(xs);
+    Ok(())
+}
+
+/// `s` appended to `out`, the room reserved fallibly when it lacks it.
+#[inline]
+fn put(out: &mut String, s: &str) -> io::Result<()> {
+    if out.capacity() - out.len() < s.len() {
+        crate::analyzed::reservation(Reserve::Render)?;
+        out.try_reserve(s.len()).map_err(|_| crate::analyzed::out_of_memory(Reserve::Render))?;
+    }
+    out.push_str(s);
+    Ok(())
 }
 
 // ---- Tantivy's fragments (pg_search's snippets) over the marks ----
@@ -380,9 +783,13 @@ pub struct Fragment {
 
 /// Each mark's range and score (ruling R7): `Σ 1/(1+df(t))` over its terms, in `f32` as
 /// Tantivy's `terms_text` weights; `df` None (a standalone call) counts each term as `df = 1`.
-pub fn mark_scores(h: &Highlights, df: Option<&dyn Fn(&str) -> u64>) -> Vec<(Range<usize>, f32)> {
+pub fn mark_scores(h: &Highlights, df: Option<&dyn Fn(&str) -> u64>) -> io::Result<Vec<(Range<usize>, f32)>> {
+    let _pass = pass();
     let weight = |t: &str| 1.0 / (1.0 + df.map_or(1, |df| df(t)) as f32);
-    h.marks.iter().map(|m| (m.range.clone(), m.terms.iter().map(|t| weight(t)).sum())).collect()
+    let mut out = Vec::new();
+    reserve_exact(&mut out, h.marks.len(), Reserve::Tokens)?;
+    out.extend(h.marks.iter().map(|m| (m.range.clone(), m.terms.iter().map(|t| weight(t)).sum())));
+    Ok(out)
 }
 
 /// Tantivy's `FragmentAccumulator` in bytes over one event per mark (its score) and one per
@@ -392,53 +799,77 @@ pub fn mark_scores(h: &Highlights, df: Option<&dyn Fn(&str) -> u64>) -> Vec<(Ran
 /// (`end − start > max_bytes`), a fragment ends at the largest end it took, and one is kept when
 /// its score is above 0, its marks merged where they overlap (`last.end > start`), scores
 /// summed.
-pub fn fragments(tokens: impl IntoIterator<Item = Range<usize>>, marks: &[(Range<usize>, f32)], max_bytes: usize) -> Vec<Fragment> {
-    let mut sorted: Vec<&(Range<usize>, f32)> = marks.iter().collect();
-    sorted.sort_by_key(|(r, _)| (r.start, r.end));
-    let mut events: Vec<(usize, usize, Option<f32>)> = sorted.iter().map(|(r, s)| (r.start, r.end, Some(*s))).collect();
+pub fn fragments(tokens: impl IntoIterator<Item = Range<usize>>, marks: &[(Range<usize>, f32)], max_bytes: usize) -> io::Result<Vec<Fragment>> {
+    let _pass = pass();
+    let mut sorted: Vec<&(Range<usize>, f32)> = Vec::new();
+    reserve_exact(&mut sorted, marks.len(), Reserve::Tokens)?;
+    sorted.extend(marks);
+    // in place, equal ones in their order (a stable sort's order, without its buffer)
+    sorted.sort_unstable_by_key(|m| (m.0.start, m.0.end, std::ptr::from_ref(*m) as usize));
     // a token is an event of its own unless it overlaps a mark: some mark starting before the
     // token ends ends after it starts (the largest end among the marks starting before it)
-    let reach: Vec<usize> = sorted.iter().scan(0, |m, (r, _)| {
+    let mut reach = Vec::new();
+    reserve_exact(&mut reach, sorted.len(), Reserve::Tokens)?;
+    reach.extend(sorted.iter().scan(0, |m, (r, _)| {
         *m = r.end.max(*m);
         Some(*m)
-    }).collect();
+    }));
+    let mut lone: Vec<Range<usize>> = Vec::new();
     for t in tokens {
         let k = sorted.partition_point(|(r, _)| r.start < t.end);
         if !t.is_empty() && (k == 0 || reach[k - 1] <= t.start) {
-            events.push((t.start, t.end, None));
+            room(&mut lone, Reserve::Tokens)?;
+            lone.push(t);
         }
     }
-    events.sort_by_key(|e| (e.0, e.1));
+    drop(reach);
+    // equal ones are equal: in place
+    lone.sort_unstable_by_key(|t| (t.start, t.end));
+    // the events in `(start, end)` order, a mark before a token at equal ones (a stable sort of
+    // the marks, then the tokens, would give that order)
+    let (mut at_mark, mut at_token) = (sorted.iter().peekable(), lone.iter().peekable());
+    let events = std::iter::from_fn(|| match (at_mark.peek(), at_token.peek()) {
+        (Some(m), Some(t)) if (t.start, t.end) < (m.0.start, m.0.end) => at_token.next().map(|t| (t.start, t.end, None)),
+        (Some(_), _) => at_mark.next().map(|m| (m.0.start, m.0.end, Some(m.1))),
+        (None, _) => at_token.next().map(|t| (t.start, t.end, None)),
+    });
     let (mut start, mut stop, mut marked) = (0usize, 0usize, Vec::<(Range<usize>, f32)>::new());
     let mut out = Vec::new();
-    let keep = |start: usize, stop: usize, mut marked: Vec<(Range<usize>, f32)>, out: &mut Vec<Fragment>| {
-        if marked.iter().map(|(_, s)| s).sum::<f32>() > 0.0 {
-            marked.sort_by_key(|(r, _)| (r.start, r.end));
-            let mut merged: Vec<(Range<usize>, f32)> = Vec::with_capacity(marked.len());
-            for (r, s) in marked {
-                match merged.last_mut() {
-                    Some((last, ls)) if last.end > r.start => {
-                        last.end = last.end.max(r.end);
-                        *ls += s;
-                    }
-                    _ => merged.push((r, s)),
-                }
-            }
-            out.push(Fragment { range: start..stop, score: merged.iter().map(|(_, s)| s).sum(), marks: merged });
-        }
-    };
     for (from, to, score) in events {
         if to - start > max_bytes {
-            keep(start, stop, std::mem::take(&mut marked), &mut out);
+            keep(start, stop, std::mem::take(&mut marked), &mut out)?;
             (start, stop) = (from, from);
         }
         stop = stop.max(to);
         if let Some(s) = score {
+            room(&mut marked, Reserve::Tokens)?;
             marked.push((from..to, s));
         }
     }
-    keep(start, stop, marked, &mut out);
-    out
+    keep(start, stop, marked, &mut out)?;
+    Ok(out)
+}
+
+/// The fragment `start..stop` of the marks `marked` (in event order: ascending by start and
+/// end), kept when its score is above 0, its marks merged where they overlap
+/// (`last.end > start`), scores summed.
+fn keep(start: usize, stop: usize, marked: Vec<(Range<usize>, f32)>, out: &mut Vec<Fragment>) -> io::Result<()> {
+    if marked.iter().map(|(_, s)| s).sum::<f32>() > 0.0 {
+        let mut merged: Vec<(Range<usize>, f32)> = Vec::new();
+        reserve_exact(&mut merged, marked.len(), Reserve::Tokens)?;
+        for (r, s) in marked {
+            match merged.last_mut() {
+                Some((last, ls)) if last.end > r.start => {
+                    last.end = last.end.max(r.end);
+                    *ls += s;
+                }
+                _ => merged.push((r, s)),
+            }
+        }
+        room(out, Reserve::Tokens)?;
+        out.push(Fragment { range: start..stop, score: merged.iter().map(|(_, s)| s).sum(), marks: merged });
+    }
+    Ok(())
 }
 
 /// The highest score; of equal ones the smaller `(start, end)` (Tantivy's
@@ -452,34 +883,47 @@ pub fn best_fragment(f: &[Fragment]) -> Option<&Fragment> {
 
 /// Best first (`by_score`, ties to the earlier start) or in text order, then `offset` skipped,
 /// then at most `limit` kept, all when `limit` is 0 (Tantivy's `select_top_fragments`).
-pub fn top_fragments(f: &[Fragment], limit: usize, offset: usize, by_score: bool) -> Vec<&Fragment> {
-    let mut all: Vec<&Fragment> = f.iter().collect();
+pub fn top_fragments(f: &[Fragment], limit: usize, offset: usize, by_score: bool) -> io::Result<Vec<&Fragment>> {
+    let _pass = pass();
+    let mut all: Vec<&Fragment> = Vec::new();
+    reserve_exact(&mut all, f.len(), Reserve::Tokens)?;
+    all.extend(f);
+    // in place, equal ones in their order (a stable sort's order, without its buffer)
+    let order = |a: &&Fragment| std::ptr::from_ref(*a) as usize;
     if by_score {
-        all.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.range.start.cmp(&b.range.start)));
+        all.sort_unstable_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.range.start.cmp(&b.range.start)).then(order(a).cmp(&order(b))));
     } else {
-        all.sort_by_key(|f| f.range.start);
+        all.sort_unstable_by_key(|f| (f.range.start, order(f)));
     }
-    all.into_iter().skip(offset).take(if limit > 0 { limit } else { usize::MAX }).collect()
+    all.drain(..offset.min(all.len()));
+    if limit > 0 {
+        all.truncate(limit);
+    }
+    Ok(all)
 }
 
 /// Tantivy's `Snippet::to_html`: the fragment's text HTML-escaped (`encode_minimal`'s five
 /// entities, R8), `start` and `end` around each mark; marks that only touch stay two.
-pub fn fragment_html(text: &str, f: &Fragment, start: &str, end: &str) -> String {
+pub fn fragment_html(text: &str, f: &Fragment, start: &str, end: &str) -> io::Result<String> {
+    let _pass = pass();
     let mut out = String::new();
     let mut at = f.range.start;
     for (r, _) in &f.marks {
-        out.push_str(&html_escape(&text[at..r.start]));
-        out.extend([start, &html_escape(&text[r.clone()]), end]);
+        escape_into(&mut out, &text[at..r.start])?;
+        put(&mut out, start)?;
+        escape_into(&mut out, &text[r.clone()])?;
+        put(&mut out, end)?;
         at = r.end;
     }
-    out.push_str(&html_escape(&text[at..f.range.end]));
-    out
+    escape_into(&mut out, &text[at..f.range.end])?;
+    Ok(out)
 }
 
-/// A token as the index places it, and where its bytes are: `range` in element `element`.
+/// A token as the index places it, and where its bytes are: `range` in element `element`; its
+/// term by number (`Read::terms`).
 #[derive(Clone, Debug)]
-struct Placed {
-    term: String,
+pub(crate) struct Placed {
+    term: u32,
     pos: u32,
     element: u32,
     range: Range<usize>,
@@ -489,37 +933,169 @@ struct Placed {
 struct Read {
     /// Ascending by position (the index's order).
     toks: Vec<Placed>,
+    /// Each distinct term, and its number; their bytes.
+    terms: HashMap<Box<str>, u32>,
+    term_bytes: usize,
     truncated: bool,
     read_bytes: usize,
+}
+
+impl Read {
+    /// The terms by number.
+    fn names(&self) -> io::Result<Vec<&str>> {
+        let mut names = Vec::new();
+        reserve_exact(&mut names, self.terms.len(), Reserve::Terms)?;
+        names.resize(self.terms.len(), "");
+        for (t, &k) in &self.terms {
+            names[k as usize] = t;
+        }
+        Ok(names)
+    }
 }
 
 /// `analyzer::try_place` with byte ranges (ruling R5: `placement_equals_field_tokens` pins it to
 /// `try_field_tokens`). A stacking analyzer reads at most `STACKED_TOKENS / stack_width()` bytes,
 /// as `words` does, shared by the elements in order (R19).
-fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue) -> io::Result<Read> {
-    let (elements, truncated, read_bytes) = read_elements(a, value);
-    let mut toks = Vec::new();
-    place_each(a, gaps, &elements, |term, pos, element, range| toks.push(Placed { term: term.to_string(), pos, element, range }))?;
-    Ok(Read { toks, truncated, read_bytes })
+/// The tokens are held to `most` (the bound's premise): the placed tokens' vector never grows
+/// past `most.tokens`, nor the distinct terms' bytes past `most.term_bytes`; an analyzer passing
+/// either is refused, as a bug where it was proved and as past the budget where the budget set it
+/// (fixes-fr2 F2). The first refusal lets go of what was placed; it is the error returned,
+/// whatever the analysis would have met later. A value held to its budget (`Most::held`), where a
+/// refusal is the budget's, stops its analysis there: the refusal unwinds to its caller,
+/// `Highlighter::highlights_of` (`HeldStop`), so no token is tested for a stop (fixes-fr4 I1).
+/// Built with `panic = "abort"`, where that unwind would abort the process, it reads on as a
+/// proved value does and returns the same refusal (fixes-fr5). Where the most was proved, a
+/// refusal is an allocation failure or a bug: the analysis runs on, every later token refused at
+/// once with nothing stored (fixes-fr3 I2).
+fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue, most: Most) -> io::Result<Read> {
+    let (elements, truncated, read_bytes) = read_elements(a, value)?;
+    let (mut toks, mut terms, mut term_bytes) = (Vec::new(), HashMap::new(), 0);
+    let (mut held, mut refused) = (most, Ok(()));
+    let f = |term: &str, pos: u32, element: u32, range: Range<usize>| {
+        #[cfg(feature = "oracle")]
+        crate::oracle::placing();
+        if let Err(why) = add(&mut toks, &mut terms, &mut term_bytes, held, term, pos, element, range) {
+            if refused.is_ok() {
+                refused = Err(why.error(most));
+                // no term fits: `add` refuses each later token before it stores anything
+                (toks, terms, term_bytes, held) = (Vec::new(), HashMap::new(), 1, Most { tokens: 0, term_bytes: 0, ..most });
+                if most.held() && cfg!(panic = "unwind") {
+                    held_stop(&mut refused);
+                }
+            }
+        }
+    };
+    let placed = place_each(a, gaps, &elements, f);
+    refused?;
+    placed?;
+    Ok(Read { toks, terms, term_bytes, truncated, read_bytes })
+}
+
+/// The unwind of a value held to its budget from the token its budget refused to
+/// `Highlighter::highlights_of`, which returns the refusal (`HELD_REFUSAL`; `resume_unwind` skips
+/// the panic hook, and a zero-sized payload allocates nothing). Any other panic passes through as
+/// it came.
+struct HeldStop;
+
+/// The unwind from a held value's refusal (`HeldStop`), its error moved from `refused` to
+/// `HELD_REFUSAL`. Out of line and cold, so the placement closure carries one call for it and its
+/// code is otherwise the proved path's (fixes-fr5: the thread-local's access inline there cost
+/// the short values' snippets).
+#[cold]
+#[inline(never)]
+fn held_stop(refused: &mut io::Result<()>) -> ! {
+    HELD_REFUSAL.set(std::mem::replace(refused, Ok(())).err());
+    std::panic::resume_unwind(Box::new(HeldStop))
+}
+
+thread_local! {
+    /// The refusal a `HeldStop` unwinds from, set before it unwinds and taken where it is caught:
+    /// unwinding out of `place` drops its locals.
+    static HELD_REFUSAL: Cell<Option<io::Error>> = const { Cell::new(None) };
+}
+
+/// A placed token added, its term numbered (a new one copied); every buffer grown fallibly, and
+/// held to `most`. The token past `most.tokens` is refused after its term is numbered: a value
+/// held to its budget is bounded as a token more (`heap_bound::bound`, fixes-fr4).
+#[allow(clippy::too_many_arguments)]
+fn add(toks: &mut Vec<Placed>, terms: &mut HashMap<Box<str>, u32>, term_bytes: &mut usize, most: Most, term: &str, pos: u32, element: u32, range: Range<usize>) -> Result<(), Refused> {
+    let term = match terms.get(term) {
+        Some(&k) => k,
+        None => {
+            *term_bytes += term.len();
+            if *term_bytes > most.term_bytes {
+                return Err(Refused::Terms);
+            }
+            if terms.len() == terms.capacity() {
+                reserve_map(terms, 1, Reserve::Terms).map_err(Refused::Alloc)?;
+            }
+            let k = terms.len() as u32;
+            terms.insert(copy_str(term, Reserve::Terms).map_err(Refused::Alloc)?.into_boxed_str(), k);
+            k
+        }
+    };
+    if toks.len() == toks.capacity() {
+        if toks.len() >= most.tokens {
+            return Err(Refused::Tokens);
+        }
+        let to = (2 * toks.capacity()).max(4).min(most.tokens);
+        reserve_exact(toks, to - toks.len(), Reserve::Placed).map_err(Refused::Alloc)?;
+    }
+    toks.push(Placed { term, pos, element, range });
+    Ok(())
+}
+
+/// Why `add` refused a token, allocating nothing (`place` makes the error of the first): past the
+/// most's tokens or its distinct terms' bytes, or a reservation the allocator refused.
+#[derive(Debug)]
+enum Refused {
+    Tokens,
+    Terms,
+    Alloc(io::Error),
+}
+
+impl Refused {
+    fn error(self, most: Most) -> io::Error {
+        match self {
+            Refused::Tokens => past_bound("its tokens", most.tokens_proven, most),
+            Refused::Terms => past_bound("its distinct terms' bytes", most.terms_proven, most),
+            Refused::Alloc(e) => e,
+        }
+    }
+}
+
+/// An analyzer that yielded more than its most (`Most`) of `what`, refused before anything past
+/// the bound is stored: a bitbm25 bug where `Analyzer::most` proved it (`proven`), past the budget
+/// where the budget set it.
+fn past_bound(what: &str, proven: bool, most: Most) -> io::Error {
+    if !proven {
+        return crate::analyzed::over_budget();
+    }
+    crate::refused(io::ErrorKind::Other, "highlight-analysis-past-bound", format!("the analyzer yielded more than the highlight's heap bound allows for {what}, {} tokens and {} bytes of distinct terms (a bitbm25 bug)", most.tokens, most.term_bytes), None)
 }
 
 /// Each element of `value` as highlights read it: whole, unless the analyzer stacks tokens, when
 /// the elements share `STACKED_TOKENS / stack_width()` bytes in order (each cut on a character
 /// boundary; empty once they are spent). Also whether that cut anything, and the bytes read.
-fn read_elements<'v>(a: &Analyzer, value: TextValue<'v>) -> (Vec<&'v str>, bool, usize) {
-    let all: Vec<&'v str> = match value {
-        TextValue::One(t) => vec![t],
-        TextValue::Many(ts) => ts.to_vec(),
+fn read_elements<'v>(a: &Analyzer, value: TextValue<'v>) -> io::Result<(Vec<&'v str>, bool, usize)> {
+    let one;
+    let all: &[&'v str] = match value {
+        TextValue::One(t) => {
+            one = [t];
+            &one
+        }
+        TextValue::Many(ts) => ts,
     };
     let mut budget = if a.stacks() { STACKED_TOKENS / a.stack_width() } else { usize::MAX };
-    let (mut elements, mut read_bytes, mut total) = (Vec::with_capacity(all.len()), 0, 0);
-    for t in all {
+    let (mut elements, mut read_bytes, mut total) = (Vec::new(), 0, 0);
+    reserve_exact(&mut elements, all.len(), Reserve::Placed)?;
+    for &t in all {
         let p = prefix(t, budget);
         budget -= p.len();
         (read_bytes, total) = (read_bytes + p.len(), total + t.len());
         elements.push(p);
     }
-    (elements, read_bytes < total, read_bytes)
+    Ok((elements, read_bytes < total, read_bytes))
 }
 
 /// Calls `f` with each token of `value` as the index places it (`try_field_tokens`: positions
@@ -528,7 +1104,7 @@ fn read_elements<'v>(a: &Analyzer, value: TextValue<'v>) -> (Vec<&'v str>, bool,
 /// so the tokens are bounded whatever the text). Returns whether the cap cut the value, and the
 /// bytes read; `row-positions-over-limit` where the positions pass the builder's limit (I21).
 pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32, u32, Range<usize>)) -> io::Result<(bool, usize)> {
-    let (elements, truncated, read_bytes) = read_elements(a, value);
+    let (elements, truncated, read_bytes) = read_elements(a, value)?;
     place_each(a, gaps, &elements, f)?;
     Ok((truncated, read_bytes))
 }
@@ -541,8 +1117,13 @@ fn place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], f: impl FnMut
 /// A row's tokens indexed for marking.
 struct Row<'a> {
     toks: &'a [Placed],
-    /// The tokens of each term, ascending.
-    at: HashMap<&'a str, Vec<usize>>,
+    /// The terms by number, and their numbers.
+    names: &'a [&'a str],
+    terms: &'a HashMap<Box<str>, u32>,
+    /// `Highlighter::regexes`.
+    regexes: &'a [(String, Pattern)],
+    /// The tokens of each term, by its number, ascending; none in a row that marks nothing.
+    at: Vec<Vec<u32>>,
     /// Terms (tokens) in the row, and the position extent (past the last position, or the
     /// length if that is more), as the index and `Matcher` count them.
     len: u32,
@@ -550,34 +1131,69 @@ struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn of(toks: &'a [Placed]) -> Row<'a> {
-        let mut at: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, t) in toks.iter().enumerate() {
-            at.entry(t.term.as_str()).or_default().push(i);
+    /// `toks` indexed by term, each term's list sized exactly, when the row marks (`mark`).
+    fn of(toks: &'a [Placed], names: &'a [&'a str], terms: &'a HashMap<Box<str>, u32>, regexes: &'a [(String, Pattern)], mark: bool) -> io::Result<Row<'a>> {
+        let mut at = Vec::new();
+        if mark {
+            let mut count: Vec<u32> = Vec::new();
+            reserve_exact(&mut count, names.len(), Reserve::Rows)?;
+            count.resize(names.len(), 0);
+            for t in toks {
+                count[t.term as usize] += 1;
+            }
+            reserve_exact(&mut at, names.len(), Reserve::Rows)?;
+            for &n in &count {
+                let mut v = Vec::new();
+                reserve_exact(&mut v, n as usize, Reserve::Rows)?;
+                at.push(v);
+            }
+            for (i, t) in toks.iter().enumerate() {
+                at[t.term as usize].push(i as u32);
+            }
         }
         let len = toks.len() as u32;
-        Row { toks, at, len, extent: toks.last().map_or(0, |t| t.pos + 1).max(len) }
+        Ok(Row { toks, names, terms, regexes, at, len, extent: toks.last().map_or(0, |t| t.pos + 1).max(len) })
+    }
+
+    /// The tokens of term `t`, ascending.
+    fn term_tokens(&self, t: &str) -> &[u32] {
+        self.terms.get(t).and_then(|&k| self.at.get(k as usize)).map_or(&[], Vec::as_slice)
     }
 
     /// The tokens a span slot's query matches (a term, a pattern, an OR of them, unscored or
     /// boosted), appended to `out` unsorted.
-    fn slot_tokens(&self, q: &Query, out: &mut Vec<usize>) {
+    fn slot_tokens(&self, q: &Query, out: &mut Vec<u32>) -> io::Result<()> {
         match q {
-            Query::Term(t) => out.extend(self.at.get(t.as_str()).into_iter().flatten()),
-            Query::Or(qs) => qs.iter().for_each(|q| self.slot_tokens(q, out)),
-            Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.slot_tokens(inner, out),
-            Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => self.pattern_tokens(q, out),
+            Query::Term(t) => extend(out, self.term_tokens(t), Reserve::Slots)?,
+            Query::Or(qs) => {
+                for q in qs {
+                    self.slot_tokens(q, out)?;
+                }
+            }
+            Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.slot_tokens(inner, out)?,
+            Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => self.pattern_tokens(q, out)?,
             // not slot queries (QL never puts them in a slot; a span lowers AT LEAST to an OR of spans)
             Query::And(_) | Query::Not(_) | Query::Phrase(_) | Query::Span(_) | Query::All | Query::AnyTerm | Query::AtLeast { .. } => {}
         }
+        Ok(())
     }
 
     /// The tokens whose term pattern node `q` matches, appended to `out`.
-    fn pattern_tokens(&self, q: &Query, out: &mut Vec<usize>) {
-        // the matcher built every pattern of the query, so this one builds
-        if let Ok(Some(mut m)) = q.pattern() {
-            self.at.iter().filter(|(t, _)| m.matches(t.as_bytes())).for_each(|(_, ts)| out.extend(ts));
+    fn pattern_tokens(&self, q: &Query, out: &mut Vec<u32>) -> io::Result<()> {
+        // the matcher built every pattern of the query, so this one builds; a regular expression
+        // is the one it compiled, with a search state of its own
+        let compiled = match q {
+            Query::Regex(text) => self.regexes.iter().find(|(t, _)| t == text).map(|(_, m)| m.clone()),
+            _ => None,
+        };
+        if let Some(mut m) = compiled.or_else(|| q.pattern().ok().flatten()) {
+            for (t, ts) in self.names.iter().zip(&self.at) {
+                if m.matches(t.as_bytes()) {
+                    extend(out, ts, Reserve::Slots)?;
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -586,130 +1202,131 @@ impl<'a> Row<'a> {
 #[cfg(test)]
 fn slot_positions(q: &Query, row: &Row, out: &mut Vec<u32>) {
     let mut ts = Vec::new();
-    row.slot_tokens(q, &mut ts);
-    out.extend(ts.iter().map(|&i| row.toks[i].pos));
+    row.slot_tokens(q, &mut ts).unwrap();
+    out.extend(ts.iter().map(|&i| row.toks[i as usize].pos));
     out.sort_unstable();
     out.dedup();
 }
 
-/// A mark before parts are joined: one part, and the tokens it holds that a part matched.
-struct RawMark {
+/// A mark before parts are joined: one part, and the tokens it holds that a part matched (a
+/// stretch of `Walk::held`).
+pub(crate) struct RawMark {
     element: u32,
     range: Range<usize>,
     part: u32,
-    toks: Vec<usize>,
+    toks: Range<usize>,
 }
 
-/// The query walk: numbers the parts and, in a matching row (`mark`), collects their marks.
+/// The query walk: in a matching row (`mark`), collects the parts' marks, each part numbered as
+/// `Shape::of` numbered its node (`ids`, read in the order the walk visits the nodes).
 struct Walk<'r> {
     row: &'r Row<'r>,
-    parts: Vec<String>,
+    ids: &'r [u32],
+    next: usize,
     raw: Vec<RawMark>,
+    /// The tokens of each raw mark, one mark's after another's (kept only for marks' `terms`).
+    held: Vec<u32>,
     mark: bool,
+    /// Whether marks get their terms (a snippet scores them): else no token is held.
+    terms: bool,
+    /// What the budget leaves past the bound, what has been charged against it, and the
+    /// caller's cost per mark and term (fixes-fr2 F2).
+    left: u64,
+    charged: u64,
+    then: &'r Downstream,
 }
 
 impl Walk<'_> {
-    fn part(&mut self, text: String) -> u32 {
-        match self.parts.iter().position(|p| *p == text) {
-            Some(i) => i as u32,
-            None => {
-                self.parts.push(text);
-                (self.parts.len() - 1) as u32
-            }
-        }
+    /// The next part node's number: the walk visits the nodes as `Shape::of` did.
+    #[inline]
+    fn part(&mut self) -> u32 {
+        let id = self.ids[self.next];
+        self.next += 1;
+        id
     }
 
-    /// One mark per token, for a term or pattern part.
-    fn tokens(&mut self, part: u32, toks: &[usize]) {
+    /// `bytes` charged against what the budget leaves, before what they stand for is added.
+    fn charge(&mut self, bytes: u64) -> io::Result<()> {
+        self.left = self.left.checked_sub(bytes).ok_or_else(crate::analyzed::over_budget)?;
+        self.charged += bytes;
+        Ok(())
+    }
+
+    /// One mark per token, for a term or pattern part (in the bound: no charge).
+    fn tokens(&mut self, part: u32, toks: &[u32]) -> io::Result<()> {
         for &i in toks {
-            let t = &self.row.toks[i];
+            let t = &self.row.toks[i as usize];
             if !t.range.is_empty() {
-                self.raw.push(RawMark { element: t.element, range: t.range.clone(), part, toks: vec![i] });
+                let from = self.held.len();
+                if self.terms {
+                    room(&mut self.held, Reserve::Marks)?;
+                    self.held.push(i);
+                }
+                room(&mut self.raw, Reserve::Marks)?;
+                self.raw.push(RawMark { element: t.element, range: t.range.clone(), part, toks: from..self.held.len() });
             }
         }
+        Ok(())
     }
 
-    fn query(&mut self, q: &Query) {
+    fn query(&mut self, q: &Query) -> io::Result<()> {
+        let row = self.row;
         match q {
             Query::Term(t) => {
-                let p = self.part(t.clone());
+                let p = self.part();
                 if self.mark {
-                    let toks = self.row.at.get(t.as_str()).cloned().unwrap_or_default();
-                    self.tokens(p, &toks);
+                    self.tokens(p, row.term_tokens(t))?;
                 }
             }
             Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => {
-                let p = self.part(crate::explain::render(q));
+                let p = self.part();
                 if self.mark {
                     let mut toks = Vec::new();
-                    self.row.pattern_tokens(q, &mut toks);
-                    self.tokens(p, &toks);
+                    row.pattern_tokens(q, &mut toks)?;
+                    self.tokens(p, &toks)?;
                 }
             }
-            Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.query(inner),
+            Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.query(inner)?,
             Query::Or(qs) if crate::explain::fuzzy_literal(qs).is_some() => {
                 // QL's `t~N`: one part, marking `t` and its expansions
-                let p = self.part(crate::explain::render(q));
+                let p = self.part();
                 if self.mark {
                     let mut toks = Vec::new();
-                    self.row.slot_tokens(q, &mut toks);
-                    self.tokens(p, &toks);
+                    row.slot_tokens(q, &mut toks)?;
+                    self.tokens(p, &toks)?;
                 }
             }
             // an AT LEAST marks as an OR: every kid (Lead's rule)
-            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| self.query(q)),
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => {
+                for q in qs {
+                    self.query(q)?;
+                }
+            }
             Query::Not(_) | Query::All | Query::AnyTerm => {}
             Query::Phrase(ws) => {
-                let p = self.part(crate::explain::render(q));
-                let s = phrase_span(ws);
+                let p = self.part();
                 if self.mark && !ws.is_empty() {
-                    self.span(&s, &s, p);
+                    let s = phrase_span(ws);
+                    self.span(&s, &s, p)?;
                 }
             }
             Query::Span(s) => {
-                let p = self.part(crate::explain::render(q));
+                let p = self.part();
                 if self.mark {
-                    self.span(s, s, p);
+                    self.span(s, s, p)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// Lead's `collect_span_marks`: the marks of span `node` under the participating span `part`.
-    fn span(&mut self, node: &Span, part: &Span, label: u32) {
-        let witness = |w: fn(Box<Span>, Box<Span>) -> Span, other: &Span| w(Box::new(other.clone()), Box::new(part.clone()));
-        match node {
-            Span::Before(a, b) => {
-                self.span(a, part, label);
-                self.span(b, &witness(Span::After, b), label);
-            }
-            Span::After(a, b) => {
-                self.span(a, part, label);
-                self.span(b, &witness(Span::Before, b), label);
-            }
-            Span::Containing(big, little) => {
-                self.span(big, part, label);
-                self.span(little, &witness(Span::ContainedBy, little), label);
-            }
-            Span::ContainedBy(little, big) => {
-                self.span(little, part, label);
-                self.span(big, &witness(Span::Containing, big), label);
-            }
-            Span::Overlapping(a, b) => {
-                self.span(a, part, label);
-                self.span(b, &witness(Span::Overlapping, b), label);
-            }
-            // the excluded side counts by its absence: nothing of it is marked
-            Span::NotContaining(a, _) | Span::NotContainedBy(a, _) | Span::NonOverlapping(a, _) => self.span(a, part, label),
-            // filters: `part` already carries them
-            Span::Gaps { inner, .. } | Span::MaxWidth(_, inner) | Span::Window(_, inner) => self.span(inner, part, label),
-            Span::Slot(_) | Span::AllAt(_) | Span::Ordered(_) | Span::Unordered(_) | Span::Or(_) => self.intervals(part, label),
-            Span::Whole | Span::Empty => {}
-        }
+    fn span(&mut self, node: &Span, part: &Span, label: u32) -> io::Result<()> {
+        for_each_witness(node, part, &mut |p| self.intervals(p, label))
     }
 
     /// One mark per interval of `part` (per element it touches).
-    fn intervals(&mut self, part: &Span, label: u32) {
+    fn intervals(&mut self, part: &Span, label: u32) -> io::Result<()> {
         let mut n = 0;
         // a witness span can pass the compile limits its query was checked against: Lead marks
         // nothing there either
@@ -717,97 +1334,175 @@ impl Walk<'_> {
             n += 1;
             n - 1
         }) else {
-            return;
+            return Ok(());
         };
-        let (lists, matched) = slot_lists(self.row, part);
+        let (lists, matched) = slot_lists(self.row, part)?;
         let mut ivs = Vec::new();
         prog.intervals(&mut crate::span::Scratch::default(), &|k| lists[k].as_slice(), self.row.len, self.row.extent, &mut ivs);
         for (s, e) in ivs {
-            for m in interval_marks(self.row, &matched, s, e) {
-                self.raw.push(RawMark { part: label, ..m });
-            }
+            self.interval_marks(&matched, s, e, label)?;
         }
+        Ok(())
+    }
+
+    /// The marks of interval `[s, e]` (inclusive positions), of part `part`: one per element it
+    /// touches, from the element's first token in it to its last (ruling R1). At the interval's
+    /// own ends the bytes are those of the tokens there that a slot matched (`matched`,
+    /// ascending; R28: the smallest start, the largest end); at an element boundary inside it,
+    /// of every token at that position. Its tokens are the matched ones inside.
+    fn interval_marks(&mut self, matched: &[u32], s: u32, e: u32, part: u32) -> io::Result<()> {
+        let toks = self.row.toks;
+        let (lo, hi) = (toks.partition_point(|t| t.pos < s), toks.partition_point(|t| t.pos <= e));
+        let hit = |i: usize| matched.binary_search(&(i as u32)).is_ok();
+        let mut g = lo;
+        while g < hi {
+            let element = toks[g].element;
+            let end = g + toks[g..hi].partition_point(|t| t.element == element);
+            let (p0, p1) = (toks[g].pos, toks[end - 1].pos);
+            // the run's tokens at its first position and at its last (it is ascending by
+            // position); at an interval's end only the matched ones, when there are some
+            let first = || (g..end).take_while(|&i| toks[i].pos == p0);
+            let last = || (g..end).rev().take_while(|&i| toks[i].pos == p1);
+            let start = if p0 == s { first().filter(|&i| hit(i)).map(|i| toks[i].range.start).min() } else { None };
+            let start = start.or_else(|| first().map(|i| toks[i].range.start).min()).unwrap_or(0);
+            let stop = if p1 == e { last().filter(|&i| hit(i)).map(|i| toks[i].range.end).max() } else { None };
+            let stop = stop.or_else(|| last().map(|i| toks[i].range.end).max()).unwrap_or(0);
+            if start < stop {
+                // past the bound: how many intervals overlap is the document's
+                self.charge(crate::heap_bound::mark_charge(self.then))?;
+                let from = self.held.len();
+                if self.terms {
+                    let inside = &matched[matched.partition_point(|&i| (i as usize) < g)..matched.partition_point(|&i| (i as usize) < end)];
+                    self.charge(inside.len() as u64 * crate::heap_bound::HELD_CHARGE)?;
+                    extend(&mut self.held, inside, Reserve::Marks)?;
+                }
+                room(&mut self.raw, Reserve::Marks)?;
+                self.raw.push(RawMark { element, range: start..stop, part, toks: from..self.held.len() });
+            }
+            g = end;
+        }
+        Ok(())
     }
 
     /// The raw marks, those of one element and range joined, ascending.
-    fn finish(&mut self) -> Vec<Mark> {
+    fn finish(&mut self) -> io::Result<Vec<Mark>> {
         let mut raw = std::mem::take(&mut self.raw);
-        raw.sort_by(|a, b| (a.element, a.range.start, a.range.end).cmp(&(b.element, b.range.start, b.range.end)));
-        let mut out: Vec<(Mark, Vec<usize>)> = Vec::new();
-        for r in raw {
-            match out.last_mut() {
-                Some((m, toks)) if m.element == r.element && m.range == r.range => {
-                    m.parts.push(r.part);
-                    toks.extend(r.toks);
+        // in place: the marks of equal element and range are joined, their parts and tokens sorted
+        raw.sort_unstable_by_key(|r| (r.element, r.range.start, r.range.end));
+        let same = |a: &RawMark, b: &RawMark| a.element == b.element && a.range == b.range;
+        let mut out = Vec::new();
+        reserve_exact(&mut out, raw.chunk_by(same).count(), Reserve::Marks)?;
+        let mut toks: Vec<u32> = Vec::new();
+        // past the bound: the terms' lengths are the document's. Each term copied is a held
+        // token's, once a mark; when every held token at the longest term's charge fits what the
+        // budget leaves, the copies are charged at once after, at their exact charge, else each
+        // before it is made (fixes-fr3: a charge a term was most of what finding 2 cost a dense
+        // highlight)
+        let each = self.terms && !self.all_terms_fit();
+        let (mut copied, mut copied_bytes) = (0, 0);
+        for g in raw.chunk_by(same) {
+            let mut parts = Vec::new();
+            reserve_exact(&mut parts, g.len(), Reserve::Marks)?;
+            parts.extend(g.iter().map(|r| r.part));
+            parts.sort_unstable();
+            parts.dedup();
+            let mut terms = Vec::new();
+            if self.terms {
+                toks.clear();
+                for r in g {
+                    extend(&mut toks, &self.held[r.toks.clone()], Reserve::Marks)?;
                 }
-                _ => out.push((Mark { element: r.element, range: r.range, parts: vec![r.part], terms: Vec::new() }, r.toks)),
-            }
-        }
-        out.into_iter()
-            .map(|(mut m, mut toks)| {
-                m.parts.sort_unstable();
-                m.parts.dedup();
                 toks.sort_unstable();
                 toks.dedup();
-                m.terms = toks.iter().map(|&i| self.row.toks[i].term.clone()).collect();
-                m
-            })
-            .collect()
+                if each {
+                    self.charge(toks.len() as u64 * std::mem::size_of::<String>() as u64)?;
+                }
+                reserve_exact(&mut terms, toks.len(), Reserve::Marks)?;
+                for &i in &toks {
+                    let t = self.row.names[self.row.toks[i as usize].term as usize];
+                    if each {
+                        self.charge(crate::heap_bound::terms_charge(1, t.len(), self.then) - std::mem::size_of::<String>() as u64)?;
+                    }
+                    copied_bytes += t.len();
+                    terms.push(copy_str(t, Reserve::Marks)?);
+                }
+                copied += toks.len();
+            }
+            out.push(Mark { element: g[0].element, range: g[0].range.clone(), parts, terms });
+        }
+        if self.terms && !each {
+            self.charge(crate::heap_bound::terms_charge(copied, copied_bytes, self.then))?;
+        }
+        Ok(out)
+    }
+
+    /// Whether every held token's term, at the charge of the row's longest term, fits what the
+    /// budget leaves: then no copy of a mark's terms can pass it.
+    fn all_terms_fit(&self) -> bool {
+        let longest = self.row.names.iter().map(|t| t.len()).max().unwrap_or(0);
+        crate::heap_bound::terms_charge(self.held.len(), self.held.len().saturating_mul(longest), self.then) <= self.left
+    }
+}
+
+/// Lead's `collect_span_marks` walk: `f` over each participating span whose intervals mark,
+/// for span `node` under the participating span `part` (a relation's other side under its
+/// witness). The marking walk and the heap bound's shape both follow it.
+pub(crate) fn for_each_witness(node: &Span, part: &Span, f: &mut dyn FnMut(&Span) -> io::Result<()>) -> io::Result<()> {
+    let witness = |w: fn(Box<Span>, Box<Span>) -> Span, other: &Span| w(Box::new(other.clone()), Box::new(part.clone()));
+    match node {
+        Span::Before(a, b) => {
+            for_each_witness(a, part, f)?;
+            for_each_witness(b, &witness(Span::After, b), f)
+        }
+        Span::After(a, b) => {
+            for_each_witness(a, part, f)?;
+            for_each_witness(b, &witness(Span::Before, b), f)
+        }
+        Span::Containing(big, little) => {
+            for_each_witness(big, part, f)?;
+            for_each_witness(little, &witness(Span::ContainedBy, little), f)
+        }
+        Span::ContainedBy(little, big) => {
+            for_each_witness(little, part, f)?;
+            for_each_witness(big, &witness(Span::Containing, big), f)
+        }
+        Span::Overlapping(a, b) => {
+            for_each_witness(a, part, f)?;
+            for_each_witness(b, &witness(Span::Overlapping, b), f)
+        }
+        // the excluded side counts by its absence: nothing of it is marked
+        Span::NotContaining(a, _) | Span::NotContainedBy(a, _) | Span::NonOverlapping(a, _) => for_each_witness(a, part, f),
+        // filters: `part` already carries them
+        Span::Gaps { inner, .. } | Span::MaxWidth(_, inner) | Span::Window(_, inner) => for_each_witness(inner, part, f),
+        Span::Slot(_) | Span::AllAt(_) | Span::Ordered(_) | Span::Unordered(_) | Span::Or(_) => f(part),
+        Span::Whole | Span::Empty => Ok(()),
     }
 }
 
 /// A phrase as the span QL collapses into it: its words at consecutive positions.
-fn phrase_span(ws: &[String]) -> Span {
+pub(crate) fn phrase_span(ws: &[String]) -> Span {
     Span::Gaps { lo: 0, hi: 0, inner: Box::new(Span::Ordered(ws.iter().map(|w| Span::Slot(Query::Term(w.clone()))).collect())) }
 }
 
 /// Each slot's positions in the row (ascending, no repeats), in the order `compile` numbers the
 /// slots, and every token some slot matched (ascending).
-fn slot_lists(row: &Row, s: &Span) -> (Vec<Vec<u32>>, Vec<usize>) {
-    let (mut lists, mut matched) = (Vec::new(), Vec::new());
+fn slot_lists(row: &Row, s: &Span) -> io::Result<(Vec<Vec<u32>>, Vec<u32>)> {
+    let (mut lists, mut matched, mut toks) = (Vec::new(), Vec::new(), Vec::new());
     for q in s.slot_queries() {
-        let mut toks = Vec::new();
-        row.slot_tokens(q, &mut toks);
-        let mut at: Vec<u32> = toks.iter().map(|&i| row.toks[i].pos).collect();
+        toks.clear();
+        row.slot_tokens(q, &mut toks)?;
+        let mut at = Vec::new();
+        reserve_exact(&mut at, toks.len(), Reserve::Slots)?;
+        at.extend(toks.iter().map(|&i| row.toks[i as usize].pos));
         at.sort_unstable();
         at.dedup();
+        room(&mut lists, Reserve::Slots)?;
         lists.push(at);
-        matched.extend(toks);
+        extend(&mut matched, &toks, Reserve::Slots)?;
     }
     matched.sort_unstable();
     matched.dedup();
-    (lists, matched)
-}
-
-/// The marks of interval `[s, e]` (inclusive positions): one per element it touches, from the
-/// element's first token in it to its last (ruling R1). At the interval's own ends the bytes are
-/// those of the tokens there that a slot matched (`matched`, ascending; R28: the smallest start,
-/// the largest end); at an element boundary inside it, of every token at that position. Its
-/// tokens are the matched ones inside. Part 0; the caller sets it.
-fn interval_marks(row: &Row, matched: &[usize], s: u32, e: u32) -> Vec<RawMark> {
-    let toks = row.toks;
-    let (lo, hi) = (toks.partition_point(|t| t.pos < s), toks.partition_point(|t| t.pos <= e));
-    let mut out = Vec::new();
-    let mut g = lo;
-    while g < hi {
-        let element = toks[g].element;
-        let end = g + toks[g..hi].partition_point(|t| t.element == element);
-        let (p0, p1) = (toks[g].pos, toks[end - 1].pos);
-        // the tokens at position p of this element's run, matched ones only at the interval's ends
-        let at = |p: u32, edge: bool| {
-            let all = (g..end).filter(move |&i| toks[i].pos == p);
-            let hit: Vec<usize> = all.clone().filter(|i| matched.binary_search(i).is_ok()).collect();
-            if edge && !hit.is_empty() { hit } else { all.collect() }
-        };
-        let start = at(p0, p0 == s).iter().map(|&i| toks[i].range.start).min().unwrap_or(0);
-        let stop = at(p1, p1 == e).iter().map(|&i| toks[i].range.end).max().unwrap_or(0);
-        if start < stop {
-            let inside: Vec<usize> = (g..end).filter(|i| matched.binary_search(i).is_ok()).collect();
-            out.push(RawMark { element, range: start..stop, part: 0, toks: inside });
-        }
-        g = end;
-    }
-    out
+    Ok((lists, matched))
 }
 
 #[cfg(test)]
@@ -816,6 +1511,12 @@ mod tests {
     use crate::tests::{corpus, random_query};
     use crate::{for_each_match, Index};
     use std::cmp::Reverse;
+
+    /// The most `a` yields for `value`, as a highlight holds it to.
+    fn most_of(a: &Analyzer, value: TextValue) -> Most {
+        let (_, text, elements) = read_size(a, &value);
+        a.most(text, elements as u64).expect("a proved bound")
+    }
 
     /// A small deterministic generator (xorshift).
     pub(super) struct Rng(pub(super) u64);
@@ -834,6 +1535,47 @@ mod tests {
         (0..1 + r.next(3)).map(|_| (0..r.next(8)).map(|_| WORDS[r.next(WORDS.len() as u64) as usize]).collect::<Vec<_>>().join(["", " ", "  ", " - "][r.next(4) as usize])).collect()
     }
 
+    /// A field highlighter's remembered bounds are its highlighter's, and so are its highlights
+    /// and refusals, their heap included (fixes-fr2 F2; its short values' slots are no call's,
+    /// fixes-fr8): 300 values of 1-3 elements twice over (most share a slot with others, their
+    /// sizes apart by a multiple of the slots), with and without tokens, under three budgets and
+    /// three downstreams, through three analyzers.
+    #[test]
+    fn field_highlighter_remembers_exact_bounds() {
+        let mut r = Rng(0x9E3779B97F4A7C15);
+        let mut refused = 0;
+        for form in ["whitespace", "standard stem=english", "ngram ngram=2,3"] {
+            let a: Analyzer = form.parse().unwrap();
+            let q = Query::parse_tin_leaf(&a, PositionGaps::default(), "t1 OR \"t2 t3\"", &Default::default()).unwrap().0;
+            let hl = Highlighter::new(std::slice::from_ref(&q)).unwrap();
+            let fh = FieldHighlighter::new(hl.clone(), a.clone(), PositionGaps::default());
+            let values: Vec<Vec<String>> = (0..300).map(|_| random_value(&mut r)).collect();
+            for _ in 0..2 {
+                for (i, v) in values.iter().enumerate() {
+                    let els: Vec<&str> = v.iter().map(String::as_str).collect();
+                    let value = TextValue::Many(&els);
+                    let then = Downstream { fixed: (i % 3) as u64 * 100, per_mark: 64, ..Downstream::default() };
+                    for with_tokens in [false, true] {
+                        assert_eq!(fh.bound(&value, with_tokens, &then), hl.bound(&a, &value, with_tokens, &then), "{form}: {v:?}");
+                        for bytes in [u64::MAX, 1 << 16, 1 << 13] {
+                            let budget = Budget { bytes, then };
+                            match (fh.highlights_within(value, with_tokens, &budget), hl.highlights_within(&a, PositionGaps::default(), value, with_tokens, &budget)) {
+                                (Ok(got), Ok(want)) => assert_eq!(got, want, "{form}: {v:?}"),
+                                (Err(got), Err(want)) => {
+                                    assert_eq!((got.kind(), got.to_string()), (want.kind(), want.to_string()), "{form}: {v:?}");
+                                    refused += 1;
+                                }
+                                (got, want) => panic!("{form}: {v:?}: {got:?} against {want:?}"),
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(fh.short.get().is_some(), "{form}: two short values collided, so the slots are built");
+        }
+        assert!(refused > 0, "no value refused: the budgets test nothing");
+    }
+
     #[test]
     fn placement_equals_field_tokens() {
         let mut r = Rng(0x2545F4914F6CDD1D);
@@ -845,7 +1587,10 @@ mod tests {
             for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
                 let mut want = Vec::new();
                 crate::analyzer::try_field_tokens(&a, gaps, TextValue::Many(&els), |t, p| want.push((t.to_string(), p))).unwrap();
-                let got: Vec<(String, u32)> = place(&a, gaps, TextValue::Many(&els)).unwrap().toks.into_iter().map(|t| (t.term, t.pos)).collect();
+                // held to the analyzer's proved most: a value past it would be refused here
+                let read = place(&a, gaps, TextValue::Many(&els), most_of(&a, TextValue::Many(&els))).unwrap();
+                let names = read.names().unwrap();
+                let got: Vec<(String, u32)> = read.toks.iter().map(|t| (names[t.term as usize].to_string(), t.pos)).collect();
                 assert_eq!(got, want, "{v:?} {gaps:?} {}", forms[i % forms.len()]);
             }
         }
@@ -1051,6 +1796,25 @@ mod tests {
         assert_eq!(words(en, "\"dogs running\"", "Run, dog! The dogs were running."), ["dogs", "running"]);
     }
 
+    /// A snippet's mark terms are charged exactly whichever way they are counted (fixes-fr3): with
+    /// room for every held token at the longest term's charge, at once after they are copied,
+    /// else each before it is copied. A budget of exactly the heap counted without a limit admits
+    /// the highlight with that heap (its terms counted each), and a byte less refuses it.
+    #[test]
+    fn mark_terms_charged_exactly() {
+        let a = Analyzer::whitespace();
+        let text = "a abcdefghijklmnop a b a abcdefghijklmnop ".repeat(50);
+        let q = Query::parse_tin_leaf(&a, PositionGaps::default(), "a OR abcdefghijklmnop OR \"a b\"", &Default::default()).unwrap().0;
+        let hl = Highlighter::new(&[q]).unwrap();
+        let then = Downstream { per_mark: 64, per_term: 40, per_term_byte: 2, ..Downstream::default() };
+        let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::default(), TextValue::One(&text), true, &Budget { bytes, then });
+        let all = within(u64::MAX).unwrap();
+        assert!(all.marks.iter().any(|m| m.terms.len() > 1), "a phrase mark holds two terms");
+        let exact = within(all.heap).map(|h| (h.heap, h.marks == all.marks));
+        assert_eq!(exact.map_err(|e| e.kind()), Ok((all.heap, true)), "admitted at the heap counted without a limit");
+        assert_eq!(within(all.heap - 1).map(|h| h.heap).map_err(|e| e.kind()), Err(io::ErrorKind::QuotaExceeded), "refused a byte under it");
+    }
+
     #[test]
     fn highlight_overlapping_ranges() {
         // queries are parsed with the search analyzer an autocomplete field has: standard
@@ -1182,8 +1946,13 @@ mod tests {
         for _ in 0..5_000 {
             let q = slot(&mut r, 2);
             let terms: Vec<String> = (0..r.next(8)).map(|_| format!("t{}", r.next(10))).collect();
-            let toks: Vec<Placed> = terms.iter().enumerate().map(|(i, t)| Placed { term: t.clone(), pos: i as u32, element: 0, range: 0..1 }).collect();
-            let row = Row::of(&toks);
+            let (mut toks, mut ids, mut bytes) = (Vec::new(), HashMap::new(), 0);
+            for (i, t) in terms.iter().enumerate() {
+                add(&mut toks, &mut ids, &mut bytes, Most::UNBOUNDED, t, i as u32, 0, 0..1).unwrap();
+            }
+            let read = Read { toks, terms: ids, term_bytes: bytes, truncated: false, read_bytes: 0 };
+            let names = read.names().unwrap();
+            let row = Row::of(&read.toks, &names, &read.terms, &[], true).unwrap();
             let mut at = Vec::new();
             slot_positions(&q, &row, &mut at);
             assert_eq!(!at.is_empty(), q.matches(&terms), "{q:?} on {terms:?}");
@@ -1192,23 +1961,32 @@ mod tests {
 
     // ---- Task A3: the brute reference and the property test ----
 
+    /// A placed token with its term's text: what the brute reference reads.
+    struct Tok {
+        term: String,
+        pos: u32,
+        element: u32,
+        range: Range<usize>,
+    }
+
     /// The marks `highlights` should give, by enumeration: every token a term or pattern node
     /// matches (its own loop over the placed tokens), and for spans the witness intervals of
     /// QL's `span::brute` (never `Prog::intervals`) over the same participating and witness
     /// spans, turned into bytes by its own loop (R28). Whether the row matches is the
     /// `Matcher`'s (`Query::matches` ignores `Preserve` gaps).
     pub(crate) fn brute_marks(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, q: &Query) -> Vec<(u32, Range<usize>)> {
-        let read = place(analyzer, gaps, value).unwrap();
-        let toks = &read.toks;
+        let read = place(analyzer, gaps, value, most_of(analyzer, value)).unwrap();
+        let names = read.names().unwrap();
+        let toks: &[Tok] = &read.toks.iter().map(|t| Tok { term: names[t.term as usize].to_string(), pos: t.pos, element: t.element, range: t.range.clone() }).collect::<Vec<_>>();
         // the matcher analyzes the elements read itself, apart from `place`
-        let (elements, _, _) = read_elements(analyzer, value);
+        let (elements, _, _) = read_elements(analyzer, value).unwrap();
         if !q.matcher().unwrap().matches_value(analyzer, gaps, TextValue::Many(&elements)).unwrap() {
             return Vec::new();
         }
         let mut out = std::collections::BTreeSet::new();
         // tokens a slot or leaf query matches, by a loop over every token
-        fn hits(q: &Query, toks: &[Placed]) -> Vec<usize> {
-            let one = |q: &Query, t: &Placed| match q {
+        fn hits(q: &Query, toks: &[Tok]) -> Vec<usize> {
+            let one = |q: &Query, t: &Tok| match q {
                 Query::Term(w) => *w == t.term,
                 p => p.pattern().unwrap().is_some_and(|mut m| m.matches(t.term.as_bytes())),
             };
@@ -1223,7 +2001,7 @@ mod tests {
             leaves(q, &mut ls);
             (0..toks.len()).filter(|&i| ls.iter().any(|l| one(l, &toks[i]))).collect()
         }
-        fn spans(node: &Span, part: &Span, toks: &[Placed], out: &mut std::collections::BTreeSet<(u32, usize, usize)>) {
+        fn spans(node: &Span, part: &Span, toks: &[Tok], out: &mut std::collections::BTreeSet<(u32, usize, usize)>) {
             let w = |f: fn(Box<Span>, Box<Span>) -> Span, other: &Span| f(Box::new(other.clone()), Box::new(part.clone()));
             match node {
                 Span::Before(a, b) => {
@@ -1292,7 +2070,7 @@ mod tests {
                 }
             }
         }
-        fn walk(q: &Query, toks: &[Placed], out: &mut std::collections::BTreeSet<(u32, usize, usize)>) {
+        fn walk(q: &Query, toks: &[Tok], out: &mut std::collections::BTreeSet<(u32, usize, usize)>) {
             match q {
                 Query::Term(_) | Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => {
                     for i in hits(q, toks) {
@@ -1398,7 +2176,7 @@ mod tests {
             assert_eq!(got_set, want, "{text:?} -> {q:?} on {v:?} ({gaps:?})");
             let as_marks = |s: &[(u32, Range<usize>)]| s.iter().map(|(e, r)| Mark { element: *e, range: r.clone(), parts: vec![], terms: vec![] }).collect::<Vec<_>>();
             let strip = |m: Vec<Mark>| m.into_iter().map(|m| (m.element, m.range)).collect::<Vec<_>>();
-            assert_eq!(strip(merge_touching(&got.marks)), strip(merge_touching(&as_marks(&want))), "{text:?} merged");
+            assert_eq!(strip(merge_touching(&got.marks, &|| false).unwrap()), strip(merge_touching(&as_marks(&want), &|| false).unwrap()), "{text:?} merged");
             checked += 1;
             marked += !want.is_empty() as usize;
         }

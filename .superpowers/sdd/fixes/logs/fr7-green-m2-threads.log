@@ -1,0 +1,11 @@
+# in /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/1adadd0/. (commit 1adadd0), CARGO_TARGET_DIR=/Volumes/ExternalData/exp/bitbm25-fixes/target
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/1adadd0)
+    Finished `test` profile [optimized + debuginfo] target(s) in 3.90s
+     Running tests/opencc_threads.rs (/Volumes/ExternalData/exp/bitbm25-fixes/target/debug/build/bitbm25/30c7dc1472ef7fd9/out/opencc_threads-30c7dc1472ef7fd9)
+
+running 1 test
+test conversion_starts_no_thread ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+# rc=0 19:18:55

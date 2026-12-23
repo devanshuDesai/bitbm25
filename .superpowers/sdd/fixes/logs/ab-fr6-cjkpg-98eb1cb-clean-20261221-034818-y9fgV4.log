@@ -1,0 +1,16 @@
+# Postgres A/B fr6-cjkpg-98eb1cb-clean: base=98eb1cb vs head=9095dd3, base base, head head, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fixes (bench/pg_ab/ab.sh)
+# bench lock /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr6-bench.lock taken Mon Dec 21 03:48:18 PST 2026, lock scope run
+# base=98eb1cb:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr6-bench/ab-pg/run-20261221-034818-y9fgV4/base/pg); Finished `release` profile [optimized] target(s) in 2m 24s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fr6-bench/ab-pg/run-20261221-034818-y9fgV4/pkg-base/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 21 03:50:44 2026
+# head=9095dd3:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr6-bench/ab-pg/run-20261221-034818-y9fgV4/head/pg); Finished `release` profile [optimized] target(s) in 2m 37s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fr6-bench/ab-pg/run-20261221-034818-y9fgV4/pkg-head/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 21 03:53:31 2026
+# load at start:  3:53  up 2 days, 12:24, 1 user, load averages: 3.29 5.36 5.69
+round=1 variant=base case=1 instructions=9510468222 result=b2:50d472fbd4af27a12c09d1680f49d6a4:1
+round=1 variant=head case=1 instructions=8933175424 result=b2:50d472fbd4af27a12c09d1680f49d6a4:1
+round=1 variant=base case=2 instructions=6562883007 result=b2:05a4292f57acaa63ae31f65bd58b6316:2982
+round=1 variant=head case=2 instructions=6209540490 result=b2:05a4292f57acaa63ae31f65bd58b6316:2982
+round=1 variant=base case=3 instructions=4401924268 result=b2:fb4945674e4d3481fb715440bb3e7379:1722
+round=1 variant=head case=3 instructions=4156198214 result=b2:fb4945674e4d3481fb715440bb3e7379:1722
+# refused: round 1, base, case 4 (SELECT sum(length(h)), md5(string_agg(h, E'\n' ORDER BY id)) FROM (SELECT id, bitbm25.highlight(body, query => '公', tokenizer => 'chinese_compatible', chinese_convert => 's2twp') AS h FROM hz OFFSET 0) s): psql failed
+# last 40 lines of err, kept here because its run directory is removed at exit:
+# | ERROR:  the analysis options given differ from those of the field of index "hz_idx" this call highlights
+# | DETAIL:  The field analyzes as "chinese_compatible convert=t2s case=fold accents=fold maxtoken=256" with position_gaps Collapse; with the options it would be "chinese_compatible convert=s2twp case=fold accents=fold maxtoken=256" with Collapse.
+# | HINT:  drop the options; the field's analysis applies.  See bitbm25 error highlight-options-conflict.

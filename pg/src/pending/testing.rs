@@ -29,7 +29,7 @@ pub(crate) struct HeadInfo {
 pub(crate) fn heads(index: &PgRelation) -> Vec<HeadInfo> {
     let meta = read_meta(index);
     let mut out = Vec::new();
-    walk_records(index, &meta.pending, meta.blocks, false, |_, _, head, stored, _| {
+    walk_records(index, &meta.pending, meta.blocks, false, |_| (), |_, _, head, stored, _| {
         let chain = head.overflow.then(|| overflow_ref(&head, stored));
         out.push(HeadInfo { kind: head.kind, len: head.len, paths: head.schema.paths, overflow: head.overflow, chain, stored: HEAD + head.stored() + 4 });
     });
@@ -48,7 +48,7 @@ pub(crate) fn bodies(index: &PgRelation) -> Vec<Vec<u8>> {
 pub(crate) fn record_places(index: &PgRelation) -> Vec<(pg_sys::BlockNumber, usize, usize)> {
     let meta = read_meta(index);
     let mut out = Vec::new();
-    walk_records(index, &meta.pending, meta.blocks, false, |block, offset, _, _, whole| out.push((block, offset, whole.len())));
+    walk_records(index, &meta.pending, meta.blocks, false, |_| (), |block, offset, _, _, whole| out.push((block, offset, whole.len())));
     out
 }
 

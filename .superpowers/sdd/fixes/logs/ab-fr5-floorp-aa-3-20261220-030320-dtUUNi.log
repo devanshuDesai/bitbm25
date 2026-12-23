@@ -1,0 +1,59 @@
+# Postgres A/B fr5-floorp-aa-3: base=98eb1cb vs head=98eb1cb, 12 rounds, from /Volumes/ExternalData/exp/bitbm25-fixes (bench/pg_ab/ab.sh)
+# base=98eb1cb:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-pg/run-20261220-030320-dtUUNi/base/pg); Finished `release` profile [optimized] target(s) in 2m 04s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-pg/run-20261220-030320-dtUUNi/pkg-base/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 20 03:05:26 2026
+# head=98eb1cb:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-pg/run-20261220-030320-dtUUNi/head/pg); Finished `release` profile [optimized] target(s) in 2m 03s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-pg/run-20261220-030320-dtUUNi/pkg-head/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 20 03:07:33 2026
+# load at start:  3:07  up 1 day, 11:38, 1 user, load averages: 4.86 6.43 6.51
+round=1 variant=base case=1 instructions=8348485 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=1 variant=head case=1 instructions=8368977 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=1 variant=base case=2 instructions=463245922 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=1 variant=head case=2 instructions=462441661 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=2 variant=head case=1 instructions=8369257 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=2 variant=base case=1 instructions=8376075 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=2 variant=head case=2 instructions=461628339 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=2 variant=base case=2 instructions=462930874 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=3 variant=base case=1 instructions=8410294 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=3 variant=head case=1 instructions=8375012 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=3 variant=base case=2 instructions=463014573 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=3 variant=head case=2 instructions=462334470 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=4 variant=head case=1 instructions=8342222 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=4 variant=base case=1 instructions=8370809 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=4 variant=head case=2 instructions=462119539 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=4 variant=base case=2 instructions=462339832 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=5 variant=base case=1 instructions=8344124 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=5 variant=head case=1 instructions=8314124 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=5 variant=base case=2 instructions=462804142 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=5 variant=head case=2 instructions=461312698 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=6 variant=head case=1 instructions=8349735 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=6 variant=base case=1 instructions=8708998 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=6 variant=head case=2 instructions=462075862 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=6 variant=base case=2 instructions=462332465 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=7 variant=base case=1 instructions=8321910 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=7 variant=head case=1 instructions=8366628 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=7 variant=base case=2 instructions=462857260 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=7 variant=head case=2 instructions=461977618 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=8 variant=head case=1 instructions=8407254 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=8 variant=base case=1 instructions=8400592 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=8 variant=head case=2 instructions=462113818 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=8 variant=base case=2 instructions=462432594 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=9 variant=base case=1 instructions=8415203 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=9 variant=head case=1 instructions=8323599 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=9 variant=base case=2 instructions=461947705 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=9 variant=head case=2 instructions=461579442 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=10 variant=head case=1 instructions=8443651 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=10 variant=base case=1 instructions=8426417 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=10 variant=head case=2 instructions=462169926 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=10 variant=base case=2 instructions=461784657 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=11 variant=base case=1 instructions=8733282 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=11 variant=head case=1 instructions=8373393 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=11 variant=base case=2 instructions=462205749 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=11 variant=head case=2 instructions=461209351 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=12 variant=head case=1 instructions=8411486 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=12 variant=base case=1 instructions=8340137 result=b2:403cf9f6d006656df970c96f03acbc3b:5
+round=12 variant=head case=2 instructions=462045068 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+round=12 variant=base case=2 instructions=462086717 result=b2:b169899b02667f150a0a59b0c5d19eb8:1600
+# load at end:  3:07  up 1 day, 11:38, 1 user, load averages: 4.35 6.27 6.45
+# digests base: hs=b2e28186112e hs_idx=c8d7e8576720 ht=434e343e3416 ht_idx=31493c92dfd0 stats=9b1d8f44c423 
+# digests head: hs=b2e28186112e hs_idx=68ebdde73985 ht=434e343e3416 ht_idx=d0d1c9de4084 stats=9b1d8f44c423 
+# case 1: EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(title), bitbm25.highlight(body), bitbm25.snippet(body), bitbm25.highlight_info(body) FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'
+# case 2: SELECT id, bitbm25.snippet(title, max_num_chars => 30) FROM ht WHERE title ==> 'apple' ORDER BY id
+# median case 1 head vs base: instructions 8.39M [8.32-8.73] vs 8.37M [8.31-8.44] (-0.229%); results equal
+# median case 2 head vs base: instructions 462.39M [461.78-463.25] vs 462.06M [461.21-462.44] (-0.070%); results equal

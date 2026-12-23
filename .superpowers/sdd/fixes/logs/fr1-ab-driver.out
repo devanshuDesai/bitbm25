@@ -1,0 +1,12 @@
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr1-highlight-1-20261218-073526.log
+pg_ab 1 rc=0
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr1-highlight-2-20261218-080646.log
+pg_ab 2 rc=0
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr1-analysis-1-20261218-082850.log
+analysis_ab 1 rc=0
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr1-analysis-2-20261218-085910.log
+analysis_ab 2 rc=0
+base (36812b9): built not pinned: rust-stemmers 1.2.0 by its Cargo.lock; not measuring
+engine_ab 1 rc=1
+base (36812b9): built not pinned: rust-stemmers 1.2.0 by its Cargo.lock; not measuring
+engine_ab 2 rc=1

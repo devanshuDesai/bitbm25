@@ -38,6 +38,7 @@ mod collection;
 mod column;
 mod exclusion;
 mod explain;
+mod heap_bound;
 mod highlight;
 #[doc(hidden)]
 #[cfg(feature = "lab")]
@@ -86,6 +87,7 @@ mod pred;
 mod prepared;
 mod msm;
 mod query;
+mod regexes;
 mod rescore;
 mod tin;
 mod scan;
@@ -107,7 +109,8 @@ pub use analyzer::{field_terms, row_limits, try_field_tokens, Analyzer, ANALYSIS
 pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use explain::{explain, label, quote_term, render, ExplainNode, Expansion, Explained, TermInfo};
-pub use highlight::{best_fragment, fragment_html, fragments, highlight, highlights, mark_scores, merge_touching, placed_tokens, render_tags, snippet, top_fragments, Fragment, Highlighter, Highlights, Mark};
+pub use heap_bound::{table_heap, Budget, Downstream};
+pub use highlight::{best_fragment, fragment_html, fragments, highlight, highlights, mark_scores, merge_touching, placed_tokens, render_tags, snippet, top_fragments, FieldHighlighter, Fragment, Highlighter, Highlights, Mark};
 pub use merge_search::{MergeSearch, RunMember, Tried};
 pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};

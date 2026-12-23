@@ -267,6 +267,421 @@ mod tests {
         assert_eq!(text("SELECT bitbm25.highlight_ansi('aa bb cc', wrap_to => 3, query => 'bb')").unwrap(), "aa\n\x1b[1mbb\x1b[22m\ncc");
     }
 
+    /// F5: the wrap looked over every mark for one joining two words, word by word (O(words x
+    /// marks)), with no interrupt check: 20,000 marked words took seconds and ignored a cancel.
+    /// It merges in one pass now, so wrapping costs about what highlighting does.
+    #[pg_test]
+    fn highlight_ansi_wrap_is_linear() {
+        let doc = (0..40_000).map(|i| if i % 2 == 0 { "apple" } else { "pear" }).collect::<Vec<_>>().join(" ");
+        let run = |wrap: i32| {
+            let t = std::time::Instant::now();
+            let out: String = Spi::get_one_with_args("SELECT bitbm25.highlight_ansi($1, $2, query => 'apple')", &[doc.as_str().into(), wrap.into()]).unwrap().unwrap();
+            assert_eq!(out.matches("\x1b[1m").count(), 20_000);
+            t.elapsed()
+        };
+        let (plain, wrapped) = (0..3).fold((std::time::Duration::MAX, std::time::Duration::MAX), |(p, w), _| (p.min(run(0)), w.min(run(80))));
+        assert!(wrapped < plain * 3 + std::time::Duration::from_millis(500), "wrapping took {wrapped:?}, highlighting {plain:?}");
+    }
+
+    /// I2 (fixes-fr1): `merge_touching` counted every term of the mark grown so far for each mark
+    /// it joined, so N adjacent distinct tokens took N² steps before the first interrupt check
+    /// (8,000 took 747 ms under a 50 ms timeout). highlight_ansi merges the ranges alone, in one
+    /// pass: marks that touch cost what marks apart do.
+    #[pg_test]
+    fn highlight_ansi_touching_marks_are_linear() {
+        let words: Vec<String> = (0..20_000).map(|i| (10_000 + i).to_string()).collect();
+        let run = |doc: &str, marks: usize| {
+            let t = std::time::Instant::now();
+            let out: String = Spi::get_one_with_args("SELECT bitbm25.highlight_ansi($1, 80, query => 'MATCHES .*', tokenizer => 'regex', regex_pattern => '[0-9]{5}')", &[doc.into()]).unwrap().unwrap();
+            assert_eq!(out.matches("\x1b[1m").count(), marks);
+            t.elapsed()
+        };
+        let (touching, apart) = (words.concat(), words.join(" "));
+        let (t, a) = (0..3).fold((std::time::Duration::MAX, std::time::Duration::MAX), |(t, a), _| (t.min(run(&touching, 1)), a.min(run(&apart, words.len()))));
+        assert!(t < a * 3 + std::time::Duration::from_millis(200), "20,000 touching marks took {t:?}, apart {a:?}");
+    }
+
+    /// Finding 2 (fixes-fr2): a highlight's heap had no bound, so a document large enough for its
+    /// marks to outgrow memory aborted the backend (an infallible allocation) or met the OOM
+    /// killer (an allocation overcommitted). A call whose heap bound passes
+    /// `bitbm25.highlight_memory_limit` is refused before it allocates: 53400, naming the setting.
+    /// Each highlight function alike, standalone and bound to a `==>`; under the default the same
+    /// calls give their whole results, and give them again once the setting is reset.
+    #[pg_test]
+    fn highlight_refused_past_its_memory_limit() {
+        let doc = "a b ".repeat(50_000);
+        Spi::run(&format!("CREATE TABLE hb (body text); INSERT INTO hb VALUES ('{doc}'); CREATE INDEX hb_idx ON hb USING bitbm25 (body)")).unwrap();
+        let calls = [
+            ("highlight", "SELECT length(bitbm25.highlight(body, query => 'a'))::text FROM hb"),
+            ("highlight of an array", "SELECT array_length(bitbm25.highlight(ARRAY[body, body], query => 'a'), 1)::text FROM hb"),
+            ("highlight_ansi", "SELECT length(bitbm25.highlight_ansi(body, 80, query => 'a'))::text FROM hb"),
+            ("highlight_info", "SELECT jsonb_array_length(bitbm25.highlight_info(body, query => 'a')->'marks')::text FROM hb"),
+            ("snippet", "SELECT length(bitbm25.snippet(body, query => 'a'))::text FROM hb"),
+            ("bound highlight", "SELECT length(bitbm25.highlight(body))::text FROM hb WHERE body ==> 'a'"),
+        ];
+        let mut wrong = Vec::new();
+        for (what, sql) in calls {
+            let whole = outcome(sql);
+            if whole.starts_with("ERROR") || whole == "(null)" {
+                wrong.push(format!("{what} under the default: {whole}"));
+            }
+            match Spi::run("SET bitbm25.highlight_memory_limit = '1MB'") {
+                Err(e) => wrong.push(format!("{what}: SET bitbm25.highlight_memory_limit: {e}")),
+                Ok(()) => {
+                    let refused = outcome(sql);
+                    Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+                    if !(refused.starts_with("ERROR 53400: ") && refused.contains("bitbm25.highlight_memory_limit")) {
+                        wrong.push(format!("{what} under 1MB: got {refused:?}, want ERROR 53400 naming bitbm25.highlight_memory_limit"));
+                    }
+                }
+            }
+            let again = outcome(sql);
+            if again != whole {
+                wrong.push(format!("{what} after the reset: {again:?}, before {whole:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Fix round 3, Important 1: an English document of a few megabytes, which 98eb1cb highlighted
+    /// with about 14 bytes of heap per byte, is served under the default
+    /// `bitbm25.highlight_memory_limit` by each highlight function (before: refused, its analyzer's
+    /// worst case of a token per byte past the limit). A document whose real tokens pass a limit is
+    /// still refused under it: the same document under 64MB.
+    #[pg_test]
+    fn highlight_serves_documents_of_a_few_megabytes() {
+        let para = "The river runs past the old mill and under the stone bridge, where children stop to watch the boats go by. \
+                    In the spring the water rises over the banks, and the farmers move their sheep to the higher fields until it falls again. \
+                    Nobody remembers who built the bridge, but every winter someone climbs down to clear the ice from its arches before the river freezes. ";
+        let n = 3_500_000 / para.len() + 1;
+        Spi::run(&format!("CREATE TABLE hm (id int, body text); INSERT INTO hm VALUES (1, repeat('{para}', {n})); CREATE INDEX hm_idx ON hm USING bitbm25 (body)")).unwrap();
+        // 'river' twice a paragraph; marks merged in highlight_info and ANSI are as many
+        let rivers = 2 * n;
+        let calls = [
+            ("highlight", "SELECT (length(bitbm25.highlight(body, query => 'river')) - length(body)) / length('<b></b>') FROM hm", rivers.to_string()),
+            ("highlight_ansi", "SELECT (length(bitbm25.highlight_ansi(body, 0, query => 'river')) - length(body)) / 9 FROM hm", rivers.to_string()),
+            ("highlight_info", "SELECT jsonb_array_length(bitbm25.highlight_info(body, query => 'river')->'marks') FROM hm", rivers.to_string()),
+            ("snippet", "SELECT bitbm25.snippet(body, query => 'river') LIKE '%<b>river</b>%' FROM hm", "true".to_string()),
+            ("bound highlight", "SELECT (length(bitbm25.highlight(body)) - length(body)) / length('<b></b>') FROM hm WHERE body ==> 'river'", rivers.to_string()),
+        ];
+        let mut wrong = Vec::new();
+        for (what, sql, want) in &calls {
+            let got = outcome(&format!("SELECT ({sql})::text"));
+            if got != *want {
+                wrong.push(format!("{what} of {} bytes under the default limit: {got}, want {want}", n * para.len()));
+            }
+        }
+        Spi::run("SET bitbm25.highlight_memory_limit = '64MB'").unwrap();
+        for (what, sql, _) in &calls {
+            let refused = outcome(&format!("SELECT ({sql})::text"));
+            if !(refused.starts_with("ERROR 53400: ") && refused.contains("bitbm25.highlight_memory_limit")) {
+                wrong.push(format!("{what} under 64MB: got {refused:?}, want ERROR 53400 naming bitbm25.highlight_memory_limit"));
+            }
+        }
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The last highlight call's heap as its budget counted it (`functions::LAST_HEAP`).
+    #[pg_extern]
+    fn test_last_highlight_heap() -> i64 {
+        crate::functions::LAST_HEAP.with(|h| h.get()) as i64
+    }
+
+    /// Finding 2 (fixes-fr2): what each output allocates, measured (`measure_heap_scope`: the
+    /// backend's Rust heap; Postgres's own memory errors cleanly), stays within what its budget
+    /// counted for the call (the engine's bound and charges with the output's costs, and a
+    /// snippet's HTML) on documents built to reach it: one-letter tokens marked by a term, a
+    /// pattern, a phrase and a proximity, tags filling each mark's parts, wrapped ANSI, JSON,
+    /// every fragment of the snippets, positions, and an array of many elements.
+    #[pg_test]
+    fn highlight_heap_within_what_its_budget_counts() {
+        let letters: String = (0..60_000).map(|i| ["a ", "b ", "c "][i % 3]).collect();
+        Spi::run(&format!("CREATE TABLE hp (body text, parts text[]); INSERT INTO hp VALUES ('{letters}', (SELECT array_agg('a b c ' || g) FROM generate_series(1, 5000) g))")).unwrap();
+        let q = "query => 'a OR b* OR \"a b\" OR a NEAR/3 c', tokenizer => 'whitespace'";
+        let calls = [
+            ("tags", format!("SELECT length(bitbm25.highlight(body, '<b title=\"$QUERY_PART $QUERY_LABEL\">', '</b>', {q}))::text FROM hp")),
+            ("array", format!("SELECT array_length(bitbm25.highlight(parts, '<b title=\"$QUERY_PART\">', '</b>', {q}), 1)::text FROM hp")),
+            ("ansi", format!("SELECT length(bitbm25.highlight_ansi(body, 40, {q}))::text FROM hp")),
+            ("info", format!("SELECT length(bitbm25.highlight_info(body, {q})::text)::text FROM hp")),
+            ("snippets", "SELECT array_length(bitbm25.snippets(body, max_num_chars => 10, \"limit\" => 0, query => 'a OR b* OR \"a b\"'), 1)::text FROM hp".to_string()),
+            ("positions", format!("SELECT array_length(bitbm25.snippet_positions(body, query => 'a OR b*'), 1)::text FROM hp")),
+        ];
+        let (mut wrong, mut seen) = (Vec::new(), Vec::new());
+        for (what, sql) in &calls {
+            let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+            let got = outcome(sql);
+            let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+            let counted = Spi::get_one::<i64>("SELECT tests.test_last_highlight_heap()").unwrap().unwrap();
+            let used = peak - base;
+            seen.push(format!("{what}: {got}, used {used}, counted {counted} ({:.1}x)", counted as f64 / used.max(1) as f64));
+            if got.starts_with("ERROR") || used > counted {
+                wrong.push(format!("{what}: {got}, used {used} past the {counted} its budget counted"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}\nevery call: {}", wrong.join("\n"), seen.join("\n"));
+    }
+
+    /// fixes-fr6 M1: a closing tag's placeholders were charged as if filled, but only the opening
+    /// tag is filled (`render_tags`): at 64kB, twelve marks with a closing tag of 100 literal
+    /// `$QUERY_PART`s were refused. Served now, the closing tag as written; an opening tag's
+    /// placeholders are still filled.
+    #[pg_test]
+    fn literal_closing_tag_charged_as_written() {
+        let end = "$QUERY_PART".repeat(100);
+        Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
+        let closing = outcome("SELECT bitbm25.highlight(repeat('a ', 12), '<b>', repeat('$QUERY_PART', 100), query => 'a')");
+        let opening = outcome("SELECT bitbm25.highlight('a b', repeat('$QUERY_PART', 2), '</b>', query => 'a')");
+        let both = outcome("SELECT bitbm25.highlight('a b', '<b title=\"$QUERY_PART\">', '$QUERY_PART</b>', query => 'a')");
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        let want = format!("<b>a{end} ").repeat(12);
+        assert_eq!(closing, want, "a literal closing tag under 64kB");
+        assert!(!opening.starts_with("ERROR") && !opening.contains("$QUERY_PART"), "an opening tag's placeholders filled: {opening}");
+        // the same placeholder in both: the opening tag's filled, the closing tag's as written
+        assert!(both.starts_with("<b title=\"") && !both.starts_with("<b title=\"$") && both.matches("$QUERY_PART").count() == 1 && both.contains("a$QUERY_PART</b>"), "the same placeholder in both tags: {both}");
+    }
+
+    /// fixes-fr6 I1: an array's preparation reserved a slice for every element, NULL or not, and
+    /// another for every element again, before the limit was consulted, and held both through the
+    /// highlight uncharged: at 64kB, an array of 10,000 NULLs reserved 320,000 bytes before its
+    /// refusal. Both entry points, standalone and bound, at 64kB: 10,000 NULLs, with and without
+    /// one present element, are refused 53400 (their 24-byte output slots alone pass it), and
+    /// 100 NULLs with one present element are served; the call's Rust heap peak (measured, not
+    /// only its SQLSTATE) stays within the limit every time. fixes-fr7 I1: 4,096 empty strings,
+    /// whose slices take the 64kB exactly, passed the check of the slices alone and held them
+    /// while the refusal (their output slots pass the limit) built its diagnostic: they are
+    /// refused before the slices are held.
+    #[pg_test]
+    fn array_preparation_within_its_limit() {
+        Spi::run("CREATE TABLE hn (body text); INSERT INTO hn VALUES ('a b'); CREATE INDEX hn_idx ON hn USING bitbm25 (body)").unwrap();
+        let nulls = ["NULL"; 23].join(", ");
+        let arrays = [
+            ("10,000 NULLs", "array_fill(NULL::text, ARRAY[10000])", None),
+            ("10,000 NULLs and one present", "array_fill(NULL::text, ARRAY[10000]) || ARRAY['a b']", None),
+            ("100 NULLs and one present", "array_fill(NULL::text, ARRAY[100]) || ARRAY['a b']", Some("1")),
+            ("4,096 empty strings", "array_fill(''::text, ARRAY[4096])", None),
+        ];
+        let mut wrong = Vec::new();
+        for (what, array, served) in arrays {
+            let calls = [
+                ("highlight", format!("SELECT coalesce(array_length(array_remove(bitbm25.highlight({array}, '<b>', '</b>', query => 'a'), NULL), 1), 0)::text")),
+                ("highlight_bound", format!("SELECT coalesce(array_length(array_remove(bitbm25.highlight_bound({array}, '<b>', '</b>', ARRAY['a'], 'hn_idx'::regclass, 1::int2, NULL, {nulls}), NULL), 1), 0)::text")),
+            ];
+            for (entry, sql) in &calls {
+                Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
+                let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+                let got = outcome(sql);
+                let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+                Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+                let used = peak - base;
+                let ok = match served {
+                    Some(want) => got == want,
+                    None => got.starts_with("ERROR 53400: ") && got.contains("bitbm25.highlight_memory_limit"),
+                };
+                if !ok || used > 64 << 10 {
+                    wrong.push(format!("{entry} of {what} at 64kB: {got}, its heap peaked {used} bytes past its start"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// fixes-fr9: `MATCHES foo.*bar` over a few words is served at 1MB, standalone and bound, where a
+    /// regular expression counted 24 MB whatever it was and a call was refused under any smaller
+    /// limit; and one of 500 capture groups, over one word of 50 Thai letters, is served under the
+    /// default limit and marks the word.
+    #[pg_test]
+    fn regular_expressions_fit_the_limit() {
+        Spi::run("CREATE TABLE hr (body text); INSERT INTO hr VALUES ('a foobar and foo7bar'); CREATE INDEX hr_idx ON hr USING bitbm25 (body)").unwrap();
+        Spi::run("SET bitbm25.highlight_memory_limit = '1MB'").unwrap();
+        let standalone = outcome("SELECT bitbm25.highlight('a foobar and foo7bar', query => 'MATCHES foo.*bar')");
+        let bound = outcome("SELECT bitbm25.highlight(body) FROM hr WHERE body ==> 'MATCHES foo.*bar'");
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        let want = "a <b>foobar</b> and <b>foo7bar</b>";
+        assert_eq!((standalone.as_str(), bound.as_str()), (want, want));
+        let groups = outcome(&format!("SELECT bitbm25.highlight('{}', query => 'MATCHES {}|\\b\\w{{50}}\\b', tokenizer => 'whitespace')", "ก".repeat(50), "(a)".repeat(500)));
+        assert_eq!(groups, format!("<b>{}</b>", "ก".repeat(50)));
+    }
+
+    /// fixes-fr8 item 6 (I1 of the fifth re-check): what a highlight's output counts for a list
+    /// is what its reservation takes, for one to three elements too, where a growing vector's
+    /// least capacity of four took 64 bytes for a slice charged 16.
+    #[pg_test]
+    fn reservations_take_what_they_count() {
+        for n in 0..=5 {
+            let (mut slices, mut slots): (Vec<&str>, Vec<Option<String>>) = (Vec::new(), Vec::new());
+            crate::functions::reserve(&mut slices, n, 0);
+            crate::functions::reserve(&mut slots, n, 0);
+            assert_eq!((slices.capacity(), slots.capacity()), (n, n), "room for {n}");
+        }
+    }
+
+    /// Finding 4 (fixes-fr2): the engine's merge of touching marks, behind highlight with tags
+    /// and highlight_info, polled no interrupt, so a cancel waited for the whole merge. It polls
+    /// every 4,096 marks: a cancel at its second poll (`bitbm25.test_cancel_in_expansion`, the
+    /// highlight pass) ends the statement as a user's cancel does (57014), and one past its last
+    /// poll lets it finish with the whole result.
+    #[pg_test]
+    fn highlight_merge_polls_for_interrupts() {
+        let doc: String = (0..20_000).map(|i| (10_000 + i).to_string()).collect();
+        Spi::run(&format!("CREATE TABLE hm (body text); INSERT INTO hm VALUES ('{doc}')")).unwrap();
+        let args = "query => 'MATCHES .*', tokenizer => 'regex', regex_pattern => '[0-9]{5}'";
+        let calls = [
+            ("highlight", format!("SELECT length(bitbm25.highlight(body, {args}))::text FROM hm")),
+            ("highlight_info", format!("SELECT jsonb_array_length(bitbm25.highlight_info(body, {args})->'marks')::text FROM hm")),
+        ];
+        let mut wrong = Vec::new();
+        for (what, sql) in &calls {
+            for (at, want) in [("highlight:2", "ERROR 57014: canceling statement due to user request"), ("highlight:1000", "")] {
+                Spi::run(&format!("SET bitbm25.test_cancel_in_expansion = '{at}'")).unwrap();
+                let got = outcome(sql);
+                Spi::run("RESET bitbm25.test_cancel_in_expansion").unwrap();
+                let ok = if want.is_empty() { got.parse::<u64>().is_ok() } else { got == want };
+                if !ok {
+                    wrong.push(format!("{what} cancelled at {at}: got {got:?}, want {}", if want.is_empty() { "the whole result" } else { want }));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// I3 (fixes-fr1): a mark that ends or starts inside the whitespace a line break replaces (a
+    /// regex or n-gram token can hold whitespace) came after the break in the render, which had
+    /// already passed its bytes: "byte range starts at 4 but ends at 2". A break replaces only the
+    /// whitespace outside marks: a mark is never split.
+    #[pg_test]
+    fn highlight_ansi_breaks_beside_marks_holding_whitespace() {
+        let ansi = |args: &str| {
+            let sql = format!("SELECT bitbm25.highlight_ansi('a   b', 1, {args})");
+            Spi::run(&format!(
+                "CREATE OR REPLACE FUNCTION pg_temp.ansi_or_error() RETURNS text LANGUAGE plpgsql AS $f$
+                 DECLARE r text; BEGIN EXECUTE {} INTO r; RETURN r; EXCEPTION WHEN OTHERS THEN RETURN 'ERROR: ' || SQLERRM; END $f$",
+                pgrx::spi::quote_literal(&sql)
+            ))
+            .unwrap();
+            text("SELECT pg_temp.ansi_or_error()").unwrap()
+        };
+        let got = [
+            ansi("query => 'MATCHES a.*', tokenizer => 'regex', regex_pattern => '[a-z] ?'"),
+            ansi("query => 'MATCHES .*b', tokenizer => 'regex', regex_pattern => ' ?[a-z]'"),
+            ansi("query => 'MATCHES a.*', tokenizer => 'ngram', ngram_min => 2, ngram_max => 2"),
+        ];
+        assert_eq!(got, ["\x1b[1ma \x1b[22m\nb", "a\n\x1b[1m b\x1b[22m", "\x1b[1ma \x1b[22m\nb"]);
+    }
+
+    /// Finding 7 (fixes-fr2): the wrap counted a broken run as gone, but the break keeps the
+    /// whitespace a mark holds (I3), so `a   b c` at width 3 with ` b` marked put ` b c`, four
+    /// characters, on one line, and a mark's whitespace after a word could push that line past
+    /// the width. No line is wider than the width unless it is one word a break can't split (no
+    /// whitespace outside a mark), and the marks are the unwrapped render's, whole: marks holding
+    /// whitespace before a word, after one, and both (n-grams), at widths 1 to 8.
+    #[pg_test]
+    fn highlight_ansi_lines_fit_beside_marks_holding_whitespace() {
+        let ansi = |doc: &str, width: i32, args: &str| -> String { Spi::get_one_with_args(&format!("SELECT bitbm25.highlight_ansi($1, $2, {args})"), &[doc.into(), width.into()]).unwrap().unwrap() };
+        let mut wrong = Vec::new();
+        // Codex's case, and the mark's whitespace after a word
+        for (doc, width, args, want) in [
+            ("a   b c", 3, "query => 'MATCHES .*b', tokenizer => 'regex', regex_pattern => ' ?[a-z]'", "a\n\x1b[1m b\x1b[22m\nc"),
+            ("aa b   c", 4, "query => 'MATCHES b.*', tokenizer => 'regex', regex_pattern => '[a-z]+ ?'", "aa\n\x1b[1mb \x1b[22m\nc"),
+        ] {
+            let got = ansi(doc, width, args);
+            if got != want {
+                wrong.push(format!("{doc:?} at width {width}: got {got:?}, want {want:?}"));
+            }
+        }
+        // each line of a render as (character, marked), and its marks' texts
+        let read = |out: &str| {
+            let (mut lines, mut marks, mut on) = (vec![Vec::new()], Vec::<String>::new(), false);
+            let mut rest = out;
+            while !rest.is_empty() {
+                if let Some(r) = rest.strip_prefix("\x1b[1m") {
+                    (on, rest) = (true, r);
+                    marks.push(String::new());
+                } else if let Some(r) = rest.strip_prefix("\x1b[22m") {
+                    (on, rest) = (false, r);
+                } else {
+                    let c = rest.chars().next().unwrap();
+                    rest = &rest[c.len_utf8()..];
+                    if on {
+                        marks.last_mut().unwrap().push(c);
+                    }
+                    if c == '\n' {
+                        lines.push(Vec::new());
+                    } else {
+                        lines.last_mut().unwrap().push((c, on));
+                    }
+                }
+            }
+            (lines, marks)
+        };
+        // words of a, b and c, one to three spaces apart
+        let mut s = 0x2545F4914F6CDD1Du64;
+        let mut next = |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % n) as usize
+        };
+        let mut docs = Vec::new();
+        for _ in 0..40 {
+            let mut doc = String::new();
+            for k in 0..3 + next(5) {
+                if k > 0 {
+                    doc.push_str(&" ".repeat(1 + next(3)));
+                }
+                for _ in 0..1 + next(3) {
+                    doc.push((b'a' + next(3) as u8) as char);
+                }
+            }
+            docs.push(doc);
+        }
+        let marks_a = "query => 'MATCHES .*a.*', tokenizer =>";
+        let analyzers = [
+            ("before", format!("{marks_a} 'regex', regex_pattern => ' ?[a-z]+'")),
+            ("after", format!("{marks_a} 'regex', regex_pattern => '[a-z]+ ?'")),
+            ("n-gram", format!("{marks_a} 'ngram', ngram_min => 2, ngram_max => 2")),
+        ];
+        let mut held = 0;
+        for doc in &docs {
+            for (name, args) in &analyzers {
+                let (_, whole) = read(&ansi(doc, 0, args));
+                held += whole.iter().filter(|m| m.contains(' ')).count();
+                for width in 1..=8 {
+                    let out = ansi(doc, width, args);
+                    let (lines, marks) = read(&out);
+                    for l in lines.iter().filter(|l| l.len() > width as usize && l.iter().any(|&(c, on)| c == ' ' && !on)) {
+                        wrong.push(format!("{name}, width {width}, {doc:?}: a line of {} in {out:?}", l.len()));
+                    }
+                    if marks != whole {
+                        wrong.push(format!("{name}, width {width}, {doc:?}: marks {marks:?}, unwrapped {whole:?}"));
+                    }
+                }
+            }
+        }
+        assert!(held > 100, "{held} marks holding whitespace: a weak test");
+        assert!(wrong.is_empty(), "{} wrong ({} renders, {held} marks holding whitespace):\n{}", wrong.len(), 2 + docs.len() * analyzers.len() * 8, wrong.join("\n"));
+    }
+
+    /// F6: a highlight whose reservation fails raises ERROR 53200 naming the highlight and its
+    /// bytes, never an abort, and the session goes on: the statement succeeds once the engine's
+    /// hook (`bitbm25.test_fail_reservation`) is off. One statement per highlight site.
+    #[pg_test]
+    fn highlight_out_of_memory_is_an_error() {
+        let doc = "an apple a day, the apple grower";
+        let hl = format!("SELECT bitbm25.highlight('{doc}', query => 'apple OR \"apple grower\"')");
+        let snippet = format!("SELECT bitbm25.snippet('{doc}', query => 'apple')");
+        for (site, sql) in [("placed", &hl), ("terms", &hl), ("rows", &hl), ("marks", &hl), ("slots", &hl), ("render", &hl), ("tokens", &snippet)] {
+            let want = Spi::get_one::<String>(sql).unwrap();
+            Spi::run(&format!("SET bitbm25.test_fail_reservation = 'highlight:{site}:1'")).unwrap();
+            let f = fields(sql);
+            Spi::run("RESET bitbm25.test_fail_reservation").unwrap();
+            assert_eq!((f[0].as_str(), f[1].as_str()), ("53200", "out of memory"), "{site}: {f:?}");
+            assert!(f[2].starts_with(&format!("bitbm25 highlight of a document of {} bytes", doc.len())), "{site}: {f:?}");
+            assert_eq!(Spi::get_one::<String>(sql).unwrap(), want, "{site}: after");
+        }
+    }
+
+
     #[pg_test]
     fn highlight_info_keys() {
         let got = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.highlight_info('fuji apple', query => 'apple OR \"fuji apple\"')").unwrap().unwrap().0;
@@ -450,6 +865,198 @@ mod tests {
         assert_eq!(runs("SELECT bitbm25.highlight(body, stemmer => 'en') FROM docs WHERE body ==> 'apple'"), "<b>apple</b> pie");
     }
 
+    /// F3: a jsonb sub-field document matched a jsonb column's index only, never an expression
+    /// index on the sub-field itself: unbound, the call raised highlight-no-query. It binds to
+    /// that index as its text field.
+    #[pg_test]
+    fn bound_jsonb_subfield_expression_index() {
+        Spi::run("CREATE TABLE jx (id int, meta jsonb); INSERT INTO jx VALUES (1, '{\"title\": \"Apple pie\"}'); CREATE INDEX jx_idx ON jx USING bitbm25 ((meta->>'title'))").unwrap();
+        let sql = "SELECT bitbm25.highlight(meta->>'title') FROM jx WHERE meta->>'title' ==> 'apple'";
+        assert_eq!(decision(sql), "apple|jx_idx|1|null");
+        assert_eq!(runs(sql), "<b>Apple</b> pie");
+    }
+
+    /// C1 (fixes-fr1): a column or expression key matched the document whatever its opclass, so
+    /// a keyword key's four bytes of options were read as a text field's, and the backend died
+    /// (SIGBUS). Only a text field holds a document: a keyword key is passed over, for the jsonb
+    /// column beside it, or for the text key on the same column (planning binds it; the scan then
+    /// refuses the `==>` there, as it does without a highlight).
+    #[pg_test]
+    fn bound_passes_over_keys_that_are_not_text_fields() {
+        Spi::run(
+            "CREATE TABLE jk (meta jsonb);
+             INSERT INTO jk VALUES ('{\"title\": \"running fast\"}');
+             CREATE INDEX jk_json ON jk USING bitbm25 ((meta->>'title') bitbm25_keyword_ops, meta);
+             CREATE TABLE jc (body text);
+             INSERT INTO jc VALUES ('running fast');
+             CREATE INDEX jc_two ON jc USING bitbm25 (body bitbm25_keyword_ops, body)",
+        )
+        .unwrap();
+        let json = "SELECT bitbm25.highlight(meta->>'title') FROM jk WHERE meta->>'title' ==> 'running'";
+        assert_eq!(runs(json), "<b>running</b> fast");
+        assert_eq!(decision(json), "running|jk_json|2|[\"title\"]");
+        let column = "SELECT bitbm25.highlight(body) FROM jc WHERE body ==> 'running'";
+        assert_eq!(decision(column), "running|jc_two|2|null");
+        assert_eq!(Spi::get_one::<i32>("SELECT 1").unwrap(), Some(1), "the backend that planned them lives on");
+    }
+
+    /// C3 (fixes-fr1): with a jsonb column and an expression on its sub-field in one index, the
+    /// highlight took whichever key came first, while the scan answers from the expression (an
+    /// exact text field before a jsonb path, `target_of`). Both orders highlight with the
+    /// expression's stemmer.
+    #[pg_test]
+    fn bound_jsonb_subfield_prefers_the_expression_key() {
+        Spi::run(
+            "CREATE TABLE ja (meta jsonb); INSERT INTO ja VALUES ('{\"title\": \"running fast\"}');
+             CREATE INDEX ja_idx ON ja USING bitbm25 (meta, (meta->>'title') bitbm25_text_ops (stemmer = 'en'));
+             CREATE TABLE jb (meta jsonb); INSERT INTO jb VALUES ('{\"title\": \"running fast\"}');
+             CREATE INDEX jb_idx ON jb USING bitbm25 ((meta->>'title') bitbm25_text_ops (stemmer = 'en'), meta)",
+        )
+        .unwrap();
+        for (table, attno) in [("ja", 2), ("jb", 1)] {
+            let sql = format!("SELECT bitbm25.highlight(meta->>'title') FROM {table} WHERE meta->>'title' ==> 'run'");
+            assert_eq!(runs(&sql), "<b>running</b> fast", "{table}");
+            assert_eq!(decision(&sql), format!("run|{table}_idx|{attno}|null"), "{table}");
+        }
+    }
+
+    /// The value of the one-row, one-column `sql`, `(null)` for no row or a NULL, or
+    /// `ERROR <state>: <message>`, so each case of a test reports whichever fails first.
+    fn outcome(sql: &str) -> String {
+        Spi::run(&format!(
+            "CREATE OR REPLACE FUNCTION pg_temp.outcome() RETURNS text LANGUAGE plpgsql AS $f$
+             DECLARE r text; s text; m text;
+             BEGIN
+               EXECUTE {} INTO r;
+               RETURN coalesce(r, '(null)');
+             EXCEPTION
+               WHEN query_canceled THEN
+                 GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT;
+                 RETURN 'ERROR ' || s || ': ' || m;
+               WHEN OTHERS THEN
+                 GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT;
+                 RETURN 'ERROR ' || s || ': ' || m;
+             END $f$",
+            pgrx::spi::quote_literal(sql)
+        ))
+        .unwrap();
+        Spi::get_one::<String>("SELECT pg_temp.outcome()").unwrap().unwrap()
+    }
+
+    /// Finding 1 (fixes-fr2): the scan, its settings check, join binding and costing took the
+    /// first key holding the document whatever its opclass, and when that was a keyword key fell
+    /// back to the jsonb column (or, on a plain column, found no field), while the highlight took
+    /// the first text key: a keyword key before the text key on one document made them use
+    /// different analyzers. One rule binds them all: the first text key holding the document,
+    /// else a jsonb key holding it as a path. Every key order answers alike: 20 of 200 rows
+    /// match `run` under the text key's English stemmer, the highlight marks `running`, a join
+    /// finds the same 20, a second index holding the text key alone agrees on its settings, and
+    /// the planner estimates the same rows.
+    #[pg_test]
+    fn one_binding_rule_in_every_key_order() {
+        let (sub, kw, en) = ("(meta->>'title')", "bitbm25_keyword_ops", "bitbm25_text_ops (stemmer = 'en')");
+        // (table, its document, its keys, the text key's attno)
+        let cases = [
+            ("o1", "meta->>'title'", format!("{sub} {kw}, {sub} {en}, meta"), 2),
+            ("o2", "meta->>'title'", format!("{sub} {en}, {sub} {kw}, meta"), 1),
+            ("o3", "meta->>'title'", format!("meta, {sub} {kw}, {sub} {en}"), 3),
+            ("o4", "body", format!("body {kw}, body {en}"), 2),
+            ("o5", "body", format!("body {en}, body {kw}"), 1),
+        ];
+        Spi::run("CREATE TABLE q (w text); INSERT INTO q VALUES ('run')").unwrap();
+        let rows = "SELECT CASE WHEN g % 10 = 0 THEN 'running fast' ELSE 'walking slow' END AS body FROM generate_series(1, 200) g";
+        for (t, doc, keys, _) in &cases {
+            let (col, value) = if doc.starts_with("meta") { ("meta jsonb", "jsonb_build_object('title', body)") } else { ("body text", "body") };
+            Spi::run(&format!("CREATE TABLE {t} ({col}); INSERT INTO {t} SELECT {value} FROM ({rows}) r; CREATE INDEX {t}_idx ON {t} USING bitbm25 ({keys}); ANALYZE {t}")).unwrap();
+        }
+        let estimate = |t: &str, doc: &str| {
+            let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) SELECT 1 FROM {t} WHERE {doc} ==> 'run'")).unwrap().unwrap().0;
+            plan[0]["Plan"]["Plan Rows"].as_f64().unwrap()
+        };
+        let reference = estimate("o5", "body");
+        let mut wrong = Vec::new();
+        let mut check = |what: String, got: String, want: &str| {
+            if got != want {
+                wrong.push(format!("{what}: got {got:?}, want {want:?}"));
+            }
+        };
+        for (t, doc, _, attno) in &cases {
+            check(format!("{t} scan"), outcome(&format!("SELECT count(*)::text FROM {t} WHERE {doc} ==> 'run'")), "20");
+            check(format!("{t} highlight"), outcome(&format!("SELECT bitbm25.highlight({doc}) FROM {t} WHERE {doc} ==> 'run' LIMIT 1")), "<b>running</b> fast");
+            check(format!("{t} highlight binding"), decision(&format!("SELECT bitbm25.highlight({doc}) FROM {t} WHERE {doc} ==> 'run'")), &format!("run|{t}_idx|{attno}|null"));
+            check(format!("{t} join"), outcome(&format!("SELECT count(*)::text FROM q JOIN {t} ON {doc} ==> q.w")), "20");
+            check(format!("{t} estimate"), estimate(t, doc).to_string(), &reference.to_string());
+        }
+        // the settings check: a second index holding the text key alone has the same settings
+        Spi::run(&format!("CREATE INDEX o1_alone ON o1 USING bitbm25 ({sub} {en}); CREATE INDEX o4_alone ON o4 USING bitbm25 (body {en})")).unwrap();
+        for (t, doc) in [("o1", "meta->>'title'"), ("o4", "body")] {
+            check(format!("{t} beside a second index"), outcome(&format!("SELECT count(*)::text FROM {t} WHERE {doc} ==> 'run'")), "20");
+        }
+        assert!(wrong.is_empty(), "{} case(s) bind another key:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// C2 (fixes-fr1): F1 checked R17 for a right side's Var at every level, so a correlated
+    /// reference to a level above the call, which Postgres evaluates there for the call as for
+    /// the `==>`, was dropped where that level groups or outer-joins it: `apple pie` highlighted
+    /// as `apple <b>pie</b>`, or with nothing else bound raised highlight-no-query. Such a
+    /// reference binds; a Var moved to the call from another place of its own level (a SubLink,
+    /// the WHERE of a level above the call) is still checked there.
+    ///
+    /// Finding 5 (fixes-fr2): on Postgres 18 a call below a grouped level names that level's
+    /// columns through its grouping, which no `==>` names: the document bound nothing (with no
+    /// other query, highlight-no-query), and the outer column was named as the grouping's. Each
+    /// is the expression its level groups by, so both versions bind and mark alike.
+    #[pg_test]
+    fn bound_correlated_outer_columns() {
+        bound_tables();
+        Spi::run("INSERT INTO authors VALUES (2, 'apple')").unwrap();
+        let mut wrong = Vec::new();
+        let mut check = |what: String, got: String, want: &str| {
+            if got != want {
+                wrong.push(format!("{what}: got {got:?}, want {want:?}"));
+            }
+        };
+        let sub = |extra: &str| format!("(SELECT bitbm25.highlight(d.body) FROM docs d WHERE d.body ==> a.bio{extra} LIMIT 1)");
+        for (from, why) in [("FROM authors a WHERE a.id = 2 GROUP BY a.bio", "grouped"), ("FROM src s LEFT JOIN authors a ON a.id = s.id + 1", "outer-joined")] {
+            let both = format!("SELECT {} {from}", sub(" AND d.body ==> 'pie'"));
+            check(format!("{why}: {both}"), outcome(&both), "<b>apple</b> <b>pie</b>");
+            // the outer column, a level up (`^1`)
+            check(format!("{why}, decision: {both}"), decision(&both), "a.bio^1,pie|docs_idx|1|null");
+            let alone = format!("SELECT {} {from}", sub(""));
+            check(format!("{why}: {alone}"), outcome(&alone), "<b>apple</b> pie");
+        }
+        // moved across levels: from a level's WHERE to the call in its target list, one level
+        // below or two, the column grouped away or on an outer join's nullable side there (R17
+        // (b), (c)): only `pie` binds; grouped by the level, the column binds too
+        let (from, both) = ("FROM docs d JOIN authors a ON a.id = d.id + 1", "WHERE d.body ==> a.bio AND d.body ==> 'pie'");
+        let pie = ("pie|docs_idx|1|null", "apple <b>pie</b>");
+        for (sql, why, (decided, marked)) in [
+            (format!("SELECT (SELECT bitbm25.highlight(d.body)) {from} {both} GROUP BY d.body"), "R17 (c)", pie),
+            (format!("SELECT (SELECT (SELECT bitbm25.highlight(d.body))) {from} {both} GROUP BY d.body"), "R17 (c), two levels below", pie),
+            (format!("SELECT (SELECT bitbm25.highlight(d.body)) {from} {both} GROUP BY d.body, a.bio"), "grouped by both", ("a.bio^1,pie|docs_idx|1|null", "<b>apple</b> <b>pie</b>")),
+            (format!("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d LEFT JOIN authors a ON a.id = d.id + 1 {both}"), "R17 (b)", pie),
+        ] {
+            check(format!("{why}, decision: {sql}"), decision(&sql), decided);
+            check(format!("{why}: {sql}"), outcome(&sql), marked);
+        }
+        assert!(wrong.is_empty(), "{} case(s) wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// F4: candidate indexes were compared without position_gaps, so of two on one column that
+    /// differ only there the first by oid bound, whichever the scan used, and a returned row
+    /// could go unmarked. They conflict, as indexes differing in other settings do.
+    #[pg_test]
+    fn bound_options_conflict_on_position_gaps() {
+        Spi::run(
+            "CREATE TABLE gp (body text); INSERT INTO gp VALUES ('apple pie');
+             CREATE INDEX gp_a ON gp USING bitbm25 (body) WITH (positions = true);
+             CREATE INDEX gp_b ON gp USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve')",
+        )
+        .unwrap();
+        let f = fields("SELECT bitbm25.highlight(body) FROM gp WHERE body ==> 'apple'");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42P08", "index-settings-conflict"), "{f:?}");
+    }
+
     #[pg_test]
     fn bound_right_side_levels() {
         bound_tables();
@@ -465,6 +1072,31 @@ mod tests {
         assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON d.body ==> a.bio GROUP BY d.body"), "unbound", "R17 (c)");
         assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON d.body ==> a.bio GROUP BY d.body, a.bio"), "a.bio|docs_idx|1|null");
         assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM src s LEFT JOIN (docs d JOIN authors a ON d.body ==> a.bio) ON s.id = d.id"), "unbound", "R17 (b)");
+    }
+
+    /// F1: R17 was checked only for Vars of the `==>`'s own level, so a SubLink's right side
+    /// naming an outer level's column was lifted to the call where that column isn't available
+    /// (an outer join's nullable side, a column the level doesn't group by) and bound. Each is
+    /// unbound now, planning without error, and an available column still binds (the positive
+    /// control). (`OFFSET 0` keeps the EXISTS a SubLink Postgres doesn't simplify; run, such a
+    /// `==>` raises operator-without-index, so only planning is asked here.)
+    #[pg_test]
+    fn bound_sublink_outer_columns_available() {
+        bound_tables();
+        let planned = |sql: &str| {
+            let q = format!("SELECT tests.test_fn_bindings({})::text", pgrx::spi::quote_literal(sql));
+            let v: serde_json::Value = serde_json::from_str(&Spi::get_one::<String>(&q).unwrap().unwrap()).unwrap();
+            (decision(sql), v["error"].as_str().map(str::to_string))
+        };
+        let sub = "EXISTS (SELECT 1 WHERE d.body ==> a.bio OFFSET 0)";
+        for (sql, why) in [
+            (format!("SELECT bitbm25.highlight(d.body) FROM docs d LEFT JOIN authors a ON a.id = d.id WHERE {sub}"), "R17 (b)"),
+            (format!("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON a.id = d.id WHERE {sub} GROUP BY d.body"), "R17 (c)"),
+        ] {
+            assert_eq!(planned(&sql), ("unbound".to_string(), None), "{why}: {sql}");
+        }
+        let available = format!("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON a.id = d.id WHERE {sub}");
+        assert_eq!(planned(&available), ("a.bio|docs_idx|1|null".to_string(), None));
     }
 
     #[pg_test]
@@ -531,6 +1163,135 @@ mod tests {
         Spi::run("CREATE TABLE sd (id int, body text); INSERT INTO sd SELECT g, 'common filler' FROM generate_series(1, 99) g; INSERT INTO sd VALUES (100, 'common xxxxxxxxxx yyyyyyyyyy rare'); CREATE INDEX sd_idx ON sd USING bitbm25 (body)").unwrap();
         assert_eq!(runs("SELECT bitbm25.snippet(body, max_num_chars => 10) FROM sd WHERE body ==> 'rare OR common' AND id = 100"), "<b>rare</b>");
         assert_eq!(runs("SELECT bitbm25.snippet('common xxxxxxxxxx yyyyyyyyyy rare', max_num_chars => 10, query => 'rare OR common')"), "<b>common</b>", "standalone: equal scores, the first");
+    }
+
+    /// fixes-fr6 I2: a bound snippet missing a term's df opened the index with its
+    /// pending rows, and a backend holding none of them built the whole pending list into a
+    /// segment for it, outside `bitbm25.highlight_memory_limit`: the call's heap grew with the
+    /// list. Behind one tiny document, with 0, 1,000 and 10,000 filler rows pending, raw and
+    /// analyzed, a call from a backend holding nothing of the index (`view::forget`) uses within
+    /// 64 KiB of the Rust heap (`measure_heap_scope`) it uses over the shortest list; and its
+    /// fragments rank by the df the rows give, 1/(1 + df) each: with no pending rows, cold, warmed
+    /// by a scan, and with rows appended since that scan.
+    #[pg_test]
+    fn snippet_df_holds_no_pending_list() {
+        let doc = "kiwi xxxxxxxxxx plum yyyyyyyyyy fig";
+        let call = format!("SELECT bitbm25.snippets_bound('{doc}', '<b>', '</b>', 10, 0, 0, 'score', ARRAY['kiwi OR plum OR fig'], 'sp_idx'::regclass, 1::int2, NULL)::text");
+        // each term its own fragment, the fewest rows first
+        let ranked = |kiwi: u32, plum: u32, fig: u32| {
+            let mut by = [(kiwi, "kiwi"), (plum, "plum"), (fig, "fig")];
+            by.sort();
+            format!("{{{}}}", by.map(|(_, t)| format!("<b>{t}</b>")).join(","))
+        };
+        let (mut wrong, mut seen) = (Vec::new(), Vec::new());
+        // the warming scan reads the index in this backend
+        Spi::run("SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0").unwrap();
+        for analyzed in [false, true] {
+            let mut shortest = None;
+            for filler in [0, 1_000, 10_000] {
+                let what = format!("pending_analyzed = {analyzed}, {filler} filler rows");
+                // the segment: kiwi in 6 rows, plum in 1, fig in 3 (the document's own row among them)
+                Spi::run(&format!(
+                    "DROP TABLE IF EXISTS sp; CREATE TABLE sp (id int, body text);
+                     INSERT INTO sp VALUES (1, '{doc}'), (2, 'kiwi'), (3, 'kiwi'), (4, 'kiwi kiwi'), (5, 'kiwi'), (6, 'kiwi fig'), (7, 'fig');
+                     CREATE INDEX sp_idx ON sp USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, pending_analyzed = {analyzed})"
+                ))
+                .unwrap();
+                let (got, want) = (outcome(&call), ranked(6, 1, 3));
+                if got != want {
+                    wrong.push(format!("{what}, none pending yet: {got}, want {want}"));
+                }
+                // pending: plum in 4 rows (twice in each: its df counts rows), fig in 1, the filler
+                // between them
+                Spi::run(&format!(
+                    "INSERT INTO sp VALUES (8, 'plum plum'), (9, 'plum plum');
+                     INSERT INTO sp SELECT 100 + g, 'filler ' || g || ' lorem ipsum dolor sit amet ' || md5(g::text) FROM generate_series(1, {filler}) g;
+                     INSERT INTO sp VALUES (10, 'plum plum'), (11, 'plum plum'), (12, 'fig')"
+                ))
+                .unwrap();
+                crate::view::forget(&crate::testing::open_named("sp_idx"));
+                let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+                let cold = outcome(&call);
+                let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+                let used = peak - base;
+                let least = *shortest.get_or_insert(used);
+                seen.push(format!("{what}: {used} bytes"));
+                if used > least + (64 << 10) {
+                    wrong.push(format!("{what}: a cold call used {used} bytes of heap, {} past the shortest list's", used - least));
+                }
+                let want = ranked(6, 5, 4);
+                if cold != want {
+                    wrong.push(format!("{what}, cold: {cold}, want {want}"));
+                }
+                Spi::run("SELECT id FROM sp WHERE body ==> 'kiwi OR plum OR fig'").unwrap();
+                if crate::view::cached_parts(&crate::testing::open_named("sp_idx")).is_empty() {
+                    wrong.push(format!("{what}: the scan left no pending parts, so no call below reads them"));
+                }
+                let warm = outcome(&call);
+                if warm != want {
+                    wrong.push(format!("{what}, warm: {warm}, want {want}"));
+                }
+                // three fig rows past the parts the scan built
+                Spi::run("INSERT INTO sp VALUES (13, 'fig'), (14, 'fig'), (15, 'fig')").unwrap();
+                let (appended, want) = (outcome(&call), ranked(6, 5, 7));
+                if appended != want {
+                    wrong.push(format!("{what}, three rows appended since the scan: {appended}, want {want}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}\nevery cold call: {}", wrong.join("\n"), seen.join("\n"));
+    }
+
+    /// fixes-fr8 item 2 (the fifth re-check): at 128 kB, a query `z`, an empty opening tag and a
+    /// closing tag of 30,000 bytes, over 65 copies of `c` and then `z` at one call site: their
+    /// lengths share a remembered bound's slot, so the site built its table of short values' slots
+    /// (114,688 bytes), counted it in the call's heap, and refused the `z` its HTML's 90,000
+    /// bytes, which a fresh site serves. Each value gets the same answer at the used site as at
+    /// its own, and again after the table is built.
+    #[pg_test]
+    fn snippet_refuses_nothing_for_a_sites_cache() {
+        Spi::run("CREATE TABLE sc (id int, body text); INSERT INTO sc VALUES (1, repeat('c', 65)), (2, 'z'), (3, repeat('c', 65)), (4, 'z'), (5, 'z')").unwrap();
+        Spi::run("SET bitbm25.highlight_memory_limit = '128kB'").unwrap();
+        let call = "bitbm25.snippet(body, '', repeat('x', 30000), query => 'z')";
+        let fresh: Vec<String> = (1..=5).map(|id| outcome(&format!("SELECT coalesce(length({call}), -1)::text FROM sc WHERE id = {id}"))).collect();
+        let used = outcome(&format!("SELECT string_agg(coalesce(length(s), -1)::text, ',' ORDER BY id) FROM (SELECT id, {call} AS s FROM sc ORDER BY id) q"));
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        assert_eq!(fresh, ["-1", "30001", "-1", "30001", "30001"], "each value at its own call site");
+        assert_eq!(used, fresh.join(","), "the same values at one call site");
+    }
+
+    /// fixes-fr8 item 3 (I2 of the fifth re-check): a bound snippet's call site keeps the df of
+    /// each term it has looked up, and nothing charged that table: a prefix query meeting a new
+    /// term a row grew it past the limit (at 897 terms, 33,808 bytes and 67,600 more as it
+    /// moved). Over 1,500 rows, each a term every row has and then one only it has, at 64 kB, the
+    /// statement's heap peaks within the limit of the same statement's over the first 100 rows
+    /// (it has no `==>`, whose scan expands the prefix in more heap than the table takes);
+    /// and each row's snippet is the one the default limit gives, its own term's fragment, which
+    /// the shared term's df decides (looked up again wherever the table was let go: without it the
+    /// two terms tie, and the first wins).
+    #[pg_test]
+    fn snippet_df_kept_within_the_limit() {
+        Spi::run(
+            "CREATE TABLE sk (id int, body text);
+             INSERT INTO sk SELECT g, 'wall xxxxxxxxxx w' || lpad(g::text, 5, '0') FROM generate_series(1, 1500) g;
+             CREATE INDEX sk_idx ON sk USING bitbm25 (body);
+             SET LOCAL max_parallel_workers_per_gather = 0",
+        )
+        .unwrap();
+        let sql = |rows: u32| format!("SELECT count(*) || ' ' || count(*) FILTER (WHERE s = '<b>w' || lpad(id::text, 5, '0') || '</b>') || ' ' || md5(string_agg(s, ',' ORDER BY id)) FROM (SELECT id, bitbm25.snippet(body, max_num_chars => 10, query => 'w*') AS s FROM sk WHERE id <= {rows}) q");
+        let want = outcome(&sql(1500));
+        assert!(want.starts_with("1500 1500 "), "under the default limit: {want}");
+        Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
+        let measured = |rows: u32| {
+            let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+            let got = outcome(&sql(rows));
+            (got, Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap() - base)
+        };
+        let (_, few) = measured(100);
+        let (got, many) = measured(1500);
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        assert_eq!(got, want, "the same snippets at 64 kB");
+        assert!(many <= few + (64 << 10), "1,500 terms' df at 64 kB: a heap peak of {many} bytes, {} past 100 terms'", many - few);
     }
 
     /// Under row-level security a bound snippet scores as a standalone one (`df = 1` per term):

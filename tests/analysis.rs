@@ -187,6 +187,22 @@ fn czech_and_polish() {
     assert_eq!(an("standard stop=polish").terms("i kot"), ["kot"]);
 }
 
+/// rust-stemmers 1.2.0's Greek stemmer panicked on "ισα" followed by one of step s3's suffixes
+/// (it wrote to a slice the step had just deleted), so a text holding such a word could be
+/// neither indexed nor searched under `stem=greek` (B2). Each stems, and a search for it finds
+/// the text: index and search stem it alike.
+#[test]
+fn greek_stems_every_word() {
+    let a = an("standard stem=greek");
+    for w in ["ισαισα", "ισαισες", "ισαισε", "ισαισαμε", "ισαισατε", "ισαισαν", "ισαισανε"] {
+        let text = format!("το {w} εδώ");
+        let indexed = std::panic::catch_unwind(|| a.terms(&text)).unwrap_or_else(|_| panic!("{w}: the stemmer panicked"));
+        let searched = a.terms(w);
+        assert_eq!(searched.len(), 1, "{w}: {searched:?}");
+        assert!(indexed.contains(&searched[0]), "{w}: {indexed:?} lacks {searched:?}");
+    }
+}
+
 #[test]
 fn ascii_folding() {
     assert_eq!(an("standard accents=ascii").terms("Straße ﬁn ① café"), ["strasse", "fin", "1", "cafe"]);

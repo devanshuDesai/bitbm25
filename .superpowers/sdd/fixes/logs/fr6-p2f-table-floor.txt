@@ -1,0 +1,28 @@
+runs: aa-1, ab-1, aa-2, ab-2, aa-3, ab-3, aa-4, ab-4, aa-5, ab-5
+
+| Case | A/A deltas | A/B deltas | mean A/A | mean A/B | D | SE | D/SE | verdict |
+|---|---|---|---|---|---|---|---|---|
+| 17 (EXPLAIN) | -1.087%, -0.307%, +0.447%, -0.816%, -0.227% | +0.458%, -0.169%, -1.002%, +0.278%, +0.206% | -0.398% | -0.046% | +0.352% | 0.371% | +0.95 | unresolved |
+| 23 (DDL, control) | -0.006%, -0.061%, +0.125%, +0.059%, +0.107% | +0.016%, +0.127%, -0.075%, +0.016%, +0.074% | +0.045% | +0.032% | -0.013% | 0.048% | -0.27 | within the bar |
+| 25 (DDL) | +0.016%, -0.021%, -0.002%, -0.026%, -0.010% | +0.074%, +0.011%, -0.001%, -0.011%, -0.019% | -0.009% | +0.011% | +0.019% | 0.018% | +1.07 | within the bar |
+| 28 (snippet, short titles) | +0.141%, -0.172%, -0.112%, -0.036%, -0.069% | +0.318%, -0.197%, +0.119%, +0.078%, +0.001% | -0.050% | +0.064% | +0.113% | 0.099% | +1.15 | unresolved |
+
+Each side's median per run (M instructions; base is 98eb1cb in every run, head is 98eb1cb in A/A and the A/B head in A/B):
+
+| Case | aa-1 | ab-1 | aa-2 | ab-2 | aa-3 | ab-3 | aa-4 | ab-4 | aa-5 | ab-5 | spread of 98eb1cb (max/min - 1) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 17 (EXPLAIN) | 8.48 / 8.38 | 8.32 / 8.36 | 8.35 / 8.32 | 8.33 / 8.32 | 8.36 / 8.40 | 8.37 / 8.29 | 8.38 / 8.31 | 8.35 / 8.37 | 8.34 / 8.33 | 8.34 / 8.36 | 2.046% over 15 builds |
+| 23 (DDL, control) | 3839.38 / 3839.17 | 3833.44 / 3834.04 | 3837.54 / 3835.19 | 3834.34 / 3839.22 | 3829.82 / 3834.60 | 3835.67 / 3832.78 | 3831.04 / 3833.32 | 3832.83 / 3833.45 | 3830.83 / 3834.92 | 3829.32 / 3832.14 | 0.263% over 15 builds |
+| 25 (DDL) | 7750.54 / 7751.74 | 7741.80 / 7747.53 | 7749.94 / 7748.32 | 7752.97 / 7753.83 | 7745.78 / 7745.59 | 7743.85 / 7743.75 | 7746.17 / 7744.18 | 7744.94 / 7744.09 | 7744.77 / 7743.96 | 7742.66 / 7741.21 | 0.144% over 15 builds |
+| 28 (snippet, short titles) | 462.50 / 463.16 | 460.94 / 462.40 | 462.71 / 461.91 | 462.99 / 462.07 | 462.76 / 462.24 | 462.24 / 462.79 | 462.93 / 462.76 | 462.13 / 462.49 | 463.16 / 462.84 | 462.52 / 462.52 | 0.482% over 15 builds |
+
+aa-1: ab-fr6-floor-aa-1-20261221-032831-767LVl.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=43c98ffa2325 ht=434e343e3416 ht_idx=026e04bce541 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=c10255bdf106 ht=434e343e3416 ht_idx=dbb45ec1e227 stats=9b1d8f44c423
+ab-1: ab-fr6-floor-ab-1-20261221-035345-VF6DWC.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=9ce285354da5 ht=434e343e3416 ht_idx=2e673a60ed3e stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=0c39f8bdc954 ht=434e343e3416 ht_idx=8de2d51ad342 stats=9b1d8f44c423
+aa-2: ab-fr6-floor-aa-2-20261221-043338-01dhWd.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=6fdde229a41c ht=434e343e3416 ht_idx=94525a6e803a stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=63f5969f594b ht=434e343e3416 ht_idx=6638d8e631af stats=9b1d8f44c423
+ab-2: ab-fr6-floor-ab-2-20261221-045705-1rX2yx.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=af37ec254a8b ht=434e343e3416 ht_idx=7039e3486ef4 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=fb8a5a709c7f ht=434e343e3416 ht_idx=f7bf56666e9a stats=9b1d8f44c423
+aa-3: ab-fr6-floor-aa-3-20261221-051450-wJRZd9.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=32271b04674a ht=434e343e3416 ht_idx=18b798cf1ef8 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=732b8d915605 ht=434e343e3416 ht_idx=1d02157af4cd stats=9b1d8f44c423
+ab-3: ab-fr6-floor-ab-3-20261221-053938-LEWHgi.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=ea0b8d77e28c ht=434e343e3416 ht_idx=ed90b66a1a1c stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=3e9b24108b74 ht=434e343e3416 ht_idx=5633dccebb8d stats=9b1d8f44c423
+aa-4: ab-fr6-floor-aa-4-20261221-055743-vmENPA.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=13407ee0ac78 ht=434e343e3416 ht_idx=36be32142cd9 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=16b31c719483 ht=434e343e3416 ht_idx=68e8682766c5 stats=9b1d8f44c423
+ab-4: ab-fr6-floor-ab-4-20261221-070018-gPpDJI.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=86c2eec257a7 ht=434e343e3416 ht_idx=e41cfcec31b9 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=8041016e6401 ht=434e343e3416 ht_idx=dba7fb3a9581 stats=9b1d8f44c423
+aa-5: ab-fr6-floor-aa-5-20261221-071824-XnIRlG.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=eb1c5981245b ht=434e343e3416 ht_idx=b45dd2b4c53b stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=ded66883dc81 ht=434e343e3416 ht_idx=6afc65102bf9 stats=9b1d8f44c423
+ab-5: ab-fr6-floor-ab-5-20261221-073653-aoZXge.log; results equal; cluster digests DIFFER: base hs=b2e28186112e hs_idx=7a423bde833d ht=434e343e3416 ht_idx=12a4c30722f2 stats=9b1d8f44c423; head hs=b2e28186112e hs_idx=35b0f0f6eb57 ht=434e343e3416 ht_idx=16af3176bab3 stats=9b1d8f44c423

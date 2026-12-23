@@ -1,0 +1,375 @@
+# 2026-12-18 12:17:20 HEAD b28b212, tracked changes: 0
+# cargo test --features 'pg17 pg_test' --no-default-features -- one_binding_rule_in_every_key_order bound_ highlight_ query_shape plan_tests::
+   Compiling pgrx-pg-sys v0.20.1
+   Compiling pgrx v0.20.1
+   Compiling pgrx-tests v0.20.1
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr2-red/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:62:5
+   |
+62 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:227:15
+    |
+227 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:854:22
+    |
+854 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2664:4
+     |
+2664 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1522:19
+     |
+1498 | impl Tree {
+     | --------- method in this implementation
+...
+1522 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:377:16
+    |
+374 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+377 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 10 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 24s
+     Running unittests src/lib.rs (target/debug/build/pg_bitbm25/bd9a58fd90077e94/out/pg_bitbm25-bd9a58fd90077e94)
+
+running 170 tests
+[32m[1m       Using[0m[39m [37m[1mPgConfig("pg17")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/bin/pg_config[39m
+[32m[1m    Building[0m[39m extension with features [36mpg_test pg17[39m
+[32m[1m     Running[0m[39m command [36menv -u PGRX_PG_CONFIG_AS_ENV CARGO_PGRX_EXTVERSION="0.1.0" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "rustc" "--lib" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-fr2-red/pg/Cargo.toml" "--features" "pg_test pg17" "--no-default-features" "--message-format=json-render-diagnostics"[39m
+   Compiling pgrx-pg-sys v0.20.1
+   Compiling pgrx v0.20.1
+test functions_tests::tests::pg_bound_array_and_jsonb has been running for over 60 seconds
+test functions_tests::tests::pg_bound_correlated_outer_columns has been running for over 60 seconds
+test functions_tests::tests::pg_bound_explicit_query_takes_field_analysis has been running for over 60 seconds
+test functions_tests::tests::pg_bound_jsonb_subfield_expression_index has been running for over 60 seconds
+test functions_tests::tests::pg_bound_jsonb_subfield_prefers_the_expression_key has been running for over 60 seconds
+test functions_tests::tests::pg_bound_not_excluded has been running for over 60 seconds
+test functions_tests::tests::pg_bound_null_right_side has been running for over 60 seconds
+test functions_tests::tests::pg_bound_options_conflict has been running for over 60 seconds
+test functions_tests::tests::pg_bound_options_conflict_on_position_gaps has been running for over 60 seconds
+test functions_tests::tests::pg_bound_partial_index has been running for over 60 seconds
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr2-red/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:62:5
+   |
+62 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:227:15
+    |
+227 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:854:22
+    |
+854 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2664:4
+     |
+2664 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1522:19
+     |
+1498 | impl Tree {
+     | --------- method in this implementation
+...
+1522 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:377:16
+    |
+374 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+377 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 10 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 43s
+[32m[1m  Installing[0m[39m extension
+[32m[1m     Copying[0m[39m control file to [36m/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/share/postgresql/extension/pg_bitbm25.control[39m
+[32m[1m     Copying[0m[39m shared library to [36m/Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/lib/postgresql/pg_bitbm25.dylib[39m
+[32m[1m  Discovered[0m[39m [36m[1m1062[0m[39m SQL entities: [36m[1m37[0m[39m schemas ([36m[1m2[0m[39m unique), [36m[1m1017[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/17.12/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+test functions_tests::tests::pg_bound_jsonb_subfield_expression_index ... ok
+test functions_tests::tests::pg_bound_partial_index ... ok
+test functions_tests::tests::pg_bound_options_conflict_on_position_gaps ... ok
+test functions_tests::tests::pg_bound_explicit_query_takes_field_analysis ... ok
+test functions_tests::tests::pg_bound_jsonb_subfield_prefers_the_expression_key ... ok
+test functions_tests::tests::pg_bound_array_and_jsonb ... ok
+test functions_tests::tests::pg_bound_retired_skipped ... ok
+test functions_tests::tests::pg_bound_passes_over_keys_that_are_not_text_fields ... ok
+test functions_tests::tests::pg_bound_options_conflict ... ok
+test functions_tests::tests::pg_bound_twins_without_select_score_standalone ... ok
+test functions_tests::tests::pg_highlight_ansi_bold ... ok
+test functions_tests::tests::pg_bound_not_excluded ... ok
+test functions_tests::tests::pg_highlight_alias_field ... ok
+test functions_tests::tests::pg_bound_several_or ... ok
+test functions_tests::tests::pg_highlight_ansi_breaks_beside_marks_holding_whitespace ... ok
+test functions_tests::tests::pg_bound_null_right_side ... ok
+test functions_tests::tests::pg_highlight_array ... ok
+test functions_tests::tests::pg_highlight_at_least ... ok
+test functions_tests::tests::pg_highlight_info_keys ... ok
+test functions_tests::tests::pg_bound_correlated_outer_columns ... ok
+test functions_tests::tests::pg_highlight_no_query ... ok
+test functions_tests::tests::pg_highlight_join_query_text ... ok
+test functions_tests::tests::pg_highlight_not_excluded ... ok
+test functions_tests::tests::pg_bound_search_places ... ok
+test functions_tests::tests::pg_highlight_null_inputs ... ok
+test functions_tests::tests::pg_highlight_one_position_phrase ... ok
+test functions_tests::tests::pg_highlight_out_of_memory_is_an_error ... ok
+test functions_tests::tests::pg_highlight_any_array ... ok
+test functions_tests::tests::pg_highlight_stacked_phrase ... ok
+test functions_tests::tests::pg_highlight_tin_examples ... ok
+test functions_tests::tests::pg_bound_sublink_outer_columns_available ... ok
+test functions_tests::tests::pg_snippet_bound_uses_df ... ok
+test functions_tests::tests::pg_highlight_constant_score_text ... ok
+test functions_tests::tests::pg_review_bound_right_side_keeps_casts ... ok
+test plan_tests::tests::pg_custom_scan_chosen ... ok
+test functions_tests::tests::pg_review_bound_through_view ... ok
+test functions_tests::tests::pg_bound_right_side_levels ... ok
+test merge_tests::tests::pg_bound_read_charged ... ok
+test functions_tests::tests::pg_one_binding_rule_in_every_key_order ... ok
+test plan_tests::tests::pg_expression_index ... ok
+test plan_tests::tests::pg_estimates_with_a_column_grant ... ok
+test plan_tests::tests::pg_estimates_respect_row_security ... ok
+test plan_tests::tests::pg_count_cheaper_than_scan_plus_agg ... ok
+test partition_tests::tests::pg_highlight_over_partitions ... ok
+test plan_tests::tests::pg_filter_only_path_competes ... ok
+test functions_tests::tests::pg_highlight_ansi_wrap_is_linear ... ok
+test plan_tests::tests::pg_estimate_over_subquery_plans ... ok
+test plan_tests::tests::pg_generic_order_pushdown_gate ... ok
+test functions_tests::tests::pg_highlight_ansi_touching_marks_are_linear ... ok
+test plan_tests::tests::pg_generic_order_pushdown_reads_parameters_in_expressions ... ok
+test plan_tests::tests::pg_filter_only_order_beside_a_btree ... ok
+test plan_tests::tests::pg_inheritance_parent ... ok
+test plan_tests::tests::pg_json_array_path_leaf_refused ... ok
+test plan_tests::tests::pg_json_array_path_not_an_object_path ... ok
+test plan_tests::tests::pg_generic_order_pushdown_takes_the_pushed_path ... ok
+test plan_tests::tests::pg_no_index ... ok
+test plan_tests::tests::pg_operator_found_off_the_search_path ... ok
+test plan_tests::tests::pg_options_changed_needs_reindex ... ok
+test plan_tests::tests::pg_ordered_path_has_no_sort ... ok
+test plan_tests::tests::pg_generic_order_pushdown_in_sql_functions ... ok
+test plan_tests::tests::pg_partial_index ... ok
+test plan_tests::tests::pg_partial_index_not_implied ... ok
+test plan_tests::tests::pg_partitioned_table_planned ... ok
+test plan_tests::tests::pg_generic_order_pushdown_needs_a_driving_parameter ... ok
+test plan_tests::tests::pg_plan_invalidated_on_drop ... ok
+test plan_tests::tests::pg_lateral_placeholder_planned ... ok
+test plan_tests::tests::pg_prepared_selective_count_keeps_generic_plan ... ok
+test plan_tests::tests::pg_query_from_another_table_plans ... ok
+test plan_tests::tests::pg_residual_beside_another_relation ... ok
+test plan_tests::tests::pg_residual_through_a_view ... ok
+test plan_tests::tests::pg_prepared_top_k_keeps_generic_plan ... ok
+test plan_tests::tests::pg_score_two_scans ... ok
+test plan_tests::tests::pg_generic_order_pushdown_shown_by_explain_settings ... ok
+test plan_tests::tests::pg_selectivity_tracks_df ... ok
+test plan_tests::tests::pg_join_order_uses_estimate ... ok
+test plan_tests::tests::pg_top_k_heap_is_k_rows_whatever_the_matches ... ok
+test plan_tests::tests::pg_generic_order_pushdown_off_changes_no_plan ... ok
+test plan_tests::tests::pg_tablesample_refused ... ok
+test plan_tests::tests::pg_generic_order_pushdown_window_needs_its_count ... ok
+test plan_tests::tests::pg_top_k_offset_costs_its_rows ... ok
+test plan_tests::tests::pg_top_k_unscaled_with_a_generic_offset ... ok
+test plan_tests::tests::pg_two_indexes_different_settings ... ok
+test plan_tests::tests::pg_top_k_unscaled_with_ties ... ok
+test plan_tests::tests::pg_top_k_heap_prorates_rejected_rows ... ok
+test plan_tests::tests::pg_two_indexes_same_settings ... ok
+test plan_tests::tests::pg_generic_order_pushdown_leaves_plain_and_custom_plans ... ok
+test plan_tests::tests::pg_under_not ... ok
+test plan_tests::tests::pg_top_k_unscaled_with_row_locks ... ok
+test plan_tests::tests::pg_two_matches ... ok
+test plan_tests::tests::pg_under_or ... ok
+test plan_tests::tests::pg_generic_order_pushdown_needs_a_constant_limit ... ok
+test query_shape_tests::tests::pg_alias_is_its_own_field ... ok
+test plan_tests::tests::pg_warm_planning_builds_no_engine_schema ... ok
+test query_shape_tests::tests::pg_any_const_folding ... ok
+test query_shape_tests::tests::pg_any_rows_and_scores ... ok
+test query_shape_tests::tests::pg_at_least_rows ... ok
+test query_shape_tests::tests::pg_array_forms_refused ... ok
+test query_shape_tests::tests::pg_bitmap_source_never_promotes_a_leaky_qual ... ok
+test query_shape_tests::tests::pg_any_three_values ... ok
+test query_shape_tests::tests::pg_boost_and_constant_scores ... ok
+test plan_tests::tests::pg_planning_reads_no_pending ... ok
+test query_shape_tests::tests::pg_column_keys_in_one_source ... ok
+test query_shape_tests::tests::pg_cover_is_greedy ... ok
+test plan_tests::tests::pg_top_k_scaling_needs_a_known_limit ... ok
+test query_shape_tests::tests::pg_bitmap_lossy_pages ... ok
+test query_shape_tests::tests::pg_debug_multi_index_forces ... ok
+test query_shape_tests::tests::pg_cached_plan_replans ... ok
+test query_shape_tests::tests::pg_dismax_leaf_values ... ok
+test plan_tests::tests::pg_window_count_credits_the_k_rows_heap ... ok
+test query_shape_tests::tests::pg_dismax_count_with_inexact_filter ... ok
+test query_shape_tests::tests::pg_dismax_negated_and_residual ... ok
+test query_shape_tests::tests::pg_dismax_over_residual_on_text_only ... ok
+test query_shape_tests::tests::pg_dismax_rewrite_is_bounded ... ok
+test query_shape_tests::tests::pg_dismax_tie_breaker_checked ... ok
+test query_shape_tests::tests::pg_dismax_scores ... ok
+test query_shape_tests::tests::pg_empty_parameter_array_plans ... ok
+test plan_tests::tests::pg_param_query_default_sel ... ok
+test query_shape_tests::tests::pg_dismax_across_sources_no_nra ... ok
+test query_shape_tests::tests::pg_filter_source_beside_single_index ... ok
+test query_shape_tests::tests::pg_forms_chosen ... ok
+test query_shape_tests::tests::pg_gucs_registered_before_reservation ... ok
+test query_shape_tests::tests::pg_filter_source_rows ... ok
+test query_shape_tests::tests::pg_implied_per_plan ... ok
+test query_shape_tests::tests::pg_bitmap_source_intersect ... ok
+test query_shape_tests::tests::pg_full_join_is_postgres_refusal ... ok
+test query_shape_tests::tests::pg_generic_order_pushdown_takes_multi_unordered_plans ... ok
+test query_shape_tests::tests::pg_intersect_probe_filters ... ok
+test query_shape_tests::tests::pg_bitmap_shapes ... ok
+test query_shape_tests::tests::pg_leaves_on_several_indexes_retired ... ok
+test query_shape_tests::tests::pg_join_clause_evaluates_anywhere ... ok
+test query_shape_tests::tests::pg_match_bound_called_directly ... ok
+test query_shape_tests::tests::pg_multi_paths_not_count_paths ... ok
+test query_shape_tests::tests::pg_bitmap_source_union ... ok
+test query_shape_tests::tests::pg_multi_top_k_heap_is_k_rows ... ok
+test query_shape_tests::tests::pg_nested_dismax_parameter_tie_breakers ... ok
+test query_shape_tests::tests::pg_negative_boost_falls_back ... ok
+test query_shape_tests::tests::pg_bitmap_priced_against_the_heap_it_saves ... ok
+test query_shape_tests::tests::pg_probe_never_computes_index_values_it_must_not ... ok
+test query_shape_tests::tests::pg_enable_index_probe_on_by_default ... ok
+test query_shape_tests::tests::pg_row_by_row_phrase_needs_positions ... ok
+test query_shape_tests::tests::pg_same_row_query_text ... ok
+test query_shape_tests::tests::pg_same_row_query_text_beside_leaves ... ok
+test query_shape_tests::tests::pg_cover_past_256_indexes_is_refused ... ok
+test query_shape_tests::tests::pg_nra_equals_exhaustive ... ok
+test query_shape_tests::tests::pg_join_clause_parameterized_scores has been running for over 60 seconds
+test query_shape_tests::tests::pg_join_clauses_under_every_join_method has been running for over 60 seconds
+test query_shape_tests::tests::pg_lateral_top3_per_outer_row has been running for over 60 seconds
+test query_shape_tests::tests::pg_left_joins has been running for over 60 seconds
+test query_shape_tests::tests::pg_match_bound_estimates has been running for over 60 seconds
+test query_shape_tests::tests::pg_no_rewrite_without_vars has been running for over 60 seconds
+test query_shape_tests::tests::pg_residual_with_outer_columns_deparses has been running for over 60 seconds
+test query_shape_tests::tests::pg_score_per_side_of_a_join has been running for over 60 seconds
+test query_shape_tests::tests::pg_score_with_local_and_join_leaves has been running for over 60 seconds
+test query_shape_tests::tests::pg_select_list_match_raises_with_rewrite_hint has been running for over 60 seconds
+test query_shape_tests::tests::pg_join_clauses_under_every_join_method ... ok
+test query_shape_tests::tests::pg_lateral_top3_per_outer_row ... ok
+test query_shape_tests::tests::pg_select_list_rewrite_returns_the_right_rows ... ok
+test query_shape_tests::tests::pg_several_indexes_count_and_disabled ... ok
+test query_shape_tests::tests::pg_several_indexes_equal_one_index ... ok
+test query_shape_tests::tests::pg_single_index_plans_unchanged ... ok
+test query_shape_tests::tests::pg_several_indexes_rescan_per_outer_row ... ok
+test query_shape_tests::tests::pg_text_only_source_not_driving ... ok
+test query_shape_tests::tests::pg_ta_equals_exhaustive ... ok
+test query_shape_tests::tests::pg_ties_at_the_cut ... ok
+test query_shape_tests::tests::pg_tinql_shape_errors_have_ids ... ok
+test query_shape_tests::tests::pg_three_relation_join has been running for over 60 seconds
+test query_shape_tests::tests::pg_residual_with_outer_columns_deparses ... ok
+test query_shape_tests::tests::pg_two_and_three_relation_joins_score has been running for over 60 seconds
+test query_shape_tests::tests::pg_match_bound_estimates ... ok
+test query_shape_tests::tests::pg_volatile_array_per_row ... ok
+test query_shape_tests::tests::pg_union_not_true_values ... ok
+test query_shape_tests::tests::pg_score_per_side_of_a_join ... ok
+test query_shape_tests::unit::bound_of_cases ... ok
+test query_shape_tests::tests::pg_two_and_three_relation_joins_score ... ok
+test query_shape_tests::tests::pg_without_index_still_raises ... ok
+test query_shape_tests::tests::pg_no_rewrite_without_vars ... ok
+test query_shape_tests::tests::pg_select_list_match_raises_with_rewrite_hint ... ok
+test query_shape_tests::tests::pg_score_with_local_and_join_leaves ... ok
+test query_shape_tests::tests::pg_wide_at_least_plans_quickly ... ok
+test query_shape_tests::tests::pg_left_joins ... ok
+test query_shape_tests::tests::pg_three_relation_join ... ok
+test query_shape_tests::tests::pg_join_clause_parameterized_scores ... ok
+
+test result: ok. 170 passed; 0 failed; 0 ignored; 0 measured; 727 filtered out; finished in 438.94s
+
+rc=0

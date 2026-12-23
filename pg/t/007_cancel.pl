@@ -5,6 +5,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use Time::HiRes;
 
 my $node = PostgreSQL::Test::Cluster->new('cancel');
 $node->init;
@@ -46,5 +47,20 @@ my $start = time;
 });
 like($err, qr/canceling statement due to statement timeout/, 'expand_synonyms was cancelled');
 cmp_ok(time - $start, '<', 5, 'at the timeout, not when the expansion was done');
+
+# highlight_ansi on 8,000 touching distinct marks (I2, fixes-fr1): merged in one pass, it ends or
+# is cancelled near its 50 ms timeout, not after the N-squared merge (747 ms before); its outcome
+# is the whole result or the timeout's cancel, never another error (fixes-fr2 finding 4)
+my $ansi = q{SELECT length(bitbm25.highlight_ansi((SELECT string_agg((10000 + g)::text, '') FROM generate_series(1, 8000) g), 80, query => 'MATCHES .*', tokenizer => 'regex', regex_pattern => '[0-9]{5}'))};
+my $whole = $node->safe_psql('postgres', $ansi);
+my $session = $node->background_psql('postgres', on_error_stop => 0);
+$session->query_safe(q{SET statement_timeout = '50ms'});
+my $t0 = Time::HiRes::time();
+my $got = $session->query($ansi);
+my $took = (Time::HiRes::time() - $t0) * 1000;
+my $stderr = $session->{stderr} // '';
+ok($got eq $whole || $stderr =~ /canceling statement due to statement timeout/, "highlight_ansi on touching marks gives its whole result ($whole) or the timeout's cancel (got '$got', stderr '$stderr')");
+cmp_ok($took, '<', 200, sprintf('highlight_ansi on touching marks ends within 200 ms of a 50 ms timeout (%.0f ms)', $took));
+$session->quit;
 $node->stop;
 done_testing();

@@ -1,0 +1,121 @@
+#!/bin/sh
+# A stand-in for cargo in the A/B harness tests (bench/ab_tests): each "build" is made in a
+# moment and reports which sources it was built from.
+# - `cargo build --release ...` in a bench crate: target/release/<its package>, a script whose
+#   phase_instructions are the first seven hex digits, as a number, of the git blob id of its
+#   bitbm25 tree's src/lib.rs (so every harness's log names the build each run measured). Its
+#   result is `same`; the blob id under FAKE_CARGO_RESULT=source at the build; r0 and r1 in turn,
+#   counted in the file FAKE_RESULT_COUNTER names, when that is set as it runs; p0 and p1 by the
+#   round's parity, counted in the file FAKE_ROUND_COUNTER names, when that is set as it runs (a
+#   one-case run calls each side once a round, so both sides give one result each round).
+#   FAKE_CARGO_RESOLVE="NAME VERSION" adds that registry package to the crate's Cargo.lock, as a
+#   resolution the lock didn't pin. As cargo applies [patch] only from the root workspace, a bench crate that doesn't repeat its
+#   tree's rust-stemmers patch resolves rust-stemmers from the registry, and one whose patch names
+#   a missing directory fails.
+# - `cargo pgrx package ... --out-dir DIR` in a pg tree: a package whose extension script loads no
+#   library (so a real server can CREATE EXTENSION it) and defines ab_build(), the git blob id of
+#   the tree's src/lib.rs.
+# FAKE_CARGO_SLEEP seconds pass before the build reads its sources.
+# Every build prints the line `fake cargo build log marker` into its build.log (so a test can tell
+# a copy of the log from the harness's own message). FAKE_CARGO_FAIL=1 makes a build fail after it;
+# FAKE_CARGO_NO_COMPILE=1 leaves out its `Compiling bitbm25` (`pg_bitbm25`) line, as a build that
+# kept an old binary does.
+# FAKE_BENCH_FAIL=1, as a bench binary runs: it prints `fake bench failure marker` to standard
+# error and exits with status 3, printing no timing.
+# FAKE_CARGO_LOCKLOG=FILE: each build, and each run of a bench binary (`cargo lockstate run`),
+# appends a line `build|run bench=held|free build=held|free|unset` to FILE: whether the directory
+# lock BENCH_LOCK is held then, and, when FAKE_CARGO_BUILDLOCK names the lockf(1) file, whether
+# that is held (by anyone: lockf -t 0 cannot take it).
+set -eu
+lockstate() {
+	[ -n "${FAKE_CARGO_LOCKLOG:-}" ] || return 0
+	bench=free
+	[ ! -d "${BENCH_LOCK:-/nonexistent}" ] || bench=held
+	build=unset
+	if [ -n "${FAKE_CARGO_BUILDLOCK:-}" ]; then
+		if /usr/bin/lockf -k -t 0 "$FAKE_CARGO_BUILDLOCK" true 2>/dev/null; then build=free; else build=held; fi
+	fi
+	echo "$1 bench=$bench build=$build" >>"$FAKE_CARGO_LOCKLOG"
+}
+fail_or_note() {
+	echo "fake cargo build log marker"
+	if [ "${FAKE_CARGO_FAIL:-}" = 1 ]; then
+		echo "error: fake cargo was told to fail" >&2
+		exit 101
+	fi
+}
+case "$1 ${2:-}" in
+"lockstate "*)
+	lockstate "$2"
+	;;
+"build --release")
+	tree=$(sed -n 's/^bitbm25 = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
+	bin=$(sed -n 's/^name = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+	stemmers=$(sed -n 's/^rust-stemmers = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
+	lockstate build
+	fail_or_note
+	sleep "${FAKE_CARGO_SLEEP:-0}"
+	id=$(git hash-object "$tree/src/lib.rs")
+	ins=$(printf '%d' "0x$(echo "$id" | cut -c1-7)")
+	registry() {
+		printf '\n[[package]]\nname = "%s"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' "$1" "$2" >>Cargo.lock
+	}
+	if [ -n "${FAKE_CARGO_RESOLVE:-}" ]; then
+		# shellcheck disable=SC2086 # NAME VERSION
+		registry $FAKE_CARGO_RESOLVE
+	fi
+	if [ -n "$stemmers" ]; then
+		[ -f "$stemmers/Cargo.toml" ] || { echo "error: failed to load source for dependency \`rust-stemmers\`: $stemmers/Cargo.toml not found" >&2; exit 101; }
+		echo "   Compiling rust-stemmers v1.2.0 ($stemmers)"
+	elif grep -q '^rust-stemmers = { path' "$tree/Cargo.toml"; then
+		registry rust-stemmers 1.2.0
+		echo "   Compiling rust-stemmers v1.2.0"
+	fi
+	mkdir -p target/release
+	result=same
+	[ "${FAKE_CARGO_RESULT:-}" != source ] || result=$id
+	cat >"target/release/$bin" <<EOF
+#!/bin/sh
+r=$result
+[ -z "\${FAKE_CARGO_LOCKLOG:-}" ] || cargo lockstate run
+if [ "\${FAKE_BENCH_FAIL:-}" = 1 ]; then
+	echo "fake bench failure marker" >&2
+	exit 3
+fi
+if [ -n "\${FAKE_RESULT_COUNTER:-}" ]; then
+	n=\$(cat "\$FAKE_RESULT_COUNTER" 2>/dev/null || echo 0)
+	echo \$((n + 1)) >"\$FAKE_RESULT_COUNTER"
+	r=r\$((n % 2))
+fi
+if [ -n "\${FAKE_ROUND_COUNTER:-}" ]; then
+	n=\$(cat "\$FAKE_ROUND_COUNTER" 2>/dev/null || echo 0)
+	echo \$((n + 1)) >"\$FAKE_ROUND_COUNTER"
+	r=p\$((n / 2 % 2))
+fi
+printf '%s_seconds\t0.0001\tresult\t%s\tphase_instructions\t%s\n' "\$1" "\$r" $ins
+EOF
+	chmod +x "target/release/$bin"
+	[ "${FAKE_CARGO_NO_COMPILE:-}" = 1 ] || echo "   Compiling bitbm25 v0.1.0 ($tree)"
+	echo "    Finished release profile [optimized] target(s) in 0.01s"
+	;;
+"pgrx package")
+	out=
+	while [ $# -gt 0 ]; do
+		[ "$1" = --out-dir ] && out=$2
+		shift
+	done
+	lockstate build
+	fail_or_note
+	sleep "${FAKE_CARGO_SLEEP:-0}"
+	mkdir -p "$out/lib/postgresql" "$out/share/postgresql/extension"
+	: >"$out/lib/postgresql/pg_bitbm25.dylib"
+	printf "default_version = '0.1.0'\nmodule_pathname = '\$libdir/pg_bitbm25'\nrelocatable = false\n" >"$out/share/postgresql/extension/pg_bitbm25.control"
+	printf -- "-- a stand-in: nothing loads the library\nCREATE FUNCTION ab_build() RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''%s''';\n" "$(git hash-object ../src/lib.rs)" >"$out/share/postgresql/extension/pg_bitbm25--0.1.0.sql"
+	[ "${FAKE_CARGO_NO_COMPILE:-}" = 1 ] || echo "   Compiling pg_bitbm25 v0.1.0 ($PWD)"
+	echo "    Finished release profile [optimized] target(s) in 0.01s"
+	;;
+*)
+	echo "fake cargo: $*: not a build the A/B harnesses run" >&2
+	exit 2
+	;;
+esac

@@ -20,7 +20,8 @@ full texts are in this directory. Nothing is copied from ParadeDB or Lead (both 
   jieba-MIT.txt.
 - OpenCC's conversion dictionaries, through opencc-jieba-rs (chinese_convert): Apache-2.0 (the
   dictionaries), MIT (the crate). opencc-dictionaries-Apache-2.0.txt, opencc-jieba-rs-MIT.txt.
-- Lindera (lindera, lindera-analysis) (tokenizers lindera_ja, lindera_ko): MIT. lindera-MIT.txt.
+- Lindera (lindera, lindera-analysis, lindera-dictionary) (tokenizers lindera_ja, lindera_ko): MIT.
+  lindera-MIT.txt.
 - IPADIC, mecab-ipadic 2.7.0 (tokenizer lindera_ja): IPADIC's own permissive licence. ipadic.txt.
 - mecab-ko-dic 2.1.1 (tokenizer lindera_ko): Apache-2.0. ko-dic.txt.
 

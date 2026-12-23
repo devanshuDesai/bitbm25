@@ -55,12 +55,10 @@ pub(crate) const MATCH_BYTES: usize = 1024;
 
 impl Pattern {
     pub(crate) fn new(source: &str) -> Result<Pattern, String> {
-        use regex_automata::meta::{Config, Regex};
         if source.len() > PATTERN_BYTES {
             return Err(format!("a pattern longer than {PATTERN_BYTES} bytes"));
         }
-        let config = Config::new().nfa_size_limit(Some(8 << 20)).onepass_size_limit(Some(2 << 20)).dfa_size_limit(Some(2 << 20)).hybrid_cache_capacity(2 << 20);
-        let re = Regex::builder().configure(config).build(source).map_err(|e| match e.size_limit() {
+        let re = crate::regexes::tokenizer(source).map_err(|e| match e.size_limit() {
             Some(_) => "a pattern that compiles too big".to_string(),
             None => format!("not a regular expression: {}", e.to_string().lines().last().unwrap_or("")),
         })?;
@@ -183,5 +181,31 @@ pub(crate) fn chinese_compatible(text: &str, mut emit: impl FnMut(&str, Range<us
     }
     if let Some(s) = start {
         emit(&text[s..], s..text.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// fixes-fr9: a `regex` tokenizer's tokens are the whole matches the `regex` crate finds, groups
+    /// or none, over texts shorter than one window (`MATCH_BYTES`), ASCII and past it, where word
+    /// boundaries stop the lazy DFA and another engine finds the match.
+    #[test]
+    fn a_regex_tokenizer_takes_the_regex_crates_whole_matches() {
+        let groups = format!(r"{}|\b\w{{5}}\b", "(a)".repeat(500));
+        let long = format!(r"\b(?:{}|ก+|é)\b", (0..300).map(|i| format!("w{i}")).collect::<Vec<_>>().join("|"));
+        let patterns = [r"\w+", "(a)(b)?", r"\b(\w)(\w*)\b", "(?i)(FOO)|(bar)", r"(\d{4})-(\d{2})", "[^ ]+", r"\b\w+\b", r"é+|(b)|\p{Thai}+", groups.as_str(), long.as_str()];
+        let texts = ["", "a", "foo bar baz", "ab a abb é éé b", "2026-12-23 w17 w299 w300", "ก กก กกกกก ภาษา", "naïve café wörd, straße; w12é", "aéa bก_1 --ก-- é"];
+        for pattern in patterns {
+            let ours = Pattern::new(pattern).unwrap();
+            let theirs = regex::Regex::new(pattern).unwrap();
+            for text in texts.iter().map(|t| t.to_string()).chain(texts.iter().map(|t| format!("{t} ").repeat(12))) {
+                let mut got = Vec::new();
+                regex(&text, &ours, |t, r| got.push((t.to_string(), r)));
+                let want: Vec<(String, Range<usize>)> = theirs.find_iter(&text).filter(|m| !m.is_empty()).map(|m| (m.as_str().to_string(), m.range())).collect();
+                assert_eq!(got, want, "{pattern:.30} on {text:.60?}");
+            }
+        }
     }
 }

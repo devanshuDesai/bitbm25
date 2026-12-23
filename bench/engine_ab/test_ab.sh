@@ -16,6 +16,7 @@ trap 'rm -rf "$T"' EXIT
 R=$T/repo
 mkdir -p "$R/bench/engine_ab" "$R/src" "$R/examples" "$R/tests" "$T/bin" "$T/logs"
 cp "$HERE/ab.sh" "$HERE/main.rs" "$R/bench/engine_ab/"
+cp "$HERE/../ab_lib.sh" "$R/bench/"
 : >"$R/Cargo.lock"
 : >"$R/examples/.keep"
 : >"$R/tests/.keep"
@@ -46,8 +47,10 @@ echo "    Finished release"
 EOF
 chmod +x "$T/bin/cargo"
 
+# the runs overlap on purpose: the default lock scope would hold the second behind the first's whole
+# run, and nothing would race
 ab() {
-	env -u BUILD_LOCK PATH="$T/bin:$PATH" AB_DIR="$T/ab" AB_LOGS="$T/logs" BENCH_LOCK="$T/bench.lock" \
+	env -u BUILD_LOCK AB_LOCK_SCOPE=measure PATH="$T/bin:$PATH" AB_DIR="$T/ab" AB_LOGS="$T/logs" BENCH_LOCK="$T/bench.lock" \
 		sh "$R/bench/engine_ab/ab.sh" "$1" 1 "head=$2" base=c100 >"$T/$1.out" 2>&1
 }
 ab one c111 &
@@ -62,7 +65,7 @@ wait "$p2" || { echo "run two failed:"; cat "$T/two.out"; fail=1; }
 # LABEL HEAD_ID: the run's head side names its commit and measures that commit's binary, and its
 # base side c100's
 check() {
-	log=$(ls "$T/logs"/ab-"$1"-*[0-9].log) # the run's log, not its sides' build logs
+	log=$(ls "$T/logs"/ab-"$1"-*.log) # the run's log; its sides' build outputs end in .txt
 	named=$(sed -n 's/^# head=\([0-9a-f]*\):.*/\1/p' "$log")
 	if [ "$(g rev-parse "$named^{commit}" 2>/dev/null)" != "$(g rev-parse "c$2^{commit}")" ]; then
 		echo "run $1: the head side names commit '$named', not c$2's"

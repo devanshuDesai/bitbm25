@@ -1,0 +1,17 @@
+[package]
+name = "titles"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+bitbm25 = { path = "ENGINE" }
+
+[patch.crates-io]
+rust-stemmers = { path = "ENGINE/vendor/rust-stemmers" }
+
+[profile.release]
+lto = true
+codegen-units = 1

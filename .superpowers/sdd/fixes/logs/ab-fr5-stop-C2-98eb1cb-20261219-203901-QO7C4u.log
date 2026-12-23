@@ -1,0 +1,31 @@
+# analysis A/B fr5-stop-C2-98eb1cb: base=98eb1cb vs head=a99b548f20cb5af0a0265086d6e24bab4c0d82e1, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fixes (bench/analysis_ab/ab.sh), rustc 1.100.0 (0ef1bc386 2026-11-09)
+# base=98eb1cb:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261219-203901-QO7C4u/base/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261219-203901-QO7C4u/base); Finished `release` profile [optimized] target(s) in 42.24s; binary Dec 19 20:43:24 2026; 32 registry packages, each as its Cargo.lock pins: aho-corasick 1.1.5, cfg-if 1.0.5, crc32fast 1.5.5, itoa 1.0.19, lazy_static 1.5.1, libc 0.2.191, memchr 2.8.3, memmap2 0.9.12, precis-core 0.1.11, precis-profiles 0.1.13, precis-tools 0.1.10, proc-macro2 1.0.107, quote 1.0.47, regex 1.13.2, regex-automata 0.4.19, regex-lite 0.1.9, regex-syntax 0.8.12, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, stop-words 0.10.1, syn 3.0.10, tantivy-stemmers 0.4.0, tantivy-tokenizer-api 0.3.0, tinyvec 1.13.3, ucd-parse 0.1.14, unicode-ident 1.0.27, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, zmij 1.0.23
+# head=a99b548:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261219-203901-QO7C4u/head/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261219-203901-QO7C4u/head); Finished `release` profile [optimized] target(s) in 42.35s; binary Dec 19 20:48:08 2026; 32 registry packages, each as its Cargo.lock pins: aho-corasick 1.1.5, cfg-if 1.0.5, crc32fast 1.5.5, itoa 1.0.19, lazy_static 1.5.1, libc 0.2.191, memchr 2.8.3, memmap2 0.9.12, precis-core 0.1.11, precis-profiles 0.1.13, precis-tools 0.1.10, proc-macro2 1.0.107, quote 1.0.47, regex 1.13.2, regex-automata 0.4.19, regex-lite 0.1.9, regex-syntax 0.8.12, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, stop-words 0.10.1, syn 3.0.10, tantivy-stemmers 0.4.0, tantivy-tokenizer-api 0.3.0, tinyvec 1.13.3, ucd-parse 0.1.14, unicode-ident 1.0.27, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, zmij 1.0.23
+# load at start: 20:48  up 1 day,  5:19, 1 user, load averages: 4.46 6.59 5.59
+round=1 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1330 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3449979583
+round=1 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1300 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3444267468
+round=1 variant=base case=highlight:standard:zz:dense seconds=0.1057 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864772351
+round=1 variant=head case=highlight:standard:zz:dense seconds=0.1057 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2861154840
+round=2 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1309 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3446716920
+round=2 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1298 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3450436045
+round=2 variant=head case=highlight:standard:zz:dense seconds=0.1045 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2861137506
+round=2 variant=base case=highlight:standard:zz:dense seconds=0.1050 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864330670
+round=3 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1292 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3451191007
+round=3 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1291 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3444937011
+round=3 variant=base case=highlight:standard:zz:dense seconds=0.1038 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2863204065
+round=3 variant=head case=highlight:standard:zz:dense seconds=0.1054 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2862194651
+round=4 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1316 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3444586990
+round=4 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1324 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3451416796
+round=4 variant=head case=highlight:standard:zz:dense seconds=0.1056 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2861147060
+round=4 variant=base case=highlight:standard:zz:dense seconds=0.1056 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864897129
+round=5 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1306 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3450019088
+round=5 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1311 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3445622508
+round=5 variant=base case=highlight:standard:zz:dense seconds=0.1050 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2864557038
+round=5 variant=head case=highlight:standard:zz:dense seconds=0.1052 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2860727596
+round=6 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1298 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3445919294
+round=6 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1298 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3450594960
+round=6 variant=head case=highlight:standard:zz:dense seconds=0.1069 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2862693870
+round=6 variant=base case=highlight:standard:zz:dense seconds=0.1061 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2865104551
+# load at end: 20:48  up 1 day,  5:19, 1 user, load averages: 4.34 6.53 5.57
+# median highlight:standard:a_OR_q:dense head vs base: instructions 3.4505G [3.4500-3.4514] vs 3.4453G [3.4443-3.4467] (-0.152%); results equal
+# median highlight:standard:zz:dense head vs base: instructions 2.8647G [2.8632-2.8651] vs 2.8612G [2.8607-2.8627] (-0.123%); results equal

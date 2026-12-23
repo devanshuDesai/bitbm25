@@ -1,0 +1,3 @@
+# isolation.sh at 743f635, harness: 
+PASS isolation
+rc=0

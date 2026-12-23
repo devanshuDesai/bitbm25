@@ -1,0 +1,16 @@
+head=7b5916a
+engine cargo check --tests features=[] warning lines=0 error lines=0
+engine cargo check --tests features=[oracle] warning lines=0 error lines=0
+engine cargo check --tests features=[measure] warning lines=0 error lines=0
+engine cargo check --tests features=[negative_control] warning lines=0 error lines=0
+engine cargo check --tests features=[fail_reservation] warning lines=0 error lines=0
+engine cargo check --tests features=[oracle,fail_reservation,negative_control] warning lines=0 error lines=0
+pg cargo check features=[pg18] warning lines=11 error lines=0
+pg cargo check features=[pg18,measure] warning lines=10 error lines=0
+pg cargo check features=[pg18,pg_test] warning lines=11 error lines=0
+pg cargo check features=[pg18,injection_points] warning lines=21 error lines=0
+pg cargo check features=[pg18,negative_control] warning lines=11 error lines=0
+pg cargo check features=[pg18,diag_skip_input_crc] warning lines=11 error lines=0
+pg cargo check features=[pg18,pg_test,injection_points] warning lines=11 error lines=0
+pg cargo check --tests features=[pg18,pg_test] warning lines=11 error lines=0
+done

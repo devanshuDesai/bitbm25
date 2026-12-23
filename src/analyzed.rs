@@ -539,11 +539,53 @@ pub(crate) enum Reserve {
     Posting = 4,
     /// A several-field segment's lexicon key.
     LexiconKey = 5,
+    /// A highlight's tokens as placed, and the value's elements.
+    Placed = 6,
+    /// A highlight's distinct terms: their map and their bytes.
+    Terms = 7,
+    /// A highlight's per-term lists: the matcher's positions and term sequence, the marker's
+    /// tokens.
+    Rows = 8,
+    /// A highlight's marks: raw, joined, merged, and their tokens, parts and terms.
+    Marks = 9,
+    /// A highlight's span slots: each slot's positions and matched tokens.
+    Slots = 10,
+    /// The tokens a highlight hands back (`Highlights::tokens`), and the events fragments are
+    /// cut from.
+    Tokens = 11,
+    /// A highlight's rendering: tags around marks.
+    Render = 12,
 }
 
-/// `OutOfMemory` for a reservation at `site` that the allocator (or the test hook) refused.
-pub(crate) fn out_of_memory(site: Reserve) -> io::Error {
-    io::Error::new(io::ErrorKind::OutOfMemory, format!("out of memory expanding an analyzed row ({site:?})"))
+
+/// `OutOfMemory` for a reservation at `site` that the allocator (or the test hook) refused. It
+/// allocates nothing (fixes-fr2 F2: a message formatted here would need the heap that just ran
+/// out); the host names what ran out of memory.
+pub(crate) fn out_of_memory(_site: Reserve) -> io::Error {
+    io::Error::from(io::ErrorKind::OutOfMemory)
+}
+
+/// `QuotaExceeded`: a highlight's heap would pass the budget its host set (fixes-fr2 F2). It
+/// allocates nothing; the host names the budget.
+pub(crate) fn over_budget() -> io::Error {
+    io::Error::from(io::ErrorKind::QuotaExceeded)
+}
+
+/// Room for `extra` more entries in `m`, fallibly.
+#[inline]
+pub(crate) fn reserve_map<K: Eq + std::hash::Hash, V>(m: &mut std::collections::HashMap<K, V>, extra: usize, site: Reserve) -> io::Result<()> {
+    reservation(site)?;
+    m.try_reserve(extra).map_err(|_| out_of_memory(site))
+}
+
+/// A copy of `s`, fallibly.
+#[inline]
+pub(crate) fn copy_str(s: &str, site: Reserve) -> io::Result<String> {
+    let mut out = String::new();
+    reservation(site)?;
+    out.try_reserve_exact(s.len()).map_err(|_| out_of_memory(site))?;
+    out.push_str(s);
+    Ok(out)
 }
 
 /// The test hook's turn at a reservation at `site`; nothing outside `fail_reservation` builds.
@@ -575,7 +617,7 @@ const POLL_TERMS: usize = 4096;
 const POLL_BYTES: u64 = 1 << 20;
 const POLL_POSITIONS: u64 = 1 << 18;
 
-fn polled(stop: &dyn Fn() -> bool) -> io::Result<()> {
+pub(crate) fn polled(stop: &dyn Fn() -> bool) -> io::Result<()> {
     #[cfg(feature = "fail_reservation")]
     crate::oracle::expansion_polled();
     match stop() {

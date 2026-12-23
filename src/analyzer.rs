@@ -29,6 +29,14 @@ pub const ANALYSIS_VERSION: u32 = 2;
 ///   lists and `stoplist=`, matched on the NFC form), with a stemmer NFC and stemming, accent
 ///   folding, `alnum_only`, `mintoken`, and the long-token policy (`long=`, at grapheme
 ///   boundaries). A token a filter drops leaves a gap a `preserve` field keeps.
+///
+/// Under `convert=` (cargo feature `chinese-convert`), the first conversion on a thread puts the
+/// thread in a rayon pool of itself alone, for the thread's life, so no thread is started. Two
+/// things follow for a caller that uses rayon too:
+/// - a job the thread then passes to `rayon::spawn` runs only when that thread enters rayon again,
+///   so a thread that spawns a job and blocks until it is done can wait forever;
+/// - a thread that already belongs to a pool of several threads stays in it, and long text converts
+///   there in parallel, in memory outside `Highlighter::bound`.
 #[derive(Clone)]
 pub struct Analyzer {
     pub(crate) tok: Tokenizer,
@@ -237,7 +245,7 @@ impl Analyzer {
         self.conversion().is_some()
     }
 
-    fn conversion(&self) -> Option<analysis::cjk::Convert> {
+    pub(crate) fn conversion(&self) -> Option<analysis::cjk::Convert> {
         match self.tok {
             Tokenizer::ChineseCompatible { convert } => convert,
             #[cfg(feature = "jieba")]
@@ -255,6 +263,15 @@ impl Analyzer {
             Some(mode) => analysis::cjk::converted_len(text, mode),
             #[cfg(not(feature = "chinese-convert"))]
             Some(_) => unreachable!("convert= is refused without chinese-convert"),
+        }
+    }
+
+    /// At least `tokenized_len`, converting nothing: under `convert=`, `text`'s bytes times the
+    /// mode's proven growth, rounded up (`Convert::most_bytes`), else its own (fixes-fr6 M2).
+    pub(crate) fn tokenized_bound(&self, text: &str) -> u64 {
+        match self.conversion() {
+            None => text.len() as u64,
+            Some(mode) => mode.most_bytes(text.len() as u64),
         }
     }
 
@@ -302,7 +319,7 @@ const JIEBA_SEARCH_BYTES: u64 = 6;
 /// scalar's is at most 11 times its bytes (U+FDFA, 3 bytes, makes 33). `nfkc_bound_constants`
 /// checks both over every scalar value.
 #[cfg_attr(not(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko")), allow(dead_code))]
-const NFKC_BYTES: u64 = 11;
+pub(crate) const NFKC_BYTES: u64 = 11;
 
 /// A stemmed word's bytes, for `long=split`'s chunk count (`positions_per_byte`): a word of n
 /// bytes leaves `Chain::filter` (case fold, NFC, stemmer, accent fold) with at most c n + d
@@ -336,7 +353,7 @@ const STEMMED_BYTES: (u64, u64) = (FOLD_NFD.0 * ASCII_FOLD.0, FOLD_NFD.1 * ASCII
 
 /// c of `STEMMED_BYTES` for a stemmer adding t bytes per 3 of its input, as a fraction:
 /// STEMMED_BYTES + t FOLD_NFD / 3.
-fn stemmed_bytes(t: u64) -> (u64, u64) {
+pub(crate) fn stemmed_bytes(t: u64) -> (u64, u64) {
     let ((s, sd), (f, fd)) = (STEMMED_BYTES, FOLD_NFD);
     (s * 3 * fd + t * f * sd, 3 * sd * fd)
 }
@@ -795,6 +812,28 @@ mod positions {
         assert_eq!(position_limit(), u64::from(u32::MAX));
     }
 
+    /// `Analyzer::most`'s premise for `ngram` (fixes-fr2 F2): its folded value (`SourceMap::fold`,
+    /// cluster by cluster through `fold_into`) has at most one character per byte unless it folds
+    /// to ASCII. ASCII text keeps its characters; otherwise `fold_into` writes each scalar's case
+    /// fold (`to_lowercase`), or the base characters of the canonical decomposition of the
+    /// cluster (case folded first or not), recomposed. A cluster's decomposition is its scalars'
+    /// own, marks reordered, and composing never adds a character, so the count is at most the
+    /// scalars' own counts, each checked here at most its bytes.
+    #[test]
+    fn folding_keeps_a_character_per_byte() {
+        use unicode_normalization::char::is_combining_mark;
+        use unicode_normalization::UnicodeNormalization;
+        let mut buf = [0u8; 4];
+        let bases = |cs: Vec<char>| cs.into_iter().nfd().filter(|c| !is_combining_mark(*c)).count();
+        for c in (0..=0x10ffffu32).filter_map(char::from_u32) {
+            let n = c.encode_utf8(&mut buf).len();
+            let lower: Vec<char> = c.to_lowercase().collect();
+            assert!(lower.len() <= n, "{c:?}: {} characters case folded", lower.len());
+            assert!(bases(vec![c]) <= n, "{c:?}: {} base characters", bases(vec![c]));
+            assert!(bases(lower.clone()) <= n, "{c:?}: {} base characters case folded", bases(lower));
+        }
+    }
+
     /// The emission-path facts `positions_per_byte` rests on, over every scalar value: folding
     /// a character (case, then accents as each mode does, or the plain path's one pass) yields at
     /// most 2 characters and 2 bytes per byte of it, so `ngram`'s folded value has at most 2
@@ -892,7 +931,7 @@ mod positions {
             r ^= r << 17;
             r % n
         };
-        let (mut seen, mut most, mut panics) = (0usize, (0i64, String::new()), 0usize);
+        let (mut seen, mut most) = (0usize, (0i64, String::new()));
         for l in LANGUAGES.iter().filter(|l| l.stem.is_some()) {
             let stem = l.stem.unwrap();
             let stemmer = stem.create();
@@ -906,12 +945,6 @@ mod positions {
                 let n = 1 + next(24) as usize;
                 all.push((0..n).map(|_| letters[next(letters.len() as u64) as usize]).collect());
             }
-            // rust-stemmers' Greek panics on some words (an out-of-bounds slice: "ισαισα"); kept
-            // out of the bound, and no other stemmer may panic
-            let ok = |w: &String| std::panic::catch_unwind(|| stemmer.stem(w).len()).is_ok();
-            let (all, panicked): (Vec<String>, Vec<String>) = all.into_iter().partition(ok);
-            assert!(panicked.is_empty() || l.name == "greek", "{} panics on {panicked:?}", l.name);
-            panics += panicked.len();
             for w in &all {
                 let s = stemmer.stem(w);
                 seen += 1;
@@ -934,7 +967,7 @@ mod positions {
                 assert!(chunks <= n, "{} {w:?}: {chunks} chunks", l.name);
             }
         }
-        eprintln!("{seen} words, most growth {most:?}; Greek panicked on {panics}");
+        eprintln!("{seen} words, most growth {most:?}");
     }
 
     /// `long=split` cutting words of multi-byte grapheme clusters (combining sequences, Hangul
@@ -1016,21 +1049,26 @@ mod positions {
         }
     }
 
-    /// `tokenized_len` is the length of the text `convert` makes, which it counts without keeping:
-    /// over several 4,000-byte chunks, mixed scripts and every conversion's form.
+    /// `tokenized_len` is the length of the text `convert` makes, which it counts without keeping,
+    /// and `tokenized_bound`, which converts nothing, is at least that (fixes-fr6 M2): over several
+    /// 4,000-byte chunks, mixed scripts and every conversion's form. Without `convert=` both are
+    /// the text's own length.
     #[cfg(feature = "chinese-convert")]
     #[test]
     fn tokenized_len_is_the_converted_length() {
         let long = "這是一個測試，漢字簡體與繁體。".repeat(800);
-        let texts = ["", "abc", "漢字簡體 繁體字", long.as_str(), "混合 mixed 文字 123 軟體 软件"];
-        for form in ["chinese_compatible convert=t2s", "chinese_compatible convert=s2t", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp", "chinese_compatible convert=tw2s"] {
+        let texts = ["", "abc", "漢字簡體 繁體字", long.as_str(), "混合 mixed 文字 123 軟體 软件", "外键 闪存 妥瑞症 㑮 㓆"];
+        for form in ["chinese_compatible convert=t2s", "chinese_compatible convert=s2t", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp", "chinese_compatible convert=tw2s", "chinese_compatible convert=s2tw"] {
             let a = form.parse::<Analyzer>().unwrap();
             let mode = a.conversion().expect("a convert= form");
             for t in texts {
-                assert_eq!(a.tokenized_len(t), analysis::cjk::convert(t, mode).text.len() as u64, "{form}: {} bytes", t.len());
+                let n = a.tokenized_len(t);
+                assert_eq!(n, analysis::cjk::convert(t, mode).text.len() as u64, "{form}: {} bytes", t.len());
+                assert!(a.tokenized_bound(t) >= n, "{form}: {} bytes convert to {n}, past the bound {}", t.len(), a.tokenized_bound(t));
             }
         }
-        assert_eq!("chinese_compatible".parse::<Analyzer>().unwrap().tokenized_len("漢字"), 6);
+        let plain: Analyzer = "chinese_compatible".parse().unwrap();
+        assert_eq!((plain.tokenized_len("漢字"), plain.tokenized_bound("漢字")), (6, 6));
     }
 
     #[test]

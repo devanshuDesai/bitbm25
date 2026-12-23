@@ -1,0 +1,29 @@
+# fixes-fr1 C4 = F6 RED: the three f6-red-*.log, one after another
+
+## f6-red-memory.log
+# 2026-12-18 07:17:43 HEAD b671820, tracked changes: 3
+# cargo test --test memory highlight_heap_per_document_byte -- --nocapture
+english standard: 1048577 bytes, 173485 tokens, 13396 marks: peak 25567884 (24.4x), held 14621624 (13.9x)
+thread 'highlight_heap_per_document_byte' (28460515) panicked at tests/memory.rs:184:13:
+test highlight_heap_per_document_byte ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.03s
+rc=101
+
+## f6-red-reservations.log
+# 2026-12-18 07:20:04 HEAD b671820, tracked changes: 3
+# cargo test --test merge_memory --features oracle,fail_reservation,negative_control highlight_reservations_fail_cleanly -- --test-threads=1
+test highlight_reservations_fail_cleanly ... FAILED
+thread 'highlight_reservations_fail_cleanly' (28469422) panicked at tests/merge_memory.rs:2105:9:
+highlights reaches no highlight reservation
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.00s
+rc=101
+
+## f6-red-pgrx.log
+# 2026-12-18 07:18:15 HEAD b671820, tracked changes: 3
+# cargo test --features 'pg18 pg_test' --no-default-features -- highlight_out_of_memory_is_an_error
+test functions_tests::tests::pg_highlight_out_of_memory_is_an_error ... FAILED
+thread 'functions_tests::tests::pg_highlight_out_of_memory_is_an_error' (28463951) panicked at /Volumes/ExternalData/XDG/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/pgrx-tests-0.20.1/src/framework.rs:155:9:
+[2026-12-18 07:19:01.633 PST] [3510] [6b254ee5.db6]: ERROR:  the statement raised no error
+[31m[1mthe statement raised no error[0m[39m
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 897 filtered out; finished in 20.90s
+rc=101

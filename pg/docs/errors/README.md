@@ -78,6 +78,7 @@ An error raised through pg_bitbm25's diagnostic catalog ends its HINT with `See 
 | [tokenize-options-with-index](tokenize-options-with-index.md) | 22023 | `bitbm25.tokenize` got an index and analysis options together |
 | [highlight-no-query](highlight-no-query.md) | 42601 | A highlight or snippet call with no `query` and no `==>` of the statement on the same document |
 | [highlight-truncated](highlight-truncated.md) | 01000 (NOTICE) | A stacking analyzer's input was read only in part by a highlight, snippet or `tokenize` |
+| [highlight-memory-limit](highlight-memory-limit.md) | 53400 | A highlight, snippet or `highlight_info` call would need more memory than `bitbm25.highlight_memory_limit` |
 | [highlight-options-conflict](highlight-options-conflict.md) | 22023 | Analysis options on a highlight bound to an index field differ from the field's |
 | [snippet-option-invalid](snippet-option-invalid.md) | 22023 | A snippet function got max_num_chars below 1, a negative limit or offset, or an unknown sort_by |
 | [score-option-out-of-range](score-option-out-of-range.md) | 22023 | A `score` call's `k1` outside [0, 10000], `b` outside [0, 1], or `dense_ratio` negative or not finite |

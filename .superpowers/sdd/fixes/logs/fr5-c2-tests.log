@@ -1,0 +1,99 @@
+# 97567b9 + working tree:  1 file changed, 22 insertions(+), 21 deletions(-)
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 13.24s
+     Running tests/merge_memory.rs (target/debug/build/bitbm25/5541982e3fc34b15/out/merge_memory-5541982e3fc34b15)
+
+running 47 tests
+test alternating_field_maxima_charged ... ok
+test analyzed_decoder_fallible ... ok
+test analyzed_expansion_fallible ... ok
+test analyzed_expansion_interruptible ... ok
+test batch_bound_counts_names ... ok
+test batch_bound_refused ... ok
+test batch_bound_terms_load_bearing ... ok
+test cancel_during_quota_wait ... ok
+test cancel_while_workers_busy ... ok
+test charges_are_load_bearing ... ok
+test checksum_matches_manifest_crc ... ok
+test checksum_reads_held_bytes ... ok
+test checksum_stop_ends_it ... ok
+test column_bounds_polls ... ok
+test column_sizing_polls ... ok
+test dict_payload_is_load_bearing ... ok
+test error_after_acquisition_releases ... ok
+test estimate_covers_each_class ... ok
+test highlight_held_placement_passes_a_panic_on ... ok
+test highlight_out_of_memory_carries_no_payload ... ok
+test highlight_refusal_keeps_the_first_error ... ok
+test highlight_refusal_stops_the_analysis ... ok
+test highlight_reservations_fail_cleanly ... ok
+test host_unwind_joins_workers ... ok
+test inline_reencode_polls ... ok
+test input_size_is_w0s ... ok
+test large_term_polls ... ok
+test length_order_copy_polls ... ok
+test metadata_bytes_exact ... ok
+test mixed_schema_cuts ... ok
+test no_large_growth ... ok
+test omissions_are_charged ... ok
+test output_limit_stops ... ok
+test positions_loop_polls ... ok
+test positions_poll_across_terms ... ok
+test prepare_bound_covers_sizing ... ok
+test prepare_cancels ... ok
+test prepared_allocations_fallible ... ok
+test prepared_walks ... ok
+test queue_quota_atomic ... ok
+test run_checks_its_own_estimate ... ok
+test scratch_limit_refusal_has_its_id ... ok
+test scratch_limit_stops ... ok
+test sizing_arithmetic_checked ... ok
+test stop_gap_bounded ... ok
+test stop_gap_counts_operations ... ok
+test unprepared_merge_is_w0 ... ok
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 77.38s
+
+rc=0
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 8.37s
+     Running tests/memory.rs (target/debug/build/bitbm25/ad31cf9df322e39e/out/memory-ad31cf9df322e39e)
+
+running 11 tests
+test builder_memory_bytes_counts_columns ... ok
+test clone_is_cheap ... ok
+test fuzzy_rows_within_their_cap ... ok
+test highlight_bound_of_far_fuzzy_terms ... ok
+test highlight_heap_within_its_bound ... ok
+test builder_memory_bytes_tracks_heap ... ok
+test highlight_heap_per_document_byte ... ok
+test highlight_token_past_its_most_within_budget ... ok
+test merge_heap_within_budget ... ok
+test snippet_refused_while_copying_terms_within_budget ... ok
+test tinql_leaf_parse_allocates_a_few_times_a_word ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.79s
+
+rc=0
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 11.73s
+     Running unittests src/lib.rs (target/debug/build/bitbm25/9616a23d0ac5d002/out/bitbm25-9616a23d0ac5d002)
+
+running 13 tests
+test heap_bound::tests::held_bound_covers_the_token_past_its_most ... ok
+test highlight::tests::snippet_examples ... ok
+test highlight::tests::mark_terms_charged_exactly ... ok
+test highlight::tests::highlight_overlapping_ranges ... ok
+test highlight::tests::highlight_examples ... ok
+test highlight::tests::repetitive_rows_take_linear_time ... ok
+test highlight::tests::placement_equals_field_tokens ... ok
+test highlight::tests::slot_positions_agree_with_matches ... ok
+test highlight::tests::tokens_equal_the_analyzers_over_the_bytes_read ... ok
+test highlight::tests::stacked_highlights_are_bounded ... ok
+test highlight::tests::field_highlighter_remembers_exact_bounds ... ok
+test highlight::tests::highlights_and_snippets_match_brute_force ... ok
+test highlight::tests::marks_equal_brute ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 205 filtered out; finished in 1.98s
+
+rc=0

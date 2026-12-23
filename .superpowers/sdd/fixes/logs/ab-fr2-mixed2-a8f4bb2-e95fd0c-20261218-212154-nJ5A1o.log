@@ -1,0 +1,19 @@
+# Postgres A/B fr2-mixed2-a8f4bb2-e95fd0c: base=a8f4bb2 vs head=e95fd0c, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fr2-bench (bench/pg_ab/ab.sh)
+# base=a8f4bb2:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-pg/run-20261218-212154-nJ5A1o/base/pg); Finished `release` profile [optimized] target(s) in 2m 44s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-pg/run-20261218-212154-nJ5A1o/pkg-base/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 18 22:15:31 2026
+# head=e95fd0c:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-pg/run-20261218-212154-nJ5A1o/head/pg); Finished `release` profile [optimized] target(s) in 2m 30s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fr2-bench/target/ab-pg/run-20261218-212154-nJ5A1o/pkg-head/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 18 22:51:48 2026
+# load at start: 22:51  up  7:22, 1 user, load averages: 8.02 7.16 6.58
+round=1 variant=base case=1 instructions=284358433 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=1 variant=head case=1 instructions=286492215 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=2 variant=head case=1 instructions=285892728 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=2 variant=base case=1 instructions=285600206 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=3 variant=base case=1 instructions=283908477 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=3 variant=head case=1 instructions=286421669 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=4 variant=head case=1 instructions=285780631 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=4 variant=base case=1 instructions=283995212 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=5 variant=base case=1 instructions=283847646 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=5 variant=head case=1 instructions=286273524 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=6 variant=head case=1 instructions=285658747 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+round=6 variant=base case=1 instructions=283882920 result=b2:37a5640a33fe582d164ee1bf4b9c466d:1600
+# load at end: 22:51  up  7:22, 1 user, load averages: 8.02 7.16 6.58
+# case 1: SELECT id, bitbm25.snippet(meta->>'title', max_num_chars => 30) FROM jk WHERE meta->>'title' ==> 'apple' ORDER BY id
+# median case 1 head vs base: instructions 283.95M [283.85-285.60] vs 286.08M [285.66-286.49] (+0.751%); results equal

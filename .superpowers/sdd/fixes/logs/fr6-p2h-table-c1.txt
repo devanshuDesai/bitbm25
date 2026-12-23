@@ -1,0 +1,16 @@
+log: ab-fr6-c1-98eb1cb-final-20261221-120438-E4Osbo.log (base 98eb1cb, head 4019f6f); # bench lock /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr6-bench.lock taken Mon Dec 21 12:04:38 PST 2026, lock scope run
+
+| Case | base 98eb1cb | head 4019f6f | head vs base | round 5 (e92ef98 vs 98eb1cb) | verdict |
+|---|---|---|---|---|---|
+| analyze:standard:fr | 0.5276G [0.5276-0.5277] | 0.5264G [0.5264-0.5264] | -0.233% | - | within |
+| analyze:standard_accents=preserve_stem=french:fr | 2.0048G [2.0048-2.0049] | 2.0051G [2.0050-2.0051] | +0.013% | - | within |
+| analyze:standard_stem=french_stop=english:fr | 2.2200G [2.2199-2.2207] | 2.1302G [2.1284-2.1320] | -4.045% | - | within |
+| highlight:standard_stem=french_stop=english:maison_OR_réponse:fr | 2.8202G [2.8194-2.8211] | 2.7282G [2.7271-2.7294] | -3.263% | - | within |
+| analyze:standard:vi | 0.9047G [0.9047-0.9047] | 0.6461G [0.6461-0.6462] | -28.576% | - | within |
+| analyze:standard_stop=english:vinfd | 2.2459G [2.2448-2.2476] | 1.6765G [1.6761-1.6787] | -25.355% | - | within |
+| analyze:standard_accents=preserve_stop=english:vinfd | 1.6802G [1.6798-1.6817] | 1.5184G [1.5176-1.5198] | -9.625% | - | within |
+| highlight:standard_stop=english:ba_OR_ca_OR_ma:vi | 2.0567G [2.0566-2.0572] | 1.6419G [1.6409-1.6431] | -20.169% | - | within |
+| highlight:standard_stop=english:ba_OR_ca_OR_ma:vinfd | 3.0057G [3.0051-3.0069] | 2.4341G [2.4334-2.4357] | -19.017% | - | within |
+
+largest change: +0.013% (analyze:standard_accents=preserve_stem=french:fr); every result equal: True
+

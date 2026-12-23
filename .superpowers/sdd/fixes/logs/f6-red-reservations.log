@@ -1,0 +1,25 @@
+# 2026-12-18 07:20:04 HEAD b671820, tracked changes: 3
+# cargo test --test merge_memory --features oracle,fail_reservation,negative_control highlight_reservations_fail_cleanly -- --test-threads=1
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 5.24s
+     Running tests/merge_memory.rs (target/debug/build/bitbm25/5541982e3fc34b15/out/merge_memory-5541982e3fc34b15)
+
+running 1 test
+test highlight_reservations_fail_cleanly ... FAILED
+
+failures:
+
+---- highlight_reservations_fail_cleanly stdout ----
+
+thread 'highlight_reservations_fail_cleanly' (28469422) panicked at tests/merge_memory.rs:2105:9:
+highlights reaches no highlight reservation
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    highlight_reservations_fail_cleanly
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test merge_memory`
+rc=101

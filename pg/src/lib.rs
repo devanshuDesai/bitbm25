@@ -217,6 +217,7 @@ pub extern "C-unwind" fn _PG_init() {
     scan::count::register();
     scan::plan::register_gucs();
     facet::register_guc();
+    functions::register_guc();
     tinql::register_gucs();
     scan::shape::register_gucs();
     scale::register_gucs();
@@ -311,9 +312,12 @@ mod tests {
 pub mod pg_test {
     pub fn setup(_options: Vec<&str>) {}
 
-    /// Worker slots for the parallel workers of the tests running at once on the one server (8 by
-    /// default, which they used up: `parallel_tests` saw no worker launched).
+    /// Worker slots for every parallel worker the tests running at once on the one server may
+    /// plan: the runner's threads (one per core) times the 4 a test plans at most, and 8 to spare.
+    /// Fewer, a Gather's workers depended on its neighbours: with 8, then 32 on 10 cores,
+    /// `parallel_tests` saw no worker launched (W9; `worker_slots_cover_every_test_thread`).
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        vec!["max_worker_processes = 32", "max_parallel_workers = 32"]
+        let slots = std::thread::available_parallelism().map_or(1, |n| n.get()) * 4 + 8;
+        vec![format!("max_worker_processes = {slots}").leak(), format!("max_parallel_workers = {slots}").leak()]
     }
 }

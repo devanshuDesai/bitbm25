@@ -16,6 +16,36 @@ pub(crate) fn descriptor_reads() -> u64 {
     DESCRIPTOR_READS.load(Relaxed)
 }
 
+/// Calls this backend made to Postgres's `RecoveryInProgress()` for a metapage read
+/// (`page::meta::recovery_in_progress`; pg_test builds, where it counts).
+#[cfg(any(test, feature = "pg_test"))]
+static RECOVERY_READS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn count_recovery_read() {
+    RECOVERY_READS.fetch_add(1, Relaxed);
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn recovery_reads() -> u64 {
+    RECOVERY_READS.load(Relaxed)
+}
+
+/// Metapage reads that checked the recovery state (`page::meta::recovery_in_progress`, asked or
+/// cached; pg_test builds, where it counts).
+#[cfg(any(test, feature = "pg_test"))]
+static RECOVERY_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn count_recovery_check() {
+    RECOVERY_CHECKS.fetch_add(1, Relaxed);
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn recovery_checks() -> u64 {
+    RECOVERY_CHECKS.load(Relaxed)
+}
+
 /// Engine schemas this backend built from descriptors (each parses the fields' analyzers).
 static ENGINE_SCHEMAS: AtomicU64 = AtomicU64::new(0);
 

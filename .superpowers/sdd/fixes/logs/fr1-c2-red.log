@@ -1,0 +1,38 @@
+# extracted from fr1-red-pgrx.log for: bound_correlated_outer_columns bound_sublink_outer_columns_available
+# 2026-12-18 06:01:17 HEAD 9e87dd5, tracked changes: 5
+# cargo test --features 'pg18 pg_test' --no-default-features -- bound_correlated_outer_columns bound_jsonb_subfield_prefers_the_expression_key manifest_and_descriptor_reads_use_the_capture highlight_ansi_touching_marks_are_linear highlight_ansi_breaks_beside_marks_holding_whitespace bound_sublink_outer_columns_available
+test functions_tests::tests::pg_bound_correlated_outer_columns ... FAILED
+test functions_tests::tests::pg_bound_sublink_outer_columns_available ... ok
+thread 'functions_tests::tests::pg_bound_correlated_outer_columns' (28106741) panicked at /Volumes/ExternalData/XDG/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/pgrx-tests-0.20.1/src/framework.rs:155:9:
+
+
+Postgres Messages:
+[37m[2m[2026-12-18 06:01:27.365 PST] [35235] [6b253cb7.89a3]: LOG:  starting PostgreSQL 18.7 on aarch64-apple-darwin27.2.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit
+[2026-12-18 06:01:27.366 PST] [35235] [6b253cb7.89a3]: LOG:  listening on IPv6 address "::1", port 62145
+[2026-12-18 06:01:27.366 PST] [35235] [6b253cb7.89a3]: LOG:  listening on IPv4 address "127.0.0.1", port 62145
+[2026-12-18 06:01:27.367 PST] [35235] [6b253cb7.89a3]: LOG:  listening on Unix socket "/tmp/pgrx-test-sockets-18-35175/.s.PGSQL.62145"
+[2026-12-18 06:01:27.371 PST] [35235] [6b253cb7.89a3]: LOG:  database system is ready to accept connections
+[0m[39m
+
+Test Function Messages:
+[36m[2026-12-18 06:01:28.109 PST] [35269] [6b253cb8.89c5]: LOG:  statement: SELECT to_hex(trunc(EXTRACT(EPOCH FROM backend_start))::integer) || '.' || to_hex(pid) AS sid FROM pg_stat_activity WHERE pid = pg_backend_pid();
+[2026-12-18 06:01:28.114 PST] [35269] [6b253cb8.89c5]: LOG:  statement: BEGIN
+[2026-12-18 06:01:28.114 PST] [35269] [6b253cb8.89c5]: LOG:  statement: SELECT "tests"."bound_correlated_outer_columns"();
+[2026-12-18 06:01:28.141 PST] [35269] [6b253cb8.89c5]: ERROR:  assertion `left == right` failed: grouped: SELECT (SELECT bitbm25.highlight(d.body) FROM docs d WHERE d.body ==> a.bio AND d.body ==> 'pie' LIMIT 1) FROM authors a WHERE a.id = 2 GROUP BY a.bio
+[2026-12-18 06:01:28.141 PST] [35269] [6b253cb8.89c5]: STATEMENT:  SELECT "tests"."bound_correlated_outer_columns"();
+[2026-12-18 06:01:28.142 PST] [35269] [6b253cb8.89c5]: LOG:  statement: ROLLBACK
+[39m
+
+Client Error:
+[31m[1massertion `left == right` failed: grouped: SELECT (SELECT bitbm25.highlight(d.body) FROM docs d WHERE d.body ==> a.bio AND d.body ==> 'pie' LIMIT 1) FROM authors a WHERE a.id = 2 GROUP BY a.bio
+  left: "apple <b>pie</b>"
+ right: "<b>apple</b> <b>pie</b>"[0m[39m
+postgres location: [37m[2mfunctions_tests.rs:578[0m[39m
+rust location: [33m<unknown>[39m
+
+
+
+---- block_access_tests::tests::pg_manifest_and_descriptor_reads_use_the_capture stdout ----
+
+test result: FAILED. 1 passed; 5 failed; 0 ignored; 0 measured; 891 filtered out; finished in 271.63s
+rc=101

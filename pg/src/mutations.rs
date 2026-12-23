@@ -26,6 +26,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_cancel_in_expansion",
     "bitbm25-mutation:test_skip_merge_lock",
     "bitbm25-mutation:test_unlock_before_exclusion_swap",
+    "bitbm25-mutation:test_metapage_in_recovery",
     "bitbm25-mutation:test_error_at",
     "bitbm25-mutation:test_publish_polls",
     "bitbm25-mutation:test_cancel_after_bytes",
@@ -90,6 +91,9 @@ pub(crate) static TEST_SKIP_COMPLETION_CHECK: GucSetting<bool> = GucSetting::<bo
 /// `bitbm25.test_reference_leave_one_out`: `test_reference_check`'s reference leaves the pending
 /// list's first row out (its positive control).
 pub(crate) static TEST_REFERENCE_LEAVE_ONE_OUT: GucSetting<bool> = GucSetting::<bool>::new(false);
+/// `bitbm25.test_metapage_in_recovery`: a metapage read takes recovery as in progress, as a
+/// standby's read before its promotion does (fixes-fr2 finding 3).
+pub(crate) static TEST_METAPAGE_IN_RECOVERY: GucSetting<bool> = GucSetting::<bool>::new(false);
 
 /// `bitbm25.test_pending_alloc_blocks`: blocks `link` takes, in order, for new pending pages,
 /// comma-separated; each must be free ('': the allocator's choice).
@@ -102,9 +106,9 @@ pub(crate) static TEST_PENDING_TARGET_BLOCK: GucSetting<i32> = GucSetting::<i32>
 /// so the leader serializes it to its workers.
 pub(crate) static TEST_PAUSE_WORKER: GucSetting<i32> = GucSetting::<i32>::new(0);
 
-/// `bitbm25.test_fail_reservation`: `<check|pass1|pass2>:<site>:<ordinal>` fails that
-/// reservation of an analyzed row's expansion with OutOfMemory (the engine's `fail_reservation`;
-/// I34). '': none.
+/// `bitbm25.test_fail_reservation`: `<check|pass1|pass2|highlight>:<site>:<ordinal>` fails that
+/// reservation of an analyzed row's expansion, or of a highlight, with OutOfMemory (the engine's
+/// `fail_reservation`; I34, F6). '': none.
 pub(crate) static TEST_FAIL_RESERVATION: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 /// `bitbm25.test_cancel_in_expansion`: `<check|pass1|pass2>:<poll>`: at that pass's poll the
 /// expansion's stop sets a cancel pending, as a user's cancel would, and reports it (I11, I20).
@@ -451,7 +455,7 @@ fn text(g: &GucSetting<Option<CString>>) -> Option<String> {
     g.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty())
 }
 
-/// Before an analyzed row's expansion: arms the engine's reservation hook from
+/// Before an analyzed row's expansion or a highlight: arms the engine's reservation hook from
 /// `bitbm25.test_fail_reservation` (disarms it when unset).
 pub(crate) fn arm_expansion() {
     let Some(v) = text(&TEST_FAIL_RESERVATION) else {
@@ -568,8 +572,8 @@ pub(crate) fn register_gucs() {
     );
     GucRegistry::define_string_guc(
         c"bitbm25.test_fail_reservation",
-        c"Test builds: fails one reservation of an analyzed row's expansion.",
-        c"<check|pass1|pass2>:<site>:<ordinal>; empty: none.",
+        c"Test builds: fails one reservation of an analyzed row's expansion or of a highlight.",
+        c"<check|pass1|pass2|highlight>:<site>:<ordinal>; empty: none.",
         &TEST_FAIL_RESERVATION,
         GucContext::Suset,
         GucFlags::default(),
@@ -733,6 +737,14 @@ pub(crate) fn register_gucs() {
         c"Test builds: the exactness reference leaves the pending list's first row out.",
         c"The reference check's positive control.",
         &TEST_REFERENCE_LEAVE_ONE_OUT,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"bitbm25.test_metapage_in_recovery",
+        c"Test builds: a metapage read takes recovery as in progress.",
+        c"A standby's read before its promotion, on a primary.",
+        &TEST_METAPAGE_IN_RECOVERY,
         GucContext::Suset,
         GucFlags::default(),
     );

@@ -1,0 +1,28 @@
+# 9fc0aba 0 tracked changes; 2026-12-22 20:35:16; load5 7.75; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-tools/fr7-m2ctl.sh 1adadd0
+# lock taken 20:49:55
+169:fn serial_rayon() {
+178:/// the current thread alone (`serial_rayon`), so no thread is ever started.
+   Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/1adadd0-m2ctl/vendor/rust-stemmers)
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/1adadd0-m2ctl)
+    Finished `test` profile [optimized + debuginfo] target(s) in 20.61s
+     Running tests/opencc_threads.rs (/Volumes/ExternalData/exp/bitbm25-fixes/target/debug/build/bitbm25/30c7dc1472ef7fd9/out/opencc_threads-30c7dc1472ef7fd9)
+
+running 1 test
+test conversion_starts_no_thread ... FAILED
+
+failures:
+
+---- conversion_starts_no_thread stdout ----
+
+thread 'conversion_starts_no_thread' (6157546) panicked at tests/opencc_threads.rs:21:5:
+a conversion built rayon's global pool
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    conversion_starts_no_thread
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+error: test failed, to rerun pass `--test opencc_threads`
+# rc=101 20:50:17

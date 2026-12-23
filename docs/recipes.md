@@ -273,6 +273,10 @@ LIMIT 10;
   best first. `sort_by => 'position'` returns them in document order.
 - With a tokenizer that stacks several tokens at one place, such as `ngram`, highlighting reads only
   the start of a long text and raises a NOTICE when it stops early.
+- A highlight or snippet of a very long text fails with `highlight-memory-limit` when it would need
+  more memory than `bitbm25.highlight_memory_limit`, 1 GB by default. The
+  [error's page](../pg/docs/errors/highlight-memory-limit.md) says how long a text each function
+  serves.
 
 `bitbm25.highlight` returns the whole text with tags around every match. To highlight a column
 that the `WHERE` clause doesn't search, pass the query:

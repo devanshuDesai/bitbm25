@@ -1,0 +1,184 @@
+22:59:54 { 8.27 9.70 11.37 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:00.01 Ss   postgres: parts: <user> postgres [local] idle   
+84079   0:48.81 Rs   postgres: parts: <user> postgres [local] SELECT   
+22:59:59 { 8.32 9.68 11.36 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:00.01 Ss   postgres: parts: <user> postgres [local] idle   
+84079   0:53.79 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:04 { 8.22 9.64 11.33 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:00.01 Ss   postgres: parts: <user> postgres [local] idle   
+84079   0:58.76 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:09 { 8.04 9.58 11.30 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:00.01 Ss   postgres: parts: <user> postgres [local] idle   
+84079   1:03.66 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:14 { 7.80 9.50 11.26 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:00.01 Ss   postgres: parts: <user> postgres [local] idle   
+84079   1:08.72 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:19 { 7.65 9.44 11.23 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:00.01 Ss   postgres: parts: <user> postgres [local] idle   
+84079   1:13.75 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:24 { 7.60 9.40 11.21 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:00.01 Ss   postgres: parts: <user> postgres [local] idle   
+84079   1:18.35 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:29 { 7.63 9.38 11.19 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:00.01 Ss   postgres: parts: <user> postgres [local] idle   
+84079   1:23.19 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:34 { 7.66 9.36 11.17 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:03.31 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:39 { 7.45 9.28 11.13 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:08.33 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:44 { 7.17 9.20 11.09 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:13.35 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:50 { 7.08 9.14 11.06 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:18.41 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:00:55 { 6.99 9.09 11.03 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:23.44 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:00 { 7.79 9.22 11.06 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:28.27 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:05 { 7.65 9.17 11.04 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:33.30 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:10 { 7.28 9.07 10.99 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:38.35 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:15 { 7.01 8.98 10.95 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:43.21 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:20 { 7.01 8.95 10.92 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:48.25 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:25 { 7.49 9.01 10.94 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:53.28 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:30 { 7.85 9.06 10.94 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   0:58.18 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:36 { 7.86 9.05 10.92 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:03.03 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:41 { 7.71 9.00 10.89 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:08.06 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:46 { 8.30 9.09 10.92 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:12.94 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:51 { 8.27 9.08 10.90 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:17.95 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:01:56 { 8.01 9.01 10.87 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.02 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:01 { 7.93 8.97 10.84 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:04.08 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:06 { 7.61 8.89 10.80 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:09.11 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:11 { 7.57 8.86 10.78 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:14.15 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:16 { 8.00 8.93 10.79 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:19.21 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:21 { 7.60 8.83 10.75 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:24.25 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:26 { 7.63 8.82 10.73 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:29.25 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:32 { 7.26 8.72 10.69 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:34.32 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:37 { 7.08 8.66 10.65 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:39.38 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:42 { 6.83 8.58 10.61 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:44.43 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:47 { 7.25 8.64 10.62 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:49.41 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:52 { 6.99 8.56 10.58 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:54.24 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:02:57 { 7.15 8.57 10.57 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   0:59.30 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:03:02 { 6.73 8.46 10.52 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   1:04.09 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:03:07 { 7.00 8.48 10.52 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   1:08.93 Rs   postgres: parts: <user> postgres [local] SELECT   
+23:03:12 { 7.08 8.47 10.50 }
+83247   0:00.01 Ss   postgres: parts: checkpointer    
+83248   0:00.04 Ss   postgres: parts: background writer    
+84077   1:23.74 Ss   postgres: parts: <user> postgres [local] idle   
+87649   1:13.87 Rs   postgres: parts: <user> postgres [local] SELECT   
+end 23:03:17

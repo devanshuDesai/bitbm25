@@ -123,6 +123,7 @@ fn serial() -> MutexGuard<'static, ()> {
     bitbm25::negative::clear();
     oracle::fail_spawn(None);
     oracle::panic_in_append(None);
+    oracle::panic_in_placement(None);
     oracle::set_quota_mutant(false);
     oracle::set_overrun_batch(None);
     oracle::clear_holds();
@@ -2447,4 +2448,177 @@ fn input_size_is_w0s() {
             assert!(oracle::section_bytes_match(&p.segment), "{}", c.name);
         }
     }
+}
+
+
+/// F6: a highlight's reservations fail cleanly. Each one that a highlight, TIN's merge, its tags,
+/// the marks' scores, their fragments, the top ones and their HTML reach fails, at its first
+/// ordinal and at its last, as OutOfMemory (never a panic or an abort); every highlight site is
+/// reached; and each call succeeds with the hook off.
+#[test]
+fn highlight_reservations_fail_cleanly() {
+    use bitbm25::{fragment_html, fragments, mark_scores, merge_touching, render_tags, top_fragments, Highlighter, Highlights, PositionGaps, Query, TextValue, TinqlOptions};
+    let _g = serial();
+    let a: Analyzer = "standard".parse().unwrap();
+    let text = "the apple grower and the apple pie: an apple a day, the house of apples & <pie>";
+    let mut positions = TinqlOptions::default();
+    positions.positions = true;
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "apple OR \"the house\" OR pi*", &positions).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let h: Highlights = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(text)).unwrap();
+    let merged = merge_touching(&h.marks, &|| false).unwrap();
+    let scores = mark_scores(&h, None).unwrap();
+    let toks = || h.tokens.iter().map(|(_, r)| r.clone());
+    let f = fragments(toks(), &scores, 24).unwrap();
+    assert!(!h.marks.is_empty() && f.len() > 1, "a weak input: {h:?} {f:?}");
+    let steps: [(&str, &dyn Fn() -> io::Result<()>); 7] = [
+        ("highlights", &|| hl.highlights(&a, PositionGaps::Collapse, TextValue::One(text)).map(drop)),
+        ("merge_touching", &|| merge_touching(&h.marks, &|| false).map(drop)),
+        ("render_tags", &|| render_tags(text, &merged, &h.parts, "<b class=\"$QUERY_PART\">", "</b>").map(drop)),
+        ("mark_scores", &|| mark_scores(&h, None).map(drop)),
+        ("fragments", &|| fragments(toks(), &scores, 24).map(drop)),
+        ("top_fragments", &|| top_fragments(&f, 0, 0, true).map(drop)),
+        ("fragment_html", &|| fragment_html(text, &f[0], "<b>", "</b>").map(drop)),
+    ];
+    let mut reached = std::collections::BTreeSet::new();
+    for (name, step) in steps {
+        step().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let counts: Vec<_> = oracle::reservation_counts().into_iter().filter(|c| c.0 == "highlight").collect();
+        assert!(!counts.is_empty(), "{name} reaches no highlight reservation");
+        for (pass, site, n) in counts {
+            reached.insert(site);
+            for ordinal in [1, n] {
+                oracle::fail_reservation(Some((pass, site, ordinal))).unwrap();
+                let r = step();
+                oracle::fail_reservation(None).unwrap();
+                oom(r, &format!("{name}: {site}:{ordinal}"));
+            }
+        }
+        step().unwrap_or_else(|e| panic!("{name}, after: {e}"));
+    }
+    assert_eq!(reached.into_iter().collect::<Vec<_>>(), ["marks", "placed", "render", "rows", "slots", "terms", "tokens"]);
+}
+
+/// Finding 2 (fixes-fr2): a highlight refused inside its analysis reports that refusal, the first
+/// error. Placement refused at its first new term, while a position limit of 32 is passed later
+/// in the value (before finding 2: the analysis ran on, and its overflow was returned): the
+/// refusal is returned, not the overflow, with a proved bound (no budget) and held to a budget
+/// under its bound alike. (Whether the analysis stops at the refusal is
+/// `highlight_refusal_stops_the_analysis`'s.)
+#[test]
+fn highlight_refusal_keeps_the_first_error() {
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
+    let _g = serial();
+    let a = Analyzer::whitespace();
+    let text: String = (0..64).map(|i| format!("w{i} ")).collect();
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "w1", &TinqlOptions::default()).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let value = TextValue::One(&text);
+    let bound = hl.bound(&a, &value, false, &Downstream::default());
+    for (regime, budget) in [("proved", Budget::NONE), ("held to a budget", Budget { bytes: bound - 1, then: Downstream::default() })] {
+        oracle::set_position_limit(32);
+        let overflow = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &budget).expect_err("64 positions pass 32");
+        oracle::fail_reservation(Some(("highlight", "terms", 1))).unwrap();
+        let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &budget);
+        oracle::fail_reservation(None).unwrap();
+        oracle::set_position_limit(0);
+        assert_ne!(overflow.kind(), io::ErrorKind::OutOfMemory, "{regime}: {overflow}");
+        let e = r.expect_err("refused");
+        assert_eq!(e.kind(), io::ErrorKind::OutOfMemory, "{regime}: the refusal, not the overflow after it: {e}");
+    }
+}
+
+/// Fix round 4 (I1): a value held to its budget stops at a refusal by unwinding from it to its
+/// placement's start; any other panic inside that placement reaches the caller as it came, not as
+/// a refusal. Held a byte under its bound, the highlight panics at its tenth token; unhooked, the
+/// same call is admitted.
+#[test]
+fn highlight_held_placement_passes_a_panic_on() {
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let _g = serial();
+    let a = Analyzer::whitespace();
+    let text: String = (0..64).map(|i| format!("w{i} ")).collect();
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "w1", &TinqlOptions::default()).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let value = TextValue::One(&text);
+    let budget = Budget { bytes: hl.bound(&a, &value, false, &Downstream::default()) - 1, then: Downstream::default() };
+    oracle::panic_in_placement(Some(10));
+    let r = catch_unwind(AssertUnwindSafe(|| hl.highlights_within(&a, PositionGaps::Collapse, value, false, &budget)));
+    oracle::panic_in_placement(None);
+    match r {
+        Err(p) => assert_eq!(p.downcast_ref::<&str>().copied(), Some("injected panic in a highlight's placement")),
+        Ok(r) => panic!("the panic came back as {:?}", r.map(|h| h.marks.len()).map_err(|e| e.kind())),
+    }
+    assert!(hl.highlights_within(&a, PositionGaps::Collapse, value, false, &budget).is_ok(), "admitted unhooked");
+}
+
+/// Finding 2 (fixes-fr2): the engine's out-of-memory error allocates nothing to report itself (a
+/// formatted message needs the heap that just ran out): it carries no payload, at every highlight
+/// site placement and marking reach.
+#[test]
+fn highlight_out_of_memory_carries_no_payload() {
+    use bitbm25::{Highlighter, PositionGaps, Query, TinqlOptions};
+    let _g = serial();
+    let a: Analyzer = "standard".parse().unwrap();
+    let text = "the apple grower and the apple pie: an apple a day, the house of apples";
+    let mut positions = TinqlOptions::default();
+    positions.positions = true;
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "apple OR \"the house\" OR pi*", &positions).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let mut wrong = Vec::new();
+    for site in ["placed", "terms", "rows", "marks", "slots", "tokens"] {
+        oracle::fail_reservation(Some(("highlight", site, 1))).unwrap();
+        let r = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(text));
+        oracle::fail_reservation(None).unwrap();
+        match r {
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory && e.get_ref().is_none() => {}
+            Err(e) => wrong.push(format!("{site}: {:?} with payload {:?}", e.kind(), e.get_ref().map(|p| p.to_string()))),
+            Ok(_) => wrong.push(format!("{site}: not refused")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Finding 2 (fixes-fr2): a refusal inside the analysis of a value held to its budget stops it
+/// (fix round 3, I2: only there can the budget refuse it; with a proved bound a refusal is an
+/// allocation failure or a bug, and the analysis runs on storing nothing). Held to a budget under
+/// its bound and refused at its first new term, a highlight of 2 MiB returns in a fraction of the
+/// time the whole highlight within that budget takes (before: the analysis ran to the value's end,
+/// storing nothing).
+#[test]
+fn highlight_refusal_stops_the_analysis() {
+    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
+    let _g = serial();
+    let a: Analyzer = "standard stem=english".parse().unwrap();
+    let words = ["running", "apples", "grower", "houses", "quickly", "seasons", "the", "of"];
+    let mut text = String::new();
+    for i in 0.. {
+        if text.len() >= 2 << 20 {
+            break;
+        }
+        text.push_str(words[i % words.len()]);
+        text.push(' ');
+    }
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "apple", &TinqlOptions::default()).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let budget = Budget { bytes: hl.bound(&a, &TextValue::One(&text), false, &Downstream::default()) - 1, then: Downstream::default() };
+    let time = |refuse: bool| {
+        (0..2)
+            .map(|_| {
+                if refuse {
+                    oracle::fail_reservation(Some(("highlight", "terms", 1))).unwrap();
+                }
+                let t = std::time::Instant::now();
+                let r = hl.highlights_within(&a, PositionGaps::Collapse, TextValue::One(&text), false, &budget);
+                let took = t.elapsed();
+                oracle::fail_reservation(None).unwrap();
+                assert_eq!(r.is_err(), refuse, "refused: {refuse}");
+                took
+            })
+            .min()
+            .unwrap()
+    };
+    let (whole, refused) = (time(false), time(true));
+    assert!(refused * 4 < whole, "refused at the first term in {refused:?}; the whole highlight took {whole:?}");
 }

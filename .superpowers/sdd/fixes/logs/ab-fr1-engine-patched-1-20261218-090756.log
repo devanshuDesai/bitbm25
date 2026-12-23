@@ -1,0 +1,44 @@
+# engine A/B fr1-engine-patched-1: base=36812b9 vs head=e33a65e, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fixes (bench/engine_ab/ab.sh), rustc 1.100.0 (0ef1bc386 2026-11-09)
+# base=36812b9:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fixes/target/ab-engine/base/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/target/ab-engine/base); Finished `release` profile [optimized] target(s) in 38.97s; binary Dec 18 09:22:05 2026; 32 registry packages, each as its Cargo.lock pins
+# head=e33a65e:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fixes/target/ab-engine/head/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/target/ab-engine/head); Finished `release` profile [optimized] target(s) in 44.97s; binary Dec 18 09:37:17 2026; 32 registry packages, each as its Cargo.lock pins
+# load at start:  9:37  up 10 days, 11:27, 1 user, load averages: 4.34 4.64 4.76
+round=1 variant=base mode=build_300000 seconds=3.7006 phase_instructions=49970403444 instructions=77989432308 maxrss=340656128
+round=1 variant=head mode=build_300000 seconds=3.4558 phase_instructions=49943063970 instructions=77964649082 maxrss=340246528
+round=1 variant=base mode=merge_600000_8_1 seconds=1.0597 phase_instructions=13997400937 instructions=170785839110 maxrss=749912064
+round=1 variant=head mode=merge_600000_8_1 seconds=1.2516 phase_instructions=14024780328 instructions=170908900914 maxrss=750157824
+round=1 variant=base mode=merge_600000_8_4 seconds=0.3686 phase_instructions=14150249896 instructions=170957572214 maxrss=797769728
+round=1 variant=head mode=merge_600000_8_4 seconds=0.6172 phase_instructions=14075361709 instructions=170847884806 maxrss=795246592
+round=2 variant=head mode=build_300000 seconds=3.5422 phase_instructions=49924941046 instructions=77924990736 maxrss=340819968
+round=2 variant=base mode=build_300000 seconds=3.4751 phase_instructions=49883341267 instructions=77883808366 maxrss=340082688
+round=2 variant=head mode=merge_600000_8_1 seconds=1.0666 phase_instructions=14025218420 instructions=170820516349 maxrss=749600768
+round=2 variant=base mode=merge_600000_8_1 seconds=1.0629 phase_instructions=14004284815 instructions=170824131646 maxrss=750223360
+round=2 variant=head mode=merge_600000_8_4 seconds=0.3630 phase_instructions=14138780127 instructions=170989022189 maxrss=797999104
+round=2 variant=base mode=merge_600000_8_4 seconds=0.4052 phase_instructions=14173778144 instructions=171009719150 maxrss=800374784
+round=3 variant=base mode=build_300000 seconds=3.5874 phase_instructions=49945200742 instructions=77996269973 maxrss=339984384
+round=3 variant=head mode=build_300000 seconds=3.4486 phase_instructions=49910753030 instructions=77916204174 maxrss=340197376
+round=3 variant=base mode=merge_600000_8_1 seconds=1.0705 phase_instructions=14024299495 instructions=170872484644 maxrss=748158976
+round=3 variant=head mode=merge_600000_8_1 seconds=1.6006 phase_instructions=14025910127 instructions=170903150654 maxrss=732676096
+round=3 variant=base mode=merge_600000_8_4 seconds=0.4485 phase_instructions=14190231915 instructions=170999200935 maxrss=802553856
+round=3 variant=head mode=merge_600000_8_4 seconds=0.6656 phase_instructions=14113134301 instructions=170898755781 maxrss=808255488
+round=4 variant=head mode=build_300000 seconds=3.4875 phase_instructions=49930454001 instructions=77934043181 maxrss=340262912
+round=4 variant=base mode=build_300000 seconds=3.6281 phase_instructions=49938445724 instructions=77941789126 maxrss=339984384
+round=4 variant=head mode=merge_600000_8_1 seconds=1.0907 phase_instructions=14029065686 instructions=170917134741 maxrss=749371392
+round=4 variant=base mode=merge_600000_8_1 seconds=1.0950 phase_instructions=14035512938 instructions=170791824249 maxrss=749469696
+round=4 variant=head mode=merge_600000_8_4 seconds=0.8502 phase_instructions=14105230659 instructions=170965384650 maxrss=801259520
+round=4 variant=base mode=merge_600000_8_4 seconds=0.4335 phase_instructions=14126836741 instructions=171000203685 maxrss=807010304
+round=5 variant=base mode=build_300000 seconds=3.4414 phase_instructions=49950124122 instructions=77953420530 maxrss=340000768
+round=5 variant=head mode=build_300000 seconds=3.6259 phase_instructions=49907537195 instructions=77909619449 maxrss=340164608
+round=5 variant=base mode=merge_600000_8_1 seconds=1.0628 phase_instructions=14014883003 instructions=171239746005 maxrss=672038912
+round=5 variant=head mode=merge_600000_8_1 seconds=1.0663 phase_instructions=14021142140 instructions=170880394890 maxrss=749584384
+round=5 variant=base mode=merge_600000_8_4 seconds=0.3374 phase_instructions=14093495910 instructions=170915280100 maxrss=793804800
+round=5 variant=head mode=merge_600000_8_4 seconds=0.4164 phase_instructions=14095012985 instructions=170950873944 maxrss=797802496
+round=6 variant=head mode=build_300000 seconds=3.3916 phase_instructions=49922547725 instructions=77922439937 maxrss=340197376
+round=6 variant=base mode=build_300000 seconds=3.4706 phase_instructions=49922360751 instructions=77923698945 maxrss=340115456
+round=6 variant=head mode=merge_600000_8_1 seconds=1.1524 phase_instructions=14068420613 instructions=171168910447 maxrss=595263488
+round=6 variant=base mode=merge_600000_8_1 seconds=1.0662 phase_instructions=14025903912 instructions=170867329961 maxrss=747454464
+round=6 variant=head mode=merge_600000_8_4 seconds=0.3565 phase_instructions=14152302365 instructions=171024082303 maxrss=788643840
+round=6 variant=base mode=merge_600000_8_4 seconds=0.3427 phase_instructions=14093733206 instructions=170926432280 maxrss=797245440
+# load at end:  9:42  up 10 days, 11:33, 1 user, load averages: 4.21 4.56 4.68
+# median build_300000 head vs base: phase_instructions 49.9418 [49.8833-49.9704] vs 49.9237 [49.9075-49.9431] (-0.04%); seconds 3.5312 [3.4414-3.7006] vs 3.4716 [3.3916-3.6259] (-1.69%)
+# median merge_600000_8_1 head vs base: phase_instructions 14.0196 [13.9974-14.0355] vs 14.0256 [14.0211-14.0684] (+0.04%); seconds 1.0646 [1.0597-1.0950] vs 1.1216 [1.0663-1.6006] (+5.35%)
+# median merge_600000_8_4 head vs base: phase_instructions 14.1385 [14.0935-14.1902] vs 14.1092 [14.0754-14.1523] (-0.21%); seconds 0.3869 [0.3374-0.4485] vs 0.5168 [0.3565-0.8502] (+33.57%)

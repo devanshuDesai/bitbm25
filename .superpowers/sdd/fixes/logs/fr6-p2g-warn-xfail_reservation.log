@@ -1,0 +1,4 @@
+# 0ebad9b 0 tracked changes; 2026-12-21 11:13:58; cargo check --offline --tests --features 'fail_reservation'
+    Checking bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.29s
+rc=0

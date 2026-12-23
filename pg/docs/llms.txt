@@ -74,6 +74,7 @@
 - [field-unknown](errors/field-unknown.md): `field` or `path` names no text field of the index
 - [highlight-no-query](errors/highlight-no-query.md): A highlight or snippet call with no `query` and no `==>` of the statement on the same document
 - [highlight-options-conflict](errors/highlight-options-conflict.md): Analysis options on a highlight bound to an index field differ from the field's
+- [highlight-memory-limit](errors/highlight-memory-limit.md): A highlight, snippet or `highlight_info` call would need more memory than `bitbm25.highlight_memory_limit`
 - [highlight-truncated](errors/highlight-truncated.md): A stacking analyzer's input was read only in part by a highlight, snippet or `tokenize`
 - [index-corrupted](errors/index-corrupted.md): A page of the index does not hold what its reference says: storage corruption, or a bug
 - [index-not-found](errors/index-not-found.md): `bitbm25.match_bound` called with an oid that names nothing

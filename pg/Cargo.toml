@@ -40,6 +40,9 @@ crc32fast = "1.5.5"
 pgrx = "=0.20.1"
 serde_json = "1"
 
+[patch.crates-io]
+rust-stemmers = { path = "../vendor/rust-stemmers" } # the engine's fixed copy (its Cargo.toml says why)
+
 [dev-dependencies]
 bitbm25 = { path = "..", features = ["oracle"] }
 pgrx-tests = "=0.20.1"

@@ -1,0 +1,15 @@
+# isolation.sh at 98eb1cb, harness:  M bench/ab_tests/fake/cargo ?? bench/ab_tests/isolation.sh 
+FAIL isolation: 1 logs of label eng, not 2 (one a run)
+FAIL isolation: engine run a=e1f98c7 b=8c2905c: 0 logs name it, not one
+FAIL isolation: engine run a=fc557f3 b=0ea9334: its log holds 12 measurements, not 6
+FAIL isolation: 1 logs of label ana, not 2 (one a run)
+FAIL isolation: analysis run a=e1f98c7 b=8c2905c: 0 logs name it, not one
+FAIL isolation: analysis run a=fc557f3 b=0ea9334: its log holds 4 measurements, not 2
+FAIL isolation: analysis run a=fc557f3 b=0ea9334: side a measured builds 105419841 7555624 , not fc557f3's (7555624)
+FAIL isolation: analysis run a=fc557f3 b=0ea9334: side b measured builds 118027128 130147573 , not 0ea9334's (130147573)
+FAIL isolation: 1 logs of label pgs, not 2 (one a run)
+FAIL isolation: Postgres run a=e1f98c7 b=8c2905c: 0 logs name it, not one
+FAIL isolation: Postgres run a=fc557f3 b=0ea9334: its log holds 4 measurements, not 2
+FAIL isolation: the log of Postgres run two names cases # case 1: SELECT 'run one' # case 1: SELECT 'run two' 
+(work kept in /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T//ab-test-isolation.LvW2Cw)
+rc=1

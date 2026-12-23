@@ -150,10 +150,12 @@ the repository root, builds the release set.
 - In `bitbm25.score(ctid)`, the ordinary leaves a row satisfies add their BM25 scores, each with
   its own field's statistics. Boosts, constant scores and `disjunction_max` change how the leaves
   combine. A row that matches only a filter scores 0.
-- `count(*)`, and aggregates over covered columns, with or without a `GROUP BY` of covered
-  columns, can be computed in the index for eligible queries in which the index holds every
-  restriction: from the visibility map where it can, from the heap where it must, exact under every
-  isolation level. The planner can decline. When it computes them, `EXPLAIN` shows
+- `count(*)`, and aggregates over covered columns, with or without a `GROUP BY`, can be computed
+  in the index for eligible queries in which the index holds every restriction: from the
+  visibility map where it can, from the heap where it must, exact under every isolation level. A
+  `GROUP BY` can have any number of keys: covered columns, or `date_trunc`, `date_bin`,
+  `width_bucket`, integer division, `floor` and `coalesce` over them (`GROUP BY cat,
+  date_trunc('day', ts)`). The planner can decline. When it computes them, `EXPLAIN` shows
   `Custom Scan (bitbm25 count)`.
 - `bitbm25.verify(index, deep => true)` checks the segments of the index's current manifest, their
   exclusions, the pending list, the descriptor, and the segments' cache files on this server
@@ -180,6 +182,7 @@ has the whole language; in short:
 | `[mango plum pear]`, `[mango, plum]` | any of the terms |
 | `ALL OF [a b c]` | all of the terms |
 | `"big bad wolf"`, `"big _ wolf"`, `"big wolf"~2`, `"big [bad mean] wolf"` | a phrase; `_` a word's gap; `~N` slop; `[...]` alternatives in one place |
+| `"big bad [wol*]"`, `"[MATCHES b.g] wolf"` | a pattern in one place: a phrase prefix (ParadeDB's `phrase_prefix`), a regex phrase (`regex_phrase`) |
 | `wi-fi` | a word the tokenizer splits: the phrase `"wi fi"` |
 | `a NEAR/5 b`, `a THEN/3 b`, `(a NEAR/5 b) WITHIN 8` | within N words in any order, in order; a span at most N words wide |
 | `a ENCLOSES b`, `ENCLOSED BY`, `OVERLAPPING`, their `NOT` forms, `BEFORE`, `AFTER` | span relations; `* NOT ENCLOSES spam` is `* AND NOT spam` |
@@ -216,9 +219,19 @@ Each has a page in `docs/functions/`, which gives its volatility and parallel sa
 - `bitbm25.highlight(body)`, `highlight_ansi`, `highlight_info`: the text that produced the match,
   tagged (TIN's rules: stemmed words whole, every part of `AND`/`OR`, phrases and spans as whole
   intervals, a relation's satisfying side, nothing under `NOT`). With no `query =>`, a call binds
-  the statement's `==>` on the same column.
+  the statement's `==>` on the same column. A call whose memory bound passes
+  `bitbm25.highlight_memory_limit` (default 1GB, SUSET) is held to it as it reads the document,
+  and refused when its tokens or marks would pass it, or before it reads it where its bound for
+  a single token passes it (its analyzer's buffers, its query's largest pattern, and one token and
+  its mark);
+  `docs/errors/highlight-memory-limit.md` lists the memory the limit doesn't cover. With the
+  default limit and field analyzer, that serves English documents of about 15 MB in `highlight`
+  and unwrapped `highlight_ansi`, 9 MB in wrapped `highlight_ansi`, and 8 MB in `highlight_info`,
+  for a query that marks a few words in a hundred or one in four.
 - `bitbm25.snippet(body)`, `snippets`, `snippet_positions`: pg_search's fragments (Tantivy's rule,
-  windows in bytes, HTML-escaped).
+  windows in bytes, HTML-escaped). Under the same limit, a snippet serves English documents of
+  about 11 MB for a query that marks a few words in a hundred, and 8 MB for one that marks one
+  word in four.
 - `bitbm25.tokenize(text, ...)`, `bitbm25.maybe_quote(word)`: TIN's, with positions and byte
   ranges.
 - `bitbm25.explain_query(index, query, field)`, `bitbm25.index_info(index)` (and `_text` twins),
@@ -229,6 +242,10 @@ Each has a page in `docs/functions/`, which gives its volatility and parallel sa
   `bitbm25.score_inspect(index, query)` follow the relation's scoring policy.
 - `bitbm25.more_like_this(index, document)`: ParadeDB's. For a `text` document it returns TINQL
   for a `==>`, and for a `jsonb` document a `jsonb` mapping of fields to queries.
+- `bitbm25.facet(value, top)`: an aggregate counting a column's values (an array's elements) into
+  jsonb buckets, most frequent first, the rest past `top` summed: `{"buckets": [{"key": ..,
+  "count": n}, ..], "other": n, "null": n}`. It runs without the index too; a bitbm25 aggregate
+  scan can compute the same buckets in the index.
 - `bitbm25.backend_flushes()`, `bitbm25.backend_merges()`: this backend's pending-list flushes, and
   its inserter merges (`merge_on_insert`) by outcome with its flushes' segments and bytes, read in
   one session before and after a statement. `bitbm25.segment_count(index)`: the segments the
@@ -241,6 +258,7 @@ Each has a page in `docs/functions/`, which gives its volatility and parallel sa
 | `k1` | 0 to 1000 | 1.2 |
 | `b` | 0 to 1 | 0.75 |
 | `positions` | `true`, `false` (also per field, as an opclass parameter) | `false` |
+| `position_gaps` | `collapse`: a token the analysis drops (a stopword, say) takes no position, and a `text[]`'s elements follow on; `preserve`: a dropped token keeps its position, and the elements stand 100 positions apart (also per field, as an opclass parameter) | `collapse` |
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
 | `pending_analyzed` | `true`: inserts store each row's analyzed terms in the pending list, so queries and flushes don't analyze it again; `false`: they store its text, except a row whose length doesn't bound its positions, stored analyzed when its analyzed record fits (see "How it stores and maintains the index") (`ALTER INDEX ... SET` takes effect at the next insert, with no rebuild) | `false` |
 | `merge_on_insert` | `true`: a statement whose rows flushed the pending list merges once at its end, one run of segments within `max_merged_segment_size` and four times `max_mutable_segment_size`, admitted under `maintenance_work_mem` (see "How it stores and maintains the index"); `false`: merging is left to VACUUM (`ALTER INDEX ... SET` takes effect at the next statement, with no rebuild) | `false` |
@@ -872,9 +890,9 @@ indexes of every database on a server and stops at the first error.
   refused.
 - Several bitbm25 indexes in one query run as one scan that intersects or unites them (see SQL
   above) when the tree allows. Some ordered plans stop early, and others read every candidate or
-  probe heap rows. A tree neither form takes runs as the matcher (a heap scan that analyzes each
-  row under every index, O(table)), or fails with
-  [matcher-scan-disabled](docs/errors/matcher-scan-disabled.md) when
+  probe heap rows. A tree neither form takes, such as a `==>` under `OR` beside a column no index
+  answers, runs as the matcher (a heap scan that analyzes each row under every index, O(table)), or
+  fails with [matcher-scan-disabled](docs/errors/matcher-scan-disabled.md) when
   `bitbm25.enable_matcher_scan` is off. Under row-level security, such a query fails when an index
   has expressions or a predicate. One index over every column searched is the fast plan.
 - Heap tables only.
@@ -909,8 +927,10 @@ indexes of every database on a server and stops at the first error.
   since the last VACUUM) fails with `bitbm25 metapage is full`. VACUUM frees the claims of writers
   that died before it claims pages of its own, so only claims of writers that were running when it
   began can refuse VACUUM.
-- Untested this round: temporary tables, `pg_upgrade`, databases created from a template that has
-  an index. A logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`).
+- Untested this round: `pg_upgrade`, databases created from a template that has an index. A
+  logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`), and so is
+  an index on a temporary table: inserts past a flush, `DELETE`, `VACUUM`, queries, `verify` and
+  errors under a locked page (`t/058_error_under_buffer.pl`).
 - Not yet measured: write throughput under load, memory.
 
 The order planned for the rest: operations and release (write throughput under load, packaging).

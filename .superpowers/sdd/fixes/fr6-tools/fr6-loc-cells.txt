@@ -1,0 +1,13 @@
+# fr6-loc-cells.txt: fixes-fr6 phase 2i, localizing what is left of c17 nocalls50's cost on the fix
+# (m5-paired.sh, M5_CELLS, workload c17): each piece of case 17's WHERE alone, 50 EXPLAINs in one DO
+# block (150 plans a window), and nocalls once a statement under bitbm25.debug_timing for the
+# planner hook's stages. Slopes: leaf2_50 - leaf1_50 = one more ==> on another field; nocalls50 -
+# leaf2_50 = the keyword filter beside two ==>; tag50 = that filter with no ==>; nopath50 = the floor
+# (no condition on the index). nocalls50 is flagged deciding only because m5-ci.py needs one; this
+# run is for localization and its verdict decides nothing (r1 of fr6-plan-cells.txt did).
+c17^^nocalls^^timed,stage^^^^EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'
+c17^^nocalls50^^timed,decide^^^^DO $x$BEGIN FOR i IN 1..50 LOOP EXECUTE 'EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE title ==> ''t3'' AND body ==> ''apple'' AND tag = ''k2'''; END LOOP; END$x$
+c17^^leaf2_50^^timed^^^^DO $x$BEGIN FOR i IN 1..50 LOOP EXECUTE 'EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE title ==> ''t3'' AND body ==> ''apple'''; END LOOP; END$x$
+c17^^leaf1_50^^timed^^^^DO $x$BEGIN FOR i IN 1..50 LOOP EXECUTE 'EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE body ==> ''apple'''; END LOOP; END$x$
+c17^^tag50^^timed^^^^DO $x$BEGIN FOR i IN 1..50 LOOP EXECUTE 'EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE tag = ''k2'''; END LOOP; END$x$
+c17^^nopath50^^timed^^^^DO $x$BEGIN FOR i IN 1..50 LOOP EXECUTE 'EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE id < 100'; END LOOP; END$x$

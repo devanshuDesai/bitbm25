@@ -10,6 +10,7 @@ pub(crate) mod lang;
 #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 pub(crate) mod lindera;
 pub(crate) mod long;
+pub(crate) mod nf;
 pub(crate) mod ngram;
 pub(crate) mod unicode;
 pub(crate) mod words;
@@ -19,7 +20,8 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
-use unicode_normalization::{is_nfc, UnicodeNormalization};
+use nf::is_nfc;
+use unicode_normalization::UnicodeNormalization;
 
 /// How text is split before filtering.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -219,8 +221,7 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
         }
         if let Some(stemmer) = &self.stemmer {
             if !term.is_ascii() && !is_nfc(term) {
-                self.tmp.clear();
-                self.tmp.extend(term.nfc());
+                nf::nfc_into(term, &mut self.tmp);
                 std::mem::swap(term, &mut self.tmp);
             }
             if let std::borrow::Cow::Owned(stemmed) = stemmer.stem(term) {
@@ -251,8 +252,7 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
         if term.is_ascii() || is_nfc(term) {
             return self.f.stops.contains(term);
         }
-        self.tmp.clear();
-        self.tmp.extend(term.nfc());
+        nf::nfc_into(term, &mut self.tmp);
         self.f.stops.contains(self.tmp.as_str())
     }
 

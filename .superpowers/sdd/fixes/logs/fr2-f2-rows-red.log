@@ -1,0 +1,25 @@
+# 2026-12-18 17:31:10 HEAD 7c689cf, tracked changes: 0
+# cargo test --release --test memory -- fuzzy_rows_within --test-threads=1
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr2-red)
+    Finished `release` profile [optimized + debuginfo] target(s) in 15.28s
+     Running tests/memory.rs (target/release/build/bitbm25/3460eb88aa419544/out/memory-3460eb88aa419544)
+
+running 1 test
+test fuzzy_rows_within_their_cap ... FAILED
+
+failures:
+
+---- fuzzy_rows_within_their_cap stdout ----
+
+thread 'fuzzy_rows_within_their_cap' (339899) panicked at tests/memory.rs:376:5:
+highlighting one 100,000-letter term with a fuzzy literal peaked at 203590749 bytes (0 marks)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    fuzzy_rows_within_their_cap
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.11s
+
+error: test failed, to rerun pass `--test memory`
+rc=101

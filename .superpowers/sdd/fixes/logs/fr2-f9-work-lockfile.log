@@ -1,0 +1,3 @@
+# lockfile.sh at 743f635, harness: 
+PASS lockfile
+rc=0

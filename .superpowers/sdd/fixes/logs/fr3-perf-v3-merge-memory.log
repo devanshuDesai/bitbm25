@@ -1,0 +1,15 @@
+# 2026-12-19 03:57:51 HEAD e77c67d, tracked changes: 2
+# cargo test --test merge_memory --features oracle,fail_reservation,negative_control -- --test-threads=1 highlight
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 16.06s
+     Running tests/merge_memory.rs (target/debug/build/bitbm25/5541982e3fc34b15/out/merge_memory-5541982e3fc34b15)
+
+running 4 tests
+test highlight_out_of_memory_carries_no_payload ... ok
+test highlight_refusal_keeps_the_first_error ... ok
+test highlight_refusal_stops_the_analysis ... ok
+test highlight_reservations_fail_cleanly ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.17s
+
+rc=0

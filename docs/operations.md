@@ -71,6 +71,11 @@ that have left the manifest, or temporary files. For a partitioned index, run it
 partition's index. `EXECUTE` on it is revoked from `PUBLIC`, and the role also needs the `SELECT`
 privilege that `index_info` needs.
 
+On a standby, replay can reuse pages that `verify` is reading. It then raises SQLSTATE 40001 with
+the error id `replica-page-reused`, not `index-corrupted`, so run it again. A standby can't tell a
+reused page from a damaged one. If the error goes on while nothing changes the index, treat it as
+damage, and run `verify` on the primary too.
+
 ### Recover from corruption
 
 Damage in a cache file is on one server, and a backend that has mapped the file keeps reading its
@@ -262,7 +267,8 @@ unlogged table, which a standby can't read. `pg/t/043_prewarm.pl` checks that a 
 the same bytes as its primary.
 
 A query on a standby can meet these races with replay. The extension raises SQLSTATE 40001 for each,
-with the error id `replica-page-reused`, and the client should retry. Other errors remain possible
+with the error id `replica-page-reused`, and the client should retry. Planning, `verify`,
+`index_info` and `prewarm` can meet the first one too. Other errors remain possible
 on a standby, as on any server.
 
 | Message | When it happens |
@@ -548,6 +554,12 @@ Memory under load is not measured yet. These are the consumers:
   length of its merge, and only one merges an index at a time.
 - An aggregate computed in the index may use four times `work_mem`. Past that it fails with
   `agg-memory-exceeded`.
+- A highlight or a snippet holds the document's tokens and marks. `bitbm25.highlight_memory_limit`,
+  1 GB by default, limits the memory of one call that grows with its document and its query. A call
+  that would pass it fails with `highlight-memory-limit`. Sessions that highlight at once each have
+  the limit to themselves. State that is built once in a backend, such as a dictionary, is outside
+  it. The [error's page](../pg/docs/errors/highlight-memory-limit.md#what-the-limit-covers) lists
+  what is inside and outside, with sizes.
 - Each backend that searches the index builds a segment of the pending rows in memory. By default
   it builds the segment again when it searches after the list has changed, so steady inserts cost
   text analysis in every backend that searches. `pending_analyzed = true` moves that analysis to the
@@ -753,6 +765,8 @@ queries, use the switchover above, not `ALTER INDEX ... SET` followed by `REINDE
 - `bitbm25.enable_matcher_scan = off` makes a query that needs a bitbm25 matcher scan an error.
   Postgres can still test a `==>` row by row as a filter, for example when its query text is
   another column of the same row (`body ==> q`), so check `EXPLAIN`.
+- `bitbm25.highlight_memory_limit` limits the memory of one highlight or snippet call, as
+  [Memory](#memory) describes. Only a superuser can change it.
 - `session_preload_libraries = 'pg_bitbm25'` loads the library at connection. Until the library
   loads, Postgres doesn't check `bitbm25.` settings, and at load it drops a misspelt one with a
   warning.
@@ -767,6 +781,5 @@ queries, use the switchover above, not `ALTER INDEX ... SET` followed by `REINDE
 - Idle pooled connections can hold the disk space of deleted cache files.
 - Many writers in flight, or many writers that crashed since the last VACUUM, can fill the
   metapage, and writes then fail with `bitbm25 metapage is full`.
-- Temporary tables, `pg_upgrade`, and databases created from a template that has an index are not
-  tested.
+- `pg_upgrade`, and databases created from a template that has an index, are not tested.
 - Write throughput under load and memory are not measured yet.

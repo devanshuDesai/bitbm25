@@ -1,0 +1,124 @@
+   Compiling memchr v2.8.3
+   Compiling regex-syntax v0.8.12
+   Compiling proc-macro2 v1.0.107
+   Compiling regex-lite v0.1.9
+   Compiling zmij v1.0.23
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling serde_json v1.0.154
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+   Compiling aho-corasick v1.1.5
+   Compiling ucd-parse v0.1.14
+   Compiling tinyvec v1.13.3
+   Compiling itoa v1.0.19
+   Compiling libc v0.2.191
+   Compiling unicode-normalization v0.1.26
+   Compiling crc32fast v1.5.5
+   Compiling lazy_static v1.5.1
+   Compiling syn v3.0.10
+   Compiling regex-automata v0.4.19
+   Compiling cfg-if v1.0.5
+   Compiling unicode-segmentation v1.13.3
+   Compiling memmap2 v0.9.12
+   Compiling unicode-properties v0.1.5
+   Compiling serde_derive v1.0.229
+   Compiling regex v1.13.2
+   Compiling stop-words v0.10.1
+   Compiling precis-tools v0.1.10
+   Compiling precis-core v0.1.11
+   Compiling precis-profiles v0.1.13
+   Compiling tantivy-tokenizer-api v0.3.0
+   Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fixes/vendor/rust-stemmers)
+   Compiling tantivy-stemmers v0.4.0
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 03s
+     Running tests/functions.rs (target/release/build/bitbm25/c6665f7e4faf0862/out/functions-c6665f7e4faf0862)
+
+running 4 tests
+test merge_touching_unites_parts ... ok
+test merge_touching_polls_its_stop ... ok
+test merge_touching_is_linear_in_distinct_parts ... ok
+test merge_touching_is_linear ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.00s
+
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 13.56s
+     Running tests/functions.rs (target/debug/build/bitbm25/d87690e80472acd5/out/functions-d87690e80472acd5)
+
+running 44 tests
+test array_marks_per_element ... ok
+test at_least_marks_every_kid ... ok
+test encloses_marks_contained ... ok
+test before_marks_satisfying_side ... ok
+test at_least_renders_and_reads_back ... ok
+test after_marks_witnesses ... ok
+test gap_phrase_marks_whole_interval ... ok
+test html_escapes_five ... ok
+test label_values ... ok
+test merge_touching_unites_parts ... ok
+test negated_relation_marks_kept_side ... ok
+test not_marks_nothing ... ok
+test or_of_and_marks_both ... ok
+test overlapping_marks_merge_scores ... ok
+test pattern_marks_expanded_words ... ok
+test phrase_marks_one_interval ... ok
+test merge_touching_polls_its_stop ... ok
+test phrase_marks_only_adjacent ... ok
+test query_label_placeholder ... ok
+test query_part_is_escaped ... ok
+test query_part_placeholder ... ok
+test quote_term_values ... ok
+test stacked_marks_matched_grams ... ok
+test standalone_scores_count_terms ... ok
+test star_marks_nothing ... ok
+test explain_at_least_node ... ok
+test explain_stats_equal_search ... ok
+test stemmed_word_marked_whole ... ok
+test top_fragments_order ... ok
+test touching_marks_stay_two ... ok
+test render_values ... ok
+test unmatched_row_has_no_marks ... ok
+test window_is_bytes ... ok
+test explain_weights_additive ... ok
+test explain_tree_kinds ... ok
+test explain_expands_with_counts ... ok
+test without_scoring::without_scoring_drops_terms ... ok
+test merge_touching_is_linear ... ok
+test untruncated_reads_everything ... ok
+test merge_touching_is_linear_in_distinct_parts ... ok
+test fragments_equal_tantivy_rule ... ok
+test without_scoring::without_scoring_same_matches ... ok
+test truncated_past_cap ... ok
+test without_scoring::without_scoring_pruned_equals_exhaustive ... ok
+
+test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 13.81s
+     Running unittests src/lib.rs (target/debug/build/bitbm25/9616a23d0ac5d002/out/bitbm25-9616a23d0ac5d002)
+
+running 10 tests
+test highlight::tests::snippet_examples ... ok
+test highlight::tests::highlight_overlapping_ranges ... ok
+test highlight::tests::highlight_examples ... ok
+test highlight::tests::repetitive_rows_take_linear_time ... ok
+test highlight::tests::placement_equals_field_tokens ... ok
+test highlight::tests::slot_positions_agree_with_matches ... ok
+test highlight::tests::tokens_equal_the_analyzers_over_the_bytes_read ... ok
+test highlight::tests::stacked_highlights_are_bounded ... ok
+test highlight::tests::highlights_and_snippets_match_brute_force ... ok
+test highlight::tests::marks_equal_brute ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 204 filtered out; finished in 1.99s
+
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 14.34s
+     Running tests/merge_memory.rs (target/debug/build/bitbm25/5541982e3fc34b15/out/merge_memory-5541982e3fc34b15)
+
+running 1 test
+test highlight_reservations_fail_cleanly ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.00s
+

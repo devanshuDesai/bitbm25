@@ -1,0 +1,8 @@
+# concurrent.sh at 302a6ee, harness: ?? bench/ab_tests/ 
+FAIL concurrent: analysis run one side a measured 0734a28e3896cbe7e9eef0c47154852eb942ba50, not e1f98c7's build (6489441d399bb593c3a1dd9c497261466ca2b4bb)
+FAIL concurrent: analysis run one side b measured 7c1e4f59851da953a80ae829633e10104497f26c, not 8c2905c's build (708f378bb668b77f0995818d6d95caf9e521816c)
+FAIL concurrent: Postgres run one: psql: error: connection to server at "localhost" (::1), port 29891 failed: FATAL:  could not open file "global/pg_filenode.map": No such file or directory
+FAIL concurrent: pgone measured 28 statements of 120
+FAIL concurrent: a server still runs on 29891
+(work kept in /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T//ab-test-concurrent.V5zGsR)
+rc=1

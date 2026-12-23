@@ -1,0 +1,56 @@
+# fixes-fr1 C4 = F6 GREEN: f6-green-memory.log, f6-green-reservations.log, f6-green-engine.log, f6-green-pgrx.log (excerpts)
+
+## f6-green-memory.log
+# 2026-12-18 07:20:30 HEAD 90edcbd, tracked changes: 9
+# cargo test --test memory -- --nocapture
+english standard: 1048577 bytes, 173485 tokens, 13396 marks: peak 13982632 (13.3x), held 5594024 (5.3x)
+english standard, marks alone: peak 13575723 (12.9x), held 1430376 (1.4x)
+english standard stem=english: 1048577 bytes, 173485 tokens, 13396 marks: peak 13969232 (13.3x), held 5580624 (5.3x)
+english standard stem=english, marks alone: peak 13575715 (12.9x), held 1416979 (1.4x)
+english whitespace: 1048577 bytes, 173485 tokens, 13396 marks: peak 13982624 (13.3x), held 5594016 (5.3x)
+english whitespace, marks alone: peak 13575723 (12.9x), held 1430376 (1.4x)
+one-letter standard: 1048576 bytes, 524288 tokens, 125719 marks: peak 42581577 (40.6x), held 25804361 (24.6x)
+one-letter standard, marks alone: peak 38387702 (36.6x), held 13221449 (12.6x)
+one-letter standard stem=english: 1048576 bytes, 524288 tokens, 125719 marks: peak 42581577 (40.6x), held 25804361 (24.6x)
+one-letter standard stem=english, marks alone: peak 38387702 (36.6x), held 13221449 (12.6x)
+one-letter whitespace: 1048576 bytes, 524288 tokens, 125719 marks: peak 42581577 (40.6x), held 25804361 (24.6x)
+one-letter whitespace, marks alone: peak 38387702 (36.6x), held 13221449 (12.6x)
+test highlight_heap_per_document_byte ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+rc=0
+
+## f6-green-reservations.log
+# 2026-12-18 07:20:52 HEAD 90edcbd, tracked changes: 9
+# cargo test --test merge_memory --features oracle,fail_reservation,negative_control -- --test-threads=1
+test highlight_reservations_fail_cleanly ... ok
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 79.88s
+rc=0
+
+## f6-green-engine.log
+# 2026-12-18 07:22:27 HEAD 90edcbd, tracked changes: 9
+# cargo test 
+test result: ok. 214 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.04s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.86s
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.42s
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.59s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.63s
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test highlight_heap_per_document_byte ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.34s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 140.22s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 283.26s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.17s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+rc=0
+
+## f6-green-pgrx.log
+# 2026-12-18 07:31:27 HEAD 90edcbd, tracked changes: 10
+# cargo test --features 'pg18 pg_test' --no-default-features -- functions_tests::
+test functions_tests::tests::pg_highlight_out_of_memory_is_an_error ... ok
+test result: ok. 133 passed; 0 failed; 0 ignored; 0 measured; 765 filtered out; finished in 44.03s
+rc=0

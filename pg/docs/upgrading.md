@@ -68,3 +68,5 @@ pg_bitbm25 has no update script from 0.1.1 to 0.1.0, so you drop the extension a
 ## From 0.1.0 to 0.1.1
 
 The update adds `bitbm25.backend_merges()` and `bitbm25.segment_count(index)`, and changes no index. The `merge_on_insert` option and the inserter's merge come with the library. The option is read from the index's definition and is written to no page, so no index is rebuilt. Turning it off (`ALTER INDEX ... SET (merge_on_insert = false)`) stops further merges and leaves published merges as they are.
+
+The library also changes what a highlight or snippet call can refuse. A call that would need more memory than `bitbm25.highlight_memory_limit`, 1 GB by default, fails with [highlight-memory-limit](errors/highlight-memory-limit.md), where 0.1.0 had no limit. Two indexes that a call could take its settings from, and that differ only in `position_gaps`, make it fail with [index-settings-conflict](errors/index-settings-conflict.md), where 0.1.0 took one of them.

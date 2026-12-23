@@ -1,0 +1,439 @@
+# Checking port 17065
+# Found port 17065
+Name: parts
+Version: 17.12
+Data directory: /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/t_fr7_053_block_parts_data/pgdata
+Backup directory: /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/t_fr7_053_block_parts_data/backup
+Archive directory: /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/t_fr7_053_block_parts_data/archives
+Connection string: port=17065 host=/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/ixw2SFke0N
+Log file: /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/log/fr7_053_block_parts.log
+[19:55:15.249](0.010s) # initializing database system by running initdb
+# Running: initdb -D /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/t_fr7_053_block_parts_data/pgdata -A trust -N
+The files belonging to this database system will be owned by user "<user>".
+This user must also own the server process.
+
+The database cluster will be initialized with locale "C".
+The default database encoding has accordingly been set to "SQL_ASCII".
+The default text search configuration will be set to "english".
+
+Data page checksums are disabled.
+
+creating directory /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/t_fr7_053_block_parts_data/pgdata ... ok
+creating subdirectories ... ok
+selecting dynamic shared memory implementation ... posix
+selecting default "max_connections" ... 100
+selecting default "shared_buffers" ... 128MB
+selecting default time zone ... America/Los_Angeles
+creating configuration files ... ok
+running bootstrap script ... ok
+performing post-bootstrap initialization ... ok
+
+Sync to disk skipped.
+The data directory might become corrupt if the operating system crashes.
+
+Success. You can now start the database server using:
+
+    pg_ctl -D /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/t_fr7_053_block_parts_data/pgdata -l logfile start
+
+# Running: <xdg>/pgrx-wp/17.12/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../src/test/regress/pg_regress --config-auth /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/t_fr7_053_block_parts_data/pgdata
+### Starting node "parts"
+# Running: pg_ctl -w -D /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/t_fr7_053_block_parts_data/pgdata -l /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/log/fr7_053_block_parts.log -o --cluster-name=parts start
+waiting for server to start.... done
+server started
+# Postmaster PID for node "parts" is 22159
+[19:55:34.588](19.339s) # connect output:
+# {
+#   'stderr' => 'background_psql: ready
+# ',
+#   'stdout' => 'background_psql: ready
+# '
+# }
+[19:55:34.589](0.000s) # issuing query 1 via background psql: SELECT pg_backend_pid()
+[19:55:34.590](0.002s) # results query 1:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 1:
+# ',
+#   'stdout' => '22648
+# background_psql: QUERY_SEPARATOR 1:
+# '
+# }
+[19:55:34.590](0.000s) # issuing query 2 via background psql: SELECT generation FROM bitbm25.measure_manifest_state('fr1_idx'::regclass)
+[19:55:34.594](0.004s) # results query 2:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 2:
+# ',
+#   'stdout' => '3
+# background_psql: QUERY_SEPARATOR 2:
+# '
+# }
+[19:55:34.594](0.000s) # issuing query 3 via background psql: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr1_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+[19:55:34.599](0.005s) # results query 3:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 3:
+# ',
+#   'stdout' => '4653104
+# background_psql: QUERY_SEPARATOR 3:
+# '
+# }
+[19:56:47.503](72.905s) ok 1 - rep 1: the fresh reference is complete with A holding no parts
+[19:56:47.505](0.001s) # issuing query 4 via background psql: SET bitbm25.enable_pending_reuse = on
+[19:56:47.511](0.006s) # results query 4:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 4:
+# ',
+#   'stdout' => 'background_psql: QUERY_SEPARATOR 4:
+# '
+# }
+[19:56:47.520](0.010s) # issuing query 5 via background psql: SELECT count(*) FROM fr1 WHERE body ==> 'w1'
+[19:58:37.096](109.575s) # results query 5:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 5:
+# ',
+#   'stdout' => '1200
+# background_psql: QUERY_SEPARATOR 5:
+# '
+# }
+[19:58:37.129](0.034s) # issuing query 6 via background psql: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr1_idx'::regclass)
+[19:58:38.176](1.047s) # results query 6:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 6:
+# ',
+#   'stdout' => '123837704
+# background_psql: QUERY_SEPARATOR 6:
+# '
+# }
+[19:58:38.182](0.005s) ok 2 - rep 1: A holds 100 MB of parts (123837704 bytes)
+[20:00:39.549](121.367s) ok 3 - rep 1: and complete with A holding them
+[20:00:39.550](0.001s) ok 4 - rep 1: its peak is the same within 64 kB (1618568795, 1618568795)
+[20:00:39.551](0.001s) # fr7-053 rep 1: insert 15.5s, ref0 72.9s, count 109.6s wall 92.8s backend cpu (load 7.13 8.52 9.77 -> 22.05 11.88 10.84), ref1 121.4s
+[20:00:59.014](19.463s) # connect output:
+# {
+#   'stderr' => 'background_psql: ready
+# ',
+#   'stdout' => 'background_psql: ready
+# '
+# }
+[20:00:59.014](0.000s) # issuing query 1 via background psql: SELECT pg_backend_pid()
+[20:00:59.018](0.004s) # results query 1:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 1:
+# ',
+#   'stdout' => '83822
+# background_psql: QUERY_SEPARATOR 1:
+# '
+# }
+[20:00:59.019](0.000s) # issuing query 2 via background psql: SELECT generation FROM bitbm25.measure_manifest_state('fr2_idx'::regclass)
+[20:00:59.024](0.005s) # results query 2:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 2:
+# ',
+#   'stdout' => '3
+# background_psql: QUERY_SEPARATOR 2:
+# '
+# }
+[20:00:59.024](0.000s) # issuing query 3 via background psql: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr2_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+[20:00:59.032](0.008s) # results query 3:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 3:
+# ',
+#   'stdout' => '4653104
+# background_psql: QUERY_SEPARATOR 3:
+# '
+# }
+[20:02:28.484](89.452s) ok 5 - rep 2: the fresh reference is complete with A holding no parts
+[20:02:28.486](0.001s) # issuing query 4 via background psql: SET bitbm25.enable_pending_reuse = on
+[20:02:28.492](0.007s) # results query 4:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 4:
+# ',
+#   'stdout' => 'background_psql: QUERY_SEPARATOR 4:
+# '
+# }
+[20:02:28.504](0.011s) # issuing query 5 via background psql: SELECT count(*) FROM fr2 WHERE body ==> 'w1'
+[20:03:36.215](67.711s) # results query 5:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 5:
+# ',
+#   'stdout' => '1200
+# background_psql: QUERY_SEPARATOR 5:
+# '
+# }
+[20:03:36.221](0.007s) # issuing query 6 via background psql: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr2_idx'::regclass)
+[20:03:36.757](0.536s) # results query 6:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 6:
+# ',
+#   'stdout' => '123837704
+# background_psql: QUERY_SEPARATOR 6:
+# '
+# }
+[20:03:36.757](0.000s) ok 6 - rep 2: A holds 100 MB of parts (123837704 bytes)
+[20:04:42.415](65.658s) ok 7 - rep 2: and complete with A holding them
+[20:04:42.416](0.001s) ok 8 - rep 2: its peak is the same within 64 kB (1618568795, 1618568795)
+[20:04:42.416](0.000s) # fr7-053 rep 2: insert 19.4s, ref0 89.5s, count 67.7s wall 67.3s backend cpu (load 13.54 16.35 13.39 -> 9.33 14.53 12.94), ref1 65.7s
+[20:04:56.190](13.774s) # connect output:
+# {
+#   'stderr' => 'background_psql: ready
+# ',
+#   'stdout' => 'background_psql: ready
+# '
+# }
+[20:04:56.191](0.000s) # issuing query 1 via background psql: SELECT pg_backend_pid()
+[20:04:56.194](0.003s) # results query 1:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 1:
+# ',
+#   'stdout' => '84510
+# background_psql: QUERY_SEPARATOR 1:
+# '
+# }
+[20:04:56.194](0.000s) # issuing query 2 via background psql: SELECT generation FROM bitbm25.measure_manifest_state('fr3_idx'::regclass)
+[20:04:56.198](0.004s) # results query 2:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 2:
+# ',
+#   'stdout' => '3
+# background_psql: QUERY_SEPARATOR 2:
+# '
+# }
+[20:04:56.198](0.000s) # issuing query 3 via background psql: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr3_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+[20:04:56.203](0.005s) # results query 3:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 3:
+# ',
+#   'stdout' => '4653104
+# background_psql: QUERY_SEPARATOR 3:
+# '
+# }
+[20:06:03.297](67.094s) ok 9 - rep 3: the fresh reference is complete with A holding no parts
+[20:06:03.298](0.001s) # issuing query 4 via background psql: SET bitbm25.enable_pending_reuse = on
+[20:06:03.299](0.001s) # results query 4:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 4:
+# ',
+#   'stdout' => 'background_psql: QUERY_SEPARATOR 4:
+# '
+# }
+[20:06:03.311](0.012s) # issuing query 5 via background psql: SELECT count(*) FROM fr3 WHERE body ==> 'w1'
+[20:07:19.903](76.592s) # results query 5:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 5:
+# ',
+#   'stdout' => '1200
+# background_psql: QUERY_SEPARATOR 5:
+# '
+# }
+[20:07:19.916](0.013s) # issuing query 6 via background psql: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr3_idx'::regclass)
+[20:07:20.511](0.595s) # results query 6:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 6:
+# ',
+#   'stdout' => '123837704
+# background_psql: QUERY_SEPARATOR 6:
+# '
+# }
+[20:07:20.513](0.002s) ok 10 - rep 3: A holds 100 MB of parts (123837704 bytes)
+[20:08:32.065](71.552s) ok 11 - rep 3: and complete with A holding them
+[20:08:32.067](0.002s) ok 12 - rep 3: its peak is the same within 64 kB (1618568795, 1618568795)
+[20:08:32.067](0.000s) # fr7-053 rep 3: insert 13.7s, ref0 67.1s, count 76.6s wall 75.0s backend cpu (load 5.66 11.01 11.76 -> 9.35 10.89 11.64), ref1 71.5s
+[20:08:52.174](20.107s) # connect output:
+# {
+#   'stderr' => 'background_psql: ready
+# ',
+#   'stdout' => 'background_psql: ready
+# '
+# }
+[20:08:52.175](0.000s) # issuing query 1 via background psql: SELECT pg_backend_pid()
+[20:08:52.179](0.004s) # results query 1:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 1:
+# ',
+#   'stdout' => '88119
+# background_psql: QUERY_SEPARATOR 1:
+# '
+# }
+[20:08:52.179](0.000s) # issuing query 2 via background psql: SELECT generation FROM bitbm25.measure_manifest_state('fr4_idx'::regclass)
+[20:08:52.184](0.004s) # results query 2:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 2:
+# ',
+#   'stdout' => '3
+# background_psql: QUERY_SEPARATOR 2:
+# '
+# }
+[20:08:52.184](0.000s) # issuing query 3 via background psql: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr4_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+[20:08:52.191](0.007s) # results query 3:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 3:
+# ',
+#   'stdout' => '4653104
+# background_psql: QUERY_SEPARATOR 3:
+# '
+# }
+[20:10:20.411](88.220s) ok 13 - rep 4: the fresh reference is complete with A holding no parts
+[20:10:20.412](0.001s) # issuing query 4 via background psql: SET bitbm25.enable_pending_reuse = on
+[20:10:20.426](0.014s) # results query 4:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 4:
+# ',
+#   'stdout' => 'background_psql: QUERY_SEPARATOR 4:
+# '
+# }
+[20:10:20.457](0.031s) # issuing query 5 via background psql: SELECT count(*) FROM fr4 WHERE body ==> 'w1'
+[20:12:07.646](107.189s) # results query 5:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 5:
+# ',
+#   'stdout' => '1200
+# background_psql: QUERY_SEPARATOR 5:
+# '
+# }
+[20:12:07.672](0.026s) # issuing query 6 via background psql: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr4_idx'::regclass)
+[20:12:08.364](0.693s) # results query 6:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 6:
+# ',
+#   'stdout' => '123837704
+# background_psql: QUERY_SEPARATOR 6:
+# '
+# }
+[20:12:08.366](0.001s) ok 14 - rep 4: A holds 100 MB of parts (123837704 bytes)
+[20:13:37.501](89.135s) ok 15 - rep 4: and complete with A holding them
+[20:13:37.502](0.001s) ok 16 - rep 4: its peak is the same within 64 kB (1618568795, 1618568795)
+[20:13:37.502](0.000s) # fr7-053 rep 4: insert 20.0s, ref0 88.2s, count 107.2s wall 95.4s backend cpu (load 15.75 11.42 11.61 -> 25.17 15.72 13.25), ref1 89.1s
+[20:13:51.285](13.782s) # connect output:
+# {
+#   'stderr' => 'background_psql: ready
+# ',
+#   'stdout' => 'background_psql: ready
+# '
+# }
+[20:13:51.285](0.000s) # issuing query 1 via background psql: SELECT pg_backend_pid()
+[20:13:51.289](0.004s) # results query 1:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 1:
+# ',
+#   'stdout' => '45923
+# background_psql: QUERY_SEPARATOR 1:
+# '
+# }
+[20:13:51.289](0.000s) # issuing query 2 via background psql: SELECT generation FROM bitbm25.measure_manifest_state('fr5_idx'::regclass)
+[20:13:51.294](0.005s) # results query 2:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 2:
+# ',
+#   'stdout' => '3
+# background_psql: QUERY_SEPARATOR 2:
+# '
+# }
+[20:13:51.295](0.000s) # issuing query 3 via background psql: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr5_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+[20:13:51.301](0.007s) # results query 3:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 3:
+# ',
+#   'stdout' => '4653104
+# background_psql: QUERY_SEPARATOR 3:
+# '
+# }
+[20:14:56.818](65.517s) ok 17 - rep 5: the fresh reference is complete with A holding no parts
+[20:14:56.819](0.001s) # issuing query 4 via background psql: SET bitbm25.enable_pending_reuse = on
+[20:14:56.819](0.001s) # results query 4:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 4:
+# ',
+#   'stdout' => 'background_psql: QUERY_SEPARATOR 4:
+# '
+# }
+[20:14:56.827](0.008s) # issuing query 5 via background psql: SELECT count(*) FROM fr5 WHERE body ==> 'w1'
+[20:16:07.172](70.344s) # results query 5:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 5:
+# ',
+#   'stdout' => '1200
+# background_psql: QUERY_SEPARATOR 5:
+# '
+# }
+[20:16:07.180](0.009s) # issuing query 6 via background psql: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr5_idx'::regclass)
+[20:16:07.728](0.547s) # results query 6:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 6:
+# ',
+#   'stdout' => '123837704
+# background_psql: QUERY_SEPARATOR 6:
+# '
+# }
+[20:16:07.728](0.000s) ok 18 - rep 5: A holds 100 MB of parts (123837704 bytes)
+[20:18:21.609](133.881s) ok 19 - rep 5: and complete with A holding them
+[20:18:21.610](0.001s) ok 20 - rep 5: its peak is the same within 64 kB (1618568795, 1618568795)
+[20:18:21.611](0.000s) # fr7-053 rep 5: insert 13.7s, ref0 65.5s, count 70.3s wall 67.9s backend cpu (load 11.88 17.83 15.00 -> 8.22 15.39 14.30), ref1 133.9s
+[20:18:44.435](22.825s) # connect output:
+# {
+#   'stderr' => 'background_psql: ready
+# ',
+#   'stdout' => 'background_psql: ready
+# '
+# }
+[20:18:44.436](0.001s) # issuing query 1 via background psql: SELECT pg_backend_pid()
+[20:18:44.449](0.013s) # results query 1:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 1:
+# ',
+#   'stdout' => '72977
+# background_psql: QUERY_SEPARATOR 1:
+# '
+# }
+[20:18:44.449](0.000s) # issuing query 2 via background psql: SELECT generation FROM bitbm25.measure_manifest_state('fr6_idx'::regclass)
+[20:18:44.467](0.018s) # results query 2:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 2:
+# ',
+#   'stdout' => '3
+# background_psql: QUERY_SEPARATOR 2:
+# '
+# }
+[20:18:44.467](0.000s) # issuing query 3 via background psql: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr6_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+[20:18:44.477](0.009s) # results query 3:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 3:
+# ',
+#   'stdout' => '4653104
+# background_psql: QUERY_SEPARATOR 3:
+# '
+# }
+[20:20:27.511](103.035s) ok 21 - rep 6: the fresh reference is complete with A holding no parts
+[20:20:27.513](0.001s) # issuing query 4 via background psql: SET bitbm25.enable_pending_reuse = on
+[20:20:27.520](0.007s) # results query 4:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 4:
+# ',
+#   'stdout' => 'background_psql: QUERY_SEPARATOR 4:
+# '
+# }
+[20:20:27.535](0.016s) # issuing query 5 via background psql: SELECT count(*) FROM fr6 WHERE body ==> 'w1'
+[20:21:43.208](75.673s) # results query 5:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 5:
+# ',
+#   'stdout' => '1200
+# background_psql: QUERY_SEPARATOR 5:
+# '
+# }
+[20:21:43.222](0.014s) # issuing query 6 via background psql: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr6_idx'::regclass)
+[20:21:43.822](0.600s) # results query 6:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 6:
+# ',
+#   'stdout' => '123837704
+# background_psql: QUERY_SEPARATOR 6:
+# '
+# }
+[20:21:43.825](0.003s) ok 22 - rep 6: A holds 100 MB of parts (123837704 bytes)
+[20:23:10.305](86.480s) ok 23 - rep 6: and complete with A holding them
+[20:23:10.307](0.002s) ok 24 - rep 6: its peak is the same within 64 kB (1618568795, 1618568795)
+[20:23:10.307](0.000s) # fr7-053 rep 6: insert 22.7s, ref0 103.0s, count 75.7s wall 74.5s backend cpu (load 30.16 37.15 25.31 -> 15.49 30.97 23.95), ref1 86.5s
+### Stopping node "parts" using mode fast
+# Running: pg_ctl -D /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c3e913b/pg/tmp_check/t_fr7_053_block_parts_data/pgdata -m fast stop
+waiting for server to shut down.... done
+server stopped
+# No postmaster PID for node "parts"
+[20:23:10.501](0.194s) 1..24

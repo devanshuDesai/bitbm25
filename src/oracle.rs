@@ -22,6 +22,8 @@ thread_local! {
     static DISTINCT_TERMS: Cell<Option<u64>> = const { Cell::new(None) };
     /// The id this thread's next prepared merge writes under another: `(from, to)`.
     static MERGE_RELABEL: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    /// The values this thread ran OpenCC's conversion over (`convert=`), each a whole pass.
+    static CONVERSIONS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The relabel `set_merge_relabel` set on this thread, if any (`PreparedMerge::assemble`, where the
@@ -40,6 +42,33 @@ pub fn set_merge_relabel(relabel: Option<(u64, u64)>) {
     MERGE_RELABEL.with(|r| r.set(relabel));
 }
 
+/// The heap the bound charges `a`'s tokenizer alone for `text` (`heap_bound`'s
+/// `Analyzer::tokenizer_heap`, past the filters' buffers): the tests hold each packaged
+/// tokenizer's measured peak to it, so a constant under its tokenizer's peak fails (fixes-fr6 C2).
+pub fn tokenizer_heap(a: &Analyzer, text: &str) -> u64 {
+    a.tokenizer_heap(std::num::Saturating(text.len() as u64), std::num::Saturating(a.tokenized_len(text))).0
+}
+
+/// What the bound counts for one search state of a highlight's regular expression over `terms`, each
+/// tested once (`heap_bound::regex_state`), and a function that tests them with a state of its own
+/// and gives how many match: the tests hold its measured peak to the count.
+pub fn regex_state<'t>(pattern: &str, terms: &'t [String]) -> (u64, impl FnOnce() -> usize + 't) {
+    let (forward, reverse) = crate::query::regex_programs(pattern).expect("an expression that compiles");
+    let compiled = Query::Regex(pattern.into()).pattern_for(crate::regexes::For::Highlight).expect("it compiles").expect("a pattern");
+    let bytes = terms.iter().map(|t| t.len() as u64).sum();
+    let bound = crate::heap_bound::regex_state(&forward, &reverse, std::num::Saturating(terms.len() as u64), std::num::Saturating(bytes)).0;
+    (bound, move || {
+        let mut state = compiled.clone();
+        terms.iter().filter(|t| state.matches(t.as_bytes())).count()
+    })
+}
+
+/// The most a `regex` tokenizer's search state takes, whatever its expression
+/// (`heap_bound::tokenizer_state`): what the error page gives, and the tests hold it to.
+pub fn regex_tokenizer_state() -> u64 {
+    crate::heap_bound::tokenizer_state()
+}
+
 /// The limit on a segment's distinct terms this thread's test set (`None`: 2^32 - 1).
 pub(crate) fn distinct_term_limit() -> Option<u64> {
     DISTINCT_TERMS.with(Cell::get)
@@ -54,6 +83,17 @@ pub fn set_distinct_term_limit(n: u64) {
 /// Counts a field value tokenized by `try_field_tokens` on this thread.
 pub(crate) fn count_field_tokenized() {
     FIELDS_TOKENIZED.with(|n| n.set(n.get() + 1));
+}
+
+/// Counts one conversion of a value by OpenCC (`analysis::cjk`).
+#[cfg_attr(not(feature = "chinese-convert"), allow(dead_code))]
+pub(crate) fn count_conversion() {
+    CONVERSIONS.with(|n| n.set(n.get() + 1));
+}
+
+/// The values this thread converted under `convert=` since the last call, which resets it.
+pub fn take_conversions() -> u64 {
+    CONVERSIONS.with(|n| n.replace(0))
 }
 
 /// The field values this thread tokenized for their positions (`try_field_tokens`: the row
@@ -895,6 +935,28 @@ pub(crate) fn append_panics(b: usize) {
     }
 }
 
+thread_local! {
+    /// The token a highlight places that panics, counted down on this thread (0: none).
+    static PANIC_PLACING: Cell<u64> = const { Cell::new(0) };
+}
+
+/// From now on, on this thread, the `n`th token a highlight places panics (None: none): a panic
+/// inside placement, which reaches the caller as it came (fixes-fr4 I1).
+pub fn panic_in_placement(n: Option<u64>) {
+    PANIC_PLACING.with(|p| p.set(n.unwrap_or(0)));
+}
+
+pub(crate) fn placing() {
+    PANIC_PLACING.with(|p| match p.get() {
+        0 => {}
+        1 => {
+            p.set(0);
+            panic!("injected panic in a highlight's placement");
+        }
+        n => p.set(n - 1),
+    });
+}
+
 /// Counts a worker while it lives.
 pub(crate) struct WorkerCount;
 
@@ -1141,11 +1203,14 @@ pub(crate) const PASS_CHECK: u8 = 1;
 pub(crate) const PASS1: u8 = 2;
 #[cfg(feature = "fail_reservation")]
 pub(crate) const PASS2: u8 = 3;
+/// A highlight (`Highlighter::highlights`, `merge_touching`, `render_tags`, `fragments`).
+#[cfg(feature = "fail_reservation")]
+pub(crate) const PASS_HIGHLIGHT: u8 = 4;
 
 #[cfg(feature = "fail_reservation")]
-const PASSES: [&str; 3] = ["check", "pass1", "pass2"];
+const PASSES: [&str; 4] = ["check", "pass1", "pass2", "highlight"];
 #[cfg(feature = "fail_reservation")]
-const SITES: [&str; 6] = ["term", "positions", "key", "map", "posting", "lexicon_key"];
+const SITES: [&str; 13] = ["term", "positions", "key", "map", "posting", "lexicon_key", "placed", "terms", "rows", "marks", "slots", "tokens", "render"];
 
 #[cfg(feature = "fail_reservation")]
 thread_local! {
@@ -1154,7 +1219,7 @@ thread_local! {
     /// The reservation that fails: (pass, site, ordinal).
     static FAIL: Cell<Option<(u8, u8, u64)>> = const { Cell::new(None) };
     /// Each pass's reservations by site, in its last run.
-    static COUNTS: Cell<[[u64; 6]; 3]> = const { Cell::new([[0; 6]; 3]) };
+    static COUNTS: Cell<[[u64; SITES.len()]; PASSES.len()]> = const { Cell::new([[0; SITES.len()]; PASSES.len()]) };
     /// The running pass's polls of its stop, counted from 1 (reset as a pass starts).
     static POLLS: Cell<u64> = const { Cell::new(0) };
 }
@@ -1168,7 +1233,7 @@ impl Pass {
     pub(crate) fn enter(pass: u8) -> Pass {
         COUNTS.with(|c| {
             let mut v = c.get();
-            v[pass as usize - 1] = [0; 6];
+            v[pass as usize - 1] = [0; SITES.len()];
             c.set(v);
         });
         POLLS.with(|n| n.set(0));

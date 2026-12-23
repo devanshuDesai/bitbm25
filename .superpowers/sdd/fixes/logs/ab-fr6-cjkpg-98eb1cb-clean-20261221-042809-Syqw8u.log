@@ -1,0 +1,25 @@
+# Postgres A/B fr6-cjkpg-98eb1cb-clean: base=98eb1cb vs head=9095dd3, base base, head head, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fixes (bench/pg_ab/ab.sh)
+# bench lock /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr6-bench.lock taken Mon Dec 21 04:28:09 PST 2026, lock scope run
+# base=98eb1cb:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr6-bench/ab-pg/run-20261221-042809-Syqw8u/base/pg); Finished `release` profile [optimized] target(s) in 2m 34s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fr6-bench/ab-pg/run-20261221-042809-Syqw8u/pkg-base/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 21 04:30:45 2026
+# head=9095dd3:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr6-bench/ab-pg/run-20261221-042809-Syqw8u/head/pg); Finished `release` profile [optimized] target(s) in 2m 23s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fr6-bench/ab-pg/run-20261221-042809-Syqw8u/pkg-head/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 21 04:33:18 2026
+# load at start:  4:33  up 2 days, 13:04, 1 user, load averages: 4.25 6.22 5.97
+round=1 variant=base case=1 instructions=9585432773 result=b2:50d472fbd4af27a12c09d1680f49d6a4:1
+round=1 variant=head case=1 instructions=8935970400 result=b2:50d472fbd4af27a12c09d1680f49d6a4:1
+round=1 variant=base case=2 instructions=6613763823 result=b2:05a4292f57acaa63ae31f65bd58b6316:2982
+round=1 variant=head case=2 instructions=6205602009 result=b2:05a4292f57acaa63ae31f65bd58b6316:2982
+round=1 variant=base case=3 instructions=4435908275 result=b2:fb4945674e4d3481fb715440bb3e7379:1722
+round=1 variant=head case=3 instructions=4154462271 result=b2:fb4945674e4d3481fb715440bb3e7379:1722
+round=1 variant=base case=4 instructions=11753723348 result=b2:42b68cbf0fe34d0c9d06491dc56ed5b8:1
+round=1 variant=head case=4 instructions=10937624862 result=b2:42b68cbf0fe34d0c9d06491dc56ed5b8:1
+round=1 variant=base case=5 instructions=3109278145 result=b2:8e98440ab1e265192a3ea2a642748d15:1
+round=1 variant=head case=5 instructions=2804578831 result=b2:8e98440ab1e265192a3ea2a642748d15:1
+round=1 variant=base case=6 instructions=7057214599 result=b2:0c4a9066517fa4dbf98efbaac5f87f71:1
+round=1 variant=head case=6 instructions=6637989174 result=b2:0c4a9066517fa4dbf98efbaac5f87f71:1
+round=1 variant=base case=7 instructions=3459211640 result=b2:582ba3d9a9e2a1e4c9d9330f3ca2a8de:1
+round=1 variant=head case=7 instructions=3114568306 result=b2:582ba3d9a9e2a1e4c9d9330f3ca2a8de:1
+# refused: round 1, base, case 8 (SET bitbm25.highlight_memory_limit = '64GB'; SELECT sum(length(h)), md5(string_agg(h, E'\n' ORDER BY id)) FROM (SELECT id, bitbm25.highlight(body, query => 'ビジネス', tokenizer => 'lindera_ja') AS h FROM hlj OFFSET 0) s): psql failed
+# last 40 lines of err, kept here because its run directory is removed at exit:
+# | WARNING:  invalid configuration parameter name "bitbm25.highlight_memory_limit", removing it
+# | DETAIL:  "bitbm25" is now a reserved prefix.
+# | ERROR:  invalid configuration parameter name "bitbm25.highlight_memory_limit"
+# | DETAIL:  "bitbm25" is a reserved prefix.

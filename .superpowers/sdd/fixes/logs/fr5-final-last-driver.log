@@ -1,0 +1,35 @@
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hf" does not exist, skipping
+NOTICE:  table "hf" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-highlight-98eb1cb-last-20261219-222011-zRDuPQ.log
+highlight 98eb1cb last rc=0
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hf" does not exist, skipping
+NOTICE:  table "hf" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-highlight-b5360be-last-20261219-224202-tSwzpf.log
+highlight b5360be last rc=0
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-mixed-98eb1cb-last-20261219-225835-Plc6tv.log
+mixed 98eb1cb last rc=0
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-mixed-b5360be-last-20261219-233335-pT5QM7.log
+mixed b5360be last rc=0
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-analysis-98eb1cb-last-20261219-234855-B08RaZ.log
+analysis 98eb1cb last rc=0
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-analysis-b5360be-last-20261219-235256-MAqzMe.log
+analysis b5360be last rc=0
+37c37
+< HERE=$(cd "$(dirname "$0")" && pwd)
+---
+> HERE=/Volumes/ExternalData/exp/bitbm25-fixes/bench/analysis_ab
+100c100
+< bitbm25 = { path = "../$name", default-features = false }
+---
+> bitbm25 = { path = "../$name", default-features = false, features = ["icu", "jieba", "chinese-convert", "lindera-ja", "lindera-ko"] }
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-rel-98eb1cb-last-20261220-000838-ze9Vat.log
+rel fr5-rel-98eb1cb-last rc=0
+final done Sun Dec 20 00:25:28 PST 2026

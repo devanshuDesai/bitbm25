@@ -1,0 +1,79 @@
+37c37
+< HERE=$(cd "$(dirname "$0")" && pwd)
+---
+> HERE=/Volumes/ExternalData/exp/bitbm25-fixes/bench/pg_ab
+81a82
+> 	[ -z "${AB_KEEP:-}" ] || { mkdir -p "$AB_KEEP" && cp -R "$pkg" "$AB_KEEP/$LABEL-$name"; }
+137a139
+> [ -z "${AB_DIGESTS:-}" ] || sh "$AB_DIGESTS" "$BIN" "$AB_PORT:$A" "$((AB_PORT + 1)):$B" >>"$OUT" || true
+run aa-1: waiting for the build lock 01:14:44
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floor-aa-1-20261220-013120-CJxYPQ.log
+run aa-1 rc=0 01:36:03
+run ab-1: waiting for the build lock 01:36:03
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floor-ab-1-20261220-015253-IO4vTu.log
+run ab-1 rc=0 01:57:54
+run aa-2: waiting for the build lock 01:57:54
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floor-aa-2-20261220-015847-9VDlXS.log
+run aa-2 rc=0 02:03:38
+run ab-2: waiting for the build lock 02:03:38
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floor-ab-2-20261220-020338-N068G2.log
+run ab-2 rc=0 02:08:33
+run aa-3: waiting for the build lock 02:08:33
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floor-aa-3-20261220-020834-oQNkmt.log
+run aa-3 rc=0 02:13:15
+run ab-3: waiting for the build lock 02:13:15
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floor-ab-3-20261220-021315-nve919.log
+run ab-3 rc=0 02:18:04
+run aa-4: waiting for the build lock 02:18:04
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floor-aa-4-20261220-021804-MdRbxG.log
+run aa-4 rc=0 02:22:38
+run ab-4: waiting for the build lock 02:22:38
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floor-ab-4-20261220-022238-MPM2ME.log
+run ab-4 rc=0 02:27:20
+run aa-5: waiting for the build lock 02:27:20
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floor-aa-5-20261220-022720-yzUUBn.log
+run aa-5 rc=0 02:32:02
+run ab-5: waiting for the build lock 02:32:02
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hi" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+NOTICE:  table "hv" does not exist, skipping
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr5-floor-ab-5-20261220-023202-9esEXT.log
+run ab-5 rc=0 02:36:54
+floor done Sun Dec 20 02:36:54 PST 2026

@@ -1,0 +1,22 @@
+# fixes-fr3 Minor 2: FieldHighlighter's remembered bounds, missed and hit, on a bound snippet of
+# short titles (fr3-tools/titles-main.rs, built as maxdoc with lto and one codegen unit: 1,600 titles of 2 to 41 words, 9 to 205 bytes, 178
+# lengths; and mixed case 2's 8-word titles), through highlights_within as pg calls it; a
+# FieldHighlighter per kind, one warm-up pass, then 20 passes; misses counted by a counter in
+# bound_of added for this run only (not committed); instructions retired by the process
+# (proc_pid_rusage) a call. SHORT=1 is the 64 slots alone (d85f110's behavior: a one-element value
+# of 1 byte or more goes to them); SHORT=1<<10 is this commit's table.
+SHORT=1 rc=0
+misses: warm-up 643, 20 passes 12160
+varied (9 to 205 bytes, 178 lengths): 82772 instructions a call (1600 calls, output 1192149)
+misses: warm-up 9, 20 passes 0
+8-word: 41196 instructions a call (1600 calls, output 1070811)
+SHORT=1 << 10 rc=0
+misses: warm-up 178, 20 passes 0
+varied (9 to 205 bytes, 178 lengths): 82616 instructions a call (1600 calls, output 1192149)
+misses: warm-up 9, 20 passes 0
+8-word: 41399 instructions a call (1600 calls, output 1070811)
+# The varied titles missed 608 a pass of 1,600 (38%), each a heap_bound::bound; with the table,
+# one a length, then none. The instructions a call move less than they vary from build to build:
+# the 8-word titles, which hit in both builds, read 41,196 and 41,399, and builds without the
+# counter read 41,362 to 41,403 (d85f110) and 40,602 to 40,764 (this commit). 156 fewer a call
+# on varied titles over 608 misses a pass is about 410 instructions a miss.

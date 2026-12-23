@@ -1,0 +1,13 @@
+# fixes-fr7 engine A/B cases (fr6-ab-rel.sh, the packaged features): OpenCC's conversion (M2's whole
+# pieces on the calling thread's pool, C2's charge in the bound), Jieba's bound in both modes (C2),
+# an ngram highlight (C2's map), an edge_ngram highlight (C2's word ends) and the default dense
+# highlight. Corpora from fr6-corpora.py.
+analyze|chinese_compatible convert=t2s|zh
+highlight|chinese_compatible convert=t2s|公|zh
+highlight|chinese_compatible convert=s2twp|公|zh
+analyze|chinese_compatible convert=t2s|zhlong
+highlight|jieba|公|zh
+highlight|jieba search_mode=off|公|zh
+highlight|ngram ngram=3,3|house|en
+highlight|edge_ngram ngram=2,4|hou|en
+highlight|standard|a OR q|dense

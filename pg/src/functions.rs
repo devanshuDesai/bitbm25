@@ -362,11 +362,11 @@ pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field:
 
 // ---- highlights (spec "Highlighting") ----
 
-/// What a call site prepares once for its query texts (ruling R31): the field it analyzes with,
-/// the highlighter of its queries, and for a bound call the index field it reads statistics of.
+/// What a call site prepares once for its query texts (ruling R31): the highlighter of its
+/// queries with the field it analyzes with, and for a bound call the index field it reads
+/// statistics of.
 pub(crate) struct Prepared {
-    pub(crate) field: bitbm25::FieldSpec,
-    pub(crate) hl: bitbm25::Highlighter,
+    pub(crate) hl: bitbm25::FieldHighlighter,
     pub(crate) bound: Option<BoundField>,
     /// Whether snippets score by the field's `df`: a bound call whose caller row-level security
     /// doesn't restrict (the index's df counts every row, hidden ones too: `pg_stats`' rule).
@@ -385,8 +385,44 @@ pub(crate) enum Key {
 pub(crate) struct Site {
     key: Option<Key>,
     prepared: Option<Prepared>,
-    /// For snippets: each term's `df` in the bound field, looked up once (R31).
-    pub(crate) df: std::collections::HashMap<String, u64>,
+    pub(crate) df: Dfs,
+}
+
+/// For snippets: the `df` in the bound field of each term the call site has looked up (R31). It
+/// grows with the terms of the documents seen, so it shares `bitbm25.highlight_memory_limit` with
+/// each call (fixes-fr8 item 3): where a call and what is kept here don't fit it together, this is
+/// let go whole (`Dfs::default()`) and its terms are looked up again, so no call is refused for
+/// it and no score changes.
+#[derive(Default)]
+pub(crate) struct Dfs {
+    of: std::collections::HashMap<String, u64>,
+    /// Its heap: the table's, exact, and its terms' bytes.
+    heap: u64,
+}
+
+impl Dfs {
+    /// The table's heap at `capacity`.
+    fn table(capacity: usize) -> u64 {
+        bitbm25::table_heap(capacity, std::mem::size_of::<(String, u64)>())
+    }
+
+    /// Its heap, at its most, while it takes `more` terms, whose own bytes their call counts
+    /// (`cost::snippet`): the table that holds them all, and the one it moves from.
+    fn growing(&self, more: usize) -> u64 {
+        let (n, capacity) = (self.of.len() + more, self.of.capacity());
+        self.heap + if n > capacity { Dfs::table(n.max(capacity + 1)) } else { 0 }
+    }
+
+    /// Takes `terms` and their `df`s; false where the allocator refuses the table.
+    fn take(&mut self, terms: Vec<String>, dfs: Vec<u64>) -> bool {
+        let before = Dfs::table(self.of.capacity());
+        if self.of.try_reserve(terms.len()).is_err() {
+            return false;
+        }
+        self.heap += Dfs::table(self.of.capacity()) - before + terms.iter().map(|t| t.capacity() as u64).sum::<u64>();
+        self.of.extend(terms.into_iter().zip(dfs));
+        true
+    }
 }
 
 /// The call site's cache, prepared for `key` (by `make`, when it was prepared for another key or
@@ -404,7 +440,7 @@ pub(crate) fn site(fcinfo: pg_sys::FunctionCallInfo, key: Key, make: impl FnOnce
     };
     if site.key.as_ref() != Some(&key) {
         (site.key, site.prepared) = (None, None);
-        site.df.clear();
+        site.df = Dfs::default();
         site.prepared = Some(make());
         site.key = Some(key);
     }
@@ -424,7 +460,7 @@ fn standalone(fcinfo: pg_sys::FunctionCallInfo, query: &str, args: AnalysisArgs)
         let field = standalone_field(&args);
         let q = parse_or_raise(&field, query, None);
         let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
-        Prepared { field, hl, bound: None, uses_df: false }
+        Prepared { hl: bitbm25::FieldHighlighter::new(hl, field.analyzer, field.gaps), bound: None, uses_df: false }
     });
     site.prepared.as_ref().expect("prepared")
 }
@@ -436,49 +472,275 @@ pub(crate) fn no_query() -> ! {
         .raise()
 }
 
-/// The marks of one value, the NOTICE raised when they stopped early.
-pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue) -> bitbm25::Highlights {
+/// `bitbm25.highlight_memory_limit` (fixes-fr2 F2), in kB: the most one highlight or snippet
+/// call's memory bound may count, the bound the engine derives from the document's bytes, its
+/// analyzer and its query, and what the call builds from the marks. A call whose bound passes it
+/// is held to it as the document is read, and refused when its tokens or marks would pass it
+/// (fixes-fr3 I1). It covers what grows with the document or the query, and not state of a fixed
+/// size built once for the backend or a call site; the error's page lists both (fixes-fr8).
+pub(crate) static HIGHLIGHT_MEMORY_LIMIT: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(1 << 20);
+
+pub(crate) fn register_guc() {
+    pgrx::GucRegistry::define_int_guc(
+        c"bitbm25.highlight_memory_limit",
+        c"Sets the most memory one bitbm25 highlight or snippet call's memory bound may count.",
+        c"The bound counts what grows with the document, its analyzer and its query, not what is built once and kept (dictionaries, prepared queries) or PostgreSQL's own memory. A call whose bound passes this is held to it as it reads the document, and refused with an error when its tokens or marks would pass it.",
+        &HIGHLIGHT_MEMORY_LIMIT,
+        64,
+        i32::MAX,
+        pgrx::GucContext::Suset,
+        pgrx::GucFlags::UNIT_KB,
+    );
+}
+
+/// The setting's bytes.
+fn memory_limit() -> u64 {
+    HIGHLIGHT_MEMORY_LIMIT.get() as u64 * 1024
+}
+
+/// What each output builds from a highlight's marks, for its budget (fixes-fr2 F2): read off the
+/// code that builds it, below; a vector grown by doubling counted at three times its items (its
+/// old and new buffers while it moves), a merged mark per raw mark (merges only shrink).
+mod cost {
+    use bitbm25::Downstream;
+    use std::mem::size_of;
+
+    /// `merge_touching`'s output: a mark and a part per raw mark, grown.
+    const MERGED: u64 = 3 * (size_of::<bitbm25::Mark>() as u64 + 4);
+
+    /// `tagged` and `tagged_array`: the merge, and `render_tags`' output, the document and each
+    /// mark's tags (grown: `fill` pushes past the exact reservation), a `$QUERY_PART` filling a
+    /// part's text HTML-escaped (6 bytes a byte at most) and a space, a `$QUERY_LABEL` its label
+    /// (`explain::label`: at most 2 bytes a byte) and a space, once per part of the mark (each
+    /// part of a merged mark is one raw mark's); an array's output slots (its present elements'
+    /// slices are held apart, `tagged_array`; fixes-fr6 I1).
+    pub(super) fn tags(hl: &bitbm25::FieldHighlighter, begin: &str, end: &str, bytes: usize, elements: usize) -> Downstream {
+        use std::num::Saturating as S;
+        let n = |k: usize| S(k as u64);
+        let (parts, _, longest) = hl.parts_size();
+        // only the opening tag is filled (`render_tags`); the closing tag is charged as written
+        // (fixes-fr6 M1)
+        let count = |p: &str| n(begin.matches(p).count());
+        // a tag without `$` fills nothing, and one byte search says so: the two substring
+        // searches would cost a short value's highlight more than the rest of its bound
+        let (fill, label) = if begin.contains('$') { (count("$QUERY_PART"), count("$QUERY_LABEL")) } else { (S(0), S(0)) };
+        let tags = n(begin.len()) + n(end.len()) + fill * (S(1) + S(6) * n(longest)) + label * (S(1) + S(2) * n(longest));
+        let slot = S(size_of::<Option<String>>() as u64);
+        Downstream { fixed: (S(3) * n(bytes) + S(2) * n(longest) + n(elements) * slot + n(parts / 8) + S(64)).0, per_mark: (S(MERGED) + S(3) * tags).0, ..Downstream::default() }
+    }
+
+    /// `ansi`: each merged range (grown), its two events and 9 bytes of escapes; the document;
+    /// rewrapped, the non-whitespace runs and their joins (at most one per two bytes, grown: the
+    /// two bytes more hold the four items a short list reserves), the breaks (as many), their
+    /// events and a byte each.
+    pub(super) fn ansi(bytes: usize, wraps: bool) -> Downstream {
+        let b = bytes as u64;
+        let wrap = if wraps { 3 * 16 * (b + 2) / 2 * 3 + 24 * (b + 1) / 2 + b / 2 + 256 } else { 0 };
+        Downstream { fixed: b + wrap, per_mark: 3 * 16 + 2 * 24 + 9, ..Downstream::default() }
+    }
+
+    /// `info`: the merge, and per mark its JSON (an array of its offsets and parts, each part a
+    /// string value and a copy of its text) and its text (two offsets, punctuation, each part
+    /// quoted and escaped: 6 bytes a byte at most; grown); the parts and the other keys.
+    pub(super) fn info(hl: &bitbm25::FieldHighlighter) -> Downstream {
+        let (parts, part_bytes, longest) = hl.parts_size();
+        let (parts, part_bytes, longest) = (parts as u64, part_bytes as u64, longest as u64);
+        let value = size_of::<serde_json::Value>() as u64;
+        let per_mark = MERGED + 5 * value + longest + 3 * (2 * 20 + 8 + 3 + 6 * longest);
+        Downstream { fixed: 1024 + parts * (value + 3 * 8) + part_bytes * (1 + 18), per_mark, ..Downstream::default() }
+    }
+
+    /// The snippets: each mark's score, `fragments`' sorted marks, reaches, fragment marks
+    /// (grown), merged marks and fragments (grown), `top_fragments`' order; a token not in a mark
+    /// (grown); a bound call's df lookup per term of a mark: its copy, its query term, its df
+    /// entry (a table of the call's own terms; one that keeps earlier calls' is charged apart,
+    /// `Dfs`), the search's lookup of it, its pending rows' flag and index
+    /// (`pending::count_terms`). Their HTML is checked before it is built (`html_room`).
+    pub(super) fn snippet() -> Downstream {
+        let fragment = size_of::<bitbm25::Fragment>() as u64;
+        let per_mark = 24 + 8 + 8 + 3 * 24 + 24 + 3 * fragment + 8;
+        let per_term = 3 * 24 + size_of::<bitbm25::Query>() as u64 + 24 + 4 * 40 + 512 + 1 + 8;
+        Downstream { fixed: 1024, per_token: 3 * 16, per_mark, per_term, per_term_byte: 8 }
+    }
+
+    /// `snippet_positions`: each merged range (grown), its two datums.
+    pub(super) fn positions() -> Downstream {
+        Downstream { per_mark: 3 * 16 + 16, ..Downstream::default() }
+    }
+}
+
+/// The marks of one value (no `tokens`: nothing cuts fragments at them), the NOTICE raised when
+/// they stopped early; refused past `bitbm25.highlight_memory_limit` with `then` built from them.
+pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue, then: bitbm25::Downstream) -> bitbm25::Highlights {
+    highlights_of(p, value, false, then, 0, None)
+}
+
+/// `marks_of`, with the value's tokens and marks' terms when fragments are cut and scored (`cut`).
+/// - `held`: bytes the caller holds through the highlight (an array's present elements, fixes-fr6
+///   I1), checked against the limit before it reserved them: the engine gets what the limit
+///   leaves past them, and the heap noted and refused counts them.
+/// - `df`: what a snippet's call site keeps, let go where it and the call don't fit the limit
+///   together, before the call is refused (fixes-fr8 item 3).
+fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm25::Downstream, held: u64, df: Option<&mut Dfs>) -> bitbm25::Highlights {
     let total = match value {
         bitbm25::TextValue::One(t) => t.len(),
         bitbm25::TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
     };
-    let h = p.hl.highlights(&p.field.analyzer, p.field.gaps, value).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::arm_expansion();
+    let budget = bitbm25::Budget { bytes: memory_limit().saturating_sub(held), then };
+    let mut found = p.hl.highlights_beside(value, cut, &budget, df.as_ref().map_or(0, |df| df.heap));
+    if let (Err(e), Some(df)) = (&found, df) {
+        if e.kind() == std::io::ErrorKind::QuotaExceeded && df.heap > 0 {
+            *df = Dfs::default();
+            found = p.hl.highlights_within(value, cut, &budget);
+        }
+    }
+    let h = found.unwrap_or_else(|e| match e.kind() {
+        std::io::ErrorKind::QuotaExceeded => over_limit(total, p.hl.bound(&value, cut, &then).saturating_add(held), None),
+        _ => engine::<bitbm25::Highlights>(Err(e), total),
+    });
     if h.truncated {
         notice_truncated(h.read_bytes, total, "highlighted");
     }
+    noted(h.heap.saturating_add(held));
     h
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// The last highlight call's heap as its budget counted it, for tests (fixes-fr2 F2).
+    pub(crate) static LAST_HEAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn noted(_heap: u64) {
+    #[cfg(any(test, feature = "pg_test"))]
+    LAST_HEAP.with(|h| h.set(_heap));
+}
+
+/// ERROR 53400 for a highlight of a document of `bytes` bytes whose heap passes
+/// `bitbm25.highlight_memory_limit`: past its bound `need`, held to the limit, its tokens or marks
+/// did; or within it, its marks did; or (`then`: what it would build next) what it ran into past
+/// the bound does.
+fn over_limit(bytes: usize, need: u64, then: Option<(&str, u64)>) -> ! {
+    let (limit, kb) = (memory_limit(), |b: u64| b.div_ceil(1024));
+    let detail = match then {
+        // the engine refuses before placement where the bound of a single token passes the
+        // limit (a most of none is charged as one token, `heap_bound::bound`), else as tokens
+        // and marks come: this wording holds for both (fixes-fr6 M6, fixes-fr7 M6)
+        None if need > limit => format!("Its memory bound, from the document's bytes, its analyzer and its query, is {} kB. Held to the limit, it was refused before it read the document, where that bound for a single token passes the limit (its analyzer's buffers, its query's largest pattern, and one token and its mark, the mark's tags included), or as it read the document, where its tokens or marks did.", kb(need)),
+        None => format!("Its memory bound is {} kB, and its phrase or span marks, or its marks' terms, need more than the {} kB left.", kb(need), kb(limit - need)),
+        Some((what, more)) => format!("It uses up to {} kB, and {what} would take {} kB more.", kb(need), kb(more)),
+    };
+    Diag::new("highlight-memory-limit", PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, format!("highlighting a document of {bytes} bytes would pass bitbm25.highlight_memory_limit ({} kB)", kb(limit)))
+        .detail(detail)
+        .hint("Highlight a shorter document or with a simpler query, or have a superuser raise bitbm25.highlight_memory_limit.")
+        .raise()
+}
+
+/// The engine's answer for a highlight of a document of `bytes` bytes, or its error raised:
+/// running out of memory as ERROR 53200 naming the highlight and its bytes.
+fn engine<T>(r: std::io::Result<T>, bytes: usize) -> T {
+    r.unwrap_or_else(|e| match e.kind() {
+        std::io::ErrorKind::OutOfMemory => out_of_memory(bytes, &e),
+        _ => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+    })
+}
+
+/// ERROR 53200 for a highlight of a document of `bytes` bytes.
+fn out_of_memory(bytes: usize, what: &dyn std::fmt::Display) -> ! {
+    crate::diag::out_of_memory(format!("bitbm25 highlight of a document of {bytes} bytes: {what}"))
+}
+
+/// Room for exactly `extra` more items in `v`, reserved fallibly, for a highlight of `bytes`
+/// bytes: what is counted for them is what they take (fixes-fr8 item 6).
+pub(crate) fn reserve<T>(v: &mut Vec<T>, extra: usize, bytes: usize) {
+    if v.capacity() - v.len() < extra && v.try_reserve_exact(extra).is_err() {
+        out_of_memory(bytes, &format_args!("{extra} more of its {}", std::any::type_name::<T>()))
+    }
+}
+
+/// `item` added to `v`, whose length nothing gives beforehand: it doubles as it grows, at least
+/// to four items, reserved fallibly, for a highlight of `bytes` bytes.
+fn push<T>(v: &mut Vec<T>, item: T, bytes: usize) {
+    if v.len() == v.capacity() && v.try_reserve(1).is_err() {
+        out_of_memory(bytes, &format_args!("one more of its {}", std::any::type_name::<T>()))
+    }
+    v.push(item);
+}
+
+/// A copy of `t`, fallibly, for a highlight of `bytes` bytes.
+fn copy(t: &str, bytes: usize) -> String {
+    let mut c = String::new();
+    if c.try_reserve_exact(t.len()).is_err() {
+        out_of_memory(bytes, &format_args!("a copy of {} bytes", t.len()))
+    }
+    c.push_str(t);
+    c
 }
 
 /// `document` with TIN's tags around its merged marks.
 pub(crate) fn tagged(p: &Prepared, document: &str, begin: &str, end: &str) -> String {
-    let h = marks_of(p, bitbm25::TextValue::One(document));
-    bitbm25::render_tags(document, &bitbm25::merge_touching(&h.marks), &h.parts, begin, end)
+    let h = marks_of(p, bitbm25::TextValue::One(document), cost::tags(&p.hl, begin, end, document.len(), 1));
+    let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), document.len());
+    engine(bitbm25::render_tags(document, &merged, &h.parts, begin, end), document.len())
 }
 
 /// Each element tagged (NULL ones stay NULL), the elements placed as the field places an array.
-pub(crate) fn tagged_array(p: &Prepared, document: &[Option<String>], begin: &str, end: &str) -> Vec<Option<String>> {
-    let present: Vec<&str> = document.iter().flatten().map(String::as_str).collect();
-    let h = marks_of(p, bitbm25::TextValue::Many(&present));
-    let merged = bitbm25::merge_touching(&h.marks);
-    let mut k = 0;
-    document
-        .iter()
-        .map(|e| {
-            e.as_ref().map(|t| {
-                let mine: Vec<bitbm25::Mark> = merged.iter().filter(|m| m.element == k).cloned().collect();
-                k += 1;
-                bitbm25::render_tags(t, &mine, &h.parts, begin, end)
-            })
-        })
-        .collect()
+/// The present elements' slices, held through the highlight, are counted first and checked
+/// against `bitbm25.highlight_memory_limit` with the output's fixed part (its slots,
+/// `cost::tags`) before they are reserved, and the engine gets what the limit leaves past them;
+/// a NULL element takes nothing until its output slot (fixes-fr6 I1, fixes-fr7 I1).
+pub(crate) fn tagged_array(p: &Prepared, document: &pgrx::Array<'_, &str>, begin: &str, end: &str) -> Vec<Option<String>> {
+    let (mut present_n, mut total) = (0usize, 0usize);
+    for t in document.iter().flatten() {
+        (present_n, total) = (present_n + 1, total + t.len());
+    }
+    let held = (present_n as u64).saturating_mul(std::mem::size_of::<&str>() as u64);
+    let then = cost::tags(&p.hl, begin, end, total, document.len());
+    // the slices and the output's fixed part (its slots), before either is held (fixes-fr7 I1)
+    let unavoidable = held.saturating_add(then.fixed);
+    if unavoidable > memory_limit() {
+        over_limit(total, 0, Some(("holding its non-NULL elements and its output", unavoidable)));
+    }
+    let mut present: Vec<&str> = Vec::new();
+    reserve(&mut present, present_n, total);
+    present.extend(document.iter().flatten());
+    let h = highlights_of(p, bitbm25::TextValue::Many(&present), false, then, held, None);
+    let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), total);
+    let mut out = Vec::new();
+    reserve(&mut out, document.len(), total);
+    // the merged marks are ascending by element: each element's lead those left
+    let (mut k, mut left) = (0, merged.as_slice());
+    for e in document.iter() {
+        out.push(e.map(|t| {
+            let (mine, rest) = left.split_at(left.partition_point(|m| m.element == k));
+            (k, left) = (k + 1, rest);
+            engine(bitbm25::render_tags(t, mine, &h.parts, begin, end), total)
+        }));
+    }
+    out
 }
 
 /// `document` with marks in bold (`ESC[1m`, `ESC[22m`), rewrapped first, with `wrap_to > 0`, at
 /// whitespace to lines of at most that many characters where words allow; a mark is never split.
 pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String {
-    let h = marks_of(p, bitbm25::TextValue::One(document));
-    let marks: Vec<std::ops::Range<usize>> = bitbm25::merge_touching(&h.marks).into_iter().map(|m| m.range).collect();
-    // the whitespace runs that become line breaks
+    let h = marks_of(p, bitbm25::TextValue::One(document), cost::ansi(document.len(), wrap_to.is_some_and(|w| w > 0)));
+    // TIN's merge of marks that overlap or touch, of their ranges alone (a render needs no parts
+    // or terms): one pass
+    let total = document.len();
+    let mut marks: Vec<std::ops::Range<usize>> = Vec::new();
+    reserve(&mut marks, h.marks.len(), total);
+    for (n, m) in h.marks.iter().enumerate() {
+        if n % 4096 == 0 {
+            pgrx::check_for_interrupts();
+        }
+        match marks.last_mut() {
+            Some(last) if m.range.start <= last.end => last.end = last.end.max(m.range.end),
+            _ => marks.push(m.range.clone()),
+        }
+    }
+    // the whitespace each line break replaces
     let mut breaks: Vec<std::ops::Range<usize>> = Vec::new();
     if let Some(width) = wrap_to.filter(|&w| w > 0).map(|w| w as usize) {
         // units: maximal non-whitespace runs, those a mark joins counted as one
@@ -488,46 +750,113 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             match (c.is_whitespace(), at) {
                 (false, None) => at = Some(i),
                 (true, Some(s)) => {
-                    units.push(s..i);
+                    push(&mut units, s..i, total);
                     at = None;
                 }
                 _ => {}
             }
         }
+        // the marks are ascending and apart (merged), so of those ending past a unit's start only
+        // the first can join it to the one before: one pass over both
         let mut joined: Vec<std::ops::Range<usize>> = Vec::new();
-        for u in units {
+        let mut next = 0;
+        for (n, u) in units.into_iter().enumerate() {
+            if n % 4096 == 0 {
+                pgrx::check_for_interrupts();
+            }
+            while marks.get(next).is_some_and(|m| m.end <= u.start) {
+                next += 1;
+            }
             match joined.last_mut() {
-                Some(last) if marks.iter().any(|m| m.start < last.end && m.end > u.start) => last.end = u.end,
-                _ => joined.push(u),
+                Some(last) if marks.get(next).is_some_and(|m| m.start < last.end) => last.end = u.end,
+                _ => push(&mut joined, u, total),
             }
         }
         let chars = |r: std::ops::Range<usize>| document[r].chars().count();
-        let mut line = 0usize;
-        let mut prev_end = 0usize;
-        for (n, u) in joined.iter().enumerate() {
-            let gap = prev_end..u.start;
-            let gap_text = &document[gap.clone()];
-            let w = chars(u.clone());
-            if let Some(nl) = gap_text.rfind('\n') {
-                line = chars(gap.start + nl + 1..gap.end) + w;
-            } else if n > 0 && line + chars(gap.clone()) + w > width && line > 0 {
-                breaks.push(gap);
-                line = w;
-            } else {
-                line += chars(gap) + w;
+        // a run's last line feed, by byte: a line feed is never part of a longer UTF-8 sequence
+        let feed = |r: std::ops::Range<usize>| document.as_bytes()[r].iter().rposition(|&b| b == b'\n');
+        // a mark is never split: a break replaces only the run's whitespace outside marks (a
+        // regex or n-gram token can hold whitespace, so a mark can end or start inside the run),
+        // and the whitespace a mark holds stays on its line, so it counts there. The marks are
+        // ascending and apart, and the runs ascending: one pass over both.
+        let mut next = 0;
+        let mut cut = |mut b: std::ops::Range<usize>| {
+            while marks.get(next).is_some_and(|m| m.end <= b.start) {
+                next += 1;
             }
-            prev_end = u.end;
+            // the first mark ending past the run's start, and the one after it
+            let (first, second) = (marks.get(next), marks.get(next + 1));
+            let after = match first {
+                // a mark starting the run (one starting before it would join the words around the
+                // run, and joined words are never broken): the break takes what follows the mark,
+                // or nothing, before the mark, when the mark goes past the run
+                Some(m) if m.start <= b.start => {
+                    if m.end > b.end {
+                        b.end = b.start;
+                        None
+                    } else {
+                        b.start = m.end;
+                        second
+                    }
+                }
+                _ => first,
+            };
+            if let Some(m) = after.filter(|m| m.start < b.end) {
+                b.end = m.start;
+            }
+            b
+        };
+        if let Some(first) = joined.first() {
+            let mut line = 0usize;
+            // the run before this unit, its last line feed, and what of it a break replaces
+            let (mut gap, mut nl, mut replaced) = (0..first.start, feed(0..first.start), first.start..first.start);
+            for (n, u) in joined.iter().enumerate() {
+                if n % 4096 == 0 {
+                    pgrx::check_for_interrupts();
+                }
+                let w = chars(u.clone());
+                // the run after this unit, as the run before: the whitespace a mark holds at its
+                // start stays on this unit's line when it breaks (`tail`)
+                let (after, after_nl, after_replaced, tail) = match joined.get(n + 1) {
+                    Some(v) => {
+                        let (r, f) = (cut(u.end..v.start), feed(u.end..v.start));
+                        let tail = if f.is_none() && r.start > u.end { chars(u.end..r.start) } else { 0 };
+                        (u.end..v.start, f, r, tail)
+                    }
+                    None => (u.end..u.end, None, u.end..u.end, 0),
+                };
+                match nl {
+                    Some(nl) => line = chars(gap.start + nl + 1..gap.end) + w,
+                    None => {
+                        let g = chars(gap.clone());
+                        if line > 0 && line + g + w + tail > width {
+                            line = chars(replaced.end..gap.end) + w;
+                            push(&mut breaks, replaced, total);
+                        } else {
+                            line += g + w;
+                        }
+                    }
+                }
+                (gap, nl, replaced) = (after, after_nl, after_replaced);
+            }
         }
     }
-    let mut out = String::with_capacity(document.len() + marks.len() * 9);
+    // the document, 9 bytes a mark (`ESC[1m`, `ESC[22m`) and a byte a break at most
+    let mut out = String::new();
+    if out.try_reserve_exact(document.len() + marks.len() * 9 + breaks.len()).is_err() {
+        out_of_memory(total, &"its rendering")
+    }
     let mut at = 0;
-    let mut events: Vec<(usize, u8, usize)> = marks.iter().flat_map(|m| [(m.start, 1, m.start), (m.end, 0, m.end)]).collect();
-    events.extend(breaks.iter().map(|b| (b.start, 2, b.end)));
-    events.sort();
+    // at one byte: a mark's end, then a break, then a mark's start
+    let mut events: Vec<(usize, u8, usize)> = Vec::new();
+    reserve(&mut events, 2 * marks.len() + breaks.len(), total);
+    events.extend(marks.iter().flat_map(|m| [(m.start, 2, m.start), (m.end, 0, m.end)]));
+    events.extend(breaks.iter().map(|b| (b.start, 1, b.end)));
+    events.sort_unstable();
     for (pos, kind, to) in events {
         out.push_str(&document[at..pos]);
         match kind {
-            1 => out.push_str("\x1b[1m"),
+            2 => out.push_str("\x1b[1m"),
             0 => out.push_str("\x1b[22m"),
             _ => out.push('\n'),
         }
@@ -540,8 +869,8 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
 /// `highlight_info`'s value: the merged marks (byte offsets, half-open, with their parts' texts),
 /// the parts, whether the analyzer stopped early, the bytes read and the document's bytes.
 pub(crate) fn info(p: &Prepared, document: &str) -> serde_json::Value {
-    let h = marks_of(p, bitbm25::TextValue::One(document));
-    let marks: Vec<serde_json::Value> = bitbm25::merge_touching(&h.marks)
+    let h = marks_of(p, bitbm25::TextValue::One(document), cost::info(&p.hl));
+    let marks: Vec<serde_json::Value> = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), document.len())
         .iter()
         .map(|m| serde_json::json!([m.range.start, m.range.end, m.parts.iter().map(|&i| h.parts[i as usize].clone()).collect::<Vec<_>>()]))
         .collect();
@@ -559,8 +888,7 @@ pub(crate) fn highlight(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>
 pub(crate) fn highlight_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, query: Option<&str>, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
     let (document, begin, end) = (document?, begin?, end?);
     let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
-    let elements: Vec<Option<String>> = document.iter().map(|e| e.map(str::to_string)).collect();
-    Some(tagged_array(p, &elements, begin, end))
+    Some(tagged_array(p, &document, begin, end))
 }
 
 pub(crate) fn highlight_ansi(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, wrap_to: Option<i32>, query: Option<&str>, args: AnalysisArgs) -> Option<String> {
@@ -657,7 +985,7 @@ fn bound(fcinfo: pg_sys::FunctionCallInfo, to: Bound, args: AnalysisArgs) -> &'s
         }
         let qs: Vec<bitbm25::Query> = queries.iter().flatten().map(|q| parse_or_raise(&b.spec, q, Some((b.heap, index)))).collect();
         let hl = bitbm25::Highlighter::new(&qs).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-        Prepared { field: b.spec.clone(), hl, bound: Some(b), uses_df: trusted }
+        Prepared { hl: bitbm25::FieldHighlighter::new(hl, b.spec.analyzer.clone(), b.spec.gaps), bound: Some(b), uses_df: trusted }
     })
 }
 
@@ -672,8 +1000,7 @@ pub(crate) fn highlight_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option
 pub(crate) fn highlight_bound_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, to: Bound, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
     let (document, begin, end) = (document?, begin?, end?);
     let site = bound(fcinfo, to, args);
-    let elements: Vec<Option<String>> = document.iter().map(|e| e.map(str::to_string)).collect();
-    Some(tagged_array(site.prepared.as_ref().unwrap(), &elements, begin, end))
+    Some(tagged_array(site.prepared.as_ref().unwrap(), &document, begin, end))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -714,7 +1041,7 @@ fn standalone_site(fcinfo: pg_sys::FunctionCallInfo, query: &str) -> &'static mu
         let field = standalone_field(&args);
         let q = parse_or_raise(&field, query, None);
         let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
-        Prepared { field, hl, bound: None, uses_df: false }
+        Prepared { hl: bitbm25::FieldHighlighter::new(hl, field.analyzer, field.gaps), bound: None, uses_df: false }
     })
 }
 
@@ -727,36 +1054,89 @@ fn snippet_site(fcinfo: pg_sys::FunctionCallInfo, query: Option<&str>, bound_to:
 }
 
 /// Each mark's score (R7): standalone, each term counts as `df = 1`; bound, `1/(1+df)` of the
-/// field's terms over every part, each term looked up once per call site (R31); bound under
-/// row-level security, as standalone (the df would count hidden rows).
-fn scored(site: &mut Site, h: &bitbm25::Highlights) -> Vec<(std::ops::Range<usize>, f32)> {
-    let Some(b) = site.prepared.as_ref().filter(|p| p.uses_df).and_then(|p| p.bound.clone()) else { return bitbm25::mark_scores(h, None) };
-    let mut missing: Vec<String> = h.marks.iter().flat_map(|m| &m.terms).filter(|t| !site.df.contains_key(*t)).cloned().collect();
-    missing.sort();
-    missing.dedup();
+/// field's terms over every part, each term looked up once per call site (R31), and again once the
+/// site has let its table go (`Dfs`); bound under row-level security, as standalone (the df would
+/// count hidden rows).
+fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::ops::Range<usize>, f32)> {
+    let Some(b) = site.prepared.as_ref().filter(|p| p.uses_df).and_then(|p| p.bound.clone()) else { return engine(bitbm25::mark_scores(h, None), total) };
+    let mut missing = unseen(h, &site.df, total);
+    // the call's heap counts a table of its own terms: with one that keeps earlier calls' too, the
+    // two may not fit the limit while it grows, and it is let go
+    if !missing.is_empty() && !site.df.of.is_empty() && h.heap.saturating_add(site.df.growing(missing.len())) > memory_limit() {
+        site.df = Dfs::default();
+        drop(missing);
+        missing = unseen(h, &site.df, total);
+    }
     if !missing.is_empty() && b.field != u16::MAX {
         let rel = crate::am::open_bitbm25_index(b.index);
-        let view = crate::view::open_view(&rel);
+        // fixes-fr6 I2: the segments and the pending parts this backend holds are searched,
+        // the rest of the pending list counted a record at a time: a backend holding none of it
+        // built the whole list, outside the call's budget
+        let (view, held, unheld) = crate::view::open_held(&rel);
         let schema = crate::descriptor::engine_schema_of(&view.desc);
-        let leaf = bitbm25::Pred::Leaf { field: b.field, query: bitbm25::Query::Or(missing.iter().map(|t| bitbm25::Query::Term(t.clone())).collect()), weight: bitbm25::Weighting::Bm25 };
-        let st = bitbm25::Search::in_schema(schema, view.all_parts(), leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let mut terms = Vec::new();
+        reserve(&mut terms, missing.len(), total);
+        terms.extend(missing.iter().map(|t| bitbm25::Query::Term(copy(t, total))));
+        let leaf = bitbm25::Pred::Leaf { field: b.field, query: bitbm25::Query::Or(terms), weight: bitbm25::Weighting::Bm25 };
+        let mut parts = view.all_parts();
+        reserve(&mut parts, held.len(), total);
+        parts.extend(held.into_iter().map(|p| bitbm25::Part::new(p.segment, None)));
+        let st = bitbm25::Search::in_schema(schema, parts, leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         let fs = st.fields.get(&b.field);
-        for t in missing {
-            let df = fs.and_then(|f| f.df.get(&t)).copied().unwrap_or(0);
-            site.df.insert(t, df);
+        let mut df = Vec::new();
+        reserve(&mut df, missing.len(), total);
+        df.extend(missing.iter().map(|t| fs.and_then(|f| f.df.get(t)).copied().unwrap_or(0)));
+        for range in unheld {
+            crate::pending::count_terms(&rel, range, &view.desc, view.capture, b.field, &missing, &mut df);
+        }
+        if !site.df.take(missing, df) {
+            out_of_memory(total, &"its terms' df")
         }
     }
-    let df = &site.df;
-    bitbm25::mark_scores(h, Some(&|t: &str| df.get(t).copied().unwrap_or(1)))
+    let df = &site.df.of;
+    engine(bitbm25::mark_scores(h, Some(&|t: &str| df.get(t).copied().unwrap_or(1))), total)
 }
 
-/// The fragments of `document` for the site's query: over the prefix the marks were read from.
-fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str) {
+/// The terms of `h`'s marks whose df isn't in `df`, each once, ascending.
+fn unseen(h: &bitbm25::Highlights, df: &Dfs, total: usize) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for t in h.marks.iter().flat_map(|m| &m.terms).filter(|t| !df.of.contains_key(*t)) {
+        if missing.is_empty() {
+            reserve(&mut missing, h.marks.iter().map(|m| m.terms.len()).sum(), total);
+        }
+        missing.push(copy(t, total));
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    missing
+}
+
+/// The fragments of `document` for the site's query: over the prefix the marks were read from;
+/// and the call's heap by its budget's count (`Highlights::heap`).
+fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str, u64) {
     let p = site.prepared.as_ref().expect("prepared");
-    let h = marks_of(p, bitbm25::TextValue::One(document));
-    let marks = scored(site, &h);
+    let h = highlights_of(p, bitbm25::TextValue::One(document), true, cost::snippet(), 0, Some(&mut site.df));
+    let marks = scored(site, &h, document.len());
     // the highlight's own tokens: the document is analyzed once
-    (bitbm25::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), &document[..h.read_bytes])
+    (engine(bitbm25::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), document.len()), &document[..h.read_bytes], h.heap)
+}
+
+/// Refused past `bitbm25.highlight_memory_limit` before the fragments `f` are rendered: each
+/// fragment's text HTML-escaped (6 bytes a byte at most) and its marks' tags, grown, on top of
+/// the call's heap so far (`heap`, which counted the fragments). A fragment can be longer than
+/// `max_num_chars` (one mark longer than it), so this is known only once they are cut. What the
+/// call site keeps (`df`) is let go where it doesn't fit beside them.
+fn html_room(f: &[&bitbm25::Fragment], start: &str, end: &str, heap: u64, bytes: usize, df: &mut Dfs) {
+    use std::num::Saturating as S;
+    let n = |k: usize| S(k as u64);
+    let need = f.iter().map(|f| S(3) * (S(6) * n(f.range.len()) + n(f.marks.len()) * (n(start.len()) + n(end.len()))) + S(24)).fold(S(0), |a, b| a + b).0;
+    if heap.saturating_add(need) > memory_limit() {
+        over_limit(bytes, heap, Some(("rendering its fragments", need)))
+    }
+    if heap.saturating_add(need).saturating_add(df.heap) > memory_limit() {
+        *df = Dfs::default();
+    }
+    noted(heap.saturating_add(need));
 }
 
 /// NULL for text that is empty or only whitespace (pg_search's rule, R9).
@@ -769,8 +1149,10 @@ pub(crate) fn snippet(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, 
     let (document, start, end) = (document?, start?, end?);
     let max = check_max(max.unwrap_or(150));
     let site = snippet_site(fcinfo, query, bound_to);
-    let (f, text) = fragments_of(site, document, max);
-    visible(bitbm25::fragment_html(text, bitbm25::best_fragment(&f)?, start, end))
+    let (f, text, heap) = fragments_of(site, document, max);
+    let best = bitbm25::best_fragment(&f)?;
+    html_room(&[best], start, end, heap, document.len(), &mut site.df);
+    visible(engine(bitbm25::fragment_html(text, best, start, end), document.len()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -784,8 +1166,13 @@ pub(crate) fn snippets(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>,
         other => snippet_option(format!("sort_by is \"{other}\""), "sort_by is 'score' (best first) or 'position' (document order)."),
     };
     let site = snippet_site(fcinfo, query, bound_to);
-    let (f, text) = fragments_of(site, document, max);
-    Some(bitbm25::top_fragments(&f, limit, offset, by_score).into_iter().filter_map(|f| visible(bitbm25::fragment_html(text, f, start, end))).collect())
+    let (f, text, heap) = fragments_of(site, document, max);
+    let top = engine(bitbm25::top_fragments(&f, limit, offset, by_score), document.len());
+    html_room(&top, start, end, heap, document.len(), &mut site.df);
+    let mut out = Vec::new();
+    reserve(&mut out, top.len(), document.len());
+    out.extend(top.into_iter().filter_map(|f| visible(engine(bitbm25::fragment_html(text, f, start, end), document.len()))));
+    Some(out)
 }
 
 /// `snippet_positions`: every mark (overlapping ones merged, Tantivy's rule) as `{start, end}`
@@ -794,19 +1181,23 @@ pub(crate) fn snippet_positions(fcinfo: pg_sys::FunctionCallInfo, document: Opti
     let document = document?;
     let (limit, offset) = (check_count("limit", limit), check_count("offset", offset).unwrap_or(0));
     let site = snippet_site(fcinfo, query, bound_to);
-    let h = marks_of(site.prepared.as_ref().expect("prepared"), bitbm25::TextValue::One(document));
-    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    let h = marks_of(site.prepared.as_ref().expect("prepared"), bitbm25::TextValue::One(document), cost::positions());
+    let mut picked: Vec<std::ops::Range<usize>> = Vec::new();
+    reserve(&mut picked, h.marks.len(), document.len());
     for m in &h.marks {
-        match merged.last_mut() {
+        match picked.last_mut() {
             Some(last) if last.end > m.range.start => last.end = last.end.max(m.range.end),
-            _ => merged.push(m.range.clone()),
+            _ => picked.push(m.range.clone()),
         }
     }
-    let picked: Vec<std::ops::Range<usize>> = merged.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+    picked.drain(..offset.min(picked.len()));
+    picked.truncate(limit.unwrap_or(usize::MAX));
     if picked.is_empty() {
         return None;
     }
-    let mut elems: Vec<pg_sys::Datum> = picked.iter().flat_map(|r| [pg_sys::Datum::from(r.start as i32), pg_sys::Datum::from(r.end as i32)]).collect();
+    let mut elems: Vec<pg_sys::Datum> = Vec::new();
+    reserve(&mut elems, 2 * picked.len(), document.len());
+    elems.extend(picked.iter().flat_map(|r| [pg_sys::Datum::from(r.start as i32), pg_sys::Datum::from(r.end as i32)]));
     let (mut dims, mut lbs) = ([picked.len() as i32, 2], [1, 1]);
     // SAFETY: a two-dimensional int4 array of `elems`, palloc'd in the current context.
     unsafe {
@@ -990,6 +1381,13 @@ unsafe fn describe(root: *mut pg_sys::PlannerInfo, q: *mut pg_sys::Node) -> Stri
                     r = (*r).parent_root;
                 }
                 let rte = pg_sys::list_nth((*(*r).parse).rtable, v.varno - 1).cast::<pg_sys::RangeTblEntry>();
+                // (18) a grouped column as the expression its level groups by
+                #[cfg(feature = "pg18")]
+                if (*rte).rtekind == pg_sys::RTEKind::RTE_GROUP {
+                    let e: *mut pg_sys::Node = pg_sys::copyObjectImpl(pg_sys::list_nth((*rte).groupexprs, v.varattno as i32 - 1)).cast();
+                    pg_sys::IncrementVarSublevelsUp(e, v.varlevelsup as i32, 0);
+                    return describe(root, e);
+                }
                 let eref = (*rte).eref;
                 let alias = std::ffi::CStr::from_ptr((*eref).aliasname).to_string_lossy();
                 let col = nodes((*eref).colnames).get(v.varattno as usize - 1).map_or(String::new(), |&n| std::ffi::CStr::from_ptr((*n.cast::<pg_sys::String>()).sval).to_string_lossy().into_owned());
@@ -1128,7 +1526,7 @@ impl Doc {
     unsafe fn of(root: *mut pg_sys::PlannerInfo, document: *mut pg_sys::Node) -> Option<Doc> {
         // SAFETY: the planner's root chain and parse trees.
         unsafe {
-            let doc = normalize((*root).parse, document);
+            let mut doc = normalize((*root).parse, document);
             let v = vars_of(doc);
             let up = v.vars.first()?.2 as usize;
             if v.unmovable || v.vars.iter().any(|x| x.2 as usize != up) {
@@ -1143,6 +1541,9 @@ impl Doc {
             }
             if up > 0 {
                 pg_sys::IncrementVarSublevelsUp(doc, -(up as i32), 0);
+                // a level expands its own grouped Vars: on 18 a call below a grouped level names
+                // the level's columns through its grouping, before that level's planning expands them
+                doc = normalize((*roots[up]).parse, doc);
             }
             let mut d = Doc { roots, up, home: doc, chain: Vec::new(), base: None };
             // follow the document's own range-table entries down to a base table
@@ -1219,25 +1620,21 @@ impl Doc {
 
     /// Step 4: the bitbm25 index of the document's base table holding it (as Lead's
     /// `find_matching_tin_index`): a plain column by attribute number, an expression by
-    /// `equal()` at varno 1, a jsonb sub-field by its column; retired indexes skipped; a partial
-    /// index only when the quals imply its predicate; two candidates with different settings
-    /// raise `index-settings-conflict`.
+    /// `equal()` at varno 1, a jsonb sub-field by its column or as an expression of its own (a
+    /// text field); retired indexes skipped; a partial index only when the quals imply its
+    /// predicate; two candidates with different settings raise `index-settings-conflict`.
     unsafe fn find_index(&self) -> Option<(pg_sys::Oid, i16, Option<Vec<String>>)> {
         let (bq, varno, relid, expr) = self.base?;
         // SAFETY: catalog reads of a table and its indexes, locked as the planner holds them.
         unsafe {
-            let (doc, path) = match json_path(expr) {
-                Some((col, p)) => (col, Some(p)),
-                None => (expr, None),
-            };
-            let at1: *mut pg_sys::Node = pg_sys::copyObjectImpl(doc.cast()).cast();
-            pg_sys::ChangeVarNodes(at1, varno, 1, 0);
+            let whole: *mut pg_sys::Node = pg_sys::copyObjectImpl(expr.cast()).cast();
+            pg_sys::ChangeVarNodes(whole, varno, 1, 0);
             let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
             let heap = pg_sys::table_open(relid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let indexes: Vec<pg_sys::Oid> = PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(heap)).iter_oid().collect();
             pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let mut clauses = None;
-            let mut found: Vec<(pg_sys::Oid, i16, (String, String, u64, u64, bool))> = Vec::new();
+            let mut found: Vec<(pg_sys::Oid, i16, Option<Vec<String>>, (String, String, u64, u64, bool, bitbm25::PositionGaps))> = Vec::new();
             for oid in indexes {
                 let rel = PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 let r = rel.as_ptr();
@@ -1247,25 +1644,21 @@ impl Doc {
                     continue;
                 }
                 let keys = std::slice::from_raw_parts(ix.indkey.values.as_ptr(), ix.indnkeyatts as usize);
-                let exprs = nodes(pg_sys::RelationGetIndexExpressions(r));
-                let mut next_expr = 0;
-                let mut attno = None;
-                for (k, &key) in keys.iter().enumerate() {
-                    let hit = if key != 0 {
-                        tag(at1) == T::T_Var && (*at1.cast::<pg_sys::Var>()).varattno == key && (*at1.cast::<pg_sys::Var>()).varlevelsup == 0
-                    } else {
-                        let e = exprs.get(next_expr).copied();
-                        next_expr += 1;
-                        path.is_none() && e.is_some_and(|e| pg_sys::equal(at1.cast(), pg_sys::strip_implicit_coercions(e).cast()))
-                    };
-                    // a jsonb path is the jsonb column's; a plain jsonb column is no text field
-                    let is_json = *(*r).rd_opcintype.add(k) == pg_sys::JSONBOID;
-                    if hit && path.is_some() == is_json {
-                        attno = Some(k as i16 + 1);
-                        break;
-                    }
-                }
-                let Some(attno) = attno else { continue };
+                let mut exprs = nodes(pg_sys::RelationGetIndexExpressions(r)).into_iter();
+                let key_exprs: Vec<_> = keys.iter().map(|&key| if key == 0 { exprs.next() } else { None }).collect();
+                // key k is n: its column, or its expression (at varno 1)
+                let holds = |n: *mut pg_sys::Node, k: usize| {
+                    let var = keys[k] != 0 && tag(n) == T::T_Var && (*n.cast::<pg_sys::Var>()).varattno == keys[k] && (*n.cast::<pg_sys::Var>()).varlevelsup == 0;
+                    var || key_exprs[k].is_some_and(|e| pg_sys::equal(n.cast(), pg_sys::strip_implicit_coercions(e).cast()))
+                };
+                // the key the scan answers a `==>` on the document from (`bind_key`)
+                let types = std::slice::from_raw_parts((*r).rd_opcintype, keys.len());
+                let (k, path) = match crate::scan::pred::bind_key(types, holds, whole) {
+                    Some(crate::scan::pred::KeyBind::Text(k)) => (k, None),
+                    Some(crate::scan::pred::KeyBind::Path(k, p)) => (k, Some(p)),
+                    None => continue,
+                };
+                let attno = k as i16 + 1;
                 let pred = pg_sys::RelationGetIndexPredicate(r);
                 if !pred.is_null() {
                     pg_sys::ChangeVarNodes(pred.cast(), 1, varno, 0);
@@ -1275,10 +1668,10 @@ impl Doc {
                     }
                 }
                 let f = crate::options::field_options(&rel, if path.is_some() { 0 } else { attno });
-                found.push((oid, attno, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions)));
+                found.push((oid, attno, path, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions, f.gaps)));
             }
-            let (first, attno, settings) = found.first().cloned()?;
-            if let Some(other) = found.iter().find(|f| f.2 != settings) {
+            let (first, attno, path, settings) = found.first().cloned()?;
+            if let Some(other) = found.iter().find(|f| f.3 != settings) {
                 let mut names = [rel_name(first), rel_name(other.0)];
                 names.sort();
                 Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(relid)))
@@ -1286,38 +1679,6 @@ impl Doc {
                     .raise()
             }
             Some((first, attno, path))
-        }
-    }
-}
-
-/// A jsonb sub-field: `col ->> 'k'`, `col #>> '{a,b}'` or a `->` chain of constant keys ending in
-/// `->>`, over a Var: the Var and the path.
-unsafe fn json_path(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::Node, Vec<String>)> {
-    // SAFETY: nodes read by tag.
-    unsafe {
-        if tag(n) != T::T_OpExpr {
-            return None;
-        }
-        let args = |n: *mut pg_sys::Node| {
-            let a = nodes((*n.cast::<pg_sys::OpExpr>()).args);
-            (a.len() == 2).then(|| (pg_sys::strip_implicit_coercions(a[0]), pg_sys::strip_implicit_coercions(a[1])))
-        };
-        let (mut cur, key) = args(n)?;
-        let mut path = match pg_sys::get_opcode((*n.cast::<pg_sys::OpExpr>()).opno).to_u32() {
-            pg_sys::F_JSONB_OBJECT_FIELD_TEXT => vec![const_text(key)?],
-            pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(key)?,
-            _ => return None,
-        };
-        loop {
-            if tag(cur) == T::T_Var {
-                return (pg_sys::exprType(cur) == pg_sys::JSONBOID && !path.is_empty()).then_some((cur, path));
-            }
-            if tag(cur) != T::T_OpExpr || pg_sys::get_opcode((*cur.cast::<pg_sys::OpExpr>()).opno).to_u32() != pg_sys::F_JSONB_OBJECT_FIELD {
-                return None;
-            }
-            let (l, k) = args(cur)?;
-            path.insert(0, const_text(k)?);
-            cur = l;
         }
     }
 }
@@ -1608,10 +1969,16 @@ impl Search<'_> {
             // each Var's level, from this query's, to the call's: one shift for all (levels above
             // the call stand in one line)
             let mut shift = None;
+            // the first level up from here that holds the call: a Var of it moves to the call from
+            // another place in that query (its WHERE, a SubLink, a FROM subquery), so R17 asks
+            // whether it is available where the call is; a Var of a level above that one is a
+            // correlated reference, the same value anywhere inside the level below it, the call
+            // included
+            let junction = self.at.lift.iter().position(Option::is_some);
             for &(varno, attno, up) in &v.vars {
                 // a Var of a query the call is not inside can't be evaluated at the call
                 let Some(Some(at)) = self.at.lift.get(up as usize) else { return };
-                if up == 0 && !self.available(varno, attno) {
+                if junction == Some(up as usize) && !self.available(up as usize, varno, attno) {
                     return;
                 }
                 let d = *at as i32 - up as i32;
@@ -1627,12 +1994,13 @@ impl Search<'_> {
         }
     }
 
-    /// R17 (a)-(c) for a Var of this level: outside every semi- or anti-join's inner side, not on
-    /// an outer join's nullable side, and, when the level groups, a grouping expression.
-    unsafe fn available(&self, varno: i32, attno: i16) -> bool {
-        // SAFETY: this level's jointree, grouping clauses and target list.
+    /// R17 (a)-(c) for a Var of the level `up` above this one, in that level's query: outside every
+    /// semi- or anti-join's inner side, not on an outer join's nullable side, and, when the level
+    /// groups, a grouping expression.
+    unsafe fn available(&self, up: usize, varno: i32, attno: i16) -> bool {
+        // SAFETY: that level's jointree, grouping clauses and target list.
         unsafe {
-            let q = self.at.q();
+            let q = self.at.anc[up];
             let mut hidden = Vec::new();
             hidden_rels((*q).jointree.cast(), &mut hidden);
             if hidden.contains(&varno) {

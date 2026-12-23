@@ -139,6 +139,15 @@ it is given against it.
   accents=fold maxtoken=256` is TIN's `whitespace`).
 - `ANALYSIS_VERSION` changes whenever any analyzer's output changes; a host stores it with the
   analyzer's text form.
+- **`convert=` and rayon** (Chinese conversion, cargo feature `chinese-convert`): the first
+  conversion on a thread puts that thread in a rayon pool of one thread, itself, for the rest of
+  the thread's life, so a conversion never starts a thread.
+  - Rayon work the thread starts later goes to that pool. A job passed to `rayon::spawn` runs only
+    when the same thread enters rayon again, so a thread that spawns a job and then blocks until
+    it is done can wait forever. Convert on a thread that doesn't use rayon otherwise, or spawn
+    such jobs on a pool of your own (`ThreadPool::spawn`).
+  - A thread that already belongs to a rayon pool of several threads stays in it, and long text
+    converts there in parallel. The memory that takes is outside `Highlighter::bound`.
 
 `Query::parse` reads:
 - words, `AND`, `OR`, `NOT` (or `-word`, `-(...)`) and parentheses;
@@ -456,7 +465,7 @@ make test fixtures.
 | ICU4X word segmentation and its dictionaries, `icu_segmenter` | `icu` (cargo feature `icu`) | Unicode-3.0 | `icu4x-Unicode-3.0.txt` |
 | Jieba (`jieba-rs`) and its embedded dictionary (from Python jieba) | `jieba` (feature `jieba`) | MIT | `jieba-MIT.txt` |
 | OpenCC's conversion dictionaries, through `opencc-jieba-rs` | `convert=` (feature `chinese-convert`) | Apache-2.0 (dictionaries), MIT (the crate) | `opencc-dictionaries-Apache-2.0.txt`, `opencc-jieba-rs-MIT.txt` |
-| Lindera (`lindera`, `lindera-analysis`) | `lindera_zh`, `lindera_ja`, `lindera_ko` (features `lindera-zh`, `lindera-ja`, `lindera-ko`) | MIT | `lindera-MIT.txt` |
+| Lindera (`lindera`, `lindera-analysis`, `lindera-dictionary`) | `lindera_zh`, `lindera_ja`, `lindera_ko` (features `lindera-zh`, `lindera-ja`, `lindera-ko`) | MIT | `lindera-MIT.txt` |
 | IPADIC (mecab-ipadic 2.7.0) | `lindera_ja` | IPADIC's own permissive licence | `ipadic.txt` |
 | mecab-ko-dic 2.1.1 | `lindera_ko` | Apache-2.0 | `ko-dic.txt` |
 | **CC-CEDICT** | `lindera_zh` | **CC BY-SA 4.0** | `cc-cedict-CC-BY-SA-4.0.txt` |

@@ -10,7 +10,7 @@ bitbm25 indexes <a> and <b> on <table>.<column> have different settings; drop on
 
 ## Causes
 
-Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores.
+Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores. For a highlight or a snippet bound to the field, `positions` and `position_gaps` count too.
 
 ## Diagnose
 

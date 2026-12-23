@@ -310,6 +310,81 @@ mod tests {
         assert_eq!(read(false), Ok(()), "restored");
     }
 
+    /// I1 (fixes-fr1): the manifest read and the descriptor's read on a cache miss passed `false`
+    /// for a reading that began in recovery, so after a promotion mid-read, a chain replay reused
+    /// raised index-corrupted (REINDEX) on a sound index: verify's manifest, a scan's descriptor.
+    /// Each takes its reading's capture, as the segment, schema and exclusion reads do. A
+    /// reference no chain answers stands for the reused pages; the metapage is one a promoted
+    /// standby read in recovery (fixes-fr2: the state travels on the metapage read).
+    #[pg_test]
+    fn manifest_and_descriptor_reads_use_the_capture() {
+        use crate::page::chain::ChainRef;
+        use crate::page::meta::Meta;
+        chained();
+        let rel = open_named("c_idx");
+        let meta = meta_of("c_idx");
+        let elsewhere = |c: ChainRef| ChainRef { chain_id: c.chain_id ^ (1 << 40), ..c };
+        let manifest = |read_in_recovery| Meta { manifest: elsewhere(meta.manifest), read_in_recovery, ..meta.clone() };
+        let schema = |read_in_recovery| Meta { schema: elsewhere(meta.schema), read_in_recovery, ..meta.clone() };
+        assert!(meta.manifest.pages > 0, "{:?}", meta.manifest);
+        let verify = |began: bool| crate::diag::catching(|| crate::verify::verify_captured(&rel, manifest(began), false)).expect_err("verify");
+        let scan = |began: bool| crate::diag::catching(|| drop(crate::view::open_captured(&rel, schema(began), false, None))).expect_err("scan");
+        let got = [verify(true), scan(true), verify(false), scan(false)];
+        let want = ["retry", "retry", "corrupt", "corrupt"];
+        assert!(got.iter().zip(want).all(|(g, w)| g.contains(w)), "verify's manifest and a scan's descriptor, began in recovery, then not: {got:?}");
+    }
+
+    /// Finding 3 (fixes-fr2): planning, index_info and prewarm read the metapage without the
+    /// recovery state of that read, and passed `false` to their manifest and segment reads, so
+    /// on a standby promoted between the metapage read and a chain replay had reused they raised
+    /// index-corrupted (REINDEX) on a sound index. Each read under a metapage read during
+    /// recovery reports such a chain as replay's (40001, retry); read after it, as corruption.
+    /// A broken link stands for the reused chain, `bitbm25.test_metapage_in_recovery` for a
+    /// metapage read before the promotion (recovery is over by the chain read).
+    #[pg_test]
+    fn planning_and_inspection_read_as_their_metapage_did() {
+        use crate::page::manifest::chain_pages;
+        use crate::page::stamp::Kind;
+        chained();
+        let rel = open_named("c_idx");
+        let meta = meta_of("c_idx");
+        let entries = manifest_of("c_idx").segments;
+        let statements = [
+            ("planning", "EXPLAIN SELECT count(*) FROM c WHERE body ==> 'w1'"),
+            ("index_info", "SELECT bitbm25.index_info('c_idx')::text"),
+            ("prewarm", "SELECT bitbm25.prewarm('c_idx')::text"),
+        ];
+        let outcomes = |chain: &str, in_recovery: bool| -> Vec<(String, String)> {
+            statements
+                .iter()
+                .map(|(what, sql)| {
+                    crate::view::forget(&rel);
+                    for e in &entries {
+                        let _ = std::fs::remove_file(crate::cache::segment_path(&rel, meta.incarnation, e));
+                    }
+                    Spi::run(&format!("SET bitbm25.test_metapage_in_recovery = {in_recovery}")).unwrap();
+                    let f = fields(sql);
+                    Spi::run("RESET bitbm25.test_metapage_in_recovery").unwrap();
+                    (format!("{what}, {chain} reused, metapage read in recovery {in_recovery}"), format!("{} {}", f[0], f[1]))
+                })
+                .collect()
+        };
+        let mut got = Vec::new();
+        let manifest = chain_pages(&rel, &meta.manifest, Kind::Manifest, meta.blocks);
+        corrupt_link("c_idx", meta.manifest.chain_id, 0, 0);
+        got.extend(outcomes("manifest", true).into_iter().map(|o| (o, "40001")));
+        got.extend(outcomes("manifest", false).into_iter().map(|o| (o, "XX001")));
+        corrupt_link("c_idx", meta.manifest.chain_id, 0, manifest.get(1).copied().unwrap_or(pg_sys::InvalidBlockNumber));
+        let seg = entries[0].chain;
+        let pages = chain_pages(&rel, &seg, Kind::Segment, meta.blocks);
+        corrupt_link("c_idx", seg.chain_id, 0, 0);
+        got.extend(outcomes("segment", true).into_iter().map(|o| (o, "40001")));
+        got.extend(outcomes("segment", false).into_iter().map(|o| (o, "XX001")));
+        corrupt_link("c_idx", seg.chain_id, 0, pages[1]);
+        let wrong: Vec<String> = got.iter().filter(|((_, out), want)| !out.starts_with(want)).map(|((what, out), want)| format!("{what}: {out} (want {want})")).collect();
+        assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), got.len(), wrong.join("\n"));
+    }
+
     /// Two in-flight claims holding the same pages (task 2 review): the runs check refuses them,
     /// as it refuses overlapping retired runs.
     #[pg_test]

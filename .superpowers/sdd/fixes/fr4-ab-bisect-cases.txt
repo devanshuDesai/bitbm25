@@ -1,0 +1,5 @@
+SELECT id, bitbm25.snippet(body) FROM hs WHERE body ==> 'apple' ORDER BY id LIMIT 500
+SELECT sum(length(h)), md5(string_agg(h, E'\n' ORDER BY id)) FROM (SELECT id, bitbm25.snippet(body, query => 'zz') AS h FROM hc OFFSET 0) s
+SELECT id, bitbm25.snippet(body) FROM hc WHERE body ==> 'zz' ORDER BY id
+SELECT length(h), md5(h) FROM (SELECT bitbm25.highlight(body, query => 'river') AS h FROM hbig OFFSET 0) s
+SELECT bitbm25.snippet(body, query => 'river') FROM hbig

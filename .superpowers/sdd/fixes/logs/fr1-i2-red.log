@@ -1,0 +1,34 @@
+# extracted from fr1-red-pgrx.log for: highlight_ansi_touching_marks_are_linear
+# 2026-12-18 06:01:17 HEAD 9e87dd5, tracked changes: 5
+# cargo test --features 'pg18 pg_test' --no-default-features -- bound_correlated_outer_columns bound_jsonb_subfield_prefers_the_expression_key manifest_and_descriptor_reads_use_the_capture highlight_ansi_touching_marks_are_linear highlight_ansi_breaks_beside_marks_holding_whitespace bound_sublink_outer_columns_available
+test functions_tests::tests::pg_highlight_ansi_touching_marks_are_linear ... FAILED
+thread 'functions_tests::tests::pg_highlight_ansi_touching_marks_are_linear' (28106745) panicked at /Volumes/ExternalData/XDG/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/pgrx-tests-0.20.1/src/framework.rs:155:9:
+
+
+Postgres Messages:
+[37m[2m[2026-12-18 06:01:27.365 PST] [35235] [6b253cb7.89a3]: LOG:  starting PostgreSQL 18.7 on aarch64-apple-darwin27.2.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit
+[2026-12-18 06:01:27.366 PST] [35235] [6b253cb7.89a3]: LOG:  listening on IPv6 address "::1", port 62145
+[2026-12-18 06:01:27.366 PST] [35235] [6b253cb7.89a3]: LOG:  listening on IPv4 address "127.0.0.1", port 62145
+[2026-12-18 06:01:27.367 PST] [35235] [6b253cb7.89a3]: LOG:  listening on Unix socket "/tmp/pgrx-test-sockets-18-35175/.s.PGSQL.62145"
+[2026-12-18 06:01:27.371 PST] [35235] [6b253cb7.89a3]: LOG:  database system is ready to accept connections
+[0m[39m
+
+Test Function Messages:
+[36m[2026-12-18 06:01:28.110 PST] [35274] [6b253cb8.89ca]: LOG:  statement: SELECT to_hex(trunc(EXTRACT(EPOCH FROM backend_start))::integer) || '.' || to_hex(pid) AS sid FROM pg_stat_activity WHERE pid = pg_backend_pid();
+[2026-12-18 06:01:28.115 PST] [35274] [6b253cb8.89ca]: LOG:  statement: BEGIN
+[2026-12-18 06:01:28.115 PST] [35274] [6b253cb8.89ca]: LOG:  statement: SELECT "tests"."highlight_ansi_touching_marks_are_linear"();
+[2026-12-18 06:05:52.390 PST] [35274] [6b253cb8.89ca]: ERROR:  20,000 touching marks took 86.835290625s, apart 89.79475ms
+[2026-12-18 06:05:52.390 PST] [35274] [6b253cb8.89ca]: STATEMENT:  SELECT "tests"."highlight_ansi_touching_marks_are_linear"();
+[2026-12-18 06:05:52.398 PST] [35274] [6b253cb8.89ca]: LOG:  statement: ROLLBACK
+[39m
+
+Client Error:
+[31m[1m20,000 touching marks took 86.835290625s, apart 89.79475ms[0m[39m
+postgres location: [37m[2mfunctions_tests.rs:301[0m[39m
+rust location: [33m<unknown>[39m
+
+
+
+
+test result: FAILED. 1 passed; 5 failed; 0 ignored; 0 measured; 891 filtered out; finished in 271.63s
+rc=101

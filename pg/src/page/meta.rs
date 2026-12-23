@@ -54,6 +54,10 @@ pub(crate) struct Meta {
     /// an error between extending it and recording the new blocks.
     pub(crate) blocks: pg_sys::BlockNumber,
     pub(crate) in_flight: Vec<Claim>,
+    /// Whether recovery was in progress when `read_meta` read this metapage (never stored): every
+    /// chain read under it reports a page that isn't what its reference says as replay's reuse
+    /// (`stamp_mismatch_error_in`), as a server promoted since the read can have reused it.
+    pub(crate) read_in_recovery: bool,
 }
 
 /// Little-endian fields, back to back.
@@ -134,7 +138,10 @@ fn encode(m: &Meta) -> Vec<u8> {
     o.0
 }
 
-fn decode(b: &[u8]) -> Meta {
+/// The metapage `b`, read with recovery in progress or not (`Meta::read_in_recovery`): built in
+/// place, as the caller returns it (fixes-fr6 phase 2i: a copy setting the flag after `decode`
+/// moved the whole struct, about 22 instructions a metapage read).
+fn decode(b: &[u8], read_in_recovery: bool) -> Meta {
     let mut i = In(b);
     if i.u32() != MAGIC {
         crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "not a bitbm25 metapage").hint("Run REINDEX INDEX on the index.").raise();
@@ -160,25 +167,77 @@ fn decode(b: &[u8]) -> Meta {
             Claim { owner, pages, unused: Runs::default() }
         })
         .collect();
-    Meta { layout_version, incarnation, schema, next_chain_id, generation, pending, manifest, blocks, in_flight }
+    Meta { layout_version, incarnation, schema, next_chain_id, generation, pending, manifest, blocks, in_flight, read_in_recovery }
 }
 
-/// The metapage's content, copied out under a share lock.
+/// Whether recovery is in progress, read before a metapage read (promotion is one-way, so a
+/// metapage read during recovery is never taken as read after it); in test builds also
+/// `bitbm25.test_metapage_in_recovery`. Once Postgres says recovery is over, this backend doesn't
+/// ask again: a backend never sees recovery resume (Postgres's `RecoveryInProgress` caches the same
+/// answer in `LocalRecoveryInProgress`), and each ask is a guarded call into Postgres, about 160
+/// instructions, made by every metapage read (about twelve a plan of case 17's WHERE). Inlined:
+/// a read after recovery is over pays a load and a branch; the ask is out of line, so its guard's
+/// registers aren't saved on every read (fixes-fr6 phase 2i: about 25 instructions a read).
+#[inline(always)]
+pub(crate) fn recovery_in_progress() -> bool {
+    #[cfg(any(test, feature = "pg_test"))]
+    crate::testing::count_recovery_check();
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if crate::mutations::TEST_METAPAGE_IN_RECOVERY.get() {
+        crate::mutations::mark("bitbm25-mutation:test_metapage_in_recovery");
+        return true;
+    }
+    if RECOVERY_OVER.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    ask_recovery()
+}
+
+/// Whether this backend has seen recovery over (`recovery_in_progress`).
+static RECOVERY_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `recovery_in_progress`'s ask of Postgres, while it hasn't said recovery is over.
+#[cold]
+#[inline(never)]
+fn ask_recovery() -> bool {
+    #[cfg(any(test, feature = "pg_test"))]
+    crate::testing::count_recovery_read();
+    // SAFETY: a plain read of the recovery state.
+    let in_recovery = unsafe { pg_sys::RecoveryInProgress() };
+    RECOVERY_OVER.store(!in_recovery, std::sync::atomic::Ordering::Relaxed);
+    in_recovery
+}
+
+/// The metapage's content, copied out under a share lock, with whether recovery was in progress
+/// before it was read (a reader on a standby can be).
 pub(crate) fn read_meta(rel: &PgRelation) -> Meta {
+    read_meta_as(rel, recovery_in_progress())
+}
+
+/// `read_meta` for a backend writing the index (`aminsert`): a backend in recovery writes no
+/// index, so recovery is not in progress and is not read (fixes-fr6 M4: 98eb1cb's insert read
+/// no recovery state; `read_meta` added a `RecoveryInProgress()` to every row).
+pub(crate) fn read_meta_writing(rel: &PgRelation) -> Meta {
+    read_meta_as(rel, false)
+}
+
+/// The metapage's content, read with the recovery state the caller established before it.
+fn read_meta_as(rel: &PgRelation, read_in_recovery: bool) -> Meta {
     let b = Buf::read(rel.as_ptr(), 0, Lock::Share);
     // SAFETY: the locked metapage.
     unsafe {
         if super::stamp::get(b.page()).is_none_or(|s| s.kind != Kind::Meta as u8) {
             crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, format!("bitbm25 index {} has no metapage", rel.name())).hint("Run REINDEX INDEX on the index.").raise();
         }
-        decode(page_data(b.page()))
+        decode(page_data(b.page()), read_in_recovery)
     }
 }
 
-/// The content of the metapage at `page` (the locked buffer's, or Generic WAL's copy of it).
+/// The content of the metapage at `page` (the locked buffer's, or Generic WAL's copy of it), as
+/// its writer reads it: not in recovery.
 pub(crate) unsafe fn get(page: *const u8) -> Meta {
     // SAFETY: the caller's metapage.
-    decode(unsafe { page_data(page) })
+    decode(unsafe { page_data(page) }, false)
 }
 
 /// `m` as the metapage's bytes; an error if they don't fit the page.
@@ -276,7 +335,7 @@ pub(crate) fn reset_unlogged(rel: &PgRelation) -> Option<(u64, u64)> {
         let buf = pg_sys::ReadBufferExtended(rel.as_ptr(), pg_sys::ForkNumber::INIT_FORKNUM, 0, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
         pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
         let b = Buf { buf };
-        decode(page_data(b.page())).incarnation
+        decode(page_data(b.page()), false).incarnation
     };
     if read_meta(rel).incarnation != init {
         return None;
@@ -306,6 +365,7 @@ pub(crate) fn fresh() -> Meta {
         manifest: ChainRef::none(),
         blocks: 1,
         in_flight: Vec::new(),
+        read_in_recovery: false,
     }
 }
 
@@ -380,7 +440,7 @@ mod count_tests {
             let mut b = encode(&m);
             let at = b.len() - 4;
             b[at..].copy_from_slice(&u32::MAX.to_le_bytes());
-            let (r, biggest) = crate::alloc_probe::raised(|| decode(&b));
+            let (r, biggest) = crate::alloc_probe::raised(|| decode(&b, false));
             match r {
                 Err((_, PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED)) if biggest < 1 << 20 => {}
                 r => bad.push(format!("{what}: {:?} after asking for {biggest} bytes at once", r.map(|_| ()))),

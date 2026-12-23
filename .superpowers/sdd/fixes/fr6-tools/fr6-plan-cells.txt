@@ -1,0 +1,14 @@
+# fr6-plan-cells.txt: fixes-fr6 phase 2i, the planner-only A/B of case 17 and its WHERE without
+# the highlight calls (m5-paired.sh with M5_CELLS=fr6-plan-cells.txt, workload c17, setup
+# fr3-ab-highlight-setup.sql). Every cell is EXPLAIN (COSTS OFF): parse, plan and render, nothing
+# executed. The x50 forms run their EXPLAIN 50 times in one DO block (EXECUTE plans it each time,
+# no plan is cached), so one measurement window holds 150 plans and no idle point between them:
+# the window's own noise (whatever else the backend does between two counter reads) is spread
+# over 50 times the work. Deciding, both: full50 and nocalls50 (pass iff each interval's upper end
+# is at or below +0.1%). Diagnostic: the single-statement cells r1b measured (full, nocalls) and
+# the floor with no ==> (nopath50).
+c17^^full^^timed^^^^@fr3-ab-highlight-cases.txt:17
+c17^^nocalls^^timed^^^^EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'
+c17^^full50^^timed,decide^^^^DO $x$BEGIN FOR i IN 1..50 LOOP EXECUTE 'EXPLAIN (COSTS OFF) SELECT bitbm25.highlight(title), bitbm25.highlight(body), bitbm25.snippet(body), bitbm25.highlight_info(body) FROM hs WHERE title ==> ''t3'' AND body ==> ''apple'' AND tag = ''k2'''; END LOOP; END$x$
+c17^^nocalls50^^timed,decide^^^^DO $x$BEGIN FOR i IN 1..50 LOOP EXECUTE 'EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE title ==> ''t3'' AND body ==> ''apple'' AND tag = ''k2'''; END LOOP; END$x$
+c17^^nopath50^^timed^^^^DO $x$BEGIN FOR i IN 1..50 LOOP EXECUTE 'EXPLAIN (COSTS OFF) SELECT id FROM hs WHERE id < 100'; END LOOP; END$x$

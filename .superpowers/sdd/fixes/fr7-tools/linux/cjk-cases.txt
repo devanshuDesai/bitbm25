@@ -1,0 +1,4 @@
+SELECT sum(length(h)), md5(string_agg(h, E'\n' ORDER BY id)) FROM (SELECT id, bitbm25.highlight(body, query => '公', tokenizer => 'chinese_compatible', chinese_convert => 't2s') AS h FROM hz OFFSET 0) s
+SELECT id, bitbm25.snippets(body, max_num_chars => 60, "limit" => 3) FROM hz WHERE body ==> '公' ORDER BY id
+SELECT id, bitbm25.snippet(body) FROM hz WHERE body ==> '晉' ORDER BY id
+SELECT sum(length(h)), md5(string_agg(h, E'\n' ORDER BY id)) FROM (SELECT id, bitbm25.highlight(body, query => '公', tokenizer => 'chinese_compatible', chinese_convert => 's2twp') AS h FROM hzs OFFSET 0) s

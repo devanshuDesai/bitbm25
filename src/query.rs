@@ -12,6 +12,7 @@ use std::io;
 
 use regex_syntax::hir::{literal::Extractor, Hir, Look};
 
+use crate::regexes::For;
 use crate::span::{Scratch, Span};
 use crate::{bad_input, Analyzer, Diagnostic, PositionGaps, TextValue};
 
@@ -223,10 +224,15 @@ impl Query {
     /// it has a row's text but no index. Its patterns are compiled once, here. It agrees with a
     /// search on every row, given the analyzer the row was indexed with. Fails as `check` does.
     pub fn matcher(&self) -> io::Result<Matcher> {
+        self.matcher_for(For::Search)
+    }
+
+    /// `matcher`, its regular expressions compiled for `who`.
+    pub(crate) fn matcher_for(&self, who: For) -> io::Result<Matcher> {
         self.check()?;
         let mut patterns = Vec::new();
         self.each_pattern(&mut |p| {
-            patterns.extend(p.pattern()?);
+            patterns.extend(p.pattern_for(who)?);
             Ok(())
         })?;
         // each span compiled once, in the order `eval` reaches them
@@ -576,6 +582,11 @@ impl Query {
     /// other kinds. Fails on a regex that doesn't compile and a
     /// wildcard longer than `MAX_WILDCARD`.
     pub(crate) fn pattern(&self) -> io::Result<Option<Pattern>> {
+        self.pattern_for(For::Search)
+    }
+
+    /// `pattern`, a regular expression compiled for `who`.
+    pub(crate) fn pattern_for(&self, who: For) -> io::Result<Option<Pattern>> {
         let (prefix, kind) = match self {
             Query::Prefix(start) => (start.as_str(), Kind::Prefix),
             Query::Wildcard(pattern) => {
@@ -595,14 +606,10 @@ impl Query {
                 (&term[..locked], Kind::Fuzzy(Edits::new(term, *distance, *transpositions)))
             }
             Query::Regex(pattern) => {
-                let bad = |e: &dyn std::fmt::Display| bad_input(format!("bad regex /{pattern}/: {e}"));
-                let hir = regex_syntax::parse(pattern).map_err(|e| bad(&e))?;
+                let hir = regex_syntax::parse(pattern).map_err(|e| bad_regex(pattern, &e))?;
                 // every match starts with one of the regex's prefix literals, so with what they share
                 let prefix = Extractor::new().extract(&hir).longest_common_prefix().map_or(Vec::new(), <[u8]>::to_vec);
-                // Anchored as parsed, then printed back: text put around the pattern could be escaped
-                // by a pattern like `a)|(b`, or swallowed by a comment in one that sets the `x` flag.
-                let whole = Hir::concat(vec![Hir::look(Look::Start), hir, Hir::look(Look::End)]);
-                let regex = regex::bytes::Regex::new(&whole.to_string()).map_err(|e| bad(&e))?;
+                let regex = crate::regexes::query(&whole(hir), who).map_err(|e| bad_regex(pattern, &e))?;
                 return Ok(Some(Pattern { prefix, kind: Kind::Regex(regex) }));
             }
             Query::Range { lower, upper } => {
@@ -616,6 +623,24 @@ impl Query {
         };
         Ok(Some(Pattern { prefix: prefix.into(), kind }))
     }
+}
+
+fn bad_regex(pattern: &str, e: &dyn std::fmt::Display) -> io::Error {
+    bad_input(format!("bad regex /{pattern}/: {e}"))
+}
+
+/// A regular expression that matches a term whole: anchored as parsed, then printed back. Text put
+/// around the pattern could be escaped by a pattern like `a)|(b`, or swallowed by a comment in one
+/// that sets the `x` flag.
+fn whole(hir: Hir) -> String {
+    Hir::concat(vec![Hir::look(Look::Start), hir, Hir::look(Look::End)]).to_string()
+}
+
+/// The programs a query's regular expression `pattern` compiles to (`regexes::query_programs`),
+/// for the bound on what testing terms with it takes. Fails as `Query::pattern` does.
+pub(crate) fn regex_programs(pattern: &str) -> io::Result<(crate::regexes::Program, crate::regexes::Program)> {
+    let hir = regex_syntax::parse(pattern).map_err(|e| bad_regex(pattern, &e))?;
+    crate::regexes::query_programs(&whole(hir)).ok_or_else(|| bad_regex(pattern, &"it doesn't compile"))
 }
 
 /// Tests one row's text against a query (`Query::matcher`).
@@ -642,6 +667,20 @@ impl Matcher {
         let mut terms = Vec::new();
         crate::analyzer::try_field_tokens(analyzer, gaps, value, |t, p| terms.push((t.to_string(), p)))?;
         Ok(self.matches_row(&Row::of(terms.iter().map(|(t, p)| (t.as_str(), *p)))))
+    }
+
+    /// The query's regular expressions, each text once: added to `into`, compiled as here.
+    pub(crate) fn regexes(&self, into: &mut Vec<(String, Pattern)>) -> io::Result<()> {
+        let mut built = self.patterns.iter();
+        self.q.each_pattern(&mut |p| {
+            // one built pattern for each node, in this order (`Query::matcher`)
+            if let (Query::Regex(text), Some(m)) = (p, built.next()) {
+                if !into.iter().any(|(t, _)| t == text) {
+                    into.push((text.clone(), m.clone()));
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn matches_row(&self, row: &Row) -> bool {
@@ -692,6 +731,58 @@ impl<'a> Row<'a> {
         Row(m, seq, RowSize { len, extent: last.map_or(0, |l| l + 1).max(len) })
     }
 
+    /// `of` for terms given by number (`names`), in ascending order of position: each term's
+    /// positions and the sequence sized exactly from a first pass, a term hashed once however
+    /// often it occurs, every buffer reserved fallibly (a highlight's: `Reserve::Rows`).
+    pub(crate) fn of_numbered(names: &[&'a str], terms: impl Iterator<Item = (u32, u32)> + Clone) -> io::Result<Row<'a>> {
+        use crate::analyzed::{reserve_exact, reserve_map, Reserve};
+        let mut count: Vec<u32> = Vec::new();
+        reserve_exact(&mut count, names.len(), Reserve::Rows)?;
+        count.resize(names.len(), 0);
+        let (mut len, mut last, mut seq_len) = (0u32, None, Some(0usize));
+        for (t, p) in terms.clone() {
+            len += 1;
+            count[t as usize] += 1;
+            seq_len = match (seq_len, last) {
+                (Some(_), Some(l)) if p <= l => None,
+                (Some(n), Some(l)) if p > l + 1 => Some(n + 2),
+                (n, _) => n.map(|n| n + 1),
+            };
+            last = Some(p);
+        }
+        let mut lists: Vec<Vec<u32>> = Vec::new();
+        reserve_exact(&mut lists, names.len(), Reserve::Rows)?;
+        for &n in &count {
+            let mut v = Vec::new();
+            reserve_exact(&mut v, n as usize, Reserve::Rows)?;
+            lists.push(v);
+        }
+        let mut seq = match seq_len {
+            Some(n) => {
+                let mut s = Vec::new();
+                reserve_exact(&mut s, n, Reserve::Rows)?;
+                Some(s)
+            }
+            None => None,
+        };
+        let mut prev = None;
+        for (t, p) in terms {
+            lists[t as usize].push(p);
+            if let Some(s) = &mut seq {
+                if prev.is_some_and(|l| p > l + 1) {
+                    s.push("");
+                }
+                s.push(names[t as usize]);
+            }
+            prev = Some(p);
+        }
+        let mut m = HashMap::new();
+        reserve_map(&mut m, names.len(), Reserve::Rows)?;
+        m.extend(names.iter().copied().zip(lists));
+        // the extent as `of` has it
+        Ok(Row(m, seq, RowSize { len, extent: last.map_or(0, |l| l + 1).max(len) }))
+    }
+
     /// Whether the phrase's words stand at consecutive positions somewhere; an empty phrase
     /// matches nothing.
     fn phrase(&self, ts: &[String]) -> bool {
@@ -725,11 +816,17 @@ enum Kind {
     Prefix,
     Wildcard(Vec<u8>, Vec<u8>), // the pattern from its first `*` or `?` to its last, and the text after that
     Fuzzy(Edits),
-    Regex(regex::bytes::Regex),
+    Regex(regex_automata::meta::Regex),
     Range(Vec<u8>, Option<Vec<u8>>), // inclusive bounds, the upper one open if none
 }
 
 impl Pattern {
+    /// Whether a regular expression may run on the backtracker, for tests of who it is compiled for.
+    #[cfg(test)]
+    pub(crate) fn backtracks(&self) -> bool {
+        matches!(&self.kind, Kind::Regex(regex) if regex.get_config().get_backtrack())
+    }
+
     /// What every matching term starts with: where they are in a sorted lexicon.
     pub(crate) fn prefix(&self) -> &[u8] {
         &self.prefix
@@ -827,7 +924,7 @@ struct Edits {
 
 /// Most cells a term's rows may take before it is tested alone, in three rows, instead of kept
 /// for the terms after it (a long literal against a long term at a large distance).
-const MAX_EDIT_CELLS: u64 = 1 << 22;
+pub(crate) const MAX_EDIT_CELLS: u64 = 1 << 22;
 
 impl Edits {
     fn new(term: &str, max: u32, transpositions: bool) -> Edits {
@@ -914,7 +1011,8 @@ impl Edits {
             at += self.chars[keep].len_utf8();
             keep += 1;
         }
-        let width = (self.hi(m) - self.lo(m) + 1) as u64;
+        // every row is at most the band's width (the last row's may be narrower: fixes-fr2 F2)
+        let width = (n as u64 + 1).min(2 * u64::from(self.max) + 1);
         if width * (m as u64 + 1) > MAX_EDIT_CELLS {
             return self.alone(text); // ponytail: no reuse for huge rows; the work stays n·m
         }
@@ -1571,6 +1669,65 @@ mod tests {
         for none in ["ab.*|cd.*", "a?bc", ".*abc", "(?i)abc", "[a-c]x", ""] {
             assert_eq!(prefix(none), b"", "{none}");
         }
+    }
+
+    /// fixes-fr9: a search runs a regular expression on every engine the `regex` crate would, the
+    /// backtracker among them, so no search gets slower for a highlight's limit; a highlight's has no
+    /// backtracker. A search's is what `pattern` (the scan over an index's terms) and `matcher` (a
+    /// host's recheck of a row) build. Neither compiles a group.
+    #[test]
+    fn a_search_keeps_every_engine() {
+        let q = Regex(r"\b(\w+)e\b".into());
+        let no_group = |p: &Pattern| matches!(&p.kind, Kind::Regex(regex) if matches!(regex.get_config().get_which_captures(), regex_automata::nfa::thompson::WhichCaptures::None));
+        let (search, highlight) = (q.pattern().unwrap().unwrap(), q.pattern_for(For::Highlight).unwrap().unwrap());
+        assert!(search.backtracks() && !highlight.backtracks());
+        assert!(no_group(&search) && no_group(&highlight));
+        assert!(q.matcher().unwrap().patterns.iter().all(Pattern::backtracks));
+        assert!(!q.matcher_for(For::Highlight).unwrap().patterns.iter().any(Pattern::backtracks));
+    }
+
+    /// fixes-fr9: a query's regular expression, compiled for a search and for a highlight, matches the
+    /// terms it matched when the `regex` crate ran it: ordinary ones, groups (with flags, nested,
+    /// repeated), word boundaries, long alternations, a DFA of many states and 500 groups, over every
+    /// string of up to 4 of six characters and words made of longer pieces, ASCII and past it.
+    #[test]
+    fn regular_expressions_match_as_the_regex_crate_does() {
+        let alternation = (0..200).map(|i| format!("foo{i}|bar{}é", i * 3)).collect::<Vec<_>>().join("|");
+        let groups = format!(r"{}|\b\w{{50}}\b", "(a)".repeat(500));
+        let patterns = [
+            r"\w+", "foo.*bar", "[a-z]{3,8}", alternation.as_str(), groups.as_str(), "", ".*", "a|ab", "(a|ab)(b|1é)?", "((a)(b)?)+", "(?i)(A)É*", "(?x) a  b?", "[^a]+", ".*b", r"\d+|\p{Thai}+", "a{2,4}", r"\b\w+\b", r"\b(a|é)+\b.*",
+            r"\B..\B", r"(?-u:\w)+", r"(?s-u:[\x00-\x7F])*", "[ab]*a[ab]{10}", "(?:foo|bar|é)*", "(?P<x>foo)(?P<y>.)(bar)",
+        ];
+        let mut terms = strings(&['a', 'b', 'é', 'ก', '1', '-'], 4);
+        let pieces = ["foo", "bar", "7", "é", "ก", "_", "ab"];
+        let mut r = 0x9E37_79B9_7F4A_7C15u64;
+        terms.extend((0..4000).map(|i| {
+            (0..1 + i % 40).map(|_| {
+                r ^= r << 13;
+                r ^= r >> 7;
+                r ^= r << 17;
+                pieces[(r % 7) as usize]
+            }).collect::<String>()
+        }));
+        terms.extend([49, 50, 51].map(|n| "ก".repeat(n)));
+        terms.extend(["foo_bar", "fooébar", "aaaa", "word"].map(String::from));
+        // long enough for the DFA of many states
+        terms.extend((0..500u32).map(|i| (0..11 + i % 16).map(|k| if (i.wrapping_mul(2_654_435_761) >> k) & 1 == 1 { 'a' } else { 'b' }).collect::<String>()));
+        let mut wrong = Vec::new();
+        for pattern in patterns {
+            let theirs = regex::bytes::Regex::new(&format!("^(?:{pattern})$")).unwrap();
+            let mut ours = [For::Search, For::Highlight].map(|who| Query::Regex(pattern.into()).pattern_for(who).unwrap().unwrap());
+            let mut matched = 0;
+            for t in &terms {
+                let (got, want) = (ours.each_mut().map(|m| m.matches(t.as_bytes())), theirs.is_match(t.as_bytes()));
+                matched += usize::from(want);
+                if got != [want; 2] {
+                    wrong.push(format!("{pattern:.30}: {t:?} matches {got:?} for a search and a highlight, for the regex crate {want}"));
+                }
+            }
+            assert!(matched > 0, "{pattern:.30} matches no term, so it tests nothing");
+        }
+        assert!(wrong.is_empty(), "{} wrong: {:?}", wrong.len(), &wrong[..wrong.len().min(10)]);
     }
 
     #[test]

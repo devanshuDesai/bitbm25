@@ -1,0 +1,174 @@
+# analysis A/B fr5-rel-98eb1cb-last: base=98eb1cb vs head=e92ef98, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fixes (bench/analysis_ab/ab.sh), rustc 1.100.0 (0ef1bc386 2026-11-09)
+# base=98eb1cb:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261220-000838-ze9Vat/base/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261220-000838-ze9Vat/base); Finished `release` profile [optimized] target(s) in 1m 16s; binary Dec 20 00:16:00 2026; 210 registry packages, each as its Cargo.lock pins: adler2 2.0.1, adler32 1.2.0, aho-corasick 1.1.5, allocator-api2 0.2.22, anyhow 1.0.105, base64 0.23.1, bitflags 1.3.2, bitflags 2.13.2, bumpalo 3.20.4, bytecheck 0.8.3, bytecheck_derive 0.8.3, bytecount 0.6.9, byteorder 1.5.1, bytes 1.12.2, cc 1.12.0, cedarwood 0.5.0, cfg-if 1.0.5, core_detect 1.0.0, core_maths 0.1.1, crawdad 0.4.1, crc32fast 1.5.5, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23, csv 1.4.0, csv-core 0.1.13, daachorse 5.1.0, dary_heap 0.3.9, displaydoc 0.2.7, either 1.19.0, encoding_rs 0.8.44, encoding_rs_io 0.1.8, equivalent 1.0.3, errno 0.3.15, fastrand 2.5.0, filetime 0.2.30, find-msvc-tools 0.1.16, flate2 1.1.11, foldhash 0.2.0, form_urlencoded 1.2.3, futures-core 0.3.34, futures-task 0.3.34, futures-util 0.3.34, getrandom 0.2.17, getrandom 0.4.3, glob 0.3.4, hashbrown 0.16.1, hashbrown 0.17.2, heck 0.5.0, http 1.6.0, httparse 1.10.1, icu_collections 2.3.0, icu_locale_core 2.4.0, icu_locale_fallback 2.3.0, icu_locale_fallback_data 2.3.0, icu_normalizer 2.3.0, icu_normalizer_data 2.3.0, icu_properties 2.3.0, icu_properties_data 2.3.0, icu_provider 2.4.0, icu_segmenter 2.3.0, icu_segmenter_data 2.3.0, idna 1.1.0, idna_adapter 1.2.2, include-flate 0.3.5, include-flate-codegen 0.3.5, include-flate-compress 0.3.5, indexmap 2.14.2, itoa 1.0.19, jieba-macros 0.10.4, jieba-rs 0.10.3, jobserver 0.1.35, js-sys 0.3.107, kanaria 0.2.0, lazy_static 1.5.1, libc 0.2.191, libflate 2.3.2, libflate_lz77 2.3.0, libm 0.2.16, lindera 6.2.0, lindera-analysis 6.2.0, lindera-dictionary 6.2.0, lindera-ipadic 6.2.0, lindera-ko-dic 6.2.0, linux-raw-sys 0.12.1, litemap 0.8.3, log 0.4.35, md5 0.8.1, memchr 2.8.3, memmap2 0.9.12, miniz_oxide 0.9.1, multiversion_no_op 1.0.0, munge 0.4.7, munge_macro 0.4.7, no_std_io2 0.9.4, once_cell 1.21.4, percent-encoding 2.3.2, phf 0.13.1, phf_codegen 0.13.1, phf_generator 0.13.1, phf_shared 0.13.1, pin-project-lite 0.2.19, pkg-config 0.3.34, potential_utf 0.1.6, precis-core 0.1.11, precis-profiles 0.1.13, precis-tools 0.1.10, proc-macro-error-attr3 3.1.1, proc-macro-error3 3.1.1, proc-macro2 1.0.107, ptr_meta 0.3.2, ptr_meta_derive 0.3.2, quote 1.0.47, r-efi 6.0.0, rancor 0.1.3, rand 0.10.4, rand_core 0.10.1, rayon 1.12.0, rayon-core 1.13.0, regex 1.13.2, regex-automata 0.4.19, regex-lite 0.1.9, regex-syntax 0.8.12, rend 0.5.4, ring 0.17.14, rkyv 0.8.18, rkyv_derive 0.8.18, rle-decode-fast 1.0.3, rustc-hash 2.1.3, rustix 1.1.6, rustls 0.23.48, rustls-pki-types 1.16.0, rustls-webpki 0.103.17, rustversion 1.0.23, ryu 1.0.23, scopeguard 1.2.0, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, serde_yaml_ng 0.10.0, shlex 2.0.1, simd-adler32 0.3.10, simdutf8 0.1.5, siphasher 1.0.4, slab 0.4.12, smallvec 1.16.6, stable_deref_trait 1.2.1, stop-words 0.10.1, strum 0.28.0, strum_macros 0.28.0, subtle 2.6.1, syn 2.0.119, syn 3.0.10, synstructure 0.14.0, tantivy-stemmers 0.4.0, tantivy-tokenizer-api 0.3.0, tar 0.4.46, thiserror 2.0.21, thiserror-impl 2.0.21, tinystr 0.8.5, tinyvec 1.13.3, ucd-parse 0.1.14, unicode-blocks 0.1.11, unicode-ident 1.0.27, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, unsafe-libyaml 0.2.11, untrusted 0.9.0, ureq 3.5.2, ureq-proto 0.7.1, url 2.5.9, utf8-zero 0.8.1, utf8_iter 1.1.0, utf_types 1.0.0, uuid 1.29.3, wasi 0.11.1+wasi-snapshot-preview1, wasm-bindgen 0.2.130, wasm-bindgen-macro 0.2.130, wasm-bindgen-macro-support 0.2.130, wasm-bindgen-shared 0.2.130, webpki-roots 1.0.12, windows-link 0.2.1, windows-sys 0.52.0, windows-sys 0.61.2, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6, writeable 0.6.4, xattr 1.7.0, yoke 0.8.4, yoke-derive 0.8.4, zerofrom 0.1.8, zerofrom-derive 0.1.8, zeroize 1.9.2, zerotrie 0.2.5, zerovec 0.11.9, zerovec-derive 0.11.7, zlib-rs 0.6.9, zmij 1.0.23, zstd 0.14.5, zstd-safe 8.4.0, zstd-sys 2.2.0+zstd.1.6.0
+# head=e92ef98:  Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261220-000838-ze9Vat/head/vendor/rust-stemmers); Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/ab-analysis/run-20261220-000838-ze9Vat/head); Finished `release` profile [optimized] target(s) in 1m 19s; binary Dec 20 00:24:24 2026; 210 registry packages, each as its Cargo.lock pins: adler2 2.0.1, adler32 1.2.0, aho-corasick 1.1.5, allocator-api2 0.2.22, anyhow 1.0.105, base64 0.23.1, bitflags 1.3.2, bitflags 2.13.2, bumpalo 3.20.4, bytecheck 0.8.3, bytecheck_derive 0.8.3, bytecount 0.6.9, byteorder 1.5.1, bytes 1.12.2, cc 1.12.0, cedarwood 0.5.0, cfg-if 1.0.5, core_detect 1.0.0, core_maths 0.1.1, crawdad 0.4.1, crc32fast 1.5.5, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23, csv 1.4.0, csv-core 0.1.13, daachorse 5.1.0, dary_heap 0.3.9, displaydoc 0.2.7, either 1.19.0, encoding_rs 0.8.44, encoding_rs_io 0.1.8, equivalent 1.0.3, errno 0.3.15, fastrand 2.5.0, filetime 0.2.30, find-msvc-tools 0.1.16, flate2 1.1.11, foldhash 0.2.0, form_urlencoded 1.2.3, futures-core 0.3.34, futures-task 0.3.34, futures-util 0.3.34, getrandom 0.2.17, getrandom 0.4.3, glob 0.3.4, hashbrown 0.16.1, hashbrown 0.17.2, heck 0.5.0, http 1.6.0, httparse 1.10.1, icu_collections 2.3.0, icu_locale_core 2.4.0, icu_locale_fallback 2.3.0, icu_locale_fallback_data 2.3.0, icu_normalizer 2.3.0, icu_normalizer_data 2.3.0, icu_properties 2.3.0, icu_properties_data 2.3.0, icu_provider 2.4.0, icu_segmenter 2.3.0, icu_segmenter_data 2.3.0, idna 1.1.0, idna_adapter 1.2.2, include-flate 0.3.5, include-flate-codegen 0.3.5, include-flate-compress 0.3.5, indexmap 2.14.2, itoa 1.0.19, jieba-macros 0.10.4, jieba-rs 0.10.3, jobserver 0.1.35, js-sys 0.3.107, kanaria 0.2.0, lazy_static 1.5.1, libc 0.2.191, libflate 2.3.2, libflate_lz77 2.3.0, libm 0.2.16, lindera 6.2.0, lindera-analysis 6.2.0, lindera-dictionary 6.2.0, lindera-ipadic 6.2.0, lindera-ko-dic 6.2.0, linux-raw-sys 0.12.1, litemap 0.8.3, log 0.4.35, md5 0.8.1, memchr 2.8.3, memmap2 0.9.12, miniz_oxide 0.9.1, multiversion_no_op 1.0.0, munge 0.4.7, munge_macro 0.4.7, no_std_io2 0.9.4, once_cell 1.21.4, percent-encoding 2.3.2, phf 0.13.1, phf_codegen 0.13.1, phf_generator 0.13.1, phf_shared 0.13.1, pin-project-lite 0.2.19, pkg-config 0.3.34, potential_utf 0.1.6, precis-core 0.1.11, precis-profiles 0.1.13, precis-tools 0.1.10, proc-macro-error-attr3 3.1.1, proc-macro-error3 3.1.1, proc-macro2 1.0.107, ptr_meta 0.3.2, ptr_meta_derive 0.3.2, quote 1.0.47, r-efi 6.0.0, rancor 0.1.3, rand 0.10.4, rand_core 0.10.1, rayon 1.12.0, rayon-core 1.13.0, regex 1.13.2, regex-automata 0.4.19, regex-lite 0.1.9, regex-syntax 0.8.12, rend 0.5.4, ring 0.17.14, rkyv 0.8.18, rkyv_derive 0.8.18, rle-decode-fast 1.0.3, rustc-hash 2.1.3, rustix 1.1.6, rustls 0.23.48, rustls-pki-types 1.16.0, rustls-webpki 0.103.17, rustversion 1.0.23, ryu 1.0.23, scopeguard 1.2.0, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, serde_yaml_ng 0.10.0, shlex 2.0.1, simd-adler32 0.3.10, simdutf8 0.1.5, siphasher 1.0.4, slab 0.4.12, smallvec 1.16.6, stable_deref_trait 1.2.1, stop-words 0.10.1, strum 0.28.0, strum_macros 0.28.0, subtle 2.6.1, syn 2.0.119, syn 3.0.10, synstructure 0.14.0, tantivy-stemmers 0.4.0, tantivy-tokenizer-api 0.3.0, tar 0.4.46, thiserror 2.0.21, thiserror-impl 2.0.21, tinystr 0.8.5, tinyvec 1.13.3, ucd-parse 0.1.14, unicode-blocks 0.1.11, unicode-ident 1.0.27, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, unsafe-libyaml 0.2.11, untrusted 0.9.0, ureq 3.5.2, ureq-proto 0.7.1, url 2.5.9, utf8-zero 0.8.1, utf8_iter 1.1.0, utf_types 1.0.0, uuid 1.29.3, wasi 0.11.1+wasi-snapshot-preview1, wasm-bindgen 0.2.130, wasm-bindgen-macro 0.2.130, wasm-bindgen-macro-support 0.2.130, wasm-bindgen-shared 0.2.130, webpki-roots 1.0.12, windows-link 0.2.1, windows-sys 0.52.0, windows-sys 0.61.2, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6, writeable 0.6.4, xattr 1.7.0, yoke 0.8.4, yoke-derive 0.8.4, zerofrom 0.1.8, zerofrom-derive 0.1.8, zeroize 1.9.2, zerotrie 0.2.5, zerovec 0.11.9, zerovec-derive 0.11.7, zlib-rs 0.6.9, zmij 1.0.23, zstd 0.14.5, zstd-safe 8.4.0, zstd-sys 2.2.0+zstd.1.6.0
+# load at start:  0:24  up 1 day,  8:55, 1 user, load averages: 4.62 4.92 4.97
+round=1 variant=base case=analyze:standard_stem=english:en seconds=0.2147 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2611425089
+round=1 variant=head case=analyze:standard_stem=english:en seconds=0.1836 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2611272788
+round=1 variant=base case=analyze:standard_stem=greek:el seconds=0.5449 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8767147819
+round=1 variant=head case=analyze:standard_stem=greek:el seconds=0.5304 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8765608357
+round=1 variant=base case=analyze:standard:en seconds=0.0249 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=384323506
+round=1 variant=head case=analyze:standard:en seconds=0.0238 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=384320002
+round=1 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2720 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3889013797
+round=1 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2416 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3887121989
+round=1 variant=base case=analyze:standard:dense seconds=0.0671 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1611572318
+round=1 variant=head case=analyze:standard:dense seconds=0.0616 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1611080498
+round=1 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1374 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3460993342
+round=1 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1307 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3457502970
+round=1 variant=base case=analyze:standard_stem=english:distinct seconds=0.1296 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2181292946
+round=1 variant=head case=analyze:standard_stem=english:distinct seconds=0.1228 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179270845
+round=1 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3275 result=01183b20817f2daed71654c62071706e phase_instructions=5721789859
+round=1 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3237 result=01183b20817f2daed71654c62071706e phase_instructions=5708756232
+round=1 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0942 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2772002875
+round=1 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0937 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2771482271
+round=1 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0391 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=902861258
+round=1 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0393 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=902845451
+round=1 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.4815 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11079790211
+round=1 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.4821 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11003753611
+round=1 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3763 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9454288928
+round=1 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3521 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9232693411
+round=1 variant=base case=highlight:standard:zz:dense seconds=0.1057 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2871159667
+round=1 variant=head case=highlight:standard:zz:dense seconds=0.1064 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2872616626
+round=2 variant=head case=analyze:standard_stem=english:en seconds=0.1433 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608062675
+round=2 variant=base case=analyze:standard_stem=english:en seconds=0.1447 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608589366
+round=2 variant=head case=analyze:standard_stem=greek:el seconds=0.3659 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8755494203
+round=2 variant=base case=analyze:standard_stem=greek:el seconds=0.3611 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8759894620
+round=2 variant=head case=analyze:standard:en seconds=0.0191 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383701642
+round=2 variant=base case=analyze:standard:en seconds=0.0191 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383708294
+round=2 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2127 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3885157078
+round=2 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2124 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3890857053
+round=2 variant=head case=analyze:standard:dense seconds=0.0526 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1610768681
+round=2 variant=base case=analyze:standard:dense seconds=0.0525 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1610696576
+round=2 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1283 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3457391550
+round=2 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1289 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3457948469
+round=2 variant=head case=analyze:standard_stem=english:distinct seconds=0.1216 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179193563
+round=2 variant=base case=analyze:standard_stem=english:distinct seconds=0.1205 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179224337
+round=2 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3201 result=01183b20817f2daed71654c62071706e phase_instructions=5708414830
+round=2 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3189 result=01183b20817f2daed71654c62071706e phase_instructions=5722621081
+round=2 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0929 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2771536860
+round=2 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0927 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2771532976
+round=2 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0398 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=902864882
+round=2 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0377 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=902852553
+round=2 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.4809 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11003477474
+round=2 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.4758 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11079693802
+round=2 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3457 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9233020885
+round=2 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3688 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9440778139
+round=2 variant=head case=highlight:standard:zz:dense seconds=0.1050 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2872187971
+round=2 variant=base case=highlight:standard:zz:dense seconds=0.1048 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2871967861
+round=3 variant=base case=analyze:standard_stem=english:en seconds=0.1419 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608413189
+round=3 variant=head case=analyze:standard_stem=english:en seconds=0.1409 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608156747
+round=3 variant=base case=analyze:standard_stem=greek:el seconds=0.3619 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8759583197
+round=3 variant=head case=analyze:standard_stem=greek:el seconds=0.3616 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8759988228
+round=3 variant=base case=analyze:standard:en seconds=0.0191 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383719035
+round=3 variant=head case=analyze:standard:en seconds=0.0192 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383684862
+round=3 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2109 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3886163111
+round=3 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2098 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3885766671
+round=3 variant=base case=analyze:standard:dense seconds=0.0525 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1610718807
+round=3 variant=head case=analyze:standard:dense seconds=0.0529 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1610580972
+round=3 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1293 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3458790450
+round=3 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1294 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3457999104
+round=3 variant=base case=analyze:standard_stem=english:distinct seconds=0.1199 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179092032
+round=3 variant=head case=analyze:standard_stem=english:distinct seconds=0.1213 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179564029
+round=3 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3282 result=01183b20817f2daed71654c62071706e phase_instructions=5725063239
+round=3 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3897 result=01183b20817f2daed71654c62071706e phase_instructions=5709576306
+round=3 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.1019 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2773310166
+round=3 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0935 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2771553047
+round=3 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0400 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=902854484
+round=3 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0400 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=902837069
+round=3 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.4844 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11080878749
+round=3 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.4846 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11002558980
+round=3 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3658 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9419729189
+round=3 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3486 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9231274705
+round=3 variant=base case=highlight:standard:zz:dense seconds=0.1053 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2872071099
+round=3 variant=head case=highlight:standard:zz:dense seconds=0.1080 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2873089519
+round=4 variant=head case=analyze:standard_stem=english:en seconds=0.1433 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608095251
+round=4 variant=base case=analyze:standard_stem=english:en seconds=0.1422 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608090078
+round=4 variant=head case=analyze:standard_stem=greek:el seconds=0.3687 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8759129962
+round=4 variant=base case=analyze:standard_stem=greek:el seconds=0.3656 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8759185071
+round=4 variant=head case=analyze:standard:en seconds=0.0193 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383662185
+round=4 variant=base case=analyze:standard:en seconds=0.0192 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383667438
+round=4 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2107 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3885574194
+round=4 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2107 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3885843602
+round=4 variant=head case=analyze:standard:dense seconds=0.0526 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1610488048
+round=4 variant=base case=analyze:standard:dense seconds=0.0526 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1610502243
+round=4 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1311 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3456364401
+round=4 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1297 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3458386900
+round=4 variant=head case=analyze:standard_stem=english:distinct seconds=0.1227 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179065115
+round=4 variant=base case=analyze:standard_stem=english:distinct seconds=0.1216 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179051619
+round=4 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3205 result=01183b20817f2daed71654c62071706e phase_instructions=5708094918
+round=4 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3324 result=01183b20817f2daed71654c62071706e phase_instructions=5720889698
+round=4 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0928 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2771461627
+round=4 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0932 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2771456584
+round=4 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0391 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=902825319
+round=4 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0392 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=902833102
+round=4 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.5811 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11004765152
+round=4 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.7035 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11078899491
+round=4 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3701 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9232100895
+round=4 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3748 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9419991987
+round=4 variant=head case=highlight:standard:zz:dense seconds=0.1063 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2872179264
+round=4 variant=base case=highlight:standard:zz:dense seconds=0.1073 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2872711498
+round=5 variant=base case=analyze:standard_stem=english:en seconds=0.1446 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608075609
+round=5 variant=head case=analyze:standard_stem=english:en seconds=0.1437 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608080108
+round=5 variant=base case=analyze:standard_stem=greek:el seconds=0.3641 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8759174771
+round=5 variant=head case=analyze:standard_stem=greek:el seconds=0.3649 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8759084224
+round=5 variant=base case=analyze:standard:en seconds=0.0193 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383660003
+round=5 variant=head case=analyze:standard:en seconds=0.0192 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383668750
+round=5 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2158 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3885810571
+round=5 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2099 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3889595568
+round=5 variant=base case=analyze:standard:dense seconds=0.0550 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1610499762
+round=5 variant=head case=analyze:standard:dense seconds=0.0526 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1610504163
+round=5 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1295 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3458557450
+round=5 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1279 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3456571554
+round=5 variant=base case=analyze:standard_stem=english:distinct seconds=0.1226 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2180097379
+round=5 variant=head case=analyze:standard_stem=english:distinct seconds=0.1244 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2181833675
+round=5 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3287 result=01183b20817f2daed71654c62071706e phase_instructions=5726110519
+round=5 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3310 result=01183b20817f2daed71654c62071706e phase_instructions=5708581610
+round=5 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0934 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2771469048
+round=5 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0935 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2771476489
+round=5 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0386 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=903300922
+round=5 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0398 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=903356136
+round=5 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.4774 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11078546651
+round=5 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.4887 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11008275472
+round=5 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3737 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9423387850
+round=5 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.3511 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9233499234
+round=5 variant=base case=highlight:standard:zz:dense seconds=0.1046 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2871900001
+round=5 variant=head case=highlight:standard:zz:dense seconds=0.1136 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2872772363
+round=6 variant=head case=analyze:standard_stem=english:en seconds=0.1961 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608487610
+round=6 variant=base case=analyze:standard_stem=english:en seconds=0.2015 result=739170d8e6e2a0e5a2e5bd6d739f2388 phase_instructions=2608686614
+round=6 variant=head case=analyze:standard_stem=greek:el seconds=0.4182 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8759547794
+round=6 variant=base case=analyze:standard_stem=greek:el seconds=0.3650 result=4fa237c3682041f7e04d182d3d519866 phase_instructions=8759282567
+round=6 variant=head case=analyze:standard:en seconds=0.0193 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383664107
+round=6 variant=base case=analyze:standard:en seconds=0.0195 result=af65fef3983db39dd7bfc2d2cd91250e phase_instructions=383672207
+round=6 variant=head case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2198 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3889641558
+round=6 variant=base case=highlight:standard_stem=english:tion_OR_"the_house":en seconds=0.2175 result=4c8e5805530a7fd27a9a17665f557ee1 phase_instructions=3890732089
+round=6 variant=head case=analyze:standard:dense seconds=0.0534 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1610512639
+round=6 variant=base case=analyze:standard:dense seconds=0.0532 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7 phase_instructions=1610497325
+round=6 variant=head case=highlight:standard:a_OR_q:dense seconds=0.1342 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3456737285
+round=6 variant=base case=highlight:standard:a_OR_q:dense seconds=0.1298 result=775f5d2e0cbfda3d5c42af11747ebde7 phase_instructions=3458653619
+round=6 variant=head case=analyze:standard_stem=english:distinct seconds=0.1210 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179048314
+round=6 variant=base case=analyze:standard_stem=english:distinct seconds=0.1215 result=4dd0df3c47c47404481ef857fba3ea21 phase_instructions=2179034439
+round=6 variant=head case=highlight:standard_stem=english:@many:distinct seconds=0.3252 result=01183b20817f2daed71654c62071706e phase_instructions=5708261072
+round=6 variant=base case=highlight:standard_stem=english:@many:distinct seconds=0.3219 result=01183b20817f2daed71654c62071706e phase_instructions=5720676623
+round=6 variant=head case=analyze:ngram_ngram=2,4:en seconds=0.0952 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2771991014
+round=6 variant=base case=analyze:ngram_ngram=2,4:en seconds=0.0922 result=cdc37e9dbad7e1dc7450e353cfe3a6dd phase_instructions=2771463061
+round=6 variant=head case=analyze:edge_ngram_ngram=1,5:en seconds=0.0414 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=902826562
+round=6 variant=base case=analyze:edge_ngram_ngram=1,5:en seconds=0.0412 result=acec05646a283a0c7ebc4349cb90d052 phase_instructions=902828633
+round=6 variant=head case=highlight:ngram_ngram=3,3:house:en seconds=0.4938 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11004464661
+round=6 variant=base case=highlight:ngram_ngram=3,3:house:en seconds=0.8673 result=b8d7fa6f5ac275112456d91d206f38f8 phase_instructions=11080590019
+round=6 variant=head case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.5391 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9234056300
+round=6 variant=base case=highlight:ngram_ngram=1,2:a_b:dense seconds=0.4670 result=ece970603acfa5505e64d76cd3dfe0a9 phase_instructions=9419438337
+round=6 variant=head case=highlight:standard:zz:dense seconds=0.1255 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2872396563
+round=6 variant=base case=highlight:standard:zz:dense seconds=0.1282 result=7a7269907bc6aedc6bd8dcbda12a52de phase_instructions=2870514299
+# load at end:  0:25  up 1 day,  8:56, 1 user, load averages: 4.01 4.73 4.90
+# median analyze:standard_stem=english:en head vs base: instructions 2.6085G [2.6081-2.6114] vs 2.6081G [2.6081-2.6113] (-0.014%); results equal
+# median analyze:standard_stem=greek:el head vs base: instructions 8.7594G [8.7592-8.7671] vs 8.7593G [8.7555-8.7656] (-0.001%); results equal
+# median analyze:standard:en head vs base: instructions 0.3837G [0.3837-0.3843] vs 0.3837G [0.3837-0.3843] (-0.004%); results equal
+# median highlight:standard_stem=english:tion_OR_"the_house":en head vs base: instructions 3.8876G [3.8858-3.8909] vs 3.8864G [3.8852-3.8896] (-0.029%); results equal
+# median analyze:standard:dense head vs base: instructions 1.6106G [1.6105-1.6116] vs 1.6105G [1.6105-1.6111] (-0.003%); results equal
+# median highlight:standard:a_OR_q:dense head vs base: instructions 3.4586G [3.4579-3.4610] vs 3.4571G [3.4564-3.4580] (-0.045%); results equal
+# median analyze:standard_stem=english:distinct head vs base: instructions 2.1792G [2.1790-2.1813] vs 2.1792G [2.1790-2.1818] (+0.003%); results equal
+# median highlight:standard_stem=english:@many:distinct head vs base: instructions 5.7222G [5.7207-5.7261] vs 5.7085G [5.7081-5.7096] (-0.240%); results equal
+# median analyze:ngram_ngram=2,4:en head vs base: instructions 2.7715G [2.7715-2.7733] vs 2.7715G [2.7715-2.7720] (+0.000%); results equal
+# median analyze:edge_ngram_ngram=1,5:en head vs base: instructions 0.9029G [0.9028-0.9033] vs 0.9028G [0.9028-0.9034] (-0.001%); results equal
+# median highlight:ngram_ngram=3,3:house:en head vs base: instructions 11.0797G [11.0785-11.0809] vs 11.0041G [11.0026-11.0083] (-0.683%); results equal
+# median highlight:ngram_ngram=1,2:a_b:dense head vs base: instructions 9.4217G [9.4194-9.4543] vs 9.2329G [9.2313-9.2341] (-2.004%); results equal
+# median highlight:standard:zz:dense head vs base: instructions 2.8719G [2.8705-2.8727] vs 2.8725G [2.8722-2.8731] (+0.020%); results equal

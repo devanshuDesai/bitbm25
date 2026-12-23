@@ -169,6 +169,24 @@ for my $feedback ('off', 'on') {
 $standby->append_conf('postgresql.conf', "hot_standby_feedback = off");
 $standby->reload;
 
+# verify on the standby while replay reuses a segment's pages (B1): a retry, 40001, as every
+# reader's; never index-corrupted, whose hint sends the operator to REINDEX a sound index
+$p->(qq{
+	DROP TABLE u;
+	CREATE TABLE u (id int, body text);
+	INSERT INTO u SELECT $rows FROM generate_series(1, 30000) g;
+	CREATE INDEX u_idx ON u USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	INSERT INTO u SELECT $rows FROM generate_series(50001, 80000) g;
+});
+$primary->wait_for_replay_catchup($standby);
+my ($verify, $verify_mark) = paused('bitbm25-chain-after-first-page', "\\set VERBOSITY verbose\nSELECT bitbm25.verify('u_idx'::regclass)");
+$primary->poll_query_until('postgres', "SELECT backend_xmin IS NULL FROM pg_stat_replication") or die "feedback is not off";
+reuse_pages($verify_mark);
+my ($vout, $verr) = resumed($verify, 'bitbm25-chain-after-first-page');
+like($verr, qr/ERROR:\s+40001: replay reused pages this query was reading; retry/, 'verify on a standby during reuse: SQLSTATE 40001');
+unlike($verr, qr/XX001|REINDEX/, 'and no report of corruption');
+$s->(q{SELECT bitbm25.verify('u_idx'::regclass)});
+
 # ---------------------------------------------------------------------------------------------
 # Write-path Task 10 (spec §4.3 and §7; plan I6, I10, I12, R32): the inserter's merge seen from a
 # standby. A reader is parked inside the walk of segment S1 (bitbm25.test_pause_chain and the point

@@ -163,14 +163,17 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-    /// The metapage and its capture. The recovery state is read first: promotion is one-way, so a
-    /// metapage read during recovery is never captured as read after it.
+    /// The metapage and its capture.
     pub(crate) fn read(rel: &PgRelation) -> (Meta, Capture) {
-        // SAFETY: a plain read of the recovery state.
-        let began_in_recovery = unsafe { pg_sys::RecoveryInProgress() };
         let meta = read_meta(rel);
-        let capture = Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery };
+        let capture = Capture::of(&meta);
         (meta, capture)
+    }
+
+    /// The capture of a metapage read: it began in recovery when the read did
+    /// (`Meta::read_in_recovery`).
+    pub(crate) fn of(meta: &Meta) -> Capture {
+        Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery: meta.read_in_recovery }
     }
 }
 
@@ -724,34 +727,51 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::ca
 /// (`verify`).
 fn decode_rows(index: &PgRelation, desc: &Arc<Descriptor>, raw: Vec<(Head, Vec<u8>)>) -> Vec<PendingRow> {
     let base = desc.id().base;
-    raw.into_iter()
-        .map(|(head, body)| {
-            if head.schema.base != base {
-                crate::view::reindex_needed();
+    raw.into_iter().map(|(head, body)| decode_row(desc, base, head, &body).unwrap_or_else(|e| undecodable(index, e))).collect()
+}
+
+/// Why a record doesn't decode under the descriptor it is read with (`decode_row`).
+enum Undecodable {
+    /// It was written under another base fingerprint: REINDEX.
+    Reindex,
+    /// Its bytes: `index-corrupted`, this the detail.
+    Corrupt(String),
+}
+
+fn undecodable(index: &PgRelation, e: Undecodable) -> ! {
+    match e {
+        Undecodable::Reindex => crate::view::reindex_needed(),
+        Undecodable::Corrupt(detail) => corrupt(index, detail),
+    }
+}
+
+/// One record's row, decoded strictly under `desc`, whose base fingerprint is `base`
+/// (`decode_rows`).
+fn decode_row(desc: &Arc<Descriptor>, base: u64, head: Head, body: &[u8]) -> Result<PendingRow, Undecodable> {
+    if head.schema.base != base {
+        return Err(Undecodable::Reindex);
+    }
+    let paths = head.schema.paths as usize;
+    if paths > desc.paths.len() {
+        return Err(Undecodable::Corrupt(format!("a record names {} jsonb paths, the descriptor {}", head.schema.paths, desc.paths.len())));
+    }
+    let row = ctid_text(head.tid);
+    let body = match head.kind {
+        RecordKind::Raw => PendingBody::Raw(OwnedRow::decode(desc, paths, body).ok_or_else(|| Undecodable::Corrupt(format!("the raw record of the row at {row} doesn't decode")))?),
+        RecordKind::Analyzed => {
+            let bad = || Undecodable::Corrupt(format!("the analyzed record of the row at {row} doesn't decode"));
+            let mut r = body;
+            let n = crate::row::read_varint(&mut r).ok_or_else(bad)?;
+            let (section, mut rest) = usize::try_from(n).ok().and_then(|n| r.split_at_checked(n)).ok_or_else(bad)?;
+            let fields = desc.field_count_for(paths).expect("paths within the descriptor's");
+            let (values, impure) = crate::row::decode_values(desc, paths, &mut rest).ok_or_else(bad)?;
+            if !rest.is_empty() {
+                return Err(bad());
             }
-            let paths = head.schema.paths as usize;
-            if paths > desc.paths.len() {
-                corrupt(index, format!("a record names {} jsonb paths, the descriptor {}", head.schema.paths, desc.paths.len()));
-            }
-            let row = ctid_text(head.tid);
-            let body = match head.kind {
-                RecordKind::Raw => PendingBody::Raw(OwnedRow::decode(desc, paths, &body).unwrap_or_else(|| corrupt(index, format!("the raw record of the row at {row} doesn't decode")))),
-                RecordKind::Analyzed => {
-                    let bad = || -> ! { corrupt(index, format!("the analyzed record of the row at {row} doesn't decode")) };
-                    let mut r = &body[..];
-                    let n = crate::row::read_varint(&mut r).unwrap_or_else(|| bad());
-                    let Some((section, mut rest)) = usize::try_from(n).ok().and_then(|n| r.split_at_checked(n)) else { bad() };
-                    let fields = desc.field_count_for(paths).expect("paths within the descriptor's");
-                    let (values, impure) = crate::row::decode_values(desc, paths, &mut rest).unwrap_or_else(|| bad());
-                    if !rest.is_empty() {
-                        bad();
-                    }
-                    PendingBody::Analyzed { section: section.into(), fields, values, impure }
-                }
-            };
-            PendingRow { tid: head.tid, schema: head.schema, body }
-        })
-        .collect()
+            PendingBody::Analyzed { section: section.into(), fields, values, impure }
+        }
+    };
+    Ok(PendingRow { tid: head.tid, schema: head.schema, body })
 }
 
 /// Checks each analyzed record's section whole (`decode_analyzed` into `CheckOnly`, polling the
@@ -815,7 +835,7 @@ pub(crate) fn pages(index: &PgRelation, r: &PendingRef, blocks: u32) -> Vec<pg_s
 #[cfg(feature = "measure")]
 pub(crate) fn tids(index: &PgRelation, r: &PendingRef, blocks: u32) -> Vec<u64> {
     let mut out = Vec::new();
-    walk_records(index, r, blocks, false, |_, _, head, _, _| out.push(head.tid));
+    walk_records(index, r, blocks, false, |_| (), |_, _, head, _, _| out.push(head.tid));
     out
 }
 
@@ -829,12 +849,12 @@ fn overflow_ref(head: &Head, stored: &[u8]) -> ChainRef {
 /// link checked, ending at the tail `r` captured (a page appended after it is never followed).
 /// `each` gets every record's page and offset into the page's data, its head, the bytes it stores
 /// after its head (CRC excluded) and the whole record; every record is cut out of its page before
-/// its CRC or chain is looked at. A stamp mismatch is replay's reuse (40001) when the read began
-/// in recovery (`began_in_recovery`, R16) or recovery is in progress now.
-fn walk_records(index: &PgRelation, r: &PendingRef, bound: u32, began_in_recovery: bool, mut each: impl FnMut(pg_sys::BlockNumber, usize, Head, &[u8], &[u8])) -> Vec<pg_sys::BlockNumber> {
-    let mut pages = Vec::new();
+/// its CRC or chain is looked at. `page` gets each page the walk leaves, every pending page before
+/// the tail's. A stamp mismatch is replay's reuse (40001) when the read began in recovery
+/// (`began_in_recovery`, R16) or recovery is in progress now.
+fn walk_records(index: &PgRelation, r: &PendingRef, bound: u32, began_in_recovery: bool, mut page: impl FnMut(pg_sys::BlockNumber), mut each: impl FnMut(pg_sys::BlockNumber, usize, Head, &[u8], &[u8])) {
     if r.head == r.tail {
-        return pages;
+        return;
     }
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     let strict = crate::mutations::TEST_STRICT_PENDING_WALK.get();
@@ -877,40 +897,153 @@ fn walk_records(index: &PgRelation, r: &PendingRef, bound: u32, began_in_recover
         if last {
             break;
         }
-        pages.push(at.block);
+        page(at.block);
         at = PendingPos { block: next, ordinal: at.ordinal.wrapping_add(1), offset: 0 };
     }
-    pages
+}
+
+/// Calls `f` with a record's body, its CRC checked (and a long body's): the bytes it stores after
+/// its head (`stored`), or its overflow chain's, read whole; returns what `f` did, and that chain.
+/// `whole` is the record as `walk_records` cut it out.
+fn with_body<R>(index: &PgRelation, head: &Head, stored: &[u8], whole: &[u8], bound: u32, began_in_recovery: bool, f: impl FnOnce(&[u8]) -> R) -> (R, Option<ChainRef>) {
+    let bad = |what: &str| -> ! { corrupt(index, format!("the record of the row at {}: {what}", ctid_text(head.tid))) };
+    let (sum, crc) = whole.split_at(whole.len() - 4);
+    if crc32fast::hash(sum) != u32::from_le_bytes(crc.try_into().expect("4 bytes")) {
+        bad("its bytes differ from what was written (CRC)");
+    }
+    if !head.overflow {
+        return (f(stored), None);
+    }
+    let chain = overflow_ref(head, stored);
+    let long = read_chain(index, &chain, Kind::Overflow, bound).unwrap_or_else(|e| stamp_mismatch_error_in(e, began_in_recovery));
+    if crc32fast::hash(long.as_ref()) != u32::from_le_bytes(stored[16..].try_into().expect("4 bytes")) {
+        bad("its long body differs from what was written (CRC)");
+    }
+    (f(long.as_ref()), Some(chain))
 }
 
 fn scan(index: &PgRelation, r: &PendingRef, bound: u32, began_in_recovery: bool) -> Scanned {
     // the metapage's counts bound what is allocated up front, not what is read; at most 1 MiB
     let up_front = r.rows.min(r.bytes / HEAD as u64 + 1).min(((1 << 20) / std::mem::size_of::<(Head, Vec<u8>)>()) as u64) as usize;
-    let (mut rows, mut overflow): (Vec<(Head, Vec<u8>)>, Vec<ChainRef>) = (Vec::with_capacity(up_front), Vec::new());
+    let (mut rows, mut pages, mut overflow): (Vec<(Head, Vec<u8>)>, Vec<pg_sys::BlockNumber>, Vec<ChainRef>) = (Vec::with_capacity(up_front), Vec::new(), Vec::new());
     let peak = |_rows: &Vec<(Head, Vec<u8>)>| {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         SCAN_PEAK.fetch_max(_rows.capacity() * std::mem::size_of::<(Head, Vec<u8>)>(), std::sync::atomic::Ordering::Relaxed);
     };
     peak(&rows);
-    let pages = walk_records(index, r, bound, began_in_recovery, |_, _, head, stored, whole| {
-        let bad = |what: &str| -> ! { corrupt(index, format!("the record of the row at {}: {what}", ctid_text(head.tid))) };
-        let (sum, crc) = whole.split_at(whole.len() - 4);
-        if crc32fast::hash(sum) != u32::from_le_bytes(crc.try_into().expect("4 bytes")) {
-            bad("its bytes differ from what was written (CRC)");
-        }
-        let body = if head.overflow {
-            let chain = overflow_ref(&head, stored);
-            let long = read_chain(index, &chain, Kind::Overflow, bound).unwrap_or_else(|e| stamp_mismatch_error_in(e, began_in_recovery));
-            if crc32fast::hash(long.as_ref()) != u32::from_le_bytes(stored[16..].try_into().expect("4 bytes")) {
-                bad("its long body differs from what was written (CRC)");
-            }
-            overflow.push(chain);
-            long.as_ref().to_vec()
-        } else {
-            stored.to_vec()
-        };
+    walk_records(index, r, bound, began_in_recovery, |p| pages.push(p), |_, _, head, stored, whole| {
+        let (body, chain) = with_body(index, &head, stored, whole, bound, began_in_recovery, |b| b.to_vec());
+        overflow.extend(chain);
         rows.push((head, body));
         peak(&rows);
     });
     Scanned { rows, pages, overflow }
+}
+
+/// Which of `terms` (sorted, distinct) one row holds in field `field` (`seen`, by index), as a
+/// build of it posts its terms: fed a raw row's tokens, or an analyzed section's terms as the
+/// section's decoder's sink (`count_terms`).
+struct Holds<'t> {
+    terms: &'t [String],
+    seen: Vec<bool>,
+    /// The indexes `seen` has set for the row being read, each once: a row's count adds to those
+    /// alone (fixes-fr7 I2: not to every term for every row).
+    marked: Vec<usize>,
+    field: usize,
+    /// Whether the section's field being decoded is `field`.
+    here: bool,
+}
+
+impl Holds<'_> {
+    fn mark(&mut self, term: &[u8]) {
+        if let Ok(i) = self.terms.binary_search_by(|t| t.as_bytes().cmp(term)) {
+            if !std::mem::replace(&mut self.seen[i], true) {
+                self.marked.push(i);
+            }
+        }
+    }
+
+    /// Marks what `row` holds. A raw row's field is placed as `add_row` places it
+    /// (`try_field_tokens`), the row refused for its positions as `add_row` refuses it (`check_row`,
+    /// where its bytes don't bound them: C16's preflight); an analyzed row's section is decoded,
+    /// and refused, as `add_analyzed` decodes it. A refusal is raised as `add_pending` raises it,
+    /// after `accepted` (the range's check).
+    fn read(&mut self, index: &PgRelation, desc: &Arc<Descriptor>, schema: &bitbm25::Schema, row: &PendingRow, accepted: &dyn Fn()) {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::arm_expansion();
+        match &row.body {
+            PendingBody::Raw(r) => {
+                let (field, spec) = (self.field, schema.fields.get(self.field));
+                let placed = with_row_analyzer(desc, |a, scratch| {
+                    r.with_texts(|texts| {
+                        let (positions, spans) = bitbm25::row_limits();
+                        if !a.position_bound(texts).is_some_and(|bound| bound <= positions.min(spans)) {
+                            a.check_row(scratch, texts, &crate::diag::engine_interrupt)?;
+                        }
+                        match (spec, texts.get(field)) {
+                            (Some(spec), Some(Some(value))) => bitbm25::try_field_tokens(&spec.analyzer, spec.gaps, *value, |t, _| self.mark(t.as_bytes())),
+                            _ => Ok(()),
+                        }
+                    })
+                });
+                if let Err(e) = placed {
+                    accepted();
+                    raise_raw_refusal(index, desc, row.tid, r, e);
+                }
+            }
+            PendingBody::Analyzed { section, fields, .. } => {
+                self.here = false;
+                if let Err(e) = bitbm25::decode_analyzed(schema, *fields, section, self, &crate::diag::engine_interrupt) {
+                    accepted();
+                    raise_analyzed(index, row.tid, e);
+                }
+            }
+        }
+    }
+}
+
+impl bitbm25::AnalyzedSink for Holds<'_> {
+    fn field(&mut self, field: usize, _: u32, _: u32) -> io::Result<()> {
+        self.here = field == self.field;
+        Ok(())
+    }
+
+    fn term(&mut self, term: &[u8], _: u32, _: &[u32]) -> io::Result<()> {
+        if self.here {
+            self.mark(term);
+        }
+        Ok(())
+    }
+}
+
+/// For each of `terms` (sorted, distinct), the records from `from` to `to` whose rows hold it in
+/// field `field` as a build of them under `desc` posts them (`add_pending`), added to `df` (`df[i]`
+/// for `terms[i]`): `read_pending_under`'s read under `capture`, streamed (fixes-fr6 I2). Each
+/// record is checked, decoded and analyzed, then dropped, before the next is read, so what is held
+/// at once is one page's records, one record's body (a long body's chain read whole), its decoded
+/// row and one field value's analysis, whatever the range's length; nothing is cached. A record
+/// that doesn't decode, or a row a build refuses, is raised as the build raises it, once the range
+/// is accepted (`accept_range`), which `read_pending_under` checks before it decodes.
+pub(crate) fn count_terms(index: &PgRelation, (from, to): (PendingPos, PendingPos), desc: &Arc<Descriptor>, capture: Capture, field: u16, terms: &[String], df: &mut [u64]) {
+    crate::inject::injection_point(c"bitbm25-pending-before-decode");
+    let (schema, base) = (crate::descriptor::engine_schema_of(desc), desc.id().base);
+    let mut holds = Holds { terms, seen: vec![false; terms.len()], marked: Vec::with_capacity(terms.len()), field: field as usize, here: false };
+    let accepted = || crate::view::accept_range(index, &capture);
+    let (bound, recovery) = (capture.blocks, capture.began_in_recovery);
+    walk_records(index, &PendingRef { head: from, tail: to, rows: 0, bytes: 0 }, bound, recovery, |_| (), |_, _, head, stored, whole| {
+        pgrx::check_for_interrupts();
+        with_body(index, &head, stored, whole, bound, recovery, |body| {
+            let row = decode_row(desc, base, head, body).unwrap_or_else(|e| {
+                accepted();
+                undecodable(index, e)
+            });
+            holds.read(index, desc, &schema, &row, &accepted);
+        });
+        for i in holds.marked.drain(..) {
+            df[i] += 1;
+            holds.seen[i] = false;
+        }
+    });
+    crate::inject::injection_point(c"bitbm25-pending-after-read");
+    accepted();
 }

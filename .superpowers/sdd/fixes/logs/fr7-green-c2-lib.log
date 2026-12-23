@@ -1,0 +1,13 @@
+# in /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c4a7e87/. (commit c4a7e87), CARGO_TARGET_DIR=/Volumes/ExternalData/exp/bitbm25-fixes/target
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/c4a7e87)
+    Finished `test` profile [optimized + debuginfo] target(s) in 35.58s
+     Running unittests src/lib.rs (/Volumes/ExternalData/exp/bitbm25-fixes/target/debug/build/bitbm25/aaaab02f2940b306/out/bitbm25-aaaab02f2940b306)
+
+running 3 tests
+test heap_bound::tests::dictionary_values_at_least_scanned ... ok
+test heap_bound::tests::held_bound_covers_the_token_past_its_most ... ok
+test heap_bound::tests::parts_numbered_once_as_the_walk_numbered_them ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 229 filtered out; finished in 0.00s
+
+# rc=0 19:17:42

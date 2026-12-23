@@ -1,0 +1,27 @@
+# 2026-12-18 13:03:53 HEAD a33fd1d, tracked changes: 0
+# cargo test --release --test functions merge_touching
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr2-red)
+    Finished `release` profile [optimized + debuginfo] target(s) in 19.10s
+     Running tests/functions.rs (target/release/build/bitbm25/c6665f7e4faf0862/out/functions-c6665f7e4faf0862)
+
+running 3 tests
+test merge_touching_unites_parts ... ok
+test merge_touching_is_linear ... ok
+test merge_touching_is_linear_in_distinct_parts ... FAILED
+
+failures:
+
+---- merge_touching_is_linear_in_distinct_parts stdout ----
+
+thread 'merge_touching_is_linear_in_distinct_parts' (30305000) panicked at tests/functions.rs:105:5:
+32,000 touching marks of distinct parts merged in 269.481875ms, apart in 356.417µs
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    merge_touching_is_linear_in_distinct_parts
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.81s
+
+error: test failed, to rerun pass `--test functions`
+rc=101

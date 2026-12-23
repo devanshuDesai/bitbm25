@@ -1,0 +1,47 @@
+# fixes-fr2: the early stop's cost on the engine's dense highlight, and five cheaper designs tried
+# (bench/analysis_ab's abench binary, built against each tree with lto and one codegen unit;
+# phase instructions, median of 5 runs; corpora from bitbm25-fr2-bench/target/ab-analysis).
+# Trees, from e95fd0c unless named:
+#   base     98eb1cb (the round's base)
+#   a8f4bb2  finding 2's parent;  77ae644  finding 2's fix as first committed
+#   fin2     e95fd0c's engine
+#   nocharge without the two charges in Walk::finish's mark-terms loop (measurement only)
+#   nostop   place() with place_each::<false>: no early stop (measurement only: it breaks the refusal)
+#   sb       no `stopped` field: push, emit and send return the flow they got from `out`
+#   sbc      sb, and each mark's terms charged once, from per-term constants
+#   pre      the stopped field tested before each push instead of after
+#   cold     the refusal arm of place()'s callback in a #[cold] #[inline(never)] function
+# Earlier runs this session (same binary build script, before this log was started):
+#   base highlight standard 'a OR q' dense median 3461.2M; nocharge 3481.9M; nostop 3460.5M; fin2 3491.0M
+# None of these runs held the bench lock. The last block (fin2 and cold) ran under
+# `lockf -k /Volumes/ExternalData/bench.lock`, which held no real lock and left a plain file in
+# the directory lock's place (see the ledger). The counts are the process's own retired
+# instructions, which other load leaves unchanged.
+a8f4bb2 highlight standard a OR q corpus-dense.txt median 3465266216 min 3462712957 max 3469138565
+77ae644 highlight standard a OR q corpus-dense.txt median 3513185895 min 3511223640 max 3514648391
+base highlight standard a OR q corpus-dense.txt median 3462185362 min 3461413220 max 3463152970
+base highlight standard stem=english tion OR "the house" corpus-en.txt median 3891061048 min 3890695244 max 3892219986
+base highlight ngram ngram=1,2 a b corpus-dense.txt median 8006395485 min 8001982375 max 8018701285
+fin2 highlight standard a OR q corpus-dense.txt median 3491684833 min 3490324125 max 3495061337
+fin2 highlight standard stem=english tion OR "the house" corpus-en.txt median 3887797521 min 3886653510 max 3890072393
+fin2 highlight ngram ngram=1,2 a b corpus-dense.txt median 7829449152 min 7827567435 max 7830858791
+sb highlight standard a OR q corpus-dense.txt median 3489018055 min 3487239570 max 3495515071
+sb highlight standard stem=english tion OR "the house" corpus-en.txt median 3890637020 min 3890421389 max 3892562441
+sb highlight ngram ngram=1,2 a b corpus-dense.txt median 7804974412 min 7804779142 max 7806017481
+sbc highlight standard a OR q corpus-dense.txt median 3489277679 min 3488283810 max 3493210741
+sbc highlight standard stem=english tion OR "the house" corpus-en.txt median 3891355764 min 3889028390 max 3900908574
+sbc highlight ngram ngram=1,2 a b corpus-dense.txt median 7806568490 min 7806403552 max 7809507456
+base analyze standard corpus-dense.txt median 1617703004 min 1617693199 max 1617714017
+base analyze standard corpus-en.txt median 384916263 min 384912664 max 385074488
+base analyze ngram ngram=2,4 corpus-en.txt median 1744213537 min 1744202930 max 1744215083
+sb analyze standard corpus-dense.txt median 1624891842 min 1624888875 max 1624980376
+sb analyze standard corpus-en.txt median 386126582 min 386124615 max 386698525
+sb analyze ngram ngram=2,4 corpus-en.txt median 1744287332 min 1744204575 max 1744316749
+pre highlight standard a OR q corpus-dense.txt median 3491730089 min 3490649077 max 3492020452
+pre highlight standard stem=english tion OR "the house" corpus-en.txt median 3890949848 min 3889436683 max 3891896066
+pre highlight ngram ngram=1,2 a b corpus-dense.txt median 7806757173 min 7805709627 max 7809694664
+pre analyze standard corpus-dense.txt median 1617702467 min 1617695385 max 1617931290
+fin2 highlight standard a OR q corpus-dense.txt median 3493393738 min 3492816519 max 3496655768
+fin2 highlight standard stem=english tion OR "the house" corpus-en.txt median 3889062361 min 3886671748 max 3890654106
+cold highlight standard a OR q corpus-dense.txt median 3498515586 min 3497761140 max 3500294927
+cold highlight standard stem=english tion OR "the house" corpus-en.txt median 3895396284 min 3894766543 max 3899006130

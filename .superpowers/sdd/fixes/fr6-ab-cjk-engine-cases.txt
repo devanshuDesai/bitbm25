@@ -1,0 +1,14 @@
+# fixes-fr6 phase 2 step 4 (a) and (c), engine side: converted Chinese text (OpenCC, C2 and M2) and
+# Lindera's tokenization of long values (C2: chunked at sentence ends, one reused lattice, shrink_to
+# between chunks), as analysis A/B case lines for fr6-tools/fr6-ab-rel.sh (FR6_CASES, with
+# FR6_FEATURES naming the release features and lindera-zh). Corpora from fr6-tools/fr6-corpora.py:
+# zh, the Zuo zhuan a line a value; zhlong, jalong, kolong, 16 values of about 64 KiB each.
+analyze|chinese_compatible convert=t2s|zh
+highlight|chinese_compatible convert=t2s|公|zh
+highlight|chinese_compatible convert=s2twp|公|zh
+analyze|lindera_ja|jalong
+highlight|lindera_ja|ビジネス|jalong
+analyze|lindera_ko|kolong
+highlight|lindera_ko|문화|kolong
+analyze|lindera_zh|zhlong
+highlight|lindera_zh|公|zhlong

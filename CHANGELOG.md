@@ -72,7 +72,8 @@ of it from `main` called themselves 0.1.0, and
 - Works in `UPDATE`, `DELETE`, `SELECT ... FOR UPDATE`, cursors, prepared statements and generic
   plans, under row-level security, with expression and partial indexes, on unlogged tables, and on
   streaming replicas. On a replica, races with replay raise SQLSTATE 40001 for the client to
-  retry.
+  retry. Planning, `bitbm25.verify`, `bitbm25.index_info` and `bitbm25.prewarm` raise it too, not
+  `index-corrupted`, when replay reuses pages they were reading.
 - `bitbm25.verify(index, deep)` checks the segments of an index's current manifest, their
   exclusions, the pending list and those segments' cache files on the server where it runs. It
   reports the first problem and repairs nothing.
@@ -173,8 +174,15 @@ of it from `main` called themselves 0.1.0, and
 ### Functions
 
 - Highlighting with `bitbm25.highlight`, `highlight_ansi` and `highlight_info`. A call with no
-  `query` argument binds the statement's `==>` on the same column.
+  `query` argument binds the statement's `==>` on the same column, on the same expression, or on the
+  same `jsonb` sub-field. The call takes its analysis from the index key that answers that `==>`.
 - Snippets with `bitbm25.snippet`, `snippets` and `snippet_positions`.
+- `bitbm25.highlight_memory_limit`, 1 GB by default, limits the memory of one highlight or snippet
+  call that grows with its document and its query. A call that would pass it fails with
+  `highlight-memory-limit`, SQLSTATE 53400. Only a superuser can change the setting.
+  [The error's page](pg/docs/errors/highlight-memory-limit.md) lists what the limit covers and how long
+  a text each function serves by default.
+- `highlight_ansi` wraps lines in one pass, and a cancel or `statement_timeout` ends it.
 - `bitbm25.tokenize` and `bitbm25.maybe_quote`.
 - Inspection with `bitbm25.explain_query`, `bitbm25.index_info` and their `_text` forms.
 - Scoring controls: `bitbm25.score(ctid, dense_ratio, k1, b, term_add, term_replace)`,
@@ -243,6 +251,12 @@ of it from `main` called themselves 0.1.0, and
 - Positions and phrase queries, and prefix, wildcard, fuzzy and regex patterns.
 - Several text fields per segment, covered columns, filters, sort keys and aggregates.
 - `bitbm25::highlight` and `bitbm25::snippet`, which work from a row's text alone.
+- `Highlighter` prepares a set of queries once for many rows. `Highlighter::bound` gives the most heap
+  that a highlight of a value can use, and `Highlighter::highlights_within` holds a highlight to a
+  `Budget`.
+- Chinese conversion (`convert=`) starts no thread. The first conversion on a thread puts that thread in
+  a rayon pool of its own, which matters to a host that uses rayon, as
+  [Text and queries](README.md#text-and-queries) says.
 - `Builder::write_to` writes a segment to any `io::Write`, after it assembles the segment in
   memory. Merges encode terms on several threads.
 - `RowAnalyzer` analyzes one row into bytes that `decode_analyzed` reads and a `Builder` adds without
@@ -271,6 +285,9 @@ of it from `main` called themselves 0.1.0, and
 
 ### Fixed
 
+- The Greek stemmer stems every word. On some, such as `ισαισα`, it panicked, so a text that held one
+  couldn't be indexed. The engine now builds with a copy of `rust-stemmers` 1.2.0 in `vendor/` that has
+  this one fix.
 - A collection commit that fails before it renames the new `MANIFEST` changes nothing and keeps
   its pending adds and deletes for the next commit. One whose directory sync fails after the rename
   returns `commit-durability-unknown`: the commit is visible but may not survive a crash, and the

@@ -1,0 +1,21 @@
+# 3c26a2c 1 tracked changes; 2026-12-22 19:16:29; load5 7.88; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-tools/fr7-green.sh c2:c4a7e87 new:8e68028 m2:1adadd0 i1:9b57cee i2:eba58a1 m4:3c26a2c
+# lock taken 19:16:29
+# c2-memory at c4a7e87: . cargo test --offline --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko,oracle --test memory -- --test-threads=1 --nocapture (19:16:29)
+# c2-memory rc=101: test result: FAILED. 22 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.13s error: test failed, to rerun pass `--test memory` 
+# c2-lib at c4a7e87: . cargo test --offline --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko --lib heap_bound (19:17:05)
+# c2-lib rc=0: test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 229 filtered out; finished in 0.00s 
+# new-memory at 8e68028: . cargo test --offline --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko,oracle --test memory -- --test-threads=1 --nocapture (19:17:42)
+# new-memory rc=101: test result: FAILED. 23 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.88s error: test failed, to rerun pass `--test memory` 
+# m2-lib at 1adadd0: . cargo test --offline --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko --lib cjk (19:18:07)
+# m2-lib rc=0: test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 229 filtered out; finished in 1.02s 
+# m2-threads at 1adadd0: . cargo test --offline --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko --test opencc_threads (19:18:49)
+# m2-threads rc=0: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s 
+# m2-memory at 1adadd0: . cargo test --offline --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko,oracle --test memory -- --test-threads=1 --nocapture (19:18:55)
+# m2-memory rc=101: test result: FAILED. 23 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.16s error: test failed, to rerun pass `--test memory` 
+# i1-array_preparation_within_its_limit at 9b57cee: pg env -u PG_CONFIG CARGO_NET_OFFLINE=true cargo pgrx test pg18 array_preparation_within_its_limit (19:19:07)
+# i1-array_preparation_within_its_limit rc=0: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 908 filtered out; finished in 48.57s 
+# i2-snippet_df at eba58a1: pg env -u PG_CONFIG CARGO_NET_OFFLINE=true cargo pgrx test pg18 snippet_df (19:20:46)
+# i2-snippet_df rc=0: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 908 filtered out; finished in 64.92s 
+# m4-an_insert_checks_no_recovery_state at 3c26a2c: pg env -u PG_CONFIG CARGO_NET_OFFLINE=true cargo pgrx test pg18 an_insert_checks_no_recovery_state (19:22:42)
+# m4-an_insert_checks_no_recovery_state rc=0: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 909 filtered out; finished in 52.98s 
+# rc=0 19:24:46

@@ -1,0 +1,2 @@
+SELECT length(h), md5(h) FROM (SELECT bitbm25.highlight(body, query => 'river') AS h FROM hbig OFFSET 0) s
+SELECT bitbm25.snippet(body, query => 'river') FROM hbig

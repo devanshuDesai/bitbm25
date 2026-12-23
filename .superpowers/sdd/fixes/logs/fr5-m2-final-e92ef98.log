@@ -1,0 +1,13 @@
+# heldabort final: e92ef98, rustc 1.100.0 (0ef1bc386 2026-11-09)
+## final built with CARGO_PROFILE_RELEASE_PANIC=unwind:  Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/heldabort/src-final); Finished `release` profile [optimized] target(s) in 20.62s;
+panic strategy: unwind
+least budget that admits the value: 826880 bytes; held to 826879
+held to 826879 bytes: refused with Kind(QuotaExceeded)
+ok
+## final unwind: exit status 0
+## final built with CARGO_PROFILE_RELEASE_PANIC=abort:  Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/heldabort/src-final); Finished `release` profile [optimized] target(s) in 20.18s;
+panic strategy: abort
+least budget that admits the value: 826880 bytes; held to 826879
+held to 826879 bytes: refused with Kind(QuotaExceeded)
+ok
+## final abort: exit status 0

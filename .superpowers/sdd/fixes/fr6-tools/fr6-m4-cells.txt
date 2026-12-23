@@ -1,0 +1,12 @@
+# fr6-m4-cells.txt: the statements fr6-m4-paired.sh measures (fixes-fr6 M4), in m5-cells.txt's
+# format (workload^^name^^flags^^prologue^^statement). Setup: fr6-ab-m4-setup.sql (hx: hs's first
+# 5,000 documents, as fr3-ab-highlight-setup.sql makes it). Each cell makes its own table first, so a
+# run of one leaves no state another reads: c25 uses hv, ins and ddl use hw.
+#   c25  case 25 itself: an index made empty, 4,000 rows inserted (one aminsert each), a third
+#        deleted, VACUUM, a count; the decision cell
+#   ins  the insert phase with its DDL: an empty table and index, then the 4,000 rows inserted
+#   ddl  the DDL alone (no row); ins - ddl is the insert phase, where 4ae4f4f removes one
+#        RecoveryInProgress() a row
+m4^^c25^^timed,decide^^^^@fr3-ab-highlight-cases.txt:25
+m4^^ins^^timed^^^^DROP TABLE IF EXISTS hw; CREATE TABLE hw (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hw_idx ON hw USING bitbm25 (body); INSERT INTO hw SELECT id, body FROM hx WHERE id <= 4000
+m4^^ddl^^timed^^^^DROP TABLE IF EXISTS hw; CREATE TABLE hw (id int, body text) WITH (autovacuum_enabled = off); CREATE INDEX hw_idx ON hw USING bitbm25 (body)

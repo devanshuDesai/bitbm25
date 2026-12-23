@@ -12,6 +12,8 @@ rules every change follows: tests come first, and hot paths don't get slower.
 | `packaging/` | Release package definitions, `build.sh` and `smoke.sh` |
 | `scripts/` | Fixture generators and instruction-count gates |
 | `bench/det/` | Deterministic instruction counts for A/B comparisons |
+| `bench/engine_ab/`, `bench/analysis_ab/`, `bench/pg_ab/` | A/B scripts that build two commits fresh and compare their instruction counts, with their tests in `bench/ab_tests/` and `bench/engine_ab/test_ab.sh` |
+| `vendor/rust-stemmers/` | The `rust-stemmers` crate with one fix, which both `Cargo.toml` files patch in |
 | `fixtures/` | Analysis fixtures generated from Lead and ParadeDB |
 | `docs/superpowers/specs/` | Design specs |
 | `docs/superpowers/plans/` | Implementation plans and their ledgers |
@@ -307,8 +309,17 @@ you compare. Where it is wider than the gate, take the medians of more pairs.
 - `bench/det/backend_ab.py` does the same for backends under running postmasters, for what a
   single-user backend can't show, such as parallel query's planning.
 
-Build A and B from their own commits, copy each binary aside, and give the commands absolute
-paths. Put the medians' ratio and the per-pair spread in the pull request.
+Three more scripts build two commits and compare them in one run. Each needs `AB_DIR`, a directory
+for its builds, and its header gives its arguments. They run on macOS too.
+
+- `bench/engine_ab/ab.sh` times and counts a segment build and merges.
+- `bench/analysis_ab/ab.sh` counts analysis, highlights and the start of a search, and fails when
+  the two sides' results differ.
+- `bench/pg_ab/ab.sh` counts SQL statements in a backend of each side's release build, and fails when
+  their results differ.
+
+For the tools in `bench/det/`, build A and B from their own commits, copy each binary aside, and give
+the commands absolute paths. Put the medians' ratio and the per-pair spread in the pull request.
 
 ## Licences
 
@@ -318,9 +329,10 @@ contribution you intentionally submit for inclusion, as defined in the Apache-2.
 dual licensed as above, without any additional terms or conditions.
 
 Code and data from other projects stay under their own licences, with their full texts in
-`licenses/analysis/`. The README's [Analysis data licences](README.md#analysis-data-licences)
-lists them. Copy nothing from ParadeDB or Lead, which are both AGPL. Run them only to make test
-fixtures and comparisons.
+`licenses/analysis/`, or in the crate's own directory for one in `vendor/`. The README's
+[Analysis data licences](README.md#analysis-data-licences) lists the analysis code and data. Copy
+nothing from ParadeDB or Lead, which are both AGPL. Run them only to make test fixtures and
+comparisons.
 
 ## Design specs
 

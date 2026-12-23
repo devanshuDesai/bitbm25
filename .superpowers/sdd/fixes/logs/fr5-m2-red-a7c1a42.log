@@ -1,0 +1,11 @@
+# heldabort red: a7c1a42, rustc 1.100.0 (0ef1bc386 2026-11-09)
+## red built with CARGO_PROFILE_RELEASE_PANIC=unwind:  Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/heldabort/src-red); Finished `release` profile [optimized] target(s) in 14.66s;
+panic strategy: unwind
+least budget that admits the value: 826880 bytes; held to 826879
+held to 826879 bytes: refused with Kind(QuotaExceeded)
+ok
+## red unwind: exit status 0
+## red built with CARGO_PROFILE_RELEASE_PANIC=abort:  Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fr5-bench/heldabort/src-red); Finished `release` profile [optimized] target(s) in 13.89s;
+panic strategy: abort
+.superpowers/sdd/fixes/fr5-tools/heldabort.sh: line 11: 91365 Abort trap: 6           $b/target/release/heldabort
+## red abort: exit status 134 (signal 6)

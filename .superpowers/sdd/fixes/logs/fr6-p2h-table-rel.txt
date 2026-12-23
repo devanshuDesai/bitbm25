@@ -1,0 +1,21 @@
+log: ab-fr6-rel-98eb1cb-final-20261221-115719-cKXtpg.log (base 98eb1cb, head 4019f6f); # bench lock /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr6-bench.lock taken Mon Dec 21 11:57:19 PST 2026, lock scope run
+round 5: ab-fr5-rel-98eb1cb-clean-20261220-004740-MCPVYa.log
+
+| Case | base 98eb1cb | head 4019f6f | head vs base | round 5 (e92ef98 vs 98eb1cb) | verdict |
+|---|---|---|---|---|---|
+| analyze:standard_stem=english:en | 2.6084G [2.6080-2.6111] | 2.6064G [2.6062-2.6080] | -0.076% | +0.000% | within |
+| analyze:standard_stem=greek:el | 8.7595G [8.7591-8.7748] | 7.7154G [7.7144-7.7173] | -11.920% | +0.041% | within |
+| analyze:standard:en | 0.3837G [0.3837-0.3838] | 0.3806G [0.3806-0.3807] | -0.802% | -0.002% | within |
+| highlight:standard_stem=english:tion_OR_"the_house":en | 3.8905G [3.8900-3.8909] | 3.8316G [3.8296-3.8333] | -1.512% | -0.047% | within |
+| analyze:standard:dense | 1.6105G [1.6105-1.6106] | 1.5925G [1.5925-1.5929] | -1.116% | +0.000% | within |
+| highlight:standard:a_OR_q:dense | 3.4594G [3.4586-3.4602] | 3.4340G [3.4331-3.4348] | -0.735% | -0.038% | within |
+| analyze:standard_stem=english:distinct | 2.1791G [2.1790-2.1797] | 2.1764G [2.1764-2.1766] | -0.124% | -0.001% | within |
+| highlight:standard_stem=english:@many:distinct | 5.7210G [5.7203-5.7217] | 4.1877G [4.1874-4.1884] | -26.800% | -0.218% | within |
+| analyze:ngram_ngram=2,4:en | 2.7715G [2.7715-2.7716] | 2.7508G [2.7508-2.7513] | -0.747% | +0.000% | within |
+| analyze:edge_ngram_ngram=1,5:en | 0.9028G [0.9028-0.9028] | 0.8858G [0.8858-0.8859] | -1.882% | +0.000% | within |
+| highlight:ngram_ngram=3,3:house:en | 11.0770G [11.0758-11.0791] | 10.8969G [10.8958-10.8972] | -1.626% | -0.677% | within |
+| highlight:ngram_ngram=1,2:a_b:dense | 9.4492G [9.4415-9.4644] | 9.1477G [9.1451-9.1500] | -3.191% | -2.305% | within |
+| highlight:standard:zz:dense | 2.8725G [2.8714-2.8752] | 2.8503G [2.8500-2.8531] | -0.773% | +0.001% | within |
+
+largest change: -0.076% (analyze:standard_stem=english:en); every result equal: True
+

@@ -1,0 +1,107 @@
+# same-path bisect: 8e03ccc df29bc6 (Mon Dec 21 03:58:42 PST 2026)
+# load at start:  3:58  up 2 days, 12:29, 1 user, load averages: 3.19 5.73 5.95
+round=1 case=1 bin=bin-8e03ccc instructions=292445950 result=af65fef3983db39dd7bfc2d2cd91250e
+round=1 case=1 bin=bin-df29bc6 instructions=289442022 result=af65fef3983db39dd7bfc2d2cd91250e
+round=1 case=2 bin=bin-8e03ccc instructions=383124686 result=af65fef3983db39dd7bfc2d2cd91250e
+round=1 case=2 bin=bin-df29bc6 instructions=384221205 result=af65fef3983db39dd7bfc2d2cd91250e
+round=1 case=3 bin=bin-8e03ccc instructions=383133358 result=af65fef3983db39dd7bfc2d2cd91250e
+round=1 case=3 bin=bin-df29bc6 instructions=384228829 result=af65fef3983db39dd7bfc2d2cd91250e
+round=1 case=4 bin=bin-8e03ccc instructions=559418057 result=70e93e1c0f06b7638b59164b278512ff
+round=1 case=4 bin=bin-df29bc6 instructions=560711336 result=70e93e1c0f06b7638b59164b278512ff
+round=1 case=5 bin=bin-8e03ccc instructions=1264949087 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=1 case=5 bin=bin-df29bc6 instructions=1246880721 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=1 case=6 bin=bin-8e03ccc instructions=1606908775 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=1 case=6 bin=bin-df29bc6 instructions=1614100253 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=1 case=7 bin=bin-8e03ccc instructions=2663021750 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=1 case=7 bin=bin-df29bc6 instructions=2673248408 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=1 case=8 bin=bin-8e03ccc instructions=2756101385 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=1 case=8 bin=bin-df29bc6 instructions=2771509228 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=2 case=1 bin=bin-df29bc6 instructions=289435933 result=af65fef3983db39dd7bfc2d2cd91250e
+round=2 case=1 bin=bin-8e03ccc instructions=292449304 result=af65fef3983db39dd7bfc2d2cd91250e
+round=2 case=2 bin=bin-df29bc6 instructions=386304777 result=af65fef3983db39dd7bfc2d2cd91250e
+round=2 case=2 bin=bin-8e03ccc instructions=383292962 result=af65fef3983db39dd7bfc2d2cd91250e
+round=2 case=3 bin=bin-df29bc6 instructions=384248233 result=af65fef3983db39dd7bfc2d2cd91250e
+round=2 case=3 bin=bin-8e03ccc instructions=383128109 result=af65fef3983db39dd7bfc2d2cd91250e
+round=2 case=4 bin=bin-df29bc6 instructions=560753776 result=70e93e1c0f06b7638b59164b278512ff
+round=2 case=4 bin=bin-8e03ccc instructions=559514571 result=70e93e1c0f06b7638b59164b278512ff
+round=2 case=5 bin=bin-df29bc6 instructions=1246877253 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=2 case=5 bin=bin-8e03ccc instructions=1264880683 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=2 case=6 bin=bin-df29bc6 instructions=1614088511 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=2 case=6 bin=bin-8e03ccc instructions=1606893837 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=2 case=7 bin=bin-df29bc6 instructions=2674616156 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=2 case=7 bin=bin-8e03ccc instructions=2663044623 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=2 case=8 bin=bin-df29bc6 instructions=2771504940 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=2 case=8 bin=bin-8e03ccc instructions=2756099093 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=3 case=1 bin=bin-8e03ccc instructions=292446051 result=af65fef3983db39dd7bfc2d2cd91250e
+round=3 case=1 bin=bin-df29bc6 instructions=289430399 result=af65fef3983db39dd7bfc2d2cd91250e
+round=3 case=2 bin=bin-8e03ccc instructions=383124686 result=af65fef3983db39dd7bfc2d2cd91250e
+round=3 case=2 bin=bin-df29bc6 instructions=384232896 result=af65fef3983db39dd7bfc2d2cd91250e
+round=3 case=3 bin=bin-8e03ccc instructions=383131262 result=af65fef3983db39dd7bfc2d2cd91250e
+round=3 case=3 bin=bin-df29bc6 instructions=384221205 result=af65fef3983db39dd7bfc2d2cd91250e
+round=3 case=4 bin=bin-8e03ccc instructions=559860227 result=70e93e1c0f06b7638b59164b278512ff
+round=3 case=4 bin=bin-df29bc6 instructions=561242672 result=70e93e1c0f06b7638b59164b278512ff
+round=3 case=5 bin=bin-8e03ccc instructions=1264879746 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=3 case=5 bin=bin-df29bc6 instructions=1246915198 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=3 case=6 bin=bin-8e03ccc instructions=1606900829 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=3 case=6 bin=bin-df29bc6 instructions=1614095443 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=3 case=7 bin=bin-8e03ccc instructions=2663014785 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=3 case=7 bin=bin-df29bc6 instructions=2673232804 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=3 case=8 bin=bin-8e03ccc instructions=2756117663 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=3 case=8 bin=bin-df29bc6 instructions=2771494203 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=4 case=1 bin=bin-df29bc6 instructions=289469632 result=af65fef3983db39dd7bfc2d2cd91250e
+round=4 case=1 bin=bin-8e03ccc instructions=292486946 result=af65fef3983db39dd7bfc2d2cd91250e
+round=4 case=2 bin=bin-df29bc6 instructions=384288209 result=af65fef3983db39dd7bfc2d2cd91250e
+round=4 case=2 bin=bin-8e03ccc instructions=383179735 result=af65fef3983db39dd7bfc2d2cd91250e
+round=4 case=3 bin=bin-df29bc6 instructions=384282871 result=af65fef3983db39dd7bfc2d2cd91250e
+round=4 case=3 bin=bin-8e03ccc instructions=383205981 result=af65fef3983db39dd7bfc2d2cd91250e
+round=4 case=4 bin=bin-df29bc6 instructions=560751866 result=70e93e1c0f06b7638b59164b278512ff
+round=4 case=4 bin=bin-8e03ccc instructions=559956079 result=70e93e1c0f06b7638b59164b278512ff
+round=4 case=5 bin=bin-df29bc6 instructions=1246875047 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=4 case=5 bin=bin-8e03ccc instructions=1264884666 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=4 case=6 bin=bin-df29bc6 instructions=1614111046 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=4 case=6 bin=bin-8e03ccc instructions=1606894189 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=4 case=7 bin=bin-df29bc6 instructions=2673284594 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=4 case=7 bin=bin-8e03ccc instructions=2663029426 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=4 case=8 bin=bin-df29bc6 instructions=2771506938 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=4 case=8 bin=bin-8e03ccc instructions=2756112215 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=5 case=1 bin=bin-8e03ccc instructions=292442128 result=af65fef3983db39dd7bfc2d2cd91250e
+round=5 case=1 bin=bin-df29bc6 instructions=289430357 result=af65fef3983db39dd7bfc2d2cd91250e
+round=5 case=2 bin=bin-8e03ccc instructions=383124646 result=af65fef3983db39dd7bfc2d2cd91250e
+round=5 case=2 bin=bin-df29bc6 instructions=384221225 result=af65fef3983db39dd7bfc2d2cd91250e
+round=5 case=3 bin=bin-8e03ccc instructions=383268958 result=af65fef3983db39dd7bfc2d2cd91250e
+round=5 case=3 bin=bin-df29bc6 instructions=384224533 result=af65fef3983db39dd7bfc2d2cd91250e
+round=5 case=4 bin=bin-8e03ccc instructions=562746194 result=70e93e1c0f06b7638b59164b278512ff
+round=5 case=4 bin=bin-df29bc6 instructions=561239831 result=70e93e1c0f06b7638b59164b278512ff
+round=5 case=5 bin=bin-8e03ccc instructions=1264964604 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=5 case=5 bin=bin-df29bc6 instructions=1246929813 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=5 case=6 bin=bin-8e03ccc instructions=1606906870 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=5 case=6 bin=bin-df29bc6 instructions=1614111769 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=5 case=7 bin=bin-8e03ccc instructions=2663004205 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=5 case=7 bin=bin-df29bc6 instructions=2673224375 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=5 case=8 bin=bin-8e03ccc instructions=2756134352 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=5 case=8 bin=bin-df29bc6 instructions=2771584632 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=6 case=1 bin=bin-df29bc6 instructions=289433975 result=af65fef3983db39dd7bfc2d2cd91250e
+round=6 case=1 bin=bin-8e03ccc instructions=292444171 result=af65fef3983db39dd7bfc2d2cd91250e
+round=6 case=2 bin=bin-df29bc6 instructions=384221205 result=af65fef3983db39dd7bfc2d2cd91250e
+round=6 case=2 bin=bin-8e03ccc instructions=383155133 result=af65fef3983db39dd7bfc2d2cd91250e
+round=6 case=3 bin=bin-df29bc6 instructions=384221230 result=af65fef3983db39dd7bfc2d2cd91250e
+round=6 case=3 bin=bin-8e03ccc instructions=383124686 result=af65fef3983db39dd7bfc2d2cd91250e
+round=6 case=4 bin=bin-df29bc6 instructions=560555428 result=70e93e1c0f06b7638b59164b278512ff
+round=6 case=4 bin=bin-8e03ccc instructions=560529472 result=70e93e1c0f06b7638b59164b278512ff
+round=6 case=5 bin=bin-df29bc6 instructions=1247775541 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=6 case=5 bin=bin-8e03ccc instructions=1264878895 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=6 case=6 bin=bin-df29bc6 instructions=1614090885 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=6 case=6 bin=bin-8e03ccc instructions=1606896010 result=926a1ac4d8f070cdc3fcdcb6b3dbf7a7
+round=6 case=7 bin=bin-df29bc6 instructions=2673239356 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=6 case=7 bin=bin-8e03ccc instructions=2663006790 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=6 case=8 bin=bin-df29bc6 instructions=2771502427 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+round=6 case=8 bin=bin-8e03ccc instructions=2757695867 result=cdc37e9dbad7e1dc7450e353cfe3a6dd
+# median 1 (analyze|standard case=preserve accents=preserve|en): bin-8e03ccc 0.2924G [0.2924-0.2925] +0.000%; bin-df29bc6 0.2894G [0.2894-0.2895] -1.030%; results equal
+# median 2 (analyze|standard accents=preserve|en): bin-8e03ccc 0.3831G [0.3831-0.3833] +0.000%; bin-df29bc6 0.3842G [0.3842-0.3863] +0.284%; results equal
+# median 3 (analyze|standard|en): bin-8e03ccc 0.3831G [0.3831-0.3833] +0.000%; bin-df29bc6 0.3842G [0.3842-0.3843] +0.286%; results equal
+# median 4 (analyze|standard stop=english|en): bin-8e03ccc 0.5599G [0.5594-0.5627] +0.000%; bin-df29bc6 0.5608G [0.5606-0.5612] +0.151%; results equal
+# median 5 (analyze|standard case=preserve accents=preserve|dense): bin-8e03ccc 1.2649G [1.2649-1.2650] +0.000%; bin-df29bc6 1.2469G [1.2469-1.2478] -1.422%; results equal
+# median 6 (analyze|standard|dense): bin-8e03ccc 1.6069G [1.6069-1.6069] +0.000%; bin-df29bc6 1.6141G [1.6141-1.6141] +0.448%; results equal
+# median 7 (analyze|ngram ngram=2,4 case=preserve accents=preserve|en): bin-8e03ccc 2.6630G [2.6630-2.6630] +0.000%; bin-df29bc6 2.6732G [2.6732-2.6746] +0.384%; results equal
+# median 8 (analyze|ngram ngram=2,4|en): bin-8e03ccc 2.7561G [2.7561-2.7577] +0.000%; bin-df29bc6 2.7715G [2.7715-2.7716] +0.558%; results equal
+# load at end:  3:58  up 2 days, 12:29, 1 user, load averages: 3.02 5.60 5.90

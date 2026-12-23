@@ -1,0 +1,15 @@
+stage cjkpg:98eb1cb (head 9095dd3): waiting for the build lock 04:34:54
+46c46
+< HERE=$(cd "$(dirname "$0")" && pwd)
+---
+> HERE=/Volumes/ExternalData/exp/bitbm25-fixes/bench/pg_ab
+89c89
+< 	run="cargo pgrx package --pg-config $PG_CONFIG --out-dir $pkg"
+---
+> 	run="cargo pgrx package --pg-config $PG_CONFIG --features icu,jieba,chinese-convert,lindera-ja,lindera-ko,lindera-zh --out-dir $pkg"
+round 1, base, case 8 (LOAD 'pg_bitbm25'; SELECT count(*) >= 0 FROM (SELECT set_config(name, '64GB', false) FROM pg_settings WHERE name = 'bitbm25.highlight_memory_limit') s; SELECT sum(length(h)), md5(string_agg(h, E'
+' ORDER BY id)) FROM (SELECT id, bitbm25.highlight(body, query => 'ビジネス', tokenizer => 'lindera_ja') AS h FROM hlj OFFSET 0) s): psql failed
+diagnostics kept in /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/logs/ab-fr6-cjkpg-98eb1cb-clean-20261221-045134-JC1L37.log
+pgrel fr6-cjkpg-98eb1cb-clean rc=1
+stage cjkpg:98eb1cb (head 9095dd3) rc=0 04:57:05
+queue done Mon Dec 21 04:57:05 PST 2026
