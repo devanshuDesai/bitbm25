@@ -210,13 +210,13 @@ fn is_live(del: &[u64], row: usize) -> bool {
     del.get(row >> SHIFT).is_none_or(|w| w >> (row & 63) & 1 == 0)
 }
 
-static PREFIX: [u8; 2] = [0, 0];
+const PREFIX: &[u8] = &[0, 0];
 
-/// The field number an input's keys take in the output (`Shape::pre`), or no bytes. Those are no
-/// bytes of a static, never `&[]`: that is an unmapped address, and glibc's AVX-512 memcmp of no
-/// bytes there takes 52 ns on Zen 4, not 2 (`bench/merge_walk.rs`, `heap_empty` against `heap_slice`).
+/// The field number an input's keys take in the output (`Shape::pre`), or no bytes. Not to compare
+/// with: `&[]` is an unmapped address, and glibc's AVX-512 memcmp of no bytes there takes 52 ns on
+/// Zen 4, not 2 (`bench/merge_walk.rs empty`).
 fn prefix(pre: bool) -> &'static [u8] {
-    &PREFIX[..2 * pre as usize]
+    if pre { PREFIX } else { &[] }
 }
 
 /// Input `k`'s next output key, None if it has ended.
@@ -370,7 +370,7 @@ pub(crate) fn sizing_bound(segs: &[SegView], schema: Option<&Schema>, threads: u
     let heads = n * std::mem::size_of::<Option<Meta>>() as u64 + Walk::bytes(segs.len());
     let cuts = batches.checked_mul(std::mem::size_of::<Vec<u8>>() as u64 + longest)?;
     let records = batches.checked_mul(std::mem::size_of::<BatchSize>() as u64 + 8 + npf * std::mem::size_of::<(u16, u64)>() as u64)?;
-    let fields = nf * (std::mem::size_of::<seg::FieldShape>() as u64 + 3 * 8 + 4);
+    let fields = nf * (std::mem::size_of::<seg::FieldShape>() as u64 + 3 * 8);
     let inputs = n * (8 + 1 + 8 + 16);
     // the shape: each field's settings as `shape` takes them (one built at a time to measure)
     let texts = (0..nf as usize).map(|f| match segs.iter().find_map(|s| s.0.fields.get(f)) {
@@ -421,9 +421,8 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
     let longest = (0..n).map(|s| keys[s] + 2 * shape.pre[s] as usize).max().unwrap_or(0);
     // per field: live extended rows, NULLs anywhere, the widest row (length or extent)
     let mut fields = charged!(Charge::E8Cuts, Vec::with_capacity(shape.nf));
-    let mut widest = Vec::with_capacity(shape.nf);
     for f in 0..shape.nf {
-        let (mut ext, mut wid) = (0usize, 0u32);
+        let (mut ext, mut widest) = (0usize, 0u32);
         for (idx, del) in segs {
             let Some(fd) = idx.fields.get(f) else { continue };
             for r in 0..idx.rows() {
@@ -433,13 +432,12 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
                 if is_live(del, r) {
                     let e = fd.extent(r);
                     ext += e.is_some() as usize;
-                    wid = wid.max(fd.dl(r)).max(e.unwrap_or(0));
+                    widest = widest.max(fd.dl(r)).max(e.unwrap_or(0));
                 }
             }
         }
         let nulls = segs.iter().any(|s| s.0.fields.get(f).is_none_or(|fd| fd.has_nulls()));
-        fields.push(seg::FieldShape { positions: shape.out_pos[f], nulls, ext, texts: seg::texts_len(&shape.cfgs[f]) });
-        widest.push(wid);
+        fields.push(seg::FieldShape { positions: shape.out_pos[f], nulls, ext, widest, texts: seg::texts_len(&shape.cfgs[f]) });
     }
     // columns: the largest one's merge (E7, C20); the host's stop called every `COLUMN_TICK`
     // rows, as the column merge calls it in assembly (G7)
@@ -488,7 +486,7 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
     }
     let mut heads: Vec<Option<Meta>> = iters.iter_mut().map(|it| it.next()).collect();
     let mut walk = Walk::new(n).map_err(oom("a merge's term walk"))?;
-    walk.reset(n, |s| next_key(&heads, &iters, &shape.pre, s));
+    walk.reset(n, |s| next_key(&heads, &iters, &shape.pre, s), |k| t.tick(k)).ok_or_else(interrupted)?;
     let mut name: Vec<u8> = Vec::with_capacity(longest);
     let (mut batch, mut n_max, mut p_max, mut terms, mut lex_bytes) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut read, all_terms) = (0u64, segs.iter().map(|s| s.0.terms_count() as u64).sum::<u64>());
@@ -556,10 +554,14 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
             }
             heads[s] = iters[s].next();
             read += 1;
+            // entries read from their metas alone are told of nowhere else
+            if read % (1 << 16) == 0 && t.tick(1 << 16) {
+                return Err(interrupted());
+            }
             #[cfg(feature = "oracle")]
             crate::oracle::term_walked();
         }
-        walk.advance(|s| next_key(&heads, &iters, &shape.pre, s));
+        walk.advance(|s| next_key(&heads, &iters, &shape.pre, s), |k| t.tick(k)).ok_or_else(interrupted)?;
         if t.term() {
             return Err(interrupted());
         }
@@ -573,7 +575,7 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
         let mut inline = 0;
         if positions {
             if post > 2 {
-                let w = seg::positions_words_bound(post, pos, max_tf.min(pos as u32), widest[field]) as u64;
+                let w = seg::positions_words_bound(post, pos, max_tf.min(pos as u32), fields[field].widest) as u64;
                 b.pos_words += w;
                 b.max_field = b.max_field.max(Some(field as u16));
                 field_words[field] += w;
@@ -731,7 +733,7 @@ impl crate::Merge {
             .map(|f| {
                 let cfg = segs.iter().find_map(|s| s.0.fields.get(f)).map(|fd| fd.cfg.clone()).or_else(|| schema.map(|s| seg::FieldCfg::of(&s.fields[f])))?;
                 let nulls = segs.iter().any(|s| s.0.fields.get(f).is_none_or(|fd| fd.has_nulls()));
-                Some(seg::FieldShape { positions: cfg.positions, nulls, ext: 0, texts: seg::texts_len(&cfg) })
+                Some(seg::FieldShape { positions: cfg.positions, nulls, ext: 0, widest: 0, texts: seg::texts_len(&cfg) })
             })
             .collect::<Option<_>>()?;
         let keys: Vec<u64> = segs.iter().map(|s| s.0.longest_key_bound() as u64).collect();
@@ -1038,11 +1040,12 @@ impl<'s> Worker<'s> {
         let (from, to) = (b.checked_sub(1).map(|i| &s.cuts[i][..]), s.cuts.get(b).map(|c| &c[..]));
         // the iterators, moved to the batch's start, their key buffers kept
         for (k, it) in self.iters.iter_mut().enumerate() {
-            let p = prefix(s.shape.pre[k]);
             match from {
                 None => it.restart(),
-                Some(f) if f.starts_with(p) => it.seek(&f[p.len()..]),
-                Some(f) if f < p => it.restart(),
+                Some(f) if !s.shape.pre[k] => it.seek(f),
+                // a promoted input's keys all start with the field: from there on, or all, or none
+                Some(f) if f.starts_with(PREFIX) => it.seek(&f[PREFIX.len()..]),
+                Some(f) if f < PREFIX => it.restart(),
                 Some(_) => it.finish(),
             }
         }
@@ -1050,7 +1053,7 @@ impl<'s> Worker<'s> {
         for it in &mut self.iters {
             self.heads.push(it.next());
         }
-        self.walk.reset(segs.len(), |k| next_key(&self.heads, &self.iters, &s.shape.pre, k));
+        self.walk.reset(segs.len(), |k| next_key(&self.heads, &self.iters, &s.shape.pre, k), |k| t.tick(k)).ok_or_else(interrupted)?;
         while let Some(&first) = self.walk.holders().first() {
             let (field, term) = (prefix(s.shape.pre[first as usize]), self.iters[first as usize].term());
             self.name.clear();
@@ -1121,7 +1124,7 @@ impl<'s> Worker<'s> {
                 #[cfg(feature = "oracle")]
                 crate::oracle::term_walked();
             }
-            self.walk.advance(|k| next_key(&self.heads, &self.iters, &s.shape.pre, k));
+            self.walk.advance(|k| next_key(&self.heads, &self.iters, &s.shape.pre, k), |k| t.tick(k)).ok_or_else(interrupted)?;
             if t.term() {
                 return Err(interrupted());
             }
@@ -1131,6 +1134,7 @@ impl<'s> Worker<'s> {
             self.term_rows.clear();
             self.tfs.clear();
             self.sorted.clear();
+            let field = seg::key_field(&self.name, s.shape.nf > 1) as usize;
             if self.ascending(t)? {
                 // nothing to order: the postings' positions already stand in the term's order
                 pieces(self.pairs.len(), t, |p| {
@@ -1140,9 +1144,9 @@ impl<'s> Worker<'s> {
                 std::mem::swap(&mut self.at, &mut self.sorted);
             } else {
                 self.sort_runs(t)?;
-                self.merge_runs(s.shape.out_pos[seg::key_field(&self.name, s.shape.nf > 1) as usize], t)?;
+                self.merge_runs(s.shape.out_pos[field], t)?;
             }
-            match enc.term_ticked(&mut out, &self.name, &self.term_rows, &self.tfs, &self.sorted, t) {
+            match enc.term_ticked(&mut out, &self.name, &self.term_rows, &self.tfs, &self.sorted, s.fields[field].widest, t) {
                 Ok(()) => {}
                 Err(EncodeStop::Stopped) => return Err(interrupted()),
                 Err(EncodeStop::Overrun) => return Err(batch_bound(format!("batch {b} encoded past its bound of {} bytes", s.bounds[b]))),
@@ -1259,23 +1263,43 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
             // each input already ascends by length: merge them (no sort)
             let mut heap = std::collections::BinaryHeap::with_capacity(segs.len());
             let mut next = vec![0usize; segs.len()];
-            let first_live = |k: usize, from: usize| (from..segs[k].0.rows()).find(|&r| is_live(segs[k].1, r));
+            // an input's next live row from `from` on: the ticker is told of the rows looked at, the
+            // excluded ones too, 2^16 at a time
+            let mut looked = 0usize;
+            let mut first_live = |k: usize, from: usize| -> io::Result<Option<usize>> {
+                for r in from..segs[k].0.rows() {
+                    if looked % (1 << 16) == 0 && t.tick(1 << 16) {
+                        return Err(interrupted());
+                    }
+                    looked += 1;
+                    #[cfg(feature = "oracle")]
+                    crate::oracle::op(1);
+                    if is_live(segs[k].1, r) {
+                        return Ok(Some(r));
+                    }
+                }
+                Ok(None)
+            };
             let dl = |k: usize, r: usize| segs[k].0.fields.get(sh.by).map_or(0, |f| f.dl(r));
             for k in 0..segs.len() {
-                if let Some(r) = first_live(k, 0) {
+                if let Some(r) = first_live(k, 0)? {
                     heap.push(std::cmp::Reverse((dl(k, r), k as u32, r as u32)));
                     next[k] = r + 1;
                 }
             }
-            while let Some(std::cmp::Reverse(x)) = heap.pop() {
-                if rows.len() % (1 << 16) == 0 && t.tick(1 << 16) {
-                    return Err(interrupted());
-                }
-                rows.push(x);
-                let k = x.1 as usize;
-                if let Some(r) = first_live(k, next[k]) {
-                    heap.push(std::cmp::Reverse((dl(k, r), k as u32, r as u32)));
+            while let Some(std::cmp::Reverse(mut x)) = heap.pop() {
+                // the first input's rows for as long as they come before the next input's first:
+                // its rows of one length always do, so the heap turns once a stretch, not a row
+                let (k, until) = (x.1 as usize, heap.peek().map(|h| h.0));
+                loop {
+                    rows.push(x);
+                    let Some(r) = first_live(k, next[k])? else { break };
                     next[k] = r + 1;
+                    x = (dl(k, r), k as u32, r as u32);
+                    if until.is_some_and(|u| x > u) {
+                        heap.push(std::cmp::Reverse(x));
+                        break;
+                    }
                 }
             }
         } else {

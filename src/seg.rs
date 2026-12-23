@@ -3338,21 +3338,22 @@ pub(crate) enum EncodeStop {
 impl Encoder {
     /// `term` for a prepared merge (R7, C1): checks first that the batch's reserved vectors have
     /// room for the term at its bound (`term_words_bound`, `positions_words_bound`), so encoding
-    /// never grows them; reports its work to `t`.
-    pub(crate) fn term_ticked(&self, out: &mut Encoded, name: &[u8], rows: &[u32], tfs: &[u32], positions: &[u32], t: &mut impl Ticker) -> Result<(), EncodeStop> {
+    /// never grows them; reports its work to `t`. `widest` is its field's widest live row
+    /// (`FieldShape::widest`), by which the sizing pass reserved each term's room: no term it
+    /// reserved for is refused, and one past the room is, the bound being no smaller than by the
+    /// term's own rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn term_ticked(&self, out: &mut Encoded, name: &[u8], rows: &[u32], tfs: &[u32], positions: &[u32], widest: u32, t: &mut impl Ticker) -> Result<(), EncodeStop> {
         let field = key_field(name, self.fields.len() > 1);
         let f = &self.fields[field as usize];
         let room = |len: usize, cap: usize, need: usize| cap - len >= need;
-        let (mut ones, mut big, mut max_tf, mut widest) = (true, 0usize, 0u32, 0u32);
-        // the term's rows scanned a tick's worth at a time, counted across terms (F11)
+        let (mut ones, mut big, mut max_tf) = (true, 0usize, 0u32);
+        // the term's tfs scanned a tick's worth at a time, counted across terms (F11)
         chunked(rows.len(), t, |p| {
-            for (&r, &tf) in rows[p.clone()].iter().zip(&tfs[p]) {
+            for &tf in &tfs[p] {
                 ones &= tf == 1;
                 big += (tf >= 255) as usize;
                 max_tf = max_tf.max(tf);
-                if f.positions {
-                    widest = widest.max(f.wid[r as usize]);
-                }
             }
         })
         .ok_or(EncodeStop::Stopped)?;
@@ -3500,6 +3501,8 @@ pub(crate) struct FieldShape {
     pub(crate) nulls: bool,
     /// Live rows whose positions' extent passes their length.
     pub(crate) ext: usize,
+    /// Its widest live row: the larger of a length and a positions' extent.
+    pub(crate) widest: u32,
     /// Its analyzers' text forms' bytes (`FieldCfg::texts`, without the lengths).
     pub(crate) texts: usize,
 }

@@ -127,6 +127,11 @@ No conflict.
 No conflict. docs/operations.md and CHANGELOG.md said that VACUUM leaves out only what doesn't fit; they
 now say, as pg/README.md does, that it limits the work it spends looking and can leave a merge that fits.
 
+## Merge 8: 3e213709 (the merge walk's and the encoder's changes after their reviews)
+
+One conflict, in the write path's ledger, where both branches had added a block at the end. Both are kept,
+the redesign's first.
+
 ## What ran here
 
 On merge 1: `cargo check` of the engine (plain, and all targets with the test features), of the

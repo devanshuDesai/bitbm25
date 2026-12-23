@@ -1976,6 +1976,15 @@ fn check_schema<'a>(schema: &Schema, mut parts: impl Iterator<Item = &'a Index>)
     }
 }
 
+/// A merge's inputs are at most what its walk can number (`Walk::MOST`): past that, a prepared
+/// merge would leave out postings without a word.
+fn check_inputs(n: usize) -> io::Result<()> {
+    match n > walk::Walk::MOST {
+        true => Err(refuse("builder-limit", format!("a merge takes at most {} segments, not {n}", walk::Walk::MOST))),
+        false => Ok(()),
+    }
+}
+
 /// One call's interrupt, latched (`Search::latch`).
 struct Latch<'a> {
     s: &'a Search,
@@ -2827,6 +2836,7 @@ impl Merge {
     /// exclusion must be its segment's. The output keeps the first part's tuning: pass parts
     /// oldest first.
     pub fn new(parts: Vec<Part>) -> io::Result<Merge> {
+        check_inputs(parts.len())?;
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
             return Err(refuse("exclusion-foreign", format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
         }
@@ -3664,6 +3674,14 @@ mod tests {
         heavy.insert(200, format!("{}t1", "t0 ".repeat(255))); // tf exactly 255
         heavy.push("t1 ".repeat(1000));
         vec![corpus(3_000, 0x9E3779B97F4A7C15, 40), corpus(1_000, 7, 400), heavy, sparse_corpus(6_000, 21)]
+    }
+
+    /// A merge of more inputs than its walk can number is refused by their count alone.
+    #[test]
+    fn merge_inputs_limited() {
+        assert!(check_inputs(1 << 30).is_ok());
+        let e = check_inputs((1 << 30) + 1).unwrap_err();
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "builder-limit", .. })), "{e}");
     }
 
     #[test]
