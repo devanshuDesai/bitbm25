@@ -476,14 +476,15 @@ pub(crate) fn no_query() -> ! {
 /// call's memory bound may count, the bound the engine derives from the document's bytes, its
 /// analyzer and its query, and what the call builds from the marks. A call whose bound passes it
 /// is held to it as the document is read, and refused when its tokens or marks would pass it
-/// (fixes-fr3 I1). What the bound leaves out is listed in the error's page (fixes-fr7 M6).
+/// (fixes-fr3 I1). It covers what grows with the document or the query, and not state of a fixed
+/// size built once for the backend or a call site; the error's page lists both (fixes-fr8).
 pub(crate) static HIGHLIGHT_MEMORY_LIMIT: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(1 << 20);
 
 pub(crate) fn register_guc() {
     pgrx::GucRegistry::define_int_guc(
         c"bitbm25.highlight_memory_limit",
         c"Sets the most memory one bitbm25 highlight or snippet call's memory bound may count.",
-        c"The bound counts what grows with the document, its analyzer and its query, not what outlives the call (dictionaries, prepared queries) or PostgreSQL's own memory. A call whose bound passes this is held to it as it reads the document, and refused with an error when its tokens or marks would pass it.",
+        c"The bound counts what grows with the document, its analyzer and its query, not what is built once and kept (dictionaries, prepared queries) or PostgreSQL's own memory. A call whose bound passes this is held to it as it reads the document, and refused with an error when its tokens or marks would pass it.",
         &HIGHLIGHT_MEMORY_LIMIT,
         64,
         i32::MAX,

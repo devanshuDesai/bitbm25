@@ -88,3 +88,71 @@ fn jieba_compiles_nothing_in_a_later_call() {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     });
 }
+
+/// fixes-fr8 item 8: what each dictionary tokenizer builds in a backend, once, is what the error
+/// page says: from naming the analyzer to its first text, by a process that has built nothing, the
+/// heap kept and the most held at once are within the page's two figures (MB, one decimal), and no
+/// more than a twentieth below them.
+#[cfg(any(feature = "jieba", feature = "chinese-convert", feature = "lindera-ja", feature = "lindera-ko", feature = "lindera-zh"))]
+#[test]
+fn first_uses_are_what_the_page_says() {
+    const FORM: &str = "BITBM25_ONE_TIME_FORM";
+    let used = |form: &str| {
+        let before = LIVE.get();
+        PEAK.set(before);
+        let a: bitbm25::Analyzer = form.parse().unwrap();
+        a.for_each_token("漢字", |_, _, _| {});
+        println!("first use: {} {}", LIVE.get() - before, PEAK.get() - before);
+    };
+    if let Ok(form) = std::env::var(FORM) {
+        return used(&form);
+    }
+    let page = include_str!("../pg/docs/errors/highlight-memory-limit.md");
+    // the page's line, and a form whose first use is all of it
+    #[allow(unused_mut)]
+    let mut lines: Vec<(&str, &str)> = Vec::new();
+    #[cfg(feature = "jieba")]
+    lines.push(("- `jieba`:", "jieba"));
+    #[cfg(feature = "chinese-convert")]
+    lines.push(("- `chinese_convert`:", "chinese_compatible convert=t2s"));
+    #[cfg(feature = "lindera-ja")]
+    lines.push(("- `lindera_ja`:", "lindera_ja"));
+    #[cfg(feature = "lindera-ko")]
+    lines.push(("- `lindera_ko`:", "lindera_ko"));
+    #[cfg(feature = "lindera-zh")]
+    lines.push(("- `lindera_zh`:", "lindera_zh"));
+    let mut wrong = Vec::new();
+    for (start, form) in lines {
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "first_uses_are_what_the_page_says", "--nocapture", "--test-threads=1"]).env(FORM, form).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let measured: Vec<f64> = said.lines().find_map(|l| l.split_once("first use: ")).unwrap_or_else(|| panic!("{form}: {said}")).1.split(' ').map(|n| n.parse::<f64>().unwrap() / f64::from(1 << 20)).collect();
+        let line = page.lines().map(str::trim_start).find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("the page has no line {start:?}"));
+        let given: Vec<f64> = line.split(" MB").filter_map(|w| w.rsplit(' ').next()?.parse().ok()).collect();
+        eprintln!("{form}: kept {:.2} MB, at most {:.2} MB; the page gives {given:?}", measured[0], measured[1]);
+        if given.len() != 2 || given.iter().zip(&measured).any(|(g, m)| m > g || *g > m * 1.05 + 0.1) {
+            wrong.push(format!("{form}: kept {:.2} MB, at most {:.2} MB, where the page gives {given:?}", measured[0], measured[1]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// fixes-fr8 item 8: what a call site prepares for a query is sized by the query, as the error page
+/// gives it: at most 8 kB for the highlighter itself with its first table, and at most 140 bytes a
+/// word for a query of 1,000 words.
+#[test]
+fn a_prepared_query_is_what_the_page_says() {
+    use bitbm25::{Analyzer, FieldHighlighter, Highlighter, PositionGaps, Query};
+    let a: Analyzer = "standard case=fold accents=fold maxtoken=256".parse().unwrap();
+    let words: Vec<String> = (0..1000).map(|i| format!("w{i}")).collect();
+    let own = std::mem::size_of::<FieldHighlighter>();
+    for text in [words.join(" OR "), format!("\"{}\"", words.join(" "))] {
+        let before = LIVE.get();
+        let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, &text, &Default::default()).unwrap().0;
+        let site = FieldHighlighter::new(Highlighter::new(std::slice::from_ref(&q)).unwrap(), a.clone(), PositionGaps::Collapse);
+        drop(q);
+        let kept = LIVE.get() - before;
+        eprintln!("{:.12}...: {own} bytes itself, {kept} for 1,000 words", text);
+        assert!(own <= 8 << 10 && kept <= 140 * words.len(), "{:.12}...: {own} bytes itself, {kept} for 1,000 words", text);
+        drop(site);
+    }
+}

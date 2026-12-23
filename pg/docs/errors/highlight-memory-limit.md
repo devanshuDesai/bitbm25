@@ -39,31 +39,79 @@ as they are built against what is left of the limit, and refused when they would
 array's non-NULL elements and its output's slots are counted against the limit before the call
 holds them.
 
-Analyzers that stack tokens (`ngram`, `edge_ngram`) read at most 2^20 tokens of a document
-(`highlight-truncated`), whatever its size.
+Analyzers that stack tokens (`ngram`, `edge_ngram`, and `jieba` in its search mode, which is its
+default) read at most 2^20 tokens of a document (`highlight-truncated`), whatever its size.
 
-The limit covers the memory the call's bound counts, not every byte the backend uses for it:
+### What the limit covers
 
-- PostgreSQL's own memory for the call: the document, the query and the result as datums, held in
-  PostgreSQL's memory contexts;
-- what outlives one call: a dictionary tokenizer's dictionary, loaded once a backend on first use;
-  each call site's prepared query and remembered bounds; a regular expression's search caches,
-  kept with the expression from its first search and sized by the expression, not the text (the
-  `regex` crate caps a lazy DFA's cache at 2 MiB a direction): a `regex` tokenizer's, and those
-  of the one small expression Jieba matches with; and the rayon pool of the backend's own thread
-  that Chinese conversion runs on, so it starts no thread. The scratch a tokenizer keeps between
-  calls is counted whole by each call, though only a call that grows it allocates: Jieba's for
-  the longest run of Chinese it has cut (at most 106 bytes a character), and Chinese
-  conversion's for the longest text it has segmented (at most 202 bytes a byte);
-- what a bound snippet reads of the index for its terms' document frequencies, once a term at a
-  call site: it reads the index as a search for those terms does, and holds what grows with the
-  index, not the document: the manifest of its segments and retired ranges, the list of the parts
-  it searches, and its pending rows, one at a time (one row's stored text, its fields and their
-  analysis);
-- some memory inside the bound grows without a fallible reservation: the analyzer's work (a
-  tokenizer's lists, Chinese conversion's, a dictionary tokenizer's lattice and an LSTM's
-  states), a span's slot lists and intervals, the matcher's positions and `highlight_info`'s
-  JSON. If the allocator refuses one, the backend fails as it would on any allocation failure.
+The limit covers memory that grows with the document or the query. It doesn't cover state of a fixed
+size that is built once and then kept, as `work_mem` doesn't cover PostgreSQL's caches and plans. No
+call is refused because of that state: a call gets the same answer the first time and every later time.
+
+**Inside the limit.** Each part is counted exactly, or by a proven upper bound, but for one: a regular
+expression in the query.
+
+- The document's tokens and its distinct terms.
+- The analyzer's work on the document: its buffers, a dictionary tokenizer's lists, and Chinese
+  conversion's copy of the document and its work on one 4,000-byte chunk.
+- The query's largest pattern, compiled, and what it builds while it tests terms. A regular expression
+  is counted as 24 MB, which is an estimate. One with hundreds of capture groups can take more: 269 MB
+  measured for one of 500. Write a group as `(?:...)`, which captures nothing.
+- The marks of the query's terms, patterns, phrases and spans.
+- An array's non-NULL elements and its output's slots.
+- What the function builds from the marks: the tagged text, the line breaks, the JSON, or the
+  fragments and their HTML.
+- The document frequencies that a bound snippet keeps at its call site, one for each term it has
+  looked up. Where they and a call don't fit the limit together, the site drops them and looks them
+  up again.
+
+**Outside the limit.**
+
+Built once in a backend:
+
+- A dictionary tokenizer's dictionary, with everything else that the tokenizer builds once. The
+  tokenizer's first use loads it. Each line gives what the backend keeps, then the most it holds
+  while it loads:
+  - `jieba`: 44.7 MB, 52.6 MB
+  - `chinese_convert`: 62.0 MB, 86.3 MB
+  - `lindera_ja`: 0.3 MB, 0.3 MB
+  - `lindera_ko`: 1.1 MB, 1.1 MB
+  - `lindera_zh`: 0.3 MB, 0.3 MB
+
+  Lindera's tokenizers keep a copy for each combination of `lindera_keep_whitespace` and
+  `lindera_reading_form` in use, 4 at most.
+- What a tokenizer keeps to use again, grown by the longest text that the backend has analyzed, in an
+  index build too. A call counts only what its own document needs, so a short call can run beside
+  more than it counts. Jieba keeps at most 106 bytes for each character of the longest run of Chinese
+  characters it has cut, and 208 bytes. Chinese conversion keeps at most 1.9 MB. Every analyzer keeps
+  at most 8 kB for its terms.
+
+Built once at a call site, that is, once for each place in a statement that calls the function:
+
+- The prepared query, at the site's first call, and again when the query's text changes, after the
+  last one is freed. The query sets its size, never a document: about 8 kB, and for a query of 1,000
+  words 140 bytes a word. Each regular expression adds its compiled form: 70 kB for `\w+`, 2.7 MB for
+  `\b\w{50}\b`. A query holds at most 64 patterns.
+- A table of 114,688 bytes that remembers the bounds of short documents. The site builds it the first
+  time that two documents under 1 kB, of different lengths, need the same place in its first table
+  (7,168 bytes, in the 8 kB above). A limit under 112 kB builds none.
+- The search state of a `regex` tokenizer, at the first document. The expression sets its size,
+  never a document: 60 kB for `\w+`, 2.1 MB for `\b\w{50}\b`. No upper bound is proved for every
+  expression. The `regex` crate's 2 MB setting for the cache of a lazy DFA counts the cache's entries,
+  not its heap. An expression with hundreds of capture groups can keep hundreds of megabytes: 267 MB
+  for one of 500. Write a group as `(?:...)`, which captures nothing.
+
+Not kept after the call:
+
+- PostgreSQL's own memory for the call: the document, the query and the result, each the size of its
+  value, in PostgreSQL's memory contexts.
+- What a bound snippet reads of the index to count a term's documents is what a search for that term
+  reads, and no limit covers either: the list of segments, the list of the parts to search, and one
+  pending row at a time.
+
+Some memory inside the limit is allocated without a check for failure: the analyzer's lists, a
+span's positions and intervals, the matcher's positions, and `highlight_info`'s JSON. If the
+operating system refuses one of these allocations, the backend stops, as it does at any such failure.
 
 ## Diagnose
 
