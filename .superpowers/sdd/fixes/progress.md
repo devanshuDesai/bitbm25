@@ -1,6 +1,6 @@
 # Ledger — fixes brief
 
-Branch piece-fixes from piece-wp 09b7d47, worktree /Volumes/ExternalData/exp/bitbm25-fixes (exp bitbm25-fixes, expires 2026-12-25). Brief: /Volumes/ExternalData/repos/open-search-bench/research/fts/briefs/fixes-brief.md. Logs live in logs/ beside this file.
+Branch piece-fixes from piece-wp 09b7d47, worktree /Volumes/ExternalData/exp/bitbm25-fixes (exp bitbm25-fixes, expires 2026-12-25). Brief: kept outside this repository. The logs that this file cites as logs/ were beside it until the branch was ready for main, and are kept outside the repository too.
 
 ## Rulings
 

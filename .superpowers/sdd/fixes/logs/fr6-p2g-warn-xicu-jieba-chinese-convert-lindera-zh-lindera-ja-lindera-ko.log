@@ -1,9 +1,0 @@
-# 0ebad9b 0 tracked changes; 2026-12-21 11:14:01; cargo check --offline --tests --features 'icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko'
-   Compiling lindera-ko-dic v6.2.0
-   Compiling lindera-ipadic v6.2.0
-   Compiling lindera-cc-cedict v6.2.0
-    Checking lindera v6.2.0
-    Checking lindera-analysis v6.2.0
-    Checking bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.21s
-rc=0

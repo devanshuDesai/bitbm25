@@ -1,8 +1,0 @@
-# multirow.sh at 302a6ee, harness: ?? bench/ab_tests/ 
-FAIL multirow: a multi-row statement read 4 instructions
-FAIL multirow: a multi-row statement read 4 instructions
-FAIL multirow: the refusal names no counter record: Traceback (most recent call last):
-  File "<stdin>", line 6, in <module>
-ValueError: dictionary update sequence element #5 has length 1; 2 is required
-(work kept in /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T//ab-test-multirow.n9fizD)
-rc=1

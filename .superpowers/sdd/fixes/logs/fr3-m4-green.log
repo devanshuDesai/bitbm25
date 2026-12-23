@@ -1,3 +1,0 @@
-# results.sh at 1ff4d3e with the round-parity case, harness:  M bench/ab_tests/fake/cargo  M bench/ab_tests/results.sh 
-PASS results
-rc=0

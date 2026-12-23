@@ -286,8 +286,7 @@ mod tests {
     }
 
     /// The premises `RUN` and `Run::end_long` rest on, over every scalar from the crate's own
-    /// lookups (as `fr6-tools/nf_premises.py` scans them from its tables.rs:
-    /// `.superpowers/sdd/fixes/logs/fr6-p2d-nf-premises.log`): no scalar's canonical or
+    /// lookups (as `fr6-tools/nf_premises.py` scans them from its tables.rs): no scalar's canonical or
     /// compatibility decomposition holds more than 3 nonstarters, under `RUN`, and 55 combining
     /// classes are nonzero, so a run longer than `RUN` is read at most 1 + 2 x 55 times.
     #[test]

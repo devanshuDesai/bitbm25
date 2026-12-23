@@ -1,7 +1,0 @@
-# patched.sh at ae6deae, harness:  M bench/ab_tests/fake/cargo ?? bench/ab_tests/patched.sh 
-FAIL patched: the run failed: a (36812b9): built not pinned: rust-stemmers 1.2.0 by its Cargo.lock; not measuring
-FAIL patched: side a was not built with its vendored rust-stemmers
-FAIL patched: side b was not built with its vendored rust-stemmers
-FAIL patched: no round was measured
-(work kept in /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T//ab-test-patched.jBVfLg)
-rc=1

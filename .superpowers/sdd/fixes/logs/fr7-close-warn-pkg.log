@@ -1,5 +1,0 @@
-# 9c64ca4 0 tracked changes; 2026-12-22 23:21:54; cargo check --offline --tests --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko
-    Checking rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fixes/vendor/rust-stemmers)
-    Checking bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.32s
-rc=0

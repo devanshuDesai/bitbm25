@@ -1,7 +1,0 @@
-# 917d164 12 tracked changes; 2026-12-23 01:06:45; load1 6.68; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr8-tools/fr8-abtests-at.sh /Volumes/ExternalData/exp/bitbm25-fr8-red socket
-# lock taken 01:07:17
-# in /Volumes/ExternalData/exp/bitbm25-fr8-red at ceb750d
-FAIL socket: the run: # | 2026-12-23 01:07:20.622 PST [26896] ERROR:  the server listens on TCP: listen_addresses localhost, port 29975;# | 			RAISE EXCEPTION 'the server listens on TCP: listen_addresses %, port %', current_setting('listen_addresses'), inet_server_port();;# | psql:/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-tmp/ab-test-socket.r51KUM/setup.sql:5: ERROR:  the server listens on TCP: listen_addresses localhost, port 29975;
-FAIL socket: connections not through a socket in a private directory: pg_isready localhost ;psql localhost ;
-(work kept in /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-tmp/ab-test-socket.r51KUM)
-# rc=1 01:07:20

@@ -1109,8 +1109,7 @@ mod tests {
     /// tokenizer's measured peak to its whole charge). The scans: `sh
     /// .superpowers/sdd/fixes/fr6-tools/c2-scans.sh fr6-p2d` under the build lock (`dictstats.py`
     /// over each Lindera dictionary's source, `jiebastats.py` over jieba-rs 0.10.3's
-    /// `src/data/dict.txt`), logs `.superpowers/sdd/fixes/logs/fr6-p2d-dictstats-cedict.log`,
-    /// `-ipadic.log`, `-kodic.log` and `fr6-p2d-jiebastats.log`.
+    /// `src/data/dict.txt`).
     #[test]
     #[cfg(any(feature = "jieba", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
     fn dictionary_values_at_least_scanned() {

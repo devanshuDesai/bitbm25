@@ -1,9 +1,0 @@
-# 466434c 17 tracked changes; 2026-12-23 00:29:48; load1 6.25; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr8-tools/fr8-abtests-at.sh /Volumes/ExternalData/exp/bitbm25-fr8-red exit
-# lock taken 00:29:59
-# in /Volumes/ExternalData/exp/bitbm25-fr8-red at c37a434
-FAIL exit: Postgres: a run that left a server running exited 0
-FAIL exit: Postgres: the run directory of a server that still runs was removed
-FAIL exit: Postgres: the bench lock was released while the run's server still runs
-FAIL exit: servers left running: 10205 
-(work kept in /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-tmp/ab-test-exit.9rfVSc)
-# rc=1 00:30:23

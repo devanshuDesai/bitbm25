@@ -1,3 +1,0 @@
-# lockfile.sh at 90437bf, harness:  M bench/engine_ab/ab.sh 
-PASS lockfile
-rc=0

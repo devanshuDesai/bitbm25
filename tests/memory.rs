@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
-use bitbm25::{oracle, Analyzer, BuildOptions, Builder, Merge, Part};
+use bitbm25::{oracle, Agg, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, GroupKey, Merge, Part, Query, Schema, SchemaId, Search, TextValue, Value, Visibility};
 
 struct Counting;
 
@@ -98,6 +98,47 @@ fn builder_memory_bytes_counts_columns() {
             assert!(est * 2 >= heap && est <= heap * 2, "row {i}: memory_bytes {est}, heap {heap}");
         }
     }
+}
+
+/// The rows whose visibility an aggregate must ask about are charged at 24 bytes each, and take no
+/// more: they were pushed one by one onto a list that held up to three times that while it grew.
+#[test]
+fn aggregate_asks_about_rows_within_its_charge() {
+    /// Every row is visible, and every one must be asked about.
+    struct Ask;
+    impl Visibility for Ask {
+        fn all_visible(&mut self, _: std::ops::RangeInclusive<u64>) -> bool {
+            false
+        }
+        fn count_visible(&mut self, ids: &[u64]) -> std::io::Result<u64> {
+            Ok(ids.len() as u64)
+        }
+        fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> std::io::Result<()> {
+            out.clear();
+            out.resize(ids.len(), true);
+            Ok(())
+        }
+    }
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const ROWS: usize = 100_000;
+    let mut o = BuildOptions::default();
+    o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Int, false)]));
+    let mut b = Builder::new(o).unwrap();
+    for i in 0..ROWS {
+        b.add_row(i as u64, &[Some(TextValue::One("x"))], &[Value::Int(i as i64 % 5)]).unwrap();
+    }
+    let search = Search::new(vec![Part::new(b.finish().unwrap(), None)], Query::Term("x".into())).unwrap();
+    // the rows, a block's 24 bytes for every 64 of them, and room for the five groups
+    let charge = 24 * ROWS + 24 * ROWS.div_ceil(64) + (16 << 10);
+    let before = LIVE.get();
+    PEAK.set(before);
+    let out = search.aggregate_by(&[Agg::Count(None)], &[GroupKey::Column(0)], charge, &mut Ask).unwrap();
+    let peak = PEAK.get() - before;
+    assert_eq!(out.groups.len(), 5);
+    // beside the charge: the ids and answers of one chunk of 65,536 rows, and the search's own
+    let fixed = 9 * (1 << 16) + (256 << 10);
+    eprintln!("an aggregate that asks about {ROWS} rows: peak {peak}, charged at most {charge}, {fixed} beside it");
+    assert!(peak <= charge + fixed, "peak {peak} past {charge} charged and {fixed} beside it");
 }
 
 #[test]
