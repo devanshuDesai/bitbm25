@@ -403,4 +403,29 @@ mod tests {
             }
         }
     }
+
+    /// fixes-fr7 M2: a piece of OpenCC's segmentation converts whole, as 98eb1cb converted it,
+    /// so each of its tokens has the whole piece's source bytes; fixes-fr6 cut a piece over 2,142
+    /// bytes into parts, each with its own. 714 U+3400 then U+3401, one piece of 2,145 bytes that
+    /// no entry converts: under t2s each token spans 0..2145. 1,333 U+34C6 (3,999 bytes), which
+    /// ST lengthens to 5,332, past OpenCC's parallel threshold in s2tw's second round: under s2tw
+    /// each token spans 0..3999 and is that character's own conversion.
+    #[test]
+    fn a_piece_converts_whole() {
+        let tokens = |form: &str, text: &str| {
+            let a: Analyzer = form.parse().unwrap();
+            let mut got = Vec::new();
+            a.for_each_token(text, |term, span, _| got.push((term.to_string(), span)));
+            got
+        };
+        let ext_a = format!("{}\u{3401}", "\u{3400}".repeat(714));
+        let whole = |got: &[(String, Range<usize>)], len: usize| !got.is_empty() && got.iter().all(|(_, span)| *span == (0..len));
+        let got = tokens("chinese_compatible convert=t2s", &ext_a);
+        assert!(whole(&got, ext_a.len()), "t2s: spans {:?} .. {:?}", got.first().map(|t| &t.1), got.last().map(|t| &t.1));
+        let one = tokens("chinese_compatible convert=s2tw", "\u{34C6}");
+        let long = "\u{34C6}".repeat(1333);
+        let got = tokens("chinese_compatible convert=s2tw", &long);
+        assert!(whole(&got, long.len()), "s2tw: spans {:?} .. {:?}", got.first().map(|t| &t.1), got.last().map(|t| &t.1));
+        assert!(one.len() == 1 && got.len() == 1333 && got.iter().all(|(term, _)| *term == one[0].0), "s2tw: {:?} for one, {} tokens", one, got.len());
+    }
 }
