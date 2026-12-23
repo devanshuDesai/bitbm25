@@ -71,17 +71,17 @@ frees the chains whose horizon is only in the metapage, and this build frees the
 ## 2. Comparing no bytes at an unmapped address
 
 `tests/empty_compares.rs` has its own `memcmp`, which counts the calls that compare no bytes at an unmapped address.
-So it shows on any machine what only some are slow at. Before the fix: `*foo3*` 15,010 calls over 5,000 terms; a
-filter with '' 12 a block of 64 rows over 1,000 entries; a build 30 for each '' row; and `min()` 2 a row once ''
-is the least. The last two are new: the brief didn't list them.
+So it shows on any machine what only some are slow at. Before the fix: `*foo3*` 15,010 calls over 5,000 terms, and
+a filter with '' 12 a block of 64 rows over 1,000 entries.
 
-- **Patterns (group 1).** The walk of the lexicon starts at the pattern's lower bound and ends where the prefix
-  does, so `Pattern::reach` doesn't compare them again. A walk without a prefix compares nothing.
-- **Filters (group 2).** `ColumnData::place` finds a filter's constants among a column's codes once a segment, when
-  the first block asks. A prefix is one range of codes and takes a comparison's path.
-- **Keys (group 3).** Not by one comparison function. I built that first, and it cost what isn't empty: 2
-  instructions a comparison, 0.5 to 1.2% of an ordinary build, 3.4% of a map of text keys and about 8% of its
-  time. The address is what is slow, not the comparison, so `bitbm25::keyword` keeps an empty key at the address
-  of a static. It replaces a copy, which tests for no bytes anyway, and no comparison changes. Values read from
-  a segment, rows given to a build, a filter's constants, the extension's rows and records, and
-  `bitbm25.facet`'s keys are made by it.
+- **Patterns (group 1), done.** The walk of the lexicon starts at the pattern's lower bound and ends where the
+  prefix does, so `Pattern::reach` doesn't compare them again. A walk without a prefix compares nothing.
+- **Filters (group 2), done.** `ColumnData::place` finds a filter's constants among a column's codes once a
+  segment, when the first block asks. A prefix is one range of codes and takes a comparison's path. A column kept
+  as its values reads each row's keyword where it is, not as a copy.
+- **Rows and keys that are '' (group 3), not done.** What is left: 30 calls for each '' row of a build, 2 a row
+  of `min()` once '' is the least, a few for each '' row of `bitbm25.facet`, and one for each comparison of a
+  `partition_by` key with ''. Two ways were built and taken out, since both cost what isn't empty, in instructions:
+  - one comparison function that tests for no bytes: an ordinary build +0.5 to 1.2%, a map of text keys +3.4%;
+  - empty keys kept at a mapped address, comparisons unchanged: merges of a coded column +0.43%, a map of text
+    keys +0.35%. Builds, aggregates and merges of plain columns were equal or better.

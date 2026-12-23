@@ -132,7 +132,7 @@ pub use seg::take_scratch_peak;
 #[doc(hidden)]
 pub use seg::set_scratch_observer;
 pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
-pub use value::{keyword, ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
+pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
 pub(crate) use seg::{Index, Order};
 
 use scan::{QTerm, Seg, Sink};

@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::io::{self, Write};
 
-use crate::value::{keyword, pg_cmp};
+use crate::value::pg_cmp;
 use crate::{invalid, Arr, ColumnKind, ColumnSpec, Decimal, Value};
 
 
@@ -974,13 +974,7 @@ pub(crate) fn dict_of(values: &[Value]) -> Vec<Vec<u8>> {
             _ => {}
         }
     }
-    // (room for a byte at least: each '' row is compared with '' here, `value::keyword`)
-    let entry = |k: &[u8]| {
-        let mut e = Vec::with_capacity(k.len().max(1));
-        e.extend_from_slice(k);
-        e
-    };
-    set.into_iter().map(entry).collect()
+    set.into_iter().map(<[u8]>::to_vec).collect()
 }
 
 impl ColumnData {
@@ -1164,7 +1158,7 @@ impl ColumnData {
     /// A `DICT` column's keyword of code `k` (NULL past its dictionary).
     pub(crate) fn dict_value(&self, k: u64) -> Value<'static> {
         match self.code.as_ref().and_then(|c| c.dict) {
-            Some(d) => self.entry(&d, k as usize).map_or(Value::Null, |e| Value::Keyword(keyword(e))),
+            Some(d) => self.entry(&d, k as usize).map_or(Value::Null, |e| Value::Keyword(Cow::Owned(e.into_owned()))),
             None => Value::Null,
         }
     }
@@ -1197,7 +1191,7 @@ impl ColumnData {
     fn element(&self, c: &Coded, i: usize) -> Value<'static> {
         match (self.code_at(c, i), &c.dict) {
             (None, _) => Value::Null,
-            (Some(code), Some(d)) => self.entry(d, code as usize).map_or(Value::Null, |e| Value::Keyword(keyword(e))),
+            (Some(code), Some(d)) => self.entry(d, code as usize).map_or(Value::Null, |e| Value::Keyword(Cow::Owned(e.into_owned()))),
             (Some(code), None) => value_of(&self.spec.kind, code),
         }
     }
@@ -1590,7 +1584,7 @@ impl ColumnData {
     }
 
     /// `summary`, its keywords borrowed from the column's bytes.
-    fn summary_in_place(&self, b: u32) -> Summary<'_> {
+    pub(crate) fn summary_in_place(&self, b: u32) -> Summary<'_> {
         let s = ColumnData::slice(&self.sums, &self.sum_offs, b as usize);
         let mut rest = s.get(2..).unwrap_or(&[]);
         let min = Value::decode_ref(&mut rest).unwrap_or(Value::Null);
@@ -1906,6 +1900,7 @@ pub(crate) enum Placed {
 impl ColumnData {
     /// Row `row`'s value as `value` reads it, keywords borrowed from the column's bytes (a
     /// front-coded dictionary entry rebuilt: at most `BIG_ENTRY` bytes).
+    #[inline(always)] // into a merge's loop over rows, as when that was its one caller
     pub(crate) fn value_ref(&self, row: usize) -> Value<'_> {
         match &self.code {
             None => Value::decode_ref(&mut ColumnData::slice(&self.vals, &self.offs, row)).unwrap_or(Value::Null),

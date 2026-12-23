@@ -50,7 +50,7 @@ impl Value<'static> {
             Value::Uuid(v) => Value::Uuid(v),
             Value::Date(v) => Value::Date(v),
             Value::Time(v) => Value::Time(v),
-            Value::Keyword(v) => Value::Keyword(keyword(v)),
+            Value::Keyword(v) => Value::Keyword(Cow::Owned(v.into_owned())),
             Value::Range(r) => {
                 let RangeValue { lower, upper, flags } = *r;
                 Value::Range(Box::new(RangeValue { lower: lower.shorten(), upper: upper.shorten(), flags }))
@@ -72,7 +72,7 @@ impl Value<'_> {
             Value::Uuid(v) => Value::Uuid(v),
             Value::Date(v) => Value::Date(v),
             Value::Time(v) => Value::Time(v),
-            Value::Keyword(v) => Value::Keyword(keyword(v)),
+            Value::Keyword(v) => Value::Keyword(Cow::Owned(v.into_owned())),
             Value::Range(r) => {
                 let RangeValue { lower, upper, flags } = *r;
                 Value::Range(Box::new(RangeValue { lower: lower.into_owned(), upper: upper.into_owned(), flags }))
@@ -82,12 +82,11 @@ impl Value<'_> {
     }
 }
 
-/// `k` to keep, as a keyword's bytes. No bytes are borrowed from a static: an empty `Vec`'s address is
-/// unmapped, and glibc's AVX-512 `memcmp` takes 52 ns to compare no bytes there on Zen 4, against 1.6
-/// at a mapped one (`bench/empty_compares.rs`). So no comparison of keywords needs a test for it, and
-/// this one is a copy's own (of no bytes, no allocation).
-#[inline]
-pub fn keyword<'a>(k: impl Into<Cow<'a, [u8]>>) -> Cow<'static, [u8]> {
+/// `k` as the text of a pattern or a filter's constant, which every term, block or row is compared
+/// with. No bytes are borrowed from a static: an empty `Vec`'s address is unmapped, and glibc's
+/// AVX-512 `memcmp` takes 52 ns to compare no bytes there on Zen 4, against 1.6 at a mapped one
+/// (`bench/empty_compares.rs`).
+pub(crate) fn keyword<'a>(k: impl Into<Cow<'a, [u8]>>) -> Cow<'static, [u8]> {
     static NOTHING: [u8; 1] = [0];
     match k.into() {
         k if k.is_empty() => Cow::Borrowed(&NOTHING[..0]),
@@ -362,7 +361,7 @@ impl Value<'_> {
     /// a column holds (an array of ranges of scalars), so corrupt bytes can't exhaust the stack, and
     /// no array is allocated for more elements than there are bytes left.
     pub(crate) fn decode(b: &mut &[u8]) -> io::Result<Value<'static>> {
-        Value::decode_at(b, 2, |k: &[u8]| keyword(k))
+        Value::decode_at(b, 2, |k: &[u8]| Cow::Owned(k.to_vec()))
     }
 
     /// `decode`, keywords borrowed from `b`.

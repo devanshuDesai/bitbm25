@@ -6,7 +6,8 @@
 //! `terms`: patterns that must look at each of 1,000,000 terms. `filters`: a keyword filter over
 //! 1,000,000 rows, in a column kept as codes and in one kept as its values. `rows`: builds, merges and
 //! aggregates of 200,000 rows, a quarter of them '' or none. `keys`: a map from text keys to counts,
-//! as `bitbm25.facet` keeps them: a `Vec` each, and as `bitbm25::keyword` keeps a key.
+//! as `bitbm25.facet` keeps them, and one whose empty keys borrow a static, at a mapped address. The
+//! engine still compares nothing in the last two: they show what that costs on a given machine.
 //!
 //! Each line is a case: the median of the rounds in ms, half the range between the quartiles, its
 //! instructions on macOS, and what it found, which two builds must agree on. `case` runs only the
@@ -145,7 +146,7 @@ fn rows(c: &Cases) {
     }
 }
 
-/// `bitbm25::keyword` of a row's bytes (a copy, so that this file builds beside engines from before it).
+/// A row's bytes as a key, none borrowed from a static (an empty `Vec`'s address is unmapped).
 fn keyword(k: &[u8]) -> Cow<'static, [u8]> {
     static NOTHING: [u8; 1] = [0];
     if k.is_empty() { Cow::Borrowed(&NOTHING[..0]) } else { Cow::Owned(k.to_vec()) }
@@ -160,7 +161,7 @@ fn keys(c: &Cases) {
             rows.iter().for_each(|r| *m.entry(r.clone()).or_default() += 1);
             m.values().fold(0, |h, n| h.wrapping_mul(31).wrapping_add(*n))
         });
-        c.time(&format!("{what}: a keyword a key"), || {
+        c.time(&format!("{what}: '' from a static"), || {
             let mut m: BTreeMap<Cow<'static, [u8]>, u64> = BTreeMap::new();
             rows.iter().for_each(|r| *m.entry(keyword(r)).or_default() += 1);
             m.values().fold(0, |h, n| h.wrapping_mul(31).wrapping_add(*n))

@@ -1,14 +1,15 @@
 //! No search compares nothing once a term, a block or a row. An empty `Vec`'s address is unmapped, and
 //! glibc's AVX-512 `memcmp` of no bytes there takes about 52 ns on Zen 4, against 1.6 at a mapped one
 //! (`bench/empty_compares.rs`). This binary has its own `memcmp` and `bcmp`, which count such calls on
-//! the calling thread, so the test shows on any machine what only some are slow at.
+//! the calling thread, so the test shows on any machine what only some are slow at. Builds, merges
+//! and aggregates of rows that hold '' still make them: what avoided those cost ordinary merges.
 
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::hint::black_box;
 
-use bitbm25::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Merge, Part, Pred, Query, Schema, SchemaId, Search, Segment, TextValue, Value};
+use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, Pred, Query, Schema, SchemaId, Search, Segment, TextValue, Value};
 
 thread_local! {
     static EMPTY: Cell<u64> = const { Cell::new(0) };
@@ -47,7 +48,7 @@ fn empty<T>(f: impl FnOnce() -> T) -> (u64, T) {
 const TERMS: usize = 5_000;
 const ROWS: u64 = 64_000;
 
-/// What a pattern, a filter or an aggregate may compare for nothing: a few times a segment.
+/// What a pattern or a filter may compare for nothing: a few times a segment.
 const ONCE: u64 = 40;
 
 #[test]
@@ -92,12 +93,12 @@ const KINDS: [(&str, bool); 2] = [("codes", false), ("values", true)];
 
 /// Rows of one keyword column, every fourth '' and the others of 1,000 kinds, as a segment kept as
 /// its values if `plain`.
-fn keywords(from: u64, plain: bool) -> Segment {
+fn keywords(plain: bool) -> Segment {
     bitbm25::force_plain_columns(plain);
     let mut o = BuildOptions::default();
     o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Keyword, false)]));
     let mut b = Builder::new(o).unwrap();
-    for i in from..from + ROWS {
+    for i in 0..ROWS {
         let k = if i % 4 == 0 { Vec::new() } else { format!("k{:06}", i * 7 % 1_000).into_bytes() };
         b.add_row(i, &[Some(TextValue::One("x"))], &[Value::Keyword(Cow::Owned(k))]).unwrap();
     }
@@ -113,7 +114,7 @@ fn filters_compare_nothing_a_block() {
     let nothing = || Value::Keyword(Cow::Owned(Vec::new()));
     let mut bad = Vec::new();
     for (kind, plain) in KINDS {
-        let part = Part::new(keywords(0, plain), None);
+        let part = Part::new(keywords(plain), None);
         let cmp = |op| Filter::Cmp { col: 0, op, value: nothing() };
         for (f, rows) in [
             (cmp(CmpOp::Eq), ROWS / 4),
@@ -135,25 +136,4 @@ fn filters_compare_nothing_a_block() {
         }
     }
     assert!(bad.is_empty(), "comparisons of nothing over {ROWS} rows: {bad:#?}");
-}
-
-/// Rows whose key is '': built, merged, grouped and counted by value.
-#[test]
-fn rows_of_nothing_compare_nothing() {
-    let mut bad = Vec::new();
-    for (kind, plain) in KINDS {
-        let (n, one) = empty(|| keywords(0, plain));
-        let two = keywords(ROWS, plain);
-        let mut seen = vec![("a build", n)];
-        let parts = || vec![Part::new(one.clone(), None), Part::new(two.clone(), None)];
-        let (n, info) = empty(|| Merge::new(parts()).unwrap().write_to(&mut std::io::sink()).unwrap());
-        assert_eq!(info.rows, 2 * ROWS);
-        seen.push(("a merge", n));
-        for (what, aggs, by) in [("a facet", Agg::Facet(0), vec![]), ("min", Agg::Min(0), vec![]), ("count distinct", Agg::CountDistinct(0), vec![]), ("a group by", Agg::Count(None), vec![0u16])] {
-            let (n, _) = empty(|| Search::new(parts(), Pred::True).unwrap().aggregate(&[aggs], &by, &mut AllVisible).unwrap());
-            seen.push((what, n));
-        }
-        bad.extend(seen.into_iter().filter(|(_, n)| *n > ONCE).map(|(what, n)| format!("{kind}, {what}: {n}")));
-    }
-    assert!(bad.is_empty(), "comparisons of nothing over {ROWS} rows, a quarter of them '': {bad:#?}");
 }

@@ -3,6 +3,7 @@
 
 use std::io;
 
+use crate::value::keyword;
 use crate::{bad_input, Query, Value};
 
 /// A predicate tree over one row space. Leaves (`==>` predicates) are the only scored nodes; a
@@ -91,16 +92,23 @@ pub enum Filter {
 }
 
 impl Filter {
-    /// This filter with its constants kept as rows' values are (`keyword`): blocks and rows are
-    /// compared with them. A prefix of no bytes is `>= ''`, TRUE for the same values.
+    /// This filter with its keywords made by `keyword`: blocks and rows are compared with them. A
+    /// prefix of no bytes is `>= ''`, TRUE for the same values.
     pub(crate) fn kept(self) -> Filter {
-        let all = |vs: Vec<Value<'static>>| vs.into_iter().map(Value::into_owned).collect();
+        fn one(v: Value<'static>) -> Value<'static> {
+            match v {
+                Value::Keyword(k) => Value::Keyword(keyword(k)),
+                Value::Multi(vs) => Value::Multi(vs.into_owned().into_iter().map(one).collect()),
+                v => v,
+            }
+        }
+        let all = |vs: Vec<Value<'static>>| vs.into_iter().map(one).collect();
         match self {
-            Filter::Prefix { col, prefix } if prefix.is_empty() => Filter::Cmp { col, op: CmpOp::Ge, value: Value::Keyword(crate::keyword(prefix)) },
-            Filter::Cmp { col, op, value } => Filter::Cmp { col, op, value: value.into_owned() },
+            Filter::Prefix { col, prefix } if prefix.is_empty() => Filter::Cmp { col, op: CmpOp::Ge, value: Value::Keyword(keyword(prefix)) },
+            Filter::Cmp { col, op, value } => Filter::Cmp { col, op, value: one(value) },
             Filter::In { col, values } => Filter::In { col, values: all(values) },
-            Filter::RangeOp { col, op, value } => Filter::RangeOp { col, op, value: value.into_owned() },
-            Filter::ArrayAll { col, op, value } => Filter::ArrayAll { col, op, value: value.into_owned() },
+            Filter::RangeOp { col, op, value } => Filter::RangeOp { col, op, value: one(value) },
+            Filter::ArrayAll { col, op, value } => Filter::ArrayAll { col, op, value: one(value) },
             Filter::ArrayOp { col, op, values } => Filter::ArrayOp { col, op, values: values.map(all) },
             f @ (Filter::Prefix { .. } | Filter::IsNull(_) | Filter::RangeBound { .. } | Filter::RangeTest { .. }) => f,
         }

@@ -1791,7 +1791,7 @@ fn coded_tri(col: &crate::column::ColumnData, b: u32, f: &Filter, placed: &std::
 fn summarized(b: u32, col: &crate::column::ColumnData, f: &Filter, valid: u64) -> Option<Tri> {
     {
         use crate::column::{HAS_EMPTY, HAS_NULL_ELEMENT};
-        let s = col.summary(b);
+        let s = col.summary_in_place(b);
         let rows = valid.count_ones();
         let null_rows = || {
             let (mut m, mut left) = (0u64, valid);

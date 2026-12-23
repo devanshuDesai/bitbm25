@@ -15,7 +15,8 @@ use regex_syntax::hir::{literal::Extractor, Hir, Look};
 
 use crate::regexes::For;
 use crate::span::{Scratch, Span};
-use crate::{bad_input, keyword, Analyzer, Diagnostic, PositionGaps, TextValue};
+use crate::value::keyword;
+use crate::{bad_input, Analyzer, Diagnostic, PositionGaps, TextValue};
 
 /// Deepest nesting a query may have: deeper ones are refused rather than risk the stack.
 pub(crate) const MAX_DEPTH: usize = 64;
