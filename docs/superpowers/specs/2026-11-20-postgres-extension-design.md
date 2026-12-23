@@ -352,7 +352,8 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
   error, and nothing is published. The swap takes only segments cleared so. A publisher that finds
   nothing relies on every earlier removal being on the disk. A sweep therefore unlinks and syncs
   while it holds the structure lock, because a merge takes its chain id before it takes that lock,
-  and it leaves a file whose chain id is still to be handed out. A wipe of the whole cache is synced
+  and it leaves a file whose chain id is still to be handed out. It doesn't sync for the files the
+  manifest names as retired segments', whose ids are spent. A wipe of the whole cache is synced
   before the new stamp is written.
 - **Damaged files.** A file whose bytes differ from its segment's is removed, or replaced by the one
   built from the pages, and the directory is synced: queries don't see damage past the header, so a
@@ -402,8 +403,9 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
     replicas, and for dropped or rebuilt indexes. It removes final files whose segment is absent from
     the manifest read again under the structure lock (publishers rename their files into place
     under it and publish them before releasing it, so such a file is retired or orphaned by a
-    publication that crashed) and syncs that before it releases the lock, temporary files whose pid is no longer running or that were made
-    before the server started, and directories whose relfilenumber or incarnation no longer exists.
+    publication that crashed), and syncs the removal of an orphan before it releases the lock. It also
+    removes temporary files whose pid is no longer running or that were made before the server
+    started, and directories whose relfilenumber or incarnation no longer exists.
     A sweep never fails the query that ran it: its errors are logged. A cancel or a
     `statement_timeout` that arrives during it still ends the query, as PL/pgSQL's `WHEN OTHERS`
     never catches one (nor an assertion failure).
