@@ -75,6 +75,10 @@ opt-level = 2 # the brute-force reference is slow unoptimised
 name = "lab"
 required-features = ["lab"]
 
+[[example]]
+name = "empty_compares"
+path = "bench/empty_compares.rs"
+
 [[test]]
 name = "merge_memory"
 required-features = ["oracle", "fail_reservation", "negative_control"] # its counting allocator, the reservation hook (I41) and the negative controls (C20, C22)
