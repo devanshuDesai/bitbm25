@@ -447,7 +447,10 @@ mod tests {
     /// refusal. Both entry points, standalone and bound, at 64kB: 10,000 NULLs, with and without
     /// one present element, are refused 53400 (their 24-byte output slots alone pass it), and
     /// 100 NULLs with one present element are served; the call's Rust heap peak (measured, not
-    /// only its SQLSTATE) stays within the limit every time.
+    /// only its SQLSTATE) stays within the limit every time. fixes-fr7 I1: 4,096 empty strings,
+    /// whose slices take the 64kB exactly, passed the check of the slices alone and held them
+    /// while the refusal (their output slots pass the limit) built its diagnostic: they are
+    /// refused before the slices are held.
     #[pg_test]
     fn array_preparation_within_its_limit() {
         Spi::run("CREATE TABLE hn (body text); INSERT INTO hn VALUES ('a b'); CREATE INDEX hn_idx ON hn USING bitbm25 (body)").unwrap();
@@ -456,6 +459,7 @@ mod tests {
             ("10,000 NULLs", "array_fill(NULL::text, ARRAY[10000])", None),
             ("10,000 NULLs and one present", "array_fill(NULL::text, ARRAY[10000]) || ARRAY['a b']", None),
             ("100 NULLs and one present", "array_fill(NULL::text, ARRAY[100]) || ARRAY['a b']", Some("1")),
+            ("4,096 empty strings", "array_fill(''::text, ARRAY[4096])", None),
         ];
         let mut wrong = Vec::new();
         for (what, array, served) in arrays {
