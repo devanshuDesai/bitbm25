@@ -1,8 +1,8 @@
 #!/bin/sh
 # fixes-fr8 item 9: a Postgres run's servers, which trust every connection, are reached only through
 # a Unix socket in a directory of the user's alone: they listen on no TCP port, and every psql and
-# pg_isready goes to that directory, removed at exit. The stand-in psql records the host it is
-# given and that directory's mode; the setup asks the server itself.
+# pg_isready goes to that directory, removed at exit. The stand-in psql and pg_isready record the
+# host they are given and that directory's mode; the setup asks the server itself.
 T=socket
 . "$(dirname "$0")/common.sh"
 c1=e1f98c7 c2=8c2905c
@@ -27,9 +27,18 @@ cat >"$WORK/pg_config" <<EOS
 if [ "\$1" = --bindir ]; then echo "$WORK/pgbin"; else exec "$PG_CONFIG" "\$@"; fi
 EOS
 chmod +x "$WORK"/pgbin/* "$WORK/pg_config"
-cat >"$WORK/setup.sql" <<'EOF'
+cat >"$WORK/setup.sql" <<'EOS'
 DO $$ BEGIN
 	IF current_setting('listen_addresses') <> '' OR inet_server_port() IS NOT NULL THEN
 		RAISE EXCEPTION 'the server listens on TCP: listen_addresses %, port %', current_setting('listen_addresses'), inet_server_port();
 	END IF;
 END $$
+EOS
+echo "SELECT 1" >"$WORK/cases.txt"
+PG_CONFIG=$WORK/pg_config AB_SETUP=$WORK/setup.sql AB_CASES=$WORK/cases.txt AB_PORT=29975 "$REPO/bench/pg_ab/ab.sh" sock 1 a=$c1 b=$c2 >"$WORK/sock.out" 2>&1 || fail "the run: $(cat "$WORK/sock.out" "$AB_LOGS"/ab-sock-*.log | grep -E 'listens|refused' | tail -3 | tr '\n' ';')"
+bad=$(grep -Ev '^(psql|pg_isready) /[^ ]* drwx------$' "$WORK/hosts" | sort -u | tr '\n' ';' || true)
+[ -z "$bad" ] || fail "connections not through a socket in a private directory: $bad"
+for dir in $(awk '{ print $2 }' "$WORK/hosts" | sort -u); do
+	[ ! -d "$dir" ] || fail "the socket directory $dir is left behind"
+done
+finish
