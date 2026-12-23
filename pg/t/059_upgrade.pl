@@ -14,6 +14,7 @@
 # case's letter> runs the matching cases only (a development aid: a full run has no setting).
 use strict;
 use warnings FATAL => 'all';
+use File::Basename;
 use File::Copy;
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
@@ -276,16 +277,26 @@ SKIP:
 }
 
 # (i) the way back to 0.1.0 (docs/upgrading.md): drop the extension with its indexes under this build,
-# put the old files back (here, start the old install on the same data), create both again.
+# put the old files back (here, start the old install on the same data), create both again. The indexes
+# are created by what the page's own query returned, run as it is.
 SKIP:
 {
 	my $prev = $ENV{BITBM25_PREV_INSTALL};
-	skip 'BITBM25_PREV_INSTALL is not set (the previous release install)', 7 unless $prev && wanted('i');
+	skip 'BITBM25_PREV_INSTALL is not set (the previous release install)', 10 unless $prev && wanted('i');
 	my $new = PostgreSQL::Test::Cluster->new('back_new');
 	$new->init(allows_streaming => 1);
 	$new->append_conf('postgresql.conf', 'autovacuum = off');
 	$new->start;
 	$new->safe_psql('postgres', $setup);
+	$new->safe_psql('postgres', q{
+		CREATE TABLE q (id int, body text) PARTITION BY RANGE (id);
+		CREATE TABLE q_low PARTITION OF q FOR VALUES FROM (1) TO (51);
+		CREATE TABLE q_high PARTITION OF q FOR VALUES FROM (51) TO (101);
+		INSERT INTO q SELECT g, 'word' || g % 10 FROM generate_series(1, 100) g;
+		CREATE INDEX q_idx ON q USING bitbm25 (body);
+	});
+	my ($query) = slurp_file(dirname(__FILE__) . '/../docs/upgrading.md') =~ /^## Going back to 0\.1\.0\n.*?```sql\n(.*?)```/ms or die 'no query in docs/upgrading.md';
+	my $definitions = $new->safe_psql('postgres', $query);
 	$new->safe_psql('postgres', 'DROP EXTENSION pg_bitbm25 CASCADE');
 	is($new->safe_psql('postgres', q{SELECT count(*) FROM t}), '100', '(i) the drop leaves the table');
 	is($new->safe_psql('postgres', q{SELECT to_regclass('t_idx') IS NULL}), 't', '(i) and takes its index');
@@ -294,13 +305,17 @@ SKIP:
 	my $old = PostgreSQL::Test::Cluster->new('back_old', install_path => $prev);
 	$old->init_from_backup($new, 'back');
 	$old->start;
-	$old->safe_psql('postgres', 'CREATE EXTENSION pg_bitbm25; CREATE INDEX t_idx ON t USING bitbm25 (body)');
+	$old->safe_psql('postgres', 'CREATE EXTENSION pg_bitbm25');
+	$old->safe_psql('postgres', $definitions);
 	is($old->safe_psql('postgres', q{SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'}), '0.1.0', '(i) the old files give 0.1.0');
 	for my $option (qw(merge_on_insert pending_analyzed))
 	{
 		my ($ret, $out, $err) = $old->psql('postgres', "CREATE INDEX ON t USING bitbm25 (body) WITH ($option = true)");
 		like($err, qr/unrecognized parameter "$option"/, "(i) which has no $option");
 	}
+	is($old->safe_psql('postgres', q{SELECT indisvalid FROM pg_index WHERE indexrelid = 'q_idx'::regclass}), 't', "(i) the partitioned table's index is valid");
+	is($old->safe_psql('postgres', q{SELECT string_agg(x.indrelid::regclass::text, ' ' ORDER BY x.indrelid::regclass::text) FROM pg_inherits i JOIN pg_index x ON x.indexrelid = i.inhrelid WHERE i.inhparent = 'q_idx'::regclass}), 'q_high q_low', "(i) with each partition's index attached");
+	is($old->safe_psql('postgres', q{SELECT string_agg(id::text, ' ' ORDER BY id) FROM q WHERE body ==> 'word7'}), '7 17 27 37 47 57 67 77 87 97', '(i) and finds the rows of both');
 	$old->safe_psql('postgres', q{INSERT INTO t VALUES (101, 'word101')});
 	$old->safe_psql('postgres', 'VACUUM t');
 	is($old->safe_psql('postgres', q{SELECT id FROM t WHERE body ==> 'word7'}), '7', '(i) which finds a row from before');

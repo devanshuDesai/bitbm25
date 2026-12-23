@@ -12,11 +12,11 @@ a parallel worker of a bitbm25 <scan or index build> runs another build of pg_bi
 
 ## Causes
 
-New pg_bitbm25 files were installed and Postgres was not restarted. A backend keeps the build of the library that it loaded first, so sessions that started before the install still run the old build. A backend refuses to write a bitbm25 index while a live backend of another build may write one, because two builds that write the same index can damage it. A parallel worker loads the installed library when it starts, so the workers of an older session run the new build. They refuse the older session's parallel queries and parallel index builds, because the two builds may not agree on the memory they share. Queries without parallel workers go on. docs/upgrading.md gives the upgrade procedure.
+New pg_bitbm25 files were installed and Postgres was not restarted. A backend keeps the build of the library that it loaded first, so sessions that started before the install still run the old build. A backend refuses to write a bitbm25 index while a live backend of another build may write one, because two builds that write the same index can damage it. A parallel worker loads the installed library when it starts, so the workers of an older session run the new build. They refuse the older session's parallel bitbm25 scans and parallel bitbm25 index builds, because the two builds may not agree on the memory they share. Other queries go on. If pg_bitbm25 is in shared_preload_libraries, workers run the build that the postmaster loaded, as their session does, and refuse nothing. docs/upgrading.md gives the upgrade procedure.
 
 ## Diagnose
 
-For a refused write, the DETAIL names this backend's build and, for each other build, at most ten PIDs of its backends and how many more there are. To find them all, list the sessions that started before the install with SELECT pid, backend_start, application_name FROM pg_stat_activity WHERE backend_start < '<time of the install>'; For a refused parallel worker, the session that ran the statement is the older one. List the sessions the DETAIL names with SELECT pid, backend_start, application_name FROM pg_stat_activity WHERE pid IN (<pids>);
+For a refused write, the DETAIL names this backend's build and, for each other build, at most ten PIDs of its backends and how many more there are. List the sessions it names with SELECT pid, backend_start, application_name FROM pg_stat_activity WHERE pid IN (<pids>); To find them all, list the sessions that started before the install with SELECT pid, backend_start, application_name FROM pg_stat_activity WHERE backend_start < '<time of the install>'; For a refused parallel worker, the DETAIL names no PID: the session that ran the statement is the older one.
 
 ## Fix
 
