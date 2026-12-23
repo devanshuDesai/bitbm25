@@ -4,6 +4,8 @@
 //!     rustc -O --edition 2021 bench/merge_walk.rs -o merge_walk
 //!     ./merge_walk walk [n,..|-] [shape,..|-] [terms,..|-] [fields,..|-] [rounds] [entries]
 //!     ./merge_walk rows [n,..|-] [shape,..|-] [rounds]
+//!     ./merge_walk empty
+//! `empty` times the comparison of no bytes that made b6467e3's heap slow: what `prefix` in src/prepared.rs avoids.
 //! Each figure is the median time of the rounds, the candidates in turn in each round, and half the range between
 //! its quartiles (a candidate that has taken a second in all gets no more rounds). Every candidate's output is checked
 //! against the oldest one's. Pin it to one quiet core.
@@ -822,9 +824,29 @@ fn rows(args: &[String]) {
     } }
     sum.print(&names, "rows, against the better of 43f277c's sort and 787c096's heap, the reading included:");
 }
+/// Comparisons of no bytes. An empty `&[]`, `Vec::new()` or `String::new()` has the address 1, which is not mapped, and
+/// `==`, `cmp` and `starts_with` hand it to memcmp. On a Zen 4 processor glibc's AVX-512 memcmp took 52.5 ns a call there,
+/// 1.56 at a mapped address, and 1.75 at either with its AVX-512 routines switched off. An Apple M4 shows no difference.
+fn empty() {
+    let (none, real): (&[u8], &[u8]) = (black_box(&[]), black_box(&PRE[..0]));
+    let time = |name: &str, f: &dyn Fn() -> bool| {
+        let mut t: Vec<f64> = (0..9).map(|_| { let t = std::time::Instant::now(); for _ in 0..1_000_000 { black_box(f()); } t.elapsed().as_nanos() as f64 / 1e6 }).collect();
+        let (mid, d) = middle(&mut t);
+        println!("{name:44} {mid:6.2}+-{d:<5.2}");
+    };
+    println!("empty: ns a call, median +- half the IQR of 9 rounds of 1,000,000; no bytes at {:p} and {:p}", none.as_ptr(), real.as_ptr());
+    time("==, both unmapped", &|| black_box(none) == black_box(none));
+    time("==, one unmapped", &|| black_box(real) == black_box(none));
+    time("==, both mapped", &|| black_box(real) == black_box(real));
+    time("cmp of an unmapped one with \"w12345\"", &|| black_box(none).cmp(black_box(b"w12345")).is_lt());
+    time("cmp of a mapped one with \"w12345\"", &|| black_box(real).cmp(black_box(b"w12345")).is_lt());
+    time("\"w12345\" starts with an unmapped one", &|| black_box(&b"w12345"[..]).starts_with(black_box(none)));
+    time("\"w12345\" starts with a mapped one", &|| black_box(&b"w12345"[..]).starts_with(black_box(real)));
+}
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|a| &a[..]) {
+        Some("empty") => empty(),
         Some("walk") => walks(&args[1..]),
         Some("rows") => rows(&args[1..]),
         _ => { walks(&[]); println!(); rows(&[]); }
