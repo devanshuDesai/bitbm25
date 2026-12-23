@@ -15,9 +15,11 @@ if [ ! -d "$dir" ]; then
 	mkdir -p "$dir.part" && git -C $W archive "$sha" | tar -x -m -C "$dir.part" && /bin/mv "$dir.part" "$dir" || exit 2
 fi
 /bin/cp $X/fr7-tools/fr7_053_block.pl $dir/pg/t/fr7_053_block.pl || exit 2
+# the copy's own target directory, every file touched: see fr7-at.sh
+find "$dir" -type f -exec touch {} +
 pc=$(ls -d "$PGRX_HOME"/17.*/pgrx-install/bin/pg_config)
 echo "# $sha in $dir/pg, pg_config $pc"
-cd $dir/pg && env -u PG_CONFIG CARGO_TARGET_DIR=$W/pg/target cargo pgrx install --features "pg17 injection_points" --no-default-features --pg-config "$pc" || exit 1
+cd $dir/pg && env -u PG_CONFIG CARGO_TARGET_DIR=$X/fr7-red/pg-target cargo pgrx install --features "pg17 injection_points" --no-default-features --pg-config "$pc" || exit 1
 export FR7_OUT=$X/logs/fr7-053 FR7_TAG=$sha FR7_REPS=${FR7_REPS:-5} FR7_STALL=${FR7_STALL:-240} PG_TEST_TIMEOUT_DEFAULT=${PG_TEST_TIMEOUT_DEFAULT:-900}
 mkdir -p $FR7_OUT
 # installcheck with no isolation specs runs the TAP step alone (prove_installcheck is its recipe,

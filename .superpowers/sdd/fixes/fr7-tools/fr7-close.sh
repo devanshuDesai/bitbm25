@@ -6,7 +6,7 @@
 # its tracked changes; rc= ends it).
 # PART=engine runs the engine tests and warnings, PART=pg the Postgres checks; unset, both.
 # FR6_CLOSE_TAG (default empty) goes into every log name: logs/fr7-close<TAG>-<name>.log.
-# FR6_LOAD_GATE: each step waits for a 5-minute load average under it before it starts (default 8).
+# FR6_LOAD_GATE: each step waits for a 1-minute load average under it before it starts (default 8).
 # FR6_CLOSE_SKIP: step names not run (each logged as skipped), for a close resumed after a step
 # that finished under an earlier start. Never edit this file while a close runs it: sh reads it as
 # it goes.
@@ -22,10 +22,11 @@ run() { # NAME DIR COMMAND
 	name=$1; log=$L/$C-$1.log; dir=$2; shift 2
 	case " ${FR6_CLOSE_SKIP:-} " in *" $name "*) echo "$name: skipped (FR6_CLOSE_SKIP)"; return ;; esac
 	room
-	# FR6_LOAD_GATE (12-22): the step waits for a 5-minute load average under it before it starts
-	while [ -n "${FR6_LOAD_GATE:-}" ] && [ "$(sysctl -n vm.loadavg | awk -v q="$FR6_LOAD_GATE" '{ print ($3 < q) }')" != 1 ]; do
-		echo "$name: waiting for a 5-minute load average under $FR6_LOAD_GATE: $(sysctl -n vm.loadavg) $(date '+%F %T')"
-		sleep 120
+	# FR6_LOAD_GATE (12-22): the step waits for a 1-minute load average under it before it takes
+	# the lock (the controller's rule for correctness steps), checked once a minute
+	while [ -n "${FR6_LOAD_GATE:-}" ] && [ "$(sysctl -n vm.loadavg | awk -v q="$FR6_LOAD_GATE" '{ print ($2 < q) }')" != 1 ]; do
+		echo "$name: waiting for a 1-minute load average under $FR6_LOAD_GATE: $(sysctl -n vm.loadavg) $(date '+%F %T')"
+		sleep 60
 	done
 	echo "# $(git -C $W rev-parse --short HEAD) $(git -C $W status --porcelain --untracked-files=no | wc -l | tr -d ' ') tracked changes; $(date '+%F %T'); $*" > $log
 	/usr/bin/lockf -k $FR6_BUILD_LOCK sh -c "cd $dir && $* >>$log 2>&1; echo rc=\$? >>$log"

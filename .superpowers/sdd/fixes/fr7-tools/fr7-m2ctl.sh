@@ -23,5 +23,6 @@ elif 'fn serial_rayon() {' not in s or 'allow(dead_code)' not in s:
     sys.exit('cjk.rs: no serial_rayon() call to take out')
 PY
 grep -n "serial_rayon" "$dir/src/analysis/cjk.rs"
-export CARGO_TARGET_DIR=$W/target
+find "$dir" -type f -exec touch {} + # the copy's own target directory, every file touched: see fr7-at.sh
+export CARGO_TARGET_DIR=$X/fr7-red/target
 cd "$dir" && cargo test --offline --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko --test opencc_threads

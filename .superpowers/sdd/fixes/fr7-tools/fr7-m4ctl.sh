@@ -21,5 +21,6 @@ elif s.count('crate::page::meta::read_meta(&index)') < 1:
     sys.exit('am.rs: no aminsert metapage read to put back')
 PY
 grep -n "read_meta" "$f"
-export CARGO_TARGET_DIR=$W/pg/target
+find "$dir" -type f -exec touch {} + # the copy's own target directory, every file touched: see fr7-at.sh
+export CARGO_TARGET_DIR=$X/fr7-red/pg-target
 cd "$dir/pg" && env -u PG_CONFIG CARGO_NET_OFFLINE=true cargo pgrx test pg18 an_insert_checks_no_recovery_state

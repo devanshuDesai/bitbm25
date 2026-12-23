@@ -1117,7 +1117,7 @@ Brief: fr7-brief.md (Codex's re-check of round 6, /Volumes/ExternalData/esd-logs
 
 ### RED (8625c20: every test commit of the round, no fix; fr7-tools/fr7-red.sh, each in a copy of the tree, fr7-at.sh)
 
-- C2: `empty_elements_within_budget` FAILED (logs/fr7-red-memory.log): 4,096 empty elements at 64 KiB admitted with peak 66,056 past the heap 65,536 for jieba, jieba search_mode=off and jieba convert=t2s (the DAG's 520 B), and 65,568 for edge_ngram ngram=2,4 (its map's 32 B for an element of no byte, a fixed cost the 75n map charge missed: the same root, closed by `map`'s vec_peak). `packaged_heap_within_their_charge` and `tokenizer_heap_within_its_charge` passed with the old constants (guesses above these cases' peaks; the overflow was the fixed cost).
+- C2: `empty_elements_within_budget` FAILED (logs/fr7-red-memory.log): 4,096 empty elements at 64 KiB admitted with peak 66,056 past the heap 65,536 for jieba, jieba search_mode=off and jieba convert=t2s (the DAG's 520 B), and 65,568 for edge_ngram ngram=2,4 (its word ends' reservation, 4 x 8 B, for an element of no byte: the same root, an uncharged fixed cost; closed at 99d469e, below). `packaged_heap_within_their_charge` and `tokenizer_heap_within_its_charge` passed with the old constants (guesses above these cases' peaks; the overflow was the fixed cost).
 - New: `field_highlighter_slots_within_later_charges` FAILED: the 3-byte value after the 67-byte one peaked at 115,696 with heap 93,408 (per mark 90,000) and 3,408 (per mark 0): the table was built inside the call and counted nowhere.
 - M2: `a_piece_converts_whole` FAILED (logs/fr7-red-cjk.log): t2s spans 0..2142 .. 2142..2145.
 - I1: `array_preparation_within_its_limit` FAILED (logs/fr7-red-i1.log): 4,096 empty strings at 64 kB refused with 53400 after the call's heap peaked 76,239 bytes (`highlight_bound` 76,192) past its start.
@@ -1132,6 +1132,18 @@ Brief: fr7-brief.md (Codex's re-check of round 6, /Volumes/ExternalData/esd-logs
 - eba58a1 I2: `snippet_df_holds_no_pending_list` passes (logs/fr7-green-i2-snippet_df.log).
 - b9a6aeb M6, e1319ea M6 follow-up: the page listed Jieba's regular-expression cache with the scratch a call counts; no call counts it. The page now keeps the regular expressions' search caches (a `regex` tokenizer's too, which it had not named) apart, outside every call, sized by the expression, not the text (lazy DFA caches capped at 2 MiB a direction); Jieba's context and the conversion scratch stay counted whole by each call. Ruling: a `regex` tokenizer's cache is documented, not charged. Cost if wrong: a call site's first regex-tokenized highlight allocates its caches (a few MiB at most, by the expression) outside the limit.
 - 3c26a2c M4: passes at its commit (logs/fr7-green-m4-an_insert_checks_no_recovery_state.log).
+
+Tokenizer peak over its charge (`tokenizer_heap_within_its_charge`, the largest of each form's texts), at 8625c20 (old charges) and c4a7e87 (the proofs): every form stays under 1, and the proven charges sit closer to the peaks.
+
+| form | old | proven |
+|---|---|---|
+| jieba (search) | 0.293 | 0.375 |
+| jieba search_mode=off | 0.336 | 0.282 |
+| convert=t2s | 0.185 | 0.338 |
+| convert=s2twp | 0.185 | 0.320 |
+| convert=tw2sp | 0.185 | 0.276 |
+| icu | 0.252 | 0.822 |
+| lindera (all forms) | unchanged | unchanged |
 
 ### close3b's check17: t/053_pending_parts.pl's timeout (the controller's question)
 
@@ -1156,20 +1168,24 @@ Evidence (logs/fr7-053/: close3b's two logs, user name redacted; my runs' regres
 | 6 | 30.2 37.2 25.3 -> 15.5 31.0 24.0 | 103.0 | 75.7 | 74.5 | 86.5 |
 
   Even CPU time rises with load, from 67 s to 95 s, as the scheduler moves the backend to efficiency cores. Wall time is 1.01-1.18 times the CPU time.
+- No slowdown in this block from round 6's code: three repetitions at 98eb1cb, the round's speed baseline, ran under the same gate (logs/fr7-053-base.log, logs/fr7-053/regress_log_fr7_053_block-98eb1cb). The count's backend CPU time is the same on both sides: 68.1 and 70.8 s quiet at 98eb1cb against 67.3-75.0 s at c3e913b. 98eb1cb's first repetition ran into a spike from outside the test (1-minute load 80) and took 138.6 s of wall time for 97.5 s of CPU, which is close to close3b's case at a smaller scale:
+
+| rep | load before -> after | ref0 s | count wall s | count backend CPU s | ref1 s |
+|---|---|---|---|---|---|
+| 1 | 6.6 7.1 12.0 -> 80.0 29.6 19.8 | 68.7 | 138.6 | 97.5 | 129.4 |
+| 2 | 17.2 26.6 21.2 -> 11.1 22.8 20.2 | 80.6 | 68.9 | 68.1 | 69.7 |
+| 3 | 8.0 16.8 18.1 -> 7.5 14.7 17.2 | 66.8 | 73.6 | 70.8 | 68.4 |
+
+  The spikes come from node processes outside these worktrees. They recurred at 20:17 (to 50) and 20:40 (to 77) during these runs, as at 16:47 in close3b's.
 - Ruling: the 180 s timer and the test stay as they are. The timer leaves 2.7 times the count's quiet time. The coordinator's condition for changing it was a query shown making progress with load alone explaining the time, and that holds here. But the failure needed an outside spike to 100 on a shared laptop, and a longer timer would hide a real slowdown in this block. Cost if wrong: another loaded close loses 053 the same way and has to be run again.
 
 ### Negative controls
 
 - M4 (fr7-tools/fr7-m4ctl.sh: 3c26a2c with the insert path's `read_meta_writing` put back to `read_meta`): the test FAILS, "100 inserted rows checked the recovery state" (logs/fr7-m4ctl.log), so it sees the check it guards.
+- M2 (fr7-tools/fr7-m2ctl.sh: 1adadd0 with the `serial_rayon()` call removed): tests/opencc_threads.rs FAILS, "a conversion built rayon's global pool" (logs/fr7-m2ctl.log), so it sees the pool it guards.
 
-Tokenizer peak over its charge (`tokenizer_heap_within_its_charge`, the largest of each form's texts), at 8625c20 (old charges) and c4a7e87 (the proofs): every form stays under 1, and the proven charges sit closer to the peaks.
+### The close's first attempt (9fc0aba): the remembered-bounds test, and copies that shared builds
 
-| form | old | proven |
-|---|---|---|
-| jieba (search) | 0.293 | 0.375 |
-| jieba search_mode=off | 0.336 | 0.282 |
-| convert=t2s | 0.185 | 0.338 |
-| convert=s2twp | 0.185 | 0.320 |
-| convert=tw2sp | 0.185 | 0.276 |
-| icu | 0.252 | 0.822 |
-| lindera (all forms) | unchanged | unchanged |
+- engine-test FAILED (logs/fr7-close1-engine-test.log): `field_highlighter_remembers_exact_bounds` (fixes-fr2 F2) found a field highlighter's heap at 124,406 against its highlighter's 9,718. The 114,688-byte difference is the short slots, which 8e68028 counts in the heap of the call that builds them. The test required the two to be equal, heap included. The round's GREEN for that fix ran the memory binary alone, and the whole lib suite would have caught it. Bisect, each commit built from its own tree (logs/fr7-bisect-fh-*.log): the test passes at bcdc3b9 and c4a7e87 and fails at 8e68028 and 99d469e. Fix a893e4c: the test lets the one call that builds the slots report the highlighter's heap plus their bytes, and requires that call exactly once for each field highlighter, so it now also checks that the slots are counted. Their size is one constant (`SHORT_SLOTS`) shared by the builder and the test. GREEN: the whole engine suite, `cargo test --offline --no-fail-fast` on a893e4c's tree before its commit: 18 binaries, no failure, the lib 223 of 223 (logs/fr7-engine-all.log).
+- Tooling: the round's copies of commits (fr7-at.sh, fr7-053.sh, the two controls) built into the worktree's target directories. Cargo names a path package's build by its path within its workspace, so a copy and the worktree share one build, and it takes that build as fresh where the sources' mtimes are older than it. The first bisect therefore ran bcdc3b9's binary for c4a7e87, 8e68028 and 99d469e (logs/fr7-bisect-fh-*-stale.log: "Finished" with no "Compiling"). Every RED, GREEN, control and 053 log of the round shows its own commit compiled ("Compiling bitbm25 v0.1.0 (fr7-red/SHA)"), so those results stand. The close was another matter. Its pg steps would have reused the last builds of their features: for check18 the M4 control's mutant (pg18 pg_test, 19:53), and for check17 98eb1cb (pg17 injection_points, 20:37). I stopped the close before them. Copies now build into target directories of their own (fr7-red/target, fr7-red/pg-target) with every file touched first, as bench/*_ab/ab.sh already did after Task 9's stale bisect. I also touched the worktree's tracked sources (21:17) so its builds compile them again. The second close runs on that.
+- Gate (the controller, 21:35): correctness steps start at a 1-minute load average under 8 (fr7-run.sh replaced by /bin/mv; fr7-close.sh), timed A/B stages at a 5-minute one under 4; the load is checked before the build lock is taken.

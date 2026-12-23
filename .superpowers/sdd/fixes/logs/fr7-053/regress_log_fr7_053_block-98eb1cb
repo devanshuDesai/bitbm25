@@ -1,0 +1,244 @@
+# Checking port 30973
+# Found port 30973
+Name: parts
+Version: 17.12
+Data directory: /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/t_fr7_053_block_parts_data/pgdata
+Backup directory: /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/t_fr7_053_block_parts_data/backup
+Archive directory: /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/t_fr7_053_block_parts_data/archives
+Connection string: port=30973 host=/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/8GI5JnNScr
+Log file: /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/log/fr7_053_block_parts.log
+[20:36:15.766](0.010s) # initializing database system by running initdb
+# Running: initdb -D /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/t_fr7_053_block_parts_data/pgdata -A trust -N
+The files belonging to this database system will be owned by user "<user>".
+This user must also own the server process.
+
+The database cluster will be initialized with locale "C".
+The default database encoding has accordingly been set to "SQL_ASCII".
+The default text search configuration will be set to "english".
+
+Data page checksums are disabled.
+
+creating directory /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/t_fr7_053_block_parts_data/pgdata ... ok
+creating subdirectories ... ok
+selecting dynamic shared memory implementation ... posix
+selecting default "max_connections" ... 100
+selecting default "shared_buffers" ... 128MB
+selecting default time zone ... America/Los_Angeles
+creating configuration files ... ok
+running bootstrap script ... ok
+performing post-bootstrap initialization ... ok
+
+Sync to disk skipped.
+The data directory might become corrupt if the operating system crashes.
+
+Success. You can now start the database server using:
+
+    pg_ctl -D /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/t_fr7_053_block_parts_data/pgdata -l logfile start
+
+# Running: <xdg>/pgrx-wp/17.12/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../src/test/regress/pg_regress --config-auth /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/t_fr7_053_block_parts_data/pgdata
+### Starting node "parts"
+# Running: pg_ctl -w -D /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/t_fr7_053_block_parts_data/pgdata -l /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/log/fr7_053_block_parts.log -o --cluster-name=parts start
+waiting for server to start.... done
+server started
+# Postmaster PID for node "parts" is 50747
+[20:36:34.460](18.694s) # connect output:
+# {
+#   'stderr' => 'background_psql: ready
+# ',
+#   'stdout' => 'background_psql: ready
+# '
+# }
+[20:36:34.461](0.000s) # issuing query 1 via background psql: SELECT pg_backend_pid()
+[20:36:34.462](0.001s) # results query 1:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 1:
+# ',
+#   'stdout' => '51364
+# background_psql: QUERY_SEPARATOR 1:
+# '
+# }
+[20:36:34.462](0.000s) # issuing query 2 via background psql: SELECT generation FROM bitbm25.measure_manifest_state('fr1_idx'::regclass)
+[20:36:34.465](0.004s) # results query 2:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 2:
+# ',
+#   'stdout' => '3
+# background_psql: QUERY_SEPARATOR 2:
+# '
+# }
+[20:36:34.465](0.000s) # issuing query 3 via background psql: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr1_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+[20:36:34.468](0.003s) # results query 3:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 3:
+# ',
+#   'stdout' => '4653104
+# background_psql: QUERY_SEPARATOR 3:
+# '
+# }
+[20:37:43.173](68.705s) ok 1 - rep 1: the fresh reference is complete with A holding no parts
+[20:37:43.174](0.001s) # issuing query 4 via background psql: SET bitbm25.enable_pending_reuse = on
+[20:37:43.176](0.001s) # results query 4:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 4:
+# ',
+#   'stdout' => 'background_psql: QUERY_SEPARATOR 4:
+# '
+# }
+[20:37:43.188](0.012s) # issuing query 5 via background psql: SELECT count(*) FROM fr1 WHERE body ==> 'w1'
+[20:40:01.806](138.618s) # results query 5:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 5:
+# ',
+#   'stdout' => '1200
+# background_psql: QUERY_SEPARATOR 5:
+# '
+# }
+[20:40:01.868](0.062s) # issuing query 6 via background psql: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr1_idx'::regclass)
+[20:40:04.556](2.688s) # results query 6:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 6:
+# ',
+#   'stdout' => '123837704
+# background_psql: QUERY_SEPARATOR 6:
+# '
+# }
+[20:40:04.558](0.002s) ok 2 - rep 1: A holds 100 MB of parts (123837704 bytes)
+[20:42:13.921](129.364s) ok 3 - rep 1: and complete with A holding them
+[20:42:13.922](0.001s) ok 4 - rep 1: its peak is the same within 64 kB (1618568795, 1618568795)
+[20:42:13.922](0.000s) # fr7-053 rep 1: insert 17.1s, ref0 68.7s, count 138.6s wall 97.5s backend cpu (load 6.55 7.05 11.96 -> 80.03 29.61 19.79), ref1 129.4s
+[20:42:27.548](13.625s) # connect output:
+# {
+#   'stderr' => 'background_psql: ready
+# ',
+#   'stdout' => 'background_psql: ready
+# '
+# }
+[20:42:27.548](0.000s) # issuing query 1 via background psql: SELECT pg_backend_pid()
+[20:42:27.551](0.003s) # results query 1:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 1:
+# ',
+#   'stdout' => '57632
+# background_psql: QUERY_SEPARATOR 1:
+# '
+# }
+[20:42:27.551](0.000s) # issuing query 2 via background psql: SELECT generation FROM bitbm25.measure_manifest_state('fr2_idx'::regclass)
+[20:42:27.557](0.006s) # results query 2:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 2:
+# ',
+#   'stdout' => '3
+# background_psql: QUERY_SEPARATOR 2:
+# '
+# }
+[20:42:27.558](0.000s) # issuing query 3 via background psql: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr2_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+[20:42:27.563](0.005s) # results query 3:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 3:
+# ',
+#   'stdout' => '4653104
+# background_psql: QUERY_SEPARATOR 3:
+# '
+# }
+[20:43:48.133](80.570s) ok 5 - rep 2: the fresh reference is complete with A holding no parts
+[20:43:48.134](0.001s) # issuing query 4 via background psql: SET bitbm25.enable_pending_reuse = on
+[20:43:48.140](0.006s) # results query 4:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 4:
+# ',
+#   'stdout' => 'background_psql: QUERY_SEPARATOR 4:
+# '
+# }
+[20:43:48.148](0.008s) # issuing query 5 via background psql: SELECT count(*) FROM fr2 WHERE body ==> 'w1'
+[20:44:57.070](68.922s) # results query 5:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 5:
+# ',
+#   'stdout' => '1200
+# background_psql: QUERY_SEPARATOR 5:
+# '
+# }
+[20:44:57.078](0.008s) # issuing query 6 via background psql: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr2_idx'::regclass)
+[20:44:57.617](0.539s) # results query 6:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 6:
+# ',
+#   'stdout' => '123837704
+# background_psql: QUERY_SEPARATOR 6:
+# '
+# }
+[20:44:57.617](0.000s) ok 6 - rep 2: A holds 100 MB of parts (123837704 bytes)
+[20:46:07.337](69.720s) ok 7 - rep 2: and complete with A holding them
+[20:46:07.338](0.001s) ok 8 - rep 2: its peak is the same within 64 kB (1618568795, 1618568795)
+[20:46:07.338](0.000s) # fr7-053 rep 2: insert 13.6s, ref0 80.6s, count 68.9s wall 68.1s backend cpu (load 17.15 26.59 21.18 -> 11.05 22.78 20.16), ref1 69.7s
+[20:46:25.566](18.228s) # connect output:
+# {
+#   'stderr' => 'background_psql: ready
+# ',
+#   'stdout' => 'background_psql: ready
+# '
+# }
+[20:46:25.566](0.000s) # issuing query 1 via background psql: SELECT pg_backend_pid()
+[20:46:25.569](0.003s) # results query 1:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 1:
+# ',
+#   'stdout' => '19318
+# background_psql: QUERY_SEPARATOR 1:
+# '
+# }
+[20:46:25.570](0.001s) # issuing query 2 via background psql: SELECT generation FROM bitbm25.measure_manifest_state('fr3_idx'::regclass)
+[20:46:25.576](0.006s) # results query 2:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 2:
+# ',
+#   'stdout' => '3
+# background_psql: QUERY_SEPARATOR 2:
+# '
+# }
+[20:46:25.576](0.000s) # issuing query 3 via background psql: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr3_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+[20:46:25.580](0.004s) # results query 3:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 3:
+# ',
+#   'stdout' => '4653104
+# background_psql: QUERY_SEPARATOR 3:
+# '
+# }
+[20:47:32.396](66.816s) ok 9 - rep 3: the fresh reference is complete with A holding no parts
+[20:47:32.398](0.001s) # issuing query 4 via background psql: SET bitbm25.enable_pending_reuse = on
+[20:47:32.400](0.002s) # results query 4:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 4:
+# ',
+#   'stdout' => 'background_psql: QUERY_SEPARATOR 4:
+# '
+# }
+[20:47:32.414](0.015s) # issuing query 5 via background psql: SELECT count(*) FROM fr3 WHERE body ==> 'w1'
+[20:48:46.063](73.649s) # results query 5:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 5:
+# ',
+#   'stdout' => '1200
+# background_psql: QUERY_SEPARATOR 5:
+# '
+# }
+[20:48:46.086](0.023s) # issuing query 6 via background psql: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr3_idx'::regclass)
+[20:48:46.761](0.675s) # results query 6:
+# {
+#   'stderr' => 'background_psql: QUERY_SEPARATOR 6:
+# ',
+#   'stdout' => '123837704
+# background_psql: QUERY_SEPARATOR 6:
+# '
+# }
+[20:48:46.762](0.000s) ok 10 - rep 3: A holds 100 MB of parts (123837704 bytes)
+[20:49:55.134](68.373s) ok 11 - rep 3: and complete with A holding them
+[20:49:55.135](0.000s) ok 12 - rep 3: its peak is the same within 64 kB (1618568795, 1618568795)
+[20:49:55.135](0.000s) # fr7-053 rep 3: insert 18.2s, ref0 66.8s, count 73.6s wall 70.8s backend cpu (load 8.00 16.78 18.13 -> 7.46 14.67 17.21), ref1 68.4s
+### Stopping node "parts" using mode fast
+# Running: pg_ctl -D /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/98eb1cb/pg/tmp_check/t_fr7_053_block_parts_data/pgdata -m fast stop
+waiting for server to shut down.... done
+server stopped
+# No postmaster PID for node "parts"
+[20:49:55.300](0.165s) 1..12
