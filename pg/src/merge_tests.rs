@@ -1667,21 +1667,21 @@ pub(crate) mod tests {
     fn vacuum_group_whole_after_a_tiny_one() {
         Spi::run(
             "CREATE TABLE vw (id serial, tenant int, body text);
-             INSERT INTO vw (tenant, body) SELECT 0, 's0t' || i || ' s0u' || (i * 7) || ' common' FROM generate_series(1, 800) i;
+             INSERT INTO vw (tenant, body) SELECT 0, 's0t' || i || ' s0u' || (i * 7) || ' common' FROM generate_series(1, 2000) i;
              INSERT INTO vw (tenant, body) SELECT 1, 'z' || i FROM generate_series(1, 10) i;
              CREATE INDEX vw_idx ON vw USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 2, max_mutable_segment_size = 67108864)",
         )
         .unwrap();
         for s in 1..8 {
-            Spi::run(&format!("INSERT INTO vw (tenant, body) SELECT 0, 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, 800) i")).unwrap();
+            Spi::run(&format!("INSERT INTO vw (tenant, body) SELECT 0, 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, 2000) i")).unwrap();
             flush_all("vw_idx");
         }
         Spi::run("INSERT INTO vw (tenant, body) SELECT 1, 'z' || i FROM generate_series(11, 20) i").unwrap();
         flush_all("vw_idx");
-        assert_eq!(rows_of("vw_idx").iter().map(|r| r.0).collect::<Vec<_>>(), [800, 10, 800, 800, 800, 800, 800, 800, 800, 10]);
+        assert_eq!(rows_of("vw_idx").iter().map(|r| r.0).collect::<Vec<_>>(), [2000, 10, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 10]);
         let whole = vacuum_need("vw_idx", (0..9).filter(|&i| i != 1));
         cleanup_at("vw_idx", whole + (64 << 10));
-        assert_eq!(rows_of("vw_idx"), [(6400, 0), (20, 0)], "each range one segment, at 64 KiB over the larger's need {whole}");
+        assert_eq!(rows_of("vw_idx"), [(16000, 0), (20, 0)], "each range one segment, at 64 KiB over the larger's need {whole}");
     }
 
     /// Task 10 fix 8 (C): the same under `max_merged_segment_size`: a plan's run cut into eight
