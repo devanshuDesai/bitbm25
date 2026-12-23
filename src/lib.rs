@@ -1281,7 +1281,11 @@ impl Search {
             }
         }
         let covered = |id: u64| merged.get(merged.partition_point(|r| r.1 < id)).is_some_and(|r| r.0 <= id);
-        let mut rest: Vec<(u64, usize, usize)> = Vec::new(); // (id, part, row)
+        // the rows left to ask about, (id, part, row): charged whole, then given their room at once,
+        // since a list grown row by row holds up to three times its rows while it is copied
+        let left: usize = pending.iter().map(|&(_, _, m)| m.count_ones() as usize).sum();
+        groups.charge(24 * left)?;
+        let mut rest: Vec<(u64, usize, usize)> = Vec::with_capacity(left);
         for &(s, b, m) in &pending {
             let idx = views[s].0;
             rows_of(b, m, &mut |r| {
@@ -1292,7 +1296,6 @@ impl Search {
                     rest.push((id, s, r));
                 }
             });
-            groups.charge(24 * m.count_ones() as usize)?;
             if let Some(e) = failed.borrow_mut().take() {
                 return Err(e);
             }
