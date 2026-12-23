@@ -93,7 +93,4 @@ for run in "$c1 one" "$c3 two"; do
 	log=$(grep -l "^# Postgres A/B pgs: a=$1 " "$AB_LOGS"/ab-pgs-*.log 2>/dev/null | head -1)
 	[ -z "$log" ] || [ "$(grep '^# case ' "$log")" = "# case 1: SELECT 'run $2'" ] || fail "the log of Postgres run $2 names cases $(grep '^# case ' "$log" | tr '\n' ' ')"
 done
-for port in 29951 29952 29953 29954; do
-	! "$(dirname "$PG_CONFIG")/pg_isready" -q -h localhost -p $port || fail "a server still runs on $port"
-done
 finish

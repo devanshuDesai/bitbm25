@@ -38,8 +38,4 @@ for run in "pgone 120" "pgtwo 40"; do
 	n=$(grep -c "^round=.* instructions=[0-9][0-9]* " "$AB_LOGS"/ab-"$1"-*.log || true)
 	[ "$n" = "$2" ] || fail "$1 measured $n statements of $2"
 done
-# every server either run started is stopped
-for port in 29891 29892 29893 29894; do
-	! "$(dirname "$PG_CONFIG")/pg_isready" -q -h localhost -p $port || fail "a server still runs on $port"
-done
 finish

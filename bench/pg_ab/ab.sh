@@ -11,14 +11,19 @@
 # percentage is always the head's change from the base.
 #
 # Each side is packaged (`cargo pgrx package`) into pkg-NAME, never installed, and runs in a
-# cluster of its own (data-NAME, from PG_CONFIG's initdb, ports AB_PORT and AB_PORT + 1) that finds
-# it through extension_control_path, its control file naming its own library. Sources, packages
+# cluster of its own (data-NAME, from PG_CONFIG's initdb) that finds it through
+# extension_control_path, its control file naming its own library. The clusters trust every
+# connection, so they listen on no TCP port: each is reached through a Unix socket in a directory
+# only this user can enter (/tmp/ab-pg-XXXXXX, short, as a socket's path holds about 100 bytes;
+# removed at exit), its name ending in AB_PORT or AB_PORT + 1. (Before fixes-fr8 psql connected by
+# TCP. A statement's instructions can differ between the two, so compare only sides that one
+# version of this script measured, as every run's two are.) Sources, packages
 # and clusters are the run's own ($AB_DIR/run-<id>, removed at exit), so runs at once under one
 # AB_DIR, with the same side names, never build, measure or remove each other's; at exit a run
 # stops only the servers it started. Where one doesn't stop, the run keeps its directory and the
 # bench lock, names that server, and exits nonzero. <id> is the run's start time and a suffix mktemp(1) makes
 # unique; the log is $AB_LOGS/ab-LABEL-<id>.log, which the run creates, never writing into another
-# run's. A port already in use fails the run. Each cluster is UTF8 (`initdb -E UTF8 --locale=C`), so
+# run's. Each cluster is UTF8 (`initdb -E UTF8 --locale=C`), so
 # no value holds the bytes that frame results (below). AB_SETUP runs once in each cluster.
 #
 # A round runs both sides in alternating order; each statement runs once to warm, then 3 times
@@ -55,7 +60,8 @@ B=${4%%=*}
 [ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
 mkdir -p "$AB_DIR" "$AB_LOGS"
 RUN=$(mktemp -d "$AB_DIR/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")
-trap 'rm -rf "${RUN:?}"' EXIT
+SOCK=$(mktemp -d /tmp/ab-pg-XXXXXX) || { rmdir "$RUN"; exit 1; }
+trap 'rm -rf "${RUN:?}" "${SOCK:?}"' EXIT
 OUT=$AB_LOGS/ab-$LABEL-${RUN##*/run-}.log
 (set -C && : >"$OUT") || { echo "$OUT already exists: not writing into another run's log" >&2; exit 1; }
 
@@ -81,12 +87,12 @@ stop_all() {
 	done
 	STARTED=
 	if [ "$left" -eq 1 ]; then
-		warn "kept $RUN: stop the server, then remove it"
+		warn "kept $RUN and its socket's directory $SOCK: stop the server, then remove them"
 		return 1
 	fi
-	rm -rf "${RUN:?}"
+	rm -rf "${RUN:?}" "${SOCK:?}"
 }
-# the servers stop before the lock is released: a run waiting for it finds their ports free
+# the servers stop before the lock is released: a run waiting for it measures beside none of them
 release() {
 	stop_all || {
 		warn "kept the bench lock $BENCH_LOCK: remove it once the server has stopped"
@@ -124,19 +130,21 @@ build_side() {
 	"$BIN/initdb" -D "$data" -A trust -E UTF8 --locale=C >/dev/null
 	{
 		echo "port = $3"
+		echo "listen_addresses = ''"
+		echo "unix_socket_directories = '$SOCK'"
 		echo "extension_control_path = '$(dirname "$(dirname "$control")"):\$system'"
 		echo "shared_buffers = 256MB"
 		echo "fsync = off"
 		echo "max_parallel_workers_per_gather = 0"
 	} >>"$data/postgresql.conf"
-	if "$BIN/pg_isready" -q -h localhost -p "$3"; then
-		refuse "$name: a server already answers on port $3; not measuring"
+	if "$BIN/pg_isready" -q -h "$SOCK" -p "$3"; then
+		refuse "$name: a server already answers at $SOCK, port $3; not measuring"
 	fi
 	STARTED="$STARTED $data"
-	"$BIN/pg_ctl" -D "$data" -l "$data/log" -w start >/dev/null || refuse "$name: its server did not start on port $3" "$data/log"
-	"$BIN/psql" -X -q -v ON_ERROR_STOP=1 -h localhost -p "$3" -d postgres -c "CREATE EXTENSION pg_bitbm25" -f "$AB_SETUP" >/dev/null 2>"$data/setup.err" || {
+	"$BIN/pg_ctl" -D "$data" -l "$data/log" -w start >/dev/null || refuse "$name: its server did not start (port $3)" "$data/log"
+	"$BIN/psql" -X -q -v ON_ERROR_STOP=1 -h "$SOCK" -p "$3" -d postgres -c "CREATE EXTENSION pg_bitbm25" -f "$AB_SETUP" >/dev/null 2>"$data/setup.err" || {
 		cat "$data/log" "$data/setup.err" >"$data/setup.diag" 2>/dev/null
-		refuse "$name: CREATE EXTENSION or $AB_SETUP failed on port $3 (psql's error, after the server log's end, below)" "$data/setup.diag"
+		refuse "$name: CREATE EXTENSION or $AB_SETUP failed (psql's error, after the server log's end, below)" "$data/setup.diag"
 	}
 	echo "# $name=$commit: $(grep -E 'Compiling pg_bitbm25|Finished' "$tree/build.log" | tr -s ' ' | tr '\n' ';') library $lib $(stat -f '%Sm' "$lib")" >>"$OUT"
 }
@@ -161,7 +169,7 @@ while [ "$round" -le "$ROUNDS" ]; do
 				"\\pset title '\\374'" "\\pset recordsep '\\376'" "\\pset fieldsep '\\377'" "\\pset null '$NULL'" \
 				"\\o '$RUN/result'" "$stmt;" "\\o /dev/null" \
 				"\\! python3 $HERE/instructions.py \$PID before" "$stmt;" "$stmt;" "$stmt;" "\\! python3 $HERE/instructions.py \$PID after" "$stmt;" |
-				"$BIN/psql" -X -q -A -v ON_ERROR_STOP=1 -h localhost -p "$port" -d postgres >"$RUN/out" 2>"$RUN/err" ||
+				"$BIN/psql" -X -q -A -v ON_ERROR_STOP=1 -h "$SOCK" -p "$port" -d postgres >"$RUN/out" 2>"$RUN/err" ||
 				refuse "round $round, $v, case $n ($stmt): psql failed" "$RUN/err"
 			reading=$(python3 "$HERE/instructions.py" --read "$RUN/result" "$NULL" <"$RUN/out" 2>"$RUN/err") || refuse "round $round, $v, case $n ($stmt): not measured: $(cat "$RUN/err")" "$RUN/out"
 			echo "round=$round variant=$v case=$n $reading" >>"$OUT"

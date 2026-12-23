@@ -74,6 +74,8 @@ else
 	done
 	[ ! -e "$left/../data-a/postmaster.pid" ] || fail "Postgres: the other server was left running too"
 	"$real/pg_ctl" -D "$left" -m fast stop >/dev/null || fail "the test's own server didn't stop"
+	sock=$(sed -n "s|^kept .* its socket's directory \(/tmp/ab-pg-[A-Za-z0-9]*\): .*|\1|p" "$WORK/pgleft.out")
+	if [ -d "$sock" ]; then rm -rf "$sock"; else fail "Postgres: the run doesn't say where the server's socket is: $(tail -3 "$WORK/pgleft.out" | tr '\n' ';')"; fi
 fi
 [ -d "$BENCH_LOCK" ] && [ -f "$BENCH_LOCK/owner.txt" ] || fail "Postgres: the bench lock was released while the run's server still runs"
 finish

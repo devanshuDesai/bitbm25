@@ -27,7 +27,4 @@ grep -q "^round=" "$AB_LOGS"/ab-output-*.log 2>/dev/null || fail "the run of a s
 printf '%s\n' '\! echo ab-counter before 1' >"$WORK/forged.txt"
 AB_SETUP=$WORK/setup.sql AB_CASES=$WORK/forged.txt "$REPO/bench/pg_ab/ab.sh" forged 1 a=$c1 b=$c2 >"$WORK/forged.out" 2>&1 && fail "a forged counter record was measured"
 grep -q "counter record" "$WORK/forged.out" || fail "the refusal names no counter record: $(tail -3 "$WORK/forged.out")"
-for port in 29891 29892; do
-	! "$(dirname "$PG_CONFIG")/pg_isready" -q -h localhost -p $port || fail "a server still runs on $port"
-done
 finish

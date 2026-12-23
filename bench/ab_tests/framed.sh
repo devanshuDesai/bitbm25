@@ -25,7 +25,4 @@ grep -q "^# median case 1 .*results equal" "$log" 2>/dev/null || fail "case 1 (S
 for n in 2 3 4 5 6; do
 	grep -q "^# median case $n .*results DIFFER" "$log" 2>/dev/null || fail "case $n ($(sed -n ${n}p "$WORK/cases.txt")) is not reported different: $(grep "^# median case $n " "$log" 2>/dev/null)"
 done
-for port in 29955 29956; do
-	! "$(dirname "$PG_CONFIG")/pg_isready" -q -h localhost -p $port || fail "a server still runs on $port"
-done
 finish

@@ -12,10 +12,12 @@ Writes, into OUTDIR:
                        (Linux's counter for macOS's proc_pid_rusage), its counted passes in
                        `ab_phase` for callgrind's --toggle-collect
   pg_ab.sh             bench/pg_ab/ab.sh with HERE set to the repo's harness, instructions.py read
-                       from AB_INSTRUCTIONS, `cargo pgrx package` given AB_PGRX_FEATURES, a portable
-                       `sed` for BSD's `sed -i ''` and `date -r` for `stat -f`
+                       from AB_INSTRUCTIONS and given the run's own directory (AB_PERF_DIR),
+                       `cargo pgrx package` given AB_PGRX_FEATURES, a portable `sed` for BSD's
+                       `sed -i ''` and `date -r` for `stat -f`
   instructions.py      bench/pg_ab/instructions.py reading a backend's instructions with `perf stat`
-                       (started at `before`, stopped at `after`) for proc_pid_rusage
+                       (started at `before`, stopped at `after`) for proc_pid_rusage, its two files
+                       in AB_PERF_DIR
   corpora.py           fr6-tools/fr6-corpora.py reading the registry from CARGO_HOME, without the
                        Lindera corpora (jalong, kolong: their lexicons come from Lindera's
                        dictionary downloads)
@@ -154,6 +156,10 @@ s = edit(s, '''sed -i '' "s|^module_pathname = .*|module_pathname = '${lib%.*}'|
          '''sed "s|^module_pathname = .*|module_pathname = '${lib%.*}'|" "$control" >"$control.new" && mv "$control.new" "$control"''', 'pg sed')
 s = edit(s, "library $lib $(stat -f '%Sm' \"$lib\")", 'library $lib $(date -r "$lib")', 'pg stat')
 s = edit(s, 'python3 $HERE/instructions.py', 'python3 ${AB_INSTRUCTIONS:-$HERE/instructions.py}', 'pg instructions', count=2)
+s = edit(s, 'OUT=$AB_LOGS/ab-$LABEL-${RUN##*/run-}.log\n', '''# instructions.py's files: in the run's own directory, which mktemp makes 0700
+export AB_PERF_DIR="$RUN"
+OUT=$AB_LOGS/ab-$LABEL-${RUN##*/run-}.log
+''', 'pg perf directory')
 done['pg_ab.sh'] = s
 
 # instructions.py
@@ -162,18 +168,20 @@ tail = s[s.index('buf = (ctypes.c_uint64 * 64)()'):]
 s = edit(s, tail, '''# fixes-fr7 (Linux): `perf stat` counts the backend's user-space instructions from `before` to
 # `after` (Linux has no cumulative per-process count to read twice): `before` starts it on PID and
 # prints 0, `after` stops it with SIGINT and prints what it counted. perf_event_open must be
-# allowed (CAP_PERFMON in a container, kernel.perf_event_paranoid <= 2).
+# allowed (CAP_PERFMON in a container, kernel.perf_event_paranoid <= 2). perf's output and its pid,
+# which `after` signals, are kept in AB_PERF_DIR, the run's own directory, where no one else can
+# put a file or a link in their place (fixes-fr8).
 import os, signal, subprocess, time
 
 pid, label = sys.argv[1], sys.argv[2]
-base = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"ab-perf-{pid}")
+base = os.path.join(os.environ["AB_PERF_DIR"], f"ab-perf-{pid}")
 if label == "before":
     for f in (base + ".csv", base + ".pid"):
         if os.path.exists(f):
             os.remove(f)
     p = subprocess.Popen(["perf", "stat", "-x", ",", "-e", "instructions:u", "-p", pid, "-o", base + ".csv"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    with open(base + ".pid", "w") as f:
+    with os.fdopen(os.open(base + ".pid", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as f:
         f.write(str(p.pid))
     time.sleep(float(os.environ.get("AB_PERF_ATTACH", "0.5")))
     if p.poll() is not None:

@@ -19,6 +19,8 @@ Everything this page refers to is in `.superpowers/sdd/fixes/` (written `$X` bel
 | `cjkeng` | `linux/analysis_ab.sh`, same features | `linux/cjk-engine-cases.txt` (3) | OpenCC analysis and highlight (M2, C2) |
 | `ana` | `linux/analysis_ab.sh`, no features | the harness's default 12 cases and `highlight\|standard\|zz\|dense` | the default analyzers and highlights (C2's bound, New) |
 
+**Both sides must be measured by the same version of the harness.** Since fix round 8 the Postgres stages reach their servers through a Unix socket in a private directory, with `listen_addresses = ''`. Before it they used TCP on localhost, with `trust` authentication. The change can shift a statement's instructions a little. One run always measures both of its sides with one harness, so its percentages stand. Don't compare a run made before the change with one made after it.
+
 The bar is no regression on the cases that the changed code reaches. Each median line gives `head vs base` as a signed percentage, and results must be `equal`: the harness fails a run whose outputs differ. Compare head and base only within one machine and one counter. x86 counts are not ARM counts, and callgrind's are not perf's.
 
 ## What the container lacks, and what to do
@@ -35,6 +37,8 @@ The bar is no regression on the cases that the changed code reaches. Each median
 2. **Instruction counters.** The harnesses on the Mac read macOS's `proc_pid_rusage`. The Linux copies count in two ways:
    - The Postgres stages run `perf stat -e instructions:u -p <backend>` from `before` to `after`.
    - The engine stages open their own `perf_event_open` counter.
+
+   `perf`'s output and pid files are in the run's own directory (`AB_PERF_DIR`, set by `linux/pg_ab.sh`).
 
    Both need `perf` (`dnf install perf`) and `perf_event_open` allowed. Run the container with `--cap-add=PERFMON`, or with a seccomp profile that allows the call, on a host with `kernel.perf_event_paranoid` <= 2. Check with `perf stat -e instructions:u true`.
 

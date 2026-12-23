@@ -71,18 +71,20 @@ if sys.argv[1] == "--read":
 # fixes-fr7 (Linux): `perf stat` counts the backend's user-space instructions from `before` to
 # `after` (Linux has no cumulative per-process count to read twice): `before` starts it on PID and
 # prints 0, `after` stops it with SIGINT and prints what it counted. perf_event_open must be
-# allowed (CAP_PERFMON in a container, kernel.perf_event_paranoid <= 2).
+# allowed (CAP_PERFMON in a container, kernel.perf_event_paranoid <= 2). perf's output and its pid,
+# which `after` signals, are kept in AB_PERF_DIR, the run's own directory, where no one else can
+# put a file or a link in their place (fixes-fr8).
 import os, signal, subprocess, time
 
 pid, label = sys.argv[1], sys.argv[2]
-base = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"ab-perf-{pid}")
+base = os.path.join(os.environ["AB_PERF_DIR"], f"ab-perf-{pid}")
 if label == "before":
     for f in (base + ".csv", base + ".pid"):
         if os.path.exists(f):
             os.remove(f)
     p = subprocess.Popen(["perf", "stat", "-x", ",", "-e", "instructions:u", "-p", pid, "-o", base + ".csv"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    with open(base + ".pid", "w") as f:
+    with os.fdopen(os.open(base + ".pid", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as f:
         f.write(str(p.pid))
     time.sleep(float(os.environ.get("AB_PERF_ATTACH", "0.5")))
     if p.poll() is not None:
