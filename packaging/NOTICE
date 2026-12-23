@@ -12,6 +12,8 @@ full texts are in this directory. Nothing is copied from ParadeDB or Lead (both 
 - NLTK stopword lists, and stopwords-iso's Czech and Polish lists, through the stop-words crate
   (stop=): MIT (the crate and stopwords-iso), NLTK's data under Apache-2.0.
   stop-words-and-stopwords-iso.txt, LICENSE-APACHE.
+- Stemmers for every language but Czech and Polish, rust-stemmers with one fix, generated from the
+  Snowball project's algorithms (stem=): MIT. rust-stemmers-MIT.txt.
 - Czech (Dolamic, aggressive) and Polish (Yarovoy) stemmers, tantivy-stemmers (stem=czech,
   stem=polish): BSD-3-Clause. tantivy-stemmers-BSD-3-Clause.txt.
 - ICU4X word segmentation and its dictionaries, icu_segmenter (tokenizer icu): Unicode-3.0.

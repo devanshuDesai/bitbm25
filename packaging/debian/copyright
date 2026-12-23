@@ -9,8 +9,9 @@ Comment: The library embeds analysis code and data from other projects, each und
  licence: ICU4X (Unicode-3.0), jieba-rs and its dictionary (MIT), OpenCC's conversion tables
  (Apache-2.0) and opencc-jieba-rs (MIT), Lindera (MIT), IPADIC (its own permissive licence),
  mecab-ko-dic (Apache-2.0), Tantivy's port of Lucene's folding table (MIT, Apache-2.0), the
- stop-words crate (MIT; NLTK's data Apache-2.0) and tantivy-stemmers (BSD-3-Clause). NOTICE and
- the full texts are installed in the package's extension/pg_bitbm25 documentation directory.
+ stop-words crate (MIT; NLTK's data Apache-2.0), rust-stemmers (MIT) and tantivy-stemmers
+ (BSD-3-Clause). NOTICE and the full texts are installed in the package's
+ extension/pg_bitbm25 documentation directory.
  CC-CEDICT (lindera_zh, CC BY-SA 4.0) is not included.
 
 License: MIT

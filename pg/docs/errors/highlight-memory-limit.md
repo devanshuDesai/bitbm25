@@ -17,7 +17,7 @@ bound is a few hundred bytes per document byte for most analyzers. A call whose 
 `bitbm25.highlight_memory_limit` (default 1GB, Postgres's largest single allocation) is held to the
 limit as it reads the document: its tokens are counted as they come, a few hundred bytes each, and
 the call is refused when the next would pass the limit. English text has about one token in six
-bytes. With the default field analyzer (`standard`), the default limit serves English documents of
+bytes. With the default field analyzer (`tokenizer = 'unicode'`), the default limit serves English documents of
 about these sizes, measured for a query that marks a few words in a hundred and for one that marks
 one word in four:
 

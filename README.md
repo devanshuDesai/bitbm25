@@ -461,6 +461,7 @@ make test fixtures.
 |---|---|---|---|
 | Lucene's `ASCIIFoldingFilter` table, as ported by Tantivy | `accents=ascii` (`src/analysis/ascii_fold.rs`) | Apache-2.0 (Lucene), MIT (Tantivy's port) | `LICENSE-APACHE`, `tantivy-MIT.txt` |
 | NLTK stopword lists, and stopwords-iso's Czech and Polish lists, through the `stop-words` crate | `stop=` | MIT (the crate and stopwords-iso), NLTK's data under Apache-2.0 | `stop-words-and-stopwords-iso.txt`, `LICENSE-APACHE` |
+| Stemmers for every language but Czech and Polish, `rust-stemmers` (with one fix, in `vendor/`), generated from the Snowball project's algorithms | `stem=` | MIT | `vendor/rust-stemmers/LICENSE` |
 | Czech (Dolamic, aggressive) and Polish (Yarovoy) stemmers, `tantivy-stemmers` | `stem=czech`, `stem=polish` | BSD-3-Clause | `tantivy-stemmers-BSD-3-Clause.txt` |
 | ICU4X word segmentation and its dictionaries, `icu_segmenter` | `icu` (cargo feature `icu`) | Unicode-3.0 | `icu4x-Unicode-3.0.txt` |
 | Jieba (`jieba-rs`) and its embedded dictionary (from Python jieba) | `jieba` (feature `jieba`) | MIT | `jieba-MIT.txt` |

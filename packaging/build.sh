@@ -53,6 +53,7 @@ for f in icu4x-Unicode-3.0.txt jieba-MIT.txt opencc-dictionaries-Apache-2.0.txt 
     stop-words-and-stopwords-iso.txt; do
   cp "$root/licenses/analysis/$f" "$doc/"
 done
+cp "$root/vendor/rust-stemmers/LICENSE" "$doc/rust-stemmers-MIT.txt"
 
 # The package itself: no test-only SQL, the release dictionaries in, CC-CEDICT out.
 sql=$(find "$out" -name 'pg_bitbm25--*.sql')
