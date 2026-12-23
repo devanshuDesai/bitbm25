@@ -657,9 +657,11 @@ pub(crate) fn drop_free_list(oid: pg_sys::Oid) {
 }
 
 /// The lowest page free right now, for an append: what `free_now(rel, m, 1)` finds, with the manifest
-/// read, and its runs checked (C11), only when it isn't the one this backend keeps the list of. For a
-/// caller that holds the metapage's exclusive lock, with `m` its content.
+/// read, and its runs checked (C11), only when it isn't the one this backend keeps the list of. The
+/// metapage's own runs, the in-flight ones, are checked every time (`check_claims`). For a caller that
+/// holds the metapage's exclusive lock, with `m` its content.
 pub(crate) fn free_page(rel: &PgRelation, m: &Meta) -> Option<pg_sys::BlockNumber> {
+    super::blocks::check_claims(m).unwrap_or_else(|e| super::chain::stamp_mismatch_error(e));
     let at = (crate::view::locator(rel), m.incarnation, m.generation);
     if !FREE_LISTS.with(|l| l.borrow().get(&rel.oid()).is_some_and(|f| f.at == at)) {
         let free = super::manifest::read_manifest_free(rel, m).0.free;

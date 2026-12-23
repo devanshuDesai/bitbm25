@@ -425,9 +425,15 @@ impl OwnedRow {
         n.0
     }
 
-    /// Its texts' own bytes: the least the raw body takes.
-    pub(crate) fn text_bytes(&self) -> usize {
-        self.texts.iter().flatten().flat_map(|t| &t.items).map(String::len).sum()
+    /// What the raw body takes, nearly: its texts and values, each text's length counted as one byte.
+    /// Left out are the rest of a length of 128 or more, and the numbers of fields and columns.
+    pub(crate) fn known_bytes(&self) -> usize {
+        let texts: usize = self.texts.iter().flatten().flat_map(|t| &t.items).map(|s| s.len() + 1).sum();
+        let mut values = Count(0);
+        for v in &self.values {
+            value_put(&mut values, v).expect("counting never fails");
+        }
+        texts + values.0
     }
 
     /// The raw body's length (both halves), exactly.

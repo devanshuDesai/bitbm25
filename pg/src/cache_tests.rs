@@ -533,20 +533,23 @@ mod tests {
         panic!("no cleanup merged");
     }
 
-    /// A sweep that removes a whole directory (another incarnation of the index's, here) syncs the one
-    /// that held it.
+    /// A sweep that removes whole directories (other incarnations of the index's, here) syncs the one
+    /// that held them, once for them all.
     #[pg_test]
     fn a_swept_directory_is_gone_for_good() {
         t_table();
         analyze(TOP);
         let (dir, _) = dir_and(0);
         let name = dir.file_name().unwrap().to_str().unwrap();
-        let old = dir.with_file_name(format!("{}-{:016x}", name.split_once('-').unwrap().0, 7));
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("3-00000000.seg"), b"x").unwrap();
+        swept("t_idx"); // (what other tests left)
+        let old = [7, 8, 9].map(|k| dir.with_file_name(format!("{}-{k:016x}", name.split_once('-').unwrap().0)));
+        for d in &old {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("3-00000000.seg"), b"x").unwrap();
+        }
         let s = synced(sweep);
-        assert!(!old.exists() && dir.exists());
-        assert!(s.contains(&(dir.parent().unwrap().to_path_buf(), false)), "{s:?}");
+        assert!(old.iter().all(|d| !d.exists()) && dir.exists());
+        assert_eq!(s.iter().filter(|(d, _)| d == dir.parent().unwrap()).count(), 1, "{s:?}");
     }
 
     /// A file damaged past its header, which queries can't see and a VACUUM finds, is removed for good

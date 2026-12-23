@@ -295,8 +295,11 @@ main and 49.7 here, 17,664 and 19,574 instructions more, in `check_runs`. The ot
     less the records is what reading the manifest again gives. A crash ends every backend with its list, and
     the metapage's records are WAL-logged with the generation. REINDEX changes the locator, TRUNCATE the
     locator or the incarnation.
-  - *Checks.* `check_runs` runs whenever the pages are read. The page taken is checked against the metapage
-    as it is now: inside `blocks`, and neither the head nor the tail of the pending list.
+  - *Checks.* `check_runs` runs whenever the pages are read. The in-flight runs, which are the metapage's
+    own, are checked at every new page (`check_claims`, a part of `check_runs`): a damaged one could end
+    before it starts, and the search would go round for ever under the exclusive lock. The page taken is
+    checked against the metapage as it is now: inside `blocks`, and neither the head nor the tail of the
+    pending list. Not checked again at every page: that no two claims hold one page.
   - *Only the append.* Claims, swaps and the tests' own allocation read the pages.
   - *Memory.* The list goes where the segment list goes (`view::drop_list`), so an inserter's merge has
     dropped it before it estimates anything.
@@ -304,8 +307,10 @@ main and 49.7 here, 17,664 and 19,574 instructions more, in `check_runs`. The ot
 - **An append copies the metapage's claims only when it takes a free page.** `check_endpoints` and
   `check_tail` take the endpoints and `blocks`. The endpoints are checked once, before anything is decided
   from them, instead of twice.
-- **From the review's second look:** a sync after each directory the sweep removes; a raw row of over 256 kB
-  of text is measured before it is copied; io-error.md; a comment.
+- **From the review's second look:** the sweep notes whole directories while it reads the catalogue, then
+  removes them all and syncs once, where nothing can raise (a sync for each would cost a query 1,000 syncs
+  after a table of 1,000 partitions is dropped); a raw row whose texts and values pass 256 kB is measured
+  before it is copied; io-error.md; a comment.
 - **`specs/insert_merge.spec`** loads its segments in one transaction and turned `merge_on_insert` on
   afterwards. Since B6 only the first of them had a cache file. The fixture prewarms now, and the README
   says what a user sees.

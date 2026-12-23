@@ -401,6 +401,28 @@ pub(crate) mod tests {
         set_limit(0);
     }
 
+    /// The buffer of a raw record is made at the record's size, CRC included, where the row's covered
+    /// values are large and its text is small, as where its text is large.
+    #[pg_test]
+    fn raw_records_take_their_size() {
+        use bitbm25::Value;
+        Spi::run(&format!("CREATE TABLE rs (id int, body text); CREATE INDEX rs_idx ON rs USING bitbm25 (body) WITH ({BIG})")).unwrap();
+        let text = |many: bool, items: Vec<String>| Some(crate::row::TextOwned { many, items });
+        let key = |n: usize| Value::Keyword(vec![b'k'; n].into());
+        let row = |t, values| crate::row::OwnedRow { texts: vec![t], values, impure: Vec::new(), new_paths: Vec::new() };
+        let rows = [
+            row(text(false, vec!["few words".into()]), vec![Value::Multi((0..5).map(|_| key(100_000)).collect::<Vec<_>>().into())]),
+            row(text(false, vec!["few words".into()]), vec![Value::Multi((0..60_000).map(Value::Int).collect::<Vec<_>>().into())]),
+            row(text(true, (0..5).map(|_| "t".repeat(100_000)).collect()), vec![Value::Null]),
+            row(text(true, vec![String::new(); 400_000]), vec![]),
+        ];
+        for (i, r) in rows.iter().enumerate() {
+            let buf = crate::pending::raw_record(&open_named("rs_idx"), r);
+            assert_eq!(buf.len(), crate::pending::RECORD_HEAD + r.encoded_len(), "row {i}: its record");
+            assert_eq!(buf.capacity(), buf.len() + 4, "row {i}: the buffer's size");
+        }
+    }
+
     /// A raw row of more text than a backend's record buffer keeps between inserts is refused by its
     /// length, like any other, and stored whole when it fits.
     #[pg_test]

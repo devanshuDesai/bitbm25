@@ -337,16 +337,17 @@ fn checked_entry(a: &bitbm25::RowAnalyzer, scratch: &mut bitbm25::RowScratch, ro
 }
 
 /// The raw record of `row` (at `tid`; `OwnedRow`'s encoding) in `buf`, from its start. A row's body is
-/// written in one pass, refused past `limit` as it is written, and only then measured. One of more text
-/// than a backend's buffer keeps is measured first: refused before it is copied, and the buffer made at
-/// its size.
+/// written in one pass, refused past `limit` as it is written, and only then measured. One whose texts
+/// and values pass what a backend's buffer keeps is measured first: refused before it is copied, and the
+/// buffer made at its size. (A smaller one can still grow the buffer, where the long lengths of its
+/// texts and its fields' numbers take more than the room left for them.)
 fn raw_entry(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &OwnedRow, limit: usize, buf: &mut Vec<u8>) {
     buf.clear();
     buf.resize(HEAD, 0);
     let refuse = || -> ! { too_large(index, tid, format!("Its record body takes {} bytes of the {limit} it may hold.", row.encoded_len())) };
-    let text = row.text_bytes();
-    if text <= ENTRY_KEPT {
-        buf.reserve(text + 64); // (their lengths, the values and the CRC: more grows it)
+    let known = row.known_bytes();
+    if known <= ENTRY_KEPT {
+        buf.reserve(known + 64);
     } else {
         let len = row.encoded_len();
         if len > limit {

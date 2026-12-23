@@ -133,6 +133,14 @@ pub(crate) fn append_head(index: &PgRelation, len_field: u32, paths_field: u32, 
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) const RECORD_HEAD: usize = HEAD;
 
+/// The raw record of `row`, in a buffer made for it as `append` makes the backend's first.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn raw_record(index: &PgRelation, row: &OwnedRow) -> Vec<u8> {
+    let mut buf = Vec::new();
+    raw_entry(index, crate::ids::unpack(1), row, body_limit(), &mut buf);
+    buf
+}
+
 /// An analyzed record of `row` around `section`, built as `append` builds one in the record
 /// buffer (`start_analyzed`, the section written in place within its room, `finish_analyzed`)
 /// under a body limit of `limit`: the buffer, where the record starts in it and the slot's width;

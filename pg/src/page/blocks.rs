@@ -136,6 +136,23 @@ pub(crate) fn check_tail(page: &[u8; BLCKSZ], tail: PendingPos, blocks: pg_sys::
     Ok(())
 }
 
+const OUTSIDE: &str = "an allocation run is outside the index";
+
+/// Whether `r`'s runs are sorted, apart and inside an index of `blocks` blocks (decoded runs are taken
+/// as stored).
+fn inside(r: &Runs, blocks: pg_sys::BlockNumber) -> bool {
+    r.runs().iter().all(|&(start, len)| start >= 1 && len >= 1 && start.checked_add(len).is_some_and(|end| end <= blocks)) && r.runs().windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0)
+}
+
+/// The metapage's in-flight runs, each `inside` the index: `check_runs`' part that an append asks at
+/// every new page, whose free list it may keep from an earlier reading (`alloc::free_page`).
+pub(crate) fn check_claims(meta: &Meta) -> Result<(), ReadError> {
+    match meta.in_flight.iter().all(|c| inside(&c.pages, meta.blocks)) {
+        true => Ok(()),
+        false => Err(ReadError::Shape { why: OUTSIDE }),
+    }
+}
+
 /// The allocation runs, whenever the manifest is decoded or its allocation state changes: every
 /// run inside [1, `meta.blocks`); the free runs (less what in-flight claims hold: a free page a
 /// claim took stays listed until the next swap) disjoint from the retired runs, and neither
@@ -149,13 +166,9 @@ pub(crate) fn check_tail(page: &[u8; BLCKSZ], tail: PendingPos, blocks: pg_sys::
 /// (the claims' runs sorted once by `apart`, then one `minus`) for `free_now` to reuse (RC-I20).
 pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Result<Runs, ReadError> {
     let bad = |why| Err(ReadError::Shape { why });
-    // sorted, apart and inside the index (decoded runs are taken as stored)
-    let inside = |r: &Runs| {
-        r.runs().iter().all(|&(start, len)| start >= 1 && len >= 1 && start.checked_add(len).is_some_and(|end| end <= meta.blocks))
-            && r.runs().windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0)
-    };
-    if !inside(&m.free) || meta.in_flight.iter().any(|c| !inside(&c.pages)) || m.retired.iter().any(|r| !inside(&r.pages)) {
-        return bad("an allocation run is outside the index");
+    check_claims(meta)?;
+    if !inside(&m.free, meta.blocks) || m.retired.iter().any(|r| !inside(&r.pages, meta.blocks)) {
+        return bad(OUTSIDE);
     }
     let Some(retired) = apart(m.retired.iter().map(|r| &r.pages)) else { return bad("two retired runs overlap") };
     let Some(in_flight) = apart(meta.in_flight.iter().map(|c| &c.pages)) else { return bad("two in-flight claims hold one page") };

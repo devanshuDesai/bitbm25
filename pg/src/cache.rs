@@ -1341,6 +1341,7 @@ fn sweep_now(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry]) {
     let Some(db_dir) = mine.parent() else { return };
     // SAFETY: an open relation's locator, the database's default tablespace, the server's start.
     let (l, default_spc, server_start) = unsafe { ((*rel.as_ptr()).rd_locator, pg_sys::MyDatabaseTableSpace, pg_sys::PgStartTime) };
+    let mut doomed = Vec::new();
     for entry in fs::read_dir(db_dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some((relnum, _inc)) = name.split_once('-') else { continue };
@@ -1365,11 +1366,17 @@ fn sweep_now(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry]) {
         }
         let spc = if l.spcOid == default_spc { pg_sys::InvalidOid } else { l.spcOid };
         if relnum == l.relNumber.to_u32() || !relfilenumber_in_use(spc, relnum) {
-            let _ = fs::remove_dir_all(&dir); // another incarnation of this index, or a dropped one
-            // (at once: an error or a cancel can end the loop; and synced at all because a
-            // relfilenumber can come back to a tablespace with its index's incarnation)
-            sync_removal(db_dir);
+            doomed.push(dir); // another incarnation of this index, or a dropped one
         }
+    }
+    // The loop above reads the catalogue, which can raise or be cancelled; nothing from here on can. So
+    // what is removed is synced away too (a relfilenumber can come back to a tablespace with its index's
+    // incarnation), by one sync, however many partitions a dropped table had.
+    for dir in &doomed {
+        let _ = fs::remove_dir_all(dir);
+    }
+    if !doomed.is_empty() {
+        sync_removal(db_dir);
     }
 }
 
