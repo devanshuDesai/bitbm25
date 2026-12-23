@@ -1230,6 +1230,39 @@ mod tests {
         assert_eq!(used, fresh.join(","), "the same values at one call site");
     }
 
+    /// fixes-fr8 item 3 (I2 of the fifth re-check): a bound snippet's call site keeps the df of
+    /// each term it has looked up, and nothing charged that table: a prefix query meeting a new
+    /// term a row grew it past the limit (at 897 terms, 33,808 bytes and 67,600 more as it
+    /// moved). Over 1,500 rows, each a term every row has and then one only it has, at 64 kB, the
+    /// statement's heap peaks within the limit of the same statement's over the first 100 rows;
+    /// and each row's snippet is the one the default limit gives, its own term's fragment, which
+    /// the shared term's df decides (looked up again wherever the table was let go: without it the
+    /// two terms tie, and the first wins).
+    #[pg_test]
+    fn snippet_df_kept_within_the_limit() {
+        Spi::run(
+            "CREATE TABLE sk (id int, body text);
+             INSERT INTO sk SELECT g, 'wall xxxxxxxxxx w' || lpad(g::text, 5, '0') FROM generate_series(1, 1500) g;
+             CREATE INDEX sk_idx ON sk USING bitbm25 (body);
+             SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0",
+        )
+        .unwrap();
+        let sql = |rows: u32| format!("SELECT count(*) || ' ' || count(*) FILTER (WHERE s = '<b>w' || lpad(id::text, 5, '0') || '</b>') || ' ' || md5(string_agg(s, ',' ORDER BY id)) FROM (SELECT id, bitbm25.snippet(body, max_num_chars => 10) AS s FROM sk WHERE body ==> 'w*' AND id <= {rows}) q");
+        let want = outcome(&sql(1500));
+        assert!(want.starts_with("1500 1500 "), "under the default limit: {want}");
+        Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
+        let measured = |rows: u32| {
+            let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+            let got = outcome(&sql(rows));
+            (got, Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap() - base)
+        };
+        let (_, few) = measured(100);
+        let (got, many) = measured(1500);
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        assert_eq!(got, want, "the same snippets at 64 kB");
+        assert!(many <= few + (64 << 10), "1,500 terms' df at 64 kB: a heap peak of {many} bytes, {} past 100 terms'", many - few);
+    }
+
     /// Under row-level security a bound snippet scores as a standalone one (`df = 1` per term):
     /// the index's df counts rows the caller can't see (security review, the dispatcher's
     /// ruling).
