@@ -1001,4 +1001,4 @@ Task 10 F3: OPEN, a task of its own after the first merge (these places are on m
 - Hot, once a block of 64 rows: column.rs:1434, by way of bounds (1735), each step of the dictionary search for the constant '', and scan.rs:1808 twice; finding the bounds once a segment would serve every constant.
 - Warm, for rows or keys that are '': column.rs:972 and 986 (building a keyword column), value.rs:711 (pg_cmp a row on plain columns, sorts, top-k), scan.rs:1861 and value.rs:935 (an empty LIKE prefix, if the planner lets it through), pg facet.rs:145 (the facet aggregate not pushed down), pg descriptor.rs:152 (partition_by a keyword).
 - Cold: lib.rs:3049, seg.rs:2080, 2188 and 3055, scan.rs:1632, pg pending.rs:575, descriptor.rs:1106.
-- Not affected: group keys and DISTINCT (agg.rs:2064, 1045, 1049: tagged bytes), the builder's terms (seg.rs:4264, 4819) and phrases (query.rs:999), the dictionary merge (column.rs:2266), seg.rs:3074.
+- Not affected: group keys and DISTINCT (agg.rs:2065, 1045, 1049: tagged bytes), the builder's terms (seg.rs:4264, 4819) and phrases (query.rs:999), the dictionary merge (column.rs:2266), seg.rs:3074.
