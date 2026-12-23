@@ -802,7 +802,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 /// Term entries a merge's walks advance past after reading them (W0's `merge_needs` and
 /// `merged`, and a prepared merge's sizing pass and assembly): Task 0's "consumed".
 pub static TERM_WALKS: AtomicU64 = AtomicU64::new(0);
-/// Output keys a prepared merge's walks compare (its sizing pass and assembly).
+/// Comparisons of two inputs' next output keys in a prepared merge's walks (its sizing pass and assembly).
 pub static KEY_COMPARES: AtomicU64 = AtomicU64::new(0);
 /// Work a prepared merge reported to its stop's intervals (R7): postings, positions, bytes,
 /// column rows and summaries. Between two stop calls it grows by at most the interval.

@@ -1,0 +1,232 @@
+//! Which inputs of a prepared merge hold its next output key. Pure code with no use of the rest of
+//! the crate, so that `bench/merge_walk.rs` times it alone, against the scan and the heap it replaced.
+
+use std::cmp::Ordering;
+use std::collections::TryReserveError;
+
+/// An input's next output key: `term`, after a zero field number if `pre` (a one-field input's keys
+/// in a merge into several fields).
+#[derive(Clone, Copy)]
+pub(crate) struct Key<'a> {
+    /// The key's first 7 bytes, zeros past its end, then its length up to 8, as one big-endian
+    /// integer: codes order as their keys do, and equal codes are equal keys unless `LONG`.
+    pub(crate) code: u64,
+    pub(crate) pre: bool,
+    pub(crate) term: &'a [u8],
+}
+
+/// The code of an input with no key left: after every key's.
+const END: u64 = u64::MAX;
+/// The low byte of the codes of keys of 8 bytes or more, which may be equal for different keys.
+const LONG: u64 = 8;
+
+impl<'a> Key<'a> {
+    #[inline]
+    pub(crate) fn new(pre: bool, term: &'a [u8]) -> Key<'a> {
+        let n = term.len();
+        let first = if let Some(b) = term.first_chunk::<8>() {
+            u64::from_be_bytes(*b)
+        } else if let (Some(a), Some(b)) = (term.first_chunk::<4>(), term.last_chunk::<4>()) {
+            (u32::from_be_bytes(*a) as u64) << 32 | (u32::from_be_bytes(*b) as u64) << (64 - 8 * n)
+        } else {
+            term.iter().fold(0, |c, &b| c << 8 | b as u64).checked_shl(64 - 8 * n as u32).unwrap_or(0)
+        };
+        let field = 2 * pre as usize;
+        Key { code: first >> (8 * field) & !0xff | LONG.min((field + n) as u64), pre, term }
+    }
+
+    fn cmp(self, o: Key) -> Ordering {
+        let field = |pre: bool| if pre { &[0u8, 0][..] } else { &[] };
+        if self.pre == o.pre {
+            self.term.cmp(o.term)
+        } else {
+            field(self.pre).iter().chain(self.term).cmp(field(o.pre).iter().chain(o.term))
+        }
+    }
+}
+
+/// Both halves of a node hold its winner's key.
+const BOTH: u32 = 1;
+/// More than one input under a node holds its winner's key.
+const TIED: u32 = 2;
+
+/// Which inputs hold the least key left, for a walk over the inputs' merged terms: a tournament of
+/// the inputs' next keys that keeps its ties. A term's holders are read off the tree without a
+/// comparison, in input order, and take their next keys together: at most `min(k log2 n, n)`
+/// comparisons for a term `k` of `n` inputs hold (`n` rounded up to a power of two), nearly all of
+/// two integers. So neither shape of vocabulary is a bad case: not one the inputs share, where a
+/// heap sinks each of `n` equal keys from its root, nor one they don't, where a scan compares every
+/// input's key for each term.
+pub(crate) struct Walk {
+    /// Each input's next key's code; a power of two of them, `END` past the inputs.
+    codes: Vec<u64>,
+    /// A node's winner (the first input under it with the least key) `<< 2`, with `TIED` and
+    /// `BOTH`; node `i`'s halves are `2 * i` and `2 * i + 1`, the root 1, the leaves the last half.
+    nodes: Vec<u32>,
+    holders: Vec<u32>,
+}
+
+impl Walk {
+    /// What `new(n)` allocates.
+    pub(crate) fn bytes(n: usize) -> u64 {
+        (16 * n.next_power_of_two() + 4 * n) as u64
+    }
+
+    /// A walk over `n` inputs, for `reset` to start.
+    pub(crate) fn new(n: usize) -> Result<Walk, TryReserveError> {
+        let size = n.next_power_of_two();
+        let mut w = Walk { codes: Vec::new(), nodes: Vec::new(), holders: Vec::new() };
+        w.codes.try_reserve_exact(size)?;
+        w.nodes.try_reserve_exact(2 * size)?;
+        w.holders.try_reserve_exact(n)?;
+        w.codes.resize(size, END);
+        w.nodes.resize(size, 0);
+        w.nodes.extend((0..size as u32).map(|k| k << 2));
+        Ok(w)
+    }
+
+    /// Starts over: `key(k)` is input `k`'s first key, None if it has none.
+    pub(crate) fn reset<'a>(&mut self, n: usize, key: impl Fn(usize) -> Option<Key<'a>>) {
+        for k in 0..n {
+            self.codes[k] = key(k).map_or(END, |key| key.code);
+        }
+        self.play_all(&key);
+        self.gather();
+    }
+
+    /// The inputs that hold the least key left, ascending; empty once every input has ended.
+    pub(crate) fn holders(&self) -> &[u32] {
+        &self.holders
+    }
+
+    /// Every holder has moved on: `key(k)` is now input `k`'s next key, None if it has ended.
+    pub(crate) fn advance<'a>(&mut self, key: impl Fn(usize) -> Option<Key<'a>>) {
+        let size = self.codes.len();
+        for &k in &self.holders {
+            self.codes[k as usize] = key(k as usize).map_or(END, |key| key.code);
+        }
+        if self.holders.len() * (size.ilog2() as usize) < size {
+            // a path at a time: the last to pass a node plays it with both its halves settled
+            for i in 0..self.holders.len() {
+                let mut node = (size + self.holders[i] as usize) / 2;
+                while node > 0 {
+                    self.play(node, &key);
+                    node /= 2;
+                }
+            }
+        } else {
+            self.play_all(&key);
+        }
+        self.gather();
+    }
+
+    fn play_all<'a>(&mut self, key: &impl Fn(usize) -> Option<Key<'a>>) {
+        for node in (1..self.codes.len()).rev() {
+            self.play(node, key);
+        }
+    }
+
+    #[inline]
+    fn play<'a>(&mut self, node: usize, key: &impl Fn(usize) -> Option<Key<'a>>) {
+        #[cfg(feature = "oracle")]
+        crate::oracle::key_compared();
+        let (l, r) = (self.nodes[2 * node], self.nodes[2 * node + 1]);
+        let (a, b) = (self.codes[(l >> 2) as usize], self.codes[(r >> 2) as usize]);
+        self.nodes[node] = if a != b {
+            // the lesser by a mask: which half wins is as good as random, so a branch on it mispredicts
+            (r ^ (l ^ r) & u32::from(a < b).wrapping_neg()) & !BOTH
+        } else {
+            let long = || key((l >> 2) as usize).zip(key((r >> 2) as usize)).map_or(Ordering::Equal, |(a, b)| a.cmp(b));
+            match if a & 0xff == LONG { long() } else { Ordering::Equal } {
+                Ordering::Less => l & !BOTH,
+                Ordering::Greater => r & !BOTH,
+                Ordering::Equal => l | BOTH | TIED,
+            }
+        };
+    }
+
+    fn gather(&mut self) {
+        self.holders.clear();
+        if self.codes[(self.nodes[1] >> 2) as usize] != END {
+            self.gather_under(1);
+        }
+    }
+
+    fn gather_under(&mut self, node: usize) {
+        let w = self.nodes[node];
+        if w & TIED == 0 {
+            self.holders.push(w >> 2);
+        } else if w & BOTH != 0 {
+            self.gather_under(2 * node);
+            self.gather_under(2 * node + 1);
+        } else {
+            // the half the winner is in, whose winner it is too
+            let left = self.nodes[2 * node];
+            self.gather_under(2 * node + usize::from(left >> 2 != w >> 2));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Inputs = [(bool, Vec<Vec<u8>>)];
+
+    /// Walks `inputs` (each ascending, with whether its keys take the field) to the end: each output
+    /// key's bytes with the inputs that hold it.
+    fn walked(inputs: &Inputs) -> Vec<(Vec<u8>, Vec<u32>)> {
+        let mut at = vec![0; inputs.len()];
+        let mut out = Vec::new();
+        let mut walk = Walk::new(inputs.len()).unwrap();
+        let key = |at: &[usize], k: usize| inputs[k].1.get(at[k]).map(|t| Key::new(inputs[k].0, t));
+        walk.reset(inputs.len(), |k| key(&at, k));
+        while let Some(&first) = walk.holders().first() {
+            let k = key(&at, first as usize).unwrap();
+            out.push(([if k.pre { &[0, 0][..] } else { &[] }, k.term].concat(), walk.holders().to_vec()));
+            for &k in walk.holders() {
+                at[k as usize] += 1;
+            }
+            walk.advance(|k| key(&at, k));
+        }
+        out
+    }
+
+    /// The same by sorting every (output key, input).
+    fn sorted(inputs: &Inputs) -> Vec<(Vec<u8>, Vec<u32>)> {
+        let mut m = std::collections::BTreeMap::<Vec<u8>, Vec<u32>>::new();
+        for (k, (pre, terms)) in inputs.iter().enumerate() {
+            for t in terms {
+                m.entry([if *pre { &[0, 0][..] } else { &[] }, t].concat()).or_default().push(k as u32);
+            }
+        }
+        m.into_iter().collect()
+    }
+
+    /// Every number of inputs to 40, over keys chosen to collide in their codes: lengths about 7 and
+    /// 8, zeros and 0xff at the end, long common starts, the empty key, with and without the field.
+    #[test]
+    fn walk_merges_as_a_sort_does() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 33) as usize % n
+        };
+        let mut keys: Vec<Vec<u8>> = vec![vec![]];
+        for start in [&b""[..], b"\0\0", b"\0\x01", b"abc", b"sharedst", b"\xff\xff\xff\xff\xff\xff\xff", b"a long start every key here shares "] {
+            for end in [&b""[..], b"\0", b"\0\0", b"a", b"ab", b"abcd", b"abcde", b"abcdef", b"\xff", b"\xff\xff"] {
+                keys.push([start, end].concat());
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        for n in 0..=40usize {
+            for share in [1, 2, 8, 40] {
+                let inputs: Vec<(bool, Vec<Vec<u8>>)> = (0..n).map(|k| (n % 3 == 0 && k % 2 == 1, keys.iter().filter(|_| below(40) < share).cloned().collect())).collect();
+                assert_eq!(walked(&inputs), sorted(&inputs), "{n} inputs, each key in {share} of 40");
+            }
+        }
+    }
+}
