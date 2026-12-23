@@ -249,3 +249,12 @@ time only by chance. So the flush had to go, not shrink.
   every flush. The merge at the end of the statement maps its inputs' files and builds none, so without them
   a bulk INSERT that flushes several times would merge nothing. The option is off by default, and main has
   no such merge.
+
+### The INSERT that doesn't flush
+
+- `In::count`'s error is out of line (`#[cold]`) and its check inlined into `decode` again.
+- `append` writes a raw record in one pass, bounded by the record's limit. Only a row that is refused is
+  measured, for the message. A row that has to be analyzed to know its positions, and still stays raw, is
+  encoded twice, where it was measured once and encoded once.
+- A varint goes into a `BoundedBuf` a byte at a time, which is a store where it was a call to copy.
+- Not measured here: 1,000 instructions in 570,000 (the kernel's share counted) are within this Mac's noise.

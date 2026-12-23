@@ -336,15 +336,20 @@ fn checked_entry(a: &bitbm25::RowAnalyzer, scratch: &mut bitbm25::RowScratch, ro
     }
 }
 
-/// The row's raw record (`OwnedRow`'s encoding, a body of `len` bytes) in `buf`, from its start.
-fn raw_entry(row: &OwnedRow, len: usize, buf: &mut Vec<u8>) {
+/// The raw record of `row` (at `tid`; `OwnedRow`'s encoding) in `buf`, from its start, written in one
+/// pass. A body past `limit` is refused as it is written, and only then measured.
+fn raw_entry(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &OwnedRow, limit: usize, buf: &mut Vec<u8>) {
     buf.clear();
     buf.resize(HEAD, 0);
-    buf.reserve(len + 4);
-    let mut body = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + len);
+    // the texts, and some room for their lengths, the values and the CRC: a body of more grows it
+    buf.reserve(row.text_bytes().min(limit) + 64);
+    let mut body = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + limit);
     let encoded = row.encode_texts(&mut body).and_then(|()| row.encode_values(&mut body));
-    encoded.unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-    *buf = body.into_inner();
+    match encoded {
+        Ok(()) => *buf = body.into_inner(),
+        Err(e) if refusal(&e) == Some("row-too-large") => too_large(index, tid, format!("Its record body takes {} bytes of the {limit} it may hold.", row.encoded_len())),
+        Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+    }
 }
 
 /// Appends the row at `tid` (converted, so a flush never needs the heap tuple), written under
@@ -366,29 +371,29 @@ pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &Own
             Err(NoRecord::Refused(e)) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         }
     } else {
-        let len = row.encoded_len();
-        if len > limit {
-            too_large(index, tid, format!("Its record body takes {len} bytes of the {limit} it may hold."));
-        }
+        raw_entry(index, tid, row, limit, &mut buf);
         // C16's preflight: the text bytes bound the positions, else the row is analyzed in full,
         // and stored analyzed when it can be (b)
         let checked = with_row_analyzer(desc, |a, scratch| {
             row.with_texts(|t| {
                 let (positions, spans) = bitbm25::row_limits();
                 if a.position_bound(t).is_some_and(|bound| bound <= positions.min(spans)) {
-                    return Ok(None);
+                    return Ok((RecordKind::Raw, 0));
                 }
                 #[cfg(feature = "measure")]
                 crate::measure::PREFLIGHT_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                checked_entry(a, scratch, row, t, limit, &mut buf)
+                // (over the raw record, which is written again if the row stays raw)
+                Ok(match checked_entry(a, scratch, row, t, limit, &mut buf)? {
+                    Some(at) => (RecordKind::Analyzed, at),
+                    None => {
+                        raw_entry(index, tid, row, limit, &mut buf);
+                        (RecordKind::Raw, 0)
+                    }
+                })
             })
         });
         match checked {
-            Ok(Some(at)) => (RecordKind::Analyzed, at),
-            Ok(None) => {
-                raw_entry(row, len, &mut buf);
-                (RecordKind::Raw, 0)
-            }
+            Ok(entry) => entry,
             Err(e) if refusal(&e) == Some("row-positions-over-limit") => positions_over_limit(index, pack(tid), &e),
             Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         }
