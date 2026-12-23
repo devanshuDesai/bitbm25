@@ -302,13 +302,19 @@ pub(crate) struct Unclaimed {
 /// on `claim_within`'s path): no stop but CHECK_FOR_INTERRUPTS, every manifest admitted, its
 /// writer taking its own chain id; a full metapage raises `metapage-full`.
 pub(crate) fn claim(rel: &PgRelation, n: u32) -> Claim {
-    claim_or_raise(rel, n, RESERVE).claim
+    claim_or_raise(rel, n, RESERVE, &|_| true).expect("every manifest is admitted").claim
+}
+
+/// `claim`, if `admit` takes the manifest's encoded size, asked before the claim decodes it; else
+/// None, and nothing is claimed.
+pub(crate) fn claim_admitted(rel: &PgRelation, n: u32, admit: &dyn Fn(u64) -> bool) -> Option<Claim> {
+    claim_or_raise(rel, n, RESERVE, admit).map(|c| c.claim)
 }
 
 /// `claim`, with its holds' work and the end of its last record (the trace's `test_claim_private`).
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) fn claim_full(rel: &PgRelation, n: u32) -> Claimed {
-    claim_or_raise(rel, n, RESERVE)
+    claim_or_raise(rel, n, RESERVE, &|_| true).expect("every manifest is admitted")
 }
 
 /// A claim for a manifest swap's own pages, which may use the metapage's reserve; its work and
@@ -316,18 +322,19 @@ pub(crate) fn claim_full(rel: &PgRelation, n: u32) -> Claimed {
 pub(crate) fn claim_for_swap(rel: &PgRelation, n: u32) -> Claimed {
     #[cfg(feature = "measure")]
     let _manifest = crate::measure::Claimant::Manifest.enter();
-    claim_or_raise(rel, n, 0)
+    claim_or_raise(rel, n, 0, &|_| true).expect("every manifest is admitted")
 }
 
-fn claim_or_raise(rel: &PgRelation, n: u32, reserve: usize) -> Claimed {
+fn claim_or_raise(rel: &PgRelation, n: u32, reserve: usize, admit: &dyn Fn(u64) -> bool) -> Option<Claimed> {
     let interrupts = || {
         pgrx::check_for_interrupts();
         false
     };
-    match claim_within(rel, n, reserve, &interrupts, &|_| true, Points::Generic, &|_| {}, TakeId::No) {
-        Ok(c) => c,
+    match claim_within(rel, n, reserve, &interrupts, admit, Points::Generic, &|_| {}, TakeId::No) {
+        Ok(c) => Some(c),
+        Err(Unclaimed { why: NoClaim::Grown { .. }, .. }) => None,
         Err(Unclaimed { why: NoClaim::Full, .. }) => metapage_full(&super::meta::read_meta(rel)),
-        Err(u) => unreachable!("a claim that admits everything and never stops ended early: {:?}", u.why),
+        Err(u) => unreachable!("a claim that never stops ended early: {:?}", u.why),
     }
 }
 

@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use super::alloc::{claim, Claim, Runs};
+use super::alloc::{claim, claim_admitted, Claim, Runs};
 use super::stamp::{Kind, Stamp};
 use super::blocks::Walk;
 use super::{critical, format_page, page_data, Buf, CAPACITY};
@@ -71,6 +71,27 @@ pub(crate) struct ChainWriter<'a> {
     claims: Vec<Claim>,
     unused: VecDeque<pg_sys::BlockNumber>,
     preset: bool, // pages given up front: never claims more
+    /// Asked with the manifest's encoded size before each claim, which decodes it (`admitting`).
+    admit: Option<&'a dyn Fn(u64) -> bool>,
+}
+
+/// Why an `admitting` writer stopped: its next claim was refused, and claimed nothing. What it
+/// claimed before is its caller's to give back (`ChainWriter::abandon`).
+#[derive(Debug)]
+pub(crate) struct Unadmitted;
+
+impl std::fmt::Display for Unadmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a claim for the chain was refused at the manifest's size")
+    }
+}
+
+impl std::error::Error for Unadmitted {}
+
+impl Unadmitted {
+    pub(crate) fn is(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|i| i.is::<Unadmitted>())
+    }
 }
 
 impl<'a> ChainWriter<'a> {
@@ -108,11 +129,24 @@ impl<'a> ChainWriter<'a> {
             claims: Vec::new(),
             unused: VecDeque::new(),
             preset: false,
+            admit: None,
         }
     }
 
-    fn next_block(&mut self) -> pg_sys::BlockNumber {
-        match &mut self.mode {
+    /// This writer, each of its claims made only if `admit` takes the manifest's encoded size then:
+    /// a write that needs one refused fails with `Unadmitted`.
+    pub(crate) fn admitting(mut self, admit: &'a dyn Fn(u64) -> bool) -> ChainWriter<'a> {
+        self.admit = Some(admit);
+        self
+    }
+
+    /// What a writer that gives up has claimed.
+    pub(crate) fn abandon(mut self) -> Vec<Claim> {
+        std::mem::take(&mut self.claims)
+    }
+
+    fn next_block(&mut self) -> io::Result<pg_sys::BlockNumber> {
+        Ok(match &mut self.mode {
             WriteMode::Bulk(b) => {
                 b.next += 1;
                 b.next - 1
@@ -122,13 +156,17 @@ impl<'a> ChainWriter<'a> {
                     assert!(!self.preset, "a chain outgrew the pages given for it");
                     #[cfg(any(test, feature = "pg_test"))]
                     test_claims::before(self.claims.len());
-                    let c = claim(self.rel, CLAIM.max(self.pages / 4));
+                    let n = CLAIM.max(self.pages / 4);
+                    let c = match self.admit {
+                        None => claim(self.rel, n),
+                        Some(admit) => claim_admitted(self.rel, n, admit).ok_or_else(|| io::Error::other(Unadmitted))?,
+                    };
                     self.unused.extend(c.pages.pages());
                     self.claims.push(c);
                 }
                 self.unused.pop_front().expect("just claimed")
             }
-        }
+        })
     }
 
     /// Writes the page being filled to `block`, linking it to `next`.
@@ -167,7 +205,7 @@ impl<'a> ChainWriter<'a> {
     pub(crate) fn finish(mut self) -> io::Result<(ChainRef, u32, Vec<Claim>)> {
         let block = match self.at {
             Some(b) => b,
-            None => self.next_block(),
+            None => self.next_block()?, // the chain's first claim: no other is lost with the writer
         };
         self.put(block, pg_sys::InvalidBlockNumber);
         let r = ChainRef { first: self.first, chain_id: self.chain_id, bytes: self.bytes, pages: self.pages };
@@ -215,9 +253,9 @@ impl Write for ChainWriter<'_> {
             if self.page.len() == CAPACITY {
                 let block = match self.at {
                     Some(b) => b,
-                    None => self.next_block(),
+                    None => self.next_block()?,
                 };
-                let next = self.next_block();
+                let next = self.next_block()?;
                 self.put(block, next);
                 self.page.clear();
                 self.at = Some(next);

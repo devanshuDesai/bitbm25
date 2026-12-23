@@ -13,8 +13,8 @@ use pgrx::PgRelation;
 use crate::cache::Scope;
 use crate::ids::unpack;
 use crate::inject::injection_point;
-use crate::page::alloc::{owner_kind, OwnerKind};
-use crate::page::chain::{read_chain, stamp_mismatch_error, write_exact, ChainWriter, WriteMode};
+use crate::page::alloc::{owner_kind, release, Claim, OwnerKind, Released};
+use crate::page::chain::{read_chain, stamp_mismatch_error, write_exact, ChainWriter, Unadmitted, WriteMode};
 use crate::merge::{candidates, trim, Groups, MergeGuard, Who};
 use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, ExclusionUpdate, MergeInput, SegmentEntry, StructureGuard};
 use crate::page::meta::{new_chain_id, read_meta};
@@ -406,14 +406,17 @@ impl Merger<'_> {
     /// 3. the estimate (E1 to E12), by a sizing pass that stops as soon as what it has found is
     ///    past the budget. It sizes the output from the index's current fields and columns, so a
     ///    schema widened since the inputs were built is charged;
-    /// 4. the output's page list (A5), at the assembled segment's exact length.
+    /// 4. the output's page list (A5), at the assembled segment's exact length;
+    /// 5. all of it again at the manifest's size as it grows: before each claim of pages for the
+    ///    output, which decodes the manifest, and under the structure lock, before the swap does.
     ///
     /// The inserter's bound on the manifest's size (`INSERT_MANIFEST_BYTES`) is not VACUUM's.
     ///
     /// A refusal says whether its sizing pass read the inputs, and like a merge, how many bytes of
-    /// segments like these would fit, 1/16 kept back. One refused at 4, or under the lock, was
-    /// assembled as well, which the search's allowance doesn't count. That takes a budget that ends
-    /// within the output's page list (12 bytes for 8 kB of it) or what the manifest grew by since.
+    /// segments like these would fit, 1/16 kept back. One refused at 4 or 5 was assembled as well,
+    /// which the search's allowance doesn't count. That takes a budget that ends within the output's
+    /// page list (12 bytes for 8 kB of it) or what the manifest grew by since. At 5 its pages go
+    /// back at once (`give_back`).
     fn merge(&mut self, view: &crate::view::View, members: &[usize]) -> bitbm25::Tried {
         use bitbm25::Tried::{Merged, Refused};
         pgrx::check_for_interrupts();
@@ -460,9 +463,21 @@ impl Merger<'_> {
         }
         let id = new_chain_id(index);
         let mut tee = crate::cache::Draft::stream(index);
-        let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
-        assembled.copy_to(&mut crate::cache::Teed(&mut w, &mut tee), &crate::diag::engine_interrupt).unwrap_or_else(raise);
-        let (chain, crc, claims) = w.finish().unwrap_or_else(raise);
+        let admit = |manifest: u64| self::fits(budget, manifest, held, estimate, output);
+        let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared).admitting(&admit);
+        let copied = assembled.copy_to(&mut crate::cache::Teed(&mut w, &mut tee), &crate::diag::engine_interrupt);
+        if copied.as_ref().is_err_and(Unadmitted::is) {
+            give_back(index, &w.abandon(), id);
+            return refused;
+        }
+        copied.unwrap_or_else(raise);
+        let (chain, crc, claims) = match w.finish() {
+            Err(e) if Unadmitted::is(&e) => {
+                give_back(index, &[], id);
+                return refused;
+            }
+            r => r.unwrap_or_else(raise),
+        };
         injection_point(c"bitbm25-merge-after-write");
         let info = assembled.info();
         let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
@@ -483,8 +498,8 @@ impl Merger<'_> {
 /// input changed; its claims went back unused, the file goes with `installed`, and the inputs
 /// wait for the next VACUUM), or if under the lock it is no longer `admitted`: flushes may have
 /// grown the manifest, which the swap decodes, since the last check, and hold still now. That
-/// merge's claims go back at the end of this cleanup (`Delta::ReclaimInFlight`).
-fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<SegmentEntry>, claims: Vec<crate::page::alloc::Claim>, tee: Option<crate::cache::Draft>, admitted: impl FnOnce() -> bool) -> bool {
+/// merge's claims go back once the lock is released (`give_back`).
+fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<SegmentEntry>, claims: Vec<Claim>, tee: Option<crate::cache::Draft>, admitted: impl FnOnce() -> bool) -> bool {
     let output_id = output.as_ref().map(|o| o.chain.chain_id);
     let draft = tee.map(|d| d.finish(index));
     let wal = crate::cache::flush_wal(index);
@@ -498,6 +513,8 @@ fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<Seg
         let guard = structure_lock(index, true).expect("waited for");
         injection_point(c"bitbm25-merge-locked");
         if !admitted() {
+            drop(guard);
+            give_back(index, &claims, output_id.unwrap_or_default());
             return false;
         }
         let installed = crate::cache::install(&guard, &wal, output.iter().zip(draft)); // so no query builds it
@@ -513,6 +530,20 @@ fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<Seg
     dirs.sync();
     injection_point(c"bitbm25-merge-after-swap");
     true
+}
+
+/// Gives back what was claimed for `output`, a merge refused after it was assembled because the
+/// manifest had grown, and logs it: exactly those pages, for the next swap that publishes (this
+/// cleanup's last frees them). They can't wait for `ReclaimInFlight`: outside parallel mode they are
+/// this transaction's, which it takes for a running writer's. When the metapage has no room for the
+/// move they do wait, and the next VACUUM frees them.
+fn give_back(index: &PgRelation, claims: &[Claim], output: u64) {
+    let pages = claims.iter().map(|c| c.pages.len()).sum::<usize>();
+    let back = match release(index, claims) {
+        Released::Released => "given back",
+        Released::Deferred => "left to the next VACUUM",
+    };
+    pgrx::log!("bitbm25 index {}: a finished merge no longer fits the memory it may use, since the manifest grew; its inputs stay output={output}, {pages} pages claimed for it {back}", index.name());
 }
 
 #[cfg(any(test, feature = "pg_test"))]
