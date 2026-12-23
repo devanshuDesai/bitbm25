@@ -289,7 +289,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 }
 
 /// Test seam: makes the next rename into a path, or the next sync of its directory entry, fail
-/// on this thread.
+/// on this thread; and names the files this thread made durable (`publish`, `sync_parent`).
 #[cfg(test)]
 pub(crate) mod seam {
     use std::cell::RefCell;
@@ -304,6 +304,14 @@ pub(crate) mod seam {
 
     thread_local! {
         static ARMED: RefCell<Option<(Step, PathBuf)>> = const { RefCell::new(None) };
+        static REACHED: RefCell<Vec<(Step, PathBuf)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The steps this thread reached while `f` ran.
+    pub(crate) fn reached(f: impl FnOnce()) -> Vec<(Step, PathBuf)> {
+        REACHED.take();
+        f();
+        REACHED.take()
     }
 
     pub(crate) fn fail_next(step: Step, path: &Path) {
@@ -312,6 +320,7 @@ pub(crate) mod seam {
 
     /// Fails, once, where `fail_next` asked.
     pub(crate) fn check(step: Step, path: &Path) -> io::Result<()> {
+        REACHED.with(|r| r.borrow_mut().push((step, path.to_path_buf())));
         match ARMED.with(|a| a.borrow_mut().take_if(|(s, p)| *s == step && p == path)) {
             Some(_) => Err(io::Error::other(format!("injected {step:?} failure for {}", path.display()))),
             None => Ok(()),
@@ -2747,7 +2756,7 @@ pub(crate) fn merge(segs: &[SegView]) -> io::Result<Index> {
 /// few batches of terms per thread in memory rather than the whole result. `scratch` is a directory
 /// for its temporary files. The file is the same whatever the number of threads.
 pub(crate) fn merge_to(segs: &[SegView], scratch: &Path, path: &Path, threads: usize) -> io::Result<()> {
-    merged(segs, None, Some((scratch, path, None)), threads, NEVER)?.finish_file()
+    merged(segs, None, Some((scratch, path, None)), threads, NEVER)?.finish_durable_file()
 }
 
 /// The segment byte formats this build reads (`SegmentInfo::format_version`).
@@ -2916,7 +2925,7 @@ impl Merge {
         // which needs a seek), then copied to `out` front to back; the directory goes with it.
         let tmp = seg::TempDir::new_in(dir, "merge")?;
         let path = tmp.0.join("merged.seg");
-        merged(&views, self.schema.as_deref(), Some((&tmp.0, &path, Some(&tmp.1))), self.threads, &*stop)?.finish_file()?;
+        merged(&views, self.schema.as_deref(), Some((&tmp.0, &path, Some(&tmp.1))), self.threads, &*stop)?.finish_scratch_file()?;
         let info = Segment::open(&path)?.info();
         io::copy(&mut File::open(&path)?, out)?;
         Ok(info)
@@ -4465,6 +4474,38 @@ mod tests {
         assert!(["post", "pos"].iter().all(|f| std::fs::read(dir.0.join(f)).unwrap() == b"the host's"));
         // and a bitset of the wrong length is refused, as queries refuse it
         assert_eq!(merge(&[(&a, &[0u64; 1][..])]).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
+    }
+
+    /// A merge's file under its scratch directory is copied out and goes with the directory, so no
+    /// crash can need it and nothing makes it durable; a file at a path of the caller's is synced,
+    /// renamed into place, and its rename synced.
+    #[test]
+    fn only_a_merge_to_the_callers_path_is_made_durable() {
+        use seam::Step::{Rename, Sync};
+        let dir = TempPath::new("durable");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (a, b) = (Index::build(&corpus(500, 1, 30)), Index::build(&corpus(400, 2, 30)));
+        let mut want = Vec::new();
+        merge(&[(&a, &[][..]), (&b, &[][..])]).unwrap().write_to(&mut want).unwrap();
+        let out = dir.0.join("out.seg");
+        let steps = seam::reached(|| merge_to(&[(&a, &[][..]), (&b, &[][..])], &dir.0, &out, 1).unwrap());
+        assert_eq!(steps, [(Rename, out.clone()), (Sync, out.clone())], "merge_to");
+        assert!(std::fs::read(&out).unwrap() == want);
+
+        let scratch = || {
+            let parts = [&a, &b].map(|i| {
+                let mut bytes = Vec::new();
+                i.write_to(&mut bytes).unwrap();
+                Part::new(Segment::from_bytes(Arc::new(bytes)).unwrap(), None)
+            });
+            Merge::new(parts.into()).unwrap().scratch(&dir.0)
+        };
+        let mut got = Vec::new();
+        assert_eq!(seam::reached(|| drop(scratch().write_to(&mut got).unwrap())), [], "Merge::write_to under a scratch directory");
+        assert!(got == want);
+        got.clear();
+        assert_eq!(seam::reached(|| scratch().prepare().unwrap().assemble().unwrap().copy_to(&mut got, &|| false).unwrap()), [], "a prepared merge");
+        assert!(got == want);
     }
 
     #[test]

@@ -1450,7 +1450,7 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
     let mut info = asm.info(0);
     {
         site!(Charge::E6Finalization);
-        asm.finish_file_prepared(&mut |n| t.tick(n))?;
+        asm.finish_scratch_file_ticked(&mut |n| t.tick(n))?;
     }
     let len = std::fs::metadata(&path)?.len();
     if output_limit.is_some_and(|m| len > m) {

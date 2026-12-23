@@ -3512,7 +3512,7 @@ pub(crate) fn sections_of(fields: &[FieldShape], columns: usize) -> usize {
     4 + fields.iter().map(|f| 3 + f.positions as usize + f.nulls as usize + 2 * (f.ext > 0) as usize).sum::<usize>() + 4 * columns
 }
 
-/// The bytes of a segment's header, padded: `to_file`'s placeholder and `finish_file`'s header.
+/// The bytes of a segment's header, padded: `to_file`'s placeholder and `complete_file`'s header.
 pub(crate) fn header_bytes(fields: usize, columns: usize, sections: usize) -> usize {
     (header_layout(fields, columns, sections).1 + 4).next_multiple_of(8)
 }
@@ -3530,7 +3530,7 @@ pub(crate) fn field_inputs_bytes(fields: usize) -> u64 {
     (fields * std::mem::size_of::<FieldInput>()) as u64
 }
 
-/// R14 E6 (C21): what `finish_file` holds at once: every field's arrays (`field_arrays`: packed
+/// R14 E6 (C21): what `complete_file` holds at once: every field's arrays (`field_arrays`: packed
 /// lengths at most 4 bytes a row, block classes, the NULL bitmap, the unzipped extents, the text
 /// forms as `texts` grows them), the closed sections, the parts and section table, the field
 /// heads, the column table and the header itself. The ids' packed copy is E3's.
@@ -3980,8 +3980,9 @@ impl Assembler {
         }
     }
 
-    /// Assembles the segment as a file at `path` (written atomically, as `Index::save` does, by
-    /// `finish_file`) rather than in memory, with temporary files in `scratch`. Call before adding
+    /// Assembles the segment as a file at `path` (under a temporary name until `finish_durable_file`,
+    /// or `finish_scratch_file`, renames it) rather than in memory, with temporary files in
+    /// `scratch`. Call before adding
     /// terms. Field 0's positions, or else the postings, go straight into the file; other fields'
     /// positions are held in memory. `out` is the scratch directory `path` is in, if it is one.
     pub(crate) fn to_file(self, scratch: &Path, path: &Path, out: Option<&Held>) -> io::Result<Self> {
@@ -4109,7 +4110,7 @@ impl Assembler {
     pub(crate) fn finish(self) -> Index {
         let words = |w: Words| match w {
             Words::Mem(v) => v,
-            Words::File { .. } => unreachable!("an assembler made to_file is finished with finish_file"),
+            Words::File { .. } => unreachable!("an assembler made to_file is finished as a file"),
         };
         let arrays = self.field_arrays().expect("memory for a segment's per-row sections");
         let fields = arrays
@@ -4137,7 +4138,7 @@ impl Assembler {
                 .into_iter()
                 .map(|c| match c {
                     crate::column::Out::Mem(c) => c,
-                    crate::column::Out::File { .. } => unreachable!("an assembler with column files is finished with finish_file"),
+                    crate::column::Out::File { .. } => unreachable!("an assembler with column files is finished as a file"),
                 })
                 .collect(),
             n_terms: self.lex.n,
@@ -4153,22 +4154,42 @@ impl Assembler {
         idx
     }
 
-    /// Completes the file of an assembler made `to_file`: the sections after the one written in
-    /// place, then the header at the start; then it is synced and renamed into place.
-    pub(crate) fn finish_file(self) -> io::Result<()> {
-        self.finish_file_checked(true, None)
+    /// Completes the file of an assembler made `to_file` at a path that outlives the merge (a
+    /// caller's): synced and renamed into place, and the rename synced (`publish`).
+    pub(crate) fn finish_durable_file(self) -> io::Result<()> {
+        let (file, tmp, path) = self.complete_file(None)?;
+        publish(file, &tmp.0, &path)?;
+        tmp.published();
+        check_deep(&path)
     }
 
-    /// `finish_file` for a prepared merge: no debug-build deep check (it reads the whole segment
-    /// back into memory; the merge's tests compare its bytes with W0's instead).
+    /// Completes the file of an assembler made `to_file` in a scratch directory, whose maker copies
+    /// it out and removes it with the directory: renamed into place and never synced, since no crash
+    /// can need it. A sync would write the whole output to the disk once more than its copy does.
+    pub(crate) fn finish_scratch_file(self) -> io::Result<()> {
+        check_deep(&self.complete_scratch(None)?)
+    }
+
+    /// `finish_scratch_file` for a prepared merge: no debug-build deep check (it reads the whole
+    /// segment back into memory; the merge's tests compare its bytes with W0's instead).
     /// Its sections checksummed and copied a mebibyte at a time, `tick` told of each first (R7, F11):
     /// `Interrupted` once it says stop.
-    pub(crate) fn finish_file_prepared(self, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<()> {
-        self.finish_file_checked(false, Some(tick))
+    pub(crate) fn finish_scratch_file_ticked(self, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<()> {
+        self.complete_scratch(Some(tick)).map(drop)
     }
 
-    fn finish_file_checked(mut self, check: bool, mut tick: Option<&mut dyn FnMut(usize) -> bool>) -> io::Result<()> {
-        let SegFile { tmp, path, _spill } = self.file.take().expect("finish_file is for an assembler made to_file");
+    fn complete_scratch(self, tick: Option<&mut dyn FnMut(usize) -> bool>) -> io::Result<PathBuf> {
+        let (_, tmp, path) = self.complete_file(tick)?;
+        std::fs::rename(&tmp.0, &path)?;
+        tmp.published();
+        Ok(path)
+    }
+
+    /// Writes the sections after the one written in place, then the header at the start: the whole
+    /// file, still under its temporary name, and the name it is for.
+    fn complete_file(mut self, mut tick: Option<&mut dyn FnMut(usize) -> bool>) -> io::Result<(File, Created, PathBuf)> {
+        // (`_spill`: the copied section's file, which goes with its directory on return)
+        let SegFile { tmp, path, _spill } = self.file.take().expect("a file is completed for an assembler made to_file");
         let arrays = self.field_arrays()?;
         let ids = {
             // the ids' packed copy: R14 E3, beside the ids themselves
@@ -4257,15 +4278,16 @@ impl Assembler {
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&h)?;
-        publish(into_file(f), &tmp.0, &path)?; // the copied file goes with its directory
-        tmp.published();
-        #[cfg(debug_assertions)]
-        if check {
-            Index::open(&path)?.verify_deep().expect("a builder writes what verify_deep reads");
-        }
-        let _ = check;
-        Ok(())
+        Ok((into_file(f), tmp, path))
     }
+}
+
+/// Debug builds: the segment file at `path` read back and checked whole.
+fn check_deep(path: &Path) -> io::Result<()> {
+    if cfg!(debug_assertions) {
+        Index::open(path)?.verify_deep().expect("a builder writes what verify_deep reads");
+    }
+    Ok(())
 }
 
 /// A section an assembler held, once its writer is closed.
