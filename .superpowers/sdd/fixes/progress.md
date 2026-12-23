@@ -1342,3 +1342,79 @@ The timed A/B on the final head is the controller's, on Fedora under callgrind (
   | 9 | b88c31d | merge_memory with its features | all pass |
 
   The pgrx rows take piece-wp's link fix (d977530's pg/src part) in their throwaway checkout only.
+
+## Fix round 9
+
+Brief: fr9-brief.md (the controller's message of 12-23, after it accepted round 8 at bacac3a): fix both regular-expression gaps that round 8 reported. Round start bacac3a. Codex reviews rounds 8 and 9 together.
+
+### What was wrong
+
+- A query's regular expression counted 24 MiB whatever it was. One of 500 capture groups took 282 MB, past the call's own count, and a simple one over three words was refused under any limit below 24 MB.
+- A `regex` tokenizer kept a slot of every group for every state, 280 MB for the same expression, outside the limit and with no bound.
+- Both came from groups that nothing reads.
+
+### The fix
+
+- src/regexes.rs compiles both, on regex-automata's meta engine with the `regex` crate's syntax, flags, limits and error text. A query's expression has `WhichCaptures::None`, in two configurations (`regexes::For`, the controller's change after 59419b2): a search's keeps every engine the `regex` crate uses, the backtracker included, since no limit covers a search; a highlight's has no backtracker, so its bound holds. A tokenizer's has `WhichCaptures::Implicit`, and the backtracker only where its stack over one window stays within 8 MiB.
+- A highlight call compiles nothing now. It reuses the expression that its prepared query compiled, with a search state of its own. Before, each matched row compiled each expression again, so the compiled program was inside the call too. This is my ruling: with it, what a call must count is the search state alone, and the program is the prepared query's, which the page already lists. Cost if wrong: none found; the program is shared and never written.
+- `heap_bound::regex_state` replaces the estimate. It follows the program's states, the pushes of its unions, the lazy DFA's stride, and the number and bytes of the terms that the call tests.
+
+| part (regex-automata 0.4.19) | counted as | where it is proved |
+|---|---|---|
+| the pool a clone makes, one cache in place | the cache's size and 672 bytes | util/pool.rs; `search_pool` |
+| forward lazy DFA | at most a state for each byte and each end of the terms tested, and never more than its cache's limit holds; each list at its own most, since clearing keeps capacity | hybrid/dfa.rs, util/determinize; `lazy_dfa` |
+| reverse lazy DFA | as it is made: a test for a match never runs it | meta/strategy.rs, `Core::is_match` |
+| one-pass and dense DFAs | part of the program; no group, so no slot to keep | dfa/onepass.rs, meta/wrappers.rs |
+| PikeVM | two sparse sets, two slot tables of 2 slots in all, a stack of the unions' pushes | nfa/thompson/pikevm.rs; `pike_vm` |
+| backtracker, a highlight's | off: its stack has no useful bound for every expression | nfa/thompson/backtrack.rs |
+| backtracker, a tokenizer's | on where 48 bytes for each push at each position of a window fit 8 MiB, positions as its visited set allows | `backtrack_stack` |
+
+- `heap_bound::tokenizer_state` bounds a tokenizer's search state for every expression: 99.5 MiB, from the most states and pushes that the 8 MiB program limit allows. The page says 100 MB, and a test holds the two together.
+- regex-automata is pinned to 0.4.19, as the other crates with proofs are. The `regex` crate is now a test dependency only: it is what both engines are held to match as.
+
+### Tests
+
+- RED 7a7502b: tests/memory.rs `a_querys_regular_expression_within_its_bound` and `ordinary_regular_expressions_fit_a_small_limit`, tests/one_time.rs `a_regex_tokenizers_search_state_within_its_bound`, pg `regular_expressions_fit_the_limit`. Fedora's rows 1, 2 and 4: they were not run here.
+- In the same commit, two tests of equal results: `regular_expressions_match_as_the_regex_crate_does` (24 expressions, for a search and for a highlight, over 6,062 terms) and `a_regex_tokenizer_takes_the_regex_crates_whole_matches`.
+- Mistake: the first of them had no term that `[ab]*a[ab]{10}` matches, so it failed on its own guard, at 7a7502b too, and compared nothing it could report. The Mac batch showed it. The terms are corrected with the fix for searches.
+- With the fix f268f02: tests/memory.rs `a_regular_expressions_search_state_within_its_count` holds the search state's measured peak to its count alone, so no slack elsewhere in a call can hide a part: 11 expressions over few terms, 4,000 ASCII terms and 4,000 past ASCII, among them a DFA whose cache fills and is cleared, and programs that reach the one-pass DFA and the PikeVM.
+- With the change for searches: `a_search_keeps_every_engine` (RED eab422f6: its search half) and `an_expression_compiles_once_a_search_and_never_a_row`.
+
+Mac, one batch with Lindera's features, on the change for searches before it was committed (logs/fr7-r9-mac-batch2.log): --lib 234 passed and the equality test above failed on its terms; tests/memory.rs 28 passed; one_time 4; opencc_threads 1. An earlier try (fr7-r9-mac-batch.log) didn't compile, from an error in my new test. Measured there:
+
+| case | peak | counted or bound |
+|---|---|---|
+| highlight, 500 groups over 50 Thai letters | 1,686,940 (282 MB before) | 5,268,887 |
+| highlight, `[ab]*a[ab]{14}` over 3,000 terms | 3,028,344 | 19,788,846 |
+| highlight, `foo.*bar` over three words | 2,513 | 68,027 (25 MB before) |
+| highlight, `\w+` over three words | 39,496 | 355,275 |
+| tokenizer, 500 groups | 2,210,924 (280 MB before) | 100 MiB, for any expression |
+| a search state alone, closest to its count: `[ab]*a[ab]{14}`, 4,000 terms | 3,302,456 | 7,880,242 |
+
+Not run: the equality test for queries with its terms corrected, the pgrx tests, and every speed measurement. Fedora has them.
+
+### What changes in speed
+
+- **A term, in a search:** the same engines as before, without the `regex` crate's thin wrapper and without groups.
+- **A term, in a highlight:** the same, but where the lazy DFA stops (`\b` beside a byte past ASCII, or an expression whose cache keeps filling) and there is no one-pass DFA, the PikeVM runs where the backtracker ran for terms of up to 128 bytes. That is the one path that can get slower. Fedora measures it against the compile that each row no longer does (`\b\w+e\b` in `highlight`).
+- **A highlight call:** it no longer compiles each expression again for each row that matches.
+- **Preparing a highlight:** each distinct expression compiles its two programs once more, to count them. A search doesn't.
+- **An analyzer with a `regex` tokenizer:** its program compiles once more when the analyzer is made, to decide on the backtracker.
+- The engine A/B has a `search` mode for this, with a vocabulary of 60,000 words (fr9-tools/fr9-ab-engine-cases.txt; the Linux kit's `regex` stage).
+- Mistake: f268f02 took the backtracker from searches too, because a search and a highlight compiled through the same `Query::pattern`. RED eab422f6 is the test for it.
+
+### The controller's two questions
+
+- **Is a search's expression compiled once a search?** Yes: once in each `Search`, when its patterns are expanded, before the loops over the segments and their terms. `an_expression_compiles_once_a_search_and_never_a_row` counts it over 1 and 4 segments. A statement compiles it more often, as it did before this round: reading the query text compiles it twice (the lowering's check and the whole query's), planning reads the text and builds a `Search` for its statistics too (unless this backend planned the same text on the unchanged index before), and a scan that matches heap rows itself builds a `Search` for each batch of 1,024 rows. I read those paths; no test counts them.
+- **Does a highlight over many matching rows compile once a call site?** All of it is at the site's first call, and again only when the call's query or options change; then no row compiles anything, which the same test counts over 50 matching rows, for a pattern and for a span's slot. The first call compiles an expression more than once: twice to read the text, twice to make the matcher (a check, then the one kept), and its two programs once more for the bound.
+
+### Left as they are
+
+- The prepared query's measured sizes and Jieba's formula, accepted by the controller.
+- The page's figures for `\w+` and `\b\w{50}\b` were measured in round 8, with the groups' engine. Neither has a group, so they should hold; no test holds them.
+
+### Commits and what is still to run
+
+7a7502b (RED), f268f02 (no groups, the bound), 609640e (the page), 59419b2 (the A/B's `search` mode), eab422f6 (RED for searches), 9b5e6351 (two configurations), 5bb43940 (the A/B's highlight case). Type checks pass at 5bb43940 (logs/fr7-r9-check3.log).
+
+With Fedora: the REDs at 7a7502b and eab422f6; --lib, memory, one_time and opencc_threads without Lindera; the pgrx tests on 17 and 18; plain `cargo test` and merge_memory; the A/B's `regex` stage against bacac3a. If the A/B shows `\b\w+e\b` slower in a highlight than at bacac3a, with the compile a row counted there, the tokenizer's rule (the backtracker where its stack stays small) can serve highlights too.
