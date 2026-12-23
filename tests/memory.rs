@@ -591,12 +591,20 @@ fn fuzzy_rows_within_their_cap() {
 /// first, so its dictionary is loaded (once a process, outside every call) before measuring.
 #[cfg(any(feature = "icu", feature = "jieba", feature = "chinese-convert", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 fn packaged_within(form: &str, text: &str, budgets: &[u64]) -> Vec<String> {
+    value_within(form, bitbm25::TextValue::One(text), budgets)
+}
+
+/// `packaged_within` of any value.
+fn value_within(form: &str, value: bitbm25::TextValue, budgets: &[u64]) -> Vec<String> {
     use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
     let a: Analyzer = form.parse().unwrap();
     a.for_each_token("warm 日本語 中文 한국어 ไทย", |_, _, _| {});
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "x", &Default::default()).unwrap().0;
     let hl = Highlighter::new(&[q]).unwrap();
-    let value = TextValue::One(text);
+    let (bytes, elements) = match value {
+        TextValue::One(t) => (t.len(), 1),
+        TextValue::Many(ts) => (ts.iter().map(|t| t.len()).sum(), ts.len()),
+    };
     let bound = hl.bound(&a, &value, false, &Downstream::default());
     let mut wrong = Vec::new();
     for budget in std::iter::once(bound).chain(budgets.iter().copied()) {
@@ -604,7 +612,7 @@ fn packaged_within(form: &str, text: &str, budgets: &[u64]) -> Vec<String> {
         PEAK.store(before, Relaxed);
         let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &Budget { bytes: budget, then: Downstream::default() });
         let peak = (PEAK.load(Relaxed) - before) as u64;
-        let what = format!("{form}, {} bytes within {budget} (bound {bound})", text.len());
+        let what = format!("{form}, {bytes} bytes in {elements} elements within {budget} (bound {bound})");
         match r {
             Ok(h) => {
                 eprintln!("{what}: admitted, peak {peak}, heap {}", h.heap);
@@ -621,6 +629,38 @@ fn packaged_within(form: &str, text: &str, budgets: &[u64]) -> Vec<String> {
         }
     }
     wrong
+}
+
+/// fixes-fr7 C2 (the re-check's Jieba example): what a tokenizer allocates for an element of no
+/// byte. 4,096 empty elements, whose slices the placement holds (64 KiB exactly), under each
+/// analyzer: Jieba reserved its DAG (520 bytes) for each, which a charge made a byte at a time
+/// left out. Within 64 KiB and the value's own bound, each call peaks within what it admits or
+/// is refused within its budget.
+#[test]
+fn empty_elements_within_budget() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    #[allow(unused_mut)]
+    let mut forms = vec!["standard", "whitespace", "simple", "literal", "ngram ngram=2,3", "edge_ngram ngram=2,4", "chinese_compatible"];
+    #[cfg(feature = "jieba")]
+    forms.extend(["jieba", "jieba search_mode=off"]);
+    #[cfg(feature = "chinese-convert")]
+    forms.extend(["chinese_compatible convert=t2s", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp"]);
+    #[cfg(all(feature = "jieba", feature = "chinese-convert"))]
+    forms.push("jieba convert=t2s");
+    #[cfg(feature = "icu")]
+    forms.push("icu");
+    #[cfg(feature = "lindera-ja")]
+    forms.extend(["lindera_ja", "lindera_ja reading_form=on nfkc=on"]);
+    #[cfg(feature = "lindera-ko")]
+    forms.push("lindera_ko");
+    #[cfg(feature = "lindera-zh")]
+    forms.push("lindera_zh");
+    let empties = vec![""; 4096];
+    let mut wrong = Vec::new();
+    for form in forms {
+        wrong.extend(value_within(form, bitbm25::TextValue::Many(&empties), &[64 << 10]));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// fixes-fr6 C2 (the re-check's Lindera example): under `nfkc=on` Lindera read the value's whole
@@ -758,11 +798,22 @@ fn packaged_cases() -> Vec<(String, String)> {
         cases.push((form.into(), "中华人民共和国北京大学我们是学生，今天天气很好。".repeat((256 << 10) / 72)));
         cases.push((form.into(), "，".repeat(64 << 10)));
         cases.push((form.into(), "的".repeat(64 << 10)));
+        // fixes-fr7 C2: a token a byte over an odd length (the tokens reserved at half of it
+        // regrow twice), a run of prefix words at every character (the DAG's most edges), and
+        // one HMM run of characters no word holds (its whole context)
+        cases.push((form.into(), "!".repeat((64 << 10) + 1)));
+        cases.push((form.into(), "百分之十三点三".repeat((96 << 10) / 21)));
+        cases.push((form.into(), "龘".repeat(16 << 10)));
     }
     #[cfg(feature = "chinese-convert")]
     for form in ["chinese_compatible convert=t2s", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp"] {
         cases.push((form.into(), "這是一個測試，漢字簡體與繁體。软件和軟體。".repeat((128 << 10) / 63)));
         cases.push((form.into(), "a".repeat(64 << 10)));
+        // fixes-fr7 C2: one Jieba word of 3,999 bytes no dictionary holds, which ST lengthens
+        // to 5,332 (a later round's input past OpenCC's parallel threshold), and 2,145 bytes of
+        // one unmatched run
+        cases.push((form.into(), "\u{34C6}".repeat(1333)));
+        cases.push((form.into(), format!("{}\u{3401}", "\u{3400}".repeat(714)).repeat(8)));
     }
     #[cfg(feature = "icu")]
     for text in ["ภาษาไทยเป็นภาษาที่ไม่มีการเว้นวรรคระหว่างคำ", "ພາສາລາວບໍ່ມີການຍະຫວ່າງລະຫວ່າງຄໍາ", "ភាសាខ្មែរមិនដកឃ្លារវាងពាក្យ", "မြန်မာဘာသာစကားသည်စကားလုံးများကြားတွင်", "中华人民共和国北京大学", "日本語の文章です"] {
