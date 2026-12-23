@@ -58,6 +58,8 @@ pg_bitbm25 has no update script from 0.1.1 to 0.1.0, so you drop the extension a
 
    For a partitioned table, the query returns only the index on the parent, because creating that index also builds and attaches the index of each partition.
 
+   The definitions leave out the tablespace. If an index is in another tablespace than the default, add `TABLESPACE <name>` to its definition (`\di+` in psql shows it).
+
 2. In each database, run `DROP EXTENSION pg_bitbm25 CASCADE`. This drops the bitbm25 indexes and every other object that depends on the extension, such as a view that uses `==>`. The NOTICE lists them.
 3. On every server, install the 0.1.0 files.
 4. Restart Postgres on every server.
