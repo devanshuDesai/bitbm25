@@ -1266,15 +1266,24 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
                     next[k] = r + 1;
                 }
             }
-            while let Some(std::cmp::Reverse(x)) = heap.pop() {
-                if rows.len() % (1 << 16) == 0 && t.tick(1 << 16) {
-                    return Err(interrupted());
-                }
-                rows.push(x);
-                let k = x.1 as usize;
-                if let Some(r) = first_live(k, next[k]) {
-                    heap.push(std::cmp::Reverse((dl(k, r), k as u32, r as u32)));
+            while let Some(std::cmp::Reverse(mut x)) = heap.pop() {
+                // the first input's rows for as long as they come before the next input's first:
+                // its rows of one length always do, so the heap turns once a stretch, not a row
+                let (k, until) = (x.1 as usize, heap.peek().map(|h| h.0));
+                loop {
+                    if rows.len() % (1 << 16) == 0 && t.tick(1 << 16) {
+                        return Err(interrupted());
+                    }
+                    rows.push(x);
+                    #[cfg(feature = "oracle")]
+                    crate::oracle::op(1);
+                    let Some(r) = first_live(k, next[k]) else { break };
                     next[k] = r + 1;
+                    x = (dl(k, r), k as u32, r as u32);
+                    if until.is_some_and(|u| x > u) {
+                        heap.push(std::cmp::Reverse(x));
+                        break;
+                    }
                 }
             }
         } else {

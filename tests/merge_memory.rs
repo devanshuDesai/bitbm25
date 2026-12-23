@@ -1380,6 +1380,29 @@ fn prepared_walks() {
     }
 }
 
+/// F3: the output's rows are ordered by (length, input, row), as W0's are, whatever the inputs'
+/// lengths do: interleave, tie, lie apart in the inputs' order or against it, with rows excluded in
+/// any place and one input wholly.
+#[test]
+fn rows_take_the_output_order() {
+    let _g = serial();
+    let part = |s: u64, len: &dyn Fn(u64) -> u64| input(None, s * 1_000..s * 1_000 + 300, 600 + s, |id, _| (vec![Some(words(len(id) as usize, |k| format!("r{}", (id as usize * 31 + k) % 53)))], vec![])).part;
+    let mixed = |id: u64| 1 + id * 7919 % 37;
+    let cases = [
+        mcase("interleaved", (0..5).map(|s| part(s, &mixed)).collect(), None),
+        mcase("tied", (0..5).map(|s| part(s, &|id| 4 + 3 * (id % 2))).collect(), None),
+        mcase("apart", (0..5).map(|s| part(s, &|id| 1 + 10 * s + id % 5)).collect(), None),
+        mcase("apart_reversed", (0..5).map(|s| part(s, &|id| 1 + 10 * (4 - s) + id % 5)).collect(), None),
+        mcase("excluded", (0..5).map(|s| excluding(part(s, &mixed), move |id| s == 2 || mixed(id) == 1 || mixed(id) > 30 || id % 3 == 0)).collect(), None),
+    ];
+    for c in &cases {
+        for threads in [1, 4] {
+            let r = run(c, threads, |l| (16u64 << 20).max(l), Some(&w0_output(c, threads)));
+            assert!(r.violations.is_empty(), "{:#?}", r.violations);
+        }
+    }
+}
+
 /// F3: assembly's bytes are W0's and each site is within its charge however the inputs' postings
 /// fall in the output's row order: rows of one length (each input's after the last's), of many
 /// lengths (interleaved), an input numbered as added among inputs ordered by length (its own
