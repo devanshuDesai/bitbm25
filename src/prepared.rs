@@ -210,14 +210,13 @@ fn is_live(del: &[u64], row: usize) -> bool {
     del.get(row >> SHIFT).is_none_or(|w| w >> (row & 63) & 1 == 0)
 }
 
-const PREFIX: [u8; 2] = [0, 0];
+static PREFIX: [u8; 2] = [0, 0];
 
+/// The field number an input's keys take in the output (`Shape::pre`), or no bytes. Those are no
+/// bytes of a static, never `&[]`: that is an unmapped address, and glibc's AVX-512 memcmp of no
+/// bytes there takes 52 ns on Zen 4, not 2 (`bench/merge_walk.rs`, `heap_empty` against `heap_slice`).
 fn prefix(pre: bool) -> &'static [u8] {
-    if pre {
-        &PREFIX
-    } else {
-        &[]
-    }
+    &PREFIX[..2 * pre as usize]
 }
 
 /// Input `k`'s next output key, None if it has ended.

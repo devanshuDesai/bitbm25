@@ -1437,8 +1437,8 @@ fn prepared_walk_compares_log_inputs() {
 }
 
 /// F3: terms every one of 64 inputs holds cost those walks at most 2 key comparisons an input, not
-/// a sift from a heap's root for each (about 2 log2 n an input, which made a VACUUM merge of 61
-/// segments with one vocabulary take 3.7 times as long).
+/// a sift from a heap's root for each, about 2 log2 n an input: 25 million in one pass over 61
+/// segments of a VACUUM's merge.
 #[test]
 fn prepared_walk_compares_shared_terms_once() {
     let _g = serial();

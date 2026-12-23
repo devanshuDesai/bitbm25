@@ -36,6 +36,8 @@ impl<'a> Key<'a> {
         Key { code: first >> (8 * field) & !0xff | LONG.min((field + n) as u64), pre, term }
     }
 
+    /// For two `LONG` keys: neither is empty, so memcmp is never asked to compare no bytes, which can
+    /// take it 52 ns (`prefix` in prepared.rs).
     fn cmp(self, o: Key) -> Ordering {
         let field = |pre: bool| if pre { &[0u8, 0][..] } else { &[] };
         if self.pre == o.pre {

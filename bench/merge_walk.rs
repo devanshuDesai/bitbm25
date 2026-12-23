@@ -283,8 +283,9 @@ impl Sink {
     #[inline]
     fn input(&mut self, k: usize, meta: u64) { self.entries += 1; self.h = (self.h ^ (k as u64) << 32 ^ meta).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(23); }
 }
-const PRE: [u8; 2] = [0, 0];
-fn pfx(p: bool) -> &'static [u8] { if p { &PRE } else { &[] } }
+static PRE: [u8; 2] = [0, 0];
+/// No bytes of a static where there is no prefix, so that no candidate but `heap_empty` hands memcmp an unmapped address.
+fn pfx(p: bool) -> &'static [u8] { &PRE[..2 * p as usize] }
 fn name_of(name: &mut Vec<u8>, it: &Iter) { name.clear(); name.extend_from_slice(pfx(it.pre)); name.extend_from_slice(&it.term); }
 
 fn iterate(its: &mut [Iter], s: &mut Sink) { // the floor: every input read alone, no merge
@@ -325,22 +326,34 @@ fn scan_slice(its: &mut [Iter], s: &mut Sink) {
 #[inline]
 fn is(name: &[u8], it: &Iter) -> bool { let p = pfx(it.pre); name.len() == p.len() + it.term.len() && name.starts_with(p) && name[p.len()..] == it.term[..] }
 
-/// b6467e3's heap: one input at a time, keys compared as slices.
-fn heap_slice(its: &mut [Iter], s: &mut Sink) {
-    fn before(its: &[Iter], a: u32, b: u32) -> bool { let (x, y) = (&its[a as usize], &its[b as usize]); Key { pre: x.pre, term: &x.term }.cmp(Key { pre: y.pre, term: &y.term }).then(a.cmp(&b)).is_lt() }
-    fn sift(h: &mut [u32], mut i: usize, its: &[Iter]) {
+/// b6467e3's heap: one input at a time, keys compared as slices. EMPTY: as it did that, the prefixes compared first, two
+/// `&[]` for most keys. glibc's AVX-512 memcmp of no bytes at their unmapped address takes 52 ns on Zen 4, and that was
+/// most of what b6467e3 cost there. Without it, the heap at its best.
+fn heap_slice<const EMPTY: bool>(its: &mut [Iter], s: &mut Sink) {
+    #[inline]
+    fn before<const EMPTY: bool>(its: &[Iter], a: u32, b: u32) -> bool {
+        let (x, y) = (&its[a as usize], &its[b as usize]);
+        if EMPTY {
+            let p = |pre: bool| -> &'static [u8] { if pre { &PRE } else { &[] } };
+            let (p, q) = (p(x.pre), p(y.pre));
+            let o = if p == q { x.term.cmp(&y.term) } else { p.iter().chain(&x.term).cmp(q.iter().chain(&y.term)) };
+            return o.then(a.cmp(&b)).is_lt();
+        }
+        Key { pre: x.pre, term: &x.term }.cmp(Key { pre: y.pre, term: &y.term }).then(a.cmp(&b)).is_lt()
+    }
+    fn sift<const EMPTY: bool>(h: &mut [u32], mut i: usize, its: &[Iter]) {
         loop {
             let (l, r) = (2 * i + 1, 2 * i + 2);
             let mut least = i;
-            if l < h.len() && before(its, h[l], h[least]) { least = l; }
-            if r < h.len() && before(its, h[r], h[least]) { least = r; }
+            if l < h.len() && before::<EMPTY>(its, h[l], h[least]) { least = l; }
+            if r < h.len() && before::<EMPTY>(its, h[r], h[least]) { least = r; }
             if least == i { return; }
             h.swap(i, least);
             i = least;
         }
     }
     let mut h: Vec<u32> = (0..its.len() as u32).filter(|&k| its[k as usize].head).collect();
-    for i in (0..h.len() / 2).rev() { sift(&mut h, i, its); }
+    for i in (0..h.len() / 2).rev() { sift::<EMPTY>(&mut h, i, its); }
     let mut name: Vec<u8> = Vec::with_capacity(600);
     while let Some(&first) = h.first() {
         name_of(&mut name, &its[first as usize]);
@@ -349,7 +362,7 @@ fn heap_slice(its: &mut [Iter], s: &mut Sink) {
             s.input(k, its[k].meta);
             its[k].next();
             if !its[k].head { h.swap_remove(0); }
-            sift(&mut h, 0, its);
+            sift::<EMPTY>(&mut h, 0, its);
         }
     }
 }
@@ -533,7 +546,7 @@ fn walks(args: &[String]) {
     let fields = pick(3, "1,3");
     let rounds: usize = args.get(4).map_or(9, |a| a.parse().unwrap());
     let entries: usize = args.get(5).map_or(100_000, |a| a.parse().unwrap());
-    let cands: Vec<(&str, fn(&mut [Iter], &mut Sink))> = vec![("iterate", iterate), ("scan_chain", scan_chain), ("scan_slice", scan_slice), ("heap_slice", heap_slice), ("scan8", scan8), ("heap8", heap8), ("loser8", loser8), ("group8", group8), ("tree8", tree8::<false, false>), ("tree8m", tree8::<true, false>), ("tree8d", tree8::<false, true>), ("tree8md", tree8::<true, true>), ("engine", engine_walk::<false>), ("engine+lex", engine_walk::<true>)];
+    let cands: Vec<(&str, fn(&mut [Iter], &mut Sink))> = vec![("iterate", iterate), ("scan_chain", scan_chain), ("scan_slice", scan_slice), ("heap_empty", heap_slice::<true>), ("heap_slice", heap_slice::<false>), ("scan8", scan8), ("heap8", heap8), ("loser8", loser8), ("group8", group8), ("tree8", tree8::<false, false>), ("tree8m", tree8::<true, false>), ("tree8d", tree8::<false, true>), ("tree8md", tree8::<true, true>), ("engine", engine_walk::<false>), ("engine+lex", engine_walk::<true>)];
     let names: Vec<&str> = cands.iter().map(|c| c.0).collect();
     println!("walk: ns a term entry (one input's one term), its reading included; `iterate` only reads. Median +- half the IQR of {rounds} rounds");
     print!("{:>4} {:8} {:6} f {:>6} {:>7}", "n", "shape", "terms", "terms", "entries");
@@ -576,10 +589,10 @@ fn walks(args: &[String]) {
         let mid: Vec<(f64, f64)> = times.iter_mut().map(|t| middle(t)).collect();
         for (t, d) in &mid { print!(" {t:>7.1}+-{d:<3.1}"); }
         println!();
-        let old = mid[1].0.min(mid[2].0).min(mid[3].0);
+        let old = mid[1].0.min(mid[2].0).min(mid[4].0);
         for c in 1..cands.len() { sum.add(c, mid[c].0 / old, &case); }
     } } } }
-    sum.print(&names, "walk, against the best of the old scans and the heap, the reading included:");
+    sum.print(&names, "walk, against the best of the old scans and the heap (heap_slice), the reading included:");
 }
 
 // ---------- a term's postings in the output's row order
