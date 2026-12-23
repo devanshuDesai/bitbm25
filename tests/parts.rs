@@ -1,29 +1,32 @@
 //! fixes-fr6 M3: a highlighter numbers its query parts once, when it is prepared, and reads a
 //! part's number by its place in every row: no part is rendered, copied or searched for per row.
-//! Its own test binary, under a counting global allocator; its tests run one at a time.
+//! Its own test binary, under a counting global allocator; its tests run one at a time, and the
+//! counter is the calling thread's (fixes-fr8 item 10: libtest's own threads allocate meanwhile).
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bitbm25::{Analyzer, Budget, Highlighter, PositionGaps, Query, TextValue};
 
 struct Counting;
-static ALLOCS: AtomicUsize = AtomicUsize::new(0); // allocation calls (a realloc is one)
+thread_local! {
+    static ALLOCS: Cell<usize> = const { Cell::new(0) }; // allocation calls (a realloc is one)
+}
 static SERIAL: Mutex<()> = Mutex::new(()); // taken poisoned too: a failed test leaves the other its own verdict
 
 // SAFETY: forwards to System, counting calls.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Relaxed);
+        ALLOCS.set(ALLOCS.get() + 1);
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Relaxed);
+        ALLOCS.set(ALLOCS.get() + 1);
         unsafe { System.realloc(p, l, new) }
     }
 }
@@ -48,9 +51,9 @@ fn a_row_numbers_its_parts_without_copying_them() {
         let hl = Highlighter::new(&[q]).unwrap();
         let row = || hl.highlights_within(&a, PositionGaps::Collapse, TextValue::One("a b c"), false, &Budget::NONE).unwrap();
         row(); // the analyzer's lent buffers grown
-        let before = ALLOCS.load(Relaxed);
+        let before = ALLOCS.get();
         let h = row();
-        let n = ALLOCS.load(Relaxed) - before;
+        let n = ALLOCS.get() - before;
         assert!(h.marks.is_empty() && h.parts == ["zzz"], "{:?}", h.parts);
         n
     };

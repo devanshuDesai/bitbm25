@@ -1,32 +1,54 @@
-//! Allocation bounds of the engine contract, under a counting global allocator. Its own test binary,
-//! and its tests run one at a time, so nothing else allocates while one measures.
+//! Allocation bounds of the engine contract, under a counting global allocator. Its own test
+//! binary, and its tests run one at a time. The counters are the calling thread's (fixes-fr8 item
+//! 10): libtest's own threads allocate while a test measures (its main thread starts the next
+//! test and reports the last), and process-wide counters took their bytes for the test's. What a
+//! test measures runs on its own thread, but for `merge_heap_within_budget`'s workers, whose bytes
+//! it counts on purpose (`all`).
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use bitbm25::{oracle, Analyzer, BuildOptions, Builder, Merge, Part};
 
 struct Counting;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0); // allocation calls (a realloc is one)
+
+/// Where a thread's live bytes start: a thread that frees what another allocated stays above zero.
+const START: usize = 1 << 40;
+
+// const-initialized and with no destructor, so the allocator allocates nothing to reach them
+thread_local! {
+    static LIVE: Cell<usize> = const { Cell::new(START) };
+    static PEAK: Cell<usize> = const { Cell::new(START) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) }; // allocation calls (a realloc is one)
+}
 static SERIAL: Mutex<()> = Mutex::new(()); // taken poisoned too: a failed test leaves the rest their own verdicts
+
+/// Every thread's bytes together, for what runs on threads of its own.
+mod all {
+    use super::AtomicUsize;
+    pub static LIVE: AtomicUsize = AtomicUsize::new(0);
+    pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+}
 
 // SAFETY: forwards to System, counting bytes.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
-            ALLOCS.fetch_add(1, Relaxed);
-            let now = LIVE.fetch_add(l.size(), Relaxed) + l.size();
-            PEAK.fetch_max(now, Relaxed);
+            ALLOCS.set(ALLOCS.get() + 1);
+            LIVE.set(LIVE.get() + l.size());
+            PEAK.set(PEAK.get().max(LIVE.get()));
+            let now = all::LIVE.fetch_add(l.size(), Relaxed) + l.size();
+            all::PEAK.fetch_max(now, Relaxed);
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) };
-        LIVE.fetch_sub(l.size(), Relaxed);
+        LIVE.set(LIVE.get() - l.size());
+        all::LIVE.fetch_sub(l.size(), Relaxed);
     }
 }
 
@@ -44,13 +66,13 @@ fn builder() -> Builder {
 fn builder_memory_bytes_tracks_heap() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let docs = oracle::corpus(20000, 3, 60);
-    let before = LIVE.load(Relaxed);
+    let before = LIVE.get();
     let mut b = builder();
     let mut last = 0;
     for (i, d) in docs.iter().enumerate() {
         b.add(i as u64, d).unwrap();
         if i % 1000 == 999 {
-            let (est, heap) = (b.memory_bytes(), LIVE.load(Relaxed) - before);
+            let (est, heap) = (b.memory_bytes(), LIVE.get() - before);
             assert!(est >= last, "memory_bytes went down: {last} to {est}");
             assert!(est * 2 >= heap && est <= heap * 2, "row {i}: memory_bytes {est}, heap {heap}");
             last = est;
@@ -66,13 +88,13 @@ fn builder_memory_bytes_counts_columns() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut o = BuildOptions::default();
     o.schema = Some(Schema::new(SchemaId { base: 1, paths: 0 }, vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Keyword, false)]));
-    let before = LIVE.load(Relaxed);
+    let before = LIVE.get();
     let mut b = Builder::new(o).unwrap();
     for i in 0..20_000u64 {
         let key = format!("{i:0>200}");
         b.add_row(i, &[Some(TextValue::One("w"))], &[Value::Keyword(key.as_bytes().into())]).unwrap();
         if i % 1000 == 999 {
-            let (est, heap) = (b.memory_bytes(), LIVE.load(Relaxed) - before);
+            let (est, heap) = (b.memory_bytes(), LIVE.get() - before);
             assert!(est * 2 >= heap && est <= heap * 2, "row {i}: memory_bytes {est}, heap {heap}");
         }
     }
@@ -86,13 +108,15 @@ fn clone_is_cheap() {
         b.add(i as u64, d).unwrap();
     }
     let seg = b.finish().unwrap();
-    let before = LIVE.load(Relaxed);
+    let before = LIVE.get();
     let copies: Vec<_> = (0..100).map(|_| seg.clone()).collect();
-    let grew = LIVE.load(Relaxed) - before;
+    let grew = LIVE.get() - before;
     assert!(grew <= 100 * 8 + 64, "100 clones allocated {grew} bytes"); // the Vec of them, nothing per clone
     drop(copies);
 }
 
+/// The one test here whose work runs on other threads (4 merge workers), so it counts every
+/// thread's bytes, and libtest's few hundred with them.
 #[test]
 fn merge_heap_within_budget() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,10 +136,11 @@ fn merge_heap_within_budget() {
     for budget in [need, need * 4] {
         let m = Merge::new(parts.clone()).unwrap().threads(threads).memory(budget).scratch(&dir);
         let mut out = std::io::sink();
-        let base = LIVE.load(Relaxed);
-        PEAK.store(base, Relaxed);
+        let base = all::LIVE.load(Relaxed);
+        all::PEAK.store(base, Relaxed);
         m.write_to(&mut out).unwrap();
-        let peak = PEAK.load(Relaxed) - base;
+        let peak = all::PEAK.load(Relaxed) - base;
+        eprintln!("{threads} threads: peak {peak}, budget {budget}, needed {need}");
         assert!(peak <= budget.max(need), "{threads} threads: peak {peak} over budget {budget} (needed {need})");
     }
     }
@@ -132,9 +157,9 @@ fn tinql_leaf_parse_allocates_a_few_times_a_word() {
     for (text, words) in [("w1", 1), ("w25 w258 w26", 3), ("w232 OR w26737 OR w504 OR w52 OR w8191", 5)] {
         let parse = || Query::parse_tin_leaf(&a, PositionGaps::Collapse, text, &o).unwrap();
         drop(parse()); // (what is set up once, before counting)
-        let before = ALLOCS.load(Relaxed);
+        let before = ALLOCS.get();
         let q = parse();
-        let n = ALLOCS.load(Relaxed) - before;
+        let n = ALLOCS.get() - before;
         drop(q);
         assert!(n <= 4 * words + 2, "{text:?}: {n} allocations for {words} words");
     }
@@ -176,18 +201,18 @@ fn highlight_heap_per_document_byte() {
             let a: Analyzer = form.parse().unwrap();
             let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, query, &Default::default()).unwrap().0;
             let hl = Highlighter::new(&[q]).unwrap();
-            let before = LIVE.load(Relaxed);
-            PEAK.store(before, Relaxed);
+            let before = LIVE.get();
+            PEAK.set(before);
             let h = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(doc)).unwrap();
-            let (peak, held) = (PEAK.load(Relaxed) - before, LIVE.load(Relaxed) - before);
+            let (peak, held) = (PEAK.get() - before, LIVE.get() - before);
             eprintln!("{name} {form}: {} bytes, {} tokens, {} marks: peak {peak} ({:.1}x), held {held} ({:.1}x)", doc.len(), h.tokens.len(), h.marks.len(), peak as f64 / doc.len() as f64, held as f64 / doc.len() as f64);
             assert!(peak <= peak_x * doc.len() && held <= held_x * doc.len(), "{name} {form}: peak {peak} ({:.1}x), held {held} ({:.1}x) for {} bytes", peak as f64 / doc.len() as f64, held as f64 / doc.len() as f64, doc.len());
             // the marks alone, without the tokens no fragment is cut from (highlight,
             // highlight_ansi, highlight_info): the same marks, in no more heap
-            let before = LIVE.load(Relaxed);
-            PEAK.store(before, Relaxed);
+            let before = LIVE.get();
+            PEAK.set(before);
             let m = hl.marks(&a, PositionGaps::Collapse, TextValue::One(doc)).unwrap();
-            let (mpeak, mheld) = (PEAK.load(Relaxed) - before, LIVE.load(Relaxed) - before);
+            let (mpeak, mheld) = (PEAK.get() - before, LIVE.get() - before);
             eprintln!("{name} {form}, marks alone: peak {mpeak} ({:.1}x), held {mheld} ({:.1}x)", mpeak as f64 / doc.len() as f64, mheld as f64 / doc.len() as f64);
             // without their terms, which only a snippet scores (fixes-fr2 F2)
             let plain = |ms: &[bitbm25::Mark]| ms.iter().map(|m| (m.element, m.range.clone(), m.parts.clone())).collect::<Vec<_>>();
@@ -261,10 +286,10 @@ fn highlight_heap_within_its_bound() {
         };
         for with_tokens in [true, false] {
             let bound = hl.bound(&a, &value, with_tokens, &Downstream::default());
-            let before = LIVE.load(Relaxed);
-            PEAK.store(before, Relaxed);
+            let before = LIVE.get();
+            PEAK.set(before);
             let h = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget::NONE).unwrap();
-            let peak = (PEAK.load(Relaxed) - before) as u64;
+            let peak = (PEAK.get() - before) as u64;
             eprintln!("{name} ({form}, tokens {with_tokens}): {bytes} bytes, {} tokens, {} marks: peak {peak} ({:.1}/byte), bound {bound} ({:.1}/byte, {:.1}x the peak), charged {}", h.tokens.len(), h.marks.len(), peak as f64 / bytes as f64, bound as f64 / bytes as f64, bound as f64 / peak as f64, h.heap - bound);
             if peak > h.heap {
                 wrong.push(format!("{name} ({form}, tokens {with_tokens}): peak {peak} past its heap {} (bound {bound})", h.heap));
@@ -274,11 +299,11 @@ fn highlight_heap_within_its_bound() {
             }
             // a budget under the bound, a byte and an eighth: held to it as the value is read
             for budget in [bound - 1, bound / 8] {
-                let before = LIVE.load(Relaxed);
-                PEAK.store(before, Relaxed);
+                let before = LIVE.get();
+                PEAK.set(before);
                 let r = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget { bytes: budget, then: Downstream::default() });
                 // held after: the analyzer's lent buffers (a thread's few terms' worth) may come back smaller
-                let (peak, live) = ((PEAK.load(Relaxed) - before) as u64, LIVE.load(Relaxed) as i64 - before as i64);
+                let (peak, live) = ((PEAK.get() - before) as u64, LIVE.get() as i64 - before as i64);
                 let what = format!("{name} ({form}, tokens {with_tokens}) within {budget} of its bound {bound}");
                 match r {
                     Ok(held) => {
@@ -300,10 +325,10 @@ fn highlight_heap_within_its_bound() {
             }
             drop(h);
             // a budget no value fits: refused before anything is allocated
-            let before = LIVE.load(Relaxed);
-            PEAK.store(before, Relaxed);
+            let before = LIVE.get();
+            PEAK.set(before);
             let e = hl.highlights_within(&a, PositionGaps::Collapse, value, with_tokens, &Budget { bytes: 1, then: Downstream::default() }).unwrap_err();
-            let peak = PEAK.load(Relaxed) - before;
+            let peak = PEAK.get() - before;
             if e.kind() != std::io::ErrorKind::QuotaExceeded || peak != 0 {
                 wrong.push(format!("{name} ({form}, tokens {with_tokens}): within a byte, {:?} after a peak of {peak}", e.kind()));
             }
@@ -317,12 +342,12 @@ fn highlight_heap_within_its_bound() {
     let value = TextValue::One(&letters);
     let bound = hl.bound(&a, &value, true, &Downstream::default());
     let budget = Budget { bytes: bound + 4096, then: Downstream::default() };
-    let before = LIVE.load(Relaxed);
-    PEAK.store(before, Relaxed);
+    let before = LIVE.get();
+    PEAK.set(before);
     let e = hl.highlights_within(&a, PositionGaps::Collapse, value, true, &budget).unwrap_err();
-    let peak = (PEAK.load(Relaxed) - before) as u64;
-    if e.kind() != std::io::ErrorKind::QuotaExceeded || peak > budget.bytes || LIVE.load(Relaxed) != before {
-        wrong.push(format!("proximity past its budget: {:?}, peak {peak} of {}, {} bytes left held", e.kind(), budget.bytes, LIVE.load(Relaxed) - before));
+    let peak = (PEAK.get() - before) as u64;
+    if e.kind() != std::io::ErrorKind::QuotaExceeded || peak > budget.bytes || LIVE.get() != before {
+        wrong.push(format!("proximity past its budget: {:?}, peak {peak} of {}, {} bytes left held", e.kind(), budget.bytes, LIVE.get() - before));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -354,10 +379,10 @@ fn folding_a_word_holds_no_run_of_marks() {
         let value = TextValue::One(text);
         let bound = hl.bound(&a, &value, false, &Downstream::default());
         for budget in [bound, 64 << 10] {
-            let before = LIVE.load(Relaxed);
-            PEAK.store(before, Relaxed);
+            let before = LIVE.get();
+            PEAK.set(before);
             let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &Budget { bytes: budget, then: Downstream::default() });
-            let peak = (PEAK.load(Relaxed) - before) as u64;
+            let peak = (PEAK.get() - before) as u64;
             let what = format!("{form}, {} bytes within {budget} (bound {bound})", text.len());
             match r {
                 Ok(h) => {
@@ -393,10 +418,10 @@ fn field_highlighter_slots_within_budget() {
     let long = format!("a{}", " b".repeat(32));
     let mut wrong = Vec::new();
     for value in ["a", long.as_str(), "a", long.as_str()] {
-        let before = LIVE.load(Relaxed);
-        PEAK.store(before, Relaxed);
+        let before = LIVE.get();
+        PEAK.set(before);
         let h = fh.highlights_within(TextValue::One(value), true, &budget);
-        let peak = (PEAK.load(Relaxed) - before) as u64;
+        let peak = (PEAK.get() - before) as u64;
         match h {
             Ok(h) if peak <= budget.bytes && h.marks.len() == 1 => {}
             h => wrong.push(format!("{} bytes: peak {peak} of {}, {:?}", value.len(), budget.bytes, h.map(|h| h.marks.len()))),
@@ -426,10 +451,10 @@ fn field_highlighter_slots_within_later_charges() {
         let fh = FieldHighlighter::new(Highlighter::new(&[q]).unwrap(), a.clone(), PositionGaps::Collapse);
         let budget = Budget { bytes: 128 << 10, then: Downstream { per_mark, ..Downstream::default() } };
         for (value, marks) in [(nonmatch.as_str(), 0), ("a b", 1), (nonmatch.as_str(), 0), ("a b", 1)] {
-            let before = LIVE.load(Relaxed);
-            PEAK.store(before, Relaxed);
+            let before = LIVE.get();
+            PEAK.set(before);
             let h = fh.highlights_within(TextValue::One(value), false, &budget);
-            let peak = (PEAK.load(Relaxed) - before) as u64;
+            let peak = (PEAK.get() - before) as u64;
             let what = format!("per mark {per_mark}, {} bytes", value.len());
             match h {
                 Ok(h) if peak <= h.heap && h.heap <= budget.bytes && h.marks.len() == marks => eprintln!("{what}: peak {peak}, heap {}", h.heap),
@@ -457,11 +482,11 @@ fn field_highlighter_refusal_bound_within_budget() {
     let then = Downstream { fixed: 1 << 20, ..Downstream::default() };
     let budget = Budget { bytes: 64 << 10, then };
     let value = TextValue::One("a b");
-    let before = LIVE.load(Relaxed);
-    PEAK.store(before, Relaxed);
+    let before = LIVE.get();
+    PEAK.set(before);
     let refused = fh.highlights_within(value, false, &budget).map(|_| ()).map_err(|e| e.kind());
     let bound = fh.bound(&value, false, &then);
-    let peak = (PEAK.load(Relaxed) - before) as u64;
+    let peak = (PEAK.get() - before) as u64;
     assert!(refused == Err(std::io::ErrorKind::QuotaExceeded) && bound > budget.bytes && peak <= budget.bytes, "{refused:?}, bound {bound}, peak {peak} of {}", budget.bytes);
 }
 
@@ -499,11 +524,11 @@ fn highlight_token_past_its_most_within_budget() {
     }
     assert!(within(&repeat, hi).is_ok(), "the repeat admitted where the new term is");
     let peak = |text: &str| {
-        let before = LIVE.load(Relaxed);
-        PEAK.store(before, Relaxed);
+        let before = LIVE.get();
+        PEAK.set(before);
         let e = within(text, lo).expect_err("held to n tokens, refused at the next");
         assert_eq!(e.kind(), std::io::ErrorKind::QuotaExceeded, "{e}");
-        (PEAK.load(Relaxed) - before) as u64
+        (PEAK.get() - before) as u64
     };
     let (new_peak, repeat_peak) = (peak(&new), peak(&repeat));
     assert!(new_peak <= lo && repeat_peak <= lo, "refused at token {} within a budget of {lo}: a new term peaked at {new_peak} bytes, a repeated one at {repeat_peak}", n + 1);
@@ -533,10 +558,10 @@ fn snippet_refused_while_copying_terms_within_budget() {
     let copies: u64 = held.marks.iter().flat_map(|m| &m.terms).map(|t| (std::mem::size_of::<String>() + t.len()) as u64).sum();
     assert!(copies > 40 * text.len() as u64, "the copies, {copies} bytes, are many times the value's {}", text.len());
     let budget = held.heap - copies / 2;
-    let before = LIVE.load(Relaxed);
-    PEAK.store(before, Relaxed);
+    let before = LIVE.get();
+    PEAK.set(before);
     let e = within(budget).expect_err("no room for half the copies");
-    let peak = (PEAK.load(Relaxed) - before) as u64;
+    let peak = (PEAK.get() - before) as u64;
     assert_eq!(e.kind(), std::io::ErrorKind::QuotaExceeded, "{e}");
     assert!(peak <= budget, "refused copying the terms past a budget of {budget} after a peak of {peak} (copies {copies}, heap admitted {})", held.heap);
 }
@@ -573,10 +598,10 @@ fn highlight_bound_of_far_fuzzy_terms() {
             wrong.push(format!("{query}: bound {bound} below word~2's {near}"));
         }
         let small = Budget { bytes: near - 1, then: Downstream::default() };
-        let before = LIVE.load(Relaxed);
-        PEAK.store(before, Relaxed);
+        let before = LIVE.get();
+        PEAK.set(before);
         let r = catch_unwind(AssertUnwindSafe(|| hl.highlights_within(&a, PositionGaps::Collapse, value, true, &small)));
-        let peak = PEAK.load(Relaxed) - before;
+        let peak = PEAK.get() - before;
         // held to a budget under word~2's bound as the value is read (fixes-fr3 I1): within it
         match r {
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::QuotaExceeded && peak as u64 <= small.bytes => {}
@@ -585,11 +610,11 @@ fn highlight_bound_of_far_fuzzy_terms() {
             Ok(Ok(h)) => wrong.push(format!("{query}: a budget of {} bytes admitted it past it: {} marks, heap {}, peak {peak}", small.bytes, h.marks.len(), h.heap)),
             Err(_) => wrong.push(format!("{query}: highlighting within {} bytes panicked", small.bytes)),
         }
-        let before = LIVE.load(Relaxed);
-        PEAK.store(before, Relaxed);
+        let before = LIVE.get();
+        PEAK.set(before);
         match catch_unwind(AssertUnwindSafe(|| hl.highlights_within(&a, PositionGaps::Collapse, value, true, &Budget::NONE))) {
             Ok(Ok(h)) => {
-                let peak = (PEAK.load(Relaxed) - before) as u64;
+                let peak = (PEAK.get() - before) as u64;
                 eprintln!("{query}: {} marks, peak {peak}, heap {} (bound {bound}; word~2's {near})", h.marks.len(), h.heap);
                 if peak > h.heap || h.marks.is_empty() {
                     wrong.push(format!("{query}: peak {peak} past its heap {}, {} marks", h.heap, h.marks.len()));
@@ -615,10 +640,10 @@ fn fuzzy_rows_within_their_cap() {
     let query = format!("{}~99744", "a".repeat(256));
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, &query, &Default::default()).unwrap().0;
     let hl = Highlighter::new(&[q]).unwrap();
-    let before = LIVE.load(Relaxed);
-    PEAK.store(before, Relaxed);
+    let before = LIVE.get();
+    PEAK.set(before);
     let h = hl.highlights_within(&a, PositionGaps::Collapse, TextValue::One(&text), false, &Budget::NONE).unwrap();
-    let peak = PEAK.load(Relaxed) - before;
+    let peak = PEAK.get() - before;
     assert!(peak < 32 << 20, "highlighting one 100,000-letter term with a fuzzy literal peaked at {peak} bytes ({} marks)", h.marks.len());
 }
 
@@ -644,10 +669,10 @@ fn value_within(form: &str, value: bitbm25::TextValue, budgets: &[u64]) -> Vec<S
     let bound = hl.bound(&a, &value, false, &Downstream::default());
     let mut wrong = Vec::new();
     for budget in std::iter::once(bound).chain(budgets.iter().copied()) {
-        let before = LIVE.load(Relaxed);
-        PEAK.store(before, Relaxed);
+        let before = LIVE.get();
+        PEAK.set(before);
         let r = hl.highlights_within(&a, PositionGaps::Collapse, value, false, &Budget { bytes: budget, then: Downstream::default() });
-        let peak = (PEAK.load(Relaxed) - before) as u64;
+        let peak = (PEAK.get() - before) as u64;
         let what = format!("{form}, {bytes} bytes in {elements} elements within {budget} (bound {bound})");
         match r {
             Ok(h) => {
@@ -806,10 +831,10 @@ fn tokenizer_heap_within_its_charge() {
         let a: Analyzer = form.parse().unwrap();
         a.for_each_token("warm 日本語 中文 한국어 ไทย", |_, _, _| {});
         let charge = oracle::tokenizer_heap(&a, text);
-        let before = LIVE.load(Relaxed);
-        PEAK.store(before, Relaxed);
+        let before = LIVE.get();
+        PEAK.set(before);
         a.for_each_token(text, |_, _, _| {});
-        let peak = (PEAK.load(Relaxed) - before) as u64;
+        let peak = (PEAK.get() - before) as u64;
         eprintln!("{form}, {} bytes: tokenizer peak {peak}, charge {charge} ({:.3} of it)", text.len(), peak as f64 / charge.max(1) as f64);
         if peak > charge {
             wrong.push(format!("{form}, {} bytes: tokenizer peak {peak} past its charge {charge}", text.len()));
