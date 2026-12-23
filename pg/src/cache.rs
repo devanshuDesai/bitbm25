@@ -1015,7 +1015,8 @@ pub(crate) fn map_or_build(rel: &PgRelation, incarnation: u64, blocks: u32, e: &
                 MAPPED.fetch_add(1, Relaxed);
                 return (bytes, false);
             }
-            // (an empty file doesn't map)
+            // the system's refusal (a limit on maps, no memory) says nothing of the file, which stays
+            Ok(Err(err)) if err.raw_os_error().is_some() => fail("open", step("map", err)),
             Ok(Err(_)) => remove_damaged(rel, incarnation, e),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => fail("open", err),

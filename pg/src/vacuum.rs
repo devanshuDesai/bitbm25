@@ -330,7 +330,10 @@ struct Merger<'a> {
     /// takes no heap, so it is kept when the segment opened from it is dropped (the header's
     /// structures and the exclusion, which do), until its segment is merged. So opening it again
     /// needs no second checksum: it is the mapping whose bytes were checked, whatever became of
-    /// the file's name since, and no cache file is ever written in place.
+    /// the file's name since, and no cache file is ever written in place. A mapping this backend had
+    /// verified before is taken as it is (`take_slots`). VACUUM leaves none verified for the next
+    /// one in its session, which checksums what it opens again: a slot holds the header's
+    /// structures too, and those of every segment can be past the budget.
     files: HashMap<u64, (crate::cache::Bytes, bool)>,
 }
 
@@ -364,6 +367,18 @@ impl Merger<'_> {
             let (a, b) = (sums[part.start], sums[part.end]);
             fits(budget, manifest, schema + b.2 - a.2, bitbm25::Merge::rows_floor(fields, b.0 - a.0, b.1 - a.1), 0)
         }
+    }
+
+    /// Drops what the backend's caches hold of the index's segments, which no merge is charged for,
+    /// keeping the mappings already verified (R31's slots).
+    fn take_slots(&mut self, view: &crate::view::View) {
+        for e in &view.entries {
+            let slot = crate::view::slot_segment(self.index, view.incarnation, e.chain.chain_id);
+            if let Some(bytes) = slot.filter(|(_, verified, _)| *verified).and_then(|(segment, ..)| segment.mapped()) {
+                self.files.entry(e.chain.chain_id).or_insert((bytes, true));
+            }
+        }
+        crate::view::prune_slots_at(self.index, view.incarnation, &[]);
     }
 
     /// Entry `e`'s segment, its bytes verified (R31), if `admits` what opening its header takes:
@@ -426,7 +441,7 @@ impl Merger<'_> {
         let inputs: Vec<&SegmentEntry> = members.iter().map(|&i| &view.entries[i]).collect();
         let bytes = inputs.iter().map(|e| e.chain.bytes).sum::<u64>();
         let bound = Refused { read: false, fits: bytes / 2 };
-        crate::view::prune_slots_at(index, view.incarnation, &[]);
+        self.take_slots(view);
         let (mut parts, mut held) = (Vec::with_capacity(inputs.len()), view.desc.engine_schema_bytes());
         for e in &inputs {
             let (bits, reading) = exclusion_bytes(e);
@@ -572,7 +587,7 @@ fn merge_groups(merger: &mut Merger, view: &crate::view::View, grouped: &mut Has
     let cols = view.desc.key_columns();
     let mut groups: std::collections::BTreeMap<crate::descriptor::Group, Vec<usize>> = std::collections::BTreeMap::new();
     let mut alone = Vec::new();
-    crate::view::prune_slots_at(merger.index, view.incarnation, &[]);
+    merger.take_slots(view);
     for (i, e) in view.entries.iter().enumerate() {
         let group = grouped.entry(e.chain.chain_id).or_insert_with(|| {
             let (budget, manifest) = (merger.budget, read_meta(merger.index).manifest.bytes);

@@ -2547,6 +2547,11 @@ impl Index {
         Ok(idx)
     }
 
+    /// `held_bytes`, shared.
+    pub(crate) fn held(&self) -> Option<Buf> {
+        self.buf.clone()
+    }
+
     /// The bytes it was opened from, if any.
     pub(crate) fn held_bytes(&self) -> Option<&[u8]> {
         self.buf.as_ref().map(|b| (**b).as_ref())

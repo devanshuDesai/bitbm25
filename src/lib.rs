@@ -534,6 +534,12 @@ pub struct ColumnBoundsRef<'a> {
 }
 
 impl Segment {
+    /// The bytes this segment was opened from (a mapped file's), shared: they outlive it, for a host
+    /// that lets its header go and opens it again. None for a segment built in memory.
+    pub fn mapped(&self) -> Option<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+        self.index().held()
+    }
+
     /// `column_bounds`, borrowed: read from the block summaries at each call, nothing copied or
     /// kept, for a host that bounds its memory (a keyword can be megabytes long). `stop` is called
     /// every 4,096 blocks: `Interrupted` as soon as it returns true.
