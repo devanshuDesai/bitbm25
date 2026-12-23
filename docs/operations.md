@@ -31,15 +31,33 @@ are the durable copy. The cache files are a copy that each server makes for itse
 
 A backend that needs a segment and finds no cache file builds one. It copies the segment's pages
 into a temporary file, compares the copy with the checksum recorded for the segment, runs the
-engine's checks on it, syncs it and renames it into place. `CREATE INDEX` and `REINDEX` also try
-to write the cache files of the segments they publish. The first query that needs a file they
-didn't write builds it.
+engine's checks on it, syncs it and puts it in place. Whatever publishes a segment (a build, a flush
+of the pending list, or a merge) first tries to write the segment's cache file. If it can't, it logs
+that and publishes anyway, and the first query that needs the file builds it.
+
+One backend builds a missing file, and the others that need it wait for its lock, a page lock on the
+index that `pg_locks` shows. `lock_timeout`, `statement_timeout` or a cancel ends the wait. A VACUUM
+never takes that lock. It builds the file itself, so no query waits on an autovacuum worker, and the
+two can build the same file at the same moment.
+
+Files are synced through the calls that Postgres uses for its own, so they follow Postgres's
+settings. With `fsync = on`, a file is whole or absent after a crash whenever Postgres's own files
+survive it. On macOS, power loss needs `wal_sync_method = fsync_writethrough`, as it does for
+Postgres's files. With `fsync = off`, nothing is synced, and every start of the server clears the
+cache. The files of unlogged and temporary indexes are never synced, and an unlogged index starts a
+new cache directory at each start of the server.
 
 Searches don't check a cache file's section checksums when they open the file. The backend checks
-only the header, with its own checksum, and the layout. A file that fails these checks is deleted
-and built again, and the server log gets a line that starts `bitbm25: rebuilding damaged cache file`
+only the header, with its own checksum, and the layout. A file that fails these checks is built again
+and replaced, and the server log gets a line that starts `bitbm25: rebuilding damaged cache file`
 before the rebuild starts. A file whose sections are damaged can pass these checks, and queries that
 read it can return wrong results or fail with an error.
+
+VACUUM and merges check more. Before they use a segment, they compare the checksum of what they read
+of its cache file with the one recorded, unless their backend already has. A merge reads the whole
+file, and VACUUM's bulk-delete pass reads the header and the row ids. A damaged file is deleted, and
+the server log gets a line that ends `(cache-file-mismatch)`. VACUUM then builds the file again. An
+inserter's merge leaves that segment to VACUUM.
 
 ### Check an index with `bitbm25.verify`
 
@@ -62,7 +80,7 @@ standby. These signs show corruption:
 - A query, `verify`, `prewarm` or `index_info` raises `index-corrupted`. That includes a cache
   build that copied the pages and found the copy's checksum wrong, or its header, section, layout
   or padding corrupt by the engine's checks.
-- The server log shows `bitbm25: rebuilding damaged cache file`.
+- The server log shows `bitbm25: rebuilding damaged cache file` or `(cache-file-mismatch)`.
 
 When you see one, do these steps:
 
@@ -78,13 +96,15 @@ If the rebuild or `verify` fails, keep the queries stopped.
 
 ### The cache stamp
 
-The cache directory holds a `STAMP` file with the cluster's system identifier and its timeline. On
-a standby, the timeline is that of the last WAL record replayed. Before a backend opens or builds a
+The cache directory holds a `STAMP` file with the cluster's system identifier, its timeline and
+whether `fsync` is on. With `fsync = off` it also holds the time the server started. On a standby,
+the timeline is that of the last WAL record replayed. Before a backend opens or builds a
 cache file, it compares the stamp with the server's. When the stamp is missing, unreadable or
 different, the backend tries to delete the whole `$PGDATA/bitbm25_cache` directory and write a new
 stamp, and it goes on if either step fails. Files that survive a failed delete, and files that
 backends have already mapped, stay in use. A promotion moves the server to a new timeline, and so
-does a point-in-time recovery or a restore that ends in a promotion.
+does a point-in-time recovery or a restore that ends in a promotion. Turning `fsync` on or off
+changes the stamp too, and with `fsync = off` so does every start of the server.
 
 ## Failover and promotion
 
@@ -95,8 +115,9 @@ delete the cache, as [the cache stamp](#the-cache-stamp) describes. Queries then
 again from the index's pages. When the delete succeeds, a standby that was prewarmed before the
 promotion loses that work. `pg/t/020_replica.pl` tests this.
 
-A restart on the same timeline keeps the cache files. Only the operating system's page cache may be
-cold afterwards.
+With `fsync = on`, a restart on the same timeline keeps the cache files of permanent indexes. Only the
+operating system's page cache may be cold afterwards. With `fsync = off`, every start of the server
+clears the cache, and an unlogged index's cache starts over at each start whatever the setting.
 
 > **Warning:** A cancelled cache build removes its temporary file, so a cancelled query keeps none
 > of the copy it made. If `statement_timeout` is shorter than the time to copy one segment, every
@@ -240,17 +261,18 @@ space for its own cache. `bitbm25.prewarm` works on a standby too, except on an 
 unlogged table, which a standby can't read. `pg/t/043_prewarm.pl` checks that a standby prewarms
 the same bytes as its primary.
 
-A query on a standby can meet two races with replay. The extension raises SQLSTATE 40001 for both,
+A query on a standby can meet these races with replay. The extension raises SQLSTATE 40001 for each,
 with the error id `replica-page-reused`, and the client should retry. Other errors remain possible
 on a standby, as on any server.
 
 | Message | When it happens |
 |---|---|
 | `replay reused pages this query was reading; retry` | VACUUM on the primary recycled index pages, new writes reused them, and replay reached the standby while a query there was still reading them. |
+| `replay may have reused pages this query was reading; retry` | A query that read the pending list finished after the primary had published so many changes that a page it read could have been reused. In practice, that is a query suspended across a very long run of flushes. |
 | `replay changed the index while this query counted its rows; retry` | A `count(*)` or an aggregate computed in the index was running when replay published a flush of the pending list or a merge. A change that only excludes deleted rows stays exact. |
 
 `hot_standby_feedback = on` stops the first case, except within feedback lag. With feedback on,
-the primary keeps the pages that a standby snapshot may read. Feedback doesn't stop the second
+the primary keeps the pages that a standby snapshot may read. Feedback doesn't stop the last
 case.
 
 Feedback has a cost on the primary. A retired page returns to the free list only once no snapshot
@@ -314,17 +336,19 @@ the primary.
 
 `bitbm25.index_info(index regclass) RETURNS jsonb` describes one index. The caller needs `SELECT` on
 the table. `SELECT` on every indexed column is enough when no index column is an expression. Under
-row-level security, it hides the discovered `jsonb` path names and the `partition_by` range bounds,
-as `pg_stats` hides a table's statistics, and still reports counts and the keys below. These keys
-matter for operations:
+row-level security, it hides the discovered `jsonb` path names and the bounds and row counts of the
+`partition_by` ranges, as `pg_stats` hides a table's statistics, and still reports the keys below.
+These keys matter for operations:
 
 | Key | What it tells you |
 |---|---|
 | `extension_version`, `formats` | The running extension's version, and the index's metapage layout, descriptor and segment format versions |
 | `segments.count`, `segments.rows`, `segments.excluded`, `segments.bytes` | The segments, their rows, the rows excluded as deleted, and the segments' bytes |
-| `pending.rows`, `pending.bytes` | Rows in the pending list, which every query searches. By default each backend analyzes the list again when it searches after the list has changed |
+| `pending.rows`, `pending.bytes` | Rows in the pending list, which every query searches. By default each backend builds the list's segment again when it searches after the list has changed, and analyzes the text of the rows whose terms `pending_analyzed` didn't store |
 | `merge_debt.excluded_fraction`, `merge_debt.dead_percent_threshold` | The share of all segment rows that are excluded but not yet merged away, and the share of one segment's rows past which VACUUM plans to rewrite that segment |
 | `metapage.claims`, `metapage.bytes`, `metapage.capacity` | The page claims the metapage records, which are those of running writers, of the pending list and of writers that died, and how full the metapage is |
+| `metapage.claims_by_owner` | The same claims by owner: `pending` (the pending list's), `released` (given back by a cancelled writer), `live` (a running writer's) and `ended` (a writer that ended without publishing, whose pages VACUUM frees) |
+| `metapage.blocks`, `metapage.free_runs` | The index's length in blocks as the metapage counts it, and the number of runs of consecutive free blocks, which shows how fragmented the free space is |
 | `cache.files`, `cache.bytes` | The regular files in the index's cache directory on this server, and the sum of their lengths, read before the call opens the segments of `partition_by` ranges |
 | `generation` | A counter that changes when the index's structure changes |
 
@@ -387,16 +411,30 @@ only under `ANALYZE`. A role that may not see the table's statistics sees
 | `Heap Fetches`, `Heap Pages` | Rows and pages read from the table |
 | `Cache Files Mapped`, `Cache Files Built` | Cache files this backend mapped and built while the scan ran. Planning maps segments too, and the files it builds don't count here, so `Cache Files Built: 0` doesn't show that the server was warm before the query. |
 | `Pending Rows Searched` | Pending rows the scan searched |
+| `Pending Prepared`, `Pending Built`, `Pending Claims`, `Pending Bytes`, `Pending Peak`, `Pending Rewritten` | The work of turning the pending rows into segments: parts built from the list as the scan's views opened, segments that parallel participants built, parts they searched, the parts' bytes, the most bytes one compaction held, and rows that compactions copied |
 
-A parallel scan's counters sum the leader's and the workers'. When a worker was still running as the
-scan stopped, `EXPLAIN` shows `Worker Engine Counters: not collected`. None of the counters measure
+A parallel scan's counters sum the leader's and the workers', except `Pending Peak`, which is the
+largest of theirs. When a worker was still running as the scan stopped, `EXPLAIN` shows
+`Worker Engine Counters: not collected` and `Pending Accounting: incomplete`. None of the counters measure
 what the operating system's page cache holds.
 
 ### Wait events
 
-pg_bitbm25 registers no wait events of its own. Index page reads go through Postgres's buffer
-manager and show its usual wait events. Cache-file copies and a build's scratch files use plain
-file I/O, which reports no wait event.
+pg_bitbm25 registers three wait events, which `pg_stat_activity` shows with the type `Extension`:
+
+| Wait event | What the backend is doing |
+|---|---|
+| `Bitbm25CacheFileWrite` | Writing a cache file |
+| `Bitbm25CacheFileSync` | Making a cache file durable: a sync, or putting it in place |
+| `Bitbm25StructureLock` | An insert, or the merge at its end, waiting for the index's structure lock, which another backend holds |
+
+If the cluster has no room for another custom wait event, these waits show as the generic `Extension`
+event. An inserter tries the structure lock, sleeps for up to 10 ms and tries again, so that wait isn't
+in `pg_locks`, and `lock_timeout` doesn't apply to it. A cancel, `statement_timeout` or
+`transaction_timeout` ends it. A backend that waits for another's cache-file build, and a VACUUM that
+waits for an inserter's merge to finish, show `Lock:page`. Index page reads go through Postgres's
+buffer manager and show its usual wait events. The scratch files of builds and merges use plain file
+I/O, which reports no wait event.
 
 For long builds, `pg_stat_progress_create_index` names the phases: scanning table, merging
 segments, and publishing segments. A build that takes at least
@@ -428,20 +466,24 @@ rows, segments, bytes, workers and seconds.
   backend runs when it opens one, and the backend started to rebuild it. Those checks don't read
   the whole file, and other backends can still map the damaged file. Check the storage under the
   data directory, and follow [Recover from corruption](#recover-from-corruption).
+- **A log line that ends `(cache-file-mismatch)`.** VACUUM, a merge or a cache build found a cache
+  file whose bytes differ from its segment's, and removed or replaced it. Do the same.
 - **`excluded_fraction` above `dead_percent_threshold` after a VACUUM.** At least one segment is
   past the threshold and wasn't rewritten. Check whether that VACUUM ran the index's cleanup pass,
   and see [VACUUM](#vacuum) and [`maintenance_work_mem`](#maintenance_work_mem) for what can leave a
   merge out.
 - **`segments` growing from one VACUUM to the next.** Flushes of the pending list may add segments
-  faster than merges remove them, or VACUUM may be skipping merges. See
-  [`maintenance_work_mem`](#maintenance_work_mem).
+  faster than merges remove them, or VACUUM may be leaving merges out. See
+  [`maintenance_work_mem`](#maintenance_work_mem). The index option `merge_on_insert` merges between
+  VACUUMs, and `bitbm25.backend_merges()` says how a session's attempts ended.
 - **`metapage_bytes` above half of `metapage_capacity`.** Past half, a writer extends the index
   file instead of claiming scattered free pages. Look for long-running writers, and run `VACUUM`,
   which frees the claims of writers that died.
 - **`pending_rows` staying above 16,384, or `pending.bytes` above `max_mutable_segment_size`.**
   When an insert leaves the list over either threshold, the inserter tries to flush it, and gives
   up if another backend holds the index's structure lock. Over four times either threshold, the
-  inserter waits for the lock, then flushes if the list is still over a threshold. Every query
+  inserter waits for the lock (wait event `Bitbm25StructureLock`), then flushes if the list is still
+  over a threshold. Every query
   searches the list until it is flushed.
 - **Free disk space.** Watch the data directory, which holds the cache files, and each
   tablespace's `pgsql_tmp`, which holds build scratch files.
@@ -491,20 +533,24 @@ Memory under load is not measured yet. These are the consumers:
   builder writes a segment file each time it passes its share. The merge at the end of a build
   doesn't follow that budget. Its memory grows with the number of rows and the size of the largest
   term.
-- A VACUUM merge runs only when it fits in `maintenance_work_mem`, or in `autovacuum_work_mem` in
-  an autovacuum worker when that is set. VACUUM skips a merge that doesn't fit.
+- A VACUUM merge runs only when its estimated memory fits in `maintenance_work_mem`, or in
+  `autovacuum_work_mem` in an autovacuum worker when that is set. VACUUM merges a run of segments that
+  doesn't fit in parts that do, and leaves out what still doesn't.
+- With `merge_on_insert`, the merge at the end of a statement is admitted by the same kind of estimate
+  against the session's `maintenance_work_mem`. So each inserting session can use that much for the
+  length of its merge, and only one merges an index at a time.
 - An aggregate computed in the index may use four times `work_mem`. Past that it fails with
   `agg-memory-exceeded`.
 - Each backend that searches the index builds a segment of the pending rows in memory. By default
   it builds the segment again when it searches after the list has changed, so steady inserts cost
-  text analysis in every backend that searches. Neither `max_mutable_segment_size` nor the
+  text analysis in every backend that searches. `pending_analyzed = true` moves that analysis to the
+  insert. Neither `max_mutable_segment_size` nor the
   16,384-row threshold bounds that analysis or a backend's memory, since the list can grow past
   both before a flush runs.
-- A parallel scan that searches the index's parts passes the pending rows' segment from the leader
-  to its workers through shared memory. A matcher scan searches them only to rescore, and otherwise
-  passes no pending segment. When `bitbm25.parallel_pending_bytes` is positive, 64 MB by default,
-  the leader builds the segment's bytes and passes them if they fit. Otherwise, or when the setting
-  is 0, the participant that claims the pending rows builds the segment. A scan with `score`
+- A parallel scan that searches the index's parts passes the pending rows' segments from the leader
+  to its workers through shared memory, if they fit in `bitbm25.parallel_pending_bytes`, 64 MB by
+  default. A matcher scan searches them only to rescore, and otherwise passes none. When they don't
+  fit, as at 0, the participant that claims the pending rows builds a segment of them. A scan with `score`
   options or `bitbm25.explain_score` is the exception. Each of its participants opens every part
   before it claims any, so without a transfer each participant builds its own copy. The setting
   limits the transfer. It doesn't limit the memory of the leader or of a participant that builds a
@@ -545,15 +591,21 @@ After a crash, an unlogged table is empty, and its bitbm25 index is empty and va
 
 VACUUM, and autovacuum, do the index's upkeep:
 
-- The bulk-delete pass flushes the pending list and excludes the rows the table is removing.
-- The cleanup pass flushes the pending list again, merges segments as the engine's merge plan says
-  and the merge budget allows, moves retired pages that no snapshot can read to the free list,
-  tries to delete their cache files, and frees the page claims of writers that died.
+- The bulk-delete pass frees the page claims of writers that died, flushes the pending list and
+  excludes the rows the table is removing.
+- The cleanup pass frees those claims and flushes the pending list again, drops segments with no live
+  row, merges segments as the engine's merge plan says and the merge budget allows, moves retired
+  pages that no snapshot can read to the free list, and tries to delete their cache files.
 
 Postgres decides which passes run. Its `INDEX_CLEANUP` option and its wraparound failsafe can skip
 one pass or both, as Postgres's [`VACUUM`](https://www.postgresql.org/docs/18/sql-vacuum.html)
 documentation describes. A later VACUUM that runs the bulk-delete pass excludes the rows that were
 left.
+
+With the index option `merge_on_insert`, a statement that flushed the pending list also merges
+segments, at most once, at its end. It never takes a segment with deleted rows and frees no pages, so
+VACUUM still does the rest. VACUUM's merges and bulk delete wait for such a merge to finish.
+[pg/README.md](../pg/README.md#how-it-stores-and-maintains-the-index) says what it merges.
 
 Deleted rows count toward BM25 statistics until VACUUM merges their segment away. VACUUM plans to
 rewrite a segment once more than `dead_percent_threshold` of its rows are excluded, 0.2 by default.
@@ -565,11 +617,15 @@ The merge budget and the merge options below can leave it unmerged.
   workers' builders. The final merge of a build doesn't follow it. Postgres plans the workers from
   `max_parallel_maintenance_workers` or the table's `parallel_workers`.
   `bitbm25.enable_parallel_build = off` builds serially.
-- **VACUUM merges.** A merge that needs more than `maintenance_work_mem`, or `autovacuum_work_mem`
-  in an autovacuum worker, is skipped without an error, and its deleted rows wait. If
-  `excluded_fraction` stays above `dead_percent_threshold` after VACUUM and the merge options below
+- **VACUUM merges.** VACUUM estimates each merge's memory against `maintenance_work_mem`, or
+  `autovacuum_work_mem` in an autovacuum worker. It merges a run that needs more in parts that fit,
+  the newest segments first. What still doesn't fit is left without an error, and its deleted rows
+  wait. If `excluded_fraction` stays above `dead_percent_threshold` after VACUUM and the merge options below
   don't account for it, raise the setting for the session that runs VACUUM, or set
   `autovacuum_work_mem`, and run VACUUM again.
+- **Merges on insert.** A statement on an index with `merge_on_insert` reads the session's
+  `maintenance_work_mem` when it ends. A merge that needs more is left to a later statement or VACUUM,
+  and `bitbm25.backend_merges()` counts it in `left_over_budget`.
 - **Merge options.** Without `partition_by`, `target_segment_count` shortens a VACUUM merge that
   would leave fewer segments than the target, though VACUUM still drops a run of segments that have
   no live row. With `partition_by`, it sets how many key ranges a build asks for, and VACUUM merges
@@ -692,7 +748,7 @@ queries, use the switchover above, not `ALTER INDEX ... SET` followed by `REINDE
 
 - Only heap tables can have a bitbm25 index.
 - A table under steady inserts pays for pending-row analysis in every backend that searches it.
-  Lower `max_mutable_segment_size` on such tables, or expect slower queries.
+  Lower `max_mutable_segment_size` or set `pending_analyzed` on such tables, or expect slower queries.
 - Idle pooled connections can hold the disk space of deleted cache files.
 - Many writers in flight, or many writers that crashed since the last VACUUM, can fill the
   metapage, and writes then fail with `bitbm25 metapage is full`.

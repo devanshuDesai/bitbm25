@@ -2,7 +2,7 @@
 class PgBitbm25 < Formula
   desc "Exact-BM25 full-text search index for PostgreSQL"
   homepage "https://github.com/devanshuDesai/bitbm25"
-  url "https://github.com/devanshuDesai/bitbm25/archive/refs/tags/v0.1.0.tar.gz"
+  url "https://github.com/devanshuDesai/bitbm25/archive/refs/tags/v0.1.1.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license any_of: ["MIT", "Apache-2.0"]
   head "https://github.com/devanshuDesai/bitbm25.git", branch: "main"

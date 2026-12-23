@@ -41,7 +41,7 @@ mod tests {
             let row = unsafe { OwnedRow::from_datums(desc, values.as_ptr(), nulls.as_ptr(), &types) };
             let mut bytes = Vec::new();
             row.encode(&mut bytes);
-            let back = OwnedRow::decode(desc, &bytes).expect("decodes");
+            let back = OwnedRow::decode(desc, desc.paths.len(), &bytes).expect("decodes");
             assert_eq!(back.texts, row.texts);
             assert_eq!(format!("{:?}", back.values), format!("{:?}", row.values), "values survive the byte form");
             row
@@ -524,7 +524,7 @@ mod tests {
     fn flush(index: &str) {
         let rel = crate::testing::open_named(index);
         let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-        crate::pending::flush_all(&rel, &guard);
+        crate::pending::flush_all(&rel, &guard).sync();
     }
 
     /// `w` over `t`'s rows where `base` holds, through the index (the count scan when `counted`,

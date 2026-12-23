@@ -267,7 +267,7 @@ mod tests {
         let stored = |index: &str| -> Vec<u8> {
             let rel = open(index);
             let meta = crate::page::meta::read_meta(&rel);
-            crate::page::chain::read_chain(&rel, &meta.schema, crate::page::stamp::Kind::Schema).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(e)).as_ref().to_vec()
+            crate::page::chain::read_chain(&rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(e)).as_ref().to_vec()
         };
         Spi::run("CREATE TABLE t (id int, body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
         let bytes = stored("t_idx");
@@ -277,7 +277,7 @@ mod tests {
         Spi::run("CREATE TABLE t5 (id int, body text); INSERT INTO t5 SELECT i, 'w' FROM generate_series(1, 100) i; CREATE INDEX t5_idx ON t5 USING bitbm25 (body, id) WITH (partition_by = 'id', target_segment_count = 3)").unwrap();
         assert_eq!(stored("t5_idx")[..4], 5u32.to_le_bytes());
         let d = desc("t5_idx");
-        assert_eq!(crate::descriptor::Descriptor::decode(&d.encode()), *d);
+        assert_eq!(crate::descriptor::Descriptor::decode(&d.encode(), &crate::row::key_types(&crate::testing::open_named("t5_idx"))), *d);
         assert_eq!(d.ranges.as_ref().expect("ranges").cuts, vec![vec![Value::Int(35)], vec![Value::Int(68)]]);
     }
     // ---- C6: flushes, merges, pruning estimates, index_info ----
@@ -311,7 +311,7 @@ mod tests {
     fn flush(index: &str) {
         let rel = open(index);
         let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-        crate::pending::flush_all(&rel, &guard);
+        crate::pending::flush_all(&rel, &guard).sync();
     }
 
     /// VACUUM's cleanup of `index` (a flush, then merges), as `scale_tests::cleanup`.
@@ -512,7 +512,9 @@ mod tests {
     }
 
     /// `index_info`'s ranges after per-range flushes: every row placed, the NULL keys apart;
-    /// under row-level security the cuts are hidden and the rows shown; without SELECT, refused.
+    /// under row-level security the cuts and every range's row counts are hidden (as `pg_stats`
+    /// hides `null_frac` and the frequencies), the columns and range count shown; without SELECT,
+    /// refused.
     #[pg_test]
     fn index_info_ranges() {
         uniform("ir", 6400);
@@ -538,12 +540,13 @@ mod tests {
         let f = fields("SELECT bitbm25.index_info('ir_idx'::regclass)");
         Spi::run("RESET ROLE").unwrap();
         assert_eq!(h["hidden"], json!("row-level security"), "{h}");
+        assert_eq!(h["columns"], json!(["tenant"]), "{h}");
+        assert_eq!(h["count"], p["count"], "{h}");
+        assert_eq!(h["ranges"].as_array().unwrap().len(), want.len(), "{h}");
         for r in h["ranges"].as_array().unwrap() {
-            assert!(r["lower"].is_null() && r["upper"].is_null(), "{h}");
+            assert!(r["lower"].is_null() && r["upper"].is_null() && r["rows"].is_null(), "{h}");
         }
-        let hidden_rows: Vec<u64> = h["ranges"].as_array().unwrap().iter().map(|r| r["rows"].as_u64().unwrap()).collect();
-        assert_eq!(hidden_rows, want, "{h}");
-        assert_eq!(h["null_rows"], json!(nulls), "{h}");
+        assert!(h["null_rows"].is_null() && h["unplaced_rows"].is_null(), "{h}");
         assert_eq!(f[0], "42501", "{f:?}");
     }
     /// A key of two columns: flushes and merges group segments by the first column's ranges

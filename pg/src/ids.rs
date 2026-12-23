@@ -20,3 +20,8 @@ pub(crate) fn unpack(id: u64) -> pg_sys::ItemPointerData {
 pub(crate) fn page_ids(block: pg_sys::BlockNumber) -> RangeInclusive<u64> {
     (block as u64) << 16..=(block as u64) << 16 | 0xFFFF
 }
+
+/// A packed row id as its ctid's text, `(block,offset)`.
+pub(crate) fn ctid_text(id: u64) -> String {
+    format!("({},{})", id >> 16, id & 0xFFFF)
+}

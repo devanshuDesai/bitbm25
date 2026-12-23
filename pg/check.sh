@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Every test for one Postgres version: pgrx's in-backend tests, then the isolation specs and TAP
 # tests against an install built with injection points. Usage: ./check.sh 18 (or 17).
+# TAP files run four at a time (each makes its own clusters); PROVE_FLAGS= runs them one by one.
 set -e
 
 # A suite with nothing to run still passes, so check.sh counts the tests it should run and reads
@@ -76,6 +77,12 @@ pgrx_pc=$(cargo pgrx info pg-config "pg$v") || fail "cargo pgrx info pg-config p
 discover .
 logs=check_logs && rm -rf "$logs" && mkdir "$logs"
 set -o pipefail # tee keeps a copy of each suite's output; the suite's exit status still counts
+# The lib test binary is the harness process, not a backend: it must link with no Postgres symbol.
+# Linux refuses an unresolved one at link time; macOS's dynamic_lookup (.cargo/config.toml) would
+# defer it to a crash, so here it links once without that flag, in a target dir of its own.
+if [[ $(uname) == Darwin ]]; then
+  RUSTFLAGS= CARGO_TARGET_DIR=target/link-check cargo test --lib --no-run --no-default-features --features "pg$v pg_test"
+fi
 cargo pgrx test "pg$v" 2>&1 | tee "$logs/pgrx.log"
 pgrx_ran "$logs/pgrx.log"
 cargo pgrx install --features "pg$v injection_points" --no-default-features --pg-config "$pc"
@@ -83,6 +90,6 @@ cargo pgrx start "pg$v"
 # the server pgrx started: its Unix socket in PGRX_HOME, on its port
 port=$(pgrx_port "$PGRX_HOME" "$v")
 echo "check.sh: the isolation specs run on the pgrx server at $PGRX_HOME, port $port"
-make installcheck PG_CONFIG="$pc" PGHOST="$PGRX_HOME" PGPORT="$port" 2>&1 | tee "$logs/installcheck.log"
+make installcheck PG_CONFIG="$pc" PGHOST="$PGRX_HOME" PGPORT="$port" PROVE_FLAGS="${PROVE_FLAGS--j4}" 2>&1 | tee "$logs/installcheck.log"
 specs_ran "$logs/installcheck.log" "$specs"
 taps_ran "$logs/installcheck.log" "$taps"

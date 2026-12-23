@@ -24,6 +24,16 @@ use crate::view::View;
 pub(crate) static HEAP_FETCHES: AtomicU64 = AtomicU64::new(0);
 /// Full counts this backend's count scans made (for tests).
 pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
+/// Counts and aggregates this backend corrected for rows excluded while they ran, without a new
+/// pass (`newly_excluded`; `bitbm25.measure_count_corrections`).
+#[cfg(feature = "measure")]
+pub(crate) static CORRECTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a corrected count or aggregate (measure builds).
+fn corrected() {
+    #[cfg(feature = "measure")]
+    CORRECTIONS.fetch_add(1, Relaxed);
+}
 
 pub(crate) static mut PATH_METHODS: pg_sys::CustomPathMethods =
     pg_sys::CustomPathMethods { CustomName: c"bitbm25 count".as_ptr(), PlanCustomPath: Some(plan), ReparameterizeCustomPathByChild: None };
@@ -185,10 +195,18 @@ fn count_pending(inner: &CountInner, view: &View) {
     }
 }
 
-/// The cache files mapped and built since `at` (`cache::files` then), counted if the scan counts.
-fn count_files(inner: &CountInner, at: (u64, u64)) {
+/// Where opening views starts counting from: the cache files mapped and built so far
+/// (`cache::files`) and the pending parts built and rewritten (`view::prepared_mark`).
+fn opened_mark() -> ((u64, u64), crate::view::PreparedMark) {
+    (crate::cache::files(), crate::view::prepared_mark())
+}
+
+/// What opening views did since `at` (`opened_mark` then): cache files mapped and built, pending
+/// parts built and rewritten, and the compaction peak; counted if the scan counts.
+fn count_opened(inner: &CountInner, at: ((u64, u64), crate::view::PreparedMark)) {
     if let Some(c) = &inner.counting {
-        c.files_since(at);
+        c.files_since(at.0);
+        c.prepared_since(at.1);
     }
 }
 
@@ -347,10 +365,10 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
     let n = asked.len();
     // count mode: count(*) alone, the count path and its protocol
     if keys.is_empty() && asked == [(Agg::Count(None), None)] {
-        let files = crate::cache::files();
+        let opened = opened_mark();
         // SAFETY: our node.
         let n = unsafe { count(s, inner) };
-        count_files(inner, files);
+        count_opened(inner, opened);
         let mut st = AggState::default();
         st.count = n;
         return vec![OutRow { key: Vec::new(), states: vec![st] }];
@@ -367,10 +385,10 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
     if asked.iter().any(|(a, _)| matches!(a, Agg::Percentile { cont: true, .. })) {
         crate::scan::agg::round_percentiles_as_server();
     }
-    let files = crate::cache::files();
+    let opened = opened_mark();
     // SAFETY: our node.
     let out = unsafe { aggregate(s, inner, &asked, &keys) };
-    count_files(inner, files);
+    count_opened(inner, opened);
     let mut groups: Vec<OutRow> = out
         .groups
         .into_iter()
@@ -493,6 +511,7 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
             }
             if let Some(grown) = newly_excluded(&view, &crate::view::open_view(&rel)) {
                 let over = if grown.is_empty() { 0 } else { search(grown, &view).map_or(Ok(0), |s| s.count(&mut MapOnly(&vis))).unwrap_or_else(raise) };
+                corrected();
                 return n - over;
             }
             stale_on_replica();
@@ -559,11 +578,13 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
             match newly_excluded(&view, &crate::view::open_view(&rel)) {
                 Some(grown) if out.is_some() && aggs.iter().all(|a| crate::scan::agg::subtractable(a, &view.desc)) => {
                     if grown.is_empty() {
+                        corrected();
                         return out.take().unwrap();
                     }
                     let mut out = out.take().unwrap();
                     let over = search(grown, &view).0.aggregate_by(&aggs, keys, budget, &mut MapOnly(&vis));
                     if over.and_then(|over| out.subtract(&over)).is_ok() {
+                        corrected();
                         return out;
                     }
                 }

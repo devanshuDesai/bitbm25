@@ -304,6 +304,65 @@ mod tests {
         top_k_of(&got, &all, 10);
     }
 
+    /// The lead's condition 3 on the top-k heap (D4): each partition's ordered scan holds its k
+    /// rows' heap scaled by its rows/k, and the Limit takes k/Σrows of the Merge Append's run, so
+    /// the top 10 over five partitions costs one table's top 10 (k rows' heap, wherever they are)
+    /// plus each partition's open and search: not five heaps, which would add four of the table's.
+    #[pg_test]
+    fn partition_top_k_costs_one_heap() {
+        indexed_docs_p();
+        Spi::run("CREATE TABLE docs_s AS SELECT * FROM docs_p; CREATE INDEX docs_s_idx ON docs_s USING bitbm25 (body); ANALYZE docs_s; SET LOCAL enable_sort = off").unwrap();
+        // (startup, total) of the first node of the plan of the top 10 over `t` whose line has `node`
+        let cost = |t: &str, node: &str| -> (f64, f64) {
+            let sql = format!("EXPLAIN SELECT id FROM {t} WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+            let plan: Vec<String> = Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+            let l = plan.iter().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node}: {plan:?}"));
+            let c = l[l.find("cost=").unwrap() + 5..].split(' ').next().unwrap();
+            let (a, b) = c.split_once("..").unwrap();
+            (a.parse().unwrap(), b.parse().unwrap())
+        };
+        let (one, one_scan) = (cost("docs_s", "Limit").1, cost("docs_s", "Custom Scan").0);
+        // the Limit's share of one scan's run: its ten rows' heap and passes
+        let heap_k = one - one_scan;
+        let merge = cost("docs_p", "Merge Append").0;
+        let five = cost("docs_p", "Limit").1;
+        assert!(heap_k > 0.0 && five - one < 2.0 * heap_k, "five partitions {five}, one table {one} (its ten rows {heap_k}; five heaps would add {})", 4.0 * heap_k);
+        // M-5: the Limit's share of the Merge Append's run (past every partition's first pass) is
+        // the row-weighted mean of the partitions' ten-row heaps, each on its partition's pages,
+        // fewer than the table's: at most one table's ten rows (and the merge's comparisons), and
+        // more than half of them (a model charging two heaps, or prorating each partition's every
+        // match, fails one side)
+        let share = five - merge;
+        assert!(share <= 1.05 * heap_k && share > 0.5 * heap_k, "the Limit's share of the Merge Append {share}, one table's {heap_k}");
+    }
+
+    /// M-4: partitioned tables qualify for decision 25's option C (the query's one base relation
+    /// is the parent): with the switch on, a generic top k plans each partition without its
+    /// unordered scan, the ordered ones under a Merge Append; off, every partition's unordered scan
+    /// is offered too. (At the default selectivity both plan the Merge Append, so the paths show
+    /// it.)
+    #[pg_test]
+    fn partition_generic_order_pushdown() {
+        indexed_docs_p();
+        let paths = |on: bool| -> Vec<String> {
+            Spi::run(&format!(
+                "SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL bitbm25.enable_generic_order_pushdown = {};
+                 PREPARE g(text) AS SELECT id FROM docs_p WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+                if on { "on" } else { "off" }
+            ))
+            .unwrap();
+            crate::scan::plan::LAST_PATH_COSTS.with(|p| p.borrow_mut().clear());
+            let e = explain("EXECUTE g('w1')");
+            assert!(e.contains("Merge Append") && e.matches("Sort Keys: score DESC").count() == 5, "{e}");
+            Spi::run("DEALLOCATE g").unwrap();
+            crate::scan::plan::LAST_PATH_COSTS.with(|p| p.borrow().iter().map(|x| x.0.clone()).collect())
+        };
+        let count = |p: &[String], t: &str| p.iter().filter(|x| *x == t).count();
+        let (off, on) = (paths(false), paths(true));
+        assert_eq!((count(&off, "bitbm25 Row"), count(&off, "bitbm25 Row ordered")), (5, 5), "off: {off:?}");
+        assert_eq!((count(&on, "bitbm25 Row"), count(&on, "bitbm25 Row ordered")), (0, 5), "on: {on:?}");
+    }
+
     /// `got` is a top `k` of `all` by score: `k` rows, none twice, each with its own score in
     /// `all`, the same multiset of scores as `all`'s best `k`, and every row scoring above the
     /// k-th is in it (rows tied at the k-th may be any of them).

@@ -697,7 +697,7 @@ mod matching {
             })
             .unwrap();
             for (id, text, _) in &c.rows {
-                assert_eq!(m.matches(&a, text), hits.contains(id), "{q:?} on row {id}");
+                assert_eq!(m.matches(&a, text).unwrap(), hits.contains(id), "{q:?} on row {id}");
             }
         }
     }
@@ -713,7 +713,7 @@ mod matching {
             assert_eq!(s.count(&mut AllVisible).unwrap(), 0);
             assert_eq!(s.clone().cursor().count(), 0);
             s.for_each(|_| panic!("nothing matches")).unwrap();
-            assert!(c.rows.iter().all(|(_, t, _)| !q.matcher().unwrap().matches(&Analyzer::whitespace(), t)));
+            assert!(c.rows.iter().all(|(_, t, _)| !q.matcher().unwrap().matches(&Analyzer::whitespace(), t).unwrap()));
         }
     }
 }

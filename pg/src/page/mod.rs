@@ -2,6 +2,7 @@
 //! data lies between the page header and `pd_lower`, and the index's data is chains of pages.
 
 pub(crate) mod alloc;
+pub(crate) mod blocks;
 pub(crate) mod chain;
 pub(crate) mod manifest;
 pub(crate) mod meta;
@@ -17,18 +18,30 @@ pub(crate) const DATA_START: usize = std::mem::offset_of!(pg_sys::PageHeaderData
 /// Bytes of data a page holds.
 pub(crate) const CAPACITY: usize = BLCKSZ - DATA_START - stamp::SIZE;
 
-/// A buffer of the index, pinned, and locked as asked; released (unlocked, unpinned) when dropped.
+/// A buffer of the index, pinned, and locked as asked (unless it is local: Postgres locks no
+/// local buffer); released (unlocked, unpinned) when dropped, also while unwinding an ERROR.
 pub(crate) struct Buf {
     pub(crate) buf: pg_sys::Buffer,
 }
 
+/// The content lock a `Buf` takes: always one, since its drop releases one.
+#[derive(Clone, Copy)]
+pub(crate) enum Lock {
+    Share,
+    Exclusive,
+}
+
 impl Buf {
-    /// Block `block` of `rel`'s main fork, read and locked (`pg_sys::BUFFER_LOCK_SHARE` or `_EXCLUSIVE`).
-    pub(crate) fn read(rel: pg_sys::Relation, block: pg_sys::BlockNumber, lock: u32) -> Buf {
+    /// Block `block` of `rel`'s main fork, read and locked as `lock` says.
+    pub(crate) fn read(rel: pg_sys::Relation, block: pg_sys::BlockNumber, lock: Lock) -> Buf {
+        let mode = match lock {
+            Lock::Share => pg_sys::BUFFER_LOCK_SHARE,
+            Lock::Exclusive => pg_sys::BUFFER_LOCK_EXCLUSIVE,
+        };
         // SAFETY: a block of an open relation; Postgres errors (not UB) on a block past its end.
         unsafe {
             let buf = pg_sys::ReadBufferExtended(rel, pg_sys::ForkNumber::MAIN_FORKNUM, block, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
-            pg_sys::LockBuffer(buf, lock as i32);
+            pg_sys::LockBuffer(buf, mode as i32);
             Buf { buf }
         }
     }
@@ -50,8 +63,19 @@ impl Buf {
 
 impl Drop for Buf {
     fn drop(&mut self) {
-        // SAFETY: we hold a pin and a lock on it.
-        unsafe { pg_sys::UnlockReleaseBuffer(self.buf) }
+        // A shared buffer's content lock holds interrupts off (LWLockAcquire), so a count of 0
+        // here means a Postgres ERROR's errfinish zeroed it before its longjmp, and Rust is
+        // unwinding past this frame: they are held once more, as LWLockReleaseAll does, for the
+        // release's RESUME_INTERRUPTS to undo (t/058). A Rust raise leaves the count alone. A
+        // local buffer (BufferIsLocal: a temporary index's) is never locked and its release
+        // resumes nothing, so it takes no hold.
+        // SAFETY: we hold a pin, and the lock unless the buffer is local; this backend's counter.
+        unsafe {
+            if self.buf > 0 && pg_sys::InterruptHoldoffCount == 0 {
+                pg_sys::InterruptHoldoffCount += 1;
+            }
+            pg_sys::UnlockReleaseBuffer(self.buf)
+        }
     }
 }
 

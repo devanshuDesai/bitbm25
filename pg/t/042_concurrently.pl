@@ -2,6 +2,13 @@
 # with two parallel workers, while two sessions insert, update and delete; each index equals one
 # built after the writes. Then the `retired` switchover: a new index built retired beside the old,
 # both flipped in one transaction, the old dropped concurrently.
+# Write-path Task 10: the concurrent indexes have merge_on_insert = true and a 128 KiB flush, so the
+# writers' flushing statements merge while the builds run (their sessions' backend_merges count
+# them), and validate_index's own IndexInfo (one cleanup, whatever it inserted) makes at most one
+# attempt: an upper bound, met with none, since the writers insert their own rows once the index is
+# ready and validation inserts none of them (ruling 773). Each concurrent index answers as
+# the merge-off index built after the writes does: the same rows, since the builds' histories
+# differ (§4.3, I17), and its score bits only when the two indexes' statistics are the same.
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -10,10 +17,11 @@ use Test::More;
 
 my $node = PostgreSQL::Test::Cluster->new('concurrently');
 $node->init;
-$node->append_conf('postgresql.conf', "autovacuum = off\nmax_worker_processes = 16\nmax_parallel_workers = 8");
+$node->append_conf('postgresql.conf', "autovacuum = off\nmax_worker_processes = 16\nmax_parallel_workers = 8\nbitbm25.trace_swaps = on");
 $node->start;
 my $q = sub { $node->safe_psql('postgres', $_[0]) };
 my $with = q{tokenizer = 'whitespace', max_mutable_segment_size = 131072};
+my $merging = "$with, merge_on_insert = true";
 $q->(q{
 	CREATE EXTENSION pg_bitbm25;
 	CREATE TABLE d (id int PRIMARY KEY, body text, n int DEFAULT 0) WITH (parallel_workers = 2);
@@ -51,24 +59,32 @@ END \$\$;
 	push @writers, $s;
 }
 
-# One build, its summary NOTICE captured (bitbm25.build_summary_min_duration = 0 reports every build).
+# One build, its summary NOTICE captured (bitbm25.build_summary_min_duration = 0 reports every build),
+# and the build session's own merge attempts: validate_index inserts through one IndexInfo and
+# cleans up once, so the session makes at most one attempt (an upper bound; the data guard is the
+# writers' merges and the twin comparisons below).
 sub build
 {
 	my ($workers, $sql) = @_;
 	my $written = q{SELECT count(*) FROM d WHERE id >= 1000000};
 	my $before = $q->($written);
 	my ($ret, $out, $err) = $node->psql('postgres',
-		"SET bitbm25.build_summary_min_duration = 0;\nSET max_parallel_maintenance_workers = $workers;\n$sql;",
+		"SET bitbm25.build_summary_min_duration = 0;\nSET max_parallel_maintenance_workers = $workers;\n$sql;\nSELECT attempts FROM bitbm25.backend_merges();",
 		on_error_die => 1);
 	like($err, qr/NOTICE:  bitbm25 build: \d+ rows, \d+ segments, \d+ bytes, $workers workers, /, "$sql: $workers workers");
 	cmp_ok($q->($written), '>', $before, "$sql: the writers committed rows while it ran");
+	cmp_ok($out, '<=', 1, "$sql: the build session made at most one merge attempt, an upper bound ($out)");
 }
-build(0, "CREATE INDEX CONCURRENTLY d_serial ON d USING bitbm25 (body) WITH ($with)");
+build(0, "CREATE INDEX CONCURRENTLY d_serial ON d USING bitbm25 (body) WITH ($merging)");
 build(2, 'REINDEX INDEX CONCURRENTLY d_serial');
-build(2, "CREATE INDEX CONCURRENTLY d_par ON d USING bitbm25 (body) WITH ($with, retired = true)");
+build(2, "CREATE INDEX CONCURRENTLY d_par ON d USING bitbm25 (body) WITH ($merging, retired = true)");
 build(0, 'REINDEX INDEX CONCURRENTLY d_par');
 $q->('INSERT INTO writers_stop DEFAULT VALUES');    # (the writers stop only after this: they wrote through every build)
+# each writer's counters, read in its own session once its loop has ended: the merges its flushing
+# statements made while the builds ran
+my @merged = map { $_->query_safe('SELECT merges FROM bitbm25.backend_merges()') } @writers;
 $_->quit for @writers;
+cmp_ok($merged[0] + $merged[1], '>=', 2, "the writers' sessions counted their merges during the builds (backend_merges: @merged)");
 my ($rounds) = $q->(q{SELECT string_agg(rounds::text, ' ' ORDER BY session) FROM writer_done});
 like($rounds, qr/^[1-9]\d* [1-9]\d*$/, "both writers finished ($rounds rounds)");
 
@@ -100,6 +116,18 @@ for my $when ('after the writes', 'after VACUUM')
 }
 $q->(q{SELECT bitbm25.verify('d_serial'); SELECT bitbm25.verify('d_par')});
 
+# Built while merging, each concurrent index answers as the merge-off index built after the writes
+# does (both vacuumed now: the same rows are live in each). The builds have different histories
+# (their statistics differ), so §4.3 promises the rows, not the scores: the score bits are compared
+# where the two indexes' statistics report equal (I17).
+my $answers = 'ARRAY[' . join(',', map { "'$_'" } @queries) . ']';
+for my $idx ('d_serial', 'd_par')
+{
+	is($q->("SELECT bitbm25.test_twin_rows('$idx'::regclass, 'd_fresh'::regclass, $answers, false)"), 'ok', "$idx, built while merging: the merge-off index's rows, all of them");
+	my $scored = $q->("SELECT bitbm25.test_twin_rows('$idx'::regclass, 'd_fresh'::regclass, $answers, true)");
+	like($scored, qr/^(ok$|stats-differ: )/, "$idx: score bits equal wherever the statistics are (" . substr($scored, 0, 60) . ')');
+}
+
 # The switchover. A session prepares a statement against the live index first.
 $q->(q{ALTER INDEX d_fresh SET (retired = true); ALTER INDEX d_par SET (retired = true); ALTER INDEX d_serial SET (retired = false)});
 $q->(q{DROP INDEX CONCURRENTLY d_fresh; DROP INDEX CONCURRENTLY d_par});
@@ -107,7 +135,7 @@ my $want = $q->(q{SELECT count(*) FROM d WHERE body ==> 'a1 OR upd0'});
 my $reader = $node->background_psql('postgres');
 $reader->query_safe(q{PREPARE p AS SELECT count(*) FROM d WHERE body ==> 'a1 OR upd0'});
 like($reader->query_safe('EXPLAIN (COSTS OFF) EXECUTE p'), qr/Index: d_serial\b/, 'before: the prepared statement uses the old index');
-$q->("CREATE INDEX CONCURRENTLY d_new ON d USING bitbm25 (body) WITH ($with, retired = true)");
+$q->("CREATE INDEX CONCURRENTLY d_new ON d USING bitbm25 (body) WITH ($merging, retired = true)");
 like($q->(q{EXPLAIN (COSTS OFF) SELECT count(*) FROM d WHERE body ==> 'a1 OR upd0'}), qr/Index: d_serial\b/, 'the new index, built retired, is left out of planning');
 $q->(q{BEGIN; ALTER INDEX d_new SET (retired = false); ALTER INDEX d_serial SET (retired = true); COMMIT;});
 like($q->(q{EXPLAIN (COSTS OFF) SELECT count(*) FROM d WHERE body ==> 'a1 OR upd0'}), qr/Index: d_new\b/, 'after the flip, plans use the new index');

@@ -8,7 +8,7 @@
 %global debug_package %{nil}
 
 Name:		%{sname}_%{pgmajorversion}
-Version:	0.1.0
+Version:	0.1.1
 Release:	1PGDG%{?dist}
 Summary:	Exact-BM25 full-text search index for PostgreSQL
 License:	MIT OR Apache-2.0
@@ -43,5 +43,8 @@ sh packaging/build.sh %{pgmajorversion} %{pginstdir}/bin/pg_config
 %{pginstdir}/doc/extension/%{sname}/
 
 %changelog
+* Wed Dec 23 2026 pg_bitbm25 packager <packager@example.invalid> - 0.1.1-1PGDG
+- pg_bitbm25 0.1.1.
+
 * Tue Dec 08 2026 pg_bitbm25 packager <packager@example.invalid> - 0.1.0-1PGDG
 - Initial package.

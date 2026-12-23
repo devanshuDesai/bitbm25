@@ -657,7 +657,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         (*rel).pathlist = std::ptr::null_mut();
         (*rel).partial_pathlist = std::ptr::null_mut();
         if cover.len() > 1 {
-            multi_paths(root, rel, rte, op, &cover, &live, &built, false, scores);
+            multi_paths(root, rel, rte, op, &cover, &live, &built, false, true, scores);
             return;
         }
         let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree), &crate::scan::pred::key_filters(root, &built.tree, &built.exprs, &desc));
@@ -671,7 +671,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         if built.tree.admits_every_row_given(desc.base.indexes_every_row) {
             // a streamed form over the index and bitmap sources: the matcher competes only where
             // neither form applies (spec "Cost and choice")
-            if multi_paths(root, rel, rte, op, &cover, &live, &built, true, base.scores.clone()) {
+            if multi_paths(root, rel, rte, op, &cover, &live, &built, true, true, base.scores.clone()) {
                 return;
             }
             if !ENABLE_MATCHER_SCAN.get() {
@@ -689,7 +689,6 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
                 unsupported("a matcher scan over an expression or partial index under row-level security");
             }
             warn(|| "the index can't narrow this query: a matcher scan tests every row".into());
-            // until Task 15's formula: a seq scan's cost plus cpu_operator_cost x 100 per row
             let all = (*rel).tuples.max(1.0);
             let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
             let matcher = Private { mode: Mode::Matcher, ..base };
@@ -703,8 +702,14 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         }
         // a relation with lateral references: every path parameterized by at least them
         let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
-        add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), lateral);
         let ordered = supported_pathkeys(root, rel, index, &desc);
+        // decision 25 (option C): with bitbm25.enable_generic_order_pushdown, no unordered scan for
+        // a generic plan's `==> $n` when the ordered one gives the whole order (the setting first:
+        // off, planning does no more than before)
+        let unordered = !(crate::scale::ENABLE_GENERIC_ORDER_PUSHDOWN.get() && lateral.is_null() && generic_order_given(root, rel, op, ordered.as_ref()));
+        if unordered {
+            add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), lateral);
+        }
         // the partial paths' copy of the order, made only when a worker can be planned (planning
         // pays nothing for them at bitbm25.max_parallel_workers = 0)
         let partial = lateral.is_null() && workers_possible(rel);
@@ -722,17 +727,19 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
                     p.first = crate::scan::cost::first_refill(&est, p.k_hint);
                 }
             }
-            let cost = crate::scan::cost::row_scan(&est, true, p.k, p.eightfold());
+            // (M-1: under the join limit hint, priced as the same top k alone: each scan row joins
+            // one row, so the Limit above the join takes k/rows of the scan's run, as of its own)
+            let cost = crate::scan::cost::row_scan(&est, true, p.k.max(p.k_hint), p.eightfold());
             add_path(rel, p, &built, pathkeys, (*rel).rows, cost, lateral);
         }
         if partial {
-            add_partial_paths(root, rel, &base, &built, &est, partial_order);
+            add_partial_paths(root, rel, &base, &built, &est, partial_order, unordered);
         }
         if joined {
             param_paths(root, rel, index, &desc, op, &Private { scores: param_scores, ..base.clone() });
         }
         mark("paths");
-        multi_paths(root, rel, rte, op, &cover, &live, &built, true, base.scores.clone());
+        multi_paths(root, rel, rte, op, &cover, &live, &built, true, unordered, base.scores.clone());
         mark("multi");
         if t0.is_some() {
             pgrx::notice!("bitbm25 planning (us, instructions since the first): {}", marks.iter().map(|(n, t, i)| format!("{n} {t} {i}")).collect::<Vec<_>>().join(", "));
@@ -763,9 +770,11 @@ fn instructions() -> u64 {
 /// driving set and union, each where it applies; the matcher over every source only where
 /// neither does. Part B's scoring (a policy, a variant, `max_score`, `explain_score`) runs on
 /// 0b's paths and the matcher only: with it, no multi path beside one index, and over several
-/// the matcher alone.
+/// the matcher alone. `unordered`: beside one index, whether its unordered scan was offered
+/// (decision 25's option C takes it out, and so the unordered multi paths); over several, option
+/// C is judged here, by the multi plans' own orders.
 #[allow(clippy::too_many_arguments)]
-unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps, cover: &[*mut pg_sys::IndexOptInfo], live: &[*mut pg_sys::IndexOptInfo], cover_built: &crate::scan::pred::Built, single: bool, scores: super::variants::Scores) -> bool {
+unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps, cover: &[*mut pg_sys::IndexOptInfo], live: &[*mut pg_sys::IndexOptInfo], cover_built: &crate::scan::pred::Built, single: bool, unordered: bool, scores: super::variants::Scores) -> bool {
     use crate::scan::multi::{self, Form, MultiPlan, Source};
     use crate::scan::shape::MultiForm;
     let scoring = scores.needs_execution();
@@ -983,6 +992,11 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         // an index a probe may compute values of under a policy (review RLS 1)
         let guarded = secured(root, rel);
         let plain = |k: u8| !guarded || ((*indexes[k as usize]).indexprs.is_null() && (*indexes[k as usize]).indpred.is_null());
+        // over several indexes, option C (as `generic_order_given`): with a generic parameter
+        // driving the estimate, the unordered plans wait, offered only if no plan gives the
+        // whole order under a known k
+        let generic = !single && crate::scale::ENABLE_GENERIC_ORDER_PUSHDOWN.get() && lateral.is_null() && generic_drives(root, rel, op);
+        let (mut waiting, mut pushed) = (Vec::new(), false);
         for mut m in plans {
             // the bitmaps this plan reads are its custom_paths, in source order
             let mut children = Vec::new();
@@ -994,7 +1008,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             }
             let mut tree = tree.clone();
             tree.implied = multi::implied_for(&tree, &m.form, &m.sources);
-            let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &m, &indexes, &costs, false);
+            let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &m, &indexes, &costs, false, -1);
             warn(|| format!("the ==> predicates combine {}: {}", names.join(", "), match &m.form {
                 Form::Intersect { driving } => format!("intersect driven by {}", driving.iter().map(|&k| names[k as usize].clone()).collect::<Vec<_>>().join(", ")),
                 Form::Union => "union".into(),
@@ -1007,10 +1021,22 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 _ => None,
             };
             if let Some((om, keys, key_names, pks)) = ordered {
-                let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &om, &indexes, &costs, true);
+                let k = if lateral.is_null() { limit_hint(root, &pks) } else { -1 };
+                pushed |= generic && k > 0;
+                let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &om, &indexes, &costs, true, k);
                 add_path_with(rel, Private { keys, key_names, tree: tree.clone(), multi: Some(om), ..base.clone() }, &built, pks, rows, (startup, total), lateral, &children);
             }
-            add_path_with(rel, Private { tree, multi: Some(m), ..base.clone() }, &built, std::ptr::null_mut(), rows, (startup, total), lateral, &children);
+            let p = Private { tree, multi: Some(m), ..base.clone() };
+            if generic {
+                waiting.push((p, rows, (startup, total), children));
+            } else if unordered {
+                add_path_with(rel, p, &built, std::ptr::null_mut(), rows, (startup, total), lateral, &children);
+            }
+        }
+        if !pushed {
+            for (p, rows, cost, children) in waiting {
+                add_path_with(rel, p, &built, std::ptr::null_mut(), rows, cost, lateral, &children);
+            }
         }
         note("paths");
         if added || single {
@@ -1304,6 +1330,8 @@ unsafe fn make_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crat
         let several = private.mode == Mode::Multi || !private.sources.is_empty();
         #[cfg(any(test, feature = "pg_test"))]
         LAST_PATHS.with(|l| l.borrow_mut().push(path_text(&private, !pathkeys.is_null())));
+        #[cfg(any(test, feature = "pg_test"))]
+        LAST_PATH_COSTS.with(|l| l.borrow_mut().push((path_text(&private, !pathkeys.is_null()), startup, total)));
         (*p).custom_private = l.into_pg();
         let mut c = PgList::<pg_sys::Path>::new();
         children.iter().for_each(|&x| c.push(x));
@@ -1362,7 +1390,7 @@ unsafe fn may_be_partial(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOp
 /// worker_cap())` workers, every participant claiming parts. Never parameterized (the caller
 /// offers none beside a parameterized plan). The relation's bound calls go into its target first
 /// (R6), so the participants' scans evaluate them and Gather carries their values.
-unsafe fn add_partial_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, base: &Private, built: &crate::scan::pred::Built, est: &crate::scan::cost::Estimate, ordered: Option<(Vec<SortKey>, Vec<String>, *mut pg_sys::List)>) {
+unsafe fn add_partial_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, base: &Private, built: &crate::scan::pred::Built, est: &crate::scan::cost::Estimate, ordered: Option<(Vec<SortKey>, Vec<String>, *mut pg_sys::List)>, unordered: bool) {
     // SAFETY: the planner's structures.
     unsafe {
         let workers = (est.segments as i32 - 1).min(crate::scale::worker_cap());
@@ -1370,8 +1398,10 @@ unsafe fn add_partial_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             return;
         }
         bind_into_target(root, rel, &base.scores.keys);
-        let (startup, total, rows) = crate::scan::cost::partial_row_scan(est, false, -1, false, workers);
-        add_partial(rel, base.clone(), built, std::ptr::null_mut(), rows, (startup, total), workers);
+        if unordered {
+            let (startup, total, rows) = crate::scan::cost::partial_row_scan(est, false, -1, false, workers);
+            add_partial(rel, base.clone(), built, std::ptr::null_mut(), rows, (startup, total), workers);
+        }
         if let Some((keys, names, pathkeys)) = ordered {
             let mut p = Private { keys, key_names: names, k: limit_hint(root, &pathkeys), ..base.clone() };
             p.first = crate::scan::cost::first_refill(est, p.k);
@@ -1406,6 +1436,8 @@ unsafe fn add_partial(rel: *mut pg_sys::RelOptInfo, private: Private, built: &cr
     // SAFETY: a path made for `rel`, as Postgres's add_partial_path takes it.
     unsafe {
         let p = make_path(rel, private, built, pathkeys, rows, cost, std::ptr::null_mut(), &[]);
+        #[cfg(any(test, feature = "pg_test"))]
+        LAST_PATH_COSTS.with(|l| l.borrow_mut().last_mut().unwrap().0.push_str(" partial"));
         (*p).path.parallel_aware = true;
         (*p).path.parallel_safe = true;
         (*p).path.parallel_workers = workers;
@@ -1679,6 +1711,82 @@ unsafe fn supported_pathkeys(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
         }
         (!keys.is_empty()).then(|| (keys, names, pks.into_pg()))
     }
+}
+
+/// Decision 25 (option C, `bitbm25.enable_generic_order_pushdown`): whether the scan's ordered path
+/// (`ordered`, from `supported_pathkeys`) is a top k a generic plan's parameter prices: it gives
+/// the query's whole order under a constant LIMIT + OFFSET it may stop by (`limit_hint`: no WITH
+/// TIES or row locks, no GROUP BY, DISTINCT, aggregate, window or set-returning function between
+/// them, the relation the query's only one; I-1), and the estimate is a parameter's
+/// (`generic_drives`, M-3). Without a known k the ordered scan reads every match in refills, and
+/// the unordered one stays.
+unsafe fn generic_order_given(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, op: MatchOps, ordered: Option<&(Vec<SortKey>, Vec<String>, *mut pg_sys::List)>) -> bool {
+    // SAFETY: the planner's structures for the query and the relation.
+    unsafe { ordered.is_some_and(|(_, _, pathkeys)| limit_hint(root, pathkeys) > 0) && generic_drives(root, rel, op) }
+}
+
+/// Whether a generic plan's parameter drives `rel`'s estimate (decision 25, M-3): of `rel`'s
+/// restrictions holding a `==>` outside any NOT, the most selective by Postgres's selectivity
+/// (each RestrictInfo's, cached when the relation's rows were estimated) holds a `==>` whose query
+/// reads an external parameter anywhere (`$1`, `lower($1)`, `$1 || ''`, a cast, `==> ANY ($1)`):
+/// a generic plan's, priced at the default selectivity. A rarer literal `==>` bounds the matches
+/// by its own estimate, and a negated `==>` only removes rows. A tie goes to the parameter.
+pub(crate) unsafe fn generic_drives(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, op: MatchOps) -> bool {
+    // (whether `n` holds a `==>` outside NOT, and whether one of those reads a parameter)
+    unsafe fn walk(n: *mut pg_sys::Node, op: MatchOps, found: &mut (bool, bool)) {
+        // SAFETY: planner expression nodes, read by their tags.
+        unsafe {
+            if n.is_null() {
+                return;
+            }
+            let query = match (*n).type_ {
+                pg_sys::NodeTag::T_OpExpr if op.has((*n.cast::<pg_sys::OpExpr>()).opno) => PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::OpExpr>()).args).get_ptr(1),
+                pg_sys::NodeTag::T_ScalarArrayOpExpr if op.has((*n.cast::<pg_sys::ScalarArrayOpExpr>()).opno) => PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::ScalarArrayOpExpr>()).args).get_ptr(1),
+                pg_sys::NodeTag::T_BoolExpr if (*n.cast::<pg_sys::BoolExpr>()).boolop != pg_sys::BoolExprType::NOT_EXPR => {
+                    PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::BoolExpr>()).args).iter_ptr().for_each(|a| walk(a, op, found));
+                    return;
+                }
+                _ => return,
+            };
+            found.0 = true;
+            found.1 |= query.is_some_and(|q| reads_param(q));
+        }
+    }
+    // SAFETY: the relation's restrictions, as the planner leaves them.
+    unsafe {
+        let mut best: Option<(f64, bool)> = None;
+        for r in PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo).iter_ptr() {
+            let mut found = (false, false);
+            walk((*r).clause.cast(), op, &mut found);
+            if !found.0 {
+                continue;
+            }
+            let sel = pg_sys::clause_selectivity(root, r.cast(), 0, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut());
+            if best.is_none_or(|(s, p)| sel < s || (sel == s && found.1 && !p)) {
+                best = Some((sel, found.1));
+            }
+        }
+        best.is_some_and(|(_, p)| p)
+    }
+}
+
+/// Whether the expression `n` reads an external parameter (`$n`) anywhere.
+unsafe fn reads_param(n: *mut pg_sys::Node) -> bool {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn walk(n: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol over planner expression nodes.
+        unsafe {
+            if n.is_null() {
+                return false;
+            }
+            if (*n).type_ == pg_sys::NodeTag::T_Param && (*n.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN {
+                return true;
+            }
+            pg_sys::expression_tree_walker_impl(n, Some(walk), cx)
+        }
+    }
+    // SAFETY: as above.
+    unsafe { walk(n, std::ptr::null_mut()) }
 }
 
 /// LIMIT + OFFSET when the scan may stop by them (spec "Two cursor modes"): a constant limit with
@@ -2827,6 +2935,10 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
                 if super::exec::worker_counters_missing(node) {
                     pg_sys::ExplainPropertyText(c"Worker Engine Counters".as_ptr(), c"not collected".as_ptr(), es);
                 }
+                if let Some(complete) = super::exec::pending_accounting(node) {
+                    let v = if complete { c"complete" } else { c"incomplete" };
+                    pg_sys::ExplainPropertyText(c"Pending Accounting".as_ptr(), v.as_ptr(), es);
+                }
             }
         }
     }
@@ -2841,6 +2953,9 @@ thread_local! {
 thread_local! {
     /// The paths `set_rel_pathlist` added for the last relation it planned (tests).
     pub(crate) static LAST_PATHS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Every path made, as `LAST_PATHS` lists it (" partial" after a partial path's), with its
+    /// startup and total costs (tests).
+    pub(crate) static LAST_PATH_COSTS: std::cell::RefCell<Vec<(String, f64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The planner warnings given (tests).
     pub(crate) static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }

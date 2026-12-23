@@ -9,15 +9,8 @@ mod tests {
 
     use pgrx::prelude::*;
 
+    use crate::test_helpers::{cleanup, rows};
     use crate::testing::{manifest_of, meta_of, open_named};
-
-    /// VACUUM's index cleanup of `index`: the pending rows flushed, merges, recycling.
-    fn cleanup(index: &str) {
-        let rel = open_named(index);
-        let mut info = pg_sys::IndexVacuumInfo { index: rel.as_ptr(), ..Default::default() };
-        // SAFETY: the arguments VACUUM passes: the open index, no earlier result.
-        unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
-    }
 
     /// t(id, body): 2,000 rows of words w0–w99, a bitbm25 index on body.
     fn t_table() {
@@ -64,7 +57,7 @@ mod tests {
         text.lines().find_map(|l| l.trim().strip_prefix(&format!("{label}: "))?.parse().ok())
     }
 
-    const PROPERTIES: [&str; 12] = [
+    const PROPERTIES: [&str; 18] = [
         "Segments",
         "Segments Pruned",
         "Blocks Scored",
@@ -77,12 +70,21 @@ mod tests {
         "Cache Files Mapped",
         "Cache Files Built",
         "Pending Rows Searched",
+        "Pending Prepared",
+        "Pending Built",
+        "Pending Claims",
+        "Pending Bytes",
+        "Pending Peak",
+        "Pending Rewritten",
     ];
 
     /// Every counter, in every format, typed: an ordered top 10 fetches 10 rows in one search.
     #[pg_test]
     fn explain_counters_every_format() {
         t_table();
+        // the ordered scan's counters are what's checked; at random_page_cost 4 the Sort over the
+        // unordered scan prices below it on t's 11 pages (D4's ledger: a pricing loss, 1.3x slower)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         let n = scan_node(TOP);
         for p in PROPERTIES {
             assert!(n[p].is_i64(), "{p}: {n}");
@@ -100,6 +102,27 @@ mod tests {
         // the heap pages are the fetched rows' distinct blocks
         let pages: i64 = Spi::get_one(&format!("SELECT count(DISTINCT (ctid::text::point)[0]) FROM t WHERE id IN ({TOP})")).unwrap().unwrap();
         assert_eq!(n["Heap Pages"], pages, "{n}");
+    }
+
+    /// M-5, beside the pins of `explain_counters_every_format` and `read_ahead_within_buffered`: TOP's
+    /// default plan, unpinned (at random_page_cost 4 a Sort over the unordered scan on t's 11 pages,
+    /// D4's ledger), returns a top 10 by score: ten distinct rows in score order whose scores are the
+    /// ten best of every match's. Which of the rows tied at the tenth score come, and in what order
+    /// among themselves, is left to the plan, as SQL leaves it.
+    #[pg_test]
+    fn top_rows_unpinned() {
+        t_table();
+        let scores: std::collections::HashMap<i32, f32> = Spi::connect(|c| {
+            c.select("SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1'", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap())).collect()
+        });
+        let got: Vec<i32> = Spi::connect(|c| c.select(TOP, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
+        assert_eq!(got.len(), 10, "{got:?}");
+        assert_eq!(got.iter().collect::<std::collections::HashSet<_>>().len(), 10, "{got:?}");
+        let mine: Vec<f32> = got.iter().map(|id| scores[id]).collect();
+        assert!(mine.windows(2).all(|w| w[0] >= w[1]), "in score order: {mine:?}");
+        let mut best: Vec<f32> = scores.values().copied().collect();
+        best.sort_by(|a, b| b.total_cmp(a));
+        assert_eq!(mine.iter().map(|s| s.to_bits()).collect::<Vec<_>>(), best[..10].iter().map(|s| s.to_bits()).collect::<Vec<_>>(), "the ten best scores");
     }
 
     /// Searches count only under ANALYZE: neither the query alone nor a plain EXPLAIN counts one.
@@ -236,15 +259,6 @@ mod tests {
         assert!(hot > 0, "no HOT update");
     }
 
-    /// Each row of `sql`: its id and, if it selects one, its score's bits.
-    fn rows(sql: &str) -> Vec<(i32, Option<u32>)> {
-        Spi::connect(|c| {
-            let t = c.select(sql, None, &[]).unwrap();
-            let scored = t.columns().unwrap() > 1;
-            t.map(|r| (r.get::<i32>(1).unwrap().unwrap(), scored.then(|| r.get::<f32>(2).unwrap().unwrap().to_bits()))).collect()
-        })
-    }
-
     /// The same rows, scores and order with the read stream on as off.
     fn stream_equals_fetch(sql: &str) -> usize {
         Spi::run("SET bitbm25.enable_read_stream = off").unwrap();
@@ -292,6 +306,8 @@ mod tests {
     #[pg_test]
     fn read_ahead_within_buffered() {
         t_table();
+        // the ordered scan's read-ahead is what's checked (pinned as explain_counters_every_format)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
         let text = analyze(TOP);
         assert_eq!(property(&text, "Searches"), Some(1), "{text}");
@@ -528,6 +544,29 @@ mod tests {
         Spi::run("RESET ROLE").unwrap();
     }
 
+    /// (startup, total) of `sql`'s first plan node whose line holds `node`.
+    fn node_costs(sql: &str, node: &str) -> (f64, f64) {
+        let plan = explain("COSTS ON", sql);
+        let l = plan.lines().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node}: {plan}"));
+        let (a, b) = l[l.find("cost=").unwrap() + 5..].split(' ').next().unwrap().split_once("..").unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    }
+
+    /// M-1: under the join limit hint the scan is priced as the same top k alone (`limit_hint`'s,
+    /// D4's Y): its run holds its k rows' heap and passes, scaled by rows/k, so the Limit above the
+    /// join (each scan row joining one author) pays them whole. With the hint off it costs what it
+    /// costs with no LIMIT.
+    #[pg_test]
+    fn join_hint_prices_the_k_rows() {
+        fk_tables();
+        Spi::run("SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_sort = off").unwrap();
+        let alone = |tail: &str| node_costs(&format!("SELECT p.id FROM posts p WHERE p.body ==> 'w1' ORDER BY bitbm25.score(p.ctid) DESC{tail}"), "Custom Scan");
+        assert!(explain("COSTS OFF", JOIN).contains("Join Limit Hint: 10"));
+        assert_eq!(node_costs(JOIN, "Custom Scan"), alone(" LIMIT 10"), "the hinted scan");
+        Spi::run("SET LOCAL bitbm25.enable_join_limit_hint = off").unwrap();
+        assert_eq!(node_costs(JOIN, "Custom Scan"), alone(""), "the scan without the hint");
+    }
+
     /// A foreign key the rows don't keep (written with triggers off): the hint only sizes the first
     /// search; the cursor searches again, and the rows are the plan's without it.
     #[pg_test]
@@ -554,86 +593,6 @@ mod tests {
         assert!(text.contains("Nested Loop") && text.contains("Join Limit Hint: 10"), "{text}");
         assert!(property(&text, "Heap Fetches").is_some_and(|n| n <= 20), "{text}");
         assert_eq!(property(&text, "Searches"), Some(1), "{text}");
-    }
-
-    /// pd(id, body): 1,000 rows built, an index whose pending rows never flush on their own.
-    fn pd_table() {
-        Spi::run(
-            "CREATE TABLE pd (id int, body text);
-             INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100 FROM generate_series(1, 1000) g;
-             CREATE INDEX pd_idx ON pd USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)",
-        )
-        .unwrap();
-    }
-
-    /// Fifty more rows of pd, from `from`.
-    fn pd_batch(from: i32) {
-        Spi::run(&format!("INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 3 % 100 || ' z' || g % 7 FROM generate_series({from}, {}) g", from + 49)).unwrap();
-    }
-
-    /// Twenty queries' (id, score bits) on `table`, every match best first.
-    fn pd_answers(table: &str) -> Vec<Vec<(i32, Option<u32>)>> {
-        (0..20).map(|k| rows(&format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE body ==> 'w{} OR z{}' ORDER BY bitbm25.score(ctid) DESC, id", k * 5, k % 7))).collect()
-    }
-
-    /// pd's answers equal a freshly built index's over a copy of it.
-    fn pd_equals_fresh() {
-        let got = pd_answers("pd");
-        Spi::run("DROP TABLE IF EXISTS pd2; CREATE TABLE pd2 AS SELECT * FROM pd; CREATE INDEX pd2_idx ON pd2 USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
-        assert_eq!(got, pd_answers("pd2"));
-    }
-
-    fn builds() -> (u64, u64) {
-        (crate::view::PENDING_BUILDS.load(Relaxed), crate::view::PENDING_DELTA_BUILDS.load(Relaxed))
-    }
-
-    /// Five batches of 50 rows: the base built at the first, a delta at the second, the base again
-    /// at the third (its delta, 100 rows, would exceed the 50-row base), deltas at the fourth and
-    /// fifth; the answers a fresh index's every time.
-    #[pg_test]
-    fn pending_delta_equals_fresh() {
-        pd_table();
-        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
-        let mut seen = Vec::new();
-        for b in 0..5 {
-            pd_batch(1001 + 50 * b);
-            let before = builds();
-            pd_equals_fresh();
-            let after = builds();
-            seen.push((after.0 - before.0, after.1 - before.1));
-        }
-        assert_eq!(seen, [(1, 0), (0, 1), (1, 0), (0, 1), (0, 1)]);
-    }
-
-    /// A flush between batches (the generation moves): the base is built again.
-    #[pg_test]
-    fn pending_delta_across_flush() {
-        pd_table();
-        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
-        pd_batch(1001);
-        pd_equals_fresh();
-        let rel = crate::testing::open_named("pd_idx");
-        {
-            let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-            crate::pending::flush_all(&rel, &guard);
-        }
-        pd_batch(1051);
-        let before = builds();
-        pd_equals_fresh();
-        let after = builds();
-        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 0));
-    }
-
-    /// The switch off: no delta, the answers the same.
-    #[pg_test]
-    fn pending_reuse_off() {
-        pd_table();
-        let before = builds();
-        for b in 0..3 {
-            pd_batch(1001 + 50 * b);
-            pd_equals_fresh();
-        }
-        assert_eq!(builds().1, before.1);
     }
 
     /// `sql`'s error as the current role: (SQLSTATE, bitbm25 error id from its HINT, if any).

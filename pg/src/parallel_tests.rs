@@ -316,13 +316,32 @@ mod tests {
         .unwrap();
     }
 
-    /// The workers `sql`'s Gather (or Gather Merge) launched, run under EXPLAIN ANALYZE.
-    fn workers_launched(sql: &str) -> i64 {
+    /// The workers a plan's first Gather (or Gather Merge) launched.
+    fn launched(plan: &serde_json::Value) -> i64 {
         fn find(n: &serde_json::Value) -> Option<i64> {
             n.get("Workers Launched").and_then(|w| w.as_i64()).or_else(|| n.get("Plans")?.as_array()?.iter().find_map(find))
         }
-        let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0;
-        find(&plan[0]["Plan"]).unwrap_or(0)
+        find(plan).unwrap_or(0)
+    }
+
+    /// The plan `explain` returns, once its Gather launched a worker: up to 5 runs, 50 ms apart and
+    /// doubling, since the tests running at once on the one server can hold every worker slot for
+    /// a moment. The last plan if no run launched one (the caller's assertion then fails).
+    fn with_worker(explain: impl Fn() -> serde_json::Value) -> serde_json::Value {
+        let mut plan = explain();
+        for attempt in 0..4 {
+            if launched(&plan) >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50 << attempt));
+            plan = explain();
+        }
+        plan
+    }
+
+    /// The workers `sql`'s Gather (or Gather Merge) launched, run under EXPLAIN ANALYZE (`with_worker`).
+    fn workers_launched(sql: &str) -> i64 {
+        launched(&with_worker(|| Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0[0]["Plan"].clone()))
     }
 
     /// The bitbm25 node of `EXPLAIN (ANALYZE, FORMAT JSON)`'s plan.
@@ -696,5 +715,469 @@ mod tests {
         let plan = plan_of(q);
         assert!(plan.contains("Parallel Custom Scan (bitbm25)") && plan.contains("Mode: matcher"), "{plan}");
         same(q, How::Set, &id_scores(q), &want, &all);
+    }
+
+    /// (startup, total, rows) of `sql`'s first plan node whose line holds `node`.
+    fn node_cost_rows(sql: &str, node: &str) -> (f64, f64, f64) {
+        let plan: Vec<String> = Spi::connect(|c| c.select(&format!("EXPLAIN {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        let l = plan.iter().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node}: {plan:?}"));
+        let c = &l[l.find("cost=").unwrap() + 5..];
+        let (a, b) = c.split(' ').next().unwrap().split_once("..").unwrap();
+        let rows = c[c.find("rows=").unwrap() + 5..].split(' ').next().unwrap();
+        (a.parse().unwrap(), b.parse().unwrap(), rows.parse().unwrap())
+    }
+
+    /// M-5, Y's partial site (`partial_row_scan`): a participant of an ordered top k fetches the k
+    /// rows' heap whole (the rows a Gather Merge returns come from any participant, and each
+    /// fetches its own), so the Limit's share of the participant's run (k over the relation's rows
+    /// of it, a Limit's) is the serial scan's: its heap, and its tuples' CPU divided among the
+    /// participants.
+    #[pg_test]
+    fn partial_top_k_heap_is_whole() {
+        t_table();
+        Spi::run("SET enable_sort = off").unwrap();
+        let q = "SELECT id FROM t WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+        let (s, t, rows) = node_cost_rows(q, "Custom Scan (bitbm25)");
+        let serial = (t - s) * 10.0 / rows;
+        force_parallel(4);
+        let (ps, pt, _) = node_cost_rows(q, "Parallel Custom Scan (bitbm25)");
+        let partial = (pt - ps) * 10.0 / rows;
+        // the serial share holds its ten tuples' CPU (0.1), the participant's a fraction of it
+        assert!(partial <= serial && partial >= serial - 0.1, "the Limit's share: a participant's {partial}, the serial scan's {serial}");
+    }
+
+    /// M-4: decision 25's option C takes out exactly the unordered scans, the serial one and the
+    /// partial one, for a generic top k: off, the paths offered are on's and those two, each at the
+    /// same costs (the baseline: what the planner offered before the switch existed); on, the
+    /// ordered serial and partial scans remain.
+    #[pg_test]
+    fn generic_order_pushdown_takes_only_the_unordered_scans() {
+        t_table();
+        force_parallel(4);
+        let paths = |on: bool| -> Vec<(String, f64, f64)> {
+            Spi::run(&format!(
+                "SET plan_cache_mode = force_generic_plan; SET bitbm25.enable_generic_order_pushdown = {};
+                 PREPARE g(text) AS SELECT id FROM t WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+                if on { "on" } else { "off" }
+            ))
+            .unwrap();
+            crate::scan::plan::LAST_PATH_COSTS.with(|p| p.borrow_mut().clear());
+            plan_of("EXECUTE g('w1')");
+            Spi::run("DEALLOCATE g").unwrap();
+            let mut v = crate::scan::plan::LAST_PATH_COSTS.with(|p| p.borrow().clone());
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v
+        };
+        let (on, off) = (paths(true), paths(false));
+        assert!(on.iter().any(|p| p.0 == "bitbm25 Row ordered") && on.iter().any(|p| p.0 == "bitbm25 Row ordered partial"), "{on:?}");
+        let mut taken = off.clone();
+        for p in &on {
+            let i = taken.iter().position(|q| q == p).unwrap_or_else(|| panic!("{p:?} is offered on, not off: on {on:?}, off {off:?}"));
+            taken.remove(i);
+        }
+        assert_eq!(taken.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["bitbm25 Row", "bitbm25 Row partial"], "off {off:?}, on {on:?}");
+    }
+
+    // ---- Task 4: the parallel claim contract with complete accounting (C2) ----
+
+    /// C2's settings: two workers, no costs, any number of matches; the leader not participating,
+    /// so the workers claim the parts (a participating leader claims them all before a worker
+    /// has started, at these sizes).
+    fn c2_settings() {
+        force_parallel(2);
+        Spi::run("SET parallel_leader_participation = off").unwrap();
+    }
+
+    /// p(id, body): 6,000 rows of w0–w99 and "common" (three of them "rare") in at least three
+    /// flushed segments; then, with reuse on, pending batches of 400, 100 and 50 rows (batch k's
+    /// words v<k>, its first row "rare"), each read as it lands: the leader's parts [400, 100, 50].
+    fn p_table(t: &str) {
+        Spi::run(&format!(
+            "CREATE TABLE {t} (id int PRIMARY KEY, body text, note text);
+             INSERT INTO {t} SELECT g, 'w' || g % 100 || ' common' || CASE WHEN g % 2000 = 7 THEN ' rare' ELSE '' END, CASE WHEN g % 50 = 0 THEN 'x' END FROM generate_series(1, 6000) g;
+             ANALYZE {t}; SET maintenance_work_mem = '64MB';
+             CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864)"
+        ))
+        .unwrap();
+        assert!(crate::testing::manifest_of(&format!("{t}_idx")).segments.len() >= 3);
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let mut from = 10_001;
+        for (k, n) in [400, 100, 50].into_iter().enumerate() {
+            Spi::run(&format!(
+                "INSERT INTO {t} SELECT g, 'v{} common w' || g % 100 || CASE WHEN g = {from} THEN ' rare' ELSE '' END, NULL FROM generate_series({from}, {}) g",
+                k + 1,
+                from + n - 1
+            ))
+            .unwrap();
+            from += n;
+            Spi::run(&format!("SELECT count(*) FROM {t} WHERE body ==> 'v1'")).unwrap();
+        }
+        Spi::run(&format!("ANALYZE {t}")).unwrap();
+        assert_eq!(pending_parts(&format!("{t}_idx")), [400, 100, 50]);
+    }
+
+    /// This backend's pending parts' rows (`test_pending_parts`).
+    fn pending_parts(index: &str) -> Vec<i64> {
+        Spi::connect(|c| c.select(&format!("SELECT rows FROM bitbm25.test_pending_parts('{index}'::regclass)"), None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap()).collect())
+    }
+
+    /// Kind 1's frame of this backend's parts: 4 + Σ (36 + cached length).
+    fn framed(index: &str) -> i64 {
+        4 + Spi::get_one::<i64>(&format!("SELECT sum(36 + cached_len)::int8 FROM bitbm25.test_pending_parts('{index}'::regclass)")).unwrap().unwrap_or(0)
+    }
+
+    /// `EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON)`'s plan of `sql`.
+    fn analyzed(sql: &str) -> serde_json::Value {
+        Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) {sql}")).unwrap().unwrap().0[0]["Plan"].clone()
+    }
+
+    /// C2's topology of `sql`, run once a worker launched (`with_worker`): a Gather or Gather Merge
+    /// that launched a worker over the parallel bitbm25 scan, whose accounting is complete, with
+    /// `claims` pending claims when given, and, when the leader doesn't participate, a worker that
+    /// returned rows (an actual partial scan). The scan node.
+    fn topology(sql: &str, claims: Option<i64>) -> serde_json::Value {
+        let plan = with_worker(|| analyzed(sql));
+        fn gather(n: &serde_json::Value) -> Option<serde_json::Value> {
+            if matches!(n["Node Type"].as_str(), Some("Gather" | "Gather Merge")) {
+                return Some(n.clone());
+            }
+            n.get("Plans")?.as_array()?.iter().find_map(gather)
+        }
+        fn scan(n: &serde_json::Value) -> Option<serde_json::Value> {
+            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("bitbm25")) {
+                return Some(n.clone());
+            }
+            n.get("Plans")?.as_array()?.iter().find_map(scan)
+        }
+        let g = gather(&plan).unwrap_or_else(|| panic!("{sql}: no Gather: {plan}"));
+        assert!(g["Workers Launched"].as_i64().is_some_and(|w| w >= 1), "{sql}: no worker launched: {g}");
+        let n = scan(&g).unwrap_or_else(|| panic!("{sql}: no bitbm25 scan under the Gather: {plan}"));
+        assert_eq!(n["Parallel Aware"], serde_json::json!(true), "{sql}: {n}");
+        assert_eq!(n["Pending Accounting"], serde_json::json!("complete"), "{sql}: {n}");
+        if let Some(c) = claims {
+            assert_eq!(n["Pending Claims"], serde_json::json!(c), "{sql}: {n}");
+        }
+        if Spi::get_one::<String>("SHOW parallel_leader_participation").unwrap().as_deref() == Some("off") {
+            let workers = n["Workers"].as_array().cloned().unwrap_or_default();
+            assert!(workers.iter().any(|w| w["Actual Rows"].as_f64().is_some_and(|r| r > 0.0)), "{sql}: no worker returned a row: {n}");
+        }
+        n
+    }
+
+    fn kind() -> u32 {
+        crate::scan::exec::parallel::LAST_KIND.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Parallel answers equal the serial plan's and the exactness reference holds.
+    fn exact(t: &str, sql: &str, how: How) {
+        let got = id_scores(sql);
+        let want = serial_id_scores(sql);
+        let all: std::collections::HashMap<i32, u32> = want.iter().copied().collect();
+        same(sql, how, &got, &want, &all);
+        crate::test_helpers::reference_ok(&format!("{t}_idx"), &["common", "rare", "v1 OR v2 OR v3", "w7 OR v3"]);
+    }
+
+    /// Kind 1, every shipped part claimed once: ordered (top 10 over fewer matches) and unordered
+    /// scans exact; "Pending Built" 0 and "Pending Prepared" 0 (the leader's parts were prepared
+    /// by `p_table`'s reads; the workers' come in the frame), "Pending Claims" the parts', with
+    /// the leader participating or not.
+    #[pg_test]
+    fn parallel_parts_disjoint_terms() {
+        p_table("p");
+        c2_settings();
+        let ordered = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'rare' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10";
+        let unordered = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'v1 OR v2 OR v3 OR rare'";
+        for leader in ["off", "on"] {
+            Spi::run(&format!("SET parallel_leader_participation = {leader}")).unwrap();
+            for (sql, how) in [(ordered, How::Ordered), (unordered, How::Set)] {
+                let n = topology(sql, Some(3));
+                assert_eq!(kind(), 1, "leader {leader}: {sql}");
+                assert_eq!(n["Pending Built"], serde_json::json!(0), "leader {leader}: {n}");
+                assert_eq!(n["Pending Prepared"], serde_json::json!(0), "leader {leader}: the parts were prepared already: {n}");
+                exact("p", sql, how);
+            }
+        }
+        assert_eq!(id_scores(ordered).len(), 6, "every rare row, fewer than the limit");
+    }
+
+    /// The pending peak combines by max, never summed: a leader's and its workers' counters
+    /// (`add_counters`, every other count summed), and one participant's preparations across
+    /// executions (`Counting::prepared_since` after two compactions, each with a peak of its own).
+    #[pg_test]
+    fn pending_peaks_combine_by_max() {
+        use crate::scan::exec::{Counting, HostCounters};
+        let a = HostCounters { pending_peak: 5, pending_rewritten: 1, pending_claims: 2, ..Default::default() };
+        let b = HostCounters { pending_peak: 7, pending_rewritten: 2, pending_claims: 3, ..Default::default() };
+        let c = crate::scan::exec::parallel::add_counters(a, &b);
+        assert_eq!((c.pending_peak, c.pending_rewritten, c.pending_claims), (7, 3, 5), "the peaks' max, the counts' sum");
+        Spi::run("SET bitbm25.enable_pending_reuse = on; CREATE TABLE pk (id int, body text); CREATE INDEX pk_idx ON pk USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)").unwrap();
+        let batch = |from: i32, n: i32| Spi::run(&format!("INSERT INTO pk SELECT g, 'c w' || g % 10 FROM generate_series({from}, {}) g", from + n - 1)).unwrap();
+        let read = || Spi::run("SELECT count(*) FROM pk WHERE body ==> 'c'").unwrap();
+        batch(1, 50);
+        read();
+        let counting = Counting::default();
+        let mut peaks = Vec::new();
+        // [50] and 50 more compact into [100]; [100] and 100 more into [200]
+        for (from, n) in [(51, 50), (101, 100)] {
+            batch(from, n);
+            let m = crate::view::prepared_mark();
+            read();
+            peaks.push(crate::view::prepared_since(m).2);
+            counting.prepared_since(m);
+        }
+        assert_eq!(pending_parts("pk_idx"), [200]);
+        assert!(peaks.iter().all(|&p| p > 0) && peaks[1] > peaks[0], "two compactions, each with its peak: {peaks:?}");
+        assert_eq!(counting.read().pending_peak, peaks[1], "the larger peak, not their sum: {peaks:?}");
+    }
+
+    /// A count over the parallel row scan (no bitbm25 count node): a part searched twice or missed
+    /// would change it.
+    #[pg_test]
+    fn parallel_parts_duplicate_sensitive_count() {
+        p_table("p");
+        c2_settings();
+        let sql = "SELECT count(*) FROM (SELECT id FROM p WHERE body ==> 'common' OFFSET 0) s";
+        let plan = plan_of(sql);
+        assert!(!plan.contains("bitbm25 count") && plan.contains("Parallel Custom Scan (bitbm25)"), "{plan}");
+        topology(sql, Some(3));
+        let count: i64 = Spi::get_one(sql).unwrap().unwrap();
+        assert_eq!(count, 6550);
+        assert_eq!(serial_rows(sql), vec!["(6550)".to_string()]);
+    }
+
+    /// A rescoring scan (a scoring option: every participant reads every part) exact to the bit,
+    /// with the parts shipped (kind 1) and as the leader's range (kind 2).
+    #[pg_test]
+    fn parallel_parts_rescoring() {
+        p_table("p");
+        c2_settings();
+        let sql = "SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM p WHERE body ==> 'rare OR v2 OR w3'";
+        for (cap, want) in [("256MB", 1), ("0", 2)] {
+            Spi::run(&format!("SET bitbm25.parallel_pending_bytes = '{cap}'")).unwrap();
+            let n = topology(sql, None);
+            assert_eq!(kind(), want, "cap {cap}");
+            if want == 2 {
+                assert!(n["Pending Built"].as_i64().is_some_and(|b| (1..=3).contains(&b)), "{n}");
+            }
+            exact("p", sql, How::Set);
+        }
+    }
+
+    /// A matcher that doesn't rescore searches heap batches: no part opened, nothing shipped
+    /// (kind 0), no claim, no build; exact.
+    #[pg_test]
+    fn parallel_matcher_without_rescoring() {
+        p_table("p");
+        c2_settings();
+        let sql = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'rare' OR note = 'x'";
+        assert!(plan_of(sql).contains("Mode: matcher"), "{}", plan_of(sql));
+        let n = topology(sql, Some(0));
+        assert_eq!(kind(), 0);
+        assert_eq!(n["Pending Built"], serde_json::json!(0), "{n}");
+        let (got, want) = (id_scores(sql), serial_id_scores(sql));
+        let all = want.iter().copied().collect();
+        same(sql, How::Set, &got, &want, &all);
+    }
+
+    /// No pending rows: kind 0, no claim, exact.
+    #[pg_test]
+    fn parallel_empty_list() {
+        p_table("p");
+        crate::test_helpers::flush_all("p_idx");
+        c2_settings();
+        let sql = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'v1 OR rare'";
+        topology(sql, Some(0));
+        assert_eq!(kind(), 0);
+        exact("p", sql, How::Set);
+    }
+
+    /// Twin tables p and q, each with parts [400, 100, 50] and 50 more rows landed unread: the
+    /// next reader compacts as it prepares ([400, 200]).
+    fn twins_with_compaction() {
+        for t in ["p", "q"] {
+            p_table(t);
+            Spi::run(&format!("INSERT INTO {t} SELECT g, 'v4 common w' || g % 100, NULL FROM generate_series(20001, 20050) g")).unwrap();
+        }
+    }
+
+    /// "Pending Peak" of a node (0 when absent).
+    fn peak(n: &serde_json::Value) -> i64 {
+        n["Pending Peak"].as_i64().unwrap_or_else(|| panic!("no Pending Peak: {n}"))
+    }
+
+    /// A nested-loop rescan of the Gather: counts add across executions, "Pending Peak" is the
+    /// largest single execution's (q's, measured apart from a twin state), and the answer exact.
+    #[pg_test]
+    fn parallel_parts_rescan() {
+        twins_with_compaction();
+        Spi::run("SET enable_material = off; SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+        c2_settings();
+        let once = topology("SELECT id, bitbm25.score(ctid) FROM q WHERE body ==> 'rare OR v4' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 100", None);
+        assert_eq!(pending_parts("q_idx"), [400, 200], "q compacted as it prepared");
+        let single = peak(&once);
+        assert!(single > 0, "{once}");
+        let sql = "SELECT g, x.id FROM generate_series(1, 3) g, LATERAL (SELECT id FROM p WHERE body ==> 'rare OR v4' ORDER BY bitbm25.score(ctid) DESC, id LIMIT g + 50) x";
+        assert!(plan_of(sql).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(sql));
+        let n = topology(sql, None);
+        assert_eq!(peak(&n), single, "the largest execution's peak, not a sum: {n}");
+        // each execution claims each of the two parts once
+        assert_eq!(n["Pending Claims"], serde_json::json!(6), "{n}");
+        assert_eq!(sorted(rows(sql)), sorted(serial_rows(sql)));
+        assert_eq!(rows(sql).len(), 51 + 52 + 53);
+    }
+
+    /// An aggregate reader's rescan (a count over the Gather, per outer row): the same checks.
+    #[pg_test]
+    fn parallel_aggregate_rescan() {
+        twins_with_compaction();
+        Spi::run("SET enable_material = off; SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+        c2_settings();
+        let once = topology("SELECT count(*) FROM (SELECT id FROM q WHERE body ==> 'common' OFFSET 0) s", None);
+        let single = peak(&once);
+        assert!(single > 0, "{once}");
+        let sql = "SELECT g, x.c FROM generate_series(1, 3) g, LATERAL (SELECT count(*) + 0 * g AS c FROM (SELECT id FROM p WHERE body ==> 'common' OFFSET 0) s) x";
+        assert!(plan_of(sql).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(sql));
+        let n = topology(sql, None);
+        assert_eq!(peak(&n), single, "{n}");
+        assert_eq!(n["Pending Claims"], serde_json::json!(6), "{n}");
+        assert_eq!(rows(sql), ["(1,6600)", "(2,6600)", "(3,6600)"]);
+        assert_eq!(rows(sql), serial_rows(sql));
+    }
+
+    /// The cap at the frame's size − 1 ships the range (kind 2: at most one build per
+    /// participant) and at the frame's size the parts (kind 1: no build), with the leader
+    /// participating or not; exact each time.
+    #[pg_test]
+    fn parallel_rescoring_across_cap() {
+        p_table("p");
+        c2_settings();
+        let sql = "SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM p WHERE body ==> 'rare OR v3 OR w9'";
+        let f = framed("p_idx");
+        for leader in ["on", "off"] {
+            Spi::run(&format!("SET parallel_leader_participation = {leader}")).unwrap();
+            Spi::run(&format!("SET bitbm25.parallel_pending_bytes = {}", f - 1)).unwrap();
+            let n = topology(sql, None);
+            assert_eq!(kind(), 2, "leader {leader}: {f} - 1");
+            let participants = 1 + n["Workers"].as_array().map_or(0, Vec::len) as i64;
+            assert!(n["Pending Built"].as_i64().is_some_and(|b| b >= 1 && b <= participants), "leader {leader}: {n}");
+            exact("p", sql, How::Set);
+            Spi::run(&format!("SET bitbm25.parallel_pending_bytes = {f}")).unwrap();
+            let n = topology(sql, None);
+            assert_eq!(kind(), 1, "leader {leader}: {f}");
+            assert_eq!(n["Pending Built"], serde_json::json!(0), "leader {leader}: {n}");
+            exact("p", sql, How::Set);
+        }
+    }
+
+    /// A LIMIT stops the leader while its workers hold their reports (`test_hold_worker_report`):
+    /// its shutdown snapshots "incomplete" before releasing them, and the statement returns.
+    /// The leader participates: it returns the LIMIT's row itself (a worker's tuples reach the
+    /// leader only once the worker detaches its queue, after its report). Positive control:
+    /// without the hold and the LIMIT, "complete".
+    #[pg_test]
+    fn parallel_limit_incomplete() {
+        p_table("p");
+        c2_settings();
+        Spi::run("SET parallel_leader_participation = on; SELECT bitbm25.test_hold_worker_report(true)").unwrap();
+        let plan = with_worker(|| analyzed("SELECT id FROM p WHERE body ==> 'common' LIMIT 1"));
+        Spi::run("SELECT bitbm25.test_hold_worker_report(false)").unwrap();
+        let text = plan.to_string();
+        assert!(text.contains("\"Workers Launched\":1") || text.contains("\"Workers Launched\":2"), "{plan}");
+        assert!(text.contains("\"Pending Accounting\":\"incomplete\""), "{plan}");
+        Spi::run("SET parallel_leader_participation = off").unwrap();
+        topology("SELECT id FROM p WHERE body ==> 'common'", Some(3));
+    }
+
+    /// I30: the data-dependent pending counters print under the engine counters' decision: an
+    /// owner sees them; a role a row-level security policy restricts sees none (its engine
+    /// counters hidden too: the positive control), also through a partitioned table. Each plan
+    /// is C2's parallel topology (the restricted role's claims unread: they're hidden).
+    #[pg_test]
+    fn pending_counters_respect_rls() {
+        p_table("p");
+        Spi::run(
+            "CREATE TABLE pp (id int, grp int, body text) PARTITION BY LIST (grp);
+             CREATE TABLE pp0 PARTITION OF pp FOR VALUES IN (0); CREATE TABLE pp1 PARTITION OF pp FOR VALUES IN (1);
+             INSERT INTO pp SELECT g, g % 2, 'w' || g % 10 || ' common' FROM generate_series(1, 6000) g;
+             ANALYZE pp; SET maintenance_work_mem = '64MB';
+             CREATE INDEX pp_idx ON pp USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864);
+             INSERT INTO pp SELECT g, g % 2, 'v1 common' FROM generate_series(10001, 10100) g;
+             ANALYZE pp;
+             CREATE ROLE bitbm25_rls; GRANT SELECT ON p, pp TO bitbm25_rls; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_rls;
+             CREATE POLICY even ON p USING (id % 2 = 0); CREATE POLICY even ON pp USING (id % 2 = 0)",
+        )
+        .unwrap();
+        c2_settings();
+        let gated = ["Pending Built", "Pending Bytes", "Pending Peak", "Pending Rewritten", "Pending Claims"];
+        let nodes = |plan: &serde_json::Value| -> Vec<serde_json::Value> {
+            fn walk(n: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+                if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("bitbm25")) {
+                    out.push(n.clone());
+                }
+                for c in n.get("Plans").and_then(|p| p.as_array()).into_iter().flatten() {
+                    walk(c, out);
+                }
+            }
+            let mut out = Vec::new();
+            walk(plan, &mut out);
+            assert!(!out.is_empty(), "no bitbm25 scan: {plan}");
+            out
+        };
+        for (sql, claims) in [("SELECT id FROM p WHERE body ==> 'v1 OR rare'", Some(3)), ("SELECT id FROM pp WHERE body ==> 'v1'", None)] {
+            topology(sql, claims);
+            for n in nodes(&analyzed(sql)) {
+                for g in gated {
+                    assert!(n[g].is_i64(), "the owner sees {g}: {n}");
+                }
+                assert!(n.get("Engine Counters").is_none(), "{n}");
+            }
+            Spi::run("ALTER TABLE p ENABLE ROW LEVEL SECURITY; ALTER TABLE pp ENABLE ROW LEVEL SECURITY; SET ROLE bitbm25_rls").unwrap();
+            topology(sql, None);
+            let plan = analyzed(sql);
+            Spi::run("RESET ROLE; ALTER TABLE p DISABLE ROW LEVEL SECURITY; ALTER TABLE pp DISABLE ROW LEVEL SECURITY").unwrap();
+            for n in nodes(&plan) {
+                for g in gated {
+                    assert!(n.get(g).is_none(), "{sql}: a restricted role sees no {g}: {n}");
+                }
+                assert_eq!(n["Engine Counters"], serde_json::json!("hidden (row-level security)"), "{sql}: positive control: {n}");
+                assert!(n["Pending Prepared"].is_i64() && n["Heap Fetches"].is_i64(), "{sql}: {n}");
+            }
+        }
+    }
+
+    /// Parts across the ordinal wrap, shipped and claimed: exact.
+    #[pg_test]
+    fn parallel_parts_across_wrap() {
+        Spi::run(
+            "CREATE TABLE p (id int PRIMARY KEY, body text, note text);
+             INSERT INTO p SELECT g, 'w' || g % 100 || ' common' || CASE WHEN g % 2000 = 7 THEN ' rare' ELSE '' END, NULL FROM generate_series(1, 6000) g;
+             ANALYZE p; SET maintenance_work_mem = '64MB';
+             CREATE INDEX p_idx ON p USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864);
+             INSERT INTO p VALUES (9000, 'seed common', NULL)",
+        )
+        .unwrap();
+        crate::test_helpers::flush_all("p_idx");
+        Spi::run(&format!("SELECT bitbm25.test_set_pending_ordinal('p_idx'::regclass, {})", u32::MAX - 2)).unwrap();
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let mut from = 10_001;
+        for (k, n) in [160, 40, 20].into_iter().enumerate() {
+            Spi::run(&format!(
+                "INSERT INTO p SELECT g, 'v{} common w' || g % 100 || ' ' || repeat('pad' || g % 13 || ' ', 40) || CASE WHEN g = {from} THEN ' rare' ELSE '' END, NULL FROM generate_series({from}, {}) g",
+                k + 1,
+                from + n - 1
+            ))
+            .unwrap();
+            from += n;
+            Spi::run("SELECT count(*) FROM p WHERE body ==> 'v1'").unwrap();
+        }
+        Spi::run("ANALYZE p").unwrap();
+        let m = crate::testing::meta_of("p_idx").pending;
+        assert!(m.tail.ordinal < m.head.ordinal, "the ordinals wrapped: {m:?}");
+        assert_eq!(pending_parts("p_idx"), [160, 40, 20]);
+        c2_settings();
+        let sql = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'v1 OR v2 OR v3 OR rare'";
+        topology(sql, Some(3));
+        assert_eq!(kind(), 1);
+        exact("p", sql, How::Set);
     }
 }

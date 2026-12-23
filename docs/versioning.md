@@ -18,8 +18,10 @@ The extension's version comes from `pg/Cargo.toml`. The control file's `default_
 at build time, and `bitbm25.index_info(index) ->> 'extension_version'` reports the version that is
 running. The engine crate `bitbm25` has its own version in `Cargo.toml`, and it is not published.
 
-No release exists yet. Every manifest on `main` says 0.1.0, and `META.json` marks the release
-status `unstable`. [CHANGELOG.md](../CHANGELOG.md) records each release.
+No release exists yet. On `main`, the engine's `Cargo.toml` says 0.1.0. The extension's
+`pg/Cargo.toml`, `META.json` and the package definitions in `packaging/` say 0.1.1, and `META.json`
+marks the release status `unstable`. Earlier builds of the extension from `main` called themselves
+0.1.0. [CHANGELOG.md](../CHANGELOG.md) records each release.
 
 ## What counts as breaking
 
@@ -57,6 +59,10 @@ checks:
 
 `bitbm25.index_info(index) -> 'formats'` shows an index's layout, descriptor and segment versions.
 
+The rows of the pending list have no version of their own. Extension 0.1.1 can store a row's analyzed
+terms there, and reads the rows that 0.1.0 stored. A 0.1.0 build reports a row of analyzed terms as
+`index-corrupted`.
+
 The inspection functions don't all read every format, so a success from one is not proof that the
 index is compatible. A function raises `reindex-required` only for a format it reads:
 
@@ -92,7 +98,8 @@ doesn't. A change to which rows match a query is breaking too.
 
 ## How upgrades ship
 
-No release has gone through an upgrade yet, so this section describes the intended process. An
+No release has gone through an upgrade yet, so this section describes the intended process. It holds
+for an upgrade from a build of `main` that calls itself 0.1.0 to 0.1.1 too. An
 upgrade has two parts, the shared library and the SQL objects.
 
 1. Install the new package. A backend loads the library the first time it opens a bitbm25 index,
@@ -108,10 +115,11 @@ upgrade has two parts, the shared library and the SQL objects.
 3. Rebuild the indexes that the release notes name, if any, as
    [Rebuild without downtime](operations.md#rebuild-without-downtime) describes.
 
-No update script exists yet, because no release exists yet. The extension's version follows the
+One update script exists, `pg/sql/pg_bitbm25--0.1.0--0.1.1.sql`. It adds `bitbm25.backend_merges()`
+and `bitbm25.segment_count(index)` and changes no index. The extension's version follows the
 crate's, so every release changes it. Each release ships an update script from the versions it
-supports upgrading from, even when no SQL object changes. Postgres's
-[extension packaging](https://www.postgresql.org/docs/18/extend-extensions.html#EXTEND-EXTENSIONS-UPDATES)
+supports upgrading from, even when no SQL object changes. Postgres's [extension
+packaging](https://www.postgresql.org/docs/18/extend-extensions.html#EXTEND-EXTENSIONS-UPDATES)
 documentation describes update scripts.
 
 ### Which changes need a REINDEX
@@ -121,13 +129,17 @@ documentation describes update scripts.
 | A release whose reader can't read a format that an index uses | Yes, that index | Queries on it fail with `reindex-required` until the rebuild. |
 | `ALTER INDEX ... SET` of an option the build records: a text field's analysis options, `k1`, `b`, `positions` or `position_gaps`, or the index's `engine_tuning`, `order_field` or `partition_by` | Yes, that index | Queries fail with `reindex-required` from the `ALTER` until the rebuild. Inserts and VACUUM go on with the options the index was built with. To make the change without failing queries, build a new index and use the `retired` switchover. A change that leaves the effective value the same, such as an index-level option that a column's own option overrides, needs no rebuild. |
 | The indexed columns | A new index | Build it and use the `retired` switchover. |
-| `target_segment_count` | No | Without `partition_by`, it takes effect at the next build and VACUUM. With `partition_by`, it sets how many key ranges the next build asks for, and VACUUM doesn't use it. |
-| `max_merged_segment_size` | No | Takes effect at the next build and VACUUM. |
+| `target_segment_count` | No | Without `partition_by`, it takes effect at the next build and merge. With `partition_by`, it sets how many key ranges the next build asks for, and merges don't use it. |
+| `max_merged_segment_size` | No | Takes effect at the next build and merge. |
+| `pending_analyzed` | No | Takes effect at the next insert. Rows already in the pending list stay as they were stored. |
+| `merge_on_insert` | No | Takes effect at the next statement. |
 | `score_stop_words`, `retired` | No | Takes effect without a rebuild. |
 | A `bitbm25.*` setting | No | Settable per session, role or database. |
 
 The tests check that the extension refuses an index with an old metapage layout
-(`old_layout_refused` in `pg/src/descriptor_tests.rs`). No upgrade from one released version to
+(`old_layout_refused` in `pg/src/descriptor_tests.rs`). Given an installation of an earlier build,
+`pg/t/050_pending_records.pl` writes indexes with that build, reads and extends them with the new
+one, and runs the update script. CI doesn't run that case. No upgrade from one released version to
 another has been tested, since no release exists. A release that drops a format reader will say in
 the changelog which indexes need a rebuild, and whether writes go on before it.
 

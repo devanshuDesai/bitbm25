@@ -1301,8 +1301,8 @@ unsafe fn agg_private(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOpt
     }
 }
 
-/// A count node's path in `output`.
-unsafe fn add_count_path(output: *mut pg_sys::RelOptInfo, target: *mut pg_sys::PathTarget, rows: f64, (startup, total): (f64, f64), private: *mut pg_sys::List, child: Option<*mut pg_sys::CustomPath>) {
+/// A count node's path in `output` (`alone`: as its only path).
+unsafe fn add_count_path(output: *mut pg_sys::RelOptInfo, target: *mut pg_sys::PathTarget, rows: f64, (startup, total): (f64, f64), private: *mut pg_sys::List, child: Option<*mut pg_sys::CustomPath>, alone: bool) {
     // SAFETY: a CustomPath made as makeNode makes it.
     unsafe {
         let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
@@ -1319,7 +1319,11 @@ unsafe fn add_count_path(output: *mut pg_sys::RelOptInfo, target: *mut pg_sys::P
         }
         (*p).custom_private = private;
         (*p).methods = &raw const crate::scan::count::PATH_METHODS;
-        pg_sys::add_path(output, p.cast());
+        if alone {
+            (*output).pathlist = node_list(&[p.cast()]);
+        } else {
+            pg_sys::add_path(output, p.cast());
+        }
     }
 }
 
@@ -1384,7 +1388,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
         // 5. the path
         let rows = if scan.keys().is_empty() { 1.0 } else { groups };
         let list = agg_private(root, input, private, tree, &scan, &tuple, (*parse).havingQual, &exprs);
-        add_count_path(output, target, rows, (cost, cost), list, None);
+        add_count_path(output, target, rows, (cost, cost), list, None, false);
     }
 }
 
@@ -1552,7 +1556,11 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         let cost = crate::scan::cost::window_count(&est, input, k) + groups * pg_sys::cpu_tuple_cost;
         let tuple: Vec<*mut pg_sys::Node> = funcs.iter().map(|&f| f.cast()).collect();
         let list = agg_private(root, input, private, tree, &scan, &tuple, std::ptr::null_mut(), &exprs);
-        add_count_path(output, target, (*child).path.rows, ((*child).path.startup_cost + cost, (*child).path.total_cost + cost), list, Some(child));
+        // decision 25 (option C): with a generic parameter driving the estimate, the count beside
+        // the top k is the window's plan (as the relation's unordered scan goes for a top k; a
+        // window function leaves the scan no k of its own, I-1)
+        let alone = crate::scale::ENABLE_GENERIC_ORDER_PUSHDOWN.get() && crate::scan::match_operators().is_some_and(|op| crate::scan::plan::generic_drives(root, input, op));
+        add_count_path(output, target, (*child).path.rows, ((*child).path.startup_cost + cost, (*child).path.total_cost + cost), list, Some(child), alone);
     }
 }
 

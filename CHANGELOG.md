@@ -4,14 +4,16 @@ This file records the user-visible changes to the bitbm25 engine and to pg_bitbm
 extension. It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version numbers
 follow [docs/versioning.md](docs/versioning.md).
 
-<!-- owner to set: the version number of the first release. Cargo.toml, pg/Cargo.toml, META.json
-and packaging/debian/changelog on main all still say 0.1.0. This file uses 0.1.0 for the engine
-as it stood at commit 39367f4, so the first release needs a later number. -->
+<!-- owner to set: the version number of the first release. On main, Cargo.toml says 0.1.0, and
+pg/Cargo.toml, META.json and the definitions in packaging/ say 0.1.1. This file uses 0.1.0 for the
+engine as it stood at commit 39367f4, so the engine's first release needs a later number. -->
 
 ## Unreleased
 
 Everything in this section is new since 0.1.0. The largest addition is pg_bitbm25, the Postgres
-extension, whose reference is [pg/README.md](pg/README.md).
+extension, whose reference is [pg/README.md](pg/README.md). The extension is at 0.1.1. Earlier builds
+of it from `main` called themselves 0.1.0, and
+[docs/versioning.md](docs/versioning.md#how-upgrades-ship) says how to update from one.
 
 ### Postgres extension
 
@@ -30,14 +32,31 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - Index pages follow the WAL rules of Postgres's own indexes, so crash recovery, streaming
   replicas and base backups work for them as for any index.
 - Cache files. Each server keeps a copy of each segment's bytes in `$PGDATA/bitbm25_cache`, and
-  every backend maps that file. A build tries to write the cache files of the segments it
-  publishes, and a backend builds a missing one from the pages.
+  every backend maps that file. A build, a flush or a merge tries to write the cache files of the
+  segments it publishes. One backend builds a missing file from the pages while the others that need
+  it wait, except that a VACUUM builds its own. The files are synced as Postgres syncs its own, by
+  the same settings. With `fsync = off`, each start of the server clears them.
 - Inserts go to a pending list that queries search. When an insert leaves the list over
   `max_mutable_segment_size` bytes or 16,384 rows, the inserter flushes it if the index's structure
-  lock is free. Over four times either threshold, the inserter waits for the lock.
-- VACUUM excludes dead rows, flushes the pending list, merges segments as the engine's merge plan
-  and the merge options say, skipping a merge that doesn't fit in `maintenance_work_mem`, and
-  recycles pages.
+  lock is free. Over four times either threshold, the inserter waits for the lock. It polls for it,
+  so its wait never makes the deadlock check cancel an autovacuum worker.
+- An insert checks a row against the engine's limits before it stores it, so every pending row can be
+  flushed. A row past them fails with `row-positions-over-limit`, `row-too-large`,
+  `analyzed-row-invalid` or `pending-record-too-large`.
+- Index option `pending_analyzed`, off by default. With it, an insert stores each row's analyzed
+  terms, so queries and flushes don't analyze the row again.
+- Index option `merge_on_insert`, off by default. With it, a statement that flushed the pending list
+  merges segments once at its end, within `maintenance_work_mem`. `bitbm25.backend_merges()` counts
+  this backend's attempts by outcome, `bitbm25.backend_flushes()` its flushes, and
+  `bitbm25.segment_count(index)` returns the index's number of segments.
+- VACUUM frees the page claims of writers that died, excludes dead rows, flushes the pending list,
+  merges segments as the engine's merge plan and the merge options say, and recycles pages. It
+  estimates each merge's memory against `maintenance_work_mem`, merges a run that needs more in parts
+  that fit, and leaves out what doesn't.
+- VACUUM and merges check the checksum of what they read of a segment's cache file. A damaged file is
+  removed, and the server log gets a line with `cache-file-mismatch`.
+- Wait events `Bitbm25CacheFileWrite`, `Bitbm25CacheFileSync` and `Bitbm25StructureLock`, of type
+  `Extension`.
 - Index options `k1`, `b`, `positions`, `max_mutable_segment_size`, `dead_percent_threshold`,
   `engine_tuning`, `order_field` and `retired`.
 - `retired = true` takes an index out of planning, so a new index can be built beside an old one
@@ -47,7 +66,7 @@ extension, whose reference is [pg/README.md](pg/README.md).
   inserts, updates and deletes.
 - Works in `UPDATE`, `DELETE`, `SELECT ... FOR UPDATE`, cursors, prepared statements and generic
   plans, under row-level security, with expression and partial indexes, on unlogged tables, and on
-  streaming replicas. On a replica, two races with replay raise SQLSTATE 40001 for the client to
+  streaming replicas. On a replica, races with replay raise SQLSTATE 40001 for the client to
   retry.
 - `bitbm25.verify(index, deep)` checks the segments of an index's current manifest, their
   exclusions, the pending list and those segments' cache files on the server where it runs. It
@@ -166,9 +185,13 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - `EXPLAIN (ANALYZE)` counters: `Segments`, `Segments Pruned`, `Blocks Scored`,
   `Blocks Skipped By Bound`, `Blocks Skipped By Filter`, `Rows Scored`, `Searches`,
   `Heap Fetches`, `Heap Pages`, `Cache Files Mapped`, `Cache Files Built` and
-  `Pending Rows Searched`.
-- Four switches, each off by default: `bitbm25.enable_read_stream`, `bitbm25.enable_index_only`,
-  `bitbm25.enable_join_limit_hint` and `bitbm25.enable_pending_reuse`.
+  `Pending Rows Searched`, and the pending rows' preparation in `Pending Prepared`,
+  `Pending Built`, `Pending Claims`, `Pending Bytes`, `Pending Peak` and `Pending Rewritten`.
+- Five switches, each off by default: `bitbm25.enable_read_stream`, `bitbm25.enable_index_only`,
+  `bitbm25.enable_join_limit_hint`, `bitbm25.enable_pending_reuse` and
+  `bitbm25.enable_generic_order_pushdown`.
+- Planner costs calibrated against measured scans. The heap pages of a scan in score or column order
+  are priced as Postgres prices an index scan's, and a `LIMIT` is priced by the rows it returns.
 - Parallel `CREATE INDEX` and `REINDEX` with the workers Postgres plans for them, controlled by
   `bitbm25.enable_parallel_build`. A parallel build falls back to a serial one when no worker
   starts. A build that takes at least `bitbm25.build_summary_min_duration`, one minute by default,
@@ -217,6 +240,9 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - `bitbm25::highlight` and `bitbm25::snippet`, which work from a row's text alone.
 - `Builder::write_to` writes a segment to any `io::Write`, after it assembles the segment in
   memory. Merges encode terms on several threads.
+- `RowAnalyzer` analyzes one row into bytes that `decode_analyzed` reads and a `Builder` adds without
+  analyzing the text again. `PreparedMerge` sizes a merge before it runs, so that a host can admit it
+  against a memory budget. `Merge::finish` returns the merged segment instead of writing it.
 - In Python, `bitbm25.build` writes an index file from batches of rows, several at once on its
   threads, through temporary segments. Its final merge holds arrays that grow with the number of
   rows. `bitbm25.highlight` and

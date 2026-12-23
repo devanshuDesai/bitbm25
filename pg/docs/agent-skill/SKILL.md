@@ -55,7 +55,7 @@ Keywords are upper case. Phrases, spans and positional filters need `positions =
 
 ## Switches
 
-- Index options in `WITH (...)`, which a text column can override in `bitbm25_text_ops (...)`: the analysis options (`tokenizer`, `stemmer`, `stopwords`, `case_folding`, `accent_folding` and more), `search_<option>` for the query side, `positions`, `position_gaps`, `k1` and `b`. Only in `WITH (...)`: `max_mutable_segment_size`, `dead_percent_threshold`, `order_field`, `retired` (take an index out of planning without a rebuild). Rebuild when a change alters what the build recorded.
+- Index options in `WITH (...)`, which a text column can override in `bitbm25_text_ops (...)`: the analysis options (`tokenizer`, `stemmer`, `stopwords`, `case_folding`, `accent_folding` and more), `search_<option>` for the query side, `positions`, `position_gaps`, `k1` and `b`. Only in `WITH (...)`: `max_mutable_segment_size`, `pending_analyzed` (inserts store analyzed terms, so queries and flushes don't analyze pending rows again), `merge_on_insert` (a statement that flushed merges once at its end, within `maintenance_work_mem`; read `bitbm25.backend_merges()` and `bitbm25.segment_count(index)`), `dead_percent_threshold`, `order_field`, `retired` (take an index out of planning without a rebuild). Rebuild when a change alters what the build recorded.
 - Settings: `bitbm25.enable_matcher_scan` (off: a query needing a bitbm25 matcher scan is an error; Postgres can still test a `==>` per row as a filter), `bitbm25.planner_warnings` (on: NOTICEs saying what wasn't pushed down), `bitbm25.fuzzy_transposition_cost` (2, TIN's; 1, ParadeDB's), `bitbm25.debug_multi_index` (forces how `==>` on several indexes combine; tests and comparisons).
 
 ## Errors

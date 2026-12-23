@@ -747,6 +747,76 @@ mod tests {
         }
     }
 
+    /// Harness finding 16: `index_info`'s `metapage.blocks` is the metapage's `blocks`, the file's
+    /// length as the index accounts for it (a claim may have extended the file past it), so a
+    /// reader can judge growth against it rather than against the file. Finding 17:
+    /// `metapage.free_runs` is the free list's run count, its fragmentation (release builds have
+    /// no other window on it).
+    #[pg_test]
+    fn index_info_reports_blocks() {
+        Spi::run(
+            "CREATE TABLE ib (id int, body text);
+             CREATE INDEX ib_idx ON ib USING bitbm25 (body) WITH (max_mutable_segment_size = 131072);
+             INSERT INTO ib SELECT g, bitbm25.test_entropy_text(g, 2000) FROM generate_series(1, 200) g",
+        )
+        .unwrap();
+        let blocks = || jsonb("SELECT bitbm25.index_info('ib_idx')")["metapage"]["blocks"].clone();
+        let meta = crate::testing::meta_of("ib_idx").blocks;
+        assert!(meta > 1, "a weak setup: meta.blocks {meta}");
+        assert_eq!(blocks(), serde_json::json!(meta));
+        assert!(meta as i64 <= one("SELECT pg_relation_size('ib_idx') / 8192"), "within the file");
+        Spi::run("INSERT INTO ib SELECT g, bitbm25.test_entropy_text(g, 2000) FROM generate_series(201, 400) g").unwrap();
+        let grown = crate::testing::meta_of("ib_idx").blocks;
+        assert!(grown > meta, "the flushes grew it: {meta} to {grown}");
+        assert_eq!(blocks(), serde_json::json!(grown), "and index_info follows");
+        let free_runs = || jsonb("SELECT bitbm25.index_info('ib_idx')")["metapage"]["free_runs"].clone();
+        assert_eq!(free_runs(), serde_json::json!(crate::testing::manifest_of("ib_idx").free.runs().len()), "the free list's runs");
+        Spi::run("SELECT bitbm25.test_fragment_free('ib_idx'::regclass, 7)").unwrap();
+        assert_eq!(crate::testing::manifest_of("ib_idx").free.runs().len(), 7, "a weak setup: the free list fragmented");
+        assert_eq!(free_runs(), serde_json::json!(7), "seven one-page runs free");
+    }
+
+    /// Task 10 fix 4 (B): index_info's metapage counts its claims by owner as VACUUM's reclaim
+    /// tells them apart: the pending list's, released by a cancelled writer, a writer still running
+    /// (this transaction), and ended writers' (a dead writer's, and a dead VACUUM's), which the
+    /// reclaim frees. Each kind made (the pending list's by a long text, whose pages it holds until
+    /// a flush), then a reclaim: exactly the ended ones go with the pending and released records
+    /// any swap publishes, and the running writer's stays.
+    #[pg_test]
+    fn index_info_counts_claims_by_owner() {
+        use crate::page::alloc::{extend, Claim, Runs, VACUUM_OWNER};
+        Spi::run(
+            "CREATE TABLE io (id int, body text);
+             CREATE INDEX io_idx ON io USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, pending_analyzed = false);
+             INSERT INTO io VALUES (1, repeat('long ', 4000))",
+        )
+        .unwrap();
+        let kinds = || {
+            let m = jsonb("SELECT bitbm25.index_info('io_idx')")["metapage"].clone();
+            let by = &m["claims_by_owner"];
+            let k = ["pending", "released", "live", "ended"].map(|k| by[k].as_i64().unwrap_or(-1));
+            assert_eq!(m["claims"].as_i64(), Some(k.iter().sum::<i64>()), "every claim has one kind: {m}");
+            k
+        };
+        let pending = kinds()[0];
+        assert!(pending >= 1, "a weak setup: the long text's pages are not the pending list's claim ({pending})");
+        Spi::run("SELECT * FROM bitbm25.test_write_claimed('io_idx'::regclass, 9000)").unwrap();
+        Spi::run("SELECT bitbm25.test_claim_private('io_idx'::regclass, 2)").unwrap();
+        let rel = crate::testing::open_named("io_idx");
+        {
+            let _lock = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+            crate::page::meta::update_meta(&rel, |m| {
+                let pages = extend(&rel, m, 2, 2).0;
+                for (owner, page) in [(pg_sys::TransactionId::from(3u32), pages[0]), (VACUUM_OWNER, pages[1])] {
+                    m.in_flight.push(Claim { owner, pages: Runs::from_pages([page]), unused: Default::default() });
+                }
+            });
+        }
+        assert_eq!(kinds(), [pending, 1, 1, 2], "pending, released, live, ended");
+        Spi::run("SELECT bitbm25.test_reclaim_in_flight('io_idx'::regclass)").unwrap();
+        assert_eq!(kinds(), [0, 0, 1, 0], "the reclaim freed the ended writers' claims; the running writer's stays");
+    }
+
     #[pg_test]
     fn index_info_lists_fields_and_columns() {
         bound_tables();

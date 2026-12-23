@@ -550,7 +550,7 @@ mod review {
         let m = q.matcher().unwrap();
         let row = format!("{} x", words[..10_000].join(" "));
         for _ in 0..3 {
-            assert!(m.matches(&Analyzer::whitespace(), &row));
+            assert!(m.matches(&Analyzer::whitespace(), &row).unwrap());
         }
         assert!(t0.elapsed().as_secs_f64() < 10.0, "{:?}", t0.elapsed());
     }

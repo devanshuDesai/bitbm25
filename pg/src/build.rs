@@ -29,7 +29,7 @@ use crate::ids::pack;
 use crate::inject::injection_point;
 use crate::row::OwnedRow;
 use crate::page::chain::{ChainWriter, WriteMode};
-use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry};
+use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry, StructureGuard};
 use crate::page::meta::new_chain_id;
 use crate::page::stamp::Kind;
 
@@ -208,7 +208,8 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
         // the row's key range (spec §5): its builder
         let range = usize::from(s.desc.range_of_row(&s.key_cols, &row.values));
         let b = s.builders[range].get_or_insert_with(|| s.desc.builder());
-        row.add_to(b, id).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        // a row past the position limits names itself (C16: stored before the limit was in force)
+        row.add_to(b, id).unwrap_or_else(|e| crate::pending::raise_raw_refusal(&PgRelation::from_pg(s.index), &s.desc, id, &row, e));
         s.rows += 1;
         s.builder_rows[range] += 1;
         if b.memory_bytes() > s.limit {
@@ -503,6 +504,8 @@ fn prepass_limit() -> i64 {
 /// it (and `bitbm25.enable_parallel_build`), the scan is a parallel one; with none launched, or no
 /// DSM segment to give them, it is serial, as Postgres's own builds fall back.
 pub(crate) fn build(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: Descriptor) -> (f64, u64) {
+    #[cfg(feature = "measure")]
+    crate::scratch_server::scratch_server_attach();
     // SAFETY: the build's IndexInfo.
     let planned = unsafe { (*info).ii_ParallelWorkers };
     let workers = if planned > 0 && crate::scale::ENABLE_PARALLEL_BUILD.get() { planned } else { 0 };
@@ -565,10 +568,16 @@ fn finish(index: &PgRelation, state: &State, mem: usize, target: Option<u32>, ca
         injection_point(c"bitbm25-parallel-build-before-publish");
     }
     progress(PHASE_PUBLISH);
-    let _lock = structure_lock(index, true);
-    for (path, seg) in &segs {
-        publish(index, path, seg);
+    // each segment's cache file copied, CRC'd and synced before the structure lock
+    let drafts: Vec<crate::cache::Draft> = segs.iter().map(|(path, _)| crate::cache::Draft::copy(index, path)).collect();
+    let mut dirs = crate::cache::DirSync::none();
+    {
+        let guard = structure_lock(index, true).expect("waited for");
+        for ((path, seg), draft) in segs.iter().zip(drafts) {
+            dirs.extend(publish(index, &guard, path, seg, draft));
+        }
     }
+    dirs.sync();
     summary(started, state.rows, &segs, workers);
 }
 
@@ -742,8 +751,15 @@ fn merge_files(state: &State, budget: usize, target: Option<u32>, cap: Option<u6
     segs
 }
 
-/// Copies a segment file into a new page chain and adds it to the manifest.
-pub(crate) fn publish(index: &PgRelation, path: &PathBuf, seg: &Segment) {
+/// Copies a segment file into a new page chain and adds it to the manifest, its cache file (`draft`,
+/// copied from the same file before the structure lock) installed just before, so the first query
+/// maps it and builds nothing. The chain id is allocated here, under the lock, so the WAL that
+/// holds it is flushed here too, once per segment: writing every segment's chain before publishing
+/// any would hold all of a build's pages in flight in the metapage at once. (A build's structure
+/// lock is uncontended: no other backend writes an index being built.) The directory to sync once
+/// the lock is released is returned.
+pub(crate) fn publish(index: &PgRelation, guard: &StructureGuard, path: &PathBuf, seg: &Segment, draft: crate::cache::Draft) -> crate::cache::DirSync {
+    assert_eq!(guard.rel().oid(), index.oid(), "the structure lock of the index built");
     let id = new_chain_id(index);
     let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
     let mut f = File::open(path).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", path.display()), e));
@@ -751,8 +767,10 @@ pub(crate) fn publish(index: &PgRelation, path: &PathBuf, seg: &Segment) {
     let (chain, crc, claims) = w.finish().unwrap_or_else(|e| crate::diag::raise_io("write a bitbm25 segment chain", e));
     let info = seg.info();
     let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
-    swap(index, Delta::AddSegments { segs: vec![entry.clone()], flushed: None, claims });
-    crate::cache::seed(index, &entry, path); // the first query maps it, builds nothing
+    let wal = crate::cache::flush_wal(index);
+    let installed = crate::cache::install(guard, &wal, [(&entry, draft)]);
+    swap(index, Delta::AddSegments { segs: vec![entry], flushed: None, claims });
+    installed.published()
 }
 
 // ---- the parallel build (spec §2; rulings R15, R16) ----
@@ -826,9 +844,9 @@ impl Shared {
         unsafe { self.0.add(1).cast::<Slot>().add(self.head().participants as usize).cast::<u8>() }
     }
 
-    fn descriptor(&self) -> Descriptor {
+    fn descriptor(&self, key_types: &[pg_sys::Oid]) -> Descriptor {
         // SAFETY: desc_len bytes the leader copied in.
-        Descriptor::decode(unsafe { std::slice::from_raw_parts(self.bytes(), self.head().desc_len as usize) })
+        Descriptor::decode(unsafe { std::slice::from_raw_parts(self.bytes(), self.head().desc_len as usize) }, key_types)
     }
 
     fn scratch(&self) -> PathBuf {
@@ -856,7 +874,7 @@ impl Shared {
         if self.head().restart.compare_exchange(0, 1, AcqRel, Acquire).is_err() {
             return;
         }
-        let bytes = Descriptor { paths: new.to_vec(), ..desc.clone() }.encode();
+        let bytes = desc.with_only_paths(new.to_vec()).encode();
         if bytes.len() <= PATHS_BYTES {
             // SAFETY: PATHS_BYTES of room that only the participant that set the flag writes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.paths_area(), bytes.len()) };
@@ -865,13 +883,13 @@ impl Shared {
     }
 
     /// The paths the restart recorded (none if they didn't fit).
-    fn reported(&self) -> Vec<PathDesc> {
+    fn reported(&self, key_types: &[pg_sys::Oid]) -> Vec<PathDesc> {
         let n = self.head().paths_len.load(Acquire) as usize;
         if n == 0 {
             return Vec::new();
         }
         // SAFETY: n bytes the restarting participant wrote before storing n.
-        Descriptor::decode(unsafe { std::slice::from_raw_parts(self.paths_area(), n) }).paths
+        Descriptor::decode(unsafe { std::slice::from_raw_parts(self.paths_area(), n) }, key_types).paths
     }
 }
 
@@ -987,7 +1005,7 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
         if shared.head().broken_hot_chain.load(Acquire) {
             (*info).ii_BrokenHotChain = true;
         }
-        let restart = shared.restarting().then(|| shared.reported());
+        let restart = shared.restarting().then(|| shared.reported(&crate::row::key_types(index)));
         let (mut rows, mut heap_tuples) = (0u64, 0f64);
         for i in 0..participants as usize {
             rows += shared.slot(i).rows.load(Acquire);
@@ -1009,7 +1027,7 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
 unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, shared: Shared, pscan: pg_sys::ParallelTableScanDesc, participant: usize, report: bool) -> State {
     let h = shared.head();
     let budget = usize::try_from(h.budget).expect("a budget under maintenance_work_mem");
-    let mut state = State::new(index, Arc::new(shared.descriptor()), budget, (h.cut_rows > 0).then_some(h.cut_rows), shared.scratch(), format!("p{participant}-"), Some(shared));
+    let mut state = State::new(index, Arc::new(shared.descriptor(&crate::row::key_types(index))), budget, (h.cut_rows > 0).then_some(h.cut_rows), shared.scratch(), format!("p{participant}-"), Some(shared));
     // SAFETY: the shared parallel scan (which the build scan ends), our callback and its state.
     let heap_tuples = unsafe {
         let scan = pg_sys::table_beginscan_parallel(heap, pscan);
@@ -1059,6 +1077,8 @@ fn participant_files(dir: &Path) -> Vec<(PathBuf, u16)> {
 #[no_mangle]
 #[allow(clippy::unnecessary_cast)] // the query id is int64 on 18, uint64 on 17
 pub unsafe extern "C-unwind" fn bitbm25_parallel_build_main(_seg: *mut pg_sys::dsm_segment, toc: *mut pg_sys::shm_toc) {
+    #[cfg(feature = "measure")]
+    crate::scratch_server::scratch_server_attach();
     // SAFETY: the toc the leader filled; the relations it holds open and locked.
     unsafe {
         let query = pg_sys::shm_toc_lookup(toc, KEY_QUERY, true);

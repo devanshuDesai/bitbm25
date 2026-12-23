@@ -16,7 +16,7 @@ use crate::descriptor::Descriptor;
 use crate::scan::plan::Private;
 use crate::scan::pred::LeafTarget;
 
-mod parallel;
+pub(crate) mod parallel;
 
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) use parallel::TEST_NO_DSA;
@@ -296,7 +296,11 @@ impl HeapStream {
 
 /// What an instrumented scan read (`EXPLAIN ANALYZE`, `auto_explain.log_analyze`: spec §8), as
 /// EXPLAIN shows it: its heap fetches and the distinct heap blocks they read, the cache files it
-/// mapped and built, the pending rows it searched, and its searches' own counters.
+/// mapped and built, the pending rows it searched, its searches' own counters, and the pending
+/// parts' work (C2): parts built opening its view (`pending_prepared`), kind 2's logical segment
+/// built by a participant (`pending_built`), pending part claims searched (`pending_claims`), the
+/// pending parts' bytes held (`pending_bytes`), the largest compaction's bytes (`pending_peak`:
+/// combined by max, never summed) and the rows compaction rewrote (`pending_rewritten`).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct HostCounters {
     pub(crate) heap_fetches: u64,
@@ -305,6 +309,12 @@ pub(crate) struct HostCounters {
     pub(crate) cache_built: u64,
     pub(crate) pending_rows: u64,
     pub(crate) engine: bitbm25::ScanCounters,
+    pub(crate) pending_prepared: u64,
+    pub(crate) pending_built: u64,
+    pub(crate) pending_claims: u64,
+    pub(crate) pending_bytes: u64,
+    pub(crate) pending_peak: u64,
+    pub(crate) pending_rewritten: u64,
 }
 
 /// An instrumented scan's counting, kept while it runs (a scan that isn't runs without one).
@@ -335,14 +345,35 @@ impl Counting {
         search
     }
 
-    /// A search reads `view`'s pending rows.
+    /// A search reads `view`'s pending rows, from the parts it holds.
     pub(crate) fn pending(&self, view: &crate::view::View) {
-        self.0.borrow_mut().done.pending_rows += view.pending.iter().map(|s| s.info().rows).sum::<u64>();
+        let mut t = self.0.borrow_mut();
+        t.done.pending_rows += view.pending_rows();
+        t.done.pending_bytes += view.pending_bytes();
     }
 
-    /// A parallel scan's pending part searched.
-    fn pending_part(&self, part: &bitbm25::Part) {
-        self.0.borrow_mut().done.pending_rows += part.segment.info().rows;
+    /// A parallel scan's pending part claimed and searched: its rows.
+    fn pending_claim(&self, rows: u64) {
+        let mut t = self.0.borrow_mut();
+        t.done.pending_rows += rows;
+        t.done.pending_claims += 1;
+    }
+
+    /// Pending parts a parallel participant holds (`bytes`), built here (`built`: kind 2's
+    /// logical segment) or shipped.
+    fn pending_held(&self, bytes: u64, built: u64) {
+        let mut t = self.0.borrow_mut();
+        t.done.pending_bytes += bytes;
+        t.done.pending_built += built;
+    }
+
+    /// What opening views built and rewrote since `m` (`view::prepared_mark`).
+    pub(crate) fn prepared_since(&self, m: crate::view::PreparedMark) {
+        let (built, rewritten, peak) = crate::view::prepared_since(m);
+        let mut t = self.0.borrow_mut();
+        t.done.pending_prepared += built;
+        t.done.pending_rewritten += rewritten;
+        t.done.pending_peak = t.done.pending_peak.max(peak);
     }
 
     /// The row `id` fetched from the heap.
@@ -427,8 +458,15 @@ pub(crate) unsafe fn explain_counters(es: *mut pg_sys::ExplainState, c: &HostCou
         int(c"Heap Pages", c.heap_pages);
         int(c"Cache Files Mapped", c.cache_mapped);
         int(c"Cache Files Built", c.cache_built);
+        int(c"Pending Prepared", c.pending_prepared);
+        // the pending counters that follow the rows (I30): as the engine's
         if visible {
             int(c"Pending Rows Searched", c.pending_rows);
+            int(c"Pending Built", c.pending_built);
+            int(c"Pending Claims", c.pending_claims);
+            int(c"Pending Bytes", c.pending_bytes);
+            int(c"Pending Peak", c.pending_peak);
+            int(c"Pending Rewritten", c.pending_rewritten);
         }
     }
 }
@@ -455,7 +493,19 @@ pub(crate) unsafe fn counters_of(node: *mut pg_sys::CustomScanState) -> Option<(
 /// it shut down (a LIMIT above stopped it while they ran): `Worker Engine Counters: not collected`.
 pub(crate) unsafe fn worker_counters_missing(node: *mut pg_sys::CustomScanState) -> bool {
     // SAFETY: a scan node of ours, as `counters_of`.
-    unsafe { std::ptr::eq((*node).methods, &raw const EXEC_METHODS) && (*node.cast::<ScanState>()).inner.as_ref().and_then(|i| i.parallel.as_ref()).is_some_and(|p| matches!(p.workers, Some(None))) }
+    unsafe { pending_accounting(node) == Some(false) }
+}
+
+/// A parallel row scan's leader's accounting, as its shutdown snapshotted it (C2): complete when
+/// every launched worker had added its counters; None for any other node.
+pub(crate) unsafe fn pending_accounting(node: *mut pg_sys::CustomScanState) -> Option<bool> {
+    // SAFETY: a scan node of ours, as `counters_of`.
+    unsafe {
+        if !std::ptr::eq((*node).methods, &raw const EXEC_METHODS) {
+            return None;
+        }
+        (*node.cast::<ScanState>()).inner.as_ref()?.parallel.as_ref()?.workers.map(|w| w.is_some())
+    }
 }
 
 pub(crate) struct Inner {
@@ -982,6 +1032,8 @@ impl Inner {
                 m.matches_value(&f.analyzer, f.gaps, TextValue::One(&crate::row::text_of(d)))
             }
         };
+        // a row past the builder's position limit (one an earlier version indexed) is refused
+        let hit = hit.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
         if hit { Truth::True } else { Truth::False }
     }
 
@@ -1035,6 +1087,8 @@ impl Inner {
                 m.matches_value(&f.analyzer, f.gaps, TextValue::One(&crate::row::text_of(d)))
             }
         };
+        // a row past the builder's position limit (one an earlier version indexed) is refused
+        let hit = hit.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
         crate::scan::pred::array_value(state, hit, false)
     }
 
@@ -2236,10 +2290,11 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             if inner.counting.is_none() && !(*node).ss.ps.instrument.is_null() {
                 inner.counting = Some(Box::default());
             }
-            let files = crate::cache::files();
+            let (files, prepared) = (crate::cache::files(), crate::view::prepared_mark());
             start(node, inner);
             if let Some(c) = &inner.counting {
                 c.files_since(files);
+                c.prepared_since(prepared);
             }
             inner.stream = match &inner.mode {
                 Some(Mode::Ordered(_) | Mode::Merged(_)) => HeapStream::open((*ss).ss_currentRelation),

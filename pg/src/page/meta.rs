@@ -7,7 +7,7 @@ use pgrx::PgRelation;
 use super::alloc::{Claim, Runs};
 use super::chain::ChainRef;
 use super::stamp::{Kind, Stamp};
-use super::{format_page, page_data, Buf, CAPACITY, DATA_START};
+use super::{format_page, page_data, Buf, Lock, CAPACITY, DATA_START};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"BBMT");
 /// 2: the analyzer text and k1/b gave way to the schema descriptor's chain.
@@ -21,6 +21,15 @@ pub(crate) struct PendingPos {
     pub(crate) ordinal: u32,
     /// Bytes into the page's data.
     pub(crate) offset: u16,
+}
+
+impl PendingPos {
+    /// The list order of two positions (R16): pages by ordinal in serial-number arithmetic (the
+    /// wrapping difference read as signed, so u32::MAX comes before 0), then bytes into the page.
+    /// Meaningful only for positions fewer than 2^31 pages apart: the revisit window's bound.
+    pub(crate) fn serial_cmp(&self, other: &PendingPos) -> std::cmp::Ordering {
+        (self.ordinal.wrapping_sub(other.ordinal) as i32).cmp(&0).then(self.offset.cmp(&other.offset))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,7 +86,21 @@ impl In<'_> {
     fn u64(&mut self) -> u64 {
         u64::from_le_bytes(self.take())
     }
+    /// A count of entries that each take at least `entry` bytes, refused past what the bytes left
+    /// hold before anything is sized by it (a Vec collected from `0..n` reserves n entries).
+    fn count(&mut self, entry: usize) -> u32 {
+        let n = self.u32();
+        if n as usize > self.0.len() / entry {
+            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 metapage is corrupt (a count past its bytes)").detail(format!("{n} entries of at least {entry} bytes each in {} bytes", self.0.len())).hint("Run REINDEX INDEX on the index.").raise();
+        }
+        n
+    }
 }
+
+/// Encoded sizes, the least each entry takes (`encode`): a run (start, length); an in-flight
+/// claim with no runs (owner, run count).
+const RUN_BYTES: usize = 8;
+const CLAIM_BYTES: usize = 8;
 
 fn encode(m: &Meta) -> Vec<u8> {
     let mut o = Out(Vec::with_capacity(256));
@@ -128,11 +151,11 @@ fn decode(b: &[u8]) -> Meta {
     let pending = PendingRef { head, tail, rows: i.u64(), bytes: i.u64() };
     let manifest = ChainRef { first: i.u32(), chain_id: i.u64(), bytes: i.u64(), pages: i.u32() };
     let blocks = i.u32();
-    let claims = i.u32();
+    let claims = i.count(CLAIM_BYTES);
     let in_flight = (0..claims)
         .map(|_| {
             let owner = pg_sys::TransactionId::from(i.u32());
-            let runs = i.u32();
+            let runs = i.count(RUN_BYTES);
             let pages = Runs::from_runs((0..runs).map(|_| (i.u32(), i.u32())).collect());
             Claim { owner, pages, unused: Runs::default() }
         })
@@ -142,11 +165,10 @@ fn decode(b: &[u8]) -> Meta {
 
 /// The metapage's content, copied out under a share lock.
 pub(crate) fn read_meta(rel: &PgRelation) -> Meta {
-    let b = Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_SHARE);
+    let b = Buf::read(rel.as_ptr(), 0, Lock::Share);
     // SAFETY: the locked metapage.
     unsafe {
-        let s = super::stamp::get(b.page());
-        if s.kind != Kind::Meta as u8 {
+        if super::stamp::get(b.page()).is_none_or(|s| s.kind != Kind::Meta as u8) {
             crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, format!("bitbm25 index {} has no metapage", rel.name())).hint("Run REINDEX INDEX on the index.").raise();
         }
         decode(page_data(b.page()))
@@ -191,9 +213,21 @@ pub(crate) unsafe fn put(page: *mut u8, bytes: &[u8]) {
 }
 
 /// Changes the metapage under its exclusive lock, WAL-logged with Generic WAL, and returns what
-/// `f` returned. `f` must not raise an error.
+/// `f` returned. `f` may raise an error (claims refuse a full metapage, extending can fail): it
+/// changes a copy, and the lock is released as the error unwinds. Of the calls from
+/// `GenericXLogStart` to `GenericXLogFinish`, only `GenericXLogStart` can raise: its palloc of
+/// the state, out of memory, before anything is registered or changed. That ERROR unwinds past
+/// this frame with the metapage's `Buf` held, whose drop releases it by R34's rule (Task 9 Step
+/// 0: the hold-off count errfinish zeroed is taken once more for the release to resume; t/058).
+/// Registering the buffer allocates nothing, and `GenericXLogFinish` runs in a critical section.
 pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -> T {
-    let b = Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+    update_meta_lsn(rel, f).0
+}
+
+/// `update_meta`, and the end of its WAL record (`GenericXLogFinish`'s LSN; 0 for an index that
+/// writes no WAL).
+pub(crate) fn update_meta_lsn<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -> (T, pg_sys::XLogRecPtr) {
+    let b = Buf::read(rel.as_ptr(), 0, Lock::Exclusive);
     // SAFETY: the exclusively locked metapage, changed through Generic WAL's copy of it.
     unsafe {
         let mut m = get(b.page());
@@ -201,29 +235,70 @@ pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -
         let bytes = bytes_of(&m);
         let state = pg_sys::GenericXLogStart(rel.as_ptr());
         put(pg_sys::GenericXLogRegisterBuffer(state, b.buf, 0).cast(), &bytes);
-        pg_sys::GenericXLogFinish(state);
-        out
+        let lsn = pg_sys::GenericXLogFinish(state);
+        (out, lsn)
     }
 }
 
-/// A chain id no chain of this index has had.
+/// A chain id no chain of this index has had. An unlogged index that a crash reset to its init
+/// fork (whose metapage it then is: its incarnation and its chain ids, reset each time) first takes
+/// a new random incarnation, so no segment it publishes names a cache file that a segment of an
+/// earlier reset named (review M6). Its chains are untouched: an incarnation names only the cache.
 pub(crate) fn new_chain_id(rel: &PgRelation) -> u64 {
-    update_meta(rel, |m| {
-        m.next_chain_id += 1;
-        m.next_chain_id - 1
-    })
+    let reset = reset_unlogged(rel);
+    update_meta(rel, |m| take_chain_id(m, reset))
 }
 
-/// A fresh metapage's content for an index built with these settings: a new random incarnation.
-pub(crate) fn fresh() -> Meta {
+/// The next chain id, taken in the caller's update of the locked metapage `m`. `reset` is
+/// `reset_unlogged`'s pair, read before the lock: the incarnation is replaced only if the locked
+/// metapage still holds the init fork's, since a concurrent caller may have taken a new one first.
+pub(crate) fn take_chain_id(m: &mut Meta, reset: Option<(u64, u64)>) -> u64 {
+    if let Some((init, new)) = reset {
+        if m.incarnation == init {
+            m.incarnation = new;
+        }
+    }
+    m.next_chain_id += 1;
+    m.next_chain_id - 1
+}
+
+/// For an unlogged index whose metapage still holds its init fork's incarnation (a crash reset it):
+/// that incarnation and a new random one. None for any other index, and for an unlogged one whose
+/// init fork isn't written yet (its build: the init fork is written after it, with an incarnation
+/// of its own).
+pub(crate) fn reset_unlogged(rel: &PgRelation) -> Option<(u64, u64)> {
+    // SAFETY: an open relation's catalog row and storage; the init fork's metapage read and locked
+    // as the main fork's is (`Buf`), released on drop.
+    let init = unsafe {
+        if (*(*rel.as_ptr()).rd_rel).relpersistence != pg_sys::RELPERSISTENCE_UNLOGGED as std::ffi::c_char || !pg_sys::smgrexists(pg_sys::RelationGetSmgr(rel.as_ptr()), pg_sys::ForkNumber::INIT_FORKNUM) {
+            return None;
+        }
+        let buf = pg_sys::ReadBufferExtended(rel.as_ptr(), pg_sys::ForkNumber::INIT_FORKNUM, 0, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
+        pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
+        let b = Buf { buf };
+        decode(page_data(b.page())).incarnation
+    };
+    if read_meta(rel).incarnation != init {
+        return None;
+    }
+    Some((init, random_incarnation()))
+}
+
+/// A random incarnation (`pg_strong_random`).
+fn random_incarnation() -> u64 {
     let mut incarnation = [0u8; 8];
     // SAFETY: a buffer of the size asked for.
     if !unsafe { pg_sys::pg_strong_random(incarnation.as_mut_ptr().cast(), 8) } {
         crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "could not get random bytes for the index's incarnation").hint("Check the server's random source; this is not expected.").raise();
     }
+    u64::from_le_bytes(incarnation)
+}
+
+/// A fresh metapage's content for an index built with these settings: a new random incarnation.
+pub(crate) fn fresh() -> Meta {
     Meta {
         layout_version: LAYOUT_VERSION,
-        incarnation: u64::from_le_bytes(incarnation),
+        incarnation: random_incarnation(),
         schema: ChainRef::none(),
         next_chain_id: 1,
         generation: 1,
@@ -259,4 +334,58 @@ pub(crate) fn page_bytes(m: &Meta) -> Vec<u8> {
     // SAFETY: a whole page of our own memory.
     unsafe { format_page(page.as_mut_ptr(), &encode(m), Stamp::new(Kind::Meta, 0, 0, pg_sys::InvalidBlockNumber)) };
     page
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::PendingPos;
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    fn at(ordinal: u32, offset: u16) -> PendingPos {
+        PendingPos { block: 7, ordinal, offset }
+    }
+
+    /// R16: ordinals compare by serial-number arithmetic, across the wrap, then offsets.
+    #[test]
+    fn serial_cmp_wraps() {
+        assert_eq!(at(u32::MAX, 5).serial_cmp(&at(0, 0)), Less);
+        assert_eq!(at(0, 0).serial_cmp(&at(1, 0)), Less);
+        assert_eq!(at(u32::MAX, 5).serial_cmp(&at(1, 0)), Less);
+        assert_eq!(at(1, 0).serial_cmp(&at(u32::MAX, 5)), Greater);
+        assert_eq!(at(7, 3).serial_cmp(&at(7, 4)), Less);
+        assert_eq!(at(7, 4).serial_cmp(&at(7, 3)), Greater);
+        // 2^31 - 1 pages apart, from either side of the wrap
+        for base in [0u32, 5, u32::MAX - 3, 1 << 31] {
+            let far = base.wrapping_add((1 << 31) - 1);
+            assert_eq!(at(base, 9).serial_cmp(&at(far, 0)), Less, "{base}");
+            assert_eq!(at(far, 0).serial_cmp(&at(base, 9)), Greater, "{base}");
+        }
+        assert_eq!(at(u32::MAX, 5).serial_cmp(&at(u32::MAX, 5)), Equal);
+        assert_eq!(at(0, 0).serial_cmp(&at(0, 0)), Equal);
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    /// The metapage's in-flight counts set to u32::MAX with nothing after them (task 2 review,
+    /// Important 3): index-corrupted, refused before anything is sized by the count.
+    #[test]
+    fn corrupt_counts_are_refused_before_allocating() {
+        let meta = Meta { layout_version: LAYOUT_VERSION, ..Default::default() };
+        let claimed = Meta { in_flight: vec![Claim { owner: pg_sys::TransactionId::from(5u32), pages: Runs::default(), unused: Runs::default() }], ..meta.clone() };
+        let mut bad = Vec::new();
+        for (what, m) in [("claims", meta), ("a claim's runs", claimed)] {
+            let mut b = encode(&m);
+            let at = b.len() - 4;
+            b[at..].copy_from_slice(&u32::MAX.to_le_bytes());
+            let (r, biggest) = crate::alloc_probe::raised(|| decode(&b));
+            match r {
+                Err((_, PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED)) if biggest < 1 << 20 => {}
+                r => bad.push(format!("{what}: {:?} after asking for {biggest} bytes at once", r.map(|_| ()))),
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
 }

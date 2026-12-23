@@ -6,6 +6,10 @@ An error raised through pg_bitbm25's diagnostic catalog ends its HINT with `See 
 |---|---|---|
 | [column-type-not-yet-supported](column-type-not-yet-supported.md) | 0A000 | The index declares a column kind or several columns this build can't read yet |
 | [builder-limit](builder-limit.md) | 54000 | A row or segment exceeds one of the engine's fixed limits (the detail names the limit and the value) |
+| [analyzed-row-invalid](analyzed-row-invalid.md) | 54000 | A row passes a limit of the record it is analyzed into at INSERT, or a stored record breaks the rules it was written under (corruption) |
+| [row-too-large](row-too-large.md) | 54000 | A row's analyzed terms take more than the room of one record |
+| [row-positions-over-limit](row-positions-over-limit.md) | 54000 | A row's positions in a field pass 2^32 - 2, or its terms pass 2^32 - 1; refused rather than wrapped |
+| [pending-record-too-large](pending-record-too-large.md) | 54000 | An inserted row's pending record body would pass 2^31 - 1 bytes; refused before anything is written |
 | [index-corrupted](index-corrupted.md) | XX001 / XX002 | A page of the index does not hold what its reference says, or a cache file differs from its segment's pages: storage corruption, or a bug |
 | [index-settings-conflict](index-settings-conflict.md) | 42P08 | Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores |
 | [internal](internal.md) | XX000 | A state the extension never expects: a bug in pg_bitbm25 |
@@ -53,6 +57,9 @@ An error raised through pg_bitbm25's diagnostic catalog ends its HINT with `See 
 | [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | Retired: a query over several indexes now plans one scan over them |
 | [not-supported-yet](not-supported-yet.md) | 0A000 | A construct a later version of pg_bitbm25 adds |
 | [merge-memory-budget](merge-memory-budget.md) | 53200 | A segment merge needs more memory than maintenance_work_mem |
+| [merge-scratch-limit](merge-scratch-limit.md) | 53100 | A merge's output or scratch passes its limit (max_merged_segment_size) |
+| [merge-batch-bound](merge-batch-bound.md) | XX000 | A merge batch's encoding passes the bound its sizing pass gave (a bug) |
+| [exclusions-refused](exclusions-refused.md) | XX000 | A bulk delete's exclusions were refused: a segment or its exclusion changed outside the locks |
 | [array-shape-unsupported](array-shape-unsupported.md) | 22023 | A covered array value with more than one dimension or a lower bound other than 1 |
 | [json-path-not-indexed](json-path-not-indexed.md) | 54000 | `==>` on a jsonb path past the index's discovery limits (depth 20, 1,000 paths) |
 | [agg-memory-exceeded](agg-memory-exceeded.md) | 54000 | An aggregate computed in the index needs more memory than its budget, 4 × work_mem |

@@ -7,7 +7,9 @@
 # before cargo builds anything, PGRX_PG_CONFIG_PATH (pgrx would test and install with another
 # Postgres), PGRX_TEST_SKIP (pgrx would skip its SQL tests and count them passed), and a config.toml
 # that registers another pg_config for the version than the one check.sh validated (as `cargo pgrx
-# init --pg18 <another pg_config>` leaves it), as the real cargo-pgrx reads it.
+# init --pg18 <another pg_config>` leaves it), as the real cargo-pgrx reads it. Last, what check.sh
+# gives the suites: TAP files four at a time unless PROVE_FLAGS is set, and on macOS the lib tests
+# linked once without .cargo/config.toml's dynamic_lookup before pgrx runs them.
 # Usage: (cd pg && ./test-check-target.sh <Postgres bin directory>), with cargo-pgrx on PATH
 set -u
 bin=${1:?usage: ./test-check-target.sh <Postgres bin directory>}
@@ -41,7 +43,7 @@ cp "$own_pc" "$other_pc"
   echo "[ \"\$1 \$2\" = 'pgrx info' ] && exec '$pgrx' \"\$@\""
   cat <<'EOF'
 # cargo pgrx test, install, start: the test starts the pgrx server itself; each call is logged
-echo "$*" >> "$CARGO_HOME/calls"
+echo "${RUSTFLAGS+RUSTFLAGS=$RUSTFLAGS }$*" >> "$CARGO_HOME/calls"
 [ "$2" = test ] && echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
 exit 0
 EOF
@@ -53,6 +55,7 @@ cat > "$t/pg/Makefile" <<'EOF'
 # environment make gives it (its command line's variables included)
 installcheck:
 	psql -X -At -d postgres -c 'SHOW cluster_name' > reached
+	echo '$(PROVE_FLAGS)' > prove_flags
 	@echo '# +++ isolation install-check in  +++'; echo '# All 1 tests passed.'; echo 'Files=1, Tests=1'
 EOF
 
@@ -85,6 +88,19 @@ run PGPORT=$bogus
 # pgrx reads config.toml as TOML: digit separators, an indented key (the same port either way)
 conf "base_port = ${base:0:2}_${base:2}" && run
 conf "  base_port = $base" && run
+
+got() { # <what> <got> <want>
+  if [[ $2 == "$3" ]]; then echo "ok     $1: '$2'"; else echo "WRONG  $1: '$2', not '$3'"; wrong=1; fi
+}
+rm -f "$t/cargo/calls"; run PGPORT=$bogus
+got 'prove flags by default' "$(cat "$t/pg/prove_flags")" -j4
+if [[ $(uname) == Darwin ]]; then
+  got "cargo's first call" "$(head -1 "$t/cargo/calls")" "RUSTFLAGS= test --lib --no-run --no-default-features --features pg$v pg_test"
+fi
+run PROVE_FLAGS= PGPORT=$bogus
+got 'prove flags with PROVE_FLAGS=' "$(cat "$t/pg/prove_flags")" ''
+run PROVE_FLAGS=-j2 PGPORT=$bogus
+got 'prove flags with PROVE_FLAGS=-j2' "$(cat "$t/pg/prove_flags")" -j2
 
 refuses() { # <VAR=value, or ''> <text>...: check.sh, with VAR exported, must stop before cargo builds
   # or starts anything, printing each <text>

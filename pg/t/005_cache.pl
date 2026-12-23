@@ -111,7 +111,7 @@ unlike($err, qr/kept disappearing|attempts failed/, 'not as a vanishing file');
 ok(-e $tsegs[0], 'and the file is left alone');
 is($node->safe_psql('postgres', $q), $want, 'readable again, it answers');
 
-# a cache file whose bytes are damaged is a copy of the pages: removed and rebuilt from them
+# a cache file whose bytes are damaged is a copy of the pages: rebuilt from them and replaced
 open($fh, '+<', $tsegs[0]) or die; print $fh "XXXXXXXX"; close($fh);
 is($node->safe_psql('postgres', $q), $want, 'a damaged cache file is rebuilt from the pages');
 ($ret, $out, $err) = $node->psql('postgres', q{SELECT bitbm25.verify('t_idx'::regclass)});

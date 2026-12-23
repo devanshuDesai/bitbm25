@@ -18,7 +18,7 @@ SELECT count(*) FROM pg_stat_activity to see writers; the DETAIL gives the pages
 
 ## Fix
 
-Look for long-running writers, which hold their claims until they finish. VACUUM <table> frees the claims of writers that died.
+Look for long-running writers, which hold their claims until they finish. VACUUM <table> frees the claims of writers that died, before it claims pages of its own. If VACUUM itself fails with this error, writers that were running when it began hold the room: let them finish, then run VACUUM again.
 
 ## Example
 

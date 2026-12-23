@@ -45,6 +45,13 @@ the large-data tokenizers run only with their cargo features:
 cargo test --features "icu jieba chinese-convert lindera-ja lindera-ko lindera-zh"
 ```
 
+The tests of a merge's memory estimate count the process's allocations, so they run alone, with
+features that only tests use:
+
+```sh
+cargo test --test merge_memory --features oracle,fail_reservation,negative_control -- --test-threads=1
+```
+
 Build the Python module into a new virtual environment, from the repository root.
 `uv pip install .` builds the module with maturin, which needs the Rust toolchain:
 
@@ -129,21 +136,26 @@ It takes `RUSTUP_HOME`, `CARGO_HOME`, `PGRX_HOME` and `PERL5LIB` from the enviro
 1. It finds the `pg_config` of pgrx's Postgres 18 under `$PGRX_HOME`, and fails if that Postgres
    was built without `--enable-injection-points` or `--enable-tap-tests`, or if pgrx would use a
    different `pg_config`.
-2. `cargo pgrx test pg18` runs the in-backend tests in `pg/src/*_tests.rs`.
-3. `cargo pgrx install` installs a test build with injection points into that Postgres. Never
+2. On macOS, it links the library's test binary once without the `dynamic_lookup` flag of
+   `pg/.cargo/config.toml`, in a target directory of its own, `pg/target/link-check`. That binary is
+   not a backend, so a Postgres symbol in it is an error. Linux reports one at every link. macOS
+   would report it only as a crash.
+3. `cargo pgrx test pg18` runs the in-backend tests in `pg/src/*_tests.rs`.
+4. `cargo pgrx install` installs a test build with injection points into that Postgres. Never
    package this build.
-4. `cargo pgrx start pg18` starts that Postgres and leaves it running. `check.sh` reads the port
+5. `cargo pgrx start pg18` starts that Postgres and leaves it running. `check.sh` reads the port
    from `$PGRX_HOME/data-18/postmaster.pid`, so it follows whatever port pgrx chose (28818 by
    default), and it fails if that file has no port.
-5. `make installcheck` runs the isolation specs in `pg/specs/` against it, through its socket in
-   `$PGRX_HOME`, then the TAP tests in `pg/t/`.
+6. `make installcheck` runs the isolation specs in `pg/specs/` against it, through its socket in
+   `$PGRX_HOME`, then the TAP tests in `pg/t/`, four files at a time. `PROVE_FLAGS` replaces the
+   `-j4` that `check.sh` gives `prove`, and `PROVE_FLAGS=` runs the files one by one.
 
 It fails when pgrx runs no tests, or when the isolation or TAP run covers a different number of
 files than `pg/specs/` or `pg/t/` holds. It keeps each suite's output in `pg/check_logs/`.
 `./check.sh 17` takes the same steps with Postgres 17, on port 28817 by default. CI doesn't run
 `pg/test-check.sh` or `pg/test-check-target.sh`, the tests of `check.sh` itself.
 
-These steps leave out two groups of tests:
+These steps leave out three groups of tests:
 
 - The in-backend tests of the large-data tokenizers, which run only with their cargo features.
   pgrx drops and creates its `pgrx_tests` database with `dropdb` and `createdb`, and `PGHOSTADDR`
@@ -167,6 +179,10 @@ These steps leave out two groups of tests:
   ```
 
 - The comparisons with Lead, which skip themselves without `LEAD_PORT`. The next section runs them.
+
+- The cases of `pg/t/050_pending_records.pl` that read an index an earlier build wrote. They skip
+  themselves unless `BITBM25_PREV_INSTALL` names a copy of the Postgres installation with that build
+  installed into it.
 
 To run some TAP tests alone, name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the
 isolation specs. The block first installs the test build with injection points, because

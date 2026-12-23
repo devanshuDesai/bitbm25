@@ -126,7 +126,7 @@ mod tests {
             let q = bitbm25::Query::parse_tin(&a, text).unwrap_or_else(|e| panic!("{text}: {e}"));
             let s = bitbm25::Search::new(parts_of("t_idx"), q).unwrap();
             let ids: Vec<u64> = s.top_k(10).unwrap().into_iter().map(|h| h.0).collect();
-            let id: i32 = Spi::get_one(&format!("SELECT id FROM t WHERE ctid = '{}'", crate::testing::ctid_text(ids[0]))).unwrap().unwrap();
+            let id: i32 = Spi::get_one(&format!("SELECT id FROM t WHERE ctid = '{}'", crate::ids::ctid_text(ids[0]))).unwrap().unwrap();
             assert_eq!((ids.len(), id), (1, want), "{text}");
         }
     }
@@ -184,7 +184,7 @@ mod tests {
     fn bytes_of(index: &str) -> Vec<Vec<u8>> {
         let rel = crate::testing::open_named(index);
         let m = manifest_of(index);
-        m.segments.iter().map(|e| crate::page::chain::read_chain(&rel, &e.chain, crate::page::stamp::Kind::Segment).unwrap().as_ref().to_vec()).collect()
+        m.segments.iter().map(|e| crate::page::chain::read_chain(&rel, &e.chain, crate::page::stamp::Kind::Segment, crate::page::meta::read_meta(&rel).blocks).unwrap().as_ref().to_vec()).collect()
     }
 
     /// The rows whose engine field `field` holds `word`, searched over the index's segments
@@ -192,7 +192,7 @@ mod tests {
     fn find(index: &str, field: u16, word: &str) -> Vec<String> {
         let pred = bitbm25::Pred::Leaf { field, query: bitbm25::Query::Term(word.into()), weight: bitbm25::Weighting::Bm25 };
         let s = bitbm25::Search::in_schema(Arc::new(desc_of(index).engine_schema()), parts_of(index), pred).unwrap();
-        s.top_k(10).unwrap().into_iter().map(|(id, _)| crate::testing::ctid_text(id)).collect()
+        s.top_k(10).unwrap().into_iter().map(|(id, _)| crate::ids::ctid_text(id)).collect()
     }
 
     fn ctid_of(table: &str, id: i32) -> String {
