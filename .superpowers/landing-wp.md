@@ -122,6 +122,11 @@ no product code.
 
 No conflict.
 
+## Merges 6 and 7: 4d0a3c0 and 06a86e24 (the redesign's ledger, and the round after its reviews)
+
+No conflict. docs/operations.md and CHANGELOG.md said that VACUUM leaves out only what doesn't fit; they
+now say, as pg/README.md does, that it limits the work it spends looking and can leave a merge that fits.
+
 ## What ran here
 
 On merge 1: `cargo check` of the engine (plain, and all targets with the test features), of the

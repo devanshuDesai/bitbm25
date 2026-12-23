@@ -541,7 +541,8 @@ Memory under load is not measured yet. These are the consumers:
   term.
 - A VACUUM merge runs only when its estimated memory fits in `maintenance_work_mem`, or in
   `autovacuum_work_mem` in an autovacuum worker when that is set. VACUUM merges a run of segments that
-  doesn't fit in parts that do, and leaves out what still doesn't.
+  doesn't fit in parts that do. It limits the work it spends on merges that turn out not to fit, so it
+  can leave segments unmerged, some of which would have fit.
 - With `merge_on_insert`, the merge at the end of a statement is admitted by the same kind of estimate
   against the session's `maintenance_work_mem`. So each inserting session can use that much for the
   length of its merge, and only one merges an index at a time.
@@ -631,8 +632,10 @@ The merge budget and the merge options below can leave it unmerged.
   `bitbm25.enable_parallel_build = off` builds serially.
 - **VACUUM merges.** VACUUM estimates each merge's memory against `maintenance_work_mem`, or
   `autovacuum_work_mem` in an autovacuum worker. It merges a run that needs more in parts that fit,
-  the newest segments first. What still doesn't fit is left without an error, and its deleted rows
-  wait. If `excluded_fraction` stays above `dead_percent_threshold` after VACUUM and the merge options below
+  the newest segments first, and limits the work it spends on merges that turn out not to fit. What it
+  leaves unmerged raises no error. A segment with many deleted rows is rewritten alone if that fits;
+  otherwise its deleted rows wait. Compare `bitbm25.segment_count(index)` before and after a VACUUM: if
+  it stays high, or if `excluded_fraction` stays above `dead_percent_threshold` after VACUUM and the merge options below
   don't account for it, raise the setting for the session that runs VACUUM, or set
   `autovacuum_work_mem`, and run VACUUM again.
 - **Merges on insert.** A statement on an index with `merge_on_insert` reads the session's

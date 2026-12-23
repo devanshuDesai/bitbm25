@@ -52,7 +52,7 @@ of it from `main` called themselves 0.1.0, and
 - VACUUM frees the page claims of writers that died, excludes dead rows, flushes the pending list,
   merges segments as the engine's merge plan and the merge options say, and recycles pages. It
   estimates each merge's memory against `maintenance_work_mem`, merges a run that needs more in parts
-  that fit, and leaves out what doesn't.
+  that fit, and limits the work it spends on merges that turn out not to fit.
 - VACUUM and merges check the checksum of what they read of a segment's cache file. A damaged file is
   removed, and the server log gets a line with `cache-file-mismatch`.
 - A backend refuses to write a bitbm25 index while a live backend of another build of the library may
