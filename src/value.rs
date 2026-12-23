@@ -689,6 +689,17 @@ impl Value<'_> {
     }
 }
 
+/// The order of two keywords, by their bytes (`Value::pg_cmp`'s), for a host that keeps keywords as
+/// bytes. Where either is empty it compares lengths alone: an empty `Vec`'s address is unmapped, and
+/// glibc's AVX-512 `memcmp` of no bytes there takes 52 ns on Zen 4 (`bench/empty_compares.rs`).
+#[inline]
+pub fn cmp_keywords(a: &[u8], b: &[u8]) -> Ordering {
+    match a.len().min(b.len()) {
+        0 => a.len().cmp(&b.len()),
+        _ => a.cmp(b),
+    }
+}
+
 /// SQL order of two non-NULL values of the same kind, as Postgres's default btree operators give
 /// it (the spec's frozen table): NaN equals NaN and sorts above every other float, `-0.0` equals
 /// `0.0`; numerics are exact, `-Infinity` < finite < `+Infinity` < `NaN`; keywords bytewise;
@@ -708,7 +719,7 @@ pub(crate) fn pg_cmp(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
         (Value::Date(a), Value::Date(b)) => a.cmp(b),
         (Value::Time(a), Value::Time(b)) => a.cmp(b),
-        (Value::Keyword(a), Value::Keyword(b)) => a.cmp(b),
+        (Value::Keyword(a), Value::Keyword(b)) => cmp_keywords(a, b),
         (Value::Range(a), Value::Range(b)) => range_cmp(a, b),
         _ => return None,
     })
@@ -932,7 +943,7 @@ pub(crate) fn filter_truth(f: &crate::Filter, row_values: &[Value]) -> Option<bo
         Filter::In { values, .. } if values.is_empty() => Some(false),
         Filter::In { values, .. } => any(v, &|e| values.iter().fold(Some(false), |t, c| or(t, cmp_one(e, CmpOp::Eq, c)))),
         Filter::Prefix { prefix, .. } => any(v, &|e| match e {
-            Value::Keyword(k) => Some(k.starts_with(prefix)),
+            Value::Keyword(k) => Some(crate::query::starts_with(k, prefix)),
             _ => None,
         }),
         Filter::RangeOp { op: RangeOp::Overlaps, value: Value::Multi(arg), .. } => match v {

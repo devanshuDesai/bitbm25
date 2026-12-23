@@ -1858,7 +1858,7 @@ fn filter_row(f: &Filter, v: &Value) -> Option<bool> {
         Filter::In { values, .. } if values.is_empty() => Some(false),
         Filter::In { values, .. } => each(&|e| values.iter().fold(Some(false), |a, c| or3(a, cmp(e, CmpOp::Eq, c)))),
         Filter::Prefix { prefix, .. } => each(&|e| match e {
-            Value::Keyword(k) => Some(k.starts_with(prefix)),
+            Value::Keyword(k) => Some(crate::query::starts_with(k, prefix)),
             _ => None,
         }),
         Filter::RangeOp { value: Value::Null, .. } => None, // the range operators are strict

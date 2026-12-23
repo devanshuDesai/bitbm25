@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::ffi::c_void;
 use std::hint::black_box;
 
 use bitbm25::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Merge, Part, Pred, Query, Schema, SchemaId, Search, TextValue, Value};
@@ -15,7 +16,8 @@ thread_local! {
 
 /// C's `memcmp`, a byte at a time (volatile: the compiler must not find a `memcmp` in it).
 #[no_mangle]
-unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+    let (a, b) = (a.cast::<u8>(), b.cast::<u8>());
     if n == 0 && (a as usize).min(b as usize) < 4096 {
         EMPTY.set(EMPTY.get() + 1);
     }
@@ -30,7 +32,7 @@ unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+unsafe extern "C" fn bcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
     // SAFETY: as `memcmp`.
     unsafe { memcmp(a, b, n) }
 }

@@ -871,6 +871,12 @@ impl Pattern {
     }
 }
 
+/// `bytes.starts_with(prefix)`, no bytes compared where the prefix is empty (`value::cmp_keywords`).
+#[inline]
+pub(crate) fn starts_with(bytes: &[u8], prefix: &[u8]) -> bool {
+    prefix.is_empty() || bytes.starts_with(prefix)
+}
+
 /// Whether `text` is `pattern`, in which `*` stands for any run of characters and `?` for any one.
 /// Both are UTF-8, compared as bytes: no byte of a longer character is a `*` or a `?`, and a
 /// character that starts with the same byte as another is as long, so the two stay in step.

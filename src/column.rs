@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::io::{self, Write};
 
-use crate::value::pg_cmp;
+use crate::value::{cmp_keywords, pg_cmp};
 use crate::{invalid, Arr, ColumnKind, ColumnSpec, Decimal, Value};
 
 
@@ -620,14 +620,14 @@ impl Dict {
         let (mut lo, mut hi) = (0, self.n.div_ceil(16));
         while lo < hi {
             let mid = (lo + hi) / 2;
-            match self.entry(b, mid * 16).map(|e| e.as_ref() <= key) {
+            match self.entry(b, mid * 16).map(|e| cmp_keywords(&e, key).is_le()) {
                 Some(true) => lo = mid + 1,
                 _ => hi = mid,
             }
         }
         let start = lo.saturating_sub(1) * 16;
         for i in start..(start + 16).min(self.n) {
-            match self.entry(b, i).as_deref().map(|e| e.cmp(key)) {
+            match self.entry(b, i).map(|e| cmp_keywords(&e, key)) {
                 Some(std::cmp::Ordering::Equal) => return Ok(i),
                 Some(std::cmp::Ordering::Greater) | None => return Err(i),
                 Some(std::cmp::Ordering::Less) => {}
@@ -965,16 +965,21 @@ impl Write for Same<'_> {
 }
 
 /// A keyword column's dictionary from its values (sorted, distinct): its entries and plan.
-pub(crate) fn dict_of(values: &[Value]) -> Vec<Vec<u8>> {
-    let mut set = std::collections::BTreeSet::new();
+pub(crate) fn dict_of<'v>(values: &'v [Value]) -> Vec<Vec<u8>> {
+    // '' apart, which comes first, so that no key is compared with nothing (`cmp_keywords`)
+    let (mut set, mut empty) = (std::collections::BTreeSet::new(), false);
+    let mut add = |k: &'v [u8]| match k {
+        [] => empty = true,
+        k => drop(set.insert(k)),
+    };
     for v in values {
         match v {
-            Value::Keyword(k) => drop(set.insert(k.as_ref())),
-            Value::Multi(els) => els.iter().for_each(|e| if let Value::Keyword(k) = e { set.insert(k.as_ref()); }),
+            Value::Keyword(k) => add(k),
+            Value::Multi(els) => els.iter().for_each(|e| if let Value::Keyword(k) = e { add(k) }),
             _ => {}
         }
     }
-    set.into_iter().map(<[u8]>::to_vec).collect()
+    empty.then(Vec::new).into_iter().chain(set.into_iter().map(<[u8]>::to_vec)).collect()
 }
 
 impl ColumnData {
@@ -983,7 +988,7 @@ impl ColumnData {
     pub(crate) fn build(spec: ColumnSpec, impure: bool, values: &[Value<'static>]) -> ColumnData {
         let mut secs: [Vec<u8>; 4] = Default::default();
         let entries = if spec.kind == ColumnKind::Keyword { dict_of(values) } else { Vec::new() };
-        let find = |_: usize, _: usize, k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
+        let find = |_: usize, _: usize, k: &[u8]| entries.binary_search_by(|e| cmp_keywords(e, k)).ok().map(|i| i as u64);
         let bytes = dict_bytes(&entries);
         let write = |w: &mut dyn Write| w.write_all(&bytes);
         let plan = (spec.kind == ColumnKind::Keyword).then(|| DictPlan { len: bytes.len(), write: &write, code: &find });
@@ -1438,7 +1443,7 @@ impl ColumnData {
                 let (mut lo, mut hi) = (0, x.ends.len());
                 while lo < hi {
                     let mid = (lo + hi) / 2;
-                    match at(mid).cmp(key) {
+                    match cmp_keywords(at(mid), key) {
                         std::cmp::Ordering::Less => lo = mid + 1,
                         std::cmp::Ordering::Equal => return Ok(mid),
                         std::cmp::Ordering::Greater => hi = mid,
