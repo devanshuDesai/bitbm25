@@ -123,8 +123,15 @@ fn record(me: [u8; 16]) -> Vec<Slot> {
     }
 }
 
-/// This backend's build: the library's, or in test builds `bitbm25.test_build_id`'s.
+/// This backend's build: the library's, or in test builds `bitbm25.test_build_id`'s (in a parallel
+/// worker `bitbm25.test_worker_build_id`'s first).
 fn this_build() -> [u8; 16] {
+    // SAFETY: a plain read of this process's worker number (-1: not a worker).
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if let Some(v) = crate::mutations::TEST_WORKER_BUILD_ID.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty() && unsafe { pg_sys::ParallelWorkerNumber } >= 0) {
+        crate::mutations::mark("bitbm25-mutation:test_worker_build_id");
+        return parse_id(v.as_bytes()).unwrap_or_else(|| pgrx::error!("bitbm25.test_worker_build_id = '{v}': expected 32 hex digits"));
+    }
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if let Some(v) = crate::mutations::TEST_BUILD_ID.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty()) {
         crate::mutations::mark("bitbm25-mutation:test_build_id");
@@ -319,6 +326,13 @@ pub(crate) fn records() -> Vec<(i32, String)> {
         pg_sys::LWLockRelease(lock);
         out
     }
+}
+
+/// Test builds: the first check again, though this backend is allowed: what a second build loaded
+/// into one backend runs, its own flags unset (t/059 (g)).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn check_again(index: pg_sys::Relation) {
+    first_check(index);
 }
 
 /// Test builds: the check's cost (t/059 (f)), run as a backend's first write runs it (in a new

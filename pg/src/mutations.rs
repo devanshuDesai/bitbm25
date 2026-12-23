@@ -40,6 +40,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_merge_relabel_tid",
     "bitbm25-mutation:test_build_id",
     "bitbm25-mutation:test_skip_build_unregister",
+    "bitbm25-mutation:test_worker_build_id",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -120,6 +121,10 @@ pub(crate) static TEST_SKIP_PRUNED_CREDIT: GucSetting<bool> = GucSetting::<bool>
 /// `bitbm25.test_build_id`: this backend's build ID in place of the library's, 32 hex digits, read
 /// at each index write until one is allowed: a second build in one library (t/059).
 pub(crate) static TEST_BUILD_ID: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+/// `bitbm25.test_worker_build_id`: a parallel worker's build ID in place of its library's (the leader
+/// serializes the setting to its workers and ignores it): a worker that loaded a newer build than
+/// its leader (t/059 (h)).
+pub(crate) static TEST_WORKER_BUILD_ID: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 /// `bitbm25.test_skip_build_unregister`: at exit this backend leaves its record in the build
 /// registry, as a backend that died without its exit callbacks would (t/059's liveness case).
 pub(crate) static TEST_SKIP_BUILD_UNREGISTER: GucSetting<bool> = GucSetting::<bool>::new(false);
@@ -606,6 +611,14 @@ pub(crate) fn register_gucs() {
         c"Test builds: this backend's pg_bitbm25 build ID in place of the library's.",
         c"32 hex digits, read at each index write until one is allowed; empty: the library's.",
         &TEST_BUILD_ID,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_worker_build_id",
+        c"Test builds: a parallel worker's pg_bitbm25 build ID in place of its library's.",
+        c"32 hex digits; its leader ignores it; empty: the library's.",
+        &TEST_WORKER_BUILD_ID,
         GucContext::Suset,
         GucFlags::default(),
     );

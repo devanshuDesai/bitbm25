@@ -4,7 +4,9 @@
 # backends are gone, by turnover or a restart. A second build is simulated in one library by
 # bitbm25.test_build_id (test builds), set before the session's first write: (a) turnover, (b) a
 # restart, (c) a crashed backend and the crash restart, (e) a record whose backend exited without
-# removing it, (f) the first check's cost. (d) swaps two real libraries that differ only in their
+# removing it, (f) the first check's cost, (g) two builds in one backend, (h) a parallel worker that
+# loaded another build than its leader (bitbm25.test_worker_build_id), (i) the way back to 0.1.0 that
+# docs/upgrading.md gives (skipped without BITBM25_PREV_INSTALL, as t/050's cases). (d) swaps two real libraries that differ only in their
 # build ID in a private install; it is skipped without BITBM25_TWO_BUILDS, a directory holding that
 # install (install/, a copy of pgrx's PG 18 install with this tree installed into it) and the two
 # libraries (a.<dylib|so>, b.<dylib|so>: install twice, touching pg/build.rs between, and copy the
@@ -27,7 +29,22 @@ my $setup = q{
 	CREATE TABLE t (id int, body text);
 	INSERT INTO t SELECT g, 'word' || g FROM generate_series(1, 100) g;
 	CREATE INDEX t_idx ON t USING bitbm25 (body);
+	CREATE TABLE u (id int, body text);
+	INSERT INTO u SELECT g, 'word' || g FROM generate_series(1, 100) g;
+	CREATE INDEX u_idx ON u USING bitbm25 (body);
+	CREATE TABLE p (id int, body text) WITH (parallel_workers = 2);
+	INSERT INTO p SELECT g, 'word' || g % 10 FROM generate_series(1, 20000) g;
+	CREATE INDEX p_idx ON p USING bitbm25 (body) WITH (target_segment_count = 4);
+	ANALYZE p;
 };
+# A worker's refusal, for `$what` (scan or index build).
+sub worker_refused { my ($what) = @_; return qr/ERROR:  55006: a parallel worker of a bitbm25 $what runs another build of pg_bitbm25 than its leader\n.*See bitbm25 error restart-required\./s }
+# Parallel plans, with no leader to answer for a worker that returns nothing; the answer of a query
+# whose rows only a parallel scan's workers then produce.
+my $parallel = q{SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0; SET bitbm25.max_parallel_workers = 2; SET bitbm25.parallel_min_matches = 0;
+SET parallel_leader_participation = off; SET maintenance_work_mem = '96MB'; SET max_parallel_maintenance_workers = 2;};
+my $digest = q{SELECT count(*) || ':' || md5(string_agg(id::text, ',' ORDER BY id)) FROM (SELECT id FROM p WHERE body ==> 'word3') x};
 
 # A session of `$node` (a new backend, so the build its library has, or `$id`'s), with errors shown
 # with their SQLSTATE.
@@ -79,7 +96,14 @@ if (wanted('a'))
 	my $b = session($node, $b_id);
 	like(try($b, row()), $refused, "(a) build B's insert is refused while A's session is open");
 	like(try($b, q{CREATE INDEX t_b ON t USING bitbm25 (body)}), $refused, "(a) and its CREATE INDEX");
-	like(try($b, q{VACUUM t}), $refused, "(a) and its VACUUM");
+	# t has the dead rows of B's refused inserts, so VACUUM deletes from the index first; u has none,
+	# so it goes straight to the cleanup, which flushes and merges
+	my $deleting = try($b, q{VACUUM t});
+	like($deleting, $refused, "(a) and its VACUUM of a table with dead rows");
+	like($deleting, qr/CONTEXT:  while vacuuming index "t_idx" of relation "public\.t"/, '(a) refused at the bulk delete');
+	my $cleaning = try($b, q{VACUUM u});
+	like($cleaning, $refused, "(a) and its VACUUM of a table with none");
+	like($cleaning, qr/CONTEXT:  while cleaning up index "u_idx" of relation "public\.u"/, '(a) refused at the cleanup');
 	like(try($b, row()), qr/DETAIL:  This backend runs pg_bitbm25 \S+ \(build $b_id\); backend $apid runs pg_bitbm25 \S+ \(build [0-9a-f]{32}\) and may write\./, "(a) the refusal names both builds and A's backend");
 	is($b->query_safe(q{SELECT count(*) FROM t WHERE body ==> 'word7'}), '1', '(a) B reads');
 	is(try($a, row()), '', "(a) A's insert still works");
@@ -116,7 +140,11 @@ if (wanted('c'))
 	my $apid = pid($a);
 	my $b = session($node, $b_id);
 	like(try($b, row()), $refused, "(c) build B is refused while A's session is open");
+	# a connection can succeed after the kill and before the postmaster has noticed it: wait until
+	# it says it starts over, from where no session of the old shared memory is left
+	my $at = -s $node->logfile;
 	kill 'KILL', $apid;
+	$node->wait_for_log(qr/all server processes terminated; reinitializing/, $at);
 	eval { $a->quit };
 	eval { $b->quit };
 	ok($node->poll_query_until('postgres', 'SELECT true'), '(c) the postmaster restarted the server after the kill');
@@ -156,7 +184,43 @@ if (wanted('f'))
 	my $median = sub { my @v = sort { $a <=> $b } @_; return $v[$#v / 2] };
 	note sprintf('(f) the first check in a new backend: median %.1f us (min %.1f, max %.1f) over 20 backends; the check again in the same backend: median %.1f us; %d slots',
 		$median->(@first), (sort { $a <=> $b } @first)[0], (sort { $a <=> $b } @first)[-1], $median->(@again), $slots);
-	cmp_ok($median->(@first), '>', 0, '(f) the first check was timed');
+	is(scalar(grep { defined && /^[0-9.e-]+$/ } @first, @again), 40, '(f) the check ran twice in each of 20 new backends, unrefused (its times are noted, not judged)');
+}
+
+# (g) two builds in one backend (a library loaded again from another path keeps flags of its own):
+# the second is refused by the record of the first, its own backend's.
+if (wanted('g'))
+{
+	my $a = session($node);
+	is(try($a, row()), '', '(g) build A writes');
+	my $apid = pid($a);
+	is(try($a, q{DO $$ BEGIN PERFORM bitbm25.test_second_build_write('t_idx'::regclass); END $$}), '', '(g) the same build checks again and may write');
+	$a->query_safe("SET bitbm25.test_build_id = '$b_id'");
+	my $err = try($a, q{SELECT bitbm25.test_second_build_write('t_idx'::regclass)});
+	like($err, $refused, '(g) build B in the same backend is refused');
+	like($err, qr/backend $apid runs pg_bitbm25 /, "(g) by its own backend's record of A");
+	quit($node, $a);
+}
+
+# (h) a parallel worker loads the library when it starts, so after new files are installed an older
+# leader's workers run the new build. A worker of another build refuses the scan or the index build
+# rather than read the state its leader shares, and never leaves its rows out.
+if (wanted('h'))
+{
+	my $want = $node->safe_psql('postgres', "SET max_parallel_workers_per_gather = 0; $digest");
+	like($want, qr/^2000:/, '(h) the serial answer has 2,000 rows');
+	my $a = session($node);
+	$a->query_safe($parallel);
+	my $plan = $a->query_safe("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $digest");
+	like($plan, qr/Workers Launched: 2\b.*Parallel Custom Scan \(bitbm25\)/s, '(h) the query runs in two workers');
+	is($a->query_safe($digest), $want, '(h) workers of the leader\'s build answer as the serial plan does');
+	$a->query_safe('SET bitbm25.build_summary_min_duration = 0');
+	like(try($a, q{CREATE INDEX p_same ON p USING bitbm25 (body)}), qr/^(?!.*ERROR).*, 2 workers, /s, "(h) and build an index");
+	$a->query_safe("SET bitbm25.test_worker_build_id = '$b_id'");
+	like(try($a, $digest), worker_refused('scan'), "(h) another build's workers refuse the scan");
+	like(try($a, q{CREATE INDEX p_other ON p USING bitbm25 (body)}), worker_refused('index build'), '(h) and the index build');
+	is($node->safe_psql('postgres', q{SELECT to_regclass('p_other') IS NULL}), 't', '(h) which leaves no index');
+	quit($node, $a);
 }
 $node->stop;
 
@@ -165,7 +229,7 @@ $node->stop;
 SKIP:
 {
 	my $dir = $ENV{BITBM25_TWO_BUILDS};
-	skip 'BITBM25_TWO_BUILDS is not set (a private install and two libraries that differ only in their build ID)', 9 unless $dir && wanted('d');
+	skip 'BITBM25_TWO_BUILDS is not set (a private install and two libraries that differ only in their build ID)', 11 unless $dir && wanted('d');
 	my $install = "$dir/install";
 	my $libdir = `$install/bin/pg_config --pkglibdir`;
 	chomp $libdir;
@@ -194,6 +258,9 @@ SKIP:
 	like(try($b, q{CREATE INDEX t_b ON t USING bitbm25 (body)}), $refused, "(d) and B's CREATE INDEX");
 	like(try($b, q{VACUUM t}), $refused, "(d) and B's VACUUM");
 	is(try($a, row()), '', "(d) A's insert still works");
+	$a->query_safe($parallel);
+	like(try($a, $digest), worker_refused('scan'), "(d) A's parallel query starts workers that load library B, and they refuse it");
+	like(try($a, q{CREATE INDEX p_a ON p USING bitbm25 (body)}), worker_refused('index build'), "(d) and A's parallel index build");
 	quit($two, $a);
 	is(try($b, row()), '', "(d) once A's session has ended, B's insert works");
 	$two->restart;
@@ -203,5 +270,33 @@ SKIP:
 	is($b2->query_safe(q{SELECT count(*) FROM t WHERE body ==> 'word7'}), '1', '(d) and reads what A wrote');
 	quit($two, $b2);
 	$two->stop;
+}
+
+# (i) the way back to 0.1.0 (docs/upgrading.md): drop the extension with its indexes under this build,
+# put the old files back (here, start the old install on the same data), create both again.
+SKIP:
+{
+	my $prev = $ENV{BITBM25_PREV_INSTALL};
+	skip 'BITBM25_PREV_INSTALL is not set (the previous release install)', 5 unless $prev && wanted('i');
+	my $new = PostgreSQL::Test::Cluster->new('back_new');
+	$new->init(allows_streaming => 1);
+	$new->append_conf('postgresql.conf', 'autovacuum = off');
+	$new->start;
+	$new->safe_psql('postgres', $setup);
+	$new->safe_psql('postgres', 'DROP EXTENSION pg_bitbm25 CASCADE');
+	is($new->safe_psql('postgres', q{SELECT count(*) FROM t}), '100', '(i) the drop leaves the table');
+	is($new->safe_psql('postgres', q{SELECT to_regclass('t_idx') IS NULL}), 't', '(i) and takes its index');
+	$new->backup('back');
+	$new->stop;
+	my $old = PostgreSQL::Test::Cluster->new('back_old', install_path => $prev);
+	$old->init_from_backup($new, 'back');
+	$old->start;
+	$old->safe_psql('postgres', 'CREATE EXTENSION pg_bitbm25; CREATE INDEX t_idx ON t USING bitbm25 (body)');
+	is($old->safe_psql('postgres', q{SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'}), '0.1.0', '(i) the old files give 0.1.0');
+	$old->safe_psql('postgres', q{INSERT INTO t VALUES (101, 'word101')});
+	$old->safe_psql('postgres', 'VACUUM t');
+	is($old->safe_psql('postgres', q{SELECT id FROM t WHERE body ==> 'word7'}), '7', '(i) which finds a row from before');
+	is($old->safe_psql('postgres', q{SELECT id FROM t WHERE body ==> 'word101'}), '101', '(i) and one it wrote');
+	$old->stop;
 }
 done_testing();
