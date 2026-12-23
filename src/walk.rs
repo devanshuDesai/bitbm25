@@ -95,13 +95,17 @@ pub(crate) struct Walk {
 }
 
 impl Walk {
+    /// The most inputs of a walk: a node keeps an input's number beside its two flags in a u32.
+    pub(crate) const MOST: usize = 1 << 30;
+
     /// What `new(n)` allocates.
     pub(crate) fn bytes(n: usize) -> u64 {
         (16 * n.next_power_of_two() + 4 * n) as u64
     }
 
-    /// A walk over `n` inputs, for `reset` to start.
+    /// A walk over `n` inputs, at most `MOST` (`Merge::new` refuses more), for `reset` to start.
     pub(crate) fn new(n: usize) -> Result<Walk, TryReserveError> {
+        debug_assert!(n <= Walk::MOST);
         let size = n.next_power_of_two();
         let mut w = Walk { codes: Vec::new(), nodes: Vec::new(), holders: Vec::new() };
         w.codes.try_reserve_exact(size)?;
@@ -310,6 +314,15 @@ mod tests {
                 assert_eq!(walked(&inputs), sorted(&inputs), "{n} inputs, each key in {share} of 40");
             }
         }
+    }
+
+    /// The last input's number survives a node, beside both flags, and its leaf's place a u32.
+    #[test]
+    fn most_inputs_fit_a_node() {
+        let last = (Walk::MOST - 1) as u32;
+        assert_eq!((last << 2 | BOTH | TIED) >> 2, last);
+        assert!(u32::try_from(2 * Walk::MOST - 1).is_ok());
+        assert_eq!((Walk::MOST as u32) << 2, 0, "one more input would be numbered 0");
     }
 
     /// `Least` merges ascending runs of any number: always the least of what is left.
