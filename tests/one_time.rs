@@ -37,7 +37,6 @@ unsafe impl GlobalAlloc for Counting {
 static A: Counting = Counting;
 
 /// Runs `body`, the test `name`'s, in a process of its own: this binary again, for that test alone.
-#[cfg_attr(not(feature = "jieba"), allow(dead_code))]
 fn alone(name: &str, body: impl FnOnce()) {
     const CHILD: &str = "BITBM25_ONE_TIME";
     if std::env::var_os(CHILD).is_some() {
@@ -155,4 +154,42 @@ fn a_prepared_query_is_what_the_page_says() {
         assert!(own <= 8 << 10 && kept <= 140 * words.len(), "{:.12}...: {own} bytes itself, {kept} for 1,000 words", text);
         drop(site);
     }
+}
+
+/// fixes-fr9: a `regex` tokenizer's search state is built at its call site's first document, outside
+/// every call's limit, so it has a bound of its own whatever the expression, which the error page
+/// gives. 500 capture groups or 50 letters between word boundaries, over Thai letters (the lazy DFA
+/// stops at a byte past ASCII beside a Unicode word boundary) kept a slot of every group for every
+/// state: 280 MB, though a tokenizer takes whole matches only. With it, expressions built to grow
+/// each other part: empty alternatives in a loop, a DFA of exponentially many states, a Unicode
+/// class, a long alternation between word boundaries.
+#[test]
+fn a_regex_tokenizers_search_state_within_its_bound() {
+    alone("a_regex_tokenizers_search_state_within_its_bound", || {
+        const MOST: usize = 100 << 20;
+        let ab: String = (0..1usize << 15).map(|i| if i.wrapping_mul(2_654_435_761) >> 13 & 1 == 1 { 'a' } else { 'b' }).collect();
+        let thai = "ก".repeat(50) + " " + &"ก é b ".repeat(400);
+        let long = (0..500).map(|i| format!("w{i}")).collect::<Vec<_>>().join("|");
+        let cases = [
+            ("500 groups", format!(r"{}|\b\w{{50}}\b", "(a)".repeat(500)), &thai),
+            ("empty alternatives", format!(r"\b(?:(?:{}é){{8}})*b\b", "|".repeat(1200)), &thai),
+            ("many states", "[ab]*a[ab]{14}".to_string(), &ab),
+            ("a Unicode class", r"\w+".to_string(), &thai),
+            ("a long alternation", format!(r"\b(?:{long}|ก|é)\b"), &thai),
+        ];
+        let mut wrong = Vec::new();
+        for (what, pattern, text) in cases {
+            let a: bitbm25::Analyzer = format!("regex regex={}", bitbm25::encode_analyzer_value(&pattern)).parse().unwrap();
+            let before = LIVE.get();
+            PEAK.set(before);
+            let mut tokens = 0;
+            a.for_each_token(text, |_, _, _| tokens += 1);
+            let (peak, kept) = (PEAK.get() - before, LIVE.get() - before);
+            eprintln!("{what}: the first text peaks at {peak} bytes and keeps {kept}, {tokens} tokens");
+            if peak > MOST || tokens == 0 {
+                wrong.push(format!("{what}: a peak of {peak} bytes, {tokens} tokens"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
 }

@@ -1626,6 +1626,48 @@ mod tests {
         }
     }
 
+    /// fixes-fr9: a query's regular expression matches the terms it matched when the `regex` crate ran
+    /// it: ordinary ones, groups (with flags, nested, repeated), word boundaries, long alternations,
+    /// a DFA of many states and 500 groups, over every string of up to 4 of six characters and words
+    /// made of longer pieces, ASCII and past it, up to 200 characters.
+    #[test]
+    fn regular_expressions_match_as_the_regex_crate_does() {
+        let alternation = (0..200).map(|i| format!("foo{i}|bar{}é", i * 3)).collect::<Vec<_>>().join("|");
+        let groups = format!(r"{}|\b\w{{50}}\b", "(a)".repeat(500));
+        let patterns = [
+            r"\w+", "foo.*bar", "[a-z]{3,8}", alternation.as_str(), groups.as_str(), "", ".*", "a|ab", "(a|ab)(b|1é)?", "((a)(b)?)+", "(?i)(A)É*", "(?x) a  b?", "[^a]+", ".*b", r"\d+|\p{Thai}+", "a{2,4}", r"\b\w+\b", r"\b(a|é)+\b.*",
+            r"\B..\B", r"(?-u:\w)+", r"(?s-u:[\x00-\x7F])*", "[ab]*a[ab]{10}", "(?:foo|bar|é)*", "(?P<x>foo)(?P<y>.)(bar)",
+        ];
+        let mut terms = strings(&['a', 'b', 'é', 'ก', '1', '-'], 4);
+        let pieces = ["foo", "bar", "7", "é", "ก", "_", "ab"];
+        let mut r = 0x9E37_79B9_7F4A_7C15u64;
+        terms.extend((0..4000).map(|i| {
+            (0..1 + i % 40).map(|_| {
+                r ^= r << 13;
+                r ^= r >> 7;
+                r ^= r << 17;
+                pieces[(r % 7) as usize]
+            }).collect::<String>()
+        }));
+        terms.extend([49, 50, 51].map(|n| "ก".repeat(n)));
+        terms.extend(["foo_bar", "aaaa", "word"].map(String::from));
+        let mut wrong = Vec::new();
+        for pattern in patterns {
+            let theirs = regex::bytes::Regex::new(&format!("^(?:{pattern})$")).unwrap();
+            let mut ours = Query::Regex(pattern.into()).pattern().unwrap().unwrap();
+            let mut matched = 0;
+            for t in &terms {
+                let (got, want) = (ours.matches(t.as_bytes()), theirs.is_match(t.as_bytes()));
+                matched += usize::from(want);
+                if got != want {
+                    wrong.push(format!("{pattern:.30}: {t:?} matches {got}, for the regex crate {want}"));
+                }
+            }
+            assert!(matched > 0, "{pattern:.30} matches no term, so it tests nothing");
+        }
+        assert!(wrong.is_empty(), "{} wrong: {:?}", wrong.len(), &wrong[..wrong.len().min(10)]);
+    }
+
     #[test]
     fn parses_patterns() {
         let near = |term: &str, distance| fuzzy(term, distance, 0, true);

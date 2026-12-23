@@ -656,6 +656,74 @@ fn fuzzy_rows_within_their_cap() {
     assert!(peak < 32 << 20, "highlighting one 100,000-letter term with a fuzzy literal peaked at {peak} bytes ({} marks)", h.marks.len());
 }
 
+/// fixes-fr9: a query's regular expression within what its call counts. 500 capture groups or 50
+/// letters between word boundaries, over one word of 50 Thai letters: the lazy DFA stops at a byte
+/// past ASCII beside a Unicode word boundary, and the engine that goes on kept a slot of every
+/// group for every state: 282 MB, where the call counted 25. With it, expressions built to grow
+/// each part: a DFA of exponentially many states over 3,000 terms, whose cache fills and is cleared;
+/// a Unicode class; a long alternation; word boundaries over words past ASCII. Each call marks what
+/// it should and peaks within the heap it reports, unbudgeted and within 64 MiB.
+#[test]
+fn a_querys_regular_expression_within_its_bound() {
+    use bitbm25::{Budget, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let ab = |i: usize| (0..24).map(|k| if (i.wrapping_mul(2_654_435_761) >> k) & 1 == 1 { 'a' } else { 'b' }).collect::<String>();
+    let many: String = (0..3000).map(|i| ab(i) + " ").collect();
+    let words: String = (0..3000).map(|i| format!("w{i}é ")).collect();
+    let alternation = (0..500).map(|i| format!("w{}é?", i * 7)).collect::<Vec<_>>().join("|");
+    let cases = [
+        ("500 groups", format!(r"{}|\b\w{{50}}\b", "(a)".repeat(500)), "ก".repeat(50)),
+        ("many states", "[ab]*a[ab]{14}".to_string(), many),
+        ("a Unicode class", r"\w+".to_string(), words.clone()),
+        ("a long alternation", alternation, words.clone()),
+        ("word boundaries", r"\b\w+\b".to_string(), words),
+    ];
+    let a = Analyzer::whitespace();
+    let mut wrong = Vec::new();
+    for (what, pattern, text) in &cases {
+        let hl = Highlighter::new(&[Query::Regex(pattern.clone())]).unwrap();
+        for bytes in [u64::MAX, 64 << 20] {
+            let before = LIVE.get();
+            PEAK.set(before);
+            let h = hl.highlights_within(&a, PositionGaps::Collapse, TextValue::One(text), false, &Budget { bytes, ..Budget::NONE });
+            let peak = (PEAK.get() - before) as u64;
+            eprintln!("{what} within {bytes}: peak {peak}, {:?}", h.as_ref().map(|h| (h.heap, h.marks.len())));
+            match h {
+                Ok(h) if peak <= h.heap && h.heap <= bytes && !h.marks.is_empty() => {}
+                h => wrong.push(format!("{what} within {bytes}: peak {peak}, {:?}", h.map(|h| (h.heap, h.marks.len())))),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// fixes-fr9: what a regular expression is counted at follows the expression and the terms it
+/// tests. Counted as 24 MiB whatever it was, a simple one over a few words was refused under any
+/// smaller limit. `foo.*bar`, `\w+`, `[a-z]{3,8}` and an alternation of 40 words over 20 bytes are
+/// served within 1 MiB, and peak within what they count.
+#[test]
+fn ordinary_regular_expressions_fit_a_small_limit() {
+    use bitbm25::{Budget, Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let a = Analyzer::whitespace();
+    let words = (0..40).map(|i| format!("foo{i}bar")).collect::<Vec<_>>().join("|");
+    let mut wrong = Vec::new();
+    for pattern in ["foo.*bar", r"\w+", "[a-z]{3,8}", words.as_str()] {
+        let hl = Highlighter::new(&[Query::Regex(pattern.into())]).unwrap();
+        let budget = Budget { bytes: 1 << 20, ..Budget::NONE };
+        let before = LIVE.get();
+        PEAK.set(before);
+        let h = hl.highlights_within(&a, PositionGaps::Collapse, TextValue::One("foobar foo7bar small"), false, &budget);
+        let peak = (PEAK.get() - before) as u64;
+        eprintln!("{pattern:.20}: peak {peak}, {:?}", h.as_ref().map(|h| (h.heap, h.marks.len())).map_err(|e| e.kind()));
+        match h {
+            Ok(h) if peak <= h.heap && h.heap <= budget.bytes && !h.marks.is_empty() => {}
+            h => wrong.push(format!("{pattern:.20}: peak {peak}, {:?}", h.map(|h| (h.heap, h.marks.len())).map_err(|e| e.kind()))),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// fixes-fr6 C2: highlights `text` under `form` within its bound and within each of `budgets`:
 /// each peaks within what it admits, or is refused within its budget. The analyzer runs once
 /// first, so its dictionary is loaded (once a process, outside every call) before measuring.

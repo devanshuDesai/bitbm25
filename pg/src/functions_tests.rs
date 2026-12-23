@@ -486,6 +486,23 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// fixes-fr9: `MATCHES foo.*bar` over a few words is served at 1MB, standalone and bound, where a
+    /// regular expression counted 24 MB whatever it was and a call was refused under any smaller
+    /// limit; and one of 500 capture groups, over one word of 50 Thai letters, is served under the
+    /// default limit and marks the word.
+    #[pg_test]
+    fn regular_expressions_fit_the_limit() {
+        Spi::run("CREATE TABLE hr (body text); INSERT INTO hr VALUES ('a foobar and foo7bar'); CREATE INDEX hr_idx ON hr USING bitbm25 (body)").unwrap();
+        Spi::run("SET bitbm25.highlight_memory_limit = '1MB'").unwrap();
+        let standalone = outcome("SELECT bitbm25.highlight('a foobar and foo7bar', query => 'MATCHES foo.*bar')");
+        let bound = outcome("SELECT bitbm25.highlight(body) FROM hr WHERE body ==> 'MATCHES foo.*bar'");
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        let want = "a <b>foobar</b> and <b>foo7bar</b>";
+        assert_eq!((standalone.as_str(), bound.as_str()), (want, want));
+        let groups = outcome(&format!("SELECT bitbm25.highlight('{}', query => 'MATCHES {}|\\b\\w{{50}}\\b', tokenizer => 'whitespace')", "ก".repeat(50), "(a)".repeat(500)));
+        assert_eq!(groups, format!("<b>{}</b>", "ก".repeat(50)));
+    }
+
     /// fixes-fr8 item 6 (I1 of the fifth re-check): what a highlight's output counts for a list
     /// is what its reservation takes, for one to three elements too, where a growing vector's
     /// least capacity of four took 64 bytes for a slice charged 16.
