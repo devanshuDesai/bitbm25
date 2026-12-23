@@ -47,12 +47,14 @@ The limit covers the memory the call's bound counts, not every byte the backend 
 - PostgreSQL's own memory for the call: the document, the query and the result as datums, held in
   PostgreSQL's memory contexts;
 - what outlives one call: a dictionary tokenizer's dictionary, loaded once a backend on first use;
-  each call site's prepared query and remembered bounds; the scratch a tokenizer keeps between
-  calls, which the call that grows it counts: Jieba's for the longest run of Chinese it has cut
-  (at most 106 bytes a character), Chinese conversion's for the longest text it has segmented
-  (at most 202 bytes a byte), and the search cache of Jieba's one small regular expression (the
-  `regex` crate caps it at 2 MiB a direction); and the rayon pool of the backend's own thread
-  that Chinese conversion runs on, so it starts no thread;
+  each call site's prepared query and remembered bounds; a regular expression's search caches,
+  kept with the expression from its first search and sized by the expression, not the text (the
+  `regex` crate caps a lazy DFA's cache at 2 MiB a direction): a `regex` tokenizer's, and those
+  of the one small expression Jieba matches with; and the rayon pool of the backend's own thread
+  that Chinese conversion runs on, so it starts no thread. The scratch a tokenizer keeps between
+  calls is counted whole by each call, though only a call that grows it allocates: Jieba's for
+  the longest run of Chinese it has cut (at most 106 bytes a character), and Chinese
+  conversion's for the longest text it has segmented (at most 202 bytes a byte);
 - what a bound snippet reads of the index for its terms' document frequencies, once a term at a
   call site: it reads the index as a search for those terms does, and holds what grows with the
   index, not the document: the manifest of its segments and retired ranges, the list of the parts
