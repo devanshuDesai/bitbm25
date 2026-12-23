@@ -47,7 +47,7 @@ pub fn regex_state<'t>(pattern: &str, terms: &'t [String]) -> (u64, impl FnOnce(
 
 /// The most a `regex` tokenizer's search state takes, whatever its expression
 /// (`heap_bound::tokenizer_state`): what the error page gives, and the tests hold it to.
-pub fn regex_tokenizer_state() -> u64 {
+pub fn regex_tokenizer_state() -> (u64, u64) {
     crate::heap_bound::tokenizer_state()
 }
 

@@ -104,9 +104,9 @@ pub(crate) fn query_programs(whole: &str) -> Option<(Program, Program)> {
 }
 
 /// A tokenizer's expression, compiled to find whole matches: no group but the match itself, and the
-/// backtracker only where its stack over one window (`heap_bound::backtrack_stack`) is within
-/// `heap_bound::BACKTRACK`, so what the tokenizer keeps has a bound whatever its expression
-/// (`heap_bound::tokenizer_state`); the PikeVM finds the same matches where it is left out.
+/// backtracker as long as its search state holds with it to `heap_bound::TOKENIZER_STATE`, the most
+/// a tokenizer keeps whatever its expression (`heap_bound::backtracks`, which says what loses it);
+/// the PikeVM finds the same matches where it is left out.
 pub(crate) fn tokenizer(source: &str) -> Result<meta::Regex, meta::BuildError> {
     let program = syntax::parse(source).ok().and_then(|hir| Program::of(&hir, TOKENIZER_PROGRAM, true, WhichCaptures::Implicit, false));
     let config = meta::Config::new()

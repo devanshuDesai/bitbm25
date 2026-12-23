@@ -802,9 +802,11 @@ fn pike_vm(p: &Program, slots: S) -> S {
 /// runs only where the program's states times the searched bytes and one fit them.
 const VISITED: u64 = 8 * (256 << 10);
 
-/// The most the backtracker's stack may take over one of a tokenizer's windows for the tokenizer to
-/// use it.
-const BACKTRACK: u64 = 8 << 20;
+/// The most a `regex` tokenizer's search state takes, whatever its expression: the error page's
+/// figure. It is built at the call site's first document, outside every call. An expression whose
+/// state would pass it with the backtracker runs without (`backtracks`), and no expression passes it
+/// then (`tokenizer_state`).
+pub(crate) const TOKENIZER_STATE: u64 = 100 << 20;
 
 /// The backtracker's stack over a window of `MATCH_BYTES` (`Backtracker::step`): it follows each state
 /// once at each position, whatever the start (`Visited`), pushing 16 bytes for each of
@@ -814,32 +816,55 @@ fn backtrack_stack(p: &Program) -> S {
     vec_peak(s(0), positions * s(p.pushes) + s(1), s(16))
 }
 
-/// Whether a tokenizer's expression may use the backtracker (`regexes::tokenizer`).
+/// Whether a tokenizer's expression may use the backtracker (`regexes::tokenizer`): its state with
+/// the backtracker's visited set, grown window by window, and stack is within `TOKENIZER_STATE`.
+/// That leaves the stack some 57 MiB, which takes over 1,200 pushes, and in a program of up to
+/// 100,000 states more than one for every two states. No list of words of two letters or more has
+/// them: only an expression of over a thousand alternatives or optional parts, repetitions counted
+/// out, that are mostly a single state or empty.
 pub(crate) fn backtracks(p: &Program) -> bool {
-    backtrack_stack(p).0 <= BACKTRACK
+    (without_backtracker(p) + vec_peak(s(0), s(VISITED / 64), s(8)) + backtrack_stack(p)).0 <= TOKENIZER_STATE
 }
 
-/// The most a `regex` tokenizer's search state takes, whatever its expression, which the error page
-/// gives. It is built at the call site's first document, outside every call:
-/// - a program accounts for 24 bytes a state it was built from, at least (nfa/thompson/builder.rs:
-///   `State` holds a vector), and 4 for each alternate of a union, within `TOKENIZER_PROGRAM`; and
-///   its unions push at most 2 entries for each of those states (compiler.rs: an alternation's
-///   alternates each start a state of their own, a repetition's unions have 2, a reversed class's
-///   each end in a state of their own, and a literal trie's have an end beside each of theirs). So
-///   it has at most B = 8 MiB / 24 states, and pushes at most 2 b where 24 b + 4 (2 b) fits: 8 MiB / 16;
-/// - three lazy DFAs: forward, reverse, and the reverse of an inner literal's prefix
-///   (`ReverseInner`). One is made only where 27 bytes a state fit `CACHE`
-///   (`minimum_cache_capacity`), and is counted at the stride that takes most;
-/// - the PikeVM's cache, with the match's two slots and their two old offsets on the stack;
-/// - the backtracker's visited set, grown window by window, and its stack within `BACKTRACK`.
+/// What a `regex` tokenizer's search state takes for `p`, but for the backtracker: three lazy DFAs
+/// (forward, reverse, and the reverse of an inner literal's prefix, `ReverseInner`), each the most
+/// any expression's takes, and the PikeVM's cache, with the match's two slots. A lazy DFA is made
+/// only where 27 bytes a state fit `CACHE` (`minimum_cache_capacity`), and is counted at the stride
+/// that takes most.
+fn without_backtracker(p: &Program) -> S {
+    let small = floor_div(sz(CACHE), 27).0;
+    let lazy = (1..=9).map(|b| lazy_dfa(&Program { states: small, stride: Some(1 << b), ..largest() }, s(u64::MAX))).fold(s(0), S::max);
+    search_pool() + s(3) * lazy + pike_vm(p, s(2))
+}
+
+/// More states than any tokenizer's program has, and more than any closure over one pushes. The
+/// states it is built from account for 32 bytes each at least (nfa/thompson/builder.rs, `State`),
+/// within `TOKENIZER_PROGRAM`, so there are at most B = 8 MiB / 32. A closure starts at one state and
+/// follows each state it reaches once, without reading a byte:
+/// - an expression's unions, but for a literal trie's ends, push fewer entries than the expression
+///   has states of its own. By induction over compiler.rs: a repetition's union pushes one and is a
+///   state itself, and an alternation's k alternates push k - 1 where each has at least one state
+///   more than its own pushes. So do a reversed class's sequences, each of which ends in a state no
+///   other ends in;
+/// - a node of a literal trie (literal_trie.rs) pushes its end once for each literal that ends there,
+///   and those have no state: `(?:ab|a|a|a)` pushes one for every `a`. Only a byte leads to such a
+///   node, since no literal is empty and so none ends at the root. So a closure meets one of them at
+///   most, where it starts, with no more ends than the expression has literals, and those are fewer
+///   than its bytes;
+/// - the match's start and end push an old offset each.
+///
+/// So a closure pushes at most B + `PATTERN_BYTES` + 2, though all the unions of a program can hold
+/// more: `(?:ab|a|a|a){1000}` has every copy's ends (`Program::pushes`, which counts them all).
+fn largest() -> Program {
+    let states = floor_div(sz(crate::regexes::TOKENIZER_PROGRAM), 32).0;
+    Program { states, pushes: states + crate::analysis::words::PATTERN_BYTES as u64 + 2, stride: None }
+}
+
+/// The most any `regex` tokenizer's search state takes without the backtracker, and the most one
+/// takes with it.
 #[cfg(any(test, feature = "oracle"))]
-pub(crate) fn tokenizer_state() -> u64 {
-    let program = sz(crate::regexes::TOKENIZER_PROGRAM);
-    let (states, pushes) = (floor_div(program, 24), floor_div(program, 16));
-    let small = floor_div(sz(CACHE), 27);
-    let lazy = (1..=9).map(|b| lazy_dfa(&Program { states: small.0, pushes: pushes.0, stride: Some(1 << b) }, s(u64::MAX))).fold(s(0), S::max);
-    let vm = pike_vm(&Program { states: states.0, pushes: pushes.0 + 2, stride: None }, s(2));
-    (search_pool() + s(3) * lazy + vm + vec_peak(s(0), s(VISITED / 64), s(8)) + s(BACKTRACK)).0
+pub(crate) fn tokenizer_state() -> (u64, u64) {
+    (without_backtracker(&largest()).0, TOKENIZER_STATE)
 }
 
 /// What a prefix, wildcard or range takes as it tests terms: its bytes (`glob` allocates nothing).

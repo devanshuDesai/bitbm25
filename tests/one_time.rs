@@ -162,18 +162,26 @@ fn a_prepared_query_is_what_the_page_says() {
 /// stops at a byte past ASCII beside a Unicode word boundary) kept a slot of every group for every
 /// state: 280 MB, though a tokenizer takes whole matches only. With it, expressions built to grow
 /// each other part: empty alternatives in a loop, a DFA of exponentially many states, a Unicode
-/// class, a long alternation between word boundaries.
+/// class, a long alternation between word boundaries; and 200 words in any case, which run on the
+/// backtracker, and words of letters with some of two, which would pass the figure on it and run
+/// without (fixes-fr10).
 #[test]
 fn a_regex_tokenizers_search_state_within_its_bound() {
     alone("a_regex_tokenizers_search_state_within_its_bound", || {
-        // the page's figure, which the proof reaches (`heap_bound::tokenizer_state`)
+        // the page's figure: what an expression is held to with the backtracker, and what the proof
+        // gives for any without it is within that (`heap_bound::tokenizer_state`)
         const MOST: usize = 100 << 20;
-        let proved = bitbm25::oracle::regex_tokenizer_state() as usize;
-        assert!(include_str!("../pg/docs/errors/highlight-memory-limit.md").contains("at most 100 MB for any expression") && proved <= MOST && proved > MOST / 20 * 19, "proved {proved}, on the page {MOST}");
+        let (without, with) = bitbm25::oracle::regex_tokenizer_state();
+        assert!(include_str!("../pg/docs/errors/highlight-memory-limit.md").contains("at most 100 MB for any expression") && with as usize == MOST && without <= with, "proved {without} and {with}, on the page {MOST}");
         let ab: String = (0..1usize << 15).map(|i| if i.wrapping_mul(2_654_435_761) >> 13 & 1 == 1 { 'a' } else { 'b' }).collect();
         let thai = "ก".repeat(50) + " " + &"ก é b ".repeat(400);
         let long = (0..500).map(|i| format!("w{i}")).collect::<Vec<_>>().join("|");
+        let words = (0..200).map(|i| format!("{}{i}", ["able", "bore", "cold", "dune"][i % 4])).collect::<Vec<_>>().join("|");
+        let letters = ('a'..='z').map(String::from).collect::<Vec<_>>().join("|");
+        let mixed: String = (0..400).map(|i| format!("{}{} é ก churché ", ["ABLE", "Bore", "cold", "dune"][i % 4], i % 200)).collect();
         let cases = [
+            ("a list of words", format!(r"(?i)\b(?:{words})\b"), &mixed),
+            ("letters, some of two", format!(r"(?i)\b(?:{letters}|é|ü|ñ|ø|ch|th){{1,64}}\b"), &mixed),
             ("500 groups", format!(r"{}|\b\w{{50}}\b", "(a)".repeat(500)), &thai),
             ("empty alternatives", format!(r"\b(?:(?:{}é){{8}})*b\b", "|".repeat(1200)), &thai),
             ("many states", "[ab]*a[ab]{14}".to_string(), &ab),
