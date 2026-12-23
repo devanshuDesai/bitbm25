@@ -20,6 +20,8 @@ pub(crate) struct Key<'a> {
 const END: u64 = u64::MAX;
 /// The low byte of the codes of keys of 8 bytes or more, which may be equal for different keys.
 const LONG: u64 = 8;
+/// The bytes of two long keys compared between two ticks.
+const PIECE: usize = 1 << 16;
 
 impl<'a> Key<'a> {
     #[inline]
@@ -36,17 +38,29 @@ impl<'a> Key<'a> {
         Key { code: first >> (8 * field) & !0xff | LONG.min((field + n) as u64), pre, term }
     }
 
-    /// For two `LONG` keys: neither is empty, so memcmp is never asked to compare no bytes, which can
-    /// take it 52 ns (`prefix` in prepared.rs).
-    fn cmp(self, o: Key) -> Ordering {
-        #[cfg(feature = "oracle")]
-        crate::oracle::key_bytes(self.term.len().min(o.term.len()));
-        let field = |pre: bool| if pre { &[0u8, 0][..] } else { &[] };
-        if self.pre == o.pre {
-            self.term.cmp(o.term)
-        } else {
-            field(self.pre).iter().chain(self.term).cmp(field(o.pre).iter().chain(o.term))
+    /// What follows the 7 bytes the code holds of a `LONG` key: a byte at least, so memcmp is never
+    /// asked to compare no bytes, which can take it 52 ns (`bench/merge_walk.rs empty`).
+    fn rest(self) -> &'a [u8] {
+        &self.term[7 - 2 * self.pre as usize..]
+    }
+
+    /// Orders two `LONG` keys of one code. `tick` is told of the bytes first, a piece at a time;
+    /// None once it says stop.
+    fn cmp_long(self, o: Key, tick: &mut impl FnMut(usize) -> bool) -> Option<Ordering> {
+        let (a, b) = (self.rest(), o.rest());
+        for (x, y) in a.chunks(PIECE).zip(b.chunks(PIECE)) {
+            let n = x.len().min(y.len());
+            if tick(n) {
+                return None;
+            }
+            #[cfg(feature = "oracle")]
+            crate::oracle::key_bytes(n);
+            let o = x.cmp(y);
+            if o.is_ne() {
+                return Some(o);
+            }
         }
+        Some(a.len().cmp(&b.len()))
     }
 }
 
@@ -57,11 +71,15 @@ const TIED: u32 = 2;
 
 /// Which inputs hold the least key left, for a walk over the inputs' merged terms: a tournament of
 /// the inputs' next keys that keeps its ties. A term's holders are read off the tree without a
-/// comparison, in input order, and take their next keys together: at most `min(k log2 n, n)`
-/// comparisons for a term `k` of `n` inputs hold (`n` rounded up to a power of two), nearly all of
-/// two integers. So neither shape of vocabulary is a bad case: not one the inputs share, where a
-/// heap sinks each of `n` equal keys from its root, nor one they don't, where a scan compares every
-/// input's key for each term.
+/// comparison, in input order, and take their next keys together: one comparison for each node
+/// above them, at most `min(k log2 n, n)` for a term `k` of `n` inputs hold (`n` rounded up to a
+/// power of two), nearly all of two integers. So neither shape of vocabulary is a bad case: not one
+/// the inputs share, where a heap sinks each of `n` equal keys from its root, nor one they don't,
+/// where a scan compares every input's key for each term. Inputs that stay where they are aren't
+/// compared with each other again.
+///
+/// A walk whose `tick` says stop, once told of the inputs that move or of bytes to compare, returns
+/// None and is over.
 pub(crate) struct Walk {
     /// Each input's next key's code; a power of two of them, `END` past the inputs.
     codes: Vec<u64>,
@@ -91,12 +109,15 @@ impl Walk {
     }
 
     /// Starts over: `key(k)` is input `k`'s first key, None if it has none.
-    pub(crate) fn reset<'a>(&mut self, n: usize, key: impl Fn(usize) -> Option<Key<'a>>) {
+    pub(crate) fn reset<'a>(&mut self, n: usize, key: impl Fn(usize) -> Option<Key<'a>>, mut tick: impl FnMut(usize) -> bool) -> Option<()> {
         for k in 0..n {
             self.codes[k] = key(k).map_or(END, |key| key.code);
         }
-        self.play_all(&key);
+        for node in (1..self.codes.len()).rev() {
+            self.play(node, &key, &mut tick)?;
+        }
         self.gather();
+        Some(())
     }
 
     /// The inputs that hold the least key left, ascending; empty once every input has ended.
@@ -105,34 +126,36 @@ impl Walk {
     }
 
     /// Every holder has moved on: `key(k)` is now input `k`'s next key, None if it has ended.
-    pub(crate) fn advance<'a>(&mut self, key: impl Fn(usize) -> Option<Key<'a>>) {
-        let size = self.codes.len();
-        for &k in &self.holders {
-            self.codes[k as usize] = key(k as usize).map_or(END, |key| key.code);
+    pub(crate) fn advance<'a>(&mut self, key: impl Fn(usize) -> Option<Key<'a>>, mut tick: impl FnMut(usize) -> bool) -> Option<()> {
+        if tick(self.holders.len()) {
+            return None;
         }
-        if self.holders.len() * (size.ilog2() as usize) < size {
-            // a path at a time: the last to pass a node plays it with both its halves settled
-            for i in 0..self.holders.len() {
-                let mut node = (size + self.holders[i] as usize) / 2;
-                while node > 0 {
-                    self.play(node, &key);
-                    node /= 2;
+        let size = self.codes.len() as u32;
+        for place in &mut self.holders {
+            self.codes[*place as usize] = key(*place as usize).map_or(END, |key| key.code);
+            *place += size; // its leaf
+        }
+        // each node above those leaves once, a level at a time, the level's nodes in the holders'
+        // place: they ascend as the leaves do, so the two halves of a node stand side by side
+        let mut level = self.holders.len();
+        while level > 0 && self.holders[0] > 1 {
+            let (mut above, mut last) = (0, 0);
+            for i in 0..level {
+                let node = self.holders[i] / 2;
+                if node != last {
+                    self.play(node as usize, &key, &mut tick)?;
+                    self.holders[above] = node;
+                    (above, last) = (above + 1, node);
                 }
             }
-        } else {
-            self.play_all(&key);
+            level = above;
         }
         self.gather();
-    }
-
-    fn play_all<'a>(&mut self, key: &impl Fn(usize) -> Option<Key<'a>>) {
-        for node in (1..self.codes.len()).rev() {
-            self.play(node, key);
-        }
+        Some(())
     }
 
     #[inline]
-    fn play<'a>(&mut self, node: usize, key: &impl Fn(usize) -> Option<Key<'a>>) {
+    fn play<'a>(&mut self, node: usize, key: &impl Fn(usize) -> Option<Key<'a>>, tick: &mut impl FnMut(usize) -> bool) -> Option<()> {
         #[cfg(feature = "oracle")]
         crate::oracle::key_compared();
         let (l, r) = (self.nodes[2 * node], self.nodes[2 * node + 1]);
@@ -141,13 +164,15 @@ impl Walk {
             // the lesser by a mask: which half wins is as good as random, so a branch on it mispredicts
             (r ^ (l ^ r) & u32::from(a < b).wrapping_neg()) & !BOTH
         } else {
-            let long = || key((l >> 2) as usize).zip(key((r >> 2) as usize)).map_or(Ordering::Equal, |(a, b)| a.cmp(b));
-            match if a & 0xff == LONG { long() } else { Ordering::Equal } {
+            // only a key has this code: not an input that ended, nor a leaf past the inputs
+            let long = |w: u32| key((w >> 2) as usize).expect("a LONG code is a key's");
+            match if a & 0xff == LONG { long(l).cmp_long(long(r), tick)? } else { Ordering::Equal } {
                 Ordering::Less => l & !BOTH,
                 Ordering::Greater => r & !BOTH,
                 Ordering::Equal => l | BOTH | TIED,
             }
         };
+        Some(())
     }
 
     fn gather(&mut self) {
@@ -232,14 +257,14 @@ mod tests {
         let mut out = Vec::new();
         let mut walk = Walk::new(inputs.len()).unwrap();
         let key = |at: &[usize], k: usize| inputs[k].1.get(at[k]).map(|t| Key::new(inputs[k].0, t));
-        walk.reset(inputs.len(), |k| key(&at, k));
+        walk.reset(inputs.len(), |k| key(&at, k), |_| false).unwrap();
         while let Some(&first) = walk.holders().first() {
             let k = key(&at, first as usize).unwrap();
             out.push(([if k.pre { &[0, 0][..] } else { &[] }, k.term].concat(), walk.holders().to_vec()));
             for &k in walk.holders() {
                 at[k as usize] += 1;
             }
-            walk.advance(|k| key(&at, k));
+            walk.advance(|k| key(&at, k), |_| false).unwrap();
         }
         out
     }

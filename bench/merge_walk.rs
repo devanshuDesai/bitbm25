@@ -501,13 +501,16 @@ fn tree8<const M: bool, const D: bool>(its: &mut [Iter], s: &mut Sink) {
 fn engine_walk<const LEX: bool>(its: &mut [Iter], s: &mut Sink) {
     let n = its.len();
     let mut w = engine::Walk::new(n).unwrap();
-    if LEX { w.reset(n, |k| its[k].lexicon_key()) } else { w.reset(n, |k| its[k].engine_key()) }
+    // the engine's tickers count the same way
+    let mut done = 0usize;
+    let mut tick = |n: usize| { if done + n > TICK { done = 0; if black_box(false) { return true; } } done += n; false };
+    if LEX { w.reset(n, |k| its[k].lexicon_key(), &mut tick) } else { w.reset(n, |k| its[k].engine_key(), &mut tick) }.unwrap();
     let mut name: Vec<u8> = Vec::with_capacity(600);
     while let Some(&first) = w.holders().first() {
         name_of(&mut name, &its[first as usize]);
         s.term(&name);
         for &k in w.holders() { let k = k as usize; s.input(k, its[k].meta); if LEX { its[k].next_coded() } else { its[k].next() } }
-        if LEX { w.advance(|k| its[k].lexicon_key()) } else { w.advance(|k| its[k].engine_key()) }
+        if LEX { w.advance(|k| its[k].lexicon_key(), &mut tick) } else { w.advance(|k| its[k].engine_key(), &mut tick) }.unwrap();
     }
 }
 

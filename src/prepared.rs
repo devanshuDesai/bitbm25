@@ -488,7 +488,7 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
     }
     let mut heads: Vec<Option<Meta>> = iters.iter_mut().map(|it| it.next()).collect();
     let mut walk = Walk::new(n).map_err(oom("a merge's term walk"))?;
-    walk.reset(n, |s| next_key(&heads, &iters, &shape.pre, s));
+    walk.reset(n, |s| next_key(&heads, &iters, &shape.pre, s), |k| t.tick(k)).ok_or_else(interrupted)?;
     let mut name: Vec<u8> = Vec::with_capacity(longest);
     let (mut batch, mut n_max, mut p_max, mut terms, mut lex_bytes) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut read, all_terms) = (0u64, segs.iter().map(|s| s.0.terms_count() as u64).sum::<u64>());
@@ -559,7 +559,7 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
             #[cfg(feature = "oracle")]
             crate::oracle::term_walked();
         }
-        walk.advance(|s| next_key(&heads, &iters, &shape.pre, s));
+        walk.advance(|s| next_key(&heads, &iters, &shape.pre, s), |k| t.tick(k)).ok_or_else(interrupted)?;
         if t.term() {
             return Err(interrupted());
         }
@@ -1049,7 +1049,7 @@ impl<'s> Worker<'s> {
         for it in &mut self.iters {
             self.heads.push(it.next());
         }
-        self.walk.reset(segs.len(), |k| next_key(&self.heads, &self.iters, &s.shape.pre, k));
+        self.walk.reset(segs.len(), |k| next_key(&self.heads, &self.iters, &s.shape.pre, k), |k| t.tick(k)).ok_or_else(interrupted)?;
         while let Some(&first) = self.walk.holders().first() {
             let (field, term) = (prefix(s.shape.pre[first as usize]), self.iters[first as usize].term());
             self.name.clear();
@@ -1120,7 +1120,7 @@ impl<'s> Worker<'s> {
                 #[cfg(feature = "oracle")]
                 crate::oracle::term_walked();
             }
-            self.walk.advance(|k| next_key(&self.heads, &self.iters, &s.shape.pre, k));
+            self.walk.advance(|k| next_key(&self.heads, &self.iters, &s.shape.pre, k), |k| t.tick(k)).ok_or_else(interrupted)?;
             if t.term() {
                 return Err(interrupted());
             }
