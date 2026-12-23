@@ -6,7 +6,6 @@ use pgrx::PgRelation;
 
 use crate::page::chain::{copy_chain, read_chain, ChainRef};
 use crate::page::manifest::read_manifest;
-use crate::page::meta::read_meta;
 use crate::page::stamp::Kind;
 
 fn corrupt(index: &PgRelation, what: &str, chain: &ChainRef, detail: String) -> ! {
@@ -32,16 +31,20 @@ impl std::io::Write for Crc {
 /// (checksums and layout). The rest is the same either way.
 pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
     let index = crate::am::open_bitbm25_index(oid);
-    let meta = read_meta(&index);
+    let (meta, capture) = crate::pending::Capture::read(&index);
     let m = read_manifest(&index, &meta);
-    crate::pending::read_pending(&index, &meta.pending); // raises on a bad stamp or CRC
     // the descriptor's chain, read and decoded (a bad stamp raises; a bad body is corrupt)
-    let bytes = read_chain(&index, &meta.schema, Kind::Schema).unwrap_or_else(|err| corrupt(&index, "schema", &meta.schema, err.summary()));
-    crate::descriptor::Descriptor::decode(bytes.as_ref());
+    let bytes = read_chain(&index, &meta.schema, Kind::Schema, meta.blocks).unwrap_or_else(|err| corrupt(&index, "schema", &meta.schema, err.summary()));
+    crate::descriptor::Descriptor::decode(bytes.as_ref(), &crate::row::key_types(&index));
+    // every pending record decoded strictly (a bad stamp, CRC or body raises), each analyzed
+    // section validated whole
+    let desc = crate::descriptor::read_descriptor(&index, &meta);
+    let rows = crate::pending::read_pending_under(&index, &meta.pending, &desc, capture);
+    crate::pending::check_sections(&index, &desc, &rows);
     for e in &m.segments {
         // the pages' bytes, streamed through a CRC (a segment can be larger than memory)
         let mut crc = Crc(crc32fast::Hasher::new());
-        match copy_chain(&index, &e.chain, Kind::Segment, &mut crc) {
+        match copy_chain(&index, &e.chain, Kind::Segment, meta.blocks, &mut crc) {
             Ok(_) => {}
             Err(err) => corrupt(&index, "segment", &e.chain, err.summary()),
         }
@@ -58,11 +61,11 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
             Some(Err(err)) => crate::diag::raise_io(&format!("read {}", path.display()), err),
             _ => {}
         }
-        let seg = crate::cache::ensure(&index, meta.incarnation, e, crate::cache::Build::WaitForBuilder);
+        let seg = crate::cache::ensure(&index, meta.incarnation, meta.blocks, capture.began_in_recovery, e, crate::cache::Build::WaitForBuilder);
         let checked = if deep { seg.verify_deep() } else { seg.verify() };
         checked.unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
         if let Some(c) = e.exclusion {
-            let b = read_chain(&index, &c, Kind::Exclusion).unwrap_or_else(|err| corrupt(&index, "exclusion", &c, format!("{err:?}")));
+            let b = read_chain(&index, &c, Kind::Exclusion, meta.blocks).unwrap_or_else(|err| corrupt(&index, "exclusion", &c, format!("{err:?}")));
             if crc32fast::hash(b.as_ref()) != e.exclusion_crc {
                 corrupt(&index, "exclusion", &c, "its bytes differ from what was written (CRC)".into());
             }

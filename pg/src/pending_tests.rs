@@ -19,7 +19,7 @@ mod tests {
             }
         };
         insert(0, built);
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', pending_analyzed = false)").unwrap();
         insert(built, built + pending);
     }
 
@@ -85,11 +85,11 @@ mod tests {
         let docs = bitbm25::oracle::corpus(3_000, 29, 40);
         let values: Vec<String> = docs.iter().enumerate().map(|(i, d)| format!("({}, '{d}')", i + 1)).collect();
         Spi::run(&format!("INSERT INTO t VALUES {}", values[..2_000].join(","))).unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', pending_analyzed = false)").unwrap();
         Spi::run(&format!("INSERT INTO t VALUES {}", values[2_000..].join(","))).unwrap();
         // new versions of early rows land in their pages' free half: ctids below the inserts'
         Spi::run("UPDATE t SET body = body || ' t1 extra' WHERE id % 9 = 0 AND id <= 2000").unwrap();
-        let ids: Vec<u64> = crate::pending::read_pending(&crate::testing::open_named("t_idx"), &crate::testing::meta_of("t_idx").pending).into_iter().map(|r| r.0).collect();
+        let ids: Vec<u64> = crate::pending::pending_rows(&crate::testing::open_named("t_idx")).into_iter().map(|r| r.tid).collect();
         assert!(ids.len() > 1_000 && !ids.is_sorted(), "the pending list holds ctids out of order");
         for q in QUERIES.into_iter().chain(["extra", "extra AND NOT t5"]) {
             assert_eq!(count(q), oracle(q, &[]).len() as i64, "{q}");
@@ -164,7 +164,7 @@ mod tests {
         let dead = pg_sys::TransactionId::from(3u32); // long since committed
         for _ in 0..3 {
             crate::page::meta::update_meta(&idx, |m| {
-                let pages: Vec<u32> = crate::page::alloc::extend(&idx, m, 800).into_iter().step_by(2).collect();
+                let pages: Vec<u32> = crate::page::alloc::extend(&idx, m, 800, 800).0.into_iter().step_by(2).collect();
                 m.in_flight.push(crate::page::alloc::Claim { owner: dead, pages: crate::page::alloc::Runs::from_pages(pages), unused: Default::default() })
             });
             swap(&idx, Delta::ReclaimInFlight);
@@ -187,7 +187,7 @@ mod tests {
             Spi::run(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
         };
         insert(0, 500);
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false)").unwrap();
         let segments = || crate::testing::manifest_of("t_idx").segments.len();
         let was = segments();
         let mut at = 500;
@@ -199,7 +199,7 @@ mod tests {
         assert_eq!(segments(), was + 1, "a flush adds one segment");
         let p = crate::testing::meta_of("t_idx").pending;
         assert!(p.rows < 100 && p.bytes < 131072, "the pending list shrank to the rows after the flush: {p:?}");
-        assert_eq!(crate::pending::read_pending(&crate::testing::open_named("t_idx"), &p).len() as u64, p.rows);
+        assert_eq!(crate::pending::pending_rows(&crate::testing::open_named("t_idx")).len() as u64, p.rows);
         let m = crate::testing::manifest_of("t_idx");
         assert_eq!(m.segments.iter().map(|s| s.rows).sum::<u64>() + p.rows, at as u64, "every row is in a segment or pending");
         assert!(!m.retired.is_empty(), "the flushed pending pages are retired");
@@ -216,7 +216,7 @@ mod tests {
     fn flush_keeps_the_options_the_index_was_built_with() {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
         Spi::run("INSERT INTO t SELECT g, 'built wi-fi ' || g FROM generate_series(1, 50) g").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false)").unwrap();
         Spi::run("ALTER INDEX t_idx SET (k1 = 2.0, b = 0.5, tokenizer = 'unicode')").unwrap();
         Spi::run("INSERT INTO t VALUES (0, 'flushed wi-fi ' || repeat('pad ', 35000))").unwrap(); // 140 kB: flushes
         let parts = crate::testing::parts_of("t_idx");
@@ -231,7 +231,7 @@ mod tests {
     #[pg_test]
     fn flush_retires_overflow() {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false)").unwrap();
         Spi::run("INSERT INTO t VALUES (1, 'small one')").unwrap();
         Spi::run("INSERT INTO t VALUES (2, repeat('long ', 40000) || 'needle')").unwrap(); // 200 kB: flushes
         let p = crate::testing::meta_of("t_idx").pending;
@@ -268,6 +268,6 @@ mod tests {
         assert!(!m.free.contains(p.head.block) && !m.free.contains(p.tail.block));
         assert!(crate::testing::meta_of("t_idx").in_flight.is_empty(), "nothing is left in flight");
         // (test_retire_chain's segments are filler, so the rows are read, not searched)
-        assert_eq!(crate::pending::read_pending(&crate::testing::open_named("t_idx"), &p).len(), 10);
+        assert_eq!(crate::pending::pending_rows(&crate::testing::open_named("t_idx")).len(), 10);
     }
 }

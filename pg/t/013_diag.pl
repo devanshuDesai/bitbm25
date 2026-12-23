@@ -27,5 +27,20 @@ like($stderr, qr/\n\s{@{[8 + $col]}}\^/, 'caret on the query literal');
 like($stderr, qr/CONTEXT:\s+bitbm25 query text, character \d+: apple AND \)/, 'CONTEXT quotes the text up to the error');
 like($stderr, qr/HINT:.*See bitbm25 error \S+\./, 'HINT ends with the error id');
 
+# A report with extra fields that an older context callback interrupts with its own ERROR (task 2
+# review, Important 1): the nested error reaches the client and the backend lives on, as Postgres
+# reports an error raised inside errfinish. Needs the test functions (an injection points build).
+SKIP: {
+	skip 'needs an install built with the test functions', 4
+	  if $node->safe_psql('postgres', q{SELECT to_regproc('bitbm25.test_diag_nested_error') IS NULL}) eq 't';
+	my $started = $node->safe_psql('postgres', q{SELECT pg_postmaster_start_time()});
+	my $log = -s $node->logfile;
+	($ret, $stdout, $stderr) = $node->psql('postgres', q{SELECT bitbm25.test_diag_nested_error('t_idx'::regclass)});
+	like($stderr, qr/ERROR:\s+an older context callback failed/, 'the nested error reaches the client');
+	is($node->safe_psql('postgres', 'SELECT 1'), '1', 'the server answers after it');
+	is($node->safe_psql('postgres', q{SELECT pg_postmaster_start_time()}), $started, 'postmaster start time unchanged');
+	ok(!$node->log_contains(qr/terminated by signal|server process .* was terminated/, $log), 'no backend crashed');
+}
+
 $node->stop;
 done_testing();

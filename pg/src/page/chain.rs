@@ -8,8 +8,9 @@ use std::io::{self, Write};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use super::alloc::{claim, Claim, Runs};
-use super::stamp::{self, Kind, Stamp};
+use super::alloc::{claim, claim_admitted, Claim, Runs};
+use super::stamp::{Kind, Stamp};
+use super::blocks::Walk;
 use super::{critical, format_page, page_data, Buf, CAPACITY};
 
 /// Where a chain is: its first page, id, length in bytes and pages.
@@ -70,6 +71,27 @@ pub(crate) struct ChainWriter<'a> {
     claims: Vec<Claim>,
     unused: VecDeque<pg_sys::BlockNumber>,
     preset: bool, // pages given up front: never claims more
+    /// Asked with the manifest's encoded size before each claim, which decodes it (`admitting`).
+    admit: Option<&'a dyn Fn(u64) -> bool>,
+}
+
+/// Why an `admitting` writer stopped: its next claim was refused, and claimed nothing. What it
+/// claimed before is its caller's to give back (`ChainWriter::abandon`).
+#[derive(Debug)]
+pub(crate) struct Unadmitted;
+
+impl std::fmt::Display for Unadmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a claim for the chain was refused at the manifest's size")
+    }
+}
+
+impl std::error::Error for Unadmitted {}
+
+impl Unadmitted {
+    pub(crate) fn is(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|i| i.is::<Unadmitted>())
+    }
 }
 
 impl<'a> ChainWriter<'a> {
@@ -107,11 +129,24 @@ impl<'a> ChainWriter<'a> {
             claims: Vec::new(),
             unused: VecDeque::new(),
             preset: false,
+            admit: None,
         }
     }
 
-    fn next_block(&mut self) -> pg_sys::BlockNumber {
-        match &mut self.mode {
+    /// This writer, each of its claims made only if `admit` takes the manifest's encoded size then:
+    /// a write that needs one refused fails with `Unadmitted`.
+    pub(crate) fn admitting(mut self, admit: &'a dyn Fn(u64) -> bool) -> ChainWriter<'a> {
+        self.admit = Some(admit);
+        self
+    }
+
+    /// What a writer that gives up has claimed.
+    pub(crate) fn abandon(mut self) -> Vec<Claim> {
+        std::mem::take(&mut self.claims)
+    }
+
+    fn next_block(&mut self) -> io::Result<pg_sys::BlockNumber> {
+        Ok(match &mut self.mode {
             WriteMode::Bulk(b) => {
                 b.next += 1;
                 b.next - 1
@@ -119,13 +154,19 @@ impl<'a> ChainWriter<'a> {
             WriteMode::Shared => {
                 if self.unused.is_empty() {
                     assert!(!self.preset, "a chain outgrew the pages given for it");
-                    let c = claim(self.rel, CLAIM.max(self.pages / 4));
+                    #[cfg(any(test, feature = "pg_test"))]
+                    test_claims::before(self.claims.len());
+                    let n = CLAIM.max(self.pages / 4);
+                    let c = match self.admit {
+                        None => claim(self.rel, n),
+                        Some(admit) => claim_admitted(self.rel, n, admit).ok_or_else(|| io::Error::other(Unadmitted))?,
+                    };
                     self.unused.extend(c.pages.pages());
                     self.claims.push(c);
                 }
                 self.unused.pop_front().expect("just claimed")
             }
-        }
+        })
     }
 
     /// Writes the page being filled to `block`, linking it to `next`.
@@ -164,7 +205,7 @@ impl<'a> ChainWriter<'a> {
     pub(crate) fn finish(mut self) -> io::Result<(ChainRef, u32, Vec<Claim>)> {
         let block = match self.at {
             Some(b) => b,
-            None => self.next_block(),
+            None => self.next_block()?, // the chain's first claim: no other is lost with the writer
         };
         self.put(block, pg_sys::InvalidBlockNumber);
         let r = ChainRef { first: self.first, chain_id: self.chain_id, bytes: self.bytes, pages: self.pages };
@@ -178,6 +219,30 @@ impl<'a> ChainWriter<'a> {
     }
 }
 
+/// Tests: what else happens while a chain is written.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) mod test_claims {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Run once, before the claim a writer makes after this many.
+        pub(crate) static BEFORE: Cell<Option<(usize, fn())>> = const { Cell::new(None) };
+        /// The claims writers have asked for since it ran, that one included.
+        pub(crate) static SINCE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn before(made: usize) {
+        match BEFORE.get() {
+            Some((n, f)) if n == made => {
+                BEFORE.set(None);
+                f();
+                SINCE.set(1);
+            }
+            _ => SINCE.set(SINCE.get() + 1),
+        }
+    }
+}
+
 impl Write for ChainWriter<'_> {
     fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
         let n = data.len();
@@ -188,9 +253,9 @@ impl Write for ChainWriter<'_> {
             if self.page.len() == CAPACITY {
                 let block = match self.at {
                     Some(b) => b,
-                    None => self.next_block(),
+                    None => self.next_block()?,
                 };
-                let next = self.next_block();
+                let next = self.next_block()?;
                 self.put(block, next);
                 self.page.clear();
                 self.at = Some(next);
@@ -239,59 +304,134 @@ impl AsRef<[u8]> for AlignedBytes {
 
 #[derive(Debug)]
 pub(crate) enum ReadError {
-    /// A page's stamp isn't what the chain's next page must have: the page was reused.
-    StampMismatch { block: pg_sys::BlockNumber, expected: Stamp, found: Stamp },
+    /// A link names a block no reference may name, or a page that isn't the chain's next.
+    Link { ordinal: u32, block: pg_sys::BlockNumber, why: &'static str },
+    /// The reference itself can't be right (pages and bytes that disagree, or past the file).
+    Shape { why: &'static str },
     /// The chain held another number of bytes than its reference says.
     Length { expected: u64, found: u64 },
 }
 
-/// Calls `each` with every page's data in order, checking stamps.
-fn walk(rel: &PgRelation, r: &ChainRef, kind: Kind, mut each: impl FnMut(&[u8])) -> Result<(), ReadError> {
+/// The most a chain read allocates before it has read the pages that hold the bytes (C11).
+const UP_FRONT: u64 = 1 << 20;
+
+/// The largest buffer a chain read held (test builds: `test_read_chain`'s peak).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) static READ_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Calls `each` with every page's block and data in order, through `Walk::read`: links, stamps,
+/// terminators and the bytes each page may hold checked, nothing read past `bound`.
+pub(crate) fn walk(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, each: impl FnMut(pg_sys::BlockNumber, &[u8])) -> Result<(), ReadError> {
+    walk_until(rel, r, kind, bound, &mut |_| false, each).map(|_| ())
+}
+
+/// `walk`, asking `stop_at(ordinal)` before each page after the first: Ok(false) once it says
+/// stop (the inserter's planning, whose hold-off makes the ordinary check inert: finding 2).
+fn walk_until(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, stop_at: &mut dyn FnMut(u32) -> bool, mut each: impl FnMut(pg_sys::BlockNumber, &[u8])) -> Result<bool, ReadError> {
+    if r.pages == 0 {
+        return if r.bytes == 0 { Ok(true) } else { Err(ReadError::Shape { why: "a chain of no pages holds bytes" }) };
+    }
+    if r.pages >= bound {
+        return Err(ReadError::Shape { why: "a chain of more pages than the index has" });
+    }
+    if r.bytes > r.pages as u64 * CAPACITY as u64 {
+        return Err(ReadError::Shape { why: "a chain holds more bytes than its pages can" });
+    }
+    let mut w = Walk::chain(kind, r.chain_id, r.pages, bound);
     let (mut block, mut total) = (r.first, 0u64);
     for ordinal in 0..r.pages {
+        if ordinal > 0 && stop_at(ordinal) {
+            return Ok(false);
+        }
         pgrx::check_for_interrupts(); // (held off while the caller holds a buffer lock)
         if ordinal == 1 {
             // between a chain's first page and its second, with no page locked: where the tests
             // pause a reader while the pages ahead of it are reused
             crate::inject::injection_point(c"bitbm25-chain-after-first-page");
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            crate::mutations::pause_chain(r.chain_id, block);
         }
-        let b = Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_SHARE);
-        // SAFETY: the locked page; nothing from it is used before its stamp is checked.
-        let found = unsafe { stamp::get(b.page()) };
-        let expected = Stamp::new(kind, r.chain_id, ordinal, found.next);
-        if found != expected {
-            return Err(ReadError::StampMismatch { block, expected, found });
+        block = w.read(rel, block, |page, s| {
+            // SAFETY: the page `read` checked and holds locked.
+            let data = unsafe { page_data(page.as_ptr()) };
+            total += data.len() as u64;
+            if total <= r.bytes {
+                each(block, data);
+            }
+            s.next
+        })?;
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::op_done(crate::mutations::Op::Page);
+        if total > r.bytes {
+            return Err(ReadError::Length { expected: r.bytes, found: total });
         }
-        // SAFETY: as above.
-        let data = unsafe { page_data(b.page()) };
-        total += data.len() as u64;
-        each(data);
-        block = found.next;
     }
     match total == r.bytes {
-        true => Ok(()),
+        true => Ok(true),
         false => Err(ReadError::Length { expected: r.bytes, found: total }),
     }
 }
 
-pub(crate) fn read_chain(rel: &PgRelation, r: &ChainRef, kind: Kind) -> Result<AlignedBytes, ReadError> {
-    let mut words = vec![0u64; (r.bytes as usize).div_ceil(8)];
-    let mut at = 0usize;
-    {
-        // SAFETY: the Vec<u64> is `words.len() * 8` bytes we may write.
-        let out = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8) };
-        walk(rel, r, kind, |data| {
-            let end = (at + data.len()).min(out.len());
-            out[at..end].copy_from_slice(&data[..end - at]);
-            at += data.len();
-        })?;
+/// Grows `words` to hold `end` bytes of a chain of `total` bytes (`walk` passes none past it):
+/// its capacity grows only once the pages read fill it (H1), doubling but never past `total`, so
+/// a read holds at most its chain's bytes and twice the bytes it has read past its first
+/// allocation, and while it grows the old block and the new, under twice them (A1, K_READ).
+fn grow(words: &mut Vec<u64>, end: usize, total: u64) {
+    let need = end.div_ceil(8);
+    if need > words.capacity() {
+        let cap = words.capacity().saturating_mul(2).min(usize::try_from(total.div_ceil(8)).unwrap_or(usize::MAX)).max(need);
+        words.reserve_exact(cap - words.len());
     }
+    if need > words.len() {
+        words.resize(need, 0);
+    }
+}
+
+/// A chain's bytes, allocated as the pages are read: at most min(bytes, 1 MiB) up front, then
+/// grown by `grow`.
+pub(crate) fn read_chain(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32) -> Result<AlignedBytes, ReadError> {
+    let mut words: Vec<u64> = Vec::with_capacity(r.bytes.min(UP_FRONT).div_ceil(8) as usize);
+    let mut at = 0usize;
+    walk(rel, r, kind, bound, |_, data| {
+        let end = at + data.len();
+        if end > words.len() * 8 {
+            grow(&mut words, end, r.bytes);
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            READ_PEAK.fetch_max(words.capacity() * 8, std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: the Vec<u64> holds `words.len() * 8 >= end` initialised bytes.
+        let out = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8) };
+        out[at..end].copy_from_slice(data);
+        at = end;
+    })?;
     Ok(AlignedBytes(words, r.bytes as usize))
 }
 
-pub(crate) fn copy_chain(rel: &PgRelation, r: &ChainRef, kind: Kind, w: &mut impl Write) -> Result<io::Result<()>, ReadError> {
+/// A chain's bytes and its pages (the manifest's, for `check_runs`).
+pub(crate) fn read_chain_pages(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32) -> Result<(AlignedBytes, Vec<pg_sys::BlockNumber>), ReadError> {
+    read_chain_pages_until(rel, r, kind, bound, &mut |_| false).map(|read| read.expect("never stopped"))
+}
+
+/// `read_chain_pages` through `walk_until`: None once `stop_at` says stop.
+pub(crate) fn read_chain_pages_until(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, stop_at: &mut dyn FnMut(u32) -> bool) -> Result<Option<(AlignedBytes, Vec<pg_sys::BlockNumber>)>, ReadError> {
+    let mut pages = Vec::new();
+    let mut words: Vec<u64> = Vec::with_capacity(r.bytes.min(UP_FRONT).div_ceil(8) as usize);
+    let mut at = 0usize;
+    let whole = walk_until(rel, r, kind, bound, stop_at, |block, data| {
+        pages.push(block);
+        let end = at + data.len();
+        grow(&mut words, end, r.bytes);
+        // SAFETY: as in `read_chain`.
+        let out = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8) };
+        out[at..end].copy_from_slice(data);
+        at = end;
+    })?;
+    Ok(whole.then(|| (AlignedBytes(words, r.bytes as usize), pages)))
+}
+
+pub(crate) fn copy_chain(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, w: &mut impl Write) -> Result<io::Result<()>, ReadError> {
     let mut result = Ok(());
-    walk(rel, r, kind, |data| {
+    walk(rel, r, kind, bound, |_, data| {
         if result.is_ok() {
             result = w.write_all(data);
         }
@@ -305,17 +445,23 @@ impl ReadError {
     /// What went wrong, for an error's DETAIL (the full stamps go to the server log).
     pub(crate) fn summary(&self) -> String {
         match self {
-            ReadError::StampMismatch { block, .. } => format!("Block {block} holds a page of another chain or kind than the one being read."),
+            ReadError::Link { ordinal, block, why } => format!("The link to page {ordinal} of the chain, block {block}, {why}."),
+            ReadError::Shape { why } => format!("The chain's reference is impossible: {why}."),
             ReadError::Length { expected, found } => format!("The chain holds {found} bytes where its reference says {expected}."),
-            #[allow(unreachable_patterns)]
-            _ => "A page of the chain is not what its reference says.".to_string(),
         }
     }
 }
 
 pub(crate) fn stamp_mismatch_error(e: ReadError) -> ! {
+    stamp_mismatch_error_in(e, false)
+}
+
+/// A page that isn't what its reference says: replay's reuse, a serialization failure to retry,
+/// when recovery is in progress or the read began during it (`began_in_recovery`, R16: a server
+/// promoted while the read ran); corruption otherwise.
+pub(crate) fn stamp_mismatch_error_in(e: ReadError, began_in_recovery: bool) -> ! {
     // SAFETY: a plain read of the recovery state.
-    if unsafe { pg_sys::RecoveryInProgress() } {
+    if began_in_recovery || unsafe { pg_sys::RecoveryInProgress() } {
         crate::diag::Diag::new("replica-page-reused", PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay reused pages this query was reading; retry")
             .detail(e.summary())
             .hint("Run the statement again.")
@@ -332,7 +478,7 @@ pub(crate) fn stamp_mismatch_error(e: ReadError) -> ! {
 /// The data length of block `block` (test helper).
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn page_data_len(rel: &PgRelation, block: pg_sys::BlockNumber) -> usize {
-    let b = Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_SHARE);
+    let b = Buf::read(rel.as_ptr(), block, super::Lock::Share);
     // SAFETY: a locked page.
     unsafe { page_data(b.page()).len() }
 }

@@ -489,6 +489,11 @@ mod bounds {
         assert_eq!(seg(&[("a", Some(1))]).column_bounds(1), ColumnBounds { min_max: None, nulls: true });
         // asked again: the same (computed once)
         assert_eq!(s.column_bounds(0), s.column_bounds(0));
+        // read in place: the same values, borrowed
+        for c in [0, 1, 3, u16::MAX] {
+            let (kept, read) = (s.column_bounds(c), s.column_bounds_in_place(c, &|| false).unwrap());
+            assert_eq!((kept.min_max, kept.nulls), (read.min_max.map(|(lo, hi)| (lo.into_owned(), hi.into_owned())), read.nulls), "column {c}");
+        }
     }
 
     /// Filter `f` over one segment on the leaf path (`a` and `f`) and on the general path (`a OR

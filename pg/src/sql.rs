@@ -135,6 +135,98 @@ mod bitbm25 {
         crate::pending::FLUSHES.load(std::sync::atomic::Ordering::Relaxed) as i64
     }
 
+    /// This backend's inserter merges since it started (`merge_on_insert`): attempts, each
+    /// outcome, the runs planning left by reason, planning's work, and the time spent waiting and
+    /// planning; then its flushes' segments and bytes, its polling waits for the structure lock,
+    /// and of those its merges' waits to publish (their time is in `measure_waits`: pgrx returns at
+    /// most 32 columns). `attempts` is the sum of the nine outcomes. Like `backend_flushes`, it
+    /// reads this backend's memory and no index.
+    #[pg_extern(volatile, parallel_restricted)]
+    #[allow(clippy::type_complexity)]
+    fn backend_merges() -> TableIterator<
+        'static,
+        (
+            name!(attempts, i64),
+            name!(merges, i64),
+            name!(no_run, i64),
+            name!(deferred_planning, i64),
+            name!(skipped_busy, i64),
+            name!(output_over_cap, i64),
+            name!(interrupted, i64),
+            name!(publish_busy, i64),
+            name!(refused, i64),
+            name!(errored, i64),
+            name!(left_over_cap, i64),
+            name!(left_excluded, i64),
+            name!(left_barrier, i64),
+            name!(left_under_target, i64),
+            name!(left_singleton, i64),
+            name!(left_not_cached, i64),
+            name!(left_damaged, i64),
+            name!(left_over_budget, i64),
+            name!(release_deferred, i64),
+            name!(probes, i64),
+            name!(maps, i64),
+            name!(prepares, i64),
+            name!(examined_bytes, i64),
+            name!(extended_blocks, i64),
+            name!(publish_wait_ms, f64),
+            name!(plan_ms, f64),
+            name!(merge_lock_wait_ms, f64),
+            name!(flushed_segments, i64),
+            name!(flushed_bytes, i64),
+            name!(structure_waits, i64),
+            name!(structure_wait_ms, f64),
+            name!(publication_waits, i64),
+        ),
+    > {
+        use std::sync::atomic::Ordering::Relaxed;
+        let c = crate::insert_merge::counters();
+        let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let ms = |us: u64| us as f64 / 1000.0;
+        TableIterator::once((
+            n(c.attempts),
+            n(c.merges),
+            n(c.no_run),
+            n(c.deferred_planning),
+            n(c.skipped_busy),
+            n(c.output_over_cap),
+            n(c.interrupted),
+            n(c.publish_busy),
+            n(c.refused),
+            n(c.errored),
+            n(c.left_over_cap),
+            n(c.left_excluded),
+            n(c.left_barrier),
+            n(c.left_under_target),
+            n(c.left_singleton),
+            n(c.left_not_cached),
+            n(c.left_damaged),
+            n(c.left_over_budget),
+            n(c.release_deferred),
+            n(c.probes),
+            n(c.maps),
+            n(c.prepares),
+            n(c.examined_bytes),
+            n(c.extended_blocks),
+            ms(c.publish_wait_us),
+            ms(c.plan_us),
+            ms(crate::merge::MERGE_LOCK_WAIT_US.load(Relaxed)),
+            n(crate::pending::FLUSHED_SEGMENTS.load(Relaxed)),
+            n(crate::pending::FLUSHED_BYTES.load(Relaxed)),
+            n(crate::pending::STRUCTURE_WAITS.load(Relaxed)),
+            ms(crate::pending::STRUCTURE_WAIT_US.load(Relaxed)),
+            n(crate::pending::PUBLICATION_WAITS.load(Relaxed)),
+        ))
+    }
+
+    /// The segments the index's manifest lists now. Needs SELECT on the index's table and its
+    /// covered columns, as `index_info` does.
+    #[pg_extern(stable, parallel_safe)]
+    fn segment_count(index: pgrx::PgRelation) -> i64 {
+        crate::inspect::segment_count(index)
+    }
+
     /// What the index is and holds: options as stored and built, fields, columns, jsonb paths,
     /// generation, segments, pending list, merge debt, metapage claims, cache files.
     #[pg_extern(stable, parallel_restricted)]

@@ -40,7 +40,7 @@ mod unit {
             for section in ["## Message", "## SQLSTATE", "## Causes", "## Diagnose", "## Fix", "## Example"] {
                 assert!(page.contains(section), "{id}.md lacks {section}");
             }
-            assert!(index.contains(&format!("({id}.md)")), "{id} is not listed in docs/errors/README.md");
+            assert!(unlisted(&index, [id.as_str()]).is_empty(), "{id} is not listed in docs/errors/README.md");
         }
         // and every page is an id's, or a retired id's: a page kept so an error from an older
         // version still finds it (query shape's ruling 21), which nothing raises any more
@@ -52,6 +52,27 @@ mod unit {
             let name = e.unwrap().file_name().into_string().unwrap();
             let id = name.strip_suffix(".md").unwrap_or(&name);
             assert!(id == "README" || ids.contains(id) || RETIRED.contains(&id), "docs/errors/{name} is no error's page");
+        }
+    }
+
+    /// The ids of `ids` the errors index (`docs/errors/README.md`'s text) doesn't list.
+    fn unlisted<'a>(index: &str, ids: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        ids.into_iter().filter(|id| !index.contains(&format!("({id}.md)"))).collect()
+    }
+
+    /// The write path's engine ids (plan Task 1) are mapped as themselves and listed in the
+    /// errors index; positive control: the index with one's row removed fails the check
+    /// `every_error_id_has_page` makes.
+    #[test]
+    fn write_path_ids_listed() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let index = std::fs::read_to_string(root.join("docs/errors/README.md")).unwrap();
+        for id in ["analyzed-row-invalid", "row-too-large", "row-positions-over-limit"] {
+            assert!(crate::diag::ENGINE_IDS.iter().any(|m| m.0 == id && m.1 == id), "{id} mapped as itself");
+            assert!(crate::inspect::ERROR_PAGES.iter().any(|p| p.0 == id), "{id} in ERROR_PAGES");
+            assert!(unlisted(&index, [id]).is_empty(), "{id} listed");
+            let cut: String = index.lines().filter(|l| !l.contains(&format!("({id}.md)"))).collect::<Vec<_>>().join("\n");
+            assert_eq!(unlisted(&cut, [id]), [id], "the check catches {id}'s row removed");
         }
     }
 
@@ -95,7 +116,7 @@ mod unit {
             let rest = &tin[i + m.len()..];
             ids.insert(rest[..rest.find('"').unwrap()].to_string());
         }
-        for id in ["analyzer-config-invalid", "analyzer-not-built", "synonym-rule-invalid", "synonym-argument-invalid", "synonym-too-many-alternatives", "tinql-empty", "tinql-literal-split"] {
+        for id in ["analyzer-config-invalid", "analyzer-not-built", "synonym-rule-invalid", "synonym-argument-invalid", "synonym-too-many-alternatives", "tinql-empty", "tinql-literal-split", "analyzed-row-invalid", "row-too-large", "row-positions-over-limit"] {
             assert!(ids.contains(id), "the scanner finds {id}");
         }
         assert!(ids.len() > 20, "found {ids:?}");
@@ -122,6 +143,9 @@ mod unit {
             ("synonym-rule-invalid", "synonym-rule-invalid", ERRCODE_INVALID_PARAMETER_VALUE),
             ("synonym-argument-invalid", "synonym-argument-invalid", ERRCODE_INVALID_PARAMETER_VALUE),
             ("synonym-too-many-alternatives", "synonym-too-many-alternatives", ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+            ("analyzed-row-invalid", "analyzed-row-invalid", ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+            ("row-too-large", "row-too-large", ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+            ("row-positions-over-limit", "row-positions-over-limit", ERRCODE_PROGRAM_LIMIT_EXCEEDED),
         ] {
             let (c, o, _) = crate::diag::engine_mapping(id, true);
             assert_eq!((o, c as i32), (ours, code as i32), "{id}");

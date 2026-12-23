@@ -34,7 +34,7 @@ use bitbm25::Segment;
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::page::chain::{copy_chain, stamp_mismatch_error};
+use crate::page::chain::{copy_chain, stamp_mismatch_error_in};
 use crate::page::manifest::{read_manifest, structure_lock, SegmentEntry, StructureGuard};
 use crate::page::meta::read_meta;
 use crate::page::stamp::Kind;
@@ -68,50 +68,93 @@ fn count(all: &AtomicU64, locked: &AtomicU64) {
     }
 }
 
-/// The cache's wait events, in pg_stat_activity's `Extension` class (Postgres 17+): writing a
-/// file, and making it durable (sync, link or rename, the directory's sync). A backend waiting for
-/// another's build of a file waits for its lock, as for any lock (`Lock:page`).
+/// The extension's wait events, in pg_stat_activity's `Extension` class (Postgres 17+): writing a
+/// cache file, and making it durable (sync, link or rename, the directory's sync); and an
+/// inserter's polling for the structure lock (`manifest::structure_lock_polling`). A backend
+/// waiting for another's build of a file waits for its lock, as for any lock (`Lock:page`).
 #[derive(Clone, Copy)]
 enum Event {
     Write,
     Sync,
+    StructureLock,
 }
 
 /// The events' ids, 0 until registered; the generic `Extension` event stands in for one that
 /// isn't.
-static EVENT_IDS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static EVENT_IDS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
-/// Registers the cache's wait events by name (`WaitEventExtensionNew`), once per backend, where a
-/// failure can be caught: in an internal subtransaction (`diag::catching`), so a cluster with no
+/// Registers the extension's wait events by name (`WaitEventExtensionNew`), once per backend, where
+/// a failure can be caught: in an internal subtransaction (`diag::catching`), so a cluster with no
 /// room for another custom wait event (Postgres raises "too many custom wait events") logs it once
-/// and reports the cache's waits as the generic `Extension` event, and never fails the statement.
-/// Called at the start of every path that writes a cache file, never inside a write, a critical
-/// section or while an LWLock is held (it is skipped there, to be tried at the next start).
+/// and reports these waits as the generic `Extension` event, and never fails the statement.
+/// Called at the start of every path that writes a cache file or polls for the structure lock,
+/// never inside a write, a critical section or while an LWLock is held (it is skipped there, to be
+/// tried at the next start).
 fn register_events() {
     static TRIED: AtomicBool = AtomicBool::new(false);
-    if TRIED.load(Relaxed) || !crate::diag::can_catch() {
+    if TRIED.load(Relaxed) {
+        return;
+    }
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    // SAFETY: a plain read of this backend's hold-off count.
+    REGISTRATION_HOLDOFF.store(unsafe { std::ptr::read(&raw const pg_sys::InterruptHoldoffCount) } as i32, Relaxed);
+    if !crate::diag::can_catch() {
         return;
     }
     TRIED.store(true, Relaxed);
     // SAFETY: NUL-terminated names shorter than NAMEDATALEN; Postgres returns each event's id,
     // registering the name once for the cluster.
-    match crate::diag::catching(|| unsafe { [pg_sys::WaitEventExtensionNew(c"Bitbm25CacheFileWrite".as_ptr()), pg_sys::WaitEventExtensionNew(c"Bitbm25CacheFileSync".as_ptr())] }) {
+    match crate::diag::catching(|| unsafe {
+        [
+            pg_sys::WaitEventExtensionNew(c"Bitbm25CacheFileWrite".as_ptr()),
+            pg_sys::WaitEventExtensionNew(c"Bitbm25CacheFileSync".as_ptr()),
+            pg_sys::WaitEventExtensionNew(c"Bitbm25StructureLock".as_ptr()),
+        ]
+    }) {
         Ok(ids) => {
             for (slot, id) in EVENT_IDS.iter().zip(ids) {
                 slot.store(id, Relaxed);
             }
         }
-        Err(e) => pgrx::log!("bitbm25: the cache's wait events are reported as Extension: {e}"),
+        Err(e) => pgrx::log!("bitbm25: the extension's wait events are reported as Extension: {e}"),
     }
+}
+
+/// Test builds: this backend's hold-off count at the latest registration attempt that wasn't
+/// already done (-1: none yet), which `test_held_interrupts_registration` reads (RC-M1).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+static REGISTRATION_HOLDOFF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn registration_holdoff() -> i32 {
+    REGISTRATION_HOLDOFF.load(Relaxed)
+}
+
+/// Test builds: whether the extension's wait events are registered in this backend.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn events_registered() -> bool {
+    EVENT_IDS.iter().all(|id| id.load(Relaxed) != 0)
+}
+
+/// `e`'s wait event info: its id, or the generic `Extension` event while it isn't registered.
+fn event_info(e: Event) -> u32 {
+    match EVENT_IDS[e as usize].load(Relaxed) {
+        0 => pg_sys::PG_WAIT_EXTENSION,
+        id => id,
+    }
+}
+
+/// The wait event an inserter polling for the structure lock reports, `Bitbm25StructureLock`
+/// (registered first, with the cache's events).
+pub(crate) fn structure_wait_event() -> u32 {
+    register_events();
+    event_info(Event::StructureLock)
 }
 
 /// `f`, reported as `e` while it runs. Postgres's wait events don't nest, so `f` is a leaf: a
 /// system call, not anything that reads pages (which report their own).
 fn waiting<T>(e: Event, f: impl FnOnce() -> T) -> T {
-    let info = match EVENT_IDS[e as usize].load(Relaxed) {
-        0 => pg_sys::PG_WAIT_EXTENSION,
-        id => id,
-    };
+    let info = event_info(e);
     // SAFETY: this backend's wait-event slot; an error inside `f` is reset by the abort.
     unsafe { pg_sys::pgstat_report_wait_start(info) };
     let out = f();
@@ -224,6 +267,29 @@ pub(crate) fn current_stamp() -> String {
     }
 }
 
+/// Who asks `stamp_matches`: the inserter's planning, before its first probe, or its merge's draft.
+#[derive(Clone, Copy)]
+pub(crate) enum StampAt {
+    Plan,
+    Draft,
+}
+
+/// R19's stamp rule, read-only: the cache's STAMP names this cluster history and durability. It
+/// never writes and never wipes (the next `check_stamp_file` does): the inserter's merge asks it,
+/// and a mismatch leaves the cache alone. Test builds: `bitbm25.test_stamp_mismatch` fails it at
+/// the check it names ('plan', 'draft'), the file untouched.
+pub(crate) fn stamp_matches(at: StampAt) -> bool {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if crate::mutations::stamp_mismatch(match at {
+        StampAt::Plan => "plan",
+        StampAt::Draft => "draft",
+    }) {
+        return false;
+    }
+    let _ = at;
+    fs::read_to_string(Path::new(ROOT).join("STAMP")).ok().as_deref() == Some(&current_stamp())
+}
+
 /// Wipes the cache if it was made by another cluster history or under other durability, and
 /// stamps it as this one's.
 pub(crate) fn check_stamp_file() {
@@ -279,6 +345,181 @@ impl<W: Write> Write for Crc<W> {
     }
 }
 
+/// A mapping proved to hold the manifest entry's bytes (R31), those its check's `Scope` read: the
+/// length and CRC32 found equal the entry's chain length and header CRC (`Segment::checksum`,
+/// `Segment::exclude_checksum`). It owns the segment (an `Arc` of
+/// one mapping); `token` is its `SEGMENTS` slot's per-backend counter, never an address, so a
+/// slot mapped again carries a new token. (The entry it was proved against is the caller's.)
+#[derive(Clone)]
+pub(crate) struct Verified {
+    pub(crate) seg: Segment,
+    /// The entry it was proved against (Task 10's attempt checks its inputs against them).
+    #[allow(dead_code)]
+    pub(crate) chain_id: u64,
+    #[allow(dead_code)]
+    pub(crate) header_crc: u32,
+    pub(crate) token: u64,
+}
+
+// Task 10's attempt reads a verified input through these; until then only the tests do.
+#[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
+impl Verified {
+    pub(crate) fn of(seg: Segment, e: &SegmentEntry, token: u64) -> Verified {
+        Verified { seg, chain_id: e.chain.chain_id, header_crc: e.header_crc, token }
+    }
+
+    pub(crate) fn segment(&self) -> &Segment {
+        &self.seg
+    }
+
+    pub(crate) fn token(&self) -> u64 {
+        self.token
+    }
+}
+
+/// What `open_verified` found.
+pub(crate) enum Opened {
+    Verified(Verified),
+    /// The file's bytes are not the segment's; it was removed (an inserter doesn't build).
+    Damaged,
+    /// No cache file (the inserter's probe, which never builds; Task 10's attempt returns it).
+    #[allow(dead_code)]
+    Missing,
+    /// The stop said stop: nothing is taken for verified (F7).
+    Stopped,
+}
+
+/// What a check of a mapping against its entry reads (R31).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// Every byte (`Segment::checksum`): what a merge, or anything else that may read any of it,
+    /// needs.
+    File,
+    /// What a bulk delete's exclusion reads, the header and the ids section
+    /// (`Segment::exclude_checksum`): proved so, a mapping is never taken for one whose every byte
+    /// is (its slot stays unverified).
+    Exclude,
+}
+
+/// Whether `seg`'s bytes are entry `e`'s, those `scope` reads: Some(true) or Some(false), None if
+/// `stop` said stop (never a verified mapping: F7). Any other failure to read the mapping is a
+/// mismatch.
+pub(crate) fn checksum_matches(seg: &Segment, e: &SegmentEntry, scope: Scope, stop: &dyn Fn() -> bool) -> Option<bool> {
+    #[cfg(feature = "diag_skip_input_crc")]
+    {
+        // the diagnostic build (never packaged): R31's input check compiled out, t/054's negative
+        // control; it reads nothing, so it counts nothing
+        let _ = (seg, e, scope, stop);
+        std::hint::black_box("bitbm25-mutation:diag_skip_input_crc");
+        return Some(true);
+    }
+    #[cfg(not(feature = "diag_skip_input_crc"))]
+    match counted_checksum(seg, scope, stop) {
+        Ok(got) => Some(got == (e.chain.bytes, e.header_crc)),
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => None,
+        Err(_) => Some(false),
+    }
+}
+
+/// Bytes this backend's checksums of mappings read (R31's cost).
+pub(crate) static CHECKSUMMED: AtomicU64 = AtomicU64::new(0);
+
+/// `seg.checksum(stop)` or `seg.exclude_checksum(stop)`, as `scope` says, adding to `CHECKSUMMED`
+/// the bytes it read (Codex N8), however it ends: what it reads when it finishes (the mapping's
+/// length, or `exclude_checksum_bytes`); else a chunk of at most 1 MiB for each call of the stop
+/// that said go on (each is called before each chunk it reads), an error the stop raises
+/// unwinding included.
+fn counted_checksum(seg: &Segment, scope: Scope, stop: &dyn Fn() -> bool) -> io::Result<(u64, u32)> {
+    struct Read(std::cell::Cell<u64>);
+    impl Drop for Read {
+        fn drop(&mut self) {
+            CHECKSUMMED.fetch_add(self.0.get(), Relaxed);
+        }
+    }
+    let read = Read(std::cell::Cell::new(0));
+    let counting = || {
+        let stopped = stop();
+        if !stopped {
+            read.0.set(read.0.get() + (1 << 20));
+        }
+        stopped
+    };
+    let r = match scope {
+        Scope::File => seg.checksum(&counting),
+        Scope::Exclude => seg.exclude_checksum(&counting),
+    };
+    if let Ok((len, _)) = r {
+        read.0.set(match scope {
+            Scope::File => len,
+            Scope::Exclude => seg.exclude_checksum_bytes(),
+        });
+    }
+    r
+}
+
+/// Map probes this backend made (`map_raw` calls, misses included; R19).
+pub(crate) static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A cache file's bytes, mapped.
+pub(crate) type Bytes = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// A file's (device, inode), from the open file it was mapped from (I18's unlinked mappings).
+pub(crate) type FileId = (u64, u64);
+
+pub(crate) fn file_id(f: &File) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    f.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// `Segment::open(path)` (the file opened, mapped, its header read), and in measure builds the
+/// mapped file's id from the open file (Codex N7: a later stat of the path may see a file put
+/// there since); None in other builds.
+fn open_file(path: &Path) -> io::Result<(Segment, Option<FileId>)> {
+    let f = File::open(path)?;
+    #[cfg(feature = "measure")]
+    let id = file_id(&f);
+    #[cfg(not(feature = "measure"))]
+    let id = None;
+    Ok((Segment::from_bytes(Segment::map_file(&f)?)?, id))
+}
+
+/// The (device, inode) at `path` now.
+#[cfg(feature = "measure")]
+pub(crate) fn path_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Entry `e`'s cache file's bytes mapped, nothing built from them (A3: the caller admits the
+/// header `Segment::metadata_bytes` reads before `Segment::from_bytes` builds it), with the
+/// file's id: never builds, never waits, never wipes. Every call is one probe; a missing file or
+/// one that doesn't map is None.
+pub(crate) fn map_raw(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Option<(Bytes, Option<FileId>)> {
+    PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let f = File::open(segment_path(rel, incarnation, e)).ok()?;
+    let id = file_id(&f);
+    Segment::map_file(&f).ok().map(|b| (b, id))
+}
+
+/// C18: drops this index's SEGMENTS and EXCLUSIONS slots whose chains `live` (the manifest now)
+/// no longer holds, and the backend's misses no entry of `live` fixes (`Rejections::keep`), in
+/// passes `halt` can end at any entry (finding 2, Codex M1): once it has, no pass begins. Planner
+/// slots past the 8 indexes planned most recently go first (`view::drop_planner_slots`).
+pub(crate) fn prune_slots(rel: &PgRelation, live: &[SegmentEntry], halt: &mut impl crate::view::Halt) {
+    let incarnation = read_meta(rel).incarnation;
+    if crate::view::prune_slots_with(rel, incarnation, live, halt) {
+        return;
+    }
+    crate::merge::REJECTIONS.with(|r| r.borrow_mut().keep(rel.oid(), incarnation, live, halt));
+}
+
+/// Removes entry `e`'s cache file, found damaged, and logs `cache-file-mismatch` naming it.
+pub(crate) fn remove_damaged(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) {
+    let path = segment_path(rel, incarnation, e);
+    pgrx::log!("bitbm25: removing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
+    let _ = fs::remove_file(&path);
+}
+
 /// How a backend that needs a missing cache file gets it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Build {
@@ -307,16 +548,25 @@ pub(crate) enum Build {
 /// directory that vanished under its sync) is retried, up to 8 rounds; the file system's other
 /// errors raise at once (`io-error`, DETAIL the step and the OS error: a failed sync among them, so
 /// its file is never used), and a file whose bytes are damaged is rebuilt from the pages and
-/// replaced (`publish`), as Postgres rebuilds its relcache init file.
-pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build) -> Segment {
+/// replaced (`publish`), as Postgres rebuilds its relcache init file. A page that isn't what the
+/// chain says is replay's reuse (40001) when recovery is in progress or `began_in_recovery` (the
+/// reading's capture began during it, R16), corruption otherwise.
+pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, how: Build) -> Segment {
+    ensure_built(rel, incarnation, blocks, began_in_recovery, e, how).0
+}
+
+/// `ensure`, whether the mapping is one its own build verified (F6: the build's CRC over the
+/// bytes it wrote, or its checksum of a competitor's file it kept; `build`), which a VACUUM then
+/// needn't checksum again, and the mapped file's id (measure builds: `open_file`).
+pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, how: Build) -> (Segment, bool, Option<FileId>) {
     register_events();
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
     let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
-    let open = || Segment::open(&path).map_err(|err| vanished(&path, err));
-    let mapped = |s: Segment| {
+    let open = || open_file(&path).map_err(|err| vanished(&path, err));
+    let mapped = |(s, id): (Segment, Option<FileId>)| {
         MAPPED.fetch_add(1, Relaxed);
-        s
+        (s, false, id)
     };
     let mut last = None;
     for _ in 0..8 {
@@ -333,19 +583,19 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: 
         let _builder = (how == Build::WaitForBuilder).then(|| Builder::lock(rel, e));
         match open() {
             Ok(s) => return mapped(s),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(step("open", err)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) if err.raw_os_error().is_some() => fail("open", step("open", err)),
             Err(err) => {
-                pgrx::log!("bitbm25: rebuilding damaged cache file {}: {err}", path.display());
                 // (left in place: the build replaces it if it still finds it damaged, and uses a
                 // file another builder put there since)
-                last = Some(step("open", err));
+                pgrx::log!("bitbm25: rebuilding damaged cache file {}: {err}", path.display());
             }
         }
-        match build(rel, e, &path) {
-            Ok(()) => {
+        match build(rel, blocks, began_in_recovery, e, &path) {
+            Ok((v, id)) => {
                 BUILT.fetch_add(1, Relaxed);
-                continue; // in place, its own or another builder's: open it
+                MAPPED.fetch_add(1, Relaxed);
+                return (v.seg, true, id); // the mapping of the file at the path, verified
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
             Err(err) => fail("build", err),
@@ -394,6 +644,10 @@ impl Drop for Builder<'_> {
 /// builds it (`ensure`); a cache file is never needed for correctness.
 pub(crate) struct Draft(DraftState);
 
+/// The writer a draft streams through (R14 class A7: one of the attempt's fixed allocations,
+/// itemized by this constant in `merge::fixed_items`).
+pub(crate) const DRAFT_BUFFER: usize = 1 << 20;
+
 enum DraftState {
     Writing(Temp, Crc<BufWriter<Reported>>),
     Ready(Temp, u32),
@@ -404,8 +658,22 @@ impl Draft {
     /// A draft for `rel` written as the publisher streams its bytes (`write`, `Teed`), made ready by
     /// `finish` (a merge's).
     pub(crate) fn stream(rel: &PgRelation) -> Draft {
-        Draft(match Temp::create(rel) {
-            Ok((temp, f)) => DraftState::Writing(temp, Crc(BufWriter::with_capacity(1 << 20, Reported(f)), crc32fast::Hasher::new())),
+        Draft::writing(Temp::create(rel))
+    }
+
+    /// `stream` for the inserter's merge, which never repairs the cache's stamp (I3): a stamp that
+    /// isn't this cluster's (`stamp_matches`) leaves the draft failed and the cache untouched;
+    /// `install` then places no file, and the first query that needs it wipes, stamps and builds.
+    pub(crate) fn stream_unrepaired(rel: &PgRelation) -> Draft {
+        if !stamp_matches(StampAt::Draft) {
+            return Draft(DraftState::Failed(io::Error::other("the cache's stamp is not this cluster's")));
+        }
+        Draft::writing(Temp::create_in(rel))
+    }
+
+    fn writing(created: io::Result<(Temp, File)>) -> Draft {
+        Draft(match created {
+            Ok((temp, f)) => DraftState::Writing(temp, Crc(BufWriter::with_capacity(DRAFT_BUFFER, Reported(f)), crc32fast::Hasher::new())),
             Err(e) => DraftState::Failed(e),
         })
     }
@@ -498,7 +766,7 @@ pub(crate) fn install<'g, 'e>(held: &'g StructureGuard, _wal: &WalFlushed, draft
     for (e, d) in drafts {
         let path = segment_path(rel, incarnation, e);
         let r = match d.finish(rel).0 {
-            DraftState::Ready(temp, crc) if crc == e.header_crc => at("rename", waiting(Event::Sync, || rename_into(&temp.0, &path))).map(|()| std::mem::forget(temp)),
+            DraftState::Ready(temp, crc) if crc == e.header_crc => at("rename", waiting(Event::Sync, || rename_into(&temp.0, &path))).map(|()| drop(temp.disarm())),
             DraftState::Ready(..) => Err(io::Error::new(io::ErrorKind::InvalidData, "its bytes differ from its chain's")),
             DraftState::Failed(e) => Err(e),
             DraftState::Writing(..) => unreachable!("finished above"),
@@ -527,9 +795,20 @@ impl Installed<'_> {
     /// (`DirSync::sync`) once the structure lock is released.
     pub(crate) fn published(mut self) -> DirSync {
         self.armed = false;
+        self.sync_list()
+    }
+
+    /// The directories to sync once the segments are published, allocated before the swap (I2).
+    pub(crate) fn sync_list(&self) -> DirSync {
         let mut dirs: Vec<PathBuf> = if self.permanent { self.paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect() } else { Vec::new() };
         dirs.dedup();
         DirSync(dirs)
+    }
+
+    /// The segments were published: their files stay. Clears a flag and allocates nothing, for a
+    /// swap's `on_commit` (I2).
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
     }
 }
 
@@ -577,7 +856,7 @@ fn sync_file(f: &File) -> io::Result<()> {
     sync_fd(f.as_raw_fd())
 }
 
-/// A temporary name in a cache directory, removed on drop (`forget` skips that once it was renamed;
+/// A temporary name in a cache directory, removed on drop (`disarm` skips that once it was renamed;
 /// a drop after a rename finds nothing to remove, since no one else can take the name).
 struct Temp(PathBuf);
 
@@ -586,6 +865,12 @@ impl Temp {
     fn create(rel: &PgRelation) -> io::Result<(Temp, File)> {
         register_events();
         check_stamp_file();
+        Temp::create_in(rel)
+    }
+
+    /// `create` without the stamp's repair: the caller checked `stamp_matches`.
+    fn create_in(rel: &PgRelation) -> io::Result<(Temp, File)> {
+        register_events();
         let dir = index_dir(rel, read_meta(rel).incarnation);
         let base = dir.join("draft.seg");
         at("create the directory", fs::create_dir_all(&dir).map_err(|e| vanished(&base, e)))?;
@@ -607,7 +892,7 @@ impl Temp {
             let temp = Temp(PathBuf::from(format!("{}.tmp.{}.{start}.{:08x}", path.display(), std::process::id(), u32::from_le_bytes(rand))));
             match create_temp(&temp.0) {
                 Ok(f) => return Ok((temp, f)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => std::mem::forget(temp), // (someone else's)
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => drop(temp.disarm()), // (someone else's)
                 Err(e) => return Err(step("create", e)),
             }
         }
@@ -615,10 +900,32 @@ impl Temp {
     }
 }
 
+impl Temp {
+    /// The name, no longer removed on drop (renamed into place, or someone else's): its path
+    /// freed with it, not leaked as `std::mem::forget` would (I38).
+    fn disarm(self) -> PathBuf {
+        let me = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `me` is never dropped, so its path is moved out exactly once.
+        unsafe { std::ptr::read(&me.0) }
+    }
+}
+
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+/// Tests (I38): the Rust heap `n` temporary names leave once disarmed, as `install` and
+/// `publish` disarm a renamed one.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn heap_after_disarming(n: usize) -> usize {
+    let before = crate::measure::live_heap();
+    for i in 0..n {
+        let t = Temp(PathBuf::from(format!("/nonexistent/bitbm25-disarm-test/{i:08}.tmp")));
+        drop(t.disarm());
+    }
+    crate::measure::live_heap().saturating_sub(before)
 }
 
 /// Creates the temporary file `path`, only if no file is there (O_EXCL).
@@ -657,15 +964,31 @@ fn step(name: &str, e: io::Error) -> io::Error {
 /// `ensure` retries. A failed sync of a directory that is there leaves the file, which is safe to
 /// use (its bytes were synced before it was put in place: whole, or absent if the entry doesn't
 /// outlive a crash), and is raised.
-fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
+fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<(Verified, Option<FileId>)> {
+    let (temp, file) = copy_out(rel, blocks, began_in_recovery, e, path)?;
+    let mine = at("map", open_file(&temp.0))?;
+    at("verify", mine.0.verify())?;
+    let durable = permanent(rel);
+    if durable {
+        at("sync", sync_file(&file))?;
+    }
+    drop(file);
+    let (seg, id) = publish(temp, mine, path, (e.chain.bytes, e.header_crc))?;
+    if durable {
+        at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
+    }
+    Ok((Verified::of(seg, e, 0), id))
+}
+
+/// The segment's pages copied into a temporary file beside `path`, their CRC the entry's. The file
+/// is removed however the build ends (a cancel unwinds through here), unless it is renamed.
+fn copy_out(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<(Temp, File)> {
     at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")).map_err(|e| vanished(path, e)))?;
-    // removed however the build ends (a cancel unwinds through here), unless it was renamed
     let (temp, file) = Temp::beside(path)?;
-    let tmp = &temp.0;
     let mut w = Crc(BufWriter::new(Reported(file)), crc32fast::Hasher::new());
-    match copy_chain(rel, &e.chain, Kind::Segment, &mut w) {
+    match copy_chain(rel, &e.chain, Kind::Segment, blocks, &mut w) {
         Ok(r) => at("write", r)?,
-        Err(stamp) => stamp_mismatch_error(stamp),
+        Err(stamp) => stamp_mismatch_error_in(stamp, began_in_recovery),
     }
     at("write", w.flush())?;
     let crc = w.1.finalize();
@@ -674,17 +997,83 @@ fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the pages' bytes differ from what was written"));
     }
     crate::inject::injection_point(c"bitbm25-cache-build-after-copy");
-    at("verify", at("map", Segment::open(tmp))?.verify())?;
+    Ok((temp, file))
+}
+
+/// Entry `e`'s cache file's bytes mapped for a VACUUM's merge, nothing built from them (A3: the
+/// caller admits the header first), and whether they are proved the segment's: a file it had to
+/// build itself is (`Build::Alone`), one it found is not. The mapping outlives the file's name.
+pub(crate) fn map_or_build(rel: &PgRelation, incarnation: u64, blocks: u32, e: &SegmentEntry) -> (Bytes, bool) {
+    register_events();
+    check_stamp_file();
+    let path = segment_path(rel, incarnation, e);
+    let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
+    let mut last = None;
+    for _ in 0..8 {
+        match File::open(&path).map(|f| map_file(&f)).map_err(|err| vanished(&path, err)) {
+            Ok(Ok(bytes)) => {
+                MAPPED.fetch_add(1, Relaxed);
+                return (bytes, false);
+            }
+            // the system's refusal (a limit on maps, no memory) says nothing of the file, which stays
+            Ok(Err(err)) if err.raw_os_error().is_some() => fail("open", step("map", err)),
+            Ok(Err(_)) => remove_damaged(rel, incarnation, e),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => fail("open", err),
+        }
+        match build_mapped(rel, blocks, e, &path) {
+            Ok(Some(bytes)) => {
+                BUILT.fetch_add(1, Relaxed);
+                MAPPED.fetch_add(1, Relaxed);
+                return (bytes, true);
+            }
+            Ok(None) => {} // another builder's file is there now
+            Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
+            Err(err) => fail("build", err),
+        }
+    }
+    let last = last.map_or_else(String::new, |e| format!(", the last: {e}"));
+    fail("build", io::Error::other(format!("8 attempts failed{last}")))
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// Tests: `map_or_build`'s next mapping fails as at a limit on memory maps (ENOMEM).
+    pub(crate) static FAIL_MAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn map_file(f: &File) -> io::Result<Bytes> {
+    #[cfg(any(test, feature = "pg_test"))]
+    if FAIL_MAP.take() {
+        return Err(io::Error::from_raw_os_error(12));
+    }
+    Segment::map_file(f)
+}
+
+/// `build` for `map_or_build`: the file's bytes mapped, and read back against the entry's CRC, with
+/// no header opened. None: another file was at `path`, and stays.
+fn build_mapped(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) -> io::Result<Option<Bytes>> {
+    let (temp, file) = copy_out(rel, blocks, false, e, path)?;
+    let bytes = at("map", File::open(&temp.0).and_then(|f| Segment::map_file(&f)))?;
+    let mut crc = crc32fast::Hasher::new();
+    for chunk in (*bytes).as_ref().chunks(1 << 20) {
+        if crate::diag::engine_interrupt() {
+            crate::diag::canceled();
+        }
+        crc.update(chunk);
+    }
+    if crc.finalize() != e.header_crc {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "verify: the file's bytes differ from what was written"));
+    }
     let durable = permanent(rel);
     if durable {
         at("sync", sync_file(&file))?;
     }
-    drop(file);
-    publish(temp, path)?;
+    let placed = waiting(Event::Sync, || link_into(&temp.0, path))?;
     if durable {
         at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
     }
-    Ok(())
+    Ok(matches!(placed, Linked::Placed).then_some(bytes))
 }
 
 /// Puts a build's finished, synced temporary file in place at `path` unless a file is there
@@ -697,18 +1086,37 @@ fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
 /// system makes no hard links `link_into` renames, and two builds at once can then replace a copy
 /// a backend has mapped, held until its mappers exit. The temporary name is removed however it
 /// ends. NotFound (the file or its directory gone) is `ensure`'s to retry.
-fn publish(temp: Temp, path: &Path) -> io::Result<()> {
+///
+/// I6, I18: a header-valid file found there is checksummed against the entry's length and CRC
+/// (`Segment::checksum`, its stop the host's interrupt every 1 MiB): equal, it is kept (the
+/// temporary file removed, so no unlinked copy is left to map); else the verified temporary file
+/// is renamed over it and `cache-file-mismatch` is logged. So the path holds verified bytes
+/// whenever this returns, and it returns their mapping (I18): `mine` (the temporary file's, its
+/// bytes the build's CRC checked) when it was placed or replaced a damaged file, else the
+/// competitor's just checksummed, `mine` dropped with its name; each with its file's id
+/// (`open_file`).
+fn publish(temp: Temp, mine: (Segment, Option<FileId>), path: &Path, expect: (u64, u32)) -> io::Result<(Segment, Option<FileId>)> {
     let tmp = &temp.0;
     if let Linked::Placed = waiting(Event::Sync, || link_into(tmp, path))? {
-        return Ok(()); // (the temporary name removed as `temp` drops)
+        return Ok(mine); // (the temporary name removed as `temp` drops; the inode is the path's)
     }
-    match Segment::open(path).map_err(|err| vanished(path, err)) {
-        Ok(_) => Ok(()),
+    match open_file(path).map_err(|err| vanished(path, err)) {
+        Ok(theirs) => match counted_checksum(&theirs.0, Scope::File, &crate::diag::engine_interrupt) {
+            Ok(got) if got == expect => Ok(theirs),
+            Ok(_) => {
+                drop(theirs);
+                pgrx::log!("bitbm25: replacing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
+                at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?;
+                drop(temp.disarm());
+                Ok(mine)
+            }
+            Err(err) => Err(step("checksum", err)),
+        },
         Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error().is_some() => Err(step("open", err)),
         Err(_) => {
             at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?; // damaged: replaced
-            std::mem::forget(temp);
-            Ok(())
+            drop(temp.disarm());
+            Ok(mine)
         }
     }
 }

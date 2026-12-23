@@ -1,0 +1,15 @@
+equal: engine cargo check --tests features=[]: Task 10 0, fix 2 0
+equal: engine cargo check --tests features=[oracle]: Task 10 0, fix 2 0
+equal: engine cargo check --tests features=[measure]: Task 10 0, fix 2 0
+equal: engine cargo check --tests features=[negative_control]: Task 10 0, fix 2 0
+equal: engine cargo check --tests features=[fail_reservation]: Task 10 0, fix 2 0
+equal: engine cargo check --tests features=[oracle,fail_reservation,negative_control]: Task 10 0, fix 2 0
+equal: pg cargo check features=[pg18]: Task 10 11, fix 2 11
+equal: pg cargo check features=[pg18,measure]: Task 10 10, fix 2 10
+equal: pg cargo check features=[pg18,pg_test]: Task 10 11, fix 2 11
+equal: pg cargo check features=[pg18,injection_points]: Task 10 21, fix 2 21
+equal: pg cargo check features=[pg18,negative_control]: Task 10 11, fix 2 11
+equal: pg cargo check features=[pg18,diag_skip_input_crc]: Task 10 11, fix 2 11
+equal: pg cargo check features=[pg18,pg_test,injection_points]: Task 10 11, fix 2 11
+equal: pg cargo check --tests features=[pg18,pg_test]: Task 10 11, fix 2 11
+all equal

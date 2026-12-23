@@ -53,6 +53,12 @@ impl Diag {
         &self.message
     }
 
+    /// The error's SQLSTATE (for the harness's tests).
+    #[cfg(test)]
+    pub(crate) fn code(&self) -> PgSqlErrorCode {
+        self.code
+    }
+
     pub(crate) fn detail(mut self, d: impl Into<String>) -> Diag {
         self.detail = Some(d.into());
         self
@@ -89,6 +95,17 @@ impl Diag {
     }
 
     pub(crate) fn raise(self) -> ! {
+        // The test harness is no backend and links none of Postgres (on Linux an unresolved
+        // symbol fails its link), so there the error unwinds carrying this Diag, which
+        // `alloc_probe::raised` reads.
+        #[cfg(test)]
+        std::panic::panic_any(self);
+        #[cfg(not(test))]
+        self.report()
+    }
+
+    #[cfg(not(test))]
+    fn report(self) -> ! {
         let hint = match &self.hint {
             Some(h) => format!("{}  See bitbm25 error {}.", h.trim_end_matches('.').to_string() + ".", self.id),
             None => format!("See bitbm25 error {}.", self.id),
@@ -98,18 +115,21 @@ impl Diag {
             report = report.set_detail(d);
         }
         if self.detail_log.is_some() || self.relation.is_some() || self.query.is_some() {
-            // SAFETY: the backend thread; the callback and its strings are palloc'd in the current
-            // context, which outlives the report, and the frame that catches the error restores
-            // error_context_stack.
-            unsafe { push_extra(self.detail_log, self.relation, self.query) };
+            // SAFETY: the backend thread; the frame that catches the error restores
+            // error_context_stack. The callback and its strings are palloc'd in ErrorContext:
+            // the report is made only once the panic has unwound to the guard, past any context
+            // a Rust frame owned (and deleted on the way), and ErrorContext lasts until the error
+            // is flushed.
+            unsafe { push_extra(pg_sys::ErrorContext, self.detail_log, self.relation, self.query) };
         }
         report.report(PgLogLevel::ERROR);
         unreachable!()
     }
 
     /// The same report at NOTICE (piece 4's ruling R30): the id, the HINT's suffix and the object
-    /// fields as `raise` gives them. A NOTICE returns, so the context callback `raise` leaves for
-    /// the catching frame to unlink is unlinked here, after the report.
+    /// fields as `raise` gives them. A NOTICE returns, so the context callback, which unlinks
+    /// itself when errfinish calls it, is unlinked here after the report too, for a report no
+    /// destination took (errstart returned false and nothing called it).
     pub(crate) fn notice(self) {
         self.emit(PgLogLevel::NOTICE)
     }
@@ -131,8 +151,8 @@ impl Diag {
         // SAFETY: the backend thread; restored below, after errfinish has called the callback.
         let saved = unsafe { pg_sys::error_context_stack };
         if self.detail_log.is_some() || self.relation.is_some() || self.query.is_some() {
-            // SAFETY: as in `raise`.
-            unsafe { push_extra(self.detail_log, self.relation, self.query) };
+            // SAFETY: as in `raise`; reported before this returns, so the current context lasts.
+            unsafe { push_extra(pg_sys::CurrentMemoryContext, self.detail_log, self.relation, self.query) };
         }
         report.report(level);
         // SAFETY: as above.
@@ -176,20 +196,26 @@ unsafe fn pstrdup(s: &str) -> *mut c_char {
     unsafe { pg_sys::pstrdup(c.as_ptr()) }
 }
 
-unsafe fn push_extra(detail_log: Option<String>, relation: Option<(pg_sys::Oid, pg_sys::Oid)>, query: Option<(String, i32)>) {
-    // SAFETY: catalog reads that return null for what isn't there; palloc'd results.
+/// Links a context callback that sets the report's extra fields; it and its strings are palloc'd
+/// in `cx`, which must last until the report is made. The catalog lookups run in the caller's
+/// context, so their temporaries go with it rather than pile up in `cx` (ErrorContext for a raise).
+unsafe fn push_extra(cx: pg_sys::MemoryContext, detail_log: Option<String>, relation: Option<(pg_sys::Oid, pg_sys::Oid)>, query: Option<(String, i32)>) {
+    // SAFETY: catalog reads that return null for what isn't there; palloc'd results, copied into
+    // `cx` (pstrdup copies into the current context).
     unsafe {
+        let names = relation.map(|(heap, index)| {
+            let ns = pg_sys::get_rel_namespace(heap);
+            let schema = if ns == pg_sys::InvalidOid { std::ptr::null_mut() } else { pg_sys::get_namespace_name(ns) };
+            (schema, pg_sys::get_rel_name(heap), pg_sys::get_rel_name(index))
+        });
+        let copy = |s: *mut c_char| if s.is_null() { s } else { pg_sys::pstrdup(s) };
+        let old = pg_sys::MemoryContextSwitchTo(cx);
         let e = pg_sys::palloc0(std::mem::size_of::<Extra>()).cast::<Extra>();
         if let Some(d) = detail_log {
             (*e).detail_log = pstrdup(&d);
         }
-        if let Some((heap, index)) = relation {
-            (*e).table = pg_sys::get_rel_name(heap);
-            (*e).constraint = pg_sys::get_rel_name(index);
-            let ns = pg_sys::get_rel_namespace(heap);
-            if ns != pg_sys::InvalidOid {
-                (*e).schema = pg_sys::get_namespace_name(ns);
-            }
+        if let Some((schema, table, index)) = names {
+            ((*e).schema, (*e).table, (*e).constraint) = (copy(schema), copy(table), copy(index));
         }
         if let Some((context, cursor)) = query {
             (*e).context = pstrdup(&context);
@@ -199,6 +225,7 @@ unsafe fn push_extra(detail_log: Option<String>, relation: Option<(pg_sys::Oid, 
         (*e).cb.arg = e.cast();
         (*e).cb.previous = pg_sys::error_context_stack;
         pg_sys::error_context_stack = &raw mut (*e).cb;
+        pg_sys::MemoryContextSwitchTo(old);
     }
 }
 
@@ -209,6 +236,13 @@ unsafe extern "C-unwind" fn extra_fields(arg: *mut c_void) {
     // in Postgres make them.
     unsafe {
         let e = arg.cast::<Extra>();
+        // Unlinked before anything can fail (task 2 review, Important 1). An ERROR raised from
+        // here or from an older callback recurses into errstart, which resets ErrorContext, where
+        // a raise allocated this node, and clears error_context_stack only past depth 2 (elog.c,
+        // errstart); the nested errfinish then walks error_context_stack from its top, which
+        // must no longer be this node. errfinish's own loop already read past it: it reads
+        // `previous` once this returns, before anything can reset the context.
+        unlink(&raw mut (*e).cb);
         if !(*e).detail_log.is_null() {
             errdetail_log(PERCENT_S.as_ptr(), (*e).detail_log);
         }
@@ -226,6 +260,23 @@ unsafe extern "C-unwind" fn extra_fields(arg: *mut c_void) {
         }
         if !(*e).context.is_null() {
             errcontext_msg(PERCENT_S.as_ptr(), (*e).context);
+        }
+    }
+}
+
+/// Removes `node` from error_context_stack, wherever it is in it: at the top unless a callback
+/// was linked after it, whose `previous` then skips it.
+unsafe fn unlink(node: *mut pg_sys::ErrorContextCallback) {
+    // SAFETY: the backend thread; the linked nodes are live (their owners unlink them before
+    // they go).
+    unsafe {
+        let mut at = &raw mut pg_sys::error_context_stack;
+        while !(*at).is_null() {
+            if *at == node {
+                *at = (*node).previous;
+                return;
+            }
+            at = &raw mut (**at).previous;
         }
     }
 }
@@ -275,6 +326,12 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         // piece 4 part B: `rescore` refuses term edits beside a DisMax, and the two edits together
         ("score-option-conflict", "score-option-conflict", ERRCODE_INVALID_PARAMETER_VALUE, "Keep one of term_add and term_replace; term edits can't be combined with bitbm25.disjunction_max."),
         ("builder-limit", "builder-limit", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "The detail names the limit and what exceeded it."),
+        // the write path: a row's analyzed record (its writer refuses what its reader would), its
+        // room, and positions past the builder's 32 bits (a row an earlier version indexed
+        // included, met when read)
+        ("analyzed-row-invalid", "analyzed-row-invalid", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "The row passes a limit of its analyzed record: shorten it, or use an analyzer that emits fewer terms. A stored record refused this way is corrupt: run REINDEX INDEX on the index."),
+        ("row-too-large", "row-too-large", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "The row's analyzed terms pass the room of one record: shorten or split it."),
+        ("row-positions-over-limit", "row-positions-over-limit", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "Shorten or split the row; a row an earlier version indexed past the limit needs deleting or shortening, then REINDEX INDEX on the index."),
         ("exclusion-foreign", "index-corrupted", ERRCODE_INDEX_CORRUPTED, "Run REINDEX INDEX on the index."),
         ("filter-type-mismatch", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         ("order-too-many-keys", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
@@ -286,6 +343,9 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("index-corrupt", "index-corrupted", ERRCODE_INDEX_CORRUPTED, "Run REINDEX INDEX on the index."),
         ("interrupted", "query-canceled", ERRCODE_QUERY_CANCELED, "The statement was canceled; run it again."),
         ("merge-memory-budget", "merge-memory-budget", ERRCODE_OUT_OF_MEMORY, "Raise maintenance_work_mem (SET maintenance_work_mem = '1GB') and run the statement again."),
+        // the prepared merge (write-path R14): its output past the cap, a batch past its bound
+        ("merge-scratch-limit", "merge-scratch-limit", ERRCODE_DISK_FULL, "The segments stay unmerged; raise the index's max_merged_segment_size to merge them into larger segments."),
+        ("merge-batch-bound", "merge-batch-bound", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         ("analyzer-config-invalid", "option-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Check the index's analyzer options; the message names the one refused."),
         // the analysis piece: a tokenizer behind a cargo feature this build lacks (the HINT names
         // the feature: `raise_engine`), and the synonym functions' refusals
@@ -387,11 +447,9 @@ fn raise_kind(e: io::Error, at: EngineAt) -> ! {
         io::ErrorKind::InvalidInput => Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, msg).hint("Check the value the message names."),
         io::ErrorKind::Unsupported => Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, msg).hint("Rewrite the statement without the construct named."),
         io::ErrorKind::InvalidData => Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, msg).hint("Run REINDEX INDEX on the index."),
-        io::ErrorKind::Interrupted => {
-            // SAFETY: raises the pending cancel or timeout, if any.
-            unsafe { pg_sys::ProcessInterrupts() };
-            Diag::new("query-canceled", PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "canceling statement").hint("The statement was canceled; run it again.")
-        }
+        // an allocation the engine refused is PostgreSQL's `out of memory`, wherever it is raised (F12)
+        io::ErrorKind::OutOfMemory => out_of_memory(msg),
+        io::ErrorKind::Interrupted => canceled(),
         _ => raise_io("bitbm25 engine I/O", e),
     };
     match at {
@@ -595,9 +653,13 @@ pub(crate) fn catching<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     // resource owner restored after it, as `exec_stmt_block` does.
     let r = unsafe {
         let (context, owner) = (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner);
+        // a caught raise leaves its context callback linked (no errfinish ran): restored as
+        // PG_CATCH restores it
+        let stack = pg_sys::error_context_stack;
         pg_sys::BeginInternalSubTransaction(std::ptr::null());
         pg_sys::MemoryContextSwitchTo(context);
         let r = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| Ok(f()))).catch_others(Err).execute();
+        pg_sys::error_context_stack = stack;
         match r {
             Ok(_) => pg_sys::ReleaseCurrentSubTransaction(),
             Err(_) => pg_sys::RollbackAndReleaseCurrentSubTransaction(),
@@ -615,11 +677,28 @@ pub(crate) fn catching<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// A stop the engine or a checksum reported (F7): the pending cancel or timeout raised as
+/// PostgreSQL's own error, else `query-canceled` (57014). Never taken for a finished check.
+pub(crate) fn canceled() -> ! {
+    // SAFETY: raises the pending cancel or timeout, if any.
+    unsafe { pg_sys::ProcessInterrupts() };
+    Diag::new("query-canceled", PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "canceling statement").hint("The statement was canceled; run it again.").raise()
+}
+
+/// PostgreSQL's own `out of memory` (53200), as a failed palloc raises it, with `detail`.
+pub(crate) fn out_of_memory(detail: String) -> ! {
+    pgrx::ereport!(ERROR, PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY, "out of memory", detail);
+}
+
 /// The engine's interrupt check, called on the backend's own thread (the engine promises that for
 /// searches and merges): CHECK_FOR_INTERRUPTS, so Postgres decides. A harmless interrupt is
 /// processed and the engine goes on; a cancel, timeout, termination or recovery conflict raises
 /// Postgres's own error, which unwinds out through the engine as a Rust panic.
 pub(crate) fn engine_interrupt() -> bool {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if crate::mutations::expansion_cancel() {
+        return true;
+    }
     pgrx::check_for_interrupts();
     false
 }

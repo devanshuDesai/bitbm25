@@ -55,7 +55,7 @@ Keywords are upper case. Phrases, spans and positional filters need `positions =
 
 ## Switches
 
-- Index options (`WITH (...)` or per column `bitbm25_text_ops (...)`): `tokenizer`, `stemmer`, `stopwords`, `case_folding`, `accent_folding`, `positions`, `position_gaps`, `k1`, `b`, `max_mutable_segment_size`, `dead_percent_threshold`, `order_field`, `retired` (take an index out of planning without a rebuild); `search_<option>` for the query side.
+- Index options (`WITH (...)` or per column `bitbm25_text_ops (...)`): `tokenizer`, `stemmer`, `stopwords`, `case_folding`, `accent_folding`, `positions`, `position_gaps`, `k1`, `b`, `max_mutable_segment_size`, `merge_on_insert` (a statement that flushed merges once at its end, within `maintenance_work_mem`; read `bitbm25.backend_merges()` and `bitbm25.segment_count(index)`), `dead_percent_threshold`, `order_field`, `retired` (take an index out of planning without a rebuild); `search_<option>` for the query side.
 - Settings: `bitbm25.enable_matcher_scan` (off: a tree the index can't narrow is an error), `bitbm25.planner_warnings` (on: NOTICEs saying what wasn't pushed down), `bitbm25.fuzzy_transposition_cost` (2, TIN's; 1, ParadeDB's), `bitbm25.debug_multi_index` (forces how `==>` on several indexes combine; tests and comparisons).
 
 ## Errors

@@ -207,7 +207,8 @@ impl Bound {
                 0
             }
         };
-        self.matchers[at].1.matches_value(&self.field.analyzer, self.field.gaps, document)
+        // a row past the builder's position limit (one an earlier version indexed) is refused
+        self.matchers[at].1.matches_value(&self.field.analyzer, self.field.gaps, document).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other))
     }
 }
 

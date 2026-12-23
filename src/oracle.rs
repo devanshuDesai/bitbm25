@@ -4,11 +4,108 @@
 //! Scores are BM25 in f64 with statistics over every row given, excluded rows included; results
 //! hold only matching rows that are not excluded.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use std::io;
 
 use crate::{Analyzer, Params, Query, Search};
+
+thread_local! {
+    /// This thread's lowered builder limits (position, span) and term limit; `None`: the default.
+    static LIMITS: Cell<(Option<u64>, Option<u64>, Option<usize>)> = const { Cell::new((None, None, None)) };
+    /// This thread's lowered limit on a row's distinct term bytes; `None`: the default.
+    static TERM_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The field values this thread tokenized for a row's positions (`try_field_tokens`).
+    static FIELDS_TOKENIZED: Cell<u64> = const { Cell::new(0) };
+    /// This thread's lowered limit on a segment's distinct terms; `None`: the default.
+    static DISTINCT_TERMS: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The id this thread's next prepared merge writes under another: `(from, to)`.
+    static MERGE_RELABEL: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+/// The relabel `set_merge_relabel` set on this thread, if any (`PreparedMerge::assemble`, where the
+/// output's ids are made).
+pub(crate) fn merge_relabel() -> Option<(u64, u64)> {
+    MERGE_RELABEL.with(Cell::get)
+}
+
+/// The twin oracles' negative control (write-path I13, I26): while set, a prepared merge this thread
+/// assembles writes the row whose id is `from` under the id `to`, where its output's ids are made
+/// and nowhere else; the rows' lengths, terms and statistics are untouched. The host chooses `to`
+/// so the ids stay sorted and unique (an unused id between `from`'s neighbours), sets it just before
+/// `assemble` and clears it (`None`) just after. Compiled only under this feature, so no other build
+/// has a hook to call.
+pub fn set_merge_relabel(relabel: Option<(u64, u64)>) {
+    MERGE_RELABEL.with(|r| r.set(relabel));
+}
+
+/// The limit on a segment's distinct terms this thread's test set (`None`: 2^32 - 1).
+pub(crate) fn distinct_term_limit() -> Option<u64> {
+    DISTINCT_TERMS.with(Cell::get)
+}
+
+/// Lowers the builder's limit on a segment's distinct terms to `n` for this thread, for both
+/// builder paths; 0 restores 2^32 - 1, and `n` is capped there.
+pub fn set_distinct_term_limit(n: u64) {
+    DISTINCT_TERMS.with(|l| l.set((n != 0).then_some(n.min(u64::from(u32::MAX)))));
+}
+
+/// Counts a field value tokenized by `try_field_tokens` on this thread.
+pub(crate) fn count_field_tokenized() {
+    FIELDS_TOKENIZED.with(|n| n.set(n.get() + 1));
+}
+
+/// The field values this thread tokenized for their positions (`try_field_tokens`: the row
+/// analyzer's `analyze_row`, `check_row` and the like) since the last call, which resets it.
+pub fn take_fields_tokenized() -> u64 {
+    FIELDS_TOKENIZED.with(|n| n.replace(0))
+}
+
+/// The limit on a row's distinct term bytes this thread's test set (`None`: 2^32 - 1).
+pub(crate) fn term_bytes_limit() -> Option<u64> {
+    TERM_BYTES.with(Cell::get)
+}
+
+/// Lowers the limit on a row's distinct term bytes (over all its fields, each distinct term once)
+/// to `n` for this thread, for the analyzed-row writer and reader and both builder paths; 0
+/// restores 2^32 - 1, and `n` is capped there.
+pub fn set_term_bytes_limit(n: u64) {
+    TERM_BYTES.with(|l| l.set((n != 0).then_some(n.min(u64::from(u32::MAX)))));
+}
+
+/// The position and span limits this thread's test set (`None`: the default, 2^32 - 1).
+pub(crate) fn limits() -> (Option<u64>, Option<u64>) {
+    let (p, s, _) = LIMITS.with(Cell::get);
+    (p, s)
+}
+
+/// The term limit this thread's test set, capping every analyzer's `max_term_bytes` for the
+/// analyzed-row writer and decoder.
+pub(crate) fn term_limit() -> Option<usize> {
+    LIMITS.with(Cell::get).2
+}
+
+/// Lowers the builder's position limit and its span limit to `n` for this thread (C16, I21,
+/// ruling P4): a position is placed iff below `n`, a row's span total accepted iff at most `n`.
+/// 0 restores both defaults (2^32 - 1); `n` is capped there.
+pub fn set_position_limit(n: u64) {
+    let n = (n != 0).then_some(n.min(u64::from(u32::MAX)));
+    LIMITS.with(|l| l.set((n, n, l.get().2)));
+}
+
+/// Lowers the builder's whole-row span limit alone to `n` for this thread; 0 restores 2^32 - 1.
+pub fn set_span_limit(n: u64) {
+    let n = (n != 0).then_some(n.min(u64::from(u32::MAX)));
+    LIMITS.with(|l| l.set((l.get().0, n, l.get().2)));
+}
+
+/// Caps every analyzer's longest term (`Analyzer::max_term_bytes`) at `n` bytes for this thread's
+/// analyzed-row writer and decoder: a hand-set term limit for tests. 0 removes the cap.
+#[doc(hidden)]
+pub fn set_term_limit(n: usize) {
+    LIMITS.with(|l| l.set((l.get().0, l.get().1, (n != 0).then_some(n))));
+}
 
 /// Every matching, unexcluded row of `rows` (id, text, excluded) as (id, score): score descending,
 /// then id ascending. Statistics (N, df, average length) count every row, excluded ones too.
@@ -270,7 +367,7 @@ impl FieldRows {
                 let elements = r.texts.get(f)?.as_ref()?;
                 let els: Vec<&str> = elements.iter().map(String::as_str).collect();
                 let mut out = Vec::new();
-                crate::analyzer::field_tokens(&spec.analyzer, spec.gaps, TextValue::Many(&els), |t, p| out.push((t.to_string(), p)));
+                crate::analyzer::try_field_tokens(&spec.analyzer, spec.gaps, TextValue::Many(&els), |t, p| out.push((t.to_string(), p))).expect("rows within the position limit");
                 Some(out)
             })
             .collect();
@@ -379,7 +476,7 @@ impl<'a> Eval<'a> {
         // truth from the row's text, as a host's recheck would see it
         let spec = &self.s.fields[field as usize];
         let els: Vec<&str> = self.rows[i].texts[field as usize].as_ref().expect("not NULL").iter().map(String::as_str).collect();
-        if !query.matcher().expect("a checked query").matches_value(&spec.analyzer, spec.gaps, TextValue::Many(&els)) {
+        if !query.matcher().expect("a checked query").matches_value(&spec.analyzer, spec.gaps, TextValue::Many(&els)).expect("rows within the position limit") {
             return (Tv::F, vec![]);
         }
         let q = expand_in(query, &fr.vocab);
@@ -696,4 +793,466 @@ mod v2 {
         }
         assert!(matched > 20, "only {matched} of 50 random predicates match anything");
     }
+}
+
+// ---- The write path's merge fixtures (Task 9): counters, holds, mutants and site attribution.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+/// Term entries a merge's walks advance past after reading them (W0's `merge_needs` and
+/// `merged`, and a prepared merge's sizing pass and assembly): Task 0's "consumed".
+pub static TERM_WALKS: AtomicU64 = AtomicU64::new(0);
+/// Output keys a prepared merge's walks compare (its sizing pass and assembly).
+pub static KEY_COMPARES: AtomicU64 = AtomicU64::new(0);
+/// Work a prepared merge reported to its stop's intervals (R7): postings, positions, bytes,
+/// column rows and summaries. Between two stop calls it grows by at most the interval.
+pub static WORK: AtomicU64 = AtomicU64::new(0);
+/// A prepared merge's operations counted where they run, apart from any ticker (F11): rows
+/// counted, gathered, mapped and copied, postings and positions decoded, copied and encoded,
+/// section bytes checksummed and copied. `largest_gap` in the tests reads it between stop calls.
+pub static OPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn op(n: usize) {
+    OPS.fetch_add(n as u64, Relaxed);
+}
+
+/// The rows a prepared merge's column sizing walked (`merge_column_bound`), counted where they
+/// are walked, apart from any ticker (G7).
+pub static COLUMN_ROWS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn column_row() {
+    COLUMN_ROWS.fetch_add(1, Relaxed);
+}
+
+/// The most bytes of batch bounds a prepared merge's queue held at once (R14 item 2).
+pub static QUEUED_PEAK: AtomicU64 = AtomicU64::new(0);
+/// A prepared merge's workers alive now.
+pub static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn term_walked() {
+    TERM_WALKS.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn key_compared() {
+    KEY_COMPARES.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn work(n: u64) {
+    WORK.fetch_add(n, Relaxed);
+}
+
+pub(crate) fn queued(q: u64) {
+    QUEUED_PEAK.fetch_max(q, Relaxed);
+}
+
+/// Workers waiting on the byte quota now (inside `acquire`'s wait).
+pub static QUOTA_WAITING: AtomicUsize = AtomicUsize::new(0);
+/// The bytes of batch bounds a prepared merge's queue still held reserved when it ended (F10:
+/// 0 once every reservation is released through its owner).
+pub static QUEUE_LEFT: AtomicU64 = AtomicU64::new(0);
+/// The worker whose start fails (`usize::MAX`: none), and the batch whose append panics.
+static FAIL_SPAWN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PANIC_APPEND: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Worker `k`'s start fails from now (None: none), once a worker waits on the quota (F10).
+pub fn fail_spawn(k: Option<usize>) {
+    FAIL_SPAWN.store(k.unwrap_or(usize::MAX), Relaxed);
+}
+
+/// The append of batch `b` panics from now (None: none), once a worker waits on the quota.
+pub fn panic_in_append(b: Option<usize>) {
+    PANIC_APPEND.store(b.unwrap_or(usize::MAX), Relaxed);
+}
+
+/// Waits (at most 10 s) until a worker waits on the quota, so the failure finds one waiting.
+fn until_waiting() {
+    let t = std::time::Instant::now();
+    while QUOTA_WAITING.load(Relaxed) == 0 && t.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+pub(crate) fn spawn_fails(k: usize) -> bool {
+    let hit = FAIL_SPAWN.load(Relaxed) == k;
+    if hit {
+        until_waiting();
+    }
+    hit
+}
+
+pub(crate) fn append_panics(b: usize) {
+    if PANIC_APPEND.load(Relaxed) == b {
+        until_waiting();
+        panic!("injected panic in the append of batch {b}");
+    }
+}
+
+/// Counts a worker while it lives.
+pub(crate) struct WorkerCount;
+
+impl WorkerCount {
+    pub(crate) fn enter() -> WorkerCount {
+        WORKERS.fetch_add(1, Relaxed);
+        WorkerCount
+    }
+}
+
+impl Drop for WorkerCount {
+    fn drop(&mut self) {
+        WORKERS.fetch_sub(1, Relaxed);
+    }
+}
+
+/// A cancellable latch for the slow-batch and busy-worker fixtures (I40): workers arrive and
+/// wait until the test opens it or the merge stops; the test can wait for arrivals. Not a
+/// `Barrier`, which no stop can release.
+pub struct Latch {
+    state: std::sync::Mutex<(usize, bool)>,
+    cv: std::sync::Condvar,
+}
+
+impl Default for Latch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Latch {
+    pub const fn new() -> Latch {
+        Latch { state: std::sync::Mutex::new((0, false)), cv: std::sync::Condvar::new() }
+    }
+
+    /// Closed again, nobody arrived.
+    pub fn reset(&self) {
+        *self.state.lock().unwrap() = (0, false);
+    }
+
+    /// Waits until `n` workers have arrived, at most `timeout`; whether they did.
+    pub fn wait_arrived(&self, n: usize, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut s = self.state.lock().unwrap();
+        while s.0 < n {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            s = self.cv.wait_timeout(s, deadline - now).unwrap().0;
+        }
+        true
+    }
+
+    /// Releases every worker waiting, and every one to come.
+    pub fn open(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.cv.notify_all();
+    }
+
+    /// A worker's wait: true once open, false once `stop` is set (the merge stopped).
+    fn hold(&self, stop: &AtomicBool) -> bool {
+        let mut s = self.state.lock().unwrap();
+        s.0 += 1;
+        self.cv.notify_all();
+        loop {
+            if s.1 {
+                return true;
+            }
+            if stop.load(Relaxed) {
+                return false;
+            }
+            s = self.cv.wait_timeout(s, std::time::Duration::from_millis(1)).unwrap().0;
+        }
+    }
+
+    fn wake(&self) {
+        self.cv.notify_all();
+    }
+}
+
+static HOLDS: std::sync::Mutex<Vec<(usize, &'static Latch)>> = std::sync::Mutex::new(Vec::new());
+
+/// Holds the worker that takes batch `batch` at `until`, before it takes its quota (I40).
+pub fn hold_batch(batch: usize, until: &'static Latch) {
+    HOLDS.lock().unwrap().push((batch, until));
+}
+
+/// No batch held.
+pub fn clear_holds() {
+    HOLDS.lock().unwrap().clear();
+}
+
+/// A worker about to take its quota for batch `b`: false if the merge stopped while it was held.
+pub(crate) fn hold_point(b: usize, stop: &AtomicBool) -> bool {
+    let latch = HOLDS.lock().unwrap().iter().find(|h| h.0 == b).map(|h| h.1);
+    latch.is_none_or(|l| l.hold(stop))
+}
+
+/// Wakes every held worker so that it sees the merge's stop.
+pub(crate) fn wake_holds() {
+    for (_, l) in HOLDS.lock().unwrap().iter() {
+        l.wake();
+    }
+}
+
+static QUOTA_MUTANT: AtomicBool = AtomicBool::new(false);
+
+/// `queue_quota_atomic`'s RED mutant: the quota tested and reserved under two holds of its mutex.
+pub fn set_quota_mutant(on: bool) {
+    QUOTA_MUTANT.store(on, Relaxed);
+}
+
+pub(crate) fn quota_mutant() -> bool {
+    QUOTA_MUTANT.load(Relaxed)
+}
+
+thread_local! {
+    /// The site this thread's allocations are charged to (`Site`; 0: none, `IGNORED`: the
+    /// oracle's own bookkeeping).
+    static SITE: Cell<u8> = const { Cell::new(0) };
+    /// The batch a merge sized on this thread reserves a word short (`batch_bound_refused`).
+    static OVERRUN: Cell<Option<usize>> = const { Cell::new(None) };
+    /// This thread's last assembly's batches: first output key, encoded bytes, bound.
+    static BATCHES: std::cell::RefCell<Vec<(Vec<u8>, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The site of the oracle's own bookkeeping, which a test's allocator leaves uncounted.
+pub const IGNORED: u8 = 255;
+
+/// Charges this thread's allocations to `site` while it lives (C22's per-site attribution).
+pub struct Site(u8);
+
+impl Site {
+    pub fn enter(site: u8) -> Site {
+        Site(SITE.with(|s| s.replace(site)))
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        let _ = SITE.try_with(|s| s.set(self.0));
+    }
+}
+
+/// The site this thread's allocations are charged to now: for a test's counting allocator
+/// (never allocates).
+pub fn current_site() -> u8 {
+    SITE.try_with(Cell::get).unwrap_or(0)
+}
+
+/// The charges a prepared merge's estimate sums, by site number: (site, name).
+pub fn charge_sites() -> Vec<(u8, &'static str)> {
+    crate::prepared::Charge::ALL.iter().map(|&c| (c as u8, c.name())).collect()
+}
+
+/// The batch a merge sized on this thread from now reserves a word short (None: none).
+pub fn set_overrun_batch(batch: Option<usize>) {
+    OVERRUN.with(|o| o.set(batch));
+}
+
+pub(crate) fn overrun_batch() -> Option<usize> {
+    OVERRUN.with(Cell::get)
+}
+
+pub(crate) fn record_batch(first: &[u8], bytes: u64, bound: u64) {
+    let _s = Site::enter(IGNORED);
+    BATCHES.with(|b| b.borrow_mut().push((first.to_vec(), bytes, bound)));
+}
+
+/// This thread's last assembly: per batch, its first output key, encoded bytes and bound (C1).
+pub fn take_batches() -> Vec<(Vec<u8>, u64, u64)> {
+    BATCHES.with(|b| std::mem::take(&mut *b.borrow_mut()))
+}
+
+/// R14's witnesses: `estimate()` by class (E1–E12), summing to it.
+pub fn estimate_terms(p: &crate::PreparedMerge) -> Vec<(&'static str, u64)> {
+    p.estimate_terms()
+}
+
+/// `estimate_terms` with each charge's site number: the production charges themselves (a
+/// negative control's dropped charge is 0 in both).
+pub fn estimate_charges(p: &crate::PreparedMerge) -> Vec<(u8, &'static str, u64)> {
+    p.charges().unwrap_or_default().into_iter().map(|(c, b)| (c as u8, c.name(), b)).collect()
+}
+
+/// `Merge::estimate_floor` by class, as `estimate_charges` lists the estimate's.
+pub fn floor_charges(m: &crate::Merge) -> Vec<(u8, &'static str, u64)> {
+    m.floor_charges().unwrap_or_default().into_iter().map(|(c, b)| (c as u8, c.name(), b)).collect()
+}
+
+/// A column's four section tags (`PLAIN_TAG`, `DICT_TAG`, ...) and whether it keeps a
+/// dictionary; None for no such column.
+pub fn column_encoding(seg: &crate::Segment, column: u16) -> Option<([u16; 4], bool)> {
+    seg.index().columns.get(column as usize).map(|c| (c.tags(), c.is_dict()))
+}
+
+/// Where row id `id` is stored in the bytes `seg` was opened from, and its width (pg's
+/// `test_replace_cache_file`).
+pub fn stored_id_at(seg: &crate::Segment, id: u64) -> Option<(u64, usize)> {
+    seg.index().stored_id_at(id)
+}
+
+pub const PLAIN_TAG: u16 = crate::column::PLAIN;
+pub const DICT_TAG: u16 = crate::column::DICT;
+
+/// The prepared merge's cut table, as output keys (`mixed_schema_cuts`).
+pub fn prepared_cuts(p: &crate::PreparedMerge) -> Vec<Vec<u8>> {
+    p.cuts().to_vec()
+}
+
+// ---- An analyzed row's expansion (C4, I11, I20, I34).
+
+/// Terms, expanded term bytes and positions the analyzed decoder has read, in every pass: what
+/// a test's stop reads to find the gaps between its calls.
+pub static EXPANDED_TERMS: AtomicU64 = AtomicU64::new(0);
+pub static EXPANDED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static EXPANDED_POSITIONS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn expanded(terms: u64, bytes: u64, positions: u64) {
+    EXPANDED_TERMS.fetch_add(terms, Relaxed);
+    EXPANDED_BYTES.fetch_add(bytes, Relaxed);
+    EXPANDED_POSITIONS.fetch_add(positions, Relaxed);
+}
+
+thread_local! {
+    /// The new keys' bytes the builder's last pass 1 summed (`add_analyzed`).
+    static NEW_KEY_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) fn set_new_key_bytes(n: u64) {
+    NEW_KEY_BYTES.with(|c| c.set(n));
+}
+
+/// The new keys' bytes the builder's last pass 1 on this thread summed: what pass 2 holds.
+pub fn new_key_bytes() -> u64 {
+    NEW_KEY_BYTES.with(Cell::get)
+}
+
+/// The decoder's passes, as `fail_reservation` names them.
+#[cfg(feature = "fail_reservation")]
+pub(crate) const PASS_CHECK: u8 = 1;
+#[cfg(feature = "fail_reservation")]
+pub(crate) const PASS1: u8 = 2;
+#[cfg(feature = "fail_reservation")]
+pub(crate) const PASS2: u8 = 3;
+
+#[cfg(feature = "fail_reservation")]
+const PASSES: [&str; 3] = ["check", "pass1", "pass2"];
+#[cfg(feature = "fail_reservation")]
+const SITES: [&str; 6] = ["term", "positions", "key", "map", "posting", "lexicon_key"];
+
+#[cfg(feature = "fail_reservation")]
+thread_local! {
+    /// The decoder pass running on this thread (0: none).
+    static PASS: Cell<u8> = const { Cell::new(0) };
+    /// The reservation that fails: (pass, site, ordinal).
+    static FAIL: Cell<Option<(u8, u8, u64)>> = const { Cell::new(None) };
+    /// Each pass's reservations by site, in its last run.
+    static COUNTS: Cell<[[u64; 6]; 3]> = const { Cell::new([[0; 6]; 3]) };
+    /// The running pass's polls of its stop, counted from 1 (reset as a pass starts).
+    static POLLS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A decoder pass while it lives: its reservation counts start again at zero.
+#[cfg(feature = "fail_reservation")]
+pub(crate) struct Pass(u8);
+
+#[cfg(feature = "fail_reservation")]
+impl Pass {
+    pub(crate) fn enter(pass: u8) -> Pass {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v[pass as usize - 1] = [0; 6];
+            c.set(v);
+        });
+        POLLS.with(|n| n.set(0));
+        Pass(PASS.with(|p| p.replace(pass)))
+    }
+}
+
+#[cfg(feature = "fail_reservation")]
+impl Drop for Pass {
+    fn drop(&mut self) {
+        PASS.with(|p| p.set(self.0));
+    }
+}
+
+/// From now on, on this thread, the `ordinal`th reservation at `site` in decoder pass `pass`
+/// fails with `OutOfMemory` whatever its size (`check`, `pass1` or `pass2`; `term`, `positions`,
+/// `key`, `map`, `posting` or `lexicon_key`). None: none fails. Err names a pass or site unknown.
+#[cfg(feature = "fail_reservation")]
+pub fn fail_reservation(at: Option<(&str, &str, u64)>) -> Result<(), String> {
+    let v = match at {
+        None => None,
+        Some((pass, site, ordinal)) => {
+            let p = PASSES.iter().position(|&n| n == pass).ok_or_else(|| format!("pass {pass:?} is not one of {PASSES:?}"))?;
+            let s = SITES.iter().position(|&n| n == site).ok_or_else(|| format!("site {site:?} is not one of {SITES:?}"))?;
+            if ordinal == 0 {
+                return Err("the ordinal counts from 1".into());
+            }
+            Some((p as u8 + 1, s as u8, ordinal))
+        }
+    };
+    FAIL.with(|f| f.set(v));
+    Ok(())
+}
+
+/// A decoder poll of its stop, in the running pass; returns the count so far (the first is 1).
+#[cfg(feature = "fail_reservation")]
+pub(crate) fn expansion_polled() -> u64 {
+    POLLS.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    })
+}
+
+/// The running decoder pass's polls of its stop so far (a host's stop, called right after the
+/// count, sees its own poll counted: the first poll is 1).
+#[cfg(feature = "fail_reservation")]
+pub fn expansion_polls() -> u64 {
+    POLLS.with(Cell::get)
+}
+
+/// The decoder pass running on this thread: `check`, `pass1` or `pass2`.
+#[cfg(feature = "fail_reservation")]
+pub fn expansion_pass() -> Option<&'static str> {
+    PASS.with(|p| match p.get() {
+        0 => None,
+        n => Some(PASSES[n as usize - 1]),
+    })
+}
+
+/// Each (pass, site) pair's reservations in that pass's last run on this thread.
+#[cfg(feature = "fail_reservation")]
+pub fn reservation_counts() -> Vec<(&'static str, &'static str, u64)> {
+    let c = COUNTS.with(Cell::get);
+    let mut out = Vec::new();
+    for (p, row) in c.iter().enumerate() {
+        for (s, &n) in row.iter().enumerate() {
+            if n > 0 {
+                out.push((PASSES[p], SITES[s], n));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "fail_reservation")]
+pub(crate) fn reservation_fails(site: u8) -> bool {
+    let pass = PASS.with(Cell::get);
+    if pass == 0 {
+        return false;
+    }
+    let n = COUNTS.with(|c| {
+        let mut v = c.get();
+        v[pass as usize - 1][site as usize] += 1;
+        c.set(v);
+        v[pass as usize - 1][site as usize]
+    });
+    FAIL.with(Cell::get) == Some((pass, site, n))
+}
+
+/// Whether a prepared merge's allocation-free input size is W0's (`Index::size_bytes`), which
+/// cuts its batches.
+pub fn section_bytes_match(seg: &crate::Segment) -> bool {
+    let _s = Site::enter(IGNORED);
+    seg.index().section_bytes() == seg.index().size_bytes()
 }

@@ -318,7 +318,7 @@ pub(crate) fn text_elements(a: &pgrx::Array<&str>, what: &str) -> Vec<String> {
         .collect()
 }
 
-/// `bitbm25.tokenize`: `document`'s tokens with their positions (`field_tokens`: 0 increments
+/// `bitbm25.tokenize`: `document`'s tokens with their positions (`try_field_tokens`: 0 increments
 /// for stacked tokens, preserved gaps) and byte ranges, through the field's index analyzer (its
 /// search analyzer with `search`), or through the option arguments without an index.
 pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field: Option<&str>, path: Option<pgrx::Array<&str>>, search: Option<bool>, args: AnalysisArgs) -> Vec<(String, i32, i32, i32)> {
@@ -352,7 +352,8 @@ pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field:
             pgrx::check_for_interrupts();
         }
         out.push((t.to_string(), pos as i32, r.start as i32, r.end as i32))
-    });
+    })
+    .unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
     if truncated {
         notice_truncated(read, document.len(), "tokenized");
     }
@@ -441,7 +442,7 @@ pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue) -> bitbm25::High
         bitbm25::TextValue::One(t) => t.len(),
         bitbm25::TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
     };
-    let h = p.hl.highlights(&p.field.analyzer, p.field.gaps, value);
+    let h = p.hl.highlights(&p.field.analyzer, p.field.gaps, value).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
     if h.truncated {
         notice_truncated(h.read_bytes, total, "highlighted");
     }

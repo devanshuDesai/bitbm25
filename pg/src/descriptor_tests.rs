@@ -25,7 +25,7 @@ mod tests {
     fn schema_round_trip() {
         Spi::run(WIDE).unwrap();
         let d = stored("d_idx");
-        assert_eq!(Descriptor::decode(&d.encode()), *d);
+        assert_eq!(Descriptor::decode(&d.encode(), &crate::row::key_types(&index("d_idx"))), *d);
         assert_eq!(d.base.fields.iter().map(|f| f.column).collect::<Vec<_>>(), vec![1, 2, 3]);
         assert!(d.base.fields[1].analyzer.contains("stem=english"));
         let kinds: Vec<(i16, ColumnKind, bool)> = d.base.columns.iter().map(|c| (c.column, c.kind.clone(), c.multi)).collect();
@@ -110,7 +110,7 @@ mod tests {
         Spi::run("SELECT bitbm25.test_republish('t_idx'::regclass)").unwrap();
         let (meta, m) = (read_meta(&rel), crate::testing::manifest_of("t_idx"));
         assert_ne!(meta.schema.chain_id, first.chain_id);
-        let live = crate::page::manifest::chain_pages(&rel, &meta.schema, crate::page::stamp::Kind::Schema);
+        let live = crate::page::manifest::chain_pages(&rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks);
         for p in &live {
             assert!(!m.free.contains(*p), "a live schema page is free");
             assert!(!meta.in_flight.iter().any(|c| c.pages.contains(*p)), "a live schema page is still claimed");
