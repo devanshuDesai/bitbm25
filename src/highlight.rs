@@ -382,6 +382,9 @@ impl FieldHighlighter {
 pub struct Highlighter {
     queries: Vec<Query>,
     matchers: Vec<Matcher>,
+    /// Each regular expression of the queries by its text, compiled: a call compiles none
+    /// (fixes-fr9).
+    regexes: Vec<(String, Pattern)>,
     shape: crate::heap_bound::Shape,
 }
 
@@ -389,7 +392,11 @@ impl Highlighter {
     /// One matcher per query, so several `==>` texts never add up past one query's limits. Fails
     /// as `Query::matcher` fails.
     pub fn new(qs: &[Query]) -> io::Result<Highlighter> {
-        Ok(Highlighter { queries: qs.to_vec(), matchers: qs.iter().map(Query::matcher).collect::<io::Result<_>>()?, shape: crate::heap_bound::Shape::of(qs) })
+        let matchers: Vec<Matcher> = qs.iter().map(Query::matcher).collect::<io::Result<_>>()?;
+        let (mut regexes, mut shape) = (Vec::new(), crate::heap_bound::Shape::of(qs));
+        matchers.iter().try_for_each(|m| m.regexes(&mut regexes))?;
+        shape.regexes = regexes.iter().map(|(text, _)| crate::query::regex_programs(text)).collect::<io::Result<_>>()?;
+        Ok(Highlighter { queries: qs.to_vec(), matchers, regexes, shape })
     }
 
     /// `highlights` of one value. The buffers that grow with the value's tokens and marks are
@@ -486,7 +493,7 @@ impl Highlighter {
                 self.matchers.iter().any(|m| m.matches_row(&terms))
             };
             // a row that doesn't match marks nothing: its parts are numbered, no token looked up
-            let row = Row::of(&read.toks, &names, &read.terms, matched)?;
+            let row = Row::of(&read.toks, &names, &read.terms, &self.regexes, matched)?;
             let mut w = Walk { row: &row, ids: &self.shape.numbered.ids, next: 0, raw: Vec::new(), held: Vec::new(), mark: matched, terms: with_tokens, left, charged: 0, then };
             for q in &self.queries {
                 w.query(q)?;
@@ -1112,6 +1119,8 @@ struct Row<'a> {
     /// The terms by number, and their numbers.
     names: &'a [&'a str],
     terms: &'a HashMap<Box<str>, u32>,
+    /// `Highlighter::regexes`.
+    regexes: &'a [(String, Pattern)],
     /// The tokens of each term, by its number, ascending; none in a row that marks nothing.
     at: Vec<Vec<u32>>,
     /// Terms (tokens) in the row, and the position extent (past the last position, or the
@@ -1122,7 +1131,7 @@ struct Row<'a> {
 
 impl<'a> Row<'a> {
     /// `toks` indexed by term, each term's list sized exactly, when the row marks (`mark`).
-    fn of(toks: &'a [Placed], names: &'a [&'a str], terms: &'a HashMap<Box<str>, u32>, mark: bool) -> io::Result<Row<'a>> {
+    fn of(toks: &'a [Placed], names: &'a [&'a str], terms: &'a HashMap<Box<str>, u32>, regexes: &'a [(String, Pattern)], mark: bool) -> io::Result<Row<'a>> {
         let mut at = Vec::new();
         if mark {
             let mut count: Vec<u32> = Vec::new();
@@ -1142,7 +1151,7 @@ impl<'a> Row<'a> {
             }
         }
         let len = toks.len() as u32;
-        Ok(Row { toks, names, terms, at, len, extent: toks.last().map_or(0, |t| t.pos + 1).max(len) })
+        Ok(Row { toks, names, terms, regexes, at, len, extent: toks.last().map_or(0, |t| t.pos + 1).max(len) })
     }
 
     /// The tokens of term `t`, ascending.
@@ -1170,8 +1179,13 @@ impl<'a> Row<'a> {
 
     /// The tokens whose term pattern node `q` matches, appended to `out`.
     fn pattern_tokens(&self, q: &Query, out: &mut Vec<u32>) -> io::Result<()> {
-        // the matcher built every pattern of the query, so this one builds
-        if let Ok(Some(mut m)) = q.pattern() {
+        // the matcher built every pattern of the query, so this one builds; a regular expression
+        // is the one it compiled, with a search state of its own
+        let compiled = match q {
+            Query::Regex(text) => self.regexes.iter().find(|(t, _)| t == text).map(|(_, m)| m.clone()),
+            _ => None,
+        };
+        if let Some(mut m) = compiled.or_else(|| q.pattern().ok().flatten()) {
             for (t, ts) in self.names.iter().zip(&self.at) {
                 if m.matches(t.as_bytes()) {
                     extend(out, ts, Reserve::Slots)?;
@@ -1937,7 +1951,7 @@ mod tests {
             }
             let read = Read { toks, terms: ids, term_bytes: bytes, truncated: false, read_bytes: 0 };
             let names = read.names().unwrap();
-            let row = Row::of(&read.toks, &names, &read.terms, true).unwrap();
+            let row = Row::of(&read.toks, &names, &read.terms, &[], true).unwrap();
             let mut at = Vec::new();
             slot_positions(&q, &row, &mut at);
             assert_eq!(!at.is_empty(), q.matches(&terms), "{q:?} on {terms:?}");

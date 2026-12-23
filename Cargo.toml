@@ -23,7 +23,6 @@ memmap2 = "0.9.12"
 opencc-jieba-rs = { git = "https://github.com/paradedb/opencc-jieba-rs", rev = "9dd99eca5ab1b1bea68119cca52b155ae10d2467", default-features = false, optional = true }
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py312"], optional = true }
 rayon-core = { version = "=1.13.0", optional = true } # OpenCC's: its conversion runs on a pool of the calling thread alone (analysis::cjk::serial_rayon)
-regex = "1.11"
 regex-syntax = "0.8.5"
 rust-stemmers = "1.2"
 stop-words = { version = "0.10.1", default-features = false, features = ["nltk", "iso"] } # NLTK lists, which win where both have one; stopwords-iso for Czech and Polish
@@ -31,7 +30,7 @@ tantivy-stemmers = { version = "0.4", default-features = false, features = ["cze
 unicode-normalization = "0.1"
 unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji", "general-category"] }
 unicode-segmentation = "1.13"
-regex-automata = "0.4"
+regex-automata = "=0.4.19" # the bound on a regular expression's heap is proved from this version's source (heap_bound::regex_state)
 
 [features]
 oracle = [] # the brute-force reference (`bitbm25::oracle`), for hosts' tests
@@ -57,6 +56,7 @@ rust-stemmers = { path = "vendor/rust-stemmers" }
 
 [dev-dependencies]
 bitbm25 = { path = ".", features = ["oracle"] } # the conformance suite (tests/) uses the oracle
+regex = "1.11" # what queries' and tokenizers' regular expressions are held to match as
 serde_json = "1" # reads the analysis fixtures
 
 [profile.dev]

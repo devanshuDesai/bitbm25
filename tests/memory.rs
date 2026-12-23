@@ -697,6 +697,39 @@ fn a_querys_regular_expression_within_its_bound() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// fixes-fr9: each part of a regular expression's search state within what the bound counts for it
+/// alone, whatever slack the rest of a call has: over few terms, where the states a term adds are
+/// the most there are; over thousands, where the lazy DFA's cache fills and is cleared, with small
+/// states and with large ones; where the DFA stops (a Unicode word boundary beside a byte past
+/// ASCII) and the one-pass DFA or the PikeVM goes on; and for programs whose unions push most.
+#[test]
+fn a_regular_expressions_search_state_within_its_count() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let word = |i: usize, letters: [char; 4], n: usize| (0..n).map(|k| letters[(i.wrapping_mul(2_654_435_761) >> (k % 28)) & 3]).collect::<String>();
+    let few: Vec<String> = ["foobar", "abab", "é", "ก", "word_9"].map(String::from).to_vec();
+    let ascii: Vec<String> = (0..4000).map(|i| word(i, ['a', 'b', 'a', 'b'], 26)).collect();
+    let past: Vec<String> = (0..4000).map(|i| word(i, ['a', 'é', 'ก', 'b'], 5 + i % 40)).collect();
+    let alternation = (0..400).map(|i| format!("a{i}|b{}é", i * 3)).collect::<Vec<_>>().join("|");
+    let patterns = [
+        r"\w+", "foo.*bar", "[a-z]{3,8}", alternation.as_str(), "[ab]*a[ab]{14}", r"(?:\w{0,9}a){8}\w*", r"\b\w+\b", r"\b(?:\w+b|a.*)\b", r"\b(?:é|ก|a|b)+\b", r"(?:(?:|a|b|é|ก){6})*", r"\p{L}{40}|.{0,30}a",
+    ];
+    let mut wrong = Vec::new();
+    for pattern in patterns {
+        for (what, terms) in [("few", &few), ("ASCII", &ascii), ("past ASCII", &past)] {
+            let (count, test) = oracle::regex_state(pattern, terms);
+            let before = LIVE.get();
+            PEAK.set(before);
+            let matched = test();
+            let peak = (PEAK.get() - before) as u64;
+            eprintln!("{pattern:.30} over {what}: {matched} match, peak {peak} of {count} counted ({:.3})", peak as f64 / count as f64);
+            if peak > count {
+                wrong.push(format!("{pattern:.30} over {what}: peak {peak} past the {count} counted"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// fixes-fr9: what a regular expression is counted at follows the expression and the terms it
 /// tests. Counted as 24 MiB whatever it was, a simple one over a few words was refused under any
 /// smaller limit. `foo.*bar`, `\w+`, `[a-z]{3,8}` and an alternation of 40 words over 20 bytes are

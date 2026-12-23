@@ -595,14 +595,10 @@ impl Query {
                 (&term[..locked], Kind::Fuzzy(Edits::new(term, *distance, *transpositions)))
             }
             Query::Regex(pattern) => {
-                let bad = |e: &dyn std::fmt::Display| bad_input(format!("bad regex /{pattern}/: {e}"));
-                let hir = regex_syntax::parse(pattern).map_err(|e| bad(&e))?;
+                let hir = regex_syntax::parse(pattern).map_err(|e| bad_regex(pattern, &e))?;
                 // every match starts with one of the regex's prefix literals, so with what they share
                 let prefix = Extractor::new().extract(&hir).longest_common_prefix().map_or(Vec::new(), <[u8]>::to_vec);
-                // Anchored as parsed, then printed back: text put around the pattern could be escaped
-                // by a pattern like `a)|(b`, or swallowed by a comment in one that sets the `x` flag.
-                let whole = Hir::concat(vec![Hir::look(Look::Start), hir, Hir::look(Look::End)]);
-                let regex = regex::bytes::Regex::new(&whole.to_string()).map_err(|e| bad(&e))?;
+                let regex = crate::regexes::query(&whole(hir)).map_err(|e| bad_regex(pattern, &e))?;
                 return Ok(Some(Pattern { prefix, kind: Kind::Regex(regex) }));
             }
             Query::Range { lower, upper } => {
@@ -616,6 +612,24 @@ impl Query {
         };
         Ok(Some(Pattern { prefix: prefix.into(), kind }))
     }
+}
+
+fn bad_regex(pattern: &str, e: &dyn std::fmt::Display) -> io::Error {
+    bad_input(format!("bad regex /{pattern}/: {e}"))
+}
+
+/// A regular expression that matches a term whole: anchored as parsed, then printed back. Text put
+/// around the pattern could be escaped by a pattern like `a)|(b`, or swallowed by a comment in one
+/// that sets the `x` flag.
+fn whole(hir: Hir) -> String {
+    Hir::concat(vec![Hir::look(Look::Start), hir, Hir::look(Look::End)]).to_string()
+}
+
+/// The programs a query's regular expression `pattern` compiles to (`regexes::query_programs`),
+/// for the bound on what testing terms with it takes. Fails as `Query::pattern` does.
+pub(crate) fn regex_programs(pattern: &str) -> io::Result<(crate::regexes::Program, crate::regexes::Program)> {
+    let hir = regex_syntax::parse(pattern).map_err(|e| bad_regex(pattern, &e))?;
+    crate::regexes::query_programs(&whole(hir)).ok_or_else(|| bad_regex(pattern, &"it doesn't compile"))
 }
 
 /// Tests one row's text against a query (`Query::matcher`).
@@ -642,6 +656,20 @@ impl Matcher {
         let mut terms = Vec::new();
         crate::analyzer::try_field_tokens(analyzer, gaps, value, |t, p| terms.push((t.to_string(), p)))?;
         Ok(self.matches_row(&Row::of(terms.iter().map(|(t, p)| (t.as_str(), *p)))))
+    }
+
+    /// The query's regular expressions, each text once: added to `into`, compiled as here.
+    pub(crate) fn regexes(&self, into: &mut Vec<(String, Pattern)>) -> io::Result<()> {
+        let mut built = self.patterns.iter();
+        self.q.each_pattern(&mut |p| {
+            // one built pattern for each node, in this order (`Query::matcher`)
+            if let (Query::Regex(text), Some(m)) = (p, built.next()) {
+                if !into.iter().any(|(t, _)| t == text) {
+                    into.push((text.clone(), m.clone()));
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn matches_row(&self, row: &Row) -> bool {
@@ -777,7 +805,7 @@ enum Kind {
     Prefix,
     Wildcard(Vec<u8>, Vec<u8>), // the pattern from its first `*` or `?` to its last, and the text after that
     Fuzzy(Edits),
-    Regex(regex::bytes::Regex),
+    Regex(regex_automata::meta::Regex),
     Range(Vec<u8>, Option<Vec<u8>>), // inclusive bounds, the upper one open if none
 }
 

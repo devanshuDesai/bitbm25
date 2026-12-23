@@ -77,7 +77,6 @@ dependencies = [
  "memmap2",
  "opencc-jieba-rs",
  "rayon-core",
- "regex",
  "regex-automata",
  "regex-syntax",
  "rust-stemmers",

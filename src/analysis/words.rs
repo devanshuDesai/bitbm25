@@ -55,12 +55,10 @@ pub(crate) const MATCH_BYTES: usize = 1024;
 
 impl Pattern {
     pub(crate) fn new(source: &str) -> Result<Pattern, String> {
-        use regex_automata::meta::{Config, Regex};
         if source.len() > PATTERN_BYTES {
             return Err(format!("a pattern longer than {PATTERN_BYTES} bytes"));
         }
-        let config = Config::new().nfa_size_limit(Some(8 << 20)).onepass_size_limit(Some(2 << 20)).dfa_size_limit(Some(2 << 20)).hybrid_cache_capacity(2 << 20);
-        let re = Regex::builder().configure(config).build(source).map_err(|e| match e.size_limit() {
+        let re = crate::regexes::tokenizer(source).map_err(|e| match e.size_limit() {
             Some(_) => "a pattern that compiles too big".to_string(),
             None => format!("not a regular expression: {}", e.to_string().lines().last().unwrap_or("")),
         })?;

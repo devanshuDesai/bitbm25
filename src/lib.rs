@@ -86,6 +86,7 @@ mod pred;
 mod prepared;
 mod msm;
 mod query;
+mod regexes;
 mod rescore;
 mod tin;
 mod scan;

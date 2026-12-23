@@ -27,6 +27,7 @@ use std::num::Saturating;
 use std::ops::Range;
 
 use crate::analysis::{Long, Tokenizer};
+use crate::regexes::{Program, CACHE};
 use crate::span::Span;
 use crate::{Analyzer, Query};
 
@@ -550,12 +551,14 @@ pub(crate) struct Shape {
     pattern_leaves: S,
     /// The most leaves one pattern or fuzzy part's walk appends (its temporary token list).
     pattern_temp: S,
-    /// The most one compiled pattern other than a fuzzy term and its state take, of every such
-    /// leaf the queries hold, and each fuzzy leaf's literal characters and distance, whose state
-    /// depends on the longest term the value can hold (`pattern_heap`, `fuzzy_heap`); the
-    /// matcher and the walk each use one pattern at a time.
+    /// What the queries' patterns take, by kind, as the matcher and the walk each use one at a
+    /// time: the most of a prefix, wildcard or range (`pattern_heap`); each fuzzy leaf's literal
+    /// characters and distance, whose state follows the longest term too (`fuzzy_heap`); and each
+    /// regular expression's programs, forward and in reverse, whose search state follows the terms
+    /// tested (`regex_state`; set by `Highlighter::new`, which has them compiled).
     pattern_heap: S,
     fuzzy: Vec<(S, S)>,
+    pub(crate) regexes: Vec<(Program, Program)>,
     /// Over every interval walk of every phrase and span part: the most slot leaves and slots one
     /// has, its program's heap per position (`Prog::heap`), and its fixed bytes (the program's,
     /// the witness span's).
@@ -719,21 +722,129 @@ impl Shape {
         }
     }
 
-    /// The most one pattern and its state take, for a value whose terms are at most `longest`
-    /// bytes.
-    fn pattern(&self, longest: S) -> S {
-        self.fuzzy.iter().map(|&(l, m)| fuzzy_heap(l, m, longest)).fold(self.pattern_heap, S::max)
+    /// The most one pattern takes as it tests a value's terms, each once: `terms` distinct ones, of
+    /// `bytes` bytes in all and at most `longest` each.
+    fn pattern(&self, longest: S, terms: S, bytes: S) -> S {
+        let fuzzy = self.fuzzy.iter().map(|&(l, m)| fuzzy_heap(l, m, longest));
+        let regexes = self.regexes.iter().map(|(forward, reverse)| regex_state(forward, reverse, terms, bytes));
+        fuzzy.chain(regexes).fold(self.pattern_heap, S::max)
     }
 }
 
-/// One compiled pattern and the state it builds as it tests terms (`Query::pattern`,
-/// `Pattern::matches`), a fuzzy term's aside (`fuzzy_heap`): a regex's program and caches, under
-/// the `regex` crate's default limits (`size_limit` 10 MiB, `dfa_size_limit` 2 MiB; counted twice
-/// over for its meta engine's other caches); a prefix, wildcard or range's bytes (`glob`
-/// allocates nothing).
+/// The heap one search state of a query's regular expression takes, testing `terms` terms of
+/// `bytes` bytes in all, each once (`Pattern::matches` on a clone of the compiled one, whose program
+/// the prepared query holds). A clone makes a pool of its own (util/pool.rs: 8 stacks of a cache
+/// line each, its creation function, and one cache in place) and, at the first term, a cache
+/// (meta/strategy.rs, `Core::create_cache`: an expression anchored at its start runs on `Core`):
+/// - the forward lazy DFA's (`lazy_dfa`): each byte of a term and each term's end adds at most one
+///   state, and the first term the one start state a term starts at;
+/// - the reverse one's, made with it and never searched (`Core::is_match` only runs forward);
+/// - the PikeVM's (`pike_vm`), made where the DFA stops and there is no one-pass DFA. That one's
+///   cache is its groups' slots, of which there are none, and a dense DFA has no cache: both are
+///   the program's. The backtracker is off (`regexes::query`).
+pub(crate) fn regex_state(forward: &Program, reverse: &Program, terms: S, bytes: S) -> S {
+    s(PREFIX) + search_pool() + lazy_dfa(forward, terms + bytes + s(1)) + lazy_dfa(reverse, s(0)) + pike_vm(forward, s(0))
+}
+
+/// The most bytes of the literal every match starts with, which a clone copies: regex-syntax's
+/// `Extractor` cuts a literal at 100 (`limit_literal_len`).
+const PREFIX: u64 = 100;
+
+/// The pool a compiled expression's clone keeps its cache in: `Pool` boxed (the creation function's
+/// two words, the stacks' vector, the owner, the owner's cache in place), 8 stacks of 64 bytes, the
+/// boxed function's one pointer, and the two slots of the cache's own match.
+fn search_pool() -> S {
+    size::<regex_automata::meta::Cache>() + s(128) + s(8 * 64) + s(16) + s(16)
+}
+
+/// A sparse set of `n` states (util/sparse_set.rs): two vectors of a `u32` a state, each resized
+/// once from empty.
+fn sparse_set(n: S) -> S {
+    s(2 * 4) * n.max(s(4))
+}
+
+/// A lazy DFA's cache over `p` once searches have added at most `added` states to it (hybrid/dfa.rs,
+/// `Cache` and `Lazy`), each list at its `vec_peak`:
+/// - it opens with 3 sentinel states of 9 bytes and 18 start entries (`init_cache`);
+/// - a state holds `stride` transitions (`u32`); a pointer to its bytes (`Arc<[u8]>`, 16) in a list,
+///   and with its number in a map (24 an entry, grown by doubling); and its bytes, 9, at most 8 for
+///   its match and at most 5 for each state of the program (util/determinize/state.rs), behind the
+///   `Arc`'s 16 and rounded up to 8;
+/// - for each state it accounts for the transitions, 36 bytes of pointers and number, and the state's
+///   bytes (`memory_usage`), and a state that would take the sum past `CACHE` clears the cache first
+///   (`add_state`). So it holds at most CACHE / (4 stride + 45) states at once, of at most CACHE
+///   bytes. That limit is no ceiling on the heap: a cleared list keeps its capacity
+///   (`clear_cache`), so each list is counted at its own most;
+/// - a state being added has its bytes twice, in the builder that made it and in its `Arc`;
+/// - the closures' two pairs of sparse sets, and their stack (`u32`, `Program::pushes` and the first).
+fn lazy_dfa(p: &Program, added: S) -> S {
+    let Some(stride) = p.stride else { return s(0) };
+    let (n, stride, cache) = (s(p.states), s(stride), sz(CACHE));
+    let state = s(9 + 8) + s(5) * n;
+    let added = added.min(floor_div(cache, (s(4) * stride + s(45)).0));
+    let held = s(3) + added;
+    let lists = vec_peak(s(0), held * stride, s(4)) + vec_peak(s(0), s(18), s(4)) + vec_peak(s(0), held, s(16)) + floor_div(table(held, s(24)) * s(3), 2);
+    let bytes = s(3 * 32) + (added * (state + s(23))).min(cache + s(23) * added);
+    let adding = if added.0 == 0 { s(0) } else { state + s(23) + vec_peak(s(0), state, s(1)) + vec_peak(s(0), s(p.pushes) + s(1), s(4)) };
+    lists + bytes + adding + s(2) * sparse_set(n)
+}
+
+/// The PikeVM's cache over `p` with `slots` slots a state (nfa/thompson/pikevm.rs, `Cache`): two
+/// active sets, each a sparse set and a table of 8 bytes a slot, for each state and the search's own
+/// (2 at least); and the closures' stack, 16 bytes an entry.
+fn pike_vm(p: &Program, slots: S) -> S {
+    let n = s(p.states);
+    let active = sparse_set(n) + s(8) * (n * slots + slots.max(s(2))).max(s(4));
+    s(2) * active + vec_peak(s(0), s(p.pushes) + s(1), s(16))
+}
+
+/// The bits of the backtracker's visited set, its default (nfa/thompson/backtrack.rs, 256 KiB): it
+/// runs only where the program's states times the searched bytes and one fit them.
+const VISITED: u64 = 8 * (256 << 10);
+
+/// The most the backtracker's stack may take over one of a tokenizer's windows for the tokenizer to
+/// use it.
+const BACKTRACK: u64 = 8 << 20;
+
+/// The backtracker's stack over a window of `MATCH_BYTES` (`Backtracker::step`): it follows each state
+/// once at each position, whatever the start (`Visited`), pushing 16 bytes for each of
+/// `Program::pushes`.
+fn backtrack_stack(p: &Program) -> S {
+    let positions = sz(crate::analysis::words::MATCH_BYTES + 1).min(s(VISITED / p.states.max(1)));
+    vec_peak(s(0), positions * s(p.pushes) + s(1), s(16))
+}
+
+/// Whether a tokenizer's expression may use the backtracker (`regexes::tokenizer`).
+pub(crate) fn backtracks(p: &Program) -> bool {
+    backtrack_stack(p).0 <= BACKTRACK
+}
+
+/// The most a `regex` tokenizer's search state takes, whatever its expression, which the error page
+/// gives. It is built at the call site's first document, outside every call:
+/// - a program accounts for 24 bytes a state it was built from, at least (nfa/thompson/builder.rs:
+///   `State` holds a vector), and 4 for each alternate of a union, within `TOKENIZER_PROGRAM`; and
+///   its unions push at most 2 entries for each of those states (compiler.rs: an alternation's
+///   alternates each start a state of their own, a repetition's unions have 2, a reversed class's
+///   each end in a state of their own, and a literal trie's have an end beside each of theirs). So
+///   it has at most B = 8 MiB / 24 states, and pushes at most 2 b where 24 b + 4 (2 b) fits: 8 MiB / 16;
+/// - three lazy DFAs: forward, reverse, and the reverse of an inner literal's prefix
+///   (`ReverseInner`). One is made only where 27 bytes a state fit `CACHE`
+///   (`minimum_cache_capacity`), and is counted at the stride that takes most;
+/// - the PikeVM's cache, with the match's two slots and their two old offsets on the stack;
+/// - the backtracker's visited set, grown window by window, and its stack within `BACKTRACK`.
+#[cfg(any(test, feature = "oracle"))]
+pub(crate) fn tokenizer_state() -> u64 {
+    let program = sz(crate::regexes::TOKENIZER_PROGRAM);
+    let (states, pushes) = (floor_div(program, 24), floor_div(program, 16));
+    let small = floor_div(sz(CACHE), 27);
+    let lazy = (1..=9).map(|b| lazy_dfa(&Program { states: small.0, pushes: pushes.0, stride: Some(1 << b) }, s(u64::MAX))).fold(s(0), S::max);
+    let vm = pike_vm(&Program { states: states.0, pushes: pushes.0 + 2, stride: None }, s(2));
+    (search_pool() + s(3) * lazy + vm + vec_peak(s(0), s(VISITED / 64), s(8)) + s(BACKTRACK)).0
+}
+
+/// What a prefix, wildcard or range takes as it tests terms: its bytes (`glob` allocates nothing).
 fn pattern_heap(q: &Query) -> S {
     match q {
-        Query::Regex(p) => s(24 << 20) + s(4) * sz(p.len()),
         Query::Prefix(t) | Query::Wildcard(t) => s(3) * sz(t.len()) + s(256),
         Query::Range { lower, upper } => s(2) * (sz(lower.as_ref().map_or(0, String::len)) + sz(upper.as_ref().map_or(0, String::len))) + s(256),
         _ => s(0),
@@ -886,9 +997,9 @@ fn cost(a: &Analyzer, shape: &Shape, bytes: S, text: S, n: S, with_tokens: bool,
     let held = placed + terms;
     let place = held + n * size::<&str>() + a.transient(bytes, text, buffers);
     let names = d * size::<&str>();
-    // one pattern, testing terms of at most `max_term_bytes`, and of at most every distinct
-    // term's bytes together
-    let pattern_heap = shape.pattern(a.max_term_bytes().map_or(e, |m| e.min(sz(m))));
+    // one pattern, testing each distinct term once, of at most `max_term_bytes`, and of at most
+    // every distinct term's bytes together
+    let pattern_heap = shape.pattern(a.max_term_bytes().map_or(e, |m| e.min(sz(m))), d, e);
     // Row::of_numbered: counts, each term's list (exact), the sequence (exact), the table (one
     // reservation of D entries)
     let row = s(4) * d + d * size::<Vec<u32>>() + s(4) * t + s(2) * t * size::<&str>() + table(d, size::<&str>() + size::<Vec<u32>>());
