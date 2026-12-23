@@ -1,14 +1,16 @@
 # fixes-fr9 engine A/B cases: regular expressions. `search` tests each of a vocabulary's 60,000
 # terms (`foo.*bar`: the 30,000 that start with foo) once a pass: the per-term cost, with none, one
 # and every term matched. `\b\w+e\b` stops the lazy DFA at a quarter of the terms (a letter past
-# ASCII) and isn't one-pass, so it counts what turning the backtracker off costs. The highlights
-# take a search state a row, and compiled the expression again a row before fixes-fr9. The
-# tokenizers: one the lazy DFA runs, and one it stops at past ASCII.
+# ASCII) and isn't one-pass: a search goes on with the backtracker, a highlight with the PikeVM, so
+# its highlight counts what the backtracker's absence costs there. The highlights take a search
+# state a row, and compiled the expression again a row before fixes-fr9. The tokenizers: one the
+# lazy DFA runs, and one it stops at past ASCII.
 search|whitespace|MATCHES foo.*bar|vocab
 search|whitespace|MATCHES \w+|vocab
 search|whitespace|MATCHES \w+zz[0-9]|vocab
 search|whitespace|MATCHES \b\w+e\b|vocab
 highlight|whitespace|MATCHES foo.*bar|vocab
 highlight|whitespace|MATCHES \w+|vocab
+highlight|whitespace|MATCHES \b\w+e\b|vocab
 analyze|regex regex=%5Cw%2B|vocab
 analyze|regex regex=%5Cb%5Cw%2B%5Cb|vocab
