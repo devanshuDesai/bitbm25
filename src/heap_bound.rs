@@ -185,9 +185,12 @@ impl Analyzer {
     /// - a copy or two of the text;
     /// - an `ngram` value's folded copy and character map (`map`, at most 2 characters a byte);
     /// - under `convert=`, OpenCC's converted copy, its map and its work (`convert_heap`);
-    /// - Jieba's lists for the text it cuts (`JIEBA_CUT_HEAP`, `JIEBA_SEARCH_HEAP`);
+    /// - Jieba's lists for the text it cuts (`jieba_heap`, `jieba_search_heap`);
     /// - Lindera's for one chunk, sentence and lattice (`lindera_heap`);
-    /// - ICU4X's for a complex-script run (`ICU_HEAP`).
+    /// - ICU4X's for a complex-script run (`ICU_HEAP`, `ICU_FIXED`).
+    ///
+    /// Each tokenizer's part holds what it allocates for an element of no byte too (fixes-fr7
+    /// C2): the elements are tokenized one at a time, so it is charged once.
     ///
     /// `_most` is unused: nothing here grows with the placement's cap.
     fn transient(&self, bytes: S, text: S, _most: &Most) -> S {
@@ -206,9 +209,9 @@ impl Analyzer {
     pub(crate) fn tokenizer_heap(&self, bytes: S, text: S) -> S {
         match self.tok {
             Tokenizer::Ngram { .. } => map(ngram_chars(self, bytes)),
-            Tokenizer::ChineseCompatible { convert: Some(_) } => convert_heap(bytes, text),
+            Tokenizer::ChineseCompatible { convert: Some(mode) } => convert_heap(mode, bytes, text),
             #[cfg(feature = "jieba")]
-            Tokenizer::Jieba { search, convert } => text * s(if search { JIEBA_SEARCH_HEAP } else { JIEBA_CUT_HEAP }) + if convert.is_some() { convert_heap(bytes, text) } else { s(0) },
+            Tokenizer::Jieba { search, convert } => (if search { jieba_search_heap(text) } else { jieba_heap(text) }) + convert.map_or(s(0), |mode| convert_heap(mode, bytes, text)),
             #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
             Tokenizer::Lindera { lang, nfkc, reading, .. } => lindera_heap(lang, nfkc, reading, bytes),
             #[cfg(feature = "icu")]
@@ -218,33 +221,85 @@ impl Analyzer {
     }
 }
 
-/// A rewritten text of `bytes` bytes and its character map (`analysis::ngram::SourceMap`: a
-/// character a byte at most, 24 bytes each), both grown by doubling, so three times each at a
-/// regrowth's peak.
-fn map(bytes: S) -> S {
-    s(3) * bytes * (s(1) + size::<(usize, Range<usize>)>())
+/// The most bytes a vector of `size`-byte items holds at once, reserved at `c0` items, its length
+/// never past `n`: max(c0, 3n + 8) items. The standard library grows a vector to the largest of
+/// twice its capacity, the length asked for and its least capacity, 8 at most
+/// (`RawVec::grow_amortized`, which `push`, `extend`, `resize`, `reserve` and `collect` grow by),
+/// and holds the old and the new buffer while it moves: a growth from c items (it grows only to
+/// hold more than c, at most n, so c < n) is to at most max(2c, n, 8), and the two hold under
+/// 3n + 8. A `String` alike, in bytes (fixes-fr7 C2: a list reserved at half its most can grow
+/// twice, past the 1.5 times its most a charge assumed).
+fn vec_peak(c0: S, n: S, size: S) -> S {
+    c0.max(s(3) * n + s(8)) * size
 }
 
-/// OpenCC's work per byte of one chunk it converts (`analysis::cjk::convert_pieces`), each list
-/// three times its entries at a regrowth's peak: its dictionaries' scratch, about 1 MB a chunk
-/// (262 a byte of 4,000); its Jieba cut of the chunk, `JIEBA_CUT_HEAP`'s lists with K' prefix
-/// words of its own dictionary (343 + 24 (K' + 1)); the pieces and their concatenation and each
-/// piece's conversion (about 200). 2,048 holds K' up to 51; K' is 7 (`OPENCC_PREFIX_WORDS`), and
-/// `tokenizer_heap_within_its_charge` holds the measured peak to it.
-const OPENCC_CHUNK_HEAP: u64 = 2048;
+/// The capacity such a vector keeps once it stops growing: max(c0, 2n + 8) items.
+fn vec_kept(c0: S, n: S, size: S) -> S {
+    c0.max(s(2) * n + s(8)) * size
+}
+
+/// A rewritten text of at most `n` bytes and its character map (`analysis::ngram::SourceMap`: a
+/// character a byte at most, 24 bytes each), each grown (`vec_peak`).
+fn map(n: S) -> S {
+    vec_peak(s(0), n, s(1)) + vec_peak(s(0), n, size::<(usize, Range<usize>)>())
+}
+
+/// Under `convert=`, OpenCC's heap over a value of `bytes` bytes that converts to at most `text`:
+/// the converted copy, reserved at the element's bytes (`analysis::cjk::convert`) and its
+/// character map, and OpenCC's work on one chunk of at most `OPENCC_CHUNK` bytes
+/// (`opencc_heap`).
+fn convert_heap(mode: crate::analysis::cjk::Convert, bytes: S, text: S) -> S {
+    vec_peak(bytes, text, s(1)) + vec_peak(s(0), text, size::<(usize, Range<usize>)>()) + opencc_heap(mode, bytes.min(sz(crate::analysis::cjk::OPENCC_CHUNK)))
+}
+
+/// OpenCC's heap over one chunk of c bytes under `mode` (`analysis::cjk::convert_pieces`; the
+/// pinned opencc-jieba-rs 9dd99ec, its own Jieba in src/jieba_rs), each list at its `vec_peak`
+/// (fixes-fr7 C2: proved from the pinned source, where a full chunk's estimate was divided out):
+/// - the chunk's cut (`OpenCC::jieba_cut`, opencc.rs:1775-1778, 1713-1734): its delimited ranges
+///   (`Range<usize>`, opencc.rs:1646-1690, at most a byte each), one range's tokens (`Token`, 48
+///   bytes, jieba_rs/mod.rs:957-961, at most a character each), the words collected (`String`,
+///   opencc.rs:1732, at most c) and their bytes (opencc.rs:1723, c in all), these two kept
+///   through the chunk (`pieces`);
+/// - a piece of p <= c bytes converted (`OpenCC::convert`, opencc.rs:2927-2934, 2821-2837,
+///   1412-1443): in each round, which reads I bytes (p times the growths of the rounds before
+///   it, `Round::growth`), its ranges (at most I), its output (`ConversionOutput`,
+///   opencc.rs:31-66: reserved at I, at most I times the round's growth), and the round
+///   before's output (kept at `vec_kept`); no round's input reaches OpenCC's parallel
+///   threshold (`analysis::cjk::convert_pieces`), so this is the serial path;
+/// - the Jieba scratch the thread keeps past the call (jieba_rs/mod.rs:71-107), grown to the
+///   longest block it cut, L characters, at most the most a round reads: its characters
+///   (`(u32, char)`, L), route (24 bytes, L + 1), DAG edges (`u64`, sparse_dag.rs:41-58, a word
+///   of the dictionary that is a prefix at a character, at most `OPENCC_PREFIX_WORDS` each) and
+///   starts (`usize`, L + 1), and the HMM's back pointers (a byte, 4L) and path (a byte, L;
+///   hmm.rs:198-228).
+/// The cut and a piece's rounds are apart in time, the pieces and the scratch held through both.
+/// Nothing on the path allocates for an empty chunk, and a chunk is never empty; the
+/// dictionaries, loaded once a process (`OpenCC::new`), are outside every call.
+fn opencc_heap(mode: crate::analysis::cjk::Convert, c: S) -> S {
+    let pieces = vec_peak(s(0), c, size::<String>()) + c;
+    let cut = vec_peak(s(0), c, size::<Range<usize>>()) + vec_peak(s(0), c, s(OPENCC_TOKEN)) + pieces;
+    let (mut g, mut before, mut rounds, mut longest) = ((1u64, 1u64), None, s(0), c);
+    for r in mode.rounds() {
+        let read = ceil_div(c * s(g.0), g.1);
+        let out = ceil_div(read * s(r.growth.0), r.growth.1);
+        let last = before.map_or(s(0), |i| vec_kept(i, read, s(1)));
+        rounds = rounds.max(vec_peak(s(0), read, size::<Range<usize>>()) + vec_peak(read, out, s(1)) + last);
+        (before, longest, g) = (Some(read), longest.max(read), (g.0 * r.growth.0, g.1 * r.growth.1));
+    }
+    let l = longest;
+    let scratch = vec_peak(s(0), l, s(8)) + vec_peak(s(0), l + s(1), s(24)) + vec_peak(s(0), s(OPENCC_PREFIX_WORDS) * l, s(8)) + vec_peak(s(0), l + s(1), s(8)) + vec_peak(s(0), s(4) * l, s(1)) + vec_peak(s(0), l, s(1));
+    cut.max(pieces + rounds) + scratch
+}
+
+/// opencc-jieba-rs's `Token` (a `&str` and four `usize`), checked where it is built.
+const OPENCC_TOKEN: u64 = 48;
+#[cfg(feature = "chinese-convert")]
+const _: () = assert!(size_of::<opencc_jieba_rs::Token<'static>>() as u64 == OPENCC_TOKEN);
 
 /// K', the most words of OpenCC's own Jieba dictionary that are prefixes of the text at one
 /// position, as scanned (fixes-fr6 C2: `fr6-tools/jiebastats.py` over opencc-jieba-rs 9dd99ec's
 /// `dict_hans_hant.txt.zst`, logs/fr6-p2d-opencc-jiebastats.log): 7, at 百分之八十五點.
 const OPENCC_PREFIX_WORDS: u64 = 7;
-const _: () = assert!(OPENCC_CHUNK_HEAP >= 262 + 343 + 24 * (OPENCC_PREFIX_WORDS + 1) + 200, "OPENCC_CHUNK_HEAP under its derivation at the scanned K'");
-
-/// Under `convert=`, OpenCC's heap over a value of `bytes` bytes that converts to `text`: the
-/// converted copy, reserved at `bytes` and grown past it, and its character map
-/// (`analysis::cjk::convert`, `map`), and its work on one chunk of at most `OPENCC_CHUNK` bytes.
-fn convert_heap(bytes: S, text: S) -> S {
-    bytes + map(text) + s(OPENCC_CHUNK_HEAP) * bytes.min(sz(crate::analysis::cjk::OPENCC_CHUNK))
-}
 
 /// The most dictionary words that are prefixes of the text at one position, in Jieba's
 /// dictionary (jieba-rs 0.10.3 `src/data/dict.txt`): a position's DAG edges. The longest word
@@ -254,37 +309,92 @@ fn convert_heap(bytes: S, text: S) -> S {
 #[cfg(feature = "jieba")]
 const JIEBA_PREFIX_WORDS: u64 = 7;
 
-/// Jieba's own heap per byte of the text it cuts (jieba-rs 0.10.3 `Jieba::cut`, HMM on), its
-/// lists reserved from the whole text and grown by doubling, so three times a list at a
-/// regrowth's peak (L the text's bytes; a word, a token, a character each hold a byte at least):
-/// - a block's words (`&str`, 16 bytes; L/2 reserved, at most L): 24 a byte;
-/// - the tokens (`Token`, 48 bytes; L/2 reserved, at most L): 72;
-/// - the route (`(f64, usize)`; L/2 reserved, at most L + 1): 24;
-/// - the DAG: its edge array (8 bytes; 2L reserved, at most 32 MB, then K + 1 a character for K
-///   prefix words, `JIEBA_PREFIX_WORDS`), start table and touched list (8 bytes a byte each):
-///   16 + 24 (K + 1) + 48;
-/// - the HMM context of a run (`hmm::HmmContext`: 4 `f64`, 5 states and a `(usize, char)` a
-///   character, 53 bytes): 159, which the thread keeps past the call.
+/// Jieba's heap over one element of `l` bytes (jieba-rs 0.10.3 `Jieba::cut`, HMM on: src/lib.rs
+/// 815-876 `cut_internal`, 724-794 `cut_dag_hmm`, 581-635 `calc` and `dag`, sparse_dag.rs,
+/// hmm.rs), each list at its `vec_peak`, so their sum bounds the call (fixes-fr7 C2: proved from
+/// the pinned source, fixed costs included): the cut's lists (`jieba_cut`) and the HMM's context
+/// (`jieba_hmm`).
 #[cfg(feature = "jieba")]
-const JIEBA_CUT_HEAP: u64 = 24 + 72 + 24 + 16 + 24 * (JIEBA_PREFIX_WORDS + 1) + 48 + 159;
+fn jieba_heap(l: S) -> S {
+    jieba_cut(l) + jieba_hmm(l)
+}
 
-/// Jieba's search mode (`analysis::cjk::jieba`): the default cut it keeps (48 a byte) while
-/// `cut_for_search` cuts again (`JIEBA_CUT_HEAP`), keeps that cut (48), and builds the search
-/// tokens, at most 2 a character (a word's 2- and 3-grams and itself) reserved at the cut's and
-/// grown by doubling (288 a byte at a regrowth's peak), with a word's character offsets (24).
+/// The lists one cut of `l` bytes allocates and frees, its tokens returned:
+/// - one block's words (`&str`, lib.rs:823, 742-791), reserved at l/2, a character each at most;
+/// - the tokens (`Token`, lib.rs:824, 851, 870), reserved at l/2, a character each at most;
+/// - the route (`(f64, usize)`, lib.rs:827, 584-585), reserved at l/2, resized to a block's
+///   bytes and one;
+/// - the DAG (`StaticSparseDAG::with_size_hint(l / 2)`, lib.rs:828, sparse_dag.rs:69-81): its
+///   edge array (`u64`) reserved at 4 a byte of l/2, at least 32 and at most 4M entries, holding
+///   an end mark a character (sparse_dag.rs:99-103) and an edge for each word of the dictionary
+///   that is a prefix of the block there (lib.rs:622-635), `JIEBA_PREFIX_WORDS` at most; its
+///   start table (`usize`) filled at l/2 + 1 and resized to a block's bytes (sparse_dag.rs:84-93);
+///   its touched starts (`usize`), reserved at 32, one a character of a block.
+///
+/// Every word, token and character holds a byte at least, so each count is at most l. At l = 0
+/// the DAG alone reserves 32 + 1 + 32 entries (520 bytes: the re-check's empty element).
 #[cfg(feature = "jieba")]
-const JIEBA_SEARCH_HEAP: u64 = 48 + JIEBA_CUT_HEAP + 48 + 288 + 24;
+fn jieba_cut(l: S) -> S {
+    let half = floor_div(l, 2);
+    let lists = vec_peak(half, l, size::<&str>()) + vec_peak(half, l, s(JIEBA_TOKEN)) + vec_peak(half, l + s(1), size::<(f64, usize)>());
+    let most = s(4_000_000);
+    let dag = vec_peak((s(4) * half).max(s(32)).min(most), s(JIEBA_PREFIX_WORDS + 1) * l, s(8)) + vec_peak(half.min(most) + s(1), l, s(8)) + vec_peak(s(32), l, s(8));
+    lists + dag
+}
 
-/// ICU4X's word segmenter's heap per byte of the value (icu_segmenter 2.3, auto mode), and once
-/// (`ICU_FIXED`, a run's fixed scratch, inferred at about 756 bytes), each list three times its
-/// entries at a regrowth's peak: a complex-script run copied whole (1 a byte: 3); its breaks and
-/// their cache (`usize` each, at most one a byte: 2 x 24); the LSTM's scratch (108 bytes a
-/// character of 3 bytes at least, 36 a byte: 108). 159, rounded up. Read from the crate, not
-/// measured (fixes-fr6 C2): `tokenizer_heap_within_its_charge` holds the measured peak to it.
+/// The HMM's context, which the thread keeps past the call (lib.rs:108-110, hmm.rs:143-174) and
+/// grows to its longest run of C <= l characters: their offsets (`(usize, char)`, C), the Viterbi
+/// table (`f64`, 4C), its back pointers (`Option<State>`, a byte, 4C), the path (`State`, a byte,
+/// C). Charged whole, as a call can grow it from nothing. The HMM's regular expression
+/// (hmm.rs:10-12, `RE_SKIP`) keeps its search cache with the thread from Jieba's first use on it,
+/// as the dictionary is kept: the lazy DFA of that one pattern, its states set by the pattern, not
+/// the text (the `regex` crate caps such a cache at 2 MiB a direction).
+#[cfg(feature = "jieba")]
+fn jieba_hmm(l: S) -> S {
+    vec_peak(s(0), l, size::<(usize, char)>()) + vec_peak(s(0), s(4) * l, s(8)) + vec_peak(s(0), s(4) * l, s(1)) + vec_peak(s(0), l, s(1))
+}
+
+/// Jieba's search mode (`analysis::cjk::jieba`, jieba-rs 0.10.3 lib.rs:953-1013): the HMM's
+/// context, and the default cut it keeps (its tokens, at their kept capacity) while
+/// `cut_for_search` cuts again (`jieba_cut`) and then, holding that cut too, builds the search
+/// tokens (lib.rs:955, reserved at the cut's count, at most 2 a character: a word of k characters
+/// gives at most k - 1 2-grams, k - 2 3-grams and itself) and a word's character offsets
+/// (lib.rs:957, `usize`, at most l).
+#[cfg(feature = "jieba")]
+fn jieba_search_heap(l: S) -> S {
+    let kept = vec_kept(floor_div(l, 2), l, s(JIEBA_TOKEN));
+    jieba_hmm(l) + kept + jieba_cut(l).max(kept + vec_peak(l, s(2) * l, s(JIEBA_TOKEN)) + vec_peak(s(0), l, s(8)))
+}
+
+/// jieba-rs's `Token` (a `&str` and four `usize`), checked where it is built.
+#[cfg(feature = "jieba")]
+const JIEBA_TOKEN: u64 = 48;
+#[cfg(feature = "jieba")]
+const _: () = assert!(size_of::<jieba_rs::Token<'static>>() as u64 == JIEBA_TOKEN);
+
+/// The hidden units of each LSTM model ICU4X's auto mode packages (icu_segmenter_data 2.3.0
+/// `data/segmenter_lstm_auto_v1.rs.data`: Burmese, Khmer, Lao and Thai, code-point models, each
+/// `fw_u` of dimensions [4, 27, 27]), scanned by `fr7-tools/icu_heap_scan.py`.
 #[cfg(feature = "icu")]
-const ICU_HEAP: u64 = 160;
+const ICU_LSTM_HUNITS: u64 = 27;
+
+/// ICU4X's heap per byte of an element (icu_segmenter 2.3.0 `WordSegmenter::new_auto`: an LSTM
+/// for Thai, Lao, Khmer and Burmese, the cjdict dictionary for Chinese and Japanese), and once
+/// (fixes-fr7 C2: proved from the pinned source and data). Only a run of complex-script
+/// characters allocates (rule_segmenter_v1.rs:110-116), each at least 3 bytes (the least is
+/// U+0E01), so a run of B bytes holds C <= B/3; runs, and a run's LSTM slices, are segmented one
+/// at a time, each freed before the next. Live together at the peak, in a slice of c <= C
+/// characters: the run's copy (word.rs:934-938, grown a character at a time: 3B + 8 bytes), its
+/// breaks (complex/mod.rs:215-220, `usize`, at most C: 8 (3C + 8)), the slice's embedding ids
+/// (lstm/mod.rs:110-117, `u16`, collected: 2 (3c + 8)), its backward hidden states
+/// (lstm/mod.rs:263, h `f32` a character, exact), and h `f32` three times and 4h once
+/// (lstm/mod.rs:262, 282-283, 348). With h = 27: 3 + 8 + 2 + 36 = 49 a byte, and 844 once.
 #[cfg(feature = "icu")]
-const ICU_FIXED: u64 = 4096;
+const ICU_HEAP: u64 = 3 + 3 * 8 / 3 + 3 * 2 / 3 + 4 * ICU_LSTM_HUNITS / 3;
+#[cfg(feature = "icu")]
+const ICU_FIXED: u64 = 8 + 8 * 8 + 2 * 8 + 3 * 4 * ICU_LSTM_HUNITS + 4 * 4 * ICU_LSTM_HUNITS;
+#[cfg(feature = "icu")]
+const _: () = assert!(4 * ICU_LSTM_HUNITS % 3 == 0, "ICU_HEAP's hidden states a byte, exact");
 
 /// Lindera's lattice (lindera-dictionary 6.2 `viterbi::Lattice`) per character of a sentence,
 /// one a byte at most, its lists three times their entries at a regrowth's peak: the position's

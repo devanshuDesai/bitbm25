@@ -102,8 +102,8 @@ const TW_VARIANTS_REV: Round = Round { maps: &["tw_variants_rev", "tw_variants_r
 /// Taiwan's phrases reversed: worst 7/3, tw_phrases_rev 妥瑞症 (9 bytes) to 抽動穢語綜合徵 (21).
 const TW_PHRASES_REV: Round = Round { maps: &["tw_phrases_rev"], growth: (7, 3) };
 
-/// ICU4X's word segments (auto mode: dictionaries for Chinese, Japanese, Thai, Lao, Khmer,
-/// Burmese) that hold an alphanumeric character.
+/// ICU4X's word segments (auto mode: the cjdict dictionary for Chinese and Japanese, LSTM models
+/// for Thai, Lao, Khmer and Burmese) that hold an alphanumeric character.
 #[cfg(feature = "icu")]
 pub(crate) fn icu(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
     use icu_segmenter::options::WordBreakInvariantOptions;
