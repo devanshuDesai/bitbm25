@@ -159,7 +159,7 @@ fn a_prepared_query_is_what_the_page_says() {
 /// fixes-fr10: what a regular expression's compiled form takes at a call site is what the error page
 /// says, in a query and in a `regex` tokenizer: what it keeps for `\b\w{50}\b`, the most it holds
 /// while that is made, and the most a query's keeps whatever the expression, tried with the longest
-/// `\w{n}` of a few that isn't refused.
+/// `\w{n}` of a few that isn't refused, whose most held while it is made the page gives too.
 #[test]
 fn a_compiled_expression_is_what_the_page_says() {
     use bitbm25::{Analyzer, FieldHighlighter, Highlighter, PositionGaps, Query};
@@ -173,6 +173,7 @@ fn a_compiled_expression_is_what_the_page_says() {
         };
         let (query, any) = (given("70 kB for `\\w+`,", "MB for `\\b\\w{50}\\b`"), given("and at most", "MB for any expression in a query"));
         let (making, tokenizer) = (given("holds more than it keeps: up to", "MB for `\\b\\w{50}\\b`, in a query or a tokenizer"), given("`regex` tokenizer adds its compiled form,", "MB for `\\b\\w{50}\\b`"));
+        let making_largest = given("in a query or a tokenizer, and", "MB for `\\w{200}`");
         // (kept, most held) in MB, as the page counts them
         let mb = |n: usize| n as f64 / f64::from(1 << 20);
         let site = |pattern: String| {
@@ -196,6 +197,7 @@ fn a_compiled_expression_is_what_the_page_says() {
         assert!(near(q.0, query) && near(t.0, tokenizer), "kept: {q:?}, {t:?}");
         assert!(q.1.max(t.1) <= making && making <= q.1.max(t.1) * 1.4, "at most: {q:?}, {t:?}");
         assert!(largest.0 > 2.0 * q.0 && largest.0 <= any, "\\w{{{n}}}: {largest:?}");
+        assert!(*n == 200 && near(largest.1, making_largest), "\\w{{{n}}} while it is made: {largest:?}");
     });
 }
 

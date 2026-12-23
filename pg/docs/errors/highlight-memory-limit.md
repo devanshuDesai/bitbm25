@@ -93,7 +93,8 @@ Built once at a call site, that is, once for each place in a statement that call
   set its size, never a document. It holds the analyzer's stop words, and a `regex` tokenizer adds its
   compiled form, 2.7 MB for `\b\w{50}\b`.
 - While it compiles a regular expression, the site holds more than it keeps: up to 14 MB for
-  `\b\w{50}\b`, in a query or a tokenizer.
+  `\b\w{50}\b`, in a query or a tokenizer, and 51 MB for `\w{200}`. A longer repetition holds more,
+  until the expression is refused for its size.
 - A table of 114,688 bytes that remembers the bounds of short documents. The site builds it the first
   time that a document under 1 kB needs a place that another document's bound has in its first table
   (7,168 bytes, in the 8 kB above). A limit under 112 kB builds none.
