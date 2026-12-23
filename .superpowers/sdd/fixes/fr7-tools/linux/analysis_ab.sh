@@ -226,7 +226,7 @@ round=1
 while [ "$round" -le "$ROUNDS" ]; do
 	if [ $((round % 2)) -eq 1 ]; then order="$A $B"; else order="$B $A"; fi
 	n=0
-	echo "$CASES" | while IFS= read -r case; do
+	printf '%s\n' "$CASES" | while IFS= read -r case; do
 		n=$((n + 1))
 		mode=${case%%|*}
 		rest=${case#*|}
@@ -234,17 +234,17 @@ while [ "$round" -le "$ROUNDS" ]; do
 		lang=${case##*|}
 		for v in $order; do
 			if [ "$mode" != analyze ]; then
-				query=$(echo "$rest" | cut -d'|' -f2)
+				query=$(printf '%s\n' "$rest" | cut -d'|' -f2)
 				case $query in @*) query=$(cat "$AB_DIR/query-${query#@}.txt") ;; esac
 				r=$(run_bin "$RUN/$v.bin" "$mode" "$form" "$query" "$AB_DIR/corpus-$lang.txt" 2>&1) || refuse "$v $case exited with status $?: $r"
 			else
 				r=$(run_bin "$RUN/$v.bin" "$mode" "$form" "$AB_DIR/corpus-$lang.txt" 2>&1) || refuse "$v $case exited with status $?: $r"
 			fi
-			secs=$(echo "$r" | awk -F'\t' '/_seconds/{print $2}')
-			result=$(echo "$r" | awk -F'\t' '/_seconds/{print $4}')
-			phase=$(echo "$r" | awk -F'\t' '/_seconds/{print $NF}')
+			secs=$(printf '%s\n' "$r" | awk -F'\t' '/_seconds/{print $2}')
+			result=$(printf '%s\n' "$r" | awk -F'\t' '/_seconds/{print $4}')
+			phase=$(printf '%s\n' "$r" | awk -F'\t' '/_seconds/{print $NF}')
 			[ -n "$phase" ] || refuse "$v $case printed no phase: $r"
-			echo "round=$round variant=$v case=$(case_key "$n" "$case") seconds=$secs result=$result phase_instructions=$phase" >>"$OUT"
+			printf '%s\n' "round=$round variant=$v case=$(case_key "$n" "$case") seconds=$secs result=$result phase_instructions=$phase" >>"$OUT"
 		done
 	done
 	round=$((round + 1))
