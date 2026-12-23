@@ -16,7 +16,6 @@ pub(crate) fn cleanup(index: &str) {
 
 /// The pending list of `index` flushed into one segment.
 pub(crate) fn flush(index: &str) {
-    crate::pending::as_a_new_transaction();
     let rel = open_named(index);
     let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
     crate::pending::flush_all(&rel, &guard);

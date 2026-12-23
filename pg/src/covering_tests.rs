@@ -522,7 +522,6 @@ mod tests {
     // ---- Task 15: a jsonb-only index keeps its rows from before any path; JSON-path IS NULL ----
 
     fn flush(index: &str) {
-        crate::pending::as_a_new_transaction();
         let rel = crate::testing::open_named(index);
         let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
         crate::pending::flush_all(&rel, &guard);

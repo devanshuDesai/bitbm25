@@ -330,9 +330,9 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
   their end, because there a lost entry would cost a copy of the whole index. On macOS, power loss
   needs `wal_sync_method = fsync_writethrough`, as it does for Postgres's files (`fsync` there
   doesn't flush the drive's cache). With `fsync = off` nothing is synced and the stamp wipes the
-  cache at every start of the server; a crash-restart of the backends under the same postmaster loses nothing the
-  OS holds and keeps it. Unlogged and temporary indexes, which no crash preserves, are never synced
-  and flush no WAL for their files; an unlogged index that a crash reset to its init fork takes a
+  cache at every start of the server; a crash-restart of the backends under the same postmaster
+  loses nothing the OS holds and keeps it. The files of unlogged and temporary indexes, which no
+  crash preserves, are never synced; an unlogged index that a crash reset to its init fork takes a
   new incarnation before it publishes, so it never names a file an earlier reset named.
 - **Written by the publisher** (lead decision 24). A build, a flush and a VACUUM merge write the
   new segment's file from the bytes they hold (a build's segment file, a flush's buffer, a merge's
@@ -340,17 +340,23 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
   and sync it, before the structure lock wherever the bytes exist before it (a build's, a merge's;
   a flush's exist only under it). Under the lock each file is renamed into place just before the
   swap that publishes its segment; a publication that fails between the two removes its files. A
-  publisher that can't write the file logs it and publishes anyway. Only the first flush of a
-  top-level transaction writes its files, unless the index has `merge_on_insert`; the first query
-  that needs the others builds them.
+  publisher that can't write the file logs it and publishes anyway. Of an inserter's flushes only
+  the first of a top-level transaction writes its files, unless the index has `merge_on_insert`; the
+  first query that needs the others builds them. A VACUUM's flushes always write theirs, since its
+  bulk delete and merges read them.
 - **Strays.** No publisher flushes WAL. So a crash can lose the allocation of a chain id and leave a
   file that bears it, and a later segment with the same id and CRC gets that file's name. Every
   publisher, with a file of its own or without, therefore clears its segment's path under the
   structure lock just before the swap: it unlinks what is there, and syncs the directory only if
-  something was. An unlink that fails for another reason than absence, or a failed sync, is an
-  error, and nothing is published. The swap takes only segments cleared so. A sweep leaves a file
-  whose chain id is still to be handed out, so no one but that publisher removes it. A wipe of the
-  whole cache is synced before the new stamp is written.
+  something was. If something is there and can't be removed for good, or nobody can tell, that is an
+  error, and nothing is published. The swap takes only segments cleared so. A publisher that finds
+  nothing relies on every earlier removal being on the disk. A sweep therefore unlinks and syncs
+  while it holds the structure lock, because a merge takes its chain id before it takes that lock,
+  and it leaves a file whose chain id is still to be handed out. A wipe of the whole cache is synced
+  before the new stamp is written.
+- **Damaged files.** A file whose bytes differ from its segment's is removed, or replaced by the one
+  built from the pages, and the directory is synced: queries don't see damage past the header, so a
+  crash must not bring that file back.
 - **Built on first use** when there is no file (a wiped cache, a crash, a replica, a publisher's
   failure). One backend builds it under a heavyweight lock on the chain's first page; the others
   wait for that lock as for any Postgres lock (`pg_locks`, `pg_blocking_pids`, the wait event
@@ -396,7 +402,7 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
     replicas, and for dropped or rebuilt indexes. It removes final files whose segment is absent from
     the manifest read again under the structure lock (publishers rename their files into place
     under it and publish them before releasing it, so such a file is retired or orphaned by a
-    publication that crashed), temporary files whose pid is no longer running or that were made
+    publication that crashed) and syncs that before it releases the lock, temporary files whose pid is no longer running or that were made
     before the server started, and directories whose relfilenumber or incarnation no longer exists.
     A sweep never fails the query that ran it: its errors are logged. A cancel or a
     `statement_timeout` that arrives during it still ends the query, as PL/pgSQL's `WHEN OTHERS`

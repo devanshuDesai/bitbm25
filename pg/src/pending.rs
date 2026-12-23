@@ -652,11 +652,17 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) -> bool {
     }
     #[cfg(feature = "measure")]
     let started = std::time::Instant::now();
-    flush_all(index, &guard);
+    flush(index, &guard, writes_files(index));
+    LAST_FLUSH_IN.store(this_transaction(), std::sync::atomic::Ordering::Relaxed);
     drop(guard);
     #[cfg(feature = "measure")]
     crate::measure::flushed(started.elapsed());
     true
+}
+
+/// `flush`, its cache files written: a VACUUM's, whose bulk delete and merges read them next.
+pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) {
+    flush(index, guard, true);
 }
 
 /// Flushes every record up to the tail as it is now: a segment built from them and written to its
@@ -665,12 +671,10 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) -> bool {
 /// row's values), in range order, all added by that one swap (execution-scale spec §5). Records
 /// appended meanwhile stay pending. The caller holds the structure lock.
 ///
-/// Each segment's cache file is written from its bytes and installed before the swap, so no query
-/// builds it: written and synced as each segment is (its bytes exist only here, under the lock: the
-/// list is claimed under it), all renamed into place just before the swap. Only the first flush of a
-/// top-level transaction does so (`writes_files`): a statement that flushes many times would sync a
-/// file at each, for segments that its next merge or VACUUM often replaces before any search.
-pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) {
+/// With `files`, each segment's cache file is written from its bytes and installed before the swap, so
+/// no query builds it: written and synced as each segment is (its bytes exist only here, under the
+/// lock: the list is claimed under it), all renamed into place just before the swap.
+fn flush(index: &PgRelation, guard: &StructureGuard, files: bool) {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
@@ -695,7 +699,6 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) {
         }
     }
     let (mut segs, mut claims, mut drafts) = (Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()));
-    let files = writes_files(index);
     for range in ranges.into_values() {
         let mut b = desc.builder();
         for r in range {
@@ -719,11 +722,10 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) {
     FLUSHED_SEGMENTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     FLUSHED_BYTES.fetch_add(written, std::sync::atomic::Ordering::Relaxed);
     installed.published();
-    LAST_FLUSH_IN.store(this_transaction(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The top-level transaction in which this backend last published a flush, of any index, as its
-/// local transaction id (0: none yet).
+/// The top-level transaction in which this backend, as an inserter, last published a flush, of any
+/// index, as its local transaction id (0: none yet).
 static LAST_FLUSH_IN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn this_transaction() -> u32 {
@@ -731,16 +733,17 @@ fn this_transaction() -> u32 {
     unsafe { (*pg_sys::MyProc).vxid.lxid }
 }
 
-/// Whether a flush of `index` now writes its segments' cache files: the first of its top-level
-/// transaction does, over every index, so an INSERT that flushes once leaves nothing for the next
-/// search to build, and one that flushes many times syncs one flush's files. An index with
+/// Whether an inserter's flush of `index` now writes its segments' cache files: the first of its
+/// top-level transaction does, over every index, so an INSERT that flushes once leaves nothing for the
+/// next search to build. One that flushes many times would sync a file at each, for segments that the
+/// next merge often replaces before any search, so its later flushes write none. An index with
 /// `merge_on_insert` gets them from every flush, because its merge at the end of the statement maps
 /// its inputs' files and builds none.
 fn writes_files(index: &PgRelation) -> bool {
     LAST_FLUSH_IN.load(std::sync::atomic::Ordering::Relaxed) != this_transaction() || crate::options::merge_on_insert(index)
 }
 
-/// Tests: the next flush counts as the first of its transaction (a pg_test runs in one).
+/// Tests: the next inserter's flush counts as the first of its transaction (a pg_test runs in one).
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn as_a_new_transaction() {
     LAST_FLUSH_IN.store(0, std::sync::atomic::Ordering::Relaxed);

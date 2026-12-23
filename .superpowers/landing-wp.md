@@ -258,3 +258,18 @@ time only by chance. So the flush had to go, not shrink.
   encoded twice, where it was measured once and encoded once.
 - A varint goes into a `BoundedBuf` a byte at a time, which is a store where it was a call to copy.
 - Not measured here: 1,000 instructions in 570,000 (the kernel's share counted) are within this Mac's noise.
+
+### After the review of 3265cebe
+
+- **The sweep unlinks and syncs under the structure lock** (`remove_unlisted`). My rule on `next_chain_id`
+  missed that a merge takes its id before that lock. The rule stays beside the sync, and d3.md's correction
+  says what each is for.
+- **A damaged file's removal is synced** (`remove_damaged`, and `build` after a rename over one). With no hard
+  links `link_into` renames without asking what was there; that needs no sync, because a file damaged past
+  its header reaches a build only through `remove_damaged`.
+- **A VACUUM's flushes always write their files** (`flush_all`). Only an inserter's follow B6
+  (`maybe_flush`), and only an inserter's flush counts as a transaction's first.
+- **`clear` raises only where something is there and can't be removed, or nobody can tell.** A missing
+  directory, before the unlink or at the sync after it, is a clear path.
+- The tests' helpers no longer pretend that a VACUUM's flush begins a transaction. Two fixtures still say it
+  of an INSERT that stands for its own.
