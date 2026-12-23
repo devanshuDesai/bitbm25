@@ -183,7 +183,8 @@ impl Analyzer {
     ///   long-token policy cuts it (fixes-fr6 C1; normalizing holds no more, `analysis::nf`): the
     ///   element's text, or for Lindera a sentence or a reading (`lindera_word`);
     /// - a copy or two of the text;
-    /// - an `ngram` value's folded copy and character map (`map`, at most 2 characters a byte);
+    /// - an `ngram` value's folded copy and character map (`map`, at most 2 characters a byte), an
+    ///   `edge_ngram` word's ends (`edge_ends`);
     /// - under `convert=`, OpenCC's converted copy, its map and its work (`convert_heap`);
     /// - Jieba's lists for the text it cuts (`jieba_heap`, `jieba_search_heap`);
     /// - Lindera's for one chunk, sentence and lattice (`lindera_heap`);
@@ -209,6 +210,7 @@ impl Analyzer {
     pub(crate) fn tokenizer_heap(&self, bytes: S, text: S) -> S {
         match self.tok {
             Tokenizer::Ngram { .. } => map(ngram_chars(self, bytes)),
+            Tokenizer::EdgeNgram { max, .. } => edge_ends(max),
             Tokenizer::ChineseCompatible { convert: Some(mode) } => convert_heap(mode, bytes, text),
             #[cfg(feature = "jieba")]
             Tokenizer::Jieba { search, convert } => (if search { jieba_search_heap(text) } else { jieba_heap(text) }) + convert.map_or(s(0), |mode| convert_heap(mode, bytes, text)),
@@ -236,6 +238,14 @@ fn vec_peak(c0: S, n: S, size: S) -> S {
 /// The capacity such a vector keeps once it stops growing: max(c0, 2n + 8) items.
 fn vec_kept(c0: S, n: S, size: S) -> S {
     c0.max(s(2) * n + s(8)) * size
+}
+
+/// `edge_ngram`'s word ends (`analysis::ngram::edge_ngram`): reserved at the first `max` characters
+/// of a word, 64 at most, for every element, one of no byte too (fixes-fr7 C2), and grown to `max`
+/// past 64.
+fn edge_ends(max: u8) -> S {
+    let m = s(u64::from(max));
+    if max <= 64 { m * size::<usize>() } else { vec_peak(s(64), m, size::<usize>()) }
 }
 
 /// A rewritten text of at most `n` bytes and its character map (`analysis::ngram::SourceMap`: a
