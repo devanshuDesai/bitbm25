@@ -9,6 +9,10 @@
 //! the document, up to the square of its tokens for a pinned gap) and the terms copied into each
 //! mark for a snippet (their lengths are the document's). Everything else is in the bound.
 //!
+//! It counts what grows with the value or the query. State of a fixed size that is built once, for
+//! the thread or for a prepared query (a dictionary, `FieldHighlighter`'s remembered bounds), is
+//! no call's: nothing here counts it, and no call is refused for it (fixes-fr8).
+//!
 //! The bound counts requested bytes, as an allocator sees them: a vector grown by doubling holds
 //! up to twice its items, three times while it moves; a hash table up to its bucket count, twice
 //! while it grows. Its terms are proved in the comments beside them; `tests/memory.rs` measures
