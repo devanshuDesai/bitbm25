@@ -2183,12 +2183,12 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
                 from.extend_from_slice(pattern.prefix());
                 start.extend_from_slice(pattern.seek());
                 let mut terms = idx.terms_from(&start);
-                while terms.next().is_some() && terms.term().starts_with(&from) {
+                while terms.next().is_some() && query::starts_with(terms.term(), &from) {
                     let term = &terms.term()[skip..];
                     if pattern.past(term) {
                         break;
                     }
-                    if pattern.matches(term) {
+                    if pattern.matches_in_walk(term) {
                         // a term is UTF-8 unless the file is corrupt; each new one is charged as found,
                         // to the budget every pattern of the query shares
                         if std::str::from_utf8(term).is_ok_and(|t| !found.contains(t) && matches.insert(t.to_string())) {

@@ -833,16 +833,26 @@ impl Pattern {
     }
 
     pub(crate) fn matches(&mut self, term: &[u8]) -> bool {
-        match &mut self.kind {
-            Kind::Prefix => term.starts_with(&self.prefix),
-            Kind::Wildcard(pattern, end) => {
-                let middle = term.strip_prefix(&self.prefix[..]).and_then(|rest| rest.strip_suffix(&end[..]));
-                middle.is_some_and(|middle| glob(pattern, middle))
-            }
+        match &self.kind {
+            Kind::Prefix | Kind::Wildcard(..) => starts_with(term, &self.prefix) && self.matches_in_walk(term),
             // the distance first: it follows the terms as they come, so it must see each of them
-            Kind::Fuzzy(edits) => edits.within(term) && term.starts_with(&self.prefix),
+            Kind::Fuzzy(_) => self.matches_in_walk(term) && starts_with(term, &self.prefix),
+            Kind::Regex(_) => self.matches_in_walk(term),
+            Kind::Range(lo, hi) => (lo.is_empty() || term >= &lo[..]) && hi.as_ref().is_none_or(|hi| term <= &hi[..]),
+        }
+    }
+
+    /// `matches` for a term that a walk of a sorted lexicon reaches from `seek`, in order, that
+    /// starts with `prefix` and isn't `past`: what those three show of it isn't asked again.
+    pub(crate) fn matches_in_walk(&mut self, term: &[u8]) -> bool {
+        match &mut self.kind {
+            Kind::Prefix | Kind::Range(..) => true,
+            Kind::Wildcard(pattern, end) => {
+                let rest = &term[self.prefix.len()..];
+                (end.is_empty() || rest.ends_with(end)) && glob(pattern, &rest[..rest.len() - end.len()])
+            }
+            Kind::Fuzzy(edits) => edits.within(term),
             Kind::Regex(regex) => regex.is_match(term),
-            Kind::Range(lo, hi) => term >= &lo[..] && hi.as_ref().is_none_or(|hi| term <= &hi[..]),
         }
     }
 
