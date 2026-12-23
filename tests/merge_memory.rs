@@ -1410,6 +1410,43 @@ fn prepared_walks() {
     }
 }
 
+/// 64 inputs: 12 share 300 short terms, 52 hold one and the same term of 64 KiB, after them all.
+fn unmoved_long_keys() -> MCase {
+    let long = format!("z{}", "y".repeat((64 << 10) - 1));
+    let row = move |id: u64, _: &mut Rng| (vec![Some(if id < 12 { words(300, |k| format!("a{k:04}")) } else { long.clone() })], vec![]);
+    mcase("unmoved_long_keys", (0..64).map(|s| input(None, s..s + 1, 700 + s, row.clone()).part).collect(), None)
+}
+
+/// F3: while some inputs move from term to term, the walks don't compare those that stay where
+/// they are again. 52 of 64 inputs wait at one 64 KiB term: they are compared with each other when a
+/// walk starts (the sizing pass's, and one a batch), not at each of the others' 300 terms.
+#[test]
+fn unmoved_keys_are_compared_once() {
+    let _g = serial();
+    let c = unmoved_long_keys();
+    for threads in [1, 4] {
+        let d = scratch("unmoved");
+        let b0 = oracle::KEY_BYTES.load(Relaxed);
+        let p = merge_of(&c, threads).scratch(&d).prepare().unwrap();
+        let b1 = oracle::KEY_BYTES.load(Relaxed);
+        let batches = p.batch_bounds().len() as u64;
+        drop(p.assemble().unwrap());
+        let b2 = oracle::KEY_BYTES.load(Relaxed);
+        let once = 52 * (64 << 10);
+        assert!(b1 - b0 <= once && b2 - b1 <= batches * once, "threads {threads}: sizing compared {} bytes of keys, assembly {} in {batches} batches, {once} a walk's start", b1 - b0, b2 - b1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// F3 (R7): the bytes of long keys compared are part of what runs between two calls of the host's
+/// stop: at most TICK, however few terms they are compared for.
+#[test]
+fn long_key_comparisons_poll() {
+    let _g = serial();
+    let gap = ops_gap(&unmoved_long_keys());
+    assert!(gap <= 1 << 20, "{gap} operations between stop calls");
+}
+
 /// F3: the output's rows are ordered by (length, input, row), as W0's are, whatever the inputs'
 /// lengths do: interleave, tie, lie apart in the inputs' order or against it, with rows excluded in
 /// any place and one input wholly.
@@ -1456,6 +1493,49 @@ fn postings_take_the_output_order() {
             assert!(r.violations.is_empty(), "{:#?}", r.violations);
             assert_eq!(r.grows, 0, "{} threads {threads}: a buffer grew", c.name);
         }
+    }
+}
+
+/// F3: the check that a term's postings ascend sees one pair out of order where two of its pieces
+/// of 65,536 meet: the first input's 65,536 postings but the last come before the second's, and the
+/// last after them. Each row's positions of the term tell the rows apart.
+#[test]
+fn postings_out_of_order_where_pieces_meet() {
+    let _g = serial();
+    let n = 1u64 << 16;
+    let row = move |id: u64, _: &mut Rng| (vec![Some(if id == n - 1 { "y y x y x".into() } else { ["x y", "y x", "x x"][id as usize % 3].into() })], vec![]);
+    let c = mcase("piece_boundary", vec![input(None, 0..n, 71, row).part, input(None, n..n + 7, 72, row).part], None);
+    for threads in [1, 4] {
+        let r = run(&c, threads, |l| (16u64 << 20).max(l), Some(&w0_output(&c, threads)));
+        assert!(r.violations.is_empty(), "{:#?}", r.violations);
+    }
+}
+
+/// F3: keys that agree in all the walk keeps of them, from inputs of one field (promoted) and of
+/// several, with rows excluded; and terms whose postings ascend alternating with terms whose don't,
+/// so that one worker's position buffers change places from term to term. The first input's short
+/// rows come before the others', its long rows after: even terms are in its short rows, odd ones in
+/// its long.
+#[test]
+fn colliding_promoted_keys_in_and_out_of_order() {
+    let _g = serial();
+    let (s1, s3, s4) = (schema(3011, 0, 1, vec![]), schema(3011, 2, 3, vec![]), schema(3011, 3, 4, vec![]));
+    let term = |k: usize| format!("collides{:03}{}", k % 80, "x".repeat(k % 4));
+    let first = move |id: u64, _: &mut Rng| {
+        let (len, odd) = if id % 2 == 0 { (6, 0) } else { (24, 1) };
+        (vec![Some(words(len, |j| term(2 * ((id as usize * 7 + j * j) % 40) + odd)))], vec![])
+    };
+    let later = move |id: u64, _: &mut Rng| vec![Some(words(12, |j| term(id as usize * 5 + j * 3))), Some(words(3, |j| term(id as usize + j))), (id % 3 == 0).then(|| term(id as usize))];
+    let parts = vec![
+        excluding(input(Some(&s1), 0..400, 81, first).part, |id| id % 5 == 0),
+        excluding(input(Some(&s3), 400..700, 82, move |id, r| (later(id, r), vec![])).part, |id| id % 7 == 0),
+        input(Some(&s1), 700..900, 83, move |id, r| (later(id, r).into_iter().take(1).collect(), vec![])).part,
+        input(Some(&s3), 900..1_000, 84, move |id, r| (later(id, r), vec![])).part,
+    ];
+    let c = mcase("colliding_promoted", parts, Some(s4));
+    for threads in [1, 4] {
+        let r = run(&c, threads, |l| (16u64 << 20).max(l), Some(&w0_output(&c, threads)));
+        assert!(r.violations.is_empty(), "{:#?}", r.violations);
     }
 }
 

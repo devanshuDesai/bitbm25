@@ -804,6 +804,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 pub static TERM_WALKS: AtomicU64 = AtomicU64::new(0);
 /// Comparisons of two inputs' next output keys in a prepared merge's walks (its sizing pass and assembly).
 pub static KEY_COMPARES: AtomicU64 = AtomicU64::new(0);
+/// The bytes those comparisons read of the keys themselves, beyond the integers the walk keeps.
+pub static KEY_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Work a prepared merge reported to its stop's intervals (R7): postings, positions, bytes,
 /// column rows and summaries. Between two stop calls it grows by at most the interval.
 pub static WORK: AtomicU64 = AtomicU64::new(0);
@@ -835,6 +837,12 @@ pub(crate) fn term_walked() {
 
 pub(crate) fn key_compared() {
     KEY_COMPARES.fetch_add(1, Relaxed);
+}
+
+/// `n` bytes of two keys compared: operations too (F11).
+pub(crate) fn key_bytes(n: usize) {
+    KEY_BYTES.fetch_add(n as u64, Relaxed);
+    op(n);
 }
 
 pub(crate) fn work(n: u64) {

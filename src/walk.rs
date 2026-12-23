@@ -39,6 +39,8 @@ impl<'a> Key<'a> {
     /// For two `LONG` keys: neither is empty, so memcmp is never asked to compare no bytes, which can
     /// take it 52 ns (`prefix` in prepared.rs).
     fn cmp(self, o: Key) -> Ordering {
+        #[cfg(feature = "oracle")]
+        crate::oracle::key_bytes(self.term.len().min(o.term.len()));
         let field = |pre: bool| if pre { &[0u8, 0][..] } else { &[] };
         if self.pre == o.pre {
             self.term.cmp(o.term)
