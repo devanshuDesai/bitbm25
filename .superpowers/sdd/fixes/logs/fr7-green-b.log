@@ -1,0 +1,7 @@
+# e1319ea 1 tracked changes; 2026-12-22 19:45:57; load5 7.69; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-tools/fr7-green.sh c2@b:99d469e
+# lock taken 19:54:14
+# c2b-memory at 99d469e: . cargo test --offline --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko,oracle --test memory -- --test-threads=1 --nocapture (19:54:14)
+# c2b-memory rc=0: test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.44s 
+# c2b-lib at 99d469e: . cargo test --offline --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko --lib heap_bound (19:54:42)
+# c2b-lib rc=0: test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 228 filtered out; finished in 0.01s 
+# rc=0 19:55:08

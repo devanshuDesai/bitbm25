@@ -1,0 +1,135 @@
+2026-12-22 19:55:18.472 PST [22159] LOG:  starting PostgreSQL 17.12 on aarch64-apple-darwin27.2.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit
+2026-12-22 19:55:18.473 PST [22159] LOG:  listening on Unix socket "/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/ixw2SFke0N/.s.PGSQL.17065"
+2026-12-22 19:55:18.475 PST [22162] LOG:  database system was shut down at 2026-12-22 19:55:17 PST
+2026-12-22 19:55:18.477 PST [22159] LOG:  database system is ready to accept connections
+2026-12-22 19:55:18.597 PST [22166] fr7_053_block.pl LOG:  statement: CREATE EXTENSION pg_bitbm25;
+2026-12-22 19:55:19.049 PST [22166] fr7_053_block.pl LOG:  statement: CREATE EXTENSION injection_points
+2026-12-22 19:55:19.059 PST [22202] fr7_053_block.pl LOG:  statement: CREATE TABLE fr1 (id int, body text);
+2026-12-22 19:55:19.064 PST [22202] fr7_053_block.pl LOG:  statement: INSERT INTO fr1 VALUES (0, 'seed');
+2026-12-22 19:55:19.064 PST [22202] fr7_053_block.pl LOG:  statement: CREATE INDEX fr1_idx ON fr1 USING bitbm25 (body) WITH (max_mutable_segment_size = 2147483647);
+2026-12-22 19:55:19.074 PST [22202] fr7_053_block.pl LOG:  statement: INSERT INTO fr1 SELECT g, 'w' || g % 10 || ' ' || bitbm25.test_entropy_text(g, 9000) FROM generate_series(1, 12000) g;
+2026-12-22 19:55:34.589 PST [22648] fr7_053_block.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-22 19:55:34.590 PST [22648] fr7_053_block.pl LOG:  statement: SELECT generation FROM bitbm25.measure_manifest_state('fr1_idx'::regclass)
+	;
+2026-12-22 19:55:34.594 PST [22648] fr7_053_block.pl LOG:  statement: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr1_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+	;
+2026-12-22 19:55:34.607 PST [22650] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr1_idx'::regclass, 3, -1, 4653104)
+2026-12-22 19:56:47.509 PST [22648] fr7_053_block.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 19:56:47.522 PST [22648] fr7_053_block.pl LOG:  statement: SELECT count(*) FROM fr1 WHERE body ==> 'w1'
+	;
+2026-12-22 19:58:37.134 PST [22648] fr7_053_block.pl LOG:  statement: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr1_idx'::regclass)
+	;
+2026-12-22 19:58:38.220 PST [26448] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr1_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:00:18.931 PST [22160] LOG:  checkpoint starting: time
+2026-12-22 20:00:19.041 PST [22160] LOG:  checkpoint complete: wrote 4 buffers (0.0%); 0 WAL file(s) added, 0 removed, 14 recycled; write=0.104 s, sync=0.001 s, total=0.112 s; sync files=0, longest=0.000 s, average=0.000 s; distance=227341 kB, estimate=227341 kB; lsn=0/F32FD10, redo lsn=0/F32FCF0
+2026-12-22 20:00:39.587 PST [57165] fr7_053_block.pl LOG:  statement: DROP TABLE fr1
+2026-12-22 20:00:39.640 PST [57251] fr7_053_block.pl LOG:  statement: CREATE TABLE fr2 (id int, body text);
+2026-12-22 20:00:39.652 PST [57251] fr7_053_block.pl LOG:  statement: INSERT INTO fr2 VALUES (0, 'seed');
+2026-12-22 20:00:39.654 PST [57251] fr7_053_block.pl LOG:  statement: CREATE INDEX fr2_idx ON fr2 USING bitbm25 (body) WITH (max_mutable_segment_size = 2147483647);
+2026-12-22 20:00:39.681 PST [57251] fr7_053_block.pl LOG:  statement: INSERT INTO fr2 SELECT g, 'w' || g % 10 || ' ' || bitbm25.test_entropy_text(g, 9000) FROM generate_series(1, 12000) g;
+2026-12-22 20:00:59.015 PST [83822] fr7_053_block.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-22 20:00:59.019 PST [83822] fr7_053_block.pl LOG:  statement: SELECT generation FROM bitbm25.measure_manifest_state('fr2_idx'::regclass)
+	;
+2026-12-22 20:00:59.024 PST [83822] fr7_053_block.pl LOG:  statement: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr2_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+	;
+2026-12-22 20:00:59.042 PST [83880] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr2_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:02:28.490 PST [83822] fr7_053_block.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 20:02:28.505 PST [83822] fr7_053_block.pl LOG:  statement: SELECT count(*) FROM fr2 WHERE body ==> 'w1'
+	;
+2026-12-22 20:03:36.223 PST [83822] fr7_053_block.pl LOG:  statement: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr2_idx'::regclass)
+	;
+2026-12-22 20:03:36.779 PST [83484] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr2_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:04:42.433 PST [84150] fr7_053_block.pl LOG:  statement: DROP TABLE fr2
+2026-12-22 20:04:42.463 PST [84152] fr7_053_block.pl LOG:  statement: CREATE TABLE fr3 (id int, body text);
+2026-12-22 20:04:42.472 PST [84152] fr7_053_block.pl LOG:  statement: INSERT INTO fr3 VALUES (0, 'seed');
+2026-12-22 20:04:42.473 PST [84152] fr7_053_block.pl LOG:  statement: CREATE INDEX fr3_idx ON fr3 USING bitbm25 (body) WITH (max_mutable_segment_size = 2147483647);
+2026-12-22 20:04:42.485 PST [84152] fr7_053_block.pl LOG:  statement: INSERT INTO fr3 SELECT g, 'w' || g % 10 || ' ' || bitbm25.test_entropy_text(g, 9000) FROM generate_series(1, 12000) g;
+2026-12-22 20:04:56.191 PST [84510] fr7_053_block.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-22 20:04:56.194 PST [84510] fr7_053_block.pl LOG:  statement: SELECT generation FROM bitbm25.measure_manifest_state('fr3_idx'::regclass)
+	;
+2026-12-22 20:04:56.198 PST [84510] fr7_053_block.pl LOG:  statement: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr3_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+	;
+2026-12-22 20:04:56.210 PST [84512] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr3_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:05:18.328 PST [22160] LOG:  checkpoint starting: time
+2026-12-22 20:06:03.298 PST [84510] fr7_053_block.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 20:06:03.312 PST [84510] fr7_053_block.pl LOG:  statement: SELECT count(*) FROM fr3 WHERE body ==> 'w1'
+	;
+2026-12-22 20:07:19.920 PST [84510] fr7_053_block.pl LOG:  statement: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr3_idx'::regclass)
+	;
+2026-12-22 20:07:20.541 PST [86780] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr3_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:08:32.099 PST [87845] fr7_053_block.pl LOG:  statement: DROP TABLE fr3
+2026-12-22 20:08:32.151 PST [87847] fr7_053_block.pl LOG:  statement: CREATE TABLE fr4 (id int, body text);
+2026-12-22 20:08:32.163 PST [87847] fr7_053_block.pl LOG:  statement: INSERT INTO fr4 VALUES (0, 'seed');
+2026-12-22 20:08:32.165 PST [87847] fr7_053_block.pl LOG:  statement: CREATE INDEX fr4_idx ON fr4 USING bitbm25 (body) WITH (max_mutable_segment_size = 2147483647);
+2026-12-22 20:08:32.186 PST [87847] fr7_053_block.pl LOG:  statement: INSERT INTO fr4 SELECT g, 'w' || g % 10 || ' ' || bitbm25.test_entropy_text(g, 9000) FROM generate_series(1, 12000) g;
+2026-12-22 20:08:52.176 PST [88119] fr7_053_block.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-22 20:08:52.179 PST [88119] fr7_053_block.pl LOG:  statement: SELECT generation FROM bitbm25.measure_manifest_state('fr4_idx'::regclass)
+	;
+2026-12-22 20:08:52.184 PST [88119] fr7_053_block.pl LOG:  statement: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr4_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+	;
+2026-12-22 20:08:52.200 PST [88121] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr4_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:09:48.087 PST [22160] LOG:  checkpoint complete: wrote 466 buffers (2.8%); 0 WAL file(s) added, 0 removed, 27 recycled; write=269.748 s, sync=0.001 s, total=269.760 s; sync files=0, longest=0.000 s, average=0.000 s; distance=452744 kB, estimate=452744 kB; lsn=0/38A6F460, redo lsn=0/2AD51DA8
+2026-12-22 20:10:20.422 PST [88119] fr7_053_block.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 20:10:20.459 PST [88119] fr7_053_block.pl LOG:  statement: SELECT count(*) FROM fr4 WHERE body ==> 'w1'
+	;
+2026-12-22 20:12:07.676 PST [88119] fr7_053_block.pl LOG:  statement: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr4_idx'::regclass)
+	;
+2026-12-22 20:12:08.390 PST [31673] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr4_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:13:37.527 PST [45765] fr7_053_block.pl LOG:  statement: DROP TABLE fr4
+2026-12-22 20:13:37.569 PST [45767] fr7_053_block.pl LOG:  statement: CREATE TABLE fr5 (id int, body text);
+2026-12-22 20:13:37.579 PST [45767] fr7_053_block.pl LOG:  statement: INSERT INTO fr5 VALUES (0, 'seed');
+2026-12-22 20:13:37.582 PST [45767] fr7_053_block.pl LOG:  statement: CREATE INDEX fr5_idx ON fr5 USING bitbm25 (body) WITH (max_mutable_segment_size = 2147483647);
+2026-12-22 20:13:37.602 PST [45767] fr7_053_block.pl LOG:  statement: INSERT INTO fr5 SELECT g, 'w' || g % 10 || ' ' || bitbm25.test_entropy_text(g, 9000) FROM generate_series(1, 12000) g;
+2026-12-22 20:13:51.286 PST [45923] fr7_053_block.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-22 20:13:51.290 PST [45923] fr7_053_block.pl LOG:  statement: SELECT generation FROM bitbm25.measure_manifest_state('fr5_idx'::regclass)
+	;
+2026-12-22 20:13:51.295 PST [45923] fr7_053_block.pl LOG:  statement: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr5_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+	;
+2026-12-22 20:13:51.310 PST [45925] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr5_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:14:56.819 PST [45923] fr7_053_block.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 20:14:56.828 PST [45923] fr7_053_block.pl LOG:  statement: SELECT count(*) FROM fr5 WHERE body ==> 'w1'
+	;
+2026-12-22 20:15:18.479 PST [22160] LOG:  checkpoint starting: time
+2026-12-22 20:15:18.698 PST [22160] LOG:  checkpoint complete: wrote 3 buffers (0.0%); 0 WAL file(s) added, 0 removed, 28 recycled; write=0.207 s, sync=0.001 s, total=0.220 s; sync files=0, longest=0.000 s, average=0.000 s; distance=452745 kB, estimate=452745 kB; lsn=0/467745C0, redo lsn=0/467745A0
+2026-12-22 20:16:07.182 PST [45923] fr7_053_block.pl LOG:  statement: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr5_idx'::regclass)
+	;
+2026-12-22 20:16:07.747 PST [47396] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr5_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:18:21.657 PST [57633] fr7_053_block.pl LOG:  statement: DROP TABLE fr5
+2026-12-22 20:18:21.723 PST [57635] fr7_053_block.pl LOG:  statement: CREATE TABLE fr6 (id int, body text);
+2026-12-22 20:18:21.733 PST [57635] fr7_053_block.pl LOG:  statement: INSERT INTO fr6 VALUES (0, 'seed');
+2026-12-22 20:18:21.736 PST [57635] fr7_053_block.pl LOG:  statement: CREATE INDEX fr6_idx ON fr6 USING bitbm25 (body) WITH (max_mutable_segment_size = 2147483647);
+2026-12-22 20:18:21.765 PST [57635] fr7_053_block.pl LOG:  statement: INSERT INTO fr6 SELECT g, 'w' || g % 10 || ' ' || bitbm25.test_entropy_text(g, 9000) FROM generate_series(1, 12000) g;
+2026-12-22 20:18:44.441 PST [72977] fr7_053_block.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-22 20:18:44.451 PST [72977] fr7_053_block.pl LOG:  statement: SELECT generation FROM bitbm25.measure_manifest_state('fr6_idx'::regclass)
+	;
+2026-12-22 20:18:44.468 PST [72977] fr7_053_block.pl LOG:  statement: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr6_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+	;
+2026-12-22 20:18:44.493 PST [73070] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr6_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:20:18.967 PST [22160] LOG:  checkpoint starting: time
+2026-12-22 20:20:27.517 PST [72977] fr7_053_block.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 20:20:27.536 PST [72977] fr7_053_block.pl LOG:  statement: SELECT count(*) FROM fr6 WHERE body ==> 'w1'
+	;
+2026-12-22 20:21:43.228 PST [72977] fr7_053_block.pl LOG:  statement: SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr6_idx'::regclass)
+	;
+2026-12-22 20:21:43.849 PST [20502] fr7_053_block.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr6_idx'::regclass, 3, -1, 4653104)
+2026-12-22 20:23:10.331 PST [26338] fr7_053_block.pl LOG:  statement: DROP TABLE fr6
+2026-12-22 20:23:10.385 PST [22159] LOG:  received fast shutdown request
+2026-12-22 20:23:10.385 PST [22159] LOG:  aborting any active transactions
+2026-12-22 20:23:10.391 PST [22159] LOG:  background worker "logical replication launcher" (PID 22164) exited with exit code 1
+2026-12-22 20:23:10.396 PST [22160] LOG:  checkpoint complete: wrote 100 buffers (0.6%); 0 WAL file(s) added, 0 removed, 14 recycled; write=171.421 s, sync=0.001 s, total=171.431 s; sync files=0, longest=0.000 s, average=0.000 s; distance=226428 kB, estimate=430114 kB; lsn=0/5449BC50, redo lsn=0/544938F0
+2026-12-22 20:23:10.396 PST [22160] LOG:  shutting down
+2026-12-22 20:23:10.396 PST [22160] LOG:  checkpoint starting: shutdown immediate
+2026-12-22 20:23:10.398 PST [22160] LOG:  checkpoint complete: wrote 6 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.001 s, sync=0.000 s, total=0.003 s; sync files=0, longest=0.000 s, average=0.000 s; distance=32 kB, estimate=387106 kB; lsn=0/5449BCC8, redo lsn=0/5449BCC8
+2026-12-22 20:23:10.405 PST [22159] LOG:  database system is shut down

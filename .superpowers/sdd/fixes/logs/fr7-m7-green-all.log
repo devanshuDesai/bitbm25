@@ -1,0 +1,10 @@
+# dc157f9 + uncommitted fix (bench/*_ab/ab.sh); 2026-12-22 17:55:15
+PASS concurrent
+PASS digest
+PASS framed
+PASS isolation
+PASS lockfile
+PASS multirow
+PASS patched
+PASS results
+# rc=0

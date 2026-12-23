@@ -1090,3 +1090,86 @@ Phase 1's code compiled and passed in every feature set at 82fcba9 but for the e
 - Coordinator's ruling on r2b (12-22): keep the gate, no start at the present load; also no build-lock job running when r2b measures; no start more than 4 hours after close3 ends, else report the load history and its processes by name; r2's minima are a diagnostic, not a pass. Done in fr6i-r2b.sh: the start waits for a 5-minute load average under 4 and a free lock (lockf -k -t 0); fr6i-plan.sh then holds the lock across builds and measurements, so no other build-lock job runs while it measures; before measuring, m5-paired.sh (new, opt-in M5_QUIET_LOAD=4) waits, the lock held, up to 20 minutes for that load again (our own builds' load decays in minutes; r1 started measuring at 3.66 6.13 12.95, r2 at 12.44 15.56 22.34), and refuses the run otherwise, which fr6i-r2b.sh retries from its start gate until the 4-hour cap. Every 10 minutes of waiting it logs the load and the six busiest processes by name. At 02:40 the busiest were five node processes near 100% each, and the Simulator's; neither is ours, and neither is touched.
 - Reboot (12-22 02:51; coordinator): the heartbeat logged load averages of 141 and 109 at 02:49 and 02:50, then the machine rebooted and every process died: close3 (its check18 log stops at 02:50: invalid, as is all of close3), the r2b gate script and the heartbeat. Nothing ran for about 12.7 hours. After it: tree clean at 84c844e; the bench folder held no run (no stale fr6 cluster on 29766/29767); nothing listens on 29717/29718; the coordinator removed pgrx-wp's stale postmaster.pid files.
 - Restart (15:40, coordinator's ruling): the heartbeat again (pid 33845); close3 from the start as close3b (fr6i-close3b.sh: check18, check17, warnings, warn-pkg; logs/fr6-close3b-*), each step waiting for a 5-minute load average under 8 before it starts (fr6-close.sh FR6_LOAD_GATE, new, opt-in); then r2b with its gates (load under 4, a free lock, the quiet gate before measuring, no start more than 4 hours after close3b ends). The load at 15:34 was 19.03 27.32 59.21 (another project's local CI), so both wait.
+
+## Fix round 7
+
+Brief: fr7-brief.md (Codex's re-check of round 6, /Volumes/ExternalData/esd-logs/fixes-codex-recheck4.log: NOT ALIGNED; open C2, I1, I2, M2, M4, M6, M7 and a new short-slot finding; M5 is the controller's, r2b). Round start bcdc3b9.
+
+### C2: the premise, per tokenizer
+
+- The premise (failed two re-checks): a static bound for a third-party tokenizer's heap can be derived from the input's size. Both failures took figures from estimates (a full chunk's scratch divided by 4,000; "1.5 times its most" for a list reserved at half its most) and left out per-call fixed costs (Jieba's DAG for an empty element). Decision: a proof from the pinned source is achievable for all three. Method: every allocation on the call's path, from the pinned crate's source, each list at its own growth policy, fixed costs included; nothing is refused before the tokenizer and nothing is reimplemented.
+- Growth lemma (`heap_bound::vec_peak`, `vec_kept`): std's `RawVec::grow_amortized` grows to max(2 cap, required, its least capacity <= 8) and a move holds old and new, so a vector reserved at c0 whose length stays <= n holds at most max(c0, 3n + 8) items at once and keeps at most max(c0, 2n + 8). The tests' counting allocator has no realloc, so a move counts old plus new, as the lemma does.
+- Jieba (jieba-rs 0.10.3): achievable, proved. `jieba_cut` (lib.rs:815-876, 724-794, 581-635; sparse_dag.rs:69-103): words (&str), tokens (48 B) and route ((f64, usize), l + 1) reserved at l/2; DAG edges (u64) reserved at clamp(4 l/2, 32, 4M), at most (K + 1) a character with K = 7 prefix words (scanned, exact); starts (usize) filled at l/2 + 1; touched starts reserved at 32. At l = 0 the DAG alone reserves 520 B (the re-check's overflow). `jieba_hmm` (hmm.rs:143-174, thread-kept): (usize, char) C, f64 4C, a byte 4C, a byte C. Search mode (lib.rs:953-1013): the HMM context, the engine's kept default cut (vec_kept), then max(a second cut, its kept tokens + the search tokens reserved at the cut's count, at most 2 a character + a word's char offsets). RE_SKIP's lazy-DFA cache is kept with the thread (capped at 2 MiB a direction by `regex`), outside the call, documented.
+- OpenCC (opencc-jieba-rs 9dd99ec): achievable, proved. `opencc_heap` (opencc.rs:1646-1690, 1713-1778, 2821-2934, 1412-1443, 31-66; jieba_rs/mod.rs:71-107, 957-961): the chunk's cut (ranges 16 B, tokens 48 B, pieces as String 24 B, each vec_peak, plus c bytes), then per piece each round's ranges, output reserved at I and grown to I times the round's growth, and the previous round's output (kept); the thread's retained Jieba scratch at the longest round input L: 303L + 496 at its peak (202 a character kept). At most, over every chunk of c <= 4,000 bytes (the ceilings included): 568c + 1200 (t2s, s2t, tw2s), 669c + 1402 (s2tw, s2twp), 972c + 1402 (tw2sp). M2's whole pieces (below) keep p <= c = 4,000.
+- ICU4X (icu_segmenter 2.3.0, icu_segmenter_data 2.3.0): achievable, proved. `new_auto`: cjdict for Han and Hiragana, LSTM code-point models for Thai, Lao, Khmer, Burmese, hunits 27 each (fr7-tools/icu_heap_scan.py, logs/fr7-icu-scan.log; the least complex-property character is U+0E01, 3 bytes). Peak: the run's copy 3B + 8, breaks 8 (3C + 8), embedding ids 2 (3c + 8), backward hidden states 4h a character, 3 x 4h and 16h once: 49 B a byte + 844 (`ICU_HEAP`, `ICU_FIXED`, with a const assert on 4h/3).
+- Charge changes: ngram's map 75n -> 75n + 200 (each list's vec_peak); convert's copy and map bytes + 75 text -> max(bytes, 3 text + 8) + 72 text + 192; the guessed OPENCC_CHUNK_HEAP, JIEBA_CUT_HEAP, JIEBA_SEARCH_HEAP removed.
+
+### Verdicts, fixes and tests
+
+- C2 (true). 9f10904 RED (tests/memory.rs: `empty_elements_within_budget`, 4,096 empty elements for every packaged form at 64 KiB and at its own bound; packaged cases at each proof's worst list: a token a byte over an odd length, prefix words at every character, one HMM run, 1,333 U+34C6 and 714 U+3400 + U+3401 under conversion). Fix: the proved charges above.
+- New, short slots (true). be5b1cb RED (`field_highlighter_slots_within_later_charges`: the review's sequence, a 67-byte nonmatch then "a b", 30,000 bytes a mark later, 128 KiB). Fix: the 1,024-slot table (114,688 B) is built after the highlight that displaced, only where it fits the budget past the heap the call reports (marks and later charges included), and added to that heap. Ruling: no budget is reduced for the table, so no call is refused because a cache was built (output unchanged). Cost if wrong: none to output; a site whose budget is tight never builds its table, and short values keep sharing 64 slots.
+- M2 (true). fc87d8e RED (cjk `a_piece_converts_whole`: t2s spans 0..2145, s2tw 1,333 U+34C6 0..3999 and each its own conversion). Fix: each piece converts whole, as at 98eb1cb, on a one-thread rayon pool of the calling thread (`serial_rayon`: rayon-core 1.13.0 registry.rs:295-310 starts no thread; current_num_threads() is 1, so `use_parallel` is false; the serial output equals the parallel, opencc.rs:1412-1444). Guard: tests/opencc_threads.rs (rayon's global pool still unbuilt after converting rounds past 5,000 bytes). Cost if wrong: a thread-local registry a backend (leaked at exit).
+- I1 (true). 8625c20 RED (pg `array_preparation_within_its_limit`: `array_fill(''::text, ARRAY[4096])` at 64 kB). Fix: the slices and the output's fixed part (`cost::tags`' slots) checked together before either is reserved; the DETAIL names both.
+- I2 (true, ruling). The df lookup's index-dependent memory (manifest, parts list, pending rows one at a time: one row's stored text, fields and analysis) is read as a search for those terms reads it, once a term at a call site, and is documented as outside the limit (the error page says exactly what). Fixed: count_terms added every term's flag to df for every row (O(rows x terms)); now only the terms the row marked (`Holds::marked`), charged per term (+9 B). Ruling: a raw converted pending row converts twice (position bound, then tokenize), as the insert path does. Cost if wrong: a 128 KiB pending row passes a 64 kB setting outside it, as documented.
+- M4 (true). Test `an_insert_checks_no_recovery_state` with a pg_test counter of every `recovery_in_progress()` call (the cold-ask counter can't see a cached answer). RED impossible at its commit: round 6's fix is in; negative control instead (am.rs back to `read_meta` in a snapshot).
+- M6 (true). The DETAIL, the GUC's short and long descriptions, the limit's doc, highlight.md and pg/README.md: the regex claim (the largest pattern, once: patterns are tested one at a time), the refusal (the bound for a single token, a most of none charged as one token), "may use" -> "may count", and what outlives a call (Jieba at most 106 B a character, conversion 202 B a byte, RE_SKIP's cache, the rayon pool).
+- M7 (true). dc157f9 RED (bench/ab_tests/exit.sh: a timed run exiting 3 under `set -e`; pg_ab's release order), eb703ef fix: each timed capture `|| refuse` with its status; pg_ab stops its servers before it releases the bench lock. RED logs/fr7-m7-red.log (FAIL on all three paths), GREEN logs/fr7-m7-green.log, logs/fr7-m7-green-all.log (every ab_test PASS).
+
+### RED (8625c20: every test commit of the round, no fix; fr7-tools/fr7-red.sh, each in a copy of the tree, fr7-at.sh)
+
+- C2: `empty_elements_within_budget` FAILED (logs/fr7-red-memory.log): 4,096 empty elements at 64 KiB admitted with peak 66,056 past the heap 65,536 for jieba, jieba search_mode=off and jieba convert=t2s (the DAG's 520 B), and 65,568 for edge_ngram ngram=2,4 (its map's 32 B for an element of no byte, a fixed cost the 75n map charge missed: the same root, closed by `map`'s vec_peak). `packaged_heap_within_their_charge` and `tokenizer_heap_within_its_charge` passed with the old constants (guesses above these cases' peaks; the overflow was the fixed cost).
+- New: `field_highlighter_slots_within_later_charges` FAILED: the 3-byte value after the 67-byte one peaked at 115,696 with heap 93,408 (per mark 90,000) and 3,408 (per mark 0): the table was built inside the call and counted nowhere.
+- M2: `a_piece_converts_whole` FAILED (logs/fr7-red-cjk.log): t2s spans 0..2142 .. 2142..2145.
+- I1: `array_preparation_within_its_limit` FAILED (logs/fr7-red-i1.log): 4,096 empty strings at 64 kB refused with 53400 after the call's heap peaked 76,239 bytes (`highlight_bound` 76,192) past its start.
+
+### Fix commits and GREEN (each at its own commit, in a copy of its tree; fr7-tools/fr7-green.sh, logs/fr7-green*.log)
+
+- c4a7e87 C2 (the proofs): Jieba's three forms pass `empty_elements_within_budget`; edge_ngram still fails (65,568 past 65,536: logs/fr7-green-c2-memory.log), so the fix was incomplete: edge_ngram is its own tokenizer (`Tokenizer::EdgeNgram`), whose word ends are reserved at min(max, 64) on every call (analysis/ngram.rs:117), an element of no byte too, and the charge gave it 0. heap_bound's unit tests pass (logs/fr7-green-c2-lib.log).
+- 99d469e C2 follow-up: `edge_ends` charges that reservation (8 max bytes to 64, its growth past). GREEN: the memory binary passes whole, 24 of 24 (logs/fr7-green-c2b-memory.log); edge_ngram's 4,096 empty elements now bound at 65,568, admitted there at a peak of 65,568, and refused at 65,536 before allocating. heap_bound's unit tests pass (logs/fr7-green-c2b-lib.log).
+- 8e68028 New: `field_highlighter_slots_within_later_charges` passes; the memory binary's one failure there is edge_ngram's (logs/fr7-green-new-memory.log).
+- 1adadd0 M2: `a_piece_converts_whole` passes (logs/fr7-green-m2-lib.log), tests/opencc_threads.rs passes (logs/fr7-green-m2-threads.log); the memory binary's one failure is edge_ngram's.
+- 9b57cee I1: passes, 1 of 1 (logs/fr7-green-i1-array_preparation_within_its_limit.log).
+- eba58a1 I2: `snippet_df_holds_no_pending_list` passes (logs/fr7-green-i2-snippet_df.log).
+- b9a6aeb M6, e1319ea M6 follow-up: the page listed Jieba's regular-expression cache with the scratch a call counts; no call counts it. The page now keeps the regular expressions' search caches (a `regex` tokenizer's too, which it had not named) apart, outside every call, sized by the expression, not the text (lazy DFA caches capped at 2 MiB a direction); Jieba's context and the conversion scratch stay counted whole by each call. Ruling: a `regex` tokenizer's cache is documented, not charged. Cost if wrong: a call site's first regex-tokenized highlight allocates its caches (a few MiB at most, by the expression) outside the limit.
+- 3c26a2c M4: passes at its commit (logs/fr7-green-m4-an_insert_checks_no_recovery_state.log).
+
+### close3b's check17: t/053_pending_parts.pl's timeout (the controller's question)
+
+Verdict: slow under load. No hang, and no slowdown in this block from round 6's code (the baseline comparison is below).
+
+Evidence (logs/fr7-053/: close3b's two logs, user name redacted; my runs' regress and server logs):
+- The failing statement was the last block's reuse count, issued 16:45:11. At 16:48:12 the TAP timer fired and the node got an immediate shutdown. The server logs no error before it and no statement after it, so the count was still running when it was killed.
+- 053 was the only TAP file still running. Every other file's logs in close3b's tmp_check end by 16:43, so check17 itself added one backend's load.
+- The load came from outside (logs/fr6-p2i-heartbeat.log, 10 CPUs: 4 performance and 6 efficiency cores). The 1-minute average was 10-11 from 16:43 to 16:46:18. It then spiked: 25 at 16:46:38, 79 at 16:47:03 and 102 at 16:47:23, and it was still 61-72 through 16:48:43. The heartbeat's own 20 s interval stretched to 25 s.
+- That run was already slow before the count began. Its fresh reference (ref0) took 123.1 s against 64-77 s in passing runs, and its insert took 24.9 s against 10-18 s. In passing runs the count takes 64-82 s on 17 and 64-66 s on 18 (fr7-tools/fr7-053-times.py over every logged run: 12-16 g4, 12-19 close17/audit18/run18a, 12-20 run17a/b/run18b, 12-21 wp, 12-22 upgrade).
+- Charging the count the rate ref0 showed under the same load (about 0.55 of quiet) gives 87 s at load 11, about 48 s of quiet work. The next 94 s ran at a 1-minute load of 25 to 102, about 10-20 s of quiet work if the rate falls as 11/load. That totals 57-67 s of the 67 s the count's backend spends quiet (below), so it misses 180 s by a margin the spike alone explains.
+- The block has no second actor: one session counts over a table only it wrote, with no injection point attached and autovacuum off, on deterministic data (`test_entropy_text`). A wait or spin in it would recur every run, not once in 29 (21 logged passes, close3b's check18, and the six repetitions below).
+- Six repetitions of the block at c3e913b on 17 (fr7-tools/fr7_053_block.pl through fr7-053.sh under the load gate of 8, timer 900 s, a backend stack sample past 240 s) all pass (logs/fr7-053-r1.log, logs/fr7-053/regress_log_fr7_053_block-c3e913b). No rep reached the sampler. The count's wall time tracks its backend's CPU time, so it computes and does not wait:
+
+| rep | load before -> after (1/5/15 min) | ref0 s | count wall s | count backend CPU s | ref1 s |
+|---|---|---|---|---|---|
+| 1 | 7.1 8.5 9.8 -> 22.1 11.9 10.8 | 72.9 | 109.6 | 92.8 | 121.4 |
+| 2 | 13.5 16.4 13.4 -> 9.3 14.5 12.9 | 89.5 | 67.7 | 67.3 | 65.7 |
+| 3 | 5.7 11.0 11.8 -> 9.4 10.9 11.6 | 67.1 | 76.6 | 75.0 | 71.5 |
+| 4 | 15.8 11.4 11.6 -> 25.2 15.7 13.3 | 88.2 | 107.2 | 95.4 | 89.1 |
+| 5 | 11.9 17.8 15.0 -> 8.2 15.4 14.3 | 65.5 | 70.3 | 67.9 | 133.9 (under a spike to 50) |
+| 6 | 30.2 37.2 25.3 -> 15.5 31.0 24.0 | 103.0 | 75.7 | 74.5 | 86.5 |
+
+  Even CPU time rises with load, from 67 s to 95 s, as the scheduler moves the backend to efficiency cores. Wall time is 1.01-1.18 times the CPU time.
+- Ruling: the 180 s timer and the test stay as they are. The timer leaves 2.7 times the count's quiet time. The coordinator's condition for changing it was a query shown making progress with load alone explaining the time, and that holds here. But the failure needed an outside spike to 100 on a shared laptop, and a longer timer would hide a real slowdown in this block. Cost if wrong: another loaded close loses 053 the same way and has to be run again.
+
+### Negative controls
+
+- M4 (fr7-tools/fr7-m4ctl.sh: 3c26a2c with the insert path's `read_meta_writing` put back to `read_meta`): the test FAILS, "100 inserted rows checked the recovery state" (logs/fr7-m4ctl.log), so it sees the check it guards.
+
+Tokenizer peak over its charge (`tokenizer_heap_within_its_charge`, the largest of each form's texts), at 8625c20 (old charges) and c4a7e87 (the proofs): every form stays under 1, and the proven charges sit closer to the peaks.
+
+| form | old | proven |
+|---|---|---|
+| jieba (search) | 0.293 | 0.375 |
+| jieba search_mode=off | 0.336 | 0.282 |
+| convert=t2s | 0.185 | 0.338 |
+| convert=s2twp | 0.185 | 0.320 |
+| convert=tw2sp | 0.185 | 0.276 |
+| icu | 0.252 | 0.822 |
+| lindera (all forms) | unchanged | unchanged |

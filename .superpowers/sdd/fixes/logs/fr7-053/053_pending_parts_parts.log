@@ -1,0 +1,637 @@
+2026-12-22 16:42:36.502 PST [76703] LOG:  starting PostgreSQL 17.12 on aarch64-apple-darwin27.2.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit
+2026-12-22 16:42:36.503 PST [76703] LOG:  listening on Unix socket "/var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T/GMh4bwhnLH/.s.PGSQL.19166"
+2026-12-22 16:42:36.506 PST [76706] LOG:  database system was shut down at 2026-12-22 16:42:36 PST
+2026-12-22 16:42:36.509 PST [76703] LOG:  database system is ready to accept connections
+2026-12-22 16:42:36.637 PST [76711] 053_pending_parts.pl LOG:  statement: CREATE EXTENSION pg_bitbm25;
+2026-12-22 16:42:36.707 PST [76711] 053_pending_parts.pl LOG:  statement: CREATE EXTENSION injection_points
+2026-12-22 16:42:36.723 PST [76713] 053_pending_parts.pl LOG:  statement: SELECT to_regproc('bitbm25.test_reference_check') IS NULL
+2026-12-22 16:42:36.736 PST [76715] 053_pending_parts.pl LOG:  statement: CREATE TABLE mp (id int, body text);
+2026-12-22 16:42:36.741 PST [76715] 053_pending_parts.pl LOG:  statement: INSERT INTO mp SELECT g, 'w' || g % 10 FROM generate_series(1, 300) g;
+2026-12-22 16:42:36.743 PST [76715] 053_pending_parts.pl LOG:  statement: CREATE INDEX mp_idx ON mp USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864);
+2026-12-22 16:42:36.755 PST [76715] 053_pending_parts.pl LOG:  statement: INSERT INTO mp SELECT g, 'w' || g % 10 || ' late' FROM generate_series(1001, 1100) g;
+2026-12-22 16:42:36.781 PST [76717] 053_pending_parts.pl LOG:  statement: BEGIN;
+2026-12-22 16:42:36.782 PST [76717] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM bitbm25.measure_pending_peaks('mp_idx'::regclass, $$SELECT id FROM mp WHERE body ==> 'w1 OR late'$$);
+2026-12-22 16:42:36.791 PST [76717] 053_pending_parts.pl LOG:  statement: SELECT txid_current_if_assigned() IS NULL;
+2026-12-22 16:42:36.792 PST [76717] 053_pending_parts.pl LOG:  statement: COMMIT;
+2026-12-22 16:42:36.804 PST [76719] 053_pending_parts.pl LOG:  statement: CREATE TABLE sp (id int, body text, n int, grp int, doc jsonb);
+2026-12-22 16:42:36.810 PST [76719] 053_pending_parts.pl LOG:  statement: INSERT INTO sp SELECT g, 'w' || g % 10 || ' common', g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1, 300) g;
+2026-12-22 16:42:36.813 PST [76719] 053_pending_parts.pl LOG:  statement: CREATE INDEX sp_idx ON sp USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864);
+2026-12-22 16:42:36.866 PST [76721] 053_pending_parts.pl LOG:  statement: INSERT INTO sp SELECT g, 'a1 common w' || g % 10, g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1001, 1001 + 100 - 1) g
+2026-12-22 16:42:36.899 PST [76723] 053_pending_parts.pl LOG:  statement: INSERT INTO sp VALUES (1500, 'p common', 1, 1, '{"p": "x"}')
+2026-12-22 16:42:36.918 PST [76725] 053_pending_parts.pl LOG:  statement: SELECT split_part(bitbm25.test_pending_json('sp_idx'::regclass), ';', 1)
+2026-12-22 16:42:36.940 PST [76727] 053_pending_parts.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-22 16:42:36.941 PST [76727] 053_pending_parts.pl LOG:  statement: SELECT injection_points_set_local();
+2026-12-22 16:42:36.942 PST [76727] 053_pending_parts.pl LOG:  statement: SELECT injection_points_attach('bitbm25-flush-after-write', 'wait')
+	;
+2026-12-22 16:42:36.943 PST [76727] 053_pending_parts.pl LOG:  statement: VACUUM sp;
+2026-12-22 16:42:36.953 PST [76729] 053_pending_parts.pl LOG:  statement: SELECT count(*) > 0 FROM pg_stat_activity
+			WHERE backend_type = 'client backend' AND wait_event = 'bitbm25-flush-after-write'
+		
+2026-12-22 16:42:36.970 PST [76731] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'sp_idx'::regclass AND granted AND pid = 76727
+2026-12-22 16:42:36.986 PST [76733] 053_pending_parts.pl LOG:  statement: INSERT INTO sp SELECT g, 'b1 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'y' || g) FROM generate_series(2001, 2001 + 100 - 1) g
+2026-12-22 16:42:37.017 PST [76735] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'sp_idx'::regclass AND granted AND pid = 76727
+2026-12-22 16:42:37.032 PST [76737] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND NOT granted
+2026-12-22 16:42:37.045 PST [76739] 053_pending_parts.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 16:42:37.046 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sp WHERE body ==> 'common'
+	;
+2026-12-22 16:42:37.074 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:37.093 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:37.117 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:37.188 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:37.217 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:37.238 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:37.256 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:37.275 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:37.297 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sp_idx'::regclass)
+	;
+2026-12-22 16:42:37.319 PST [76745] 053_pending_parts.pl LOG:  statement: INSERT INTO sp SELECT g, 'c2 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'z') FROM generate_series(3001, 3001 + 50 - 1) g
+2026-12-22 16:42:37.333 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sp WHERE body ==> 'common'
+	;
+2026-12-22 16:42:37.336 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:37.360 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:37.382 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:37.400 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:37.425 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:37.444 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:37.465 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:37.484 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:37.501 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sp_idx'::regclass)
+	;
+2026-12-22 16:42:37.504 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT rows || ':' || cached_len || ':' || actual_len FROM bitbm25.test_pending_parts('sp_idx'::regclass)
+	;
+2026-12-22 16:42:37.516 PST [76758] 053_pending_parts.pl LOG:  statement: SELECT injection_points_detach('bitbm25-flush-after-write')
+2026-12-22 16:42:37.528 PST [76760] 053_pending_parts.pl LOG:  statement: SELECT injection_points_wakeup('bitbm25-flush-after-write')
+2026-12-22 16:42:37.532 PST [76727] 053_pending_parts.pl LOG:  statement: SELECT 'flushed'
+	;
+2026-12-22 16:42:37.534 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:37.534 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sp WHERE body ==> 'common'
+	;
+2026-12-22 16:42:37.547 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:37.564 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:37.585 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:37.609 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:37.628 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:37.663 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:37.676 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:37.689 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:37.705 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sp_idx'::regclass)
+	;
+2026-12-22 16:42:37.708 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT rows || ':' || cached_len || ':' || actual_len FROM bitbm25.test_pending_parts('sp_idx'::regclass)
+	;
+2026-12-22 16:42:37.713 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:37.730 PST [76773] 053_pending_parts.pl LOG:  statement: INSERT INTO sp SELECT g, 'd3 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'w') FROM generate_series(4001, 4001 + 300 - 1) g
+2026-12-22 16:42:37.786 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:37.788 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sp WHERE body ==> 'common'
+	;
+2026-12-22 16:42:37.817 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:37.839 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:37.859 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:37.882 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:37.904 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:37.927 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:37.946 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:37.965 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sp_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:37.981 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:37.981 PST [76739] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sp_idx'::regclass)
+	;
+2026-12-22 16:42:37.995 PST [76801] 053_pending_parts.pl LOG:  statement: CREATE TABLE sm (id int, body text, n int, grp int, doc jsonb);
+2026-12-22 16:42:38.004 PST [76801] 053_pending_parts.pl LOG:  statement: INSERT INTO sm SELECT g, 'w' || g % 10 || ' common', g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1, 300) g;
+2026-12-22 16:42:38.014 PST [76801] 053_pending_parts.pl LOG:  statement: CREATE INDEX sm_idx ON sm USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864, pending_analyzed = false);
+2026-12-22 16:42:38.082 PST [76812] 053_pending_parts.pl LOG:  statement: INSERT INTO sm SELECT g, 'a1 common w' || g % 10, g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1001, 1001 + 100 - 1) g
+2026-12-22 16:42:38.133 PST [76818] 053_pending_parts.pl LOG:  statement: ALTER INDEX sm_idx SET (pending_analyzed = true)
+2026-12-22 16:42:38.154 PST [76822] 053_pending_parts.pl LOG:  statement: INSERT INTO sm VALUES (1500, 'p common', 1, 1, '{"p": "x"}')
+2026-12-22 16:42:38.177 PST [76826] 053_pending_parts.pl LOG:  statement: SELECT split_part(bitbm25.test_pending_json('sm_idx'::regclass), ';', 1)
+2026-12-22 16:42:38.197 PST [76830] 053_pending_parts.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-22 16:42:38.199 PST [76830] 053_pending_parts.pl LOG:  statement: SELECT injection_points_set_local();
+2026-12-22 16:42:38.199 PST [76830] 053_pending_parts.pl LOG:  statement: SELECT injection_points_attach('bitbm25-flush-after-write', 'wait')
+	;
+2026-12-22 16:42:38.200 PST [76830] 053_pending_parts.pl LOG:  statement: VACUUM sm;
+2026-12-22 16:42:38.215 PST [76834] 053_pending_parts.pl LOG:  statement: SELECT count(*) > 0 FROM pg_stat_activity
+			WHERE backend_type = 'client backend' AND wait_event = 'bitbm25-flush-after-write'
+		
+2026-12-22 16:42:38.235 PST [76836] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'sm_idx'::regclass AND granted AND pid = 76830
+2026-12-22 16:42:38.263 PST [76838] 053_pending_parts.pl LOG:  statement: INSERT INTO sm SELECT g, 'b1 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'y' || g) FROM generate_series(2001, 2001 + 100 - 1) g
+2026-12-22 16:42:38.303 PST [76843] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'sm_idx'::regclass AND granted AND pid = 76830
+2026-12-22 16:42:38.320 PST [76848] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND NOT granted
+2026-12-22 16:42:38.343 PST [76852] 053_pending_parts.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 16:42:38.343 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sm WHERE body ==> 'common'
+	;
+2026-12-22 16:42:38.378 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:38.394 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:38.415 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:38.435 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:38.455 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:38.472 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:38.496 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:38.516 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:38.533 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sm_idx'::regclass)
+	;
+2026-12-22 16:42:38.553 PST [76863] 053_pending_parts.pl LOG:  statement: INSERT INTO sm SELECT g, 'c2 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'z') FROM generate_series(3001, 3001 + 50 - 1) g
+2026-12-22 16:42:38.571 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sm WHERE body ==> 'common'
+	;
+2026-12-22 16:42:38.574 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:38.599 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:38.627 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:38.648 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:38.674 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:38.702 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:38.723 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:38.750 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:38.770 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sm_idx'::regclass)
+	;
+2026-12-22 16:42:38.773 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT rows || ':' || cached_len || ':' || actual_len FROM bitbm25.test_pending_parts('sm_idx'::regclass)
+	;
+2026-12-22 16:42:38.795 PST [76867] 053_pending_parts.pl LOG:  statement: SELECT injection_points_detach('bitbm25-flush-after-write')
+2026-12-22 16:42:38.815 PST [76869] 053_pending_parts.pl LOG:  statement: SELECT injection_points_wakeup('bitbm25-flush-after-write')
+2026-12-22 16:42:38.822 PST [76830] 053_pending_parts.pl LOG:  statement: SELECT 'flushed'
+	;
+2026-12-22 16:42:38.826 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:38.827 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sm WHERE body ==> 'common'
+	;
+2026-12-22 16:42:38.844 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:38.858 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:38.874 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:38.885 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:38.897 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:38.914 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:38.929 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:38.946 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:38.957 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sm_idx'::regclass)
+	;
+2026-12-22 16:42:38.958 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT rows || ':' || cached_len || ':' || actual_len FROM bitbm25.test_pending_parts('sm_idx'::regclass)
+	;
+2026-12-22 16:42:38.960 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:38.974 PST [76871] 053_pending_parts.pl LOG:  statement: ALTER INDEX sm_idx SET (pending_analyzed = false)
+2026-12-22 16:42:38.993 PST [76873] 053_pending_parts.pl LOG:  statement: INSERT INTO sm SELECT g, 'd3 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'w') FROM generate_series(4001, 4001 + 300 - 1) g
+2026-12-22 16:42:39.055 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:39.055 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sm WHERE body ==> 'common'
+	;
+2026-12-22 16:42:39.087 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:39.111 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:39.132 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:39.157 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:39.178 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:39.198 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:39.215 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:39.231 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sm_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:39.250 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:39.250 PST [76852] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sm_idx'::regclass)
+	;
+2026-12-22 16:42:39.261 PST [76875] 053_pending_parts.pl LOG:  statement: SELECT array_to_string(bitbm25.test_pending_kinds('sm_idx'::regclass), ',')
+2026-12-22 16:42:39.277 PST [76877] 053_pending_parts.pl LOG:  statement: CREATE TABLE sc (id int, body text, n int, grp int, doc jsonb);
+2026-12-22 16:42:39.281 PST [76877] 053_pending_parts.pl LOG:  statement: INSERT INTO sc SELECT g, 'w' || g % 10 || ' common', g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1, 300) g;
+2026-12-22 16:42:39.285 PST [76877] 053_pending_parts.pl LOG:  statement: CREATE INDEX sc_idx ON sc USING bitbm25 (body, n, doc) WITH (max_mutable_segment_size = 67108864);
+2026-12-22 16:42:39.332 PST [76879] 053_pending_parts.pl LOG:  statement: CREATE TABLE sc_twin (id int, body text, n int, grp int, doc jsonb);
+2026-12-22 16:42:39.340 PST [76879] 053_pending_parts.pl LOG:  statement: INSERT INTO sc_twin SELECT g, 'w' || g % 10 || ' common', g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1, 300) g;
+2026-12-22 16:42:39.344 PST [76879] 053_pending_parts.pl LOG:  statement: CREATE INDEX sc_twin_idx ON sc_twin USING bitbm25 (body, n, doc) WITH (max_mutable_segment_size = 67108864);
+2026-12-22 16:42:39.397 PST [76881] 053_pending_parts.pl LOG:  statement: INSERT INTO sc SELECT g, 'a1 common w' || g % 10, g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1001, 1001 + 100 - 1) g
+2026-12-22 16:42:39.431 PST [76883] 053_pending_parts.pl LOG:  statement: INSERT INTO sc_twin SELECT g, 'a1 common w' || g % 10, g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1001, 1001 + 100 - 1) g
+2026-12-22 16:42:39.494 PST [76885] 053_pending_parts.pl LOG:  statement: INSERT INTO sc VALUES (1500, 'p common', 1, 1, '{"p": "x"}')
+2026-12-22 16:42:39.517 PST [76887] 053_pending_parts.pl LOG:  statement: INSERT INTO sc_twin VALUES (1500, 'p common', 1, 1, '{"p": "x"}')
+2026-12-22 16:42:39.535 PST [76889] 053_pending_parts.pl LOG:  statement: SELECT split_part(bitbm25.test_pending_json('sc_idx'::regclass), ';', 1)
+2026-12-22 16:42:39.557 PST [76891] 053_pending_parts.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-22 16:42:39.557 PST [76891] 053_pending_parts.pl LOG:  statement: SELECT injection_points_set_local();
+2026-12-22 16:42:39.558 PST [76891] 053_pending_parts.pl LOG:  statement: SELECT injection_points_attach('bitbm25-flush-after-write', 'wait')
+	;
+2026-12-22 16:42:39.558 PST [76891] 053_pending_parts.pl LOG:  statement: VACUUM sc;
+2026-12-22 16:42:39.571 PST [76893] 053_pending_parts.pl LOG:  statement: SELECT count(*) > 0 FROM pg_stat_activity
+			WHERE backend_type = 'client backend' AND wait_event = 'bitbm25-flush-after-write'
+		
+2026-12-22 16:42:39.595 PST [76895] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'sc_idx'::regclass AND granted AND pid = 76891
+2026-12-22 16:42:39.612 PST [76897] 053_pending_parts.pl LOG:  statement: INSERT INTO sc SELECT g, 'b1 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'y' || g) FROM generate_series(2001, 2001 + 100 - 1) g
+2026-12-22 16:42:39.654 PST [76899] 053_pending_parts.pl LOG:  statement: INSERT INTO sc_twin SELECT g, 'b1 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'y' || g) FROM generate_series(2001, 2001 + 100 - 1) g
+2026-12-22 16:42:39.692 PST [76901] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'sc_idx'::regclass AND granted AND pid = 76891
+2026-12-22 16:42:39.714 PST [76903] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND NOT granted
+2026-12-22 16:42:39.730 PST [76905] 053_pending_parts.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 16:42:39.731 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sc WHERE body ==> 'common'
+	;
+2026-12-22 16:42:39.760 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:39.787 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:39.804 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:39.823 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:39.849 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:39.888 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:39.906 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:39.932 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:39.950 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc WHERE body ==> 'common' AND n > 7
+	;
+2026-12-22 16:42:39.968 PST [76907] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc_twin WHERE body ==> 'common' AND n > 7
+2026-12-22 16:42:39.999 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc WHERE body ==> 'b1 OR c2' AND n BETWEEN 2 AND 5
+	;
+2026-12-22 16:42:40.019 PST [76909] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc_twin WHERE body ==> 'b1 OR c2' AND n BETWEEN 2 AND 5
+2026-12-22 16:42:40.068 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT id, bitbm25.score(ctid) FROM sc WHERE body ==> 'w1 OR d3' AND n % 2 = 0 ORDER BY 2 DESC, id LIMIT 20
+	;
+2026-12-22 16:42:40.087 PST [76911] 053_pending_parts.pl LOG:  statement: SELECT id, bitbm25.score(ctid) FROM sc_twin WHERE body ==> 'w1 OR d3' AND n % 2 = 0 ORDER BY 2 DESC, id LIMIT 20
+2026-12-22 16:42:40.130 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sc_idx'::regclass)
+	;
+2026-12-22 16:42:40.142 PST [76913] 053_pending_parts.pl LOG:  statement: INSERT INTO sc SELECT g, 'c2 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'z') FROM generate_series(3001, 3001 + 50 - 1) g
+2026-12-22 16:42:40.169 PST [76915] 053_pending_parts.pl LOG:  statement: INSERT INTO sc_twin SELECT g, 'c2 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'z') FROM generate_series(3001, 3001 + 50 - 1) g
+2026-12-22 16:42:40.188 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sc WHERE body ==> 'common'
+	;
+2026-12-22 16:42:40.192 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:40.214 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:40.232 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:40.248 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:40.265 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:40.287 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:40.307 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:40.327 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:40.347 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc WHERE body ==> 'common' AND n > 7
+	;
+2026-12-22 16:42:40.359 PST [76917] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc_twin WHERE body ==> 'common' AND n > 7
+2026-12-22 16:42:40.388 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc WHERE body ==> 'b1 OR c2' AND n BETWEEN 2 AND 5
+	;
+2026-12-22 16:42:40.402 PST [76919] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc_twin WHERE body ==> 'b1 OR c2' AND n BETWEEN 2 AND 5
+2026-12-22 16:42:40.440 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT id, bitbm25.score(ctid) FROM sc WHERE body ==> 'w1 OR d3' AND n % 2 = 0 ORDER BY 2 DESC, id LIMIT 20
+	;
+2026-12-22 16:42:40.456 PST [76921] 053_pending_parts.pl LOG:  statement: SELECT id, bitbm25.score(ctid) FROM sc_twin WHERE body ==> 'w1 OR d3' AND n % 2 = 0 ORDER BY 2 DESC, id LIMIT 20
+2026-12-22 16:42:40.495 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sc_idx'::regclass)
+	;
+2026-12-22 16:42:40.497 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT rows || ':' || cached_len || ':' || actual_len FROM bitbm25.test_pending_parts('sc_idx'::regclass)
+	;
+2026-12-22 16:42:40.512 PST [76923] 053_pending_parts.pl LOG:  statement: SELECT injection_points_detach('bitbm25-flush-after-write')
+2026-12-22 16:42:40.524 PST [76925] 053_pending_parts.pl LOG:  statement: SELECT injection_points_wakeup('bitbm25-flush-after-write')
+2026-12-22 16:42:40.529 PST [76891] 053_pending_parts.pl LOG:  statement: SELECT 'flushed'
+	;
+2026-12-22 16:42:40.532 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:40.533 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sc WHERE body ==> 'common'
+	;
+2026-12-22 16:42:40.542 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:40.555 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:40.569 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:40.584 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:40.600 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:40.620 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:40.635 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:40.659 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:40.668 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc WHERE body ==> 'common' AND n > 7
+	;
+2026-12-22 16:42:40.681 PST [76927] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc_twin WHERE body ==> 'common' AND n > 7
+2026-12-22 16:42:40.719 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc WHERE body ==> 'b1 OR c2' AND n BETWEEN 2 AND 5
+	;
+2026-12-22 16:42:40.735 PST [76929] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc_twin WHERE body ==> 'b1 OR c2' AND n BETWEEN 2 AND 5
+2026-12-22 16:42:40.764 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT id, bitbm25.score(ctid) FROM sc WHERE body ==> 'w1 OR d3' AND n % 2 = 0 ORDER BY 2 DESC, id LIMIT 20
+	;
+2026-12-22 16:42:40.780 PST [76931] 053_pending_parts.pl LOG:  statement: SELECT id, bitbm25.score(ctid) FROM sc_twin WHERE body ==> 'w1 OR d3' AND n % 2 = 0 ORDER BY 2 DESC, id LIMIT 20
+2026-12-22 16:42:40.812 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sc_idx'::regclass)
+	;
+2026-12-22 16:42:40.815 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT rows || ':' || cached_len || ':' || actual_len FROM bitbm25.test_pending_parts('sc_idx'::regclass)
+	;
+2026-12-22 16:42:40.818 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:40.837 PST [76933] 053_pending_parts.pl LOG:  statement: INSERT INTO sc SELECT g, 'd3 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'w') FROM generate_series(4001, 4001 + 300 - 1) g
+2026-12-22 16:42:40.910 PST [76935] 053_pending_parts.pl LOG:  statement: INSERT INTO sc_twin SELECT g, 'd3 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'w') FROM generate_series(4001, 4001 + 300 - 1) g
+2026-12-22 16:42:40.984 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:40.986 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sc WHERE body ==> 'common'
+	;
+2026-12-22 16:42:41.014 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:41.035 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:41.060 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:41.081 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:41.099 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:41.121 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:41.144 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:41.163 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sc_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:41.185 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc WHERE body ==> 'common' AND n > 7
+	;
+2026-12-22 16:42:41.198 PST [76947] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc_twin WHERE body ==> 'common' AND n > 7
+2026-12-22 16:42:41.246 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc WHERE body ==> 'b1 OR c2' AND n BETWEEN 2 AND 5
+	;
+2026-12-22 16:42:41.259 PST [76953] 053_pending_parts.pl LOG:  statement: SELECT array_agg(id ORDER BY id) FROM sc_twin WHERE body ==> 'b1 OR c2' AND n BETWEEN 2 AND 5
+2026-12-22 16:42:41.337 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT id, bitbm25.score(ctid) FROM sc WHERE body ==> 'w1 OR d3' AND n % 2 = 0 ORDER BY 2 DESC, id LIMIT 20
+	;
+2026-12-22 16:42:41.351 PST [76961] 053_pending_parts.pl LOG:  statement: SELECT id, bitbm25.score(ctid) FROM sc_twin WHERE body ==> 'w1 OR d3' AND n % 2 = 0 ORDER BY 2 DESC, id LIMIT 20
+2026-12-22 16:42:41.390 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:41.392 PST [76905] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sc_idx'::regclass)
+	;
+2026-12-22 16:42:41.406 PST [76969] 053_pending_parts.pl LOG:  statement: CREATE TABLE sg (id int, body text, n int, grp int, doc jsonb);
+2026-12-22 16:42:41.413 PST [76969] 053_pending_parts.pl LOG:  statement: INSERT INTO sg SELECT g, 'w' || g % 10 || ' common', g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1, 300) g;
+2026-12-22 16:42:41.415 PST [76969] 053_pending_parts.pl LOG:  statement: CREATE INDEX sg_idx ON sg USING bitbm25 (body, grp, doc) WITH (max_mutable_segment_size = 67108864, partition_by = 'grp');
+2026-12-22 16:42:41.498 PST [76982] 053_pending_parts.pl LOG:  statement: INSERT INTO sg SELECT g, 'a1 common w' || g % 10, g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1001, 1001 + 100 - 1) g
+2026-12-22 16:42:41.572 PST [76990] 053_pending_parts.pl LOG:  statement: INSERT INTO sg VALUES (1500, 'p common', 1, 1, '{"p": "x"}')
+2026-12-22 16:42:41.589 PST [76994] 053_pending_parts.pl LOG:  statement: SELECT split_part(bitbm25.test_pending_json('sg_idx'::regclass), ';', 1)
+2026-12-22 16:42:41.611 PST [76998] 053_pending_parts.pl LOG:  statement: SELECT pg_backend_pid()
+	;
+2026-12-22 16:42:41.612 PST [76998] 053_pending_parts.pl LOG:  statement: SELECT injection_points_set_local();
+2026-12-22 16:42:41.613 PST [76998] 053_pending_parts.pl LOG:  statement: SELECT injection_points_attach('bitbm25-flush-after-write', 'wait')
+	;
+2026-12-22 16:42:41.614 PST [76998] 053_pending_parts.pl LOG:  statement: VACUUM sg;
+2026-12-22 16:42:41.624 PST [77001] 053_pending_parts.pl LOG:  statement: SELECT count(*) > 0 FROM pg_stat_activity
+			WHERE backend_type = 'client backend' AND wait_event = 'bitbm25-flush-after-write'
+		
+2026-12-22 16:42:41.641 PST [77003] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'sg_idx'::regclass AND granted AND pid = 76998
+2026-12-22 16:42:41.660 PST [77006] 053_pending_parts.pl LOG:  statement: INSERT INTO sg SELECT g, 'b1 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'y' || g) FROM generate_series(2001, 2001 + 100 - 1) g
+2026-12-22 16:42:41.696 PST [77012] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'sg_idx'::regclass AND granted AND pid = 76998
+2026-12-22 16:42:41.715 PST [77016] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND NOT granted
+2026-12-22 16:42:41.744 PST [77019] 053_pending_parts.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 16:42:41.746 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sg WHERE body ==> 'common'
+	;
+2026-12-22 16:42:41.772 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:41.792 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:41.813 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:41.838 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:41.856 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:41.884 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:41.934 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:41.976 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:41.996 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sg_idx'::regclass)
+	;
+2026-12-22 16:42:42.014 PST [77046] 053_pending_parts.pl LOG:  statement: INSERT INTO sg SELECT g, 'c2 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'z') FROM generate_series(3001, 3001 + 50 - 1) g
+2026-12-22 16:42:42.047 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sg WHERE body ==> 'common'
+	;
+2026-12-22 16:42:42.052 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:42.072 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:42.090 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:42.113 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:42.136 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:42.155 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:42.174 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:42.195 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:42.213 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sg_idx'::regclass)
+	;
+2026-12-22 16:42:42.214 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT rows || ':' || cached_len || ':' || actual_len FROM bitbm25.test_pending_parts('sg_idx'::regclass)
+	;
+2026-12-22 16:42:42.227 PST [77065] 053_pending_parts.pl LOG:  statement: SELECT injection_points_detach('bitbm25-flush-after-write')
+2026-12-22 16:42:42.240 PST [77069] 053_pending_parts.pl LOG:  statement: SELECT injection_points_wakeup('bitbm25-flush-after-write')
+2026-12-22 16:42:42.254 PST [76998] 053_pending_parts.pl LOG:  statement: SELECT 'flushed'
+	;
+2026-12-22 16:42:42.257 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:42.259 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sg WHERE body ==> 'common'
+	;
+2026-12-22 16:42:42.268 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:42.279 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:42.291 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:42.300 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:42.310 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:42.318 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:42.328 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:42.341 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:42.351 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sg_idx'::regclass)
+	;
+2026-12-22 16:42:42.352 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT rows || ':' || cached_len || ':' || actual_len FROM bitbm25.test_pending_parts('sg_idx'::regclass)
+	;
+2026-12-22 16:42:42.353 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:42.363 PST [77088] 053_pending_parts.pl LOG:  statement: INSERT INTO sg SELECT g, 'd3 common w' || g % 10, g % 13, g % 3, jsonb_build_object('p', 'w') FROM generate_series(4001, 4001 + 300 - 1) g
+2026-12-22 16:42:42.404 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:42.405 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM sg WHERE body ==> 'common'
+	;
+2026-12-22 16:42:42.429 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'common')
+	;
+2026-12-22 16:42:42.448 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'a1')
+	;
+2026-12-22 16:42:42.465 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'b1')
+	;
+2026-12-22 16:42:42.486 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'c2')
+	;
+2026-12-22 16:42:42.502 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'd3')
+	;
+2026-12-22 16:42:42.518 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'w1 OR a1')
+	;
+2026-12-22 16:42:42.533 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'w2 b1')
+	;
+2026-12-22 16:42:42.551 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('sg_idx'::regclass, 'p')
+	;
+2026-12-22 16:42:42.571 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()
+	;
+2026-12-22 16:42:42.571 PST [77019] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('sg_idx'::regclass)
+	;
+2026-12-22 16:42:42.586 PST [77120] 053_pending_parts.pl LOG:  statement: CREATE TABLE dd_false (id int, body text, doc jsonb);
+2026-12-22 16:42:42.594 PST [77120] 053_pending_parts.pl LOG:  statement: INSERT INTO dd_false SELECT g, 'w' || g % 10 || ' apple', jsonb_build_object('a', g) FROM generate_series(1, 300) g;
+2026-12-22 16:42:42.597 PST [77120] 053_pending_parts.pl LOG:  statement: CREATE INDEX dd_false_idx ON dd_false USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864, pending_analyzed = false);
+2026-12-22 16:42:42.636 PST [77120] 053_pending_parts.pl LOG:  statement: INSERT INTO dd_false SELECT g, 'w' || g % 10 || ' apple first', jsonb_build_object('a', g) FROM generate_series(1001, 1100) g;
+2026-12-22 16:42:42.656 PST [77139] 053_pending_parts.pl LOG:  statement: SELECT injection_points_set_local();
+2026-12-22 16:42:42.657 PST [77139] 053_pending_parts.pl LOG:  statement: SELECT injection_points_attach('bitbm25-flush-after-write', 'wait')
+	;
+2026-12-22 16:42:42.657 PST [77139] 053_pending_parts.pl LOG:  statement: VACUUM dd_false;
+2026-12-22 16:42:42.666 PST [77142] 053_pending_parts.pl LOG:  statement: SELECT count(*) > 0 FROM pg_stat_activity
+			WHERE backend_type = 'client backend' AND wait_event = 'bitbm25-flush-after-write'
+		
+2026-12-22 16:42:42.683 PST [77148] 053_pending_parts.pl LOG:  statement: INSERT INTO dd_false SELECT g, 'w' || g % 10 || ' apple second', jsonb_build_object('a', g) FROM generate_series(2001, 2100) g
+2026-12-22 16:42:42.707 PST [77150] 053_pending_parts.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 16:42:42.708 PST [77150] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM dd_false WHERE body ==> 'apple'
+	;
+2026-12-22 16:42:42.732 PST [77152] 053_pending_parts.pl LOG:  statement: INSERT INTO dd_false SELECT g, 'w' || g % 10 || ' apple third', jsonb_build_object('a', g) FROM generate_series(3001, 3050) g
+2026-12-22 16:42:42.745 PST [77150] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM dd_false WHERE body ==> 'apple'
+	;
+2026-12-22 16:42:42.749 PST [77150] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('dd_false_idx'::regclass)
+	;
+2026-12-22 16:42:42.758 PST [77156] 053_pending_parts.pl LOG:  statement: SELECT injection_points_detach('bitbm25-flush-after-write')
+2026-12-22 16:42:42.769 PST [77158] 053_pending_parts.pl LOG:  statement: SELECT injection_points_wakeup('bitbm25-flush-after-write')
+2026-12-22 16:42:42.772 PST [77139] 053_pending_parts.pl LOG:  statement: SELECT 'flushed'
+	;
+2026-12-22 16:42:42.780 PST [77160] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_search_bits('dd_false_idx'::regclass, 'apple', 1000)
+2026-12-22 16:42:42.795 PST [77150] 053_pending_parts.pl LOG:  statement: SELECT injection_points_set_local();
+2026-12-22 16:42:42.795 PST [77150] 053_pending_parts.pl LOG:  statement: SELECT injection_points_attach('bitbm25-pending-before-decode', 'wait')
+	;
+2026-12-22 16:42:42.796 PST [77150] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('dd_false_idx'::regclass, 'apple');
+2026-12-22 16:42:42.806 PST [77165] 053_pending_parts.pl LOG:  statement: SELECT count(*) > 0 FROM pg_stat_activity
+			WHERE backend_type = 'client backend' AND wait_event = 'bitbm25-pending-before-decode'
+		
+2026-12-22 16:42:42.820 PST [77169] 053_pending_parts.pl LOG:  statement: INSERT INTO dd_false VALUES (9000, 'w1 apple late', jsonb_build_object('late', 1))
+2026-12-22 16:42:42.837 PST [77173] 053_pending_parts.pl LOG:  statement: SELECT split_part(bitbm25.test_pending_json('dd_false_idx'::regclass), ';', 1)
+2026-12-22 16:42:42.852 PST [77176] 053_pending_parts.pl LOG:  statement: SELECT injection_points_detach('bitbm25-pending-before-decode')
+2026-12-22 16:42:42.861 PST [77178] 053_pending_parts.pl LOG:  statement: SELECT injection_points_wakeup('bitbm25-pending-before-decode')
+2026-12-22 16:42:42.880 PST [77150] 053_pending_parts.pl LOG:  statement: SELECT 'done'
+	;
+2026-12-22 16:42:42.881 PST [77150] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('dd_false_idx'::regclass)
+	;
+2026-12-22 16:42:42.891 PST [77180] 053_pending_parts.pl LOG:  statement: CREATE TABLE dd_true (id int, body text, doc jsonb);
+2026-12-22 16:42:42.896 PST [77180] 053_pending_parts.pl LOG:  statement: INSERT INTO dd_true SELECT g, 'w' || g % 10 || ' apple', jsonb_build_object('a', g) FROM generate_series(1, 300) g;
+2026-12-22 16:42:42.897 PST [77180] 053_pending_parts.pl LOG:  statement: CREATE INDEX dd_true_idx ON dd_true USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864, pending_analyzed = true);
+2026-12-22 16:42:42.937 PST [77180] 053_pending_parts.pl LOG:  statement: INSERT INTO dd_true SELECT g, 'w' || g % 10 || ' apple first', jsonb_build_object('a', g) FROM generate_series(1001, 1100) g;
+2026-12-22 16:42:42.960 PST [77182] 053_pending_parts.pl LOG:  statement: SELECT injection_points_set_local();
+2026-12-22 16:42:42.960 PST [77182] 053_pending_parts.pl LOG:  statement: SELECT injection_points_attach('bitbm25-flush-after-write', 'wait')
+	;
+2026-12-22 16:42:42.961 PST [77182] 053_pending_parts.pl LOG:  statement: VACUUM dd_true;
+2026-12-22 16:42:42.971 PST [77186] 053_pending_parts.pl LOG:  statement: SELECT count(*) > 0 FROM pg_stat_activity
+			WHERE backend_type = 'client backend' AND wait_event = 'bitbm25-flush-after-write'
+		
+2026-12-22 16:42:42.985 PST [77188] 053_pending_parts.pl LOG:  statement: INSERT INTO dd_true SELECT g, 'w' || g % 10 || ' apple second', jsonb_build_object('a', g) FROM generate_series(2001, 2100) g
+2026-12-22 16:42:43.018 PST [77194] 053_pending_parts.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 16:42:43.018 PST [77194] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM dd_true WHERE body ==> 'apple'
+	;
+2026-12-22 16:42:43.049 PST [77196] 053_pending_parts.pl LOG:  statement: INSERT INTO dd_true SELECT g, 'w' || g % 10 || ' apple third', jsonb_build_object('a', g) FROM generate_series(3001, 3050) g
+2026-12-22 16:42:43.064 PST [77194] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM dd_true WHERE body ==> 'apple'
+	;
+2026-12-22 16:42:43.068 PST [77194] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('dd_true_idx'::regclass)
+	;
+2026-12-22 16:42:43.079 PST [77198] 053_pending_parts.pl LOG:  statement: SELECT injection_points_detach('bitbm25-flush-after-write')
+2026-12-22 16:42:43.089 PST [77200] 053_pending_parts.pl LOG:  statement: SELECT injection_points_wakeup('bitbm25-flush-after-write')
+2026-12-22 16:42:43.094 PST [77182] 053_pending_parts.pl LOG:  statement: SELECT 'flushed'
+	;
+2026-12-22 16:42:43.104 PST [77202] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_search_bits('dd_true_idx'::regclass, 'apple', 1000)
+2026-12-22 16:42:43.125 PST [77194] 053_pending_parts.pl LOG:  statement: SELECT injection_points_set_local();
+2026-12-22 16:42:43.126 PST [77194] 053_pending_parts.pl LOG:  statement: SELECT injection_points_attach('bitbm25-pending-before-decode', 'wait')
+	;
+2026-12-22 16:42:43.126 PST [77194] 053_pending_parts.pl LOG:  statement: SELECT bitbm25.test_reference_check('dd_true_idx'::regclass, 'apple');
+2026-12-22 16:42:43.137 PST [77204] 053_pending_parts.pl LOG:  statement: SELECT count(*) > 0 FROM pg_stat_activity
+			WHERE backend_type = 'client backend' AND wait_event = 'bitbm25-pending-before-decode'
+		
+2026-12-22 16:42:43.154 PST [77206] 053_pending_parts.pl LOG:  statement: INSERT INTO dd_true VALUES (9000, 'w1 apple late', jsonb_build_object('late', 1))
+2026-12-22 16:42:43.170 PST [77208] 053_pending_parts.pl LOG:  statement: SELECT split_part(bitbm25.test_pending_json('dd_true_idx'::regclass), ';', 1)
+2026-12-22 16:42:43.184 PST [77210] 053_pending_parts.pl LOG:  statement: SELECT injection_points_detach('bitbm25-pending-before-decode')
+2026-12-22 16:42:43.194 PST [77212] 053_pending_parts.pl LOG:  statement: SELECT injection_points_wakeup('bitbm25-pending-before-decode')
+2026-12-22 16:42:43.215 PST [77194] 053_pending_parts.pl LOG:  statement: SELECT 'done'
+	;
+2026-12-22 16:42:43.217 PST [77194] 053_pending_parts.pl LOG:  statement: SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('dd_true_idx'::regclass)
+	;
+2026-12-22 16:42:43.229 PST [77215] 053_pending_parts.pl LOG:  statement: CREATE TABLE fr (id int, body text);
+2026-12-22 16:42:43.235 PST [77215] 053_pending_parts.pl LOG:  statement: INSERT INTO fr VALUES (0, 'seed');
+2026-12-22 16:42:43.236 PST [77215] 053_pending_parts.pl LOG:  statement: CREATE INDEX fr_idx ON fr USING bitbm25 (body) WITH (max_mutable_segment_size = 2147483647);
+2026-12-22 16:42:43.244 PST [77215] 053_pending_parts.pl LOG:  statement: INSERT INTO fr SELECT g, 'w' || g % 10 || ' ' || bitbm25.test_entropy_text(g, 9000) FROM generate_series(1, 12000) g;
+2026-12-22 16:43:08.167 PST [78226] 053_pending_parts.pl LOG:  statement: SELECT generation FROM bitbm25.measure_manifest_state('fr_idx'::regclass)
+	;
+2026-12-22 16:43:08.172 PST [78226] 053_pending_parts.pl LOG:  statement: SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr_idx'::regclass) ORDER BY ordinal DESC LIMIT 1
+	;
+2026-12-22 16:43:08.186 PST [78228] 053_pending_parts.pl LOG:  statement: SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr_idx'::regclass, 3, -1, 4653104)
+2026-12-22 16:45:11.277 PST [78226] 053_pending_parts.pl LOG:  statement: SET bitbm25.enable_pending_reuse = on
+	;
+2026-12-22 16:45:11.282 PST [78226] 053_pending_parts.pl LOG:  statement: SELECT count(*) FROM fr WHERE body ==> 'w1'
+	;
+2026-12-22 16:47:36.425 PST [76704] LOG:  checkpoint starting: time
+2026-12-22 16:47:36.540 PST [76704] LOG:  checkpoint complete: wrote 4 buffers (0.0%); 0 WAL file(s) added, 0 removed, 14 recycled; write=0.105 s, sync=0.001 s, total=0.117 s; sync files=0, longest=0.000 s, average=0.000 s; distance=229203 kB, estimate=229203 kB; lsn=0/F501698, redo lsn=0/F501678
+2026-12-22 16:48:12.413 PST [76703] LOG:  received immediate shutdown request
+2026-12-22 16:48:12.477 PST [76703] LOG:  database system is shut down
