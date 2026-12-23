@@ -110,6 +110,18 @@ text or code went in instead of both.
 One test case in pg/t/057_verified_maintenance.pl, ledger notes and a timing script. No conflict, and
 no product code.
 
+## Merge 4: 560da49 (VACUUM looks for merges within a fixed allowance)
+
+- **pg/src/cache.rs, `build`** (the one conflict). The branch split it into `copy_out`, which both
+  `build` and the new `map_or_build` use. main's corruption reports sat in the part that was split:
+  the CRC report is in `copy_out` now, and the engine's own checks in `build`, as before.
+- **pg/src/cache.rs, `map_or_build`** (not reported by git). A new way to a segment's cache file, so it
+  begins with main's `require_current_format`, as `ensure_built` does.
+
+## Merge 5: 666c943 (a prepared merge's walk and postings order)
+
+No conflict.
+
 ## What ran here
 
 On merge 1: `cargo check` of the engine (plain, and all targets with the test features), of the

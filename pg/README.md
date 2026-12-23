@@ -497,16 +497,23 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   autovacuum worker, when set), counting the inputs' exclusions too, which only VACUUM merges. It
   has none of the inserter's limits: no bound on the manifest, no cap on the output, whose page
   list is counted at its exact size once the segment is assembled, before VACUUM takes a chain id
-  or claims a page. A merge the inputs' rows and fields alone show cannot fit is refused before
-  its inputs' terms are read, and a sizing pass stops as soon as the terms it has read show the
-  merge cannot fit. VACUUM first drops the segments with no live row left, and reads nothing
-  of them. It merges a run that does not fit in parts, the newest segments first. After a part is
-  refused, the next one tried holds at most half its bytes, or is the smallest part the merge
-  plan's rule allows: its oldest segment holds no more live rows than its others together, so a
-  large segment is not rewritten to take in a few small new ones. A run whose segments are not
-  merged this way is left for a VACUUM with more memory, and never stops the merge of another. A
-  segment whose deleted share is past `dead_percent_threshold`, and that merged with no neighbour,
-  is rewritten alone if that fits. The
+  or claims a page. It checks each part of the estimate before it allocates what that part counts,
+  and the whole again just before it publishes. A merge the inputs' rows and fields alone show cannot
+  fit is refused before its inputs are opened, and a sizing pass stops as soon as the terms it has
+  read show the merge cannot fit. VACUUM first drops the segments with no live row left, and reads
+  nothing of them. It then tries each run whole. A run that does not fit it merges in parts, the
+  newest segments first: after a refusal, the next part it tries holds at most half the bytes of the
+  one refused, and when it has none that small it goes on with the smallest part left, until one is
+  refused. A part keeps the merge plan's rule: its oldest segment holds no more live rows than its
+  others together, so a large segment is not rewritten to take in a few small new ones. A whole run
+  is exempt, also one that `max_merged_segment_size` or `target_segment_count` cut from a longer run,
+  so there VACUUM can rewrite a large segment to take in small ones. What one run needs never decides
+  what VACUUM tries in another. A segment whose deleted share is past `dead_percent_threshold`, and
+  that merged with no neighbour, is rewritten alone if that fits.
+  VACUUM limits what it reads for merges that turn out not to fit: twice the bytes of the runs it
+  first plans, and one smallest part for each run. So when a merge does not fit, one VACUUM can leave
+  other segments of that run unmerged although they would fit, and the next VACUUM goes on with them;
+  raise `maintenance_work_mem` to merge more at once. The
   inserter's merge also needs this backend to hold the index's current descriptor in memory, as the rows it
   inserts leave it: after another backend publishes a new jsonb path, this backend's attempts are
   deferred (`deferred_planning`) until a row it inserts has used the new descriptor. It merges only

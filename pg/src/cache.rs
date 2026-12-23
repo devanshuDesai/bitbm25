@@ -460,6 +460,9 @@ fn counted_checksum(seg: &Segment, scope: Scope, stop: &dyn Fn() -> bool) -> io:
 /// Map probes this backend made (`map_raw` calls, misses included; R19).
 pub(crate) static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A cache file's bytes, mapped.
+pub(crate) type Bytes = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// A file's (device, inode), from the open file it was mapped from (I18's unlinked mappings).
 pub(crate) type FileId = (u64, u64);
 
@@ -491,7 +494,7 @@ pub(crate) fn path_id(path: &Path) -> Option<FileId> {
 /// header `Segment::metadata_bytes` reads before `Segment::from_bytes` builds it), with the
 /// file's id: never builds, never waits, never wipes. Every call is one probe; a missing file or
 /// one that doesn't map is None.
-pub(crate) fn map_raw(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Option<(std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, Option<FileId>)> {
+pub(crate) fn map_raw(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Option<(Bytes, Option<FileId>)> {
     PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let f = File::open(segment_path(rel, incarnation, e)).ok()?;
     let id = file_id(&f);
@@ -963,10 +966,34 @@ fn step(name: &str, e: io::Error) -> io::Error {
 /// use (its bytes were synced before it was put in place: whole, or absent if the entry doesn't
 /// outlive a crash), and is raised.
 fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<(Verified, Option<FileId>)> {
+    let (temp, file) = copy_out(rel, blocks, began_in_recovery, e, path)?;
+    // the engine's own checks of those bytes: a failed one (InvalidData) is the index's damage too;
+    // an OS error, opening or mapping the file, stays the file's
+    let content = |err: io::Error| {
+        if err.kind() == io::ErrorKind::InvalidData {
+            crate::verify::corrupt(rel, "segment", &e.chain, err.to_string());
+        }
+        err
+    };
+    let mine = at("map", open_file(&temp.0).map_err(content))?;
+    at("verify", mine.0.verify().map_err(content))?;
+    let durable = permanent(rel);
+    if durable {
+        at("sync", sync_file(&file))?;
+    }
+    drop(file);
+    let (seg, id) = publish(temp, mine, path, (e.chain.bytes, e.header_crc))?;
+    if durable {
+        at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
+    }
+    Ok((Verified::of(seg, e, 0), id))
+}
+
+/// The segment's pages copied into a temporary file beside `path`, their CRC the entry's. The file
+/// is removed however the build ends (a cancel unwinds through here), unless it is renamed.
+fn copy_out(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<(Temp, File)> {
     at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")).map_err(|e| vanished(path, e)))?;
-    // removed however the build ends (a cancel unwinds through here), unless it was renamed
     let (temp, file) = Temp::beside(path)?;
-    let tmp = &temp.0;
     let mut w = Crc(BufWriter::new(Reported(file)), crc32fast::Hasher::new());
     match copy_chain(rel, &e.chain, Kind::Segment, blocks, &mut w) {
         Ok(r) => at("write", r)?,
@@ -980,26 +1007,69 @@ fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntr
         crate::verify::corrupt(rel, "segment", &e.chain, "its bytes differ from what was written (CRC)".into());
     }
     crate::inject::injection_point(c"bitbm25-cache-build-after-copy");
-    // the engine's own checks of those bytes: a failed one (InvalidData) is the index's damage too;
-    // an OS error, opening or mapping the file, stays the file's
-    let content = |err: io::Error| {
-        if err.kind() == io::ErrorKind::InvalidData {
-            crate::verify::corrupt(rel, "segment", &e.chain, err.to_string());
+    Ok((temp, file))
+}
+
+/// Entry `e`'s cache file's bytes mapped for a VACUUM's merge, nothing built from them (A3: the
+/// caller admits the header first), and whether they are proved the segment's: a file it had to
+/// build itself is (`Build::Alone`), one it found is not. The mapping outlives the file's name.
+pub(crate) fn map_or_build(rel: &PgRelation, incarnation: u64, blocks: u32, e: &SegmentEntry) -> (Bytes, bool) {
+    crate::view::require_current_format([e]); // another format is old, not corrupt
+    register_events();
+    check_stamp_file();
+    let path = segment_path(rel, incarnation, e);
+    let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
+    let mut last = None;
+    for _ in 0..8 {
+        match File::open(&path).map(|f| Segment::map_file(&f)).map_err(|err| vanished(&path, err)) {
+            Ok(Ok(bytes)) => {
+                MAPPED.fetch_add(1, Relaxed);
+                return (bytes, false);
+            }
+            // (an empty file doesn't map)
+            Ok(Err(_)) => remove_damaged(rel, incarnation, e),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => fail("open", err),
         }
-        err
-    };
-    let mine = at("map", open_file(tmp).map_err(content))?;
-    at("verify", mine.0.verify().map_err(content))?;
+        match build_mapped(rel, blocks, e, &path) {
+            Ok(Some(bytes)) => {
+                BUILT.fetch_add(1, Relaxed);
+                MAPPED.fetch_add(1, Relaxed);
+                return (bytes, true);
+            }
+            Ok(None) => {} // another builder's file is there now
+            Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
+            Err(err) => fail("build", err),
+        }
+    }
+    let last = last.map_or_else(String::new, |e| format!(", the last: {e}"));
+    fail("build", io::Error::other(format!("8 attempts failed{last}")))
+}
+
+/// `build` for `map_or_build`: the file's bytes mapped, and read back against the entry's CRC, with
+/// no header opened. None: another file was at `path`, and stays.
+fn build_mapped(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) -> io::Result<Option<Bytes>> {
+    let (temp, file) = copy_out(rel, blocks, false, e, path)?;
+    let bytes = at("map", File::open(&temp.0).and_then(|f| Segment::map_file(&f)))?;
+    let mut crc = crc32fast::Hasher::new();
+    for chunk in (*bytes).as_ref().chunks(1 << 20) {
+        if crate::diag::engine_interrupt() {
+            crate::diag::canceled();
+        }
+        crc.update(chunk);
+    }
+    if crc.finalize() != e.header_crc {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "verify: the file's bytes differ from what was written"));
+    }
     let durable = permanent(rel);
     if durable {
         at("sync", sync_file(&file))?;
     }
-    drop(file);
-    let (seg, id) = publish(temp, mine, path, (e.chain.bytes, e.header_crc))?;
+    let placed = waiting(Event::Sync, || link_into(&temp.0, path))?;
     if durable {
         at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
     }
-    Ok((Verified::of(seg, e, 0), id))
+    Ok(matches!(placed, Linked::Placed).then_some(bytes))
 }
 
 /// Puts a build's finished, synced temporary file in place at `path` unless a file is there

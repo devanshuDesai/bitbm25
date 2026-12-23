@@ -1440,11 +1440,7 @@ pub(crate) mod tests {
         assert!(matches!(&p, Planned::Deferred(_)) || matches!(&p, Planned::Runs { admitted: None, .. }), "the inserter refuses it: {p:?}");
         crate::test_helpers::cleanup("wv_idx");
         assert_eq!(manifest_of("wv_idx").segments.len(), 2, "VACUUM leaves it too, at {between} bytes (W0 {w0}, need {need})");
-        Spi::run(&format!("SET maintenance_work_mem = '{}kB'", (need + (1 << 20)).div_ceil(1024))).unwrap();
-        Spi::run("SELECT bitbm25.measure_heap_scope(true)").unwrap();
-        crate::test_helpers::cleanup("wv_idx");
-        let peak = Spi::get_one::<i64>("SELECT peak - live FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
-        Spi::run("RESET maintenance_work_mem").unwrap();
+        let peak = cleanup_at("wv_idx", need + (1 << 20) + 1023);
         pgrx::log!("vacuum_admission_widened: W0 memory_needed {w0}, engine estimate {estimate}, need {need}, left at {between}; VACUUM's measured peak above live {peak}");
         assert_eq!(manifest_of("wv_idx").segments.len(), 1, "with 1 MiB over its need VACUUM merges it");
     }
@@ -1478,16 +1474,18 @@ pub(crate) mod tests {
     }
 
     /// What VACUUM's merge of the entries `at` of `index` needs: the engine's estimate, the AM
-    /// terms (the inputs' metadata, the manifest now, no output) and FIXED_BYTES.
+    /// terms (the inputs' metadata and their exclusions' bits, the manifest now, an output of the
+    /// inputs' size) and FIXED_BYTES.
     fn vacuum_need(index: &str, at: impl IntoIterator<Item = usize>) -> u64 {
         let rel = open_named(index);
         let v = crate::view::open_view(&rel);
         let parts: Vec<bitbm25::Part> = at.into_iter().map(|i| v.parts[i].clone()).collect();
-        let held: u64 = parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap()).sum();
+        let held: u64 = parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap() + p.exclusion.as_ref().map_or(0, |_| 16 + 8 * p.segment.info().rows.div_ceil(64))).sum();
+        let bytes: u64 = parts.iter().map(|p| p.segment.held_len().unwrap()).sum();
         // SAFETY: the index's catalog row.
         let scratch = crate::build::scratch_dir(unsafe { (*(*rel.as_ptr()).rd_rel).reltablespace });
         let estimate = bitbm25::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), parts).unwrap().scratch(&scratch.0).prepare().unwrap().estimate().unwrap();
-        estimate + am_bytes(held, 0, manifest_bytes_of(index), 0).unwrap() + FIXED_BYTES
+        estimate + am_bytes(held, 0, manifest_bytes_of(index), bytes).unwrap() + FIXED_BYTES
     }
 
     /// Task 10 fix 6 (F2): a run too big for the budget is merged in parts that each fit. Six
@@ -1504,14 +1502,10 @@ pub(crate) mod tests {
         let budget = vacuum_need("vp_idx", 3..6).max(vacuum_need("vp_idx", 0..3)) + (64 << 10);
         let four = vacuum_need("vp_idx", 2..6).min(vacuum_need("vp_idx", 0..4));
         assert!(budget < four, "three fit where four don't: budget {budget}, four {four}");
-        Spi::run(&format!("SET maintenance_work_mem = '{}kB'", budget / 1024)).unwrap();
-        Spi::run("SELECT bitbm25.measure_heap_scope(true)").unwrap();
-        crate::test_helpers::cleanup("vp_idx");
-        let peak = Spi::get_one::<i64>("SELECT peak - live FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
-        Spi::run("RESET maintenance_work_mem").unwrap();
+        let peak = cleanup_at("vp_idx", budget);
         let left = rows_of("vp_idx");
         assert!((2..=3).contains(&left.len()), "merged in parts that fit {} bytes: {left:?}", budget / 1024 * 1024);
-        assert!(peak as u64 <= budget / 1024 * 1024, "VACUUM's measured peak {peak} within the budget {}", budget / 1024 * 1024);
+        assert!(peak <= budget / 1024 * 1024, "VACUUM's measured peak {peak} within the budget {}", budget / 1024 * 1024);
         assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM vp WHERE body ==> 'common'").unwrap().unwrap(), 18_000);
     }
 
@@ -1538,13 +1532,14 @@ pub(crate) mod tests {
     }
 
     /// VACUUM's cleanup of `index` at a budget of `bytes` (whole kB of it), and its measured peak
-    /// above what was live before.
+    /// above what was live before it.
     fn cleanup_at(index: &str, bytes: u64) -> u64 {
-        Spi::run(&format!("SET maintenance_work_mem = '{}kB'; SELECT bitbm25.measure_heap_scope(true)", bytes / 1024)).unwrap();
+        Spi::run(&format!("SET maintenance_work_mem = '{}kB'", bytes / 1024)).unwrap();
+        let before = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
         crate::test_helpers::cleanup(index);
-        let peak = Spi::get_one::<i64>("SELECT peak - live FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+        let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
         Spi::run("RESET maintenance_work_mem").unwrap();
-        peak as u64
+        (peak - before) as u64
     }
 
     /// Deletes the rows of `t` that `which` names from its index, as a VACUUM's bulk delete does.
@@ -1654,6 +1649,168 @@ pub(crate) mod tests {
         let need = vacuum_need("vc_idx", 0..2);
         cleanup_at("vc_idx", need + (64 << 10));
         assert_eq!(rows_of("vc_idx"), [(8000, 0), (200, 0)], "both runs merged, at 64 KiB over the larger's need {need}");
+    }
+
+    /// `t` with a segment for each of `rows`, each of that many rows of terms no other segment has.
+    fn distinct_segments(t: &str, rows: impl IntoIterator<Item = u32>) {
+        for (s, rows) in rows.into_iter().enumerate() {
+            Spi::run(&format!("INSERT INTO {t} (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, {rows}) i")).unwrap();
+            flush_all(&format!("{t}_idx"));
+        }
+    }
+
+    /// Task 10 fix 8 (C): what one run's merge showed decides nothing in another. Under
+    /// `partition_by` the newest range's two tiny segments merge first; the range before it holds
+    /// eight equal segments whose merge fits whole, and is left with one.
+    #[pg_test]
+    fn vacuum_group_whole_after_a_tiny_one() {
+        Spi::run(
+            "CREATE TABLE vw (id serial, tenant int, body text);
+             INSERT INTO vw (tenant, body) SELECT 0, 's0t' || i || ' s0u' || (i * 7) || ' common' FROM generate_series(1, 800) i;
+             INSERT INTO vw (tenant, body) SELECT 1, 'z' || i FROM generate_series(1, 10) i;
+             CREATE INDEX vw_idx ON vw USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 2, max_mutable_segment_size = 67108864)",
+        )
+        .unwrap();
+        for s in 1..8 {
+            Spi::run(&format!("INSERT INTO vw (tenant, body) SELECT 0, 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, 800) i")).unwrap();
+            flush_all("vw_idx");
+        }
+        Spi::run("INSERT INTO vw (tenant, body) SELECT 1, 'z' || i FROM generate_series(11, 20) i").unwrap();
+        flush_all("vw_idx");
+        assert_eq!(rows_of("vw_idx").iter().map(|r| r.0).collect::<Vec<_>>(), [800, 10, 800, 800, 800, 800, 800, 800, 800, 10]);
+        let whole = vacuum_need("vw_idx", (0..9).filter(|&i| i != 1));
+        cleanup_at("vw_idx", whole + (64 << 10));
+        assert_eq!(rows_of("vw_idx"), [(6400, 0), (20, 0)], "each range one segment, at 64 KiB over the larger's need {whole}");
+    }
+
+    /// Task 10 fix 8 (C): the same under `max_merged_segment_size`: a plan's run cut into eight
+    /// equal segments, whose merge fits, and the two tiny ones after them, merged first.
+    #[pg_test]
+    fn vacuum_capped_run_whole_after_a_tiny_one() {
+        Spi::run("CREATE TABLE vx (id serial, body text, created_at timestamptz DEFAULT now()); CREATE INDEX vx_idx ON vx USING bitbm25 (body, created_at) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        distinct_segments("vx", [2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 10, 10]);
+        let eight: u64 = manifest_of("vx_idx").segments[..8].iter().map(|e| e.chain.bytes).sum();
+        Spi::run(&format!("ALTER INDEX vx_idx SET (max_merged_segment_size = {})", eight.div_ceil(1024))).unwrap();
+        let whole = vacuum_need("vx_idx", 0..8);
+        cleanup_at("vx_idx", whole + (64 << 10));
+        assert_eq!(rows_of("vx_idx"), [(16000, 0), (20, 0)], "both runs whole, at 64 KiB over the larger's need {whole}");
+    }
+
+    /// Task 10 fix 8 (A): an index far over the budget costs little at every VACUUM. A hundred equal
+    /// segments of the same few terms, one of them 300 times a row: no two fit, only a whole sizing
+    /// pass shows that, and its bounds don't. The terms VACUUM's refused passes walk stay within
+    /// twice the run's and a smallest part's, at the first VACUUM and at the second.
+    #[pg_test]
+    fn vacuum_refused_passes_bounded() {
+        Spi::run("CREATE TABLE vb (id serial, body text); CREATE INDEX vb_idx ON vb USING bitbm25 (body) WITH (positions = true, max_mutable_segment_size = 67108864)").unwrap();
+        for _ in 0..100 {
+            Spi::run("INSERT INTO vb (body) SELECT repeat('a ', 300) || 'w' || (i % 7) FROM generate_series(1, 100) i").unwrap();
+            flush_all("vb_idx");
+        }
+        let (one, two) = (vacuum_need("vb_idx", 99..100), vacuum_need("vb_idx", 98..100));
+        assert!(one + (128 << 10) < two, "a pair needs far more than one: {one}, {two}");
+        let terms = 8;
+        for vacuum in 1..=2 {
+            let walks = || bitbm25::oracle::TERM_WALKS.load(std::sync::atomic::Ordering::Relaxed);
+            let before = walks();
+            cleanup_at("vb_idx", one + (two - one) * 3 / 4);
+            let walked = walks() - before;
+            pgrx::log!("vacuum_refused_passes_bounded: VACUUM {vacuum} walked {walked} terms of {}", 100 * terms);
+            assert_eq!(manifest_of("vb_idx").segments.len(), 100, "nothing fits");
+            assert!(walked > 0, "a pass was needed to refuse them");
+            assert!(walked as u64 <= (2 * 100 + 2) * terms, "VACUUM {vacuum}'s refused passes walked {walked} terms, of {} in the index", 100 * terms);
+        }
+    }
+
+    /// Task 10 fix 8 (B): the one merge that fits is found wherever it is in the run (fix 7 found it
+    /// too, with a sizing pass for every segment). The newest
+    /// pair doesn't fit, nor does any part but the two small segments among the large ones.
+    #[pg_test]
+    fn vacuum_merges_the_smallest_pair() {
+        Spi::run("CREATE TABLE vs (id serial, body text); CREATE INDEX vs_idx ON vs USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        distinct_segments("vs", [3000, 3000, 200, 300, 3000, 3000]);
+        let (small, next) = (vacuum_need("vs_idx", 2..4), vacuum_need("vs_idx", 3..5));
+        assert!(small + (128 << 10) < next && next <= vacuum_need("vs_idx", 4..6), "only the small pair fits: {small}, {next}");
+        cleanup_at("vs_idx", small + (64 << 10));
+        assert_eq!(rows_of("vs_idx"), [(3000, 0), (3000, 0), (500, 0), (3000, 0), (3000, 0)]);
+    }
+
+    /// Task 10 fix 8 (item 1): an exclusion is refused before it is read. A segment of 300,000 rows,
+    /// most of them deleted, its exclusion in no cache, at a budget whose room beside the fixed
+    /// allowance and the manifest's terms holds the header and one and a half times the bitmap:
+    /// reading it takes twice the bitmap, and rewriting its rows far more. VACUUM leaves it, and its
+    /// measured peak stays within that room.
+    #[pg_test]
+    fn vacuum_refuses_an_exclusion_unread() {
+        Spi::run(
+            "CREATE TABLE ve (id serial, body text);
+             INSERT INTO ve (body) SELECT 'w' || (i % 7) FROM generate_series(1, 300000) i;
+             CREATE INDEX ve_idx ON ve USING bitbm25 (body) WITH (target_segment_count = 1, max_mutable_segment_size = 67108864)",
+        )
+        .unwrap();
+        delete_from("ve", "id > 1000");
+        assert_eq!(rows_of("ve_idx"), [(300_000, 299_000)]);
+        let rel = open_named("ve_idx");
+        let header = crate::view::open_view(&rel).parts[0].segment.held_metadata_bytes().unwrap();
+        crate::view::forget(&rel);
+        let bitmap = 300_000u64.div_ceil(64) * 8;
+        let fixed = am_bytes(0, 0, manifest_bytes_of("ve_idx"), 0).unwrap() + FIXED_BYTES;
+        let budget = fixed + header + bitmap * 3 / 2;
+        let peak = cleanup_at("ve_idx", budget);
+        assert_eq!(rows_of("ve_idx"), [(300_000, 299_000)], "its rewrite doesn't fit");
+        assert!(peak <= budget - fixed, "VACUUM's measured peak {peak} within the room {} beside its fixed terms, the bitmap {bitmap}", budget - fixed);
+    }
+
+    /// Task 10 fix 8 (item 2): one VACUUM checksums a segment once, however often it opens it: for
+    /// its key bounds, then in the whole run, then in the parts that fit. Six equal segments at a
+    /// budget that fits two, without `partition_by` and with it.
+    #[pg_test]
+    fn vacuum_checksums_once() {
+        for (t, options) in [("vk", ""), ("vl", "partition_by = 'tenant', target_segment_count = 1, ")] {
+            Spi::run(&format!("CREATE TABLE {t} (id serial, body text, tenant int DEFAULT 1); INSERT INTO {t} (body) SELECT 's9t' || i || ' s9u' || (i * 7) || ' common' FROM generate_series(1, 3000) i; CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, tenant) WITH ({options}max_mutable_segment_size = 67108864)")).unwrap();
+            distinct_segments(t, [3000; 5]);
+            let index = format!("{t}_idx");
+            let before = manifest_of(&index).segments;
+            assert_eq!(before.len(), 6);
+            let budget = (0..5).map(|i| vacuum_need(&index, i..i + 2)).max().unwrap() + (64 << 10);
+            assert!(budget < vacuum_need(&index, 3..6), "two fit where three don't");
+            crate::view::forget(&open_named(&index));
+            let read = checksummed();
+            cleanup_at(&index, budget);
+            let read = checksummed() - read;
+            let after = manifest_of(&index).segments;
+            assert!(after.len() < 6, "VACUUM merged");
+            // each segment it found, and with partition_by each it made, whose bounds it reads too
+            let made: u64 = after.iter().filter(|e| before.iter().all(|b| b.chain.chain_id != e.chain.chain_id)).map(|e| e.chain.bytes).sum();
+            let once = before.iter().map(|e| e.chain.bytes).sum::<u64>() + if options.is_empty() { 0 } else { made };
+            assert_eq!(read, once, "{index}: each segment's bytes checksummed once");
+        }
+    }
+
+    /// Task 10 fix 8 (item 5): VACUUM admits a merge again under the structure lock, at the
+    /// manifest's size then. Forty segments flushed between the merge's last check and the lock grow
+    /// what the swap takes past the budget: the merge is dropped, its inputs stay, its pages go
+    /// back, and the next VACUUM with room merges everything.
+    #[pg_test]
+    fn vacuum_admits_again_at_publication() {
+        Spi::run("CREATE TABLE vq (id serial, body text); CREATE INDEX vq_idx ON vq USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        distinct_segments("vq", [500, 500]);
+        let before = manifest_of("vq_idx").segments;
+        let budget = vacuum_need("vq_idx", 0..2) + (32 << 10);
+        crate::vacuum::BEFORE_LOCK.set(Some(|| {
+            for _ in 0..40 {
+                Spi::run("INSERT INTO vq (body) VALUES ('late')").unwrap();
+                flush_all("vq_idx");
+            }
+        }));
+        cleanup_at("vq_idx", budget);
+        let after = manifest_of("vq_idx").segments;
+        assert_eq!(after.iter().map(|e| e.chain.chain_id).take(2).collect::<Vec<_>>(), before.iter().map(|e| e.chain.chain_id).collect::<Vec<_>>(), "the merge was dropped, its inputs stay");
+        assert_eq!(after.len(), 42);
+        assert_eq!(meta_of("vq_idx").in_flight, [], "and its pages went back");
+        crate::test_helpers::cleanup("vq_idx");
+        assert_eq!(rows_of("vq_idx"), [(1040, 0)]);
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM vq WHERE body ==> 'common OR late'").unwrap().unwrap(), 1040);
     }
 
     /// F13 (C13): a slot's verified mapping outlives its file's replacement; once evicted, the

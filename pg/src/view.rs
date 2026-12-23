@@ -493,12 +493,12 @@ pub(crate) fn verified_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry
     }
 }
 
-/// Entry `e`'s part for a VACUUM, its bytes that `scope` reads verified (R31: `Scope::File` for a
-/// merge's inputs and bounds, `Scope::Exclude` for a bulk delete): built if missing or damaged
-/// (`Build::Alone`), its stop the host's interrupt. A stopped checksum raises the cancel (F7):
-/// nothing unchecked is ever used.
-pub(crate) fn vacuum_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, scope: cache::Scope) -> Part {
-    match verified_part(rel, incarnation, e, Build::Alone, scope, &crate::diag::engine_interrupt) {
+/// Entry `e`'s part for a VACUUM's bulk delete, the bytes an exclusion reads of it verified (R31:
+/// `Scope::Exclude`; a merge opens its inputs itself, `vacuum::Merger::open`): built if missing or
+/// damaged (`Build::Alone`), its stop the host's interrupt. A stopped checksum raises the cancel
+/// (F7): nothing unchecked is ever used.
+pub(crate) fn vacuum_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Part {
+    match verified_part(rel, incarnation, e, Build::Alone, cache::Scope::Exclude, &crate::diag::engine_interrupt) {
         Ok((_, part)) => part,
         Err(cache::Opened::Stopped) => crate::diag::canceled(),
         Err(_) => crate::diag::raise_io(&format!("verify the cache file of segment {}", e.chain.chain_id), std::io::Error::new(std::io::ErrorKind::InvalidData, "its bytes differ from the segment's after a rebuild")),
@@ -1176,7 +1176,7 @@ fn with_exclusion(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &i
 
 /// The view a VACUUM's maintenance reads (F6, Codex I1): the manifest's entries under the
 /// descriptor, with `open`'s housekeeping, but no part built and no pending rows: maintenance
-/// builds each part it uses from a verified mapping (`vacuum_part`), so no
+/// builds each part it uses from a verified mapping (`vacuum_part`, `Merger::open`), so no
 /// exclusion is ever read against bytes not yet proved the segment's, and nothing it doesn't use
 /// is checksummed.
 pub(crate) fn open_for_maintenance(rel: &PgRelation) -> View {

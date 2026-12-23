@@ -701,8 +701,9 @@ pub enum Sized {
     Prepared(PreparedMerge),
     /// Stopped: `bound`, at most the estimate the whole pass would give, passed the limit.
     /// `predicted` is that estimate if the terms not read are like those read: a guess, to choose
-    /// a smaller merge by.
-    Over { bound: u64, predicted: u64 },
+    /// a smaller merge by. `read`: a pass began; else the floor alone passed the limit, and no
+    /// input's rows or terms were read.
+    Over { bound: u64, predicted: u64, read: bool },
 }
 
 /// A prepared merge (R14): sized, its estimate known, not yet assembled.
@@ -739,7 +740,7 @@ impl crate::Merge {
     pub fn prepare_within(self, limit: u64) -> io::Result<Sized> {
         let floor = self.estimate_floor().unwrap_or(u64::MAX);
         if floor > limit {
-            return Ok(Sized::Over { bound: floor, predicted: floor });
+            return Ok(Sized::Over { bound: floor, predicted: floor, read: false });
         }
         self.sized(Some((floor, limit)))
     }
@@ -750,7 +751,7 @@ impl crate::Merge {
             let views = crate::views(&self.parts);
             match size(&views, self.schema.as_deref(), self.threads, limit, &*stop)? {
                 Ok(s) => s,
-                Err((bound, predicted)) => return Ok(Sized::Over { bound, predicted }),
+                Err((bound, predicted)) => return Ok(Sized::Over { bound, predicted, read: true }),
             }
         };
         let largest = s.bounds.iter().copied().max().unwrap_or(0);

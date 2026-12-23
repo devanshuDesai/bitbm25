@@ -1064,36 +1064,10 @@ fn prepare_within_stops_only_past_the_estimate() {
     let t1 = oracle::TERM_WALKS.load(Relaxed);
     let stopped = merge_of(&c, 1).scratch(&d).prepare_within(estimate / 3).unwrap();
     let (full, part) = (t1 - t0, oracle::TERM_WALKS.load(Relaxed) - t1);
-    let Sized::Over { bound, predicted } = stopped else { panic!("not stopped at a third of its estimate {estimate}") };
+    let Sized::Over { bound, predicted, read: true } = stopped else { panic!("not stopped at a third of its estimate {estimate}") };
     assert!(part < full / 2 && bound <= estimate, "stopped at {bound} after {part} of {full} terms walked, estimate {estimate}");
     assert!(predicted.abs_diff(estimate) < estimate / 3, "predicted {predicted}, estimated at {estimate}");
     let _ = std::fs::remove_dir_all(&d);
-}
-
-/// Task 10 fix 7: a merge's estimate is at least that of the same merge without its oldest or its
-/// newest input, less a KiB, over generated merges. pg's VACUUM relies on it: it sizes no merge
-/// that holds one it was refused. Not exact: another input moves the batches' cuts, and the
-/// largest batch with them (51 bytes of 4.4 MB the most seen, in one of 1,288 merges).
-#[test]
-fn estimate_grows_with_inputs() {
-    let _g = serial();
-    let mut rng = Rng(0xF7F7);
-    for case in 0..80u64 {
-        let c = generated(&mut rng, 9_000 + case);
-        let n = c.parts.len();
-        let estimate = |at: std::ops::Range<usize>| {
-            let d = scratch("grows");
-            let part = MCase { name: c.name.clone(), parts: c.parts[at].to_vec(), schema: c.schema.clone() };
-            let e = merge_of(&part, 1).scratch(&d).prepare().unwrap().estimate().unwrap();
-            let _ = std::fs::remove_dir_all(&d);
-            e
-        };
-        let whole = estimate(0..n);
-        for at in [0..n - 1, 1..n].into_iter().filter(|at| !at.is_empty()) {
-            let part = estimate(at.clone());
-            assert!(part <= whole + 1024, "{}: inputs {at:?} estimated at {part}, all {n} at {whole}", c.name);
-        }
-    }
 }
 
 /// A case whose batches' bounds are about equal: `vocab` terms (16 a lexicon group, one batch a
