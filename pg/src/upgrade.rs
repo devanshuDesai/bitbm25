@@ -7,30 +7,36 @@
 //!
 //! Every index write calls [`check`] first: `ambuild`, `ambuildempty`, `aminsert` (whose flush and
 //! merge, and `aminsertcleanup`'s, follow only its own), `ambulkdelete`, `amvacuumcleanup` outside
-//! ANALYZE, and a parallel build's worker. Once a backend may write, the check is one branch on a
-//! flag in its own memory. Before that, it takes the registry's lock and scans the registry: when no
-//! live backend of another build is recorded, it records this backend's build and keeps the answer
-//! for the rest of the backend's life; otherwise it raises `restart-required` naming those backends,
-//! and the next write checks again, so turnover alone ends a refusal. A backend is recorded only
-//! once allowed, and stays recorded until it exits; its check and its record happen under one hold
-//! of the lock. So of two backends of different builds, the one that checks second sees the first
-//! and is refused while the first lives, which keeps a cached answer exact. Recording at the first
-//! write rather than at load leaves the query path as it was, and a backend that only reads blocks
-//! no other build.
+//! ANALYZE. Once a backend may write, the check is one branch on a flag in its own memory. Before
+//! that, it takes the registry's lock and scans the registry: when no live backend of another build
+//! is recorded, it records this backend's build and keeps the answer for the rest of its life;
+//! otherwise it raises `restart-required` naming those backends, and the next write checks again, so
+//! turnover alone ends a refusal. A backend is recorded only once allowed, and stays recorded until
+//! it exits; its check and its record happen under one hold of the lock. So of two backends of
+//! different builds, the one that checks second sees the first and is refused while the first lives,
+//! which keeps a cached answer exact. Recording at the first write rather than at load leaves the
+//! query path as it was, and a backend that only reads blocks no other build.
 //!
 //! The registry is a named dynamic shared memory segment (`GetNamedDSMSegment`: PostgreSQL 17 and
 //! up, no preload), which lasts as long as the postmaster: a restart, or the crash restart that any
 //! backend's crash brings, starts it empty. It has one slot per PGPROC, at the backend's ProcNumber,
 //! holding its PID, build ID and version. A backend clears its own slot when it exits
-//! (`before_shmem_exit`). A record is live while its PID still holds that ProcNumber in the proc
-//! array, so a record left by a backend that never ran its exit callback refuses nothing.
+//! (`before_shmem_exit`). A record is live while the PGPROC at its ProcNumber still has its PID, so
+//! a record left by a backend that never ran its exit callback refuses nothing.
 //!
 //! The segment's name and layout are a contract between every build that has this check, past and
 //! future: a build that changed either would not see the backends of this one. A new layout needs a
-//! new name, and the build that brings it must check this one too. Reads are not checked: the
-//! index's formats are versioned, and a build refuses one it can't read. Builds from before this
-//! check record nothing, so an upgrade from one needs the restart, with nothing to catch a skipped
-//! one.
+//! new name, and the build that brings it must check this one too.
+//!
+//! Reads are not checked against the registry: the index's formats are versioned, and a build
+//! refuses one it can't read. What a leader shares with its parallel workers has no version, and a
+//! worker loads the library itself, so the one installed when it starts. The leader therefore puts
+//! its build ID first in that memory, for a scan and for an index build, and a worker of another
+//! build raises `restart-required` before it reads the rest ([`check_leader`]). That place, the first
+//! 16 bytes, is a contract between builds too; an older build has other bytes there, which differ.
+//!
+//! Builds from before this check record nothing, so an upgrade from one needs the restart, with
+//! nothing to stop its writes if the restart is skipped.
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::Relaxed};
 
@@ -98,6 +104,24 @@ fn first_check(index: pg_sys::Relation) {
     }
 }
 
+/// In a parallel worker, before it reads anything else in `shared`, the memory its leader filled for
+/// `what` (scan, index build): refuses it, with `restart-required`, unless the leader's build, its
+/// first 16 bytes, is this one.
+///
+/// # Safety
+/// `shared` points to at least 16 readable bytes, written before the worker started.
+pub(crate) unsafe fn check_leader<T>(shared: *const T, what: &str) {
+    // SAFETY: the caller's; no alignment is assumed.
+    let leader = unsafe { shared.cast::<[u8; 16]>().read_unaligned() };
+    let me = this_build();
+    if leader != me {
+        crate::diag::Diag::new("restart-required", PgSqlErrorCode::ERRCODE_OBJECT_IN_USE, format!("a parallel worker of a bitbm25 {what} runs another build of pg_bitbm25 than its leader"))
+            .detail(format!("The worker runs pg_bitbm25 {VERSION} (build {}); its leader, the session's backend, loaded the library before new files were installed.", hex(&me)))
+            .hint("Restart Postgres to finish the upgrade. Without a restart, reconnect this session, so that its backend loads the installed build.")
+            .raise();
+    }
+}
+
 /// Under the registry's lock: the live records of other builds; when there are none, this backend
 /// is recorded and allowed.
 fn record(me: [u8; 16]) -> Vec<Slot> {
@@ -110,7 +134,8 @@ fn record(me: [u8; 16]) -> Vec<Slot> {
         let lock = &raw mut (*reg).lock;
         pg_sys::LWLockAcquire(lock, pg_sys::LWLockMode::LW_EXCLUSIVE);
         let all = slots(reg);
-        let others: Vec<Slot> = all.iter().enumerate().filter(|&(i, s)| i != mine && s.pid != 0 && s.build != me && alive(i, s.pid)).map(|(_, s)| *s).collect();
+        // our own slot too: a live record of another build there is a second library in this backend
+        let others: Vec<Slot> = all.iter().enumerate().filter(|&(i, s)| s.pid != 0 && s.build != me && alive(i, s.pid)).map(|(_, s)| *s).collect();
         if others.is_empty() {
             let mut version = [0u8; 16];
             let v = &VERSION.as_bytes()[..VERSION.len().min(16)];
@@ -123,9 +148,9 @@ fn record(me: [u8; 16]) -> Vec<Slot> {
     }
 }
 
-/// This backend's build: the library's, or in test builds `bitbm25.test_build_id`'s (in a parallel
+/// This process's build: the library's, or in test builds `bitbm25.test_build_id`'s (in a parallel
 /// worker `bitbm25.test_worker_build_id`'s first).
-fn this_build() -> [u8; 16] {
+pub(crate) fn this_build() -> [u8; 16] {
     // SAFETY: a plain read of this process's worker number (-1: not a worker).
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if let Some(v) = crate::mutations::TEST_WORKER_BUILD_ID.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty() && unsafe { pg_sys::ParallelWorkerNumber } >= 0) {
@@ -211,16 +236,22 @@ unsafe fn my_slot(reg: *mut Header) -> usize {
     }
 }
 
-/// Whether backend `pid` is alive at ProcNumber `procno`: a record whose backend exited without its
-/// exit callback, or whose PID went to a backend elsewhere, is not.
+/// Whether backend `pid` still holds the PGPROC at `procno`: a record whose backend exited without
+/// its exit callback is not alive, whoever has its PID or its ProcNumber now.
+///
+/// The PID is read without the PGPROC's locks. A backend whose record is live can't give up its
+/// PGPROC meanwhile: it clears the record first (`at_exit`), under the registry's lock, which the
+/// caller holds. For a dead record the PID read may be one just replaced, which at worst refuses one
+/// write that the next check allows.
 ///
 /// # Safety
-/// From a backend, with shared memory attached.
+/// From a backend, with shared memory attached and the registry's lock held.
 unsafe fn alive(procno: usize, pid: i32) -> bool {
-    // SAFETY: the proc array's lookup (it takes ProcArrayLock); the PGPROC array it points into.
+    // SAFETY: a PGPROC of the fixed array, or null for an unused one; its PID is an aligned int
+    // other processes may write, so it is read once, volatile.
     unsafe {
-        let p = pg_sys::BackendPidGetProc(pid);
-        !p.is_null() && p.offset_from((*pg_sys::ProcGlobal).allProcs) == procno as isize
+        let p = pg_sys::ProcNumberGetProc(procno as pg_sys::ProcNumber);
+        !p.is_null() && (&raw const (*p).pid).read_volatile() == pid
     }
 }
 

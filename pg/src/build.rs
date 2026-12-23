@@ -791,6 +791,8 @@ const PATHS_BYTES: usize = 64 * 1024;
 /// for the paths a restart reports.
 #[repr(C)]
 struct BuildShared {
+    /// The leader's build of the library, first in every build (`upgrade::check_leader`).
+    build: [u8; 16],
     heap: pg_sys::Oid,
     index: pg_sys::Oid,
     concurrent: bool,
@@ -809,6 +811,8 @@ struct BuildShared {
     scratch_len: u32,
     paths_len: AtomicU32,
 }
+
+const _: () = assert!(std::mem::offset_of!(BuildShared, build) == 0);
 
 /// A participant's counts, stored once its scan ends.
 #[repr(C)]
@@ -954,6 +958,7 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
         let toc = (*pcxt).toc;
         let head = pg_sys::shm_toc_allocate(toc, len).cast::<BuildShared>();
         head.write(BuildShared {
+            build: crate::upgrade::this_build(),
             heap: (*heap).rd_id,
             index: index.oid(),
             concurrent,
@@ -1081,10 +1086,13 @@ pub unsafe extern "C-unwind" fn bitbm25_parallel_build_main(_seg: *mut pg_sys::d
     crate::scratch_server::scratch_server_attach();
     // SAFETY: the toc the leader filled; the relations it holds open and locked.
     unsafe {
+        let shared = Shared(pg_sys::shm_toc_lookup(toc, KEY_SHARED, false).cast());
+        // before any other read of the leader's memory. The registry needs no check here: the leader
+        // is recorded in it, of this build, for as long as this worker runs
+        crate::upgrade::check_leader(shared.0, "index build");
         let query = pg_sys::shm_toc_lookup(toc, KEY_QUERY, true);
         pg_sys::debug_query_string = query.cast();
         pg_sys::pgstat_report_activity(pg_sys::BackendState::STATE_RUNNING, query.cast());
-        let shared = Shared(pg_sys::shm_toc_lookup(toc, KEY_SHARED, false).cast());
         let h = shared.head();
         let (heap_lock, index_lock) = if h.concurrent {
             (pg_sys::ShareUpdateExclusiveLock, pg_sys::RowExclusiveLock)
@@ -1094,9 +1102,6 @@ pub unsafe extern "C-unwind" fn bitbm25_parallel_build_main(_seg: *mut pg_sys::d
         pg_sys::pgstat_report_query_id(h.queryid as _, false);
         let heap = pg_sys::table_open(h.heap, heap_lock as pg_sys::LOCKMODE);
         let index_rel = pg_sys::index_open(h.index, index_lock as pg_sys::LOCKMODE);
-        // the worker loaded the library itself: the build installed when it started, not
-        // necessarily its leader's
-        crate::upgrade::check(index_rel);
         pg_sys::InstrStartParallelQuery();
         let info = pg_sys::BuildIndexInfo(index_rel);
         (*info).ii_Concurrent = h.concurrent;

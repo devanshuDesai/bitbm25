@@ -1,17 +1,17 @@
 # The upgrade rule (docs/upgrading.md): one build of pg_bitbm25 writes a server's indexes at a time.
 # A backend whose build differs from that of a live backend already allowed to write refuses every
-# index write with restart-required (SQLSTATE 55006), and reads go on; the refusal ends when those
+# index write with restart-required (SQLSTATE 55006), and serial reads go on; the refusal ends when those
 # backends are gone, by turnover or a restart. A second build is simulated in one library by
 # bitbm25.test_build_id (test builds), set before the session's first write: (a) turnover, (b) a
 # restart, (c) a crashed backend and the crash restart, (e) a record whose backend exited without
 # removing it, (f) the first check's cost, (g) two builds in one backend, (h) a parallel worker that
 # loaded another build than its leader (bitbm25.test_worker_build_id), (i) the way back to 0.1.0 that
-# docs/upgrading.md gives (skipped without BITBM25_PREV_INSTALL, as t/050's cases). (d) swaps two real libraries that differ only in their
-# build ID in a private install; it is skipped without BITBM25_TWO_BUILDS, a directory holding that
-# install (install/, a copy of pgrx's PG 18 install with this tree installed into it) and the two
-# libraries (a.<dylib|so>, b.<dylib|so>: install twice, touching pg/build.rs between, and copy the
-# installed library each time). T59_CASES=<regex on a case's letter> runs the matching cases only (a
-# development aid: a full run has no setting).
+# docs/upgrading.md gives (skipped without BITBM25_PREV_INSTALL, as t/050's cases). (d) swaps two real
+# libraries that differ only in their build ID in a private install; it is skipped without
+# BITBM25_TWO_BUILDS, a directory holding that install (install/, a copy of pgrx's PG 18 install with
+# this tree installed into it) and the two libraries (a.<dylib|so>, b.<dylib|so>: install twice,
+# touching pg/build.rs between, and copy the installed library each time). T59_CASES=<regex on a
+# case's letter> runs the matching cases only (a development aid: a full run has no setting).
 use strict;
 use warnings FATAL => 'all';
 use File::Copy;
@@ -216,7 +216,10 @@ if (wanted('h'))
 	is($a->query_safe($digest), $want, '(h) workers of the leader\'s build answer as the serial plan does');
 	$a->query_safe('SET bitbm25.build_summary_min_duration = 0');
 	like(try($a, q{CREATE INDEX p_same ON p USING bitbm25 (body)}), qr/^(?!.*ERROR).*, 2 workers, /s, "(h) and build an index");
+	# p_same may have too few segments for a parallel scan, and the planner may choose it
+	$a->query_safe('DROP INDEX p_same');
 	$a->query_safe("SET bitbm25.test_worker_build_id = '$b_id'");
+	like($a->query_safe("EXPLAIN (COSTS OFF) $digest"), qr/Workers Planned: 2\b.*Parallel Custom Scan \(bitbm25\)/s, '(h) the query is still planned for two workers');
 	like(try($a, $digest), worker_refused('scan'), "(h) another build's workers refuse the scan");
 	like(try($a, q{CREATE INDEX p_other ON p USING bitbm25 (body)}), worker_refused('index build'), '(h) and the index build');
 	is($node->safe_psql('postgres', q{SELECT to_regclass('p_other') IS NULL}), 't', '(h) which leaves no index');
@@ -277,7 +280,7 @@ SKIP:
 SKIP:
 {
 	my $prev = $ENV{BITBM25_PREV_INSTALL};
-	skip 'BITBM25_PREV_INSTALL is not set (the previous release install)', 5 unless $prev && wanted('i');
+	skip 'BITBM25_PREV_INSTALL is not set (the previous release install)', 7 unless $prev && wanted('i');
 	my $new = PostgreSQL::Test::Cluster->new('back_new');
 	$new->init(allows_streaming => 1);
 	$new->append_conf('postgresql.conf', 'autovacuum = off');
@@ -293,6 +296,11 @@ SKIP:
 	$old->start;
 	$old->safe_psql('postgres', 'CREATE EXTENSION pg_bitbm25; CREATE INDEX t_idx ON t USING bitbm25 (body)');
 	is($old->safe_psql('postgres', q{SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'}), '0.1.0', '(i) the old files give 0.1.0');
+	for my $option (qw(merge_on_insert pending_analyzed))
+	{
+		my ($ret, $out, $err) = $old->psql('postgres', "CREATE INDEX ON t USING bitbm25 (body) WITH ($option = true)");
+		like($err, qr/unrecognized parameter "$option"/, "(i) which has no $option");
+	}
 	$old->safe_psql('postgres', q{INSERT INTO t VALUES (101, 'word101')});
 	$old->safe_psql('postgres', 'VACUUM t');
 	is($old->safe_psql('postgres', q{SELECT id FROM t WHERE body ==> 'word7'}), '7', '(i) which finds a row from before');

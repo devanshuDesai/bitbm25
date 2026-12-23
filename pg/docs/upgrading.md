@@ -1,12 +1,12 @@
 # Upgrading pg_bitbm25
 
-Follow these steps for every upgrade and every downgrade of pg_bitbm25.
+Follow these steps for every upgrade of pg_bitbm25. To return to an earlier release, see [Going back to 0.1.0](#going-back-to-010).
 
 1. On every server, install the new files: the library, the control file and the SQL scripts (`cargo pgrx install`, `make install`, or your package).
 2. Restart Postgres. If you have physical standbys, restart each of them before the primary. A standby replays what the primary's new build writes, and an older build can refuse to read it.
 3. On the primary, in each database that has the extension, run `ALTER EXTENSION pg_bitbm25 UPDATE`.
 
-Before you go back to an earlier release, stop writes to each bitbm25 index and flush it with `VACUUM`. An earlier release refuses a pre-analyzed pending record.
+Use PostgreSQL 17.8 or later, or 18.2 or later. Before those releases, if Postgres fails to create the shared memory that the check in [If you skip the restart](#if-you-skip-the-restart) uses, it does not try again, and every index write fails until the next restart.
 
 ## Why the restart is required
 
@@ -16,7 +16,13 @@ If you add pg_bitbm25 to `shared_preload_libraries`, every backend runs the buil
 
 ## If you skip the restart
 
-A backend refuses to write a bitbm25 index while a live backend of another build may write one. The error is [`restart-required`](errors/restart-required.md) (SQLSTATE 55006). Its DETAIL names both builds and the PIDs of the other build's backends. Reads go on.
+A backend refuses to write a bitbm25 index while a live backend of another build may write one. The error is [`restart-required`](errors/restart-required.md) (SQLSTATE 55006). Its DETAIL names both builds and at most ten PIDs for each other build, with the number left out. To find every older session, run this query:
+
+```sql
+SELECT pid, backend_start, application_name FROM pg_stat_activity WHERE backend_start < '<time of the install>';
+```
+
+Queries that use no parallel worker go on. A parallel worker loads the installed library when it starts, so an older session's workers run the new build. They refuse that session's parallel queries and parallel index builds with the same error. Reconnect the session, or restart Postgres.
 
 A backend becomes a writer at its first index write that no other build blocks, and stays one until it exits. A backend that only reads blocks no one. Until a backend becomes a writer, it checks again at each write, so writes resume once the other build's writers end. A restart ends them all.
 
@@ -28,15 +34,30 @@ A crash ends every backend through the postmaster's crash restart, so a crashed 
 
 These operations check before they change a bitbm25 index:
 
-- `CREATE INDEX`, `REINDEX`, and the commands that rebuild an index (`TRUNCATE`, `VACUUM FULL`, `CLUSTER`), with the workers of a parallel build.
+- `CREATE INDEX`, `REINDEX`, and the commands that rebuild an index (`TRUNCATE`, `VACUUM FULL`, `CLUSTER`).
 - `INSERT`, `UPDATE`, `COPY` and `MERGE` into an indexed table, with the flush of the pending list and the merge that follow.
 - `VACUUM` and autovacuum, and the validation pass of `CREATE INDEX CONCURRENTLY`.
 
-`ANALYZE` alone writes nothing to the index, and neither does `bitbm25.prewarm`, which only reads the index into its cache files. Queries don't check. The index's formats carry versions, and a build refuses a format that it can't read (`reindex-required` or `index-corrupted`).
+`ANALYZE` alone writes nothing to the index, and neither does `bitbm25.prewarm`, which only reads the index into its cache files. Queries don't check for other builds' writers. The index's formats carry versions, and a build refuses a format that it can't read (`reindex-required` or `index-corrupted`).
 
 ## Upgrading from a build without the check
 
-Builds made before this check, such as 0.1.0, record nothing. The new build can't see backends that run one, so nothing refuses a write if you skip the restart. The restart is the only protection. `ALTER EXTENSION pg_bitbm25 UPDATE` from 0.1.0 says so in a WARNING.
+Builds made before this check, such as 0.1.0, record nothing. The new build can't see backends that run one, so nothing refuses a write if you skip the restart. The restart is the only protection for writes. `ALTER EXTENSION pg_bitbm25 UPDATE` from 0.1.0 says so in a WARNING.
+
+## Going back to 0.1.0
+
+pg_bitbm25 has no update script from 0.1.1 to 0.1.0, so you drop the extension and build its indexes again. Tables keep their rows. Queries that use `==>` fail until the last step.
+
+1. In each database, save the definitions of the bitbm25 indexes:
+
+   ```sql
+   SELECT pg_get_indexdef(c.oid) FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'bitbm25' AND c.relkind IN ('i', 'I');
+   ```
+
+2. In each database, run `DROP EXTENSION pg_bitbm25 CASCADE`. This drops the bitbm25 indexes and every other object that depends on the extension, such as a view that uses `==>`. The NOTICE lists them.
+3. On every server, install the 0.1.0 files.
+4. Restart Postgres on every server.
+5. In each database, run `CREATE EXTENSION pg_bitbm25`, and then create the indexes and the other objects again. Remove the `merge_on_insert` and `pending_analyzed` options from the definitions, because 0.1.0 doesn't have them.
 
 ## From 0.1.0 to 0.1.1
 

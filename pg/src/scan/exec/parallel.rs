@@ -38,6 +38,8 @@ const THRESHOLD_BYTES: usize = 1024;
 /// the part counter, the threshold, and where the leader put its view, statistics and values.
 #[repr(C)]
 pub(super) struct Shared {
+    /// The leader's build of the library, first in every build (`upgrade::check_leader`).
+    build: [u8; 16],
     /// 1: the leader wrote what follows (0: it had no DSA area, so no worker either; a worker
     /// that finds 0 returns no row, the leader scanning every part).
     ready: AtomicU32,
@@ -89,6 +91,8 @@ pub(super) struct Shared {
     #[cfg(feature = "measure")]
     heaps_ready: [AtomicU32; HEAP_SLOTS],
 }
+
+const _: () = assert!(std::mem::offset_of!(Shared, build) == 0);
 
 #[cfg(feature = "measure")]
 const HEAP_SLOTS: usize = 64;
@@ -498,6 +502,8 @@ pub(super) unsafe extern "C-unwind" fn init_dsm(node: *mut pg_sys::CustomScanSta
     unsafe {
         let sh = coordinate.cast::<Shared>();
         std::ptr::write_bytes(sh, 0, 1);
+        // before any return below, so a worker never takes an unwritten chunk for another build's
+        (*sh).build = crate::upgrade::this_build();
         let Some(inner) = inner_of(node) else { return };
         let area = (*(*node).ss.ps.state).es_query_dsa;
         #[cfg(any(test, feature = "pg_test"))]
@@ -640,6 +646,8 @@ pub(super) unsafe extern "C-unwind" fn reinit_dsm(node: *mut pg_sys::CustomScanS
 pub(super) unsafe extern "C-unwind" fn init_worker(node: *mut pg_sys::CustomScanState, _toc: *mut pg_sys::shm_toc, coordinate: *mut std::ffi::c_void) {
     // SAFETY: our node; the chunk the leader initialized.
     unsafe {
+        // an error, not a scan with no rows: the leader may take no part in it
+        crate::upgrade::check_leader(coordinate.cast::<Shared>(), "scan");
         let Some(inner) = inner_of(node) else { return };
         let sh = coordinate.cast::<Shared>();
         let sh = if (*sh).ready.load(Acquire) == 1 { sh } else { std::ptr::null_mut() };
