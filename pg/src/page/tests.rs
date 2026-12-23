@@ -531,6 +531,53 @@ mod tests {
         .is_empty());
     }
 
+    /// A swap's retired chains have their horizon in the metapage, the id read as it published them,
+    /// and the next swap writes it beside them. Once a build without that field has written the
+    /// metapage, no horizon counts: the next swap gives every chain the id read then, and VACUUM's
+    /// recycling publishes them though it frees nothing, once.
+    #[pg_test]
+    fn retired_chains_take_their_publications_id() {
+        use crate::page::manifest::AT_PUBLICATION;
+        let idx = index();
+        let _lock = structure_lock(&idx, true);
+        // SAFETY: a plain read of the transaction counter.
+        let next = || unsafe { pg_sys::ReadNextFullTransactionId() }.value;
+        let state = || {
+            let meta = read_meta(&idx);
+            let horizons: Vec<u64> = read_manifest(&idx, &meta).retired.iter().map(|r| r.horizon).collect();
+            (meta.generation, meta.retired_at, horizons)
+        };
+        // a subtransaction with an id of its own: the counter moves on
+        Spi::run("CREATE TEMP TABLE ids (i int)").unwrap();
+        let advance = || Spi::run("DO $$ BEGIN INSERT INTO ids VALUES (1); EXCEPTION WHEN division_by_zero THEN NULL; END $$").unwrap();
+        let add = |bytes: usize| {
+            let (a, c) = written(&idx, bytes, 1);
+            swap(&idx, Delta::AddSegments { segs: vec![a], flushed: None, claims: c });
+        };
+        let retired = state().2.len(); // by CREATE INDEX, whose last swap published the descriptor
+        advance();
+        add(100); // each swap retires the manifest before its own
+        let first = next();
+        assert_eq!((state().1, &state().2[retired..]), (Some(first), &[AT_PUBLICATION][..]));
+        advance();
+        assert!(next() > first, "the counter moved on");
+        add(200);
+        let second = next();
+        assert_eq!((state().1, &state().2[retired..]), (Some(second), &[first, AT_PUBLICATION][..]), "the first swap's id is beside its chain now");
+        let before = state();
+        swap(&idx, Delta::Recycle);
+        assert_eq!(state(), before, "nothing to free, nothing published");
+        update_meta(&idx, |m| m.retired_at = None);
+        advance();
+        let third = next();
+        swap(&idx, Delta::Recycle);
+        let after = state();
+        assert_eq!((after.0, after.1, after.2.last()), (before.0 + 1, Some(third), Some(&AT_PUBLICATION)), "after an older build's write VACUUM's recycling publishes");
+        assert_eq!(after.2[..after.2.len() - 1], vec![third; before.2.len()], "and every chain has the id read then");
+        swap(&idx, Delta::Recycle);
+        assert_eq!(state().0, before.0 + 1, "once");
+    }
+
     /// A claim over 64 pages logs one `claim` line per hold, after its record and before the
     /// extension that may follow: the pages the hold recorded and the record's end (what t/010
     /// judges each hold's durability by). The last hold's end is the claim's own (`Claimed.lsn`).

@@ -834,7 +834,9 @@ mod bitbm25 {
     #[pg_extern]
     fn test_retired(index: pg_sys::Oid) -> TableIterator<'static, (name!(chain_id, i64), name!(horizon, i64), name!(pages, String))> {
         let rel = open(index);
-        let m = crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel));
+        let meta = crate::page::meta::read_meta(&rel);
+        let mut m = crate::page::manifest::read_manifest(&rel, &meta);
+        crate::page::manifest::settle(&meta, &mut m);
         TableIterator::new(m.retired.into_iter().map(|r| (r.cache.map_or(0, |c| c.0 as i64), r.horizon as i64, runs_text(&r.pages))))
     }
 

@@ -54,6 +54,11 @@ pub(crate) struct Meta {
     /// an error between extending it and recording the new blocks.
     pub(crate) blocks: pg_sys::BlockNumber,
     pub(crate) in_flight: Vec<Claim>,
+    /// `ReadNextFullTransactionId()` as the last swap published its manifest: the horizon of the
+    /// chains that swap retired (`manifest::AT_PUBLICATION`). It follows what was layout 2's last
+    /// field, there or not by the page's length alone. An older build ignores it and doesn't write
+    /// it back, so None says that one wrote the metapage last, or that no swap has published yet.
+    pub(crate) retired_at: Option<u64>,
     /// Whether recovery was in progress when `read_meta` read this metapage (never stored): every
     /// chain read under it reports a page that isn't what its reference says as replay's reuse
     /// (`stamp_mismatch_error_in`), as a server promoted since the read can have reused it.
@@ -143,6 +148,9 @@ fn encode(m: &Meta) -> Vec<u8> {
             (o.u32(start), o.u32(len));
         }
     }
+    if let Some(id) = m.retired_at {
+        o.u64(id);
+    }
     o.0
 }
 
@@ -175,7 +183,8 @@ fn decode(b: &[u8], read_in_recovery: bool) -> Meta {
             Claim { owner, pages, unused: Runs::default() }
         })
         .collect();
-    Meta { layout_version, incarnation, schema, next_chain_id, generation, pending, manifest, blocks, in_flight, read_in_recovery }
+    let retired_at = i.0.first_chunk().map(|id| u64::from_le_bytes(*id));
+    Meta { layout_version, incarnation, schema, next_chain_id, generation, pending, manifest, blocks, in_flight, retired_at, read_in_recovery }
 }
 
 /// Whether recovery is in progress, read before a metapage read (promotion is one-way, so a
@@ -373,6 +382,7 @@ pub(crate) fn fresh() -> Meta {
         manifest: ChainRef::none(),
         blocks: 1,
         in_flight: Vec::new(),
+        retired_at: None,
         read_in_recovery: false,
     }
 }
@@ -455,5 +465,28 @@ mod count_tests {
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod retired_at_tests {
+    use super::*;
+
+    /// The last publication's id is there or not by the metapage's length alone: any value is one,
+    /// 0 too, and what comes before it is byte for byte what a build without it writes.
+    #[test]
+    fn a_publication_id_is_there_by_the_length() {
+        let claim = Claim { owner: pg_sys::TransactionId::from(5u32), pages: Runs::from_runs(vec![(7, 2)]), unused: Runs::default() };
+        for in_flight in [Vec::new(), vec![claim]] {
+            let without = Meta { layout_version: LAYOUT_VERSION, in_flight, ..Default::default() };
+            let old = encode(&without);
+            assert_eq!(decode(&old, false), without);
+            for id in [0, 1, u64::MAX] {
+                let with = Meta { retired_at: Some(id), ..without.clone() };
+                let new = encode(&with);
+                assert_eq!((new.len(), &new[..old.len()]), (old.len() + 8, &old[..]), "{id}");
+                assert_eq!(decode(&new, false), with, "{id}");
+            }
+        }
     }
 }

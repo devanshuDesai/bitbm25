@@ -43,11 +43,18 @@ impl SegmentEntry {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Retired {
     pub(crate) pages: Runs,
-    /// `ReadNextFullTransactionId()` when it was unlinked.
+    /// `ReadNextFullTransactionId()` as the swap that unlinked it was published, or
+    /// `AT_PUBLICATION`, in the manifest which that swap wrote (`settle` resolves it).
     pub(crate) horizon: u64,
     /// For a segment: (chain id, header CRC), which name its cache file.
     pub(crate) cache: Option<(u64, u32)>,
 }
+
+/// The horizon of a chain retired by the swap that wrote the manifest: the id that swap read as it
+/// published it, which the metapage holds (`Meta::retired_at`), since the manifest was written
+/// before. `GlobalVisCheckRemovableFullXid` never passes it, so a build that takes it for an id
+/// leaves the pages alone.
+pub(crate) const AT_PUBLICATION: u64 = u64::MAX;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Manifest {
@@ -416,13 +423,31 @@ thread_local! {
     pub(crate) static PAD_RETIRED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The next transaction id: at least the xmin of every snapshot taken so far.
+fn next_xid() -> u64 {
+    // SAFETY: a plain read of the transaction counter.
+    unsafe { pg_sys::ReadNextFullTransactionId() }.value
+}
+
 /// Retires these pages: theirs to read until no snapshot that could is open.
 fn retire_pages(m: &mut Manifest, pages: Runs, cache: Option<(u64, u32)>) {
-    // SAFETY: a plain read of the transaction counter.
-    let horizon = unsafe { pg_sys::ReadNextFullTransactionId() }.value;
     if !pages.is_empty() {
-        m.retired.push(Retired { pages, horizon, cache });
+        m.retired.push(Retired { pages, horizon: AT_PUBLICATION, cache });
     }
+}
+
+/// Gives `m`'s retired chains their horizons, `meta` being the metapage that names it: those the
+/// last swap retired take the id it left there. Where it holds none, a build that read its horizons
+/// before it published wrote last, and a reader can hold one of its manifests under an xmin past
+/// them: every chain then takes the id read now. True if so: the manifest is to be written with
+/// these horizons even if nothing else changes. The caller holds the structure lock.
+pub(crate) fn settle(meta: &Meta, m: &mut Manifest) -> bool {
+    let early = meta.retired_at.is_none() && !m.retired.is_empty();
+    let id = meta.retired_at.unwrap_or_else(next_xid);
+    for r in m.retired.iter_mut().filter(|r| early || r.horizon == AT_PUBLICATION) {
+        r.horizon = id;
+    }
+    early
 }
 
 /// Retires a short chain (an exclusion, a manifest, a long text), walking it for its pages.
@@ -453,6 +478,7 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     // (`Recycle` and `ReclaimInFlight` with nothing to do publish nothing: no new manifest)
     let meta = read_meta(rel);
     let mut m = read_manifest(rel, &meta);
+    let restamped = settle(&meta, &mut m);
     #[cfg(feature = "measure")]
     let mut traced = crate::measure::Traced::of(&d, m.segments.len());
     let (mut published, mut moved, mut recycled, mut schema, mut refused) = (Vec::new(), None, Vec::new(), None, false);
@@ -531,7 +557,7 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
                 unsafe { pg_sys::GlobalVisCheckRemovableFullXid(std::ptr::null_mut(), pg_sys::FullTransactionId { value: r.horizon }) }
             });
             m.retired = keep;
-            if now.is_empty() && released.is_none() {
+            if now.is_empty() && released.is_none() && !restamped {
                 return Swapped { recycled, refused: false };
             }
             m.free = now.iter().fold(m.free, |free, r| free.union(&r.pages));
@@ -593,6 +619,11 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     let publish = |meta: &mut Meta| {
         meta.manifest = chain;
         meta.generation += 1;
+        // Read with the metapage locked, as nbtree reads a deleted page's under the locks that
+        // unlink it: whoever read the old manifest's place there did so before, under a snapshot
+        // whose xmin is at most this. Read any earlier, it can be passed by a snapshot taken before
+        // the publication: a VACUUM's own id holds back none.
+        meta.retired_at = Some(next_xid());
         if let Some(s) = schema {
             meta.schema = s;
         }

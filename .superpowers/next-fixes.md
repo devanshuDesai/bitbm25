@@ -1,0 +1,67 @@
+# Two fixes after the landings
+
+## 1. The horizon of a retired page is read before the swap that retires it is published
+
+**The fault is real.** `t/003_recycle.pl` parks a VACUUM's first swap at `bitbm25-swap-before-meta`, lets three
+transactions take ids, and starts a reader. The reader finds the old pages through the old metapage and parks
+before one of them. VACUUM publishes and recycles, an insert takes the pages, and the reader fails with
+`index-corrupted` on a primary. It happens to a segment that VACUUM's merge replaces and to the pending list's
+pages that VACUUM's flush retires. Only VACUUM's swaps are exposed: a snapshot skips a VACUUM's transaction id
+(`PROC_IN_VACUUM`). Any other swap's transaction, an inserter's flush included, has its id before the horizon is
+read, so a snapshot taken while the swap is open has an `xmin` below that horizon (read from the code, not
+tested).
+
+**No reader takes wrong bytes silently.** `Walk::read` checks each page's kind, chain id and ordinal under the lock
+it reads the page with. Chain ids are never reused in an index, and a chain is written once. So a page is
+either the chain's own bytes or an error. A pending page has no chain id, only a 32-bit ordinal, so 2^32 pages
+(32 TB) would have to be appended during one read. A cache file half built from reused pages is removed as the
+error unwinds, and its CRC is checked before it is put in place.
+
+**Design: the metapage carries the id, read under its exclusive lock.** This is what nbtree and GiST do: the id
+is read while the lock that unlinks the page is held.
+
+- The metapage gets one optional u64 after its last field, `retired_at`. The swap reads
+  `ReadNextFullTransactionId()` inside the metapage update that publishes it. A reader of the old metapage held
+  the share lock before that, so its `xmin` is at most this id.
+- The manifest is written before the id is known, so it records the entries that this swap retires with
+  `u64::MAX`: "the metapage has my id". The next swap, under the structure lock, gives them that id and writes it
+  as today.
+- **Format.** Layout 2 stays, with no REINDEX. 0.1.0 and main stop reading at the metapage's last field and take
+  `u64::MAX` as never removable, so an old build would leak those pages but not damage them. An index without
+  the field has horizons that can't be trusted: the first swap gives all its entries the id read then.
+- **Room.** 8 bytes, once. A swap's own claim gives back at least as much, and 512 bytes are reserved.
+- **When pages come free.** As today, later only by the ids taken while the swap was prepared. After an upgrade,
+  one VACUUM later, once.
+- **Crash.** The id and the manifest pointer are one WAL record: both are there or neither.
+- **Standby.** Nothing new to replay. With `hot_standby_feedback` on, the unprotected window shrinks from the
+  swap's preparation to the moment between reading the id and inserting the record, as in nbtree. Such a
+  reader gets `replica-page-reused` (40001), as every reader does with feedback off.
+- **Readers' cost.** One 8-byte read a metapage decode. I'll count instructions and pay for it in `decode` if it
+  shows.
+
+**Not chosen: a later swap stamps the entries.** It needs no metapage field and closes the standby's last window.
+But pages come free a swap later, and `Recycle` must publish a manifest only to stamp the last one, which
+retires another: every VACUUM of an idle index would write a manifest for ever. Also not chosen: writing the
+manifest again whenever ids moved on, which might never end on a busy server.
+
+**Who reads a manifest, and what holds its pages.** The argument needs every reader to hold a snapshot that it
+took before it read the metapage. Checked in the code, reader by reader:
+
+| Reader | What holds the pages |
+|---|---|
+| Scan (index, custom, count, aggregate), its rescans | The query's snapshot, registered until the executor ends. A view kept across rescans opened all its parts under it. |
+| Cursor | The portal's snapshot, until it is closed. A held cursor's rows are stored at commit. |
+| Planning, EXPLAIN | The planner runs only under an active snapshot. Execution reads the metapage again under its own. |
+| Parallel worker | It takes the leader's entries. The leader's snapshot is restored into it, with its `xmin`, and the leader keeps its own. |
+| SQL functions: `prewarm`, `index_info`, `segment_count`, `verify`, `highlight` and the rest | The calling statement's snapshot. A fast-path call sets one too. |
+| Kept segment list (`SegmentList`) | It is used only when the metapage that this statement just read names the same generation, so its chains are that metapage's. |
+| Kept mappings, exclusions, pending parts | They are files or memory, not index pages. |
+| Cache sweep | It reads the manifest under the structure lock, which every swap needs. |
+| Allocation (`free_now`, `free_page`) | It reads the manifest that the metapage names while it holds the metapage's exclusive lock. |
+| Insert, its flush and its merge | The transaction's own id, taken when the heap row was written. Unlike a VACUUM's, it holds the horizon back. |
+| `CREATE INDEX CONCURRENTLY`'s validation | Its snapshot, and a table lock that excludes VACUUM. |
+| VACUUM | Nothing: its `xmin` doesn't count. But only a VACUUM recycles, and one runs on a table at a time. |
+
+**Checked against older builds.** `t/059` (j) moves an index from this build to an older one (search, insert, flush,
+bulk delete, two VACUUMs, `verify`) and back. It passes with main (9df016a8) and with 0.1.0 in between. Neither
+frees the chains whose horizon is only in the metapage, and this build frees them after its next swap and VACUUM.

@@ -360,11 +360,15 @@ SKIP:
 	$one->append_conf('postgresql.conf', 'autovacuum = off');
 	$one->start;
 	$one->safe_psql('postgres', q{CREATE EXTENSION pg_bitbm25; CREATE TABLE v (id int, body text)});
+	# a snapshot older than every swap: VACUUM recycles nothing, so that its merge is its last swap
+	my $holds = $one->background_psql('postgres');
+	$holds->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1');
 	$one->safe_psql('postgres', $rows->(1));
 	$one->safe_psql('postgres', q{CREATE INDEX v_idx ON v USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)});
 	$one->safe_psql('postgres', $rows->(2001));
 	my @merged = split /\n/, $one->safe_psql('postgres', q{SELECT chain_id FROM bitbm25.test_manifest('v_idx'::regclass)});
 	$one->safe_psql('postgres', 'VACUUM v');
+	$holds->quit;
 	my $pages = $kept->($one, @merged);
 	is(scalar(split / /, $pages), scalar(@merged), "(j) this build's VACUUM merged the segments and retired their chains ($pages)");
 	$sound->($one, 'this build');

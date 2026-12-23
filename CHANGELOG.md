@@ -300,6 +300,9 @@ of it from `main` called themselves 0.1.0, and
   it creates `LOCK`, changes nothing, and names the entry in the error. With one, it syncs the
   directory, then tries to remove the unreferenced regular files with those names. A new file
   never replaces an existing entry.
+- A query that starts while VACUUM publishes a flush or a merge no longer fails with
+  `index-corrupted` when later writes reuse the pages it reads. VACUUM now waits for that query before
+  it reuses them. The index itself was sound, so nothing needs a REINDEX.
 - `Index::save` refuses while `<path>.tmp` exists, which a crash can leave, instead of following or
   replacing it.
 
