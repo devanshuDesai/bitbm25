@@ -1247,7 +1247,8 @@ mod tests {
     /// each term it has looked up, and nothing charged that table: a prefix query meeting a new
     /// term a row grew it past the limit (at 897 terms, 33,808 bytes and 67,600 more as it
     /// moved). Over 1,500 rows, each a term every row has and then one only it has, at 64 kB, the
-    /// statement's heap peaks within the limit of the same statement's over the first 100 rows;
+    /// statement's heap peaks within the limit of the same statement's over the first 100 rows
+    /// (it has no `==>`, whose scan expands the prefix in more heap than the table takes);
     /// and each row's snippet is the one the default limit gives, its own term's fragment, which
     /// the shared term's df decides (looked up again wherever the table was let go: without it the
     /// two terms tie, and the first wins).
@@ -1257,10 +1258,10 @@ mod tests {
             "CREATE TABLE sk (id int, body text);
              INSERT INTO sk SELECT g, 'wall xxxxxxxxxx w' || lpad(g::text, 5, '0') FROM generate_series(1, 1500) g;
              CREATE INDEX sk_idx ON sk USING bitbm25 (body);
-             SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0",
+             SET LOCAL max_parallel_workers_per_gather = 0",
         )
         .unwrap();
-        let sql = |rows: u32| format!("SELECT count(*) || ' ' || count(*) FILTER (WHERE s = '<b>w' || lpad(id::text, 5, '0') || '</b>') || ' ' || md5(string_agg(s, ',' ORDER BY id)) FROM (SELECT id, bitbm25.snippet(body, max_num_chars => 10) AS s FROM sk WHERE body ==> 'w*' AND id <= {rows}) q");
+        let sql = |rows: u32| format!("SELECT count(*) || ' ' || count(*) FILTER (WHERE s = '<b>w' || lpad(id::text, 5, '0') || '</b>') || ' ' || md5(string_agg(s, ',' ORDER BY id)) FROM (SELECT id, bitbm25.snippet(body, max_num_chars => 10, query => 'w*') AS s FROM sk WHERE id <= {rows}) q");
         let want = outcome(&sql(1500));
         assert!(want.starts_with("1500 1500 "), "under the default limit: {want}");
         Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
