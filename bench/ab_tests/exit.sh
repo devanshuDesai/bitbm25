@@ -4,6 +4,9 @@
 # nothing; and a Postgres run stops its servers before it releases the bench lock, so a run waiting
 # for the lock never finds this run's ports still taken. The stand-in pg_ctl records, at each stop,
 # whether the bench lock is held then.
+# Re-check 5 M7: where a server doesn't stop, the run keeps its directory and the bench lock, says
+# which server still runs, and exits nonzero. The stand-in pg_ctl fails to stop the data directory
+# the file `nostop` names, leaving its server running.
 T=exit
 . "$(dirname "$0")/common.sh"
 c1=e1f98c7 c2=8c2905c
@@ -32,7 +35,13 @@ done
 cat >"$WORK/pgbin/pg_ctl" <<EOS
 #!/bin/sh
 case " \$* " in
-*" stop "*) if [ -d "$BENCH_LOCK" ]; then echo "stop bench=held" >>"$WORK/stops"; else echo "stop bench=free" >>"$WORK/stops"; fi ;;
+*" stop "*)
+	if [ -d "$BENCH_LOCK" ]; then echo "stop bench=held" >>"$WORK/stops"; else echo "stop bench=free" >>"$WORK/stops"; fi
+	if [ -f "$WORK/nostop" ] && [ "\${2##*/}" = "\$(cat "$WORK/nostop")" ]; then
+		echo "pg_ctl: fake stop failure marker" >&2
+		exit 1
+	fi
+	;;
 esac
 exec $real/pg_ctl "\$@"
 EOS
@@ -50,4 +59,21 @@ else
 	! grep -q 'bench=free' "$WORK/stops" || fail "Postgres: a server was stopped after the bench lock was released: $(tr '\n' ';' <"$WORK/stops")"
 fi
 [ ! -e "$BENCH_LOCK" ] || fail "Postgres: the bench lock is still held after the run"
+
+echo data-b >"$WORK/nostop"
+PG_CONFIG=$WORK/pg_config AB_SETUP=$WORK/setup.sql AB_CASES=$WORK/cases.txt AB_PORT=29973 "$REPO/bench/pg_ab/ab.sh" pgleft 1 a=$c1 b=$c2 >"$WORK/pgleft.out" 2>&1 && fail "Postgres: a run that left a server running exited 0"
+left=$(/bin/ls -d "$AB_DIR"/run-*/data-b 2>/dev/null | head -1)
+if [ -z "$left" ]; then
+	fail "Postgres: the run directory of a server that still runs was removed"
+else
+	pid=$(head -1 "$left/postmaster.pid")
+	kill -0 "$pid" 2>/dev/null || fail "Postgres: the test's server (pid $pid) doesn't run, so it tests nothing"
+	for out in "$WORK/pgleft.out" "$(/bin/ls "$AB_LOGS"/ab-pgleft-*.log | head -1)"; do
+		grep -q "server b still runs.*pid $pid.*$left" "$out" || fail "Postgres: $out doesn't name the server that still runs (b, pid $pid, $left): $(tail -3 "$out" | tr '\n' ';')"
+		grep -q "fake stop failure marker" "$out" || fail "Postgres: $out doesn't keep what pg_ctl said"
+	done
+	[ ! -e "$left/../data-a/postmaster.pid" ] || fail "Postgres: the other server was left running too"
+	"$real/pg_ctl" -D "$left" -m fast stop >/dev/null || fail "the test's own server didn't stop"
+fi
+[ -d "$BENCH_LOCK" ] && [ -f "$BENCH_LOCK/owner.txt" ] || fail "Postgres: the bench lock was released while the run's server still runs"
 finish
