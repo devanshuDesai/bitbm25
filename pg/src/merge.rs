@@ -1083,14 +1083,7 @@ impl<'a> Examiner<'a> {
         let stop = self.stop;
         if let Some((seg, verified, token)) = crate::view::slot_segment(self.index, self.incarnation, e.chain.chain_id) {
             if !verified {
-                // a query's mapping of another length is no copy of this segment: refused before
-                // a byte is checksummed, as a fresh mapping is (finding 21)
-                if seg.held_len().is_some_and(|n| n != e.chain.bytes) {
-                    drop(seg);
-                    crate::view::drop_slot(self.index, self.incarnation, e.chain.chain_id);
-                    crate::cache::remove_damaged(self.index, self.incarnation, e);
-                    return Ok(Examined::Damaged);
-                }
+                // (a query's mapping, of the entry's length: `cache::ensure_built` keeps no other)
                 self.charge(e.chain.bytes)?;
                 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
                 self.checksumming(e.chain.chain_id);

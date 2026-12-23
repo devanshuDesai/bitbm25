@@ -93,17 +93,18 @@ mod tests {
 
     // ---- Task 14: manifest, claims, free list ----
 
+    use crate::cache::Publishable;
     use crate::page::alloc::{claim, Claim, Runs};
     use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, Flushed, SegmentEntry};
     use crate::page::meta::PendingPos;
 
     /// A segment entry for a chain of `bytes` bytes written now, and the writer's claims.
-    fn written(idx: &PgRelation, bytes_len: usize, rows: u64) -> (SegmentEntry, Vec<Claim>) {
+    fn written(idx: &PgRelation, bytes_len: usize, rows: u64) -> (Publishable, Vec<Claim>) {
         let id = crate::page::meta::new_chain_id(idx);
         let mut w = ChainWriter::new(idx, Kind::Segment, id, WriteMode::Shared);
         w.write_all(&bytes(bytes_len)).unwrap();
         let (chain, crc, claims) = w.finish().unwrap();
-        (SegmentEntry { chain, rows, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }, claims)
+        (Publishable::unchecked(SegmentEntry { chain, rows, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }), claims)
     }
 
     #[pg_test]

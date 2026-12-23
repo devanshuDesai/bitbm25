@@ -14,8 +14,9 @@ use crate::cache::{self, Build};
 use crate::descriptor::Descriptor;
 use crate::options::{from_relation, IndexOptions};
 use crate::page::chain::{read_chain, stamp_mismatch_error_in};
+use crate::page::alloc::Runs;
 use crate::page::manifest::{read_manifest, SegmentEntry};
-use crate::page::meta::{read_meta, PendingPos, PendingRef};
+use crate::page::meta::{read_meta, Meta, PendingPos, PendingRef};
 use crate::page::stamp::Kind;
 use crate::pending::{Capture, PendingRow};
 
@@ -39,12 +40,49 @@ thread_local! {
     static SEGMENTS: RefCell<HashMap<Key, Slot>> = RefCell::new(HashMap::new());
     static TOKENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static EXCLUSIONS: RefCell<HashMap<Key, Exclusion>> = RefCell::new(HashMap::new());
+    /// Each index's segment list, by the index: one, replaced when a query reads another.
+    static LISTS: RefCell<HashMap<pg_sys::Oid, SegmentList>> = RefCell::new(HashMap::new());
     /// Each index's pending rows as segments (the key's chain id is 0, the pending list's).
     static PENDING: RefCell<HashMap<Key, PendingCache>> = RefCell::new(HashMap::new());
     /// The slots the inserter's planning put (`put_verified`), by index: dropped when the
     /// backend stops keeping that index's rejections (`drop_planner_slots`, G4), or when the
     /// index's locator is no longer theirs (`prune_slots_at`, H3).
     static PLANNER: RefCell<HashMap<pg_sys::Oid, std::collections::HashSet<Key>>> = RefCell::new(HashMap::new());
+}
+
+/// The segments an index's manifest lists, as this backend last read them for a query, and where:
+/// the index's locator, and its metapage's incarnation and generation. Every swap raises the
+/// generation in the metapage update that publishes its manifest (`manifest::swap_then`, the one
+/// place that does), so while the metapage says the same the manifest is the one read, and a query
+/// takes its segments from here: nothing walked, decoded or checked (C11), nothing to prune. Only
+/// queries do: VACUUM, every writer, an inserter's planning, `verify` and the inspection functions
+/// read the pages, and check what they read, each time. So a manifest page damaged after a backend
+/// read it is seen at that backend's next read of it, as damage to a mapped cache file's segment is.
+struct SegmentList {
+    at: (Locator, u64, u64),
+    /// Without their pages (`SegmentEntry::pages`), which no query reads.
+    entries: Arc<Vec<SegmentEntry>>,
+}
+
+/// A relation's storage: its tablespace, database and relfilenumber.
+type Locator = (u32, u32, u32);
+
+fn locator(rel: &PgRelation) -> Locator {
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*rel.as_ptr()).rd_locator };
+    (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32())
+}
+
+/// `rel`'s segments as an earlier query of this backend read them, if `meta` names that manifest.
+fn listed(rel: &PgRelation, meta: &Meta) -> Option<Arc<Vec<SegmentEntry>>> {
+    let at = (locator(rel), meta.incarnation, meta.generation);
+    LISTS.with(|l| l.borrow().get(&rel.oid()).filter(|k| k.at == at).map(|k| k.entries.clone()))
+}
+
+/// Drops `rel`'s kept segment list, as its slots are dropped or pruned: what the backend's caches
+/// hold of an index is what its slots say (a VACUUM's merge charges nothing it leaves: A3).
+fn drop_list(rel: &PgRelation) {
+    LISTS.with(|l| l.borrow_mut().remove(&rel.oid()));
 }
 
 /// An index's pending rows as in-memory parts, oldest first and contiguous: one built over the
@@ -363,7 +401,9 @@ pub(crate) fn single_reference(rel: &PgRelation, generation: i64, head: i64, tai
     Some(build_pending(rel, &desc, rows).0)
 }
 
-/// This backend's cached pending parts of `index` (none when it holds none).
+/// This backend's cached pending parts of `index` (none when it holds none), for the test and
+/// measurement functions.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points", feature = "measure"))]
 pub(crate) fn cached_parts(index: &PgRelation) -> Vec<PendingPart> {
     let meta = read_meta(index);
     // SAFETY: an open relation's locator.
@@ -376,7 +416,8 @@ pub(crate) struct View {
     pub(crate) generation: u64,
     pub(crate) incarnation: u64,
     pub(crate) options: IndexOptions,
-    pub(crate) entries: Vec<SegmentEntry>,
+    /// The manifest's segments (a query's without their pages: `SegmentList`).
+    pub(crate) entries: Arc<Vec<SegmentEntry>>,
     pub(crate) parts: Vec<Part>,
     /// The pending rows' parts, oldest first and contiguous over `pending_at`: none, one, or with
     /// `bitbm25.enable_pending_reuse` several (R20).
@@ -735,8 +776,10 @@ pub(crate) fn drop_planner_slots(remembered: &[pg_sys::Oid], halt: &mut impl Hal
 
 /// C18: drops `rel`'s SEGMENTS and EXCLUSIONS slots (at `incarnation`) whose chains `live` no
 /// longer holds, and every slot of its other incarnations; and the slots its planning put under a
-/// locator it no longer has (a REINDEX gave it a new relfilenode: H3).
+/// locator it no longer has (a REINDEX gave it a new relfilenode: H3). Its kept segment list goes
+/// too (`drop_list`).
 pub(crate) fn prune_slots_at(rel: &PgRelation, incarnation: u64, live: &[SegmentEntry]) {
+    drop_list(rel);
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let live: std::collections::HashSet<u64> = live.iter().flat_map(|e| [Some(e.chain.chain_id), e.exclusion.map(|c| c.chain_id)]).flatten().collect();
@@ -764,6 +807,7 @@ pub(crate) fn prune_slots_at(rel: &PgRelation, incarnation: u64, live: &[Segment
 /// `prune_slots_at`, which keeps no stop, so the query path is unchanged; the two prune by the
 /// same rules.
 pub(crate) fn prune_slots_with(rel: &PgRelation, incarnation: u64, live: &[SegmentEntry], halt: &mut impl Halt) -> bool {
+    drop_list(rel);
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     // made at its count, so it allocates `table_bytes(ids, 8)` once (A2's pruning term)
@@ -895,6 +939,7 @@ pub(crate) fn slot_table() -> (usize, usize) {
 /// their metadata). How many it moved.
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) fn make_obsolete(rel: &PgRelation) -> usize {
+    drop_list(rel);
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
@@ -909,10 +954,11 @@ pub(crate) fn make_obsolete(rel: &PgRelation) -> usize {
     })
 }
 
-/// Tests: forgets this backend's mapped segments, exclusions and pending rows' segment of `index`,
-/// as a backend that never read it.
+/// Tests: forgets this backend's segment list, mapped segments, exclusions and pending rows' segment
+/// of `index`, as a backend that never read it.
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) fn forget(index: &PgRelation) {
+    drop_list(index);
     // SAFETY: an open relation's locator.
     let l = unsafe { (*index.as_ptr()).rd_locator };
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
@@ -1117,9 +1163,9 @@ pub(crate) fn segment_from_bytes(b: &[u8]) -> Segment {
 /// and exclusions (cached ones reused) under the leader's descriptor, never the metapage, so a
 /// merge or flush committed since changes none of its parts (their chains stay readable until no
 /// snapshot that could read them is open); the pending rows as `pending` gives them.
-pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descriptor>, entries: Vec<SegmentEntry>, pending: PendingSource) -> View {
+pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descriptor>, entries: Arc<Vec<SegmentEntry>>, pending: PendingSource) -> View {
     let (incarnation, generation) = (capture.incarnation, capture.generation);
-    require_current_format(&entries);
+    require_current_format(entries.iter());
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), incarnation, id);
@@ -1210,6 +1256,10 @@ fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
     open_parts(rel, with_pending, Some(how))
 }
 
+/// The view of `rel` as its metapage is now, each segment's part opened as `how` says (None: no
+/// parts, a VACUUM's). A query (`how`) reads the manifest only when it isn't the one this backend
+/// keeps (`SegmentList`); it prunes what the backend's caches hold of the index then, since only
+/// another manifest or incarnation makes any of it obsolete.
 fn open_parts(rel: &PgRelation, with_pending: bool, how: Option<Build>) -> View {
     open_captured(rel, read_meta(rel), with_pending, how)
 }
@@ -1218,23 +1268,33 @@ fn open_parts(rel: &PgRelation, with_pending: bool, how: Option<Build>) -> View 
 pub(crate) fn open_captured(rel: &PgRelation, meta: crate::page::meta::Meta, with_pending: bool, how: Option<Build>) -> View {
     let capture = Capture::of(&meta);
     let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
-    let m = read_manifest(rel, &meta);
-    require_current_format(&m.segments);
-    // SAFETY: an open relation's locator.
-    let l = unsafe { (*rel.as_ptr()).rd_locator };
-    let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, id);
+    let kept = how.and_then(|_| listed(rel, &meta));
+    let read = kept.is_none();
+    let entries = kept.unwrap_or_else(|| {
+        let mut segments = read_manifest(rel, &meta).segments;
+        require_current_format(&segments);
+        if how.is_some() {
+            segments.iter_mut().for_each(|e| e.pages = Runs::default());
+        }
+        Arc::new(segments)
+    });
+    let l = locator(rel);
+    let key = |id: u64| (l.0, l.1, l.2, meta.incarnation, id);
     let parts: Vec<Part> = match how {
-        Some(how) => m.segments.iter().map(|e| segment_part(rel, &capture, e, &key, how)).collect(),
+        Some(how) => entries.iter().map(|e| segment_part(rel, &capture, e, &key, how)).collect(),
         None => Vec::new(),
     };
-    // forget what this index no longer uses
-    prune_slots_at(rel, meta.incarnation, &m.segments);
-    let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
-    PENDING.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || k.3 == meta.incarnation));
-    crate::scan::cost::forget_segments((l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32()), meta.incarnation, meta.generation);
+    if read {
+        // forget what this index no longer uses
+        prune_slots_at(rel, meta.incarnation, &entries);
+        PENDING.with(|c| c.borrow_mut().retain(|k, _| (k.0, k.1, k.2) != l || k.3 == meta.incarnation));
+        crate::scan::cost::forget_segments(l, meta.incarnation, meta.generation);
+        if how.is_some() {
+            LISTS.with(|c| c.borrow_mut().insert(rel.oid(), SegmentList { at: (l, meta.incarnation, meta.generation), entries: entries.clone() }));
+        }
+    }
     let options = from_relation(rel);
     let pending = if with_pending { pending_parts(rel, &meta, &desc, capture, key(0)) } else { Vec::new() };
-    let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();
-    cache::sweep(rel, meta.incarnation, &keep, false);
-    View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending, pending_at: (meta.pending.head, meta.pending.tail), desc, capture }
+    cache::sweep(rel, meta.incarnation, &entries, false);
+    View { generation: meta.generation, incarnation: meta.incarnation, options, entries, parts, pending, pending_at: (meta.pending.head, meta.pending.tail), desc, capture }
 }

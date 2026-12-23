@@ -91,14 +91,22 @@ impl In<'_> {
         u64::from_le_bytes(self.take())
     }
     /// A count of entries that each take at least `entry` bytes, refused past what the bytes left
-    /// hold before anything is sized by it (a Vec collected from `0..n` reserves n entries).
+    /// hold before anything is sized by it (a Vec collected from `0..n` reserves n entries). Inlined,
+    /// its error out of line: a statement decodes the metapage several times.
+    #[inline]
     fn count(&mut self, entry: usize) -> u32 {
         let n = self.u32();
         if n as usize > self.0.len() / entry {
-            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 metapage is corrupt (a count past its bytes)").detail(format!("{n} entries of at least {entry} bytes each in {} bytes", self.0.len())).hint("Run REINDEX INDEX on the index.").raise();
+            past_its_bytes(n, entry, self.0.len());
         }
         n
     }
+}
+
+#[cold]
+#[inline(never)]
+fn past_its_bytes(n: u32, entry: usize, left: usize) -> ! {
+    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 metapage is corrupt (a count past its bytes)").detail(format!("{n} entries of at least {entry} bytes each in {left} bytes")).hint("Run REINDEX INDEX on the index.").raise()
 }
 
 /// Encoded sizes, the least each entry takes (`encode`): a run (start, length); an in-flight

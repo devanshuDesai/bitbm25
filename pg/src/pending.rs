@@ -339,15 +339,20 @@ fn checked_entry(a: &bitbm25::RowAnalyzer, scratch: &mut bitbm25::RowScratch, ro
     }
 }
 
-/// The row's raw record (`OwnedRow`'s encoding, a body of `len` bytes) in `buf`, from its start.
-fn raw_entry(row: &OwnedRow, len: usize, buf: &mut Vec<u8>) {
+/// The raw record of `row` (at `tid`; `OwnedRow`'s encoding) in `buf`, from its start, written in one
+/// pass. A body past `limit` is refused as it is written, and only then measured.
+fn raw_entry(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &OwnedRow, limit: usize, buf: &mut Vec<u8>) {
     buf.clear();
     buf.resize(HEAD, 0);
-    buf.reserve(len + 4);
-    let mut body = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + len);
+    // the texts, and some room for their lengths, the values and the CRC: a body of more grows it
+    buf.reserve(row.text_bytes().min(limit) + 64);
+    let mut body = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + limit);
     let encoded = row.encode_texts(&mut body).and_then(|()| row.encode_values(&mut body));
-    encoded.unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-    *buf = body.into_inner();
+    match encoded {
+        Ok(()) => *buf = body.into_inner(),
+        Err(e) if refusal(&e) == Some("row-too-large") => too_large(index, tid, format!("Its record body takes {} bytes of the {limit} it may hold.", row.encoded_len())),
+        Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+    }
 }
 
 /// Appends the row at `tid` (converted, so a flush never needs the heap tuple), written under
@@ -369,29 +374,29 @@ pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &Own
             Err(NoRecord::Refused(e)) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         }
     } else {
-        let len = row.encoded_len();
-        if len > limit {
-            too_large(index, tid, format!("Its record body takes {len} bytes of the {limit} it may hold."));
-        }
+        raw_entry(index, tid, row, limit, &mut buf);
         // C16's preflight: the text bytes bound the positions, else the row is analyzed in full,
         // and stored analyzed when it can be (b)
         let checked = with_row_analyzer(desc, |a, scratch| {
             row.with_texts(|t| {
                 let (positions, spans) = bitbm25::row_limits();
                 if a.position_bound(t).is_some_and(|bound| bound <= positions.min(spans)) {
-                    return Ok(None);
+                    return Ok((RecordKind::Raw, 0));
                 }
                 #[cfg(feature = "measure")]
                 crate::measure::PREFLIGHT_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                checked_entry(a, scratch, row, t, limit, &mut buf)
+                // (over the raw record, which is written again if the row stays raw)
+                Ok(match checked_entry(a, scratch, row, t, limit, &mut buf)? {
+                    Some(at) => (RecordKind::Analyzed, at),
+                    None => {
+                        raw_entry(index, tid, row, limit, &mut buf);
+                        (RecordKind::Raw, 0)
+                    }
+                })
             })
         });
         match checked {
-            Ok(Some(at)) => (RecordKind::Analyzed, at),
-            Ok(None) => {
-                raw_entry(row, len, &mut buf);
-                (RecordKind::Raw, 0)
-            }
+            Ok(entry) => entry,
             Err(e) if refusal(&e) == Some("row-positions-over-limit") => positions_over_limit(index, pack(tid), &e),
             Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         }
@@ -650,24 +655,29 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) -> bool {
     }
     #[cfg(feature = "measure")]
     let started = std::time::Instant::now();
-    let dirs = flush_all(index, &guard);
+    flush(index, &guard, writes_files(index));
+    LAST_FLUSH_IN.store(this_transaction(), std::sync::atomic::Ordering::Relaxed);
     drop(guard);
-    dirs.sync();
     #[cfg(feature = "measure")]
     crate::measure::flushed(started.elapsed());
     true
 }
 
+/// `flush`, its cache files written: a VACUUM's, whose bulk delete and merges read them next.
+pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) {
+    flush(index, guard, true);
+}
+
 /// Flushes every record up to the tail as it is now: a segment built from them and written to its
 /// own chain, then one manifest swap that adds it and moves the list's head past them (spec
 /// "Flushing"). With `partition_by`, one segment per key range the rows touch (routed by each
-/// row's values), in range order, all added by that one swap (execution-scale spec §5). Each
-/// segment's cache file is written from its bytes and installed before the swap, so no query
-/// builds it: written and synced as each segment is (its bytes exist only here, under the lock:
-/// the list is claimed under it), the WAL of their chain ids flushed once, all renamed into place
-/// just before the swap. Records appended meanwhile stay pending. The caller holds the structure
-/// lock, and syncs the files' directory (the `DirSync` returned) once it has released it.
-pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::cache::DirSync {
+/// row's values), in range order, all added by that one swap (execution-scale spec §5). Records
+/// appended meanwhile stay pending. The caller holds the structure lock.
+///
+/// With `files`, each segment's cache file is written from its bytes and installed before the swap, so
+/// no query builds it: written and synced as each segment is (its bytes exist only here, under the
+/// lock: the list is claimed under it), all renamed into place just before the swap.
+fn flush(index: &PgRelation, guard: &StructureGuard, files: bool) {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
@@ -675,7 +685,7 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::ca
     let meta = read_meta(index);
     let p = meta.pending;
     if p.head == p.tail {
-        return crate::cache::DirSync::none();
+        return;
     }
     let desc = crate::descriptor::read_descriptor(index, &meta);
     let s = scan(index, &p, meta.blocks, false);
@@ -702,20 +712,44 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::ca
         let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
         crate::inject::injection_point(c"bitbm25-flush-after-write");
         let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() };
-        drafts.push(crate::cache::Draft::bytes(index, &bytes));
+        drafts.push(files.then(|| crate::cache::Draft::bytes(index, &bytes)));
         segs.push(entry);
         claims.push(claimed);
     }
-    let wal = crate::cache::flush_wal(index);
-    let installed = crate::cache::install(guard, &wal, segs.iter().zip(drafts));
+    let (n, written) = (segs.len() as u64, segs.iter().map(|e| e.chain.bytes).sum::<u64>());
+    let (segs, installed) = crate::cache::install(guard, segs.into_iter().zip(drafts));
     crate::inject::injection_point(c"bitbm25-flush-ranges-before-swap");
     let flushed = Flushed { head: p.tail, rows: rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
-    let (n, written) = (segs.len() as u64, segs.iter().map(|e| e.chain.bytes).sum::<u64>());
     swap(index, Delta::AddSegments { segs, flushed: Some(flushed), claims });
     FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     FLUSHED_SEGMENTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     FLUSHED_BYTES.fetch_add(written, std::sync::atomic::Ordering::Relaxed);
-    installed.published()
+    installed.published();
+}
+
+/// The top-level transaction in which this backend, as an inserter, last published a flush, of any
+/// index, as its local transaction id (0: none yet).
+static LAST_FLUSH_IN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn this_transaction() -> u32 {
+    // SAFETY: a plain read of this backend's own slot.
+    unsafe { (*pg_sys::MyProc).vxid.lxid }
+}
+
+/// Whether an inserter's flush of `index` now writes its segments' cache files: the first of its
+/// top-level transaction does, over every index, so an INSERT that flushes once leaves nothing for the
+/// next search to build. One that flushes many times would sync a file at each, for segments that the
+/// next merge often replaces before any search, so its later flushes write none. An index with
+/// `merge_on_insert` gets them from every flush, because its merge at the end of the statement maps
+/// its inputs' files and builds none.
+fn writes_files(index: &PgRelation) -> bool {
+    LAST_FLUSH_IN.load(std::sync::atomic::Ordering::Relaxed) != this_transaction() || crate::options::merge_on_insert(index)
+}
+
+/// Tests: the next inserter's flush counts as the first of its transaction (a pg_test runs in one).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn as_a_new_transaction() {
+    LAST_FLUSH_IN.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The records' rows, decoded strictly under `desc` (write-path I9): a record written under fewer

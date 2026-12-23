@@ -10,7 +10,7 @@ could not <operation> <file>
 
 ## Causes
 
-A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath. A build scratch segment whose contents the engine rejects after it was opened (a damaged header) is reported here too. That includes the operating system refusing to open or map a cache file (a DETAIL that starts `map:`), which is not corruption. A cache build whose copy fails its checksum or the engine's checks raises [index-corrupted](index-corrupted.md) instead.
+A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath. A build scratch segment whose contents the engine rejects after it was opened (a damaged header) is reported here too. That includes the operating system refusing to open or map a cache file (a DETAIL that starts `map:`), which is not corruption. A flush, a merge or a build raises it too when a crash left a file at the path of its new segment's cache file and that file can't be removed; nothing is published. A cache build whose copy fails its checksum or the engine's checks raises [index-corrupted](index-corrupted.md) instead.
 
 ## Diagnose
 

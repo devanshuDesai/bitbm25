@@ -1450,7 +1450,7 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
     let mut info = asm.info(0);
     {
         site!(Charge::E6Finalization);
-        asm.finish_file_prepared(&mut |n| t.tick(n))?;
+        asm.finish_scratch_file_ticked(&mut |n| t.tick(n))?;
     }
     let len = std::fs::metadata(&path)?.len();
     if output_limit.is_some_and(|m| len > m) {
@@ -1774,6 +1774,11 @@ impl Segment {
     /// where opening would refuse the header.
     pub fn metadata_bytes(bytes: &[u8]) -> io::Result<u64> {
         seg::metadata_bytes(bytes).map(seg::Metadata::peak)
+    }
+
+    /// The segment's rows, excluded or not.
+    pub fn rows(&self) -> u64 {
+        self.0.rows() as u64
     }
 
     /// The length of the bytes this segment was opened from (what `checksum` reads of a mapped

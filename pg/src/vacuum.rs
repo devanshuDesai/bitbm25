@@ -80,7 +80,7 @@ unsafe fn excluded(
         drop(before);
         let guard = structure_lock(&index, true).expect("waited for");
         reclaim_ended(&index, &guard);
-        let dirs = crate::pending::flush_all(&index, &guard);
+        crate::pending::flush_all(&index, &guard);
         injection_point(c"bitbm25-bulkdelete-after-flush");
 
         let view = crate::view::open_for_maintenance(&index);
@@ -126,7 +126,6 @@ unsafe fn excluded(
                 .raise();
         }
         drop(guard);
-        dirs.sync();
 
         let stats = if stats.is_null() { pg_sys::palloc0(std::mem::size_of::<pg_sys::IndexBulkDeleteResult>()).cast() } else { stats };
         (*stats).num_pages = pg_sys::RelationGetNumberOfBlocksInFork(index.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM);
@@ -168,12 +167,11 @@ unsafe fn cleaned(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexB
     // SAFETY: Postgres's arguments: the index open and locked for VACUUM.
     unsafe {
         let index = PgRelation::from_pg((*info).index);
-        let dirs = {
+        {
             let guard = structure_lock(&index, true).expect("waited for");
             reclaim_ended(&index, &guard);
-            crate::pending::flush_all(&index, &guard)
-        };
-        dirs.sync();
+            crate::pending::flush_all(&index, &guard);
+        }
         injection_point(c"bitbm25-cleanup-before-merge");
         merge_all(&index);
         let meta = {
@@ -287,8 +285,8 @@ fn merge_all(index: &PgRelation) {
     loop {
         let mut view = crate::view::open_for_maintenance(index);
         let dead: Vec<MergeInput> = view.entries.iter().filter(|e| e.excluded == e.rows).map(MergeInput::of).collect();
-        if !dead.is_empty() && publish_merge(index, dead, None, Vec::new(), None, || true) {
-            view.entries.retain(|e| e.excluded < e.rows);
+        if !dead.is_empty() && publish_merge(index, dead, None, || true) {
+            std::sync::Arc::make_mut(&mut view.entries).retain(|e| e.excluded < e.rows);
         }
         let target = match (&view.desc.ranges, o.target_segment_count) {
             (None, Some(t)) => usize::try_from(t).expect("a u32 fits usize"),
@@ -372,7 +370,7 @@ impl Merger<'_> {
     /// Drops what the backend's caches hold of the index's segments, which no merge is charged for,
     /// keeping the mappings already verified (R31's slots).
     fn take_slots(&mut self, view: &crate::view::View) {
-        for e in &view.entries {
+        for e in view.entries.iter() {
             let slot = crate::view::slot_segment(self.index, view.incarnation, e.chain.chain_id);
             if let Some(bytes) = slot.filter(|(_, verified, _)| *verified).and_then(|(segment, ..)| segment.mapped()) {
                 self.files.entry(e.chain.chain_id).or_insert((bytes, true));
@@ -497,7 +495,7 @@ impl Merger<'_> {
         let info = assembled.info();
         let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
         drop(assembled); // its scratch files, and the inputs' heap
-        if !publish_merge(index, inputs.iter().map(|e| MergeInput::of(e)).collect(), Some(entry), claims, Some(tee), || fits(held, estimate, output)) {
+        if !publish_merge(index, inputs.iter().map(|e| MergeInput::of(e)).collect(), Some(Output { entry, claims, draft: tee }), || fits(held, estimate, output)) {
             return refused;
         }
         for e in inputs {
@@ -507,24 +505,33 @@ impl Merger<'_> {
     }
 }
 
-/// Publishes one merge: its file finished and synced, and the WAL of its chain id flushed, before
-/// the structure lock; renamed into place under it, just before a swap that replaces exactly
-/// `inputs` with `output` (None: they had no row left). False if the swap refused it (R8, I13: an
-/// input changed; its claims went back unused, the file goes with `installed`, and the inputs
-/// wait for the next VACUUM), or if under the lock it is no longer `admitted`: flushes may have
-/// grown the manifest, which the swap decodes, since the last check, and hold still now. That
-/// merge's claims go back once the lock is released (`give_back`).
-fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<SegmentEntry>, claims: Vec<Claim>, tee: Option<crate::cache::Draft>, admitted: impl FnOnce() -> bool) -> bool {
-    let output_id = output.as_ref().map(|o| o.chain.chain_id);
-    let draft = tee.map(|d| d.finish(index));
-    let wal = crate::cache::flush_wal(index);
+/// A merge's output, written and not yet published: its entry, the claims of its pages, and the draft
+/// of its cache file.
+struct Output {
+    entry: SegmentEntry,
+    claims: Vec<Claim>,
+    draft: crate::cache::Draft,
+}
+
+/// Publishes one merge: its file finished and synced before the structure lock; renamed into place
+/// under it, just before a swap that replaces exactly `inputs` with `output` (None: they had no row
+/// left). False if the swap refused it (R8, I13: an input changed; its claims went back unused, the
+/// file goes with `installed`, and the inputs wait for the next VACUUM), or if under the lock it is
+/// no longer `admitted`: flushes may have grown the manifest, which the swap decodes, since the last
+/// check, and hold still now. That merge's claims go back once the lock is released (`give_back`).
+fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<Output>, admitted: impl FnOnce() -> bool) -> bool {
+    let output_id = output.as_ref().map(|o| o.entry.chain.chain_id);
+    let (output, claims) = match output {
+        Some(o) => (Some((o.entry, Some(o.draft.finish(index)))), o.claims),
+        None => (None, Vec::new()),
+    };
     injection_point(c"bitbm25-merge-before-swap");
     injection_point(c"bitbm25-vacuum-merge-before-swap");
     #[cfg(any(test, feature = "pg_test"))]
     if let Some(f) = BEFORE_LOCK.take() {
         f();
     }
-    let dirs = {
+    {
         let guard = structure_lock(index, true).expect("waited for");
         injection_point(c"bitbm25-merge-locked");
         if !admitted() {
@@ -532,17 +539,16 @@ fn publish_merge(index: &PgRelation, inputs: Vec<MergeInput>, output: Option<Seg
             give_back(index, &claims, output_id.unwrap_or_default());
             return false;
         }
-        let installed = crate::cache::install(&guard, &wal, output.iter().zip(draft)); // so no query builds it
+        let (mut output, installed) = crate::cache::install(&guard, output); // so no query builds it
         injection_point(c"bitbm25-merge-installed");
-        if swap(index, Delta::ReplaceSegments { inputs, output, claims }).refused {
+        if swap(index, Delta::ReplaceSegments { inputs, output: output.pop(), claims }).refused {
             drop(installed);
             drop(guard);
             pgrx::log!("{}", refused_line(&index.name(), output_id));
             return false;
         }
-        installed.published()
-    };
-    dirs.sync();
+        installed.published();
+    }
     injection_point(c"bitbm25-merge-after-swap");
     true
 }

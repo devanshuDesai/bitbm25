@@ -33,8 +33,9 @@ of it from `main` called themselves 0.1.0, and
   replicas and base backups work for them as for any index.
 - Cache files. Each server keeps a copy of each segment's bytes in `$PGDATA/bitbm25_cache`, and
   every backend maps that file. A build, a flush or a merge tries to write the cache files of the
-  segments it publishes. One backend builds a missing file from the pages while the others that need
-  it wait, except that a VACUUM builds its own. The files are synced as Postgres syncs its own, by
+  segments it publishes. In a transaction whose inserts flush more than once, only the first flush
+  does, unless the index has `merge_on_insert`. One backend builds a missing file from the pages
+  while the others that need it wait, except that a VACUUM builds its own. The files are synced as Postgres syncs its own, by
   the same settings. With `fsync = off`, each start of the server clears them.
 - Inserts go to a pending list that queries search. When an insert leaves the list over
   `max_mutable_segment_size` bytes or 16,384 rows, the inserter flushes it if the index's structure

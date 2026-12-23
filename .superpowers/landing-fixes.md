@@ -99,3 +99,12 @@ why. "Chose" marks a place where one side's text or code went in instead of both
 
 Not run, since the build slot was taken: `cargo check` of the engine with the packaged tokenizers, and any
 compile of the extension. No test of the engine or the extension ran. They go to another machine.
+
+## The first landing's speed fixes (3bbdc3c7), merged into 796530a4 and edbd5fb5
+
+git reported no conflict. Read for hidden ones:
+- The query's kept segment list (`view::SegmentList`) is in `open_captured`, where fixes had split `open_parts`: its capture comes from the metapage read, as fixes' rule for a standby has it. A warm query on a standby reads no manifest page, so it can't meet replay's reuse there.
+- `open_held` opens through `open`, so it takes the kept list too, and reads the pending parts' cache without changing it, as before.
+- No name that the first landing removed (`flush_wal`, `WalFlushed`, `DirSync`, `unlisted_now`) is left.
+
+`cargo check` passes for the extension on 18 and 17, plain, with `pg_test injection_points` and with `measure`, and for the engine with its four test features. No test has run on this merge. The first landing gets a few more commits, merged after this one.

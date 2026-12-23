@@ -8,7 +8,7 @@ use std::cell::Cell;
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::cache::{DirSync, Draft, Installed, Teed, WalFlushed};
+use crate::cache::{Draft, Publishable, Teed};
 use crate::merge::{assemble_failure, Admission, AssembleFailure, MergeGuard, Outcome, PlanStats, Planned, Prepared, Reason};
 use crate::page::alloc::{try_claim, Claim, NoClaim, Points, Progress, Released, TakeId};
 use crate::page::chain::{ChainRef, ChainWriter};
@@ -725,8 +725,7 @@ pub(crate) struct Writing<'a> {
     entry: OutputEntry,
 }
 
-/// Written: the chain, its bytes' CRC, the claims, the ready draft, and the WAL of the chain id
-/// flushed, all before the structure lock.
+/// Written: the chain, its bytes' CRC, the claims and the ready draft, all before the structure lock.
 pub(crate) struct Finished<'a> {
     rel: &'a PgRelation,
     chain: ChainRef,
@@ -734,7 +733,6 @@ pub(crate) struct Finished<'a> {
     claims: Vec<Claim>,
     draft: Draft,
     entry: OutputEntry,
-    wal: WalFlushed,
 }
 
 /// Leaving the merge: the claims to give back, the draft (its temporary file goes when it drops),
@@ -879,16 +877,15 @@ impl<'a> Writing<'a> {
         }
     }
 
-    /// The chain's last page, the draft synced, and the WAL of the chain id flushed, all before the
-    /// structure lock; then the point `bitbm25-insert-merge-finished` and an explicit check.
+    /// The chain's last page and the draft synced, before the structure lock; then the point
+    /// `bitbm25-insert-merge-finished` and an explicit check.
     pub(crate) fn finish(self) -> Result<Finished<'a>, Cancelling> {
         let Writing { rel, writer, draft, claims, assembled, entry } = self;
         let (chain, crc, _) = writer.finish().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         drop(assembled);
         let draft = draft.finish(rel);
-        let wal = crate::cache::flush_wal(rel);
         crate::inject::injection_point(c"bitbm25-insert-merge-finished");
-        let f = Finished { rel, chain, crc, claims, draft, entry, wal };
+        let f = Finished { rel, chain, crc, claims, draft, entry };
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         {
             crate::mutations::reach("finished");
@@ -908,19 +905,20 @@ impl<'a> Writing<'a> {
 
 impl Finished<'_> {
     /// Installs the cache file and swaps (R8), under the caller's structure lock:
-    /// - the file installed (`cache::install`), its directory sync taken, then the last check for
-    ///   a cancel (pending: the file removed, no swap, `Interrupted`);
+    /// - the file installed (`cache::install`), then the last check for a cancel (pending: the file
+    ///   removed, no swap, `Interrupted`);
     /// - `swap_then`, whose `on_commit` counts the attempt (`commit`): published, the file stays
-    ///   (`disarm`) and its directory is synced by the caller after the lock; refused (an input or
-    ///   its exclusion changed), the swap published the claims unused and advanced the generation,
-    ///   and the file is removed here, still under the lock;
+    ///   (`Installed::published`); refused (an input or its exclusion changed), the swap published
+    ///   the claims unused and advanced the generation, and the file is removed here, still under
+    ///   the lock;
     /// - an ERROR before `on_commit` removes the file as it unwinds; after it, a publication's is
     ///   disarmed and a refusal's removed.
-    pub(crate) fn publish(self, guard: &StructureGuard<'_>, attempt: &mut Attempt, delta: impl FnOnce(SegmentEntry, Vec<Claim>) -> Delta) -> Result<(Swapped, DirSync), Cancelling> {
-        let Finished { rel, chain, crc, claims, draft, entry, wal } = self;
+    pub(crate) fn publish(self, guard: &StructureGuard<'_>, attempt: &mut Attempt, delta: impl FnOnce(Publishable, Vec<Claim>) -> Delta) -> Result<Swapped, Cancelling> {
+        let Finished { rel, chain, crc, claims, draft, entry } = self;
         let pages = crate::page::alloc::written(&claims);
         let seg = SegmentEntry { chain, rows: entry.rows, format_version: entry.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages };
-        let mut installed = Some(crate::cache::install(guard, &wal, [(&seg, draft)]));
+        let (mut ready, installed) = crate::cache::install(guard, [(seg, Some(draft))]);
+        let mut installed = Some(installed);
         crate::inject::injection_point(c"bitbm25-insert-merge-installed");
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         {
@@ -932,16 +930,15 @@ impl Finished<'_> {
             drop(installed);
             return Err(Cancelling { claims, _draft: None, outcome: Outcome::Interrupted });
         }
-        let dirs = installed.as_ref().map_or_else(DirSync::none, Installed::sync_list);
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         let merge_swap = crate::mutations::MergeSwap::enter();
-        let swapped = crate::page::manifest::swap_then(rel, delta(seg, claims), |s| {
+        let swapped = crate::page::manifest::swap_then(rel, delta(ready.pop().expect("the one installed"), claims), |s| {
             if s.refused {
                 attempt.commit(Outcome::Refused);
             } else {
                 attempt.commit(Outcome::Merged);
                 if let Some(i) = installed.take() {
-                    i.disarm();
+                    i.published();
                 }
             }
         });
@@ -952,12 +949,11 @@ impl Finished<'_> {
         }
         // a refusal's file goes here, under the structure lock still
         drop(installed);
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         if swapped.refused {
-            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             crate::mutations::error_at("refusal");
-            return Ok((swapped, DirSync::none()));
         }
-        Ok((swapped, dirs))
+        Ok(swapped)
     }
 
     pub(crate) fn cancel(self, outcome: Outcome) -> Cancelling {
@@ -1130,8 +1126,7 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
     let published = finished.publish(&guard, attempt, |output, claims| Delta::ReplaceSegments { inputs: inputs.clone(), output: Some(output), claims });
     drop(guard);
     match published {
-        Ok((swapped, dirs)) => {
-            dirs.sync();
+        Ok(swapped) => {
             if swapped.refused {
                 // as VACUUM's merge logs its refusal (R8): an input or its exclusion changed under the merge
                 pgrx::log!("{}", crate::vacuum::refused_line(&index.name(), Some(output)));

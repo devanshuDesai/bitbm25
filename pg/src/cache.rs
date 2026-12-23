@@ -7,22 +7,38 @@
 //! of them changes (a restored backup, PITR, promotion, pg_rewind; `fsync` turned on or off; under
 //! `fsync = off`, any start of the server) the whole cache is deleted before use.
 //!
-//! How a file is made (lead decision 24): written to a temporary name beside its own, then made
-//! durable as Postgres makes its files durable (`pg_fsync`, rename, the directory synced; a build
-//! links where a publisher renames: `publish`), so `fsync` and `wal_sync_method` govern it as they
-//! govern the data files. A file is trusted only once its bytes are synced and put in place: a
-//! crash leaves a file whole or absent (absent when its rename, its link or its directory's entry
-//! didn't reach the disk; `ensure` rebuilds it). The files of unlogged and temporary indexes, which
-//! no crash preserves, are never synced.
+//! How a file is made (lead decision 24): written to a temporary name beside its own, synced as
+//! Postgres syncs its files (`pg_fsync`), then put in place by a rename (a build links where a
+//! publisher renames: `publish`), so `fsync` and `wal_sync_method` govern it as they govern the data
+//! files. A file is trusted only once its bytes are synced and put in place: a crash leaves a file
+//! whole or absent (absent when its rename, its link or its directory's entry didn't reach the disk;
+//! `ensure` rebuilds it). So a directory's sync buys no correctness for a file put in place, and only
+//! CREATE INDEX and REINDEX ask for one (`sync_index_dir`): there a lost entry costs a copy of the
+//! whole index. The files of unlogged and temporary indexes, which no crash preserves, are never
+//! synced.
 //!
-//! The publisher of a segment (a build, a flush, a VACUUM merge) writes its file before the swap
-//! that publishes it (`Draft`, `install`): everything but the rename before the structure lock where
-//! its bytes exist before it, the rename under it just before the swap, the directory's sync after
-//! it. A file that must still be built (after a wipe or a crash, or when a draft failed) has one
-//! builder; the other backends that need it wait for its lock (`Builder`), except a VACUUM, which
-//! builds it itself and never takes that lock (`Build::Alone`). A build puts its file in place only
-//! where none is (`publish`): where the file system makes hard links, it never replaces a good file
-//! a backend may have mapped. The file I/O reports wait events of its own (`Event`).
+//! The publisher of a segment (a build, a flush, a VACUUM merge, an inserter's) writes its file
+//! before the swap that publishes it (`Draft`, `install`): everything but the rename before the
+//! structure lock where its bytes exist before it, the rename under it just before the swap. A
+//! transaction's second flush and later write none (`pending::flush_all`). A file that must still be
+//! built (after one of those, a wipe or a crash, or when a draft failed) has one builder; the other
+//! backends that need it wait for its lock (`Builder`), except a VACUUM, which builds it itself and
+//! never takes that lock (`Build::Alone`). A build puts its file in place only where none is
+//! (`publish`): where the file system makes hard links, it never replaces a good file a backend may
+//! have mapped. The file I/O reports wait events of its own (`Event`).
+//!
+//! Strays. No publisher flushes WAL, so a crash can lose the allocation of a chain id and leave a file
+//! that bears it. The id is then handed out again, and a new segment of the same CRC32 has the stray's
+//! name. So a swap publishes only what `install` has made `Publishable`: just before the swap, under
+//! the structure lock, it removes whatever is at the segment's path, and syncs the directory if there
+//! was something, so that a second crash can't bring it back. No reader knows the path before the
+//! swap, and no backend outlives a crash, so when an entry becomes visible its path holds its
+//! publisher's file or nothing. Where there was nothing, nothing can come back, because every removal
+//! of a file is on the disk before its name can matter again: the sweep removes and syncs under the
+//! same lock (`remove_unlisted`), a damaged file's removal is synced (`remove_damaged`), a retired
+//! segment's id is spent (`remove`), and what the server removed before it stopped uncleanly Postgres
+//! syncs as it starts (`SyncDataDirectory`). What this doesn't cover is in docs/operations.md ("The
+//! cache stamp").
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -49,27 +65,17 @@ pub(crate) static MAPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BUILT: AtomicU64 = AtomicU64::new(0);
 
 /// The syncs this backend asked of `pg_fsync` for cache files and their directories, whatever
-/// `fsync` says (under `fsync = off` `pg_fsync` returns at once), and the WAL flushes it asked for
-/// publications; and those of each asked while it held a structure lock (tests: where each
-/// publisher syncs).
+/// `fsync` says (under `fsync = off` `pg_fsync` returns at once); and those asked while it held a
+/// structure lock (tests: where each publisher syncs).
 pub(crate) static SYNC_REQUESTS: AtomicU64 = AtomicU64::new(0);
-pub(crate) static WAL_FLUSHES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SYNC_REQUESTS_LOCKED: AtomicU64 = AtomicU64::new(0);
-pub(crate) static WAL_FLUSHES_LOCKED: AtomicU64 = AtomicU64::new(0);
 
 /// Tests: a publisher's draft gets one byte wrong.
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) static MANGLE: AtomicBool = AtomicBool::new(false);
 
-fn count(all: &AtomicU64, locked: &AtomicU64) {
-    all.fetch_add(1, Relaxed);
-    if crate::page::manifest::HELD.load(Relaxed) > 0 {
-        locked.fetch_add(1, Relaxed);
-    }
-}
-
 /// The extension's wait events, in pg_stat_activity's `Extension` class (Postgres 17+): writing a
-/// cache file, and making it durable (sync, link or rename, the directory's sync); and an
+/// cache file, and making it durable (sync, link or rename, a build's sync of the directory); and an
 /// inserter's polling for the structure lock (`manifest::structure_lock_polling`). A backend
 /// waiting for another's build of a file waits for its lock, as for any lock (`Lock:page`).
 #[derive(Clone, Copy)]
@@ -179,7 +185,10 @@ impl Write for Reported {
 /// fsync_writethrough` (where the platform has it), nothing under `fsync = off`. The one place the
 /// extension syncs anything (`tests::one_sync_primitive`).
 fn sync_fd(fd: i32) -> io::Result<()> {
-    count(&SYNC_REQUESTS, &SYNC_REQUESTS_LOCKED);
+    SYNC_REQUESTS.fetch_add(1, Relaxed);
+    if crate::page::manifest::HELD.load(Relaxed) > 0 {
+        SYNC_REQUESTS_LOCKED.fetch_add(1, Relaxed);
+    }
     waiting(Event::Sync, || {
         // SAFETY: an open descriptor (a file opened for writing, a directory for reading, as
         // `pg_fsync` asserts); errno read before anything else can set it.
@@ -190,53 +199,61 @@ fn sync_fd(fd: i32) -> io::Result<()> {
     })
 }
 
+/// `dir` synced after something in it was removed or replaced, so that a crash of the operating system
+/// can't undo that. A directory gone meanwhile holds nothing; another failure is logged.
+fn sync_removal(dir: &Path) {
+    match sync_dir(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            pgrx::log!("bitbm25: could not sync {} after removing cache files ({e}); a crash of the operating system soon could bring them back", dir.display())
+        }
+        _ => {}
+    }
+}
+
+/// `rel`'s cache directory synced, once CREATE INDEX or REINDEX has published its segments and
+/// released the structure lock: one sync in a long build, so that a crash of the operating system
+/// doesn't cost the first query a copy of the whole index. Best effort, and nothing for an unlogged
+/// or temporary index.
+pub(crate) fn sync_index_dir(rel: &PgRelation) {
+    if !permanent(rel) {
+        return;
+    }
+    let dir = index_dir(rel, read_meta(rel).incarnation);
+    if let Err(e) = sync_dir(&dir) {
+        pgrx::log!("bitbm25: could not sync the cache directory {} ({e}); its files stay (their bytes were synced before they were renamed into place)", dir.display());
+    }
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// Tests: run with each directory about to be synced.
+    pub(crate) static BEFORE_DIR_SYNC: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
 /// The directory `dir` synced, as `fsync_fname_ext` syncs one (`durable_rename`): opened for
-/// reading, what a platform doesn't allow for directories ignored (EACCES or EISDIR opening it,
-/// EBADF or EINVAL syncing it). A directory that is gone is NotFound with its OS error, which
-/// `ensure` retries.
-pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+/// reading, a platform that syncs no directory (EBADF or EINVAL) ignored.
+fn sync_dir(dir: &Path) -> io::Result<()> {
     // (the same numbers on macOS, Linux and the BSDs)
-    const EACCES: i32 = 13;
-    const EISDIR: i32 = 21;
     const EBADF: i32 = 9;
     const EINVAL: i32 = 22;
-    let d = match File::open(dir) {
-        Ok(d) => d,
-        Err(e) if matches!(e.raw_os_error(), Some(EACCES | EISDIR)) => return Ok(()),
-        Err(e) => return Err(e),
-    };
+    #[cfg(any(test, feature = "pg_test"))]
+    if let Some(f) = BEFORE_DIR_SYNC.get() {
+        f(dir);
+    }
+    let d = File::open(dir)?;
     match sync_fd(d.as_raw_fd()) {
         Err(e) if matches!(e.raw_os_error(), Some(EBADF | EINVAL)) => Ok(()),
         r => r,
     }
 }
 
-/// Whether `rel` survives a crash: a permanent relation, whose cache files are synced and whose
-/// chain allocations are flushed to WAL before a file names them. An unlogged index is reset to
-/// its init fork by a crash and a temporary one is gone, so their files are never synced.
+/// Whether `rel` survives a crash: a permanent relation, whose cache files are synced. An unlogged
+/// index is reset to its init fork by a crash and a temporary one is gone, so their files are never
+/// synced.
 fn permanent(rel: &PgRelation) -> bool {
     // SAFETY: an open relation's catalog row.
     unsafe { (*(*rel.as_ptr()).rd_rel).relpersistence == pg_sys::RELPERSISTENCE_PERMANENT as std::ffi::c_char }
 }
-
-/// The WAL this backend has written flushed, as a commit flushes it (`XLogFlush(XactLastRecEnd)`):
-/// it holds the allocation of the chain ids of the segments a publisher is about to install, so a
-/// file that outlives a crash before its swap names a chain id the index never hands out again
-/// (an orphan the sweep removes, never a stale file a later segment maps), and a segment that is
-/// published is never visible before its chain id is durable (a query that builds its file after
-/// the swap names it too). Asked for whether or not a draft succeeded; nothing for an unlogged or
-/// temporary index.
-pub(crate) fn flush_wal(rel: &PgRelation) -> WalFlushed {
-    if permanent(rel) {
-        count(&WAL_FLUSHES, &WAL_FLUSHES_LOCKED);
-        // SAFETY: the end of this backend's last WAL record in this transaction (0: none, a no-op).
-        unsafe { pg_sys::XLogFlush(pg_sys::XactLastRecEnd) };
-    }
-    WalFlushed(())
-}
-
-/// `flush_wal` was called (after the publication's chain ids were allocated): what `install` asks.
-pub(crate) struct WalFlushed(());
 
 /// `MAPPED` and `BUILT` as they stand.
 pub(crate) fn files() -> (u64, u64) {
@@ -293,17 +310,24 @@ pub(crate) fn stamp_matches(at: StampAt) -> bool {
 /// Wipes the cache if it was made by another cluster history or under other durability, and
 /// stamps it as this one's.
 pub(crate) fn check_stamp_file() {
-    let want = current_stamp();
-    let stamp = Path::new(ROOT).join("STAMP");
-    if fs::read_to_string(&stamp).ok().as_deref() == Some(&want) {
+    restamp(Path::new(ROOT), &current_stamp());
+}
+
+/// Wipes the cache at `root` unless its stamp says `want`, and stamps it so. The removal is made
+/// durable before the new stamp vouches for what is there, so a crash can't leave the old files under
+/// it.
+pub(crate) fn restamp(root: &Path, want: &str) {
+    let stamp = root.join("STAMP");
+    if fs::read_to_string(&stamp).ok().as_deref() == Some(want) {
         return;
     }
-    if Path::new(ROOT).exists() {
-        let _ = fs::remove_dir_all(ROOT); // other backends' open maps stay valid; their builds retry
+    if root.exists() {
+        let _ = fs::remove_dir_all(root); // other backends' open maps stay valid; their builds retry
+        sync_removal(root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")));
     }
-    let _ = fs::create_dir_all(ROOT);
-    let tmp = Path::new(ROOT).join(format!("STAMP.tmp.{}", std::process::id()));
-    if fs::write(&tmp, &want).and_then(|_| fs::rename(&tmp, &stamp)).is_err() {
+    let _ = fs::create_dir_all(root);
+    let tmp = root.join(format!("STAMP.tmp.{}", std::process::id()));
+    if fs::write(&tmp, want).and_then(|_| fs::rename(&tmp, &stamp)).is_err() {
         let _ = fs::remove_file(&tmp); // a concurrent wipe; the next open stamps it
     }
 }
@@ -327,7 +351,9 @@ fn file_path(rel: &PgRelation, incarnation: u64, chain_id: u64, header_crc: u32)
 }
 
 /// Deletes the cache file of a segment whose pages were recycled, if there is one (best effort:
-/// the sweep removes what this leaves).
+/// the sweep removes what this leaves). Not synced: its chain id was handed out to that very segment,
+/// so while the server runs no other can get its name, and Postgres syncs the removal if it stops
+/// uncleanly (the module's "Strays").
 pub(crate) fn remove(rel: &PgRelation, incarnation: u64, chain_id: u64, header_crc: u32) {
     let _ = fs::remove_file(file_path(rel, incarnation, chain_id, header_crc));
 }
@@ -513,11 +539,15 @@ pub(crate) fn prune_slots(rel: &PgRelation, live: &[SegmentEntry], halt: &mut im
     crate::merge::REJECTIONS.with(|r| r.borrow_mut().keep(rel.oid(), incarnation, live, halt));
 }
 
-/// Removes entry `e`'s cache file, found damaged, and logs `cache-file-mismatch` naming it.
+/// Removes entry `e`'s cache file, found damaged, and logs `cache-file-mismatch` naming it. The removal
+/// is synced: the damage can be past what opening a file checks, so a crash that undid it would give
+/// queries the damaged bytes again.
 pub(crate) fn remove_damaged(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) {
     let path = segment_path(rel, incarnation, e);
     pgrx::log!("bitbm25: removing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
-    let _ = fs::remove_file(&path);
+    if fs::remove_file(&path).is_ok() && permanent(rel) {
+        sync_removal(path.parent().expect("a file in a directory"));
+    }
 }
 
 /// How a backend that needs a missing cache file gets it.
@@ -544,13 +574,12 @@ pub(crate) enum Build {
 /// (The stamp is checked here, where a file is read or made, not at every view: a backend
 /// whose segments are all mapped touches no file.) A missing or damaged file is judged again
 /// under its `Builder` lock, so one backend builds it and the others map what it built (a VACUUM
-/// builds it itself: `Build::Alone`). Only a file or directory gone (NotFound, `vanished`, a
-/// directory that vanished under its sync) is retried, up to 8 rounds; the file system's other
-/// errors raise at once (`io-error`, DETAIL the step and the OS error: a failed sync among them, so
-/// its file is never used), and a file whose bytes are damaged is rebuilt from the pages and
-/// replaced (`publish`), as Postgres rebuilds its relcache init file. A page that isn't what the
-/// chain says is replay's reuse (40001) when recovery is in progress or `began_in_recovery` (the
-/// reading's capture began during it, R16), corruption otherwise.
+/// builds it itself: `Build::Alone`). Only a file or directory gone (NotFound, `vanished`) is
+/// retried, up to 8 rounds; the file system's other errors raise at once (`io-error`, DETAIL the step
+/// and the OS error: a failed sync of a file among them, so it is never used), and a file whose bytes
+/// are damaged is rebuilt from the pages and replaced (`publish`), as Postgres rebuilds its relcache
+/// init file. A page that isn't what the chain says is replay's reuse (40001) when recovery is in
+/// progress or `began_in_recovery` (the reading's capture began during it, R16), corruption otherwise.
 pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, how: Build) -> Segment {
     ensure_built(rel, incarnation, blocks, began_in_recovery, e, how).0
 }
@@ -564,7 +593,15 @@ pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, bega
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
     let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
-    let open = || open_file(&path).map_err(|err| vanished(&path, err));
+    // a header of another length or row count is another segment's (a copy of a data directory can
+    // hold one: docs/operations.md), and as damaged
+    let open = || {
+        let (s, id) = open_file(&path).map_err(|err| vanished(&path, err))?;
+        match (s.held_len(), s.rows()) == (Some(e.chain.bytes), e.rows) {
+            true => Ok((s, id)),
+            false => Err(io::Error::new(io::ErrorKind::InvalidData, "its length or its rows aren't the segment's")),
+        }
+    };
     let mapped = |(s, id): (Segment, Option<FileId>)| {
         MAPPED.fetch_add(1, Relaxed);
         (s, false, id)
@@ -753,31 +790,105 @@ impl<W: Write> Write for Teed<'_, W> {
     }
 }
 
-/// Makes each ready draft the cache file of its segment, the segments of one publication about to
-/// be published by its swap: renamed into place if its CRC is the segment's. `held` is the
-/// structure lock of the index they belong to, held from here through the swap (the sweep's rule,
-/// `unlisted_now`), and the WAL of the publication's chain ids is flushed (`flush_wal`). A draft that failed, or whose bytes differ
-/// from its segment's, is logged and leaves no file. The `Installed` returned removes the files
-/// again unless `published` is called after the swap: if the publication fails before it, nothing
-/// it installed is left for the sweep.
-pub(crate) fn install<'g, 'e>(held: &'g StructureGuard, _wal: &WalFlushed, drafts: impl IntoIterator<Item = (&'e SegmentEntry, Draft)>) -> Installed<'g> {
+/// A segment a swap may publish (`manifest::Delta`): at its cache path is its publisher's file, or
+/// nothing. Only `install` makes one.
+#[derive(Clone, Debug)]
+pub(crate) struct Publishable(SegmentEntry);
+
+impl Publishable {
+    pub(crate) fn into_entry(self) -> SegmentEntry {
+        self.0
+    }
+
+    /// Tests: `e` as it is, whatever is at its path.
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    pub(crate) fn unchecked(e: SegmentEntry) -> Publishable {
+        Publishable(e)
+    }
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+impl std::ops::Deref for Publishable {
+    type Target = SegmentEntry;
+    fn deref(&self) -> &SegmentEntry {
+        &self.0
+    }
+}
+
+/// Makes the segments of one publication ready for the swap that publishes them, under the structure
+/// lock of their index, `held` from here through the swap: each one's cache path is cleared (`clear`),
+/// then its draft, if it has one, renamed into place if its CRC is the segment's. A draft that failed,
+/// or whose bytes differ from its segment's, is logged and leaves no file, and the first query that
+/// needs it builds it. The `Installed` returned removes the files again unless `published` is called
+/// after the swap: if the publication fails before it, nothing it installed is left for the sweep.
+pub(crate) fn install<'g>(held: &'g StructureGuard, segments: impl IntoIterator<Item = (SegmentEntry, Option<Draft>)>) -> (Vec<Publishable>, Installed<'g>) {
     let rel = held.rel();
     let incarnation = read_meta(rel).incarnation;
-    let mut installed = Installed { paths: Vec::new(), permanent: permanent(rel), armed: true, _held: std::marker::PhantomData };
-    for (e, d) in drafts {
-        let path = segment_path(rel, incarnation, e);
-        let r = match d.finish(rel).0 {
-            DraftState::Ready(temp, crc) if crc == e.header_crc => at("rename", waiting(Event::Sync, || rename_into(&temp.0, &path))).map(|()| drop(temp.disarm())),
-            DraftState::Ready(..) => Err(io::Error::new(io::ErrorKind::InvalidData, "its bytes differ from its chain's")),
-            DraftState::Failed(e) => Err(e),
-            DraftState::Writing(..) => unreachable!("finished above"),
-        };
-        match r {
-            Ok(()) => installed.paths.push(path),
-            Err(err) => pgrx::log!("bitbm25: could not write the cache file {} of a segment being published ({err}); the first query that needs it builds it", path.display()),
+    let mut installed = Installed { paths: Vec::new(), armed: true, _held: std::marker::PhantomData };
+    let mut ready = Vec::new();
+    for (e, draft) in segments {
+        let path = segment_path(rel, incarnation, &e);
+        clear(rel, &path);
+        if let Some(d) = draft {
+            let r = match d.finish(rel).0 {
+                DraftState::Ready(temp, crc) if crc == e.header_crc => at("rename", waiting(Event::Sync, || rename_into(&temp.0, &path))).map(|()| drop(temp.disarm())),
+                DraftState::Ready(..) => Err(io::Error::new(io::ErrorKind::InvalidData, "its bytes differ from its chain's")),
+                DraftState::Failed(e) => Err(e),
+                DraftState::Writing(..) => unreachable!("finished above"),
+            };
+            match r {
+                Ok(()) => installed.paths.push(path),
+                Err(err) => pgrx::log!("bitbm25: could not write the cache file {} of a segment being published ({err}); the first query that needs it builds it", path.display()),
+            }
+        }
+        ready.push(Publishable(e));
+    }
+    (ready, installed)
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// Tests: run once by the next `clear`, with its path.
+    pub(crate) static BEFORE_CLEAR: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// Tests: the next `clear`'s unlink fails with this OS error, doing nothing.
+    pub(crate) static FAIL_UNLINK: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Removes whatever is at `path`, the cache path of a segment of `rel` about to be published: a
+/// stray, left by a crash that lost its chain id's allocation (the module's "Strays"). Normally there
+/// is nothing, or no directory yet. Where there was something the directory is synced, so another
+/// crash can't bring it back. An error is raised, and the segment not published, only where something
+/// is there and can't be removed for good, or nobody can tell: an unlink can fail before it looks the
+/// name up (Linux's EROFS), so then the name itself is asked for.
+fn clear(rel: &PgRelation, path: &Path) {
+    #[cfg(any(test, feature = "pg_test"))]
+    if let Some(f) = BEFORE_CLEAR.take() {
+        f(path);
+    }
+    let fail = |did: &str, e: io::Error| -> ! { crate::diag::raise_io(&format!("clear the cache path of a segment being published in index {}", rel.name()), step(did, e)) };
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    #[cfg(any(test, feature = "pg_test"))]
+    let unlinked = FAIL_UNLINK.take().map_or_else(|| fs::remove_file(path), |n| Err(io::Error::from_raw_os_error(n)));
+    #[cfg(not(any(test, feature = "pg_test")))]
+    let unlinked = fs::remove_file(path);
+    if let Err(e) = unlinked.map_err(|e| vanished(path, e)) {
+        if gone(&e) || fs::symlink_metadata(path).is_err_and(|m| gone(&vanished(path, m))) {
+            return;
+        }
+        fail(&format!("remove {}", path.display()), e);
+    }
+    pgrx::log!("bitbm25: removed the cache file {}, which a crash had left under a chain id now handed out again", path.display());
+    if permanent(rel) {
+        let dir = path.parent().expect("a file in a directory");
+        match sync_dir(dir).map_err(|e| vanished(path, e)) {
+            Err(e) if !gone(&e) => fail(&format!("sync {}", dir.display()), e),
+            _ => {} // (a directory gone meanwhile took the stray with it)
         }
     }
-    installed
 }
 
 /// The cache files `install` put in place for segments not yet published, removed on drop (an
@@ -786,29 +897,14 @@ pub(crate) fn install<'g, 'e>(held: &'g StructureGuard, _wal: &WalFlushed, draft
 #[must_use = "call published() after the swap"]
 pub(crate) struct Installed<'a> {
     paths: Vec<PathBuf>,
-    permanent: bool,
     armed: bool,
     _held: std::marker::PhantomData<&'a StructureGuard<'a>>,
 }
 
 impl Installed<'_> {
-    /// The segments were published: their files stay, and their directory is to be synced
-    /// (`DirSync::sync`) once the structure lock is released.
-    pub(crate) fn published(mut self) -> DirSync {
-        self.armed = false;
-        self.sync_list()
-    }
-
-    /// The directories to sync once the segments are published, allocated before the swap (I2).
-    pub(crate) fn sync_list(&self) -> DirSync {
-        let mut dirs: Vec<PathBuf> = if self.permanent { self.paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect() } else { Vec::new() };
-        dirs.dedup();
-        DirSync(dirs)
-    }
-
     /// The segments were published: their files stay. Clears a flag and allocates nothing, for a
     /// swap's `on_commit` (I2).
-    pub(crate) fn disarm(mut self) {
+    pub(crate) fn published(mut self) {
         self.armed = false;
     }
 }
@@ -818,36 +914,6 @@ impl Drop for Installed<'_> {
         if self.armed {
             for p in &self.paths {
                 let _ = fs::remove_file(p); // (plain file system calls: safe while unwinding)
-            }
-        }
-    }
-}
-
-/// The directories of a publication's cache files, to be synced after the structure lock is
-/// released: not needed before the swap, since a file's bytes were synced before its rename and an
-/// entry the disk lost reads as an absent file, which `ensure` rebuilds. Syncing makes the files
-/// outlive a crash, as `durable_rename` makes Postgres's.
-#[must_use = "call sync() once the structure lock is released"]
-pub(crate) struct DirSync(Vec<PathBuf>);
-
-impl DirSync {
-    pub(crate) fn none() -> DirSync {
-        DirSync(Vec::new())
-    }
-
-    /// `other`'s directories added, each synced once.
-    pub(crate) fn extend(&mut self, other: DirSync) {
-        for d in other.0 {
-            if !self.0.contains(&d) {
-                self.0.push(d);
-            }
-        }
-    }
-
-    pub(crate) fn sync(self) {
-        for d in &self.0 {
-            if let Err(e) = sync_dir(d) {
-                pgrx::log!("bitbm25: could not sync the cache directory {} ({e}); its files stay (their bytes were synced before they were renamed into place)", d.display());
             }
         }
     }
@@ -958,13 +1024,12 @@ fn step(name: &str, e: io::Error) -> io::Error {
 }
 
 /// Copies the segment's pages into a temporary file, checks it, and makes it the cache file at
-/// `path`: synced (a permanent index's), put in place (`publish`), its directory synced. The caller
-/// holds the file's `Builder` lock, or builds alone (a VACUUM), when another builder may put the
-/// file in place first; `publish` then uses that file. A failed sync of the file leaves nothing at
-/// `path`; a directory that vanished (NotFound) leaves nothing either, its file gone with it, and
-/// `ensure` retries. A failed sync of a directory that is there leaves the file, which is safe to
-/// use (its bytes were synced before it was put in place: whole, or absent if the entry doesn't
-/// outlive a crash), and is raised.
+/// `path`: synced (a permanent index's), then put in place (`publish`). The caller holds the file's
+/// `Builder` lock, or builds alone (a VACUUM), when another builder may put the file in place first;
+/// `publish` then uses that file. A failed sync leaves nothing at `path`; a directory that vanished
+/// (NotFound) leaves nothing either, its file gone with it, and `ensure` retries. Its directory is
+/// synced only where the file replaced a damaged one: elsewhere the file is whole after a crash,
+/// since its bytes were synced before it was put in place, or absent and built again.
 fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<(Verified, Option<FileId>)> {
     let (temp, file) = copy_out(rel, blocks, began_in_recovery, e, path)?;
     // the engine's own checks of those bytes: a failed one (InvalidData) is the index's damage too;
@@ -977,14 +1042,13 @@ fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntr
     };
     let mine = at("map", open_file(&temp.0).map_err(content))?;
     at("verify", mine.0.verify().map_err(content))?;
-    let durable = permanent(rel);
-    if durable {
+    if permanent(rel) {
         at("sync", sync_file(&file))?;
     }
     drop(file);
-    let (seg, id) = publish(temp, mine, path, (e.chain.bytes, e.header_crc))?;
-    if durable {
-        at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
+    let (seg, id, replaced) = publish(temp, mine, path, (e.chain.bytes, e.header_crc))?;
+    if replaced && permanent(rel) {
+        sync_removal(path.parent().expect("a file in a directory")); // (else a crash could bring the damaged one back)
     }
     Ok((Verified::of(seg, e, 0), id))
 }
@@ -1076,14 +1140,10 @@ fn build_mapped(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) ->
     if crc.finalize() != e.header_crc {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "verify: the file's bytes differ from what was written"));
     }
-    let durable = permanent(rel);
-    if durable {
+    if permanent(rel) {
         at("sync", sync_file(&file))?;
     }
     let placed = waiting(Event::Sync, || link_into(&temp.0, path))?;
-    if durable {
-        at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
-    }
     Ok(matches!(placed, Linked::Placed).then_some(bytes))
 }
 
@@ -1105,21 +1165,21 @@ fn build_mapped(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) ->
 /// whenever this returns, and it returns their mapping (I18): `mine` (the temporary file's, its
 /// bytes the build's CRC checked) when it was placed or replaced a damaged file, else the
 /// competitor's just checksummed, `mine` dropped with its name; each with its file's id
-/// (`open_file`).
-fn publish(temp: Temp, mine: (Segment, Option<FileId>), path: &Path, expect: (u64, u32)) -> io::Result<(Segment, Option<FileId>)> {
+/// (`open_file`), and whether it replaced a damaged file.
+fn publish(temp: Temp, mine: (Segment, Option<FileId>), path: &Path, expect: (u64, u32)) -> io::Result<(Segment, Option<FileId>, bool)> {
     let tmp = &temp.0;
     if let Linked::Placed = waiting(Event::Sync, || link_into(tmp, path))? {
-        return Ok(mine); // (the temporary name removed as `temp` drops; the inode is the path's)
+        return Ok((mine.0, mine.1, false)); // (the temporary name removed as `temp` drops; the inode is the path's)
     }
     match open_file(path).map_err(|err| vanished(path, err)) {
         Ok(theirs) => match counted_checksum(&theirs.0, Scope::File, &crate::diag::engine_interrupt) {
-            Ok(got) if got == expect => Ok(theirs),
+            Ok(got) if got == expect => Ok((theirs.0, theirs.1, false)),
             Ok(_) => {
                 drop(theirs);
                 pgrx::log!("bitbm25: replacing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
                 at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?;
                 drop(temp.disarm());
-                Ok(mine)
+                Ok((mine.0, mine.1, true))
             }
             Err(err) => Err(step("checksum", err)),
         },
@@ -1127,7 +1187,7 @@ fn publish(temp: Temp, mine: (Segment, Option<FileId>), path: &Path, expect: (u6
         Err(_) => {
             at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?; // damaged: replaced
             drop(temp.disarm());
-            Ok(mine)
+            Ok((mine.0, mine.1, true))
         }
     }
 }
@@ -1254,31 +1314,34 @@ fn relfilenumber_in_use(spc: pg_sys::Oid, relnum: u32) -> bool {
     }
 }
 
-/// Removes this database's cache files nobody will use again: final files of this index absent
-/// from its manifest (`unlisted_now`), temporary files no process is writing (`stale_temp`), and
-/// directories of old incarnations or of relations no transaction has or may still have
-/// (`relfilenumber_in_use`). At most once a minute per backend unless forced. Best effort, and
-/// never an error of the statement that ran it (review M5): it runs in an internal subtransaction
-/// (`diag::catching`), and whatever fails (a file system error, a lock or catalog read refused, a
-/// standby's recovery conflict) is logged and waits for the next sweep. A cancel or a
-/// `statement_timeout` that arrives during it still ends the statement (`catching` raises it again).
-pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, keep: &[PathBuf], force: bool) {
+/// Removes this database's cache files nobody will use again: final files of this index absent from
+/// its manifest (whose segments are `listed`, as the caller read them; `remove_unlisted`),
+/// temporary files no process is writing (`stale_temp`), and directories of old incarnations or of
+/// relations no transaction has or may still have (`relfilenumber_in_use`). At most once a minute
+/// per backend unless forced. Best effort, and never an error of the statement that ran it (review
+/// M5): it runs in an internal subtransaction (`diag::catching`), and whatever fails (a file system
+/// error, a lock or catalog read refused, a standby's recovery conflict) is logged and waits for
+/// the next sweep. A cancel or a `statement_timeout` that arrives during it still ends the
+/// statement (`catching` raises it again).
+pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry], force: bool) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if (!force && now.saturating_sub(LAST.load(Relaxed)) < 60) || !crate::diag::can_catch() {
         return;
     }
     LAST.store(now, Relaxed);
-    if let Err(e) = crate::diag::catching(|| sweep_now(rel, incarnation, keep)) {
+    if let Err(e) = crate::diag::catching(|| sweep_now(rel, incarnation, listed)) {
         pgrx::log!("bitbm25: could not sweep the cache of index {}: {e}", rel.name());
     }
 }
 
-fn sweep_now(rel: &PgRelation, incarnation: u64, keep: &[PathBuf]) {
+fn sweep_now(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry]) {
+    let keep: Vec<PathBuf> = listed.iter().map(|e| segment_path(rel, incarnation, e)).collect();
     let mine = index_dir(rel, incarnation);
     let Some(db_dir) = mine.parent() else { return };
     // SAFETY: an open relation's locator, the database's default tablespace, the server's start.
     let (l, default_spc, server_start) = unsafe { ((*rel.as_ptr()).rd_locator, pg_sys::MyDatabaseTableSpace, pg_sys::PgStartTime) };
+    let mut gone = false;
     for entry in fs::read_dir(db_dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some((relnum, _inc)) = name.split_once('-') else { continue };
@@ -1298,15 +1361,17 @@ fn sweep_now(rel: &PgRelation, incarnation: u64, keep: &[PathBuf]) {
                     None => {}
                 }
             }
-            for p in unlisted_now(rel, &unlisted) {
-                let _ = fs::remove_file(p);
-            }
+            remove_unlisted(rel, &dir, &unlisted);
             continue;
         }
         let spc = if l.spcOid == default_spc { pg_sys::InvalidOid } else { l.spcOid };
         if relnum == l.relNumber.to_u32() || !relfilenumber_in_use(spc, relnum) {
             let _ = fs::remove_dir_all(&dir); // another incarnation of this index, or a dropped one
+            gone = true;
         }
+    }
+    if gone {
+        sync_removal(db_dir); // (a relfilenumber can come back to a tablespace with its index's incarnation)
     }
 }
 
@@ -1324,25 +1389,36 @@ fn stale_temp(rest: &str, server_start: pg_sys::TimestampTz) -> bool {
     !running(pid) || start.is_some_and(|s| s < server_start)
 }
 
-/// Those of `files` (final files in the index's directory that the manifest a view read doesn't
-/// list) that the current manifest, read under the structure lock, doesn't list either. A publisher
-/// renames its segment's file into place under the lock and publishes it before releasing it
-/// (`install`; one that fails first removes it), so a file the manifest doesn't list while the
-/// lock is free belongs to no segment the index has or will have: one retired, or one whose
-/// publication crashed before its swap. Such a name is never installed again (its chain id is
-/// retired or was never published, and no chain id is handed out twice: `flush_wal`), so the
-/// caller removes them after the lock is released. The directory was listed before this read, so
-/// a file built for a segment published since the view's read is listed by it. With the lock busy
-/// (a publication under way) none: they wait for the next sweep.
-fn unlisted_now(rel: &PgRelation, files: &[PathBuf]) -> Vec<PathBuf> {
+/// Removes those of `files` (final files in the index's directory `dir` that the manifest a view read
+/// doesn't list) that the current manifest, read under the structure lock, doesn't list either, and
+/// whose chain id the index has handed out: each belongs to a segment retired, or to a publication
+/// that crashed or is still to come. A publisher renames its file into place under the lock and
+/// publishes it before releasing it (`install`; one that fails first removes it), and the removal is
+/// under the same hold as the read, so no file a segment uses goes. The directory was listed before
+/// this read, so a file built for a segment published since the view's read is listed by it. With the
+/// lock busy (a publication under way) none goes: they wait for the next sweep.
+///
+/// A removal is synced before the lock is released. A merge takes its chain id before the lock, so a
+/// stray of that very id can be here: its publisher will find nothing at its path and sync nothing
+/// (`clear`), and an unsynced removal could be undone by a crash of the operating system, under a
+/// listed name. A stray whose id is still to be handed out is left to the publisher that takes the id,
+/// so that a sync that fails here matters only to a merge under way.
+fn remove_unlisted(rel: &PgRelation, dir: &Path, files: &[PathBuf]) {
     if files.is_empty() {
-        return Vec::new();
+        return;
     }
-    let Some(_guard) = structure_lock(rel, false) else { return Vec::new() };
+    let Some(_guard) = structure_lock(rel, false) else { return };
     crate::inject::injection_point(c"bitbm25-sweep-reread");
     let meta = read_meta(rel);
     let listed: Vec<PathBuf> = read_manifest(rel, &meta).segments.iter().map(|e| segment_path(rel, meta.incarnation, e)).collect();
-    files.iter().filter(|p| !listed.contains(p)).cloned().collect()
+    let chain = |p: &Path| p.file_name()?.to_str()?.split_once('-')?.0.parse::<u64>().ok();
+    let mut removed = false;
+    for p in files.iter().filter(|p| !listed.contains(p) && chain(p).is_none_or(|id| id < meta.next_chain_id)) {
+        removed |= fs::remove_file(p).is_ok();
+    }
+    if removed && permanent(rel) {
+        sync_removal(dir);
+    }
 }
 
 fn running(pid: i32) -> bool {

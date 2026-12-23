@@ -16,6 +16,7 @@ use super::blocks::check_runs;
 use super::chain::{read_chain_pages, read_chain_pages_until, stamp_mismatch_error, stamp_mismatch_error_in, walk, ChainRef, ChainWriter};
 use super::meta::{new_chain_id, read_meta, update_meta_lsn, Meta, PendingPos};
 use super::stamp::Kind;
+use crate::cache::Publishable;
 
 /// One segment as the manifest records it.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,14 +70,14 @@ pub(crate) enum Delta {
     /// New segments, all published by this one swap: a build's, or a flush's (one per key range
     /// its rows touch, spec §5) with what it flushed, so a crash leaves every one of them and the
     /// moved pending head, or none.
-    AddSegments { segs: Vec<SegmentEntry>, flushed: Option<Flushed>, claims: Vec<Claim> },
+    AddSegments { segs: Vec<Publishable>, flushed: Option<Flushed>, claims: Vec<Claim> },
     /// A bulk delete's exclusions, each published only if its segment is still in the manifest
     /// with the exclusion it replaces; else none is and the swap is refused (R8).
     ReplaceExclusions { exclusions: Vec<ExclusionUpdate>, claims: Vec<Claim> },
     /// A merge: its inputs leave, and its output (none when no row of them was left) stands where
     /// the first of them stood; only if every input is still in the manifest with the exclusion
     /// its merger read, else nothing changes and the swap is refused (R8).
-    ReplaceSegments { inputs: Vec<MergeInput>, output: Option<SegmentEntry>, claims: Vec<Claim> },
+    ReplaceSegments { inputs: Vec<MergeInput>, output: Option<Publishable>, claims: Vec<Claim> },
     Recycle,
     ReclaimInFlight,
     /// A new schema descriptor chain (written on the claim's pages) in place of the current one.
@@ -467,7 +468,7 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
             if let Some(t) = traced.as_mut() {
                 t.added = segs.len();
             }
-            m.segments.extend(segs);
+            m.segments.extend(segs.into_iter().map(Publishable::into_entry));
             published = claims;
             if let Some(f) = flushed {
                 retire_pages(&mut m, Runs::from_pages(f.pages), None);
@@ -520,7 +521,7 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
                 (t.added, t.removed) = (usize::from(output.is_some()), gone.len());
             }
             if let Some(output) = output {
-                m.segments.insert(at.min(m.segments.len()), output);
+                m.segments.insert(at.min(m.segments.len()), output.into_entry());
             }
             published = claims;
         }
@@ -644,7 +645,7 @@ pub(crate) struct StructureGuard<'a>(
 );
 
 /// The structure locks this backend holds (`structure_lock`'s guards alive): the cache counts the
-/// syncs and WAL flushes it asks for while one is held (tests).
+/// syncs it asks for while one is held (tests).
 pub(crate) static HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub(crate) fn structure_lock(rel: &PgRelation, wait: bool) -> Option<StructureGuard<'_>> {

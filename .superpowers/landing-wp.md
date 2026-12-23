@@ -148,3 +148,128 @@ extension on 18 (plain, and with `pg_test injection_points`), and the engine's 2
 passing. pg/test-check.sh and pg/test-check-target.sh pass on merges 1 and 2, and the new cases of the
 latter fail on main's check.sh. The pgrx tests, the specs, the TAP files, Postgres 17 and the other
 feature sets were left to the full suites on another machine.
+
+## F6: the landing must be no slower than main
+
+Measured on another machine (Zen 4, a million rows, release builds): the landing lost 2 to 7 us on warm
+counts, 0.04 to 0.11 ms on a phrase count, and 7 ms on an INSERT that flushes, 8 on a VACUUM that writes
+two segments. Part B is the disk syncs, part A the segment list, part C the phrase count.
+
+### Part B: the disk syncs
+
+- **No directory sync after a flush, a merge or a query's build of a file.** The bytes are synced before
+  the rename, so a lost entry is an absent file, which the first query builds again. main never synced
+  directories. CREATE INDEX and REINDEX keep one, at their end (`cache::sync_index_dir`): a lost entry there
+  costs a copy of the whole index. `DirSync`, `sync_list` and the ordering they needed are gone, and
+  `Installed` has one way to say the segments were published.
+- (This point and the next three were replaced on the same day: see "B2 and B6" below.) **The WAL flush
+  waits for the chain ids alone.** `flush_wal` takes the LSN of the metapage update that
+  took them (`IdsTaken`, which only `page::meta` makes), not this backend's last record. A flush that finds
+  it passed returns at once. `XLogFlush` still writes everything inserted so far when it does flush, so a
+  publisher that isn't passed waits for one sync, as before.
+- **One update takes all the ids of a publication** (`new_chain_ids`): a `partition_by` flush's ranges, and a
+  build's segments, which had flushed WAL once for each segment under the structure lock. A build asks once
+  now, before the lock. An id that ends up unused costs nothing: a gap in a 64-bit counter.
+- **VACUUM's merges still take one id each**, so a VACUUM asks for one WAL flush for each segment it writes.
+  They run one after another, each published before the next is planned, so ids taken together would have to
+  be kept in the merger for merges that may never run. Its pending flush runs in another callback. The gain
+  is one sync for each merge after the first, in a VACUUM that has several. Not worth the state.
+- **VACUUM asked for a WAL flush when it dropped segments with no row left.** It writes no file then and
+  takes no id. It no longer asks.
+- **A merge's scratch file was made durable** (the engine's `finish_file`: a sync of the whole output, then
+  of its directory), and so were the merges inside CREATE INDEX, which go through the same
+  `Merge::write_to`. `finish_scratch_file` renames and syncs nothing. `finish_durable_file` is for a path of
+  the caller's, and `merge_to` is its one caller (a segment built in batches straight to a file).
+  `Collection` never used it: its merges go through `Merge::write_to` into `replace_file`, which syncs.
+- **pg/t/047** compared the flushed LSN with every page of the index. That holds no more, and needn't: a
+  segment's own pages may be flushed later. The WAL flush is counted in `cache_file_sync_requests`, what it
+  covers is in `wal_flush_covers_the_chain_ids_alone`, and t/047 (c) crashes a merge as well as a flush and
+  checks that the orphan's chain id isn't handed out again. (d) is new: a crash that loses a file's entry, or
+  the whole directory.
+
+### Part A: the segment list a query keeps
+
+`view::open_parts` walked, decoded and checked the whole manifest for every query (20,376 instructions
+against main's 4,249, `check_runs` 15,283 of them), then pruned the backend's slots (3,613).
+
+- **A backend keeps the segments it last read for a query** (`view::SegmentList`), one list for an index,
+  with the locator, incarnation and generation they were read at. `manifest::swap_then` is the only place
+  that points the metapage at a manifest, and it raises the generation in the same update, so the pair names
+  one manifest. The kept entries hold no pages, neither the free and retired runs nor their own.
+- **Only queries take it.** VACUUM (`open_for_maintenance`), every swap, an inserter's planning, `verify`,
+  `index_info` and `segment_count` read the pages, and `check_runs` runs at each of those reads, unchanged.
+- **Pruning goes with the reading.** Only another manifest or incarnation makes a slot obsolete.
+- **It goes with the slots**: `prune_slots_at` (which a VACUUM's merge calls before it charges anything),
+  the planning's `prune_slots_with`, `forget` and `make_obsolete` drop it. So neither charge needs a term.
+- **The sweep** gets the entries and builds their paths once a minute, not at every query.
+- **A manifest page damaged after a backend read it** is seen at that backend's next read of it, as with a
+  mapped cache file. The comment says so. No page of the docs promised otherwise.
+- Not changed: the planner's own count of segments (`cost::segments`, `estimate`) reads the manifest when
+  its cache for a generation is empty, as on main.
+
+### Part C: the phrase count
+
+- `pos_bits_between` is `#[inline(always)]` again (outside `prof`).
+- The same thing elsewhere: a script listed every function of the engine's read path (seg, bits, column,
+  query, scan, value, exclusion, pred, lib) that had one or two call sites at 6901bd8 and has more here.
+  None but `pos_bits_between` is on a posting's or a row's path of a query:
+  - `Value::decode_ref` (1 to 3): a wrapper of one line over `decode_at`, which is never inlined.
+  - `FieldData::extent` (2 to 4): a row's extent, a binary search; it had two callers already.
+  - `Index::groups_upto` (2 to 3): once for a term looked up.
+  - `has_nulls`, `terms_count`, `section_count`, `encoder`, `tuning_text`, `parts`, `cuts`, `impure`: once for
+    a merge or a segment.
+  - `varint_len`, `bound_byte`, `Packer::resume`, `assemble`: the write path.
+- `HeapVisibility::new` (+1,057 instructions): its source, `read_vm`'s and everything after them in
+  count.rs are byte for byte main's. So it is the compiler's layout of the same code, or another number of
+  heap or map blocks in the two clusters. Left alone.
+
+### B2 and B6: no WAL flush, and one file for a transaction that flushes often
+
+Counted on a release build of Postgres 18.7 on this Mac (fdatasync, a private server): with the flush to the
+chain ids alone (60beb11f), an INSERT of 100,000 rows with 6 flushes still waited for 7 WAL syncs, its
+commit's among them, and INSERTs of 20,000 rows with one flush for 1 or 2. The WAL writer passes an id in
+time only by chance. So the flush had to go, not shrink.
+
+- **No publisher flushes WAL.** `flush_wal`, `IdsTaken`, `new_chain_ids` and the counters of 60beb11f are
+  gone. What the flush prevented is excluded at the path: `cache::install` clears each segment's cache path
+  under the structure lock just before the swap, and syncs the directory only if something was there. The
+  whole argument, and what is left, is a dated note in d3.md ("Crash points").
+- **`Publishable`**: `Delta::AddSegments` and `ReplaceSegments` take only what `install` returns, with a
+  draft or without one. The tests' own swaps use `unchecked`, which release builds don't have.
+- **The sweep** leaves a file whose chain id is at or past `next_chain_id`. A stray stays on disk until the
+  index takes its id.
+- **An unlink that fails, or the sync after a stray, raises `io-error`** before the swap. The directory's
+  sync no longer takes a directory it can't open for synced.
+- **A mapping is refused when its length or row count isn't the entry's**, as damage: one comparison for each
+  mapping. The engine has `Segment::rows` for it.
+- **The stamp's wipe is synced** before the new stamp is written (`restamp`).
+- **B6: a flush writes its files only as the first of its top-level transaction**, over all indexes, by the
+  backend's local transaction id. A flush that fails doesn't count as the first.
+- **`merge_on_insert` is an exception to B6, which the brief didn't have.** Such an index gets its files from
+  every flush. The merge at the end of the statement maps its inputs' files and builds none, so without them
+  a bulk INSERT that flushes several times would merge nothing. The option is off by default, and main has
+  no such merge.
+
+### The INSERT that doesn't flush
+
+- `In::count`'s error is out of line (`#[cold]`) and its check inlined into `decode` again.
+- `append` writes a raw record in one pass, bounded by the record's limit. Only a row that is refused is
+  measured, for the message. A row that has to be analyzed to know its positions, and still stays raw, is
+  encoded twice, where it was measured once and encoded once.
+- A varint goes into a `BoundedBuf` a byte at a time, which is a store where it was a call to copy.
+- Not measured here: 1,000 instructions in 570,000 (the kernel's share counted) are within this Mac's noise.
+
+### After the review of 3265cebe
+
+- **The sweep unlinks and syncs under the structure lock** (`remove_unlisted`). My rule on `next_chain_id`
+  missed that a merge takes its id before that lock. The rule stays beside the sync, and d3.md's correction
+  says what each is for.
+- **A damaged file's removal is synced** (`remove_damaged`, and `build` after a rename over one). With no hard
+  links `link_into` renames without asking what was there; that needs no sync, because a file damaged past
+  its header reaches a build only through `remove_damaged`.
+- **A VACUUM's flushes always write their files** (`flush_all`). Only an inserter's follow B6
+  (`maybe_flush`), and only an inserter's flush counts as a transaction's first.
+- **`clear` raises only where something is there and can't be removed, or nobody can tell.** A missing
+  directory, before the unlink or at the sync after it, is a clear path.
+- The tests' helpers no longer pretend that a VACUUM's flush begins a transaction. Two fixtures still say it
+  of an INSERT that stands for its own.

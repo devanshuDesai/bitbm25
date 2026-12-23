@@ -370,8 +370,8 @@ mod bitbm25 {
         let (chain, crc, claims) = w.finish().unwrap();
         let seg = crate::page::manifest::SegmentEntry { chain, rows: 1, format_version: format, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
         let d = match replace {
-            None => crate::page::manifest::Delta::AddSegments { segs: vec![seg.clone()], flushed: None, claims },
-            Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![crate::page::manifest::MergeInput { chain_id: old, exclusion: None }], output: Some(seg.clone()), claims },
+            None => crate::page::manifest::Delta::AddSegments { segs: vec![crate::cache::Publishable::unchecked(seg.clone())], flushed: None, claims },
+            Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![crate::page::manifest::MergeInput { chain_id: old, exclusion: None }], output: Some(crate::cache::Publishable::unchecked(seg.clone())), claims },
         };
         crate::page::manifest::swap(rel, d);
         seg
@@ -1172,8 +1172,7 @@ mod bitbm25 {
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
         let meta = crate::page::meta::read_meta(&rel);
         let m = crate::page::manifest::read_manifest(&rel, &meta);
-        let keep: Vec<_> = m.segments.iter().map(|e| crate::cache::segment_path(&rel, meta.incarnation, e)).collect();
-        crate::cache::sweep(&rel, meta.incarnation, &keep, true);
+        crate::cache::sweep(&rel, meta.incarnation, &m.segments, true);
     }
 
     /// The index's cache directory now (its incarnation's), relative to the data directory.

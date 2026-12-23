@@ -425,6 +425,11 @@ impl OwnedRow {
         n.0
     }
 
+    /// Its texts' own bytes: the least the raw body takes.
+    pub(crate) fn text_bytes(&self) -> usize {
+        self.texts.iter().flatten().flat_map(|t| &t.items).map(String::len).sum()
+    }
+
     /// The raw body's length (both halves), exactly.
     pub(crate) fn encoded_len(&self) -> usize {
         let mut n = Count(0);
@@ -615,6 +620,15 @@ impl Put for Vec<u8> {
 impl Put for BoundedBuf {
     fn put(&mut self, b: &[u8]) -> io::Result<()> {
         self.extend(b)
+    }
+
+    /// A byte at a time: nearly every varint is one byte, which is a store and not a copy.
+    fn varint(&mut self, mut v: u64) -> io::Result<()> {
+        while v >= 0x80 {
+            self.push(v as u8 | 0x80)?;
+            v >>= 7;
+        }
+        self.push(v as u8)
     }
 }
 

@@ -18,7 +18,7 @@ pub(crate) fn cleanup(index: &str) {
 pub(crate) fn flush(index: &str) {
     let rel = open_named(index);
     let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-    crate::pending::flush_all(&rel, &guard).sync();
+    crate::pending::flush_all(&rel, &guard);
 }
 
 #[pgrx::pg_schema]

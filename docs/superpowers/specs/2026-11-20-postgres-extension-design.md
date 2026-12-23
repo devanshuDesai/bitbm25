@@ -323,25 +323,40 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
   or off; under `fsync = off`, any start of the server, the only way past an OS crash), the whole
   cache is deleted before use. Within one history, the incarnation and chain id identify a
   segment's content exactly, and the header CRC in the name is a second check.
-- **Durability** (decision 24). With `fsync = on` a cache file is made durable as Postgres makes its
-  own files durable, through the same calls (`pg_fsync`, the rename into place, the directory's
-  sync), so its guarantee is Postgres's under the same settings: a file is whole or absent after a
-  crash exactly when Postgres's own files survive it. On macOS that takes `wal_sync_method =
-  fsync_writethrough` for power loss, as it does for Postgres's files (`fsync` there doesn't flush
-  the drive's cache). With `fsync = off` nothing is synced and the stamp wipes the cache at every
-  start of the server; a crash-restart of the backends under the same postmaster loses nothing the
-  OS holds and keeps it. Unlogged and temporary indexes, which no crash preserves, are never synced
-  and flush no WAL for their files; an unlogged index that a crash reset to its init fork takes a
+- **Durability** (decision 24). With `fsync = on` a cache file is synced as Postgres syncs its own
+  files (`pg_fsync`) before it is renamed into place, so a file is whole or absent after a crash
+  whenever Postgres's own files survive it. Its directory is not synced, since a lost entry is an
+  absent file, which the first query builds again. Only CREATE INDEX and REINDEX sync it, once at
+  their end, because there a lost entry would cost a copy of the whole index. On macOS, power loss
+  needs `wal_sync_method = fsync_writethrough`, as it does for Postgres's files (`fsync` there
+  doesn't flush the drive's cache). With `fsync = off` nothing is synced and the stamp wipes the
+  cache at every start of the server; a crash-restart of the backends under the same postmaster
+  loses nothing the OS holds and keeps it. The files of unlogged and temporary indexes, which no
+  crash preserves, are never synced; an unlogged index that a crash reset to its init fork takes a
   new incarnation before it publishes, so it never names a file an earlier reset named.
 - **Written by the publisher** (lead decision 24). A build, a flush and a VACUUM merge write the
   new segment's file from the bytes they hold (a build's segment file, a flush's buffer, a merge's
   output teed as it streams into pages) to a temporary name, check its CRC against the chain's,
-  sync it, and flush their WAL (so the chain id the file names is durable before any file or
-  query names it), before the structure lock wherever the bytes exist before it (a build's, a
-  merge's; a flush's exist only under it). Under the lock each file is renamed into place just
-  before the swap that publishes its segment; a publication that fails between the two removes its
-  files. The directory is synced after the lock is released (a lost entry reads as an absent file,
-  which is rebuilt). A publisher that can't write the file logs it and publishes anyway.
+  and sync it, before the structure lock wherever the bytes exist before it (a build's, a merge's;
+  a flush's exist only under it). Under the lock each file is renamed into place just before the
+  swap that publishes its segment; a publication that fails between the two removes its files. A
+  publisher that can't write the file logs it and publishes anyway. Of an inserter's flushes only
+  the first of a top-level transaction writes its files, unless the index has `merge_on_insert`; the
+  first query that needs the others builds them. A VACUUM's flushes always write theirs, since its
+  bulk delete and merges read them.
+- **Strays.** No publisher flushes WAL. So a crash can lose the allocation of a chain id and leave a
+  file that bears it, and a later segment with the same id and CRC gets that file's name. Every
+  publisher, with a file of its own or without, therefore clears its segment's path under the
+  structure lock just before the swap: it unlinks what is there, and syncs the directory only if
+  something was. If something is there and can't be removed for good, or nobody can tell, that is an
+  error, and nothing is published. The swap takes only segments cleared so. A publisher that finds
+  nothing relies on every earlier removal being on the disk. A sweep therefore unlinks and syncs
+  while it holds the structure lock, because a merge takes its chain id before it takes that lock,
+  and it leaves a file whose chain id is still to be handed out. A wipe of the whole cache is synced
+  before the new stamp is written.
+- **Damaged files.** A file whose bytes differ from its segment's is removed, or replaced by the one
+  built from the pages, and the directory is synced: queries don't see damage past the header, so a
+  crash must not bring that file back.
 - **Built on first use** when there is no file (a wiped cache, a crash, a replica, a publisher's
   failure). One backend builds it under a heavyweight lock on the chain's first page; the others
   wait for that lock as for any Postgres lock (`pg_locks`, `pg_blocking_pids`, the wait event
@@ -363,20 +378,23 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
   1. copies its page chain, checking stamps, into a temporary file created exclusively (O_EXCL),
      named with its pid, its backend's start and a random suffix;
   2. runs `verify` on the copy;
-  3. makes it durable as above: `pg_fsync`, then a hard link to its name (`link`, which never
+  3. puts it in place: `pg_fsync`, then a hard link to its name (`link`, which never
      replaces a file; the rename when `link` fails with anything but EEXIST or ENOENT, as where the
      file system makes no hard links: ENOSYS, EPERM, ENOTSUP and others) and the temporary name
-     removed, then the directory's sync (a failed sync of the file leaves no file).
+     removed (a failed sync leaves no file).
 
-  A link, rename, open or directory sync that finds the directory gone builds the same segment
-  again from its pages. Then every backend maps the file (`Segment::open`), so the only in-memory
+  A link, rename or open that finds the directory gone builds the same segment again from its
+  pages. Then every backend maps the file (`Segment::open`), so the only in-memory
   copy is the OS page cache, shared by all backends. Writing and syncing a file report the wait
   events `Bitbm25CacheFileWrite` and `Bitbm25CacheFileSync`, registered where a failure can be
   caught: a cluster with no room for another custom wait event reports them as `Extension`.
 - **Per-backend cache:** keys include the full relation locator, the incarnation, and the chain id.
   That covers opened segments, exclusions, and the pending list's in-memory segment (keyed
   by the pending list's head, tail and generation). Each scan reads the metapage and reuses whatever
-  still matches.
+  still matches. A query also keeps the segment list it read, one for an index, with the locator,
+  incarnation and generation it was read at: every swap raises the generation, so while they are the
+  metapage's a query reads no page of the manifest. VACUUM, every writer, `verify` and the inspection
+  functions read and check those pages each time.
 - **Cleanup:**
   - On the primary, VACUUM deletes the cache files of the segments it retired, when it recycles their
     pages.
@@ -384,7 +402,7 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
     replicas, and for dropped or rebuilt indexes. It removes final files whose segment is absent from
     the manifest read again under the structure lock (publishers rename their files into place
     under it and publish them before releasing it, so such a file is retired or orphaned by a
-    publication that crashed), temporary files whose pid is no longer running or that were made
+    publication that crashed) and syncs that before it releases the lock, temporary files whose pid is no longer running or that were made
     before the server started, and directories whose relfilenumber or incarnation no longer exists.
     A sweep never fails the query that ran it: its errors are logged. A cancel or a
     `statement_timeout` that arrives during it still ends the query, as PL/pgSQL's `WHEN OTHERS`

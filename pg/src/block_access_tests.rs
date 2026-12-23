@@ -291,7 +291,7 @@ mod tests {
             crate::view::forget(&rel);
             let _ = std::fs::remove_file(crate::cache::segment_path(&rel, meta.incarnation, &entries[0]));
             let capture = crate::pending::Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery };
-            crate::diag::catching(|| drop(crate::view::open_entries(&rel, capture, desc.clone(), entries.clone(), crate::view::PendingSource::None)))
+            crate::diag::catching(|| drop(crate::view::open_entries(&rel, capture, desc.clone(), std::sync::Arc::new(entries.clone()), crate::view::PendingSource::None)))
         };
         let refused = |began: bool, want: &str, what: &str| {
             let e = read(began).expect_err(what);

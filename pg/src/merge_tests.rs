@@ -1667,21 +1667,21 @@ pub(crate) mod tests {
     fn vacuum_group_whole_after_a_tiny_one() {
         Spi::run(
             "CREATE TABLE vw (id serial, tenant int, body text);
-             INSERT INTO vw (tenant, body) SELECT 0, 's0t' || i || ' s0u' || (i * 7) || ' common' FROM generate_series(1, 800) i;
+             INSERT INTO vw (tenant, body) SELECT 0, 's0t' || i || ' s0u' || (i * 7) || ' common' FROM generate_series(1, 2000) i;
              INSERT INTO vw (tenant, body) SELECT 1, 'z' || i FROM generate_series(1, 10) i;
              CREATE INDEX vw_idx ON vw USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 2, max_mutable_segment_size = 67108864)",
         )
         .unwrap();
         for s in 1..8 {
-            Spi::run(&format!("INSERT INTO vw (tenant, body) SELECT 0, 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, 800) i")).unwrap();
+            Spi::run(&format!("INSERT INTO vw (tenant, body) SELECT 0, 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, 2000) i")).unwrap();
             flush_all("vw_idx");
         }
         Spi::run("INSERT INTO vw (tenant, body) SELECT 1, 'z' || i FROM generate_series(11, 20) i").unwrap();
         flush_all("vw_idx");
-        assert_eq!(rows_of("vw_idx").iter().map(|r| r.0).collect::<Vec<_>>(), [800, 10, 800, 800, 800, 800, 800, 800, 800, 10]);
+        assert_eq!(rows_of("vw_idx").iter().map(|r| r.0).collect::<Vec<_>>(), [2000, 10, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 10]);
         let whole = vacuum_need("vw_idx", (0..9).filter(|&i| i != 1));
         cleanup_at("vw_idx", whole + (64 << 10));
-        assert_eq!(rows_of("vw_idx"), [(6400, 0), (20, 0)], "each range one segment, at 64 KiB over the larger's need {whole}");
+        assert_eq!(rows_of("vw_idx"), [(16000, 0), (20, 0)], "each range one segment, at 64 KiB over the larger's need {whole}");
     }
 
     /// Task 10 fix 8 (C): the same under `max_merged_segment_size`: a plan's run cut into eight
@@ -2133,41 +2133,6 @@ pub(crate) mod tests {
         assert!(!put.exists(), "removed as damaged");
     }
 
-    /// Finding 21's slot path (M1): a query mapped the wrong-length file first, so planning finds
-    /// it in the backend's slot, unverified, not on disk. The slot is refused before a byte of it is
-    /// checksummed (RED: the whole longer mapping was read, then refused), dropped, and its file
-    /// removed as damaged.
-    #[pg_test]
-    fn wrong_length_slot_refused_unread() {
-        Spi::run("CREATE TABLE wq (id serial, body text); CREATE INDEX wq_idx ON wq USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
-        Spi::run("INSERT INTO wq (body) SELECT 'w1 longer ' || repeat('x', 400) || i FROM generate_series(1, 200) i").unwrap();
-        flush_all("wq_idx");
-        for s in 0..2 {
-            Spi::run(&format!("INSERT INTO wq (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 20) i")).unwrap();
-            flush_all("wq_idx");
-        }
-        let rel = open_named("wq_idx");
-        let inc = meta_of("wq_idx").incarnation;
-        let segs = manifest_of("wq_idx").segments;
-        let (big, small) = (&segs[0], &segs[1]);
-        Spi::run(&format!("SELECT bitbm25.test_put_cache_file('wq_idx'::regclass, {}, false)", small.chain.chain_id)).unwrap();
-        let put = crate::cache::segment_path(&rel, inc, small);
-        crate::view::forget(&rel);
-        Spi::run("SELECT count(*) FROM wq WHERE body ==> 'w1'").unwrap();
-        let (seg, verified, _) = crate::view::slot_segment(&rel, inc, small.chain.chain_id).expect("the query mapped the file");
-        assert_eq!((verified, seg.held_len()), (false, Some(big.chain.bytes)), "the slot holds the larger segment's bytes, unverified");
-        drop(seg);
-        let checksummed = crate::cache::CHECKSUMMED.load(std::sync::atomic::Ordering::Relaxed);
-        let (p, _, stats) = plan_stats_of("wq_idx", 1 << 40);
-        let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
-        assert!(runs.iter().any(|r| r.rejected == Some(Reason::Damaged)), "{runs:?}");
-        let read = crate::cache::CHECKSUMMED.load(std::sync::atomic::Ordering::Relaxed) - checksummed;
-        assert!(!stats.record.checksummed.contains(&small.chain.chain_id), "the slot was checksummed: {:?}", stats.record.checksummed);
-        assert!(read <= stats.examined, "checksums read {read} bytes, past the {} examined: the wrong mapping was read", stats.examined);
-        assert!(crate::view::slot_segment(&rel, inc, small.chain.chain_id).is_none(), "the slot is dropped");
-        assert!(!put.exists(), "removed as damaged");
-    }
-
     /// F7: a checksum the stop cut short is never taken for verified: planning returns
     /// Interrupted, and leaves the slot unverified.
     #[pg_test]
@@ -2424,6 +2389,7 @@ pub(crate) mod tests {
     fn columns_index(t: &str, n: usize, rows: usize) {
         Spi::run(&format!("CREATE TABLE {t} (id serial, body text, n int8); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, id, n) WITH (max_mutable_segment_size = 67108864)")).unwrap();
         for s in 0..n {
+            crate::pending::as_a_new_transaction(); // (past 16,384 rows the INSERT flushes too)
             Spi::run(&format!("INSERT INTO {t} (body, n) SELECT 'w' || (i % 7) || ' s{s}', hashtext(i::text)::int8 * 1000003 FROM generate_series(1, {rows}) i")).unwrap();
             flush_all(&format!("{t}_idx"));
         }

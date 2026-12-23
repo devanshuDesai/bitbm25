@@ -771,7 +771,7 @@ pub(super) unsafe fn start(inner: &mut Inner) {
         }
         let desc = par.desc.clone().unwrap();
         if par.view.is_none() && (!matcher || rescores) {
-            let entries = entries_from_bytes(par.get((*sh).entries));
+            let entries = Arc::new(entries_from_bytes(par.get((*sh).entries)));
             let source = if (*sh).pending_kind == 1 {
                 let r = ref_from_bytes(&(*sh).pending_ref);
                 let parts = parts_of_frame(par.get((*sh).pending), r.head, r.tail);

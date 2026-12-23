@@ -311,7 +311,7 @@ mod tests {
     fn flush(index: &str) {
         let rel = open(index);
         let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-        crate::pending::flush_all(&rel, &guard).sync();
+        crate::pending::flush_all(&rel, &guard);
     }
 
     /// VACUUM's cleanup of `index` (a flush, then merges), as `scale_tests::cleanup`.
