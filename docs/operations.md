@@ -33,7 +33,14 @@ A backend that needs a segment and finds no cache file builds one. It copies the
 into a temporary file, compares the copy with the checksum recorded for the segment, runs the
 engine's checks on it, syncs it and puts it in place. Whatever publishes a segment (a build, a flush
 of the pending list, or a merge) first tries to write the segment's cache file. If it can't, it logs
-that and publishes anyway, and the first query that needs the file builds it.
+that and publishes anyway, and the first query that needs the file builds it. A transaction that
+flushes several times, such as a bulk load, writes the files of its first flush only. The first
+query that needs the others builds them. With `merge_on_insert`, every flush writes its files, since
+the merge at the end of the statement reads them.
+
+Just before it publishes a segment, the publisher removes any file that a crash left at the path of
+that segment's cache file, and logs a line that starts `bitbm25: removed the cache file`. If it can't
+remove the file, the statement fails with `io-error` and nothing is published.
 
 One backend builds a missing file, and the others that need it wait for its lock, a page lock on the
 index that `pg_locks` shows. `lock_timeout`, `statement_timeout` or a cancel ends the wait. A VACUUM
@@ -105,6 +112,11 @@ stamp, and it goes on if either step fails. Files that survive a failed delete, 
 backends have already mapped, stay in use. A promotion moves the server to a new timeline, and so
 does a point-in-time recovery or a restore that ends in a promotion. Turning `fsync` on or off
 changes the stamp too, and with `fsync = off` so does every start of the server.
+
+A standby made from a file-system snapshot of a running primary has the primary's stamp and cache
+files. In rare cases one of them can belong to a segment that the primary lost in a later crash.
+Delete `$PGDATA/bitbm25_cache` before the first start of such a standby. A standby made with
+`pg_basebackup` doesn't need this.
 
 ## Failover and promotion
 

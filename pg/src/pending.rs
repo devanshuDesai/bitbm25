@@ -25,7 +25,7 @@ use crate::descriptor::{with_row_analyzer, Descriptor};
 use crate::ids::{ctid_text, pack};
 use crate::page::alloc::{extend, free_now, hold_for_pending, Claim};
 use crate::page::blocks::{check_endpoints, check_tail, Walk};
-use crate::page::chain::{read_chain, stamp_mismatch_error, stamp_mismatch_error_in, write_exact, write_exact_as, ChainRef};
+use crate::page::chain::{read_chain, stamp_mismatch_error, stamp_mismatch_error_in, write_exact, ChainRef};
 use crate::page::manifest::{structure_lock, structure_lock_polling, swap, Delta, Flushed, SegmentEntry, StructureGuard, Waiter};
 use crate::page::meta::{self, read_meta, Meta, PendingPos, PendingRef};
 use crate::page::stamp::{self, Kind, Stamp};
@@ -428,7 +428,7 @@ fn write_record(index: &PgRelation, tid: pg_sys::ItemPointerData, desc: &Arc<Des
 fn write_overflow(index: &PgRelation, text: &[u8]) -> (ChainRef, u32, Claim) {
     #[cfg(feature = "measure")]
     let _append = crate::measure::Claimant::Append.enter();
-    write_exact(index, Kind::Overflow, text)
+    write_exact(index, Kind::Overflow, text, || ())
 }
 
 /// Links `entry` in at the tail: on the tail page if it fits there, else on a new page that
@@ -657,12 +657,14 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) -> bool {
 /// Flushes every record up to the tail as it is now: a segment built from them and written to its
 /// own chain, then one manifest swap that adds it and moves the list's head past them (spec
 /// "Flushing"). With `partition_by`, one segment per key range the rows touch (routed by each
-/// row's values), in range order, all added by that one swap (execution-scale spec §5). Each
-/// segment's cache file is written from its bytes and installed before the swap, so no query
-/// builds it: written and synced as each segment is (its bytes exist only here, under the lock:
-/// the list is claimed under it), the WAL of their chain ids, taken in one update, flushed once, all
-/// renamed into place just before the swap. Records appended meanwhile stay pending. The caller
-/// holds the structure lock.
+/// row's values), in range order, all added by that one swap (execution-scale spec §5). Records
+/// appended meanwhile stay pending. The caller holds the structure lock.
+///
+/// Each segment's cache file is written from its bytes and installed before the swap, so no query
+/// builds it: written and synced as each segment is (its bytes exist only here, under the lock: the
+/// list is claimed under it), all renamed into place just before the swap. Only the first flush of a
+/// top-level transaction does so (`writes_files`): a statement that flushes many times would sync a
+/// file at each, for segments that its next merge or VACUUM often replaces before any search.
 pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
@@ -688,31 +690,55 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) {
         }
     }
     let (mut segs, mut claims, mut drafts) = (Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()));
-    let (ids, taken) = meta::new_chain_ids(index, ranges.len() as u64);
-    for (range, id) in ranges.into_values().zip(ids) {
+    let files = writes_files(index);
+    for range in ranges.into_values() {
         let mut b = desc.builder();
         for r in range {
             add_pending(index, &desc, &mut b, r);
         }
         let mut bytes = Vec::new();
         let info = b.write_to(&mut bytes).unwrap_or_else(raise);
-        let (chain, crc, claimed) = write_exact_as(index, Kind::Segment, id, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
+        let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
         crate::inject::injection_point(c"bitbm25-flush-after-write");
         let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() };
-        drafts.push(crate::cache::Draft::bytes(index, &bytes));
+        drafts.push(files.then(|| crate::cache::Draft::bytes(index, &bytes)));
         segs.push(entry);
         claims.push(claimed);
     }
-    let wal = crate::cache::flush_wal(index, taken);
-    let installed = crate::cache::install(guard, &wal, segs.iter().zip(drafts));
+    let (n, written) = (segs.len() as u64, segs.iter().map(|e| e.chain.bytes).sum::<u64>());
+    let (segs, installed) = crate::cache::install(guard, segs.into_iter().zip(drafts));
     crate::inject::injection_point(c"bitbm25-flush-ranges-before-swap");
     let flushed = Flushed { head: p.tail, rows: rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
-    let (n, written) = (segs.len() as u64, segs.iter().map(|e| e.chain.bytes).sum::<u64>());
     swap(index, Delta::AddSegments { segs, flushed: Some(flushed), claims });
     FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     FLUSHED_SEGMENTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     FLUSHED_BYTES.fetch_add(written, std::sync::atomic::Ordering::Relaxed);
     installed.published();
+    LAST_FLUSH_IN.store(this_transaction(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The top-level transaction in which this backend last published a flush, of any index, as its
+/// local transaction id (0: none yet).
+static LAST_FLUSH_IN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn this_transaction() -> u32 {
+    // SAFETY: a plain read of this backend's own slot.
+    unsafe { (*pg_sys::MyProc).vxid.lxid }
+}
+
+/// Whether a flush of `index` now writes its segments' cache files: the first of its top-level
+/// transaction does, over every index, so an INSERT that flushes once leaves nothing for the next
+/// search to build, and one that flushes many times syncs one flush's files. An index with
+/// `merge_on_insert` gets them from every flush, because its merge at the end of the statement maps
+/// its inputs' files and builds none.
+fn writes_files(index: &PgRelation) -> bool {
+    LAST_FLUSH_IN.load(std::sync::atomic::Ordering::Relaxed) != this_transaction() || crate::options::merge_on_insert(index)
+}
+
+/// Tests: the next flush counts as the first of its transaction (a pg_test runs in one).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn as_a_new_transaction() {
+    LAST_FLUSH_IN.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The records' rows, decoded strictly under `desc` (write-path I9): a record written under fewer

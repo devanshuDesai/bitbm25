@@ -337,11 +337,20 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
 - **Written by the publisher** (lead decision 24). A build, a flush and a VACUUM merge write the
   new segment's file from the bytes they hold (a build's segment file, a flush's buffer, a merge's
   output teed as it streams into pages) to a temporary name, check its CRC against the chain's,
-  sync it, and flush WAL up to the update that took its chain id (so the id is durable before any
-  file or query names it), before the structure lock wherever the bytes exist before it (a
-  build's, a merge's; a flush's exist only under it). Under the lock each file is renamed into place just
-  before the swap that publishes its segment; a publication that fails between the two removes its
-  files. A publisher that can't write the file logs it and publishes anyway.
+  and sync it, before the structure lock wherever the bytes exist before it (a build's, a merge's;
+  a flush's exist only under it). Under the lock each file is renamed into place just before the
+  swap that publishes its segment; a publication that fails between the two removes its files. A
+  publisher that can't write the file logs it and publishes anyway. Only the first flush of a
+  top-level transaction writes its files, unless the index has `merge_on_insert`; the first query
+  that needs the others builds them.
+- **Strays.** No publisher flushes WAL. So a crash can lose the allocation of a chain id and leave a
+  file that bears it, and a later segment with the same id and CRC gets that file's name. Every
+  publisher, with a file of its own or without, therefore clears its segment's path under the
+  structure lock just before the swap: it unlinks what is there, and syncs the directory only if
+  something was. An unlink that fails for another reason than absence, or a failed sync, is an
+  error, and nothing is published. The swap takes only segments cleared so. A sweep leaves a file
+  whose chain id is still to be handed out, so no one but that publisher removes it. A wipe of the
+  whole cache is synced before the new stamp is written.
 - **Built on first use** when there is no file (a wiped cache, a crash, a replica, a publisher's
   failure). One backend builds it under a heavyweight lock on the chain's first page; the others
   wait for that lock as for any Postgres lock (`pg_locks`, `pg_blocking_pids`, the wait event

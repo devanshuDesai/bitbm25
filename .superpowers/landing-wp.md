@@ -162,7 +162,8 @@ two segments. Part B is the disk syncs, part A the segment list, part C the phra
   directories. CREATE INDEX and REINDEX keep one, at their end (`cache::sync_index_dir`): a lost entry there
   costs a copy of the whole index. `DirSync`, `sync_list` and the ordering they needed are gone, and
   `Installed` has one way to say the segments were published.
-- **The WAL flush waits for the chain ids alone.** `flush_wal` takes the LSN of the metapage update that
+- (This point and the next three were replaced on the same day: see "B2 and B6" below.) **The WAL flush
+  waits for the chain ids alone.** `flush_wal` takes the LSN of the metapage update that
   took them (`IdsTaken`, which only `page::meta` makes), not this backend's last record. A flush that finds
   it passed returns at once. `XLogFlush` still writes everything inserted so far when it does flush, so a
   publisher that isn't passed waits for one sync, as before.
@@ -221,3 +222,30 @@ against main's 4,249, `check_runs` 15,283 of them), then pruned the backend's sl
 - `HeapVisibility::new` (+1,057 instructions): its source, `read_vm`'s and everything after them in
   count.rs are byte for byte main's. So it is the compiler's layout of the same code, or another number of
   heap or map blocks in the two clusters. Left alone.
+
+### B2 and B6: no WAL flush, and one file for a transaction that flushes often
+
+Counted on a release build of Postgres 18.7 on this Mac (fdatasync, a private server): with the flush to the
+chain ids alone (60beb11f), an INSERT of 100,000 rows with 6 flushes still waited for 7 WAL syncs, its
+commit's among them, and INSERTs of 20,000 rows with one flush for 1 or 2. The WAL writer passes an id in
+time only by chance. So the flush had to go, not shrink.
+
+- **No publisher flushes WAL.** `flush_wal`, `IdsTaken`, `new_chain_ids` and the counters of 60beb11f are
+  gone. What the flush prevented is excluded at the path: `cache::install` clears each segment's cache path
+  under the structure lock just before the swap, and syncs the directory only if something was there. The
+  whole argument, and what is left, is a dated note in d3.md ("Crash points").
+- **`Publishable`**: `Delta::AddSegments` and `ReplaceSegments` take only what `install` returns, with a
+  draft or without one. The tests' own swaps use `unchecked`, which release builds don't have.
+- **The sweep** leaves a file whose chain id is at or past `next_chain_id`. A stray stays on disk until the
+  index takes its id.
+- **An unlink that fails, or the sync after a stray, raises `io-error`** before the swap. The directory's
+  sync no longer takes a directory it can't open for synced.
+- **A mapping is refused when its length or row count isn't the entry's**, as damage: one comparison for each
+  mapping. The engine has `Segment::rows` for it.
+- **The stamp's wipe is synced** before the new stamp is written (`restamp`).
+- **B6: a flush writes its files only as the first of its top-level transaction**, over all indexes, by the
+  backend's local transaction id. A flush that fails doesn't count as the first.
+- **`merge_on_insert` is an exception to B6, which the brief didn't have.** Such an index gets its files from
+  every flush. The merge at the end of the statement maps its inputs' files and builds none, so without them
+  a bulk INSERT that flushes several times would merge nothing. The option is off by default, and main has
+  no such merge.

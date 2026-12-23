@@ -30,7 +30,7 @@ use crate::inject::injection_point;
 use crate::row::OwnedRow;
 use crate::page::chain::{ChainWriter, WriteMode};
 use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry, StructureGuard};
-use crate::page::meta::new_chain_ids;
+use crate::page::meta::new_chain_id;
 use crate::page::stamp::Kind;
 
 /// Segments a build cut because its builder reached `maintenance_work_mem`, files it wrote, and
@@ -574,17 +574,14 @@ fn finish(index: &PgRelation, state: &State, mem: usize, target: Option<u32>, ca
     summary(started, state.rows, &segs, workers);
 }
 
-/// Publishes a build's segments, one swap each. Their chain ids are taken in one update of the
-/// metapage before the cache files are copied, CRC'd and synced, so one WAL flush before the
-/// structure lock serves them all, and may find that the WAL writer has passed them.
+/// Publishes a build's segments, one swap each, their cache files copied, CRC'd and synced before the
+/// structure lock.
 fn publish_all(index: &PgRelation, segs: &[(PathBuf, Segment)]) {
-    let (ids, taken) = new_chain_ids(index, segs.len() as u64);
     let drafts: Vec<crate::cache::Draft> = segs.iter().map(|(path, _)| crate::cache::Draft::copy(index, path)).collect();
-    let wal = crate::cache::flush_wal(index, taken);
     {
         let guard = structure_lock(index, true).expect("waited for");
-        for (((path, seg), id), draft) in segs.iter().zip(ids).zip(drafts) {
-            publish(index, &guard, &wal, id, path, seg, draft);
+        for ((path, seg), draft) in segs.iter().zip(drafts) {
+            publish(index, &guard, path, seg, draft);
         }
     }
     crate::cache::sync_index_dir(index);
@@ -760,21 +757,21 @@ fn merge_files(state: &State, budget: usize, target: Option<u32>, cap: Option<u6
     segs
 }
 
-/// Copies a segment file into a new page chain, `id`, and adds it to the manifest, its cache file
-/// (`draft`, copied from the same file before the structure lock) installed just before, so the
-/// first query maps it and builds nothing. Writing every segment's chain before publishing any would
+/// Copies a segment file into a new page chain and adds it to the manifest, its cache file (`draft`,
+/// copied from the same file before the structure lock) installed just before, so the first query
+/// maps it and builds nothing. Writing every segment's chain before publishing any would
 /// hold all of a build's pages in flight in the metapage at once. (A build's structure lock is
 /// uncontended: no other backend writes an index being built.)
-fn publish(index: &PgRelation, guard: &StructureGuard, wal: &crate::cache::WalFlushed, id: u64, path: &PathBuf, seg: &Segment, draft: crate::cache::Draft) {
+fn publish(index: &PgRelation, guard: &StructureGuard, path: &PathBuf, seg: &Segment, draft: crate::cache::Draft) {
     assert_eq!(guard.rel().oid(), index.oid(), "the structure lock of the index built");
-    let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
+    let mut w = ChainWriter::new(index, Kind::Segment, new_chain_id(index), WriteMode::Shared);
     let mut f = File::open(path).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", path.display()), e));
     std::io::copy(&mut f, &mut w).unwrap_or_else(|e| crate::diag::raise_io(&format!("copy {}", path.display()), e));
     let (chain, crc, claims) = w.finish().unwrap_or_else(|e| crate::diag::raise_io("write a bitbm25 segment chain", e));
     let info = seg.info();
     let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
-    let installed = crate::cache::install(guard, wal, [(&entry, draft)]);
-    swap(index, Delta::AddSegments { segs: vec![entry], flushed: None, claims });
+    let (segs, installed) = crate::cache::install(guard, [(entry, Some(draft))]);
+    swap(index, Delta::AddSegments { segs, flushed: None, claims });
     installed.published();
 }
 

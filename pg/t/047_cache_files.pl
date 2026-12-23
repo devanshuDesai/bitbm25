@@ -1,17 +1,18 @@
 # Cache files under concurrency (lead decision 24, D3; spec "Cache files"):
 # (a) the publisher writes a segment's cache file before the segment is visible: after a flush, and
 #     after a VACUUM merge's swap (the VACUUM paused there), a fresh backend's first query builds
-#     nothing; a merge's file is written in full before the structure lock (synced, and its chain
-#     id's WAL flushed, there too: cache_tests counts both), and renamed into place before its swap,
-#     where a racing sweep leaves it; a publication that fails between the two removes its file;
+#     nothing; a merge's file is written in full before the structure lock (and synced there:
+#     cache_tests counts that), and renamed into place before its swap, where a racing sweep leaves
+#     it; a publication that fails between the two removes its file;
 # (b) a file that must still be built has one builder: the others wait for its lock as for any
 #     Postgres lock (pg_locks, pg_blocking_pids, wait event Lock:page), their wait ends on
 #     lock_timeout or a cancel, and a builder cancelled mid-build leaves its file to the next
 #     waiter; writing and syncing a file report wait events of their own; a sweep that fails is
 #     logged and never fails the query that ran it;
 # (c) a publication, a flush's or a merge's, that crashes after writing its file and before its swap
-#     leaves an orphan the sweep removes, its chain id's allocation flushed before (never handed out
-#     again), and the index answers as before;
+#     leaves a stray, and the crash loses its chain id's allocation, since no publisher flushes WAL. The
+#     index answers as before, a sweep leaves the stray, and the publication that takes the id again
+#     clears its path first: a stray of the very same name, whatever its bytes are, is never read;
 # (d) a crash that loses a published file's directory entry, which nothing syncs after a flush or a
 #     merge, or the whole directory, costs a build by the first query: the index answers as before.
 use strict;
@@ -24,7 +25,8 @@ use File::Path qw(rmtree);
 my $node = PostgreSQL::Test::Cluster->new('cache_files');
 $node->init;
 # (fsync on: under fsync = off every server start wipes the cache, and (c) restarts the server)
-$node->append_conf('postgresql.conf', "autovacuum = off\nfsync = on\nshared_preload_libraries = 'injection_points'");
+# (the WAL writer and the background writer all but off: (c) crashes with a chain id's WAL unflushed)
+$node->append_conf('postgresql.conf', "autovacuum = off\nfsync = on\nwal_writer_delay = 10s\nbgwriter_lru_maxpages = 0\nshared_preload_libraries = 'injection_points'");
 $node->start;
 my $sql = sub { $node->safe_psql('postgres', $_[0]) };
 $sql->(q{
@@ -245,7 +247,7 @@ is($sql->(q{SELECT string_agg(name, ' ' ORDER BY name) FROM pg_wait_events WHERE
 
 # a sweep that fails is logged, and the query that ran it answers
 my $udir = $node->data_dir . '/' . $sql->(q{SELECT bitbm25.test_cache_dir('u_idx'::regclass)});
-my $fake = "$udir/999999-00000000.seg";
+my $fake = "$udir/0-00000000.seg";    # (a chain id handed out long ago: a sweep leaves a later one)
 open(my $fh, '>', $fake) or die "$fake: $!";
 close($fh);
 my $sw = $node->background_psql('postgres', on_error_stop => 0);
@@ -278,39 +280,55 @@ ok(!-e $fake, '(b) (the next sweep removes the unlisted file)');
 
 # ---- (c) a publication that crashed after writing its file ----
 my $tq = q{SELECT bitbm25.test_search('t_idx'::regclass, 'w1 OR flushed OR w3', 20)};
-my $flushed_rows = $sql->(q{SELECT count(*) FROM t WHERE body ==> 'flushed'});
+my $next_id = sub { $sql->(q{SELECT bitbm25.test_next_chain_id('t_idx'::regclass)}) };
 for my $case (
 	[ 'flush', 'bitbm25-flush-ranges-before-swap', "INSERT INTO t VALUES (100004, 'orphan w1 ' || repeat('pad ', 35000))" ],
 	[ 'merge', 'bitbm25-merge-installed', 'VACUUM t' ])
 {
 	my ($who, $point, $stmt) = @$case;
-	if ($who eq 'merge') { $flushing->($_), $flushed_rows++ for 100012, 100013 }
+	if ($who eq 'merge') { $flushing->($_) for 100012, 100013 }
+	my $orphans = $sql->(q{SELECT count(*) FROM t WHERE body ==> 'orphan'});
 	my $twant = $sql->($tq);
+	$sql->('CHECKPOINT');
 	my $published = $files->();
 	my $crash = $node->background_psql('postgres');
 	$crash->query_safe("SELECT injection_points_attach('$point', 'wait')");
 	$crash->query_until(qr/go/, "\\echo go\n$stmt;\n");
 	$node->wait_for_event('client backend', $point);
-	my @orphan = grep { index(" $published ", " $_ ") < 0 } split / /, $files->();
-	is(scalar(@orphan), 1, "(c) the $who wrote its cache file before its swap") or diag("@orphan");
-	my ($orphan_chain) = ($orphan[0] // '') =~ /^(\d+)-/;
+	my @stray = grep { index(" $published ", " $_ ") < 0 } split / /, $files->();
+	is(scalar(@stray), 1, "(c) the $who wrote its cache file before its swap") or diag("@stray");
+	my ($id) = ($stray[0] // '') =~ /^(\d+)-/;
 	$sql->(q{SELECT bitbm25.test_sweep('t_idx'::regclass)});
-	is(join(' ', grep { index(" $published ", " $_ ") < 0 } split / /, $files->()), $orphan[0], "(c) a sweep racing the $who leaves its installed file");
+	is(join(' ', grep { index(" $published ", " $_ ") < 0 } split / /, $files->()), $stray[0], "(c) a sweep racing the $who leaves its installed file");
 	$node->stop('immediate');
 	eval { $crash->quit };
+	# what the crash of an operating system may leave of a file under a name the server forgot
+	my ($path) = glob("$cache/*/*/$tnode-*/$stray[0]");
+	my $size = -s $path;
+	open(my $sfh, '+<', $path) or die "$path: $!";
+	seek($sfh, int($size / 2), 0);
+	print $sfh 'XXXXXXXX';
+	close($sfh);
 	$node->start;
-	isnt($files->(), $published, "(c) the crashed $who left its file: an orphan");
+	cmp_ok($next_id->(), '<=', $id, "(c) the $who\'s crash lost its chain id: it will be handed out again");
 	is($sql->($tq), $twant, "(c) after the $who\'s crash the index answers as before");
 	$sql->(q{SELECT bitbm25.test_sweep('t_idx'::regclass)});
-	is($files->(), $published, '(c) and a sweep removes the orphan');
+	ok(-e $path, '(c) a sweep leaves the stray to the publication that takes its id');
+	my $log = -s $node->logfile;
+	$sql->($stmt);
+	cmp_ok($next_id->(), '>', $id, "(c) the $who run again took the id");
+	my $cleared = $node->log_contains(qr/removed the cache file \S*\Q$stray[0]\E, which a crash had left/, $log);
+	if ($who eq 'merge') { ok($cleared, '(c) and the very name, which it cleared') }
+	else
+	{
+		# (the row can land elsewhere in the table, which gives its segment another CRC, and name)
+		$sql->(q{SELECT bitbm25.test_sweep('t_idx'::regclass)});
+		ok($cleared || !-e $path, '(c) and cleared its name, or left the stray to a sweep, which takes it now');
+	}
+	(undef, undef, my $built) = first_query();
+	is($built, '0', "(c) its file is in place");
 	$sql->(q{SELECT bitbm25.verify('t_idx'::regclass)});
-	$flushing->(100005);
-	$flushed_rows++;
-	my @next = grep { index(" $published ", " $_ ") < 0 } split / /, $files->();
-	my ($next_chain) = ($next[0] // '') =~ /^(\d+)-/;
-	cmp_ok($next_chain // 0, '>', $orphan_chain // 0, "(c) the next flush's chain id is new: the crashed $who\'s allocation outlived the crash");
-	is($sql->(q{SELECT count(*) FROM t WHERE body ==> 'orphan'}), '0', '(c) the crashed row was never committed');
-	is($sql->(q{SELECT count(*) FROM t WHERE body ==> 'flushed'}), $flushed_rows, '(c) a later flush publishes as usual');
+	is($sql->(q{SELECT count(*) FROM t WHERE body ==> 'orphan'}), $orphans + ($who eq 'flush'), "(c) the $who run again is published, and answers from its own bytes");
 }
 
 # ---- (d) a crash that loses a directory entry ----

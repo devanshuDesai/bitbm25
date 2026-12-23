@@ -280,14 +280,10 @@ impl Drop for ChainWriter<'_> {
 }
 
 /// `bytes` as a new chain of `kind` on exactly the pages they need, claimed under this
-/// transaction. Returns the chain, its bytes' CRC32, and the claim for the swap that publishes it.
-pub(crate) fn write_exact(rel: &PgRelation, kind: Kind, bytes: &[u8]) -> (ChainRef, u32, Claim) {
-    write_exact_as(rel, kind, super::meta::new_chain_id(rel), bytes, || ())
-}
-
-/// `write_exact` under the chain id `id`, which the caller took (`meta::new_chain_ids`); `claimed`
-/// runs once the claim is recorded, before any page is written.
-pub(crate) fn write_exact_as(rel: &PgRelation, kind: Kind, id: u64, bytes: &[u8], claimed: impl FnOnce()) -> (ChainRef, u32, Claim) {
+/// transaction; `claimed` runs once the claim is recorded, before any page is written. Returns
+/// the chain, its bytes' CRC32, and the claim for the swap that publishes it.
+pub(crate) fn write_exact(rel: &PgRelation, kind: Kind, bytes: &[u8], claimed: impl FnOnce()) -> (ChainRef, u32, Claim) {
+    let id = super::meta::new_chain_id(rel);
     let c = claim(rel, bytes.len().div_ceil(CAPACITY).max(1) as u32);
     claimed();
     let mut w = ChainWriter::with_pages(rel, kind, id, c.pages.pages().collect());

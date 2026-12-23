@@ -309,6 +309,7 @@ mod tests {
 
     /// Flushes `index`'s pending list, as an insert past a threshold does.
     fn flush(index: &str) {
+        crate::pending::as_a_new_transaction();
         let rel = open(index);
         let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
         crate::pending::flush_all(&rel, &guard);

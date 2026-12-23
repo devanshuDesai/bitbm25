@@ -340,8 +340,8 @@ mod bitbm25 {
         let (chain, crc, claims) = w.finish().unwrap();
         let seg = crate::page::manifest::SegmentEntry { chain, rows: 1, format_version: format, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
         let d = match replace {
-            None => crate::page::manifest::Delta::AddSegments { segs: vec![seg.clone()], flushed: None, claims },
-            Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![crate::page::manifest::MergeInput { chain_id: old, exclusion: None }], output: Some(seg.clone()), claims },
+            None => crate::page::manifest::Delta::AddSegments { segs: vec![crate::cache::Publishable::unchecked(seg.clone())], flushed: None, claims },
+            Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![crate::page::manifest::MergeInput { chain_id: old, exclusion: None }], output: Some(crate::cache::Publishable::unchecked(seg.clone())), claims },
         };
         crate::page::manifest::swap(rel, d);
         seg
@@ -945,7 +945,7 @@ mod bitbm25 {
         let body = b.len() - 4;
         let crc = crc32fast::hash(&b[..body]);
         b[body..].copy_from_slice(&crc.to_le_bytes());
-        let (chain, crc, claim) = crate::page::chain::write_exact(&rel, crate::page::stamp::Kind::Exclusion, &b);
+        let (chain, crc, claim) = crate::page::chain::write_exact(&rel, crate::page::stamp::Kind::Exclusion, &b, || ());
         let update = crate::page::manifest::ExclusionUpdate { segment: e.chain.chain_id, replaces: e.exclusion.map(|c| c.chain_id), chain, excluded: ex.excluded(), crc };
         let swapped = crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReplaceExclusions { exclusions: vec![update], claims: vec![claim] });
         assert!(!swapped.refused, "the exclusion read under the structure lock is current");
@@ -1452,7 +1452,7 @@ mod bitbm25 {
         let ex = parts[i].segment.exclude(parts[i].exclusion.as_ref(), |id| dead.contains(&id)).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         let mut bytes = Vec::new();
         ex.write_to(&mut bytes).expect("writing to memory");
-        let (chain, crc, claim) = crate::page::chain::write_exact(&rel, crate::page::stamp::Kind::Exclusion, &bytes);
+        let (chain, crc, claim) = crate::page::chain::write_exact(&rel, crate::page::stamp::Kind::Exclusion, &bytes, || ());
         let replaces = entries[i].exclusion.map(|c| c.chain_id);
         let update = crate::page::manifest::ExclusionUpdate { segment: chain_id as u64, replaces, chain, excluded: ex.excluded(), crc };
         let swapped = crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReplaceExclusions { exclusions: vec![update], claims: vec![claim] });

@@ -405,7 +405,9 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
 - Everything is in the index's own pages, which follow the WAL rules of Postgres's own indexes:
   crash recovery, streaming replicas, base backups and PITR work as for any index.
 - Each backend maps the index's segments from cache files under `$PGDATA/bitbm25_cache`. Whoever
-  publishes a segment (a build, a flush, a merge) writes its file first. A missing file is built
+  publishes a segment (a build, a flush, a merge) writes its file first, except that a transaction's
+  second flush and later ones leave theirs to the first query that needs them, unless the index has
+  `merge_on_insert`. A missing file is built
   from the pages and checked against them, by the first backend that needs it, the others waiting
   for its lock as for any lock (`pg_locks`, wait event `Lock:page`, `lock_timeout`). A VACUUM never
   waits for that lock: it builds the file itself, so a query never waits on (and cancels) an

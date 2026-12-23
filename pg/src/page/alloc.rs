@@ -5,7 +5,7 @@
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use super::meta::{update_meta, IdsTaken, Meta};
+use super::meta::{update_meta, Meta};
 
 /// A set of blocks, as sorted runs of consecutive blocks `(first, count)`. Claims, the free list
 /// and retired chains are kept this way in memory as on disk, so a chain of a million pages costs
@@ -265,8 +265,8 @@ impl ClaimStats {
 #[derive(Debug)]
 pub(crate) struct Claimed {
     pub(crate) claim: Claim,
-    /// The chain id a hold took (`TakeId::InFirstAdmittedHold`), and that hold's WAL record.
-    pub(crate) chain_id: Option<(u64, IdsTaken)>,
+    /// The chain id a hold took (`TakeId::InFirstAdmittedHold`).
+    pub(crate) chain_id: Option<u64>,
     /// The end of the last hold's WAL record (the trace's `claim_lsn`: measure builds).
     #[cfg(feature = "measure")]
     pub(crate) lsn: pg_sys::XLogRecPtr,
@@ -372,18 +372,18 @@ pub(crate) fn try_claim(rel: &PgRelation, n: u32, stop: &dyn Fn() -> bool, admit
 fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> bool, admit: &dyn Fn(u64) -> bool, points: Points, progress: &dyn Fn(Progress), take_id: TakeId) -> Result<Claimed, Unclaimed> {
     let owner = owner();
     let mut stats = ClaimStats::default();
-    let chain_id: Option<(u64, IdsTaken)>;
+    let chain_id;
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     let tr = trace::begin(if points == Points::Merge { "merge" } else if reserve == 0 { "manifest" } else { "claim" });
     // the end of the last hold's record, for the trace
     #[cfg(feature = "measure")]
     let last_lsn = std::cell::Cell::new(0);
-    let early = |claim: Claim, why: NoClaim, stats: ClaimStats, chain_id: Option<(u64, IdsTaken)>| {
+    let early = |claim: Claim, why: NoClaim, stats: ClaimStats, chain_id: Option<u64>| {
         Err(Unclaimed {
             claim,
             why,
             stats,
-            chain_id: chain_id.map(|(id, _)| id),
+            chain_id,
             #[cfg(feature = "measure")]
             lsn: last_lsn.get(),
         })
@@ -415,7 +415,7 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
     }
     #[cfg(feature = "measure")]
     let mut hold_window = crate::measure::open(crate::measure::Site::Hold);
-    let (first, first_lsn) = super::meta::update_meta_lsn(rel, |m| {
+    let (first, _first_lsn) = super::meta::update_meta_lsn(rel, |m| {
         if !admit(m.manifest.bytes) {
             return First::Grown(m.manifest.bytes);
         }
@@ -455,7 +455,7 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
         First::Grown(manifest_bytes) => return early(none, NoClaim::Grown { manifest_bytes }, stats, None),
         First::Full => return early(none, NoClaim::Full, stats, None),
         First::Held { pages, extended, id, watermark } => {
-            chain_id = id.map(|id| (id, IdsTaken(first_lsn)));
+            chain_id = id;
             stats.holds = 1;
             stats.free_scans = 1;
             stats.hold_extended = extended;
@@ -463,9 +463,9 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize, stop: &dyn Fn() -> boo
             progress(Progress::Hold { chain_id: id, pages: pages.len() as u32, extended });
             #[cfg(feature = "measure")]
             {
-                last_lsn.set(first_lsn);
+                last_lsn.set(_first_lsn);
                 if n > EXTEND_STEP {
-                    crate::measure::claim_hold(rel, 1, &pages, first_lsn);
+                    crate::measure::claim_hold(rel, 1, &pages, _first_lsn);
                 }
             }
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]

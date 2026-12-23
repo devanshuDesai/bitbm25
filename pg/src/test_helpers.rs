@@ -10,6 +10,7 @@ use crate::testing::open_named;
 
 /// VACUUM's index cleanup of `index`: the pending rows flushed, merges, recycling.
 pub(crate) fn cleanup(index: &str) {
+    crate::pending::as_a_new_transaction();
     let rel = open_named(index);
     let mut info = pg_sys::IndexVacuumInfo { index: rel.as_ptr(), ..Default::default() };
     // SAFETY: the arguments VACUUM passes: the open index, no earlier result.
@@ -18,6 +19,7 @@ pub(crate) fn cleanup(index: &str) {
 
 /// Flushes `index`'s pending list under the structure lock, as an inserter past the threshold does.
 pub(crate) fn flush_all(index: &str) {
+    crate::pending::as_a_new_transaction();
     let rel = open_named(index);
     let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
     crate::pending::flush_all(&rel, &guard);

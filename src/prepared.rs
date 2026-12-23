@@ -1776,6 +1776,11 @@ impl Segment {
         seg::metadata_bytes(bytes).map(seg::Metadata::peak)
     }
 
+    /// The segment's rows, excluded or not.
+    pub fn rows(&self) -> u64 {
+        self.0.rows() as u64
+    }
+
     /// The length of the bytes this segment was opened from (what `checksum` reads of a mapped
     /// file); None for a segment built in memory.
     pub fn held_len(&self) -> Option<u64> {

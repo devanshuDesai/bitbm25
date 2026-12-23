@@ -198,6 +198,7 @@ pub(crate) mod tests {
         Spi::run(&format!("INSERT INTO {t} (body) SELECT string_agg('d' || (k % 3000), ' ') FROM generate_series(1, 70000) k")).unwrap();
         Spi::run(&format!("INSERT INTO {t} (body) VALUES ('d1 d2'), ('d3')")).unwrap();
         flush_all(&format!("{t}_idx"));
+        crate::pending::as_a_new_transaction(); // (past 16,384 rows the INSERT flushes too)
         Spi::run(&format!("INSERT INTO {t} (body) SELECT 'a' || i FROM generate_series(1, 20000) i")).unwrap();
         flush_all(&format!("{t}_idx"));
     }

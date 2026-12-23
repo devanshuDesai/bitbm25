@@ -13,6 +13,8 @@
 #     finds a file damaged replaces it;
 # (d) with no room left for custom wait events, every cache file write still runs (reported under
 #     the generic Extension wait event);
+# (e) no publisher waits for a WAL sync: not a flush, a bulk INSERT of several, a VACUUM that merges, an
+#     inserter's merge or a build (Postgres 18, which counts each backend's own);
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -215,6 +217,52 @@ is($err, '', '(d) a VACUUM merges and writes its cache files');
 unlink glob($w->data_dir . '/bitbm25_cache/*/*/*/*.seg');
 cmp_ok(built($w, 't'), '>=', 1, '(d) a query builds missing files');
 is($w->safe_psql('postgres', q{SELECT count(*) FROM t WHERE body ==> 'flushed'}), '1', '(d) and answers');
+
+# ---- (e) no publisher waits for WAL ----
+SKIP: {
+	skip 'Postgres counts the WAL syncs of each backend from 18 on', 11 if $w->safe_psql('postgres', 'SHOW server_version_num') < 180000;
+	my $x = PostgreSQL::Test::Cluster->new('cache_wal');
+	$x->init;
+	# (commits asynchronous, so a sync is a publisher's)
+	$x->append_conf('postgresql.conf', "fsync = on\nwal_sync_method = fdatasync\nsynchronous_commit = off\nautovacuum = off");
+	$x->start;
+	$x->safe_psql('postgres', $setup);
+	my $s = $x->background_psql('postgres');
+	my $syncs = sub {
+		$s->query_safe('SELECT pg_stat_force_next_flush()');
+		return $s->query_safe(q{SELECT coalesce(sum(fsyncs), 0) FROM pg_stat_get_backend_io(pg_backend_pid()) WHERE object = 'wal'});
+	};
+	my $flushes = sub { $s->query_safe('SELECT bitbm25.backend_flushes()') };
+	my $flushing = sub { "INSERT INTO t SELECT g, 'flushed w1 ' || repeat('pad ', 35000) FROM generate_series(1, $_[0]) g" };
+	my $n = $syncs->();
+	$s->query_safe(q{SET synchronous_commit = on; INSERT INTO t VALUES (0, 'small'); SET synchronous_commit = off});
+	cmp_ok($syncs->(), '>', $n, '(e) a synchronous commit is counted');
+	my $quiet = sub {
+		my ($what, $sql) = @_;
+		my $before = $syncs->();
+		$s->query_safe($sql);
+		is($syncs->() - $before, 0, "(e) $what waits for no WAL");
+	};
+	my $f = $flushes->();
+	$quiet->('an INSERT that flushes', $flushing->(1));
+	is($flushes->() - $f, 1, '(e) (it flushed)');
+	$f = $flushes->();
+	$quiet->('an INSERT that flushes five times', $flushing->(5));
+	is($flushes->() - $f, 5, '(e) (it did)');
+	my $count = sub { $s->query_safe(q{SELECT bitbm25.segment_count('t_idx'::regclass)}) };
+	my $segs = $count->();
+	$s->query_safe(q{INSERT INTO t VALUES (1, 'pending')});
+	$quiet->('a VACUUM that flushes and merges', 'VACUUM t');
+	cmp_ok($count->(), '<', $segs, '(e) (it merged)');
+	$s->query_safe('ALTER INDEX t_idx SET (merge_on_insert = true)');
+	$quiet->('an INSERT that flushes and merges', $flushing->(5));
+	cmp_ok($s->query_safe('SELECT merges FROM bitbm25.backend_merges()'), '>', 0, '(e) (it merged)');
+	$quiet->('CREATE INDEX', q{CREATE INDEX t_idx2 ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')});
+	$s->quit;
+	$x->safe_psql('postgres', q{SELECT bitbm25.verify('t_idx'::regclass), bitbm25.verify('t_idx2'::regclass)});
+	pass('(e) both indexes verify');
+	$x->stop;
+}
 $w->stop;
 
 done_testing();

@@ -895,13 +895,13 @@ pub(crate) mod tests {
                     e.pages = Default::default();
                     e
                 };
-                crate::page::manifest::swap(&rel, crate::page::manifest::Delta::AddSegments { segs: (1..entries).map(fake).collect(), flushed: None, claims: vec![] });
+                crate::page::manifest::swap(&rel, crate::page::manifest::Delta::AddSegments { segs: (1..entries).map(fake).map(crate::cache::Publishable::unchecked).collect(), flushed: None, claims: vec![] });
                 let m = crate::page::meta::read_meta(&rel);
                 let man = crate::page::manifest::read_manifest(&rel, &m);
                 assert_eq!(man.segments.len() as u64, entries);
                 let at = (entries / 2) as usize;
                 let inputs: Vec<_> = man.segments[at..at + n as usize].iter().map(crate::page::manifest::MergeInput::of).collect();
-                let output = Some(fake(entries));
+                let output = Some(crate::cache::Publishable::unchecked(fake(entries)));
                 let log = |x: u64| u64::from(u64::BITS - (x - 1).leading_zeros());
                 work::take();
                 crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReplaceSegments { inputs, output, claims: vec![] });
