@@ -27,7 +27,7 @@ pub(crate) struct ColumnData {
     vals: Arr<u8>,      // `PLAIN`: each row's value, encoded; else the packed elements
     sum_offs: Arr<u64>, // per block and one more, into `sums`
     sums: Arr<u8>,      // per block: NULL rows (u8), flags (u8), least value, greatest value
-    bounds: std::sync::OnceLock<Bounds>, // see `column_bounds`
+    bounds: std::sync::OnceLock<Bounds<'static>>, // see `column_bounds`
     stride: usize, // every row's value this many bytes (a fixed-width kind, no NULL), else 0
     rows: usize,
     code: Option<Coded>, // the parsed layout of an encoded column
@@ -85,19 +85,19 @@ pub(crate) enum Number {
 }
 
 /// A block's summary.
-pub(crate) struct Summary {
+pub(crate) struct Summary<'a> {
     pub(crate) nulls: u8,
     pub(crate) flags: u8,
-    pub(crate) min: Value<'static>, // Null if the block has no non-NULL value
-    pub(crate) max: Value<'static>,
+    pub(crate) min: Value<'a>, // Null if the block has no non-NULL value
+    pub(crate) max: Value<'a>,
 }
 
 /// A whole column's summary, from its blocks' (`ColumnData::column_bounds`).
-pub(crate) struct Bounds {
+pub(crate) struct Bounds<'a> {
     /// The least and greatest non-NULL value (of every element, for arrays) in Postgres's order;
     /// None when no row holds one, for a range column (its summaries hold no order), and where
     /// the summaries don't bound the values.
-    pub(crate) min_max: Option<(Value<'static>, Value<'static>)>,
+    pub(crate) min_max: Option<(Value<'a>, Value<'a>)>,
     /// The rows that are NULL.
     pub(crate) nulls: usize,
     /// Every block's flags.
@@ -1062,13 +1062,13 @@ impl ColumnData {
 
     /// The whole column's `Bounds`, from its block summaries on first use (nothing is read at
     /// open), then kept.
-    pub(crate) fn column_bounds(&self) -> &Bounds {
+    pub(crate) fn column_bounds(&self) -> &Bounds<'static> {
         self.bounds.get_or_init(|| self.bounds_polled(&|| false).expect("never stopped"))
     }
 
     /// `column_bounds` for a host's maintenance (I12): computed with `stop` called every 4,096
     /// block summaries (`Interrupted` as soon as it returns true), kept once computed.
-    pub(crate) fn column_bounds_with(&self, stop: &dyn Fn() -> bool) -> io::Result<&Bounds> {
+    pub(crate) fn column_bounds_with(&self, stop: &dyn Fn() -> bool) -> io::Result<&Bounds<'static>> {
         if let Some(b) = self.bounds.get() {
             return Ok(b);
         }
@@ -1076,7 +1076,14 @@ impl ColumnData {
         Ok(self.bounds.get_or_init(|| b))
     }
 
-    fn bounds_polled(&self, stop: &dyn Fn() -> bool) -> io::Result<Bounds> {
+    fn bounds_polled(&self, stop: &dyn Fn() -> bool) -> io::Result<Bounds<'static>> {
+        let b = self.bounds_in_place(stop)?;
+        Ok(Bounds { min_max: b.min_max.map(|(lo, hi)| (lo.into_owned(), hi.into_owned())), nulls: b.nulls, flags: b.flags })
+    }
+
+    /// `column_bounds_with`, its values borrowed from the column's bytes and nothing kept: no
+    /// allocation holds a value, however long.
+    pub(crate) fn bounds_in_place(&self, stop: &dyn Fn() -> bool) -> io::Result<Bounds<'_>> {
         {
             let mut out = Bounds { min_max: None, nulls: 0, flags: 0 };
             // a range's summary holds no least or greatest value
@@ -1087,7 +1094,7 @@ impl ColumnData {
                 }
                 #[cfg(feature = "oracle")]
                 crate::oracle::work(1);
-                let s = self.summary(b as u32);
+                let s = self.summary_in_place(b as u32);
                 out.nulls += s.nulls as usize;
                 out.flags |= s.flags;
                 if !ordered {
@@ -1580,11 +1587,20 @@ impl ColumnData {
     }
 
     /// Block `b`'s summary.
-    pub(crate) fn summary(&self, b: u32) -> Summary {
+    pub(crate) fn summary(&self, b: u32) -> Summary<'static> {
         let s = ColumnData::slice(&self.sums, &self.sum_offs, b as usize);
         let mut rest = s.get(2..).unwrap_or(&[]);
         let min = Value::decode(&mut rest).unwrap_or(Value::Null);
         let max = Value::decode(&mut rest).unwrap_or(Value::Null);
+        Summary { nulls: s.first().copied().unwrap_or(0), flags: s.get(1).copied().unwrap_or(0), min, max }
+    }
+
+    /// `summary`, its keywords borrowed from the column's bytes.
+    fn summary_in_place(&self, b: u32) -> Summary<'_> {
+        let s = ColumnData::slice(&self.sums, &self.sum_offs, b as usize);
+        let mut rest = s.get(2..).unwrap_or(&[]);
+        let min = Value::decode_ref(&mut rest).unwrap_or(Value::Null);
+        let max = Value::decode_ref(&mut rest).unwrap_or(Value::Null);
         Summary { nulls: s.first().copied().unwrap_or(0), flags: s.get(1).copied().unwrap_or(0), min, max }
     }
 

@@ -1021,12 +1021,13 @@ pub(crate) fn map_or_build(rel: &PgRelation, incarnation: u64, blocks: u32, e: &
     let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
     let mut last = None;
     for _ in 0..8 {
-        match File::open(&path).map(|f| Segment::map_file(&f)).map_err(|err| vanished(&path, err)) {
+        match File::open(&path).map(|f| map_file(&f)).map_err(|err| vanished(&path, err)) {
             Ok(Ok(bytes)) => {
                 MAPPED.fetch_add(1, Relaxed);
                 return (bytes, false);
             }
-            // (an empty file doesn't map)
+            // the system's refusal (a limit on maps, no memory) says nothing of the file, which stays
+            Ok(Err(err)) if err.raw_os_error().is_some() => fail("open", step("map", err)),
             Ok(Err(_)) => remove_damaged(rel, incarnation, e),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => fail("open", err),
@@ -1044,6 +1045,20 @@ pub(crate) fn map_or_build(rel: &PgRelation, incarnation: u64, blocks: u32, e: &
     }
     let last = last.map_or_else(String::new, |e| format!(", the last: {e}"));
     fail("build", io::Error::other(format!("8 attempts failed{last}")))
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// Tests: `map_or_build`'s next mapping fails as at a limit on memory maps (ENOMEM).
+    pub(crate) static FAIL_MAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn map_file(f: &File) -> io::Result<Bytes> {
+    #[cfg(any(test, feature = "pg_test"))]
+    if FAIL_MAP.take() {
+        return Err(io::Error::from_raw_os_error(12));
+    }
+    Segment::map_file(f)
 }
 
 /// `build` for `map_or_build`: the file's bytes mapped, and read back against the entry's CRC, with

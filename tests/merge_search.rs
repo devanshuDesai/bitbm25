@@ -140,7 +140,21 @@ impl Oracle {
     }
 }
 
-/// One run a pass planned.
+/// What one maintenance pass did.
+#[derive(Debug)]
+struct Pass {
+    runs: Vec<Searched>,
+    /// The segments rewritten alone, or tried: at which plan, and the answer.
+    rewrites: Vec<(usize, Seg, Tried)>,
+}
+
+impl Pass {
+    fn published(&self) -> bool {
+        self.runs.iter().any(|r| r.merged() > 0) || self.rewrites.iter().any(|w| matches!(w.2, Tried::Merged { .. }))
+    }
+}
+
+/// One run a pass planned, of two segments or more.
 #[derive(Clone, Debug)]
 struct Searched {
     plan: usize,
@@ -162,15 +176,14 @@ impl Searched {
         self.tries.iter().filter(|t| matches!(t.1, Tried::Merged { .. })).map(|t| bytes(&self.members[t.0.clone()])).sum()
     }
 
-    fn least(&self, of: &[Range<usize>]) -> u64 {
-        of.iter().map(|p| bytes(&self.members[p.clone()])).min().unwrap_or(0)
+    /// The bytes of its smallest part.
+    fn least(&self) -> u64 {
+        self.legal.iter().map(|p| bytes(&self.members[p.clone()])).min().unwrap()
     }
 
-    /// What its refused passes may read at most: a rewrite's its bytes; a run's twice its bytes,
-    /// and its smallest part short of the run.
+    /// What its refused passes read less than.
     fn allowed(&self) -> u64 {
-        let short = &self.legal[..self.legal.len() - 1];
-        if self.members.len() == 1 { bytes(&self.members) } else { 2 * bytes(&self.members) + self.least(short) }
+        2 * bytes(&self.members)
     }
 }
 
@@ -192,10 +205,24 @@ struct World {
     flushed: Option<u64>,
 }
 
+impl World {
+    /// Whether a segment is past the threshold.
+    fn worth(&self, s: &Seg) -> bool {
+        (s.rows - s.live) as f64 > self.threshold * s.rows as f64
+    }
+}
+
+/// `inputs`, there in a row, replaced by `output`.
+fn replace(segs: &mut Vec<Seg>, inputs: &[Seg], output: Seg) {
+    let at = segs.iter().position(|s| s.id == inputs[0].id).expect("an input is there once");
+    segs[at] = output;
+    segs.retain(|s| !inputs.iter().any(|m| m.id == s.id));
+}
+
 /// One maintenance pass over `segs`, as pg's `merge_all` makes it.
-fn pass(w: &World, segs: &mut Vec<Seg>) -> Vec<Searched> {
+fn pass(w: &World, segs: &mut Vec<Seg>) -> Pass {
     let mut search = MergeSearch::default();
-    let mut out: Vec<Searched> = Vec::new();
+    let mut out = Pass { runs: Vec::new(), rewrites: Vec::new() };
     for plan in 0.. {
         assert!(plan < 20_000, "the plans end: {w:?}");
         let mut runs: Vec<Vec<Seg>> = Vec::new();
@@ -211,22 +238,17 @@ fn pass(w: &World, segs: &mut Vec<Seg>) -> Vec<Searched> {
                     }
                     cut.last_mut().unwrap().push(s);
                 }
-                // (a segment the cap leaves alone is no run)
-                runs.extend(cut.into_iter().filter(|r| r.len() > 1 || group.len() == 1));
+                runs.extend(cut.into_iter().filter(|r| r.len() > 1));
             }
         }
         runs.reverse();
         if let Some(k) = w.trim {
             runs.iter_mut().for_each(|r| drop(r.drain(..r.len().saturating_sub(k))));
         }
-        let worth = |s: &Seg| (s.rows - s.live) as f64 > w.threshold * s.rows as f64;
-        let mut alone: Vec<Seg> = segs.iter().filter(|s| worth(s) && !runs.iter().flatten().any(|m| m.id == s.id)).copied().collect();
-        alone.sort_by_key(|s| s.bytes);
-        runs.extend(alone.into_iter().map(|s| vec![s]));
         let mut published = false;
         for members in runs {
             let tries = RefCell::new(Vec::new());
-            let given: Vec<RunMember> = members.iter().map(|s| RunMember { id: s.id, bytes: s.bytes, live: s.live, rewrite: worth(s) }).collect();
+            let given: Vec<RunMember> = members.iter().map(|s| RunMember { id: s.id, bytes: s.bytes, live: s.live }).collect();
             let before = segs.len();
             let removed = search.run(
                 members[0].group,
@@ -236,9 +258,7 @@ fn pass(w: &World, segs: &mut Vec<Seg>) -> Vec<Searched> {
                     let t = w.oracle.tried(&members[p.clone()]);
                     tries.borrow_mut().push((p.clone(), t));
                     if let Tried::Merged { .. } = t {
-                        let at = segs.iter().position(|s| s.id == members[p.start].id).expect("an input is there once");
-                        segs[at] = w.oracle.output(&members[p.clone()]);
-                        segs.retain(|s| !members[p.clone()].iter().any(|m| m.id == s.id));
+                        replace(segs, &members[p.clone()], w.oracle.output(&members[p]));
                     }
                     t
                 },
@@ -248,7 +268,20 @@ fn pass(w: &World, segs: &mut Vec<Seg>) -> Vec<Searched> {
             assert_eq!(removed.unwrap_or(0), before - segs.len(), "and how many segments that removed");
             published |= removed.is_some();
             let begun = !tries.is_empty() || plan == 0;
-            out.push(Searched { plan, legal: legal(&members), members, begun, tries });
+            out.runs.push(Searched { plan, legal: legal(&members), members, begun, tries });
+        }
+        if !published {
+            // nothing merges any more: each segment worth it is rewritten alone, if that fits
+            for s in segs.clone().iter().filter(|s| w.worth(s) && w.oracle.may_fit(&[**s])) {
+                published |= search.rewrite(s.id, || {
+                    let t = w.oracle.tried(&[*s]);
+                    out.rewrites.push((plan, *s, t));
+                    if let Tried::Merged { .. } = t {
+                        replace(segs, &[*s], w.oracle.output(&[*s]));
+                    }
+                    t
+                });
+            }
         }
         if !published {
             break;
@@ -274,20 +307,30 @@ struct Worst {
     unmerged: usize,
     waited: usize,
     later: usize,
+    rewrites: usize,
 }
 
-fn check(w: &World, runs: &[Searched], worst: &mut Worst) {
-    let ctx = || format!("{w:?}\n{runs:#?}");
+fn check(w: &World, pass: &Pass, left_over: &[Seg], worst: &mut Worst) {
+    let ctx = || format!("{w:?}\n{pass:#?}");
+    let runs = &pass.runs;
+    // each rewrite once, and at the end none left untried but by a bound
+    let mut seen = BTreeSet::new();
+    assert!(pass.rewrites.iter().all(|r| seen.insert(r.1.id)), "a segment rewritten twice: {}", ctx());
+    for s in left_over.iter().filter(|s| w.worth(s)) {
+        assert!(seen.contains(&s.id) || !w.oracle.may_fit(&[*s]), "a rewrite never tried, {s:?}: {}", ctx());
+    }
     // A: against the first plan's runs alone, by the statement itself
     let first = || runs.iter().filter(|r| r.plan == 0);
-    let refused: u64 = runs.iter().map(Searched::refused).sum();
-    let may = first().map(|r| 2 * bytes(&r.members) + r.least(&r.legal)).sum::<u64>();
+    let rewrites: u64 = pass.rewrites.iter().filter(|r| matches!(r.2, Tried::Refused { read: true, .. })).map(|r| r.1.bytes).sum();
+    let refused = runs.iter().map(Searched::refused).sum::<u64>() + rewrites;
+    let may = first().map(Searched::allowed).sum::<u64>() + pass.rewrites.iter().map(|r| r.1.bytes).sum::<u64>();
     assert!(refused <= may, "A: refused passes read {refused}, of at most {may}: {}", ctx());
     let base = first().map(|r| bytes(&r.members)).sum::<u64>();
-    if may > 0 {
+    if base > 0 {
         worst.of_allowed = worst.of_allowed.max(refused * 1000 / may);
-        worst.of_runs = worst.of_runs.max(refused * 1000 / base);
+        worst.of_runs = worst.of_runs.max((refused - rewrites) * 1000 / base);
     }
+    worst.rewrites += pass.rewrites.len();
     let mut left: BTreeMap<u64, u64> = BTreeMap::new();
     for (k, r) in runs.iter().enumerate() {
         let (n, m) = (r.members.len(), &r.members);
@@ -306,23 +349,17 @@ fn check(w: &World, runs: &[Searched], worst: &mut Worst) {
             assert!(r.tries.is_empty(), "a run its allowance doesn't cover waits: {}", ctx());
             continue;
         }
-        assert!(r.refused() <= r.allowed(), "A: a run's refused passes read {}, of at most {}: {}", r.refused(), r.allowed(), ctx());
+        assert!(r.refused() < r.allowed(), "A: a run's refused passes read {}, of at most {}: {}", r.refused(), r.allowed(), ctx());
         *left -= r.refused();
         if r.plan > 0 {
             *left = left.saturating_sub(r.merged());
         }
         // B: nothing merged only if a smallest part was refused, by a bound or its own pass
-        let multi = r.tries.iter().any(|t| t.0.len() > 1 && matches!(t.1, Tried::Merged { .. }));
-        if !multi && (n > 1 || r.merged() == 0) {
-            let least = r.least(&r.legal);
+        if r.merged() == 0 {
+            let least = r.least();
             let refused = |p: &Range<usize>| !w.oracle.may_fit(&m[p.clone()]) || r.tries.iter().any(|t| t.0 == *p && matches!(t.1, Tried::Refused { .. }));
             assert!(r.legal.iter().any(|p| bytes(&m[p.clone()]) == least && refused(p)), "B: {r:#?} of {w:?}");
             worst.unmerged += 1;
-        }
-        // and the smallest rewrite is tried if no merge took it, whatever the merges cost
-        let worth = |s: &Seg| (s.rows - s.live) as f64 > w.threshold * s.rows as f64;
-        if let Some(i) = (0..n).filter(|&i| n > 1 && worth(&m[i]) && w.oracle.may_fit(&m[i..=i])).min_by_key(|&i| m[i].bytes) {
-            assert!(r.tries.iter().any(|t| t.0.contains(&i) && (t.0.len() == 1 || matches!(t.1, Tried::Merged { .. }))), "a rewrite starved: {}", ctx());
         }
         // C: the whole run first, unless a bound refuses it
         match w.oracle.may_fit(m) {
@@ -331,9 +368,8 @@ fn check(w: &World, runs: &[Searched], worst: &mut Worst) {
         }
         for (p, _) in &r.tries {
             assert!(w.oracle.may_fit(&m[p.clone()]), "a part a bound refuses is never tried: {}", ctx());
-            // D: the rule, or the whole run, or the rewrite of a member that is worth one
-            let one = p.len() == 1 && worth(&m[p.start]);
-            assert!(*p == (0..n) || one || (p.len() > 1 && ruled(&m[p.clone()])), "D: {p:?}: {}", ctx());
+            // D: the rule, or the whole run
+            assert!(p.len() > 1 && (*p == (0..n) || ruled(&m[p.clone()])), "D: {p:?}: {}", ctx());
         }
         // no part twice, and none that overlaps a merged one
         for (i, (p, _)) in r.tries.iter().enumerate() {
@@ -344,9 +380,10 @@ fn check(w: &World, runs: &[Searched], worst: &mut Worst) {
         }
     }
     // E: a plan after the first only where the one before it published
-    let plans = runs.iter().map(|r| r.plan).max().unwrap_or(0);
+    let plans = runs.iter().map(|r| r.plan).chain(pass.rewrites.iter().map(|r| r.0)).max().unwrap_or(0);
     for k in 0..plans {
-        assert!(runs.iter().any(|r| r.plan == k && r.merged() > 0), "E: plan {k} published nothing: {}", ctx());
+        let rewrote = pass.rewrites.iter().any(|r| r.0 == k && matches!(r.2, Tried::Merged { .. }));
+        assert!(rewrote || runs.iter().any(|r| r.plan == k && r.merged() > 0), "E: plan {k} published nothing: {}", ctx());
     }
 }
 
@@ -419,22 +456,23 @@ fn keeps_its_promises() {
         for round in 0.. {
             assert!(round <= 200, "the passes end: {w:?}");
             let start = segs.clone();
-            let runs = pass(&w, &mut segs);
-            check(&w, &runs, &mut worst);
+            let all = pass(&w, &mut segs);
+            check(&w, &all, &segs, &mut worst);
             if w.flushed.is_none() {
                 for g in start.iter().map(|s| s.group).collect::<BTreeSet<_>>() {
                     let mut own: Vec<Seg> = start.iter().filter(|s| s.group == g).copied().collect();
                     let alone = pass(&w, &mut own);
-                    let tries = |runs: &[Searched]| runs.iter().filter(|r| r.members[0].group == g && r.begun && !r.tries.is_empty()).map(|r| (r.members[0].id, r.tries.clone())).collect::<Vec<_>>();
-                    assert_eq!(tries(&runs), tries(&alone), "group {g} tried as if alone: {w:?}");
+                    let tries = |p: &Pass| p.runs.iter().filter(|r| r.members[0].group == g && r.begun && !r.tries.is_empty()).map(|r| (r.members[0].id, r.tries.clone())).collect::<Vec<_>>();
+                    let rewrites = |p: &Pass| p.rewrites.iter().filter(|r| r.1.group == g).map(|r| (r.1.id, r.2)).collect::<Vec<_>>();
+                    assert_eq!((tries(&all), rewrites(&all)), (tries(&alone), rewrites(&alone)), "group {g} tried as if alone: {w:?}");
                 }
             }
             if w.flushed.is_some() {
                 break;
             }
-            if runs.iter().all(|r| r.merged() == 0) {
-                for r in runs.iter().filter(|r| r.members.len() > 1) {
-                    let least = r.least(&r.legal);
+            if !all.published() {
+                for r in &all.runs {
+                    let least = r.least();
                     let smallest = |p: &&Range<usize>| bytes(&r.members[(*p).clone()]) == least;
                     assert!(r.legal.iter().filter(smallest).any(|p| !w.oracle.fits(&r.members[p.clone()])), "stuck with a smallest part that fits: {w:?} {r:#?}");
                 }
@@ -443,7 +481,7 @@ fn keeps_its_promises() {
         }
     }
     println!("{cases} indexes: {worst:?}");
-    assert!(worst.unmerged > 1000 && worst.later > 1000 && worst.waited > 1000, "the generator reaches each ending: {worst:?}");
+    assert!(worst.unmerged > 1000 && worst.later > 1000 && worst.waited > 1000 && worst.rewrites > 1000, "the generator reaches each ending: {worst:?}");
 }
 
 fn equal(n: u64) -> Vec<Seg> {
@@ -460,9 +498,9 @@ fn world(need: Need) -> World {
 fn hopeless_run_is_cheap_every_time() {
     let mut segs = equal(100);
     for _ in 0..2 {
-        let runs = pass(&world(Need::AtMost(1)), &mut segs);
+        let runs = pass(&world(Need::AtMost(1)), &mut segs).runs;
         assert_eq!((runs.len(), segs.len()), (1, 100));
-        assert!(runs[0].refused() <= 2 * 100_000 + 2_000 && runs[0].tries.len() <= 8, "{runs:#?}");
+        assert!(runs[0].refused() < 2 * 100_000 && runs[0].tries.len() <= 8, "{runs:#?}");
     }
 }
 
@@ -477,14 +515,14 @@ fn smallest_part_elsewhere_merges() {
 }
 
 /// Why a later plan's run can wait. Of eight equal segments two fit and three don't. The first
-/// plan's refused passes read 8 and up to 4 of the 16 allowed (and a smallest part's 2), then four
-/// pairs merge. A second plan would have to try all 8 again first, and then its smallest part: more
-/// than is left. So the pass ends there, and the next one, with an allowance of its own, goes on.
+/// plan's refused passes read 8 and 4 of the 16 allowed, then four pairs merge. A second plan would
+/// have to try all 8 again first: more than is left. So the pass ends there, and the next one, with
+/// an allowance of its own, goes on.
 #[test]
 fn later_plan_waits_for_its_allowance() {
     let mut segs = equal(8);
     let w = world(Need::AtMost(2));
-    let runs = pass(&w, &mut segs);
+    let runs = pass(&w, &mut segs).runs;
     assert_eq!(segs.len(), 4, "{runs:#?}");
     assert!(runs.iter().all(|r| r.plan == 0 || !r.begun), "{runs:#?}");
     pass(&w, &mut segs);
@@ -493,7 +531,7 @@ fn later_plan_waits_for_its_allowance() {
 
 /// How many passes publish something before one does not.
 fn passes(w: &World, segs: &mut Vec<Seg>) -> u32 {
-    (0..).find(|_| pass(w, segs).iter().all(|r| r.merged() == 0)).unwrap()
+    (0..).find(|_| !pass(w, segs).published()).unwrap()
 }
 
 /// An unchanged index is done after a few passes. Where a merge needs memory for the bytes it reads
@@ -523,7 +561,7 @@ fn converges_in_a_few_passes() {
 fn long_run_is_searched_fast() {
     for need in [Need::AtMost(1), Need::AtMost(2), Need::Nothing] {
         let (n, w) = (20_000, world(need));
-        let members: Vec<RunMember> = equal(n).iter().map(|s| RunMember { id: s.id, bytes: s.bytes, live: s.live, rewrite: false }).collect();
+        let members: Vec<RunMember> = equal(n).iter().map(|s| RunMember { id: s.id, bytes: s.bytes, live: s.live }).collect();
         let (segs, asked) = (equal(n), std::cell::Cell::new(0u64));
         let may_fit = |_| {
             asked.set(asked.get() + 1);
@@ -532,4 +570,47 @@ fn long_run_is_searched_fast() {
         MergeSearch::default().run(0, &members, may_fit, |p| w.oracle.tried(&segs[p]));
         assert!(asked.get() < 100 * n, "{need:?}: the bound asked {} times for {n} members", asked.get());
     }
+}
+
+/// Whatever the sizes, a run ends within its allowance: no bytes, no live rows, the largest counts a
+/// u64 holds, and what refuses or merges anything. A run of none or one asks nothing.
+#[test]
+fn any_sizes_end_within_the_allowance() {
+    let values = [0, 1, u64::MAX];
+    for n in 0..5usize {
+        for code in 0..9usize.pow(n as u32) {
+            let digits = |i: usize| code / 9usize.pow(i as u32) % 9;
+            let members: Vec<RunMember> = (0..n).map(|i| RunMember { id: i as u64, bytes: values[digits(i) % 3], live: values[digits(i) / 3] }).collect();
+            for (may, fits) in [(true, 0), (true, 2), (true, 5), (false, 5)] {
+                for guess in [0, 1, u64::MAX] {
+                    let (mut tries, mut read) = (0, 0u128);
+                    let size = |p: &[RunMember]| p.iter().map(|m| u128::from(m.bytes.max(1))).sum::<u128>();
+                    let removed = MergeSearch::default().run((), &members, |_| may, |p| {
+                        tries += 1;
+                        assert!(tries < 50, "it ends: {members:?}");
+                        if p.len() <= fits {
+                            return Tried::Merged { fits: guess };
+                        }
+                        read += size(&members[p]);
+                        Tried::Refused { read: true, fits: guess }
+                    });
+                    assert!(read == 0 || read < 2 * size(&members), "{read} read of {members:?}");
+                    if n < 2 || !may {
+                        assert_eq!((removed, tries), (None, 0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A rewrite is tried once a pass, whatever came of it.
+#[test]
+fn rewrites_are_tried_once() {
+    let mut search = MergeSearch::<()>::default();
+    assert!(!search.rewrite(7, || Tried::Refused { read: true, fits: 0 }));
+    assert!(!search.rewrite(7, || panic!("tried again")));
+    search.plan_again();
+    assert!(!search.rewrite(7, || panic!("tried again")));
+    assert!(search.rewrite(8, || Tried::Merged { fits: 0 }));
 }

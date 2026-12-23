@@ -103,10 +103,11 @@ pub(crate) struct Filters {
     pub(crate) accents: Accents,
     /// An index into `lang::LANGUAGES`.
     pub(crate) stem: Option<usize>,
-    /// Indexes into `lang::LANGUAGES`, ascending.
-    pub(crate) stop: Vec<usize>,
+    /// Indexes into `lang::LANGUAGES`, ascending. (This and the lists below are shared, so a clone
+    /// of a parsed analyzer copies no word: a schema has one for every jsonb path.)
+    pub(crate) stop: Arc<[usize]>,
     /// Custom stopwords, canonical: NFC, case-folded under `case_fold`, deduplicated, sorted.
-    pub(crate) stoplist: Vec<String>,
+    pub(crate) stoplist: Arc<[String]>,
     /// Every stopword source's words, lowercase (unless custom under `case=preserve`) and NFC.
     pub(crate) stops: Arc<HashSet<Box<str>>>,
     pub(crate) alnum_only: bool,
@@ -124,8 +125,8 @@ impl Filters {
             case_fold: true,
             accents: Accents::Fold,
             stem: None,
-            stop: Vec::new(),
-            stoplist: Vec::new(),
+            stop: Arc::default(),
+            stoplist: Arc::default(),
             stops: Arc::default(),
             alnum_only: false,
             min_token: 0,
@@ -138,7 +139,7 @@ impl Filters {
     /// Rebuilds `stops` from `stop` and `stoplist`.
     pub(crate) fn gather_stops(&mut self) {
         let mut set: HashSet<Box<str>> = HashSet::new();
-        for &i in &self.stop {
+        for &i in self.stop.iter() {
             set.extend(lang::stopwords(i).iter().map(|w| w.chars().flat_map(char::to_lowercase).nfc().collect::<String>().into()));
         }
         set.extend(self.stoplist.iter().map(|w| w.as_str().into()));

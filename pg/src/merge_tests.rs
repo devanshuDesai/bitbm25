@@ -1474,13 +1474,14 @@ pub(crate) mod tests {
     }
 
     /// What VACUUM's merge of the entries `at` of `index` needs: the engine's estimate, the AM
-    /// terms (the inputs' metadata and their exclusions' bits, the manifest now, an output of the
-    /// inputs' size) and FIXED_BYTES.
+    /// terms (the schema, the inputs' metadata and their exclusions' bits, the manifest now, an
+    /// output of the inputs' size) and FIXED_BYTES.
     fn vacuum_need(index: &str, at: impl IntoIterator<Item = usize>) -> u64 {
         let rel = open_named(index);
         let v = crate::view::open_view(&rel);
         let parts: Vec<bitbm25::Part> = at.into_iter().map(|i| v.parts[i].clone()).collect();
         let held: u64 = parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap() + p.exclusion.as_ref().map_or(0, |_| 16 + 8 * p.segment.info().rows.div_ceil(64))).sum();
+        let held = held + v.desc.engine_schema_bytes();
         let bytes: u64 = parts.iter().map(|p| p.segment.held_len().unwrap()).sum();
         // SAFETY: the index's catalog row.
         let scratch = crate::build::scratch_dir(unsafe { (*(*rel.as_ptr()).rd_rel).reltablespace });
@@ -1698,8 +1699,8 @@ pub(crate) mod tests {
 
     /// Task 10 fix 8 (A): an index far over the budget costs little at every VACUUM. A hundred equal
     /// segments of the same few terms, one of them 300 times a row: no two fit, only a whole sizing
-    /// pass shows that, and its bounds don't. The terms VACUUM's refused passes walk stay within
-    /// twice the run's and a smallest part's, at the first VACUUM and at the second.
+    /// pass shows that, and its bounds don't. The terms VACUUM's refused passes walk stay under twice
+    /// the run's, at the first VACUUM and at the second.
     #[pg_test]
     fn vacuum_refused_passes_bounded() {
         Spi::run("CREATE TABLE vb (id serial, body text); CREATE INDEX vb_idx ON vb USING bitbm25 (body) WITH (positions = true, max_mutable_segment_size = 67108864)").unwrap();
@@ -1718,7 +1719,7 @@ pub(crate) mod tests {
             pgrx::log!("vacuum_refused_passes_bounded: VACUUM {vacuum} walked {walked} terms of {}", 100 * terms);
             assert_eq!(manifest_of("vb_idx").segments.len(), 100, "nothing fits");
             assert!(walked > 0, "a pass was needed to refuse them");
-            assert!(walked as u64 <= (2 * 100 + 2) * terms, "VACUUM {vacuum}'s refused passes walked {walked} terms, of {} in the index", 100 * terms);
+            assert!((walked as u64) < 2 * 100 * terms, "VACUUM {vacuum}'s refused passes walked {walked} terms, of {} in the index", 100 * terms);
         }
     }
 
@@ -1797,12 +1798,7 @@ pub(crate) mod tests {
         distinct_segments("vq", [500, 500]);
         let before = manifest_of("vq_idx").segments;
         let budget = vacuum_need("vq_idx", 0..2) + (32 << 10);
-        crate::vacuum::BEFORE_LOCK.set(Some(|| {
-            for _ in 0..40 {
-                Spi::run("INSERT INTO vq (body) VALUES ('late')").unwrap();
-                flush_all("vq_idx");
-            }
-        }));
+        crate::vacuum::BEFORE_LOCK.set(Some(|| flush_late("vq")));
         cleanup_at("vq_idx", budget);
         let after = manifest_of("vq_idx").segments;
         assert_eq!(after.iter().map(|e| e.chain.chain_id).take(2).collect::<Vec<_>>(), before.iter().map(|e| e.chain.chain_id).collect::<Vec<_>>(), "the merge was dropped, its inputs stay");
@@ -1811,6 +1807,133 @@ pub(crate) mod tests {
         crate::test_helpers::cleanup("vq_idx");
         assert_eq!(rows_of("vq_idx"), [(1040, 0)]);
         assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM vq WHERE body ==> 'common OR late'").unwrap().unwrap(), 1040);
+    }
+
+    /// Forty flushed segments of one row each, which grow the manifest of `t`'s index.
+    fn flush_late(t: &str) {
+        for _ in 0..40 {
+            Spi::run(&format!("INSERT INTO {t} (body) VALUES ('late')")).unwrap();
+            flush_all(&format!("{t}_idx"));
+        }
+    }
+
+    /// Task 10 fix 8, round 2 (1, 4): each claim for the merge's output is admitted at the manifest's
+    /// size then, which the claim decodes. Forty segments flushed before the output's first claim,
+    /// or before its second, take the merge past the budget: it is dropped with no page claimed
+    /// since, what it had claimed goes back in the same VACUUM, and the next one merges everything.
+    #[pg_test]
+    fn vacuum_admits_each_claim() {
+        let late: [(usize, &str, fn()); 2] = [(0, "vy", || flush_late("vy")), (1, "vz", || flush_late("vz"))];
+        for (n, t, grow) in late {
+            let index = format!("{t}_idx");
+            Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {index} ON {t} USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+            distinct_segments(t, [8000, 8000]);
+            let before = manifest_of(&index).segments;
+            let budget = vacuum_need(&index, 0..2) + (32 << 10);
+            crate::page::chain::test_claims::BEFORE.set(Some((n, grow)));
+            cleanup_at(&index, budget);
+            assert_eq!(crate::page::chain::test_claims::BEFORE.get().map(|b| b.0), None, "the output made more than {n} claims");
+            assert_eq!(crate::page::chain::test_claims::SINCE.get(), 1, "{index}: no claim after the one refused");
+            let after = manifest_of(&index).segments;
+            assert_eq!(after[..2], before[..], "{index}: the merge was dropped, its inputs stay");
+            assert_eq!(after.len(), 42);
+            assert_eq!(meta_of(&index).in_flight, [], "{index}: and its pages went back");
+            crate::test_helpers::cleanup(&index);
+            assert_eq!(rows_of(&index), [(16_040, 0)]);
+        }
+    }
+
+    /// Task 10 fix 8, round 2 (2): the engine schema is built once, its paths sharing one parsed
+    /// analyzer, and charged. A thousand jsonb paths under a stop list of 190 words: parsed for each
+    /// path they take over 9 MB. At a budget that opens the inputs and little more, then at one that
+    /// fits the merge, VACUUM's measured peak stays within it; one with nothing to merge builds none.
+    #[pg_test]
+    fn vacuum_schema_within_budget() {
+        wide_index("va", 1000, 2, 20);
+        let opened = am_bytes(headers("va_idx"), 0, manifest_bytes_of("va_idx"), 0).unwrap() + FIXED_BYTES + (1 << 20);
+        for budget in [opened, vacuum_need("va_idx", 0..2) + (1 << 20)] {
+            crate::view::forget(&open_named("va_idx"));
+            crate::descriptor::forget_cached(false);
+            let built = crate::testing::engine_schemas();
+            let peak = cleanup_at("va_idx", budget);
+            let built = crate::testing::engine_schemas() - built;
+            pgrx::log!("vacuum_schema_within_budget: budget {budget}, VACUUM's measured peak {peak}, schemas built {built}");
+            assert!(peak <= budget / 1024 * 1024, "VACUUM's measured peak {peak} within its budget {budget}");
+            assert!(built <= 1, "{built} engine schemas built");
+        }
+        assert_eq!(rows_of("va_idx"), [(40, 0)], "merged at its need");
+        crate::descriptor::forget_cached(false);
+        let built = crate::testing::engine_schemas();
+        crate::test_helpers::cleanup("va_idx");
+        assert_eq!(crate::testing::engine_schemas(), built, "nothing to merge: no schema built");
+    }
+
+    /// Task 10 fix 8, round 2 (3): `partition_by`'s grouping copies no key. A segment whose one key
+    /// is 4 MiB, its column's least and greatest value both: VACUUM's measured peak at 8 MiB stays
+    /// within it (RED: each decoded, then cloned, 16 MiB).
+    #[pg_test]
+    fn vacuum_groups_without_copying_keys() {
+        Spi::run(
+            "CREATE TABLE vj (id serial, body text, k text COLLATE \"C\");
+             INSERT INTO vj (body, k) VALUES ('one', repeat('k', 4194304));
+             CREATE INDEX vj_idx ON vj USING bitbm25 (body, k bitbm25_keyword_ops) WITH (partition_by = 'k', target_segment_count = 1)",
+        )
+        .unwrap();
+        assert_eq!(rows_of("vj_idx"), [(1, 0)]);
+        assert!(manifest_of("vj_idx").segments[0].chain.bytes > 8 << 20, "the key is in the segment, and in its block's summary");
+        crate::view::forget(&open_named("vj_idx"));
+        let peak = cleanup_at("vj_idx", 8 << 20);
+        pgrx::log!("vacuum_groups_without_copying_keys: VACUUM's measured peak {peak}");
+        assert!(peak <= 8 << 20, "VACUUM's measured peak {peak} within 8 MiB");
+    }
+
+    /// Task 10 fix 8, round 2 (6): an error of the operating system's as VACUUM maps a cache file is
+    /// raised, and the file, which is good, stays; the next VACUUM merges from it.
+    #[pg_test]
+    fn vacuum_map_failure_keeps_the_file() {
+        use std::os::unix::fs::MetadataExt;
+        segments_in("vn", 2, 200);
+        let (rel, inc) = (open_named("vn_idx"), meta_of("vn_idx").incarnation);
+        let inodes = || manifest_of("vn_idx").segments.iter().map(|e| std::fs::metadata(crate::cache::segment_path(&rel, inc, e)).unwrap().ino()).collect::<Vec<_>>();
+        let before = inodes();
+        crate::view::forget(&rel);
+        crate::cache::FAIL_MAP.set(true);
+        let raised = PgTryBuilder::new(|| {
+            crate::test_helpers::cleanup("vn_idx");
+            None
+        })
+        .catch_others(|e| match e {
+            pg_sys::panic::CaughtError::PostgresError(r) | pg_sys::panic::CaughtError::ErrorReport(r) | pg_sys::panic::CaughtError::RustPanic { ereport: r, .. } => Some((r.message().to_string(), r.detail().unwrap_or_default().to_string())),
+        })
+        .execute();
+        let (message, detail) = raised.expect("VACUUM fails where the mapping does");
+        assert!(message.starts_with("could not open bitbm25 cache file") && detail.contains("os error 12"), "{message}: {detail}");
+        assert_eq!(inodes(), before, "both cache files as they were");
+        crate::test_helpers::cleanup("vn_idx");
+        assert_eq!(rows_of("vn_idx"), [(400, 0)]);
+    }
+
+    /// Task 10 fix 8, round 2 (9): VACUUM takes a mapping this backend already verified, and
+    /// checksums it no more. Three ranges of a segment each, every one read for its key's bounds.
+    #[pg_test]
+    fn vacuum_takes_verified_mappings() {
+        Spi::run(
+            "CREATE TABLE vv (id serial, tenant int, body text);
+             INSERT INTO vv (tenant, body) SELECT i % 3, 'w' || (i % 7) || ' t' || i FROM generate_series(1, 900) i;
+             CREATE INDEX vv_idx ON vv USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 3)",
+        )
+        .unwrap();
+        let (rel, inc) = (open_named("vv_idx"), meta_of("vv_idx").incarnation);
+        let segments = manifest_of("vv_idx").segments;
+        assert_eq!(segments.len(), 3);
+        crate::view::forget(&rel);
+        for e in &segments {
+            assert!(matches!(crate::view::open_verified(&rel, inc, e, Build::Alone, crate::cache::Scope::File, &|| false), Opened::Verified(_)));
+        }
+        let read = checksummed();
+        crate::test_helpers::cleanup("vv_idx");
+        assert_eq!(checksummed() - read, 0, "each mapping was verified");
+        assert_eq!(manifest_of("vv_idx").segments, segments, "nothing merges");
     }
 
     /// F13 (C13): a slot's verified mapping outlives its file's replacement; once evicted, the

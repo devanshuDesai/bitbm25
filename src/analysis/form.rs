@@ -203,15 +203,17 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
         f.stem = Some(i);
     }
     if let Some(v) = keys.take("stop") {
+        let mut stop = Vec::new();
         for name in v.split(',') {
             let i = lang::by_name(name).filter(|&i| LANGUAGES[i].stop).ok_or_else(|| keys.bad("stop", v, "no stopword list for this language"))?;
-            f.stop.push(i);
+            stop.push(i);
         }
-        f.stop.sort_unstable();
-        f.stop.dedup();
+        stop.sort_unstable();
+        stop.dedup();
+        f.stop = stop.into();
     }
     if let Some(v) = keys.take("stoplist") {
-        f.stoplist = stoplist(&keys, v, f.case_fold)?;
+        f.stoplist = stoplist(&keys, v, f.case_fold)?.into();
     }
     if let Some(v) = keys.take("mintoken") {
         f.min_token = v.parse().ok().filter(|n| *n <= *MAX_TOKEN_BYTES.end()).ok_or_else(|| keys.bad("mintoken", v, "expected 0 to 2692"))?;

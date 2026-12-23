@@ -149,7 +149,7 @@ impl Analyzer {
     /// a query word that yields terms here but none from `self` was removed by stopwords alone (it
     /// drops out of the query, where a word removed by anything else matches nothing).
     pub(crate) fn without_stop(&self) -> Analyzer {
-        let mut f = Filters { stop: Vec::new(), stoplist: Vec::new(), ..self.f.clone() };
+        let mut f = Filters { stop: Default::default(), stoplist: Default::default(), ..self.f.clone() };
         f.gather_stops();
         Analyzer { f, ..self.clone() }
     }
