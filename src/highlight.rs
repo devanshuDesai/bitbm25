@@ -319,13 +319,25 @@ impl FieldHighlighter {
     }
 
     /// `highlights_within` for a host that keeps `beside` bytes through the call which it can let
-    /// go: they and the call share the budget. `QuotaExceeded` where the two don't fit it, before
-    /// anything is allocated where the value's bound says so; the host lets go of what it keeps and
-    /// asks again, so a value is refused only where the whole budget refuses it (fixes-fr8 item 3).
+    /// go: they and the call share the budget. `QuotaExceeded` where the two don't fit it; the host
+    /// lets go of what it keeps and asks again, so a value is refused only where the whole budget
+    /// refuses it (fixes-fr8 item 3).
+    ///
+    /// A value whose bound passes what `beside` leaves is held to that as it is read. One held to
+    /// the whole budget has a bound that fills it, so it would never fit beside anything, whatever
+    /// it needs (fixes-fr10). That second bound isn't remembered: what a host keeps grows, and it
+    /// would displace the first, which a value this large takes far longer to read than to compute.
     pub fn highlights_beside(&self, value: TextValue, with_tokens: bool, budget: &Budget, beside: u64) -> io::Result<Highlights> {
-        let bound = self.bound_of(read_size(&self.analyzer, &value), with_tokens, &budget.then, budget.bytes);
+        let size = read_size(&self.analyzer, &value);
+        let bound = self.bound_of(size, with_tokens, &budget.then, budget.bytes);
         let left = Budget { bytes: budget.bytes.saturating_sub(beside), ..*budget };
-        self.hl.within(&self.analyzer, self.gaps, value, with_tokens, &left, (bound.need, bound.most))
+        let (need, most) = if bound.need > left.bytes {
+            let (bytes, text, elements) = size;
+            crate::heap_bound::bound(&self.analyzer, &self.hl.shape, bytes, text, elements, with_tokens, &budget.then, left.bytes)
+        } else {
+            (bound.need, bound.most)
+        };
+        self.hl.within(&self.analyzer, self.gaps, value, with_tokens, &left, (need, most))
     }
 
     /// `Highlighter::bound` with this field's analyzer, not remembered: a refusal's DETAIL asks

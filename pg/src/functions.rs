@@ -392,7 +392,9 @@ pub(crate) struct Site {
 /// grows with the terms of the documents seen, so it shares `bitbm25.highlight_memory_limit` with
 /// each call (fixes-fr8 item 3): where a call and what is kept here don't fit it together, this is
 /// let go whole (`Dfs::default()`) and its terms are looked up again, so no call is refused for
-/// it and no score changes.
+/// it. Each lookup counts the index as it is then, not as the statement's snapshot has it: with a
+/// commit in between, one statement can score a term by two counts, one before its table was let go
+/// and one after, as it always could count two terms at two moments.
 #[derive(Default)]
 pub(crate) struct Dfs {
     of: std::collections::HashMap<String, u64>,
@@ -580,7 +582,8 @@ pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue, then: bitbm25::D
 ///   I1), checked against the limit before it reserved them: the engine gets what the limit
 ///   leaves past them, and the heap noted and refused counts them.
 /// - `df`: what a snippet's call site keeps, let go where it and the call don't fit the limit
-///   together, before the call is refused (fixes-fr8 item 3).
+///   together, before the call is refused (fixes-fr8 item 3): the call is first held to what it
+///   leaves, so a large document that fits there keeps it (fixes-fr10).
 fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm25::Downstream, held: u64, df: Option<&mut Dfs>) -> bitbm25::Highlights {
     let total = match value {
         bitbm25::TextValue::One(t) => t.len(),
