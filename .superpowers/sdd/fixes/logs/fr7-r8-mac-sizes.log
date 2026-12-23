@@ -1,0 +1,71 @@
+# b88c31d 6 tracked changes; 2026-12-23 02:27:07; load1 7.08; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr8-tools/fr8-mac1.sh
+# lock taken 02:28:55
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 22.99s
+     Running tests/one_time.rs (target/debug/build/bitbm25/6627daa5a678b703/out/one_time-6627daa5a678b703)
+
+running 2 tests
+test first_uses_are_what_the_page_says ... jieba: kept 44.66 MB, at most 52.50 MB; the page gives [1.0, 1.0]
+chinese_compatible convert=t2s: kept 61.99 MB, at most 86.24 MB; the page gives [1.0, 1.0]
+lindera_ja: kept 0.26 MB, at most 0.26 MB; the page gives [1.0, 1.0]
+lindera_ko: kept 1.06 MB, at most 1.06 MB; the page gives [1.0, 1.0]
+lindera_zh: kept 0.26 MB, at most 0.26 MB; the page gives [1.0, 1.0]
+
+thread 'first_uses_are_what_the_page_says' (10991754) panicked at tests/one_time.rs:136:5:
+jieba: kept 44.66 MB, at most 52.50 MB, where the page gives [1.0, 1.0]
+chinese_compatible convert=t2s: kept 61.99 MB, at most 86.24 MB, where the page gives [1.0, 1.0]
+lindera_ja: kept 0.26 MB, at most 0.26 MB, where the page gives [1.0, 1.0]
+lindera_ko: kept 1.06 MB, at most 1.06 MB, where the page gives [1.0, 1.0]
+lindera_zh: kept 0.26 MB, at most 0.26 MB, where the page gives [1.0, 1.0]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test sizes_printed ... SIZE tokenizer, words: compiled: peak 405119, kept 63383
+SIZE tokenizer, words: first text: peak 62970, kept 60026
+SIZE tokenizer, words: again: peak 0, kept 0
+SIZE tokenizer, words between boundaries: compiled: peak 882183, kept 390315
+SIZE tokenizer, words between boundaries: first text: peak 101730, kept 97634
+SIZE tokenizer, words between boundaries: again: peak 16, kept 0
+SIZE tokenizer, a date: compiled: peak 376508, kept 54058
+SIZE tokenizer, a date: first text: peak 49128, kept 45840
+SIZE tokenizer, a date: again: peak 0, kept 0
+SIZE tokenizer, 50 letters long: compiled: peak 11308658, kept 2807762
+SIZE tokenizer, 50 letters long: first text: peak 2170858, kept 2169070
+SIZE tokenizer, 50 letters long: again: peak 16, kept 0
+SIZE tokenizer, 500 groups: compiled: peak 11624507, kept 2865687
+SIZE tokenizer, 500 groups: first text: peak 279563052, kept 279561288
+SIZE tokenizer, 500 groups: again: peak 16, kept 0
+SIZE tokenizer, empty alternatives: compiled: peak 1261883, kept 106457
+SIZE tokenizer, empty alternatives: first text: peak 343348, kept 247720
+SIZE tokenizer, empty alternatives: again: peak 16, kept 0
+SIZE query, words: prepared: peak 598275, kept 70154
+SIZE query, words: a call peaks at 609176, its heap by the bound 25636738 (161 marks)
+SIZE query, words between boundaries: prepared: peak 1074491, kept 395882
+SIZE query, words between boundaries: a call peaks at 1085896, its heap by the bound 25636762 (161 marks)
+SIZE query, a date: prepared: peak 475534, kept 57400
+SIZE query, a date: a call peaks at 486893, its heap by the bound 25636900 (40 marks)
+SIZE query, 50 letters long: prepared: peak 11502051, kept 2814572
+SIZE query, 50 letters long: a call peaks at 16851, its heap by the bound 25636780 (0 marks)
+SIZE query, 500 groups: prepared: peak 11947367, kept 2877782
+SIZE query, 500 groups: a call peaks at 16851, its heap by the bound 25645786 (0 marks)
+SIZE query, empty alternatives: prepared: peak 1713972, kept 118642
+SIZE query, empty alternatives: a call peaks at 1722349, its heap by the bound 25645846 (41 marks)
+SIZE a field highlighter itself: 7560
+SIZE site, apple (5 bytes, 1 words): peak 680, kept 567
+SIZE site, apple OR pear OR plum (21 bytes, 5 words): peak 1965, kept 871
+SIZE site, "the quick brown fox" (21 bytes, 4 words): peak 1624, kept 808
+SIZE site, a NEAR/3 b (10 bytes, 3 words): peak 1978, kept 1292
+SIZE site, appl* OR pear~1 (15 bytes, 3 words): peak 2321, kept 1885
+SIZE site, w0 OR w1 OR w2 OR w3 OR  (7886 bytes, 1999 words): peak 560946, kept 136774
+SIZE site, "w0 w1 w2 w3 w4 w5 w6 w7 (4891 bytes, 1000 words): peak 241445, kept 66104
+SIZE site, w0* OR w1* OR w2* OR w3* (466 bytes, 119 words): peak 37907, kept 24942
+ok
+
+failures:
+
+failures:
+    first_uses_are_what_the_page_says
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.51s
+
+error: test failed, to rerun pass `--test one_time`
+# rc=101 02:29:20

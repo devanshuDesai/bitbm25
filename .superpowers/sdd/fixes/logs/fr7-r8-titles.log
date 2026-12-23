@@ -1,0 +1,53 @@
+# 917d164 12 tracked changes; 2026-12-23 01:21:07; load1 7.31; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr8-tools/fr8-titles-all.sh
+# lock taken 01:29:53
+warning: `titles` (bin "titles") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 4m 02s
+# with run 1
+varied, snippet: 82723 instructions a call (1600 calls, output 1192149)
+varied, highlight: 72373 instructions a call (1600 calls, output 3771999)
+varied, highlight, no match: 59361 instructions a call (1600 calls, output 3536799)
+8-word, snippet: 41326 instructions a call (1600 calls, output 1070811)
+8-word, highlight: 33759 instructions a call (1600 calls, output 1552992)
+8-word, highlight, no match: 26660 instructions a call (1600 calls, output 1317792)
+# with run 2
+varied, snippet: 82824 instructions a call (1600 calls, output 1192149)
+varied, highlight: 72379 instructions a call (1600 calls, output 3771999)
+varied, highlight, no match: 59341 instructions a call (1600 calls, output 3536799)
+8-word, snippet: 41434 instructions a call (1600 calls, output 1070811)
+8-word, highlight: 33719 instructions a call (1600 calls, output 1552992)
+8-word, highlight, no match: 26454 instructions a call (1600 calls, output 1317792)
+# with run 3
+varied, snippet: 82933 instructions a call (1600 calls, output 1192149)
+varied, highlight: 72237 instructions a call (1600 calls, output 3771999)
+varied, highlight, no match: 59202 instructions a call (1600 calls, output 3536799)
+8-word, snippet: 41500 instructions a call (1600 calls, output 1070811)
+8-word, highlight: 33765 instructions a call (1600 calls, output 1552992)
+8-word, highlight, no match: 26510 instructions a call (1600 calls, output 1317792)
+318c318
+<         if displaced {
+---
+>         if false && displaced {
+warning: `titles` (bin "titles") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 2m 29s
+# without run 1
+varied, snippet: 82854 instructions a call (1600 calls, output 1192149)
+varied, highlight: 72342 instructions a call (1600 calls, output 3771999)
+varied, highlight, no match: 59408 instructions a call (1600 calls, output 3536799)
+8-word, snippet: 41304 instructions a call (1600 calls, output 1070811)
+8-word, highlight: 33696 instructions a call (1600 calls, output 1552992)
+8-word, highlight, no match: 26434 instructions a call (1600 calls, output 1317792)
+# without run 2
+varied, snippet: 82891 instructions a call (1600 calls, output 1192149)
+varied, highlight: 72427 instructions a call (1600 calls, output 3771999)
+varied, highlight, no match: 59517 instructions a call (1600 calls, output 3536799)
+8-word, snippet: 41502 instructions a call (1600 calls, output 1070811)
+8-word, highlight: 33687 instructions a call (1600 calls, output 1552992)
+8-word, highlight, no match: 26440 instructions a call (1600 calls, output 1317792)
+# without run 3
+varied, snippet: 82834 instructions a call (1600 calls, output 1192149)
+varied, highlight: 72513 instructions a call (1600 calls, output 3771999)
+varied, highlight, no match: 59614 instructions a call (1600 calls, output 3536799)
+8-word, snippet: 41749 instructions a call (1600 calls, output 1070811)
+8-word, highlight: 33993 instructions a call (1600 calls, output 1552992)
+8-word, highlight, no match: 26611 instructions a call (1600 calls, output 1317792)
+# rc=0 01:36:36

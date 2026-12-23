@@ -44,6 +44,10 @@ The bar is no regression on the cases that the changed code reaches. Each median
 
    If the engine stages can't have perf, set `AB_COUNTER=callgrind` (`dnf install valgrind`). Each case then runs under `valgrind --tool=callgrind --collect-atstart=no --toggle-collect=ab_phase`, which counts only the three counted passes. Callgrind counts are deterministic, so `ROUNDS` defaults to 2 there. The Postgres stages have no callgrind route, because a backend under valgrind is not this harness's measurement.
 
+   Under `AB_COUNTER=callgrind` nothing opens a perf counter, so the engine stages need neither `perf` nor the capability. `fr8-tools/fr8-callgrind-check.sh` checks that route on a Mac with a stand-in valgrind: each phase takes callgrind's count, and a run whose valgrind fails or writes no summary is refused.
+
+   The engine stages don't reach a field highlighter or a call site's caches, which fix round 8 changed. Without perf, count those with `sh fr8-tools/fr8-titles-linux.sh 4c01169 HEAD WORKDIR`: short titles through a snippet and a highlight, two commits, under callgrind. A snippet's df table, its HTML check and the exact reservations are in the extension alone, so only the Postgres stages reach them.
+
 3. **Registry sources for the corpora.** The analysis corpora come from rust-stemmers 1.2.0's `test_data`, and the CJK corpora from ferrous-opencc 0.4.0's `benches/data/zuozhuan.txt`. Neither is in the engine's lock, so fetch them once:
 
    ```sh

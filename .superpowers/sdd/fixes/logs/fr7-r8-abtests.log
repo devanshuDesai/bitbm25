@@ -1,0 +1,36 @@
+# 917d164 12 tracked changes; 2026-12-23 01:45:37; load1 7.64; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr8-tools/fr8-abtests-at.sh /Volumes/ExternalData/exp/bitbm25-fixes socket exit concurrent digest framed isolation keys labels lock lockfile multirow patched results diag
+# lock taken 01:46:26
+# in /Volumes/ExternalData/exp/bitbm25-fixes at 917d164
+PASS socket
+PASS exit
+PASS concurrent
+/Volumes/ExternalData/exp/bitbm25-fixes/bench/ab_tests/digest.sh: line 41: 38032 Terminated: 15          PATH=$CARGO_PATH /usr/bin/lockf -k "$LOCK" $build > "$WORK/build.log" 2>&1
+FAIL digest: abench did not build: 
+(work kept in /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-tmp/ab-test-digest.Oa075a)
+PASS framed
+PASS isolation
+PASS keys
+PASS labels
+PASS lock
+PASS lockfile
+PASS multirow
+PASS patched
+PASS results
+PASS diag
+/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr8-tools/fr8-abtests-at.sh: line 14: nv.sh: command not found
+fatal: cannot change to 'socket': No such file or directory
+# in socket at 
+sh: socket/bench/ab_tests/exit.sh: No such file or directory
+sh: socket/bench/ab_tests/concurrent.sh: No such file or directory
+sh: socket/bench/ab_tests/digest.sh: No such file or directory
+sh: socket/bench/ab_tests/framed.sh: No such file or directory
+sh: socket/bench/ab_tests/isolation.sh: No such file or directory
+sh: socket/bench/ab_tests/keys.sh: No such file or directory
+sh: socket/bench/ab_tests/labels.sh: No such file or directory
+sh: socket/bench/ab_tests/lock.sh: No such file or directory
+sh: socket/bench/ab_tests/lockfile.sh: No such file or directory
+sh: socket/bench/ab_tests/multirow.sh: No such file or directory
+sh: socket/bench/ab_tests/patched.sh: No such file or directory
+sh: socket/bench/ab_tests/results.sh: No such file or directory
+sh: socket/bench/ab_tests/diag.sh: No such file or directory
+# rc=1 02:07:33

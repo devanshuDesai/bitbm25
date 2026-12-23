@@ -1,0 +1,32 @@
+# 466434c 17 tracked changes; 2026-12-23 00:30:10; load1 5.54; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-tools/../fr8-tools/fr8-reskip.sh 5
+# lock taken 00:40:11
+     Locking 5 packages to highest compatible versions
+   Compiling memchr v2.8.4
+   Compiling regex-syntax v0.8.12
+   Compiling aho-corasick v1.1.5
+   Compiling regex-automata v0.4.19
+   Compiling regex v1.13.2
+   Compiling reskip v0.0.0 (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr8-tools/reskip)
+warning: stripping debug info with `rust-objcopy` failed: signal: 6 (SIGABRT)
+  |
+  = note: dyld[27362]: Library not loaded: @rpath/libLLVM.dylib
+            Referenced from: <0CD2A5EB-71C0-36E9-A5D6-21645D10A1A1> <xdg>/rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-objcopy
+            Reason: tried: '<xdg>/rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '<xdg>/rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/../lib/libLLVM.dylib' (no such file), '<home>/lib/libLLVM.dylib' (no such file), '/usr/local/lib/libLLVM.dylib' (no such file), '/usr/lib/libLLVM.dylib' (no such file, not in dyld cache)
+          
+
+warning: `reskip` (bin "reskip") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 12.27s
+     Running `/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/tools-target/release/reskip 5`
+compiled: peak 334722 bytes, kept 13908
+first search ("zz"): peak 12626 more, kept 10814 more
+texts of 1 characters: 22 tried, 0 added to the cache
+texts of 2 characters: 484 tried, 4 added to the cache
+texts of 3 characters: 10648 tried, 6 added to the cache
+texts of 4 characters: 234256 tried, 1 added to the cache
+texts of 5 characters: 5153632 tried, 0 added to the cache
+each of the 68127 characters Jieba hands it, in 507 contexts: 0 added to the cache
+after every text: kept 570925 more than compiled
+texts that added: ["a.", "a%", "a㐀", "a𠀀", "a.0", "a.豈", "a.𠀀", "a%0", "a%豈", "a%𠀀", "a.0%"]
+warm text "zz": peak 12626, kept 10814, then 11 of 11 texts add
+warm text "a.+a%+a㐀+a𠀀+a.0+a.豈+a.𠀀+a%0+a%豈+a%𠀀+a.0%": peak 31934, kept 24494, then 0 of 11 texts add
+# rc=0 00:40:33

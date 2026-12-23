@@ -1,0 +1,70 @@
+# 917d164 12 tracked changes; 2026-12-23 01:20:42; load1 6.18; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-tools/fr7-at.sh 70d3039 . cargo test --offline --features icu,jieba,chinese-convert,lindera-zh,lindera-ja,lindera-ko,oracle --test memory -- --test-threads=1 --nocapture field_highlighter folded_map
+# lock taken 01:21:34
+# in /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/70d3039/. (commit 70d3039), CARGO_TARGET_DIR=/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/target
+   Compiling rust-stemmers v1.2.0 (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/70d3039/vendor/rust-stemmers)
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/70d3039)
+    Finished `test` profile [optimized + debuginfo] target(s) in 10.34s
+     Running tests/memory.rs (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/target/debug/build/bitbm25/9d00750d79e25086/out/memory-9d00750d79e25086)
+
+running 4 tests
+test field_highlighter_refusal_bound_within_budget ... ok
+test field_highlighter_slots_outside_every_call ... per mark 90000, 67 bytes: peak 2237, heap 16470
+per mark 90000, 3 bytes: peak 1008, heap 93408
+per mark 90000, 67 bytes: peak 2237, heap 16470
+per mark 90000, 3 bytes: peak 1008, heap 93408
+per mark 0, 67 bytes: peak 2237, heap 16470
+per mark 0, 67 bytes: peak 2237, heap 16470
+per mark 0, 3 bytes: peak 1008, heap 3408
+
+thread 'field_highlighter_slots_outside_every_call' (10154605) panicked at tests/memory.rs:475:5:
+per mark 0, 3 bytes: peak 114793, heap 118096 against 3408 at a site of its own
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test field_highlighter_slots_within_budget ... ok
+test folded_map_within_its_charge ... ngram ngram=2,3 accents=preserve, 6 bytes in 1 elements within 3216 (bound 3216): admitted, peak 1155, heap 3216
+ngram ngram=2,3 accents=preserve, 6 bytes in 1 elements within 65536 (bound 3216): admitted, peak 1155, heap 3216
+ngram ngram=2,3 accents=preserve, 6 bytes: tokenizer peak 302, charge 650
+ngram ngram=2,3 accents=preserve, 258 bytes in 1 elements within 162984 (bound 162984): admitted, peak 45939, heap 162984
+ngram ngram=2,3 accents=preserve, 258 bytes in 1 elements within 65536 (bound 162984): refused, peak 24275
+ngram ngram=2,3 accents=preserve, 258 bytes: tokenizer peak 18956, charge 19550
+ngram ngram=2,3 accents=preserve, 2050 bytes in 1 elements within 1299112 (bound 1299112): admitted, peak 364915, heap 1299112
+ngram ngram=2,3 accents=preserve, 2050 bytes in 1 elements within 65536 (bound 1299112): refused, peak 0
+ngram ngram=2,3 accents=preserve, 2050 bytes: tokenizer peak 151564, charge 153950
+ngram ngram=2,3 accents=preserve, 32770 bytes in 1 elements within 20775592 (bound 20775592): admitted, peak 5833075, heap 20775592
+ngram ngram=2,3 accents=preserve, 32770 bytes in 1 elements within 65536 (bound 20775592): refused, peak 0
+ngram ngram=2,3 accents=preserve, 32770 bytes: tokenizer peak 2424844, charge 2457950
+ngram ngram=2,3, 6 bytes in 1 elements within 3216 (bound 3216): admitted, peak 513, heap 3216
+ngram ngram=2,3, 6 bytes in 1 elements within 65536 (bound 3216): admitted, peak 513, heap 3216
+ngram ngram=2,3, 6 bytes: tokenizer peak 110, charge 650
+ngram ngram=2,3, 258 bytes in 1 elements within 162984 (bound 162984): admitted, peak 18819, heap 162984
+ngram ngram=2,3, 258 bytes in 1 elements within 65536 (bound 162984): refused, peak 17763
+ngram ngram=2,3, 258 bytes: tokenizer peak 9482, charge 19550
+ngram ngram=2,3, 2050 bytes in 1 elements within 1299112 (bound 1299112): admitted, peak 149635, heap 1299112
+ngram ngram=2,3, 2050 bytes in 1 elements within 65536 (bound 1299112): refused, peak 0
+ngram ngram=2,3, 2050 bytes: tokenizer peak 75786, charge 153950
+ngram ngram=2,3, 32770 bytes in 1 elements within 20775592 (bound 20775592): admitted, peak 2392195, heap 20775592
+ngram ngram=2,3, 32770 bytes in 1 elements within 65536 (bound 20775592): refused, peak 0
+ngram ngram=2,3, 32770 bytes: tokenizer peak 1212426, charge 2457950
+ngram ngram=2,3 accents=ascii, 6 bytes in 1 elements within 6392 (bound 6392): admitted, peak 1283, heap 6392
+ngram ngram=2,3 accents=ascii, 6 bytes in 1 elements within 65536 (bound 6392): admitted, peak 1283, heap 6392
+ngram ngram=2,3 accents=ascii, 6 bytes: tokenizer peak 310, charge 1100
+ngram ngram=2,3 accents=ascii, 258 bytes in 1 elements within 325928 (bound 325928): admitted, peak 62195, heap 325928
+ngram ngram=2,3 accents=ascii, 258 bytes in 1 elements within 65536 (bound 325928): refused, peak 18980
+ngram ngram=2,3 accents=ascii, 258 bytes: tokenizer peak 18964, charge 38900
+ngram ngram=2,3 accents=ascii, 2050 bytes in 1 elements within 2598184 (bound 2598184): admitted, peak 495859, heap 2598184
+ngram ngram=2,3 accents=ascii, 2050 bytes in 1 elements within 65536 (bound 2598184): refused, peak 0
+ngram ngram=2,3 accents=ascii, 2050 bytes: tokenizer peak 151572, charge 307700
+ngram ngram=2,3 accents=ascii, 32770 bytes in 1 elements within 41551144 (bound 41551144): admitted, peak 7930099, heap 41551144
+ngram ngram=2,3 accents=ascii, 32770 bytes in 1 elements within 65536 (bound 41551144): refused, peak 0
+ngram ngram=2,3 accents=ascii, 32770 bytes: tokenizer peak 2424852, charge 4915700
+ok
+
+failures:
+
+failures:
+    field_highlighter_slots_outside_every_call
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--test memory`
+# rc=101 01:21:45

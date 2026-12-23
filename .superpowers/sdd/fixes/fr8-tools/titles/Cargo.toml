@@ -9,6 +9,9 @@ publish = false
 [dependencies]
 bitbm25 = { path = "ENGINE" }
 
+[patch.crates-io]
+rust-stemmers = { path = "ENGINE/vendor/rust-stemmers" }
+
 [profile.release]
 lto = true
 codegen-units = 1

@@ -1231,3 +1231,114 @@ The controller withdrew the first answer because close18's check18 lost the same
   - I1: one more pass over an array's elements before reserving.
   - I2: less work a row (only the marked terms).
   - M4: test-only.
+
+## Fix round 8
+
+Brief: fr8-brief.md (Codex's re-check 5, /Volumes/ExternalData/esd-logs/fixes-codex-recheck5.md: NOT ALIGNED; open C2, I2, M2, M6, M7, the short slots, and small reservations under I1), with two additions the controller sent while the round ran: item 9's two security fixes, and item 10 (the counting tests on Linux). Round start 4c01169, last code commit a893e4c.
+
+### The ruling (controller, 2026-12-22)
+
+- The premise that failed three re-checks: `bitbm25.highlight_memory_limit` counts every byte a call allocates, one-time work included.
+- The limit covers memory that grows with the document or the query. It doesn't cover state of a fixed size that is built once, for a session or for a call site. Postgres treats `work_mem` the same way: caches, plans and a value's detoasting are outside it.
+- Inside the limit, every estimate is exact or a proven upper bound (the owner's rule, unchanged).
+- Outside the limit, every item is listed on the error page with its exact size or a proven upper bound, and with when it is built. An item that can grow without end isn't allowed outside.
+- No call may be refused because of an item outside the limit. The same call gives the same answer at a fresh call site and at a used one.
+
+### Verdicts, fixes and tests
+
+Every build and test here went through fr7-tools/fr7-run.sh (the shared build lock, a 1-minute load under 8), so the logs are named logs/fr7-r8-*. RED runs are at the test commits, in copies of their trees (fr7-at.sh) or, for bench/ab_tests, in the experiment checkout bitbm25-fr8-red. GREEN runs are at 917d164 or later. From 02:12 on 12-23 the remaining runs went to Fedora at the controller's word (the table sent for b88c31d; "Fedora's rows" below, whose results the controller adds). This Mac kept what needs Lindera or macOS.
+
+- **1, Jieba's first use (true).**
+  - RED 8c3c77e: `jieba_compiles_nothing_in_a_later_call` in tests/one_time.rs, a new binary whose tests each run in a process of their own. `x` loads the dictionary, then `zz` peaked at 335,394 bytes over a heap of 2,938, and `a1` after it at 9,016 (logs/fr7-r8-red-1.log).
+  - Fix 97fb128: the thread's first use of Jieba makes one more cut. It compiles RE_SKIP and takes its lazy DFAs through every state they have over the characters Jieba gives it. fr8-tools/reskip found those states: every text of up to 5 characters over one of each kind (22 kinds), where length 5 added none that shorter texts had not; then each of the 68,127 characters Jieba hands it in 507 contexts, which added none (logs/fr7-r8-reskip.log). The compiler peaks at 334,722 bytes and keeps 13,908; the search caches keep 24,494 more.
+  - RE_SKIP is a thread-local, so the cut is made once a thread: a second thread of a library's caller makes it at its own first use, and the test runs one.
+  - GREEN: every call within its heap, `zz` at 1,152 (logs/fr7-r8-green-1.log).
+- **2, the short slots (true).**
+  - RED 07a28fd: the engine's `field_highlighter_remembers_exact_bounds` (strict equality again, heap included) and `field_highlighter_slots_outside_every_call`, and pg's `snippet_refuses_nothing_for_a_sites_cache` (Codex's sequence: ERROR 53400 at the used site, 30,001 characters at a fresh one). Logs fr7-r8-red-2-lib, fr7-r8-red-2-5-memory, fr7-r8-red-snippet_refuses_nothing_for_a_sites_cache.
+  - Fix bbe58e9: no call's heap counts the table. It is built where a short value displaces another's remembered bound, before its call allocates anything, and only where the limit could hold it by itself.
+  - GREEN: the engine tests, logs/fr7-r8-green-lib.log and fr7-r8-green-memory.log. pg's is Fedora's row 6.
+  - Ruling: built before the call, not after it. The brief allowed a simpler rule that keeps the promise. Waiting for the end, with rendering, would need every SQL function to report back, and would gain nothing: from the next call on, the site holds the table beside every call anyway. Cost if wrong: the one call that builds it can hold 114,688 bytes beside its limit, as every later call does.
+  - Ruling: the table stays. Measured first, as the brief asks: 4c01169 as it is, against 4c01169 never building the table, instructions a call, the mean of three runs on a loaded machine (fr8-tools/fr8-titles.sh, logs/fr7-r8-titles.log):
+
+    | 1,600 titles | with the table | without | change |
+    |---|---|---|---|
+    | varied lengths, snippet | 82,827 | 82,860 | +0.04% |
+    | varied lengths, highlight | 72,330 | 72,427 | +0.14% |
+    | varied lengths, highlight, no match | 59,301 | 59,513 | +0.36% |
+    | 8 words, snippet | 41,420 | 41,518 | +0.24% |
+    | 8 words, highlight | 33,748 | 33,792 | +0.13% |
+    | 8 words, highlight, no match | 26,541 | 26,495 | -0.17% |
+
+    The 8-word titles do the same work on both sides, so these runs resolve about 0.25%, and they don't show the table's gain clearly. Round 3 counted the misses instead: 38% of the varied titles' calls, about 410 instructions each, so about 156 a call, 0.2-0.3% of the engine's share. The bar has been 0.1%, so removing the table could show in the A/B. Cost if wrong: 114,688 bytes a call site, one item on the page and about 25 lines of code, for a gain no one sees.
+- **3, `site.df` (true).**
+  - RED 41169b5 (pg `snippet_df_kept_within_the_limit`) passed with the fault in place: its statement searched for the prefix, and that scan's 1,501 expanded terms held more heap than the table (logs/fr7-r8-red-snippet_df_kept_within_the_limit.log). b05f2c8 takes the search out. The corrected test in 70d3039's tree fails: a peak of 202,890 bytes at 64 kB, 168,608 past 100 terms' (logs/fr7-r8-red-3.log).
+  - Fix ceedfd3: `Dfs` knows its heap exactly (`bitbm25::table_heap` of the map's capacity, and the terms' bytes) and shares the limit with each call at three points: while the document is read (`FieldHighlighter::highlights_beside`, which refuses before it allocates where the value's bound says so), while the table grows (old and new together), and while the fragments are rendered. Where the two don't fit, the table goes and its terms are looked up again, before anything is refused.
+  - GREEN is Fedora's row 6.
+- **4, the index reads.** The page says it in one sentence, the last item of its second list.
+- **5, `map`'s byte premise (the premise was false, the charge was not).** ngram's folded text of U+0130 has 3 bytes for each 2. It is reserved at the value's n bytes and folding at most doubles those (`folding_at_most_doubles`), so it grows once at most and holds n and 2n bytes at once, within the 3n + 8 charged. 5b7d88c says so beside `map`; the formula is unchanged. 171a8a7's `folded_map_within_its_charge` passes before and after, so it has no RED. Its negative control, 917d164 with the text charged at that premise, fails: a peak of 2,424,844 past 2,392,402 at 32,770 bytes, where the real charge is 2,457,950 (logs/fr7-r8-m5ctl.log).
+- **6, small reservations (true).** RED 70d3039 (pg `reservations_take_what_they_count`): Fedora's row 4, cancelled here before it ran. Fix 2e0d347: `reserve` is exact. Merged marks and a snippet's new terms are reserved once, at the most they can be. Three lists of a wrapped `highlight_ansi` still double, in a charge that holds a short list's four items. GREEN is Fedora's row 6.
+- **7, rayon.** 917d164: the README's analyzer section (the engine's API page), `Analyzer`'s doc and `serial_rayon`'s doc say both things. No code change: rayon 1.13.0 gives a thread no way out of a pool it built on itself. Entering the pool only for a piece long enough to convert in parallel would make the wait rare, not gone, and harder to find.
+- **8, the page.** The "covers" part is two lists. Its sizes are measured, and tests hold them: `first_uses_are_what_the_page_says` (each dictionary tokenizer's first use, in a process of its own, against the page's own lines) and `a_prepared_query_is_what_the_page_says`. Codex's three points: the scratch of an earlier, longer call is listed as what it is; the lazy DFA's 2 MB is said to count entries, not heap; Jieba's search mode is in the stacking list. Three items don't meet the ruling's letter; the next section says so.
+- **9, the benchmark scripts (true).**
+  - RED c37a434 (bench/ab_tests/exit.sh: a pg_ctl that fails to stop one server), logs/fr7-r8-red-9.log. Fix c1fce73: where a server still runs after the stop, the run names it (side, pid, data directory, what pg_ctl said) on standard error and in its log, keeps its directory and the bench lock, and exits nonzero. GREEN logs/fr7-r8-green-9.log.
+  - The two security fixes: RED ceb750d (bench/ab_tests/socket.sh; 4b808ff committed a truncated copy of it, my mistake), logs/fr7-r8-red-9b.log; fix c865850. The Postgres A/B's servers listen on no TCP port and are reached through a Unix socket in a 0700 directory under /tmp. The Linux instructions.py keeps perf's output and pid in the run's own directory (AB_PERF_DIR), the pid file made with O_CREAT|O_EXCL|O_NOFOLLOW, 0600; that half has no test here, since it needs perf.
+  - Every test of bench/ab_tests passes on c865850's bench (logs/fr7-r8-abtests.log, 13 of 14; fr7-r8-abtests-digest.log, the 14th).
+  - My mistake: digest.sh takes the build lock for its own build, and I ran it inside a step that held that lock without saying so (FR6_LOCK_HELD). The step waited for its own lock from 01:50 to 02:07, and the other agents' builds waited too. I ended the wait; fr8-abtests-at.sh sets the variable now.
+- **10, the counting tests (true).** tests/memory.rs counted every thread of the process, so libtest's own threads went into a test's peak. caa044f: the counters are const-initialized thread-locals.
+  - Before (4c01169, --test-threads=5, logs/fr7-r8-item10-before.log): 12 of 15 runs failed on the Mac too, each in `empty_elements_within_budget`, 48 to 571 bytes past its bound in the failures the log kept. After: the file passes at 1 thread (25 of 25, logs/fr7-r8-green-memory.log); the repeated runs at 5 threads, before and after, are Fedora's rows 1 and 2.
+  - One test measures other threads' work, `merge_heap_within_budget` (4 merge workers). It counts the whole process on purpose, with counters of its own (`all`). Its peaks are 8.5 and 10.5 MB under needs of 26.0 and 84.8 MB, so libtest's few hundred bytes decide nothing. Everything else a test measures runs on the test's thread.
+  - tests/parts.rs had the same weakness: it counts allocation calls over the process and allows 4 more than expected. 200 runs at 5 threads never failed, but libtest starting a thread makes more than 4, so it could. The same commit fixes it.
+  - tests/covering_memory.rs counts the process too, and is left alone: it has one test, so libtest has nothing to start or report while it measures.
+  - tests/merge_memory.rs counts the process, by site, and is left alone: its merges run on several threads, its header says to run it with --test-threads=1 (the closes do), and 3 runs at 5 threads passed.
+  - tests/write_path.rs already counts by thread.
+
+### Where the ruling doesn't give a size (for the controller)
+
+- **A `regex` tokenizer's search state has no useful proven bound.** It is built at the call site's first document, and only the expression sizes it. Its lazy DFAs can be bounded: from regex-automata 0.4.19's hybrid/dfa.rs, at most about 7 times the 2 MiB each accounts (14 MB), since its lists keep their capacity when the cache is cleared. Where they can't run (`\b` beside a character past ASCII), the crate falls back on engines whose lists follow the expression: a slot table of every state by every capture group, and a backtracker's stack with no limit of its own.
+  - Measured: an expression of 1,511 bytes, `(a)` 500 times or `\b\w{50}\b`, keeps 279,561,288 bytes (logs/fr7-r8-mac-sizes.log). Any caller can pass one to a standalone `highlight(... regex_pattern => ...)`. The backtracker's stack is my reading of the source; the one expression I built to grow it kept 247,720 bytes, so I haven't shown it.
+  - I stopped there, as the brief says. The page says that no bound is proved, gives the measured case and tells the reader to write `(?:...)`.
+  - A remedy, not made: `which_captures(WhichCaptures::Implicit)` in `analysis::words::Pattern::new`. The tokenizer uses whole matches only, so the slot table would hold 2 slots a state. It would also let in the few expressions that now pass the 8 MiB program limit only because of their groups. The backtracker's stack would still have no proven bound.
+  - ca5cf9b and 466434c are a test I wrote for a 160 MiB bound and took out, once the reading showed that no such figure can be proved.
+- **The prepared query** is sized by the query's text and its limits (64 patterns, the `regex` crate's 10 MiB program limit for each), never by a document, and each new text replaces the last. The page gives measured sizes, not a proven bound. Ruling: it is a plan in the ruling's sense. Cost if wrong: a query of many large regular expressions holds them all, prepared, outside the limit, as the search for the same query does.
+- **Jieba's scratch** follows the longest run of Chinese the backend has ever cut, 106 bytes a character, so its bound is a formula, not one figure. jieba-rs keeps it in a thread-local it doesn't export, so nothing here can release it. Cost if wrong: a backend that cut one very long run holds that much until it ends.
+
+### Found on the way, not fixed: a query's regular expression can pass the limit
+
+`heap_bound::pattern_heap` counts a query's regular expression as 24 MiB and 4 bytes a byte of it, "counted twice over for its meta engine's other caches". That is an estimate, not a proven bound, and the slot table above passes it. `MATCHES` with `(a)` 500 times or `\b\w{50}\b`, over one word of 50 Thai letters: the call peaks at 282,447,144 bytes and reports a heap of 25,199,566, under a budget of 64 MiB as under none (logs/fr7-r8-mac-batch.log, a probe since removed). TINQL accepts the expression. The code is older than this round (fixes-fr2), and no item of the brief covers it, so I changed nothing but the page, which now says that this one part is an estimate and gives the case. It breaks the owner's rule for what is inside the limit, so it needs a decision before the page can say "each part". A remedy: build the pattern with regex-automata's meta engine, as the `regex` tokenizer does, with captures off, and charge what is left from its program's size.
+
+### What each fix adds to a call
+
+| fix | adds | takes away |
+|---|---|---|
+| 1 | a read of one thread-local for each text Jieba cuts | a OnceLock's check |
+| 2 | nothing | a flag returned and tested, an addition to the heap |
+| 3 | for a bound snippet, a load, an addition and a comparison at each of three points; for a new term, the size of the grown table; for every highlight, a copy of the 48-byte budget | nothing |
+| 6 | nothing | the reallocations of `highlight_ansi`'s and `snippet_positions`' merged marks |
+| 4, 5, 7, 8, 9, 10 | nothing (docs, tests, scripts) | nothing |
+
+The timed A/B on the final head is the controller's, on Fedora under callgrind (perf isn't in its container). The engine stages reach item 1 only. Items 2 and 3's engine part is reached by fr8-tools/fr8-titles-linux.sh (short titles through a field highlighter, two commits, callgrind). The rest of items 3 and 6 is in the extension, which only the Postgres stages reach, and those need perf.
+
+`AB_COUNTER=callgrind` needs no perf: linux/analysis_main.rs opens perf_event_open only where the variable isn't `callgrind`. fr8-tools/fr8-callgrind-check.sh runs that route here with a stand-in valgrind and the stand-in cargo: 8 of 8 measurements take callgrind's count, and a valgrind that fails or writes no summary is refused (logs/fr7-r8-callgrind.log). The real valgrind has not run it.
+
+### The close
+
+- The head is the commit that adds this section. Its last code commit is the page's (item 8), the one before it.
+- This Mac, on the worktree at b88c31d with the page and its tests as committed but for the page's two sentences on a query's regular expression, which came out of this run (logs/fr7-r8-mac-batch.log, every packaged tokenizer, Lindera's too, one test at a time): --lib 231 passed, tests/memory.rs 25, tests/one_time.rs 4 (the probe among them), tests/opencc_threads.rs 1. fr8-tools/titles type-checks.
+- An earlier --lib run (logs/fr7-r8-green-lib.log, 917d164) lost one test of 231, `query::tests::wildcards`: it allows 2 seconds of wall time and took 2.38 at a load of 39. It passed in the run above. This round doesn't touch query.rs.
+- bench/ab_tests: all 14 pass (item 9). The callgrind check passes.
+- Not run here: engine-test without features, merge_memory, the pgrx tests on the fixes, check.sh 17 and 18, the warning counts, and the A/Bs. The controller has the first three for Fedora, and runs check.sh and the A/B on the final head.
+- Fedora's rows for b88c31d, sent 12-23 02:14; the controller adds the results:
+
+  | # | commit | command | expected |
+  |---|---|---|---|
+  | 1 | 4c01169 | fr8-loop.sh memory oracle 30 5 | runs fail, only in `empty_elements_within_budget` |
+  | 2 | b88c31d | the same | none of 30 fails |
+  | 3 | b88c31d | fr8-loop.sh parts oracle 200 5 | none of 200 fails |
+  | 4 | 70d3039 | pgrx pg18 `reservations_take_what_they_count` | fails, (4, 4) against (1, 1) |
+  | 5 | 70d3039 with b88c31d's functions_tests.rs | pgrx pg18 `snippet_df_kept_within_the_limit` | fails, past 64 kB |
+  | 6 | b88c31d | pgrx `functions_tests`, 18 and 17 | all pass |
+  | 7 | b88c31d | --lib, memory, one_time, opencc_threads with icu, jieba, chinese-convert, oracle | all pass |
+  | 8 | b88c31d | cargo test | all pass |
+  | 9 | b88c31d | merge_memory with its features | all pass |
+
+  The pgrx rows take piece-wp's link fix (d977530's pg/src part) in their throwaway checkout only.
