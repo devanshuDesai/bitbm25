@@ -514,12 +514,12 @@ mod cost {
     /// The snippets: each mark's score, `fragments`' sorted marks, reaches, fragment marks
     /// (grown), merged marks and fragments (grown), `top_fragments`' order; a token not in a mark
     /// (grown); a bound call's df lookup per term of a mark: its copy (grown), its query term, its
-    /// df entry (a table growing), the search's lookup of it. Their HTML is checked before it is
-    /// built (`html_room`).
+    /// df entry (a table growing), the search's lookup of it, its pending rows' flag and index
+    /// (`pending::count_terms`). Their HTML is checked before it is built (`html_room`).
     pub(super) fn snippet() -> Downstream {
         let fragment = size_of::<bitbm25::Fragment>() as u64;
         let per_mark = 24 + 8 + 8 + 3 * 24 + 24 + 3 * fragment + 8;
-        let per_term = 3 * 24 + size_of::<bitbm25::Query>() as u64 + 24 + 4 * 40 + 512;
+        let per_term = 3 * 24 + size_of::<bitbm25::Query>() as u64 + 24 + 4 * 40 + 512 + 1 + 8;
         Downstream { fixed: 1024, per_token: 3 * 16, per_mark, per_term, per_term_byte: 8 }
     }
 

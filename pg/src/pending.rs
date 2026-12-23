@@ -895,6 +895,9 @@ fn scan(index: &PgRelation, r: &PendingRef, bound: u32, began_in_recovery: bool)
 struct Holds<'t> {
     terms: &'t [String],
     seen: Vec<bool>,
+    /// The indexes `seen` has set for the row being read, each once: a row's count adds to those
+    /// alone (fixes-fr7 I2: not to every term for every row).
+    marked: Vec<usize>,
     field: usize,
     /// Whether the section's field being decoded is `field`.
     here: bool,
@@ -903,7 +906,9 @@ struct Holds<'t> {
 impl Holds<'_> {
     fn mark(&mut self, term: &[u8]) {
         if let Ok(i) = self.terms.binary_search_by(|t| t.as_bytes().cmp(term)) {
-            self.seen[i] = true;
+            if !std::mem::replace(&mut self.seen[i], true) {
+                self.marked.push(i);
+            }
         }
     }
 
@@ -971,7 +976,7 @@ impl bitbm25::AnalyzedSink for Holds<'_> {
 pub(crate) fn count_terms(index: &PgRelation, (from, to): (PendingPos, PendingPos), desc: &Arc<Descriptor>, capture: Capture, field: u16, terms: &[String], df: &mut [u64]) {
     crate::inject::injection_point(c"bitbm25-pending-before-decode");
     let (schema, base) = (crate::descriptor::engine_schema_of(desc), desc.id().base);
-    let mut holds = Holds { terms, seen: vec![false; terms.len()], field: field as usize, here: false };
+    let mut holds = Holds { terms, seen: vec![false; terms.len()], marked: Vec::with_capacity(terms.len()), field: field as usize, here: false };
     let accepted = || crate::view::accept_range(index, &capture);
     let (bound, recovery) = (capture.blocks, capture.began_in_recovery);
     walk_records(index, &PendingRef { head: from, tail: to, rows: 0, bytes: 0 }, bound, recovery, |_| (), |_, _, head, stored, whole| {
@@ -983,8 +988,9 @@ pub(crate) fn count_terms(index: &PgRelation, (from, to): (PendingPos, PendingPo
             });
             holds.read(index, desc, &schema, &row, &accepted);
         });
-        for (n, seen) in df.iter_mut().zip(&mut holds.seen) {
-            *n += u64::from(std::mem::take(seen));
+        for i in holds.marked.drain(..) {
+            df[i] += 1;
+            holds.seen[i] = false;
         }
     });
     crate::inject::injection_point(c"bitbm25-pending-after-read");

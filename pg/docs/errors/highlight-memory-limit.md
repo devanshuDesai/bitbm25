@@ -47,8 +47,11 @@ The limit covers the memory the call's bound counts, not every byte the backend 
 - what outlives one call: a dictionary tokenizer's dictionary, loaded once a backend on first use;
   each call site's prepared query and remembered bounds; Jieba's context for the longest run of
   Chinese it has cut (about 160 bytes a character), which the backend keeps;
-- a bound snippet that needs a term's document frequency reads the index's pending rows one at a
-  time, and holds one row's text and analysis outside the limit while it reads;
+- what a bound snippet reads of the index for its terms' document frequencies, once a term at a
+  call site: it reads the index as a search for those terms does, and holds what grows with the
+  index, not the document: the manifest of its segments and retired ranges, the list of the parts
+  it searches, and its pending rows, one at a time (one row's stored text, its fields and their
+  analysis);
 - a few small buffers grow without a fallible reservation inside the bound (a span's slot lists
   and intervals, the matcher's positions, `highlight_info`'s JSON): if the allocator refuses one,
   the backend fails as it would on any allocation failure.
