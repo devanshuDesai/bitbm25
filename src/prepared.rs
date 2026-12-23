@@ -370,7 +370,7 @@ pub(crate) fn sizing_bound(segs: &[SegView], schema: Option<&Schema>, threads: u
     let heads = n * std::mem::size_of::<Option<Meta>>() as u64 + Walk::bytes(segs.len());
     let cuts = batches.checked_mul(std::mem::size_of::<Vec<u8>>() as u64 + longest)?;
     let records = batches.checked_mul(std::mem::size_of::<BatchSize>() as u64 + 8 + npf * std::mem::size_of::<(u16, u64)>() as u64)?;
-    let fields = nf * (std::mem::size_of::<seg::FieldShape>() as u64 + 3 * 8 + 4);
+    let fields = nf * (std::mem::size_of::<seg::FieldShape>() as u64 + 3 * 8);
     let inputs = n * (8 + 1 + 8 + 16);
     // the shape: each field's settings as `shape` takes them (one built at a time to measure)
     let texts = (0..nf as usize).map(|f| match segs.iter().find_map(|s| s.0.fields.get(f)) {
@@ -421,9 +421,8 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
     let longest = (0..n).map(|s| keys[s] + 2 * shape.pre[s] as usize).max().unwrap_or(0);
     // per field: live extended rows, NULLs anywhere, the widest row (length or extent)
     let mut fields = charged!(Charge::E8Cuts, Vec::with_capacity(shape.nf));
-    let mut widest = Vec::with_capacity(shape.nf);
     for f in 0..shape.nf {
-        let (mut ext, mut wid) = (0usize, 0u32);
+        let (mut ext, mut widest) = (0usize, 0u32);
         for (idx, del) in segs {
             let Some(fd) = idx.fields.get(f) else { continue };
             for r in 0..idx.rows() {
@@ -433,13 +432,12 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
                 if is_live(del, r) {
                     let e = fd.extent(r);
                     ext += e.is_some() as usize;
-                    wid = wid.max(fd.dl(r)).max(e.unwrap_or(0));
+                    widest = widest.max(fd.dl(r)).max(e.unwrap_or(0));
                 }
             }
         }
         let nulls = segs.iter().any(|s| s.0.fields.get(f).is_none_or(|fd| fd.has_nulls()));
-        fields.push(seg::FieldShape { positions: shape.out_pos[f], nulls, ext, texts: seg::texts_len(&shape.cfgs[f]) });
-        widest.push(wid);
+        fields.push(seg::FieldShape { positions: shape.out_pos[f], nulls, ext, widest, texts: seg::texts_len(&shape.cfgs[f]) });
     }
     // columns: the largest one's merge (E7, C20); the host's stop called every `COLUMN_TICK`
     // rows, as the column merge calls it in assembly (G7)
@@ -577,7 +575,7 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
         let mut inline = 0;
         if positions {
             if post > 2 {
-                let w = seg::positions_words_bound(post, pos, max_tf.min(pos as u32), widest[field]) as u64;
+                let w = seg::positions_words_bound(post, pos, max_tf.min(pos as u32), fields[field].widest) as u64;
                 b.pos_words += w;
                 b.max_field = b.max_field.max(Some(field as u16));
                 field_words[field] += w;
@@ -734,7 +732,7 @@ impl crate::Merge {
             .map(|f| {
                 let cfg = segs.iter().find_map(|s| s.0.fields.get(f)).map(|fd| fd.cfg.clone()).or_else(|| schema.map(|s| seg::FieldCfg::of(&s.fields[f])))?;
                 let nulls = segs.iter().any(|s| s.0.fields.get(f).is_none_or(|fd| fd.has_nulls()));
-                Some(seg::FieldShape { positions: cfg.positions, nulls, ext: 0, texts: seg::texts_len(&cfg) })
+                Some(seg::FieldShape { positions: cfg.positions, nulls, ext: 0, widest: 0, texts: seg::texts_len(&cfg) })
             })
             .collect::<Option<_>>()?;
         let keys: Vec<u64> = segs.iter().map(|s| s.0.longest_key_bound() as u64).collect();
@@ -1135,6 +1133,7 @@ impl<'s> Worker<'s> {
             self.term_rows.clear();
             self.tfs.clear();
             self.sorted.clear();
+            let field = seg::key_field(&self.name, s.shape.nf > 1) as usize;
             if self.ascending(t)? {
                 // nothing to order: the postings' positions already stand in the term's order
                 pieces(self.pairs.len(), t, |p| {
@@ -1144,9 +1143,9 @@ impl<'s> Worker<'s> {
                 std::mem::swap(&mut self.at, &mut self.sorted);
             } else {
                 self.sort_runs(t)?;
-                self.merge_runs(s.shape.out_pos[seg::key_field(&self.name, s.shape.nf > 1) as usize], t)?;
+                self.merge_runs(s.shape.out_pos[field], t)?;
             }
-            match enc.term_ticked(&mut out, &self.name, &self.term_rows, &self.tfs, &self.sorted, t) {
+            match enc.term_ticked(&mut out, &self.name, &self.term_rows, &self.tfs, &self.sorted, s.fields[field].widest, t) {
                 Ok(()) => {}
                 Err(EncodeStop::Stopped) => return Err(interrupted()),
                 Err(EncodeStop::Overrun) => return Err(batch_bound(format!("batch {b} encoded past its bound of {} bytes", s.bounds[b]))),

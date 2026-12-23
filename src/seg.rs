@@ -3250,7 +3250,6 @@ struct FieldEnc {
     avgdl: f64,     // of its non-NULL rows: what its bound bytes are computed under
     dl: Arc<[u32]>, // per row
     wid: Arc<[u32]>, // per row, the larger of its length and its positions' extent
-    widest: u32,     // the largest of `wid`
     positions: bool,
 }
 
@@ -3333,8 +3332,12 @@ pub(crate) enum EncodeStop {
 impl Encoder {
     /// `term` for a prepared merge (R7, C1): checks first that the batch's reserved vectors have
     /// room for the term at its bound (`term_words_bound`, `positions_words_bound`), so encoding
-    /// never grows them; reports its work to `t`.
-    pub(crate) fn term_ticked(&self, out: &mut Encoded, name: &[u8], rows: &[u32], tfs: &[u32], positions: &[u32], t: &mut impl Ticker) -> Result<(), EncodeStop> {
+    /// never grows them; reports its work to `t`. `widest` is its field's widest live row
+    /// (`FieldShape::widest`), by which the sizing pass reserved each term's room: no term it
+    /// reserved for is refused, and one past the room is, the bound being no smaller than by the
+    /// term's own rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn term_ticked(&self, out: &mut Encoded, name: &[u8], rows: &[u32], tfs: &[u32], positions: &[u32], widest: u32, t: &mut impl Ticker) -> Result<(), EncodeStop> {
         let field = key_field(name, self.fields.len() > 1);
         let f = &self.fields[field as usize];
         let room = |len: usize, cap: usize, need: usize| cap - len >= need;
@@ -3352,10 +3355,7 @@ impl Encoder {
         let mut ok = room(out.names.len(), out.names.capacity(), name.len()) && room(out.terms.len(), out.terms.capacity(), 1) && room(out.post.len(), out.post.capacity(), post_need);
         let packed = f.positions && rows.len() > 2;
         if packed {
-            // By the field's widest row, not the term's: the pass that reserved the room took the
-            // same one for each term (`prepared::size`: of the field's live rows, the output's), so
-            // no term it reserved for is refused. A term past the room still is: the bound is no smaller.
-            let need = positions_words_bound(rows.len(), positions.len(), max_tf, f.widest);
+            let need = positions_words_bound(rows.len(), positions.len(), max_tf, widest);
             ok &= out.pos.get(field as usize).is_some_and(|p| room(p.len(), p.capacity(), need));
         } else if f.positions {
             ok &= room(out.inline.len(), out.inline.capacity(), positions.len());
@@ -3495,6 +3495,8 @@ pub(crate) struct FieldShape {
     pub(crate) nulls: bool,
     /// Live rows whose positions' extent passes their length.
     pub(crate) ext: usize,
+    /// Its widest live row: the larger of a length and a positions' extent.
+    pub(crate) widest: u32,
     /// Its analyzers' text forms' bytes (`FieldCfg::texts`, without the lengths).
     pub(crate) texts: usize,
 }
@@ -3821,8 +3823,7 @@ impl Assembler {
                 let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
                 let mut wid = f.dl.clone();
                 f.ext.iter().for_each(|&(r, e)| wid[r as usize] = wid[r as usize].max(e));
-                let widest = wid.iter().copied().max().unwrap_or(0);
-                FieldEnc { params: f.cfg.params, avgdl, dl: f.dl.clone().into(), wid: wid.into(), widest, positions: f.cfg.positions }
+                FieldEnc { params: f.cfg.params, avgdl, dl: f.dl.clone().into(), wid: wid.into(), positions: f.cfg.positions }
             })
             .collect();
         let pos = inputs.iter().map(|f| f.cfg.positions.then(|| Words::Mem(Vec::new()))).collect();
@@ -3857,8 +3858,7 @@ impl Assembler {
                 let mut wid = shared(f.dl.len(), &|r| f.dl[r]);
                 let w = Arc::get_mut(&mut wid).expect("just made");
                 f.ext.iter().for_each(|&(r, e)| w[r as usize] = w[r as usize].max(e));
-                let widest = wid.iter().copied().max().unwrap_or(0);
-                FieldEnc { params: f.cfg.params, avgdl, dl, wid, widest, positions: f.cfg.positions }
+                FieldEnc { params: f.cfg.params, avgdl, dl, wid, positions: f.cfg.positions }
             })
             .collect();
         // the positions held in memory and the lexicon: R14 E12, beside E5's field copies above
