@@ -252,8 +252,15 @@ fn edge_ends(max: u8) -> S {
     if max <= 64 { m * size::<usize>() } else { vec_peak(s(64), m, size::<usize>()) }
 }
 
-/// A rewritten text of at most `n` bytes and its character map (`analysis::ngram::SourceMap`: a
-/// character a byte at most, 24 bytes each), each grown (`vec_peak`).
+/// A rewritten text and its character map (`analysis::ngram::SourceMap`, 24 bytes a character),
+/// of at most `n` characters:
+/// - the map, grown (`vec_peak`);
+/// - the text, 3n + 8 bytes. Lindera's NFKC text has at most `n` bytes, grown. `ngram`'s folded
+///   value can have more than `n` (its characters' bound): U+0130 folds from two bytes to three.
+///   But it is reserved at the value's bytes, at most `n`, and folding at most doubles those
+///   (`folding_at_most_doubles`, a cluster's composing never lengthens), so it grows once at most,
+///   to twice its reservation: n and 2n at once (fixes-fr8 item 5; `tests/memory.rs`'s
+///   `folded_map_within_its_charge`).
 fn map(n: S) -> S {
     vec_peak(s(0), n, s(1)) + vec_peak(s(0), n, size::<(usize, Range<usize>)>())
 }
