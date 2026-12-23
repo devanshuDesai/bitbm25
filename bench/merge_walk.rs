@@ -366,7 +366,7 @@ fn engine_walk<const LEX: bool>(its: &mut [Iter], s: &mut Sink) {
     while let Some(&first) = w.holders().first() {
         name_of(&mut name, &its[first as usize]);
         s.term(&name);
-        for &k in w.holders() { let k = k as usize; s.input(k, its[k].meta); if LEX { its[k].next_coded() } else { its[k].next() } }
+        for &k in w.holders() { let k = k as usize; s.input(k, its[k].meta); if LEX { its[k].next_coded() } else { its[k].next() } if s.entries % (1 << 16) == 0 && tick(1 << 16) { return; } }
         if LEX { w.advance(|k| its[k].lexicon_key(), &mut tick) } else { w.advance(|k| its[k].engine_key(), &mut tick) }.unwrap();
     }
 }

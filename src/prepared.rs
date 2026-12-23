@@ -556,6 +556,10 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
             }
             heads[s] = iters[s].next();
             read += 1;
+            // entries read from their metas alone are told of nowhere else
+            if read % (1 << 16) == 0 && t.tick(1 << 16) {
+                return Err(interrupted());
+            }
             #[cfg(feature = "oracle")]
             crate::oracle::term_walked();
         }

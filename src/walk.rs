@@ -20,7 +20,8 @@ pub(crate) struct Key<'a> {
 const END: u64 = u64::MAX;
 /// The low byte of the codes of keys of 8 bytes or more, which may be equal for different keys.
 const LONG: u64 = 8;
-/// The bytes of two long keys compared between two ticks.
+/// The most a walk does between two ticks: bytes of two long keys compared, or, in a walk of more
+/// inputs than this, keys read, nodes played or holders collected.
 const PIECE: usize = 1 << 16;
 
 impl<'a> Key<'a> {
@@ -89,8 +90,9 @@ const TIED: u32 = 2;
 /// where a scan compares every input's key for each term. Inputs that stay where they are aren't
 /// compared with each other again.
 ///
-/// A walk whose `tick` says stop, once told of the inputs that move or of bytes to compare, returns
-/// None and is over.
+/// `tick` is told of the bytes of long keys, and in a walk of more than `PIECE` inputs of the rest
+/// of its work too, at most a piece at a time; the caller tells its own of the holders it reads. A
+/// walk whose `tick` says stop returns None and is over.
 pub(crate) struct Walk {
     /// Each input's next key's code; a power of two of them, `END` past the inputs.
     codes: Vec<u64>,
@@ -126,15 +128,23 @@ impl Walk {
     /// Starts over: `key(k)` is input `k`'s first key, None if it has none.
     pub(crate) fn reset<'a>(&mut self, n: usize, key: impl Fn(usize) -> Option<Key<'a>>, mut tick: impl FnMut(usize) -> bool) -> Option<()> {
         for k in 0..n {
+            if k % PIECE == 0 && tick(PIECE.min(n - k)) {
+                return None;
+            }
             self.codes[k] = key(k).map_or(END, |key| key.code);
             #[cfg(test)]
             done();
         }
         for node in (1..self.codes.len()).rev() {
+            if node % PIECE == 0 && tick(PIECE) {
+                return None;
+            }
             self.play(node, &key, &mut tick)?;
         }
-        self.gather();
-        Some(())
+        match self.codes.len() > PIECE {
+            true => self.gather::<true>(&mut tick),
+            false => self.gather::<false>(&mut tick),
+        }
     }
 
     /// The inputs that hold the least key left, ascending; empty once every input has ended.
@@ -144,13 +154,24 @@ impl Walk {
 
     /// Every holder has moved on: `key(k)` is now input `k`'s next key, None if it has ended.
     pub(crate) fn advance<'a>(&mut self, key: impl Fn(usize) -> Option<Key<'a>>, mut tick: impl FnMut(usize) -> bool) -> Option<()> {
-        if tick(self.holders.len()) {
-            return None;
+        match self.codes.len() > PIECE {
+            true => self.advance_in::<true>(&key, &mut tick),
+            false => self.advance_in::<false>(&key, &mut tick),
         }
+    }
+
+    /// `advance`, telling `tick` of all its work if the walk is `LARGE`: any other's is a piece or
+    /// so a term, and isn't slowed by asking.
+    #[inline]
+    fn advance_in<'a, const LARGE: bool>(&mut self, key: &impl Fn(usize) -> Option<Key<'a>>, tick: &mut impl FnMut(usize) -> bool) -> Option<()> {
         let size = self.codes.len() as u32;
-        for place in &mut self.holders {
-            self.codes[*place as usize] = key(*place as usize).map_or(END, |key| key.code);
-            *place += size; // its leaf
+        for i in 0..self.holders.len() {
+            if LARGE && i % PIECE == 0 && tick(PIECE.min(self.holders.len() - i)) {
+                return None;
+            }
+            let k = self.holders[i];
+            self.codes[k as usize] = key(k as usize).map_or(END, |key| key.code);
+            self.holders[i] = size + k; // its leaf
             #[cfg(test)]
             done();
         }
@@ -160,20 +181,23 @@ impl Walk {
         while level > 0 && self.holders[0] > 1 {
             let (mut above, mut last) = (0, 0);
             for i in 0..level {
+                if LARGE && i % PIECE == 0 && tick(PIECE.min(level - i)) {
+                    return None;
+                }
                 let node = self.holders[i] / 2;
                 if node != last {
-                    self.play(node as usize, &key, &mut tick)?;
+                    self.play(node as usize, key, tick)?;
                     self.holders[above] = node;
                     (above, last) = (above + 1, node);
                 }
             }
             level = above;
         }
-        self.gather();
-        Some(())
+        self.gather::<LARGE>(tick)
     }
 
-    #[inline]
+    // out of line, it took a walk over long keys 40% longer, each of its keys made again
+    #[inline(always)]
     fn play<'a>(&mut self, node: usize, key: &impl Fn(usize) -> Option<Key<'a>>, tick: &mut impl FnMut(usize) -> bool) -> Option<()> {
         #[cfg(feature = "oracle")]
         crate::oracle::key_compared();
@@ -196,27 +220,35 @@ impl Walk {
         Some(())
     }
 
-    fn gather(&mut self) {
+    fn gather<const LARGE: bool>(&mut self, tick: &mut impl FnMut(usize) -> bool) -> Option<()> {
         self.holders.clear();
-        if self.codes[(self.nodes[1] >> 2) as usize] != END {
-            self.gather_under(1);
+        match self.codes[(self.nodes[1] >> 2) as usize] {
+            END => Some(()),
+            _ => self.gather_under::<LARGE>(1, tick),
         }
     }
 
-    fn gather_under(&mut self, node: usize) {
+    fn gather_under<const LARGE: bool>(&mut self, node: usize, tick: &mut impl FnMut(usize) -> bool) -> Option<()> {
         let w = self.nodes[node];
         if w & TIED == 0 {
             self.holders.push(w >> 2);
             #[cfg(test)]
             done();
-        } else if w & BOTH != 0 {
-            self.gather_under(2 * node);
-            self.gather_under(2 * node + 1);
         } else {
-            // the half the winner is in, whose winner it is too
-            let left = self.nodes[2 * node];
-            self.gather_under(2 * node + usize::from(left >> 2 != w >> 2));
+            // a node with a piece of inputs under it: every holder but a lone one is under one such
+            if LARGE && self.codes.len() >> node.ilog2() == PIECE && tick(PIECE) {
+                return None;
+            }
+            if w & BOTH != 0 {
+                self.gather_under::<LARGE>(2 * node, tick)?;
+                self.gather_under::<LARGE>(2 * node + 1, tick)?;
+            } else {
+                // the half the winner is in, whose winner it is too
+                let left = self.nodes[2 * node];
+                self.gather_under::<LARGE>(2 * node + usize::from(left >> 2 != w >> 2), tick)?;
+            }
         }
+        Some(())
     }
 }
 
