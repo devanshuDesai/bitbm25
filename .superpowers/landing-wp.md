@@ -273,3 +273,39 @@ time only by chance. So the flush had to go, not shrink.
   directory, before the unlink or at the sync after it, is a clear path.
 - The tests' helpers no longer pretend that a VACUUM's flush begins a transaction. Two fixtures still say it
   of an INSERT that stands for its own.
+
+### After the release timings of 3bbdc3c7
+
+Both sums held, but four lines were slower than main: the first search after VACUUM (3.162 to 3.503 ms), the
+99th percentile of single INSERTs (44 to 52 us, 43 to 48 us) and 80,000 of them (2280 to 2342 ms).
+Counted on Fedora, the INSERTs' share is the appends that open a page, one in 42 with its rows: 42.4 us on
+main and 49.7 here, 17,664 and 19,574 instructions more, in `check_runs`. The others are level (23.5 and
+23.6 us, +0.27% instructions).
+
+- **The sweep syncs only for a stray.** What a VACUUM retired is named in the manifest the sweep has just
+  read (`Retired.cache`), and such an id is spent. d3.md has the argument.
+- **An append keeps the free list it last read** (`alloc::FreeList`), by locator, incarnation and generation,
+  and takes from it the lowest page that no claim in the metapage holds. It read, decoded and checked the
+  whole manifest under the metapage's exclusive lock for each new page. main reads it too.
+  - *Can it hand out a page in use?* A page taken from the list stays listed as free while the generation
+    stands. What says it is taken is its in-flight record, written in the same metapage update that hands it
+    out, whoever does (`claim`, `link_once`). A record leaves the metapage only in `take_done`, inside a
+    swap, which raises the generation in that update; `release` and `hold_for_pending` only move pages to
+    another owner. The append reads the records and the generation under the one exclusive lock. So the list
+    less the records is what reading the manifest again gives. A crash ends every backend with its list, and
+    the metapage's records are WAL-logged with the generation. REINDEX changes the locator, TRUNCATE the
+    locator or the incarnation.
+  - *Checks.* `check_runs` runs whenever the pages are read. The page taken is checked against the metapage
+    as it is now: inside `blocks`, and neither the head nor the tail of the pending list.
+  - *Only the append.* Claims, swaps and the tests' own allocation read the pages.
+  - *Memory.* The list goes where the segment list goes (`view::drop_list`), so an inserter's merge has
+    dropped it before it estimates anything.
+  - A test that rewrites a manifest without raising the generation has to call `view::forget`.
+- **An append copies the metapage's claims only when it takes a free page.** `check_endpoints` and
+  `check_tail` take the endpoints and `blocks`. The endpoints are checked once, before anything is decided
+  from them, instead of twice.
+- **From the review's second look:** a sync after each directory the sweep removes; a raw row of over 256 kB
+  of text is measured before it is copied; io-error.md; a comment.
+- **`specs/insert_merge.spec`** loads its segments in one transaction and turned `merge_on_insert` on
+  afterwards. Since B6 only the first of them had a cache file. The fixture prewarms now, and the README
+  says what a user sees.

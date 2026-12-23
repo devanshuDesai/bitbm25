@@ -12,7 +12,7 @@ use pgrx::PgRelation;
 use super::alloc::Runs;
 use super::chain::ReadError;
 use super::manifest::Manifest;
-use super::meta::Meta;
+use super::meta::{Meta, PendingPos, PendingRef};
 use super::stamp::{self, Kind, Stamp};
 use super::{Buf, Lock, BLCKSZ, CAPACITY, DATA_START};
 
@@ -100,8 +100,7 @@ impl Walk {
 /// neither; the list counts rows exactly when its head isn't its tail (a flush leaves the head at
 /// the tail, on a page), and text bytes only when it counts rows (a row may have none); neither
 /// end is a block no reference may name; the tail's offset is within a page.
-pub(crate) fn check_endpoints(meta: &Meta) -> Result<(), ReadError> {
-    let p = &meta.pending;
+pub(crate) fn check_endpoints(p: &PendingRef, blocks: pg_sys::BlockNumber) -> Result<(), ReadError> {
     let bad = |why| Err(ReadError::Shape { why });
     if (p.head.block == 0) != (p.tail.block == 0) {
         return bad("one end of the pending list is block 0 and the other isn't");
@@ -115,28 +114,23 @@ pub(crate) fn check_endpoints(meta: &Meta) -> Result<(), ReadError> {
     if p.rows == 0 && p.bytes != 0 {
         return bad("a pending list of no row counts text bytes");
     }
-    check_block(p.head.block, meta.blocks, p.head.ordinal)?;
-    check_block(p.tail.block, meta.blocks, p.tail.ordinal)?;
+    check_block(p.head.block, blocks, p.head.ordinal)?;
+    check_block(p.tail.block, blocks, p.tail.ordinal)?;
     if p.tail.offset as usize > CAPACITY || p.head.offset as usize > CAPACITY {
         return bad("a pending endpoint's offset is past a page");
     }
     Ok(())
 }
 
-/// `link`'s writable tail, under its exclusive lock, before the record starts: the endpoints
-/// (`check_endpoints`), then the page: a pending page of ordinal `tail.ordinal` with no successor,
-/// exact special space, and `pd_lower` exactly at `tail.offset`.
-pub(crate) fn check_tail(page: &[u8; BLCKSZ], meta: &Meta) -> Result<(), ReadError> {
-    check_endpoints(meta)?;
-    let p = &meta.pending;
-    if p.tail.block == 0 {
-        return Ok(());
-    }
-    let mut w = Walk { kind: Kind::Pending, chain_id: 0, bound: meta.blocks, pages: 1, terminated: true, ordinal: p.tail.ordinal, steps: 0 };
-    w.check_locked(page, p.tail.block)?;
+/// `link`'s writable tail, under its exclusive lock, before the record starts: `page` is `tail`'s, a
+/// pending page of its ordinal with no successor, exact special space, and `pd_lower` exactly at its
+/// offset. The endpoints themselves are `check_endpoints`', asked first.
+pub(crate) fn check_tail(page: &[u8; BLCKSZ], tail: PendingPos, blocks: pg_sys::BlockNumber) -> Result<(), ReadError> {
+    let mut w = Walk { kind: Kind::Pending, chain_id: 0, bound: blocks, pages: 1, terminated: true, ordinal: tail.ordinal, steps: 0 };
+    w.check_locked(page, tail.block)?;
     // SAFETY: a whole page; pd_lower is a u16 in its header.
     let lower = unsafe { (*page.as_ptr().cast::<pg_sys::PageHeaderData>()).pd_lower } as usize;
-    if lower != DATA_START + p.tail.offset as usize {
+    if lower != DATA_START + tail.offset as usize {
         return Err(ReadError::Shape { why: "the pending tail's offset isn't where its page's records end" });
     }
     Ok(())

@@ -65,9 +65,9 @@ struct SegmentList {
 }
 
 /// A relation's storage: its tablespace, database and relfilenumber.
-type Locator = (u32, u32, u32);
+pub(crate) type Locator = (u32, u32, u32);
 
-fn locator(rel: &PgRelation) -> Locator {
+pub(crate) fn locator(rel: &PgRelation) -> Locator {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32())
@@ -79,10 +79,12 @@ fn listed(rel: &PgRelation, meta: &Meta) -> Option<Arc<Vec<SegmentEntry>>> {
     LISTS.with(|l| l.borrow().get(&rel.oid()).filter(|k| k.at == at).map(|k| k.entries.clone()))
 }
 
-/// Drops `rel`'s kept segment list, as its slots are dropped or pruned: what the backend's caches
-/// hold of an index is what its slots say (a VACUUM's merge charges nothing it leaves: A3).
+/// Drops the lists this backend keeps of `rel`, a query's segments and an append's free pages, as its
+/// slots are dropped or pruned: what the backend's caches hold of an index is what its slots say (a
+/// VACUUM's merge charges nothing it leaves: A3).
 fn drop_list(rel: &PgRelation) {
     LISTS.with(|l| l.borrow_mut().remove(&rel.oid()));
+    crate::page::alloc::drop_free_list(rel.oid());
 }
 
 /// An index's pending rows as in-memory parts, oldest first and contiguous: one built over the

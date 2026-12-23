@@ -401,6 +401,23 @@ pub(crate) mod tests {
         set_limit(0);
     }
 
+    /// A raw row of more text than a backend's record buffer keeps between inserts is refused by its
+    /// length, like any other, and stored whole when it fits.
+    #[pg_test]
+    fn long_raw_rows() {
+        Spi::run(&format!("CREATE TABLE lr (id int, body text); CREATE INDEX lr_idx ON lr USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG}, pending_analyzed = false)")).unwrap();
+        let insert = "INSERT INTO lr SELECT 1, 'needle ' || repeat('w1 w2 ', 50000)"; // 300,007 bytes of text
+        Spi::run("SET bitbm25.test_body_limit = 300000").unwrap();
+        let f = crate::diag_tests::tests::fields(insert);
+        assert!(f.iter().any(|f| f == "Its record body takes 300016 bytes of the 300000 it may hold."), "{f:?}");
+        assert_eq!(meta_of("lr_idx").pending.rows, 0);
+        Spi::run("SET bitbm25.test_body_limit = 300016").unwrap();
+        Spi::run(insert).unwrap();
+        assert_eq!(kinds("lr_idx"), ["raw+overflow"]);
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM lr WHERE body ==> 'needle AND w2'").unwrap(), Some(1));
+        Spi::run(&verify("lr_idx")).unwrap();
+    }
+
     /// Each field of a row C16's bound doesn't cover is tokenized once, whatever comes of the row:
     /// stored analyzed, stored raw (its analyzed record past the body limit), or refused for a
     /// field's positions or the row's span total. Each refusal's fields are pinned, under

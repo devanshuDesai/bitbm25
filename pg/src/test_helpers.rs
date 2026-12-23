@@ -16,11 +16,20 @@ pub(crate) fn cleanup(index: &str) {
     unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
 }
 
-/// Flushes `index`'s pending list under the structure lock, as an inserter past the threshold does.
+/// Flushes `index`'s pending list under the structure lock, as a VACUUM does.
 pub(crate) fn flush_all(index: &str) {
     let rel = open_named(index);
     let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
     crate::pending::flush_all(&rel, &guard);
+}
+
+/// The manifests this backend decoded, and the pages of page chains it read, while `f` ran.
+pub(crate) fn manifest_reads(f: impl FnOnce()) -> (u64, u64) {
+    use crate::mutations::{ops_done, Op};
+    crate::page::alloc::work::take();
+    let pages = ops_done(Op::Page);
+    f();
+    (crate::page::alloc::work::take().decodes, ops_done(Op::Page) - pages)
 }
 
 /// What a callback is asked, and the ids it calls dead.
