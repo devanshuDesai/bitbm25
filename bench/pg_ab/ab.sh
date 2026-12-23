@@ -15,7 +15,8 @@
 # it through extension_control_path, its control file naming its own library. Sources, packages
 # and clusters are the run's own ($AB_DIR/run-<id>, removed at exit), so runs at once under one
 # AB_DIR, with the same side names, never build, measure or remove each other's; at exit a run
-# stops only the servers it started. <id> is the run's start time and a suffix mktemp(1) makes
+# stops only the servers it started. Where one doesn't stop, the run keeps its directory and the
+# bench lock, names that server, and exits nonzero. <id> is the run's start time and a suffix mktemp(1) makes
 # unique; the log is $AB_LOGS/ab-LABEL-<id>.log, which the run creates, never writing into another
 # run's. A port already in use fails the run. Each cluster is UTF8 (`initdb -E UTF8 --locale=C`), so
 # no value holds the bytes that frame results (below). AB_SETUP runs once in each cluster.
@@ -60,20 +61,41 @@ OUT=$AB_LOGS/ab-$LABEL-${RUN##*/run-}.log
 
 # the data directories of the servers this run started
 STARTED=
+# says MESSAGE on standard error and in the run log
+warn() {
+	echo "$1" | tee -a "$OUT" >&2
+}
+# stops them, then removes the run directory; fails, keeping it, where one still runs (pg_ctl
+# status gives 3 where none does: it never started)
 stop_all() {
+	left=0
 	for data in $STARTED; do
-		"$BIN/pg_ctl" -D "$data" -m fast stop >/dev/null 2>&1 || true
+		if ! "$BIN/pg_ctl" -D "$data" -m fast stop >"$data/stop.out" 2>&1; then
+			rc=0
+			"$BIN/pg_ctl" -D "$data" status >/dev/null 2>&1 || rc=$?
+			if [ "$rc" -ne 3 ]; then
+				left=1
+				warn "server ${data##*/data-} still runs (pid $(head -1 "$data/postmaster.pid" 2>/dev/null)), its data directory $data: $(cat "$data/stop.out")"
+			fi
+		fi
 	done
 	STARTED=
+	if [ "$left" -eq 1 ]; then
+		warn "kept $RUN: stop the server, then remove it"
+		return 1
+	fi
 	rm -rf "${RUN:?}"
 }
 # the servers stop before the lock is released: a run waiting for it finds their ports free
 release() {
-	stop_all
+	stop_all || {
+		warn "kept the bench lock $BENCH_LOCK: remove it once the server has stopped"
+		exit 1
+	}
 	rm -f "$BENCH_LOCK/owner.txt"
 	rmdir "$BENCH_LOCK" 2>/dev/null || true
 }
-trap stop_all EXIT
+trap 'stop_all || exit 1' EXIT
 
 build_side() {
 	name=$1
