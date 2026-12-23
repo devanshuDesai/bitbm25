@@ -529,8 +529,9 @@ mod cost {
     }
 
     /// `ansi`: each merged range (grown), its two events and 9 bytes of escapes; the document;
-    /// rewrapped, the non-whitespace runs and their joins (at most one per two bytes, grown), the
-    /// breaks (as many), their events and a byte each.
+    /// rewrapped, the non-whitespace runs and their joins (at most one per two bytes, grown: the
+    /// two bytes more hold the four items a short list reserves), the breaks (as many), their
+    /// events and a byte each.
     pub(super) fn ansi(bytes: usize, wraps: bool) -> Downstream {
         let b = bytes as u64;
         let wrap = if wraps { 3 * 16 * (b + 2) / 2 * 3 + 24 * (b + 1) / 2 + b / 2 + 256 } else { 0 };
@@ -650,11 +651,21 @@ fn out_of_memory(bytes: usize, what: &dyn std::fmt::Display) -> ! {
     crate::diag::out_of_memory(format!("bitbm25 highlight of a document of {bytes} bytes: {what}"))
 }
 
-/// Room for `extra` more items in `v`, reserved fallibly, for a highlight of `bytes` bytes.
+/// Room for exactly `extra` more items in `v`, reserved fallibly, for a highlight of `bytes`
+/// bytes: what is counted for them is what they take (fixes-fr8 item 6).
 pub(crate) fn reserve<T>(v: &mut Vec<T>, extra: usize, bytes: usize) {
-    if v.capacity() - v.len() < extra && v.try_reserve(extra).is_err() {
+    if v.capacity() - v.len() < extra && v.try_reserve_exact(extra).is_err() {
         out_of_memory(bytes, &format_args!("{extra} more of its {}", std::any::type_name::<T>()))
     }
+}
+
+/// `item` added to `v`, whose length nothing gives beforehand: it doubles as it grows, at least
+/// to four items, reserved fallibly, for a highlight of `bytes` bytes.
+fn push<T>(v: &mut Vec<T>, item: T, bytes: usize) {
+    if v.len() == v.capacity() && v.try_reserve(1).is_err() {
+        out_of_memory(bytes, &format_args!("one more of its {}", std::any::type_name::<T>()))
+    }
+    v.push(item);
 }
 
 /// A copy of `t`, fallibly, for a highlight of `bytes` bytes.
@@ -718,16 +729,14 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
     // or terms): one pass
     let total = document.len();
     let mut marks: Vec<std::ops::Range<usize>> = Vec::new();
+    reserve(&mut marks, h.marks.len(), total);
     for (n, m) in h.marks.iter().enumerate() {
         if n % 4096 == 0 {
             pgrx::check_for_interrupts();
         }
         match marks.last_mut() {
             Some(last) if m.range.start <= last.end => last.end = last.end.max(m.range.end),
-            _ => {
-                reserve(&mut marks, 1, total);
-                marks.push(m.range.clone())
-            }
+            _ => marks.push(m.range.clone()),
         }
     }
     // the whitespace each line break replaces
@@ -740,8 +749,7 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             match (c.is_whitespace(), at) {
                 (false, None) => at = Some(i),
                 (true, Some(s)) => {
-                    reserve(&mut units, 1, total);
-                    units.push(s..i);
+                    push(&mut units, s..i, total);
                     at = None;
                 }
                 _ => {}
@@ -760,10 +768,7 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             }
             match joined.last_mut() {
                 Some(last) if marks.get(next).is_some_and(|m| m.start < last.end) => last.end = u.end,
-                _ => {
-                    reserve(&mut joined, 1, total);
-                    joined.push(u)
-                }
+                _ => push(&mut joined, u, total),
             }
         }
         let chars = |r: std::ops::Range<usize>| document[r].chars().count();
@@ -824,9 +829,8 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
                     None => {
                         let g = chars(gap.clone());
                         if line > 0 && line + g + w + tail > width {
-                            reserve(&mut breaks, 1, total);
                             line = chars(replaced.end..gap.end) + w;
-                            breaks.push(replaced);
+                            push(&mut breaks, replaced, total);
                         } else {
                             line += g + w;
                         }
@@ -1178,13 +1182,11 @@ pub(crate) fn snippet_positions(fcinfo: pg_sys::FunctionCallInfo, document: Opti
     let site = snippet_site(fcinfo, query, bound_to);
     let h = marks_of(site.prepared.as_ref().expect("prepared"), bitbm25::TextValue::One(document), cost::positions());
     let mut picked: Vec<std::ops::Range<usize>> = Vec::new();
+    reserve(&mut picked, h.marks.len(), document.len());
     for m in &h.marks {
         match picked.last_mut() {
             Some(last) if last.end > m.range.start => last.end = last.end.max(m.range.end),
-            _ => {
-                reserve(&mut picked, 1, document.len());
-                picked.push(m.range.clone())
-            }
+            _ => picked.push(m.range.clone()),
         }
     }
     picked.drain(..offset.min(picked.len()));
