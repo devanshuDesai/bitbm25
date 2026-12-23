@@ -28,9 +28,11 @@ one word in four:
 
 Part of the bound doesn't change with the document's tokens: the analyzer's buffers (a dictionary
 tokenizer's work on a sentence or a chunk, Chinese conversion's on a 4,000-byte chunk) and the
-query's patterns (at least 24 MB for each regular expression, the `regex` crate's limits counted
-twice, and 4 bytes for each byte of its pattern). A call whose fixed part alone passes the limit is
-refused before it reads the document, however short the document is.
+query's largest pattern (a query's patterns are tested one at a time, so the largest is counted
+once: at least 24 MB for a regular expression, the `regex` crate's limits counted twice, and 4
+bytes for each byte of its pattern). A call held to the limit is charged for a token more than it
+has placed, so one whose fixed part, with one token and its mark (the mark's tags included),
+passes the limit is refused before it reads the document, however short the document is.
 
 Phrases, spans and snippet fragments, whose memory depends on where the matches fall, are counted
 as they are built against what is left of the limit, and refused when they would pass it. An
@@ -45,23 +47,29 @@ The limit covers the memory the call's bound counts, not every byte the backend 
 - PostgreSQL's own memory for the call: the document, the query and the result as datums, held in
   PostgreSQL's memory contexts;
 - what outlives one call: a dictionary tokenizer's dictionary, loaded once a backend on first use;
-  each call site's prepared query and remembered bounds; Jieba's context for the longest run of
-  Chinese it has cut (about 160 bytes a character), which the backend keeps;
+  each call site's prepared query and remembered bounds; the scratch a tokenizer keeps between
+  calls, which the call that grows it counts: Jieba's for the longest run of Chinese it has cut
+  (at most 106 bytes a character), Chinese conversion's for the longest text it has segmented
+  (at most 202 bytes a byte), and the search cache of Jieba's one small regular expression (the
+  `regex` crate caps it at 2 MiB a direction); and the rayon pool of the backend's own thread
+  that Chinese conversion runs on, so it starts no thread;
 - what a bound snippet reads of the index for its terms' document frequencies, once a term at a
   call site: it reads the index as a search for those terms does, and holds what grows with the
   index, not the document: the manifest of its segments and retired ranges, the list of the parts
   it searches, and its pending rows, one at a time (one row's stored text, its fields and their
   analysis);
-- a few small buffers grow without a fallible reservation inside the bound (a span's slot lists
-  and intervals, the matcher's positions, `highlight_info`'s JSON): if the allocator refuses one,
-  the backend fails as it would on any allocation failure.
+- some memory inside the bound grows without a fallible reservation: the analyzer's work (a
+  tokenizer's lists, Chinese conversion's, a dictionary tokenizer's lattice and an LSTM's
+  states), a span's slot lists and intervals, the matcher's positions and `highlight_info`'s
+  JSON. If the allocator refuses one, the backend fails as it would on any allocation failure.
 
 ## Diagnose
 
 The DETAIL gives the call's memory bound from the document's size, and when that passes the limit,
-that held to the limit the call was refused before it read the document (the bound's fixed part
-passed the limit) or as it read it (its tokens or marks did); for a call within its bound, the
-bound and what its phrase or span marks, or its fragments' HTML, needed past it.
+that held to the limit the call was refused before it read the document (its bound for a single
+token passed the limit: its fixed part, or one token and its mark) or as it read it (its tokens or
+marks did); for a call within its bound, the bound and what its phrase or span marks, or its
+fragments' HTML, needed past it.
 
 ## Fix
 
@@ -75,6 +83,6 @@ The setting is SUSET, as `temp_file_limit` is, so a user can't lift the protecti
 
 ```
 ERROR:  highlighting a document of 100000 bytes would pass bitbm25.highlight_memory_limit (1024 kB)
-DETAIL:  Its memory bound, from the document's bytes, its analyzer and its query, is 52442 kB. Held to the limit, it was refused before it read the document, where the part of that bound its tokens don't change (its analyzer's buffers, its query's patterns: at least 24 MB for a regular expression) passes the limit, or as it read the document, where its tokens or marks did.
+DETAIL:  Its memory bound, from the document's bytes, its analyzer and its query, is 52442 kB. Held to the limit, it was refused before it read the document, where that bound for a single token passes the limit (the part no token changes: its analyzer's buffers and its query's largest pattern, at least 24 MB for a regular expression; with one token and its mark, the mark's tags included), or as it read the document, where its tokens or marks did.
 HINT:  Highlight a shorter document or with a simpler query, or have a superuser raise bitbm25.highlight_memory_limit.  See bitbm25 error highlight-memory-limit.
 ```

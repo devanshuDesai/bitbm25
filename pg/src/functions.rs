@@ -436,17 +436,18 @@ pub(crate) fn no_query() -> ! {
         .raise()
 }
 
-/// `bitbm25.highlight_memory_limit` (fixes-fr2 F2), in kB: the most heap one highlight or snippet
-/// call may use, by the bound the engine derives from the document's bytes, its analyzer and its
-/// query, and what the call builds from the marks. A call whose bound passes it is held to it as
-/// the document is read, and refused when its tokens or marks would pass it (fixes-fr3 I1).
+/// `bitbm25.highlight_memory_limit` (fixes-fr2 F2), in kB: the most one highlight or snippet
+/// call's memory bound may count, the bound the engine derives from the document's bytes, its
+/// analyzer and its query, and what the call builds from the marks. A call whose bound passes it
+/// is held to it as the document is read, and refused when its tokens or marks would pass it
+/// (fixes-fr3 I1). What the bound leaves out is listed in the error's page (fixes-fr7 M6).
 pub(crate) static HIGHLIGHT_MEMORY_LIMIT: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(1 << 20);
 
 pub(crate) fn register_guc() {
     pgrx::GucRegistry::define_int_guc(
         c"bitbm25.highlight_memory_limit",
-        c"Sets the most memory one bitbm25 highlight or snippet call may use.",
-        c"A call whose memory bound, from its document's size, its analyzer and its query, passes this is held to it as it reads the document, and refused with an error when its tokens or marks would pass it.",
+        c"Sets the most memory one bitbm25 highlight or snippet call's memory bound may count.",
+        c"The bound counts what grows with the document, its analyzer and its query, not what outlives the call (dictionaries, prepared queries) or PostgreSQL's own memory. A call whose bound passes this is held to it as it reads the document, and refused with an error when its tokens or marks would pass it.",
         &HIGHLIGHT_MEMORY_LIMIT,
         64,
         i32::MAX,
@@ -580,10 +581,10 @@ fn noted(_heap: u64) {
 fn over_limit(bytes: usize, need: u64, then: Option<(&str, u64)>) -> ! {
     let (limit, kb) = (memory_limit(), |b: u64| b.div_ceil(1024));
     let detail = match then {
-        // the engine refuses before placement where the part of the bound no token changes
-        // passes the limit, else as tokens and marks come: this wording holds for both
-        // (fixes-fr6 M6)
-        None if need > limit => format!("Its memory bound, from the document's bytes, its analyzer and its query, is {} kB. Held to the limit, it was refused before it read the document, where the part of that bound its tokens don't change (its analyzer's buffers, its query's patterns: at least 24 MB for a regular expression) passes the limit, or as it read the document, where its tokens or marks did.", kb(need)),
+        // the engine refuses before placement where the bound of a single token passes the
+        // limit (a most of none is charged as one token, `heap_bound::bound`), else as tokens
+        // and marks come: this wording holds for both (fixes-fr6 M6, fixes-fr7 M6)
+        None if need > limit => format!("Its memory bound, from the document's bytes, its analyzer and its query, is {} kB. Held to the limit, it was refused before it read the document, where that bound for a single token passes the limit (the part no token changes: its analyzer's buffers and its query's largest pattern, at least 24 MB for a regular expression; with one token and its mark, the mark's tags included), or as it read the document, where its tokens or marks did.", kb(need)),
         None => format!("Its memory bound is {} kB, and its phrase or span marks, or its marks' terms, need more than the {} kB left.", kb(need), kb(limit - need)),
         Some((what, more)) => format!("It uses up to {} kB, and {what} would take {} kB more.", kb(need), kb(more)),
     };
