@@ -430,17 +430,18 @@ fn field_highlighter_slots_within_budget() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// fixes-fr7 (the re-check's short-slot overlap): a short value that displaced another's
-/// remembered bound built the short slots (112 KiB) where they fit the budget with the value's
-/// bound, and the walk then charged the value's phrase marks against the whole budget, not what
-/// the table left. Within 128 KiB, a phrase query `"a b"` whose caller writes a 30,000-byte
-/// closing tag for each mark, a 67-byte value that matches nothing and then `a b` (their lengths
-/// share a slot): each call peaks within the heap it reports, which is within the budget, or is
-/// refused within it, and `a b` is marked. Without the closing tag the table fits with the call's
-/// whole heap, and is counted in it.
+/// fixes-fr7 and fixes-fr8 item 2 (the re-checks' short slots): a field highlighter's table of
+/// short values' slots, `SLOTS` bytes, is the call site's, outside every call's limit, so the call
+/// that builds it answers as a fresh site does, its heap included, and no later charge of a call
+/// is refused for it. Within 128 KiB, a phrase query `"a b"` whose caller writes a 30,000-byte
+/// closing tag for each mark, and one whose caller writes none, over a 67-byte value that matches
+/// nothing and `a b`, whose lengths share a slot, twice: every call gives what a highlighter of
+/// its own gives, and peaks within the heap it reports, but for the one call that builds the
+/// table, by at most its bytes.
 #[test]
-fn field_highlighter_slots_within_later_charges() {
+fn field_highlighter_slots_outside_every_call() {
     use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    const SLOTS: u64 = 114_688; // the size the error page gives
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a = Analyzer::whitespace();
     let nonmatch = format!("c{}", " c".repeat(33));
@@ -448,19 +449,27 @@ fn field_highlighter_slots_within_later_charges() {
     let mut wrong = Vec::new();
     for per_mark in [3 * 30_000, 0] {
         let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "\"a b\"", &Default::default()).unwrap().0;
-        let fh = FieldHighlighter::new(Highlighter::new(&[q]).unwrap(), a.clone(), PositionGaps::Collapse);
-        let budget = Budget { bytes: 128 << 10, then: Downstream { per_mark, ..Downstream::default() } };
-        for (value, marks) in [(nonmatch.as_str(), 0), ("a b", 1), (nonmatch.as_str(), 0), ("a b", 1)] {
+        let site = || FieldHighlighter::new(Highlighter::new(std::slice::from_ref(&q)).unwrap(), a.clone(), PositionGaps::Collapse);
+        let (fh, budget) = (site(), Budget { bytes: 128 << 10, then: Downstream { per_mark, ..Downstream::default() } });
+        let mut built = 0;
+        for value in [nonmatch.as_str(), "a b", nonmatch.as_str(), "a b"] {
+            let fresh = site().highlights_within(TextValue::One(value), false, &budget).unwrap();
             let before = LIVE.get();
             PEAK.set(before);
             let h = fh.highlights_within(TextValue::One(value), false, &budget);
             let peak = (PEAK.get() - before) as u64;
             let what = format!("per mark {per_mark}, {} bytes", value.len());
             match h {
-                Ok(h) if peak <= h.heap && h.heap <= budget.bytes && h.marks.len() == marks => eprintln!("{what}: peak {peak}, heap {}", h.heap),
-                Ok(h) => wrong.push(format!("{what}: peak {peak}, heap {} of {}, {} marks", h.heap, budget.bytes, h.marks.len())),
+                Ok(h) if h == fresh && peak <= h.heap + SLOTS => {
+                    eprintln!("{what}: peak {peak}, heap {}", h.heap);
+                    built += u32::from(peak > h.heap);
+                }
+                Ok(h) => wrong.push(format!("{what}: peak {peak}, heap {} against {} at a site of its own", h.heap, fresh.heap)),
                 Err(e) => wrong.push(format!("{what}: {:?} after a peak of {peak}", e.kind())),
             }
+        }
+        if built > 1 {
+            wrong.push(format!("per mark {per_mark}: {built} calls peaked past their heap"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

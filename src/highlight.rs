@@ -1514,10 +1514,10 @@ mod tests {
     }
 
     /// A field highlighter's remembered bounds are its highlighter's, and so are its highlights
-    /// and refusals (fixes-fr2 F2), but for the one call that builds its short values' slots,
-    /// whose heap counts them (fixes-fr7): 300 values of 1-3 elements twice over (most share a
-    /// slot with others, their sizes apart by a multiple of the slots), with and without tokens,
-    /// under three budgets and three downstreams, through three analyzers.
+    /// and refusals, their heap included (fixes-fr2 F2; its short values' slots are no call's,
+    /// fixes-fr8): 300 values of 1-3 elements twice over (most share a slot with others, their
+    /// sizes apart by a multiple of the slots), with and without tokens, under three budgets and
+    /// three downstreams, through three analyzers.
     #[test]
     fn field_highlighter_remembers_exact_bounds() {
         let mut r = Rng(0x9E3779B97F4A7C15);
@@ -1528,7 +1528,6 @@ mod tests {
             let hl = Highlighter::new(std::slice::from_ref(&q)).unwrap();
             let fh = FieldHighlighter::new(hl.clone(), a.clone(), PositionGaps::default());
             let values: Vec<Vec<String>> = (0..300).map(|_| random_value(&mut r)).collect();
-            let mut built = 0;
             for _ in 0..2 {
                 for (i, v) in values.iter().enumerate() {
                     let els: Vec<&str> = v.iter().map(String::as_str).collect();
@@ -1539,13 +1538,7 @@ mod tests {
                         for bytes in [u64::MAX, 1 << 16, 1 << 13] {
                             let budget = Budget { bytes, then };
                             match (fh.highlights_within(value, with_tokens, &budget), hl.highlights_within(&a, PositionGaps::default(), value, with_tokens, &budget)) {
-                                (Ok(mut got), Ok(want)) => {
-                                    if got.heap == want.heap + SHORT_SLOTS {
-                                        got.heap = want.heap;
-                                        built += 1;
-                                    }
-                                    assert_eq!(got, want, "{form}: {v:?}");
-                                }
+                                (Ok(got), Ok(want)) => assert_eq!(got, want, "{form}: {v:?}"),
                                 (Err(got), Err(want)) => {
                                     assert_eq!((got.kind(), got.to_string()), (want.kind(), want.to_string()), "{form}: {v:?}");
                                     refused += 1;
@@ -1556,7 +1549,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(built, 1, "{form}: the short slots are built, and counted, once");
+            assert!(fh.short.get().is_some(), "{form}: two short values collided, so the slots are built");
         }
         assert!(refused > 0, "no value refused: the budgets test nothing");
     }

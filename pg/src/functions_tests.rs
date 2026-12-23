@@ -1212,6 +1212,24 @@ mod tests {
         assert!(wrong.is_empty(), "{}\nevery cold call: {}", wrong.join("\n"), seen.join("\n"));
     }
 
+    /// fixes-fr8 item 2 (the fifth re-check): at 128 kB, a query `z`, an empty opening tag and a
+    /// closing tag of 30,000 bytes, over 65 copies of `c` and then `z` at one call site: their
+    /// lengths share a remembered bound's slot, so the site built its table of short values' slots
+    /// (114,688 bytes), counted it in the call's heap, and refused the `z` its HTML's 90,000
+    /// bytes, which a fresh site serves. Each value gets the same answer at the used site as at
+    /// its own, and again after the table is built.
+    #[pg_test]
+    fn snippet_refuses_nothing_for_a_sites_cache() {
+        Spi::run("CREATE TABLE sc (id int, body text); INSERT INTO sc VALUES (1, repeat('c', 65)), (2, 'z'), (3, repeat('c', 65)), (4, 'z'), (5, 'z')").unwrap();
+        Spi::run("SET bitbm25.highlight_memory_limit = '128kB'").unwrap();
+        let call = "bitbm25.snippet(body, '', repeat('x', 30000), query => 'z')";
+        let fresh: Vec<String> = (1..=5).map(|id| outcome(&format!("SELECT coalesce(length({call}), -1)::text FROM sc WHERE id = {id}"))).collect();
+        let used = outcome(&format!("SELECT string_agg(coalesce(length(s), -1)::text, ',' ORDER BY id) FROM (SELECT id, {call} AS s FROM sc ORDER BY id) q"));
+        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        assert_eq!(fresh, ["-1", "30001", "-1", "30001", "30001"], "each value at its own call site");
+        assert_eq!(used, fresh.join(","), "the same values at one call site");
+    }
+
     /// Under row-level security a bound snippet scores as a standalone one (`df = 1` per term):
     /// the index's df counts rows the caller can't see (security review, the dispatcher's
     /// ruling).
