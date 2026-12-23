@@ -633,22 +633,25 @@ pub(crate) fn tagged(p: &Prepared, document: &str, begin: &str, end: &str) -> St
 
 /// Each element tagged (NULL ones stay NULL), the elements placed as the field places an array.
 /// The present elements' slices, held through the highlight, are counted first and checked
-/// against `bitbm25.highlight_memory_limit` before they are reserved, and the engine gets what
-/// the limit leaves past them; the output slots are charged with the rendering (`cost::tags`);
-/// a NULL element takes nothing until its output slot (fixes-fr6 I1).
+/// against `bitbm25.highlight_memory_limit` with the output's fixed part (its slots,
+/// `cost::tags`) before they are reserved, and the engine gets what the limit leaves past them;
+/// a NULL element takes nothing until its output slot (fixes-fr6 I1, fixes-fr7 I1).
 pub(crate) fn tagged_array(p: &Prepared, document: &pgrx::Array<'_, &str>, begin: &str, end: &str) -> Vec<Option<String>> {
     let (mut present_n, mut total) = (0usize, 0usize);
     for t in document.iter().flatten() {
         (present_n, total) = (present_n + 1, total + t.len());
     }
     let held = (present_n as u64).saturating_mul(std::mem::size_of::<&str>() as u64);
-    if held > memory_limit() {
-        over_limit(total, 0, Some(("holding its non-NULL elements", held)));
+    let then = cost::tags(&p.hl, begin, end, total, document.len());
+    // the slices and the output's fixed part (its slots), before either is held (fixes-fr7 I1)
+    let unavoidable = held.saturating_add(then.fixed);
+    if unavoidable > memory_limit() {
+        over_limit(total, 0, Some(("holding its non-NULL elements and its output", unavoidable)));
     }
     let mut present: Vec<&str> = Vec::new();
     reserve(&mut present, present_n, total);
     present.extend(document.iter().flatten());
-    let h = highlights_holding(p, bitbm25::TextValue::Many(&present), false, cost::tags(&p.hl, begin, end, total, document.len()), held);
+    let h = highlights_holding(p, bitbm25::TextValue::Many(&present), false, then, held);
     let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), total);
     let mut out = Vec::new();
     reserve(&mut out, document.len(), total);

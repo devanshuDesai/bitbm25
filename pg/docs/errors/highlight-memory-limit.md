@@ -34,7 +34,8 @@ refused before it reads the document, however short the document is.
 
 Phrases, spans and snippet fragments, whose memory depends on where the matches fall, are counted
 as they are built against what is left of the limit, and refused when they would pass it. An
-array's non-NULL elements are counted against the limit before the call holds them.
+array's non-NULL elements and its output's slots are counted against the limit before the call
+holds them.
 
 Analyzers that stack tokens (`ngram`, `edge_ngram`) read at most 2^20 tokens of a document
 (`highlight-truncated`), whatever its size.
