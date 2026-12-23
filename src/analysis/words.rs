@@ -32,7 +32,7 @@ pub(crate) fn literal(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
 /// A `regex=` pattern, compiled; equal when its source is.
 #[derive(Clone, Debug)]
 pub(crate) struct Pattern {
-    pub(crate) source: String,
+    pub(crate) source: Arc<str>,
     pub(crate) re: Arc<regex_automata::meta::Regex>,
 }
 
@@ -64,7 +64,7 @@ impl Pattern {
             Some(_) => "a pattern that compiles too big".to_string(),
             None => format!("not a regular expression: {}", e.to_string().lines().last().unwrap_or("")),
         })?;
-        Ok(Pattern { source: source.to_string(), re: Arc::new(re) })
+        Ok(Pattern { source: source.into(), re: Arc::new(re) })
     }
 }
 

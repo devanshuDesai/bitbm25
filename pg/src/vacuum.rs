@@ -295,7 +295,6 @@ fn merge_all(index: &PgRelation) {
             _ => 0,
         };
         let groups = merge_groups(&mut merger, &view, &mut grouped);
-        let fields = std::cell::OnceCell::new(); // counted for the first run: a VACUUM with none builds no schema
         let mut count = view.entries.len();
         let mut merged = false;
         for r in candidates(&view.entries, &groups, cap, threshold, target, Who::Vacuum, || false).expect("asked never to stop") {
@@ -304,7 +303,7 @@ fn merge_all(index: &PgRelation) {
             let entries: Vec<&SegmentEntry> = members.iter().map(|&i| &view.entries[i]).collect();
             let run: Vec<_> = entries.iter().map(|e| bitbm25::RunMember { id: e.chain.chain_id, bytes: e.chain.bytes, live: e.rows - e.excluded }).collect();
             let group = grouped.get(&run[0].id).copied().flatten();
-            let may_fit = merger.may_fit(*fields.get_or_init(|| view.desc.engine_schema().fields.len()), &entries);
+            let may_fit = merger.may_fit(&view, &entries);
             if let Some(removed) = search.run(group, &run, may_fit, |part| merger.merge(&view, &members[part])) {
                 count -= removed;
                 merged = true;
@@ -312,7 +311,7 @@ fn merge_all(index: &PgRelation) {
         }
         if !merged {
             for (i, e) in view.entries.iter().enumerate().filter(|(_, e)| e.excluded as f64 > threshold * e.rows as f64) {
-                let may_fit = merger.may_fit(*fields.get_or_init(|| view.desc.engine_schema().fields.len()), &[e]);
+                let may_fit = merger.may_fit(&view, &[e]);
                 merged |= may_fit(0..1) && search.rewrite(e.chain.chain_id, || merger.merge(&view, &[i]));
             }
         }
@@ -350,10 +349,11 @@ fn exclusion_bytes(e: &SegmentEntry) -> (u64, u64) {
 
 impl Merger<'_> {
     /// Whether the merge of a part of `entries`, a run, may fit, going by the manifest alone: not
-    /// if its exclusions don't beside the engine's floor for its rows (`Merge::rows_floor`, which is
-    /// more than reading any one of them takes).
-    fn may_fit(&self, fields: usize, entries: &[&SegmentEntry]) -> impl Fn(std::ops::Range<usize>) -> bool {
+    /// if the schema and its exclusions don't beside the engine's floor for its rows
+    /// (`Merge::rows_floor`, which is more than reading any one of them takes).
+    fn may_fit(&self, view: &crate::view::View, entries: &[&SegmentEntry]) -> impl Fn(std::ops::Range<usize>) -> bool {
         let (budget, manifest) = (self.budget, read_meta(self.index).manifest.bytes);
+        let (fields, schema) = (view.desc.field_count(), view.desc.engine_schema_bytes());
         // the rows, live rows and exclusions' bits of the first i members
         let mut sums = vec![(0u64, 0u64, 0u64)];
         for e in entries {
@@ -362,7 +362,7 @@ impl Merger<'_> {
         }
         move |part| {
             let (a, b) = (sums[part.start], sums[part.end]);
-            fits(budget, manifest, b.2 - a.2, bitbm25::Merge::rows_floor(fields, b.0 - a.0, b.1 - a.1), 0)
+            fits(budget, manifest, schema + b.2 - a.2, bitbm25::Merge::rows_floor(fields, b.0 - a.0, b.1 - a.1), 0)
         }
     }
 
@@ -398,9 +398,10 @@ impl Merger<'_> {
     /// Admitted with the inserter's rule (R14; Task 10 fix 5, E2), each allocation before it is
     /// made (`fits`, at the manifest's size then), and refused before it takes a chain id or claims
     /// a page:
-    /// 1. each input's header, and its exclusion as it is read, beside the inputs open before it.
-    ///    What this backend's caches hold of the index is dropped first, and VACUUM puts nothing
-    ///    there: what is held is what is charged (A3);
+    /// 1. each input's header, and its exclusion as it is read, beside the inputs open before it and
+    ///    the engine schema (`engine_schema_bytes`; built once for a descriptor, and kept by the
+    ///    backend). What the backend's caches hold of the index's segments is dropped first, and
+    ///    VACUUM puts nothing there: what is held is what is charged (A3);
     /// 2. the sizing pass's own state (E13), and the floor of the engine's estimate, which the
     ///    inputs' metadata gives;
     /// 3. the estimate (E1 to E12), by a sizing pass that stops as soon as what it has found is
@@ -426,7 +427,7 @@ impl Merger<'_> {
         let bytes = inputs.iter().map(|e| e.chain.bytes).sum::<u64>();
         let bound = Refused { read: false, fits: bytes / 2 };
         crate::view::prune_slots_at(index, view.incarnation, &[]);
-        let (mut parts, mut held) = (Vec::with_capacity(inputs.len()), 0u64);
+        let (mut parts, mut held) = (Vec::with_capacity(inputs.len()), view.desc.engine_schema_bytes());
         for e in &inputs {
             let (bits, reading) = exclusion_bytes(e);
             let Some(segment) = self.open(view, e, |header| fits(held.saturating_add(header).saturating_add(reading), 0, 0)) else { return bound };
@@ -437,7 +438,7 @@ impl Merger<'_> {
             });
             parts.push(bitbm25::Part::new(segment, exclusion));
         }
-        let merge = bitbm25::Merge::in_schema(std::sync::Arc::new(view.desc.engine_schema()), parts).unwrap_or_else(raise);
+        let merge = bitbm25::Merge::in_schema(crate::descriptor::engine_schema_of(&view.desc), parts).unwrap_or_else(raise);
         if !fits(held, merge.prepare_bound().unwrap_or(u64::MAX), 0) {
             return bound;
         }
@@ -576,8 +577,9 @@ fn merge_groups(merger: &mut Merger, view: &crate::view::View, grouped: &mut Has
         let group = grouped.entry(e.chain.chain_id).or_insert_with(|| {
             let (budget, manifest) = (merger.budget, read_meta(merger.index).manifest.bytes);
             let segment = merger.open(view, e, |header| fits(budget, manifest, header, 0, 0))?;
-            let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| segment.column_bounds_with(c as u16, &crate::diag::engine_interrupt).unwrap_or_else(raise)).collect();
-            r.group(&bounds)
+            // (borrowed from the mapping: a key can be larger than the budget)
+            let bounds: Vec<bitbm25::ColumnBoundsRef> = cols.iter().map(|&c| segment.column_bounds_in_place(c as u16, &crate::diag::engine_interrupt).unwrap_or_else(raise)).collect();
+            r.group_in_place(&bounds)
         });
         match group {
             Some(g) => groups.entry(*g).or_default().push(i),

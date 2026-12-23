@@ -526,7 +526,23 @@ pub struct ColumnBounds {
     pub nulls: bool,
 }
 
+/// `ColumnBounds` borrowed from the segment's bytes (`Segment::column_bounds_in_place`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnBoundsRef<'a> {
+    pub min_max: Option<(Value<'a>, Value<'a>)>,
+    pub nulls: bool,
+}
+
 impl Segment {
+    /// `column_bounds`, borrowed: read from the block summaries at each call, nothing copied or
+    /// kept, for a host that bounds its memory (a keyword can be megabytes long). `stop` is called
+    /// every 4,096 blocks: `Interrupted` as soon as it returns true.
+    pub fn column_bounds_in_place(&self, col: u16, stop: &dyn Fn() -> bool) -> std::io::Result<ColumnBoundsRef<'_>> {
+        let Some(c) = self.index().columns.get(col as usize) else { return Ok(ColumnBoundsRef { min_max: None, nulls: true }) };
+        let b = c.bounds_in_place(stop)?;
+        Ok(ColumnBoundsRef { min_max: b.min_max, nulls: b.nulls != 0 })
+    }
+
     /// Column `col`'s bounds over this segment, from its block summaries: read on first use and
     /// kept, nothing at open. A column the segment lacks (built before it existed) is NULL in
     /// every row: `{ min_max: None, nulls: true }`.

@@ -169,11 +169,22 @@ impl Ranges {
     /// key column NULL in every row: the NULL range alone. None when the bounds tell nothing (no
     /// row). Segments of one group merge into a segment of that group, never wider.
     pub(crate) fn group(&self, bounds: &[bitbm25::ColumnBounds]) -> Option<Group> {
+        self.group_of(&bounds.iter().map(|b| (b.min_max.as_ref().map(|(min, max)| (min, max)), b.nulls)).collect::<Vec<_>>())
+    }
+
+    /// `group`, from bounds read in place.
+    pub(crate) fn group_in_place(&self, bounds: &[bitbm25::ColumnBoundsRef]) -> Option<Group> {
+        self.group_of(&bounds.iter().map(|b| (b.min_max.as_ref().map(|(min, max)| (min, max)), b.nulls)).collect::<Vec<_>>())
+    }
+
+    /// `group`, from each key column's least and greatest value, and whether it holds a NULL.
+    #[allow(clippy::type_complexity)]
+    fn group_of<'b, 'v>(&self, bounds: &[(Option<(&'b bitbm25::Value<'v>, &'b bitbm25::Value<'v>)>, bool)]) -> Option<Group> {
         use std::cmp::Ordering::{Equal, Less};
-        if bounds.iter().any(|b| b.min_max.is_none() && b.nulls) {
+        if bounds.iter().any(|b| b.0.is_none() && b.1) {
             return Some(Group { lo: self.count, hi: self.count, nulls: true });
         }
-        let (min, max) = bounds.first()?.min_max.as_ref()?;
+        let (min, max) = bounds.first()?.0?;
         let single = bounds.len() == 1;
         // cuts below every key, and cuts at or below the greatest
         let lo = self.cuts.partition_point(|c| match c[0].pg_cmp(min) {
@@ -183,7 +194,7 @@ impl Ranges {
         });
         let hi = self.cuts.partition_point(|c| matches!(c[0].pg_cmp(max), Some(Less | Equal)));
         let at = |n: usize| u16::try_from(n).expect("fewer cuts than ranges");
-        Some(Group { lo: at(lo), hi: at(hi), nulls: bounds.iter().any(|b| b.nulls) })
+        Some(Group { lo: at(lo), hi: at(hi), nulls: bounds.iter().any(|b| b.1) })
     }
 
     fn encode(&self, w: &mut Out) {
@@ -800,19 +811,32 @@ impl Descriptor {
     pub(crate) fn engine_schema(&self) -> bitbm25::Schema {
         #[cfg(any(test, feature = "pg_test"))]
         crate::testing::count_engine_schema();
-        let mut fields: Vec<FieldSpec> = self.base.fields.iter().map(FieldDesc::spec).collect();
-        if let Some(j) = &self.base.json {
-            fields.extend(self.paths.iter().map(|_| j.spec()));
+        let mut fields = Vec::with_capacity(self.field_count());
+        fields.extend(self.base.fields.iter().map(FieldDesc::spec));
+        if let Some(j) = self.base.json.as_ref().filter(|_| !self.paths.is_empty()) {
+            // parsed once: the paths share its word lists
+            let spec = j.spec();
+            fields.extend(self.paths.iter().map(|_| spec.clone()));
         }
         let mut s = bitbm25::Schema::new(self.id(), fields, self.engine_columns());
         s.order_field = self.order_field;
         s
     }
 
+    /// The bytes `engine_schema` takes, but for what its few parsed analyzers hold: one for each
+    /// declared field and one for the jsonb paths, which any use of the index in a backend parses
+    /// (`engine_schema_of` keeps them).
+    pub(crate) fn engine_schema_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        let column = size_of::<ColumnSpec>() + size_of::<ColumnKind>(); // (a range's kind is boxed)
+        (self.field_count() * size_of::<FieldSpec>() + self.column_count() * column) as u64
+    }
+
     /// The engine schema's columns (`engine_schema().columns`, no analyzer parsed): the covered
     /// columns, then each discovered jsonb path's.
     pub(crate) fn engine_columns(&self) -> Vec<ColumnSpec> {
-        let mut columns: Vec<ColumnSpec> = self.base.columns.iter().map(|c| ColumnSpec::new(c.kind.clone(), c.multi)).collect();
+        let mut columns = Vec::with_capacity(self.column_count());
+        columns.extend(self.base.columns.iter().map(|c| ColumnSpec::new(c.kind.clone(), c.multi)));
         columns.extend(self.paths.iter().flat_map(|p| Self::path_columns(p).into_iter().map(|k| ColumnSpec::new(k, false))));
         columns
     }
