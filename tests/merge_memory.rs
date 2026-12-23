@@ -1210,6 +1210,36 @@ fn batch_bound_refused() {
     }
 }
 
+/// F3: the encoder checks a term's room by its field's widest row, the live one the sizing pass
+/// reserved by, so a merge whose fields hold one term each, reserved exactly its bound, is never
+/// refused: fields of different widths, one's widest a row's length, the other's an extent past it,
+/// and rows wider than either excluded.
+#[test]
+fn widest_row_is_the_one_reserved_by() {
+    let _g = serial();
+    let mut gaps = FieldSpec::new("standard stop=english".parse().unwrap());
+    (gaps.positions, gaps.gaps) = (true, bitbm25::PositionGaps::Preserve);
+    let mut s = Schema::new(SchemaId { base: 3010, paths: 0 }, vec![field(), gaps], vec![]);
+    s.order_field = Some(0);
+    let part = |ids: std::ops::Range<u64>, seed: u64| {
+        input(Some(&s), ids, seed, |id, _| {
+            let (len, gap) = match id % 100 {
+                5 => (40, 0),
+                6 => (3, 3_000),
+                7 => (70_000, 200_000),
+                _ => (1 + id as usize % 5, 0),
+            };
+            (vec![Some(words(len, |_| "p".into())), Some(format!("q {} q q", words(gap, |_| "the".into())))], vec![])
+        })
+        .part
+    };
+    let c = mcase("widest", vec![excluding(part(0..100, 61), |id| id == 7), excluding(part(100..200, 62), |id| id == 107)], Some(s.clone()));
+    for threads in [1, 4] {
+        let r = run(&c, threads, |l| (16u64 << 20).max(l), Some(&w0_output(&c, threads)));
+        assert!(r.violations.is_empty(), "{:#?}", r.violations);
+    }
+}
+
 #[test]
 fn batch_bound_counts_names() {
     let _g = serial();

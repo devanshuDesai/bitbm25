@@ -3250,6 +3250,7 @@ struct FieldEnc {
     avgdl: f64,     // of its non-NULL rows: what its bound bytes are computed under
     dl: Arc<[u32]>, // per row
     wid: Arc<[u32]>, // per row, the larger of its length and its positions' extent
+    widest: u32,     // the largest of `wid`
     positions: bool,
 }
 
@@ -3337,16 +3338,13 @@ impl Encoder {
         let field = key_field(name, self.fields.len() > 1);
         let f = &self.fields[field as usize];
         let room = |len: usize, cap: usize, need: usize| cap - len >= need;
-        let (mut ones, mut big, mut max_tf, mut widest) = (true, 0usize, 0u32, 0u32);
-        // the term's rows scanned a tick's worth at a time, counted across terms (F11)
+        let (mut ones, mut big, mut max_tf) = (true, 0usize, 0u32);
+        // the term's tfs scanned a tick's worth at a time, counted across terms (F11)
         chunked(rows.len(), t, |p| {
-            for (&r, &tf) in rows[p.clone()].iter().zip(&tfs[p]) {
+            for &tf in &tfs[p] {
                 ones &= tf == 1;
                 big += (tf >= 255) as usize;
                 max_tf = max_tf.max(tf);
-                if f.positions {
-                    widest = widest.max(f.wid[r as usize]);
-                }
             }
         })
         .ok_or(EncodeStop::Stopped)?;
@@ -3354,7 +3352,10 @@ impl Encoder {
         let mut ok = room(out.names.len(), out.names.capacity(), name.len()) && room(out.terms.len(), out.terms.capacity(), 1) && room(out.post.len(), out.post.capacity(), post_need);
         let packed = f.positions && rows.len() > 2;
         if packed {
-            let need = positions_words_bound(rows.len(), positions.len(), max_tf, widest);
+            // By the field's widest row, not the term's: the pass that reserved the room took the
+            // same one for each term (`prepared::size`: of the field's live rows, the output's), so
+            // no term it reserved for is refused. A term past the room still is: the bound is no smaller.
+            let need = positions_words_bound(rows.len(), positions.len(), max_tf, f.widest);
             ok &= out.pos.get(field as usize).is_some_and(|p| room(p.len(), p.capacity(), need));
         } else if f.positions {
             ok &= room(out.inline.len(), out.inline.capacity(), positions.len());
@@ -3820,7 +3821,8 @@ impl Assembler {
                 let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
                 let mut wid = f.dl.clone();
                 f.ext.iter().for_each(|&(r, e)| wid[r as usize] = wid[r as usize].max(e));
-                FieldEnc { params: f.cfg.params, avgdl, dl: f.dl.clone().into(), wid: wid.into(), positions: f.cfg.positions }
+                let widest = wid.iter().copied().max().unwrap_or(0);
+                FieldEnc { params: f.cfg.params, avgdl, dl: f.dl.clone().into(), wid: wid.into(), widest, positions: f.cfg.positions }
             })
             .collect();
         let pos = inputs.iter().map(|f| f.cfg.positions.then(|| Words::Mem(Vec::new()))).collect();
@@ -3855,7 +3857,8 @@ impl Assembler {
                 let mut wid = shared(f.dl.len(), &|r| f.dl[r]);
                 let w = Arc::get_mut(&mut wid).expect("just made");
                 f.ext.iter().for_each(|&(r, e)| w[r as usize] = w[r as usize].max(e));
-                FieldEnc { params: f.cfg.params, avgdl, dl, wid, positions: f.cfg.positions }
+                let widest = wid.iter().copied().max().unwrap_or(0);
+                FieldEnc { params: f.cfg.params, avgdl, dl, wid, widest, positions: f.cfg.positions }
             })
             .collect();
         // the positions held in memory and the lexicon: R14 E12, beside E5's field copies above
