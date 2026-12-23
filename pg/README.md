@@ -195,8 +195,8 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
   the statement's `==>` on the same column. A call whose memory bound passes
   `bitbm25.highlight_memory_limit` (default 1GB, SUSET) is held to it as it reads the document,
   and refused when its tokens or marks would pass it, or before it reads it where its bound for
-  a single token passes it (the part no token changes: its analyzer's buffers and its query's
-  largest pattern, at least 24 MB for a regular expression; with one token and its mark);
+  a single token passes it (its analyzer's buffers, its query's largest pattern, and one token and
+  its mark);
   `docs/errors/highlight-memory-limit.md` lists the memory the limit doesn't cover. With the
   default limit and field analyzer, that serves English documents of about 15 MB in `highlight`
   and unwrapped `highlight_ansi`, 9 MB in wrapped `highlight_ansi`, and 8 MB in `highlight_info`,

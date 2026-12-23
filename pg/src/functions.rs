@@ -628,7 +628,7 @@ fn over_limit(bytes: usize, need: u64, then: Option<(&str, u64)>) -> ! {
         // the engine refuses before placement where the bound of a single token passes the
         // limit (a most of none is charged as one token, `heap_bound::bound`), else as tokens
         // and marks come: this wording holds for both (fixes-fr6 M6, fixes-fr7 M6)
-        None if need > limit => format!("Its memory bound, from the document's bytes, its analyzer and its query, is {} kB. Held to the limit, it was refused before it read the document, where that bound for a single token passes the limit (the part no token changes: its analyzer's buffers and its query's largest pattern, at least 24 MB for a regular expression; with one token and its mark, the mark's tags included), or as it read the document, where its tokens or marks did.", kb(need)),
+        None if need > limit => format!("Its memory bound, from the document's bytes, its analyzer and its query, is {} kB. Held to the limit, it was refused before it read the document, where that bound for a single token passes the limit (its analyzer's buffers, its query's largest pattern, and one token and its mark, the mark's tags included), or as it read the document, where its tokens or marks did.", kb(need)),
         None => format!("Its memory bound is {} kB, and its phrase or span marks, or its marks' terms, need more than the {} kB left.", kb(need), kb(limit - need)),
         Some((what, more)) => format!("It uses up to {} kB, and {what} would take {} kB more.", kb(need), kb(more)),
     };

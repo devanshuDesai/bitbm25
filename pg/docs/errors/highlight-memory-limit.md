@@ -26,13 +26,13 @@ one word in four:
 - 8 MB in `highlight_info`, for both;
 - 11 MB in a snippet for the first query, and 8 MB for the second.
 
-Part of the bound doesn't change with the document's tokens: the analyzer's buffers (a dictionary
-tokenizer's work on a sentence or a chunk, Chinese conversion's on a 4,000-byte chunk) and the
-query's largest pattern (a query's patterns are tested one at a time, so the largest is counted
-once: at least 24 MB for a regular expression, the `regex` crate's limits counted twice, and 4
-bytes for each byte of its pattern). A call held to the limit is charged for a token more than it
-has placed, so one whose fixed part, with one token and its mark (the mark's tags included),
-passes the limit is refused before it reads the document, however short the document is.
+Two parts of the bound are there however few tokens the document has: the analyzer's buffers (a
+dictionary tokenizer's work on a sentence or a chunk, Chinese conversion's on a 4,000-byte chunk) and
+the query's largest pattern (patterns are tested one at a time, so the largest is counted once). A
+regular expression is counted by the size of its compiled program and the terms it tests. A call held
+to the limit is charged for a token more than it has placed, so one whose buffers and pattern, with
+one token and its mark (the mark's tags included), pass the limit is refused before it reads the
+document, however short the document is.
 
 Phrases, spans and snippet fragments, whose memory depends on where the matches fall, are counted
 as they are built against what is left of the limit, and refused when they would pass it. An
@@ -48,15 +48,12 @@ The limit covers memory that grows with the document or the query. It doesn't co
 size that is built once and then kept, as `work_mem` doesn't cover PostgreSQL's caches and plans. No
 call is refused because of that state: a call gets the same answer the first time and every later time.
 
-**Inside the limit.** Each part is counted exactly, or by a proven upper bound, but for one: a regular
-expression in the query.
+**Inside the limit.** Each part is counted exactly, or by a proven upper bound.
 
 - The document's tokens and its distinct terms.
 - The analyzer's work on the document: its buffers, a dictionary tokenizer's lists, and Chinese
   conversion's copy of the document and its work on one 4,000-byte chunk.
-- The query's largest pattern, compiled, and what it builds while it tests terms. A regular expression
-  is counted as 24 MB, which is an estimate. One with hundreds of capture groups can take more: 269 MB
-  measured for one of 500. Write a group as `(?:...)`, which captures nothing.
+- What the query's largest pattern builds while it tests the document's terms.
 - The marks of the query's terms, patterns, phrases and spans.
 - An array's non-NULL elements and its output's slots.
 - What the function builds from the marks: the tagged text, the line breaks, the JSON, or the
@@ -96,10 +93,7 @@ Built once at a call site, that is, once for each place in a statement that call
   time that two documents under 1 kB, of different lengths, need the same place in its first table
   (7,168 bytes, in the 8 kB above). A limit under 112 kB builds none.
 - The search state of a `regex` tokenizer, at the first document. The expression sets its size,
-  never a document: 60 kB for `\w+`, 2.1 MB for `\b\w{50}\b`. No upper bound is proved for every
-  expression. The `regex` crate's 2 MB setting for the cache of a lazy DFA counts the cache's entries,
-  not its heap. An expression with hundreds of capture groups can keep hundreds of megabytes: 267 MB
-  for one of 500. Write a group as `(?:...)`, which captures nothing.
+  never a document: at most 100 MB for any expression, 60 kB for `\w+`, 2.1 MB for `\b\w{50}\b`.
 
 Not kept after the call:
 
@@ -124,8 +118,7 @@ fragments' HTML, needed past it.
 ## Fix
 
 Highlight a shorter document (a `substring` of it, or an expression column of its first part); for
-a call refused before it read the document, highlight with a simpler query (no regular
-expression) or analyzer. Or have a superuser raise `bitbm25.highlight_memory_limit` for the role,
+a call refused before it read the document, highlight with a simpler query or analyzer. Or have a superuser raise `bitbm25.highlight_memory_limit` for the role,
 the database or the server (`ALTER ROLE ... SET`, `ALTER DATABASE ... SET`, `postgresql.conf`).
 The setting is SUSET, as `temp_file_limit` is, so a user can't lift the protection alone.
 
@@ -133,6 +126,6 @@ The setting is SUSET, as `temp_file_limit` is, so a user can't lift the protecti
 
 ```
 ERROR:  highlighting a document of 100000 bytes would pass bitbm25.highlight_memory_limit (1024 kB)
-DETAIL:  Its memory bound, from the document's bytes, its analyzer and its query, is 52442 kB. Held to the limit, it was refused before it read the document, where that bound for a single token passes the limit (the part no token changes: its analyzer's buffers and its query's largest pattern, at least 24 MB for a regular expression; with one token and its mark, the mark's tags included), or as it read the document, where its tokens or marks did.
+DETAIL:  Its memory bound, from the document's bytes, its analyzer and its query, is 52442 kB. Held to the limit, it was refused before it read the document, where that bound for a single token passes the limit (its analyzer's buffers, its query's largest pattern, and one token and its mark, the mark's tags included), or as it read the document, where its tokens or marks did.
 HINT:  Highlight a shorter document or with a simpler query, or have a superuser raise bitbm25.highlight_memory_limit.  See bitbm25 error highlight-memory-limit.
 ```

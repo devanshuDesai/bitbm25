@@ -166,7 +166,10 @@ fn a_prepared_query_is_what_the_page_says() {
 #[test]
 fn a_regex_tokenizers_search_state_within_its_bound() {
     alone("a_regex_tokenizers_search_state_within_its_bound", || {
+        // the page's figure, which the proof reaches (`heap_bound::tokenizer_state`)
         const MOST: usize = 100 << 20;
+        let proved = bitbm25::oracle::regex_tokenizer_state() as usize;
+        assert!(include_str!("../pg/docs/errors/highlight-memory-limit.md").contains("at most 100 MB for any expression") && proved <= MOST && proved > MOST / 20 * 19, "proved {proved}, on the page {MOST}");
         let ab: String = (0..1usize << 15).map(|i| if i.wrapping_mul(2_654_435_761) >> 13 & 1 == 1 { 'a' } else { 'b' }).collect();
         let thai = "ก".repeat(50) + " " + &"ก é b ".repeat(400);
         let long = (0..500).map(|i| format!("w{i}")).collect::<Vec<_>>().join("|");
