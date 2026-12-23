@@ -978,8 +978,11 @@ impl<'a> Postings<'a> {
 
     /// Bits the positions of postings `from..to` take, `width` wide: by their tfs, which for two-bit
     /// codes are counted a word (32 postings) at a time, the rare escapes read one by one.
+    /// Always inlined: a phrase's `positions` calls it for every row it checks, and once a merge's
+    /// `positions_into` became a second caller the compiler left it out of line, 21 instructions
+    /// more a call (count phrase: 137,000 calls, 5% of the whole query).
     #[cfg_attr(feature = "prof", inline(never))]
-    #[cfg_attr(not(feature = "prof"), inline)]
+    #[cfg_attr(not(feature = "prof"), inline(always))]
     fn pos_bits_between(&self, from: usize, to: usize, width: u32) -> usize {
         let Tfs::Small { codes, nibs, .. } = &self.tfs else {
             return match self.tfs {
