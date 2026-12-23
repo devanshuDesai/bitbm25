@@ -1,0 +1,1153 @@
+# eab422f6 6 tracked changes; 2026-12-23 03:44:14; load1 7.39; sh /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr9-tools/fr9-mac.sh
+# lock taken 03:44:14
+    Checking bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.40s
+    Checking bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.18s
+    Checking bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Checking pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:92:5
+   |
+92 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:227:15
+    |
+227 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:854:22
+    |
+854 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2664:4
+     |
+2664 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1522:19
+     |
+1498 | impl Tree {
+     | --------- method in this implementation
+...
+1522 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:377:16
+    |
+374 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+377 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 10 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 25.42s
+    Checking bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Checking abench v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/abench-check)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.65s
+    Checking abench v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/abench-check)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.07s
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 48.20s
+     Running unittests src/lib.rs (target/debug/build/bitbm25/e97c658c1570b9a2/out/bitbm25-e97c658c1570b9a2)
+
+running 235 tests
+test agg::keys::tests::calendar ... ok
+test agg::keys::tests::date_trunc_is_postgres ... ok
+test agg::keys::tests::histograms_and_integer_division ... ok
+test agg::keys::tests::to_date_and_date_bin ... ok
+test agg::keys::tests::width_bucket_is_postgres ... ok
+test agg::reference::tests::exact_float_sums ... ok
+test agg::wide_tests::big_adds_in_place ... ok
+test agg::wide_tests::colliding_key_hashes_stay_apart ... ok
+test agg::wide_tests::negative_running_sums_stay_short ... ok
+test agg::wide_tests::percentile_cont_roundings ... ok
+test agg::wide_tests::running_moments_charge_what_they_hold ... ok
+test agg::wide_tests::running_sums_refuse_impossible_scales ... ok
+test agg::wide_tests::unsummable_values_are_errors ... ok
+test agg::wide_tests::wide_sums_with_mixed_signs ... ok
+test analysis::cjk::tests::a_piece_converts_whole ... ok
+test analysis::cjk::tests::each_conversions_growth_holds_every_entry ... t2s: round ["ts_phrases", "ts_characters"] worst 4/3 at "㑮" -> "𫝈", in the code 4/3
+s2t: round ["st_phrases", "st_characters"] worst 4/3 at "㓆" -> "𠗣", in the code 4/3
+tw2s: round ["tw_variants_rev", "tw_variants_rev_phrases"] worst 1/1 at no entry above 1, in the code 1/1
+tw2s: round ["ts_phrases", "ts_characters"] worst 4/3 at "㑮" -> "𫝈", in the code 4/3
+tw2sp: round ["tw_variants_rev", "tw_variants_rev_phrases"] worst 1/1 at no entry above 1, in the code 1/1
+tw2sp: round ["tw_phrases_rev"] worst 21/9 at "妥瑞症" -> "抽動穢語綜合徵", in the code 7/3
+tw2sp: round ["ts_phrases", "ts_characters"] worst 4/3 at "㑮" -> "𫝈", in the code 4/3
+s2tw: round ["st_phrases", "st_characters"] worst 4/3 at "㓆" -> "𠗣", in the code 4/3
+s2tw: round ["tw_variants_phrases", "tw_variants"] worst 1/1 at no entry above 1, in the code 1/1
+s2twp: round ["st_phrases", "st_characters"] worst 4/3 at "㓆" -> "𠗣", in the code 4/3
+s2twp: round ["tw_phrases", "tw_variants_phrases", "tw_variants"] worst 15/6 at "外鍵" -> "外部索引鍵", in the code 5/2
+ok
+test analysis::fold::tests::latin1_table_is_the_general_fold ... ok
+test analysis::form::tests::percent ... ok
+test analysis::lang::tests::table ... ok
+test analysis::lindera::tests::chunks_tokenize_as_the_whole_text ... ok
+test analysis::lindera::tests::chunks_within_their_bytes ... ok
+test analysis::long::tests::cuts ... ok
+test analysis::long::tests::every_max_ends ... ok
+test analysis::nf::tests::nonstarters_are_marks ... ok
+test analysis::nf::tests::normalize_is_the_crates ... ok
+test analysis::nf::tests::run_premises ... ok
+test analysis::nf::tests::strip_marks_is_the_crates ... ok
+test analysis::tests::term_buffers_kept_at_most_8_kib ... ok
+test analysis::words::tests::a_regex_tokenizer_takes_the_regex_crates_whole_matches ... ok
+test analyzer::positions::field_tokens_places ... ok
+test analyzer::positions::folding_at_most_doubles ... ok
+test analyzer::positions::folding_keeps_a_character_per_byte ... ok
+test analyzer::positions::increments ... ok
+test analyzer::positions::jieba_search_groups_within_their_bound ... most per word: 1.00 tokens per character, 2.80 bytes of tokens per byte
+jieba: at most 1.00 per byte
+jieba long=truncate: at most 1.00 per byte
+jieba maxtoken=none: at most 1.00 per byte
+jieba stem=english: at most 1.00 per byte
+jieba maxtoken=4: at most 1.00 per byte
+jieba maxtoken=5: at most 1.00 per byte
+jieba maxtoken=6: at most 1.00 per byte
+jieba maxtoken=7: at most 1.00 per byte
+jieba maxtoken=8: at most 1.00 per byte
+jieba maxtoken=9: at most 1.00 per byte
+jieba maxtoken=10: at most 1.00 per byte
+jieba maxtoken=11: at most 1.00 per byte
+jieba maxtoken=12: at most 1.00 per byte
+ok
+test analyzer::positions::lindera_within_positions_per_byte ... lindera_ja : at most 1.00 per byte
+lindera_ja nfkc=on: at most 1.33 per byte
+lindera_ja long=truncate: at most 1.00 per byte
+lindera_ja nfkc=on long=truncate: at most 1.33 per byte
+lindera_ja reading_form=on long=truncate: at most 1.00 per byte
+lindera_ja nfkc=on reading_form=on maxtoken=none: at most 1.33 per byte
+lindera_ja stem=english nfkc=on: at most 1.33 per byte
+lindera_ja maxtoken=4: at most 1.00 per byte
+lindera_ja nfkc=on maxtoken=4: at most 2.67 per byte
+lindera_ja maxtoken=5: at most 1.00 per byte
+lindera_ja nfkc=on maxtoken=5: at most 2.67 per byte
+lindera_ja maxtoken=6: at most 1.00 per byte
+lindera_ja nfkc=on maxtoken=6: at most 2.33 per byte
+lindera_ja maxtoken=7: at most 1.00 per byte
+lindera_ja nfkc=on maxtoken=7: at most 2.33 per byte
+lindera_ja maxtoken=8: at most 1.00 per byte
+lindera_ja nfkc=on maxtoken=8: at most 1.33 per byte
+lindera_ja maxtoken=9: at most 1.00 per byte
+lindera_ja nfkc=on maxtoken=9: at most 1.33 per byte
+lindera_ja maxtoken=10: at most 1.00 per byte
+lindera_ja nfkc=on maxtoken=10: at most 1.33 per byte
+lindera_ja maxtoken=11: at most 1.00 per byte
+lindera_ja nfkc=on maxtoken=11: at most 1.33 per byte
+lindera_ja maxtoken=12: at most 1.00 per byte
+lindera_ja nfkc=on maxtoken=12: at most 1.33 per byte
+lindera_ko : at most 1.00 per byte
+lindera_ko nfkc=on: at most 1.33 per byte
+lindera_ko long=truncate: at most 1.00 per byte
+lindera_ko nfkc=on long=truncate: at most 1.33 per byte
+lindera_ko reading_form=on long=truncate: at most 1.00 per byte
+lindera_ko nfkc=on reading_form=on maxtoken=none: at most 1.33 per byte
+lindera_ko stem=english nfkc=on: at most 1.33 per byte
+lindera_ko maxtoken=4: at most 1.00 per byte
+lindera_ko nfkc=on maxtoken=4: at most 2.67 per byte
+lindera_ko maxtoken=5: at most 1.00 per byte
+lindera_ko nfkc=on maxtoken=5: at most 2.67 per byte
+lindera_ko maxtoken=6: at most 1.00 per byte
+lindera_ko nfkc=on maxtoken=6: at most 2.33 per byte
+lindera_ko maxtoken=7: at most 1.00 per byte
+lindera_ko nfkc=on maxtoken=7: at most 2.33 per byte
+lindera_ko maxtoken=8: at most 1.00 per byte
+lindera_ko nfkc=on maxtoken=8: at most 1.33 per byte
+lindera_ko maxtoken=9: at most 1.00 per byte
+lindera_ko nfkc=on maxtoken=9: at most 1.33 per byte
+lindera_ko maxtoken=10: at most 1.00 per byte
+lindera_ko nfkc=on maxtoken=10: at most 1.33 per byte
+lindera_ko maxtoken=11: at most 1.00 per byte
+lindera_ko nfkc=on maxtoken=11: at most 1.33 per byte
+lindera_ko maxtoken=12: at most 1.00 per byte
+lindera_ko nfkc=on maxtoken=12: at most 1.33 per byte
+ok
+test analyzer::positions::literal ... ok
+test analyzer::positions::nfkc_bound_constants ... ok
+test analyzer::positions::normalize_follows_accents ... ok
+test analyzer::positions::place_position_limit ... ok
+test analyzer::positions::positions_per_byte_follows_the_emission_path ... ok
+test analyzer::positions::split_chunks_stay_within_positions_per_byte ... ok
+test analyzer::positions::stemmed_word_bound_constants ... fold_nfd (6, 2) ascii (4, 3)
+ok
+test analyzer::positions::stemmers_grow_within_their_bound ... 400081 words, most growth (15, "arabic \"ﻷjﻵgﻵﻵﻷﻵﻺfvﻷﻷdﻷgnﻷﻷyﻷﻺﻺ\" -> \"لاjلاgلالالالالاfvلالاdلاgnلالاyلالالء\"")
+ok
+test analyzer::positions::tokenized_len_is_the_converted_length ... ok
+test analyzer::tests::case_and_accent_switches ... ok
+test analyzer::tests::emoji_are_terms ... ok
+test analyzer::tests::long_tokens_split ... ok
+test analyzer::tests::standard_examples ... ok
+test analyzer::tests::stemmer_needs_fold ... ok
+test analyzer::tests::terms_come_with_the_bytes_of_their_words ... ok
+test analyzer::tests::text_form_round_trips ... ok
+test analyzer::tests::whitespace_is_todays_tokenizer ... ok
+test analyzer::tests::whitespace_unchanged ... ok
+test bits::tests::elias_fano_matches_the_plain_list ... ok
+test bits::tests::fields_round_trip_at_every_width ... ok
+test bits::tests::select_finds_every_set_bit ... ok
+test collection::tests::a_crash_before_the_manifest_leaves_the_last_commit ... ok
+test collection::tests::a_failed_commit_keeps_its_adds_and_deletes ... ok
+test collection::tests::an_error_after_the_commit_point_is_not_the_commit_s ... ok
+test collection::tests::collection_shrinking_commits_stay_logarithmic ... ok
+test collection::tests::deletes_touch_only_assigned_ids_and_open_only_its_own_files ... ok
+test collection::tests::matches_brute_force_through_adds_deletes_merges_and_reopens ... ok
+test collection::tests::old_manifest_refused_as_incompatible ... ok
+test column::tests::code_paths_refuse_other_kinds ... ok
+test column::tests::corrupt_columns_are_errors ... ok
+test column::tests::corrupt_encoded_columns_are_errors ... ok
+test column::tests::deep_sort_tuples_are_errors ... ok
+test column::tests::dict_rows_decode_within_their_bytes ... ok
+test column::tests::encodings_round_trip_edges ... ok
+test column::tests::merge_equals_rebuild ... ok
+test column::tests::merge_refuses_corrupt_dictionaries ... ok
+test column::tests::packed_filter_reads_no_values ... ok
+test column::tests::plain_rows_walk_once ... ok
+test column::tests::round_trip ... ok
+test column::tests::segments_carry_tags ... ok
+test column::tests::streaming_merge_equals_build ... ok
+test heap_bound::tests::dictionary_values_at_least_scanned ... ok
+test heap_bound::tests::held_bound_covers_the_token_past_its_most ... ok
+test heap_bound::tests::parts_numbered_once_as_the_walk_numbered_them ... ok
+test highlight::tests::field_highlighter_remembers_exact_bounds ... ok
+test highlight::tests::highlight_examples ... ok
+test highlight::tests::highlight_overlapping_ranges ... ok
+test highlight::tests::highlights_and_snippets_match_brute_force ... ok
+test highlight::tests::mark_terms_charged_exactly ... ok
+test highlight::tests::marks_equal_brute ... ok
+test highlight::tests::placement_equals_field_tokens ... ok
+test highlight::tests::repetitive_rows_take_linear_time ... ok
+test highlight::tests::slot_positions_agree_with_matches ... ok
+test highlight::tests::snippet_examples ... ok
+test highlight::tests::stacked_highlights_are_bounded ... ok
+test highlight::tests::tokens_equal_the_analyzers_over_the_bytes_read ... ok
+test msm::tests::block_may_match_cases ... ok
+test msm::tests::needs_term_cases ... ok
+test msm::tests::rows_equals_counting ... ok
+test oracle::v2::generators_cover_the_edges ... ok
+test query::matches_value::positions ... ok
+test query::tests::a_fuzzy_matcher_follows_its_terms ... ok
+test query::tests::a_search_keeps_every_engine ... ok
+test query::tests::additive_weights ... ok
+test query::tests::compatibility_forms_are_not_pattern_syntax ... ok
+test query::tests::deep_nesting_is_refused ... ok
+test query::tests::deep_span_refused ... ok
+test query::tests::edit_distances ... ok
+test query::tests::fuzzy_any_distance ... ok
+test query::tests::fuzzy_no_wrap ... ok
+test query::tests::huge_queries_take_linear_time ... ok
+test query::tests::long_words_split_in_linear_time ... ok
+test query::tests::matcher_agrees_with_matches ... ok
+test query::tests::matcher_spans ... ok
+test query::tests::matcher_unscored_patterns ... ok
+test query::tests::matches_rows ... ok
+test query::tests::parse_edge_cases ... ok
+test query::tests::parses_and_matches_phrases ... ok
+test query::tests::parses_patterns ... ok
+test query::tests::parses_the_grammar ... ok
+test query::tests::patterns_match_rows_and_nest_one_deeper ... ok
+test query::tests::pinned_terms_cases ... ok
+test query::tests::places_are_where_a_phrase_starts ... ok
+test query::tests::positive_terms_skip_unscored_and_negated ... ok
+test query::tests::query_words_split_like_the_analyzer ... ok
+test query::tests::regexes_match_whole_terms ... ok
+test query::tests::regular_expressions_match_as_the_regex_crate_does ... 
+thread 'query::tests::regular_expressions_match_as_the_regex_crate_does' (12105040) panicked at src/query.rs:1726:13:
+[ab]*a[ab]{10} matches no term, so it tests nothing
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test query::tests::tin_alternatives ... ok
+test query::tests::tin_and_not ... ok
+test query::tests::tin_contains ... ok
+test query::tests::tin_deep_nesting_refused ... ok
+test query::tests::tin_empty ... ok
+test query::tests::tin_juxtaposition_is_and ... ok
+test query::tests::tin_linear_time ... ok
+test query::tests::tin_lowercase_keywords_are_terms ... ok
+test query::tests::tin_minus_is_not_negation ... ok
+test query::tests::tin_multi_term_word_is_a_phrase ... ok
+test query::tests::tin_precedence ... ok
+test query::tests::tin_unsupported_constructs ... ok
+test query::tests::wildcards ... ok
+test regexes::tests::an_expression_compiles_once_a_search_and_never_a_row ... ok
+test rescore::tests::dense_dropped_unless_pinned ... ok
+test rescore::tests::empty_row_scores_zero ... ok
+test rescore::tests::index_equals_text ... ok
+test rescore::tests::k1_only_keeps_each_b ... ok
+test rescore::tests::rescore_equals_oracle ... ok
+test rescore::tests::stop_word_not_readded ... ok
+test rescore::tests::term_add_counts_once ... ok
+test scan::lanes_tests::each_row_has_its_own_lane ... ok
+test scan::lanes_tests::lanes_match_a_scalar_model ... ok
+test seg::fields::equal_positions ... ok
+test seg::fields::gaps_and_extents ... ok
+test seg::fields::merge_equals_rebuild ... ok
+test seg::fields::one_field_add_row_is_add ... ok
+test seg::fields::order_field_kept ... ok
+test seg::fields::refusals ... ok
+test seg::fields::two_field_build ... ok
+test seg::tests::groups_of_one_prefix_are_skipped ... ok
+test seg::tests::length_classes_bound_from_below ... ok
+test seg::tests::postings_read_back ... ok
+test seg::tests::short_scratch_writes_charged_once ... ok
+test seg::tests::span_count_limit ... ok
+test seg::tests::terms_start_at_any_key ... ok
+test seg::v7::bad_headers_are_errors ... ok
+test seg::v7::deep_checks_lengths_and_summaries ... ok
+test seg::v7::extents_checked_by_verify_not_open ... ok
+test seg::v7::fast_path_places_as_field_tokens ... ok
+test seg::v7::inline_positions_skip ... ok
+test seg::v7::resealed_damage_is_invalid_data_never_a_panic ... ok
+test seg::v7::round_trip ... ok
+test seg::v7::v6_refused ... ok
+test seg::v7::verify_stays_cheap ... ok
+test seg::v7::wide_numeric_columns ... ok
+test span::tests::eval_equals_brute ... ok
+test span::tests::keep_groups_never_merges ... ok
+test span::tests::regrouped_equals_written ... ok
+test span::tests::table_examples ... ok
+test span::tests::wide_spans_are_linear ... ok
+test span::tests::window_arithmetic_saturates ... ok
+test tests::a_buffer_that_moves_is_refused_not_misread ... ok
+test tests::a_build_in_batches_is_the_build_in_one ... 
+thread '<unnamed>' (12105420) panicked at src/lib.rs:4283:50:
+a host's builder bug
+
+thread '<unnamed>' (12105421) panicked at src/lib.rs:4283:50:
+a host's builder bug
+ok
+test tests::ands_over_segments_of_very_different_lengths ... ok
+test tests::at_least_needs_term ... ok
+test tests::block_bounds_never_underestimate ... ok
+test tests::cursor_is_the_ranked_list ... ok
+test tests::damaged_files_are_rejected ... ok
+test tests::empty_and_unicode_docs ... ok
+test tests::empty_query_matches_nothing ... ok
+test tests::errors_and_edges ... ok
+test tests::huge_tree_queries_plan_in_linear_time ... ok
+test tests::ids_in_any_order_and_custom_params ... ok
+test tests::k1_and_b_out_of_range_are_refused ... ok
+test tests::k_edges ... ok
+test tests::matches_brute_force ... ok
+test tests::merges_leave_the_scratch_directory_as_they_found_it ... ok
+test tests::opens_from_any_buffer ... ok
+test tests::pattern_limits ... ok
+test tests::patterns_match_among_similar_words ... ok
+test tests::patterns_match_brute_force ... ok
+test tests::short_exclusion_bitsets_are_refused ... ok
+test tests::stretch_skips_keep_exact_results ... ok
+test tests::ties_go_to_the_lowest_ids_in_any_order ... ok
+test tests::ties_go_to_the_lowest_rows ... ok
+test tests::ties_survive_rounding_over_thousands_of_terms ... ok
+test tests::tree_queries_match_brute_force ... ok
+test tin::outline::tests::outline_spans ... ok
+test tin::tests::at_least_forms ... ok
+test tin::tests::at_least_too_wide_agrees_with_compile ... ok
+test tin::tests::boost_numbers ... ok
+test tin::tests::boost_placements ... ok
+test tin::tests::constant_forms ... ok
+test tin::tests::error_spans ... ok
+test tin::tests::escapes ... ok
+test tin::tests::keywords_and_terms ... ok
+test tin::tests::lists_and_commas ... ok
+test tin::tests::literals_are_not_stemmed_and_stopwords_drop ... ok
+test tin::tests::lowering_at_least ... ok
+test tin::tests::lowering_at_least_in_spans ... ok
+test tin::tests::lowering_boosts ... ok
+test tin::tests::lowering_constants ... ok
+test tin::tests::lowering_patterns ... ok
+test tin::tests::lowering_phrases ... ok
+test tin::tests::lowering_spans ... ok
+test tin::tests::lowering_words ... ok
+test tin::tests::matches_lexing ... ok
+test tin::tests::numbers_and_suffixes ... ok
+test tin::tests::numbers_at_u32_max ... ok
+test tin::tests::pathological_text_is_refused ... ok
+test tin::tests::precedence_table ... ok
+test tin::tests::shape_error_spans ... ok
+test tin::tests::span_at_least_equals_brute ... ok
+test tin::tests::stacked_tokens_follow_positions ... ok
+test tin::tests::weights_examples ... ok
+test value::tests::crafted_wide_bytes_are_errors ... ok
+test value::tests::decimal_order_matches_the_text_reference ... ok
+test value::tests::edges ... ok
+test value::tests::numeric_text_round_trips ... ok
+test value::tests::range_order ... ok
+test value::tests::ranges ... ok
+test value::tests::wide_order_matches_a_text_reference ... ok
+
+failures:
+
+failures:
+    query::tests::regular_expressions_match_as_the_regex_crate_does
+
+test result: FAILED. 234 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 75.34s
+
+error: test failed, to rerun pass `--lib`
+     Running tests/memory.rs (target/debug/build/bitbm25/8144719937d9cf1a/out/memory-8144719937d9cf1a)
+
+running 28 tests
+test a_highlight_converts_once ... ok
+test a_highlight_sizes_its_value_once ... ok
+test a_querys_regular_expression_within_its_bound ... 500 groups within 18446744073709551615: peak 1686940, Ok((5268887, 1))
+500 groups within 67108864: peak 1686940, Ok((5268887, 1))
+many states within 18446744073709551615: peak 3028344, Ok((19788846, 1499))
+many states within 67108864: peak 3028344, Ok((19788846, 1499))
+a Unicode class within 18446744073709551615: peak 777210, Ok((12007218, 3000))
+a Unicode class within 67108864: peak 777210, Ok((12007218, 3000))
+a long alternation within 18446744073709551615: peak 1011586, Ok((12062941, 429))
+a long alternation within 67108864: peak 1011586, Ok((12062941, 429))
+word boundaries within 18446744073709551615: peak 777210, Ok((12007346, 3000))
+word boundaries within 67108864: peak 777210, Ok((12007346, 3000))
+ok
+test a_regular_expressions_search_state_within_its_count ... \w+ over few: 5 match, peak 45398 of 142437 counted (0.319)
+\w+ over ASCII: 4000 match, peak 38962 of 8507696 counted (0.005)
+\w+ over past ASCII: 4000 match, peak 45398 of 8507696 counted (0.005)
+foo.*bar over few: 1 match, peak 1979 of 25547 counted (0.077)
+foo.*bar over ASCII: 0 match, peak 1979 of 7434937 counted (0.000)
+foo.*bar over past ASCII: 0 match, peak 1979 of 7434937 counted (0.000)
+[a-z]{3,8} over few: 2 match, peak 1976 of 13957 counted (0.142)
+[a-z]{3,8} over ASCII: 0 match, peak 1976 of 8651578 counted (0.000)
+[a-z]{3,8} over past ASCII: 13 match, peak 1976 of 8651578 counted (0.000)
+a0|b0é|a1|b3é|a2|b6é|a3|b9é|a4 over few: 0 match, peak 35426 of 219433 counted (0.161)
+a0|b0é|a1|b3é|a2|b6é|a3|b9é|a4 over ASCII: 0 match, peak 1976 of 8301211 counted (0.000)
+a0|b0é|a1|b3é|a2|b6é|a3|b9é|a4 over past ASCII: 0 match, peak 35426 of 8301211 counted (0.004)
+[ab]*a[ab]{14} over few: 0 match, peak 1976 of 16113 counted (0.123)
+[ab]*a[ab]{14} over ASCII: 2001 match, peak 3302456 of 7880242 counted (0.419)
+[ab]*a[ab]{14} over past ASCII: 0 match, peak 4784 of 7880242 counted (0.001)
+(?:\w{0,9}a){8}\w* over few: 0 match, peak 1976 of 3360360 counted (0.001)
+(?:\w{0,9}a){8}\w* over ASCII: 3912 match, peak 372936 of 9672126 counted (0.039)
+(?:\w{0,9}a){8}\w* over past ASCII: 942 match, peak 372936 of 9672126 counted (0.039)
+\b\w+\b over few: 5 match, peak 39010 of 142827 counted (0.273)
+\b\w+\b over ASCII: 4000 match, peak 39010 of 8507816 counted (0.005)
+\b\w+\b over past ASCII: 4000 match, peak 39010 of 8507816 counted (0.005)
+\b(?:\w+b|a.*)\b over few: 1 match, peak 47782 of 145815 counted (0.328)
+\b(?:\w+b|a.*)\b over ASCII: 3002 match, peak 46262 of 8509184 counted (0.005)
+\b(?:\w+b|a.*)\b over past ASCII: 1698 match, peak 43526 of 8509184 counted (0.005)
+\b(?:é|ก|a|b)+\b over few: 3 match, peak 1992 of 23635 counted (0.084)
+\b(?:é|ก|a|b)+\b over ASCII: 4000 match, peak 1976 of 6949225 counted (0.000)
+\b(?:é|ก|a|b)+\b over past ASCII: 4000 match, peak 1992 of 6949225 counted (0.000)
+(?:(?:|a|b|é|ก){6})* over few: 3 match, peak 6636 of 27480 counted (0.241)
+(?:(?:|a|b|é|ก){6})* over ASCII: 4000 match, peak 5624 of 8396174 counted (0.001)
+(?:(?:|a|b|é|ก){6})* over past ASCII: 4000 match, peak 6636 of 8396174 counted (0.001)
+\p{L}{40}|.{0,30}a over few: 0 match, peak 1030296 of 3151073 counted (0.327)
+\p{L}{40}|.{0,30}a over ASCII: 1999 match, peak 1056968 of 9909832 counted (0.107)
+\p{L}{40}|.{0,30}a over past ASCII: 946 match, peak 1213904 of 9909832 counted (0.122)
+ok
+test builder_memory_bytes_counts_columns ... ok
+test builder_memory_bytes_tracks_heap ... ok
+test clone_is_cheap ... ok
+test empty_elements_within_budget ... standard, 0 bytes in 4096 elements within 65536 (bound 65536): admitted, peak 65536, heap 65536
+standard, 0 bytes in 4096 elements within 65536 (bound 65536): admitted, peak 65536, heap 65536
+whitespace, 0 bytes in 4096 elements within 65536 (bound 65536): admitted, peak 65536, heap 65536
+whitespace, 0 bytes in 4096 elements within 65536 (bound 65536): admitted, peak 65536, heap 65536
+simple, 0 bytes in 4096 elements within 65536 (bound 65536): admitted, peak 65536, heap 65536
+simple, 0 bytes in 4096 elements within 65536 (bound 65536): admitted, peak 65536, heap 65536
+literal, 0 bytes in 4096 elements within 65536 (bound 65536): admitted, peak 65536, heap 65536
+literal, 0 bytes in 4096 elements within 65536 (bound 65536): admitted, peak 65536, heap 65536
+ngram ngram=2,3, 0 bytes in 4096 elements within 65736 (bound 65736): admitted, peak 65536, heap 65736
+ngram ngram=2,3, 0 bytes in 4096 elements within 65536 (bound 65736): refused, peak 0
+edge_ngram ngram=2,4, 0 bytes in 4096 elements within 65568 (bound 65568): admitted, peak 65568, heap 65568
+edge_ngram ngram=2,4, 0 bytes in 4096 elements within 65536 (bound 65568): refused, peak 0
+chinese_compatible, 0 bytes in 4096 elements within 65536 (bound 65536): admitted, peak 65536, heap 65536
+chinese_compatible, 0 bytes in 4096 elements within 65536 (bound 65536): admitted, peak 65536, heap 65536
+jieba, 0 bytes in 4096 elements within 67392 (bound 67392): admitted, peak 66056, heap 67392
+jieba, 0 bytes in 4096 elements within 65536 (bound 67392): refused, peak 0
+jieba search_mode=off, 0 bytes in 4096 elements within 67008 (bound 67008): admitted, peak 66056, heap 67008
+jieba search_mode=off, 0 bytes in 4096 elements within 65536 (bound 67008): refused, peak 0
+chinese_compatible convert=t2s, 0 bytes in 4096 elements within 66936 (bound 66936): admitted, peak 65536, heap 66936
+chinese_compatible convert=t2s, 0 bytes in 4096 elements within 65536 (bound 66936): refused, peak 0
+chinese_compatible convert=s2twp, 0 bytes in 4096 elements within 66936 (bound 66936): admitted, peak 65536, heap 66936
+chinese_compatible convert=s2twp, 0 bytes in 4096 elements within 65536 (bound 66936): refused, peak 0
+chinese_compatible convert=tw2sp, 0 bytes in 4096 elements within 66936 (bound 66936): admitted, peak 65536, heap 66936
+chinese_compatible convert=tw2sp, 0 bytes in 4096 elements within 65536 (bound 66936): refused, peak 0
+jieba convert=t2s, 0 bytes in 4096 elements within 68792 (bound 68792): admitted, peak 66056, heap 68792
+jieba convert=t2s, 0 bytes in 4096 elements within 65536 (bound 68792): refused, peak 0
+icu, 0 bytes in 4096 elements within 66380 (bound 66380): admitted, peak 65536, heap 66380
+icu, 0 bytes in 4096 elements within 65536 (bound 66380): refused, peak 0
+lindera_ja, 0 bytes in 4096 elements within 69492 (bound 69492): admitted, peak 65536, heap 69492
+lindera_ja, 0 bytes in 4096 elements within 65536 (bound 69492): refused, peak 0
+lindera_ja reading_form=on nfkc=on, 0 bytes in 4096 elements within 655862 (bound 655862): admitted, peak 65536, heap 71228
+lindera_ja reading_form=on nfkc=on, 0 bytes in 4096 elements within 65536 (bound 655862): refused, peak 0
+lindera_ko, 0 bytes in 4096 elements within 70032 (bound 70032): admitted, peak 65536, heap 70032
+lindera_ko, 0 bytes in 4096 elements within 65536 (bound 70032): refused, peak 0
+lindera_zh, 0 bytes in 4096 elements within 66732 (bound 66732): admitted, peak 65536, heap 66732
+lindera_zh, 0 bytes in 4096 elements within 65536 (bound 66732): refused, peak 0
+ok
+test field_highlighter_refusal_bound_within_budget ... ok
+test field_highlighter_slots_outside_every_call ... per mark 90000, 67 bytes: peak 2237, heap 16470
+per mark 90000, 3 bytes: peak 115696, heap 93408
+per mark 90000, 67 bytes: peak 2237, heap 16470
+per mark 90000, 3 bytes: peak 1008, heap 93408
+per mark 0, 67 bytes: peak 2237, heap 16470
+per mark 0, 3 bytes: peak 115696, heap 3408
+per mark 0, 67 bytes: peak 2237, heap 16470
+per mark 0, 3 bytes: peak 1008, heap 3408
+ok
+test field_highlighter_slots_within_budget ... ok
+test folded_map_within_its_charge ... ngram ngram=2,3 accents=preserve, 6 bytes in 1 elements within 3216 (bound 3216): admitted, peak 1155, heap 3216
+ngram ngram=2,3 accents=preserve, 6 bytes in 1 elements within 65536 (bound 3216): admitted, peak 1155, heap 3216
+ngram ngram=2,3 accents=preserve, 6 bytes: tokenizer peak 302, charge 650
+ngram ngram=2,3 accents=preserve, 258 bytes in 1 elements within 162984 (bound 162984): admitted, peak 45939, heap 162984
+ngram ngram=2,3 accents=preserve, 258 bytes in 1 elements within 65536 (bound 162984): refused, peak 24275
+ngram ngram=2,3 accents=preserve, 258 bytes: tokenizer peak 18956, charge 19550
+ngram ngram=2,3 accents=preserve, 2050 bytes in 1 elements within 1299112 (bound 1299112): admitted, peak 364915, heap 1299112
+ngram ngram=2,3 accents=preserve, 2050 bytes in 1 elements within 65536 (bound 1299112): refused, peak 0
+ngram ngram=2,3 accents=preserve, 2050 bytes: tokenizer peak 151564, charge 153950
+ngram ngram=2,3 accents=preserve, 32770 bytes in 1 elements within 20775592 (bound 20775592): admitted, peak 5833075, heap 20775592
+ngram ngram=2,3 accents=preserve, 32770 bytes in 1 elements within 65536 (bound 20775592): refused, peak 0
+ngram ngram=2,3 accents=preserve, 32770 bytes: tokenizer peak 2424844, charge 2457950
+ngram ngram=2,3, 6 bytes in 1 elements within 3216 (bound 3216): admitted, peak 513, heap 3216
+ngram ngram=2,3, 6 bytes in 1 elements within 65536 (bound 3216): admitted, peak 513, heap 3216
+ngram ngram=2,3, 6 bytes: tokenizer peak 110, charge 650
+ngram ngram=2,3, 258 bytes in 1 elements within 162984 (bound 162984): admitted, peak 18819, heap 162984
+ngram ngram=2,3, 258 bytes in 1 elements within 65536 (bound 162984): refused, peak 17763
+ngram ngram=2,3, 258 bytes: tokenizer peak 9482, charge 19550
+ngram ngram=2,3, 2050 bytes in 1 elements within 1299112 (bound 1299112): admitted, peak 149635, heap 1299112
+ngram ngram=2,3, 2050 bytes in 1 elements within 65536 (bound 1299112): refused, peak 0
+ngram ngram=2,3, 2050 bytes: tokenizer peak 75786, charge 153950
+ngram ngram=2,3, 32770 bytes in 1 elements within 20775592 (bound 20775592): admitted, peak 2392195, heap 20775592
+ngram ngram=2,3, 32770 bytes in 1 elements within 65536 (bound 20775592): refused, peak 0
+ngram ngram=2,3, 32770 bytes: tokenizer peak 1212426, charge 2457950
+ngram ngram=2,3 accents=ascii, 6 bytes in 1 elements within 6392 (bound 6392): admitted, peak 1283, heap 6392
+ngram ngram=2,3 accents=ascii, 6 bytes in 1 elements within 65536 (bound 6392): admitted, peak 1283, heap 6392
+ngram ngram=2,3 accents=ascii, 6 bytes: tokenizer peak 310, charge 1100
+ngram ngram=2,3 accents=ascii, 258 bytes in 1 elements within 325928 (bound 325928): admitted, peak 62195, heap 325928
+ngram ngram=2,3 accents=ascii, 258 bytes in 1 elements within 65536 (bound 325928): refused, peak 18980
+ngram ngram=2,3 accents=ascii, 258 bytes: tokenizer peak 18964, charge 38900
+ngram ngram=2,3 accents=ascii, 2050 bytes in 1 elements within 2598184 (bound 2598184): admitted, peak 495859, heap 2598184
+ngram ngram=2,3 accents=ascii, 2050 bytes in 1 elements within 65536 (bound 2598184): refused, peak 0
+ngram ngram=2,3 accents=ascii, 2050 bytes: tokenizer peak 151572, charge 307700
+ngram ngram=2,3 accents=ascii, 32770 bytes in 1 elements within 41551144 (bound 41551144): admitted, peak 7930099, heap 41551144
+ngram ngram=2,3 accents=ascii, 32770 bytes in 1 elements within 65536 (bound 41551144): refused, peak 0
+ngram ngram=2,3 accents=ascii, 32770 bytes: tokenizer peak 2424852, charge 4915700
+ok
+test folding_a_word_holds_no_run_of_marks ... literal maxtoken=4 long=discard, 20000 bytes within 380258 (bound 380258): admitted, peak 25, heap 380258
+literal maxtoken=4 long=discard, 20000 bytes within 65536 (bound 380258): refused, peak 0
+literal maxtoken=4 long=discard, 20001 bytes within 380277 (bound 380277): admitted, peak 377, heap 380277
+literal maxtoken=4 long=discard, 20001 bytes within 65536 (bound 380277): refused, peak 0
+literal maxtoken=4 long=truncate accents=fold case=preserve, 20001 bytes within 380277 (bound 380277): admitted, peak 377, heap 380277
+literal maxtoken=4 long=truncate accents=fold case=preserve, 20001 bytes within 65536 (bound 380277): refused, peak 0
+literal maxtoken=4 long=discard accents=preserve stop=english, 20001 bytes within 380277 (bound 380277): admitted, peak 81928, heap 380277
+literal maxtoken=4 long=discard accents=preserve stop=english, 20001 bytes within 65536 (bound 380277): refused, peak 0
+literal maxtoken=4 long=discard accents=preserve stem=english, 20001 bytes within 380297 (bound 380297): admitted, peak 81928, heap 380297
+literal maxtoken=4 long=discard accents=preserve stem=english, 20001 bytes within 65536 (bound 380297): refused, peak 0
+ok
+test fuzzy_rows_within_their_cap ... ok
+test highlight_bound_of_far_fuzzy_terms ... word~4000000000: 131072 marks, peak 30103127, heap 256578972 (bound 252865266; word~2's 215395772)
+word~4294967295: 131072 marks, peak 30103127, heap 256578972 (bound 252865266; word~2's 215395772)
+ok
+test highlight_heap_per_document_byte ... english standard: 1048577 bytes, 173485 tokens, 13396 marks: peak 13982579 (13.3x), held 5593971 (5.3x)
+english standard, marks alone: peak 13575723 (12.9x), held 1018160 (1.0x)
+english standard stem=english: 1048577 bytes, 173485 tokens, 13396 marks: peak 13969178 (13.3x), held 5580570 (5.3x)
+english standard stem=english, marks alone: peak 13575715 (12.9x), held 1018158 (1.0x)
+english whitespace: 1048577 bytes, 173485 tokens, 13396 marks: peak 13982571 (13.3x), held 5593963 (5.3x)
+english whitespace, marks alone: peak 13575723 (12.9x), held 1018160 (1.0x)
+one-letter standard: 1048576 bytes, 524288 tokens, 125719 marks: peak 42581526 (40.6x), held 25804310 (24.6x)
+one-letter standard, marks alone: peak 33672305 (32.1x), held 9554698 (9.1x)
+one-letter standard stem=english: 1048576 bytes, 524288 tokens, 125719 marks: peak 42581526 (40.6x), held 25804310 (24.6x)
+one-letter standard stem=english, marks alone: peak 33672305 (32.1x), held 9554698 (9.1x)
+one-letter whitespace: 1048576 bytes, 524288 tokens, 125719 marks: peak 42581526 (40.6x), held 25804310 (24.6x)
+one-letter whitespace, marks alone: peak 33672305 (32.1x), held 9554698 (9.1x)
+ok
+test highlight_heap_within_its_bound ... one letter, several parts (whitespace, tokens true): 524288 bytes, 262144 tokens, 524287 marks: peak 164364327 (313.5/byte), bound 281806016 (537.5/byte, 1.7x the peak), charged 83623642
+one letter, several parts (whitespace, tokens true) within 281806015 of its bound 281806016: refused, peak 12582973
+one letter, several parts (whitespace, tokens true) within 35225752 of its bound 281806016: refused, peak 1513725
+one letter, several parts (whitespace, tokens false): 524288 bytes, 0 tokens, 524287 marks: peak 141558303 (270.0/byte), bound 256640192 (489.5/byte, 1.8x the peak), charged 51380028
+one letter, several parts (whitespace, tokens false) within 256640191 of its bound 256640192: refused, peak 12582973
+one letter, several parts (whitespace, tokens false) within 32080024 of its bound 256640192: refused, peak 1507357
+pinned gap (whitespace, tokens true): 524288 bytes, 262144 tokens, 87381 marks: peak 26738893 (51.0/byte), bound 126091736 (240.5/byte, 4.7x the peak), charged 25690014
+pinned gap (whitespace, tokens true) within 126091735 of its bound 126091736: refused, peak 12582975
+pinned gap (whitespace, tokens true) within 15761467 of its bound 126091736: refused, peak 1441887
+pinned gap (whitespace, tokens false): 524288 bytes, 0 tokens, 87381 marks: peak 21321251 (40.7/byte), bound 126091736 (240.5/byte, 5.9x the peak), charged 17126676
+pinned gap (whitespace, tokens false) within 126091735 of its bound 126091736: refused, peak 12582975
+pinned gap (whitespace, tokens false) within 15761467 of its bound 126091736: refused, peak 1441887
+proximity (whitespace, tokens true): 524288 bytes, 262144 tokens, 174762 marks: peak 44040355 (84.0/byte), bound 144966232 (276.5/byte, 3.3x the peak), charged 51380028
+proximity (whitespace, tokens true) within 144966231 of its bound 144966232: refused, peak 12582975
+proximity (whitespace, tokens true) within 18120779 of its bound 144966232: refused, peak 1441887
+proximity (whitespace, tokens false): 524288 bytes, 0 tokens, 174762 marks: peak 33205087 (63.3/byte), bound 144966232 (276.5/byte, 4.4x the peak), charged 34253352
+proximity (whitespace, tokens false) within 144966231 of its bound 144966232: refused, peak 12582975
+proximity (whitespace, tokens false) within 18120779 of its bound 144966232: refused, peak 1441887
+grams (ngram ngram=1,3, tokens true): 524289 bytes, 1048572 tokens, 58360 marks: peak 65097303 (124.2/byte), bound 737152176 (1406.0/byte, 11.3x the peak), charged 4142893
+grams (ngram ngram=1,3, tokens true) within 737152175 of its bound 737152176: admitted, peak 65097239, heap 604055938
+grams (ngram ngram=1,3, tokens true) within 92144022 of its bound 737152176: refused, peak 19223917
+grams (ngram ngram=1,3, tokens false): 524289 bytes, 0 tokens, 58360 marks: peak 63277970 (120.7/byte), bound 724569276 (1382.0/byte, 11.5x the peak), charged 1557612
+grams (ngram ngram=1,3, tokens false) within 724569275 of its bound 724569276: admitted, peak 63277906, heap 588887793
+grams (ngram ngram=1,3, tokens false) within 90571159 of its bound 724569276: refused, peak 19223917
+edge grams (edge_ngram ngram=2,4, tokens true): 524289 bytes, 116433 tokens, 1353 marks: peak 7127777 (13.6/byte), bound 187435336 (357.5/byte, 26.3x the peak), charged 43733
+edge grams (edge_ngram ngram=2,4, tokens true) within 187435335 of its bound 187435336: admitted, peak 7127777, heap 49986741
+edge grams (edge_ngram ngram=2,4, tokens true) within 23429417 of its bound 187435336: refused, peak 2252676
+edge grams (edge_ngram ngram=2,4, tokens false): 524289 bytes, 0 tokens, 1353 marks: peak 6348624 (12.1/byte), bound 183241036 (349.5/byte, 28.9x the peak), charged 6076
+edge grams (edge_ngram ngram=2,4, tokens false) within 183241035 of its bound 183241036: admitted, peak 6348616, heap 48551888
+edge grams (edge_ngram ngram=2,4, tokens false) within 22905129 of its bound 183241036: refused, peak 2246084
+huge word (whitespace maxtoken=none, tokens true): 1048576 bytes, 1 tokens, 1 marks: peak 2097724 (2.0/byte), bound 448267302 (427.5/byte, 213.7x the peak), charged 1048600
+huge word (whitespace maxtoken=none, tokens true) within 448267301 of its bound 448267302: admitted, peak 2097724, heap 22020374
+huge word (whitespace maxtoken=none, tokens true) within 56033412 of its bound 448267302: admitted, peak 2097724, heap 22020374
+huge word (whitespace maxtoken=none, tokens false): 1048576 bytes, 0 tokens, 1 marks: peak 1049092 (1.0/byte), bound 410518566 (391.5/byte, 391.3x the peak), charged 0
+huge word (whitespace maxtoken=none, tokens false) within 410518565 of its bound 410518566: admitted, peak 1049092, heap 20971774
+huge word (whitespace maxtoken=none, tokens false) within 51314820 of its bound 410518566: admitted, peak 1049092, heap 20971774
+split words (standard maxtoken=4, tokens true): 524289 bytes, 139722 tokens, 338 marks: peak 12640054 (24.1/byte), bound 571477394 (1090.0/byte, 45.2x the peak), charged 9328
+split words (standard maxtoken=4, tokens true) within 571477393 of its bound 571477394: admitted, peak 12640046, heap 59827140
+split words (standard maxtoken=4, tokens true) within 71434674 of its bound 571477394: refused, peak 6222926
+split words (standard maxtoken=4, tokens false): 524289 bytes, 0 tokens, 338 marks: peak 12640062 (24.1/byte), bound 558894458 (1066.0/byte, 44.2x the peak), charged 392
+split words (standard maxtoken=4, tokens false) within 558894457 of its bound 558894458: admitted, peak 12640046, heap 58141540
+split words (standard maxtoken=4, tokens false) within 69861807 of its bound 558894458: refused, peak 6219630
+split stemmed words (standard stem=greek maxtoken=4, tokens true): 524289 bytes, 132916 tokens, 819 marks: peak 12583803 (24.0/byte), bound 38193398566 (72848.0/byte, 3035.1x the peak), charged 285012
+split stemmed words (standard stem=greek maxtoken=4, tokens true) within 38193398565 of its bound 38193398566: admitted, peak 12583791, heap 65155989
+split stemmed words (standard stem=greek maxtoken=4, tokens true) within 4774174820 of its bound 38193398566: admitted, peak 12583791, heap 65155989
+split stemmed words (standard stem=greek maxtoken=4, tokens false): 524289 bytes, 0 tokens, 819 marks: peak 12583791 (24.0/byte), bound 37451005342 (71432.0/byte, 2976.1x the peak), charged 160524
+split stemmed words (standard stem=greek maxtoken=4, tokens false) within 37451005341 of its bound 37451005342: admitted, peak 12583791, heap 63436509
+split stemmed words (standard stem=greek maxtoken=4, tokens false) within 4681375667 of its bound 37451005342: admitted, peak 12583791, heap 63436509
+distinct terms (whitespace, tokens true): 447642 bytes, 65536 tokens, 11112 marks: peak 15324330 (34.2/byte), bound 145916392 (326.0/byte, 9.5x the peak), charged 332392
+distinct terms (whitespace, tokens true) within 145916391 of its bound 145916392: admitted, peak 15324330, heap 44954122
+distinct terms (whitespace, tokens true) within 18239549 of its bound 145916392: refused, peak 2242264
+distinct terms (whitespace, tokens false): 447642 bytes, 0 tokens, 11112 marks: peak 15324330 (34.2/byte), bound 140544688 (314.0/byte, 9.2x the peak), charged 196
+distinct terms (whitespace, tokens false) within 140544687 of its bound 140544688: admitted, peak 15324330, heap 43049062
+distinct terms (whitespace, tokens false) within 17568086 of its bound 140544688: refused, peak 2238776
+folded and stemmed (standard stem=english, tokens true): 524289 bytes, 66461 tokens, 15532 marks: peak 7448295 (14.2/byte), bound 358616455 (684.0/byte, 48.1x the peak), charged 673332
+folded and stemmed (standard stem=english, tokens true) within 358616454 of its bound 358616455: admitted, peak 7448279, heap 37633242
+folded and stemmed (standard stem=english, tokens true) within 44827056 of its bound 358616455: refused, peak 2925806
+folded and stemmed (standard stem=english, tokens false): 524289 bytes, 0 tokens, 15532 marks: peak 6296776 (12.0/byte), bound 346033519 (660.0/byte, 55.0x the peak), charged 156604
+folded and stemmed (standard stem=english, tokens false) within 346033518 of its bound 346033519: admitted, peak 6296760, heap 35521450
+folded and stemmed (standard stem=english, tokens false) within 43254189 of its bound 346033519: refused, peak 2916622
+array (whitespace, tokens true): 131072 bytes, 65536 tokens, 70217 marks: peak 15373614 (117.3/byte), bound 54594295 (416.5/byte, 3.6x the peak), charged 3052063
+array (whitespace, tokens true) within 54594294 of its bound 54594295: admitted, peak 15373614, heap 39494761
+array (whitespace, tokens true) within 6824286 of its bound 54594295: refused, peak 1089895
+array (whitespace, tokens false): 131072 bytes, 0 tokens, 70217 marks: peak 12939411 (98.7/byte), bound 52628215 (401.5/byte, 4.1x the peak), charged 917476
+array (whitespace, tokens false) within 52628214 of its bound 52628215: admitted, peak 12939411, heap 35787310
+array (whitespace, tokens false) within 6578526 of its bound 52628215: refused, peak 1088871
+ok
+test highlight_token_past_its_most_within_budget ... ok
+test icu_runs_within_budget ... icu, 25155 bytes in 1 elements within 9322366 (bound 9322366): admitted, peak 1012888, heap 9322366
+icu, 25155 bytes in 1 elements within 786432 (bound 9322366): refused, peak 0
+ok
+test jieba_lists_within_budget ... jieba, 262080 bytes in 1 elements within 279937320 (bound 279937320): admitted, peak 22015144, heap 279937320
+jieba, 262080 bytes in 1 elements within 8388608 (bound 279937320): refused, peak 0
+ok
+test lindera_nfkc_map_within_budget ... lindera_ja reading_form=on nfkc=on, 12288 bytes in 1 elements within 7725909494 (bound 7725909494): admitted, peak 9534932, heap 138133470
+lindera_ja reading_form=on nfkc=on, 12288 bytes in 1 elements within 1048576 (bound 7725909494): refused, peak 0
+ok
+test merge_heap_within_budget ... 1 threads: peak 8543705, budget 26037605, needed 26037605
+1 threads: peak 8543705, budget 104150420, needed 26037605
+4 threads: peak 11200658, budget 84826078, needed 84826078
+4 threads: peak 10783578, budget 339304312, needed 84826078
+ok
+test opencc_map_within_budget ... chinese_compatible convert=t2s long=discard, 1048576 bytes in 1 elements within 514851986 (bound 514851986): admitted, peak 38899633, heap 514851986
+chinese_compatible convert=t2s long=discard, 1048576 bytes in 1 elements within 25165824 (bound 514851986): refused, peak 0
+ok
+test ordinary_regular_expressions_fit_a_small_limit ... foo.*bar: peak 2513, Ok((68027, 2))
+\w+: peak 39496, Ok((355275, 3))
+[a-z]{3,8}: peak 2510, Ok((34297, 2))
+foo0bar|foo1bar|foo2: peak 11103, Ok((125320, 1))
+ok
+test packaged_heap_within_their_charge ... lindera_ja, 98318 bytes in 1 elements within 124037990 (bound 124037990): admitted, peak 2592232, heap 124037990
+lindera_ja, 98318 bytes in 1 elements within 15504748 (bound 124037990): refused, peak 0
+lindera_ja, 98318 bytes in 1 elements within 1048576 (bound 124037990): refused, peak 0
+lindera_ja, 81921 bytes in 1 elements within 122840779 (bound 122840779): admitted, peak 5893075, heap 122840779
+lindera_ja, 81921 bytes in 1 elements within 15355097 (bound 122840779): refused, peak 0
+lindera_ja, 81921 bytes in 1 elements within 1048576 (bound 122840779): refused, peak 0
+lindera_ja, 24576 bytes in 1 elements within 51786076 (bound 51786076): admitted, peak 3195640, heap 51786076
+lindera_ja, 24576 bytes in 1 elements within 6473259 (bound 51786076): refused, peak 0
+lindera_ja, 24576 bytes in 1 elements within 1048576 (bound 51786076): refused, peak 0
+lindera_ja, 122880 bytes in 1 elements within 130746628 (bound 130746628): admitted, peak 4802603, heap 130746628
+lindera_ja, 122880 bytes in 1 elements within 16343328 (bound 130746628): refused, peak 0
+lindera_ja, 122880 bytes in 1 elements within 1048576 (bound 130746628): refused, peak 0
+lindera_ja, 81930 bytes in 1 elements within 122841418 (bound 122841418): admitted, peak 2002853, heap 122841418
+lindera_ja, 81930 bytes in 1 elements within 15355177 (bound 122841418): refused, peak 0
+lindera_ja, 81930 bytes in 1 elements within 1048576 (bound 122841418): refused, peak 0
+lindera_ja, 81927 bytes in 1 elements within 122841205 (bound 122841205): admitted, peak 7560550, heap 122841205
+lindera_ja, 81927 bytes in 1 elements within 15355150 (bound 122841205): refused, peak 0
+lindera_ja, 81927 bytes in 1 elements within 1048576 (bound 122841205): refused, peak 0
+lindera_ja nfkc=on, 98318 bytes in 1 elements within 426562942 (bound 426562942): admitted, peak 3050984, heap 426562942
+lindera_ja nfkc=on, 98318 bytes in 1 elements within 53320367 (bound 426562942): refused, peak 0
+lindera_ja nfkc=on, 98318 bytes in 1 elements within 1048576 (bound 426562942): refused, peak 0
+lindera_ja nfkc=on, 81921 bytes in 1 elements within 368538998 (bound 368538998): admitted, peak 6351827, heap 368538998
+lindera_ja nfkc=on, 81921 bytes in 1 elements within 46067374 (bound 368538998): refused, peak 0
+lindera_ja nfkc=on, 81921 bytes in 1 elements within 1048576 (bound 368538998): refused, peak 0
+lindera_ja nfkc=on, 24576 bytes in 1 elements within 155521890 (bound 155521890): admitted, peak 10321364, heap 155521890
+lindera_ja nfkc=on, 24576 bytes in 1 elements within 19440236 (bound 155521890): refused, peak 0
+lindera_ja nfkc=on, 24576 bytes in 1 elements within 1048576 (bound 155521890): refused, peak 0
+lindera_ja nfkc=on, 122880 bytes in 1 elements within 513480806 (bound 513480806): admitted, peak 4945956, heap 513480806
+lindera_ja nfkc=on, 122880 bytes in 1 elements within 64185100 (bound 513480806): refused, peak 0
+lindera_ja nfkc=on, 122880 bytes in 1 elements within 1048576 (bound 513480806): refused, peak 0
+lindera_ja nfkc=on, 81930 bytes in 1 elements within 368570810 (bound 368570810): admitted, peak 2461605, heap 368570810
+lindera_ja nfkc=on, 81930 bytes in 1 elements within 46071351 (bound 368570810): refused, peak 0
+lindera_ja nfkc=on, 81930 bytes in 1 elements within 1048576 (bound 368570810): refused, peak 0
+lindera_ja nfkc=on, 81927 bytes in 1 elements within 368560206 (bound 368560206): admitted, peak 8019302, heap 368560206
+lindera_ja nfkc=on, 81927 bytes in 1 elements within 46070025 (bound 368560206): refused, peak 0
+lindera_ja nfkc=on, 81927 bytes in 1 elements within 1048576 (bound 368560206): refused, peak 0
+lindera_ja reading_form=on, 98318 bytes in 1 elements within 61815350774 (bound 61815350774): admitted, peak 4013413, heap 134149706
+lindera_ja reading_form=on, 98318 bytes in 1 elements within 7726918846 (bound 61815350774): admitted, peak 4013413, heap 134149706
+lindera_ja reading_form=on, 98318 bytes in 1 elements within 1048576 (bound 61815350774): refused, peak 0
+lindera_ja reading_form=on, 81921 bytes in 1 elements within 52345492982 (bound 52345492982): admitted, peak 6868462, heap 133641209
+lindera_ja reading_form=on, 81921 bytes in 1 elements within 6543186622 (bound 52345492982): admitted, peak 6868462, heap 133641209
+lindera_ja reading_form=on, 81921 bytes in 1 elements within 1048576 (bound 52345492982): refused, peak 0
+lindera_ja reading_form=on, 24576 bytes in 1 elements within 15451817462 (bound 15451817462): admitted, peak 3195640, heap 56515579
+lindera_ja reading_form=on, 24576 bytes in 1 elements within 1931477182 (bound 15451817462): admitted, peak 3195656, heap 56515579
+lindera_ja reading_form=on, 24576 bytes in 1 elements within 1048576 (bound 15451817462): refused, peak 0
+lindera_ja reading_form=on, 122880 bytes in 1 elements within 81033954806 (bound 81033954806): admitted, peak 4802603, heap 132832244
+lindera_ja reading_form=on, 122880 bytes in 1 elements within 10129244350 (bound 81033954806): admitted, peak 4802619, heap 132832244
+lindera_ja reading_form=on, 122880 bytes in 1 elements within 1048576 (bound 81033954806): refused, peak 0
+lindera_ja reading_form=on, 81930 bytes in 1 elements within 52350690806 (bound 52350690806): admitted, peak 2741137, heap 133687569
+lindera_ja reading_form=on, 81930 bytes in 1 elements within 6543836350 (bound 52350690806): admitted, peak 2741137, heap 133687569
+lindera_ja reading_form=on, 81930 bytes in 1 elements within 1048576 (bound 52350690806): refused, peak 0
+lindera_ja reading_form=on, 81927 bytes in 1 elements within 52348958198 (bound 52348958198): admitted, peak 8296990, heap 133222855
+lindera_ja reading_form=on, 81927 bytes in 1 elements within 6543619774 (bound 52348958198): admitted, peak 8296990, heap 133222855
+lindera_ja reading_form=on, 81927 bytes in 1 elements within 1048576 (bound 52348958198): refused, peak 0
+lindera_ja nfkc=on reading_form=on maxtoken=none, 98318 bytes in 1 elements within 139135772918 (bound 139135772918): admitted, peak 4472165, heap 139065256
+lindera_ja nfkc=on reading_form=on maxtoken=none, 98318 bytes in 1 elements within 17391971614 (bound 139135772918): admitted, peak 4472165, heap 139065256
+lindera_ja nfkc=on reading_form=on maxtoken=none, 98318 bytes in 1 elements within 1048576 (bound 139135772918): refused, peak 0
+lindera_ja nfkc=on reading_form=on maxtoken=none, 81921 bytes in 1 elements within 116770789622 (bound 116770789622): admitted, peak 7327214, heap 138556759
+lindera_ja nfkc=on reading_form=on maxtoken=none, 81921 bytes in 1 elements within 14596348702 (bound 116770789622): admitted, peak 7327214, heap 138556759
+lindera_ja nfkc=on reading_form=on maxtoken=none, 81921 bytes in 1 elements within 1048576 (bound 116770789622): refused, peak 0
+lindera_ja nfkc=on reading_form=on maxtoken=none, 24576 bytes in 1 elements within 34779171062 (bound 34779171062): admitted, peak 10321364, heap 138957022
+lindera_ja nfkc=on reading_form=on maxtoken=none, 24576 bytes in 1 elements within 4347396382 (bound 34779171062): admitted, peak 10321364, heap 138957022
+lindera_ja nfkc=on reading_form=on maxtoken=none, 24576 bytes in 1 elements within 1048576 (bound 34779171062): refused, peak 0
+lindera_ja nfkc=on reading_form=on maxtoken=none, 122880 bytes in 1 elements within 177670719734 (bound 177670719734): admitted, peak 4970277, heap 137737768
+lindera_ja nfkc=on reading_form=on maxtoken=none, 122880 bytes in 1 elements within 22208839966 (bound 177670719734): admitted, peak 4970293, heap 137737768
+lindera_ja nfkc=on reading_form=on maxtoken=none, 122880 bytes in 1 elements within 1048576 (bound 177670719734): refused, peak 0
+lindera_ja nfkc=on reading_form=on maxtoken=none, 81930 bytes in 1 elements within 116783065334 (bound 116783065334): admitted, peak 3199889, heap 138603119
+lindera_ja nfkc=on reading_form=on maxtoken=none, 81930 bytes in 1 elements within 14597883166 (bound 116783065334): admitted, peak 3199889, heap 138603119
+lindera_ja nfkc=on reading_form=on maxtoken=none, 81930 bytes in 1 elements within 1048576 (bound 116783065334): refused, peak 0
+lindera_ja nfkc=on reading_form=on maxtoken=none, 81927 bytes in 1 elements within 116778973430 (bound 116778973430): admitted, peak 8755742, heap 138138405
+lindera_ja nfkc=on reading_form=on maxtoken=none, 81927 bytes in 1 elements within 14597371678 (bound 116778973430): admitted, peak 8755742, heap 138138405
+lindera_ja nfkc=on reading_form=on maxtoken=none, 81927 bytes in 1 elements within 1048576 (bound 116778973430): refused, peak 0
+lindera_ko, 98355 bytes in 1 elements within 138459581 (bound 138459581): admitted, peak 2869972, heap 138459581
+lindera_ko, 98355 bytes in 1 elements within 17307447 (bound 138459581): refused, peak 0
+lindera_ko, 98355 bytes in 1 elements within 1048576 (bound 138459581): refused, peak 0
+lindera_ko, 81945 bytes in 1 elements within 137261383 (bound 137261383): admitted, peak 7434306, heap 137261383
+lindera_ko, 81945 bytes in 1 elements within 17157672 (bound 137261383): refused, peak 0
+lindera_ko, 81945 bytes in 1 elements within 1048576 (bound 137261383): refused, peak 0
+lindera_ko, 24576 bytes in 1 elements within 57193336 (bound 57193336): admitted, peak 3195640, heap 57193336
+lindera_ko, 24576 bytes in 1 elements within 7149167 (bound 57193336): refused, peak 0
+lindera_ko, 24576 bytes in 1 elements within 1048576 (bound 57193336): refused, peak 0
+lindera_ko, 122880 bytes in 1 elements within 145165528 (bound 145165528): admitted, peak 4802603, heap 145165528
+lindera_ko, 122880 bytes in 1 elements within 18145691 (bound 145165528): refused, peak 0
+lindera_ko, 122880 bytes in 1 elements within 1048576 (bound 145165528): refused, peak 0
+lindera_ko, 81936 bytes in 1 elements within 137260744 (bound 137260744): admitted, peak 710363, heap 137260744
+lindera_ko, 81936 bytes in 1 elements within 17157593 (bound 137260744): refused, peak 0
+lindera_ko, 81936 bytes in 1 elements within 1048576 (bound 137260744): refused, peak 0
+lindera_ko, 81930 bytes in 1 elements within 137260318 (bound 137260318): admitted, peak 9972542, heap 137260318
+lindera_ko, 81930 bytes in 1 elements within 17157539 (bound 137260318): refused, peak 0
+lindera_ko, 81930 bytes in 1 elements within 1048576 (bound 137260318): refused, peak 0
+lindera_ko nfkc=on, 98355 bytes in 1 elements within 426693930 (bound 426693930): admitted, peak 3328724, heap 426693930
+lindera_ko nfkc=on, 98355 bytes in 1 elements within 53336741 (bound 426693930): refused, peak 0
+lindera_ko nfkc=on, 98355 bytes in 1 elements within 1048576 (bound 426693930): refused, peak 0
+lindera_ko nfkc=on, 81945 bytes in 1 elements within 368623830 (bound 368623830): admitted, peak 7893058, heap 368623830
+lindera_ko nfkc=on, 81945 bytes in 1 elements within 46077978 (bound 368623830): refused, peak 0
+lindera_ko nfkc=on, 81945 bytes in 1 elements within 1048576 (bound 368623830): refused, peak 0
+lindera_ko nfkc=on, 24576 bytes in 1 elements within 169940790 (bound 169940790): admitted, peak 10321364, heap 169940790
+lindera_ko nfkc=on, 24576 bytes in 1 elements within 21242598 (bound 169940790): refused, peak 0
+lindera_ko nfkc=on, 24576 bytes in 1 elements within 1048576 (bound 169940790): refused, peak 0
+lindera_ko nfkc=on, 122880 bytes in 1 elements within 513480806 (bound 513480806): admitted, peak 4945876, heap 513480806
+lindera_ko nfkc=on, 122880 bytes in 1 elements within 64185100 (bound 513480806): refused, peak 0
+lindera_ko nfkc=on, 122880 bytes in 1 elements within 1048576 (bound 513480806): refused, peak 0
+lindera_ko nfkc=on, 81936 bytes in 1 elements within 368592018 (bound 368592018): admitted, peak 1136347, heap 368592018
+lindera_ko nfkc=on, 81936 bytes in 1 elements within 46074002 (bound 368592018): refused, peak 0
+lindera_ko nfkc=on, 81936 bytes in 1 elements within 1048576 (bound 368592018): refused, peak 0
+lindera_ko nfkc=on, 81930 bytes in 1 elements within 368570810 (bound 368570810): admitted, peak 10431294, heap 368570810
+lindera_ko nfkc=on, 81930 bytes in 1 elements within 46071351 (bound 368570810): refused, peak 0
+lindera_ko nfkc=on, 81930 bytes in 1 elements within 1048576 (bound 368570810): refused, peak 0
+lindera_ko reading_form=on, 98355 bytes in 1 elements within 61836719606 (bound 61836719606): admitted, peak 3564133, heap 143863451
+lindera_ko reading_form=on, 98355 bytes in 1 elements within 7729589950 (bound 61836719606): admitted, peak 3564133, heap 143863451
+lindera_ko reading_form=on, 98355 bytes in 1 elements within 1048576 (bound 61836719606): refused, peak 0
+lindera_ko reading_form=on, 81945 bytes in 1 elements within 52359353846 (bound 52359353846): admitted, peak 7671590, heap 142928136
+lindera_ko reading_form=on, 81945 bytes in 1 elements within 6544919230 (bound 52359353846): admitted, peak 7671590, heap 142928136
+lindera_ko reading_form=on, 81945 bytes in 1 elements within 1048576 (bound 52359353846): refused, peak 0
+lindera_ko reading_form=on, 24576 bytes in 1 elements within 15451817462 (bound 15451817462): admitted, peak 3195640, heap 60227095
+lindera_ko reading_form=on, 24576 bytes in 1 elements within 1931477182 (bound 15451817462): admitted, peak 3195656, heap 60227095
+lindera_ko reading_form=on, 24576 bytes in 1 elements within 1048576 (bound 15451817462): refused, peak 0
+lindera_ko reading_form=on, 122880 bytes in 1 elements within 81033954806 (bound 81033954806): admitted, peak 4802603, heap 142729022
+lindera_ko reading_form=on, 122880 bytes in 1 elements within 10129244350 (bound 81033954806): admitted, peak 4802619, heap 142729022
+lindera_ko reading_form=on, 122880 bytes in 1 elements within 1048576 (bound 81033954806): refused, peak 0
+lindera_ko reading_form=on, 81936 bytes in 1 elements within 52354156022 (bound 52354156022): admitted, peak 1052315, heap 142863405
+lindera_ko reading_form=on, 81936 bytes in 1 elements within 6544269502 (bound 52354156022): admitted, peak 1052315, heap 142863405
+lindera_ko reading_form=on, 81936 bytes in 1 elements within 1048576 (bound 52354156022): refused, peak 0
+lindera_ko reading_form=on, 81930 bytes in 1 elements within 52350690806 (bound 52350690806): admitted, peak 10162981, heap 142889112
+lindera_ko reading_form=on, 81930 bytes in 1 elements within 6543836350 (bound 52350690806): admitted, peak 10162981, heap 142889112
+lindera_ko reading_form=on, 81930 bytes in 1 elements within 1048576 (bound 52350690806): refused, peak 0
+lindera_ko nfkc=on reading_form=on maxtoken=none, 98355 bytes in 1 elements within 139186239734 (bound 139186239734): admitted, peak 4022885, heap 148779001
+lindera_ko nfkc=on reading_form=on maxtoken=none, 98355 bytes in 1 elements within 17398279966 (bound 139186239734): admitted, peak 4022885, heap 148779001
+lindera_ko nfkc=on reading_form=on maxtoken=none, 98355 bytes in 1 elements within 1048576 (bound 139186239734): refused, peak 0
+lindera_ko nfkc=on reading_form=on maxtoken=none, 81945 bytes in 1 elements within 116803524854 (bound 116803524854): admitted, peak 8130342, heap 147843686
+lindera_ko nfkc=on reading_form=on maxtoken=none, 81945 bytes in 1 elements within 14600440606 (bound 116803524854): admitted, peak 8130342, heap 147843686
+lindera_ko nfkc=on reading_form=on maxtoken=none, 81945 bytes in 1 elements within 1048576 (bound 116803524854): refused, peak 0
+lindera_ko nfkc=on reading_form=on maxtoken=none, 24576 bytes in 1 elements within 34779171062 (bound 34779171062): admitted, peak 10321364, heap 148853800
+lindera_ko nfkc=on reading_form=on maxtoken=none, 24576 bytes in 1 elements within 4347396382 (bound 34779171062): admitted, peak 10321364, heap 148853800
+lindera_ko nfkc=on reading_form=on maxtoken=none, 24576 bytes in 1 elements within 1048576 (bound 34779171062): refused, peak 0
+lindera_ko nfkc=on reading_form=on maxtoken=none, 122880 bytes in 1 elements within 177670719734 (bound 177670719734): admitted, peak 4970197, heap 147634546
+lindera_ko nfkc=on reading_form=on maxtoken=none, 122880 bytes in 1 elements within 22208839966 (bound 177670719734): admitted, peak 4970213, heap 147634546
+lindera_ko nfkc=on reading_form=on maxtoken=none, 122880 bytes in 1 elements within 1048576 (bound 177670719734): refused, peak 0
+lindera_ko nfkc=on reading_form=on maxtoken=none, 81936 bytes in 1 elements within 116791249142 (bound 116791249142): admitted, peak 1478299, heap 147778955
+lindera_ko nfkc=on reading_form=on maxtoken=none, 81936 bytes in 1 elements within 14598906142 (bound 116791249142): admitted, peak 1478299, heap 147778955
+lindera_ko nfkc=on reading_form=on maxtoken=none, 81936 bytes in 1 elements within 1048576 (bound 116791249142): refused, peak 0
+lindera_ko nfkc=on reading_form=on maxtoken=none, 81930 bytes in 1 elements within 116783065334 (bound 116783065334): admitted, peak 10621733, heap 147804662
+lindera_ko nfkc=on reading_form=on maxtoken=none, 81930 bytes in 1 elements within 14597883166 (bound 116783065334): admitted, peak 10621733, heap 147804662
+lindera_ko nfkc=on reading_form=on maxtoken=none, 81930 bytes in 1 elements within 1048576 (bound 116783065334): refused, peak 0
+lindera_zh, 98332 bytes in 1 elements within 70295128 (bound 70295128): admitted, peak 2858627, heap 70295128
+lindera_zh, 98332 bytes in 1 elements within 8786891 (bound 70295128): refused, peak 0
+lindera_zh, 98332 bytes in 1 elements within 1048576 (bound 70295128): refused, peak 0
+lindera_zh, 81921 bytes in 1 elements within 69096859 (bound 69096859): admitted, peak 4850388, heap 69096859
+lindera_zh, 81921 bytes in 1 elements within 8637107 (bound 69096859): refused, peak 0
+lindera_zh, 81921 bytes in 1 elements within 1048576 (bound 69096859): refused, peak 0
+lindera_zh, 24576 bytes in 1 elements within 31630996 (bound 31630996): admitted, peak 3195624, heap 31630996
+lindera_zh, 24576 bytes in 1 elements within 3953874 (bound 31630996): refused, peak 0
+lindera_zh, 24576 bytes in 1 elements within 1048576 (bound 31630996): refused, peak 0
+lindera_zh, 122880 bytes in 1 elements within 77002708 (bound 77002708): admitted, peak 4802603, heap 77002708
+lindera_zh, 122880 bytes in 1 elements within 9625338 (bound 77002708): refused, peak 0
+lindera_zh, 122880 bytes in 1 elements within 1048576 (bound 77002708): refused, peak 0
+lindera_zh, 81924 bytes in 1 elements within 69097072 (bound 69097072): admitted, peak 3278961, heap 69097072
+lindera_zh, 81924 bytes in 1 elements within 8637134 (bound 69097072): refused, peak 0
+lindera_zh, 81924 bytes in 1 elements within 1048576 (bound 69097072): refused, peak 0
+lindera_zh, 81925 bytes in 1 elements within 69097143 (bound 69097143): admitted, peak 11063169, heap 69097143
+lindera_zh, 81925 bytes in 1 elements within 8637142 (bound 69097143): refused, peak 0
+lindera_zh, 81925 bytes in 1 elements within 1048576 (bound 69097143): refused, peak 0
+lindera_zh nfkc=on, 98332 bytes in 1 elements within 426612530 (bound 426612530): admitted, peak 3317377, heap 426612530
+lindera_zh nfkc=on, 98332 bytes in 1 elements within 53326566 (bound 426612530): refused, peak 0
+lindera_zh nfkc=on, 98332 bytes in 1 elements within 1048576 (bound 426612530): refused, peak 0
+lindera_zh nfkc=on, 81921 bytes in 1 elements within 368538998 (bound 368538998): admitted, peak 5309140, heap 368538998
+lindera_zh nfkc=on, 81921 bytes in 1 elements within 46067374 (bound 368538998): refused, peak 0
+lindera_zh nfkc=on, 81921 bytes in 1 elements within 1048576 (bound 368538998): refused, peak 0
+lindera_zh nfkc=on, 24576 bytes in 1 elements within 106629214 (bound 106629214): admitted, peak 10321364, heap 106629214
+lindera_zh nfkc=on, 24576 bytes in 1 elements within 13328651 (bound 106629214): refused, peak 0
+lindera_zh nfkc=on, 24576 bytes in 1 elements within 1048576 (bound 106629214): refused, peak 0
+lindera_zh nfkc=on, 122880 bytes in 1 elements within 513480806 (bound 513480806): admitted, peak 4945860, heap 513480806
+lindera_zh nfkc=on, 122880 bytes in 1 elements within 64185100 (bound 513480806): refused, peak 0
+lindera_zh nfkc=on, 122880 bytes in 1 elements within 1048576 (bound 513480806): refused, peak 0
+lindera_zh nfkc=on, 81924 bytes in 1 elements within 368549602 (bound 368549602): admitted, peak 4130929, heap 368549602
+lindera_zh nfkc=on, 81924 bytes in 1 elements within 46068700 (bound 368549602): refused, peak 0
+lindera_zh nfkc=on, 81924 bytes in 1 elements within 1048576 (bound 368549602): refused, peak 0
+lindera_zh nfkc=on, 81925 bytes in 1 elements within 368553034 (bound 368553034): admitted, peak 11915137, heap 368553034
+lindera_zh nfkc=on, 81925 bytes in 1 elements within 46069129 (bound 368553034): refused, peak 0
+lindera_zh nfkc=on, 81925 bytes in 1 elements within 1048576 (bound 368553034): refused, peak 0
+jieba, 262140 bytes in 1 elements within 279992448 (bound 279992448): admitted, peak 29359912, heap 279992448
+jieba, 262140 bytes in 1 elements within 34999056 (bound 279992448): refused, peak 0
+jieba, 262140 bytes in 1 elements within 1048576 (bound 279992448): refused, peak 0
+jieba, 262080 bytes in 1 elements within 279937320 (bound 279937320): admitted, peak 22015144, heap 279937320
+jieba, 262080 bytes in 1 elements within 34992165 (bound 279937320): refused, peak 0
+jieba, 262080 bytes in 1 elements within 1048576 (bound 279937320): refused, peak 0
+jieba, 196608 bytes in 1 elements within 200167080 (bound 200167080): admitted, peak 16515352, heap 200167080
+jieba, 196608 bytes in 1 elements within 25020885 (bound 200167080): refused, peak 0
+jieba, 196608 bytes in 1 elements within 1048576 (bound 200167080): refused, peak 0
+jieba, 196608 bytes in 1 elements within 200167080 (bound 200167080): admitted, peak 24969184, heap 200167080
+jieba, 196608 bytes in 1 elements within 25020885 (bound 200167080): refused, peak 0
+jieba, 196608 bytes in 1 elements within 1048576 (bound 200167080): refused, peak 0
+jieba, 65537 bytes in 1 elements within 70001074 (bound 70001074): admitted, peak 18088216, heap 70001074
+jieba, 65537 bytes in 1 elements within 8750134 (bound 70001074): refused, peak 0
+jieba, 65537 bytes in 1 elements within 1048576 (bound 70001074): refused, peak 0
+jieba, 98301 bytes in 1 elements within 100081546 (bound 100081546): admitted, peak 10485408, heap 100081546
+jieba, 98301 bytes in 1 elements within 12510193 (bound 100081546): refused, peak 0
+jieba, 98301 bytes in 1 elements within 1048576 (bound 100081546): refused, peak 0
+jieba, 49152 bytes in 1 elements within 50042920 (bound 50042920): admitted, peak 5242928, heap 50042920
+jieba, 49152 bytes in 1 elements within 6255365 (bound 50042920): refused, peak 0
+jieba, 49152 bytes in 1 elements within 1048576 (bound 50042920): refused, peak 0
+jieba search_mode=off, 262140 bytes in 1 elements within 210504016 (bound 210504016): admitted, peak 23068400, heap 210504016
+jieba search_mode=off, 262140 bytes in 1 elements within 26313002 (bound 210504016): refused, peak 0
+jieba search_mode=off, 262140 bytes in 1 elements within 1048576 (bound 210504016): refused, peak 0
+jieba search_mode=off, 262080 bytes in 1 elements within 210460328 (bound 210460328): admitted, peak 15725080, heap 210460328
+jieba search_mode=off, 262080 bytes in 1 elements within 26307541 (bound 210460328): refused, peak 0
+jieba search_mode=off, 262080 bytes in 1 elements within 1048576 (bound 210460328): refused, peak 0
+jieba search_mode=off, 196608 bytes in 1 elements within 152965288 (bound 152965288): admitted, peak 11796760, heap 152965288
+jieba search_mode=off, 196608 bytes in 1 elements within 19120661 (bound 152965288): refused, peak 0
+jieba search_mode=off, 196608 bytes in 1 elements within 1048576 (bound 152965288): refused, peak 0
+jieba search_mode=off, 196608 bytes in 1 elements within 152965288 (bound 152965288): admitted, peak 16252976, heap 152965288
+jieba search_mode=off, 196608 bytes in 1 elements within 19120661 (bound 152965288): refused, peak 0
+jieba search_mode=off, 196608 bytes in 1 elements within 1048576 (bound 152965288): refused, peak 0
+jieba search_mode=off, 65537 bytes in 1 elements within 52628350 (bound 52628350): admitted, peak 11796760, heap 52628350
+jieba search_mode=off, 65537 bytes in 1 elements within 6578543 (bound 52628350): refused, peak 0
+jieba search_mode=off, 65537 bytes in 1 elements within 1048576 (bound 52628350): refused, peak 0
+jieba search_mode=off, 98301 bytes in 1 elements within 76481062 (bound 76481062): admitted, peak 8126208, heap 76481062
+jieba search_mode=off, 98301 bytes in 1 elements within 9560132 (bound 76481062): refused, peak 0
+jieba search_mode=off, 98301 bytes in 1 elements within 1048576 (bound 76481062): refused, peak 0
+jieba search_mode=off, 49152 bytes in 1 elements within 38242216 (bound 38242216): admitted, peak 4063280, heap 38242216
+jieba search_mode=off, 49152 bytes in 1 elements within 4780277 (bound 38242216): refused, peak 0
+jieba search_mode=off, 49152 bytes in 1 elements within 1048576 (bound 38242216): refused, peak 0
+chinese_compatible convert=t2s, 131040 bytes in 1 elements within 66038926 (bound 66038926): admitted, peak 4850613, heap 66038926
+chinese_compatible convert=t2s, 131040 bytes in 1 elements within 8254865 (bound 66038926): refused, peak 0
+chinese_compatible convert=t2s, 131040 bytes in 1 elements within 1048576 (bound 66038926): refused, peak 0
+chinese_compatible convert=t2s, 65536 bytes in 1 elements within 33027270 (bound 33027270): admitted, peak 2594184, heap 33027270
+chinese_compatible convert=t2s, 65536 bytes in 1 elements within 4128408 (bound 33027270): refused, peak 0
+chinese_compatible convert=t2s, 65536 bytes in 1 elements within 1048576 (bound 33027270): refused, peak 0
+chinese_compatible convert=t2s, 3999 bytes in 1 elements within 3454608 (bound 3454608): admitted, peak 151582, heap 3454608
+chinese_compatible convert=t2s, 3999 bytes in 1 elements within 431826 (bound 3454608): refused, peak 0
+chinese_compatible convert=t2s, 3999 bytes in 1 elements within 1048576 (bound 3454608): refused, peak 0
+chinese_compatible convert=t2s, 17160 bytes in 1 elements within 8590390 (bound 8590390): admitted, peak 607114, heap 8590390
+chinese_compatible convert=t2s, 17160 bytes in 1 elements within 1073798 (bound 8590390): refused, peak 0
+chinese_compatible convert=t2s, 17160 bytes in 1 elements within 1048576 (bound 8590390): refused, peak 0
+chinese_compatible convert=s2twp, 131040 bytes in 1 elements within 160180826 (bound 160180826): admitted, peak 4850098, heap 160180826
+chinese_compatible convert=s2twp, 131040 bytes in 1 elements within 20022603 (bound 160180826): refused, peak 0
+chinese_compatible convert=s2twp, 131040 bytes in 1 elements within 1048576 (bound 160180826): refused, peak 0
+chinese_compatible convert=s2twp, 65536 bytes in 1 elements within 80108358 (bound 80108358): admitted, peak 2432944, heap 80108358
+chinese_compatible convert=s2twp, 65536 bytes in 1 elements within 10013544 (bound 80108358): refused, peak 0
+chinese_compatible convert=s2twp, 65536 bytes in 1 elements within 1048576 (bound 80108358): refused, peak 0
+chinese_compatible convert=s2twp, 3999 bytes in 1 elements within 5477511 (bound 5477511): admitted, peak 155582, heap 5477511
+chinese_compatible convert=s2twp, 3999 bytes in 1 elements within 684688 (bound 5477511): refused, peak 0
+chinese_compatible convert=s2twp, 3999 bytes in 1 elements within 1048576 (bound 5477511): refused, peak 0
+chinese_compatible convert=s2twp, 17160 bytes in 1 elements within 23317578 (bound 23317578): admitted, peak 607114, heap 23317578
+chinese_compatible convert=s2twp, 17160 bytes in 1 elements within 2914697 (bound 23317578): refused, peak 0
+chinese_compatible convert=s2twp, 17160 bytes in 1 elements within 1048576 (bound 23317578): refused, peak 0
+chinese_compatible convert=tw2sp, 131040 bytes in 1 elements within 150812950 (bound 150812950): admitted, peak 4850501, heap 150812950
+chinese_compatible convert=tw2sp, 131040 bytes in 1 elements within 18851618 (bound 150812950): refused, peak 0
+chinese_compatible convert=tw2sp, 131040 bytes in 1 elements within 1048576 (bound 150812950): refused, peak 0
+chinese_compatible convert=tw2sp, 65536 bytes in 1 elements within 75423018 (bound 75423018): admitted, peak 2432944, heap 75423018
+chinese_compatible convert=tw2sp, 65536 bytes in 1 elements within 9427877 (bound 75423018): refused, peak 0
+chinese_compatible convert=tw2sp, 65536 bytes in 1 elements within 1048576 (bound 75423018): refused, peak 0
+chinese_compatible convert=tw2sp, 3999 bytes in 1 elements within 6543560 (bound 6543560): admitted, peak 151582, heap 6543560
+chinese_compatible convert=tw2sp, 3999 bytes in 1 elements within 817945 (bound 6543560): refused, peak 0
+chinese_compatible convert=tw2sp, 3999 bytes in 1 elements within 1048576 (bound 6543560): refused, peak 0
+chinese_compatible convert=tw2sp, 17160 bytes in 1 elements within 19633362 (bound 19633362): admitted, peak 607114, heap 19633362
+chinese_compatible convert=tw2sp, 17160 bytes in 1 elements within 2454170 (bound 19633362): refused, peak 0
+chinese_compatible convert=tw2sp, 17160 bytes in 1 elements within 1048576 (bound 19633362): refused, peak 0
+icu, 12384 bytes in 1 elements within 4599598 (bound 4599598): admitted, peak 499404, heap 4599598
+icu, 12384 bytes in 1 elements within 574949 (bound 4599598): refused, peak 0
+icu, 12384 bytes in 1 elements within 1048576 (bound 4599598): admitted, peak 499404, heap 915476
+icu, 12384 bytes in 1 elements within 4599598 (bound 4599598): admitted, peak 499404, heap 4599598
+icu, 12384 bytes in 1 elements within 574949 (bound 4599598): refused, peak 0
+icu, 12384 bytes in 1 elements within 1048576 (bound 4599598): admitted, peak 499404, heap 922166
+icu, 12312 bytes in 1 elements within 4576210 (bound 4576210): admitted, peak 484452, heap 4576210
+icu, 12312 bytes in 1 elements within 572026 (bound 4576210): refused, peak 0
+icu, 12312 bytes in 1 elements within 1048576 (bound 4576210): admitted, peak 484452, heap 898919
+icu, 12321 bytes in 1 elements within 4579326 (bound 4579326): admitted, peak 484784, heap 4579326
+icu, 12321 bytes in 1 elements within 572415 (bound 4579326): refused, peak 0
+icu, 12321 bytes in 1 elements within 1048576 (bound 4579326): admitted, peak 484784, heap 905093
+icu, 12309 bytes in 1 elements within 4575274 (bound 4575274): admitted, peak 105281, heap 4575274
+icu, 12309 bytes in 1 elements within 571909 (bound 4575274): refused, peak 0
+icu, 12309 bytes in 1 elements within 1048576 (bound 4575274): refused, peak 82017
+icu, 12312 bytes in 1 elements within 4576210 (bound 4576210): admitted, peak 196880, heap 4576210
+icu, 12312 bytes in 1 elements within 572026 (bound 4576210): refused, peak 0
+icu, 12312 bytes in 1 elements within 1048576 (bound 4576210): refused, peak 83408
+ok
+test snippet_refused_while_copying_terms_within_budget ... ok
+test tinql_leaf_parse_allocates_a_few_times_a_word ... ok
+test tokenizer_heap_within_its_charge ... lindera_ja case=preserve accents=preserve, 98318 bytes: tokenizer peak 1524584, charge 111419628 (0.014 of it)
+lindera_ja case=preserve accents=preserve, 81921 bytes: tokenizer peak 5237464, charge 111419628 (0.047 of it)
+lindera_ja case=preserve accents=preserve, 24576 bytes: tokenizer peak 3146552, charge 48369524 (0.065 of it)
+lindera_ja case=preserve accents=preserve, 122880 bytes: tokenizer peak 4718736, charge 111419628 (0.042 of it)
+lindera_ja case=preserve accents=preserve, 81930 bytes: tokenizer peak 1281888, charge 111419628 (0.012 of it)
+lindera_ja case=preserve accents=preserve, 81927 bytes: tokenizer peak 7232728, charge 111419628 (0.065 of it)
+lindera_ja nfkc=on case=preserve accents=preserve, 98318 bytes: tokenizer peak 1983336, charge 116335178 (0.017 of it)
+lindera_ja nfkc=on case=preserve accents=preserve, 81921 bytes: tokenizer peak 5696216, charge 116335178 (0.049 of it)
+lindera_ja nfkc=on case=preserve accents=preserve, 24576 bytes: tokenizer peak 8879304, charge 116335178 (0.076 of it)
+lindera_ja nfkc=on case=preserve accents=preserve, 122880 bytes: tokenizer peak 4871736, charge 116335178 (0.042 of it)
+lindera_ja nfkc=on case=preserve accents=preserve, 81930 bytes: tokenizer peak 1740640, charge 116335178 (0.015 of it)
+lindera_ja nfkc=on case=preserve accents=preserve, 81927 bytes: tokenizer peak 7691480, charge 116335178 (0.066 of it)
+lindera_ja reading_form=on case=preserve accents=preserve, 98318 bytes: tokenizer peak 2706872, charge 131867484 (0.021 of it)
+lindera_ja reading_form=on case=preserve accents=preserve, 81921 bytes: tokenizer peak 6524879, charge 131867484 (0.049 of it)
+lindera_ja reading_form=on case=preserve accents=preserve, 24576 bytes: tokenizer peak 3146552, charge 56037236 (0.056 of it)
+lindera_ja reading_form=on case=preserve accents=preserve, 122880 bytes: tokenizer peak 4718736, charge 131867484 (0.036 of it)
+lindera_ja reading_form=on case=preserve accents=preserve, 81930 bytes: tokenizer peak 2320659, charge 131867484 (0.018 of it)
+lindera_ja reading_form=on case=preserve accents=preserve, 81927 bytes: tokenizer peak 8008479, charge 131867484 (0.061 of it)
+lindera_ja nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 98318 bytes: tokenizer peak 3165624, charge 136783034 (0.023 of it)
+lindera_ja nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 81921 bytes: tokenizer peak 6983631, charge 136783034 (0.051 of it)
+lindera_ja nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 24576 bytes: tokenizer peak 8879304, charge 136783034 (0.065 of it)
+lindera_ja nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 122880 bytes: tokenizer peak 4871736, charge 136783034 (0.036 of it)
+lindera_ja nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 81930 bytes: tokenizer peak 2779411, charge 136783034 (0.020 of it)
+lindera_ja nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 81927 bytes: tokenizer peak 8467231, charge 136783034 (0.062 of it)
+lindera_ko case=preserve accents=preserve, 98355 bytes: tokenizer peak 1935704, charge 125838528 (0.015 of it)
+lindera_ko case=preserve accents=preserve, 81945 bytes: tokenizer peak 7106360, charge 125838528 (0.056 of it)
+lindera_ko case=preserve accents=preserve, 24576 bytes: tokenizer peak 3146552, charge 53776784 (0.059 of it)
+lindera_ko case=preserve accents=preserve, 122880 bytes: tokenizer peak 4718736, charge 125838528 (0.037 of it)
+lindera_ko case=preserve accents=preserve, 81936 bytes: tokenizer peak 644688, charge 125838528 (0.005 of it)
+lindera_ko case=preserve accents=preserve, 81930 bytes: tokenizer peak 9644608, charge 125838528 (0.077 of it)
+lindera_ko nfkc=on case=preserve accents=preserve, 98355 bytes: tokenizer peak 2394456, charge 130754078 (0.018 of it)
+lindera_ko nfkc=on case=preserve accents=preserve, 81945 bytes: tokenizer peak 7565112, charge 130754078 (0.058 of it)
+lindera_ko nfkc=on case=preserve accents=preserve, 24576 bytes: tokenizer peak 8879304, charge 130754078 (0.068 of it)
+lindera_ko nfkc=on case=preserve accents=preserve, 122880 bytes: tokenizer peak 4871656, charge 130754078 (0.037 of it)
+lindera_ko nfkc=on case=preserve accents=preserve, 81936 bytes: tokenizer peak 1070672, charge 130754078 (0.008 of it)
+lindera_ko nfkc=on case=preserve accents=preserve, 81930 bytes: tokenizer peak 10103360, charge 130754078 (0.077 of it)
+lindera_ko reading_form=on case=preserve accents=preserve, 98355 bytes: tokenizer peak 2599731, charge 141764262 (0.018 of it)
+lindera_ko reading_form=on case=preserve accents=preserve, 81945 bytes: tokenizer peak 7540153, charge 141764262 (0.053 of it)
+lindera_ko reading_form=on case=preserve accents=preserve, 24576 bytes: tokenizer peak 3146552, charge 59748752 (0.053 of it)
+lindera_ko reading_form=on case=preserve accents=preserve, 122880 bytes: tokenizer peak 4718736, charge 141764262 (0.033 of it)
+lindera_ko reading_form=on case=preserve accents=preserve, 81936 bytes: tokenizer peak 855568, charge 141764262 (0.006 of it)
+lindera_ko reading_form=on case=preserve accents=preserve, 81930 bytes: tokenizer peak 10031745, charge 141764262 (0.071 of it)
+lindera_ko nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 98355 bytes: tokenizer peak 3058483, charge 146679812 (0.021 of it)
+lindera_ko nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 81945 bytes: tokenizer peak 7998905, charge 146679812 (0.055 of it)
+lindera_ko nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 24576 bytes: tokenizer peak 8879304, charge 146679812 (0.061 of it)
+lindera_ko nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 122880 bytes: tokenizer peak 4871656, charge 146679812 (0.033 of it)
+lindera_ko nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 81936 bytes: tokenizer peak 1281552, charge 146679812 (0.009 of it)
+lindera_ko nfkc=on reading_form=on maxtoken=none case=preserve accents=preserve, 81930 bytes: tokenizer peak 10490497, charge 146679812 (0.072 of it)
+lindera_zh case=preserve accents=preserve, 98332 bytes: tokenizer peak 1924520, charge 57675708 (0.033 of it)
+lindera_zh case=preserve accents=preserve, 81921 bytes: tokenizer peak 4718816, charge 57675708 (0.082 of it)
+lindera_zh case=preserve accents=preserve, 24576 bytes: tokenizer peak 3146552, charge 28214444 (0.112 of it)
+lindera_zh case=preserve accents=preserve, 122880 bytes: tokenizer peak 4718736, charge 57675708 (0.082 of it)
+lindera_zh case=preserve accents=preserve, 81924 bytes: tokenizer peak 2558000, charge 57675708 (0.044 of it)
+lindera_zh case=preserve accents=preserve, 81925 bytes: tokenizer peak 9647872, charge 57675708 (0.167 of it)
+lindera_zh nfkc=on case=preserve accents=preserve, 98332 bytes: tokenizer peak 2383272, charge 62591258 (0.038 of it)
+lindera_zh nfkc=on case=preserve accents=preserve, 81921 bytes: tokenizer peak 5177568, charge 62591258 (0.083 of it)
+lindera_zh nfkc=on case=preserve accents=preserve, 24576 bytes: tokenizer peak 8879304, charge 62591258 (0.142 of it)
+lindera_zh nfkc=on case=preserve accents=preserve, 122880 bytes: tokenizer peak 4871656, charge 62591258 (0.078 of it)
+lindera_zh nfkc=on case=preserve accents=preserve, 81924 bytes: tokenizer peak 3409968, charge 62591258 (0.054 of it)
+lindera_zh nfkc=on case=preserve accents=preserve, 81925 bytes: tokenizer peak 10499840, charge 62591258 (0.168 of it)
+jieba case=preserve accents=preserve, 262140 bytes: tokenizer peak 29359896, charge 192674372 (0.152 of it)
+jieba case=preserve accents=preserve, 262080 bytes: tokenizer peak 22015128, charge 192630272 (0.114 of it)
+jieba case=preserve accents=preserve, 196608 bytes: tokenizer peak 16515336, charge 144508352 (0.114 of it)
+jieba case=preserve accents=preserve, 196608 bytes: tokenizer peak 24969168, charge 144508352 (0.173 of it)
+jieba case=preserve accents=preserve, 65537 bytes: tokenizer peak 18088200, charge 48171167 (0.375 of it)
+jieba case=preserve accents=preserve, 98301 bytes: tokenizer peak 10485392, charge 72252707 (0.145 of it)
+jieba case=preserve accents=preserve, 49152 bytes: tokenizer peak 5242912, charge 36128192 (0.145 of it)
+jieba search_mode=off case=preserve accents=preserve, 262140 bytes: tokenizer peak 23068384, charge 167508548 (0.138 of it)
+jieba search_mode=off case=preserve accents=preserve, 262080 bytes: tokenizer peak 15725064, charge 167470208 (0.094 of it)
+jieba search_mode=off case=preserve accents=preserve, 196608 bytes: tokenizer peak 11796744, charge 125633600 (0.094 of it)
+jieba search_mode=off case=preserve accents=preserve, 196608 bytes: tokenizer peak 16252960, charge 125633600 (0.129 of it)
+jieba search_mode=off case=preserve accents=preserve, 65537 bytes: tokenizer peak 11796744, charge 41879231 (0.282 of it)
+jieba search_mode=off case=preserve accents=preserve, 98301 bytes: tokenizer peak 8126192, charge 62815427 (0.129 of it)
+jieba search_mode=off case=preserve accents=preserve, 49152 bytes: tokenizer peak 4063264, charge 31409216 (0.129 of it)
+chinese_compatible convert=t2s case=preserve accents=preserve, 131040 bytes: tokenizer peak 2521980, charge 12101400 (0.208 of it)
+chinese_compatible convert=t2s case=preserve accents=preserve, 65536 bytes: tokenizer peak 2432928, charge 7188600 (0.338 of it)
+chinese_compatible convert=t2s case=preserve accents=preserve, 3999 bytes: tokenizer peak 104110, charge 2572757 (0.040 of it)
+chinese_compatible convert=t2s case=preserve accents=preserve, 17160 bytes: tokenizer peak 320166, charge 3560400 (0.090 of it)
+chinese_compatible convert=s2twp case=preserve accents=preserve, 131040 bytes: tokenizer peak 2521980, charge 12505602 (0.202 of it)
+chinese_compatible convert=s2twp case=preserve accents=preserve, 65536 bytes: tokenizer peak 2432928, charge 7592802 (0.320 of it)
+chinese_compatible convert=s2twp case=preserve accents=preserve, 3999 bytes: tokenizer peak 104110, charge 3076631 (0.034 of it)
+chinese_compatible convert=s2twp case=preserve accents=preserve, 17160 bytes: tokenizer peak 320166, charge 3964602 (0.081 of it)
+chinese_compatible convert=tw2sp case=preserve accents=preserve, 131040 bytes: tokenizer peak 2521980, charge 13717602 (0.184 of it)
+chinese_compatible convert=tw2sp case=preserve accents=preserve, 65536 bytes: tokenizer peak 2432928, charge 8804802 (0.276 of it)
+chinese_compatible convert=tw2sp case=preserve accents=preserve, 3999 bytes: tokenizer peak 104110, charge 4188353 (0.025 of it)
+chinese_compatible convert=tw2sp case=preserve accents=preserve, 17160 bytes: tokenizer peak 320166, charge 5176602 (0.062 of it)
+icu case=preserve accents=preserve, 12384 bytes: tokenizer peak 499388, charge 607660 (0.822 of it)
+icu case=preserve accents=preserve, 12384 bytes: tokenizer peak 499388, charge 607660 (0.822 of it)
+icu case=preserve accents=preserve, 12312 bytes: tokenizer peak 484436, charge 604132 (0.802 of it)
+icu case=preserve accents=preserve, 12321 bytes: tokenizer peak 484768, charge 604573 (0.802 of it)
+icu case=preserve accents=preserve, 12309 bytes: tokenizer peak 47680, charge 603985 (0.079 of it)
+icu case=preserve accents=preserve, 12312 bytes: tokenizer peak 65560, charge 604132 (0.109 of it)
+ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.32s
+
+     Running tests/one_time.rs (target/debug/build/bitbm25/dc5698b166dbb6e8/out/one_time-dc5698b166dbb6e8)
+
+running 4 tests
+test a_prepared_query_is_what_the_page_says ... w0 OR w1 OR ...: 7608 bytes itself, 136782 for 1,000 words
+"w0 w1 w2 w3...: 7608 bytes itself, 66104 for 1,000 words
+ok
+test a_regex_tokenizers_search_state_within_its_bound ... 
+running 1 test
+test a_regex_tokenizers_search_state_within_its_bound ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.07s
+
+500 groups: the first text peaks at 2210924 bytes and keeps 2208940, 1 tokens
+empty alternatives: the first text peaks at 235096 bytes and keeps 158168, 400 tokens
+many states: the first text peaks at 17446 bytes and keeps 17062, 128 tokens
+a Unicode class: the first text peaks at 62138 bytes and keeps 58722, 1201 tokens
+a long alternation: the first text peaks at 25898 bytes and keeps 25882, 800 tokens
+
+ok
+test first_uses_are_what_the_page_says ... jieba: kept 44.66 MB, at most 52.50 MB; the page gives [44.7, 52.6]
+chinese_compatible convert=t2s: kept 61.99 MB, at most 86.24 MB; the page gives [62.0, 86.3]
+lindera_ja: kept 0.26 MB, at most 0.26 MB; the page gives [0.3, 0.3]
+lindera_ko: kept 1.06 MB, at most 1.06 MB; the page gives [1.1, 1.1]
+lindera_zh: kept 0.26 MB, at most 0.26 MB; the page gives [0.3, 0.3]
+ok
+test jieba_compiles_nothing_in_a_later_call ... 
+running 1 test
+test jieba_compiles_nothing_in_a_later_call ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.10s
+
+jieba search_mode=off, "zz": peak 1152, Ok(2938)
+jieba search_mode=off, "z9.5%": peak 832, Ok(5194)
+jieba search_mode=off, "㐀a5𠀀7%": peak 1280, Ok(9778)
+jieba search_mode=off, "x+y#z&1_2-3": peak 1696, Ok(9778)
+jieba search_mode=off, "a.": peak 912, Ok(2938)
+jieba search_mode=off, "a%": peak 688, Ok(2938)
+jieba search_mode=off, "a㐀": peak 792, Ok(4492)
+jieba search_mode=off, "a𠀀": peak 808, Ok(5194)
+jieba search_mode=off, "a.0": peak 704, Ok(3790)
+jieba search_mode=off, "a.豈": peak 808, Ok(5194)
+jieba search_mode=off, "a.𠀀": peak 912, Ok(5896)
+jieba search_mode=off, "a%0": peak 704, Ok(3790)
+jieba search_mode=off, "a%豈": peak 808, Ok(5194)
+jieba search_mode=off, "a%𠀀": peak 912, Ok(5896)
+jieba search_mode=off, "a.0%": peak 816, Ok(4492)
+jieba search_mode=off, "zz": peak 1152, Ok(2938)
+jieba search_mode=off, "z9.5%": peak 832, Ok(5194)
+jieba search_mode=off, "㐀a5𠀀7%": peak 1280, Ok(9778)
+jieba search_mode=off, "x+y#z&1_2-3": peak 1696, Ok(9778)
+jieba search_mode=off, "a.": peak 912, Ok(2938)
+jieba search_mode=off, "a%": peak 688, Ok(2938)
+jieba search_mode=off, "a㐀": peak 792, Ok(4492)
+jieba search_mode=off, "a𠀀": peak 808, Ok(5194)
+jieba search_mode=off, "a.0": peak 704, Ok(3790)
+jieba search_mode=off, "a.豈": peak 808, Ok(5194)
+jieba search_mode=off, "a.𠀀": peak 912, Ok(5896)
+jieba search_mode=off, "a%0": peak 704, Ok(3790)
+jieba search_mode=off, "a%豈": peak 808, Ok(5194)
+jieba search_mode=off, "a%𠀀": peak 912, Ok(5896)
+jieba search_mode=off, "a.0%": peak 816, Ok(4492)
+jieba, "zz": peak 1152, Ok(3832)
+jieba, "z9.5%": peak 928, Ok(6778)
+jieba, "㐀a5𠀀7%": peak 1600, Ok(12870)
+jieba, "x+y#z&1_2-3": peak 2176, Ok(12870)
+jieba, "a.": peak 1104, Ok(3832)
+jieba, "a%": peak 736, Ok(3832)
+jieba, "a㐀": peak 888, Ok(5896)
+jieba, "a𠀀": peak 904, Ok(6778)
+jieba, "a.0": peak 752, Ok(4714)
+jieba, "a.豈": peak 904, Ok(6778)
+jieba, "a.𠀀": peak 1056, Ok(7724)
+jieba, "a%0": peak 752, Ok(4714)
+jieba, "a%豈": peak 904, Ok(6778)
+jieba, "a%𠀀": peak 1056, Ok(7724)
+jieba, "a.0%": peak 912, Ok(5896)
+
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+
+     Running tests/opencc_threads.rs (target/debug/build/bitbm25/68a7e81023b77f89/out/opencc_threads-68a7e81023b77f89)
+
+running 1 test
+test conversion_starts_no_thread ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+error: 1 target failed:
+    `--lib`
+    Checking bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Checking titles v0.0.0 (/Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr7-red/titles-check)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.30s
+# rc=101 03:47:11
