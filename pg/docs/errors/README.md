@@ -37,6 +37,7 @@ An error raised through pg_bitbm25's diagnostic catalog ends its HINT with `See 
 | [query-too-many-leaves](query-too-many-leaves.md) | 54000 | More than 4,096 `==>` leaves on one table, a tie-breaking dis-max nested three deep, or more than 256 indexes for one scan |
 | [reindex-required](reindex-required.md) | 55000 | The index's stored format or options differ from what this version or its current options need |
 | [replica-page-reused](replica-page-reused.md) | 40001 | On a standby, replay recycled index pages a running query was reading |
+| [restart-required](restart-required.md) | 55006 | A write while a live backend of another build of pg_bitbm25 may write, or a parallel worker of another build than its leader: new files were installed and Postgres was not restarted |
 | [score-without-search](score-without-search.md) | 0A000 | `bitbm25.score`, `max_score` or `explain_score` in a query with no `==>` at all |
 | [table-access-method](table-access-method.md) | 0A000 | The table uses another table access method |
 | [tinql-unsupported-construct](tinql-unsupported-construct.md) | 0A000 | A TINQL construct this version doesn't support (none since query shape) |

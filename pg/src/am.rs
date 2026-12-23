@@ -132,6 +132,7 @@ pub(crate) fn bitbm25_am() -> pg_sys::Oid {
 
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relation, info: *mut pg_sys::IndexInfo) -> *mut pg_sys::IndexBuildResult {
+    crate::upgrade::check(index);
     // SAFETY: the index being built, open for us; the result is palloc0'd for the caller.
     unsafe {
         // The scan, the count and VACUUM read the table's pages and visibility map as the heap's
@@ -156,6 +157,7 @@ crate::diag::Diag::new("table-access-method", PgSqlErrorCode::ERRCODE_FEATURE_NO
 /// An unlogged index's init fork: an empty, valid metapage, written and logged by the bulk writer.
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
+    crate::upgrade::check(index);
     // SAFETY: the init fork of an index being created, written through Postgres's bulk writer.
     unsafe {
         // the metapage at block 0 and the descriptor's chain from block 1, as `ambuild` would
@@ -192,6 +194,7 @@ unsafe extern "C-unwind" fn aminsert(
     _index_unchanged: bool,
     info: *mut pg_sys::IndexInfo,
 ) -> bool {
+    crate::upgrade::check(index);
     // SAFETY: Postgres's arguments for one row: the index, its key columns, the row's TID.
     unsafe {
         let index = PgRelation::from_pg(index);
@@ -228,13 +231,22 @@ unsafe extern "C-unwind" fn ambulkdelete(
     state: *mut std::ffi::c_void,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
     // SAFETY: Postgres's arguments, passed on.
-    unsafe { crate::vacuum::bulk_delete(info, stats, callback, state) }
+    unsafe {
+        crate::upgrade::check((*info).index);
+        crate::vacuum::bulk_delete(info, stats, callback, state)
+    }
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
     // SAFETY: Postgres's arguments, passed on.
-    unsafe { crate::vacuum::cleanup(info, stats) }
+    unsafe {
+        // ANALYZE alone writes nothing (`vacuum::cleanup` returns at once), so it isn't checked
+        if !(*info).analyze_only {
+            crate::upgrade::check((*info).index);
+        }
+        crate::vacuum::cleanup(info, stats)
+    }
 }
 
 /// No index path is ever chosen (the AM has neither amgettuple nor amgetbitmap); costs are set high

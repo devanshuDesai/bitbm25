@@ -21,6 +21,10 @@
 - [Tests](../README.md#tests): the README's "Tests" section
 - [Benchmark](../README.md#benchmark): the README's "Benchmark" section
 
+## Upgrading
+
+- [Upgrading](upgrading.md): install the new files, restart Postgres, then `ALTER EXTENSION pg_bitbm25 UPDATE`; the check that refuses index writes until the restart, the way back to an earlier release, and what each update changes
+
 ## Functions
 
 - [bitbm25.cache_bytes](functions/cache_bytes.md): The sum of the lengths of the regular files in the index's cache directory on this server; 0 when the directory doesn't exist or can't be read
@@ -111,6 +115,7 @@
 - [query-unsupported](errors/query-unsupported.md): A query shape pg_bitbm25 doesn't plan yet (TABLESAMPLE, ON CONFLICT, `max_score` over a partitioned table, global partition statistics over an inheritance parent or a partition outside the partitioned index)
 - [reindex-required](errors/reindex-required.md): The index's stored format or options differ from what this version or its current options need
 - [replica-page-reused](errors/replica-page-reused.md): On a standby, replay recycled index pages a running query was reading
+- [restart-required](errors/restart-required.md): A write while a live backend of another build of pg_bitbm25 may write, or a parallel worker of another build than its leader: new files were installed and Postgres was not restarted
 - [row-positions-over-limit](errors/row-positions-over-limit.md): A row's positions in a field pass 2^32 - 2, or its terms pass 2^32 - 1; refused rather than wrapped
 - [row-too-large](errors/row-too-large.md): A row's analyzed terms take more than the room of one record
 - [score-option-conflict](errors/score-option-conflict.md): `term_add` with `term_replace`, or either while the scan's predicate holds `bitbm25.disjunction_max`

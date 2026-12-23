@@ -49,14 +49,14 @@ STRICT STABLE PARALLEL SAFE
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'segment_count_wrapper';
 
--- The rule README's "Upgrading" gives, where the operator runs the update (review M5): the older
--- library publishes a VACUUM merge without checking that its inputs are still listed, so a session
--- that started before the install can publish again a merge another session's inserter made. A
--- WARNING, since an extension script runs with client_min_messages at least WARNING.
+-- The rule docs/upgrading.md gives, where the operator runs the update (review M5, item D): 0.1.0
+-- has no build check, so 0.1.1 can't refuse a write while a session that started before the install
+-- still runs 0.1.0, and only a restart ends those sessions. A WARNING, since an extension script
+-- runs with client_min_messages at least WARNING.
 DO $$
 BEGIN
-	RAISE WARNING 'pg_bitbm25 0.1.1: reconnect every session that started before the new library was installed before you set merge_on_insert on any index'
-		USING DETAIL = 'Such a session still runs the older library, whose VACUUM can publish a merge of segments another session has already merged, which lists their rows twice until REINDEX.',
-			HINT = 'See "Upgrading" in the pg_bitbm25 README.';
+	RAISE WARNING 'pg_bitbm25 0.1.1: restart Postgres before any bitbm25 index is written, unless it was restarted after the new library was installed'
+		USING DETAIL = 'Sessions that started before the install still run 0.1.0, which has no build check, so 0.1.1 can''t refuse their writes. Two builds that write one index can list a merge''s rows twice until REINDEX, or lose pages.',
+			HINT = 'See docs/upgrading.md in pg_bitbm25.';
 END
 $$;

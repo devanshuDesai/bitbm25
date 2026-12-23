@@ -9,7 +9,8 @@
 # that registers another pg_config for the version than the one check.sh validated (as `cargo pgrx
 # init --pg18 <another pg_config>` leaves it), as the real cargo-pgrx reads it. Last, what check.sh
 # gives the suites: TAP files four at a time unless PROVE_FLAGS is set, and on macOS the lib tests
-# linked once without .cargo/config.toml's dynamic_lookup before pgrx runs them.
+# linked once without .cargo/config.toml's dynamic_lookup before pgrx runs them; and that the server
+# restarts after the install, so no backend of an earlier build is left in it.
 # Usage: (cd pg && ./test-check-target.sh <Postgres bin directory>), with cargo-pgrx on PATH
 set -u
 bin=${1:?usage: ./test-check-target.sh <Postgres bin directory>}
@@ -97,6 +98,7 @@ got 'prove flags by default' "$(cat "$t/pg/prove_flags")" -j4
 if [[ $(uname) == Darwin ]]; then
   got "cargo's first call" "$(head -1 "$t/cargo/calls")" "RUSTFLAGS= test --lib --no-run --no-default-features --features pg$v pg_test"
 fi
+got "cargo's last calls" "$(tail -2 "$t/cargo/calls" | tr '\n' ';')" "pgrx stop pg$v;pgrx start pg$v;"
 run PROVE_FLAGS= PGPORT=$bogus
 got 'prove flags with PROVE_FLAGS=' "$(cat "$t/pg/prove_flags")" ''
 run PROVE_FLAGS=-j2 PGPORT=$bogus

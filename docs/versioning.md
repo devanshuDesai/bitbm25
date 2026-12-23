@@ -102,23 +102,27 @@ No release has gone through an upgrade yet, so this section describes the intend
 for an upgrade from a build of `main` that calls itself 0.1.0 to 0.1.1 too. An
 upgrade has two parts, the shared library and the SQL objects.
 
-1. Install the new package. A backend loads the library the first time it opens a bitbm25 index,
-   so a backend that loaded the old library keeps it until it exits. Reconnect pooled
-   connections.
-2. Run `ALTER EXTENSION pg_bitbm25 UPDATE;` in each database that has the extension, with
+1. Install the new package on every server.
+2. Restart Postgres, physical standbys before the primary. A backend loads the library the first time
+   it opens a bitbm25 index and keeps it until it exits, and two builds that write one index at the
+   same time can damage it. [pg/docs/upgrading.md](../pg/docs/upgrading.md) says why, and what the
+   extension refuses when the restart is skipped.
+3. Run `ALTER EXTENSION pg_bitbm25 UPDATE;` in each database that has the extension, with
    `psql -v ON_ERROR_STOP=1`. Postgres runs the chain of update scripts,
    `pg_bitbm25--<old>--<new>.sql`, from the installed version to the new one, and refuses when no
    chain exists. `SELECT * FROM pg_extension_update_paths('pg_bitbm25');` lists the chains that the
    installed files offer. Check that
    `SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25';` returns the new version in
    each database before you go on.
-3. Rebuild the indexes that the release notes name, if any, as
+4. Rebuild the indexes that the release notes name, if any, as
    [Rebuild without downtime](operations.md#rebuild-without-downtime) describes.
 
 One update script exists, `pg/sql/pg_bitbm25--0.1.0--0.1.1.sql`. It adds `bitbm25.backend_merges()`
-and `bitbm25.segment_count(index)` and changes no index. The extension's version follows the
-crate's, so every release changes it. Each release ships an update script from the versions it
-supports upgrading from, even when no SQL object changes. Postgres's [extension
+and `bitbm25.segment_count(index)` and changes no index. No script goes back to an earlier version.
+[Going back to 0.1.0](../pg/docs/upgrading.md#going-back-to-010) says what to do instead. The
+extension's version follows the crate's, so every release changes it. Each release ships an update
+script from the versions it supports upgrading from, even when no SQL object changes. Postgres's
+[extension
 packaging](https://www.postgresql.org/docs/18/extend-extensions.html#EXTEND-EXTENSIONS-UPDATES)
 documentation describes update scripts.
 
@@ -139,7 +143,8 @@ documentation describes update scripts.
 The tests check that the extension refuses an index with an old metapage layout
 (`old_layout_refused` in `pg/src/descriptor_tests.rs`). Given an installation of an earlier build,
 `pg/t/050_pending_records.pl` writes indexes with that build, reads and extends them with the new
-one, and runs the update script. CI doesn't run that case. No upgrade from one released version to
+one, and runs the update script, and `pg/t/059_upgrade.pl` goes back to it. CI doesn't run those
+cases. No upgrade from one released version to
 another has been tested, since no release exists. A release that drops a format reader will say in
 the changelog which indexes need a rebuild, and whether writes go on before it.
 
@@ -149,7 +154,9 @@ index can't be switched alone, and that section says what to do instead.
 
 ## Postgres versions
 
-pg_bitbm25 supports Postgres 17 and 18. The extension builds for each through the `pg17` and `pg18`
+pg_bitbm25 supports Postgres 17 and 18. Use 17.8 or later, or 18.2 or later. In earlier releases, if
+Postgres fails to create the shared memory that the extension's build check uses, every write to a
+bitbm25 index fails until the next restart. The extension builds for each through the `pg17` and `pg18`
 cargo features. `.github/workflows/ci.yml` runs the extension's tests on both versions for every
 pull request and every push to `main`. `packaging/build.sh` stages a release build for either
 version on the machine it runs on. For both versions on x86-64 and arm64,

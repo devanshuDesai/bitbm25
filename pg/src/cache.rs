@@ -1274,7 +1274,9 @@ unsafe extern "C" {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::io::Write;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     /// A temporary file is created only where no file is (O_EXCL), so two writers that drew the
     /// same name never write into one file (review M9).
@@ -1338,7 +1340,31 @@ mod tests {
     /// must read as the directory vanishing (NotFound), which `ensure` retries.
     #[test]
     fn create_in_a_vanishing_directory_reads_as_not_found() {
-        let dir = std::env::temp_dir().join(format!("bitbm25-vanishing-{}", std::process::id()));
+        a_vanishing_directory_reads_as_not_found("rename", rename_into);
+    }
+
+    /// `create_temp`, then `step`, in a directory that is gone, and in one being removed: NotFound.
+    ///
+    /// Gone is certain on any file system. Being removed is a race with a sweeper, which on APFS
+    /// alone fails with EINVAL, so there both steps must meet that error; elsewhere a race that
+    /// never came about is only reported.
+    fn a_vanishing_directory_reads_as_not_found(name: &str, step: fn(&Path, &Path) -> io::Result<()>) {
+        const ENOUGH: u32 = 20;
+        const LIMIT: Duration = Duration::from_secs(20);
+        let not_found = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+        let dir = std::env::temp_dir().join(format!("bitbm25-vanishing-{name}-{}", std::process::id()));
+        let (tmp, path) = (dir.join("3-1.seg.tmp"), dir.join("3-1.seg"));
+        let einval = || io::Error::from_raw_os_error(22);
+
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        create_temp(&tmp).unwrap();
+        assert!(!not_found(&vanished(&path, einval())), "EINVAL in a directory that is there stays itself");
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(not_found(&step(&tmp, &path).unwrap_err()), "{name} in a directory that is gone");
+        assert!(not_found(&create_temp(&tmp).unwrap_err()), "create in a directory that is gone");
+        assert!(not_found(&vanished(&path, einval())), "EINVAL in a directory that is gone");
+
         let stop = Arc::new(AtomicBool::new(false));
         let sweeper = std::thread::spawn({
             let (dir, stop) = (dir.clone(), stop.clone());
@@ -1348,21 +1374,36 @@ mod tests {
                 }
             }
         });
-        let (mut vanished, mut other) = (0, Vec::new());
-        for i in 0..20_000 {
+        // on macOS only EINVAL counts, which `vanished` words so
+        let hit = |e: &io::Error| not_found(e) && (!cfg!(target_os = "macos") || e.to_string().contains("its directory vanished"));
+        let (mut hits, mut other, start) = ([0, 0], Vec::new(), Instant::now());
+        while hits.iter().any(|&n| n < ENOUGH) && start.elapsed() < LIMIT {
             let _ = fs::create_dir_all(&dir);
-            let tmp = dir.join(format!("3-{i}.seg.tmp"));
-            match create_temp(&tmp).and_then(|_| rename_into(&tmp, &dir.join(format!("3-{i}.seg")))) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => vanished += 1,
-                Err(e) => other.push(e),
+            let (at, r) = match create_temp(&tmp) {
+                Ok(_) => (1, step(&tmp, &path)),
+                Err(e) => (0, Err(e)),
+            };
+            match r {
+                Err(e) if !not_found(&e) => other.push(e),
+                Err(e) if hit(&e) => hits[at] += 1,
+                _ => {}
             }
+            // left behind, they would keep the sweeper from removing the directory
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(&path);
         }
         stop.store(true, Relaxed);
         sweeper.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
-        assert!(other.is_empty(), "{} creates failed otherwise, the first: {:?}", other.len(), other.first());
-        assert!(vanished > 0, "the sweep never removed the directory under a create: the race wasn't run");
+        assert!(other.is_empty(), "{} steps failed otherwise, the first: {:?}", other.len(), other.first());
+        for (at, n) in ["create", name].into_iter().zip(hits) {
+            if n == 0 {
+                let missed = format!("the sweep never removed the directory under a {at} in {LIMIT:?}: that race wasn't run");
+                assert!(!cfg!(target_os = "macos"), "{missed}");
+                // not eprintln, whose output the harness hides when a test passes
+                let _ = writeln!(io::stderr(), "bitbm25 {name} test: {missed}");
+            }
+        }
     }
 
     /// A build puts its file in place only where none is (review round 3, I1): a file already at
@@ -1418,30 +1459,6 @@ mod tests {
     /// `create_temp` and `rename_into` do (`create_in_a_vanishing_directory_reads_as_not_found`).
     #[test]
     fn link_in_a_vanishing_directory_reads_as_not_found() {
-        let dir = std::env::temp_dir().join(format!("bitbm25-vanishing-link-{}", std::process::id()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let sweeper = std::thread::spawn({
-            let (dir, stop) = (dir.clone(), stop.clone());
-            move || {
-                while !stop.load(Relaxed) {
-                    let _ = fs::remove_dir_all(&dir);
-                }
-            }
-        });
-        let (mut vanished, mut other) = (0, Vec::new());
-        for i in 0..20_000 {
-            let _ = fs::create_dir_all(&dir);
-            let tmp = dir.join(format!("3-{i}.seg.tmp"));
-            match create_temp(&tmp).and_then(|_| link_into(&tmp, &dir.join(format!("3-{i}.seg")))) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => vanished += 1,
-                Err(e) => other.push(e),
-            }
-        }
-        stop.store(true, Relaxed);
-        sweeper.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
-        assert!(other.is_empty(), "{} creates or links failed otherwise, the first: {:?}", other.len(), other.first());
-        assert!(vanished > 0, "the sweep never removed the directory under a create: the race wasn't run");
+        a_vanishing_directory_reads_as_not_found("link", |tmp, path| link_into(tmp, path).map(drop));
     }
 }

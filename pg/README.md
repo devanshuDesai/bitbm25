@@ -537,16 +537,9 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   the transaction's abort, as GIN's cleanup does, since it reorganizes only rows already in the
   index. With several bitbm25 indexes on a table, each one
   that flushed merges at its own cleanup.
-- Upgrading from the release before `merge_on_insert`: install the new files, then run `ALTER
-  EXTENSION pg_bitbm25 UPDATE` in each database. The update adds `bitbm25.backend_merges()` and
-  `bitbm25.segment_count(index)` and changes no index. The option and the merge come with the
-  library, which a backend loads once, so a session that started before the install keeps the old
-  library: reconnect it before using the option or the two functions. The update says so in a
-  WARNING: the older library's VACUUM publishes its merge without checking that its inputs are still
-  listed, so an older session can publish again segments a newer session's inserter merged, and
-  their rows are then listed twice until REINDEX. The option is read from the index's definition and
-  written to no page, so no index is rebuilt, and turning it off (`ALTER INDEX ... SET
-  (merge_on_insert = false)`) stops further merges without touching a published one.
+- Upgrading: install the new files, restart Postgres, then run `ALTER EXTENSION pg_bitbm25 UPDATE`
+  in each database. [docs/upgrading.md](docs/upgrading.md) gives the steps, what each update
+  changes, and the check that refuses index writes until the restart.
 - Each pending row is one record: its text and covered values, or under `pending_analyzed` its
   analyzed terms and covered values. A list can hold both kinds, so changing the option needs no
   rebuild. Without `pending_analyzed`, a row whose text length doesn't bound its positions within
@@ -567,9 +560,8 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   flush, VACUUM) with `row-positions-over-limit`, naming the row's TID; REINDEX refuses it too
   while it is live, so delete it, then REINDEX. Under physical replication, upgrade standbys before
   the primary: an earlier release refuses an analyzed record (`index-corrupted`) rather than read
-  it. For the same reason, before going back to an earlier release, whatever an index's
-  `pending_analyzed`: stop writes to it, then flush it (VACUUM), then downgrade. A row inserted
-  after the VACUUM can leave an analyzed record that release refuses.
+  it. To go back to an earlier release, build the indexes again, as
+  [docs/upgrading.md](docs/upgrading.md#going-back-to-010) describes.
 - VACUUM frees the page claims of writers that ended without publishing, then excludes dead rows,
   flushes, merges segments as the engine's merge plan and the merge options say within
   `maintenance_work_mem` (admitted as the inserter's merge is; a run whose merge needs more is

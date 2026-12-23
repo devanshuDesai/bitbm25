@@ -127,6 +127,28 @@ mod bitbm25 {
         PLANNED.load(Relaxed) as i64
     }
 
+    /// The build registry's records, live or not (t/059).
+    #[pg_extern]
+    fn test_build_registry() -> TableIterator<'static, (name!(pid, i32), name!(build, String))> {
+        TableIterator::new(crate::upgrade::records())
+    }
+
+    /// The upgrade check before a write to the index, as a second build of the library in this
+    /// backend would run it (t/059 (g)).
+    #[pg_extern]
+    fn test_second_build_write(index: pg_sys::Oid) {
+        // SAFETY: opens the index named, held to the end of the transaction.
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE) };
+        crate::upgrade::check_again(rel.as_ptr());
+    }
+
+    /// The upgrade check's cost (t/059 (f)): the check as a backend's first write runs it, then
+    /// again, in microseconds; and the registry's slots.
+    #[pg_extern]
+    fn test_build_check_cost() -> TableIterator<'static, (name!(first_us, f64), name!(again_us, f64), name!(slots, i32))> {
+        TableIterator::once(crate::upgrade::check_cost())
+    }
+
     /// The index's metapage generation.
     #[pg_extern]
     fn test_generation(index: pg_sys::Oid) -> i64 {

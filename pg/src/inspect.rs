@@ -63,6 +63,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("query-unsupported", include_str!("../docs/errors/query-unsupported.md")),
     ("reindex-required", include_str!("../docs/errors/reindex-required.md")),
     ("replica-page-reused", include_str!("../docs/errors/replica-page-reused.md")),
+    ("restart-required", include_str!("../docs/errors/restart-required.md")),
     ("row-positions-over-limit", include_str!("../docs/errors/row-positions-over-limit.md")),
     ("row-too-large", include_str!("../docs/errors/row-too-large.md")),
     ("score-option-conflict", include_str!("../docs/errors/score-option-conflict.md")),

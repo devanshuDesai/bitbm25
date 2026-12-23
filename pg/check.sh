@@ -86,6 +86,9 @@ fi
 cargo pgrx test "pg$v" 2>&1 | tee "$logs/pgrx.log"
 pgrx_ran "$logs/pgrx.log"
 cargo pgrx install --features "pg$v injection_points" --no-default-features --pg-config "$pc"
+# docs/upgrading.md's procedure: a server that ran an earlier install restarts, so no backend keeps
+# the build it loaded before (whose writers would make this build refuse its own: restart-required)
+cargo pgrx stop "pg$v"
 cargo pgrx start "pg$v"
 # the server pgrx started: its Unix socket in PGRX_HOME, on its port
 port=$(pgrx_port "$PGRX_HOME" "$v")

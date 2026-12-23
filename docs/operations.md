@@ -434,7 +434,9 @@ in `pg_locks`, and `lock_timeout` doesn't apply to it. A cancel, `statement_time
 `transaction_timeout` ends it. A backend that waits for another's cache-file build, and a VACUUM that
 waits for an inserter's merge to finish, show `Lock:page`. Index page reads go through Postgres's
 buffer manager and show its usual wait events. The scratch files of builds and merges use plain file
-I/O, which reports no wait event.
+I/O, which reports no wait event. A backend's first write to a bitbm25 index takes a short lock to
+check that no other build of the library is writing, which shows as the `LWLock` event
+`pg_bitbm25 builds`.
 
 For long builds, `pg_stat_progress_create_index` names the phases: scanning table, merging
 segments, and publishing segments. A build that takes at least
@@ -461,6 +463,10 @@ rows, segments, bytes, workers and seconds.
 ([docs/versioning.md](versioning.md#the-on-disk-format)), or an
   `ALTER INDEX ... SET` changed an option that the build recorded. See
   [Rebuild without downtime](#rebuild-without-downtime) and [docs/versioning.md](versioning.md).
+- **SQLSTATE 55006, error id `restart-required`.** New pg_bitbm25 files were installed, and Postgres was
+  not restarted. A write is refused while a session of another build may write a bitbm25 index, and so
+  is a parallel scan or build whose workers load another build than their session's. Restart Postgres,
+  as [pg/docs/upgrading.md](../pg/docs/upgrading.md) describes.
 - **A rising rate of SQLSTATE 40001 on standbys.** See [Replicas](#replicas).
 - **The log line `bitbm25: rebuilding damaged cache file`.** A cache file failed the checks that a
   backend runs when it opens one, and the backend started to rebuild it. Those checks don't read
@@ -586,6 +592,12 @@ A logical dump with `pg_dump` is not tested. Restoring one runs `CREATE EXTENSIO
 After a crash, an unlogged table is empty, and its bitbm25 index is empty and valid.
 
 ## Maintenance
+
+### Upgrade the extension
+
+Install the new files on every server, restart Postgres, standbys before the primary, and then run
+`ALTER EXTENSION pg_bitbm25 UPDATE` in each database.
+[pg/docs/upgrading.md](../pg/docs/upgrading.md) gives the steps and the way back.
 
 ### VACUUM
 

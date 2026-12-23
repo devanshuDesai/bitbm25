@@ -143,9 +143,10 @@ It takes `RUSTUP_HOME`, `CARGO_HOME`, `PGRX_HOME` and `PERL5LIB` from the enviro
 3. `cargo pgrx test pg18` runs the in-backend tests in `pg/src/*_tests.rs`.
 4. `cargo pgrx install` installs a test build with injection points into that Postgres. Never
    package this build.
-5. `cargo pgrx start pg18` starts that Postgres and leaves it running. `check.sh` reads the port
-   from `$PGRX_HOME/data-18/postmaster.pid`, so it follows whatever port pgrx chose (28818 by
-   default), and it fails if that file has no port.
+5. `cargo pgrx stop pg18`, then `cargo pgrx start pg18`, restarts that Postgres and leaves it
+   running. A server that ran an earlier build would refuse writes by the new one
+   (`restart-required`). `check.sh` reads the port from `$PGRX_HOME/data-18/postmaster.pid`, so it
+   follows whatever port pgrx chose (28818 by default), and it fails if that file has no port.
 6. `make installcheck` runs the isolation specs in `pg/specs/` against it, through its socket in
    `$PGRX_HOME`, then the TAP tests in `pg/t/`, four files at a time. `PROVE_FLAGS` replaces the
    `-j4` that `check.sh` gives `prove`, and `PROVE_FLAGS=` runs the files one by one.
@@ -180,9 +181,9 @@ These steps leave out three groups of tests:
 
 - The comparisons with Lead, which skip themselves without `LEAD_PORT`. The next section runs them.
 
-- The cases of `pg/t/050_pending_records.pl` that read an index an earlier build wrote. They skip
-  themselves unless `BITBM25_PREV_INSTALL` names a copy of the Postgres installation with that build
-  installed into it.
+- The cases of `pg/t/050_pending_records.pl` and `pg/t/059_upgrade.pl` that need another build. They
+  skip themselves unless `BITBM25_PREV_INSTALL` names a copy of the Postgres installation with an
+  earlier build installed into it, or `BITBM25_TWO_BUILDS` a directory with two builds of the library.
 
 To run some TAP tests alone, name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the
 isolation specs. The block first installs the test build with injection points, because

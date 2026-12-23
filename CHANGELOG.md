@@ -13,7 +13,7 @@ engine as it stood at commit 39367f4, so the engine's first release needs a late
 Everything in this section is new since 0.1.0. The largest addition is pg_bitbm25, the Postgres
 extension, whose reference is [pg/README.md](pg/README.md). The extension is at 0.1.1. Earlier builds
 of it from `main` called themselves 0.1.0, and
-[docs/versioning.md](docs/versioning.md#how-upgrades-ship) says how to update from one.
+[pg/docs/upgrading.md](pg/docs/upgrading.md) says how to upgrade from one.
 
 ### Postgres extension
 
@@ -55,6 +55,11 @@ of it from `main` called themselves 0.1.0, and
   that fit, and leaves out what doesn't.
 - VACUUM and merges check the checksum of what they read of a segment's cache file. A damaged file is
   removed, and the server log gets a line with `cache-file-mismatch`.
+- A backend refuses to write a bitbm25 index while a live backend of another build of the library may
+  write one, and a parallel worker refuses a leader of another build. The error is `restart-required`,
+  SQLSTATE 55006. An upgrade therefore needs a restart of Postgres, as
+  [pg/docs/upgrading.md](pg/docs/upgrading.md) describes. Builds from before this check, such as
+  0.1.0, are not detected.
 - Wait events `Bitbm25CacheFileWrite`, `Bitbm25CacheFileSync` and `Bitbm25StructureLock`, of type
   `Extension`.
 - Index options `k1`, `b`, `positions`, `max_mutable_segment_size`, `dead_percent_threshold`,

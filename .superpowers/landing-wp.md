@@ -83,3 +83,24 @@ text or code went in instead of both.
 - **pg/specs/flush.spec** and its expected file are gone, as the branch intends (8f366b2).
 - Looked at and left alone: the inserter's planning takes a segment of another format for one with no
   cache file and leaves it unmerged, which claims no damage and raises nothing.
+
+## Merge 2: the conflict git reported
+
+- **pg/docs/errors/README.md.** The branch added a row for `restart-required` beside a row main had
+  reworded. Kept the new row and main's text.
+
+## Merge 2: conflicts git did not report
+
+- **pg/check.sh.** The branch stops the server before it starts it, and main reads the port after the
+  start. Both are in, in that order. `cargo pgrx stop` does nothing when the server isn't running or
+  has no data directory, as on CI. pg/test-check-target.sh checks the order.
+- **docs/versioning.md** (main's) told people to reconnect sessions after an upgrade. It now says to
+  restart, as pg/docs/upgrading.md does, that no script goes back, and which minor releases of Postgres
+  to use.
+- **docs/operations.md**: an upgrade section that points to pg/docs/upgrading.md, `restart-required` among
+  the alerts, and the build check's lock among the wait events.
+- **CHANGELOG.md, CONTRIBUTING.md**: the build check, the restart in check.sh, and the cases of
+  pg/t/059_upgrade.pl that skip themselves.
+- **pg/README.md.** Chose pg/docs/upgrading.md's way back (drop the extension and build the indexes again,
+  which t/059 runs) over the older sentence that told people to VACUUM and downgrade, which no script
+  supports.
