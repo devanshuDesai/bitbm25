@@ -25,7 +25,7 @@ use crate::descriptor::{with_row_analyzer, Descriptor};
 use crate::ids::{ctid_text, pack};
 use crate::page::alloc::{extend, free_now, hold_for_pending, Claim};
 use crate::page::blocks::{check_endpoints, check_tail, Walk};
-use crate::page::chain::{read_chain, stamp_mismatch_error, stamp_mismatch_error_in, write_exact, ChainRef};
+use crate::page::chain::{read_chain, stamp_mismatch_error, stamp_mismatch_error_in, write_exact, write_exact_as, ChainRef};
 use crate::page::manifest::{structure_lock, structure_lock_polling, swap, Delta, Flushed, SegmentEntry, StructureGuard, Waiter};
 use crate::page::meta::{self, read_meta, Meta, PendingPos, PendingRef};
 use crate::page::stamp::{self, Kind, Stamp};
@@ -428,7 +428,7 @@ fn write_record(index: &PgRelation, tid: pg_sys::ItemPointerData, desc: &Arc<Des
 fn write_overflow(index: &PgRelation, text: &[u8]) -> (ChainRef, u32, Claim) {
     #[cfg(feature = "measure")]
     let _append = crate::measure::Claimant::Append.enter();
-    write_exact(index, Kind::Overflow, text, || ())
+    write_exact(index, Kind::Overflow, text)
 }
 
 /// Links `entry` in at the tail: on the tail page if it fits there, else on a new page that
@@ -647,9 +647,8 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) -> bool {
     }
     #[cfg(feature = "measure")]
     let started = std::time::Instant::now();
-    let dirs = flush_all(index, &guard);
+    flush_all(index, &guard);
     drop(guard);
-    dirs.sync();
     #[cfg(feature = "measure")]
     crate::measure::flushed(started.elapsed());
     true
@@ -661,10 +660,10 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) -> bool {
 /// row's values), in range order, all added by that one swap (execution-scale spec §5). Each
 /// segment's cache file is written from its bytes and installed before the swap, so no query
 /// builds it: written and synced as each segment is (its bytes exist only here, under the lock:
-/// the list is claimed under it), the WAL of their chain ids flushed once, all renamed into place
-/// just before the swap. Records appended meanwhile stay pending. The caller holds the structure
-/// lock, and syncs the files' directory (the `DirSync` returned) once it has released it.
-pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::cache::DirSync {
+/// the list is claimed under it), the WAL of their chain ids, taken in one update, flushed once, all
+/// renamed into place just before the swap. Records appended meanwhile stay pending. The caller
+/// holds the structure lock.
+pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
@@ -672,7 +671,7 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::ca
     let meta = read_meta(index);
     let p = meta.pending;
     if p.head == p.tail {
-        return crate::cache::DirSync::none();
+        return;
     }
     let desc = crate::descriptor::read_descriptor(index, &meta);
     let s = scan(index, &p, meta.blocks, false);
@@ -689,21 +688,22 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::ca
         }
     }
     let (mut segs, mut claims, mut drafts) = (Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()));
-    for range in ranges.into_values() {
+    let (ids, taken) = meta::new_chain_ids(index, ranges.len() as u64);
+    for (range, id) in ranges.into_values().zip(ids) {
         let mut b = desc.builder();
         for r in range {
             add_pending(index, &desc, &mut b, r);
         }
         let mut bytes = Vec::new();
         let info = b.write_to(&mut bytes).unwrap_or_else(raise);
-        let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
+        let (chain, crc, claimed) = write_exact_as(index, Kind::Segment, id, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
         crate::inject::injection_point(c"bitbm25-flush-after-write");
         let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() };
         drafts.push(crate::cache::Draft::bytes(index, &bytes));
         segs.push(entry);
         claims.push(claimed);
     }
-    let wal = crate::cache::flush_wal(index);
+    let wal = crate::cache::flush_wal(index, taken);
     let installed = crate::cache::install(guard, &wal, segs.iter().zip(drafts));
     crate::inject::injection_point(c"bitbm25-flush-ranges-before-swap");
     let flushed = Flushed { head: p.tail, rows: rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
@@ -712,7 +712,7 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::ca
     FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     FLUSHED_SEGMENTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     FLUSHED_BYTES.fetch_add(written, std::sync::atomic::Ordering::Relaxed);
-    installed.published()
+    installed.published();
 }
 
 /// The records' rows, decoded strictly under `desc` (write-path I9): a record written under fewer

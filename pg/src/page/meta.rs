@@ -240,13 +240,36 @@ pub(crate) fn update_meta_lsn<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> 
     }
 }
 
-/// A chain id no chain of this index has had. An unlogged index that a crash reset to its init
-/// fork (whose metapage it then is: its incarnation and its chain ids, reset each time) first takes
-/// a new random incarnation, so no segment it publishes names a cache file that a segment of an
-/// earlier reset named (review M6). Its chains are untouched: an incarnation names only the cache.
+/// The end of the WAL record of a metapage update that took chain ids (0 for an index that writes no
+/// WAL): once WAL is flushed to it, no crash hands those ids out again (`cache::flush_wal`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IdsTaken(pub(super) pg_sys::XLogRecPtr);
+
+impl IdsTaken {
+    pub(crate) fn lsn(self) -> pg_sys::XLogRecPtr {
+        self.0
+    }
+}
+
+/// A chain id no chain of this index has had (`new_chain_ids`).
 pub(crate) fn new_chain_id(rel: &PgRelation) -> u64 {
+    new_chain_ids(rel, 1).0.start
+}
+
+/// `n` chain ids no chain of this index has had, taken in one update of the metapage, for the
+/// segments of one publication: one WAL flush then makes them all durable. One that ends up unused
+/// costs nothing. An unlogged index that a crash reset to its init fork (whose metapage it then is:
+/// its incarnation and its chain ids, reset each time) first takes a new random incarnation, so no
+/// segment it publishes names a cache file that a segment of an earlier reset named (review M6). Its
+/// chains are untouched: an incarnation names only the cache.
+pub(crate) fn new_chain_ids(rel: &PgRelation, n: u64) -> (std::ops::Range<u64>, IdsTaken) {
     let reset = reset_unlogged(rel);
-    update_meta(rel, |m| take_chain_id(m, reset))
+    let (first, lsn) = update_meta_lsn(rel, |m| {
+        let first = take_chain_id(m, reset);
+        m.next_chain_id = first + n;
+        first
+    });
+    (first..first + n, IdsTaken(lsn))
 }
 
 /// The next chain id, taken in the caller's update of the locked metapage `m`. `reset` is

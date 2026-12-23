@@ -19,11 +19,8 @@ pub(crate) fn cleanup(index: &str) {
 /// Flushes `index`'s pending list under the structure lock, as an inserter past the threshold does.
 pub(crate) fn flush_all(index: &str) {
     let rel = open_named(index);
-    let dirs = {
-        let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-        crate::pending::flush_all(&rel, &guard)
-    };
-    dirs.sync();
+    let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+    crate::pending::flush_all(&rel, &guard);
 }
 
 /// What a callback is asked, and the ids it calls dead.

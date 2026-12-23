@@ -524,7 +524,7 @@ mod tests {
     fn flush(index: &str) {
         let rel = crate::testing::open_named(index);
         let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-        crate::pending::flush_all(&rel, &guard).sync();
+        crate::pending::flush_all(&rel, &guard);
     }
 
     /// `w` over `t`'s rows where `base` holds, through the index (the count scan when `counted`,

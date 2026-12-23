@@ -7,22 +7,23 @@
 //! of them changes (a restored backup, PITR, promotion, pg_rewind; `fsync` turned on or off; under
 //! `fsync = off`, any start of the server) the whole cache is deleted before use.
 //!
-//! How a file is made (lead decision 24): written to a temporary name beside its own, then made
-//! durable as Postgres makes its files durable (`pg_fsync`, rename, the directory synced; a build
-//! links where a publisher renames: `publish`), so `fsync` and `wal_sync_method` govern it as they
-//! govern the data files. A file is trusted only once its bytes are synced and put in place: a
-//! crash leaves a file whole or absent (absent when its rename, its link or its directory's entry
-//! didn't reach the disk; `ensure` rebuilds it). The files of unlogged and temporary indexes, which
-//! no crash preserves, are never synced.
+//! How a file is made (lead decision 24): written to a temporary name beside its own, synced as
+//! Postgres syncs its files (`pg_fsync`), then put in place by a rename (a build links where a
+//! publisher renames: `publish`), so `fsync` and `wal_sync_method` govern it as they govern the data
+//! files. A file is trusted only once its bytes are synced and put in place: a crash leaves a file
+//! whole or absent (absent when its rename, its link or its directory's entry didn't reach the disk;
+//! `ensure` rebuilds it). So a directory's sync buys no correctness, and only CREATE INDEX and
+//! REINDEX ask for one (`sync_index_dir`): there a lost entry costs a copy of the whole index. The
+//! files of unlogged and temporary indexes, which no crash preserves, are never synced.
 //!
 //! The publisher of a segment (a build, a flush, a VACUUM merge) writes its file before the swap
-//! that publishes it (`Draft`, `install`): everything but the rename before the structure lock where
-//! its bytes exist before it, the rename under it just before the swap, the directory's sync after
-//! it. A file that must still be built (after a wipe or a crash, or when a draft failed) has one
-//! builder; the other backends that need it wait for its lock (`Builder`), except a VACUUM, which
-//! builds it itself and never takes that lock (`Build::Alone`). A build puts its file in place only
-//! where none is (`publish`): where the file system makes hard links, it never replaces a good file
-//! a backend may have mapped. The file I/O reports wait events of its own (`Event`).
+//! that publishes it (`Draft`, `install`): everything but the rename before the structure lock
+//! where its bytes exist before it, the rename under it just before the swap. A file that must
+//! still be built (after a wipe or a crash, or when a draft failed) has one builder; the other
+//! backends that need it wait for its lock (`Builder`), except a VACUUM, which builds it itself and
+//! never takes that lock (`Build::Alone`). A build puts its file in place only where none is
+//! (`publish`): where the file system makes hard links, it never replaces a good file a backend may
+//! have mapped. The file I/O reports wait events of its own (`Event`).
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -36,7 +37,7 @@ use pgrx::PgRelation;
 
 use crate::page::chain::{copy_chain, stamp_mismatch_error_in};
 use crate::page::manifest::{read_manifest, structure_lock, SegmentEntry, StructureGuard};
-use crate::page::meta::read_meta;
+use crate::page::meta::{read_meta, IdsTaken};
 use crate::page::stamp::Kind;
 
 /// The cache's root, relative to the data directory (every backend's working directory).
@@ -69,7 +70,7 @@ fn count(all: &AtomicU64, locked: &AtomicU64) {
 }
 
 /// The extension's wait events, in pg_stat_activity's `Extension` class (Postgres 17+): writing a
-/// cache file, and making it durable (sync, link or rename, the directory's sync); and an
+/// cache file, and making it durable (sync, link or rename, a build's sync of the directory); and an
 /// inserter's polling for the structure lock (`manifest::structure_lock_polling`). A backend
 /// waiting for another's build of a file waits for its lock, as for any lock (`Lock:page`).
 #[derive(Clone, Copy)]
@@ -190,11 +191,24 @@ fn sync_fd(fd: i32) -> io::Result<()> {
     })
 }
 
+/// `rel`'s cache directory synced, once CREATE INDEX or REINDEX has published its segments and
+/// released the structure lock: one sync in a long build, so that a crash of the operating system
+/// doesn't cost the first query a copy of the whole index. Best effort, and nothing for an unlogged
+/// or temporary index.
+pub(crate) fn sync_index_dir(rel: &PgRelation) {
+    if !permanent(rel) {
+        return;
+    }
+    let dir = index_dir(rel, read_meta(rel).incarnation);
+    if let Err(e) = sync_dir(&dir) {
+        pgrx::log!("bitbm25: could not sync the cache directory {} ({e}); its files stay (their bytes were synced before they were renamed into place)", dir.display());
+    }
+}
+
 /// The directory `dir` synced, as `fsync_fname_ext` syncs one (`durable_rename`): opened for
 /// reading, what a platform doesn't allow for directories ignored (EACCES or EISDIR opening it,
-/// EBADF or EINVAL syncing it). A directory that is gone is NotFound with its OS error, which
-/// `ensure` retries.
-pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+/// EBADF or EINVAL syncing it).
+fn sync_dir(dir: &Path) -> io::Result<()> {
     // (the same numbers on macOS, Linux and the BSDs)
     const EACCES: i32 = 13;
     const EISDIR: i32 = 21;
@@ -219,23 +233,24 @@ fn permanent(rel: &PgRelation) -> bool {
     unsafe { (*(*rel.as_ptr()).rd_rel).relpersistence == pg_sys::RELPERSISTENCE_PERMANENT as std::ffi::c_char }
 }
 
-/// The WAL this backend has written flushed, as a commit flushes it (`XLogFlush(XactLastRecEnd)`):
-/// it holds the allocation of the chain ids of the segments a publisher is about to install, so a
-/// file that outlives a crash before its swap names a chain id the index never hands out again
-/// (an orphan the sweep removes, never a stale file a later segment maps), and a segment that is
-/// published is never visible before its chain id is durable (a query that builds its file after
-/// the swap names it too). Asked for whether or not a draft succeeded; nothing for an unlogged or
-/// temporary index.
-pub(crate) fn flush_wal(rel: &PgRelation) -> WalFlushed {
+/// WAL flushed up to the update that took the chain ids of the segments a publisher is about to
+/// install (`taken`), so a file that outlives a crash before its swap names a chain id the index
+/// never hands out again (an orphan the sweep removes, never a stale file a later segment maps), and
+/// a segment that is published is never visible before its chain id is durable (a query that builds
+/// its file after the swap names it too). Not up to the segments' own pages, which no file depends
+/// on: where the WAL writer or another backend's commit has passed the ids since they were taken,
+/// this returns at once, so a publisher takes them early and asks late. Asked for whether or not a
+/// draft succeeded; nothing for an unlogged or temporary index.
+pub(crate) fn flush_wal(rel: &PgRelation, taken: IdsTaken) -> WalFlushed {
     if permanent(rel) {
         count(&WAL_FLUSHES, &WAL_FLUSHES_LOCKED);
-        // SAFETY: the end of this backend's last WAL record in this transaction (0: none, a no-op).
-        unsafe { pg_sys::XLogFlush(pg_sys::XactLastRecEnd) };
+        // SAFETY: the end of a record this server wrote (0: none, a no-op).
+        unsafe { pg_sys::XLogFlush(taken.lsn()) };
     }
     WalFlushed(())
 }
 
-/// `flush_wal` was called (after the publication's chain ids were allocated): what `install` asks.
+/// The WAL of the publication's chain ids is flushed (`flush_wal`): what `install` asks.
 pub(crate) struct WalFlushed(());
 
 /// `MAPPED` and `BUILT` as they stand.
@@ -763,7 +778,7 @@ impl<W: Write> Write for Teed<'_, W> {
 pub(crate) fn install<'g, 'e>(held: &'g StructureGuard, _wal: &WalFlushed, drafts: impl IntoIterator<Item = (&'e SegmentEntry, Draft)>) -> Installed<'g> {
     let rel = held.rel();
     let incarnation = read_meta(rel).incarnation;
-    let mut installed = Installed { paths: Vec::new(), permanent: permanent(rel), armed: true, _held: std::marker::PhantomData };
+    let mut installed = Installed { paths: Vec::new(), armed: true, _held: std::marker::PhantomData };
     for (e, d) in drafts {
         let path = segment_path(rel, incarnation, e);
         let r = match d.finish(rel).0 {
@@ -786,29 +801,14 @@ pub(crate) fn install<'g, 'e>(held: &'g StructureGuard, _wal: &WalFlushed, draft
 #[must_use = "call published() after the swap"]
 pub(crate) struct Installed<'a> {
     paths: Vec<PathBuf>,
-    permanent: bool,
     armed: bool,
     _held: std::marker::PhantomData<&'a StructureGuard<'a>>,
 }
 
 impl Installed<'_> {
-    /// The segments were published: their files stay, and their directory is to be synced
-    /// (`DirSync::sync`) once the structure lock is released.
-    pub(crate) fn published(mut self) -> DirSync {
-        self.armed = false;
-        self.sync_list()
-    }
-
-    /// The directories to sync once the segments are published, allocated before the swap (I2).
-    pub(crate) fn sync_list(&self) -> DirSync {
-        let mut dirs: Vec<PathBuf> = if self.permanent { self.paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect() } else { Vec::new() };
-        dirs.dedup();
-        DirSync(dirs)
-    }
-
     /// The segments were published: their files stay. Clears a flag and allocates nothing, for a
     /// swap's `on_commit` (I2).
-    pub(crate) fn disarm(mut self) {
+    pub(crate) fn published(mut self) {
         self.armed = false;
     }
 }
@@ -818,36 +818,6 @@ impl Drop for Installed<'_> {
         if self.armed {
             for p in &self.paths {
                 let _ = fs::remove_file(p); // (plain file system calls: safe while unwinding)
-            }
-        }
-    }
-}
-
-/// The directories of a publication's cache files, to be synced after the structure lock is
-/// released: not needed before the swap, since a file's bytes were synced before its rename and an
-/// entry the disk lost reads as an absent file, which `ensure` rebuilds. Syncing makes the files
-/// outlive a crash, as `durable_rename` makes Postgres's.
-#[must_use = "call sync() once the structure lock is released"]
-pub(crate) struct DirSync(Vec<PathBuf>);
-
-impl DirSync {
-    pub(crate) fn none() -> DirSync {
-        DirSync(Vec::new())
-    }
-
-    /// `other`'s directories added, each synced once.
-    pub(crate) fn extend(&mut self, other: DirSync) {
-        for d in other.0 {
-            if !self.0.contains(&d) {
-                self.0.push(d);
-            }
-        }
-    }
-
-    pub(crate) fn sync(self) {
-        for d in &self.0 {
-            if let Err(e) = sync_dir(d) {
-                pgrx::log!("bitbm25: could not sync the cache directory {} ({e}); its files stay (their bytes were synced before they were renamed into place)", d.display());
             }
         }
     }
@@ -958,13 +928,12 @@ fn step(name: &str, e: io::Error) -> io::Error {
 }
 
 /// Copies the segment's pages into a temporary file, checks it, and makes it the cache file at
-/// `path`: synced (a permanent index's), put in place (`publish`), its directory synced. The caller
-/// holds the file's `Builder` lock, or builds alone (a VACUUM), when another builder may put the
-/// file in place first; `publish` then uses that file. A failed sync of the file leaves nothing at
-/// `path`; a directory that vanished (NotFound) leaves nothing either, its file gone with it, and
-/// `ensure` retries. A failed sync of a directory that is there leaves the file, which is safe to
-/// use (its bytes were synced before it was put in place: whole, or absent if the entry doesn't
-/// outlive a crash), and is raised.
+/// `path`: synced (a permanent index's), then put in place (`publish`). The caller holds the file's
+/// `Builder` lock, or builds alone (a VACUUM), when another builder may put the file in place first;
+/// `publish` then uses that file. A failed sync leaves nothing at `path`; a directory that vanished
+/// (NotFound) leaves nothing either, its file gone with it, and `ensure` retries. Its directory isn't
+/// synced: the bytes were synced before the file was put in place, so after a crash it is whole, or
+/// absent and built again.
 fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<(Verified, Option<FileId>)> {
     let (temp, file) = copy_out(rel, blocks, began_in_recovery, e, path)?;
     // the engine's own checks of those bytes: a failed one (InvalidData) is the index's damage too;
@@ -977,15 +946,11 @@ fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntr
     };
     let mine = at("map", open_file(&temp.0).map_err(content))?;
     at("verify", mine.0.verify().map_err(content))?;
-    let durable = permanent(rel);
-    if durable {
+    if permanent(rel) {
         at("sync", sync_file(&file))?;
     }
     drop(file);
     let (seg, id) = publish(temp, mine, path, (e.chain.bytes, e.header_crc))?;
-    if durable {
-        at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
-    }
     Ok((Verified::of(seg, e, 0), id))
 }
 
@@ -1076,14 +1041,10 @@ fn build_mapped(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) ->
     if crc.finalize() != e.header_crc {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "verify: the file's bytes differ from what was written"));
     }
-    let durable = permanent(rel);
-    if durable {
+    if permanent(rel) {
         at("sync", sync_file(&file))?;
     }
     let placed = waiting(Event::Sync, || link_into(&temp.0, path))?;
-    if durable {
-        at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
-    }
     Ok(matches!(placed, Linked::Placed).then_some(bytes))
 }
 

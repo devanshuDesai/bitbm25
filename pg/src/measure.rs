@@ -21,7 +21,7 @@ pub(crate) static PREFLIGHT_CHECKED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BUILD_US: AtomicU64 = AtomicU64::new(0);
 /// An inserter's waits for the structure lock, each from its first failed try to the lock taken
 /// (or the wait's end), their microseconds and polls, in all and by path (`PathWaits`); its flushes
-/// and theirs (lock held through the directory sync). Cumulative in the process.
+/// and theirs (from the structure lock taken to its release). Cumulative in the process.
 static WAITS: AtomicU64 = AtomicU64::new(0);
 static WAIT_US: AtomicU64 = AtomicU64::new(0);
 static POLLS: AtomicU64 = AtomicU64::new(0);

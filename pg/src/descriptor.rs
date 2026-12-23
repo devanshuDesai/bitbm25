@@ -1075,7 +1075,7 @@ pub(crate) fn fresh(index: &PgRelation) -> Descriptor {
 /// segment or pending entry that references it). The caller holds the structure lock.
 pub(crate) fn publish(index: &PgRelation, _guard: &crate::page::manifest::StructureGuard, d: &Descriptor) {
     PUBLISHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (chain, _crc, claim) = crate::page::chain::write_exact(index, crate::page::stamp::Kind::Schema, &d.encode(), || ());
+    let (chain, _crc, claim) = crate::page::chain::write_exact(index, crate::page::stamp::Kind::Schema, &d.encode());
     crate::inject::injection_point(c"bitbm25-schema-after-write");
     crate::page::manifest::swap(index, crate::page::manifest::Delta::ReplaceSchema { chain, claim });
     crate::inject::injection_point(c"bitbm25-schema-after-swap");

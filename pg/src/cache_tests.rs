@@ -119,14 +119,11 @@ mod tests {
         Spi::run(&format!("INSERT INTO {table} VALUES ({id}, 'flushed w1 ' || repeat('pad ', 35000))")).unwrap();
     }
 
-    /// Flushes `index`'s pending list as an insert does: the directory synced after the lock.
+    /// Flushes `index`'s pending list as an insert does.
     fn flush(index: &str) {
         let rel = open_named(index);
-        let dirs = {
-            let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-            crate::pending::flush_all(&rel, &guard)
-        };
-        dirs.sync();
+        let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+        crate::pending::flush_all(&rel, &guard);
     }
 
     /// Whether a cleanup of `index` merged (its segment count fell).
@@ -151,29 +148,30 @@ mod tests {
         panic!("no cleanup of {index} merged");
     }
 
-    /// Where each publisher syncs its cache file and flushes WAL (review I2, I3, M7): a file is
+    /// Where each publisher syncs its cache file and flushes WAL (review I2, I3, M7; F6): a file is
     /// synced before the structure lock wherever its bytes exist before it (a build's, a merge's),
-    /// the WAL holding its chain id flushed once per publication before it is renamed into place,
-    /// and the directory synced once per publication after the lock is released. A flush's bytes
-    /// exist only under the lock (its pending list is claimed there), so its file is synced there;
-    /// one WAL flush and one directory sync serve all of a `partition_by` flush's ranges. A file a
-    /// query builds: the file and its directory, no WAL flush.
+    /// and the WAL that made its chain id durable is flushed once per publication before it is
+    /// renamed into place. A flush's bytes exist only under the lock (its pending list is claimed
+    /// there), so its file is synced there; one WAL flush serves all of a `partition_by` flush's
+    /// ranges, and all of a build's segments. The directory is synced by CREATE INDEX alone, once,
+    /// after the lock: elsewhere a lost entry costs one segment's rebuild. A file a query builds: the
+    /// file, no WAL flush.
     #[pg_test]
     fn cache_file_sync_requests() {
         t_table();
         crate::view::forget(&open_named("t_idx"));
         std::fs::remove_file(file_of(0)).unwrap();
-        assert_eq!(requests(|| drop(analyze(TOP))), [2, 0, 0, 0], "a query's build: the file and its directory");
-        assert_eq!(requests(|| flushing_insert(90_001)), [2, 1, 1, 1], "a flush: its file synced under the lock, one WAL flush, its directory after the lock");
+        assert_eq!(requests(|| drop(analyze(TOP))), [1, 0, 0, 0], "a query's build: the file");
+        assert_eq!(requests(|| flushing_insert(90_001)), [1, 1, 1, 1], "a flush: its file synced under the lock, one WAL flush");
         let r = merge_requests("t", "t_idx");
         assert_eq!((r[1], r[3]), (0, 0), "a merge syncs and flushes WAL before the structure lock: {r:?}");
-        assert!(r[2] >= 1 && r[0] == 2 * r[2], "each merge: its file and its directory, one WAL flush: {r:?}");
+        assert!(r[2] >= 1 && r[0] == r[2], "each merge: its file, one WAL flush: {r:?}");
         let r = requests(|| Spi::run("CREATE INDEX t_idx2 ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3)").unwrap());
         let segs = manifest_of("t_idx2").segments.len() as u64;
         assert!(segs >= 2, "the build published {segs} segments");
-        assert_eq!(r, [segs + 1, 0, segs, segs], "a build of {segs} segments: each file synced before the lock, a WAL flush under it for each (its chain id is allocated there), one directory sync after");
+        assert_eq!(r, [segs + 1, 0, 1, 0], "a build of {segs} segments: each file synced and one WAL flush before the lock, one directory sync after");
 
-        // a partition_by flush over three ranges: one WAL flush, one directory sync
+        // a partition_by flush over three ranges: one WAL flush
         Spi::run(
             "CREATE TABLE fr (id int, tenant int, body text);
              INSERT INTO fr SELECT i, i % 64, 'w' || i % 300 || ' w' || i * 7 % 300 FROM generate_series(1, 6400) i;
@@ -184,7 +182,59 @@ mod tests {
         let before = manifest_of("fr_idx").segments.len();
         let r = requests(|| flush("fr_idx"));
         assert_eq!(manifest_of("fr_idx").segments.len(), before + 3, "the flush wrote one segment per range");
-        assert_eq!(r, [4, 3, 1, 1], "a flush of three ranges: three files, one WAL flush, one directory sync");
+        assert_eq!(r, [3, 3, 1, 1], "a flush of three ranges: three files, one WAL flush");
+    }
+
+    /// A VACUUM asks for one WAL flush for each segment it writes, and none where it writes none:
+    /// its bulk delete's flush of the pending rows is one; dropping a segment with no row left takes
+    /// no chain id a file could bear, so it asks for nothing (F6).
+    #[pg_test]
+    fn vacuum_flushes_wal_once_for_each_segment_it_writes() {
+        use crate::test_helpers::bulk_delete;
+        t_table();
+        flushing_insert(90_001);
+        Spi::run("INSERT INTO t SELECT g, 'w1 pending' FROM generate_series(1, 50) g").unwrap();
+        let ids: Vec<i64> = Spi::connect(|c| c.select("SELECT ((ctid::text::point)[0]::bigint << 16) | (ctid::text::point)[1]::bigint FROM t WHERE id = 90001", None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap()).collect());
+        let before = manifest_of("t_idx").segments.len();
+        let r = requests(|| drop(bulk_delete("t_idx", &ids.iter().map(|&i| i as u64).collect())));
+        let m = manifest_of("t_idx");
+        assert_eq!(m.segments.len(), before + 1, "the bulk delete flushed the pending rows");
+        assert_eq!(r, [1, 1, 1, 1], "one segment written: one file, one WAL flush");
+        let dead = m.segments.iter().filter(|e| e.excluded == e.rows).count();
+        assert_eq!(dead, 1, "the segment of row 90001 has no row left");
+        // the cleanup drops it, and may merge the others
+        let ids_before: Vec<u64> = m.segments.iter().map(|e| e.chain.chain_id).collect();
+        let r = requests(|| cleanup("t_idx"));
+        let after = manifest_of("t_idx");
+        let written = after.segments.iter().filter(|e| !ids_before.contains(&e.chain.chain_id)).count() as u64;
+        assert!(after.segments.iter().all(|e| e.excluded < e.rows), "the dead segment is gone");
+        assert_eq!((r[0], r[2]), (written, written), "{written} segments written by the cleanup's merges: {r:?}");
+    }
+
+    /// The WAL flush before a file's rename waits for the chain ids' allocation and nothing after
+    /// it (F6): once that is durable, whoever flushed it, a flush asked for returns at once and
+    /// leaves the WAL written since to the WAL writer or a commit.
+    #[pg_test]
+    fn wal_flush_covers_the_chain_ids_alone() {
+        // SAFETY: plain reads of the WAL flush position and of this backend's last record's end.
+        let flushed = || unsafe { pg_sys::GetFlushRecPtr(std::ptr::null_mut()) };
+        let written = || unsafe { pg_sys::XactLastRecEnd };
+        t_table();
+        let rel = open_named("t_idx");
+        let next = meta_of("t_idx").next_chain_id;
+        let (ids, taken) = crate::page::meta::new_chain_ids(&rel, 3);
+        assert_eq!((ids, meta_of("t_idx").next_chain_id), (next..next + 3, next + 3), "three ids in one update");
+        let allocated = written();
+        crate::cache::flush_wal(&rel, taken);
+        assert!(flushed() >= allocated, "the allocation is durable");
+        // the WAL writer may pass what is written here before it is looked at, so a few tries
+        let alone = (0..20).any(|i| {
+            Spi::run(&format!("INSERT INTO t VALUES ({i}, 'later')")).unwrap();
+            let end = written();
+            crate::cache::flush_wal(&rel, taken);
+            flushed() < end
+        });
+        assert!(alone, "a flush of ids already durable waited for WAL written after them");
     }
 
     /// Unlogged and temporary indexes are not crash-safe, so their cache files are never synced and
@@ -257,15 +307,6 @@ mod tests {
         let m = manifest_of("t_idx2");
         let file = crate::cache::segment_path(&rel, meta_of("t_idx2").incarnation, &m.segments[0]);
         assert!(!file.exists(), "a build's damaged file was not installed: {}", file.display());
-    }
-
-    /// Syncing a directory that is gone reports NotFound with the OS error (review M4), which
-    /// `ensure` retries as it retries every other step that finds the directory vanished.
-    #[pg_test]
-    fn sync_dir_of_a_vanished_directory_is_not_found() {
-        let e = crate::cache::sync_dir(std::path::Path::new("bitbm25_cache/no-such-directory")).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
-        assert_eq!(e.raw_os_error(), Some(2), "the OS error kept: {e:?}");
     }
 
     /// A sweep removes temporary files left by processes started before the server (review M9): a

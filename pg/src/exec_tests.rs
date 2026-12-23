@@ -575,7 +575,7 @@ mod tests {
         let rel = crate::testing::open_named("h_idx");
         {
             let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-            crate::pending::flush_all(&rel, &guard).sync();
+            crate::pending::flush_all(&rel, &guard);
         }
         assert_eq!(crate::testing::meta_of("h_idx").pending.rows, 0, "flushed");
         assert_eq!(Spi::get_one::<i32>("SELECT id FROM h WHERE title ==> 'needle'").unwrap(), Some(1));

@@ -363,7 +363,9 @@ pub(crate) fn single_reference(rel: &PgRelation, generation: i64, head: i64, tai
     Some(build_pending(rel, &desc, rows).0)
 }
 
-/// This backend's cached pending parts of `index` (none when it holds none).
+/// This backend's cached pending parts of `index` (none when it holds none), for the test and
+/// measurement functions.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points", feature = "measure"))]
 pub(crate) fn cached_parts(index: &PgRelation) -> Vec<PendingPart> {
     let meta = read_meta(index);
     // SAFETY: an open relation's locator.

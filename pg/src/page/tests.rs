@@ -145,7 +145,7 @@ mod tests {
 
     /// An exclusion chain for `seg`, written, and its update replacing `replaces`.
     fn exclusion(idx: &PgRelation, seg: u64, replaces: Option<u64>) -> (crate::page::manifest::ExclusionUpdate, Claim) {
-        let (chain, crc, claim) = crate::page::chain::write_exact(idx, Kind::Exclusion, &bytes(100), || ());
+        let (chain, crc, claim) = crate::page::chain::write_exact(idx, Kind::Exclusion, &bytes(100));
         (crate::page::manifest::ExclusionUpdate { segment: seg, replaces, chain, excluded: 1, crc }, claim)
     }
 
