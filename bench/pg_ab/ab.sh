@@ -67,10 +67,11 @@ stop_all() {
 	STARTED=
 	rm -rf "${RUN:?}"
 }
+# the servers stop before the lock is released: a run waiting for it finds their ports free
 release() {
+	stop_all
 	rm -f "$BENCH_LOCK/owner.txt"
 	rmdir "$BENCH_LOCK" 2>/dev/null || true
-	stop_all
 }
 trap stop_all EXIT
 

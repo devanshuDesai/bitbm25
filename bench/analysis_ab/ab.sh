@@ -205,9 +205,9 @@ while [ "$round" -le "$ROUNDS" ]; do
 			if [ "$mode" = highlight ]; then
 				query=$(echo "$rest" | cut -d'|' -f2)
 				case $query in @*) query=$(cat "$AB_DIR/query-${query#@}.txt") ;; esac
-				r=$("$RUN/$v.bin" "$mode" "$form" "$query" "$AB_DIR/corpus-$lang.txt")
+				r=$("$RUN/$v.bin" "$mode" "$form" "$query" "$AB_DIR/corpus-$lang.txt" 2>&1) || refuse "$v $case exited with status $?: $r"
 			else
-				r=$("$RUN/$v.bin" "$mode" "$form" "$AB_DIR/corpus-$lang.txt")
+				r=$("$RUN/$v.bin" "$mode" "$form" "$AB_DIR/corpus-$lang.txt" 2>&1) || refuse "$v $case exited with status $?: $r"
 			fi
 			secs=$(echo "$r" | awk -F'\t' '/_seconds/{print $2}')
 			result=$(echo "$r" | awk -F'\t' '/_seconds/{print $4}')

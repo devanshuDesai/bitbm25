@@ -155,7 +155,7 @@ while [ "$round" -le "$ROUNDS" ]; do
 	for mode in "build 300000" "merge 600000 8 1" "merge 600000 8 4"; do
 		for v in $order; do
 			# shellcheck disable=SC2086 # $mode is the bench's arguments
-			r=$({ /usr/bin/time -l "$RUN/$v.bin" $mode; } 2>&1)
+			r=$({ /usr/bin/time -l "$RUN/$v.bin" $mode; } 2>&1) || refuse "$v $mode exited with status $?: $r"
 			secs=$(echo "$r" | awk -F'\t' '/_seconds/{print $2}')
 			phase=$(echo "$r" | awk -F'\t' '/_seconds/{print $NF}')
 			ins=$(echo "$r" | awk '/instructions retired/{print $1}')
