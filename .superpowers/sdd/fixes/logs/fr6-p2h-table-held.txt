@@ -1,9 +1,0 @@
-log: ab-fr6-held-98eb1cb-final-20261221-113339-sb0j2g.log (base 98eb1cb, head 4019f6f); # bench lock /Volumes/ExternalData/exp/bitbm25-fixes/.superpowers/sdd/fixes/fr6-bench.lock taken Mon Dec 21 11:33:39 PST 2026, lock scope run
-
-| Case | base 98eb1cb | head 4019f6f | head vs base | round 5 (e92ef98 vs 98eb1cb) | verdict |
-|---|---|---|---|---|---|
-| case 1 | 2379.96M [2376.24-2381.21] | 2269.41M [2266.97-2270.55] | -4.645% | - | within |
-| case 2 | 2368.80M [2367.29-2370.27] | 2353.56M [2352.14-2355.33] | -0.644% | - | within |
-
-largest change: -0.644% (case 2); every result equal: True
-

@@ -1,3 +1,0 @@
-# multirow.sh at be627ff, harness:  M bench/analysis_ab/ab.sh  M bench/engine_ab/ab.sh  M bench/pg_ab/ab.sh 
-PASS multirow
-rc=0

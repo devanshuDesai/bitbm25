@@ -1,8 +1,0 @@
-# fixes-fr3 Minor 2, after the short table was made lazy: FieldHighlighter's misses on the same
-# workload as fr3-m2-misses.log (fr3-tools/titles-main.rs, a miss counter added for this run
-# only). The table is built when a short value first displaces another's: 18 misses in the shared
-# slots before it, then one a length (178).
-misses: warm-up 196, 20 passes 0
-varied (9 to 205 bytes, 178 lengths): 82607 instructions a call (1600 calls, output 1192149)
-misses: warm-up 9, 20 passes 0
-8-word: 41399 instructions a call (1600 calls, output 1070811)

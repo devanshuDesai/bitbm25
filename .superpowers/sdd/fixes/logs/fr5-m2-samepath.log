@@ -1,4 +1,0 @@
-same rc=0
-same rc=0
-# a7c1a42: 49f98df25b159deb whole binary; __text 80c591f29bc2ae76;  Section __text: 1604160; Section __const: 677312; Section __cstring: 25124; Section __const: 606944;
-# 4ba5f27: 9f9c725f6298adcd whole binary; __text 80c591f29bc2ae76;  Section __text: 1604160; Section __const: 677312; Section __cstring: 25124; Section __const: 606944;

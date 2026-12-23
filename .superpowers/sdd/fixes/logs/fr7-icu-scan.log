@@ -1,9 +1,0 @@
-# fr7-tools/icu_heap_scan.py over icu_segmenter_data-2.3.0/data, 2026-12-22 18:17:46
-LSTM trie: und\x1E\xC4BKLT)Puurmese_codepoints_exclusive_model4_heavy\x80hmer_codepoints_exclusive_model4_heavy\x81ao_codepoints_exclusive_model4_heavy\x82hai_codepoints_exclusive_model4_heavy\x83
-Codepoints dic=187 hunits=27 embedding=[188, 40] b=[4, 27] time_w=[2, 4, 27]
-Codepoints dic=87 hunits=27 embedding=[88, 40] b=[4, 27] time_w=[2, 4, 27]
-Codepoints dic=72 hunits=27 embedding=[73, 40] b=[4, 27] time_w=[2, 4, 27]
-Codepoints dic=73 hunits=27 embedding=[74, 40] b=[4, 27] time_w=[2, 4, 27]
-max hunits: 27 grapheme models: 0
-word complex_property 21 code points 104489 lowest 0xe01 fewest UTF-8 bytes 3
-# rc=0

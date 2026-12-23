@@ -1,3 +1,0 @@
-# multirow.sh at 0cc8e1a, harness:  M bench/ab_tests/multirow.sh  M bench/pg_ab/ab.sh  M bench/pg_ab/instructions.py 
-PASS multirow
-rc=0

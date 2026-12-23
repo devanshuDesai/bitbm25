@@ -1,7 +1,0 @@
-echo "# +++ tap install-check in  +++" && rm -rf '/Volumes/ExternalData/exp/bitbm25-fixes/pg'/tmp_check && /bin/sh /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../config/install-sh -c -d '/Volumes/ExternalData/exp/bitbm25-fixes/pg'/tmp_check && cd ./ && TESTLOGDIR='/Volumes/ExternalData/exp/bitbm25-fixes/pg/tmp_check/log' TESTDATADIR='/Volumes/ExternalData/exp/bitbm25-fixes/pg/tmp_check' PATH="/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin:/Volumes/ExternalData/exp/bitbm25-fixes/pg:$PATH" PGPORT='628818' PG_REGRESS='/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../src/test/regress/pg_regress' /usr/bin/prove -I /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pgxs/src/makefiles/../../src/test/perl/ -I ./  t/020_replica.pl
-# +++ tap install-check in  +++
-t/020_replica.pl .. ok
-All tests successful.
-Files=1, Tests=33, 69 wallclock secs ( 0.02 usr  0.00 sys +  1.97 cusr  2.14 csys =  4.13 CPU)
-Result: PASS
-rc=0

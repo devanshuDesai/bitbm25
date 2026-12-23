@@ -1,2 +1,3 @@
 target/
 *.so
+.superpowers/sdd/fixes/logs/
