@@ -29,6 +29,14 @@ pub const ANALYSIS_VERSION: u32 = 2;
 ///   lists and `stoplist=`, matched on the NFC form), with a stemmer NFC and stemming, accent
 ///   folding, `alnum_only`, `mintoken`, and the long-token policy (`long=`, at grapheme
 ///   boundaries). A token a filter drops leaves a gap a `preserve` field keeps.
+///
+/// Under `convert=` (cargo feature `chinese-convert`), the first conversion on a thread puts the
+/// thread in a rayon pool of itself alone, for the thread's life, so no thread is started. Two
+/// things follow for a caller that uses rayon too:
+/// - a job the thread then passes to `rayon::spawn` runs only when that thread enters rayon again,
+///   so a thread that spawns a job and blocks until it is done can wait forever;
+/// - a thread that already belongs to a pool of several threads stays in it, and long text converts
+///   there in parallel, in memory outside `Highlighter::bound`.
 #[derive(Clone)]
 pub struct Analyzer {
     pub(crate) tok: Tokenizer,

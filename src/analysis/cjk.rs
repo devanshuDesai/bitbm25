@@ -180,9 +180,17 @@ pub(crate) const OPENCC_CHUNK: usize = 4000;
 /// on it `rayon::current_num_threads()` is 1, so OpenCC converts every round serially
 /// (opencc-jieba-rs 9dd99ec src/opencc.rs:198-199, `use_parallel`), its output the parallel path's
 /// (opencc.rs:1412-1444: both convert each range of the round's input and join them in order)
-/// and no thread is ever started (a host such as Postgres must not see one). A thread already in
-/// a rayon pool keeps it: its threads are already started. The registry is kept for the thread's
-/// life, as rayon keeps its global one.
+/// and no thread is ever started (a host such as Postgres must not see one). The registry is kept
+/// for the thread's life, as rayon keeps its global one: rayon has no way out of it.
+///
+/// For a library's caller (`Analyzer`'s doc says both):
+/// - this thread runs no work-stealing loop (rayon-core lib.rs:534-548), so a job it later passes
+///   to `rayon::spawn` waits in this pool until the thread enters rayon again: a thread that
+///   spawns a job and blocks until it is done can wait forever;
+/// - a thread already in a rayon pool keeps it (`CurrentThreadAlreadyInPool`), and in a pool of
+///   several threads OpenCC converts a round of 5,000 bytes or more in parallel, its collected
+///   chunks and its workers' scratch outside the bound (`heap_bound`'s `opencc_heap` is the
+///   serial path's).
 #[cfg(feature = "chinese-convert")]
 fn serial_rayon() {
     thread_local! {
@@ -193,7 +201,8 @@ fn serial_rayon() {
 
 /// `text` converted by OpenCC, with each converted piece's source bytes. Converted piece by
 /// piece along OpenCC's own segmentation, in chunks of at most `OPENCC_CHUNK` bytes, on a pool of
-/// the current thread alone (`serial_rayon`), so no thread is ever started.
+/// the current thread alone, so no thread is ever started; what that means for a caller that uses
+/// rayon itself is `serial_rayon`'s doc.
 #[cfg(feature = "chinese-convert")]
 pub(crate) fn convert(text: &str, mode: Convert) -> super::ngram::SourceMap {
     let mut map = super::ngram::SourceMap { text: String::with_capacity(text.len()), chars: Vec::new() };
