@@ -267,7 +267,9 @@ pub fn highlights(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, qs:
 /// inputs. One remembered per slot, a value's slot chosen by its sizes among `BOUNDS`. Once a
 /// one-element value under `SHORT` bytes has displaced another's, each such value has its length's
 /// own slot (`short`), so short values of varied lengths (titles) miss once a length (fixes-fr3
-/// Minor 2); a field highlighter that never sees two collide never builds those.
+/// Minor 2); a field highlighter that never sees two collide never builds those. They are built
+/// after the highlight that displaced, where they fit its budget past the heap it reports, and
+/// counted in that heap (fixes-fr7: built before, they could overlap the marks charged later).
 pub struct FieldHighlighter {
     hl: Highlighter,
     analyzer: Analyzer,
@@ -308,8 +310,12 @@ impl FieldHighlighter {
 
     /// `Highlighter::highlights_within` with this field's analyzer and gaps.
     pub fn highlights_within(&self, value: TextValue, with_tokens: bool, budget: &Budget) -> io::Result<Highlights> {
-        let bound = self.bound_of(read_size(&self.analyzer, &value), with_tokens, &budget.then, budget.bytes);
-        self.hl.within(&self.analyzer, self.gaps, value, with_tokens, budget, bound)
+        let (bound, displaced) = self.bound_of(read_size(&self.analyzer, &value), with_tokens, &budget.then, budget.bytes);
+        let mut h = self.hl.within(&self.analyzer, self.gaps, value, with_tokens, budget, (bound.need, bound.most))?;
+        if displaced {
+            h.heap += self.short_slots(bound, budget.bytes.saturating_sub(h.heap));
+        }
+        Ok(h)
     }
 
     /// `Highlighter::bound` with this field's analyzer, not remembered: a refusal's DETAIL asks
@@ -324,8 +330,9 @@ impl FieldHighlighter {
         self.hl.parts_size()
     }
 
-    /// `heap_bound::bound` of `value`, remembered.
-    fn bound_of(&self, (bytes, text, elements): Size, with_tokens: bool, then: &Downstream, budget: u64) -> (u64, Most) {
+    /// `heap_bound::bound` of `value`, remembered, and whether it displaced another short value's
+    /// (where short values have no slots of their own yet).
+    fn bound_of(&self, (bytes, text, elements): Size, with_tokens: bool, then: &Downstream, budget: u64) -> (Bounded, bool) {
         let key = BoundKey { bytes, text, elements, with_tokens, budget, then: *then };
         let short = elements == 1 && bytes < SHORT;
         let slot = match self.short.get() {
@@ -334,32 +341,30 @@ impl FieldHighlighter {
         };
         let held = slot.get();
         if let Some(b) = held.filter(|b| b.key == key) {
-            return (b.need, b.most);
+            return (b, false);
         }
         let (need, most) = crate::heap_bound::bound(&self.analyzer, &self.hl.shape, bytes, text, elements, with_tokens, then, budget);
-        // a short value displacing another's: short values get their own slots from here on,
-        // where the table fits the budget with the value's bound
-        let slot = match self.short.get() {
-            None if short && held.is_some() => self.short_slots(need, budget).map_or(slot, |own| &own[bytes]),
-            _ => slot,
-        };
-        slot.set(Some(Bounded { key, need, most }));
-        (need, most)
+        let b = Bounded { key, need, most };
+        slot.set(Some(b));
+        (b, short && held.is_some() && self.short.get().is_none())
     }
 
-    /// The short values' own slots, built where they and a highlight of `need` fit `budget`, and
-    /// fallibly (fixes-fr6: they are 1,024 remembered bounds); else None, and values keep sharing.
+    /// The short values' own slots, `b` in its own, built after a highlight whose short value
+    /// displaced another's, where they fit the `room` its budget leaves past its heap, and
+    /// fallibly (fixes-fr6: they are 1,024 remembered bounds): their bytes, or 0 where they don't
+    /// fit, and values keep sharing.
     #[cold]
     #[inline(never)]
-    fn short_slots(&self, need: u64, budget: u64) -> Option<&[Cell<Option<Bounded>>]> {
+    fn short_slots(&self, b: Bounded, room: u64) -> u64 {
         let bytes = (SHORT * std::mem::size_of::<Cell<Option<Bounded>>>()) as u64;
-        if need.saturating_add(bytes) > budget {
-            return None;
-        }
         let mut own = Vec::new();
-        own.try_reserve_exact(SHORT).ok()?;
+        if bytes > room || own.try_reserve_exact(SHORT).is_err() {
+            return 0;
+        }
         own.extend((0..SHORT).map(|_| Cell::new(None)));
-        Some(self.short.get_or_init(|| own.into_boxed_slice()))
+        own[b.key.bytes].set(Some(b));
+        let _ = self.short.set(own.into_boxed_slice());
+        bytes
     }
 }
 
