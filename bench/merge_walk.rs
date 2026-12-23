@@ -5,7 +5,8 @@
 //!     ./merge_walk walk [n,..|-] [shape,..|-] [terms,..|-] [fields,..|-] [rounds] [entries]
 //!     ./merge_walk rows [n,..|-] [shape,..|-] [rounds]
 //!     ./merge_walk empty
-//! `empty` times the comparison of no bytes that made b6467e3's heap slow: what `prefix` in src/prepared.rs avoids.
+//! `empty` times the comparison of no bytes that made b6467e3's heap slow: what `Worker::encode`'s seek and
+//! `Key::rest` avoid.
 //! Each figure is the median time of the rounds, the candidates in turn in each round, and half the range between
 //! its quartiles (a candidate that has taken a second in all gets no more rounds). Every candidate's output is checked
 //! against the oldest one's. Pin it to one quiet core.
@@ -103,173 +104,44 @@ impl<'a> Iter<'a> {
     fn key(&self) -> Option<Key<'_>> { if self.head { Some(Key { pre: self.pre, term: &self.term }) } else { None } }
 }
 
-mod walk {
-    use std::cmp::Ordering;
-    use std::collections::TryReserveError;
+/// A key as the candidates compare it: its first 7 bytes and its length up to 8 as an integer, or its bytes.
+#[derive(Clone, Copy)]
+struct Key<'a> {
+    pre: bool,
+    term: &'a [u8],
+}
 
-    #[derive(Clone, Copy)]
-    pub struct Key<'a> {
-        pub pre: bool,
-        pub term: &'a [u8],
+const END: u64 = u64::MAX;
+const LONG: u64 = 8;
+
+impl Key<'_> {
+    #[inline]
+    fn code(self) -> u64 {
+        let t = self.term;
+        let n = t.len();
+        let word = if let Some(b) = t.first_chunk::<8>() {
+            u64::from_be_bytes(*b)
+        } else if n >= 4 {
+            let hi = u32::from_be_bytes(*t.first_chunk::<4>().unwrap()) as u64;
+            let lo = u32::from_be_bytes(*t.last_chunk::<4>().unwrap()) as u64;
+            hi << 32 | lo << (64 - 8 * n)
+        } else if n > 0 {
+            (t[0] as u64) << 56 | (t[n / 2] as u64) << (56 - 8 * (n / 2)) | (t[n - 1] as u64) << (56 - 8 * (n - 1))
+        } else {
+            0
+        };
+        let p = 2 * self.pre as usize;
+        (word >> (8 * p)) & !0xff | (n + p).min(LONG as usize) as u64
     }
-
-    const END: u64 = u64::MAX;
-    const LONG: u64 = 8;
-
-    impl Key<'_> {
-        #[inline]
-        pub fn code(self) -> u64 {
-            let t = self.term;
-            let n = t.len();
-            let word = if let Some(b) = t.first_chunk::<8>() {
-                u64::from_be_bytes(*b)
-            } else if n >= 4 {
-                let hi = u32::from_be_bytes(*t.first_chunk::<4>().unwrap()) as u64;
-                let lo = u32::from_be_bytes(*t.last_chunk::<4>().unwrap()) as u64;
-                hi << 32 | lo << (64 - 8 * n)
-            } else if n > 0 {
-                (t[0] as u64) << 56 | (t[n / 2] as u64) << (56 - 8 * (n / 2)) | (t[n - 1] as u64) << (56 - 8 * (n - 1))
-            } else {
-                0
-            };
-            let p = 2 * self.pre as usize;
-            (word >> (8 * p)) & !0xff | (n + p).min(LONG as usize) as u64
+    fn cmp(self, o: Key) -> Ordering {
+        if self.pre == o.pre {
+            return self.term.cmp(o.term);
         }
-        pub fn cmp(self, o: Key) -> Ordering {
-            if self.pre == o.pre {
-                return self.term.cmp(o.term);
-            }
-            let p = |k: bool| if k { &[0u8, 0][..] } else { &[] };
-            p(self.pre).iter().chain(self.term).cmp(p(o.pre).iter().chain(o.term))
-        }
-    }
-
-    /// Tournament (winner) tree with ties.
-    pub struct Walk<const MASK: bool, const DENSE: bool> {
-        codes: Vec<u64>, // a power of two of them; END: no key
-        nodes: Vec<u32>, // winner << 2 | TIED | BOTH; the leaves from codes.len()
-        holders: Vec<u32>,
-    }
-
-    const BOTH: u32 = 1; // both halves hold the winner's key
-    const TIED: u32 = 2; // more than one input below holds it
-
-    impl<const MASK: bool, const DENSE: bool> Walk<MASK, DENSE> {
-        pub fn new(n: usize) -> Result<Self, TryReserveError> {
-            let size = n.next_power_of_two();
-            let (mut codes, mut nodes, mut holders) = (Vec::new(), Vec::new(), Vec::new());
-            codes.try_reserve_exact(size)?;
-            nodes.try_reserve_exact(2 * size)?;
-            holders.try_reserve_exact(n)?;
-            codes.resize(size, END);
-            nodes.resize(size, 0);
-            nodes.extend((0..size as u32).map(|k| k << 2));
-            Ok(Walk { codes, nodes, holders })
-        }
-
-        #[inline]
-        fn play<'a>(&mut self, node: usize, key: &impl Fn(usize) -> Option<Key<'a>>) {
-            let (l, r) = (self.nodes[2 * node], self.nodes[2 * node + 1]);
-            let (a, b) = (self.codes[(l >> 2) as usize], self.codes[(r >> 2) as usize]);
-            self.nodes[node] = if a != b {
-                if MASK {
-                    (r ^ (l ^ r) & ((a < b) as u32).wrapping_neg()) & !BOTH
-                } else {
-                    (if a < b { l } else { r }) & !BOTH
-                }
-            } else {
-                let o = if a & 0xff == LONG { key((l >> 2) as usize).unwrap().cmp(key((r >> 2) as usize).unwrap()) } else { Ordering::Equal };
-                match o {
-                    Ordering::Less => l & !BOTH,
-                    Ordering::Greater => r & !BOTH,
-                    Ordering::Equal => l | BOTH | TIED,
-                }
-            };
-        }
-
-        pub fn reset<'a>(&mut self, n: usize, key: impl Fn(usize) -> Option<Key<'a>>) {
-            for k in 0..n {
-                self.codes[k] = key(k).map_or(END, Key::code);
-            }
-            for node in (1..self.codes.len()).rev() {
-                self.play(node, &key);
-            }
-            self.gather();
-        }
-
-        pub fn holders(&self) -> &[u32] {
-            &self.holders
-        }
-
-        #[inline]
-        fn gather(&mut self) {
-            self.holders.clear();
-            let w = self.nodes[1];
-            if self.codes[(w >> 2) as usize] == END {
-                return;
-            }
-            if w & TIED == 0 {
-                self.holders.push(w >> 2);
-            } else {
-                self.descend(1);
-            }
-        }
-
-        fn descend(&mut self, node: usize) {
-            let size = self.codes.len();
-            let w = self.nodes[node];
-            if w & TIED == 0 {
-                self.holders.push(w >> 2);
-            } else if w & BOTH != 0 {
-                self.descend(2 * node);
-                self.descend(2 * node + 1);
-            } else {
-                // the child on the winner's side
-                let level = node.leading_zeros() - size.leading_zeros(); // levels above the leaves
-                self.descend((size + (w >> 2) as usize) >> (level - 1));
-            }
-        }
-
-        #[inline]
-        pub fn advance<'a>(&mut self, key: impl Fn(usize) -> Option<Key<'a>>) {
-            let size = self.codes.len();
-            for i in 0..self.holders.len() {
-                let k = self.holders[i] as usize;
-                self.codes[k] = key(k).map_or(END, Key::code);
-            }
-            if let [k] = self.holders[..] {
-                let mut node = (size + k as usize) >> 1;
-                while node > 0 {
-                    self.play(node, &key);
-                    node >>= 1;
-                }
-            } else if DENSE && 4 * self.holders.len() >= size {
-                for node in (1..size).rev() {
-                    self.play(node, &key);
-                }
-            } else {
-                // the holders' paths to the root, a level at a time
-                for h in &mut self.holders { *h += size as u32; }
-                let mut len = self.holders.len();
-                while self.holders[0] > 1 {
-                    let (mut out, mut last) = (0, 0);
-                    for i in 0..len {
-                        let p = self.holders[i] >> 1;
-                        if p != last {
-                            self.play(p as usize, &key);
-                            self.holders[out] = p;
-                            out += 1;
-                            last = p;
-                        }
-                    }
-                    len = out;
-                }
-            }
-            self.gather();
-        }
+        let p = |k: bool| if k { &[0u8, 0][..] } else { &[] };
+        p(self.pre).iter().chain(self.term).cmp(p(o.pre).iter().chain(o.term))
     }
 }
-use walk::{Key, Walk};
+
 
 // ---------- what a walk yields: each output term's name once, then its inputs in order
 #[derive(Default)]
@@ -369,8 +241,6 @@ fn heap_slice<const EMPTY: bool>(its: &mut [Iter], s: &mut Sink) {
     }
 }
 
-const LONG: u64 = 8;
-const END: u64 = u64::MAX;
 #[inline]
 fn code(it: &Iter) -> u64 { it.key().map_or(END, Key::code) }
 #[inline]
@@ -484,19 +354,6 @@ fn loser8(its: &mut [Iter], s: &mut Sink) {
         }
     }
 }
-/// The winner tree over codes that keeps ties (walk.rs), a term's inputs at once.
-fn tree8<const M: bool, const D: bool>(its: &mut [Iter], s: &mut Sink) {
-    let mut w = Walk::<M, D>::new(its.len()).unwrap();
-    w.reset(its.len(), |k| its[k].key());
-    let mut name: Vec<u8> = Vec::with_capacity(600);
-    while let Some(&first) = w.holders().first() {
-        name_of(&mut name, &its[first as usize]);
-        s.term(&name);
-        for &k in w.holders() { let k = k as usize; s.input(k, its[k].meta); its[k].next(); }
-        w.advance(|k| its[k].key());
-    }
-}
-
 /// What the engine runs (src/walk.rs), its integers read from the iterators' terms (LEX false) or the lexicons.
 fn engine_walk<const LEX: bool>(its: &mut [Iter], s: &mut Sink) {
     let n = its.len();
@@ -540,18 +397,24 @@ fn deal(shape: &str, n: usize, entries: usize) -> (usize, Box<dyn Fn(usize, usiz
         "mixed" => (entries * 50 / (49 + n), Box::new(move |i, k, _| i % 50 == 0 || (i * 7919) % n == k)),
         // a term in 3 inputs of n
         "few" => (entries / 3.min(n), Box::new(move |i, k, _| (0..3).any(|j| (i.wrapping_mul(2654435761) >> (3 * j)) % n == k))),
+        // every input but the first ends after 16 terms: a heap shrinks to one input there, a tournament doesn't
+        "early" => (entries, Box::new(|i, k, _| k == 0 || i < 16)),
+        // the first input holds every term, each other one in 50 of them: a large segment among small ones
+        "big" => (entries * 50 / (49 + n), Box::new(|_, k, r| k == 0 || r.unit() < 0.02)),
+        // a fifth of the inputs share every term but the last; the others wait at that one, of 64 KiB (`walks` makes it)
+        "unmoved" => (entries / (n / 5).max(1), Box::new(move |i, k, _| (i == usize::MAX) == (k >= (n / 5).max(1)))),
         _ => panic!(),
     }
 }
 fn walks(args: &[String]) {
     let pick = |i: usize, all: &str| -> Vec<String> { args.get(i).filter(|a| *a != "-").cloned().unwrap_or(all.to_string()).split(',').map(String::from).collect() };
     let ns = pick(0, "2,8,61,153,1000");
-    let shapes = pick(1, "shared,zipf,disjoint,mixed,few");
+    let shapes = pick(1, "shared,zipf,disjoint,mixed,few,early,big,unmoved");
     let kinds = pick(2, "short,words,long,prefix");
     let fields = pick(3, "1,3");
     let rounds: usize = args.get(4).map_or(9, |a| a.parse().unwrap());
     let entries: usize = args.get(5).map_or(100_000, |a| a.parse().unwrap());
-    let cands: Vec<(&str, fn(&mut [Iter], &mut Sink))> = vec![("iterate", iterate), ("scan_chain", scan_chain), ("scan_slice", scan_slice), ("heap_empty", heap_slice::<true>), ("heap_slice", heap_slice::<false>), ("scan8", scan8), ("heap8", heap8), ("loser8", loser8), ("group8", group8), ("tree8", tree8::<false, false>), ("tree8m", tree8::<true, false>), ("tree8d", tree8::<false, true>), ("tree8md", tree8::<true, true>), ("engine", engine_walk::<false>), ("engine+lex", engine_walk::<true>)];
+    let cands: Vec<(&str, fn(&mut [Iter], &mut Sink))> = vec![("iterate", iterate), ("scan_chain", scan_chain), ("scan_slice", scan_slice), ("heap_empty", heap_slice::<true>), ("heap_slice", heap_slice::<false>), ("scan8", scan8), ("heap8", heap8), ("loser8", loser8), ("group8", group8), ("engine", engine_walk::<false>), ("engine+lex", engine_walk::<true>)];
     let names: Vec<&str> = cands.iter().map(|c| c.0).collect();
     println!("walk: ns a term entry (one input's one term), its reading included; `iterate` only reads. Median +- half the IQR of {rounds} rounds");
     print!("{:>4} {:8} {:6} f {:>6} {:>7}", "n", "shape", "terms", "terms", "entries");
@@ -563,12 +426,13 @@ fn walks(args: &[String]) {
         let (n, f): (usize, usize) = (n.parse().unwrap(), f.parse().unwrap());
         let mut r = Rng(0x1234_5678_9abc_def1);
         let (size, holds) = deal(shape, n, entries);
-        let v = vocab(kind, size, &mut r);
+        let mut v = vocab(kind, size, &mut r);
+        if shape == "unmoved" { v.push(vec![b'~'; 64 << 10]); }
         // ranks apart from the terms' order
         let mut lists: Vec<Vec<Vec<u8>>> = vec![Vec::new(); n];
         for (i, t) in v.iter().enumerate() {
             let rank = (i as u64 * 48_271 % 2_147_483_647) as usize % v.len();
-            for k in 0..n { if holds(if shape == "zipf" { rank } else { i }, k, &mut r) {
+            for k in 0..n { if holds(if shape == "zipf" { rank } else if shape == "unmoved" && i + 1 == v.len() { usize::MAX } else { i }, k, &mut r) {
                 // several fields: a two-byte field first; every fifth input has field 0 alone, its keys without it
                 if f > 1 && k % 5 != 0 { let mut t2 = ((i % f) as u16).to_be_bytes().to_vec(); t2.extend(t); lists[k].push(t2); } else if f == 1 || i % f == 0 { lists[k].push(t.clone()); }
             } }
