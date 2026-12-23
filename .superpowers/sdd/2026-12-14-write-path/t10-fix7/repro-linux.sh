@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Task 10 fix 7's timings on the Linux container (fix7-linux.md): VACUUM of t/052 main's m_b (dev builds) and F3's
-# admitted merge (release builds), three revisions each, every run on a fresh copy of one snapshot. Public code only.
+# Task 10 fix 7's and fix 8's timings on the Linux container (fix7-linux.md): VACUUM of t/052 main's m_b (dev builds),
+# F3's admitted merge (release builds), and an index over the budget (release builds): 120 segments of which no two fit
+# 8 MB, VACUUMed twice. Three revisions each, every run on a fresh copy of one snapshot. Public code only.
+# fix 8's rule for over-vacuum2, the second VACUUM of the third, by the median: at most twice base's (43f277c), and no
+# more than fix6's (5c5b94b) by more than their ranges. m_b and F3 keep fix7-linux.md's rules.
 # Not as root (initdb refuses). No lock file and no load gate: nothing else may run meanwhile.
 #
 # REPO=<a clone or worktree of the repository that has the three revisions>
@@ -9,7 +12,7 @@
 # CARGO_HOME, RUSTUP_HOME and PGRX_HOME as for check.sh.
 #
 # usage: repro-linux.sh build <rev> <name>   dev and release builds of <rev>, each revision in its own target directory
-#        repro-linux.sh snapshots <name>     both snapshots, made with that build (use base, the oldest)
+#        repro-linux.sh snapshots <name>     the three snapshots, made with that build (use base, the oldest)
 #        repro-linux.sh series <n> <name>... n rounds of every build, the order reversed each round; raw lines on stdout
 #        repro-linux.sh table < series.out   the median and the range of each build and VACUUM
 set -euo pipefail
@@ -97,6 +100,20 @@ SQL
   done
   echo "t_b: $(sql -At -c "SELECT count(*) || ' rows, ' || bitbm25.segment_count('t_b'::regclass) || ' segments' FROM t")"
   stop "$ROOT/base-f3"
+  cluster "$ROOT/base-over" $'shared_buffers = 512MB\nmaintenance_work_mem = 8MB\nmax_parallel_maintenance_workers = 0'
+  sql -q <<'SQL'
+CREATE EXTENSION pg_bitbm25;
+CREATE TABLE o (id bigserial, body text) WITH (autovacuum_enabled = off, vacuum_index_cleanup = on, vacuum_truncate = off);
+CREATE INDEX o_b ON o USING bitbm25 (body) WITH (max_mutable_segment_size = 524288);
+SQL
+  # about a segment a statement: 4,000 rows of ten terms no other row has
+  for b in $(seq 1 120); do
+    sql -q -c "INSERT INTO o (body) SELECT (SELECT string_agg(substr(md5(i || '.' || j), 1, 12), ' ') FROM generate_series(1, 10) j WHERE i > 0) FROM generate_series($b * 4000 + 1, ($b + 1) * 4000) i"
+  done
+  n=$(sql -At -c "SELECT bitbm25.segment_count('o_b'::regclass)")
+  echo "o_b: $n segments, $(sql -At -c "SELECT pg_relation_size('o_b')") bytes"
+  [ "$n" -ge 100 ] || { echo "o_b has under 100 segments"; exit 1; }
+  stop "$ROOT/base-over"
   ;;
 series)
   n=$2; shift 2; order=("$@")
@@ -118,6 +135,15 @@ series)
       [ "$before" = "$after" ] || { echo "f3 $name $i: w7 matched $before rows before, $after after"; exit 1; }
       echo "f3 $name $i $t segments=$(sql -At -c "SELECT bitbm25.segment_count('t_b'::regclass)") w7=$after"
       stop "$ROOT/data"
+      rm -rf "$ROOT/data"; cp -a "$ROOT/base-over" "$ROOT/data"; start "$ROOT/data"
+      sql -q -c CHECKPOINT; sync
+      for k in 1 2; do
+        t=$(vacuum o "")
+        n=$(sql -At -c "SELECT bitbm25.segment_count('o_b'::regclass)")
+        echo "over-vacuum$k $name $i $t segments=$n"
+        [ "$n" -ge 100 ] || { echo "over $name $i: only $n segments are left, so this times no index over the budget"; exit 1; }
+      done
+      stop "$ROOT/data"
     done
     rev=(); for ((j = ${#order[@]} - 1; j >= 0; j--)); do rev+=("${order[j]}"); done; order=("${rev[@]}")
   done
@@ -128,11 +154,11 @@ import sys, statistics as st
 rows = {}
 for l in sys.stdin:
     w = l.split()
-    if len(w) >= 6 and w[0] in ("mb-vacuum1", "mb-vacuum2", "f3"): rows.setdefault((w[0], w[1]), []).append((int(w[3]), int(w[4]), w[5]))
+    if len(w) >= 6 and w[0] in ("mb-vacuum1", "mb-vacuum2", "f3", "over-vacuum1", "over-vacuum2"): rows.setdefault((w[0], w[1]), []).append((int(w[3]), int(w[4]), w[5]))
 print(f"{str():22}{str():9}  n  wall ms median (range)      CPU ms median (range)       segments after")
 for (what, name), r in sorted(rows.items()):
     f = lambda i: f"{st.median(x[i] for x in r):.0f} ({min(x[i] for x in r)}-{max(x[i] for x in r)})"
     print(f"{what:22}{name:9}{len(r):3}  {f(0):27} {f(1):27} {sorted({x[2] for x in r})}")'
   ;;
-*) sed -n 2,17p "$0"; exit 2 ;;
+*) sed -n 2,20p "$0"; exit 2 ;;
 esac
