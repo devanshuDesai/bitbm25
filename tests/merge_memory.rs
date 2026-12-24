@@ -222,10 +222,10 @@ fn field() -> FieldSpec {
     f
 }
 
-/// `fields` such fields and `columns`, identity (base, paths), ordered by field 0.
+/// `fields` such fields and `columns`, identity (base, paths), ordered by field 0 if there is one.
 fn schema(base: u64, paths: u32, fields: usize, columns: Vec<ColumnSpec>) -> Schema {
     let mut s = Schema::new(SchemaId { base, paths }, (0..fields).map(|_| field()).collect(), columns);
-    s.order_field = Some(0);
+    s.order_field = (fields > 0).then_some(0);
     s
 }
 
