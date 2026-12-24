@@ -10,7 +10,9 @@
 //! rows to each in turn, at random) or `row` (each row to any).
 //! build, parts, flush and prepared take one argument more, what the rows hold: `text`, one text
 //! field (the default); `paths`, an index of only jsonb columns: two text fields, about as long, and
-//! no order field in the schema; `columns`, no text: one integer column.
+//! no order field in the schema; `columns`, no text: one integer column. Merges of `columns` are little
+//! work, and the allocator's state moves them by 5% from run to run of one binary: compare a version
+//! with itself before trusting less than that.
 //! Each line printed: <phase>_seconds, the seconds, more fields, phase_instructions, the instructions.
 use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, Query, Schema, SchemaId, Search, TextValue, Value, Visibility};
 use std::ops::RangeInclusive;
