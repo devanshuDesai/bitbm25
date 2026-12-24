@@ -2719,21 +2719,26 @@ mod tests {
         assert!(build_tagged(&ColumnSpec::new(K::Int, false), &(0..200).map(Value::Int).collect::<Vec<_>>(), super::PACKED).ints(&cmp(CmpOp::Eq, Value::Int(1))).is_none(), "codes");
     }
 
-    /// Whole searches over an integer column without NULLs: a comparison beside a word that is in all of a
-    /// block's rows, in some and in one or two, under a NOT, and alone, counted and ranked.
+    /// Whole searches over two integer columns without NULLs in two segments: a comparison beside a word
+    /// that is in all of a block's rows, in some and in one or two, under a NOT, and beside one with the
+    /// other column, counted and ranked; and alone, counted.
     #[test]
     fn integer_filters_find_their_rows() {
         use crate::{CmpOp, Filter, Pred, Query, Search, Weighting};
         let x = |i: u64| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as i64 % 50 - 25;
+        let y = |i: u64| (i.wrapping_mul(0xD1B5_4A32_D192_ED03) >> 40) as i64 % 50 - 25;
         for (kind, of) in [(K::Int, Value::Int as fn(i64) -> Value<'static>), (K::Timestamp, Value::Time)] {
             let mut o = BuildOptions::default();
-            o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(kind, false)]));
-            let mut b = Builder::new(o).unwrap();
-            for i in 0..2_000 {
-                let text = format!("all{}{}{}", if i % 5 == 0 { " some" } else { "" }, if i % 97 == 0 { " rare" } else { "" }, " pad".repeat(i as usize % 7));
-                b.add_row(i, &[Some(TextValue::One(&text))], &[of(x(i))]).unwrap();
-            }
-            let parts = vec![Part::new(b.finish().unwrap(), None)];
+            o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(kind, false), ColumnSpec::new(K::Int, false)]));
+            let segment = |rows: std::ops::Range<u64>| {
+                let mut b = Builder::new(o.clone()).unwrap();
+                for i in rows {
+                    let text = format!("all{}{}{}", if i % 5 == 0 { " some" } else { "" }, if i % 97 == 0 { " rare" } else { "" }, " pad".repeat(i as usize % 7));
+                    b.add_row(i, &[Some(TextValue::One(&text))], &[of(x(i)), Value::Int(y(i))]).unwrap();
+                }
+                Part::new(b.finish().unwrap(), None)
+            };
+            let parts = vec![segment(0..1_300), segment(1_300..2_000)];
             for (op, holds) in [
                 (CmpOp::Eq, (|x, c| x == c) as fn(i64, i64) -> bool),
                 (CmpOp::Ne, |x, c| x != c),
@@ -2756,11 +2761,36 @@ mod tests {
                         let leaf = || Pred::Leaf { field: 0, query: Query::Term(word.into()), weight: Weighting::Bm25 };
                         found(Pred::And(vec![leaf(), f.clone()]), &|i| i % every == 0 && holds(x(i), c), word);
                         found(Pred::And(vec![leaf(), Pred::Not(Box::new(f.clone()))]), &|i| i % every == 0 && !holds(x(i), c), word);
+                        let other = Pred::Filter(Filter::Cmp { col: 1, op: CmpOp::Gt, value: Value::Int(-3) });
+                        found(Pred::And(vec![leaf(), other, f.clone()]), &|i| i % every == 0 && holds(x(i), c) && y(i) > -3, word);
                     }
                     assert_eq!(Search::new(parts.clone(), f).unwrap().count(&mut AllVisible).unwrap(), (0..2_000).filter(|&i| holds(x(i), c)).count() as u64, "alone {op:?} {c}");
                 }
             }
         }
+    }
+
+    /// A value whose tag isn't its column's, as only a damaged file has, is NULL to a filter, and its
+    /// block's other rows are still told apart, whether few of them are asked about or all.
+    #[test]
+    fn a_damaged_integer_is_a_null_to_a_filter() {
+        use crate::{scan::SegFilters, CmpOp, Filter};
+        let mut o = BuildOptions::default();
+        o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Int, false)]));
+        let mut b = Builder::new(o).unwrap();
+        for i in 0..128 {
+            b.add_row(i, &[Some(TextValue::One("x"))], &[Value::Int(i as i64)]).unwrap();
+        }
+        let mut idx = b.finish_index();
+        let filters = [Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Int(10) }];
+        assert_eq!(SegFilters::new(&idx, &filters).all_true(&idx, 0, !0), 0x3ff);
+        let mut vals = idx.columns[0].vals.to_vec();
+        vals[3 * 9] = 0;
+        idx.columns[0].vals = vals.into();
+        let f = SegFilters::new(&idx, &filters);
+        assert_eq!(f.all_true(&idx, 0, !0), 0x3ff & !(1 << 3), "all rows");
+        assert_eq!(f.all_true(&idx, 0, 1 << 2 | 1 << 3 | 1 << 12), 1 << 2, "three rows");
+        assert_eq!(f.all_true(&idx, 1, !0), 0);
     }
 
     /// Columns of edge values, each built encoded and `PLAIN`: equal values and summaries, the
