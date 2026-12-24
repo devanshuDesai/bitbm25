@@ -153,6 +153,25 @@ fn varint_checked(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     }
 }
 
+/// Moves `pos` past `n` varints (1 or more), as `get_varint` would.
+#[inline]
+fn skip_varints(bytes: &[u8], pos: &mut usize, n: usize) {
+    if let Some(word) = bytes.get(*pos..pos.saturating_add(8)) {
+        // the last byte of each varint among these 8: the one without a high bit
+        let mut ends = !u64::from_le_bytes(word.try_into().expect("8 bytes")) & 0x8080_8080_8080_8080;
+        for _ in 1..n {
+            ends &= ends.wrapping_sub(1);
+        }
+        if ends != 0 {
+            *pos += ends.trailing_zeros() as usize / 8 + 1;
+            return;
+        }
+    }
+    for _ in 0..n {
+        get_varint(bytes, pos);
+    }
+}
+
 impl Meta {
     /// `positions`: with them stored, each posting's (in posting order, back to back) for an inline
     /// term; otherwise None.
@@ -222,6 +241,25 @@ impl Meta {
             put_varint(out, self.pos);
         }
         true
+    }
+
+    /// Moves `pos` past an entry as `read` does.
+    #[inline]
+    fn skip(bytes: &[u8], pos: &mut usize, positions: bool) {
+        let df = get_varint(bytes, pos) as u32;
+        if df <= 2 {
+            for _ in 0..df {
+                skip_varints(bytes, pos, 2);
+                if positions {
+                    let len = get_varint(bytes, pos) as usize;
+                    *pos = pos.saturating_add(len);
+                }
+            }
+            return;
+        }
+        let kind = bytes.get(*pos).copied().unwrap_or(0);
+        *pos = pos.saturating_add(3);
+        skip_varints(bytes, pos, 1 + if kind & TF_MASK != 0 { 2 } else { 0 } + positions as usize);
     }
 
     fn read(bytes: &[u8], pos: &mut usize, positions: bool, field: u16) -> Meta {
@@ -2188,7 +2226,7 @@ impl Index {
         let mut terms = TermIter { idx: self, pos, left: self.n_terms.saturating_sub(g * LEX_GROUP), term: Vec::new() };
         loop {
             let before = (terms.pos, terms.left);
-            if terms.next().is_none() || terms.term() >= from {
+            if terms.next_name().is_none() || terms.term() >= from {
                 // Step back, so that `next` gives this term. Reading it again is sound: an entry
                 // holds what follows the bytes shared with the term before, and this term has them.
                 (terms.pos, terms.left) = before;
@@ -3020,11 +3058,18 @@ pub(crate) struct TermIter<'a> {
 impl TermIter<'_> {
     /// Moves to the next term; `term` then names it.
     pub(crate) fn next(&mut self) -> Option<Meta> {
-        self.next_sharing().map(|(_, m)| m)
+        self.step(Meta::read).map(|(_, m)| m)
     }
 
-    /// `next`, with how many leading bytes the term keeps of the one this walk read before it.
-    pub(crate) fn next_sharing(&mut self) -> Option<(usize, Meta)> {
+    /// `next` for a caller with no use for the term's statistics: how many leading bytes the term
+    /// keeps of the one this walk read before it.
+    pub(crate) fn next_name(&mut self) -> Option<usize> {
+        self.step(|lex, pos, positions, _| Meta::skip(lex, pos, positions)).map(|(shared, _)| shared)
+    }
+
+    /// Moves to the next term, whose statistics `meta` reads or steps over (`Meta::read`).
+    #[inline]
+    fn step<T>(&mut self, meta: impl FnOnce(&[u8], &mut usize, bool, u16) -> T) -> Option<(usize, T)> {
         self.left = self.left.checked_sub(1)?;
         let lex = &self.idx.lex;
         let shared = get_varint(lex, &mut self.pos) as usize;
@@ -3033,7 +3078,7 @@ impl TermIter<'_> {
         self.term.extend_from_slice(lex.get(self.pos..self.pos.saturating_add(len)).unwrap_or(&[]));
         self.pos = self.pos.saturating_add(len);
         let field = key_field(&self.term, self.idx.multi());
-        Some((shared, Meta::read(lex, &mut self.pos, self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field)))
+        Some((shared, meta(lex, &mut self.pos, self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field)))
     }
 
     /// How many terms `next` has yet to give.
@@ -3066,7 +3111,7 @@ impl TermIter<'_> {
         self.term.clear();
         loop {
             let before = (self.pos, self.left);
-            if self.next().is_none() || self.term() >= from {
+            if self.next_name().is_none() || self.term() >= from {
                 (self.pos, self.left) = before;
                 return;
             }
@@ -5689,6 +5734,47 @@ mod v7 {
             let r = std::panic::catch_unwind(|| reopen(header_with(fields, cols, secs, len)).map(drop));
             let r = r.unwrap_or_else(|_| panic!("{what}: panicked"));
             assert!(r.is_err(), "{what}: opened");
+        }
+    }
+
+    /// Stepping over a term's statistics ends where reading them does, on any bytes: a walk by name
+    /// gives the terms that a walk with statistics gives.
+    #[test]
+    fn statistics_are_stepped_over_as_they_are_read() {
+        let mut x = 7u64;
+        let mut byte = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((x >> 33) % n) as u8
+        };
+        for case in 0..200_000 {
+            let len = byte(40) as usize;
+            // mostly short varints, some of any length, some cut short by the end
+            let mut bytes: Vec<u8> = (0..len).map(|_| if byte(4) == 0 { 0x80 | byte(128) } else { byte(128) }).collect();
+            if let (Some(df), true) = (bytes.first_mut(), case % 2 == 0) {
+                *df = byte(5);
+            }
+            for positions in [false, true] {
+                let (mut read, mut skipped) = (0, 0);
+                Meta::read(&bytes, &mut read, positions, 0);
+                Meta::skip(&bytes, &mut skipped, positions);
+                assert_eq!(skipped, read, "{bytes:?} {positions}");
+            }
+        }
+        for positions in [false, true] {
+            let mut o = BuildOptions::default();
+            (o.analyzer, o.positions) = (Analyzer::whitespace(), positions);
+            let mut b = Builder::new(o).unwrap();
+            for i in 0..3_000 {
+                b.add(i, &format!("w{i} w{} all all", i % 90)).unwrap(); // terms of one row, of two and of many
+            }
+            let seg = b.finish().unwrap();
+            let idx = seg.index();
+            let (mut named, mut read) = (idx.terms(), idx.terms());
+            while let Some((shared, _)) = read.step(Meta::read) {
+                assert_eq!(named.next_name(), Some(shared));
+                assert_eq!(named.term(), read.term());
+            }
+            assert!(named.next_name().is_none() && idx.terms_count() == 3_001);
         }
     }
 

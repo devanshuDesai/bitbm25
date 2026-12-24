@@ -2188,11 +2188,11 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
                 from.extend_from_slice(pattern.prefix());
                 start.extend_from_slice(pattern.seek());
                 let mut terms = idx.terms_from(&start);
-                // A term that shares `from`'s length with the term before starts with it as that one did:
-                // only a group's first term is compared, which shares nothing, and the walk's first,
-                // which shares with a term that the walk hasn't checked.
+                // A term that shares `from`'s length with the term before starts with it as that one did.
+                // So only these are compared: the walk's first term, which shares with a term that the
+                // walk hasn't checked; a group's first, which shares nothing; and the one that ends the walk.
                 let mut kept = usize::MAX;
-                while let Some((shared, _)) = terms.next_sharing() {
+                while let Some(shared) = terms.next_name() {
                     if shared < kept && !terms.term().starts_with(&from) {
                         break;
                     }
