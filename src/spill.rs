@@ -184,6 +184,7 @@ impl Search {
                 None => return Ok((Vec::new(), spilled)),
             },
         };
+        m.beside_now(tapes.borrow().held())?;
         let keyed = !asked.keys.is_empty();
         let n = if keyed { fan(over.share, &m, &**tapes.borrow()) } else { 1 };
         // without a key every row is of the one group, whose tape is the last
@@ -320,6 +321,7 @@ impl Search {
         let mut made: Option<(TapeId, u64)> = None;
         for (i, p) in std::iter::once(None).chain(asked.preds.iter().map(Some)).enumerate() {
             let size = 8 + 8 * i; // a block's, before this visit's rows
+            m.beside_now(tapes.borrow().held())?;
             let mut outs = Outs::new(1, size + 8, &**tapes.borrow(), m)?;
             let mut before = made.map(|t| Reader::new(t, size, &**tapes.borrow(), m)).transpose()?;
             let mut last = None;

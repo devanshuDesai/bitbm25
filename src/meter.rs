@@ -13,6 +13,7 @@ pub(crate) struct Meter {
     peak: usize,
     budget: usize,
     shares: usize, // the budget that caches and buffers take shares of (`share`)
+    beside: usize, // what `beside` says is taken
     limbs: usize, // the largest vector of a sum's limbs, in bytes (`limbs`)
 }
 
@@ -34,14 +35,23 @@ pub(crate) fn buffer_of<T>(v: &Vec<T>) -> usize {
 
 impl Meter {
     pub(crate) fn new(budget: usize) -> Meter {
-        Meter { used: 0, peak: 0, budget, shares: budget, limbs: 0 }
+        Meter { used: 0, peak: 0, budget, shares: budget, beside: 0, limbs: 0 }
     }
 
     /// A meter of `budget` bytes of which `held` are taken: caches and buffers share what is left.
     pub(crate) fn beside(budget: usize, held: usize) -> io::Result<Meter> {
         let mut m = Meter { shares: budget.saturating_sub(held), ..Meter::new(budget) };
-        m.take(held)?;
+        m.beside_now(held)?;
         Ok(m)
+    }
+
+    /// What was taken beside is `held` bytes now.
+    pub(crate) fn beside_now(&mut self, held: usize) -> io::Result<()> {
+        self.give(self.beside);
+        self.beside = 0;
+        self.take(held)?;
+        self.beside = held;
+        Ok(())
     }
 
     /// A meter for states no budget holds. There is nothing for a cache to take a share of.
