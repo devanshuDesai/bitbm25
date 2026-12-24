@@ -5765,7 +5765,7 @@ mod v7 {
             (o.analyzer, o.positions) = (Analyzer::whitespace(), positions);
             let mut b = Builder::new(o).unwrap();
             for i in 0..3_000 {
-                b.add(i, &format!("w{i} w{} all all", i % 90)).unwrap(); // terms of one row, of two and of many
+                b.add(i, &format!("w{i} w{} x{} all all", i % 90, i / 2)).unwrap(); // terms of one row, of two and of many
             }
             let seg = b.finish().unwrap();
             let idx = seg.index();
@@ -5774,7 +5774,7 @@ mod v7 {
                 assert_eq!(named.next_name(), Some(shared));
                 assert_eq!(named.term(), read.term());
             }
-            assert!(named.next_name().is_none() && idx.terms_count() == 3_001);
+            assert!(named.next_name().is_none() && idx.terms_count() == 4_501);
         }
     }
 
