@@ -10,7 +10,7 @@ use std::io::{self, Write};
 
 use super::*;
 use crate::seg::stream::{shared, Env, Output, Piece, RowOrder, Section};
-use crate::spill::{sorted, Block, Kept, Regions, Spool, PIECE};
+use crate::scratch::{sorted, Block, Kept, Regions, Spool, PIECE};
 use crate::walk::{Key, Walk};
 use crate::{interrupted, Plain};
 

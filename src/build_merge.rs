@@ -3,14 +3,14 @@
 //! The segment is byte for byte `Merge::write_to`'s. That merge holds arrays as long as the table;
 //! this one reads every section of the output from the runs in the order it is written, since each
 //! run already has its rows, its terms and its keywords in the output's order. What it holds is a
-//! cursor per run, and buffers and arrays it can put in files (`spill`).
+//! cursor per run, and buffers and arrays it can put in files (`scratch`).
 
 use std::io;
 use std::sync::Arc;
 
 use crate::seg::stream::{self, Against, Env, FieldPlan, Gather, Lexicon, Output, Part, RowOrder, Section, Stretch, Summary, Target};
 use crate::seg::{self, Index, Meta, Order, SegMeta};
-use crate::spill::{sorted, Block, Kept, Regions, Room, Scratch, Spool};
+use crate::scratch::{sorted, Block, Kept, Regions, Room, Scratch, Spool};
 use crate::walk::{Key, Walk};
 use crate::{bad_input, column, interrupted, invalid, refuse, Buf, ColumnSpec, Schema, SegmentInfo};
 
@@ -552,7 +552,7 @@ fn no_memory(what: &str) -> io::Error {
 mod tests {
     use super::*;
     use crate::prepared::{new_order, HostTicker};
-    use crate::spill::tests::Files;
+    use crate::scratch::tests::Files;
     use crate::{Analyzer, BuildOptions, Builder, FieldSpec, SchemaId, TextValue};
 
     /// Runs of rows with few lengths, some NULL and some empty, `ids(i)` the `i`-th's: in one field

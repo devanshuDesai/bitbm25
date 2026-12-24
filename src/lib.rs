@@ -92,9 +92,9 @@ mod regexes;
 mod rescore;
 mod tin;
 mod scan;
+mod scratch;
 mod seg;
 mod span;
-mod spill;
 mod synonym;
 mod value;
 mod walk;
@@ -134,7 +134,7 @@ pub use seg::take_scratch_peak;
 #[cfg(feature = "measure")]
 #[doc(hidden)]
 pub use seg::set_scratch_observer;
-pub use spill::{Scratch, ScratchFile};
+pub use scratch::{Scratch, ScratchFile};
 pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
 pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
 pub(crate) use seg::{Index, Order};

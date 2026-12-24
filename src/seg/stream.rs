@@ -10,7 +10,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use super::*;
-use crate::spill::{Block, Heap, Kept, Scratch, Spool, Stop, PIECE, REGION};
+use crate::scratch::{Block, Heap, Kept, Scratch, Spool, Stop, PIECE, REGION};
 
 /// A stretch of the output's rows that one run holds one after another.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1108,7 +1108,7 @@ fn list(env: &Env, p: &Postings, map: &[u32]) -> io::Result<Kept<Listed>> {
         }
         Ok(())
     };
-    crate::spill::sorted(&env.heap, env.scratch, &env.stop, p.df, env.write, |a: &Listed, b| a.new.cmp(&b.new), fill, |x| out.push(x))?;
+    crate::scratch::sorted(&env.heap, env.scratch, &env.stop, p.df, env.write, |a: &Listed, b| a.new.cmp(&b.new), fill, |x| out.push(x))?;
     out.finish_within(REGION) // each run may have one
 }
 
@@ -1381,7 +1381,7 @@ impl Seek for Section<'_, '_> {
     }
 }
 
-impl crate::spill::ScratchFile for Section<'_, '_> {
+impl crate::scratch::ScratchFile for Section<'_, '_> {
     fn map(self: Box<Self>) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
         Err(io::Error::other("a section is part of its segment's file"))
     }
@@ -1606,7 +1606,7 @@ impl Meta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spill::tests::Files;
+    use crate::scratch::tests::Files;
 
     /// Terms in every form of rows, frequencies and bounds encode to `write_term`'s and
     /// `write_positions`' words, whether the words stay in memory or go to a file; and are read back.
