@@ -8,8 +8,11 @@
 //!      | query <docs>                               ranked queries and counts over one serial build
 //! <how> the rows were split: `appended` (each segment's ids after the last's), `dealt` (a run of 680
 //! rows to each in turn, at random) or `row` (each row to any).
+//! build, parts, flush and prepared take one argument more, what the rows hold: `text`, one text
+//! field (the default); `paths`, an index of only jsonb columns: two text fields, about as long, and
+//! no order field in the schema; `columns`, no text: one integer column.
 //! Each line printed: <phase>_seconds, the seconds, more fields, phase_instructions, the instructions.
-use bitbm25::{AllVisible, BuildOptions, Builder, Merge, Part, Query, Search, Visibility};
+use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, Query, Schema, SchemaId, Search, TextValue, Value, Visibility};
 use std::ops::RangeInclusive;
 use std::time::Instant;
 
@@ -53,12 +56,47 @@ fn doc(r: &mut Rng) -> String {
     s
 }
 
-fn segment(docs: &[String], ids: impl Iterator<Item = u64>) -> bitbm25::Segment {
-    let mut b = Builder::new(BuildOptions::default()).unwrap();
+/// The schema of rows that hold `what`; None for `text`.
+fn schema(what: &str) -> Option<Schema> {
+    let (fields, columns) = match what {
+        "text" => return None,
+        "paths" => (vec![FieldSpec::new(Analyzer::whitespace()); 2], vec![]),
+        "columns" => (vec![], vec![ColumnSpec::new(ColumnKind::Int, false)]),
+        _ => panic!("usage"),
+    };
+    Some(Schema::new(SchemaId { base: 1, paths: 0 }, fields, columns))
+}
+
+fn segment(docs: &[String], ids: impl Iterator<Item = u64>, what: &str, flush: bool) -> bitbm25::Segment {
+    let mut o = BuildOptions::default();
+    o.schema = schema(what);
+    if flush && what == "columns" {
+        o.tuning = "order=added".into(); // as pg_bitbm25 flushes rows without text
+    }
+    let mut b = Builder::new(o).unwrap();
+    let mut r = Rng(0x2545f4914f6cdd1d ^ docs.len() as u64);
     for (d, id) in docs.iter().zip(ids) {
-        b.add(id, d).unwrap();
+        match what {
+            "paths" => {
+                // cut at any space, or at either end
+                let at = (r.next() >> 32) as usize % (d.split(' ').count() + 1);
+                let at = d.match_indices(' ').map(|m| m.0).nth(at.wrapping_sub(1)).unwrap_or(if at == 0 { 0 } else { d.len() });
+                b.add_row(id, &[Some(TextValue::One(&d[..at])), Some(TextValue::One(&d[at..]))], &[])
+            }
+            "columns" => b.add_row(id, &[], &[Value::Int(d.len() as i64)]),
+            _ => b.add(id, d),
+        }
+        .unwrap();
     }
     b.finish().unwrap()
+}
+
+fn merge(parts: Vec<Part>, what: &str) -> Merge {
+    match schema(what) {
+        Some(s) => Merge::in_schema(s.into(), parts),
+        None => Merge::new(parts),
+    }
+    .unwrap()
 }
 
 /// Row `i`'s heap address: 16 rows a page, as (page, offset) packed for a Postgres host.
@@ -67,7 +105,7 @@ fn tid(i: u64) -> u64 {
 }
 
 /// `docs` in `k` segments, split as `how` says.
-fn split(docs: &[String], k: usize, how: &str, r: &mut Rng) -> Vec<Part> {
+fn split(docs: &[String], k: usize, how: &str, what: &str, r: &mut Rng) -> Vec<Part> {
     let mut to: Vec<Vec<usize>> = vec![Vec::new(); k];
     let run = match how {
         "appended" => docs.len().div_ceil(k),
@@ -79,7 +117,7 @@ fn split(docs: &[String], k: usize, how: &str, r: &mut Rng) -> Vec<Part> {
         let k = if how == "appended" { n } else { (r.next() >> 32) as usize % k };
         to[k].extend(at..docs.len().min(at + run));
     }
-    to.iter().map(|rows| Part::new(segment(&rows.iter().map(|&i| docs[i].clone()).collect::<Vec<_>>(), rows.iter().map(|&i| tid(i as u64))), None)).collect()
+    to.iter().map(|rows| Part::new(segment(&rows.iter().map(|&i| docs[i].clone()).collect::<Vec<_>>(), rows.iter().map(|&i| tid(i as u64)), what, false), None)).collect()
 }
 
 /// A heap's visibility map, as a Postgres host reads it: which pages aren't all-visible.
@@ -122,12 +160,13 @@ fn main() {
     let number = |i: usize| a[i].parse::<usize>().unwrap();
     let mut r = Rng(0x9e3779b97f4a7c15);
     let docs: Vec<String> = (0..n).map(|_| doc(&mut r)).collect();
+    let what = |i: usize| a.get(i).map_or("text", |w| w);
     let scratch = std::env::temp_dir().join(format!("t9bench-{}", std::process::id()));
     match a[1].as_str() {
-        "build" => phase("build", || format!("rows\t{}", segment(&docs, 0..).info().rows)),
+        "build" => phase("build", || format!("rows\t{}", segment(&docs, 0.., what(3), false).info().rows)),
         "merge" => {
             let per = n.div_ceil(number(3));
-            let parts: Vec<Part> = docs.chunks(per).enumerate().map(|(i, c)| Part::new(segment(c, (i * per) as u64..), None)).collect();
+            let parts: Vec<Part> = docs.chunks(per).enumerate().map(|(i, c)| Part::new(segment(c, (i * per) as u64.., "text", false), None)).collect();
             let mut out = Vec::new();
             phase("merge", || {
                 let info = Merge::new(parts).unwrap().threads(number(4)).write_to(&mut out).unwrap();
@@ -135,24 +174,26 @@ fn main() {
             });
         }
         "parts" => {
-            let parts = split(&docs, number(3), "dealt", &mut r);
+            // (which of two equally long fields a file's rows pick is luck: ten tables average it)
+            let tables = if what(4) == "paths" { 10 } else { 1 };
+            let tables: Vec<Vec<Part>> = docs.chunks(n.div_ceil(tables)).map(|d| split(d, number(3), "dealt", what(4), &mut r)).collect();
             std::fs::create_dir_all(&scratch).unwrap();
             let mut out = Vec::new();
             phase("parts", || {
-                let info = Merge::new(parts).unwrap().scratch(&scratch).write_to(&mut out).unwrap();
-                format!("rows\t{}\tbytes\t{}", info.rows, info.bytes)
+                tables.into_iter().for_each(|parts| drop(merge(parts, what(4)).scratch(&scratch).write_to(&mut out).unwrap()));
+                format!("bytes\t{}", out.len())
             });
         }
         "flush" => phase("flush", || {
             // a tenth of the rows took space that earlier rows had left
-            let bytes: u64 = docs.chunks(16_384).map(|c| segment(c, (0..).map(|i| if i % 10 == 9 { tid(i * 7919 % 100_000) + 64 } else { tid(200_000 + i) })).info().bytes).sum();
+            let bytes: u64 = docs.chunks(16_384).map(|c| segment(c, (0..).map(|i| if i % 10 == 9 { tid(i * 7919 % 100_000) + 64 } else { tid(200_000 + i) }), what(3), true).info().bytes).sum();
             format!("bytes\t{bytes}")
         }),
         "prepared" => {
-            let parts = split(&docs, number(3), &a[5], &mut r);
+            let parts = split(&docs, number(3), &a[5], what(6), &mut r);
             std::fs::create_dir_all(&scratch).unwrap();
             phase("prepared", || {
-                let done = Merge::new(parts).unwrap().threads(number(4)).scratch(&scratch).prepare().unwrap().assemble().unwrap();
+                let done = merge(parts, what(6)).threads(number(4)).scratch(&scratch).prepare().unwrap().assemble().unwrap();
                 format!("bytes\t{}", done.len())
             });
         }

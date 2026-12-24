@@ -156,6 +156,12 @@ prepared 300000 6 1 appended
 prepared 300000 6 1 dealt
 prepared 300000 6 4 dealt
 prepared 300000 6 1 row
+build 300000 paths
+parts 300000 3 paths
+prepared 300000 6 1 dealt paths
+build 300000 columns
+parts 300000 3 columns
+prepared 300000 6 1 dealt columns
 query 300000"}
 A=${3%%=*}
 B=${4%%=*}
