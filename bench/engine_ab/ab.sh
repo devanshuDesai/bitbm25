@@ -44,9 +44,10 @@
 # builds with it: the engine's [patch.crates-io] names it, but cargo applies [patch] only from the
 # root workspace, so the bench crate repeats it (analysis_ab's rule).
 #
-# Each round runs both sides in alternating order on: build 300000 rows; merge of 8 segments,
-# 600,000 rows, 1 and 4 threads. A line per run gives the phase's seconds and instructions (all
-# threads, around the timed call), the process's instructions and its peak RSS; the medians follow.
+# Each round runs both sides in alternating order on each of AB_MODES, main.rs's arguments a line:
+# by default the builds, merges and queries below. A line per run and phase gives the phase's
+# seconds and instructions (all threads, around the timed call), the process's instructions and its
+# peak RSS; the medians follow, named by the mode, and by the phase too where a mode has several.
 set -eu
 [ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> $0 LABEL ROUNDS BASE_NAME=COMMIT HEAD_NAME=COMMIT" >&2; exit 2; }
 LABEL=$1
@@ -146,6 +147,16 @@ EOF
 	echo "# $name=$(cat "$bench/extracted"): $(grep -E 'Compiling (bitbm25|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $pinned registry packages, each as its Cargo.lock pins" >>"$OUT"
 }
 
+MODES=${AB_MODES:-"build 300000
+merge 600000 8 1
+merge 600000 8 4
+parts 300000 3
+flush 100000
+prepared 300000 6 1 appended
+prepared 300000 6 1 dealt
+prepared 300000 6 4 dealt
+prepared 300000 6 1 row
+query 300000"}
 A=${3%%=*}
 B=${4%%=*}
 [ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
@@ -158,18 +169,20 @@ echo "# load at start: $(uptime)" >>"$OUT"
 round=1
 while [ "$round" -le "$ROUNDS" ]; do
 	if [ $((round % 2)) -eq 1 ]; then order="$A $B"; else order="$B $A"; fi
-	for mode in "build 300000" "merge 600000 8 1" "merge 600000 8 4"; do
+	while IFS= read -r mode; do
 		for v in $order; do
 			# shellcheck disable=SC2086 # $mode is the bench's arguments
-			r=$({ /usr/bin/time -l "$RUN/$v.bin" $mode; } 2>&1) || refuse "$v $mode exited with status $?: $r"
-			secs=$(echo "$r" | awk -F'\t' '/_seconds/{print $2}')
-			phase=$(echo "$r" | awk -F'\t' '/_seconds/{print $NF}')
+			r=$({ /usr/bin/time -l "$RUN/$v.bin" $mode </dev/null; } 2>&1) || refuse "$v $mode exited with status $?: $r"
 			ins=$(echo "$r" | awk '/instructions retired/{print $1}')
 			rss=$(echo "$r" | awk '/maximum resident set size/{print $1}')
-			[ -n "$phase" ] || refuse "$v $mode printed no phase: $r"
-			echo "round=$round variant=$v mode=$(echo "$mode" | tr ' ' '_') seconds=$secs phase_instructions=$phase instructions=$ins maxrss=$rss" >>"$OUT"
+			phases=$(echo "$r" | awk -F'\t' -v m="$(echo "$mode" | tr ' ' '_')" '/_seconds/ && $NF ~ /^[0-9]+$/ { n++; name[n] = $1; s[n] = $2; i[n] = $NF }
+				END { for (k = 1; k <= n; k++) { sub(/_seconds$/, "", name[k]); print "mode=" m (n > 1 ? ":" name[k] : ""), "seconds=" s[k], "phase_instructions=" i[k] } }')
+			[ -n "$phases" ] || refuse "$v $mode printed no phase: $r"
+			echo "$phases" | sed "s/^/round=$round variant=$v /; s/\$/ instructions=$ins maxrss=$rss/" >>"$OUT"
 		done
-	done
+	done <<EOF
+$MODES
+EOF
 	round=$((round + 1))
 done
 echo "# load at end: $(uptime)" >>"$OUT"
@@ -181,7 +194,7 @@ for line in open(path):
     if line.startswith("round="):
         kv = dict(x.split("=", 1) for x in line.split())
         runs.setdefault((kv["variant"], kv["mode"]), []).append(kv)
-for mode in ("build_300000", "merge_600000_8_1", "merge_600000_8_4"):
+for mode in dict.fromkeys(mode for _, mode in runs):
     row = []
     for key, unit in (("phase_instructions", 1e9), ("seconds", 1)):
         x = [float(r[key]) for r in runs[(a, mode)]]
