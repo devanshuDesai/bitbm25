@@ -210,6 +210,12 @@ of it from `main` called themselves 0.1.0, and
   `bitbm25.enable_parallel_build`. A parallel build falls back to a serial one when no worker
   starts. A build that takes at least `bitbm25.build_summary_min_duration`, one minute by default,
   ends with a summary NOTICE, and `pg_stat_progress_create_index` names its phases.
+- Rows of one length are ordered by their place in the table, so builds of one table no longer differ
+  by which rows each worker scanned, and neither does the speed of a query on them. A build's number
+  of segments can still depend on the workers' shares, unless `target_segment_count` is 1. Segments
+  written before are still read, and keep their order until a `REINDEX`.
+- `count(*)` over a table with some pages not all-visible asks the visibility map about each matching
+  row's own page, and no longer sorts the rows on pages that are.
 - Parallel scans under Gather and Gather Merge, capped by `bitbm25.max_parallel_workers`, which is
   0 by default. A parallel scan returns the rows and scores a serial one returns. Under a `LIMIT`,
   it can keep other rows among those tied on every `ORDER BY` key, so add a unique key to the
