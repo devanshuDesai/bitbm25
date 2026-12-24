@@ -39,6 +39,7 @@ cmp_ok($q->(q{SELECT pg_relation_size('t') / 8192}), '>', 2 * 128, 'the table is
 # the other scan, a cursor's: it stands somewhere in the table while a build runs (and holds a lock
 # on the table that DROP INDEX would wait for, so each build makes an index of its own)
 my $other = $node->background_psql('postgres');
+$other->set_query_timer_restart();    # (the builds between its statements take longer than one session's time)
 $other->query_safe('BEGIN');
 my $n = 0;
 
