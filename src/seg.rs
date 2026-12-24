@@ -4594,6 +4594,18 @@ fn read_postings(bytes: &[u8], new_of: &[u32], positions: bool, entries: &mut Ve
     }
 }
 
+/// The rows of these lengths and ids, by length, equal lengths by id. A function of its own: inlined
+/// in `Builder::assemble`, its sorts made the loops over postings there 1% dearer.
+#[inline(never)]
+fn by_length(lengths: &[u32], ids: &[u64]) -> Vec<u32> {
+    let mut rows: Vec<u32> = (0..ids.len() as u32).collect();
+    if !ids.is_sorted() {
+        rows.sort_by_key(|&r| ids[r as usize]);
+    }
+    rows.sort_by_key(|&r| lengths[r as usize]);
+    rows
+}
+
 impl Builder {
     /// A builder for a segment as `o` says. Fails on k1 outside [0, 1000], b outside [0, 1], or
     /// tuning it doesn't know.
@@ -4970,13 +4982,10 @@ impl Builder {
             meta.order_field = Some(by as u16);
         }
         // Final row of each added row: by length, equal lengths by id, or as added.
-        let mut by_new: Vec<u32> = (0..ids.len() as u32).collect();
-        if order == Order::Length {
-            if !ids.is_sorted() {
-                by_new.sort_by_key(|&r| ids[r as usize]);
-            }
-            by_new.sort_by_key(|&r| fields.get(by).map_or(0, |f| f.dl[r as usize]));
-        }
+        let by_new = match fields.get(by) {
+            Some(f) if order == Order::Length => by_length(&f.dl, &ids),
+            _ => (0..ids.len() as u32).collect(),
+        };
         let mut new_of = vec![0u32; ids.len()];
         by_new.iter().enumerate().for_each(|(new, &old)| new_of[old as usize] = new as u32);
         let inputs = fields
