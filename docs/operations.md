@@ -529,7 +529,8 @@ rows, segments, bytes, workers and seconds.
   over a threshold. Every query
   searches the list until it is flushed.
 - **Free disk space.** Watch the data directory, which holds the cache files, and each
-  tablespace's `pgsql_tmp`, which holds build scratch files.
+  tablespace's `pgsql_tmp`, which holds build scratch files and the temporary files of sorts, hashes
+  and aggregates.
 
 ## Capacity planning
 
@@ -583,8 +584,11 @@ Memory under load is not measured yet. These are the consumers:
 - With `merge_on_insert`, the merge at the end of a statement is admitted by the same kind of estimate
   against the session's `maintenance_work_mem`. So each inserting session can use that much for the
   length of its merge, and only one merges an index at a time.
-- An aggregate computed in the index may use four times `work_mem`. Past that it fails with
-  `agg-memory-exceeded`.
+- An aggregate computed in the index may use four times `work_mem`, and one output row beside that.
+  Past it the aggregate writes temporary files, as Postgres's HashAggregate does past
+  `hash_mem_multiplier` times `work_mem`. `temp_tablespaces`, `temp_file_limit` and `log_temp_files`
+  apply to them. For each row it writes 8 to 20 bytes with up to 32 `FILTER`s. The
+  [temp-file-limit page](../pg/docs/errors/temp-file-limit.md) says how much that comes to.
 - A highlight or a snippet holds the document's tokens and marks. `bitbm25.highlight_memory_limit`,
   1 GB by default, limits the memory of one call that grows with its document and its query. A call
   that would pass it fails with `highlight-memory-limit`. Sessions that highlight at once each have

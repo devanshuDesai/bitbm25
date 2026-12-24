@@ -136,7 +136,10 @@ At run time the engine charges every state to the budget passed to `aggregate_by
 always calls `aggregate_by`, even for one key, never 0a's unbudgeted `aggregate` wrapper); the host
 passes
 four times `work_mem`, so an estimate that was low by up to four times still completes, and past it
-the engine returns `agg-memory-exceeded` before any output.
+the engine returns `agg-memory-exceeded` before any output. (Since 2026-12-24 the host calls
+`aggregate_spilling`, which past the budget writes the rows to Postgres's temporary files and makes the
+groups from them, a part at a time. A statement with a `==>` in a FILTER is offered the path whatever the
+estimate says, since Postgres can't run it.)
 
 ### Facets beside a top-k
 

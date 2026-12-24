@@ -246,8 +246,8 @@ results, as [Documented differences](../pg/README.md#documented-differences) des
   evaluate them. Ordering by a keyword, and `min` and `max` of a keyword, need the `C` or `POSIX`
   collation, as in `min(brand COLLATE "C")`.
 - The planner leaves an aggregate to Postgres when its estimated state exceeds `work_mem`. In the
-  index, an aggregate may use up to four times `work_mem` before it fails with
-  `agg-memory-exceeded`.
+  index, an aggregate may use up to four times `work_mem`. Past that it writes Postgres's temporary
+  files and still finishes, and its groups come in no order: add an `ORDER BY` to rely on one.
 - `SET bitbm25.enable_aggregate_scan = off` leaves every aggregate and facet to Postgres.
 
 ## Highlighting and snippets

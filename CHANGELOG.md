@@ -146,6 +146,13 @@ of it from `main` called themselves 0.1.0, and
   `Custom Scan (bitbm25 count)`, and otherwise may say why the planner declined. Float results and
   some results over unconstrained `numeric` can differ from Postgres's, as
   [Documented differences](pg/README.md#documented-differences) lists.
+- An aggregate in the index that needs more memory than four times `work_mem` writes its rows to
+  Postgres's temporary files and finishes, where earlier builds failed with `agg-memory-exceeded`. Its
+  groups come out in no order. `EXPLAIN (ANALYZE)` shows `Batches`, `Memory Usage` and `Disk Usage` for it.
+  What an aggregate holds is now charged in full, so some that ran in memory before write temporary
+  files at the same `work_mem`. A statement with `==>` in an aggregate's `FILTER` is computed in the
+  index whatever its estimated memory. In the engine this is `Search::aggregate_spilling`, over files
+  that the host gives it (`Tapes`).
 - `bitbm25.facet(value, top)`, an aggregate that counts values into JSON buckets. Beside a top-k
   query whose order the scan gives, `count(*) OVER ()` and `bitbm25.facet(...) OVER ()` over empty
   windows can be computed once over every match in the index.
