@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use crate::value::pg_cmp;
 use crate::{invalid, Arr, ColumnKind, ColumnSpec, Decimal, Value};
 
+pub(crate) mod stream;
 
 /// Summary flags.
 pub(crate) const HAS_NAN: u8 = 1; // a float or numeric NaN among the values
@@ -2110,7 +2111,7 @@ enum Feed {
 /// The most bytes one input's rebuilt dictionary entry takes (C20): an entry is its block's first
 /// one extended by suffixes inside the block, and no rebuilt one passes `BIG_ENTRY`. 0 for an
 /// input without a dictionary (its keywords are borrowed in place).
-fn rebuilt_entry_bound(c: &ColumnData) -> usize {
+pub(crate) fn rebuilt_entry_bound(c: &ColumnData) -> usize {
     let Some(d) = c.code.as_ref().and_then(|k| k.dict) else { return 0 };
     let blocks = d.n.div_ceil(16);
     let at = |blk: usize| word(&c.vals, d.index + 8 * blk).map_or(0, |w| w as usize);

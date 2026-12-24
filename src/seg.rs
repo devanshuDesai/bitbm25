@@ -42,6 +42,8 @@ use crate::bits::{self, Ef, Packer, Ticker, TICK};
 use crate::column::ColumnData;
 use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, ColumnSpec, Params, PositionGaps, Schema, SchemaId, Stats, TextValue, Value};
 
+pub(crate) mod stream;
+
 pub(crate) const SHIFT: u32 = 6; // 64 rows per block
 const LEX_GROUP: usize = 16;
 const NONE: u32 = u32::MAX;

@@ -20,6 +20,9 @@ use bitbm25::oracle;
 use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, RangeFlags, RangeValue, Schema, SchemaId, Segment, SegmentInfo, Sized, TextValue, Value, MERGE_FIXED};
 use serde_json::{json, Value as Json};
 
+#[path = "merge_memory/build.rs"]
+mod build;
+
 // ---- the allocator ----
 
 /// Each block carries a header before it: its size and the site it is charged to.
