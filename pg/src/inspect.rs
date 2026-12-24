@@ -78,6 +78,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("synonym-rule-invalid", include_str!("../docs/errors/synonym-rule-invalid.md")),
     ("synonym-too-many-alternatives", include_str!("../docs/errors/synonym-too-many-alternatives.md")),
     ("table-access-method", include_str!("../docs/errors/table-access-method.md")),
+    ("temp-file-limit", include_str!("../docs/errors/temp-file-limit.md")),
     ("tinql-at-least-too-wide", include_str!("../docs/errors/tinql-at-least-too-wide.md")),
     ("tinql-bad-range-bound", include_str!("../docs/errors/tinql-bad-range-bound.md")),
     ("tinql-bad-regex", include_str!("../docs/errors/tinql-bad-regex.md")),

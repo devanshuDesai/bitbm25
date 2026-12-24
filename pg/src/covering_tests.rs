@@ -801,12 +801,8 @@ mod tests {
         assert_eq!(rows(direct), rows(fenced));
     }
 
-    /// Every aggregate of the plan's table (part A's counts, DISTINCT forms and bools; part B's
-    /// moments, percentiles, array_agg and string_agg, FILTER) under no, one, three keys and one
-    /// key of one-row groups, with and without a filter beside the search, and with no match.
-    #[pg_test]
-    fn aggregates_equal_postgres() {
-        fill_ag();
+    /// The plan's table of aggregates over `ag`, 127 of them.
+    fn every_aggregate() -> String {
         let part_a = "count(*), count(i), count(f), count(ia), count(ta), count(ir), count(nr), count(u), \
                     count(DISTINCT i), count(DISTINCT s), count(DISTINCT b), count(DISTINCT n), count(DISTINCT f), count(DISTINCT f4), \
                     count(DISTINCT d), count(DISTINCT ts), count(DISTINCT tz), count(DISTINCT ok), count(DISTINCT u), count(DISTINCT cat), count(DISTINCT k), \
@@ -833,7 +829,16 @@ mod tests {
                     min(f) FILTER (WHERE ia @> '{1}'), string_agg(cat, ',' ORDER BY id) FILTER (WHERE i IS NULL), \
                     max(n) FILTER (WHERE n IS NOT NULL AND i < 0), bool_or(ok) FILTER (WHERE ir && '[2,3)'), \
                     count(*) FILTER (WHERE cat IN ('k1', 'k2') OR i > 400), array_agg(f ORDER BY id) FILTER (WHERE f > 100)";
-        let aggs = format!("{part_a}, {moments}, {percentiles}, {collects}, {filters}");
+        format!("{part_a}, {moments}, {percentiles}, {collects}, {filters}")
+    }
+
+    /// Every aggregate of the plan's table (part A's counts, DISTINCT forms and bools; part B's
+    /// moments, percentiles, array_agg and string_agg, FILTER) under no, one, three keys and one
+    /// key of one-row groups, with and without a filter beside the search, and with no match.
+    #[pg_test]
+    fn aggregates_equal_postgres() {
+        fill_ag();
+        let aggs = every_aggregate();
         // (400 one-row groups of 127 aggregates: the plan's estimate, 64 bytes an aggregate a
         // group, is under the engine's accumulators by more than the run's 4 × work_mem)
         Spi::run("SET LOCAL work_mem = '16MB'").unwrap();
@@ -1018,8 +1023,8 @@ mod tests {
         assert_eq!(got.len(), 3);
     }
 
-    /// The estimate keeps a state over work_mem to Postgres (with the rule in EXPLAIN); an
-    /// estimate low by more than four times raises `agg-memory-exceeded` with the size needed.
+    /// The estimate keeps a state over work_mem to Postgres (with the rule in EXPLAIN), but for a
+    /// `==>` in a FILTER; past four times work_mem the aggregate writes temporary files.
     #[pg_test]
     fn agg_memory_budget() {
         Spi::run(
@@ -1045,11 +1050,192 @@ mod tests {
         Spi::run("ALTER TABLE mb ALTER id SET (n_distinct = 1); ANALYZE mb; UPDATE pg_class SET relallvisible = relpages WHERE oid = 'mb'::regclass").unwrap();
         let plan = plan_of(sql);
         assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
-        let f = fields(sql);
-        assert_eq!(f[..2], ["54000", "bitbm25 aggregate needs more memory than its budget of 262144 bytes (4 × work_mem)"], "{f:?}");
-        let used: u64 = f[2].strip_suffix(" bytes in use when the budget was passed").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{f:?}"));
-        assert!(used > 262144, "{f:?}");
-        assert_eq!(f[3], format!("SET work_mem = '{}kB' or more, or SET bitbm25.enable_aggregate_scan = off.  See bitbm25 error agg-memory-exceeded.", used.div_ceil(4096)));
+        assert_eq!(count(sql), 20_000);
+        assert!(spill(sql).expect("it wrote").batches > 1);
+        // `==>` in a FILTER is answered in the index alone: whatever the estimate says, it is
+        Spi::run("ALTER TABLE mb ALTER id RESET (n_distinct); ANALYZE mb").unwrap();
+        for parallel in ["", "SET LOCAL parallel_setup_cost = 0; SET LOCAL parallel_tuple_cost = 0; SET LOCAL min_parallel_table_scan_size = 0; SET LOCAL max_parallel_workers_per_gather = 4; "] {
+            Spi::run(&format!("{parallel}SET LOCAL work_mem = '64kB'")).unwrap();
+            let own = "SELECT id, count(*) FILTER (WHERE body ==> 'x'), count(*) FILTER (WHERE NOT body ==> 'x' OR id < 9) FROM mb WHERE body ==> 'x' GROUP BY id";
+            let without = "SELECT id, count(*) FILTER (WHERE id > 0), count(*) FILTER (WHERE id < 9) FROM mb WHERE body ==> 'x' GROUP BY id";
+            assert!(plan_of(without).contains("exceeds work_mem"), "{}", plan_of(without));
+            let plan = plan_of(own);
+            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
+            assert_eq!(digest(own), digest("SELECT id, 1::int8, (id < 9)::int::int8 FROM mb"));
+            assert!(spill(own).expect("it wrote").batches > 1);
+        }
+    }
+
+    /// `Batches` and what comes with it in `EXPLAIN (ANALYZE)` of `sql`'s aggregate scan, None where
+    /// it shows none of it.
+    struct Spilled {
+        batches: u64,
+        memory: u64, // kB
+        disk: u64,   // kB
+    }
+
+    fn spill(sql: &str) -> Option<Spilled> {
+        let plan: pgrx::Json = Spi::get_one(&format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) {sql}")).unwrap().unwrap();
+        fn node(v: &serde_json::Value) -> Option<&serde_json::Value> {
+            if v["Custom Plan Provider"] == "bitbm25 count" {
+                return Some(v);
+            }
+            v["Plans"].as_array().into_iter().flatten().chain(v.get("Plan")).find_map(node)
+        }
+        let scan = node(&plan.0[0]).unwrap_or_else(|| panic!("no aggregate scan: {}", plan.0));
+        let of = |k: &str| scan.get(k).map(|v| v.as_u64().unwrap());
+        let got = (of("Batches"), of("Peak Memory Usage"), of("Disk Usage"));
+        match got {
+            (Some(batches), Some(memory), Some(disk)) => Some(Spilled { batches, memory, disk }),
+            (None, None, None) => None,
+            _ => panic!("{}", plan.0),
+        }
+    }
+
+    /// The number of `sql`'s rows, and the sum of their hashes.
+    fn digest(sql: &str) -> String {
+        Spi::get_one(&format!("SELECT count(*) || ' ' || coalesce(sum(hashtextextended(x::text, 0)), 0) FROM ({sql}) x")).unwrap().unwrap()
+    }
+
+    /// Every aggregate, past a budget that nothing fits: the rows are Postgres's, whatever the keys.
+    #[pg_test]
+    fn spilled_aggregates_equal_postgres() {
+        fill_ag();
+        Spi::run("SET LOCAL work_mem = '64MB'; SET LOCAL bitbm25.test_agg_budget = 1").unwrap();
+        let aggs = every_aggregate();
+        for (keys, tail) in [("", ""), ("cat, ", "GROUP BY cat"), ("cat, ok, i / 100, ", "GROUP BY 1, 2, 3"), ("id, ", "GROUP BY id")] {
+            for where_ in ["body ==> 'a'", "body ==> 'a' AND i > 0", "body ==> 'zzz'"] {
+                let (got, want) = both(&format!("{keys}{aggs}"), "ag", where_, tail);
+                assert_eq!(zero_sign(got), zero_sign(want), "{tail} where {where_}");
+                let spilled = spill(&format!("SELECT {keys}{aggs} FROM ag WHERE {where_} {tail}"));
+                match where_ {
+                    "body ==> 'zzz'" => assert!(spilled.is_none(), "{tail}: no row, and it wrote"),
+                    _ => assert!(spilled.expect("it wrote").batches > 1, "{tail} where {where_}"),
+                }
+            }
+        }
+        // hits by score and a FILTER that searches, against the same in memory
+        let direct = "SELECT cat, (array_agg(id ORDER BY bitbm25.score(ctid) DESC))[1:3], count(*) FILTER (WHERE body ==> 'b'), count(*) FROM ag WHERE body ==> 'a' AND i > 0 GROUP BY cat";
+        let got = rows(direct);
+        assert!(spill(direct).expect("it wrote").batches > 1);
+        Spi::run("SET LOCAL bitbm25.test_agg_budget = 0").unwrap();
+        assert_eq!(got, rows(direct));
+        assert!(spill(direct).is_none(), "it fits, and EXPLAIN shows temporary files");
+    }
+
+    /// Errors that a row's key or value raises are Postgres's in a spilled aggregate too: a key's while
+    /// rows are written, a percentile's cast while its group is made.
+    #[pg_test]
+    fn spilled_errors_equal_postgres() {
+        Spi::run(
+            "CREATE TABLE se (id int, body text, f float8, n numeric);
+             INSERT INTO se SELECT g, 'x', g, g FROM generate_series(1, 3000) g;
+             INSERT INTO se VALUES (3001, 'x nan', 'NaN', 1), (3002, 'x big', 1, ('1' || repeat('0', 400))::numeric);
+             CREATE INDEX se_idx ON se USING bitbm25 (body, id, f, n);
+             SET LOCAL work_mem = '64MB'; SET LOCAL bitbm25.test_agg_budget = 20000",
+        )
+        .unwrap();
+        for (select, tail, state) in [
+            ("width_bucket(f, 0, 4000, 3), count(DISTINCT id)", "GROUP BY 1", "2201G"),
+            ("percentile_cont(0.5) WITHIN GROUP (ORDER BY n), count(DISTINCT id)", "", "22003"),
+        ] {
+            let direct = format!("SELECT {select} FROM se WHERE body ==> 'x' {tail}");
+            assert!(plan_of(&direct).contains("bitbm25 count"), "{}", plan_of(&direct));
+            let (got, want) = (fields(&direct), fields(&format!("SELECT {select} FROM (SELECT * FROM se WHERE body ==> 'x' OFFSET 0) s {tail}")));
+            assert_eq!(got[..2], want[..2], "{select}");
+            assert_eq!(got[0], state, "{select}");
+        }
+    }
+
+    /// One group with nearly every row, whose states pass the budget one by one: no GROUP BY, then
+    /// one key's 99%. Postgres's answers, facets' with and without a top included.
+    #[pg_test]
+    fn one_huge_group_spills() {
+        Spi::run(
+            "CREATE TABLE hg (id int, body text, k int, i int, f float8, n numeric, t text COLLATE \"C\", tags text[] COLLATE \"C\");
+             INSERT INTO hg SELECT g, 'x', CASE WHEN g % 100 = 0 THEN g % 7 ELSE 100 END, g * 7919 % 40009, ((g * 31) % 30011) / 7.0,
+                                   CASE WHEN g % 11 = 0 THEN NULL ELSE g * 1.25 END, 't' || g * 7 % 20011, ARRAY['a' || g % 9001, 'b' || g % 17, 'b' || g % 17]
+                              FROM generate_series(1, 40000) g;
+             CREATE INDEX hg_idx ON hg USING bitbm25 (body, id, k, i, f, n, t bitbm25_keyword_ops, tags bitbm25_keyword_ops);
+             SET LOCAL work_mem = '256MB'; SET LOCAL bitbm25.test_agg_budget = 262144",
+        )
+        .unwrap();
+        for agg in [
+            "count(DISTINCT i), sum(DISTINCT n), avg(DISTINCT i), count(DISTINCT f)",
+            "percentile_cont(ARRAY[0, 0.5, 0.99]) WITHIN GROUP (ORDER BY f), percentile_disc(0.3) WITHIN GROUP (ORDER BY t)",
+            "md5(array_agg(id ORDER BY f, id)::text), (array_agg(t ORDER BY i DESC, id))[1:5]",
+            "string_agg(t, ',' ORDER BY id)",
+            "bitbm25.facet(t), bitbm25.facet(t, 5), bitbm25.facet(tags, 3), bitbm25.facet(k, 0)",
+            "count(*), sum(i), stddev(n), max(t), min(f), count(DISTINCT t) FILTER (WHERE i < 20000)",
+        ] {
+            for (keys, tail) in [("", ""), ("k, ", "GROUP BY k")] {
+                let (got, want) = both(&format!("{keys}{agg}"), "hg", "body ==> 'x'", tail);
+                assert!(got == want, "{agg} {tail}:\n got {:.900?}\nwant {:.900?}", got, want);
+                let s = spill(&format!("SELECT {keys}{agg} FROM hg WHERE body ==> 'x' {tail}")).unwrap_or_else(|| panic!("{agg} {tail}: it fitted"));
+                assert!(s.batches > 1 && s.disk > 0, "{agg} {tail}");
+            }
+        }
+    }
+
+    /// Half a million groups of one or two rows: Postgres's rows; within the budget but for the
+    /// output row at hand; and a LIMIT reads the first of the temporary tapes and leaves the others.
+    #[pg_test]
+    fn many_tiny_groups_spill() {
+        Spi::run(
+            "CREATE TABLE tg (id int, body text, k int, n numeric(10, 2));
+             INSERT INTO tg SELECT g, 'x', (g::int8 * 7919 % 500009)::int, g % 1000 / 8.0 FROM generate_series(1, 700000) g;
+             CREATE INDEX tg_idx ON tg USING bitbm25 (body, id, k, n);
+             SET LOCAL work_mem = '1GB'; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL bitbm25.test_agg_budget = 16777216",
+        )
+        .unwrap();
+        // (a key that no scan gives in order, which is what Postgres would take under a LIMIT)
+        let sql = "SELECT coalesce(k, -1), count(*), sum(n), min(id), max(id) FROM tg WHERE body ==> 'x' GROUP BY 1";
+        assert!(plan_of(sql).contains("bitbm25 count"), "{}", plan_of(sql));
+        let got = digest(sql);
+        assert!(got.starts_with("500009 "), "{got}");
+        assert_eq!(got, digest("SELECT k, count(*), sum(n), min(id), max(id) FROM (SELECT * FROM tg WHERE body ==> 'x' OFFSET 0) s GROUP BY k"));
+        let all = spill(sql).expect("it wrote");
+        assert!(all.batches > 8 && all.memory <= 16384 && all.disk >= 700000 * 8 / 1024, "{} batches, {} kB, {} kB on disk", all.batches, all.memory, all.disk);
+        let limited = format!("{sql} LIMIT 10");
+        let some = spill(&limited).expect("it wrote");
+        assert!(some.batches <= 2, "{} of {} read", some.batches, all.batches);
+        assert_eq!(rows(&limited).len(), 10);
+    }
+
+    /// Window aggregates beside a top k: a facet of 20,000 values, each row with the whole answer.
+    #[pg_test]
+    fn window_aggregates_spill() {
+        Spi::run(
+            "CREATE TABLE wg (id int, body text, i int); INSERT INTO wg SELECT g, 'x' || repeat(' y', g % 5), g * 7919 % 20011 FROM generate_series(1, 30000) g;
+             CREATE INDEX wg_idx ON wg USING bitbm25 (body, id, i); SET LOCAL work_mem = '64MB'; SET LOCAL enable_sort = off; SET LOCAL bitbm25.test_agg_budget = 262144",
+        )
+        .unwrap();
+        let sql = "SELECT id, count(*) OVER (), md5((bitbm25.facet(i) OVER ())::text), bitbm25.facet(i, 3) OVER (), sum(i) OVER () FROM wg WHERE body ==> 'y' ORDER BY id LIMIT 10";
+        let plan = plan_of(sql);
+        assert!(plan.contains("bitbm25 count") && !plan.contains("WindowAgg"), "{plan}");
+        let got = ordered_rows(sql);
+        assert!(spill(sql).expect("it wrote").batches > 1);
+        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+        assert!(plan_of(sql).contains("WindowAgg"));
+        assert_eq!(got, ordered_rows(sql));
+        assert_eq!(got.len(), 10);
+    }
+
+    /// What `EXPLAIN (ANALYZE)` says of a spilled aggregate is in HashAggregate's words, and an
+    /// aggregate that fits says nothing of it.
+    #[pg_test]
+    fn explain_shows_temporary_files() {
+        Spi::run("CREATE TABLE ex (id int, body text); INSERT INTO ex SELECT g, 'x' FROM generate_series(1, 20000) g; CREATE INDEX ex_idx ON ex USING bitbm25 (body, id); SET LOCAL work_mem = '64MB'").unwrap();
+        let text = || Spi::connect(|c| c.select("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT id, count(*) FROM ex WHERE body ==> 'x' GROUP BY id", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>());
+        let fits = text();
+        assert!(!fits.iter().any(|l| l.contains("Batches") || l.contains("Memory Usage") || l.contains("Disk Usage")), "{fits:?}");
+        Spi::run("SET LOCAL bitbm25.test_agg_budget = 262144").unwrap();
+        let spilled = text();
+        let line = spilled.iter().find(|l| l.contains("Batches")).unwrap_or_else(|| panic!("{spilled:?}"));
+        let words: Vec<&str> = line.trim().split_whitespace().collect();
+        let ["Batches:", batches, "Memory", "Usage:", memory, "Disk", "Usage:", disk] = words[..] else { panic!("{line}") };
+        let kb = |s: &str| s.strip_suffix("kB").and_then(|n| n.parse::<u64>().ok()).unwrap_or_else(|| panic!("{line}"));
+        assert!(batches.parse::<u64>().unwrap() > 1 && kb(memory) <= 256 && kb(disk) >= 20000 * 8 / 1024, "{line}");
     }
 
     /// Whatever stays with Postgres names the part of the statement and the rule, in EXPLAIN on

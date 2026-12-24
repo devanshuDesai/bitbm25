@@ -2931,6 +2931,18 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
         if (*es).analyze && super::exec::global_statistics(node) {
             text(c"Partition Statistics", "global".into());
         }
+        // an aggregate that wrote temporary files, as `show_hashagg_info` shows one
+        if let (true, Some(s)) = ((*es).analyze, super::count::spill_of(node)) {
+            let (memory, disk) = (s.memory.div_ceil(1024), s.disk.div_ceil(1024));
+            if (*es).format == pg_sys::ExplainFormat::EXPLAIN_FORMAT_TEXT {
+                text(c"Batches", format!("{}  Memory Usage: {memory}kB  Disk Usage: {disk}kB", s.batches));
+            } else {
+                let int = |label: &CStr, unit: *const std::ffi::c_char, v: u64| pg_sys::ExplainPropertyInteger(label.as_ptr(), unit, v as i64, es);
+                int(c"Batches", std::ptr::null(), s.batches);
+                int(c"Peak Memory Usage", c"kB".as_ptr(), memory);
+                int(c"Disk Usage", c"kB".as_ptr(), disk);
+            }
+        }
         // the counters, under ANALYZE on an instrumented node (A4)
         if (*es).analyze {
             if let Some((c, heap, indexes)) = super::exec::counters_of(node).or_else(|| super::count::counters_of(node)) {

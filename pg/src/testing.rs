@@ -219,6 +219,12 @@ mod bitbm25 {
         format!("{} free, {retired} retired, {flying} in flight, {used} in segments", m.free.len())
     }
 
+    /// The writes and reads of temporary files by this session's last aggregate run.
+    #[pg_extern]
+    fn test_agg_tape_calls() -> i64 {
+        crate::scan::spill::CALLS.load(std::sync::atomic::Ordering::Relaxed) as i64
+    }
+
     /// Full counts (passes over the index) this session's count scans made since the last call.
     #[pg_extern]
     fn test_count_passes() -> i64 {

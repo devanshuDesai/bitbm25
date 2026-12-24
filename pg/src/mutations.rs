@@ -42,6 +42,8 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_build_id",
     "bitbm25-mutation:test_skip_build_unregister",
     "bitbm25-mutation:test_worker_build_id",
+    "bitbm25-mutation:test_agg_budget",
+    "bitbm25-mutation:test_cancel_in_spill",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -132,6 +134,40 @@ pub(crate) static TEST_WORKER_BUILD_ID: GucSetting<Option<CString>> = GucSetting
 /// `bitbm25.test_skip_build_unregister`: at exit this backend leaves its record in the build
 /// registry, as a backend that died without its exit callbacks would (t/059's liveness case).
 pub(crate) static TEST_SKIP_BUILD_UNREGISTER: GucSetting<bool> = GucSetting::<bool>::new(false);
+
+/// `bitbm25.test_agg_budget`: an aggregate run's memory budget in bytes (0: 4 x `work_mem`), so that
+/// a statement planned with a large `work_mem` spills.
+pub(crate) static TEST_AGG_BUDGET: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// The budget `test_agg_budget` sets, if any.
+pub(crate) fn agg_budget() -> Option<usize> {
+    let n = TEST_AGG_BUDGET.get();
+    (n > 0).then(|| {
+        mark("bitbm25-mutation:test_agg_budget");
+        n as usize
+    })
+}
+
+/// `bitbm25.test_cancel_in_spill`: at this call on an aggregate run's tapes (a write or a read) a cancel
+/// is set pending, as a user's would be (0: none).
+pub(crate) static TEST_CANCEL_IN_SPILL: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// The run's `n`-th call on its tapes.
+pub(crate) fn spill_cancel(n: u64) {
+    if n == TEST_CANCEL_IN_SPILL.get() as u64 {
+        mark("bitbm25-mutation:test_cancel_in_spill");
+        cancel_pending();
+    }
+}
+
+/// What a user's cancel sets (StatementCancelHandler), serviced by the next check.
+fn cancel_pending() {
+    // SAFETY: the flags the signal handler sets.
+    unsafe {
+        pg_sys::QueryCancelPending = 1;
+        pg_sys::InterruptPending = 1;
+    }
+}
 
 /// Whether `test_skip_pruned_credit` is on.
 pub(crate) fn skip_pruned_credit() -> bool {
@@ -483,15 +519,31 @@ pub(crate) fn expansion_cancel() -> bool {
         return false;
     }
     mark("bitbm25-mutation:test_cancel_in_expansion");
-    // SAFETY: what a user's cancel sets (StatementCancelHandler), serviced by the next check.
-    unsafe {
-        pg_sys::QueryCancelPending = 1;
-        pg_sys::InterruptPending = 1;
-    }
+    cancel_pending();
     true
 }
 
 pub(crate) fn register_gucs() {
+    GucRegistry::define_int_guc(
+        c"bitbm25.test_agg_budget",
+        c"Test builds: the memory budget of an aggregate computed in the index, in bytes.",
+        c"0: four times work_mem.",
+        &TEST_AGG_BUDGET,
+        0,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"bitbm25.test_cancel_in_spill",
+        c"Test builds: a cancel at one write or read of an aggregate's temporary files.",
+        c"The call's number in its run; 0: none.",
+        &TEST_CANCEL_IN_SPILL,
+        0,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
     GucRegistry::define_int_guc(
         c"bitbm25.test_publish_polls",
         c"Test builds: the inserter merge's publication polls this many times for the structure lock.",

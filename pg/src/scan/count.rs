@@ -8,16 +8,17 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use bitbm25::{Agg, AggOutput, AggState, Group, GroupKey, Part, Search, Value, Visibility};
+use bitbm25::{Agg, AggParts, AggState, Aggregated, Group, GroupKey, Part, Search, Value, Visibility};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
 use crate::diag::{cursor_position, raise_engine, EngineAt};
 use crate::ids::unpack;
-use crate::scan::agg::{AggScan, Item};
+use crate::scan::agg::{AggScan, Fin, Item};
 use crate::scan::exec::{Counting, HostCounters};
 use crate::scan::plan::Private;
 use crate::scan::pred::PlanPred;
+use crate::scan::spill::LogTapes;
 use crate::view::View;
 
 /// Heap rows fetched by counts in this backend (`bitbm25.test_heap_fetches`).
@@ -154,7 +155,9 @@ struct CountInner {
     exprs: Vec<*mut pg_sys::ExprState>,
     carets: Vec<i32>,
     /// The output rows still to return (None: not computed yet).
-    rows: Option<std::vec::IntoIter<OutRow>>,
+    rows: Option<Rows>,
+    /// What the executions before this one took of temporary files.
+    spilled: Option<Spill>,
     /// Window mode: the aggregates' values, computed once (None: not yet).
     window: Option<Vec<(pg_sys::Datum, bool)>>,
     /// Each execution's memory, the run's and the window's values: the query's until the first
@@ -223,6 +226,85 @@ struct OutRow {
     states: Vec<AggState>,
 }
 
+/// An execution's output rows.
+enum Rows {
+    /// All of them.
+    Made(std::vec::IntoIter<OutRow>),
+    /// Each made as it is asked for: the aggregate passed its budget.
+    Parts { parts: AggParts, tapes: LogTapes, shape: Shape },
+}
+
+impl Rows {
+    /// The next row. With the last one the last temporary file is gone.
+    fn next(&mut self) -> Option<OutRow> {
+        match self {
+            Rows::Made(rows) => rows.next(),
+            Rows::Parts { parts, tapes, shape } => parts.next_group(tapes).unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e)).map(|g| shape.row(g)),
+        }
+    }
+
+    /// Ends an execution that may not have read its last row. Not one that failed (`LogTapes`).
+    fn close(&mut self) {
+        if let Rows::Parts { tapes, .. } = self {
+            tapes.close_all();
+        }
+    }
+
+    fn spill(&self) -> Option<Spill> {
+        let Rows::Parts { parts, tapes, .. } = self else { return None };
+        parts.spilled().map(|s| Spill { batches: s.batches, memory: s.peak as u64, disk: tapes.disk() })
+    }
+}
+
+/// How the engine's groups become output rows: the first `aggs` states are the row's. Those after them
+/// are the minimum and the maximum of a float sum's input, which it takes: `ranges` has the sum's
+/// place and the first of the two's.
+struct Shape {
+    aggs: usize,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl Shape {
+    fn row(&self, g: Group) -> OutRow {
+        let mut states = g.states;
+        for &(k, at) in &self.ranges {
+            (states[k].min, states[k].max) = (states[at].min.clone(), states[at + 1].max.clone());
+        }
+        states.truncate(self.aggs);
+        OutRow { key: g.key, states }
+    }
+}
+
+/// What executions took of temporary files, as HashAggregate reports it: the tapes read into memory,
+/// all together, and the most memory and disk of any, in bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct Spill {
+    pub(crate) batches: u64,
+    pub(crate) memory: u64,
+    pub(crate) disk: u64,
+}
+
+impl CountInner {
+    /// The scan's executions', this one's included.
+    fn spill(&self) -> Option<Spill> {
+        match (self.spilled, self.rows.as_ref().and_then(Rows::spill)) {
+            (Some(a), Some(b)) => Some(Spill { batches: a.batches + b.batches, memory: a.memory.max(b.memory), disk: a.disk.max(b.disk) }),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// What `node`, if it is an aggregate scan, took of temporary files; None if it wrote none.
+pub(crate) unsafe fn spill_of(node: *mut pg_sys::CustomScanState) -> Option<Spill> {
+    // SAFETY: a scan node of ours; its state lives until ExecutorEnd, after EXPLAIN.
+    unsafe {
+        if !std::ptr::eq((*node).methods, &raw const EXEC_METHODS) {
+            return None;
+        }
+        (*node.cast::<CountState>()).inner.as_ref()?.spill()
+    }
+}
+
 #[pg_guard]
 unsafe extern "C-unwind" fn create_state(_cscan: *mut pg_sys::CustomScan) -> *mut pg_sys::Node {
     // SAFETY: a CustomScanState as Postgres expects one; the executor fills in the rest.
@@ -279,7 +361,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             carets.push(pg_sys::exprLocation(e.cast())); // (a caret only when an error needs one)
         }
         let cx = (*estate).es_query_cxt;
-        (*s).inner = Box::into_raw(Box::new(CountInner { private, scan, exprs, carets, rows: None, window: None, cx, calls: crate::scan::agg::Calls::new(cx), counting: None }));
+        (*s).inner = Box::into_raw(Box::new(CountInner { private, scan, exprs, carets, rows: None, spilled: None, window: None, cx, calls: crate::scan::agg::Calls::new(cx), counting: None }));
         let cb = pg_sys::MemoryContextAlloc((*estate).es_query_cxt, std::mem::size_of::<pg_sys::MemoryContextCallback>()).cast::<pg_sys::MemoryContextCallback>();
         (*cb).func = Some(free_inner);
         (*cb).arg = s.cast();
@@ -303,8 +385,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             return window_next(s, inner, child, slot);
         }
         if inner.rows.is_none() {
-            let groups = pgrx::PgMemoryContexts::For(inner.cx).switch_to(|_| run(s, inner));
-            inner.rows = Some(groups.into_iter());
+            inner.rows = Some(pgrx::PgMemoryContexts::For(inner.cx).switch_to(|_| run(s, inner)));
         }
         let Some(g) = inner.rows.as_mut().unwrap().next() else { return slot };
         // the row's values in the per-tuple memory ExecScan resets before the next fetch
@@ -339,7 +420,9 @@ unsafe fn window_next(s: *mut CountState, inner: &mut CountInner, child: *mut pg
         }
         if inner.window.is_none() {
             let values = pgrx::PgMemoryContexts::For(inner.cx).switch_to(|_| {
-                let g = run(s, inner).into_iter().next().expect("one row without keys");
+                let mut rows = run(s, inner);
+                let g = rows.next().expect("one row without keys");
+                inner.rows = Some(rows); // (for `spill`)
                 inner.scan.aggs().iter().zip(&g.states).map(|(a, st)| crate::scan::agg::finalize(a, st, &mut inner.calls)).collect::<Vec<_>>()
             });
             inner.window = Some(values);
@@ -356,8 +439,8 @@ unsafe fn window_next(s: *mut CountState, inner: &mut CountInner, child: *mut pg
     }
 }
 
-/// The output groups: one row without GROUP BY (zero rows included), one per group with it.
-unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
+/// The output rows: one without GROUP BY (zero rows included), one per group with it.
+unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Rows {
     let keys = inner.scan.keys();
     let plans = inner.scan.aggs();
     // each aggregate with its FILTER (made the engine's `Filtered` per run, under its view)
@@ -371,7 +454,7 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
         count_opened(inner, opened);
         let mut st = AggState::default();
         st.count = n;
-        return vec![OutRow { key: Vec::new(), states: vec![st] }];
+        return Rows::Made(vec![OutRow { key: Vec::new(), states: vec![st] }].into_iter());
     }
     // a float sum's overflow is told from its inputs' range: min and max asked for too, under
     // the same FILTER (M5)
@@ -387,24 +470,27 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
     }
     let opened = opened_mark();
     // SAFETY: our node.
-    let out = unsafe { aggregate(s, inner, &asked, &keys) };
+    let (out, tapes) = unsafe { aggregate(s, inner, &asked, &keys) };
     count_opened(inner, opened);
-    let mut groups: Vec<OutRow> = out
-        .groups
-        .into_iter()
-        .map(|g: Group| {
-            let mut states = g.states;
-            for &(k, at) in &ranges {
-                (states[k].min, states[k].max) = (states[at].min.clone(), states[at + 1].max.clone());
+    let shape = Shape { aggs: n, ranges };
+    match out {
+        Aggregated::Whole(out) => {
+            let mut groups: Vec<OutRow> = out.groups.into_iter().map(|g| shape.row(g)).collect();
+            if keys.is_empty() && groups.is_empty() {
+                groups.push(OutRow { key: Vec::new(), states: vec![AggState::default(); n] });
             }
-            states.truncate(n);
-            OutRow { key: g.key, states }
-        })
-        .collect();
-    if keys.is_empty() && groups.is_empty() {
-        groups.push(OutRow { key: Vec::new(), states: vec![AggState::default(); n] });
+            Rows::Made(groups.into_iter())
+        }
+        Aggregated::Parts(mut parts) => {
+            for (i, a) in plans.iter().enumerate() {
+                // (a negative top raises, for a group with rows: `finalize`)
+                if let Fin::Facet { top: Some(top @ 0..) } = a.fin {
+                    parts.facet_top(i, top as usize);
+                }
+            }
+            Rows::Parts { parts, tapes, shape }
+        }
     }
-    groups
 }
 
 /// The custom_exprs evaluated (None for NULL), with their types.
@@ -532,7 +618,12 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
 /// expression's error from a run whose view went stale may come from a row VACUUM removed meanwhile
 /// (B6): that run is made again too, as is a failed subtraction; the last, heap-checked run sees
 /// only rows its snapshot sees, and raises its error as is.
-unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Option<PlanPred>)], keys: &[GroupKey]) -> AggOutput {
+///
+/// A run past its budget writes its rows to temporary files, which it returns with its groups: those are
+/// made as they are asked for. The visibility of every row is settled before that, so the same
+/// check covers it. Nothing is subtracted from such a run: on any change it is made again, from
+/// nothing.
+unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Option<PlanPred>)], keys: &[GroupKey]) -> (Aggregated, LogTapes) {
     let budget = crate::scan::agg::budget();
     // SAFETY: an initialized scan node and its executor state.
     unsafe {
@@ -554,26 +645,28 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
             PASSES.fetch_add(1, Relaxed);
             count_pending(inner, &view);
             let (search_all, aggs) = search(view.all_parts(), &view);
-            let run = search_all.aggregate_by(&aggs, keys, budget, &mut vis);
+            let mut tapes = LogTapes::new(inner.cx);
+            let run = search_all.aggregate_spilling(&aggs, keys, budget, &mut vis, &mut tapes);
             count_fetches(inner, &vis);
             let current = crate::page::meta::read_meta(&rel).generation == view.generation;
             let mut out = match run {
-                Ok(out) if current => return out,
+                Ok(out) if current => return (out, tapes),
                 Err(e) if current || !crate::scan::agg::expression_error(&e) => crate::scan::agg::raise_aggregate_error(e),
-                Ok(out) => Some(out),
-                Err(_) => None,
+                Ok(Aggregated::Whole(out)) => Some(out),
+                Ok(Aggregated::Parts(_)) | Err(_) => None,
             };
+            tapes.close_all();
             match newly_excluded(&view, &crate::view::open_view(&rel)) {
                 Some(grown) if out.is_some() && aggs.iter().all(|a| crate::scan::agg::subtractable(a, &view.desc)) => {
                     if grown.is_empty() {
                         corrected();
-                        return out.take().unwrap();
+                        return (Aggregated::Whole(out.take().unwrap()), tapes);
                     }
                     let mut out = out.take().unwrap();
                     let over = search(grown, &view).0.aggregate_by(&aggs, keys, budget, &mut MapOnly(&vis));
                     if over.and_then(|over| out.subtract(&over)).is_ok() {
                         corrected();
-                        return out;
+                        return (Aggregated::Whole(out), tapes);
                     }
                 }
                 _ => {} // run again: another manifest or pending list, or min, max, float sums and the rest, which don't subtract
@@ -584,9 +677,10 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
         PASSES.fetch_add(1, Relaxed);
         count_pending(inner, &view);
         let (search_all, aggs) = search(view.all_parts(), &view);
-        let out = search_all.aggregate_by(&aggs, keys, budget, &mut vis);
+        let mut tapes = LogTapes::new(inner.cx);
+        let out = search_all.aggregate_spilling(&aggs, keys, budget, &mut vis, &mut tapes);
         count_fetches(inner, &vis);
-        out.unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e))
+        (out.unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e)), tapes)
     }
 }
 
@@ -852,6 +946,9 @@ unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
     unsafe {
         let s = node.cast::<CountState>();
         PgList::<pg_sys::PlanState>::from_pg((*node).custom_ps).iter_ptr().for_each(|c| pg_sys::ExecEndNode(c));
+        if let Some(rows) = (*s).inner.as_mut().and_then(|inner| inner.rows.as_mut()) {
+            rows.close();
+        }
         if !(*s).heap.is_null() {
             pg_sys::index_close((*s).index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             pg_sys::table_close((*s).heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
@@ -869,6 +966,10 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
         let s = node.cast::<CountState>();
         if !(*s).inner.is_null() {
             let inner = &mut *(*s).inner;
+            if let Some(rows) = &mut inner.rows {
+                rows.close(); // (the reset below frees the memory of its files, not them)
+            }
+            inner.spilled = inner.spill();
             (inner.rows, inner.window) = (None, None);
             if let Some(c) = &inner.counting {
                 c.fold();

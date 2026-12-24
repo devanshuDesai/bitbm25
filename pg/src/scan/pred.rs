@@ -1422,6 +1422,13 @@ impl PlanPred {
         }
     }
 
+    /// Whether there is a `==>` in it, which only a bitbm25 scan answers.
+    pub(crate) fn has_leaf(&self) -> bool {
+        let mut leaves = Vec::new();
+        collect_leaves(self, &mut leaves);
+        !leaves.is_empty()
+    }
+
     pub(crate) fn has_json_typed_filter(&self) -> bool {
         match self {
             PlanPred::Filter { json_typed, .. } => *json_typed,

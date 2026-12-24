@@ -10,6 +10,7 @@ pub(crate) mod multi_exec;
 pub(crate) mod plan;
 pub(crate) mod pred;
 pub(crate) mod shape;
+pub(crate) mod spill;
 pub(crate) mod variants;
 
 use std::ffi::CStr;
