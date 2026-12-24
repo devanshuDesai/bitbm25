@@ -1276,8 +1276,8 @@ fn rows_bytes(live: u64, n: u64) -> u64 {
 /// id keeps its own order among them: its rows, like every input's, then ascend in the output too.
 pub(crate) fn new_order(segs: &[SegView], order: Order, by: usize, rows: &mut Vec<MergedRow>, ids: &mut Vec<u64>, t: &mut impl Ticker) -> io::Result<()> {
     let length = |k: usize, r: usize| segs[k].0.fields.get(by).map_or(0, |f| f.dl(r));
-    // (an input without a field has its rows by id, and every length 0; one built before any row had
-    // `by` has its rows by another field)
+    // (an input without a field has every length 0 and, in a build, its rows by id; one built before
+    // any row had `by` has its rows by another field)
     let ascends = |s: &SegView| s.0.fields.is_empty() || s.0.order() == Order::Length && s.0.meta.order_field.map(|f| f as usize) == Some(by);
     if order != Order::Length || !segs.iter().all(ascends) {
         for (k, &(idx, del)) in segs.iter().enumerate() {
