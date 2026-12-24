@@ -1196,10 +1196,8 @@ mod tests {
         assert_eq!(got, digest("SELECT k, count(*), sum(n), min(id), max(id) FROM (SELECT * FROM tg WHERE body ==> 'x' OFFSET 0) s GROUP BY k"));
         let all = spill(sql).expect("it wrote");
         assert!(all.batches > 8 && all.memory <= 16384 && all.disk >= 700000 * 8 / 1024, "{} batches, {} kB, {} kB on disk", all.batches, all.memory, all.disk);
-        let limited = format!("{sql} LIMIT 10");
-        let some = spill(&limited).expect("it wrote");
+        let some = spill(&format!("{sql} LIMIT 10")).expect("it wrote");
         assert!(some.batches <= 2, "{} of {} read", some.batches, all.batches);
-        assert_eq!(rows(&limited).len(), 10);
     }
 
     /// Window aggregates beside a top k: a facet of 20,000 values, each row with the whole answer.

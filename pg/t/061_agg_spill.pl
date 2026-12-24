@@ -171,9 +171,11 @@ if (wanted('e')) {
 if (wanted('f')) {
 	my $sql = q{SELECT v.i, a.k, a.c, f.files FROM (VALUES (0), (1), (2), (3), (4)) v(i)
 		CROSS JOIN LATERAL (SELECT k, count(*) AS c, sum(n) FROM t WHERE body ==> ('w' || v.i) GROUP BY k LIMIT 3) a
-		CROSS JOIN LATERAL (SELECT count(*) AS files FROM pg_ls_tmpdir() WHERE v.i + a.k >= 0) f};
-	like($node->safe_psql('postgres', "$set SET enable_material = off; SET enable_memoize = off; EXPLAIN (ANALYZE) $sql"), qr/Custom Scan \(bitbm25 count\)[^\n]*loops=5\).*Batches: \d+/s, '(f) five runs of a spilled aggregate');
-	my @rows = map { [ split /\|/ ] } split /\n/, $node->safe_psql('postgres', "$set $sql");
+		CROSS JOIN LATERAL (SELECT count(*) AS files FROM pg_ls_tmpdir((1663 + 0 * a.k)::oid)) f};    # (of pg_default, asked again for each row)
+	my $nested = "$set SET enable_material = off; SET enable_memoize = off;";
+	like($node->safe_psql('postgres', "$nested EXPLAIN (ANALYZE) $sql"), qr/Custom Scan \(bitbm25 count\)[^\n]*loops=5\).*Batches: \d+/s, '(f) five runs of a spilled aggregate');
+	my @rows = map { [ split /\|/ ] } split /\n/, $node->safe_psql('postgres', "$nested $sql");
+	note("(f) $_->[0]: $_->[1] with $_->[3] files") for @rows;
 	is(scalar @rows, 15, '(f) three rows of each');
 	my %files;
 	$files{ $_->[0] } = $_->[3] for @rows;
