@@ -1041,6 +1041,15 @@ fn low_mask(ef: &Ef, first: usize, n: usize) -> u64 {
     m
 }
 
+/// An experiment: whether a term of `df` postings keeps a bound byte per block however few blocks
+/// they are in. Without them a ranked OR decodes every posting to learn its blocks' bounds, so what
+/// they save grows with the postings, and an order that gathers a term's rows takes them away just
+/// where they save most. BOUNDS_DF=<x>: from blocks / x postings on (unset: never).
+fn keeps_bounds(df: usize, blocks: usize) -> bool {
+    static X: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    df as f64 * *X.get_or_init(|| std::env::var("BOUNDS_DF").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0)) >= blocks as f64
+}
+
 /// Appends a term's postings (`rows` ascending, a tf for each) to `post`; returns where they are.
 /// W0's encoder, its code unchanged (I27): `write_term_ticked` is the prepared merge's copy, which
 /// must write the same bytes (tests/merge_memory.rs compares every prepared output with W0's).
@@ -1061,7 +1070,7 @@ fn write_term(rows: &[u32], tfs: &[u32], dl: &[u32], avgdl: f64, params: Params,
     // Elias-Fano samples every 8th block instead of every 64th bucket, since queries will look it up
     // in most blocks they score.
     let entries = 1 + rows.windows(2).filter(|w| w[0] >> SHIFT != w[1] >> SHIFT).count();
-    let summary = 4 * entries >= blocks;
+    let summary = 4 * entries >= blocks || keeps_bounds(df, blocks);
     if 2 * entries >= blocks {
         m.kind |= DENSE;
     }
@@ -1220,7 +1229,7 @@ fn write_term_ticked(rows: &[u32], tfs: &[u32], dl: &[u32], avgdl: f64, params: 
             n_groups += (w[0] >> 3 != w[1] >> 3) as usize;
         }
     })?;
-    let summary = 4 * entries >= blocks;
+    let summary = 4 * entries >= blocks || keeps_bounds(df, blocks);
     if 2 * entries >= blocks {
         m.kind |= DENSE;
     }
