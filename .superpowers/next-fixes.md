@@ -75,14 +75,14 @@ So it shows on any machine what only some are slow at. Before the fix: `*foo3*` 
 a filter with '' 12 a block of 64 rows over 1,000 entries.
 
 - **Patterns (group 1), done.** The walk of the lexicon starts at the pattern's lower bound and ends where the
-  prefix does, so `Pattern::reach` doesn't compare them again. A walk without a prefix compares nothing.
+  prefix does, so `Pattern::reach` doesn't compare them again. A walk without a prefix compares its first term only.
   A test for "no prefix" on every term made two ordinary patterns 2 to 4% slower in time on Zen 4 and on an
   M4, with fewer instructions. Now the lexicon's own shared lengths say that a term starts as the one before
-  it did, and only a group's first term is compared. In cycles on the M4 against 271eaf03: fuzzy with a prefix
+  it did: a group's first term is compared, and one that shares less than the prefix, which ends the walk. In cycles on the M4 against 271eaf03: fuzzy with a prefix
   -6%, a regex with one -6%, `a12*999foo3` -32%; patterns without a prefix keep their gain. Dropping the test
   alone cured the fuzzy case and cost the regex `.*99999foo3` its gain.
 - **Filters beside a search** went over the filters and their placed constants by index: two bounds checks a
-  block. They are taken from both lists at once.
+  filter and block. They are taken from both lists at once.
 - **Filters (group 2), done.** `ColumnData::place` finds a filter's constants among a column's codes once a
   segment, when the first block asks. A prefix is one range of codes and takes a comparison's path. A column kept
   as its values reads each row's keyword where it is, not as a copy.
@@ -103,3 +103,7 @@ aggregates within 0.02%. Two traps on the way:
   shows differences of 1 to 7% that aren't there.
 - A filter that read rows through `value_ref` gave `element_ref` a second caller. It was then compiled out of the
   merge's loop: +43 instructions a row, in every process. The filter has its own reader now (`plain_ref`).
+
+The figures above are of 81ef172f. The walk by shared lengths came after it and also changed `TermIter::next`,
+which builds and merges use. Measured with `bench/empty_compares.rs rows` against 913adff6 on an M4 (three
+processes a side), instructions: builds -0.2 to -1.5%, merges -1.2 to +0.0%, min, facet and group by within 0.03%.
