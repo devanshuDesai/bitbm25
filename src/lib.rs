@@ -1393,7 +1393,7 @@ impl Search {
         let (mut at, mut rest, mut failed) = (0, Vec::with_capacity(CHUNK), None);
         let bad = std::cell::Cell::new(false); // `failed` is set: the scan can stop
         let flush = |vis: &mut V, rest: &mut Vec<u64>, sure: &mut u64| -> io::Result<()> {
-            rest.sort_unstable();
+            rest.sort(); // rows of one length come ascending: a stable sort merges those runs
             *sure += vis.count_visible(rest)?;
             rest.clear();
             Ok(())
