@@ -74,8 +74,8 @@ pub(crate) struct BaseDescriptor {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Descriptor {
     pub(crate) base: BaseDescriptor,
-    /// The field whose lengths order rows (a build decision, outside the fingerprint); None for
-    /// an index with no text field.
+    /// The field whose lengths order rows (a build decision, outside the fingerprint); None for an
+    /// index with no declared text field. Its segments then record their own: the longest jsonb path.
     pub(crate) order_field: Option<u16>,
     pub(crate) paths: Vec<PathDesc>,
     /// `partition_by`'s key ranges, chosen at build (outside the fingerprint, as `order_field`);
@@ -843,10 +843,24 @@ impl Descriptor {
 
     /// A builder for a segment of this descriptor (a jsonb-only index's before any path is
     /// discovered has no field and no column: its rows are ids only, NULL on every path found later).
+    /// Rows without text stay as added: only a build has them sorted by id (`build_builder`).
     pub(crate) fn builder(&self) -> bitbm25::Builder {
+        let mut o = self.build_options();
+        if self.field_count() == 0 {
+            o.tuning = "order=added".to_string();
+        }
+        Self::builder_of(o)
+    }
+
+    /// `builder`, for CREATE INDEX and REINDEX: the order of its rows doesn't depend on the scan's.
+    pub(crate) fn build_builder(&self) -> bitbm25::Builder {
+        Self::builder_of(self.build_options())
+    }
+
+    fn builder_of(o: bitbm25::BuildOptions) -> bitbm25::Builder {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         crate::mutations::apply_test_limits();
-        let b = bitbm25::Builder::new(self.build_options()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let b = bitbm25::Builder::new(o).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         b.interrupt(crate::diag::engine_interrupt)
     }
 

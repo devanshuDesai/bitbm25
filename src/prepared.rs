@@ -177,8 +177,13 @@ fn shape(segs: &[SegView], schema: Option<&Schema>) -> io::Result<Shape> {
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
-    let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some()).unwrap_or(first);
-    let order = lead.order();
+    // A prepared merge's inputs are what builds, flushes and earlier merges left, and as a rule the
+    // first holds most of the rows. So where the schema names no order field, the output keeps the
+    // first one an input has, and rows without text stay input after input. `Merge::write_to` orders
+    // both anew, for a build's files; here that would cost more.
+    let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some());
+    let order = lead.map_or(Order::Added, |s| s.order());
+    let lead = lead.unwrap_or(first);
     let meta = match schema {
         Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or(lead.meta.order_field) },
         None => first.meta.clone(),
@@ -1235,6 +1240,20 @@ struct QueueState {
     workers: usize,
 }
 
+/// The field that orders the merge of a build's files where the schema names none (an index of only
+/// jsonb columns): the one a builder given all their live rows would pick, whichever each file's own
+/// rows had it pick. None if no file has a field.
+pub(crate) fn longest_field(segs: &[SegView]) -> Option<u16> {
+    let fields = segs.iter().map(|s| s.0.fields.len()).max().unwrap_or(0);
+    let sum = |f: usize| {
+        segs.iter().filter_map(|&(idx, del)| Some((idx.fields.get(f)?, del))).fold((0, 0), |(len, n), (fd, del)| {
+            let gone = (0..64 * del.len()).filter(|&r| !is_live(del, r) && !fd.is_null(r)); // (a build's files have none)
+            (len + fd.stats.total_len - gone.clone().map(|r| u64::from(fd.dl(r))).sum::<u64>(), n + fd.stats.n as u64 - gone.count() as u64)
+        })
+    };
+    seg::longest((0..fields).map(sum))
+}
+
 /// A live row of a merge: its length in the field that orders the output, its input, its row there.
 pub(crate) type MergedRow = (u32, u32, u32);
 
@@ -1249,8 +1268,9 @@ fn rows_bytes(live: u64, n: u64) -> u64 {
 }
 
 /// The inputs' live rows in the order the output numbers them, onto `rows`, and their ids onto `ids`,
-/// which have room for them: by length, equal lengths by id, as `Builder` numbers its rows, so a set
-/// of rows has one order however it was split; or as added, input after input.
+/// which have room for them: by their length in field `by`, equal lengths by id, as `Builder` numbers
+/// its rows, so a set of rows has one order under one `by`, however it was split; or as added, input
+/// after input.
 ///
 /// Inputs that ascend by length are merged, without a sort. One written before equal lengths went by
 /// id keeps its own order among them: its rows, like every input's, then ascend in the output too.
@@ -1266,6 +1286,9 @@ pub(crate) fn new_order(segs: &[SegView], order: Order, by: usize, rows: &mut Ve
             rows.sort_unstable_by_key(|&(dl, k, r)| (dl, segs[k as usize].0.id(r as usize), k, r));
         }
         return pieces(rows.len(), t, |p| ids.extend(rows[p].iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize))));
+    }
+    if segs.iter().all(|s| s.0.fields.is_empty()) {
+        return by_id(segs, rows, ids, t);
     }
     let head = |k: usize, r: usize| std::cmp::Reverse(u128::from(length(k, r)) << 96 | u128::from(segs[k].0.id(r)) << 32 | k as u128);
     let mut heap: std::collections::BinaryHeap<Head> = std::collections::BinaryHeap::with_capacity(segs.len());
@@ -1305,6 +1328,37 @@ pub(crate) fn new_order(segs: &[SegView], order: Order, by: usize, rows: &mut Ve
         told -= r - from;
         #[cfg(feature = "oracle")]
         crate::oracle::op(r - from);
+    }
+    Ok(())
+}
+
+/// `new_order` where no input has a text field, by id alone. A build's files hold a table's pages in
+/// long stretches: the end of each is searched for, and its rows are copied. (A prepared merge never
+/// gets here, so E1 leaves the heap out: `shape`.)
+fn by_id(segs: &[SegView], rows: &mut Vec<MergedRow>, ids: &mut Vec<u64>, t: &mut impl Ticker) -> io::Result<()> {
+    // each input's next row, as (its id, the input, the row)
+    let first = |(k, s): (usize, &SegView)| (s.0.rows() > 0).then(|| std::cmp::Reverse((s.0.id(0), k, 0)));
+    let mut heap: std::collections::BinaryHeap<_> = segs.iter().enumerate().filter_map(first).collect();
+    while let Some(std::cmp::Reverse((_, k, from))) = heap.pop() {
+        let (idx, del) = segs[k];
+        let until = heap.peek().map_or((u64::MAX, k), |h| (h.0 .0, h.0 .1));
+        let (mut end, mut past) = (from + 1, idx.rows());
+        while end < past {
+            let mid = (end + past) / 2;
+            if (idx.id(mid), k) <= until {
+                end = mid + 1;
+            } else {
+                past = mid;
+            }
+        }
+        pieces(end - from, t, |p| {
+            let live = (from + p.start..from + p.end).filter(|&r| is_live(del, r));
+            rows.extend(live.clone().map(|r| (0, k as u32, r as u32)));
+            ids.extend(live.map(|r| idx.id(r)));
+        })?;
+        if end < idx.rows() {
+            heap.push(std::cmp::Reverse((idx.id(end), k, end)));
+        }
     }
     Ok(())
 }

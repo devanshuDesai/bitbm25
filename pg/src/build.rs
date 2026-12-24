@@ -207,7 +207,7 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
         }
         // the row's key range (spec §5): its builder
         let range = usize::from(s.desc.range_of_row(&s.key_cols, &row.values));
-        let b = s.builders[range].get_or_insert_with(|| s.desc.builder());
+        let b = s.builders[range].get_or_insert_with(|| s.desc.build_builder());
         // a row past the position limits names itself (C16: stored before the limit was in force)
         row.add_to(b, id).unwrap_or_else(|e| crate::pending::raise_raw_refusal(&PgRelation::from_pg(s.index), &s.desc, id, &row, e));
         s.rows += 1;

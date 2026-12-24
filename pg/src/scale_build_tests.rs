@@ -377,8 +377,10 @@ mod tests {
 
     /// One table gives one index: the same descriptor and segment bytes whatever share of the table
     /// each scanner of a build took, and from REINDEX. Indexes with columns and jsonb paths, with
-    /// paths found only during the build (the pre-pass saw 100 rows), with `partition_by`, and over
-    /// HOT chains, whose rows a scan doesn't meet in the order of the ids they are indexed under.
+    /// paths found only during the build (the pre-pass saw 100 rows), of only a jsonb column whose
+    /// two keys' texts are about as long (each scanner's rows can say another is the longer), of no
+    /// text at all, with `partition_by`, and over HOT chains, whose rows a scan doesn't meet in the
+    /// order of the ids they are indexed under.
     /// (`target_segment_count` fixes the number of segments, which depends on the scanners' shares
     /// too.)
     #[pg_test]
@@ -390,8 +392,10 @@ mod tests {
              INSERT INTO h SELECT i, 'w' || i % 7 || repeat(' f', i % 9), 0 FROM generate_series(1, 20000) i;
              UPDATE h SET note = 1 WHERE id % 3 = 0;
              CREATE TABLE n AS SELECT * FROM b;
+             CREATE TABLE j AS SELECT jsonb_build_object('a', repeat('x ', i * 7919 % 1013 % 16), 'b', repeat('y ', i * 7907 % 1019 % 16)) meta FROM generate_series(1, 20000) i;
              ALTER TABLE b SET (parallel_workers = 4); ALTER TABLE p SET (parallel_workers = 4);
              ALTER TABLE h SET (parallel_workers = 4); ALTER TABLE n SET (parallel_workers = 4);
+             ALTER TABLE j SET (parallel_workers = 4);
              ANALYZE b; ANALYZE p; ANALYZE h; SET maintenance_work_mem = '256MB'"
         ))
         .unwrap();
@@ -400,9 +404,13 @@ mod tests {
         let indexes = [
             ("columns and paths", "b", format!("(title, body, n, meta) {one}"), 1),
             ("paths found during the build", "p", format!("(body, meta) {one}"), 1),
+            ("only jsonb", "j", format!("(meta) {one}"), 1),
+            ("no text", "b", format!("(n) {one}"), 1),
+            ("no text, ranges", "b", format!("(id, n) {ranges}"), 4),
             ("ranges from statistics", "b", format!("(body, n) {ranges}"), 4),
             ("ranges from a sample", "n", format!("(body, n) {ranges}"), 4),
             ("HOT chains", "h", format!("(body) {one}"), 1),
+            ("HOT chains, no text", "h", format!("(id) {one}"), 1),
         ];
         let mut other = Vec::new();
         for (what, table, columns, segments) in indexes {

@@ -3097,12 +3097,12 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path,
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
-    // order and order field: the first part's that a field ordered (one without a field, or merged
-    // only from such, is in the order added because it had nothing to order by)
+    // the order: the first part's that a field ordered (one without a field, or merged only from such,
+    // can be in the order added because it had nothing to order by)
     let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some()).unwrap_or(first);
     let order = lead.order();
     let meta = match schema {
-        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or(lead.meta.order_field) },
+        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or_else(|| prepared::longest_field(segs)) },
         None => first.meta.clone(),
     };
     let by = meta.order_field.unwrap_or(0) as usize;
