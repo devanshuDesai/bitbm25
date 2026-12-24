@@ -97,6 +97,12 @@ a filter with '' 12 a block of 64 rows over 1,000 entries.
     test now comes first, and a term of ASCII isn't decoded.
   - The loop over a PLAIN number column jumped by operator for each row. The orders that pass are three bits now,
     found before the rows.
+  - A filter was set up again for each block it was asked about, 118 instructions beside its rows, and a ranked search
+    asks about 1.6 rows at a time. A top 10 under `n < constant` stayed 1.6% slower than 271eaf03 (16 layouts of each,
+    95% interval 0.3 to 3.0%), with no more instructions and no cause found. `ColumnData::ints` prepares a comparison
+    with 8-byte integers without a NULL once a segment: where they lie, and the range that passes. On an M4 against
+    271eaf03, in cycles: counts under such a filter -22 to -58%, top 10 up to -27%. The Zen 4 figures below are
+    from before this step.
 
   Against 271eaf03 on Zen 4: the count -1.3% (six rounds of six), fuzzy with a prefix of two -27 and -35% (two
   binaries), patterns without a prefix -55 to -85%. `TermIter::next`, which merges use, goes through a shared step
