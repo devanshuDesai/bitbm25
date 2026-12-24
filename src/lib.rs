@@ -1387,10 +1387,10 @@ impl Search {
         }
         let covered = |id: u64| merged.get(merged.partition_point(|r| r.1 < id)).is_some_and(|r| r.0 <= id);
         // Second pass, over the same blocks in the same order. A block's rows can span the heap, so
-        // one page of it can have had the block said false to: each row is asked about alone, unless
-        // of those asked about, past the first few, fewer than one in eight was said true to (an ask
-        // costs about an eighth of what it saves). The others go to the host a bounded chunk at a
-        // time, ids ascending within each.
+        // one page of it can have had the block said false to: each row is asked about alone, for as
+        // long as, past the first block, one in four is said true to (that saves the row's place in
+        // the sort, and an ask costs less than a quarter of it). The others go to the host a bounded
+        // chunk at a time, ids ascending within each.
         const CHUNK: usize = 1 << 16;
         let (mut at, mut rest, mut failed) = (0, Vec::with_capacity(CHUNK), None);
         let (mut asked, mut known) = (0, 0); // rows asked about alone, and those said true to
@@ -1411,7 +1411,7 @@ impl Search {
                 }
                 ids.clear();
                 ids_of(idx, b, rows, &mut ids);
-                if asked < 64 + 8 * known {
+                if asked < 64 + 4 * known {
                     let n = ids.len();
                     ids.retain(|&id| !vis.all_visible(id..=id));
                     asked += n;

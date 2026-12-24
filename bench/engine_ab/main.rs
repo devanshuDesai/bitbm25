@@ -90,9 +90,9 @@ struct Heap {
 }
 
 impl Heap {
-    /// One page in `every` isn't all-visible (0: every page is, but the host can't say so of all).
-    fn new(rows: usize, every: usize) -> Heap {
-        let hidden: Vec<bool> = (0..rows.div_ceil(16)).map(|p| every > 0 && p % every == every / 2).collect();
+    /// The pages `hidden` says aren't all-visible. (With none, the host still can't say so of all.)
+    fn new(rows: usize, hidden: impl Fn(usize) -> bool) -> Heap {
+        let hidden: Vec<bool> = (0..rows.div_ceil(16)).map(hidden).collect();
         let mut before = vec![0];
         hidden.iter().for_each(|&h| before.push(before.last().unwrap() + h as u32));
         Heap { hidden, before, fetched: 0 }
@@ -176,8 +176,16 @@ fn main() {
             phase("phrase_top10", || all(&phrase, &mut top));
             phase("or_count", || all(&or, &mut |s| s.count(&mut AllVisible).unwrap()));
             phase("and_count", || all(&and, &mut |s| s.count(&mut AllVisible).unwrap()));
-            for (name, every) in [("all_visible", 0), ("page_in_500_hidden", 500), ("page_in_10_hidden", 10), ("every_page_hidden", 1)] {
-                let mut heap = Heap::new(n, every);
+            let newest = n / 16 * 9 / 10;
+            let heaps: [(&str, &dyn Fn(usize) -> bool); 5] = [
+                ("all_visible", &|_| false),
+                ("page_in_500_hidden", &|p| p % 500 == 250),
+                ("page_in_10_hidden", &|p| p % 10 == 5),
+                ("newest_tenth_hidden", &|p| p >= newest),
+                ("every_page_hidden", &|_| true),
+            ];
+            for (name, hidden) in heaps {
+                let mut heap = Heap::new(n, hidden);
                 phase(&format!("or_count_{name}"), || all(&or, &mut |s| s.count(&mut heap).unwrap()));
                 phase(&format!("and_count_{name}"), || all(&and, &mut |s| s.count(&mut heap).unwrap()));
             }

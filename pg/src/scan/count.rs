@@ -719,6 +719,9 @@ impl Visibility for HeapVisibility {
         if ids.is_empty() {
             return true; // a block without matches (the engine's fold of no ids)
         }
+        if first == last {
+            return self.is_all_visible(first.into()); // the engine asks about single rows too
+        }
         if !self.use_vm || last >= self.blocks {
             return false;
         }
