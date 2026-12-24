@@ -2007,6 +2007,24 @@ mod one_order {
         assert_eq!(merged(&s, &parts).live_ids(None).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     }
 
+    /// A part built before any row had the path that is the longest over all of them: its rows are ordered
+    /// by another path, so a build's merge orders them anew. (`CREATE INDEX CONCURRENTLY` cuts its files
+    /// where a row brings a new path.)
+    #[test]
+    fn a_part_without_the_longest_field() {
+        let (mut before, mut s) = (schema(), schema());
+        before.fields.truncate(1);
+        s.id.paths = 1;
+        (before.order_field, s.order_field) = (None, None);
+        let row = |id: u64, texts: &[Option<&str>]| Row { id, texts: texts.iter().map(|t| t.map(|t| vec![t.to_string()])).collect(), values: vec![], excluded: false };
+        let parts = [build_rows(&before, &[row(1, &[Some("x x")]), row(2, &[Some("x")])]), build_rows(&s, &[row(3, &[Some("x"), Some("y y y y y")])])];
+        assert_eq!(parts[0].segment.live_ids(None).collect::<Vec<_>>(), [2, 1]);
+        let whole = build_rows(&s, &[row(1, &[Some("x x"), None]), row(2, &[Some("x"), None]), row(3, &[Some("x"), Some("y y y y y")])]);
+        let merged = merged(&s, &parts);
+        assert_eq!(merged.live_ids(None).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(bytes(&merged) == bytes(&whole.segment));
+    }
+
     /// `order=added` is a host's wish, without text as with it: rows stay as added, part after part.
     #[test]
     fn as_added_is_as_added() {

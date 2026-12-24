@@ -1751,7 +1751,8 @@ pub struct BuildOptions {
     pub threads: usize,
     /// Engine-specific build knobs, as space-separated `key=value`: today `order=length` (the
     /// default) or `order=added`. They change speed and size, never results. Unknown keys are
-    /// refused. A segment records its tuning, and a merge keeps its inputs'.
+    /// refused. A segment records its tuning, and a merge keeps its inputs' (`Merge::new` has the
+    /// exception).
     pub tuning: String,
     /// The text fields and covered columns (contract v2). `None`: one field from `analyzer`,
     /// `params` and `positions`, as before.

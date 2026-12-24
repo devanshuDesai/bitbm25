@@ -2872,8 +2872,8 @@ pub struct Merge {
 
 impl Merge {
     /// Checks the parts: they must share k1/b and agree on positions (`InvalidInput`), and each
-    /// exclusion must be its segment's. The output keeps the first part's tuning: pass parts
-    /// oldest first.
+    /// exclusion must be its segment's. The output keeps the first part's tuning, but for parts without
+    /// text, whose rows a prepared merge keeps part after part (`order=added`): pass parts oldest first.
     pub fn new(parts: Vec<Part>) -> io::Result<Merge> {
         check_inputs(parts.len())?;
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {

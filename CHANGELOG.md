@@ -212,13 +212,14 @@ of it from `main` called themselves 0.1.0, and
   starts. A build that takes at least `bitbm25.build_summary_min_duration`, one minute by default,
   ends with a summary NOTICE, and `pg_stat_progress_create_index` names its phases.
 - A build orders the rows of one length by their place in the table, and so all the rows of an index
-  without text. In an index of only `jsonb` columns, it orders a segment's rows by the path whose
-  texts are longest on average over all of them, not over those one worker scanned. So the order of
-  a segment's rows no longer depends on which worker scanned them, and neither does the speed of a
-  query on it. A build that ends with several segments can still divide the table among them
-  otherwise than the last build did: by the workers' shares, or, under `synchronize_seqscans`, by
-  where its scan began. `target_segment_count = 1` avoids that unless `max_merged_segment_size` is
-  set. Segments written before are still read, and keep their order until a `REINDEX`.
+  without text (`engine_tuning = 'order=added'` leaves both as they came). In an index of only
+  `jsonb` columns, it orders a segment's rows by the path whose texts are longest on average over
+  all of them, not over those one worker scanned. So the order of a segment's rows no longer depends
+  on which worker scanned them, and neither does the speed of a query on it. A build that ends with
+  several segments can still divide the table among them otherwise than the last build did: by the
+  workers' shares, or, under `synchronize_seqscans`, by where its scan began. `target_segment_count
+  = 1` avoids that unless `max_merged_segment_size` is set. Segments written before are still read,
+  and keep their order until a `REINDEX`.
 - `count(*)` over a table with some pages not all-visible asks the visibility map about single
   matching rows, each by its own page, and no longer sorts those on pages that are. It does so only
   while that pays: once fewer than about one in four of the rows it asked about were on such a page,
