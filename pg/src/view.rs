@@ -13,10 +13,11 @@ use pgrx::PgRelation;
 use crate::cache::{self, Build};
 use crate::descriptor::Descriptor;
 use crate::options::{from_relation, IndexOptions};
-use crate::page::chain::{read_chain, stamp_mismatch_error_in};
+use crate::page::chain::{read_chain, stamp_mismatch_error_in, Mismatch, ReadError};
 use crate::page::alloc::Runs;
-use crate::page::manifest::{read_manifest, SegmentEntry};
+use crate::page::manifest::{try_read_manifest, SegmentEntry};
 use crate::page::meta::{read_meta, Meta, PendingPos, PendingRef};
+use crate::page::reread;
 use crate::page::stamp::Kind;
 use crate::pending::{Capture, PendingRow};
 
@@ -82,7 +83,7 @@ fn listed(rel: &PgRelation, meta: &Meta) -> Option<Arc<Vec<SegmentEntry>>> {
 /// Drops the lists this backend keeps of `rel`, a query's segments and an append's free pages, as its
 /// slots are dropped or pruned: what the backend's caches hold of an index is what its slots say (a
 /// VACUUM's merge charges nothing it leaves: A3).
-fn drop_list(rel: &PgRelation) {
+pub(crate) fn drop_list(rel: &PgRelation) {
     LISTS.with(|l| l.borrow_mut().remove(&rel.oid()));
     crate::page::alloc::drop_free_list(rel.oid());
 }
@@ -220,23 +221,21 @@ fn validity_blocks(blocks: u32) -> u32 {
 }
 
 /// R16's in-progress check, after a range of the pending list was read under `capture`: a read
-/// that began in recovery re-reads the metapage, and raises `replica-page-reused` (40001, as a
-/// stamp mismatch does) when replay could have reused a page of the range meanwhile.
-pub(crate) fn accept_range(rel: &PgRelation, capture: &Capture) {
+/// that began in recovery re-reads the metapage, and is `Overtaken`, as good as a stamp mismatch,
+/// when replay could have reused a page of the range meanwhile.
+pub(crate) fn accept_range(rel: &PgRelation, capture: &Capture) -> Result<(), Mismatch> {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if crate::mutations::TEST_SKIP_COMPLETION_CHECK.get() {
         crate::mutations::mark("bitbm25-mutation:test_skip_completion_check");
-        return;
+        return Ok(());
     }
     let now = || {
         let m = read_meta(rel);
         (m.incarnation, m.generation, validity_blocks(m.blocks))
     };
-    if !range_stands(capture, now) {
-        crate::diag::Diag::new("replica-page-reused", PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay may have reused pages this query was reading; retry")
-            .detail(format!("The query read the index's pending rows at generation {}; replay has moved it too far since.", capture.generation))
-            .hint("Run the statement again.")
-            .raise();
+    match range_stands(capture, now) {
+        true => Ok(()),
+        false => Err(ReadError::Overtaken { generation: capture.generation }.into()),
     }
 }
 
@@ -276,12 +275,13 @@ fn pending_builder(rel: &PgRelation, desc: &Arc<Descriptor>, rows: Vec<PendingRo
 /// - `bitbm25.enable_pending_reuse`: `plan_ranges` names the parts to keep and the ranges to read,
 ///   each range built into a part under the view's capture, then `merge_plan` over the parts' row
 ///   counts compacts runs (`Merge::finish` under the captured schema) until it names none (R20).
-fn pending_parts(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<Descriptor>, capture: Capture, key: Key) -> Vec<PendingPart> {
+/// Err: what a page of the list was instead of the list's, the cache left as it was.
+fn pending_parts(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<Descriptor>, capture: Capture, key: Key) -> Result<Vec<PendingPart>, Mismatch> {
     use std::sync::atomic::Ordering::Relaxed;
     let p = &meta.pending;
     if p.head == p.tail {
         PENDING.with(|c| c.borrow_mut().remove(&key));
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let now = (meta.incarnation, meta.generation, validity_blocks(meta.blocks));
     let (validity, cached) = PENDING.with(|c| {
@@ -300,7 +300,7 @@ fn pending_parts(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<De
     });
     let covers = |parts: &[PendingPart]| parts.first().is_some_and(|f| f.from == p.head) && parts.last().is_some_and(|l| l.to == p.tail);
     if covers(&cached) {
-        return cached;
+        return Ok(cached);
     }
     let parts = if crate::scale::ENABLE_PENDING_REUSE.get() {
         let spans: Vec<_> = cached.iter().map(|c| (c.from, c.to)).collect();
@@ -315,7 +315,7 @@ fn pending_parts(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<De
                 at = k.to;
                 parts.push(k);
             } else if let Some((from, to)) = reads.next_if(|r| r.0 == at) {
-                let rows = crate::pending::read_pending_under(rel, &PendingRef { head: from, tail: to, rows: 0, bytes: 0 }, desc, capture);
+                let rows = crate::pending::read_pending_under(rel, &PendingRef { head: from, tail: to, rows: 0, bytes: 0 }, desc, capture)?;
                 let (seg, n) = build_pending(rel, desc, rows);
                 PENDING_PART_BUILDS.fetch_add(1, Relaxed);
                 PENDING_ROWS_ADDED.fetch_add(n, Relaxed);
@@ -329,13 +329,14 @@ fn pending_parts(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<De
         compact(desc, &mut parts);
         parts
     } else {
+        let rows = crate::pending::read_pending_under(rel, p, desc, capture)?;
         PENDING_BUILDS.fetch_add(1, Relaxed);
         PREPARED.fetch_add(1, Relaxed);
-        let (seg, n) = build_pending(rel, desc, crate::pending::read_pending_under(rel, p, desc, capture));
+        let (seg, n) = build_pending(rel, desc, rows);
         vec![PendingPart::of(p.head, p.tail, n, seg)]
     };
     PENDING.with(|c| c.borrow_mut().insert(key, PendingCache { at: (meta.incarnation, meta.generation), parts: parts.clone() }));
-    parts
+    Ok(parts)
 }
 
 /// R20's compaction: while `merge_plan` over the parts' row counts names a run, the run is merged
@@ -399,7 +400,7 @@ pub(crate) fn single_reference(rel: &PgRelation, generation: i64, head: i64, tai
         return None;
     }
     let desc = crate::descriptor::read_descriptor(rel, &meta);
-    let rows = crate::pending::read_pending_under(rel, &meta.pending, &desc, capture);
+    let rows = crate::pending::read_pending_under(rel, &meta.pending, &desc, capture).unwrap_or_else(|e| stamp_mismatch_error_in(*e, capture.began_in_recovery));
     Some(build_pending(rel, &desc, rows).0)
 }
 
@@ -490,7 +491,7 @@ pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry
             Some(s) if s.verified => return cache::Opened::Verified(cache::Verified::of(s.seg, e, s.token)),
             Some(s) => (s.seg, s.token),
             None => {
-                let (s, built, file) = cache::ensure_built(rel, incarnation, meta.blocks, meta.read_in_recovery, e, how);
+                let (s, built, file) = cache::ensure_built(rel, incarnation, meta.blocks, e, how).unwrap_or_else(|e| stamp_mismatch_error_in(*e, meta.read_in_recovery));
                 let t = put_slot(k, s.clone(), built, file, cache::segment_path(rel, incarnation, e));
                 if built {
                     // F6: the build's own CRC over the bytes it wrote (or its checksum of the
@@ -529,7 +530,7 @@ pub(crate) fn verified_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry
             let (meta, capture) = Capture::read(rel);
             let _ = meta;
             let k = |id: u64| slot_key(rel, incarnation, id);
-            let part = with_exclusion(rel, &capture, e, &k, v.seg.clone());
+            let part = with_exclusion(rel, &capture, e, &k, v.seg.clone()).unwrap_or_else(|e| stamp_mismatch_error_in(*e, capture.began_in_recovery));
             Ok((v, part))
         }
         other => Err(other),
@@ -1095,13 +1096,15 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
     open(rel, true, Build::WaitForBuilder)
 }
 
-/// The index as `open_view` opens it, its pending rows built into nothing (fixes-fr6 I2):
+/// The index as `open_view` opens it under `meta`, its pending rows built into nothing (fixes-fr6 I2):
 /// the view without them; the parts of them this backend's cache holds that R20's planner keeps
 /// for the view's list, under R16's rule (whatever `bitbm25.enable_pending_reuse` says: nothing is
 /// built), whose segments a search reads; and the ranges of the list those leave, which a reader
-/// streams (`pending::count_terms`). The cache is read, never changed.
-pub(crate) fn open_held(rel: &PgRelation) -> (View, Vec<PendingPart>, Vec<(PendingPos, PendingPos)>) {
-    let view = open(rel, false, Build::WaitForBuilder);
+/// streams (`pending::count_terms`), as part of the same `reread::current`. The cache is read, never
+/// changed.
+#[allow(clippy::type_complexity)]
+pub(crate) fn open_held(rel: &PgRelation, meta: &Meta) -> Result<(View, Vec<PendingPart>, Vec<(PendingPos, PendingPos)>), Mismatch> {
+    let view = open_captured(rel, meta, false, Some(Build::WaitForBuilder))?;
     let (head, tail) = view.pending_at;
     let now = (view.incarnation, view.generation, validity_blocks(view.capture.blocks));
     let (validity, cached) = PENDING.with(|c| match c.borrow().get(&slot_key(rel, view.incarnation, 0)) {
@@ -1110,12 +1113,12 @@ pub(crate) fn open_held(rel: &PgRelation) -> (View, Vec<PendingPart>, Vec<(Pendi
     });
     // `pending_parts`' fast path: parts that cover exactly [head, tail) are all kept
     if validity != Validity::Expired && cached.first().is_some_and(|f| f.from == head) && cached.last().is_some_and(|l| l.to == tail) {
-        return (view, cached, Vec::new());
+        return Ok((view, cached, Vec::new()));
     }
     let spans: Vec<_> = cached.iter().map(|p| (p.from, p.to)).collect();
     let plan = plan_ranges(&spans, head, tail, validity);
     let held = plan.keep.iter().map(|&i| cached[i].clone()).collect();
-    (view, held, plan.read)
+    Ok((view, held, plan.read))
 }
 
 
@@ -1136,10 +1139,12 @@ pub(crate) enum PendingSource {
 }
 
 /// The pending rows from `r.head` to `r.tail`, under the leader's descriptor and capture, as one
-/// part: kind 2's logical segment, built by each participant that needs it (C2).
+/// part: kind 2's logical segment, built by each participant that needs it (C2). A page that replay
+/// reused ends the query: no participant may read another state than its leader's.
 pub(crate) fn pending_from_entries(rel: &PgRelation, r: &PendingRef, desc: &Arc<Descriptor>, capture: Capture) -> PendingPart {
     PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (seg, n) = build_pending(rel, desc, crate::pending::read_pending_under(rel, r, desc, capture));
+    let rows = crate::pending::read_pending_under(rel, r, desc, capture).unwrap_or_else(|e| stamp_mismatch_error_in(*e, capture.began_in_recovery));
+    let (seg, n) = build_pending(rel, desc, rows);
     PendingPart::of(r.head, r.tail, n, seg)
 }
 
@@ -1164,14 +1169,15 @@ pub(crate) fn segment_from_bytes(b: &[u8]) -> Segment {
 /// The leader's view as a parallel scan's participant opens it (R13): exactly `entries`' segments
 /// and exclusions (cached ones reused) under the leader's descriptor, never the metapage, so a
 /// merge or flush committed since changes none of its parts (their chains stay readable until no
-/// snapshot that could read them is open); the pending rows as `pending` gives them.
+/// snapshot that could read them is open; on a standby, one that replay reused ends the query, as in
+/// `pending_from_entries`); the pending rows as `pending` gives them.
 pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descriptor>, entries: Arc<Vec<SegmentEntry>>, pending: PendingSource) -> View {
     let (incarnation, generation) = (capture.incarnation, capture.generation);
     require_current_format(entries.iter());
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), incarnation, id);
-    let parts = entries.iter().map(|e| segment_part(rel, &capture, e, &key, Build::WaitForBuilder)).collect();
+    let parts = entries.iter().map(|e| segment_part(rel, &capture, e, &key, Build::WaitForBuilder).unwrap_or_else(|e| stamp_mismatch_error_in(*e, capture.began_in_recovery))).collect();
     let pending = match pending {
         PendingSource::Parts(parts) => parts,
         PendingSource::None => Vec::new(),
@@ -1180,16 +1186,17 @@ pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descrip
     View { generation, incarnation, options, entries, parts, pending, pending_at: Default::default(), desc, capture }
 }
 
-/// Entry `e`'s segment and exclusion as a part, from the backend's caches or read (and cached).
-/// A page that isn't what its chain says is replay's reuse (40001) when the capture began in
-/// recovery, as on the pending list (R16, C4).
-fn segment_part(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &impl Fn(u64) -> Key, how: Build) -> Part {
-    let blocks = capture.blocks;
-    let seg = SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).map(|s| s.seg.clone())).unwrap_or_else(|| {
-        let (s, built, file) = cache::ensure_built(rel, capture.incarnation, blocks, capture.began_in_recovery, e, how);
-        put_slot(key(e.chain.chain_id), s.clone(), built, file, cache::segment_path(rel, capture.incarnation, e));
-        s
-    });
+/// Entry `e`'s segment and exclusion as a part, from the backend's caches or read (and cached, once
+/// read whole). Err: a page that isn't what its chain says.
+fn segment_part(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &impl Fn(u64) -> Key, how: Build) -> Result<Part, Mismatch> {
+    let seg = match SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).map(|s| s.seg.clone())) {
+        Some(seg) => seg,
+        None => {
+            let (s, built, file) = cache::ensure_built(rel, capture.incarnation, capture.blocks, e, how)?;
+            put_slot(key(e.chain.chain_id), s.clone(), built, file, cache::segment_path(rel, capture.incarnation, e));
+            s
+        }
+    };
     with_exclusion(rel, capture, e, key, seg)
 }
 
@@ -1231,18 +1238,19 @@ fn put_slot(k: Key, seg: Segment, verified: bool, file: Option<cache::FileId>, p
     token
 }
 
-/// `seg` with entry `e`'s exclusion, from the backend's cache or read (and cached).
-fn with_exclusion(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &impl Fn(u64) -> Key, seg: Segment) -> Part {
-    let blocks = capture.blocks;
-    let ex = e.exclusion.map(|c| {
-        EXCLUSIONS.with(|x| x.borrow().get(&key(c.chain_id)).cloned()).unwrap_or_else(|| {
-            let bytes = read_chain(rel, &c, Kind::Exclusion, blocks).unwrap_or_else(|err| stamp_mismatch_error_in(err, capture.began_in_recovery));
+/// `seg` with entry `e`'s exclusion, from the backend's cache or read (and cached, once read whole).
+fn with_exclusion(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &impl Fn(u64) -> Key, seg: Segment) -> Result<Part, Mismatch> {
+    let Some(c) = e.exclusion else { return Ok(Part::new(seg, None)) };
+    let ex = match EXCLUSIONS.with(|x| x.borrow().get(&key(c.chain_id)).cloned()) {
+        Some(ex) => ex,
+        None => {
+            let bytes = read_chain(rel, &c, Kind::Exclusion, capture.blocks)?;
             let ex = seg.exclusion_from_bytes(bytes.as_ref()).unwrap_or_else(|err| crate::diag::raise_engine(err, crate::diag::EngineAt::Other));
             EXCLUSIONS.with(|x| x.borrow_mut().insert(key(c.chain_id), ex.clone()));
             ex
-        })
-    });
-    Part::new(seg, ex)
+        }
+    };
+    Ok(Part::new(seg, Some(ex)))
 }
 
 /// The view a VACUUM's maintenance reads (F6, Codex I1): the manifest's entries under the
@@ -1261,31 +1269,47 @@ fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
 /// The view of `rel` as its metapage is now, each segment's part opened as `how` says (None: no
 /// parts, a VACUUM's). A query (`how`) reads the manifest only when it isn't the one this backend
 /// keeps (`SegmentList`); it prunes what the backend's caches hold of the index then, since only
-/// another manifest or incarnation makes any of it obsolete.
+/// another manifest or incarnation makes any of it obsolete. Where replay reuses a page of it
+/// meanwhile, the view is opened again (`reread::current`).
 fn open_parts(rel: &PgRelation, with_pending: bool, how: Option<Build>) -> View {
-    open_captured(rel, read_meta(rel), with_pending, how)
+    reread::current(rel, |meta| open_captured(rel, meta, with_pending, how))
 }
 
-/// `open_parts` under a metapage already read (tests: one a promoted standby read in recovery).
-pub(crate) fn open_captured(rel: &PgRelation, meta: crate::page::meta::Meta, with_pending: bool, how: Option<Build>) -> View {
-    let capture = Capture::of(&meta);
-    let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
-    let kept = how.and_then(|_| listed(rel, &meta));
+// what a query's opening returns takes no more room for the page it may meet instead
+const _: () = {
+    use std::mem::size_of;
+    assert!(size_of::<Result<View, Mismatch>>() == size_of::<View>());
+    assert!(size_of::<Result<Part, Mismatch>>() == size_of::<Part>());
+    assert!(size_of::<Result<Vec<PendingPart>, Mismatch>>() == size_of::<Vec<PendingPart>>());
+};
+
+/// `open_parts` under a metapage already read. Err: a page of the index that isn't what a reference to
+/// it says; what the backend's caches took until then was read whole.
+pub(crate) fn open_captured(rel: &PgRelation, meta: &Meta, with_pending: bool, how: Option<Build>) -> Result<View, Mismatch> {
+    let capture = Capture::of(meta);
+    let desc = crate::descriptor::try_read_descriptor(rel, meta)?; // refuses another analysis version
+    let kept = how.and_then(|_| listed(rel, meta));
     let read = kept.is_none();
-    let entries = kept.unwrap_or_else(|| {
-        let mut segments = read_manifest(rel, &meta).segments;
-        require_current_format(&segments);
-        if how.is_some() {
-            segments.iter_mut().for_each(|e| e.pages = Runs::default());
+    let entries = match kept {
+        Some(kept) => kept,
+        None => {
+            let mut segments = try_read_manifest(rel, meta)?.segments;
+            require_current_format(&segments);
+            if how.is_some() {
+                segments.iter_mut().for_each(|e| e.pages = Runs::default());
+            }
+            Arc::new(segments)
         }
-        Arc::new(segments)
-    });
+    };
     let l = locator(rel);
     let key = |id: u64| (l.0, l.1, l.2, meta.incarnation, id);
-    let parts: Vec<Part> = match how {
-        Some(how) => entries.iter().map(|e| segment_part(rel, &capture, e, &key, how)).collect(),
-        None => Vec::new(),
-    };
+    let mut parts = Vec::new();
+    if let Some(how) = how {
+        parts.reserve_exact(entries.len());
+        for e in entries.iter() {
+            parts.push(segment_part(rel, &capture, e, &key, how)?);
+        }
+    }
     if read {
         // forget what this index no longer uses
         prune_slots_at(rel, meta.incarnation, &entries);
@@ -1296,7 +1320,7 @@ pub(crate) fn open_captured(rel: &PgRelation, meta: crate::page::meta::Meta, wit
         }
     }
     let options = from_relation(rel);
-    let pending = if with_pending { pending_parts(rel, &meta, &desc, capture, key(0)) } else { Vec::new() };
+    let pending = if with_pending { pending_parts(rel, meta, &desc, capture, key(0))? } else { Vec::new() };
     cache::sweep(rel, meta.incarnation, &entries, false);
-    View { generation: meta.generation, incarnation: meta.incarnation, options, entries, parts, pending, pending_at: (meta.pending.head, meta.pending.tail), desc, capture }
+    Ok(View { generation: meta.generation, incarnation: meta.incarnation, options, entries, parts, pending, pending_at: (meta.pending.head, meta.pending.tail), desc, capture })
 }

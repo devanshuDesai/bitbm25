@@ -327,34 +327,39 @@ if (want('repeatable')) {
 	$r->quit;
 }
 
-# the bound: replay reuses a page of every attempt's. The third is the last, and the error is the client's to
-# retry. Each round inserts more rows than the index holds, so the next one's VACUUM merges every segment.
+# the bound: replay reuses a page of every try's, and the third is the last. A merge by hand, and not a VACUUM of
+# the table, replaces the segments: VACUUM would mark the pages of rows newer than the paused snapshot
+# all-visible, and replay would stop there for the query to end.
 if (want('bound')) {
 	my $point = 'bitbm25-chain-after-first-page';
 	standby_feedback('off');
 	$p->(qq{
 		DROP TABLE IF EXISTS u;
 		CREATE TABLE u (id int, body text);
-		INSERT INTO u SELECT $rows FROM generate_series(1, 2000) g;
-		CREATE INDEX u_idx ON u USING bitbm25 (body) WITH (tokenizer = 'whitespace');
-		INSERT INTO u SELECT $rows FROM generate_series(2001, 5000) g;
+		INSERT INTO u SELECT $rows FROM generate_series(1, 5000) g;
+		CREATE INDEX u_idx ON u USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
+		INSERT INTO u SELECT $rows FROM generate_series(5001, 25000) g;
 	});
 	$primary->wait_for_replay_catchup($standby);
 	my ($session, $mark) = paused($point, "\\set VERBOSITY verbose\nSET plan_cache_mode = force_generic_plan;\nPREPARE s(text) AS SELECT count(*) FROM (SELECT id FROM u WHERE body ==> \$1 OFFSET 0) x;\nEXECUTE s('a1')");
-	my $id = 5000;
-	for my $attempt (1 .. 3) {
-		if ($attempt > 1) {
+	for my $try (1 .. 3) {
+		if ($try > 1) {
 			$s->("SELECT injection_points_wakeup('$point')");
 			my $deadline = time + 60;
-			sleep 1 while rereads($mark) < $attempt - 1 && time < $deadline;
-			is(rereads($mark), $attempt - 1, "(bound) attempt $attempt begins") or last;
+			sleep 1 while rereads($mark) < $try - 1 && time < $deadline;
+			is(rereads($mark), $try - 1, "(bound) try $try begins") or last;
 			$standby->wait_for_event('client backend', $point);
 		}
-		reuse_pages($mark, "INSERT INTO u SELECT $rows FROM generate_series($id + 1, 3 * $id) g");
-		$id *= 3;
+		$p->("SELECT bitbm25.prewarm('u_idx')");    # (the merge maps its inputs' files, and an insert's later flushes write none)
+		my $all = $p->("SELECT string_agg(chain_id::text, ',' ORDER BY chain_id) FROM bitbm25.test_manifest('u_idx'::regclass)");
+		is($p->("SELECT outcome FROM bitbm25.test_merge_run('u_idx'::regclass, ARRAY[$all]::int8[], false, 1::int8 << 30, 1::int8 << 32)"), 'merged', "(bound) try $try: the primary merges every segment");
+		$p->('SELECT pg_current_xact_id()');
+		$p->("SELECT bitbm25.test_recycle('u_idx'::regclass)");
+		$p->("INSERT INTO u SELECT $rows FROM generate_series($try * 100000, $try * 100000 + 40000) g");
+		catchup_parked($mark);
 	}
 	my ($out, $err) = resumed($session, $point);
-	like($err, qr/ERROR:\s+40001: replay reused pages this query was reading; retry/, '(bound) the third attempt is the last: SQLSTATE 40001');
+	like($err, qr/ERROR:\s+40001: replay reused pages this query was reading; retry/, '(bound) the third try is the last: SQLSTATE 40001');
 	like($err, qr/HINT:  Run the statement again\..*replica-page-reused/s, '(bound) whose HINT says to run it again, and names replica-page-reused');
 	is($out, '', '(bound) and no answer');
 	is(rereads($mark), 2, '(bound) after two re-reads');
