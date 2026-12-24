@@ -386,6 +386,59 @@ mod aggregates {
         assert!(over.is_empty(), "past the budget:\n{}", over.join("\n"));
     }
 
+    /// One group that passes the budget, its key the last of a large dictionary in every part, or its
+    /// states many and over as many columns. What a pass keeps to read by is within the budget too,
+    /// whatever of the group isn't: beside it are only the group's states of one size, which take no
+    /// more than their output, and then that output in place of all the rest.
+    #[test]
+    fn one_groups_caches_stay_within_the_budget() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        fn part(columns: Vec<ColumnSpec>, rows: impl Iterator<Item = (u64, &'static str, Vec<Value<'static>>)>) -> Part {
+            let mut o = BuildOptions::default();
+            o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], columns));
+            let mut b = Builder::new(o).unwrap();
+            rows.for_each(|(id, text, values)| b.add_row(id, &[Some(TextValue::One(text))], &values).unwrap());
+            Part::new(b.finish().unwrap(), None)
+        }
+        const WORDS: u64 = 60_000; // a cache by code has 16 bytes for each
+        let (word, int) = (ColumnSpec::new(ColumnKind::Keyword, false), ColumnSpec::new(ColumnKind::Int, false));
+        let words = (0..3u64).map(|p| {
+            part(vec![word.clone(), int.clone()], (0..2 * WORDS + 6_000).map(|i| {
+                let id = p * 1_000_000 + i;
+                let (text, word) = if i < 2 * WORDS { ("x", format!("word {:06}", i % WORDS)) } else { ("z", "zzz".to_string()) };
+                (id, text, vec![kw(word), Value::Int(id as i64 * 7)])
+            }))
+        });
+        let wide = part(vec![int.clone(); 1_000], (0..200).map(|i| (i, "z", (0..1_000).map(|c| Value::Int((i * c % 91) as i64)).collect())));
+        let grow = vec![Agg::Count(None), Agg::Sum(1), Agg::Max(1), Agg::CountDistinct(1), Agg::Percentile { col: 1, fractions: vec![0.5], cont: true }];
+        let (words, wide) = (words.collect::<Vec<_>>(), vec![wide]);
+        let mut over = Vec::new();
+        for (name, parts, aggs, keys, budget) in [
+            ("the last word", &words, grow, vec![GroupKey::Column(0)], 256 << 10),
+            ("the last word, 1,000 sums", &words, vec![Agg::Sum(1); 1_000], vec![GroupKey::Column(0)], 128 << 10),
+            ("1,000 columns", &wide, (0..1_000).map(|c| Agg::Count(Some(c))).collect(), vec![], 128 << 10),
+        ] {
+            let search = Search::new(parts.clone(), Query::Term("z".into())).unwrap();
+            let want = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap(); // (and the columns' caches filled)
+            let mut tapes = MemTapes::apart(BLOCK, apart);
+            let (mut row, mut got) = (0, Vec::new());
+            let (whole, peak) = peak_of(|| spilling(&search, &aggs, &keys, budget, false, &mut tapes, &mut |g| {
+                row = row_bytes(&g);
+                apart(&mut || got.push(format!("{g:?}")));
+            }).unwrap());
+            eprintln!("{name}, {budget} bytes: {} tapes, held {peak}, a row of {row}", tapes.made());
+            assert!(!whole && tapes.made() > 0, "{name}: it fitted");
+            apart(&mut || assert_eq!(got, [format!("{:?}", want.groups[0])], "{name}"));
+            apart(&mut || got = Vec::new());
+            // (the call's list of aggregates is copied, and again for the pass over one group)
+            let asked = 2 * std::mem::size_of_val(&aggs[..]);
+            if peak > budget.max(row) + row + asked + (4 << 10) {
+                over.push(format!("{name}: held {peak} under {budget}, with a row of {row}"));
+            }
+        }
+        assert!(over.is_empty(), "past the budget:\n{}", over.join("\n"));
+    }
+
     /// Groups that fit a budget their output passes: nothing is written, and the rows, made one at a
     /// time within the budget, are the same in the same order.
     #[test]

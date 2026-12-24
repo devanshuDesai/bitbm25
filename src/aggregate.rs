@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 
 use crate::agg::{self, Agg, AggOutput, Cx, Finished, GroupKey, Groups, KeyIn};
 use crate::meter::{buffer_of, reserved, Meter};
@@ -11,9 +12,8 @@ use crate::scan::{self, Sink};
 use crate::{bad_input, check_ext, column, not_yet, pred, refuse, search_tree, seg, views, AllVisible, ColumnKind, Latch, Pred, Search, SegView, Value, Visibility};
 
 /// The aggregates and keys of one call, checked against the search's columns.
-#[derive(Clone)]
 pub(crate) struct Asked {
-    pub(crate) aggs: Vec<Agg>,
+    pub(crate) aggs: Arc<[Agg]>,
     pub(crate) keys: Vec<GroupKey>,
     /// The distinct FILTER predicates, and per aggregate those it sits under.
     pub(crate) preds: Vec<Pred>,
@@ -84,7 +84,7 @@ impl Search {
         let mut preds: Vec<Pred> = Vec::new();
         let per_agg = aggs.iter().map(|a| agg::filters(a).into_iter().map(|p| preds.iter().position(|q| q == p).unwrap_or_else(|| { preds.push(p.clone()); preds.len() - 1 })).collect()).collect();
         let exact = keys.iter().all(|k| matches!(k, GroupKey::Column(c) if !self.columns[*c as usize].multi && matches!(self.columns[*c as usize].kind, ColumnKind::Int | ColumnKind::Bool | ColumnKind::Uuid | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Keyword)));
-        Ok(Asked { aggs: aggs.to_vec(), keys: keys.to_vec(), preds, per_agg, exact })
+        Ok(Asked { aggs: aggs.into(), keys: keys.to_vec(), preds, per_agg, exact })
     }
 
     /// FILTER predicate `p` as a search of its own, over the same parts.
@@ -338,7 +338,7 @@ pub(crate) struct Asking {
 impl Asking {
     /// For `rows` rows in all: 65,536 at a time, or what a sixteenth of the budget holds.
     pub(crate) fn new(rows: usize, m: &mut Meter) -> io::Result<Asking> {
-        let chunk = rows.min(1 << 16).min((m.budget() / 16 / 9).max(64)).max(1);
+        let chunk = rows.min(1 << 16).min((m.share(16) / 9).max(64)).max(1);
         Ok(Asking { chunk, ids: m.exact(chunk)?, answers: m.exact(chunk)? })
     }
 
@@ -358,7 +358,9 @@ impl Asking {
     }
 }
 
-/// What reads the rows' keys and values, a block's codes at a time where a column has them.
+/// What reads the rows' keys and values, a block's codes at a time where a column has them. What it
+/// keeps for that is a share of the budget of the meter it is made with, whatever meter the rows'
+/// groups are charged to.
 pub(crate) struct Rows<'a> {
     views: &'a [SegView<'a>],
     asked: &'a Asked,
@@ -379,7 +381,7 @@ impl<'a> Rows<'a> {
         coded.sort_unstable();
         coded.dedup();
         // (as many columns as a sixteenth of the budget holds a block's codes of: others are read by row)
-        coded.truncate(m.budget() / 16 / std::mem::size_of::<(u16, u64, [u64; 64])>());
+        coded.truncate(m.share(16) / std::mem::size_of::<(u16, u64, [u64; 64])>());
         let blk = m.exact(coded.len())?;
         Ok(Rows { views, asked, dict_keys, coded, blk, buf: [0; 64], key: Vec::with_capacity(keys.len()), bytes: Vec::new(), memo: Memo::new(views.len() * keys.len(), m)? })
     }
@@ -463,17 +465,19 @@ fn value(idx: &seg::Index, blk: &[(u16, u64, [u64; 64])], row: usize, c: u16) ->
 }
 
 /// The canonical bytes of dictionary codes met as keys, per part and key. Only a cache: it takes at
-/// most an eighth of the budget, and a code it has no room for is read from the dictionary again.
+/// most an eighth of the budget it is made under, and a code it has no room for is read from the
+/// dictionary again.
 struct Memo {
     slots: Vec<Vec<Option<Box<[u8]>>>>,
     held: usize,
+    most: usize,
 }
 
 impl Memo {
     fn new(n: usize, m: &mut Meter) -> io::Result<Memo> {
         let mut slots = m.exact(n)?;
         slots.resize_with(n, Vec::new);
-        Ok(Memo { slots, held: 0 })
+        Ok(Memo { slots, held: 0, most: m.share(8) })
     }
 
     /// The key of `row` as canonical bytes, into `bytes` (cleared first): one key's as they are,
@@ -498,7 +502,7 @@ impl Memo {
                             if !col.dict_canon(x, bytes) {
                                 Value::Null.encode(bytes);
                             }
-                            keep(slot, &mut self.held, x as usize, &bytes[from..], m)?;
+                            keep(slot, &mut self.held, self.most, x as usize, &bytes[from..], m)?;
                         }
                     }
                 }
@@ -513,14 +517,14 @@ impl Memo {
     }
 }
 
-/// Keeps `bytes` in `slot` for code `x`, if that leaves what the memo holds within its share.
+/// Keeps `bytes` in `slot` for code `x`, if what the memo holds stays within `most`.
 #[inline(never)]
-fn keep(slot: &mut Vec<Option<Box<[u8]>>>, held: &mut usize, x: usize, bytes: &[u8], m: &mut Meter) -> io::Result<()> {
+fn keep(slot: &mut Vec<Option<Box<[u8]>>>, held: &mut usize, most: usize, x: usize, bytes: &[u8], m: &mut Meter) -> io::Result<()> {
     const SIZE: usize = std::mem::size_of::<Option<Box<[u8]>>>();
     let old = slot.capacity();
     // (a slot that grows is held twice while it moves)
     let grown = if x < old { 0 } else { (2 * old).max(x + 1).max(4) * SIZE };
-    if held.saturating_add(grown).saturating_add(bytes.len()) > m.budget() / 8 || m.passes(grown + bytes.len()) {
+    if held.saturating_add(grown).saturating_add(bytes.len()) > most || m.passes(grown + bytes.len()) {
         return Ok(());
     }
     if slot.len() <= x {

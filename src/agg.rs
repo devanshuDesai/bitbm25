@@ -690,6 +690,7 @@ impl AggOutput {
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::meter::{held, reserved, table_of, Meter};
 use crate::value::pg_cmp;
@@ -2215,7 +2216,7 @@ pub(crate) enum KeyIn<'k> {
 /// against a budget (`Cx::meter`), as are the rows' buffers. A row's own values, read from its
 /// segment before anything of them is kept, are not.
 pub(crate) struct Groups {
-    aggs: Vec<Agg>,
+    aggs: Arc<[Agg]>, // the call's own, shared
     scales: Vec<i16>, // per aggregate, its column's numeric scale
     keyed: bool,
     hasher: std::collections::hash_map::RandomState,
@@ -2242,7 +2243,7 @@ pub(crate) enum Finished {
 /// Finished groups whose output rows are made one at a time, sorted by `cmp_tuple` if `finish`
 /// made them.
 pub(crate) struct Made {
-    aggs: Vec<Agg>,
+    aggs: Arc<[Agg]>, // the call's own, shared
     scales: Vec<i16>,
     groups: Box<dyn Iterator<Item = Entry>>,
     left: usize,
@@ -2300,7 +2301,7 @@ pub(crate) fn sized(a: &Agg) -> Agg {
 }
 
 impl Groups {
-    pub(crate) fn new(aggs: Vec<Agg>, scale: &dyn Fn(u16) -> i16, keyed: bool, cx: Cx) -> Groups {
+    pub(crate) fn new(aggs: Arc<[Agg]>, scale: &dyn Fn(u16) -> i16, keyed: bool, cx: Cx) -> Groups {
         let scales = aggs.iter().map(|a| agg_scale(a, scale)).collect();
         Groups { aggs, scales, keyed, hasher: Default::default(), index: Default::default(), collided: Default::default(), key_bytes: Vec::new(), single: None, cx }
     }
@@ -2816,7 +2817,7 @@ mod wide_tests {
     /// Keys whose hashes collide stay two groups: the later one is found by its bytes (`collided`).
     #[test]
     fn colliding_key_hashes_stay_apart() {
-        let mut g = Groups::new(vec![Agg::Count(None)], &|_| 0, true, Cx::new(Meter::unlimited()));
+        let mut g = Groups::new([Agg::Count(None)].into(), &|_| 0, true, Cx::new(Meter::unlimited()));
         let add = |g: &mut Groups, id: u64, k: i64| g.add(id, 0, KeyIn::Values(&mut vec![Value::Int(k)]), &|_| Value::Null, &|_| true, &|_| 0.0, &|_, _| None).unwrap();
         let hash = |g: &Groups, k: i64| {
             let mut b = Vec::new();
@@ -2843,7 +2844,7 @@ mod wide_tests {
     fn unsummable_values_are_errors() {
         for v in [Value::Numeric(Decimal::Finite { digits: 15, scale: 1 }), num(&format!("1{}.5", "0".repeat(45)), 1)] {
             let run = |aggs: Vec<Agg>| {
-                let mut g = Groups::new(aggs, &|_| 0, false, Cx::new(Meter::unlimited()));
+                let mut g = Groups::new(aggs.into(), &|_| 0, false, Cx::new(Meter::unlimited()));
                 let mut key = Vec::new();
                 g.add(1, 0, KeyIn::Values(&mut key), &|_| v.clone(), &|_| true, &|_| 0.0, &|_, _| None).unwrap();
                 g.finish(&|_, _, _| Value::Null)

@@ -11,8 +11,9 @@
 //! is split by ranges of values about sampled ones: what equals a sampled value leaves the ranges,
 //! so they too get smaller at every split.
 //!
-//! One output row is always made whole in memory, whatever the budget, and so is what one row of
-//! the table holds.
+//! One output row is always made whole in memory, whatever the budget, with the states of one size it
+//! is made from, and so is what one row of the table holds. Everything else is within the budget:
+//! what a pass keeps to read by is a share of it, never of a meter without a limit.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -442,7 +443,6 @@ struct Run {
 }
 
 /// Which of a tape's rows a run takes, and by what key.
-#[derive(Clone)]
 enum Take {
     /// Every row, by the keys asked for.
     Rows,
@@ -621,7 +621,7 @@ struct Spiller<'a> {
 enum Loaded {
     Groups(Groups),
     /// They pass the budget: after `rows` rows, and the key of the group with the most of them.
-    Over { rows: u64, largest: Vec<u8>, why: io::Error },
+    Over { rows: u64, largest: Vec<u8> },
 }
 
 /// One of a tape's rows as its run takes it.
@@ -645,9 +645,9 @@ fn elements(v: Value<'static>) -> Vec<(u32, Value<'static>)> {
 }
 
 impl Spiller<'_> {
-    /// A meter for the next tape: the tapes waiting are charged already.
-    fn meter(&self, budget: usize, waiting: &[Tape]) -> io::Result<Meter> {
-        let mut m = Meter::new(budget);
+    /// A meter for the next tape, whose limit is the budget: the tapes waiting are charged already.
+    fn meter(&self, waiting: &[Tape]) -> io::Result<Meter> {
+        let mut m = Meter::new(self.budget);
         m.take(self.beside + std::mem::size_of_val(waiting) + self.tapes.borrow().held())?;
         Ok(m)
     }
@@ -684,10 +684,10 @@ impl Spiller<'_> {
     /// The next groups of `run`, read from as many tapes as it takes to find a tape that fits.
     fn next(&mut self, run: &mut Run) -> io::Result<Option<Box<dyn Iterator<Item = io::Result<Group>>>>> {
         while let Some(tape) = run.tapes.pop() {
-            let made: Box<dyn Iterator<Item = io::Result<Group>>> = match self.load(run, &tape, self.budget)? {
+            let made: Box<dyn Iterator<Item = io::Result<Group>>> = match self.load(run, &tape)? {
                 Loaded::Groups(g) => Box::new(g.made()),
                 Loaded::Over { .. } if tape.one => Box::new(std::iter::once(Ok(self.one_group(run, &tape)?))),
-                Loaded::Over { rows, largest, .. } => {
+                Loaded::Over { rows, largest } => {
                     self.split(run, &tape, rows, largest)?;
                     continue;
                 }
@@ -732,11 +732,11 @@ impl Spiller<'_> {
         Ok(())
     }
 
-    /// `tape`'s groups, if they fit `budget`.
-    fn load(&mut self, run: &Run, tape: &Tape, budget: usize) -> io::Result<Loaded> {
+    /// `tape`'s groups, if they fit the budget.
+    fn load(&mut self, run: &Run, tape: &Tape) -> io::Result<Loaded> {
         self.spilled.batches += 1;
         let format = self.format_of(tape);
-        let mut m = self.meter(budget, &run.tapes)?;
+        let mut m = self.meter(&run.tapes)?;
         let mut r = self.read(tape, &mut m)?;
         let mut rows = Rows::new(self.views, &run.asked, &mut m)?;
         let mut groups = Groups::new(run.asked.aggs.clone(), &|c| self.search.scale_of(c), !run.asked.keys.is_empty(), Cx::new(m));
@@ -752,7 +752,7 @@ impl Spiller<'_> {
             };
             if added.is_err() && groups.is_empty() {
                 // not one group fits: this row's is the largest
-                key_of(rows, &t, &mut first, &mut Meter::unlimited())?;
+                key_of(rows, &t, &mut first, &mut groups.cx.meter)?;
             }
             added
         });
@@ -761,14 +761,14 @@ impl Spiller<'_> {
         self.spilled.peak = self.spilled.peak.max(groups.cx.meter.peak());
         match read {
             Ok(()) => Ok(Loaded::Groups(groups)),
-            Err(why) if agg::is_over(&why) => Ok(Loaded::Over { rows: r.rows, largest: groups.largest().unwrap_or(first), why }),
+            Err(e) if agg::is_over(&e) => Ok(Loaded::Over { rows: r.rows, largest: groups.largest().unwrap_or(first) }),
             Err(e) => Err(e),
         }
     }
 
     /// Splits `tape`, whose groups passed the budget after `read` rows, into `run`'s tapes.
     fn split(&mut self, run: &mut Run, tape: &Tape, read: u64, largest: Vec<u8>) -> io::Result<()> {
-        let mut m = self.meter(self.budget, &run.tapes)?;
+        let mut m = self.meter(&run.tapes)?;
         let n = self.fan(read as f64 / tape.rows as f64);
         let element = matches!(run.take, Take::Values { elements: Some(_), .. });
         let size = Format { element, ..*self.format }.size();
@@ -791,14 +791,38 @@ impl Spiller<'_> {
         Ok(())
     }
 
+    /// The states of one size of the one group on `tape` (`agg::sized`), its key and its rows. Only
+    /// the states and the key, which the output has too, are held past the budget. The group is made
+    /// without a key, so that no row's is computed or looked up but where its id is the lowest yet.
+    fn sized(&mut self, run: &Run, tape: &Tape) -> io::Result<Group> {
+        self.spilled.batches += 1;
+        let format = self.format_of(tape);
+        let asked = Asked { aggs: run.asked.aggs.iter().map(agg::sized).collect(), keys: Vec::new(), preds: Vec::new(), per_agg: Vec::new(), exact: true };
+        let mut m = self.meter(&run.tapes)?;
+        let mut r = self.read(tape, &mut m)?;
+        let mut rows = Rows::new(self.views, &asked, &mut m)?;
+        let mut group = Groups::new(asked.aggs.clone(), &|c| self.search.scale_of(c), false, Cx::new(Meter::unlimited()));
+        let (mut lowest, mut key) = (None, Vec::new());
+        self.each(run, tape, &mut r, &mut rows, &mut |rows, t| {
+            let id = rows.id(t.part, t.row);
+            if lowest.is_none_or(|l| id < l) {
+                lowest = Some(id);
+                key = match t.element {
+                    Some((_, v)) => vec![agg::copied(v)?],
+                    None => run.asked.keys.iter().map(|k| agg::key_value(k, &|c| rows.value(t.part, t.row, c))).collect::<io::Result<_>>()?,
+                };
+            }
+            rows.add(&mut group, t.part, t.row, &|i| Format::holds(t.rec, &run.asked.per_agg[i]), &|_| format.score(t.rec))
+        })?;
+        self.spilled.peak = self.spilled.peak.max(m.used() + group.cx.meter.peak());
+        let g = group.made().next().ok_or_else(|| bad_input("a tape of one group without a row"))??;
+        Ok(Group { key, ..g })
+    }
+
     /// The one group of `tape`, whose states together pass the budget: those of one size in a pass,
     /// then every other aggregate by itself.
     fn one_group(&mut self, run: &Run, tape: &Tape) -> io::Result<Group> {
-        let sized = Asked { aggs: run.asked.aggs.iter().map(agg::sized).collect(), ..run.asked.clone() };
-        let mut g = match self.load(&Run { asked: sized, take: run.take.clone(), tapes: Vec::new() }, tape, usize::MAX)? {
-            Loaded::Groups(g) => g.made().next().ok_or_else(|| bad_input("a tape of one group without a row"))??,
-            Loaded::Over { why, .. } => return Err(why),
-        };
+        let mut g = self.sized(run, tape)?;
         let tape = &Tape { shared: true, one: false, ..*tape };
         self.beside += std::mem::size_of_val(&run.tapes[..]);
         for (i, (a, s)) in run.asked.aggs.iter().zip(&mut g.states).enumerate() {
@@ -951,7 +975,7 @@ impl Spiller<'_> {
     /// Every item `o` reads of `tape`'s rows, sorted, or, where they pass the budget, items to split
     /// them at; and how many there are.
     fn items<O: Ordered>(&mut self, o: &O, filters: &[usize], tape: &Tape, beside: usize) -> io::Result<(u64, Read<O::Item>)> {
-        let mut m = self.meter(self.budget, &[])?;
+        let mut m = self.meter(&[])?;
         m.take(beside)?;
         let mut r = self.read(tape, &mut m)?;
         let asked = o.asked(self.search)?;
@@ -1026,7 +1050,7 @@ impl Spiller<'_> {
     /// many items equal each.
     #[allow(clippy::type_complexity)]
     fn cut<O: Ordered>(&mut self, o: &O, filters: &[usize], tape: &Tape, beside: usize, cuts: &[O::Item]) -> io::Result<(Vec<Option<(TapeId, u64)>>, Vec<u64>)> {
-        let mut m = self.meter(self.budget, &[])?;
+        let mut m = self.meter(&[])?;
         m.take(beside + (std::mem::size_of_val(cuts) + cuts.iter().map(O::held).sum::<usize>()).min(self.budget / 8))?;
         let mut outs = Outs::new(cuts.len() + 1, self.format_of(tape).size(), &**self.tapes.borrow(), &mut m)?;
         let mut r = self.read(tape, &mut m)?;

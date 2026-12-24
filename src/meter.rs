@@ -12,6 +12,7 @@ pub(crate) struct Meter {
     used: usize,
     peak: usize,
     budget: usize,
+    shares: usize, // the budget that caches and buffers take shares of (`share`)
     limbs: usize, // the largest vector of a sum's limbs, in bytes (`limbs`)
 }
 
@@ -33,16 +34,17 @@ pub(crate) fn buffer_of<T>(v: &Vec<T>) -> usize {
 
 impl Meter {
     pub(crate) fn new(budget: usize) -> Meter {
-        Meter { used: 0, peak: 0, budget, limbs: 0 }
+        Meter { used: 0, peak: 0, budget, shares: budget, limbs: 0 }
     }
 
-    /// A meter for states no budget holds.
+    /// A meter for states no budget holds. There is nothing for a cache to take a share of.
     pub(crate) fn unlimited() -> Meter {
-        Meter::new(usize::MAX)
+        Meter { shares: 0, ..Meter::new(usize::MAX) }
     }
 
-    pub(crate) fn budget(&self) -> usize {
-        self.budget
+    /// An `n`th of the budget: the most a cache or a buffer may be, whose size is a choice.
+    pub(crate) fn share(&self, n: usize) -> usize {
+        self.shares / n
     }
 
     pub(crate) fn used(&self) -> usize {
