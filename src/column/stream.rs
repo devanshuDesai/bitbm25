@@ -302,7 +302,7 @@ fn may_take(spec: &ColumnSpec) -> Option<u16> {
 /// A column of anything but keywords.
 fn values(env: &Env, spec: &ColumnSpec, readers: &mut [Option<Reader>], rows: &RowOrder, out: &mut Sections) -> io::Result<[u16; 4]> {
     let kind = &spec.kind;
-    // the element as a value, whichever way its run has it
+    // the elements' statistics, if codes for them take fewer bytes than their values
     let plan = match may_take(spec) {
         None => None,
         Some(tag) => {
@@ -763,7 +763,7 @@ impl Merged {
             cursors.push(c);
         }
         let sizes = (0..locals.len()).map(|k| cursors[k].n);
-        let mut global = Regions::new(&env.heap, env.scratch, sizes, all * std::mem::size_of::<Global>() <= fits)?;
+        let mut global = Regions::new(&env.heap, env.scratch, sizes, all * std::mem::size_of::<Global>() <= fits, env.write)?;
         let (mut index, mut body): (Spool<u64>, Spool<u8>) = (env.spool()?, env.spool()?);
         let _room = env.heap.room(Walk::bytes(locals.len()) as usize);
         let mut walk = Walk::new(locals.len()).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "a merge's keyword walk"))?;

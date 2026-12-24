@@ -318,7 +318,7 @@ fn row_map(env: &Env, rows: &RowOrder, fits: bool) -> io::Result<Kept<u32>> {
         })?;
         return Ok(map.into());
     }
-    let mut map = Regions::new(&env.heap, env.scratch, sizes, false)?;
+    let mut map = Regions::new(&env.heap, env.scratch, sizes, false, env.write)?;
     rows.pieces(env, |p| match p.range() {
         Some(_) => map.extend(p.run, p.new as u32..(p.new + p.n) as u32),
         None => Ok(()),

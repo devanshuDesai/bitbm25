@@ -368,12 +368,14 @@ pub(crate) struct Regions<T> {
     total: u64,
 }
 
-/// The bytes of a region's buffer.
+/// The bytes of a region's buffer, at least; and at most, whatever there is.
 pub(crate) const REGION: usize = 1 << 10;
+const LARGE_REGION: usize = 64 << 10;
 
 impl<T: Plain + Default> Regions<T> {
-    /// Regions of these `sizes`, in memory if `fits`.
-    pub(crate) fn new(heap: &Heap, scratch: &dyn Scratch, sizes: impl ExactSizeIterator<Item = usize>, fits: bool) -> io::Result<Regions<T>> {
+    /// Regions of these `sizes`, in memory if `fits`, else with buffers of `buffers` bytes in all, or
+    /// of `REGION` each.
+    pub(crate) fn new(heap: &Heap, scratch: &dyn Scratch, sizes: impl ExactSizeIterator<Item = usize>, fits: bool, buffers: usize) -> io::Result<Regions<T>> {
         let n = sizes.len();
         let mut at = heap.block(n)?;
         let mut total = 0;
@@ -381,7 +383,7 @@ impl<T: Plain + Default> Regions<T> {
             at.push(total);
             total += size as u64;
         }
-        let each = REGION / std::mem::size_of::<T>();
+        let each = (buffers / n.max(1)).clamp(REGION, LARGE_REGION) / std::mem::size_of::<T>();
         let (items, file) = match fits {
             true => (heap.filled(total as usize, T::default())?, None),
             false => (heap.filled(n * each, T::default())?, Some(scratch.create()?)),
@@ -643,7 +645,7 @@ pub(crate) mod tests {
         for fits in [true, false] {
             let sizes = [0usize, 1, 900, 0, 255, 256, 257, 10_000];
             let (heap, files) = (Heap::new(usize::MAX), Files::default());
-            let mut r = Regions::<u32>::new(&heap, &files, sizes.into_iter(), fits).unwrap();
+            let mut r = Regions::<u32>::new(&heap, &files, sizes.into_iter(), fits, 9_000).unwrap();
             let mut got = [0; 8];
             while got != sizes {
                 let k = next(&mut x) as usize % 8;

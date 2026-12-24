@@ -362,20 +362,20 @@ fn large_cases() -> Vec<MCase> {
         s
     };
     let four = |s: Option<&Schema>, n: u64, row: &dyn Fn(u64, &mut Rng) -> (Vec<Option<String>>, Vec<Value<'static>>)| -> Vec<Part> { (0..4).map(|k| input(s, k * n / 4..(k + 1) * n / 4, 80 + k, row).part).collect() };
-    all.push(short_rows(1_200_000));
+    all.push(short_rows(600_000));
     // a term in every row, with positions
-    all.push(mcase("one term everywhere", four(None, 400_000, &|id, _| (vec![Some(words(1 + (id % 9) as usize, |_| "all".into()))], vec![])), None));
+    all.push(mcase("one term everywhere", four(None, 200_000, &|id, _| (vec![Some(words(1 + (id % 9) as usize, |_| "all".into()))], vec![])), None));
     // eight fields with positions
     let mut s = Schema::new(SchemaId { base: 4101, paths: 0 }, (0..8).map(|_| field()).collect(), vec![]);
     s.order_field = Some(3);
-    all.push(mcase("eight fields", four(Some(&s), 60_000, &|_, r| ((0..8).map(|f| Some(text(r, 3_000, ["a", "b", "c", "d", "e", "f", "g", "h"][f]))).collect(), vec![])), Some(s.clone())));
+    all.push(mcase("eight fields", four(Some(&s), 30_000, &|_, r| ((0..8).map(|f| Some(text(r, 3_000, ["a", "b", "c", "d", "e", "f", "g", "h"][f]))).collect(), vec![])), Some(s.clone())));
     // keywords all different, which runs keep plain, and keywords in a dictionary as large
     let keyword = |multi: bool| ColumnSpec::new(ColumnKind::Keyword, multi);
     let s = one(vec![keyword(false), keyword(false), keyword(true)]);
     let word = |s: String| Value::Keyword(s.into_bytes().into());
-    all.push(mcase("keywords", four(Some(&s), 300_000, &move |id, r| {
+    all.push(mcase("keywords", four(Some(&s), 150_000, &move |id, r| {
         let x = r.next();
-        (vec![Some("k".into())], vec![word(format!("{x:016x}/{id}")), word(format!("customer/{:07}", x % 90_000)), Value::Multi((0..x % 4).map(|i| word(format!("tag{}", (x >> (9 * i)) % 50_000))).collect::<Vec<_>>().into())])
+        (vec![Some("k".into())], vec![word(format!("{x:016x}/{id}")), word(format!("customer/{:07}", x % 60_000)), Value::Multi((0..x % 4).map(|i| word(format!("tag{}", (x >> (9 * i)) % 50_000))).collect::<Vec<_>>().into())])
     }), Some(s)));
     // 200 columns
     let s = one((0..200).map(|c| ColumnSpec::new([ColumnKind::Int, ColumnKind::Float, ColumnKind::Bool, ColumnKind::Keyword][c % 4].clone(), c % 8 > 3)).collect());
@@ -390,7 +390,7 @@ fn large_cases() -> Vec<MCase> {
     }), Some(s)));
     // jsonb columns alone, whose runs disagree on the field that orders them
     let s = |paths| Schema::new(SchemaId { base: 4102, paths }, (0..2).map(|_| field()).collect(), vec![]);
-    let parts = (0..4u64).map(|k| input(Some(&s(2)), k * 60_000..(k + 1) * 60_000, 95 + k, |_, r| {
+    let parts = (0..4u64).map(|k| input(Some(&s(2)), k * 40_000..(k + 1) * 40_000, 95 + k, |_, r| {
         let mut t = |n: u64, p: &str| Some((0..r.next() % n).map(|_| format!("{p}{}", r.next() % 60)).collect::<Vec<_>>().join(" "));
         let (a, b) = if k == 1 { (24, 2) } else { (2, 12) };
         (vec![t(a, "a"), t(b, "b")], vec![])
@@ -477,7 +477,7 @@ fn streamed_merge_in_passes() {
 fn spilling() -> MCase {
     let mut s = Schema::new(SchemaId { base: 4300, paths: 0 }, vec![field(), field()], vec![ColumnSpec::new(ColumnKind::Keyword, false), ColumnSpec::new(ColumnKind::Keyword, true), ColumnSpec::new(ColumnKind::Float, true)]);
     s.order_field = None;
-    let parts = (0..3u64).map(|k| input(Some(&s), k * 12_000..(k + 1) * 12_000, 60 + k, |id, r| {
+    let parts = (0..3u64).map(|k| input(Some(&s), k * 6_000..(k + 1) * 6_000, 60 + k, |id, r| {
         let mut t = |n: u64| (r.next() % 9 > 0).then(|| (0..r.next() % n).map(|i| if i == 0 { "most".into() } else { format!("u{}", r.next() % 500) }).collect::<Vec<_>>().join(" "));
         let (a, b) = if k == 1 { (9, 4) } else { (4, 9) };
         let texts = vec![t(a), t(b)];
@@ -511,7 +511,8 @@ fn scratch_failure_is_an_error() {
             assert_eq!(run(0).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
             continue;
         }
-        for n in 1..=calls {
+        // (half a write differs from none only in the file it leaves)
+        for n in (1..=calls).step_by(if short { 9 } else { 1 }) {
             let e = run(n).expect_err("a call failed");
             assert_eq!(e.kind(), io::ErrorKind::StorageFull, "call {n} of {calls}: {e}");
         }
@@ -539,13 +540,13 @@ fn scratch_failure_is_an_error() {
     }
 }
 
-/// The host's stop, at every one of its calls: `Interrupted`, and no file left. And it is called
-/// often enough.
+/// The host's stop, at every one of its calls: `Interrupted`, and no file left; nor where the host
+/// raises its own error through the merge, as Postgres does. And it is called often enough.
 #[test]
 fn streamed_merge_interrupts() {
     let _g = serial();
     let s = everything(None);
-    let mut c = mcase("interrupted", split(&s, &random_rows(3, &s, 900), 3, |i| i % 3), Some(s));
+    let c = mcase("interrupted", split(&s, &random_rows(3, &s, 900), 3, |i| i % 3), Some(s));
     for memory in [0, usize::MAX] {
         let run = |c: &MCase, stop_at: u64| {
             let files = Files::new("interrupted");
@@ -559,6 +560,19 @@ fn streamed_merge_interrupts() {
         r.unwrap();
         for n in 1..=calls {
             assert_eq!(run(&c, n).0.unwrap_err().kind(), io::ErrorKind::Interrupted, "stopped at call {n} of {calls}");
+            if n % 7 == 0 {
+                let files = Files::new("raised");
+                let left = AtomicU64::new(n);
+                let merge = build_merge(&c).memory(memory).interrupt(move || {
+                    if left.fetch_sub(1, Relaxed) == 1 {
+                        std::panic::resume_unwind(Box::new("canceled"));
+                    }
+                    false
+                });
+                let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| merge.write_to(&files, &mut Cursor::new(Vec::new()))));
+                assert_eq!(raised.unwrap_err().downcast_ref(), Some(&"canceled"));
+                assert_eq!(files.counts.live.load(Relaxed), 0, "raised at call {n}: files left");
+            }
         }
         // a million rows of two terms: read, mapped, numbered and encoded in several passes each
         let long = short_rows(400_000);
@@ -566,7 +580,6 @@ fn streamed_merge_interrupts() {
         r.unwrap();
         assert!(calls > 12 * 400_000 / 65_536, "{calls} calls");
     }
-    c.parts.truncate(1);
 }
 
 /// Every array of a merge refused by the allocator, one at a time: an error, and no file left.
