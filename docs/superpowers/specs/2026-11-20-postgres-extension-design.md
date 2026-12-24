@@ -649,8 +649,9 @@ rankings with ties treated as equal.
     `shared_preload_libraries`.
   - A replica query whose pages are reused under it sees a stamp mismatch, and reads the index again
     from its metapage (`page::reread::current`), at most three times. It is then cancelled with
-    SQLSTATE 40001, which tells the client to retry. A parallel worker is cancelled at the first
-    mismatch, since it must read its leader's segments, and so is `bitbm25.verify`.
+    SQLSTATE 40001, which tells the client to retry. A process of a parallel query is cancelled at
+    the first mismatch once the leader has shared its view, since all must read the same one, and so
+    is `bitbm25.verify`.
   - The newer state is right for the query's older snapshot. A row leaves the index only once
     VACUUM's callback reports it dead, after the heap's prune record of it in the WAL. That record
     does carry a conflict horizon, so replay waits there for every snapshot that can see the row, or

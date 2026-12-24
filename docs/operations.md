@@ -296,8 +296,10 @@ In these cases the extension still raises SQLSTATE 40001, with the error id `rep
 the client should retry:
 
 - The query met a reused page on each of three tries.
-- A parallel worker met one. A worker must read the same segments as its leader, so it can't read the
-  index again on its own.
+- A process of a parallel query met one after the leader shared its view of the index. All of them
+  must read the same segments and pending rows, so none can read the index again on its own. The
+  leader itself can meet one there when the pending rows pass `bitbm25.parallel_pending_bytes`, since
+  each process then reads them from the pages.
 - `verify` met one. It raises the error at the first.
 
 The message is `replay reused pages this query was reading; retry`. It is

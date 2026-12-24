@@ -907,7 +907,8 @@ indexes of every database on a server and stops at the first error.
   indexes belong to no partitioned index whose statistics could be summed).
 - On a replica, a query that meets a page the primary has since reused reads the index again, and
   answers for its own snapshot. It fails with SQLSTATE 40001, and should be retried, if that happens
-  on each of three tries or in a parallel worker. `bitbm25.verify` fails at the first such page.
+  on each of three tries, or in any process of a parallel query once the leader has shared its view.
+  `bitbm25.verify` fails at the first such page.
   `hot_standby_feedback = on` keeps the pages outside feedback lag, but for a rare moment
   (docs/operations.md, "Replicas").
 - Rows in the pending list are searched through a segment each backend builds in memory, by

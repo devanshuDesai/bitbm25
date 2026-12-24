@@ -267,15 +267,15 @@ fn pending_builder(rel: &PgRelation, desc: &Arc<Descriptor>, rows: Vec<PendingRo
 
 /// The pending rows as in-memory parts. The cache is validated first (R16): expired, it is
 /// dropped (counted); otherwise, while its first part starts at the list's head, it is dated now
-/// (its positions lie on the list); a rebuild that then fails leaves it as it was, its window
-/// counting from its last good date. Then, by mode:
+/// (its positions lie on the list). Both stand whatever comes after: a rebuild that then fails puts
+/// nothing in the cache. Then, by mode:
 /// - off: the parts are reused while they cover exactly [head, tail), whether the generation is
 ///   the same or moved inside the window (an exclusion swap or a merge moves it, leaving the list
 ///   as it was); otherwise the whole list is built again as one part;
 /// - `bitbm25.enable_pending_reuse`: `plan_ranges` names the parts to keep and the ranges to read,
 ///   each range built into a part under the view's capture, then `merge_plan` over the parts' row
 ///   counts compacts runs (`Merge::finish` under the captured schema) until it names none (R20).
-/// Err: what a page of the list was instead of the list's, the cache left as it was.
+/// Err: what a page of the list was instead of the list's.
 fn pending_parts(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<Descriptor>, capture: Capture, key: Key) -> Result<Vec<PendingPart>, Mismatch> {
     use std::sync::atomic::Ordering::Relaxed;
     let p = &meta.pending;
@@ -1139,8 +1139,8 @@ pub(crate) enum PendingSource {
 }
 
 /// The pending rows from `r.head` to `r.tail`, under the leader's descriptor and capture, as one
-/// part: kind 2's logical segment, built by each participant that needs it (C2). A page that replay
-/// reused ends the query: no participant may read another state than its leader's.
+/// part: kind 2's logical segment, built by each participant that needs it (C2), the leader too. A page
+/// that replay reused ends the query: the view is shared by then, and no participant may read another.
 pub(crate) fn pending_from_entries(rel: &PgRelation, r: &PendingRef, desc: &Arc<Descriptor>, capture: Capture) -> PendingPart {
     PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let rows = crate::pending::read_pending_under(rel, r, desc, capture).unwrap_or_else(|e| stamp_mismatch_error_in(*e, capture.began_in_recovery));

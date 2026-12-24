@@ -12,7 +12,10 @@ replay reused pages this query was reading; retry
 
 On a standby, replay reused index pages that a running query was reading. The query reads the index again by itself, and raises this error only if it met a reused page on each of three tries. Planning, `bitbm25.index_info`, `bitbm25.segment_count` and `bitbm25.prewarm` do the same.
 
-Two readers raise it at the first reused page. A parallel worker must read the same segments as its leader, so it can't read the index again on its own. `bitbm25.verify` doesn't either, since each try would read the whole index.
+Two readers raise it at the first reused page:
+
+- A process of a parallel query, once the leader has shared its view of the index. All of them must read the same segments and pending rows, so none can read the index again on its own. The leader itself can meet a reused page there when the pending rows pass `bitbm25.parallel_pending_bytes`, since each process then reads them from the pages.
+- `bitbm25.verify`, since each try would read the whole index.
 
 A standby can't tell a reused page from a damaged one, so a damaged page chain raises this error there.
 
