@@ -95,6 +95,7 @@ mod tin;
 mod scan;
 mod seg;
 mod span;
+mod spill;
 mod synonym;
 mod value;
 mod walk;
@@ -118,6 +119,7 @@ pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold
 pub use query::{Matcher, Query};
 pub use rescore::{check_params, LeafExplain, Policy, Rescore, ScoreExplain, TermEdit, TermExplain};
 pub use span::{PosFilter, Span};
+pub use spill::{AggParts, Aggregated, Spilled, TapeId, Tapes};
 pub use tin::outline::{outline, Outline, OutlineNode, Word as OutlineWord};
 pub use tin::TinqlOptions;
 pub use prepared::{Assembled, PreparedMerge, Sized, COPY_CHUNK, MERGE_FIXED};

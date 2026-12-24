@@ -19,14 +19,15 @@
 //! facets beside a top 10, and array and range filters. `PLAIN=1` builds every column PLAIN (the
 //! encodings' baseline); `ONLY=<substring>` runs the matching workloads only. `ONLY=covered` stops
 //! before this second index: `ONLY=vered/` runs every `covered/` workload of both. `NEED=1` prints
-//! the memory each whole-index aggregate needs (`need<TAB>name<TAB>bytes`) instead of timing it.
+//! the memory each whole-index aggregate needs (`need<TAB>name<TAB>bytes`) instead of timing it;
+//! `SPILL=<bytes>` runs each within that budget, on the disk where it needs more.
 
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
 use std::borrow::Cow;
 
-use bitbm25::{Agg, AggOutput, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, GroupKey, Part, PositionGaps, Pred, Query, RangeFlags, RangeOp, RangeValue, Schema, SchemaId, Search, Segment, SortKey, TextValue, TinqlOptions, Value, Visibility, Weighting};
+use bitbm25::{Agg, AggOutput, Aggregated, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, GroupKey, Part, PositionGaps, Pred, Query, RangeFlags, RangeOp, RangeValue, Schema, SchemaId, Search, Segment, SortKey, TapeId, Tapes, TextValue, TinqlOptions, Value, Visibility, Weighting};
 
 /// Instructions this process has retired so far (macOS `proc_pid_rusage`, `ri_instructions`).
 #[cfg(target_os = "macos")]
@@ -415,6 +416,9 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
             println!("need\t{name}\t{yes}");
             return Ok(());
         }
+        if let Some(budget) = std::env::var("SPILL").ok().and_then(|b| b.parse().ok()) {
+            return spilled(name, reps, &all, aggs, keys, budget);
+        }
         let before = instructions();
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
@@ -456,6 +460,100 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
         println!("{:<32} top10  {:>5} queries {:>10.1} qps", "covered/facets-top10", searches.len(), searches.len() as f64 / secs);
     }
     Ok(())
+}
+
+/// One aggregate within `budget` bytes, on the disk where it passes them: its instructions, its time
+/// and what it wrote, a run.
+fn spilled(name: &str, reps: usize, all: &Search, aggs: &[Agg], keys: &[GroupKey], budget: usize) -> std::io::Result<()> {
+    let (before, t0) = (instructions(), Instant::now());
+    let (mut last, mut groups) = (None, 0);
+    for _ in 0..reps {
+        let mut tapes = FileTapes { dir: std::env::temp_dir().join(format!("bitbm25-bench-{}", std::process::id())), tapes: Vec::new() };
+        std::fs::create_dir_all(&tapes.dir)?;
+        groups = match all.aggregate_spilling(aggs, keys, budget, &mut AllVisible, &mut tapes)? {
+            Aggregated::Whole(out) => std::hint::black_box(out).groups.len(),
+            Aggregated::Parts(mut parts) => {
+                let mut n = 0;
+                while let Some(g) = parts.next_group(&mut tapes)? {
+                    std::hint::black_box(g);
+                    n += 1;
+                }
+                last = parts.spilled();
+                n
+            }
+        };
+        std::fs::remove_dir_all(&tapes.dir)?;
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+    let n = before.zip(instructions()).map_or(0, |(a, b)| (b - a) / reps as u64);
+    let s = last.unwrap_or_default();
+    println!("spill\t{name}\t{budget} bytes\t{groups} groups\t{n} instructions\t{ms:.2} ms\t{} tapes read\t{} levels\t{} bytes written\t{} bytes held", s.batches, s.levels, s.written, s.peak);
+    Ok(())
+}
+
+/// Tapes as files, each with a buffer of 8 KiB.
+struct FileTapes {
+    dir: std::path::PathBuf,
+    tapes: Vec<Option<FileTape>>,
+}
+
+enum FileTape {
+    Write(std::io::BufWriter<std::fs::File>),
+    Read(BufReader<std::fs::File>),
+}
+
+impl FileTapes {
+    fn path(&self, t: TapeId) -> std::path::PathBuf {
+        self.dir.join(t.0.to_string())
+    }
+}
+
+impl Tapes for FileTapes {
+    fn buffer(&self) -> usize {
+        8 << 10
+    }
+
+    fn create(&mut self) -> std::io::Result<TapeId> {
+        let t = TapeId(self.tapes.len() as u32);
+        let file = std::fs::File::create(self.path(t))?;
+        self.tapes.push(Some(FileTape::Write(std::io::BufWriter::with_capacity(8 << 10, file))));
+        Ok(t)
+    }
+
+    fn write(&mut self, t: TapeId, bytes: &[u8]) -> std::io::Result<()> {
+        match &mut self.tapes[t.0 as usize] {
+            Some(FileTape::Write(w)) => std::io::Write::write_all(w, bytes),
+            _ => unreachable!("written before it is rewound"),
+        }
+    }
+
+    fn rewind(&mut self, t: TapeId, _: bool) -> std::io::Result<()> {
+        if let Some(FileTape::Write(w)) = &mut self.tapes[t.0 as usize] {
+            std::io::Write::flush(w)?;
+        }
+        self.tapes[t.0 as usize] = None; // opened again at the first read
+        Ok(())
+    }
+
+    fn read(&mut self, t: TapeId, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.tapes[t.0 as usize].is_none() {
+            self.tapes[t.0 as usize] = Some(FileTape::Read(BufReader::with_capacity(8 << 10, std::fs::File::open(self.path(t))?)));
+        }
+        let Some(FileTape::Read(r)) = &mut self.tapes[t.0 as usize] else { unreachable!("read after it is rewound") };
+        let mut n = 0;
+        while n < buf.len() {
+            match std::io::Read::read(r, &mut buf[n..])? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        Ok(n)
+    }
+
+    fn close(&mut self, t: TapeId) {
+        self.tapes[t.0 as usize] = None;
+        std::fs::remove_file(self.path(t)).expect("a tape's file");
+    }
 }
 
 /// Every row is visible, and every other run of 1,024 ids must be asked about row by row, as the

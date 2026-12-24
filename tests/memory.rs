@@ -12,6 +12,9 @@ use std::sync::Mutex;
 
 use bitbm25::{oracle, Agg, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, GroupKey, Merge, Part, Query, Schema, SchemaId, Search, TextValue, Value, Visibility};
 
+#[path = "support/tapes.rs"]
+mod tapes;
+
 struct Counting;
 
 /// Where a thread's live bytes start: a thread that frees what another allocated stays above zero.
@@ -22,7 +25,15 @@ thread_local! {
     static LIVE: Cell<usize> = const { Cell::new(START) };
     static PEAK: Cell<usize> = const { Cell::new(START) };
     static ALLOCS: Cell<usize> = const { Cell::new(0) }; // allocation calls (a realloc is one)
+    static APART: Cell<bool> = const { Cell::new(false) }; // what is allocated and freed now isn't counted
     static REFUSE: Cell<usize> = const { Cell::new(0) }; // the n-th allocation of 2 KiB or more from now fails (0: none)
+}
+
+/// Runs `f`, whose allocations aren't counted, nor its frees: a test's own store.
+fn apart(f: &mut dyn FnMut()) {
+    APART.set(true);
+    f();
+    APART.set(false);
 }
 
 static SERIAL: Mutex<()> = Mutex::new(()); // taken poisoned too: a failed test leaves the rest their own verdicts
@@ -37,14 +48,14 @@ mod all {
 // SAFETY: forwards to System, counting bytes.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if REFUSE.get() > 0 && l.size() >= 2 << 10 {
+        if REFUSE.get() > 0 && l.size() >= 2 << 10 && !APART.get() {
             REFUSE.set(REFUSE.get() - 1);
             if REFUSE.get() == 0 {
                 return std::ptr::null_mut();
             }
         }
         let p = unsafe { System.alloc(l) };
-        if !p.is_null() {
+        if !p.is_null() && !APART.get() {
             ALLOCS.set(ALLOCS.get() + 1);
             LIVE.set(LIVE.get() + l.size());
             PEAK.set(PEAK.get().max(LIVE.get()));
@@ -55,6 +66,9 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) };
+        if APART.get() {
+            return;
+        }
         LIVE.set(LIVE.get() - l.size());
         all::LIVE.fetch_sub(l.size(), Relaxed);
     }
@@ -152,7 +166,8 @@ fn aggregate_asks_about_rows_within_its_charge() {
 /// What an aggregate allocates is within its budget, whatever it keeps.
 mod aggregates {
     use super::*;
-    use bitbm25::{diagnostic, AggOutput, AllVisible, CmpOp, Decimal, Diagnostic, Filter, Pred, SortKey, Weighting};
+    use super::tapes::{MemTapes, BLOCK};
+    use bitbm25::{diagnostic, AggOutput, Aggregated, AllVisible, CmpOp, Decimal, Diagnostic, Filter, Group, Pred, SortKey, Sum, Tapes, Weighting};
     use std::borrow::Cow;
     use std::io;
 
@@ -311,6 +326,94 @@ mod aggregates {
         assert!(over.is_empty(), "past the charge:\n{}", over.join("\n"));
     }
 
+    /// The heap bytes of one output row.
+    fn row_bytes(g: &Group) -> usize {
+        fn value(v: &Value) -> usize {
+            std::mem::size_of::<Value>() + match v { Value::Keyword(k) => k.len(), Value::WideNumeric(w) => w.len(), _ => 0 }
+        }
+        fn sum(s: &Option<Sum>) -> usize {
+            if let Some(Sum::Exact(b)) = s { b.magnitude.len() } else { 0 }
+        }
+        let states = g.states.iter().map(|s| std::mem::size_of_val(s) + sum(&s.sum) + s.moments.as_ref().map_or(0, |m| sum(&Some(m.0.clone())) + sum(&Some(m.1.clone()))) + s.min.iter().chain(&s.max).chain(&s.percentiles).chain(&s.values).map(value).sum::<usize>() + s.buckets.iter().map(|b| 16 + value(&b.0)).sum::<usize>());
+        g.key.iter().map(value).sum::<usize>() + states.sum::<usize>()
+    }
+
+    /// `aggregate_spilling` at `budget`: its groups' rows made and dropped one by one, `each` called
+    /// with them. Whether they came whole.
+    fn spilling(search: &Search, aggs: &[Agg], keys: &[GroupKey], budget: usize, third: bool, tapes: &mut dyn Tapes, each: &mut dyn FnMut(Group)) -> io::Result<bool> {
+        let made = match third {
+            true => search.aggregate_spilling(aggs, keys, budget, &mut Third, tapes)?,
+            false => search.aggregate_spilling(aggs, keys, budget, &mut AllVisible, tapes)?,
+        };
+        match made {
+            Aggregated::Whole(out) => {
+                out.groups.into_iter().for_each(each);
+                Ok(true)
+            }
+            Aggregated::Parts(mut parts) => {
+                while let Some(g) = parts.next_group(tapes)? {
+                    each(g);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Past its budget an aggregate holds the budget, the tapes' buffers included, and one output row:
+    /// three times that row's values at most, while a vector of them grows.
+    #[test]
+    fn spilled_heap_within_budget() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let search = Search::new(table(20_000), matching()).unwrap();
+        let (mut over, mut spilled) = (Vec::new(), 0);
+        for (name, aggs, keys) in cases() {
+            for third in [false, true] {
+                search.aggregate_by(&aggs, &keys, usize::MAX, &mut Third).unwrap(); // the columns' caches filled
+                // (several near each other: a table's doublings leave a different rest of each)
+                for budget in [168 << 10, 184 << 10, 208 << 10, 232 << 10, 256 << 10, 1 << 20] {
+                    let mut tapes = MemTapes::apart(BLOCK, apart);
+                    let (mut row, mut groups) = (0, 0);
+                    let (whole, peak) = peak_of(|| spilling(&search, &aggs, &keys, budget, third, &mut tapes, &mut |g| (row, groups) = (row_bytes(&g).max(row), groups + 1)).unwrap());
+                    eprintln!("{name}, {budget} bytes, asked about {third}: whole {whole}, {} tapes, {groups} groups, held {peak}, {} past the budget, a row of {row}", tapes.made(), peak.saturating_sub(budget));
+                    spilled += (tapes.made() > 0) as usize;
+                    if peak > budget + 3 * row + (4 << 10) {
+                        over.push(format!("{name} ({budget} bytes, asked {third}): held {peak}, with a row of {row}"));
+                    }
+                }
+            }
+        }
+        assert!(spilled > 60, "{spilled} runs wrote");
+        assert!(over.is_empty(), "past the budget:\n{}", over.join("\n"));
+    }
+
+    /// Groups that fit a budget their output passes: nothing is written, and the rows, made one at a
+    /// time within the budget, are the same in the same order.
+    #[test]
+    fn output_is_charged() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let search = Search::new(table(3585), matching()).unwrap();
+        let mut between = 0;
+        for (name, aggs, keys) in cases() {
+            let want: Vec<String> = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap().groups.iter().map(|g| format!("{g:?}")).collect();
+            let whole = least(64 << 20, |b| search.aggregate_by(&aggs, &keys, b, &mut AllVisible).is_ok());
+            let budget = whole - whole / 50;
+            let mut tapes = MemTapes::apart(BLOCK, apart);
+            let (mut same, mut got, mut row) = (true, 0, 0);
+            let (all, peak) = peak_of(|| spilling(&search, &aggs, &keys, budget, false, &mut tapes, &mut |g| {
+                apart(&mut || same &= want.get(got).is_some_and(|w| *w == format!("{g:?}")));
+                (got, row) = (got + 1, row.max(row_bytes(&g)));
+            }).unwrap());
+            assert!(!all, "{name}: whole under {whole} bytes");
+            if tapes.made() > 0 {
+                continue; // its groups need as much as their output
+            }
+            between += 1;
+            assert!(same && got == want.len(), "{name}: other rows, or in another order");
+            assert!(peak <= budget + row + (6 << 10), "{name}: held {peak} under {budget}, with a row of {row}");
+        }
+        assert!(between >= 3, "{between} cases' output is what passed the budget");
+    }
+
     /// Memory the allocator refuses is the budget's refusal, whichever allocation it is, and never the
     /// end of the process: in memory, on the way to the tapes, and back.
     #[test]
@@ -319,11 +422,14 @@ mod aggregates {
         let search = Search::new(table(3585), matching()).unwrap();
         for (name, aggs, keys) in cases() {
             search.aggregate_by(&aggs, &keys, usize::MAX, &mut Third).unwrap(); // the columns' caches filled
-            for budget in [usize::MAX] {
+            for budget in [usize::MAX, 64 << 10] {
                 let (mut refused, mut done) = (0, false);
                 for n in 1.. {
                     REFUSE.set(n);
-                    let r = search.aggregate_by(&aggs, &keys, budget, &mut Third).map(|_| ());
+                    let r = match budget {
+                        usize::MAX => search.aggregate_by(&aggs, &keys, budget, &mut Third).map(|_| ()),
+                        _ => spilling(&search, &aggs, &keys, budget, true, &mut MemTapes::apart(512, apart), &mut |_| ()).map(|_| ()),
+                    };
                     let left = REFUSE.replace(0);
                     if left > 0 {
                         r.unwrap();
