@@ -18,7 +18,8 @@
 //! FILTER, half the rows' visibility asked about),
 //! facets beside a top 10, and array and range filters. `PLAIN=1` builds every column PLAIN (the
 //! encodings' baseline); `ONLY=<substring>` runs the matching workloads only. `ONLY=covered` stops
-//! before this second index: `ONLY=vered/` runs every `covered/` workload of both.
+//! before this second index: `ONLY=vered/` runs every `covered/` workload of both. `NEED=1` prints
+//! the memory each whole-index aggregate needs (`need<TAB>name<TAB>bytes`) instead of timing it.
 
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
@@ -399,15 +400,25 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
     // whole-index aggregates, and facets beside each query's top 10
     let reps: usize = std::env::var("AGG_REPS").ok().and_then(|n| n.parse().ok()).unwrap_or(20);
     let all = Search::new(parts.clone(), Pred::True)?;
-    let agg_seen = |name: &str, aggs: &[Agg], keys: &[GroupKey], run: &dyn Fn(&[Agg], &[GroupKey]) -> std::io::Result<AggOutput>| -> std::io::Result<()> {
+    let agg_seen = |name: &str, aggs: &[Agg], keys: &[GroupKey], run: &dyn Fn(&[Agg], &[GroupKey], usize) -> std::io::Result<AggOutput>| -> std::io::Result<()> {
         if only(name) {
             return Ok(());
         }
-        std::hint::black_box(run(aggs, keys)?);
+        std::hint::black_box(run(aggs, keys, usize::MAX)?);
+        if std::env::var("NEED").is_ok_and(|n| n == "1") {
+            // the least budget it fits, found by halving
+            let (mut no, mut yes) = (0, 1usize << 32);
+            while yes - no > 1 {
+                let mid = no + (yes - no) / 2;
+                if run(aggs, keys, mid).is_ok() { yes = mid } else { no = mid }
+            }
+            println!("need\t{name}\t{yes}");
+            return Ok(());
+        }
         let before = instructions();
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
-            std::hint::black_box(run(aggs, keys)?);
+            std::hint::black_box(run(aggs, keys, usize::MAX)?);
         }
         let secs = t0.elapsed().as_secs_f64();
         if let (Some(a), Some(b)) = (before, instructions()) {
@@ -416,7 +427,7 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
         println!("{name:<32} agg    {reps:>5} runs    {:>10.1} qps", reps as f64 / secs);
         Ok(())
     };
-    let agg = |name: &str, aggs: &[Agg], keys: &[GroupKey]| agg_seen(name, aggs, keys, &|aggs, keys| all.aggregate_by(aggs, keys, usize::MAX, &mut AllVisible));
+    let agg = |name: &str, aggs: &[Agg], keys: &[GroupKey]| agg_seen(name, aggs, keys, &|aggs, keys, budget| all.aggregate_by(aggs, keys, budget, &mut AllVisible));
     agg("covered/count", &[Agg::Count(None)], &[])?;
     agg("covered/one-key-sum", &[Agg::Count(None), Agg::Sum(4)], &[GroupKey::Column(0)])?;
     agg("covered/group-keyword", &[Agg::Count(None)], &[GroupKey::Column(5)])?;
@@ -428,7 +439,7 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
     agg("covered/facet-tags", &[Agg::Facet(6)], &[])?;
     let cheap = Pred::Filter(Filter::Cmp { col: 3, op: CmpOp::Lt, value: Value::Float(100.0) });
     agg("covered/filtered-sum", &[Agg::Count(None), Agg::Filtered(Box::new(Agg::Sum(4)), cheap)], &[GroupKey::Column(5)])?;
-    agg_seen("covered/half-visible-sum", &[Agg::Count(None), Agg::Sum(4)], &[GroupKey::Column(5)], &|aggs, keys| all.aggregate_by(aggs, keys, usize::MAX, &mut HalfVisible))?;
+    agg_seen("covered/half-visible-sum", &[Agg::Count(None), Agg::Sum(4)], &[GroupKey::Column(5)], &|aggs, keys, budget| all.aggregate_by(aggs, keys, budget, &mut HalfVisible))?;
     // facets beside a top 10: the window path's engine work (an aggregate, then the bounded top 10)
     if !only("covered/facets-top10") {
         let searches: Vec<Search> = queries.iter().filter_map(|q| Search::new(parts.clone(), leaf(q)).ok()).collect();

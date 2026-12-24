@@ -22,7 +22,9 @@ thread_local! {
     static LIVE: Cell<usize> = const { Cell::new(START) };
     static PEAK: Cell<usize> = const { Cell::new(START) };
     static ALLOCS: Cell<usize> = const { Cell::new(0) }; // allocation calls (a realloc is one)
+    static REFUSE: Cell<usize> = const { Cell::new(0) }; // the n-th allocation of 2 KiB or more from now fails (0: none)
 }
+
 static SERIAL: Mutex<()> = Mutex::new(()); // taken poisoned too: a failed test leaves the rest their own verdicts
 
 /// Every thread's bytes together, for what runs on threads of its own.
@@ -35,6 +37,12 @@ mod all {
 // SAFETY: forwards to System, counting bytes.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if REFUSE.get() > 0 && l.size() >= 2 << 10 {
+            REFUSE.set(REFUSE.get() - 1);
+            if REFUSE.get() == 0 {
+                return std::ptr::null_mut();
+            }
+        }
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
             ALLOCS.set(ALLOCS.get() + 1);
@@ -139,6 +147,200 @@ fn aggregate_asks_about_rows_within_its_charge() {
     let fixed = 9 * (1 << 16) + (256 << 10);
     eprintln!("an aggregate that asks about {ROWS} rows: peak {peak}, charged at most {charge}, {fixed} beside it");
     assert!(peak <= charge + fixed, "peak {peak} past {charge} charged and {fixed} beside it");
+}
+
+/// What an aggregate allocates is within its budget, whatever it keeps.
+mod aggregates {
+    use super::*;
+    use bitbm25::{diagnostic, AggOutput, AllVisible, CmpOp, Decimal, Diagnostic, Filter, Pred, SortKey, Weighting};
+    use std::borrow::Cow;
+    use std::io;
+
+    /// Every row is visible. A row whose id is a multiple of three, and any block that holds one, must
+    /// be asked about.
+    pub struct Third;
+    impl Visibility for Third {
+        fn all_visible(&mut self, ids: std::ops::RangeInclusive<u64>) -> bool {
+            ids.start().div_ceil(3) * 3 > *ids.end()
+        }
+        fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+            Ok(ids.len() as u64)
+        }
+        fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> io::Result<()> {
+            out.clear();
+            out.resize(ids.len(), true);
+            Ok(())
+        }
+    }
+
+    pub const INT: u16 = 0; // distinct in every row
+    pub const FLOAT: u16 = 1;
+    pub const ANY: u16 = 2; // numeric: scales 0 to 6, every 50th value 60 digits long
+    pub const NAME: u16 = 3; // a keyword, distinct in every row
+    pub const WORD: u16 = 4; // a keyword, each in 4 rows: a dictionary's
+    pub const TAGS: u16 = 5; // up to 3 of the words
+    pub const MONEY: u16 = 6; // numeric(12,2)
+    pub const FEW: u16 = 7; // one of 5 ints
+
+    fn kw(s: String) -> Value<'static> {
+        Value::Keyword(Cow::Owned(s.into_bytes()))
+    }
+
+    /// `rows` rows, ids ascending from 0. Text: `x` in every row, `y` in some, once or more.
+    pub fn table(rows: u64) -> Vec<Part> {
+        let kinds = [(ColumnKind::Int, false), (ColumnKind::Float, false), (ColumnKind::NumericAny, false), (ColumnKind::Keyword, false), (ColumnKind::Keyword, false), (ColumnKind::Keyword, true), (ColumnKind::Numeric { scale: 2 }, false), (ColumnKind::Int, false)];
+        let mut o = BuildOptions::default();
+        o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], kinds.iter().map(|(k, m)| ColumnSpec::new(k.clone(), *m)).collect()));
+        let mut b = Builder::new(o).unwrap();
+        for i in 0..rows {
+            let any = match i % 50 {
+                7 => Value::numeric_from_text(&format!("{i}{}.25", "3".repeat(60)), None).unwrap(),
+                _ => Value::Numeric(Decimal::Finite { digits: i as i128 * 31, scale: (i % 7) as i16 }),
+            };
+            let word = |k: u64| kw(format!("word {:07}", k * 7919 % rows.div_ceil(4)));
+            let values = [
+                Value::Int((i * 1_000_003) as i64),
+                Value::Float((i as f64 - 1000.0) * 1.7f64.powi((i % 300) as i32 - 150)),
+                any,
+                kw(format!("a name of its own {:09}", i * 1_000_003 % 1_000_000_007)),
+                word(i),
+                Value::Multi(Cow::Owned((0..i % 4).map(|k| word(i * 3 + k)).collect())),
+                Value::Numeric(Decimal::Finite { digits: i as i128 * 37 % 1_000_000, scale: 2 }),
+                Value::Int((i % 5) as i64),
+            ];
+            b.add_row(i, &[Some(TextValue::One(&format!("x{}", " y".repeat((i % 11) as usize))))], &values).unwrap();
+        }
+        vec![Part::new(b.finish().unwrap(), None)]
+    }
+
+    pub fn matching() -> Pred {
+        Pred::Leaf { field: 0, query: Query::Or(vec![Query::Term("x".into()), Query::Term("y".into())]), weight: Weighting::Bm25 }
+    }
+
+    fn few_below(v: i64, a: Agg) -> Agg {
+        Agg::Filtered(Box::new(a), Pred::Filter(Filter::Cmp { col: FEW, op: CmpOp::Lt, value: Value::Int(v) }))
+    }
+
+    pub fn by(col: u16) -> SortKey {
+        SortKey::Column { col, desc: true, nulls_first: false }
+    }
+
+    /// Every aggregate, over one group and over many: a name, what is asked, and its keys.
+    pub fn cases() -> Vec<(&'static str, Vec<Agg>, Vec<GroupKey>)> {
+        let (one, each) = (vec![], vec![GroupKey::Column(INT)]);
+        let words = vec![GroupKey::Column(WORD)];
+        let half = vec![0.5, 0.1];
+        vec![
+            ("counts by int", vec![Agg::Count(None), Agg::Count(Some(TAGS))], each.clone()),
+            ("sums by int", vec![Agg::Sum(INT), Agg::Avg(FLOAT), Agg::Sum(MONEY)], each.clone()),
+            ("numeric sum by int", vec![Agg::Sum(ANY)], each.clone()),
+            ("extremes by name", vec![Agg::Min(NAME), Agg::Max(ANY), Agg::Max(INT)], vec![GroupKey::Column(NAME)]),
+            ("count by word", vec![Agg::Count(None)], words.clone()),
+            ("count by two keys", vec![Agg::Count(None)], vec![GroupKey::Column(NAME), GroupKey::Column(WORD)]),
+            ("moments by word", vec![Agg::Moments(INT), Agg::Moments(MONEY)], words.clone()),
+            ("numeric moments by word", vec![Agg::Moments(ANY)], words.clone()),
+            ("distinct ints", vec![Agg::CountDistinct(INT)], one.clone()),
+            ("distinct names", vec![Agg::CountDistinct(NAME)], one.clone()),
+            ("distinct words", vec![Agg::CountDistinct(WORD)], one.clone()),
+            ("distinct ints by word", vec![Agg::CountDistinct(INT), Agg::CountDistinct(WORD)], words.clone()),
+            ("distinct sums", vec![Agg::SumDistinct(INT), Agg::AvgDistinct(FLOAT)], one.clone()),
+            ("distinct numeric sum", vec![Agg::SumDistinct(ANY)], one.clone()),
+            ("facet of ints", vec![Agg::Facet(INT)], one.clone()),
+            ("facet of names", vec![Agg::Facet(NAME)], one.clone()),
+            ("facet of tags", vec![Agg::Facet(TAGS)], one.clone()),
+            ("facet of tags by int", vec![Agg::Facet(TAGS)], vec![GroupKey::Column(FEW)]),
+            ("percentile_cont", vec![Agg::Percentile { col: FLOAT, fractions: half.clone(), cont: true }], one.clone()),
+            ("percentile_disc", vec![Agg::Percentile { col: NAME, fractions: half.clone(), cont: false }], one.clone()),
+            ("percentiles by word", vec![Agg::Percentile { col: INT, fractions: half.clone(), cont: true }, Agg::Percentile { col: NAME, fractions: half, cont: false }], words.clone()),
+            ("array of names", vec![Agg::Collect { col: NAME, order: vec![by(NAME)], limit: None }], one.clone()),
+            ("arrays by word", vec![Agg::Collect { col: INT, order: vec![by(FLOAT), by(INT)], limit: None }], words.clone()),
+            ("slices by word", vec![Agg::Collect { col: NAME, order: vec![], limit: Some(1) }], words.clone()),
+            ("array by score", vec![Agg::Collect { col: INT, order: vec![SortKey::Score], limit: Some(10) }], one.clone()),
+            ("filtered", vec![few_below(3, Agg::Count(None)), few_below(2, Agg::Sum(INT)), Agg::Count(None)], words),
+        ]
+    }
+
+    /// The least budget `f` succeeds under, found by halving between none and `enough`.
+    pub fn least(enough: usize, f: impl Fn(usize) -> bool) -> usize {
+        let (mut no, mut yes) = (0, enough);
+        assert!(f(yes), "{yes} bytes were enough");
+        while yes - no > 1 {
+            let mid = no + (yes - no) / 2;
+            if f(mid) { yes = mid } else { no = mid }
+        }
+        yes
+    }
+
+    /// `f`'s result, and the most bytes this thread held during it beyond those it held before.
+    pub fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = LIVE.get();
+        PEAK.set(before);
+        let out = f();
+        (out, PEAK.get() - before)
+    }
+
+    /// At the least budget an aggregate fits, the bytes the allocator hands out are within it: beside
+    /// it are the search's own, and one row's values. Sizes on both sides of a table's doubling.
+    #[test]
+    fn charges_cover_the_heap() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut over = Vec::new();
+        for rows in [3584, 3585] {
+            let search = Search::new(table(rows), matching()).unwrap();
+            for third in [false, true] {
+                let run = |aggs: &[Agg], keys: &[GroupKey], budget| -> io::Result<AggOutput> {
+                    match third {
+                        true => search.aggregate_by(aggs, keys, budget, &mut Third),
+                        false => search.aggregate_by(aggs, keys, budget, &mut AllVisible),
+                    }
+                };
+                for (name, aggs, keys) in cases() {
+                    let (_, free) = peak_of(|| run(&aggs, &keys, usize::MAX).unwrap()); // (and the columns' caches filled)
+                    let need = least(8 * free, |b| run(&aggs, &keys, b).is_ok());
+                    // (codes are settled in a hash table's order: when its values' lengths differ, a run
+                    // can take some bytes more than the last)
+                    let (need, peak) = (need..).find_map(|b| { let (r, peak) = peak_of(|| run(&aggs, &keys, b)); r.ok().map(|_| (b, peak)) }).unwrap();
+                    let beside = 6 << 10;
+                    eprintln!("{name}, {rows} rows, asked about {third}: charged {need}, held {peak}");
+                    if peak > need + beside {
+                        over.push(format!("{name} ({rows} rows, asked {third}): held {peak}, charged {need}"));
+                    }
+                }
+            }
+        }
+        assert!(over.is_empty(), "past the charge:\n{}", over.join("\n"));
+    }
+
+    /// Memory the allocator refuses is the budget's refusal, whichever allocation it is, and never the
+    /// end of the process: in memory, on the way to the tapes, and back.
+    #[test]
+    fn refused_memory_is_an_error() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let search = Search::new(table(3585), matching()).unwrap();
+        for (name, aggs, keys) in cases() {
+            search.aggregate_by(&aggs, &keys, usize::MAX, &mut Third).unwrap(); // the columns' caches filled
+            for budget in [usize::MAX] {
+                let (mut refused, mut done) = (0, false);
+                for n in 1.. {
+                    REFUSE.set(n);
+                    let r = search.aggregate_by(&aggs, &keys, budget, &mut Third).map(|_| ());
+                    let left = REFUSE.replace(0);
+                    if left > 0 {
+                        r.unwrap();
+                        done = true;
+                        break; // it allocates fewer times than that
+                    }
+                    match r {
+                        Err(e) => assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "agg-memory-exceeded", .. })), "{name}, allocation {n}: {e:?}"),
+                        Ok(()) => assert!(budget != usize::MAX, "{name}: allocation {n} was refused, and it didn't matter"),
+                    }
+                    refused += 1;
+                }
+                assert!(done);
+                eprintln!("{name}, {budget} bytes: {refused} allocations refused");
+            }
+        }
+    }
 }
 
 #[test]
