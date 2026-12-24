@@ -494,9 +494,9 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   swap, WAL-logged as a flush is. The pages of the replaced segments are retired and freed by VACUUM
   as before, so on the primary no page is reused while a snapshot that could read it is open. A
   standby has that protection only through `hot_standby_feedback = on`, outside its lag and but for
-  a rare moment (docs/operations.md, "Replicas"):
-  without it, a standby query that reads a page the primary has since reused fails with SQLSTATE
-  40001 and must be retried. A merge left undone is never an error: the statement succeeds and the
+  a rare moment. Without it, a standby query that meets a page the primary has since reused reads the
+  index again, and fails with SQLSTATE 40001 only in the cases that docs/operations.md lists
+  ("Replicas"). A merge left undone is never an error: the statement succeeds and the
   segments wait for a later statement or VACUUM. A cancel or timeout that arrives before the
   attempt's last check ahead of publication makes it leave its merge and give its claimed pages
   back; the statement then ends with that error as it would at any other check. One that arrives
@@ -905,9 +905,11 @@ indexes of every database on a server and stops at the first error.
 - Partitioned tables and inheritance parents: see Execution and scale. Under
   `bitbm25.partition_statistics = global`, an inheritance parent is refused (its children's
   indexes belong to no partitioned index whose statistics could be summed).
-- On a replica, a query that reads pages the primary has since reused, or a count that a merge
-  overtakes, fails with SQLSTATE 40001 and should be retried. `hot_standby_feedback = on` keeps the
-  first from happening outside feedback lag, but for a rare moment (docs/operations.md, "Replicas").
+- On a replica, a query that meets a page the primary has since reused reads the index again, and
+  answers for its own snapshot. It fails with SQLSTATE 40001, and should be retried, if that happens
+  on each of three tries or in a parallel worker. `bitbm25.verify` fails at the first such page.
+  `hot_standby_feedback = on` keeps the pages outside feedback lag, but for a rare moment
+  (docs/operations.md, "Replicas").
 - Rows in the pending list are searched through a segment each backend builds in memory, by
   default again after every insert by anyone: a table under steady inserts pays text analysis in
   every backend that searches it, and the list can grow past `max_mutable_segment_size` before a
