@@ -1623,7 +1623,10 @@ mod spill {
         let mut levels = [0; 12];
         for seed in 0..150 {
             let rows = rows(seed, &s, 3_000);
-            let parts: Vec<Part> = rows.chunks(1_100).map(|c| build_rows(&s, c)).collect();
+            let mut parts: Vec<Part> = rows.chunks(1_100).map(|c| build_rows(&s, c)).collect();
+            if seed % 2 == 1 {
+                parts.reverse(); // the lowest ids come last
+            }
             let mut next = rand(seed * 3 + 1);
             let search = Search::new(parts, random_pred(&mut next)).unwrap();
             let (aggs, keys, third) = (random_aggs(&mut next, &s), random_keys(&mut next, &s), next() % 3 != 0);
@@ -1713,6 +1716,35 @@ mod spill {
             let spilled = ran.spilled.expect("it wrote");
             assert!(spilled.levels > 1 && spilled.levels < 8, "{spilled:?}");
         }
+    }
+
+    /// A group that passes the budget by itself shows equal values as its lowest id has them, its key
+    /// too, wherever that row stands: here in the last part, after ten others.
+    #[test]
+    fn one_group_shows_its_lowest_ids_values() {
+        let s = schema(&[(K::NumericAny, false), (K::Float, false), (K::Int, false)]);
+        let row = |id: u64| {
+            let first = id == 0;
+            let one = Value::Numeric(Decimal::Finite { digits: if first { 1 } else { 100 }, scale: if first { 0 } else { 2 } });
+            Row { id, texts: vec![None], values: vec![one, Value::Float(if first { -0.0 } else { 0.0 }), Value::Int(id as i64)], excluded: false }
+        };
+        let parts = (0..=10u64).rev().map(|p| build_rows(&s, &(p * 1_000..(p + 1) * 1_000).map(row).collect::<Vec<_>>()));
+        let search = Search::new(parts.collect(), Pred::True).unwrap();
+        let aggs = [Agg::CountDistinct(2), Agg::Min(0), Agg::Max(1), Agg::Facet(2), Agg::SumDistinct(0)];
+        let keys = [GroupKey::Column(0), GroupKey::Column(1)];
+        let ran = spilling(&search, &aggs, &keys, 16 << 10, 512, true).unwrap();
+        assert!(ran.spilled.expect("it wrote").levels > 1);
+        let [g] = &ran.groups[..] else { panic!("{} groups", ran.groups.len()) };
+        let one = |digits, scale| Value::Numeric(Decimal::Finite { digits, scale });
+        // (id 0 isn't visible to `Third`, so it is the second row that shows)
+        assert_eq!(format!("{:?}", g.key), format!("{:?}", [one(100, 2), Value::Float(0.0)]));
+        let ran = spilling(&search, &aggs, &keys, 16 << 10, 512, false).unwrap();
+        let [g] = &ran.groups[..] else { panic!("{} groups", ran.groups.len()) };
+        assert_eq!(format!("{:?}", g.key), format!("{:?}", [one(1, 0), Value::Float(-0.0)]));
+        assert_eq!(format!("{:?}", (&g.states[1].min, &g.states[2].max)), format!("{:?}", (Some(one(1, 0)), Some(Value::Float(-0.0)))));
+        let Some(bitbm25::Sum::Exact(sum)) = &g.states[4].sum else { panic!("{:?}", g.states[4]) };
+        assert_eq!((&sum.magnitude[..], sum.scale), (&[1u8][..], 0));
+        assert_same(&ran.groups, &search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap(), "in memory");
     }
 
     /// FILTERs alone can pass a small budget: with no row at all, matching or visible, there is one
