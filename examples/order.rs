@@ -9,6 +9,7 @@
 //!   order parts <corpus> <perm> <cuts,...> <out.seg>    a part per cut of the arrival order, merged as a build
 //!                                                       merges (PREPARED=1: as an inserter and VACUUM do)
 //!   order blocks <fwd> <perm> <length|added>            the (term, block) pairs of the order, by the terms' frequency
+//!   order plan <rows,...>                              which of a build's files `merge_plan` merges
 //!   order bench <seg> <queries.tsv> <label>             instructions and counters by kind of query
 //!                                                       (DUMP=<file>: and each query's instructions)
 use bitbm25::*;
@@ -742,6 +743,10 @@ fn main() {
             let v = usage();
             println!("merge\t{}\tbytes {}\tcrc {:016x}\tseconds {:.1}\tminstr {:.0}", arg(3), bytes, crc(arg(5)), t.elapsed().as_secs_f64(), (v.0 - u.0) as f64 / 1e6);
             parts.iter().for_each(|p| std::fs::remove_file(p).unwrap());
+        }
+        "plan" => {
+            let rows = arg(2).split(',').map(|r| SegmentStats::new(r.parse().unwrap(), 0, 1)).collect::<Vec<_>>();
+            println!("plan\t{}\t{:?}", arg(2), merge_plan(&rows, 0.2));
         }
         "bench" => bench(arg(2), arg(3), arg(4)),
         x => panic!("no command {x}"),
