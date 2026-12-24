@@ -106,8 +106,9 @@ Not kept after the call:
 - PostgreSQL's own memory for the call: the document, the query and the result, each the size of its
   value, in PostgreSQL's memory contexts.
 - What a bound snippet reads of the index to count a term's documents is what a search for that term
-  reads, and no limit covers either: the list of segments, the list of the parts to search, and one
-  pending row at a time.
+  reads, and no limit covers either: the list of the parts to search, and one pending row at a time.
+  The list of segments is outside the limit too, but the session keeps it for its next searches, as
+  a search does.
 
 Some memory inside the limit is allocated without a check for failure: the analyzer's lists, a
 span's positions and intervals, the matcher's positions, and `highlight_info`'s JSON. If the
