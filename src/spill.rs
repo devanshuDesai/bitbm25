@@ -693,8 +693,8 @@ impl Spiller<'_> {
 
     /// How many tapes to split into, when a `share` of the rows filled the budget: 1.5 times as many
     /// as that asks for (nodeAgg.c's `HASHAGG_PARTITION_FACTOR`), a power of two from 4 to
-    /// `MAX_TAPES`. A quarter of the budget holds their buffers and one more's, so there may be
-    /// fewer, but at least 2. Any number gives the same groups.
+    /// `MAX_TAPES`. A quarter of what `m` has to share holds their buffers and one more's, so there
+    /// may be fewer, but at least 2. Any number gives the same groups.
     fn fan(&self, share: f64, m: &Meter) -> usize {
         fan(share, m, &**self.tapes.borrow())
     }

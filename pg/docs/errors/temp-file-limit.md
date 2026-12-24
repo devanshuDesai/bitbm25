@@ -24,6 +24,8 @@ doesn't fit again. (A facet over an array splits its elements, 4 bytes more for 
 
 - The parts of one split share a file, which is deleted when the last of them has been read. So the
   files on disk at once hold each row once, and once more the rows of a part that is being split again.
+  As for a HashAggregate, Postgres sets blocks aside for each part while they are written, which leaves
+  gaps: a file of 16 MB of rows in 129 parts took 24 MB.
 - What is written in all is about the rows' size times the splits a row goes through: one for many
   small groups. A group too large by itself is read once for each of its `DISTINCT` aggregates, facets,
   percentiles and ordered aggregates, and each of those can write its rows again.
