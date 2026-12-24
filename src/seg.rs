@@ -3062,18 +3062,24 @@ pub(crate) struct TermIter<'a> {
 impl TermIter<'_> {
     /// Moves to the next term; `term` then names it.
     pub(crate) fn next(&mut self) -> Option<Meta> {
-        self.step(Meta::read).map(|(_, m)| m)
+        self.advance()?;
+        let (positions, field) = self.entry();
+        Some(Meta::read(&self.idx.lex, &mut self.pos, positions, field))
     }
 
     /// `next` for a caller with no use for the term's statistics: how many leading bytes the term
     /// keeps of the one this walk read before it.
     pub(crate) fn next_name(&mut self) -> Option<usize> {
-        self.step(|lex, pos, positions, _| Meta::skip(lex, pos, positions)).map(|(shared, _)| shared)
+        let shared = self.advance()?;
+        let (positions, _) = self.entry();
+        Meta::skip(&self.idx.lex, &mut self.pos, positions);
+        Some(shared)
     }
 
-    /// Moves to the next term, whose statistics `meta` reads or steps over (`Meta::read`).
-    #[inline]
-    fn step<T>(&mut self, meta: impl FnOnce(&[u8], &mut usize, bool, u16) -> T) -> Option<(usize, T)> {
+    /// Reads the next term's name, up to its statistics: how many leading bytes it keeps. (Inlined, and
+    /// apart from what reads the statistics: handed on together, the two cost `next` 7% on x86-64.)
+    #[inline(always)]
+    fn advance(&mut self) -> Option<usize> {
         self.left = self.left.checked_sub(1)?;
         let lex = &self.idx.lex;
         let shared = get_varint(lex, &mut self.pos) as usize;
@@ -3081,8 +3087,14 @@ impl TermIter<'_> {
         self.term.truncate(shared);
         self.term.extend_from_slice(lex.get(self.pos..self.pos.saturating_add(len)).unwrap_or(&[]));
         self.pos = self.pos.saturating_add(len);
+        Some(shared)
+    }
+
+    /// Whether the term's statistics have positions, and its field.
+    #[inline(always)]
+    fn entry(&self) -> (bool, u16) {
         let field = key_field(&self.term, self.idx.multi());
-        Some((shared, meta(lex, &mut self.pos, self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field)))
+        (self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field)
     }
 
     /// How many terms `next` has yet to give.
@@ -5787,9 +5799,12 @@ mod v7 {
             let seg = b.finish().unwrap();
             let idx = seg.index();
             let (mut named, mut read) = (idx.terms(), idx.terms());
-            while let Some((shared, _)) = read.step(Meta::read) {
-                assert_eq!(named.next_name(), Some(shared));
-                assert_eq!(named.term(), read.term());
+            let mut before = Vec::new();
+            while read.next().is_some() {
+                let shared = named.next_name().unwrap();
+                assert_eq!((named.term(), named.pos), (read.term(), read.pos));
+                assert_eq!(before.get(..shared), read.term().get(..shared), "what a term keeps of the one before");
+                before = read.term().to_vec();
             }
             assert!(named.next_name().is_none() && idx.terms_count() == 4_501);
         }

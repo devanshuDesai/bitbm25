@@ -105,9 +105,10 @@ a filter with '' 12 a block of 64 rows over 1,000 entries.
     from before this step.
 
   Against 271eaf03 on Zen 4: the count -1.3% (six rounds of six), fuzzy with a prefix of two -27 and -35% (two
-  binaries), patterns without a prefix -55 to -85%. `TermIter::next`, which merges use, goes through a shared step
-  now: merges of two segments of a million terms take 0.02 to 0.09% more instructions, and no difference in
-  time was shown. Builds and other merges take the same instructions.
+  binaries), patterns without a prefix -55 to -85%. `TermIter::next`, which merges use, went through a step shared
+  with `next_name` at first: merges of two segments of a million terms took 0.02 to 0.09% more instructions, and a
+  VACUUM of 100,000 new rows 0.22% more. The two share only what reads a term's name now. Builds and other merges
+  take the same instructions.
 - **Rows and keys that are '' (group 3), not done.** What is left: 30 calls for each '' row of a build, 2 a row
   of `min()` once '' is the least, a few for each '' row of `bitbm25.facet`, and one for each comparison of a
   `partition_by` key with ''. Two ways were built and taken out:
