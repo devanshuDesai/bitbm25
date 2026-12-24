@@ -1393,7 +1393,7 @@ impl Search {
         // time, ids ascending within each.
         const CHUNK: usize = 1 << 16;
         let (mut at, mut rest, mut failed) = (0, Vec::with_capacity(CHUNK), None);
-        let (mut asked, mut alone) = (0u64, 0u64); // rows asked about alone, and those said true to
+        let (mut asked, mut known) = (0, 0); // rows asked about alone, and those said true to
         let bad = std::cell::Cell::new(false); // `failed` is set: the scan can stop
         let flush = |vis: &mut V, rest: &mut Vec<u64>, sure: &mut u64| -> io::Result<()> {
             rest.sort_unstable();
@@ -1411,12 +1411,14 @@ impl Search {
                 }
                 ids.clear();
                 ids_of(idx, b, rows, &mut ids);
-                let ask = asked < 256 + 8 * alone;
-                asked += if ask { ids.len() as u64 } else { 0 };
+                if asked < 256 + 8 * known {
+                    let n = ids.len();
+                    ids.retain(|&id| !vis.all_visible(id..=id));
+                    asked += n;
+                    known += n - ids.len();
+                }
                 for &id in &ids {
-                    if ask && vis.all_visible(id..=id) {
-                        alone += 1;
-                    } else if covered(id) {
+                    if covered(id) {
                         sure += 1;
                     } else {
                         rest.push(id);
@@ -1436,7 +1438,7 @@ impl Search {
         if !rest.is_empty() {
             flush(vis, &mut rest, &mut sure)?;
         }
-        Ok(sure + alone)
+        Ok(sure + known as u64)
     }
 
     /// Calls `f` with every matching, unexcluded row's id, in no promised order, until it returns
