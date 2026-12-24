@@ -1334,7 +1334,7 @@ impl Search {
     }
 
     /// `count`, as one part of another call (no search of its own in the counters).
-    fn count_rows(&self, vis: &mut impl Visibility) -> io::Result<u64> {
+    fn count_rows<V: Visibility>(&self, vis: &mut V) -> io::Result<u64> {
         let latch = self.latch();
         latch.check()?;
         let stop = || latch.stopped();
@@ -1386,12 +1386,13 @@ impl Search {
             }
         }
         let covered = |id: u64| merged.get(merged.partition_point(|r| r.1 < id)).is_some_and(|r| r.0 <= id);
-        // Second pass, over the same blocks in the same order: the other rows go to the host a
-        // bounded chunk at a time, ids ascending within each.
+        // Second pass, over the same blocks in the same order. A block's rows can span the heap, so
+        // one page of it can have had the block said false to: each row is asked about alone. The
+        // others go to the host a bounded chunk at a time, ids ascending within each.
         const CHUNK: usize = 1 << 16;
         let (mut at, mut rest, mut failed) = (0, Vec::with_capacity(CHUNK), None);
         let bad = std::cell::Cell::new(false); // `failed` is set: the scan can stop
-        let mut flush = |rest: &mut Vec<u64>, sure: &mut u64| -> io::Result<()> {
+        let flush = |vis: &mut V, rest: &mut Vec<u64>, sure: &mut u64| -> io::Result<()> {
             rest.sort_unstable();
             *sure += vis.count_visible(rest)?;
             rest.clear();
@@ -1408,14 +1409,14 @@ impl Search {
                 ids.clear();
                 ids_of(idx, b, rows, &mut ids);
                 for &id in &ids {
-                    if covered(id) {
+                    if vis.all_visible(id..=id) || covered(id) {
                         sure += 1;
                     } else {
                         rest.push(id);
                     }
                 }
                 if rest.len() >= CHUNK - 64 && !latch.stopped() {
-                    failed = flush(&mut rest, &mut sure).err();
+                    failed = flush(vis, &mut rest, &mut sure).err();
                     bad.set(failed.is_some());
                 }
             }),
@@ -1426,7 +1427,7 @@ impl Search {
         }
         latch.after()?;
         if !rest.is_empty() {
-            flush(&mut rest, &mut sure)?;
+            flush(vis, &mut rest, &mut sure)?;
         }
         Ok(sure)
     }

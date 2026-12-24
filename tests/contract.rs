@@ -529,7 +529,7 @@ mod visibility {
         }
     }
 
-    fn check(c: &Corpus, q: &Query, fickle: u32, visible: impl Fn(u64) -> bool) {
+    fn check(c: &Corpus, q: &Query, fickle: u32, visible: impl Fn(u64) -> bool) -> Host {
         let mut ids: Vec<u64> = c.rows.iter().map(|r| r.0).collect();
         ids.sort_unstable();
         let mut host = Host { visible: ids.iter().copied().filter(|&i| visible(i)).collect(), ids, fickle, calls: 0, true_ranges: vec![], passed: vec![] };
@@ -547,6 +547,7 @@ mod visibility {
         }
         let want: HashSet<u64> = matching.into_iter().filter(|&id| !in_true(id)).collect();
         assert_eq!(seen, want, "every other matching row is passed exactly once");
+        host
     }
 
     #[test]
@@ -560,6 +561,22 @@ mod visibility {
                     check(&c, &q, fickle, |id| (id >> 16) % 5 != 0); // whole pages hidden
                     check(&c, &q, fickle, |id| id.wrapping_mul(0x2545F4914F6CDD1D) >> 60 != 0); // scattered rows hidden
                 }
+            }
+        }
+    }
+
+    /// A block's rows can span the heap, since a segment orders them by length: one hidden page among
+    /// them sends the host the rows on that page, not every row of the block.
+    #[test]
+    fn only_rows_of_hidden_pages_are_passed() {
+        let docs = oracle::corpus(20_000, 38, 40);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 2, |i| ((i as u64 / 20) << 16) | (i as u64 % 20), some);
+            let hidden = |id: u64| (id >> 16) % 100 == 7;
+            for q in [Query::Term("t0".into()), Query::Or(vec![Query::Term("t3".into()), Query::Term("t9".into())])] {
+                let host = check(&c, &q, 0, |id| !hidden(id));
+                let passed: Vec<u64> = host.passed.concat();
+                assert!(!passed.is_empty() && passed.iter().all(|&id| hidden(id)), "{tuning} {q:?}: {} rows passed, {} on hidden pages", passed.len(), passed.iter().filter(|&&id| hidden(id)).count());
             }
         }
     }
