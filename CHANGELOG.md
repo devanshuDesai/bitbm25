@@ -228,6 +228,9 @@ of it from `main` called themselves 0.1.0, and
 - A keyword filter looks its constants up in a segment's dictionary once a segment, not once for each
   64 rows. Patterns that every term is tested against (such as `*foo*`) and filters with the empty
   string no longer compare empty strings, which glibc does slowly on processors such as Zen 4.
+- Patterns no longer read the statistics of the terms they pass, and fuzzy ones no longer decode terms
+  of ASCII. A comparison of a number column with a constant chooses what its operator asks for once for
+  each 64 rows, not for each row.
 - x86-64 builds target x86-64-v2, which has POPCNT and SSE4.2. The ranked scan uses SSE on x86-64.
 
 ### Packaging
