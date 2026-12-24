@@ -2720,7 +2720,7 @@ mod tests {
     }
 
     /// Whole searches over two integer columns without NULLs in two segments: a comparison beside a word
-    /// that is in all of a block's rows, in some and in one or two, under a NOT, and beside one with the
+    /// that is in all of a block's rows, in some and in one or none, under a NOT, and beside one with the
     /// other column, counted and ranked; and alone, counted.
     #[test]
     fn integer_filters_find_their_rows() {
@@ -2770,10 +2770,11 @@ mod tests {
         }
     }
 
-    /// A value whose tag isn't its column's, as only a damaged file has, is NULL to a filter, and its
-    /// block's other rows are still told apart, whether few of them are asked about or all.
+    /// A NULL's tag where the column has none, as only a damaged file has it: that row passes no
+    /// comparison, and its block's other rows are still told apart, whether few of them are asked about or
+    /// all.
     #[test]
-    fn a_damaged_integer_is_a_null_to_a_filter() {
+    fn a_damaged_integer_fails_a_filter_alone() {
         use crate::{scan::SegFilters, CmpOp, Filter};
         let mut o = BuildOptions::default();
         o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Int, false)]));
