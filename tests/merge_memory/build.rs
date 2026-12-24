@@ -187,6 +187,31 @@ fn assert_same(what: &str, got: &[u8], want: &[u8]) {
     assert!(got == want, "{what}: {}", difference(got, want));
 }
 
+/// How each run keeps column `c`'s values: the tag of their section (1: plain).
+fn encodings(parts: &[Part], c: u16) -> Vec<u16> {
+    runs(parts)
+        .iter()
+        .map(|run| {
+            let b: &[u8] = (**run).as_ref();
+            let u = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+            let table = 64 + 64 * u(52) as usize + 8 * u(54) as usize;
+            let e = (0..u(12) as usize).map(|i| table + 32 * i).find(|&e| (u(e), u(e + 2)) == (13, c)).expect("a column has its values' section");
+            u(e + 4)
+        })
+        .collect()
+}
+
+/// An array of a few keywords, which a run keeps plain where one row (`id % each == 9`) has so many
+/// that they take more bytes than the whole column does as codes.
+fn plain_tags(id: u64, each: u64, wide: usize) -> Value<'static> {
+    let n = if id % each == 9 { wide } else { (id % 5) as usize };
+    let tag = |i: usize| match (id as usize + i) % 11 {
+        10 => Value::Null,
+        k => Value::Keyword(format!("tag-name-{}", k % 3).into_bytes().into()),
+    };
+    if id % 13 == 0 { Value::Null } else { Value::Multi((0..n).map(tag).collect::<Vec<_>>().into()) }
+}
+
 /// Rows of `s` in runs, `at(i)` saying which one row `i` is in.
 fn split(s: &Schema, rows: &[Row], k: usize, mut at: impl FnMut(usize) -> usize) -> Vec<Part> {
     let mut to: Vec<Vec<&Row>> = vec![Vec::new(); k];
@@ -377,6 +402,10 @@ fn large_cases() -> Vec<MCase> {
         let x = r.next();
         (vec![Some("k".into())], vec![word(format!("{x:016x}/{id}")), word(format!("customer/{:07}", x % 60_000)), Value::Multi((0..x % 4).map(|i| word(format!("tag{}", (x >> (9 * i)) % 50_000))).collect::<Vec<_>>().into())])
     }), Some(s)));
+    // keywords runs keep plain, 160,000 of them each
+    let s = one(vec![keyword(true)]);
+    all.push(mcase("plain keywords", four(Some(&s), 240_000, &|id, _| (vec![Some("p".into())], vec![plain_tags(id, 60_000, 50_000)])), Some(s)));
+    assert_eq!(encodings(&all[all.len() - 1].parts, 0), [1; 4]);
     // 200 columns
     let s = one((0..200).map(|c| ColumnSpec::new([ColumnKind::Int, ColumnKind::Float, ColumnKind::Bool, ColumnKind::Keyword][c % 4].clone(), c % 8 > 3)).collect());
     all.push(mcase("200 columns", four(Some(&s), 20_000, &|id, r| {
@@ -460,6 +489,11 @@ fn streamed_merge_in_passes() {
         last = passes;
     }
     assert_eq!(last, 298, "two runs at a time");
+    // rows as added, which only their runs' order numbers
+    let c = mcase("40 runs as added", (0..40).map(|k| added(k * 30..(k + 1) * 30, |id| format!("a{} b", id % 7))).collect(), None);
+    let (got, _, passes) = measured(&c, 0);
+    assert_same("40 runs as added", &got, &w0_output(&c, 1));
+    assert_eq!(passes, 38);
     // eight at a time: a run takes this much
     let short = |id: u64, _: &mut Rng| (vec![Some(format!("p{} q", id % 90))], vec![]);
     let c = mcase("500 runs", (0..500).map(|k| input(None, k * 20..(k + 1) * 20, k, short).part).collect(), None);
@@ -482,10 +516,12 @@ fn spilling() -> MCase {
         let (a, b) = if k == 1 { (9, 4) } else { (4, 9) };
         let texts = vec![t(a), t(b)];
         let word = |s: String| Value::Keyword(s.into_bytes().into());
-        let tags = if id % 5 == 0 { Value::Null } else { Value::Multi((0..id % 4).map(|i| word(format!("t{}", (id * 31 + i) % 700))).collect::<Vec<_>>().into()) };
+        let tags = plain_tags(id, 6_000, 5_000);
         (texts, vec![word(format!("{:x}", id.wrapping_mul(0x9e37_79b9_7f4a_7c15))), tags, Value::Multi(vec![Value::Float((id % 1_000) as f64 / 4.0)].into())])
     }).part).collect();
-    mcase("spilling", parts, Some(s))
+    let c = mcase("spilling", parts, Some(s));
+    assert_eq!(encodings(&c.parts, 1), [1; 3]);
+    c
 }
 
 /// Every file call of a merge that spills, failing: an error each time, and no file left.
