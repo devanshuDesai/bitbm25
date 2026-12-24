@@ -140,7 +140,6 @@ pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, Position
 pub(crate) use seg::{Index, Order};
 
 use scan::{QTerm, Seg, Sink};
-use seg::SHIFT;
 
 /// BM25's k1 and b. Chosen per index when it is built and written in each segment; every segment a
 /// query reads must share them.
@@ -3423,6 +3422,7 @@ mod py {
 
 #[cfg(test)]
 mod tests {
+    use super::seg::SHIFT;
     use super::*;
     pub(crate) use crate::oracle::{brute_rows, corpus, edits, random_query, wild};
     use std::collections::HashSet;

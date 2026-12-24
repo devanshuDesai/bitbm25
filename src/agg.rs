@@ -602,6 +602,8 @@ pub struct AggState {
     pub bools: Option<(bool, bool)>,
     /// `Facet`'s buckets.
     pub buckets: Vec<(Value<'static>, u64)>,
+    /// The rows of the buckets left out of those, all buckets together (`AggParts::facet_top`).
+    pub others: u64,
     /// `Percentile`'s values, one per fraction (`Float` for `cont`).
     pub percentiles: Vec<Value<'static>>,
     /// `Collect`'s values, in order.
@@ -1525,6 +1527,15 @@ impl Acc {
         Ok(true)
     }
 
+    /// A DISTINCT sum at a running scale at the one its output shows.
+    fn settle_scale(&mut self, m: &mut Meter) -> io::Result<()> {
+        let top = self.ext.as_ref().and_then(|e| e.reps.values().map(|r| r.1).max());
+        match (&mut self.wide, top) {
+            (Some(w), Some(top)) => w.rescale(top, m),
+            _ => Ok(()),
+        }
+    }
+
     /// Codes counted by `take_codes` as values: each (part, code) decoded once and merged by its
     /// canonical bytes into the value path's state.
     fn settle(&mut self, a: &Agg, col: u16, decode: &dyn Fn(u32, u16, u64) -> Value<'static>, cx: &mut Cx) -> io::Result<()> {
@@ -1592,7 +1603,7 @@ impl Acc {
             }
             Agg::SumDistinct(_) | Agg::AvgDistinct(_) if scale == RUNNING => {
                 // the sum's scale is the largest its values have, each as its lowest id shows it:
-                // `state` takes it from `reps`, whatever order the rows came in
+                // `settle` takes it from `reps`, whatever order the rows came in
                 let e = Acc::ext(&mut self.ext, m)?;
                 match e.reps.get_mut(cx.canon(&v)) {
                     Some(rep) => {
@@ -2438,13 +2449,23 @@ impl Groups {
         Made { aggs: self.aggs, scales: self.scales, groups: Box::new(self.single.into_iter().chain(self.index.into_values()).chain(self.collided.into_values())), left }
     }
 
-    /// Codes counted as values (`Acc::settle`), in every group.
+    /// Codes counted as values (`Acc::settle`), and DISTINCT sums at their last scale, in every group.
     pub(crate) fn settle(&mut self, decode: &dyn Fn(u32, u16, u64) -> Value<'static>) -> io::Result<()> {
         if self.aggs.iter().any(|a| matches!(a, Agg::Facet(_) | Agg::CountDistinct(_))) {
             for e in self.single.iter_mut().chain(self.index.values_mut()).chain(self.collided.values_mut()) {
                 for (a, acc) in self.aggs.iter().zip(&mut e.accs) {
                     if let Agg::Facet(c) | Agg::CountDistinct(c) = a {
                         acc.settle(a, *c, decode, &mut self.cx)?;
+                    }
+                }
+            }
+        }
+        let sums = |a: &Agg, scale: i16| scale == RUNNING && matches!(base_agg(a), Agg::SumDistinct(_) | Agg::AvgDistinct(_));
+        if self.aggs.iter().zip(&self.scales).any(|(a, &scale)| sums(a, scale)) {
+            for e in self.single.iter_mut().chain(self.index.values_mut()).chain(self.collided.values_mut()) {
+                for ((a, acc), &scale) in self.aggs.iter().zip(&mut e.accs).zip(&self.scales) {
+                    if sums(a, scale) {
+                        acc.settle_scale(&mut self.cx.meter)?;
                     }
                 }
             }
@@ -2557,9 +2578,6 @@ pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> io::Result<AggState> {
         Agg::Min(_) => AggState { count: acc.count, min: acc.min.map(|m| m.1), ..Default::default() },
         Agg::Max(_) => AggState { count: acc.count, max: acc.max.map(|m| m.1), ..Default::default() },
         Agg::CountDistinct(_) | Agg::SumDistinct(_) | Agg::AvgDistinct(_) => {
-            if let (Some(w), Some(top)) = (&mut acc.wide, ext().reps.values().map(|r| r.1).max()) {
-                w.rescale(top, &mut Meter::unlimited())?;
-            }
             let (sum, (min, max)) = if matches!(a, Agg::CountDistinct(_)) { (None, (None, None)) } else { (acc.sum(scale), acc.float_range()) };
             AggState { count: acc.count, distinct: Some(acc.count), sum, min, max, ..Default::default() }
         }
@@ -2950,6 +2968,7 @@ mod wide_tests {
             for (id, v) in rows {
                 acc.take(&Agg::SumDistinct(0), id, v, RUNNING, &|_| unreachable!(), &mut cx).unwrap();
             }
+            acc.settle_scale(&mut cx.meter).unwrap();
             // 1.0 - 7 + 0.0000
             let want = BigSum { negative: true, magnitude: vec![0xea, 0x60], scale: 4, ..Default::default() };
             assert_eq!(state(&Agg::SumDistinct(0), acc, RUNNING).unwrap().sum, Some(Sum::Exact(want)), "reversed {back}");

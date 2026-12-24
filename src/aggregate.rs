@@ -228,10 +228,10 @@ impl Search {
             ),
         };
         visited?;
+        latch.after()?; // (first: the host says stop once, and past the budget the rows are visited again)
         if let Some(e) = failed.take() {
             return Err(e);
         }
-        latch.after()?;
         if everything {
             return Ok(());
         }
@@ -421,6 +421,7 @@ impl<'a> Rows<'a> {
         if dict_keys[part] {
             memo.key(idx, &asked.keys, part, row, &value, bytes, m)?;
         } else {
+            key.clear(); // (`add` leaves a key that no group took)
             asked.keys.iter().try_for_each(|k| agg::key_value(k, &value).map(|v| key.push(v)))?;
             bytes.clear();
             agg::key_into(key, bytes);

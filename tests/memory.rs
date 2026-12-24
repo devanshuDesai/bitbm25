@@ -326,6 +326,57 @@ mod aggregates {
         assert!(over.is_empty(), "past the charge:\n{}", over.join("\n"));
     }
 
+    /// A distinct sum shows its largest value's scale, each as its lowest id has it. Where those ids
+    /// come last the sum grows at the end, thousands of digits in every group: that is charged too.
+    #[test]
+    fn a_distinct_sums_last_scale_is_charged() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const GROUPS: u64 = 500;
+        let part = |ids: std::ops::Range<u64>, zeros: usize| {
+            let mut o = BuildOptions::default();
+            o.schema = Some(Schema::new(SchemaId::default(), vec![], vec![ColumnSpec::new(ColumnKind::Int, false), ColumnSpec::new(ColumnKind::NumericAny, false)]));
+            let mut b = Builder::new(o).unwrap();
+            let one = Value::numeric_from_text(&format!("1.{}", "0".repeat(zeros)), None).unwrap();
+            ids.for_each(|id| b.add_row(id, &[], &[Value::Int((id % GROUPS) as i64), one.clone()]).unwrap());
+            Part::new(b.finish().unwrap(), None)
+        };
+        let search = Search::new(vec![part(GROUPS..2 * GROUPS, 1), part(0..GROUPS, 9_000)], Pred::True).unwrap();
+        for agg in [Agg::SumDistinct(1), Agg::Filtered(Box::new(Agg::AvgDistinct(1)), Pred::True)] {
+            let run = |budget| search.aggregate_by(&[agg.clone()], &[GroupKey::Column(0)], budget, &mut AllVisible);
+            let (out, free) = peak_of(|| run(usize::MAX).unwrap());
+            let Some(Sum::Exact(sum)) = &out.groups[7].states[0].sum else { panic!("no sum") };
+            assert_eq!((sum.scale, sum.magnitude.len() > 3_000), (9_000, true));
+            let need = least(8 * free, |b| run(b).is_ok());
+            let (_, peak) = peak_of(|| run(need).unwrap());
+            assert!(peak <= need + (8 << 10), "{agg:?}: held {peak}, charged {need}");
+        }
+    }
+
+    /// The ranges and the values an ordered aggregate leaves for later hold none of its order keys,
+    /// however long those are and however often it splits.
+    #[test]
+    fn what_waits_in_order_is_small() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const ROWS: u64 = 3_000;
+        let mut o = BuildOptions::default();
+        o.schema = Some(Schema::new(SchemaId::default(), vec![], vec![ColumnSpec::new(ColumnKind::Int, false), ColumnSpec::new(ColumnKind::Keyword, false)]));
+        let mut b = Builder::new(o).unwrap();
+        for id in 0..ROWS {
+            b.add_row(id, &[], &[Value::Int(id as i64), kw(format!("{:06}{}", id * 7_919 % ROWS, "k".repeat(9_000)))]).unwrap();
+        }
+        let search = Search::new(vec![Part::new(b.finish().unwrap(), None)], Pred::True).unwrap();
+        let aggs = [Agg::Collect { col: 0, order: vec![SortKey::Column { col: 1, desc: false, nulls_first: false }], limit: None }];
+        let mut want: Vec<u64> = (0..ROWS).collect();
+        want.sort_by_key(|id| id * 7_919 % ROWS);
+        let budget = 168 << 10;
+        let mut tapes = MemTapes::apart(BLOCK, apart);
+        let (_, peak) = peak_of(|| spilling(&search, &aggs, &[], budget, false, &mut tapes, &mut |g| apart(&mut || assert!(g.states[0].values.iter().zip(&want).all(|(v, id)| *v == Value::Int(*id as i64))))).unwrap());
+        // (and the row of the table at hand: its order key read, then copied into its item)
+        let row = ROWS as usize * std::mem::size_of::<Value>() + 2 * 9_006;
+        eprintln!("held {peak} under {budget}, with a row of {row}, {} tapes", tapes.made());
+        assert!(peak <= budget + row + (4 << 10), "held {peak} under {budget}, with a row of {row}");
+    }
+
     /// The heap bytes of one output row.
     fn row_bytes(g: &Group) -> usize {
         fn value(v: &Value) -> usize {
@@ -359,7 +410,7 @@ mod aggregates {
         }
     }
 
-    /// Past its budget an aggregate holds the budget, the tapes' buffers included, and one output row:
+    /// Past its budget an aggregate holds the budget, all that its tapes hold included, and one output row:
     /// three times that row's values at most, while a vector of them grows.
     #[test]
     fn spilled_heap_within_budget() {
@@ -372,6 +423,7 @@ mod aggregates {
                 // (several near each other: a table's doublings leave a different rest of each)
                 for budget in [168 << 10, 184 << 10, 208 << 10, 232 << 10, 256 << 10, 1 << 20] {
                     let mut tapes = MemTapes::apart(BLOCK, apart);
+                    tapes.beside = 16 << 10;
                     let (mut row, mut groups) = (0, 0);
                     let (whole, peak) = peak_of(|| spilling(&search, &aggs, &keys, budget, third, &mut tapes, &mut |g| (row, groups) = (row_bytes(&g).max(row), groups + 1)).unwrap());
                     eprintln!("{name}, {budget} bytes, asked about {third}: whole {whole}, {} tapes, {groups} groups, held {peak}, {} past the budget, a row of {row}", tapes.made(), peak.saturating_sub(budget));
@@ -474,16 +526,30 @@ mod aggregates {
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let search = Search::new(table(3585), matching()).unwrap();
         for (name, aggs, keys) in cases() {
-            search.aggregate_by(&aggs, &keys, usize::MAX, &mut Third).unwrap(); // the columns' caches filled
+            let sorted = |mut groups: Vec<String>| {
+                groups.sort_unstable();
+                groups
+            };
+            // (and the columns' caches filled)
+            let want = sorted(search.aggregate_by(&aggs, &keys, usize::MAX, &mut Third).unwrap().groups.iter().map(|g| format!("{g:?}")).collect());
             for budget in [usize::MAX, 64 << 10] {
                 let (mut refused, mut done) = (0, false);
                 for n in 1.. {
                     REFUSE.set(n);
+                    let mut got = Vec::new();
                     let r = match budget {
                         usize::MAX => search.aggregate_by(&aggs, &keys, budget, &mut Third).map(|_| ()),
-                        _ => spilling(&search, &aggs, &keys, budget, true, &mut MemTapes::apart(512, apart), &mut |_| ()).map(|_| ()),
+                        _ => spilling(&search, &aggs, &keys, budget, true, &mut MemTapes::apart(512, apart), &mut |g| {
+                            let left = REFUSE.replace(0); // (the test's own allocations are never refused)
+                            got.push(format!("{g:?}"));
+                            REFUSE.set(left);
+                        })
+                        .map(|_| ()),
                     };
                     let left = REFUSE.replace(0);
+                    if budget != usize::MAX && r.is_ok() {
+                        assert!(sorted(got) == want, "{name}, allocation {n}: another answer");
+                    }
                     if left > 0 {
                         r.unwrap();
                         done = true;

@@ -26,8 +26,13 @@ pub struct MemTapes {
     pub written: u64,
     pub read: u64,
     pub most_open: usize, // the most buffers at once
+    /// What the tapes hold beside their buffers, from the first one on.
+    pub beside: usize,
+    store: Vec<u8>,
     /// Fails the n-th call from now (1 the next), once.
     pub fail_in: Option<u64>,
+    /// Ends every tape after this many bytes read of it, as if there were no more.
+    pub ends_after: usize,
 }
 
 #[allow(dead_code)] // each test binary uses its share
@@ -37,7 +42,7 @@ impl MemTapes {
     }
 
     pub fn apart(buffer: usize, apart: fn(&mut dyn FnMut())) -> MemTapes {
-        MemTapes { tapes: Vec::new(), buffer, apart, written: 0, read: 0, most_open: 0, fail_in: None }
+        MemTapes { tapes: Vec::new(), buffer, apart, written: 0, read: 0, most_open: 0, beside: 0, store: Vec::new(), fail_in: None, ends_after: usize::MAX }
     }
 
     pub fn made(&self) -> usize {
@@ -73,8 +78,15 @@ impl Tapes for MemTapes {
         self.buffer
     }
 
+    fn held(&self) -> usize {
+        self.beside
+    }
+
     fn create(&mut self) -> io::Result<TapeId> {
         self.call()?;
+        if self.tapes.is_empty() {
+            self.store = Vec::with_capacity(self.beside);
+        }
         let apart = self.apart;
         apart(&mut || self.tapes.push(Tape::default()));
         self.open(self.tapes.len() - 1);
@@ -105,7 +117,7 @@ impl Tapes for MemTapes {
         self.open(t.0 as usize);
         let tape = &mut self.tapes[t.0 as usize];
         assert!(tape.reads.is_some() && !tape.closed, "{t:?} is read before it was rewound, or after it was closed");
-        let n = buf.len().min(tape.data.len() - tape.at);
+        let n = buf.len().min(tape.data.len().min(self.ends_after).saturating_sub(tape.at));
         buf[..n].copy_from_slice(&tape.data[tape.at..tape.at + n]);
         tape.at += n;
         self.read += n as u64;

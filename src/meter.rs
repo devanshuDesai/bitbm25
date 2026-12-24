@@ -37,12 +37,20 @@ impl Meter {
         Meter { used: 0, peak: 0, budget, shares: budget, limbs: 0 }
     }
 
+    /// A meter of `budget` bytes of which `held` are taken: caches and buffers share what is left.
+    pub(crate) fn beside(budget: usize, held: usize) -> io::Result<Meter> {
+        let mut m = Meter { shares: budget.saturating_sub(held), ..Meter::new(budget) };
+        m.take(held)?;
+        Ok(m)
+    }
+
     /// A meter for states no budget holds. There is nothing for a cache to take a share of.
     pub(crate) fn unlimited() -> Meter {
         Meter { shares: 0, ..Meter::new(usize::MAX) }
     }
 
-    /// An `n`th of the budget: the most a cache or a buffer may be, whose size is a choice.
+    /// An `n`th of the budget, or of what `beside` left of it: the most a cache or a buffer may be,
+    /// whose size is a choice.
     pub(crate) fn share(&self, n: usize) -> usize {
         self.shares / n
     }
@@ -190,12 +198,17 @@ impl Meter {
     }
 }
 
+/// The refusal of an allocator that was asked for `bytes`: the budget's, whatever that was.
+#[cold]
+pub(crate) fn refused(bytes: usize) -> io::Error {
+    crate::agg::refusal(io::ErrorKind::OutOfMemory, "agg-memory-exceeded", format!("the allocator refused the aggregate {bytes} bytes"), vec![("used", bytes.to_string()), ("budget", bytes.to_string())])
+}
+
 /// An empty vector with room for exactly `n` items. An allocator that refuses it is the budget's
 /// refusal, whatever the budget said. (`Vec::try_reserve_exact`, which has a buffer to grow in mind,
 /// takes 40 instructions more: a group makes three of these.)
 #[inline]
 pub(crate) fn reserved<T>(n: usize) -> io::Result<Vec<T>> {
-    let refused = |bytes: usize| crate::agg::refusal(io::ErrorKind::OutOfMemory, "agg-memory-exceeded", format!("the allocator refused the aggregate {bytes} bytes"), vec![("used", bytes.to_string()), ("budget", bytes.to_string())]);
     if n == 0 || std::mem::size_of::<T>() == 0 {
         return Ok(Vec::new());
     }
