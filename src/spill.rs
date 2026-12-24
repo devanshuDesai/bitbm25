@@ -231,6 +231,7 @@ impl Search {
         let mut rec = vec![0u8; size];
         // one block: its matching rows, for each FILTER those it holds for, and the rows' scores
         let mut block = |part: usize, b: u32, mask: u64, holds: &[u8], scores: &[f32; 64]| -> io::Result<()> {
+            latch.check()?;
             let idx = views[part].0;
             let (lo, hi) = id_range(idx, b, mask);
             let sure = everything || vis.all_visible(lo..=hi);
@@ -327,6 +328,7 @@ impl Search {
             let mut last = None;
             // what stands before block `at` holds no row for this FILTER
             let mut block = |at: (usize, u32), rows: u64| -> io::Result<()> {
+                latch.check()?;
                 ascends(&mut last, at);
                 let Some(r) = &mut before else {
                     if rows == 0 {
