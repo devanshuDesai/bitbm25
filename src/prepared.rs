@@ -744,7 +744,7 @@ impl crate::Merge {
         let cuts = batch_count(&segs, self.threads)?.min(groups).saturating_sub(1) as u64;
         let nb = cuts + 1;
         let npf = fields.iter().filter(|f| f.positions).count() as u64;
-        let e1 = 12 * live + 20 * n;
+        let e1 = 12 * live + 32 * n; // the rows; each input: its cursor, and its (length, id, input, row)
         let e2 = 4 * all_rows + 24 * n + 8;
         let e3 = 16 * live;
         let e4 = fields.iter().map(|f| 4 * live + if f.nulls { live } else { 0 } + f.texts as u64).sum::<u64>() + seg::field_inputs_bytes(nf);
@@ -792,7 +792,7 @@ impl PreparedMerge {
         let threads = self.threads as u64;
         let largest = s.bounds.iter().copied().max().unwrap_or(0);
         // the rows (row, input, its row there), and the length merge's heap and cursors
-        let e1 = 12 * live + 20 * n;
+        let e1 = 12 * live + 32 * n; // the rows; each input: its cursor, and its (length, id, input, row)
         let e2 = 4 * s.all_rows as u64 + 24 * n + 8;
         let e3 = 16 * live;
         let e4 = s.fields.iter().map(|f| 4 * live + if f.nulls { live } else { 0 } + 8 * f.ext as u64 + f.texts as u64).sum::<u64>() + seg::field_inputs_bytes(s.shape.nf);
@@ -1283,19 +1283,20 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
             let dl = |k: usize, r: usize| segs[k].0.fields.get(sh.by).map_or(0, |f| f.dl(r));
             for k in 0..segs.len() {
                 if let Some(r) = first_live(k, 0)? {
-                    heap.push(std::cmp::Reverse((dl(k, r), k as u32, r as u32)));
+                    heap.push(std::cmp::Reverse((dl(k, r), segs[k].0.id(r), k as u32, r as u32)));
                     next[k] = r + 1;
                 }
             }
             while let Some(std::cmp::Reverse(mut x)) = heap.pop() {
-                // the first input's rows for as long as they come before the next input's first:
-                // its rows of one length always do, so the heap turns once a stretch, not a row
-                let (k, until) = (x.1 as usize, heap.peek().map(|h| h.0));
+                // the first input's rows for as long as they come before the next input's first, so
+                // the heap turns once a stretch, not a row. (An input from before ties went by id
+                // may have equal lengths out of id order: its rows then keep their own order.)
+                let (k, until) = (x.2 as usize, heap.peek().map(|h| h.0));
                 loop {
-                    rows.push(x);
+                    rows.push((x.0, x.2, x.3));
                     let Some(r) = first_live(k, next[k])? else { break };
                     next[k] = r + 1;
-                    x = (dl(k, r), k as u32, r as u32);
+                    x = (dl(k, r), segs[k].0.id(r), k as u32, r as u32);
                     if until.is_some_and(|u| x > u) {
                         heap.push(std::cmp::Reverse(x));
                         break;
@@ -1307,7 +1308,7 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
                 pieces(idx.rows(), &mut t, |p| rows.extend(p.filter(|&r| is_live(del, r)).map(|r| (idx.fields.get(sh.by).map_or(0, |f| f.dl(r)), k as u32, r as u32))))?;
             }
             if sh.order == Order::Length {
-                rows.sort_unstable();
+                rows.sort_unstable_by_key(|&(dl, k, r)| (dl, segs[k as usize].0.id(r as usize)));
             }
         }
     }

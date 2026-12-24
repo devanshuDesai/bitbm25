@@ -3089,17 +3089,37 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path,
         None => first.meta.clone(),
     };
     let by = meta.order_field.unwrap_or(0) as usize;
-    // Every live row as (length in the order field, segment, row), in its new order.
+    // Every live row as (length in the order field, segment, row), in its new order: by length, then
+    // id. Inputs in that order themselves are merged; others (ties by id came later) are sorted.
     let live = |del: &[u64], row: usize| del.get(row >> SHIFT).is_none_or(|w| w >> (row & 63) & 1 == 0);
     let mut rows: Vec<(u32, u32, u32)> = Vec::new();
+    let key = |s: usize, r: usize| (segs[s].0.fields.get(by).map_or(0, |f| f.dl(r)), segs[s].0.id(r));
+    if order == Order::Length && segs.iter().all(|s| s.0.order() == Order::Length && s.0.meta.order_field.map(|f| f as usize) == Some(by)) {
+        rows.reserve_exact(segs.iter().map(|s| s.0.rows()).sum());
+        let next = |s: usize, from: usize| (from..segs[s].0.rows()).find(|&r| live(segs[s].1, r)).map(|r| (key(s, r), s as u32, r as u32));
+        let mut heap: std::collections::BinaryHeap<_> = (0..segs.len()).filter_map(|s| next(s, 0)).map(std::cmp::Reverse).collect();
+        while let Some(std::cmp::Reverse(mut x)) = heap.pop() {
+            let until = heap.peek().map(|h| h.0);
+            loop {
+                rows.push((x.0 .0, x.1, x.2));
+                let Some(y) = next(x.1 as usize, x.2 as usize + 1) else { break };
+                x = y;
+                if until.is_some_and(|u| x > u) {
+                    heap.push(std::cmp::Reverse(x));
+                    break;
+                }
+            }
+        }
+    } else {
     for (s, &(idx, del)) in segs.iter().enumerate() {
         rows.extend((0..idx.rows()).filter(|&r| live(del, r)).map(|r| (idx.fields.get(by).map_or(0, |f| f.dl(r)), s as u32, r as u32)));
     }
+    if order == Order::Length {
+        rows.sort_unstable_by_key(|&(_, s, r)| key(s as usize, r as usize));
+    }
+    }
     if rows.len() >= u32::MAX as usize {
         return Err(refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
-    }
-    if order == Order::Length {
-        rows.sort_unstable();
     }
     const GONE: u32 = u32::MAX;
     let mut new_of: Vec<Vec<u32>> = segs.iter().map(|s| vec![GONE; s.0.rows()]).collect();
