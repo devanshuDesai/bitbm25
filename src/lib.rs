@@ -136,6 +136,7 @@ pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, Position
 pub(crate) use seg::{Index, Order};
 
 use scan::{QTerm, Seg, Sink};
+#[cfg(test)]
 use seg::SHIFT;
 
 /// BM25's k1 and b. Chosen per index when it is built and written in each segment; every segment a
