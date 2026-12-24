@@ -49,8 +49,8 @@ const NONE: u32 = u32::MAX;
 /// How a segment numbers its rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Order {
-    /// Shortest rows first. Bounds for ranked search are tight; a host maps rows to its ids with
-    /// `Index::ids`.
+    /// Shortest rows first, equal lengths by id, so a set of rows has one order however it was split.
+    /// Bounds for ranked search are tight; a host maps rows to its ids with `Index::ids`.
     #[default]
     Length,
     /// As added (or, after a merge, segment by segment). Row masks then line up with the host's own
@@ -4969,9 +4969,12 @@ impl Builder {
         if !fields.is_empty() {
             meta.order_field = Some(by as u16);
         }
-        // Final row of each added row: by length (ties in the order added), or as added.
+        // Final row of each added row: by length, equal lengths by id, or as added.
         let mut by_new: Vec<u32> = (0..ids.len() as u32).collect();
         if order == Order::Length {
+            if !ids.is_sorted() {
+                by_new.sort_by_key(|&r| ids[r as usize]);
+            }
             by_new.sort_by_key(|&r| fields.get(by).map_or(0, |f| f.dl[r as usize]));
         }
         let mut new_of = vec![0u32; ids.len()];

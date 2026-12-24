@@ -3090,16 +3090,10 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path,
     };
     let by = meta.order_field.unwrap_or(0) as usize;
     // Every live row as (length in the order field, segment, row), in its new order.
-    let live = |del: &[u64], row: usize| del.get(row >> SHIFT).is_none_or(|w| w >> (row & 63) & 1 == 0);
-    let mut rows: Vec<(u32, u32, u32)> = Vec::new();
-    for (s, &(idx, del)) in segs.iter().enumerate() {
-        rows.extend((0..idx.rows()).filter(|&r| live(del, r)).map(|r| (idx.fields.get(by).map_or(0, |f| f.dl(r)), s as u32, r as u32)));
-    }
+    let mut rows = Vec::with_capacity(segs.iter().map(|s| s.0.rows()).sum());
+    prepared::new_order(segs, order, by, &mut rows, &mut prepared::HostTicker::new(stop))?;
     if rows.len() >= u32::MAX as usize {
         return Err(refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
-    }
-    if order == Order::Length {
-        rows.sort_unstable();
     }
     const GONE: u32 = u32::MAX;
     let mut new_of: Vec<Vec<u32>> = segs.iter().map(|s| vec![GONE; s.0.rows()]).collect();
