@@ -7,6 +7,7 @@
 //!   order perm <fwd> <order> <out.perm>                 the rows' order of arrival (see `perm`)
 //!   order build <corpus> <perm> <length|added> <out.seg>
 //!   order parts <corpus> <perm> <cuts,...> <out.seg>    a part per cut of the arrival order, merged
+//!   order blocks <fwd> <perm> <length|added>            the (term, block) pairs of the order, by the terms' frequency
 //!   order bench <seg> <queries.tsv> <label>             instructions and counters by kind of query
 //!                                                       (DUMP=<file>: and each query's instructions)
 use bitbm25::*;
@@ -683,6 +684,25 @@ fn main() {
             p.iter().for_each(|&d| assert!(!std::mem::replace(&mut seen[d as usize], true)));
             println!("perm\t{}\tseconds {:.1}\tminstr {:.0}", arg(3), t.elapsed().as_secs_f64(), (usage().0 - u.0) as f64 / 1e6);
             std::fs::write(arg(4), bytes_of(&p)).unwrap();
+        }
+        "blocks" => {
+            let f = Fwd::load(arg(2));
+            let mut p = read_perm(arg(3));
+            if arg(4) == "length" {
+                p.sort_by_key(|&d| f.dl[d as usize]);
+            }
+            // by df: under a 1000th of the rows, a 100th, a 10th, and the rest: postings, blocks
+            let (mut last, mut sum) = (vec![u32::MAX; f.df.len()], [[0u64; 2]; 4]);
+            for (b, rows) in p.chunks(64).enumerate() {
+                for (t, _) in rows.iter().flat_map(|&d| f.doc(d)) {
+                    let c = [1000, 100, 10].iter().take_while(|&&x| f.df[t as usize] as usize * x >= f.n()).count();
+                    sum[c][0] += 1;
+                    if std::mem::replace(&mut last[t as usize], b as u32) != b as u32 {
+                        sum[c][1] += 1;
+                    }
+                }
+            }
+            println!("blocks\t{}", sum.iter().map(|x| format!("{} {} {:.3}", x[0], x[1], x[1] as f64 / x[0] as f64)).collect::<Vec<_>>().join("\t"));
         }
         "build" => {
             let (text, lines) = read_lines(arg(2));
