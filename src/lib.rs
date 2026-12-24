@@ -1411,7 +1411,7 @@ impl Search {
                 }
                 ids.clear();
                 ids_of(idx, b, rows, &mut ids);
-                if asked < 256 + 8 * known {
+                if asked < 64 + 8 * known {
                     let n = ids.len();
                     ids.retain(|&id| !vis.all_visible(id..=id));
                     asked += n;
