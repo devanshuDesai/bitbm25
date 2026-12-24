@@ -60,7 +60,7 @@
 
 ## Errors
 
-- [agg-memory-exceeded](errors/agg-memory-exceeded.md): An aggregate computed in the index needs more memory than its budget, 4 × work_mem
+- [agg-memory-exceeded](errors/agg-memory-exceeded.md): Retired: an aggregate computed in the index that needs more memory than 4 × work_mem now writes temporary files
 - [analyzed-row-invalid](errors/analyzed-row-invalid.md): A row passes a limit of the record it is analyzed into at INSERT, or a stored record breaks the rules it was written under (corruption)
 - [analyzer-not-built](errors/analyzer-not-built.md): The index names a tokenizer whose cargo feature this build lacks
 - [array-shape-unsupported](errors/array-shape-unsupported.md): A covered array value with more than one dimension or a lower bound other than 1
@@ -130,6 +130,7 @@
 - [synonym-rule-invalid](errors/synonym-rule-invalid.md): A synonym rule doesn't parse, or a term has a word the field's search analyzer drops
 - [synonym-too-many-alternatives](errors/synonym-too-many-alternatives.md): A run has more synonym alternatives than max_alternatives
 - [table-access-method](errors/table-access-method.md): The table uses another table access method
+- [temp-file-limit](errors/temp-file-limit.md): Postgres's own: a session's temporary files, an aggregate's included, would take more than temp_file_limit
 - [tinql-at-least-too-wide](errors/tinql-at-least-too-wide.md): An `AT LEAST` inside a span past 64 combinations
 - [tinql-bad-range-bound](errors/tinql-bad-range-bound.md): A bound of `A TO B` analyzes to no term or to several
 - [tinql-bad-regex](errors/tinql-bad-regex.md): The regex after `MATCHES` (or a wildcard's) doesn't compile

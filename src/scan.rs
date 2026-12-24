@@ -2255,6 +2255,45 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
     }
 }
 
+/// Scores every row `plan` holds TRUE in one segment, excluded rows left out, as `rank_tree` scores
+/// it, with nothing pruned and nothing kept: `sink` gets each block in turn, its rows as a mask, and
+/// their scores by their place in the block.
+pub(crate) fn score_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], sink: &mut dyn FnMut(&Index, u32, u64, &[f32; 64])) {
+    let shape = Shape::Any;
+    let mut s = Scan::<false>::new(seg, &shape);
+    s.filters = SegFilters::new(&plan.filters);
+    *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
+    let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
+    let (blocks, mut any, mut scores) = (seg.idx.blocks(), [0u64; WINDOW as usize], [0f32; 64]);
+    for b0 in (0..blocks).step_by(WINDOW as usize) {
+        if (seg.stop)() {
+            return;
+        }
+        let b1 = (b0 + WINDOW).min(blocks);
+        let any = &mut any[..(b1 - b0) as usize];
+        any.fill(!plan.needs_term as u64);
+        if plan.needs_term {
+            seg.terms.iter().flatten().for_each(|t| t.p.or_into(b0, any));
+        }
+        for b in (b0..b1).filter(|b| any[(b - b0) as usize] != 0) {
+            s.locate_terms(b);
+            let rows = s.kept(b, s.tri(b, &plan.root, plan).t);
+            if rows == 0 {
+                continue;
+            }
+            if let Some(c) = seg.counters {
+                c.scored(rows);
+            }
+            for r in each_row(rows) {
+                let mut acc = 0f64;
+                s.score_node(b, r, &plan.root, plan, fields, &field_of, &mut acc);
+                scores[r as usize] = acc as f32;
+            }
+            sink(seg.idx, b, rows, &scores);
+        }
+    }
+}
+
 /// What a search keeps of a row `rank_tree` kept, when it keeps any (`with_rows`, the general
 /// path's truths, `with_contributions`): out of its row loop, which none of them is on by default.
 #[inline(never)]

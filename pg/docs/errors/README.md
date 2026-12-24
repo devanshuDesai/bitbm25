@@ -63,7 +63,8 @@ An error raised through pg_bitbm25's diagnostic catalog ends its HINT with `See 
 | [exclusions-refused](exclusions-refused.md) | XX000 | A bulk delete's exclusions were refused: a segment or its exclusion changed outside the locks |
 | [array-shape-unsupported](array-shape-unsupported.md) | 22023 | A covered array value with more than one dimension or a lower bound other than 1 |
 | [json-path-not-indexed](json-path-not-indexed.md) | 54000 | `==>` on a jsonb path past the index's discovery limits (depth 20, 1,000 paths) |
-| [agg-memory-exceeded](agg-memory-exceeded.md) | 54000 | An aggregate computed in the index needs more memory than its budget, 4 × work_mem |
+| [agg-memory-exceeded](agg-memory-exceeded.md) | 54000 | Retired: an aggregate computed in the index that needs more memory than 4 × work_mem now writes temporary files |
+| [temp-file-limit](temp-file-limit.md) | 53400 | Postgres's own: a session's temporary files, an aggregate's included, would take more than temp_file_limit |
 | [pushed-expression-error](pushed-expression-error.md) | 22012 / 2201G / 22008 / 22003 / 22000 | A key expression or aggregate argument computed in the index raised an error on a stored value |
 | [column-type-unsupported](column-type-unsupported.md) | 22023 | A column type the index can't cover |
 | [keyword-citext](keyword-citext.md) | 22023 | A citext column under bitbm25_keyword_ops |

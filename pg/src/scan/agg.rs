@@ -1207,7 +1207,8 @@ unsafe fn agg_plans(cx: &Cx, aggrefs: &[(*mut pg_sys::Aggref, Option<usize>)], t
 
 /// The groups `keys` make of `input`'s rows (1 without keys), and the bytes the scan's state takes
 /// by Postgres's own group estimates and column widths, with what the engine keeps beside the
-/// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem. A group count
+/// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem, unless a FILTER
+/// holds a `==>`: Postgres's aggregation can't answer that, so no estimate leaves it to it. A group count
 /// estimated without statistics is a guess (I2): the memory check takes the input rows for it, an
 /// upper bound, while the path's rows keep the guess.
 unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, keys: &[*mut pg_sys::Node], scan: &AggScan, agg_args: &[Option<*mut pg_sys::Node>]) -> Result<f64, NotPushed> {
@@ -1263,7 +1264,7 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
         }
         let hidden = 1.0 - (*input).allvisfrac;
         bytes += rows * hidden * 24.0 + rows.min((tuples / 64.0).ceil()) * (16.0 + 8.0 * hidden);
-        if bytes > pg_sys::work_mem as f64 * 1024.0 {
+        if bytes > pg_sys::work_mem as f64 * 1024.0 && !filters.iter().any(|f| f.has_leaf()) {
             return Err(NotPushed { rule: Rule::AggregateUnsupported, what: format!("estimated state of {} bytes exceeds work_mem", bytes as u64) });
         }
         Ok(groups)
@@ -1567,8 +1568,13 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
 // ---- execution: the budget, errors, and Postgres's values ----
 
 /// The engine's memory budget for one aggregate run: four times `work_mem` (spec "Cost and
-/// memory": an estimate low by up to four times still completes).
+/// memory": an estimate low by up to four times still runs in memory). Past it the run writes
+/// temporary files (`scan::spill`).
 pub(crate) fn budget() -> usize {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if let Some(bytes) = crate::mutations::agg_budget() {
+        return bytes;
+    }
     // SAFETY: a plain read of the GUC.
     let kb = unsafe { pg_sys::work_mem }.max(0) as usize;
     kb.saturating_mul(1024).saturating_mul(4)
@@ -1623,20 +1629,14 @@ fn expression_message(cause: &str, function: &str, value: &str) -> Option<(PgSql
     Some((code, message.to_string()))
 }
 
-/// Raises an error of `aggregate_by` as Postgres's: `agg-memory-exceeded` with the size needed,
-/// `pushed-expression-error` with Postgres's own SQLSTATE and message for its cause; anything else
-/// as any engine error.
+/// Raises an error of an aggregate run as Postgres's: `pushed-expression-error` with Postgres's own
+/// SQLSTATE and message for its cause; memory that the allocator refused (past its budget a run
+/// writes temporary files) as a failed palloc raises it; anything else as any engine error.
 pub(crate) fn raise_aggregate_error(e: io::Error) -> ! {
-    if let Some(bitbm25::Diagnostic::Refused { id, values, .. }) = bitbm25::diagnostic(&e) {
+    if let Some(bitbm25::Diagnostic::Refused { id, construct, values, .. }) = bitbm25::diagnostic(&e) {
         let value = |k: &str| values.iter().find(|v| v.0 == k).map(|v| v.1.as_str()).unwrap_or("");
         match *id {
-            "agg-memory-exceeded" => {
-                let used: u64 = value("used").parse().unwrap_or(0);
-                Diag::new("agg-memory-exceeded", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("bitbm25 aggregate needs more memory than its budget of {} bytes (4 × work_mem)", value("budget")))
-                    .detail(format!("{used} bytes in use when the budget was passed"))
-                    .hint(format!("SET work_mem = '{}kB' or more, or SET bitbm25.enable_aggregate_scan = off.", used.div_ceil(4096)))
-                    .raise()
-            }
+            "agg-memory-exceeded" => crate::diag::out_of_memory(construct.clone()),
             "pushed-expression-error" => {
                 if let Some((code, message)) = expression_message(value("cause"), value("function"), value("value")) {
                     Diag::new("pushed-expression-error", code, message).detail(format!("cause = {}, function = {}", value("cause"), value("function"))).hint(EXPRESSION_HINT).raise()
@@ -1923,7 +1923,7 @@ pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState, calls: &mut Calls) -> 
                     t => t.map(|t| t.max(0) as u32),
                 };
                 let (elem, _) = crate::facet::input_kind(a.input).expect("recognized over a type facet counts");
-                (crate::facet::render(buckets, nulls, top, elem), false)
+                (crate::facet::render(buckets, st.others, nulls, top, elem), false)
             }
             // NULL only for a group with no input rows (M6)
             Fin::ArrayAgg if st.values.is_empty() => null,

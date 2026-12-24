@@ -48,10 +48,12 @@ mod unit {
         for r in RETIRED {
             assert!(!ids.contains(*r), "{r} is raised again: take it off RETIRED");
         }
+        // or one of Postgres's own errors that a statement of ours can meet, which names no page
+        const POSTGRES: &[&str] = &["temp-file-limit"];
         for e in std::fs::read_dir(root.join("docs/errors")).unwrap() {
             let name = e.unwrap().file_name().into_string().unwrap();
             let id = name.strip_suffix(".md").unwrap_or(&name);
-            assert!(id == "README" || ids.contains(id) || RETIRED.contains(&id), "docs/errors/{name} is no error's page");
+            assert!(id == "README" || ids.contains(id) || RETIRED.contains(&id) || POSTGRES.contains(&id), "docs/errors/{name} is no error's page");
         }
     }
 

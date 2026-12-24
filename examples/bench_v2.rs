@@ -14,16 +14,20 @@
 //!
 //! Covering (piece 7): a second index with eight covered columns (int, bigint, timestamptz,
 //! float8, numeric(12,2), keyword, keyword[], tstzrange) runs filtered and column-ordered top-k,
-//! aggregates (GROUP BY keyword, two keys, date_bin, count(DISTINCT), percentile_cont, moments),
+//! aggregates (GROUP BY keyword, two keys, date_bin, count(DISTINCT), percentile_cont, moments, a
+//! FILTER, half the rows' visibility asked about),
 //! facets beside a top 10, and array and range filters. `PLAIN=1` builds every column PLAIN (the
-//! encodings' baseline); `ONLY=<substring>` runs the matching workloads only.
+//! encodings' baseline); `ONLY=<substring>` runs the matching workloads only. `ONLY=covered` stops
+//! before this second index: `ONLY=vered/` runs every `covered/` workload of both. `NEED=1` prints
+//! the memory each whole-index aggregate needs (`need<TAB>name<TAB>bytes`) instead of timing it;
+//! `SPILL=<bytes>` runs each within that budget, on the disk where it needs more.
 
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
 use std::borrow::Cow;
 
-use bitbm25::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, GroupKey, Part, PositionGaps, Pred, Query, RangeFlags, RangeOp, RangeValue, Schema, SchemaId, Search, Segment, SortKey, TextValue, TinqlOptions, Value, Weighting};
+use bitbm25::{Agg, AggOutput, Aggregated, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, GroupKey, Part, PositionGaps, Pred, Query, RangeFlags, RangeOp, RangeValue, Schema, SchemaId, Search, Segment, SortKey, TapeId, Tapes, TextValue, TinqlOptions, Value, Visibility, Weighting};
 
 /// Instructions this process has retired so far (macOS `proc_pid_rusage`, `ri_instructions`).
 #[cfg(target_os = "macos")]
@@ -194,7 +198,7 @@ fn main() -> std::io::Result<()> {
         }
         let passes: usize = std::env::var("LOOP").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
         let by = vec![SortKey::Column { col: 1, desc: false, nulls_first: false }];
-        let t0 = Instant::now();
+        let (before, t0) = (instructions(), Instant::now());
         let mut n = 0;
         for q in queries.iter().cycle().take(queries.len() * passes) {
             let s = Search::new(two.clone(), leaf(0, q))?;
@@ -204,6 +208,9 @@ fn main() -> std::io::Result<()> {
             };
         }
         let ms = t0.elapsed().as_secs_f64() * 1e3 / (queries.len() * passes) as f64;
+        if let (Some(a), Some(b)) = (before, instructions()) {
+            println!("instructions\t{name}/mean\t{}", b - a);
+        }
         println!("{name:<24} {:>5} queries {ms:>10.3} ms mean  ({n} results)", queries.len() * passes);
         Ok(())
     };
@@ -394,15 +401,28 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
     // whole-index aggregates, and facets beside each query's top 10
     let reps: usize = std::env::var("AGG_REPS").ok().and_then(|n| n.parse().ok()).unwrap_or(20);
     let all = Search::new(parts.clone(), Pred::True)?;
-    let agg = |name: &str, aggs: &[Agg], keys: &[GroupKey]| -> std::io::Result<()> {
+    let agg_seen = |name: &str, aggs: &[Agg], keys: &[GroupKey], run: &dyn Fn(&[Agg], &[GroupKey], usize) -> std::io::Result<AggOutput>| -> std::io::Result<()> {
         if only(name) {
             return Ok(());
         }
-        std::hint::black_box(all.aggregate_by(aggs, keys, usize::MAX, &mut AllVisible)?);
+        std::hint::black_box(run(aggs, keys, usize::MAX)?);
+        if std::env::var("NEED").is_ok_and(|n| n == "1") {
+            // the least budget it fits, found by halving
+            let (mut no, mut yes) = (0, 1usize << 32);
+            while yes - no > 1 {
+                let mid = no + (yes - no) / 2;
+                if run(aggs, keys, mid).is_ok() { yes = mid } else { no = mid }
+            }
+            println!("need\t{name}\t{yes}");
+            return Ok(());
+        }
+        if let Some(budget) = std::env::var("SPILL").ok().and_then(|b| b.parse().ok()) {
+            return spilled(name, reps, &all, aggs, keys, budget);
+        }
         let before = instructions();
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
-            std::hint::black_box(all.aggregate_by(aggs, keys, usize::MAX, &mut AllVisible)?);
+            std::hint::black_box(run(aggs, keys, usize::MAX)?);
         }
         let secs = t0.elapsed().as_secs_f64();
         if let (Some(a), Some(b)) = (before, instructions()) {
@@ -411,6 +431,7 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
         println!("{name:<32} agg    {reps:>5} runs    {:>10.1} qps", reps as f64 / secs);
         Ok(())
     };
+    let agg = |name: &str, aggs: &[Agg], keys: &[GroupKey]| agg_seen(name, aggs, keys, &|aggs, keys, budget| all.aggregate_by(aggs, keys, budget, &mut AllVisible));
     agg("covered/count", &[Agg::Count(None)], &[])?;
     agg("covered/one-key-sum", &[Agg::Count(None), Agg::Sum(4)], &[GroupKey::Column(0)])?;
     agg("covered/group-keyword", &[Agg::Count(None)], &[GroupKey::Column(5)])?;
@@ -420,6 +441,9 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
     agg("covered/percentile-cont", &[Agg::Percentile { col: 3, fractions: vec![0.5, 0.9, 0.99], cont: true }], &[])?;
     agg("covered/moments", &[Agg::Moments(4)], &[])?;
     agg("covered/facet-tags", &[Agg::Facet(6)], &[])?;
+    let cheap = Pred::Filter(Filter::Cmp { col: 3, op: CmpOp::Lt, value: Value::Float(100.0) });
+    agg("covered/filtered-sum", &[Agg::Count(None), Agg::Filtered(Box::new(Agg::Sum(4)), cheap)], &[GroupKey::Column(5)])?;
+    agg_seen("covered/half-visible-sum", &[Agg::Count(None), Agg::Sum(4)], &[GroupKey::Column(5)], &|aggs, keys, budget| all.aggregate_by(aggs, keys, budget, &mut HalfVisible))?;
     // facets beside a top 10: the window path's engine work (an aggregate, then the bounded top 10)
     if !only("covered/facets-top10") {
         let searches: Vec<Search> = queries.iter().filter_map(|q| Search::new(parts.clone(), leaf(q)).ok()).collect();
@@ -436,6 +460,117 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
         println!("{:<32} top10  {:>5} queries {:>10.1} qps", "covered/facets-top10", searches.len(), searches.len() as f64 / secs);
     }
     Ok(())
+}
+
+/// One aggregate within `budget` bytes, on the disk where it passes them: its instructions, its time
+/// and what it wrote, a run.
+fn spilled(name: &str, reps: usize, all: &Search, aggs: &[Agg], keys: &[GroupKey], budget: usize) -> std::io::Result<()> {
+    let (before, t0) = (instructions(), Instant::now());
+    let (mut last, mut groups) = (None, 0);
+    for _ in 0..reps {
+        let mut tapes = FileTapes { dir: std::env::temp_dir().join(format!("bitbm25-bench-{}", std::process::id())), tapes: Vec::new() };
+        std::fs::create_dir_all(&tapes.dir)?;
+        groups = match all.aggregate_spilling(aggs, keys, budget, &mut AllVisible, &mut tapes)? {
+            Aggregated::Whole(out) => std::hint::black_box(out).groups.len(),
+            Aggregated::Parts(mut parts) => {
+                let mut n = 0;
+                while let Some(g) = parts.next_group(&mut tapes)? {
+                    std::hint::black_box(g);
+                    n += 1;
+                }
+                last = parts.spilled();
+                n
+            }
+        };
+        std::fs::remove_dir_all(&tapes.dir)?;
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+    let n = before.zip(instructions()).map_or(0, |(a, b)| (b - a) / reps as u64);
+    let s = last.unwrap_or_default();
+    println!("spill\t{name}\t{budget} bytes\t{groups} groups\t{n} instructions\t{ms:.2} ms\t{} tapes read\t{} levels\t{} bytes written\t{} bytes held", s.batches, s.levels, s.written, s.peak);
+    Ok(())
+}
+
+/// Tapes as files, each with a buffer of 8 KiB.
+struct FileTapes {
+    dir: std::path::PathBuf,
+    tapes: Vec<Option<FileTape>>,
+}
+
+enum FileTape {
+    Write(std::io::BufWriter<std::fs::File>),
+    Read(BufReader<std::fs::File>),
+}
+
+impl FileTapes {
+    fn path(&self, t: TapeId) -> std::path::PathBuf {
+        self.dir.join(t.0.to_string())
+    }
+}
+
+impl Tapes for FileTapes {
+    fn buffer(&self) -> usize {
+        8 << 10
+    }
+
+    fn create(&mut self) -> std::io::Result<TapeId> {
+        let t = TapeId(self.tapes.len() as u32);
+        let file = std::fs::File::create(self.path(t))?;
+        self.tapes.push(Some(FileTape::Write(std::io::BufWriter::with_capacity(8 << 10, file))));
+        Ok(t)
+    }
+
+    fn write(&mut self, t: TapeId, bytes: &[u8]) -> std::io::Result<()> {
+        match &mut self.tapes[t.0 as usize] {
+            Some(FileTape::Write(w)) => std::io::Write::write_all(w, bytes),
+            _ => unreachable!("written before it is rewound"),
+        }
+    }
+
+    fn rewind(&mut self, t: TapeId, _: bool) -> std::io::Result<()> {
+        if let Some(FileTape::Write(w)) = &mut self.tapes[t.0 as usize] {
+            std::io::Write::flush(w)?;
+        }
+        self.tapes[t.0 as usize] = None; // opened again at the first read
+        Ok(())
+    }
+
+    fn read(&mut self, t: TapeId, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.tapes[t.0 as usize].is_none() {
+            self.tapes[t.0 as usize] = Some(FileTape::Read(BufReader::with_capacity(8 << 10, std::fs::File::open(self.path(t))?)));
+        }
+        let Some(FileTape::Read(r)) = &mut self.tapes[t.0 as usize] else { unreachable!("read after it is rewound") };
+        let mut n = 0;
+        while n < buf.len() {
+            match std::io::Read::read(r, &mut buf[n..])? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        Ok(n)
+    }
+
+    fn close(&mut self, t: TapeId) {
+        self.tapes[t.0 as usize] = None;
+        std::fs::remove_file(self.path(t)).expect("a tape's file");
+    }
+}
+
+/// Every row is visible, and every other run of 1,024 ids must be asked about row by row, as the
+/// rows of a heap whose pages are half all-visible.
+struct HalfVisible;
+impl Visibility for HalfVisible {
+    fn all_visible(&mut self, ids: std::ops::RangeInclusive<u64>) -> bool {
+        ids.start() >> 10 == ids.end() >> 10 && ids.start() >> 10 & 1 == 0
+    }
+    fn count_visible(&mut self, ids: &[u64]) -> std::io::Result<u64> {
+        Ok(ids.len() as u64)
+    }
+    fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> std::io::Result<()> {
+        out.clear();
+        out.resize(ids.len(), true);
+        Ok(())
+    }
 }
 
 struct NoThreshold;

@@ -12,6 +12,8 @@ could not <operation> <file>
 
 A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath. A build scratch segment whose contents the engine rejects after it was opened (a damaged header) is reported here too. That includes the operating system refusing to open or map a cache file (a DETAIL that starts `map:`), which is not corruption. A flush, a merge or a build raises it too when it can't clear the path of its new segment's cache file: something is there that can't be removed, such as a file that a crash left, or the operating system won't say whether anything is. Nothing is published then. A cache build whose copy fails its checksum or the engine's checks raises [index-corrupted](index-corrupted.md) instead.
 
+An aggregate that writes Postgres's temporary files can meet a full disk too. That error is Postgres's own (`could not write to file "base/pgsql_tmp/...": No space left on device`, 53100) and names no page here.
+
 ## Diagnose
 
 The DETAIL has the step that failed (`open`, `create`, `write`, `rename`, ...) and the OS error; the server log names the file. A cache file is rebuilt only when it is missing or its bytes are damaged; when its directory kept vanishing under the build (8 attempts), the DETAIL names the last error.

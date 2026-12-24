@@ -156,7 +156,9 @@ the repository root, builds the release set.
   `GROUP BY` can have any number of keys: covered columns, or `date_trunc`, `date_bin`,
   `width_bucket`, integer division, `floor` and `coalesce` over them (`GROUP BY cat,
   date_trunc('day', ts)`). The planner can decline. When it computes them, `EXPLAIN` shows
-  `Custom Scan (bitbm25 count)`.
+  `Custom Scan (bitbm25 count)`. Groups that need more memory than four times `work_mem` go through
+  Postgres's temporary files. They come out in no order then, so a query that needs one says so
+  with `ORDER BY`.
 - `bitbm25.verify(index, deep => true)` checks the segments of the index's current manifest, their
   exclusions, the pending list, the descriptor, and the segments' cache files on this server
   (`deep => false` skips re-encoding every term). It can't check the maps that backends already
@@ -704,6 +706,10 @@ Bytes` (the parts' serialized bytes the participants held), `Pending Peak` (the 
 bytes one compaction held: its inputs, the other parts and its output) and `Pending Rewritten` (rows
 compactions copied). A parallel leader adds `Pending Accounting: complete`, or `incomplete` when it
 finished before every worker reported (a `LIMIT` reached). They are counted only under `ANALYZE`.
+An aggregate that wrote temporary files adds what a HashAggregate shows: `Batches` (the parts read
+into memory), `Memory Usage` and `Disk Usage` (the most at once; `Peak Memory Usage` and `Disk Usage` in
+the other formats). It visits its rows twice, once until its memory is full and again to write them, and
+the counters above count both.
 A role that may not see the table's statistics (row-level security, or no `SELECT` on the index's
 columns, `pg_stats`' rule) sees `Engine Counters: hidden (row-level security)` in place of the row
 and block counts and of the data-dependent pending counters (all but `Pending Prepared`).
@@ -863,7 +869,7 @@ indexes of every database on a server and stops at the first error.
   reverse): the two are equal, and which one is shown follows the index's order.
 - Equal unconstrained `numeric` values of different display scales (`1.5` and `1.50`, also as
   `numrange` bounds) are one value, and which one is shown differs: the index keeps the lowest
-  row's (`min`, `max`, group keys), the first it visits (the `DISTINCT` aggregates), the one whose
+  row's (`min`, `max`, group keys, the `DISTINCT` aggregates), the one whose
   stored form sorts first (ties in `percentile_disc`), and row order among equal values of
   `array_agg(… ORDER BY …)`; Postgres keeps the later in scan order (`numeric_smaller`,
   `numeric_larger`) or its sort's choice. The results are equal by value (`trim_scale`), except

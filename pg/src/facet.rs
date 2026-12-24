@@ -108,11 +108,11 @@ unsafe fn key_text(k: &FacetKey, elem: pg_sys::Oid, out: pg_sys::Oid) -> CString
 
 /// The facet's value: `{"buckets": [{"key": <text>, "count": n}, ...], "other": n, "null": n}`,
 /// buckets by count descending then key ascending, at most `top` of them ("other": the counts of
-/// the rest), `nulls` the NULL rows (A6, A7).
-pub(crate) unsafe fn render(mut buckets: Vec<(FacetKey, u64)>, nulls: u64, top: Option<u32>, elem: pg_sys::Oid) -> pg_sys::Datum {
+/// the rest, and `others`, those of buckets already left out), `nulls` the NULL rows (A6, A7).
+pub(crate) unsafe fn render(mut buckets: Vec<(FacetKey, u64)>, others: u64, nulls: u64, top: Option<u32>, elem: pg_sys::Oid) -> pg_sys::Datum {
     buckets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let keep = top.map_or(buckets.len(), |t| (t as usize).min(buckets.len()));
-    let other: u64 = buckets[keep..].iter().map(|b| b.1).sum();
+    let other: u64 = others + buckets[keep..].iter().map(|b| b.1).sum::<u64>();
     // SAFETY: a StringInfo of the current context; Postgres's own JSON escaping and input.
     unsafe {
         let (mut out, mut varlena) = (pg_sys::InvalidOid, false);
@@ -221,10 +221,10 @@ unsafe fn finalfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
         let arg = (*fcinfo).args.as_slice(1)[0];
         (*fcinfo).isnull = false;
         if arg.isnull {
-            return render(Vec::new(), 0, None, pg_sys::TEXTOID);
+            return render(Vec::new(), 0, 0, None, pg_sys::TEXTOID);
         }
         let st = &*arg.value.cast_mut_ptr::<State>();
-        render(st.buckets.iter().map(|(k, n)| (k.clone(), *n)).collect(), st.nulls, st.top.map(|t| t as u32), st.elem)
+        render(st.buckets.iter().map(|(k, n)| (k.clone(), *n)).collect(), 0, st.nulls, st.top.map(|t| t as u32), st.elem)
     }
 }
 
