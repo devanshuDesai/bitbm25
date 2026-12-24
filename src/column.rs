@@ -208,6 +208,12 @@ thread_local! {
     static FORCE_PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread placed a filter's constants (`ColumnData::place`).
+    static PLACED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Builds on this thread write every column `PLAIN` while `on` (tests compare encodings).
 #[cfg(any(test, feature = "oracle"))]
 #[doc(hidden)]
@@ -1809,6 +1815,8 @@ impl ColumnData {
     /// None when `f` or the column has no code path.
     pub(crate) fn place(&self, f: &crate::Filter) -> Option<Placed> {
         use crate::{CmpOp, Filter, RangeOp};
+        #[cfg(test)]
+        PLACED.set(PLACED.get() + 1);
         let coded = self.code.as_ref()?;
         let sets = |values: &[Value]| values.iter().filter(|v| **v != Value::Null).map(|v| self.bounds(v)).collect::<Option<Vec<_>>>();
         Some(match f {
@@ -2569,6 +2577,39 @@ mod tests {
 
     fn arr(els: Vec<Value<'static>>) -> Value<'static> {
         Value::Multi(els.into())
+    }
+
+    /// A filter's constants are looked up among a column's codes once a segment, however many blocks
+    /// ask, beside a leaf (`count_with`) and alone in a tree.
+    #[test]
+    fn a_filters_constants_are_placed_once_a_segment() {
+        use crate::{CmpOp, Filter, Pred, Query, Search, Weighting};
+        let segment = |from: u64| {
+            let mut o = BuildOptions::default();
+            o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Keyword, false)]));
+            let mut b = Builder::new(o).unwrap();
+            for i in from..from + 6_400 {
+                // every block holds values on both sides of the constants, so its summary settles nothing
+                b.add_row(i, &[Some(TextValue::One("x"))], &[kw(format!("k{:03}", i * 7 % 500).as_bytes())]).unwrap();
+            }
+            Part::new(b.finish().unwrap(), None)
+        };
+        let parts = vec![segment(0), segment(10_000)];
+        let k = |n: u32| kw(format!("k{n:03}").as_bytes());
+        for f in [
+            Filter::Cmp { col: 0, op: CmpOp::Lt, value: k(250) },
+            Filter::Cmp { col: 0, op: CmpOp::Eq, value: k(250) },
+            Filter::In { col: 0, values: vec![k(100), k(400)] },
+            Filter::Prefix { col: 0, prefix: b"k2".to_vec() },
+        ] {
+            let leaf = Pred::Leaf { field: 0, query: Query::Term("x".into()), weight: Weighting::Bm25 };
+            for p in [Pred::And(vec![leaf, Pred::Filter(f.clone())]), Pred::Filter(f.clone())] {
+                let search = Search::new(parts.clone(), p.clone()).unwrap();
+                super::PLACED.set(0);
+                assert!(search.count(&mut AllVisible).unwrap() > 0, "{p:?}");
+                assert_eq!(super::PLACED.get(), 2, "once for each of two segments of 100 blocks: {p:?}");
+            }
+        }
     }
 
     /// Columns of edge values, each built encoded and `PLAIN`: equal values and summaries, the

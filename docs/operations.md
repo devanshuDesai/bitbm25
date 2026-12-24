@@ -294,9 +294,9 @@ on a standby, as on any server.
 | `replay may have reused pages this query was reading; retry` | A query that read the pending list finished after the primary had published so many changes that a page it read could have been reused. In practice, that is a query suspended across a very long run of flushes. |
 | `replay changed the index while this query counted its rows; retry` | A `count(*)` or an aggregate computed in the index was running when replay published a flush of the pending list or a merge. A change that only excludes deleted rows stays exact. |
 
-`hot_standby_feedback = on` stops the first case, except within feedback lag. With feedback on,
-the primary keeps the pages that a standby snapshot may read. Feedback doesn't stop the last
-case.
+`hot_standby_feedback = on` stops the first case, except within feedback lag, and except for a
+snapshot taken just as a merge or a flush replays, which is rare. With feedback on, the primary keeps
+the pages that a standby snapshot may read. Feedback doesn't stop the last case.
 
 Feedback has a cost on the primary. A retired page returns to the free list only once no snapshot
 anywhere in the cluster, in any database, may still read it. With feedback on, standby snapshots

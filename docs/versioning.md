@@ -59,6 +59,11 @@ checks:
 
 `bitbm25.index_info(index) -> 'formats'` shows an index's layout, descriptor and segment versions.
 
+The metapage can end with one more field than earlier builds wrote: the transaction id at which the
+last change retired pages. It needs no new layout version. An older build ignores it and doesn't write
+it back, and this build then waits for the snapshots open at its own next change before it reuses any
+retired page.
+
 The rows of the pending list have no version of their own. Extension 0.1.1 can store a row's analyzed
 terms there, and reads the rows that 0.1.0 stored. A 0.1.0 build reports a row of analyzed terms as
 `index-corrupted`.

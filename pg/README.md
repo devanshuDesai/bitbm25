@@ -493,7 +493,8 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   lock, writes the output's cache file, then publishes the output in place of its inputs with one
   swap, WAL-logged as a flush is. The pages of the replaced segments are retired and freed by VACUUM
   as before, so on the primary no page is reused while a snapshot that could read it is open. A
-  standby has that protection only through `hot_standby_feedback = on`, and only outside its lag:
+  standby has that protection only through `hot_standby_feedback = on`, outside its lag and but for
+  a rare moment (docs/operations.md, "Replicas"):
   without it, a standby query that reads a page the primary has since reused fails with SQLSTATE
   40001 and must be retried. A merge left undone is never an error: the statement succeeds and the
   segments wait for a later statement or VACUUM. A cancel or timeout that arrives before the
@@ -906,7 +907,7 @@ indexes of every database on a server and stops at the first error.
   indexes belong to no partitioned index whose statistics could be summed).
 - On a replica, a query that reads pages the primary has since reused, or a count that a merge
   overtakes, fails with SQLSTATE 40001 and should be retried. `hot_standby_feedback = on` keeps the
-  first from happening outside feedback lag.
+  first from happening outside feedback lag, but for a rare moment (docs/operations.md, "Replicas").
 - Rows in the pending list are searched through a segment each backend builds in memory, by
   default again after every insert by anyone: a table under steady inserts pays text analysis in
   every backend that searches it, and the list can grow past `max_mutable_segment_size` before a
