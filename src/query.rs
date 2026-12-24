@@ -1012,10 +1012,20 @@ impl Edits {
 
     fn within(&mut self, term: &[u8]) -> bool {
         self.died = false;
-        let Ok(text) = std::str::from_utf8(term) else { return false };
+        if self.dead && term.starts_with(&self.bytes) {
+            return false;
+        }
+        // a term of ASCII, as most are, has a character a byte: nothing to check or decode
+        let text = match term.is_ascii() {
+            true => None,
+            false => match std::str::from_utf8(term) {
+                Ok(text) => Some(text),
+                Err(_) => return false,
+            },
+        };
         // by length alone: a term that many characters longer or shorter is too far, and any term
         // is within the longer length of the two
-        let (n, m) = (self.term.len(), text.chars().count());
+        let (n, m) = (self.term.len(), text.map_or(term.len(), |t| t.chars().count()));
         if n.abs_diff(m) > self.max as usize {
             return false;
         }
@@ -1023,11 +1033,8 @@ impl Edits {
             return true;
         }
         let shared = term.iter().zip(&self.bytes).take_while(|(a, b)| a == b).count();
-        if self.dead && shared == self.bytes.len() {
-            return false;
-        }
         // Keep the rows of the whole characters among the shared bytes; read the rest.
-        let (mut keep, mut at) = (0, 0);
+        let (mut keep, mut at) = if self.bytes.len() == self.chars.len() { (shared, shared) } else { (0, 0) };
         while keep < self.chars.len() && at + self.chars[keep].len_utf8() <= shared {
             at += self.chars[keep].len_utf8();
             keep += 1;
@@ -1035,18 +1042,20 @@ impl Edits {
         // every row is at most the band's width (the last row's may be narrower: fixes-fr2 F2)
         let width = (n as u64 + 1).min(2 * u64::from(self.max) + 1);
         if width * (m as u64 + 1) > MAX_EDIT_CELLS {
-            return self.alone(text); // ponytail: no reuse for huge rows; the work stays n·m
+            return std::str::from_utf8(term).is_ok_and(|text| self.alone(text)); // ponytail: no reuse for huge rows; the work stays n·m
         }
         self.chars.truncate(keep);
         self.bytes.truncate(at);
         self.rows.truncate(self.starts[keep + 1..].first().copied().unwrap_or(self.rows.len()));
         self.starts.truncate(keep + 1);
         self.dead = false;
-        for c in text[at..].chars() {
-            if !self.push(c) {
-                (self.dead, self.died) = (true, true);
-                return false;
-            }
+        let alive = match text {
+            None => term[at..].iter().all(|&b| self.push(b as char)),
+            Some(text) => text[at..].chars().all(|c| self.push(c)),
+        };
+        if !alive {
+            (self.dead, self.died) = (true, true);
+            return false;
         }
         self.get(m, n) <= self.max
     }
@@ -1617,6 +1626,19 @@ mod tests {
             }
         }
         assert!(tested > 100_000 && ruled_out > 10_000, "{tested} {ruled_out}");
+    }
+
+    /// A term that isn't UTF-8 (a corrupt lexicon's) matches nothing, and the terms after it are
+    /// tested as if it hadn't come.
+    #[test]
+    fn a_fuzzy_matcher_refuses_what_is_not_text() {
+        for max in [1, 9] {
+            let mut m = fuzzy("abcd", max, 0, true).pattern().unwrap().unwrap();
+            let terms: [(&[u8], bool); 10] = [(b"abcd", true), (b"abc\xff", false), (b"abce", true), (b"\xc3", false), (b"zzzz", max == 9), (b"zzz\xff", false), (b"zzzz", max == 9), ("abcé".as_bytes(), true), (b"abc\xc3", false), (b"abcd", true)];
+            for (term, near) in terms {
+                assert_eq!(m.matches(term), near, "{term:?} within {max}");
+            }
+        }
     }
 
     /// Any distance and locked prefix, through one pattern over sorted terms (the incremental
