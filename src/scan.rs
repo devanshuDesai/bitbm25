@@ -1717,6 +1717,7 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, placed: &std::cell::OnceCell<
             };
             if let Some(c) = c {
                 let (mut out, mut rows) = (Tri::default(), valid & mask);
+                let orders = op.orders(); // settled before the rows, not by a jump for each
                 while rows != 0 {
                     let r = rows.trailing_zeros();
                     rows &= rows - 1;
@@ -1739,15 +1740,7 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, placed: &std::cell::OnceCell<
                             Some(false) => continue,
                         },
                     };
-                    let pass = match op {
-                        CmpOp::Eq => o.is_eq(),
-                        CmpOp::Ne => o.is_ne(),
-                        CmpOp::Lt => o.is_lt(),
-                        CmpOp::Le => o.is_le(),
-                        CmpOp::Gt => o.is_gt(),
-                        CmpOp::Ge => o.is_ge(),
-                    };
-                    out.t |= (pass as u64) << r;
+                    out.t |= (orders >> (o as i8 + 1) & 1) << r;
                 }
                 return out;
             }

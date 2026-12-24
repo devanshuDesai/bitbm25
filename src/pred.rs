@@ -140,6 +140,21 @@ pub enum CmpOp {
     Ge,
 }
 
+impl CmpOp {
+    /// The orders of a value to the constant for which the comparison is TRUE, a bit each: 1 less,
+    /// 2 equal, 4 greater.
+    pub(crate) fn orders(self) -> u64 {
+        match self {
+            CmpOp::Eq => 2,
+            CmpOp::Ne => 5,
+            CmpOp::Lt => 1,
+            CmpOp::Le => 3,
+            CmpOp::Gt => 4,
+            CmpOp::Ge => 6,
+        }
+    }
+}
+
 /// `&&`, `@>`, `<@`, `<<`, `>>`, `&<`, `&>`, `-|-`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeOp {
