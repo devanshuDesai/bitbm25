@@ -76,6 +76,13 @@ a filter with '' 12 a block of 64 rows over 1,000 entries.
 
 - **Patterns (group 1), done.** The walk of the lexicon starts at the pattern's lower bound and ends where the
   prefix does, so `Pattern::reach` doesn't compare them again. A walk without a prefix compares nothing.
+  A test for "no prefix" on every term made two ordinary patterns 2 to 4% slower in time on Zen 4 and on an
+  M4, with fewer instructions. Now the lexicon's own shared lengths say that a term starts as the one before
+  it did, and only a group's first term is compared. In cycles on the M4 against 271eaf03: fuzzy with a prefix
+  -6%, a regex with one -6%, `a12*999foo3` -32%; patterns without a prefix keep their gain. Dropping the test
+  alone cured the fuzzy case and cost the regex `.*99999foo3` its gain.
+- **Filters beside a search** went over the filters and their placed constants by index: two bounds checks a
+  block. They are taken from both lists at once.
 - **Filters (group 2), done.** `ColumnData::place` finds a filter's constants among a column's codes once a
   segment, when the first block asks. A prefix is one range of codes and takes a comparison's path. A column kept
   as its values reads each row's keyword where it is, not as a copy.
