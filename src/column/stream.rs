@@ -699,7 +699,7 @@ impl<'a> Cursor<'a> {
         };
         let b = self.vals;
         let whole = |at: usize, len: usize| at.checked_add(len).filter(|&end| end <= d.end).map(|_| At::Whole(at, len)).ok_or_else(corrupt);
-        if i % 16 == 0 {
+        if i.is_multiple_of(16) {
             let at = d.entries + word(b, d.index + i / 2).ok_or_else(corrupt)? as usize;
             let len = half(b, at).ok_or_else(corrupt)?;
             let new = whole(at + 4, len)?;
@@ -778,8 +778,9 @@ impl Merged {
         while let Some(&first) = walk.holders().first() {
             let e = cursors[first as usize].key().expect("a holder has a key");
             let len = u32::try_from(e.len()).map_err(|_| corrupt())?;
-            let same = if big || e.len() > BIG_ENTRY || n % 16 == 0 { 0 } else { shared(e, &last) };
-            if n % 16 == 0 {
+            let whole = n.is_multiple_of(16);
+            let same = if big || e.len() > BIG_ENTRY || whole { 0 } else { shared(e, &last) };
+            if whole {
                 index.push(body.len())?;
             } else {
                 body.extend(&(same as u32).to_le_bytes())?;
@@ -805,7 +806,7 @@ impl Merged {
             if n > u32::MAX as usize {
                 return Err(too_many());
             }
-            if n % 4096 == 0 {
+            if n.is_multiple_of(4096) {
                 env.stop.call()?;
             }
         }

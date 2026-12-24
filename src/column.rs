@@ -361,6 +361,9 @@ impl Blk<'_> {
     }
 
     /// Every entry's code into `out`; returns the mask of entries that are not NULL.
+    /// Always inlined, as it was while filters alone called it: with `stream::merge` a second caller,
+    /// the compiler left it, and the others marked so here, out of its first one's loop.
+    #[inline(always)]
     pub(crate) fn codes(&self, out: &mut [u64; 64]) -> u64 {
         let all = if self.len == 64 { !0u64 } else { (1u64 << self.len) - 1 };
         let present = all & !self.nulls;
@@ -943,7 +946,8 @@ impl<'a> Summ<'a> {
         }
     }
 
-    /// Writes the block's summary and starts the next; returns its length.
+    /// Writes the block's summary and starts the next; returns its length. Always inlined (`Blk::codes`).
+    #[inline(always)]
     fn write(&mut self, w: &mut dyn Write) -> io::Result<usize> {
         w.write_all(&[self.nulls, self.flags])?;
         let n = 2 + self.min.take().unwrap_or(Value::Null).write_to(w)? + self.max.take().unwrap_or(Value::Null).write_to(w)?;
@@ -2110,7 +2114,8 @@ enum Feed {
 
 /// The most bytes one input's rebuilt dictionary entry takes (C20): an entry is its block's first
 /// one extended by suffixes inside the block, and no rebuilt one passes `BIG_ENTRY`. 0 for an
-/// input without a dictionary (its keywords are borrowed in place).
+/// input without a dictionary (its keywords are borrowed in place). Always inlined (`Blk::codes`).
+#[inline(always)]
 pub(crate) fn rebuilt_entry_bound(c: &ColumnData) -> usize {
     let Some(d) = c.code.as_ref().and_then(|k| k.dict) else { return 0 };
     let blocks = d.n.div_ceil(16);

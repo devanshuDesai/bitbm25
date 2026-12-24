@@ -87,6 +87,8 @@ fn bound_byte(tf: u32, dl: u32, avgdl: f64, p: Params) -> u8 {
     (units.ceil() as u32).clamp(1, 255) as u8 // tf_part < k1 + 1, so at most 255
 }
 
+/// Always inlined, as it was while `Assembler::field_arrays` alone called it.
+#[inline(always)]
 fn len_class(dl: u32) -> u8 {
     (EDGES.partition_point(|&e| e <= dl) - 1) as u8
 }

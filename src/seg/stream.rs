@@ -1140,7 +1140,7 @@ fn varint(mut v: u64) -> ([u8; 10], usize) {
 
 /// How many bytes two keys have in common at their start.
 pub(crate) fn shared(a: &[u8], b: &[u8]) -> usize {
-    let words = a.chunks_exact(8).zip(b.chunks_exact(8)).take_while(|(a, b)| a == b).count() * 8;
+    let words = a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0).take_while(|(a, b)| a == b).count() * 8;
     words + a[words..].iter().zip(&b[words..]).take_while(|(a, b)| a == b).count()
 }
 
@@ -1519,6 +1519,14 @@ pub(crate) fn put_terms(env: &Env, out: &mut Output, post: Option<Spool<u64>>, h
     out.close(S_LEX, 0)
 }
 
+/// The class of a block whose shortest row that isn't NULL is `least` long, if it has one.
+fn class(least: Option<u32>) -> u8 {
+    match least {
+        Some(dl) => len_class(dl),
+        None => 255,
+    }
+}
+
 /// Field `f`'s sections; `pos` its positions, if they aren't the file's first section.
 pub(crate) fn put_field(env: &Env, rows: &RowOrder, schema: Option<&Schema>, f: usize, plan: &FieldPlan, pos: &[u64], out: &mut Output) -> io::Result<()> {
     let field = |p: &Piece| rows.runs[p.run].fields.get(f);
@@ -1530,7 +1538,6 @@ pub(crate) fn put_field(env: &Env, rows: &RowOrder, schema: Option<&Schema>, f: 
     out.close(S_LENGTHS, f)?;
     // each block's class: of its shortest row that isn't NULL
     let mut least = None::<u32>;
-    let class = |least: Option<u32>| [least.map_or(255, len_class)];
     rows.pieces(env, |p| {
         let mut i = 0;
         while i < p.n {
@@ -1545,13 +1552,13 @@ pub(crate) fn put_field(env: &Env, rows: &RowOrder, schema: Option<&Schema>, f: 
             }
             i = end;
             if (p.new + i) % 64 == 0 {
-                out.put(&class(least.take()))?;
+                out.put(&[class(least.take())])?;
             }
         }
         Ok(())
     })?;
-    if rows.total % 64 != 0 {
-        out.put(&class(least))?;
+    if !rows.total.is_multiple_of(64) {
+        out.put(&[class(least)])?;
     }
     out.close(S_BLEN, f)?;
     {

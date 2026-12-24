@@ -342,7 +342,7 @@ impl<'s, T: Plain> Spool<'s, T> {
 
     /// `finish`, the array kept in memory only if it takes at most `bytes` of it.
     pub(crate) fn finish_within(mut self, bytes: usize) -> io::Result<Kept<T>> {
-        if self.file.is_none() && self.buf.len() > 0 && self.buf.capacity() * std::mem::size_of::<T>() > bytes {
+        if self.file.is_none() && !self.buf.is_empty() && self.buf.capacity() * std::mem::size_of::<T>() > bytes {
             self.flush()?;
         }
         self.finish()
@@ -450,6 +450,7 @@ fn mapped<T: Plain>(file: Box<dyn ScratchFile + '_>, n: u64) -> io::Result<Kept<
 /// Calls `each` with the `n` items that `fill` gives its argument, ascending by `cmp`, in about
 /// `share` bytes of memory: they are sorted a piece at a time, and the pieces merged, from a file
 /// unless they all fit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sorted<T: Plain>(
     heap: &Heap,
     scratch: &dyn Scratch,

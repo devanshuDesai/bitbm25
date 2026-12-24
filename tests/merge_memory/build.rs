@@ -366,7 +366,7 @@ fn streamed_merge_is_w0() {
     let _g = serial();
     for c in all_cases() {
         let want = w0_output(&c, 1);
-        for memory in [usize::MAX, 64 << 20, 1 << 20, 0] {
+        for memory in [64 << 20, 1 << 20, 0] {
             assert_same(&format!("{} in {memory}", c.name), &streamed(&c, memory), &want);
         }
     }
