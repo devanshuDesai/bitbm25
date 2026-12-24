@@ -87,11 +87,17 @@ rust-stemmers = { path = \"../$name/vendor/rust-stemmers\" }"
 	fi
 	# shellcheck disable=SC2086 # the paths are words
 	git -C "$REPO" archive "$commit" $paths | tar -x -m -C "$tree"
+	features=
+	if grep -q "pub use build_merge" "$tree/src/lib.rs"; then features='"build_merge"'; fi
 	cat >"$bench/Cargo.toml" <<EOF
 [package]
 name = "t9bench"
 version = "0.1.0"
 edition = "2021"
+
+[features]
+default = [$features]
+build_merge = [] # the side has the merge that ends a build in a budget
 
 [dependencies]
 bitbm25 = { path = "../$name", default-features = false }
@@ -162,6 +168,10 @@ prepared 300000 6 1 dealt paths
 build 300000 columns
 parts 300000 3 columns
 prepared 300000 6 1 dealt columns
+runs 300000 4 appended 0
+runs 300000 4 dealt 0
+runs 300000 4 appended 0 positions
+runs 300000 4 appended 0 keywords
 query 300000"}
 A=${3%%=*}
 B=${4%%=*}
