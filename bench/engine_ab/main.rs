@@ -93,32 +93,53 @@ fn positions() -> FieldSpec {
 }
 
 /// The merge that ends a build: `runs`' files into one at `to`, its working files under `dir`.
-/// Returns its length, and the bytes written to working files.
+/// Returns its length, the bytes written to working files, and the most they held at once.
 #[cfg(feature = "build_merge")]
-fn end_build(runs: &[std::path::PathBuf], what: &str, memory: usize, dir: &std::path::Path, to: &std::path::Path) -> (u64, u64) {
+fn end_build(runs: &[std::path::PathBuf], what: &str, memory: usize, dir: &std::path::Path, to: &std::path::Path) -> (u64, u64, u64) {
     use bitbm25::{Scratch, ScratchFile, Segment};
-    use std::cell::Cell;
     use std::io::{self, Seek, SeekFrom, Write};
-    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::Arc;
 
-    struct Files<'d> {
-        dir: &'d std::path::Path,
-        written: Rc<Cell<u64>>,
+    #[derive(Default)]
+    struct Bytes {
+        written: AtomicU64,
+        held: AtomicU64,
+        most: AtomicU64,
     }
-    struct Temp(std::fs::File, Rc<Cell<u64>>);
+    struct Files<'d>(&'d std::path::Path, Arc<Bytes>);
+    struct Temp {
+        f: std::fs::File,
+        n: u64,
+        bytes: Arc<Bytes>,
+    }
+    struct Mapped(Arc<dyn AsRef<[u8]> + Send + Sync>, #[allow(dead_code)] Temp);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            self.bytes.held.fetch_sub(self.n, Relaxed);
+        }
+    }
+    impl AsRef<[u8]> for Mapped {
+        fn as_ref(&self) -> &[u8] {
+            (*self.0).as_ref()
+        }
+    }
     impl Scratch for Files<'_> {
         fn create(&self) -> io::Result<Box<dyn ScratchFile>> {
-            let path = self.dir.join("working");
+            let path = self.0.join("working");
             let f = std::fs::File::options().read(true).write(true).create_new(true).open(&path)?;
             std::fs::remove_file(path)?; // gone once it is closed
-            Ok(Box::new(Temp(f, self.written.clone())))
+            Ok(Box::new(Temp { f, n: 0, bytes: self.1.clone() }))
         }
     }
     impl Write for Temp {
         fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-            self.1.set(self.1.get() + b.len() as u64);
-            self.0.write(b)
+            let n = self.f.write(b)? as u64;
+            self.n += n;
+            self.bytes.written.fetch_add(n, Relaxed);
+            let held = self.bytes.held.fetch_add(n, Relaxed) + n;
+            self.bytes.most.fetch_max(held, Relaxed);
+            Ok(n as usize)
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -126,30 +147,30 @@ fn end_build(runs: &[std::path::PathBuf], what: &str, memory: usize, dir: &std::
     }
     impl Seek for Temp {
         fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-            self.0.seek(to)
+            self.f.seek(to)
         }
     }
     impl ScratchFile for Temp {
         fn map(self: Box<Self>) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
-            Segment::map_file(&self.0)
+            Ok(Arc::new(Mapped(Segment::map_file(&self.f)?, *self)))
         }
     }
-    let files = Files { dir, written: Rc::default() };
+    let bytes = Arc::new(Bytes::default());
     let runs = runs.iter().map(|p| Segment::map_file(&std::fs::File::open(p).unwrap()).unwrap()).collect();
     let mut out = std::fs::File::create(to).unwrap();
     let merge = bitbm25::BuildMerge::new(schema(what).map(Arc::new), runs);
     let merge = if memory > 0 { merge.memory(memory) } else { merge };
-    let bytes = merge.write_to(&files, &mut out).unwrap().bytes;
-    (bytes, files.written.get())
+    let info = merge.write_to(&Files(dir, bytes.clone()), &mut out).unwrap();
+    (info.bytes, bytes.written.load(Relaxed), bytes.most.load(Relaxed))
 }
 
 #[cfg(not(feature = "build_merge"))]
-fn end_build(runs: &[std::path::PathBuf], what: &str, _: usize, dir: &std::path::Path, to: &std::path::Path) -> (u64, u64) {
+fn end_build(runs: &[std::path::PathBuf], what: &str, _: usize, dir: &std::path::Path, to: &std::path::Path) -> (u64, u64, u64) {
     let parts = runs.iter().map(|p| Part::new(bitbm25::Segment::open(p).unwrap(), None)).collect();
     let mut out = std::io::BufWriter::new(std::fs::File::create(to).unwrap());
     let bytes = merge(parts, what).scratch(dir).write_to(&mut out).unwrap().bytes;
     std::io::Write::flush(&mut out).unwrap();
-    (bytes, bytes) // it assembles the segment in a working file, and more than that
+    (bytes, bytes, bytes) // at least: it assembles the segment in a working file
 }
 
 fn segment(docs: &[String], ids: impl Iterator<Item = u64>, what: &str, flush: bool) -> bitbm25::Segment {
@@ -311,8 +332,8 @@ fn main() {
                 .collect();
             let to = scratch.join("merged");
             phase("runs", || {
-                let (bytes, written) = end_build(&runs, what, number(5) << 20, &scratch, &to);
-                format!("bytes\t{bytes}\twritten\t{written}")
+                let (bytes, written, held) = end_build(&runs, what, number(5) << 20, &scratch, &to);
+                format!("bytes\t{bytes}\twritten\t{written}\theld\t{held}")
             });
             println!("merged_crc\t{:08x}", crc(&std::fs::read(&to).unwrap()));
         }
