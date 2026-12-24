@@ -7,7 +7,7 @@ use super::*;
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn pending_rows(index: &PgRelation) -> Vec<PendingRow> {
     let (meta, capture) = Capture::read(index);
-    read_pending_under(index, &meta.pending, &crate::descriptor::read_descriptor(index, &meta), capture)
+    read_pending_under(index, &meta.pending, &crate::descriptor::read_descriptor(index, &meta), capture).unwrap_or_else(|e| stamp_mismatch_error(*e))
 }
 
 /// A record's head, as the list holds it (tests: `heads`).
@@ -29,10 +29,12 @@ pub(crate) struct HeadInfo {
 pub(crate) fn heads(index: &PgRelation) -> Vec<HeadInfo> {
     let meta = read_meta(index);
     let mut out = Vec::new();
-    walk_records(index, &meta.pending, meta.blocks, false, |_| (), |_, _, head, stored, _| {
+    let push = |_, _, head: Head, stored: &[u8], _: &[u8]| {
         let chain = head.overflow.then(|| overflow_ref(&head, stored));
         out.push(HeadInfo { kind: head.kind, len: head.len, paths: head.schema.paths, overflow: head.overflow, chain, stored: HEAD + head.stored() + 4 });
-    });
+        Ok(())
+    };
+    walk_records(index, &meta.pending, meta.blocks, |_| (), push).unwrap_or_else(|e| stamp_mismatch_error(*e));
     out
 }
 
@@ -40,7 +42,7 @@ pub(crate) fn heads(index: &PgRelation) -> Vec<HeadInfo> {
 /// decoded (tests).
 pub(crate) fn bodies(index: &PgRelation) -> Vec<Vec<u8>> {
     let meta = read_meta(index);
-    scan(index, &meta.pending, meta.blocks, false).rows.into_iter().map(|r| r.1).collect()
+    scan(index, &meta.pending, meta.blocks).unwrap_or_else(|e| stamp_mismatch_error(*e)).rows.into_iter().map(|r| r.1).collect()
 }
 
 /// Every record between the metapage's head and tail as (page, offset into its data, record
@@ -48,14 +50,18 @@ pub(crate) fn bodies(index: &PgRelation) -> Vec<Vec<u8>> {
 pub(crate) fn record_places(index: &PgRelation) -> Vec<(pg_sys::BlockNumber, usize, usize)> {
     let meta = read_meta(index);
     let mut out = Vec::new();
-    walk_records(index, &meta.pending, meta.blocks, false, |_| (), |block, offset, _, _, whole| out.push((block, offset, whole.len())));
+    let push = |block, offset, _: Head, _: &[u8], whole: &[u8]| {
+        out.push((block, offset, whole.len()));
+        Ok(())
+    };
+    walk_records(index, &meta.pending, meta.blocks, |_| (), push).unwrap_or_else(|e| stamp_mismatch_error(*e));
     out
 }
 
 /// The overflow chains of the records between `r`'s head and tail (tests).
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn overflow_chains(index: &PgRelation, r: &PendingRef) -> Vec<ChainRef> {
-    scan(index, r, read_meta(index).blocks, false).overflow
+    scan(index, r, read_meta(index).blocks).unwrap_or_else(|e| stamp_mismatch_error(*e)).overflow
 }
 
 

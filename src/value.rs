@@ -203,8 +203,10 @@ pub struct Schema {
     pub id: SchemaId,
     pub fields: Vec<FieldSpec>,
     pub columns: Vec<ColumnSpec>,
-    /// The field whose lengths order rows. `None` only for an index's first build, which picks
-    /// the field with the largest average length and reports it (`SegmentInfo::order_field`).
+    /// The field whose lengths order rows. `None` for an index's first build, which picks the field
+    /// with the largest average length and reports it (`SegmentInfo::order_field`): a builder over
+    /// its rows, `Merge::write_to` over all its parts'. A host that never records it leaves each
+    /// later builder to pick its own; a prepared merge keeps its first part's.
     pub order_field: Option<u16>,
 }
 

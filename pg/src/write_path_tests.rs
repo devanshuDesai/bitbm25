@@ -1897,9 +1897,9 @@ pub(crate) mod tests {
     }
 
     /// R16's in-progress check through the metapage (`accept_range`): a read that began in
-    /// recovery stands inside the window and is refused past it with replica-page-reused (40001);
-    /// one that began on a primary isn't checked, nor any with the check skipped (negative
-    /// control). W0's early stamp-mismatch path raises 40001 for a read that began in recovery
+    /// recovery stands inside the window and is `Overtaken` past it, which raised is
+    /// replica-page-reused (40001); one that began on a primary isn't checked, nor any with the
+    /// check skipped (negative control). W0's early stamp-mismatch path raises 40001 for a read that began in recovery
     /// even after promotion (C4), index-corrupted otherwise.
     #[pg_test]
     fn accept_range_reads_the_metapage() {
@@ -1908,20 +1908,21 @@ pub(crate) mod tests {
         let rel = open_named("pd_idx");
         let m = meta_of("pd_idx");
         let at = |began| crate::pending::Capture { incarnation: m.incarnation, generation: m.generation, blocks: m.blocks, began_in_recovery: began };
+        let range = |began| caught(|| crate::view::accept_range(&rel, &at(began)).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error_in(*e, began)));
         let n = first_expiring_age("pd_idx");
         Spi::run(&format!("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, {})", n - 1)).unwrap();
-        assert_eq!(caught(|| crate::view::accept_range(&rel, &at(true))), None, "age {} is inside the window", n - 1);
+        assert_eq!(range(true), None, "age {} is inside the window", n - 1);
         Spi::run("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, 1)").unwrap();
-        assert_eq!(caught(|| crate::view::accept_range(&rel, &at(false))), None, "began on a primary: not checked");
+        assert_eq!(range(false), None, "began on a primary: not checked");
         Spi::run("SET bitbm25.test_validity_blocks = '1'").unwrap();
-        assert_eq!(caught(|| crate::view::accept_range(&rel, &at(true))), None, "at one block, age {n} is inside");
+        assert_eq!(range(true), None, "at one block, age {n} is inside");
         Spi::run("RESET bitbm25.test_validity_blocks; SET bitbm25.test_skip_completion_check = on").unwrap();
-        assert_eq!(caught(|| crate::view::accept_range(&rel, &at(true))), None, "skipped");
+        assert_eq!(range(true), None, "skipped");
         Spi::run("RESET bitbm25.test_skip_completion_check").unwrap();
         let e = || crate::page::chain::ReadError::Shape { why: "a test's mismatch" };
         assert_eq!(caught(|| crate::page::chain::stamp_mismatch_error_in(e(), false)), Some(PgSqlErrorCode::ERRCODE_DATA_CORRUPTED));
         assert_eq!(caught(|| crate::page::chain::stamp_mismatch_error_in(e(), true)), Some(PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE));
-        assert_eq!(caught(|| crate::view::accept_range(&rel, &at(true))), Some(PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE), "age {n} is past the window");
+        assert_eq!(range(true), Some(PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE), "age {n} is past the window");
     }
 
     /// fixes-fr7 M4 (the re-check: the recovery counters make the insert path testable): a

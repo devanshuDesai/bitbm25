@@ -74,8 +74,8 @@ pub(crate) struct BaseDescriptor {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Descriptor {
     pub(crate) base: BaseDescriptor,
-    /// The field whose lengths order rows (a build decision, outside the fingerprint); None for
-    /// an index with no text field.
+    /// The field whose lengths order rows (a build decision, outside the fingerprint); None for an
+    /// index with no declared text field. Its segments then record their own: the longest jsonb path.
     pub(crate) order_field: Option<u16>,
     pub(crate) paths: Vec<PathDesc>,
     /// `partition_by`'s key ranges, chosen at build (outside the fingerprint, as `order_field`);
@@ -843,10 +843,24 @@ impl Descriptor {
 
     /// A builder for a segment of this descriptor (a jsonb-only index's before any path is
     /// discovered has no field and no column: its rows are ids only, NULL on every path found later).
+    /// Rows without text stay as added: only a build has them sorted by id (`build_builder`).
     pub(crate) fn builder(&self) -> bitbm25::Builder {
+        let mut o = self.build_options();
+        if self.field_count() == 0 {
+            o.tuning = "order=added".to_string();
+        }
+        Self::builder_of(o)
+    }
+
+    /// `builder`, for CREATE INDEX and REINDEX: the order of its rows doesn't depend on the scan's.
+    pub(crate) fn build_builder(&self) -> bitbm25::Builder {
+        Self::builder_of(self.build_options())
+    }
+
+    fn builder_of(o: bitbm25::BuildOptions) -> bitbm25::Builder {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         crate::mutations::apply_test_limits();
-        let b = bitbm25::Builder::new(self.build_options()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let b = bitbm25::Builder::new(o).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         b.interrupt(crate::diag::engine_interrupt)
     }
 
@@ -960,17 +974,25 @@ pub(crate) fn forget_cached(descriptors: bool) {
 }
 
 /// The descriptor of `rel` as `meta` points at it, cached per backend by (relfilelocator,
-/// incarnation, chain id): a schema chain that isn't what the reference says is replay's reuse
-/// when the metapage was read in recovery (`Meta::read_in_recovery`), as
-/// `stamp_mismatch_error_in` has it.
+/// incarnation, chain id). Where replay has reused the schema chain's pages since `meta` was read, the
+/// descriptor the metapage points at now (`reread::from`): it names every jsonb path that one did.
 pub(crate) fn read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) -> Arc<Descriptor> {
     let key = descriptor_key(rel, meta);
     if let Some(d) = DESCRIPTORS.with(|c| c.borrow().get(&key).cloned()) {
         return d;
     }
+    crate::page::reread::from(rel, meta, |meta| try_read_descriptor(rel, meta))
+}
+
+/// The descriptor of `rel` as `meta` points at it, or what a page of the schema chain was instead.
+pub(crate) fn try_read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) -> Result<Arc<Descriptor>, crate::page::chain::Mismatch> {
+    let key = descriptor_key(rel, meta);
+    if let Some(d) = DESCRIPTORS.with(|c| c.borrow().get(&key).cloned()) {
+        return Ok(d);
+    }
     #[cfg(any(test, feature = "pg_test"))]
     crate::testing::count_descriptor_read();
-    let bytes = crate::page::chain::read_chain(rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error_in(e, meta.read_in_recovery));
+    let bytes = crate::page::chain::read_chain(rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks)?;
     let d = Arc::new(Descriptor::decode(bytes.as_ref(), &crate::row::key_types(rel)));
     if d.base.fields.iter().chain(&d.base.json).any(|f| f.analysis_version != bitbm25::ANALYSIS_VERSION) {
         crate::view::reindex_needed();
@@ -980,7 +1002,7 @@ pub(crate) fn read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) 
         c.retain(|k, _| (k.0, k.1, k.2) != (key.0, key.1, key.2));
         c.insert(key, d.clone());
     });
-    d
+    Ok(d)
 }
 
 /// The engine schema of a cached descriptor, built once per descriptor (analyzers parsed once),

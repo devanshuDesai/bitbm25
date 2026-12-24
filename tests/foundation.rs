@@ -1880,3 +1880,217 @@ mod fused {
         assert_eq!(Search::new(parts.clone(), Pred::Or(vec![leaf(0, t("t1")), leaf(1, t("t2"))])).unwrap().plan_kind(), "tree");
     }
 }
+
+/// A segment's rows have one order, by length and then by id, whatever arrival, split and merges
+/// brought them together.
+mod one_order {
+    use super::*;
+    use bitbm25::{oracle::Row, ColumnKind, ColumnSpec, Merge};
+
+    fn schema() -> Schema {
+        let field = || {
+            let mut f = FieldSpec::new(Analyzer::whitespace());
+            f.positions = true;
+            f
+        };
+        let columns = vec![ColumnSpec::new(ColumnKind::Keyword, false), ColumnSpec::new(ColumnKind::Int, true)];
+        let mut s = Schema::new(SchemaId { base: 77, paths: 0 }, vec![field(), field()], columns);
+        s.order_field = Some(0); // a host records it at the first build
+        s
+    }
+
+    fn bytes(s: &Segment) -> Vec<u8> {
+        let mut out = Vec::new();
+        s.write_to(&mut out).unwrap();
+        out
+    }
+
+    /// The parts merged as a build merges its files, and as an inserter and VACUUM merge segments, on
+    /// one thread and on three: all give the same bytes. (Without an order field in the schema the
+    /// second kind keeps the parts' own order: `prepared_keeps_the_parts_order`.)
+    fn merged(s: &Schema, parts: &[Part]) -> Segment {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // the tests run at once
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("bitbm25-one-order-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let merge = |threads: usize| Merge::in_schema(s.clone().into(), parts.to_vec()).unwrap().threads(threads);
+        let seg = merge(1).finish().unwrap();
+        for threads in [1, 3] {
+            let (mut build, mut prepared) = (Vec::new(), Vec::new());
+            merge(threads).scratch(&dir).write_to(&mut build).unwrap();
+            merge(threads).scratch(&dir).prepare().unwrap().assemble().unwrap().copy_to(&mut prepared, &|| false).unwrap();
+            assert!(build == bytes(&seg), "a build's merge, {threads} threads");
+            assert!(s.order_field.is_none() || prepared == bytes(&seg), "a prepared merge, {threads} threads");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        seg
+    }
+
+    /// `rows` as the scanners of a parallel build take them: `chunk` rows at a time to whichever of
+    /// `n` asks next (by `seed`), each scanner's rows in the order it got them.
+    fn dealt(rows: &[Row], n: usize, chunk: usize, seed: u64) -> Vec<Vec<Row>> {
+        let mut to = vec![Vec::new(); n];
+        for (i, c) in rows.chunks(chunk).enumerate() {
+            let turn = (i as u64 + 1).wrapping_mul(seed | 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            to[turn as usize % n].extend_from_slice(c);
+        }
+        to
+    }
+
+    /// An index with a text column; one of only jsonb columns, whose schema names no order field (its
+    /// two fields are about as long, so parts of it pick either); and one without text.
+    #[test]
+    fn whatever_the_split() {
+        let (text, mut paths, mut columns) = (schema(), schema(), schema());
+        paths.order_field = None;
+        (columns.order_field, columns.fields) = (None, vec![]);
+        let mut other: Vec<String> = Vec::new(); // the ways that gave another segment
+        for (what, s) in [("text", text), ("paths", paths), ("columns", columns)] {
+            let rows: Vec<Row> = oracle::random_rows(311, &s, 3_000);
+            let live: Vec<Row> = rows.iter().filter(|r| !r.excluded).cloned().collect();
+            assert!(live.len() < rows.len());
+            let part = |rows: &[Row]| build_rows(&s, rows);
+            let want = bytes(&part(&live).segment);
+            let mut picks = std::collections::BTreeSet::new(); // the parts' order fields
+            let mut check = |how: String, got: &Segment| {
+                if bytes(got) != want {
+                    other.push(format!("{what}: {how}"));
+                }
+            };
+            let mut shuffled = live.clone();
+            shuffled.sort_by_key(|r| r.id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            check("added in another order".into(), &part(&shuffled).segment);
+            // parts appended one after another, then parts whose rows lie among each other's: merged at
+            // once, in two merges, and the last part first. Excluded rows are left out.
+            let appended: Vec<Vec<Row>> = rows.chunks(700).map(<[Row]>::to_vec).collect();
+            for (split, rows) in [("appended", appended), ("two scanners", dealt(&rows, 2, 64, 5)), ("five scanners", dealt(&rows, 5, 9, 7)), ("row by row", dealt(&rows, 3, 1, 11))] {
+                let mut parts: Vec<Part> = rows.iter().map(|r| part(r)).collect();
+                picks.extend(parts.iter().map(|p| p.segment.info().order_field));
+                check(format!("{split}, merged"), &merged(&s, &parts));
+                let first = Part::new(merged(&s, &parts[..2]), None);
+                let twice: Vec<Part> = std::iter::once(first).chain(parts[2..].iter().cloned()).collect();
+                check(format!("{split}, in two merges"), &merged(&s, &twice));
+                parts.reverse();
+                check(format!("{split}, the last first"), &merged(&s, &parts));
+            }
+            assert_eq!(picks.len(), if what == "paths" { 2 } else { 1 }, "{what}: the parts' order fields");
+        }
+        assert!(other.is_empty(), "{other:#?}");
+    }
+
+    /// An inserter's and VACUUM's merges don't order rows anew where the schema names no order field,
+    /// which would cost more: most rows are in the first part, whose field they keep; rows without text
+    /// stay part after part.
+    #[test]
+    fn prepared_keeps_the_parts_order() {
+        let mut s = schema();
+        s.order_field = None;
+        let row = |id: u64, a: &str, b: &str| Row { id, texts: vec![Some(vec![a.into()]), Some(vec![b.into()])], values: vec![], excluded: false };
+        let prepared = |s: &Schema, parts: &[Part]| {
+            let dir = std::env::temp_dir().join(format!("bitbm25-parts-order-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("merged");
+            let merge = Merge::in_schema(s.clone().into(), parts.to_vec()).unwrap().scratch(&dir).prepare().unwrap().assemble().unwrap();
+            merge.copy_to(&mut std::fs::File::create(&path).unwrap(), &|| false).unwrap();
+            let seg = Segment::open(&path).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            seg
+        };
+        // the first part's `a` is the longer, all rows' `b`
+        let parts = [build_rows(&s, &[row(1, "x x", "y"), row(2, "x", "y")]), build_rows(&s, &[row(3, "x", "y y y y y")])];
+        assert_eq!(prepared(&s, &parts).info().order_field, Some(0));
+        assert_eq!(merged(&s, &parts).info().order_field, Some(1));
+        s.fields = vec![];
+        let ids = |ids: &[u64]| build_rows(&s, &ids.iter().map(|&id| Row { id, texts: vec![], values: vec![], excluded: false }).collect::<Vec<_>>());
+        let parts = [ids(&[1, 4, 5]), ids(&[2, 3])];
+        assert_eq!(prepared(&s, &parts).live_ids(None).collect::<Vec<_>>(), [1, 4, 5, 2, 3]);
+        assert_eq!(merged(&s, &parts).live_ids(None).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    }
+
+    /// A part built before any row had the path that is the longest over all of them: its rows are ordered
+    /// by another path, so a build's merge orders them anew. (`CREATE INDEX CONCURRENTLY` cuts its files
+    /// where a row brings a new path.)
+    #[test]
+    fn a_part_without_the_longest_field() {
+        let (mut before, mut s) = (schema(), schema());
+        before.fields.truncate(1);
+        s.id.paths = 1;
+        (before.order_field, s.order_field) = (None, None);
+        let row = |id: u64, texts: &[Option<&str>]| Row { id, texts: texts.iter().map(|t| t.map(|t| vec![t.to_string()])).collect(), values: vec![], excluded: false };
+        let parts = [build_rows(&before, &[row(1, &[Some("x x")]), row(2, &[Some("x")])]), build_rows(&s, &[row(3, &[Some("x"), Some("y y y y y")])])];
+        assert_eq!(parts[0].segment.live_ids(None).collect::<Vec<_>>(), [2, 1]);
+        let whole = build_rows(&s, &[row(1, &[Some("x x"), None]), row(2, &[Some("x"), None]), row(3, &[Some("x"), Some("y y y y y")])]);
+        let merged = merged(&s, &parts);
+        assert_eq!(merged.live_ids(None).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(bytes(&merged) == bytes(&whole.segment));
+    }
+
+    /// `order=added` is a host's wish, without text as with it: rows stay as added, part after part.
+    #[test]
+    fn as_added_is_as_added() {
+        for fields in [2, 0] {
+            let mut s = schema();
+            s.fields.truncate(fields);
+            s.order_field = (fields > 0).then_some(0);
+            let mut o = BuildOptions::default();
+            (o.schema, o.tuning) = (Some(s.clone()), "order=added".into());
+            let ids: Vec<u64> = (0..500u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32).collect();
+            let part = |ids: &[u64]| {
+                let mut b = Builder::new(o.clone()).unwrap();
+                ids.iter().for_each(|&id| b.add_row(id, &[], &[]).unwrap());
+                Part::new(b.finish().unwrap(), None)
+            };
+            let order = |seg: &Segment| seg.live_ids(None).collect::<Vec<u64>>();
+            assert_eq!(order(&part(&ids).segment), ids, "{fields} fields");
+            assert_eq!(order(&merged(&s, &[part(&ids[..200]), part(&ids[200..])])), ids, "{fields} fields");
+        }
+    }
+
+    /// Two rows of three of `random_rows(312, .., 900)`, as three scanners of a build left them before
+    /// equal lengths went by id (commit 1bf03621): each scanner's rows of a length after another's.
+    fn earlier(s: &Schema) -> (Segment, Vec<Row>, Vec<Row>) {
+        let rows: Vec<Row> = oracle::random_rows(312, s, 900).into_iter().map(|r| Row { excluded: false, ..r }).collect();
+        let (new, old): (Vec<_>, Vec<_>) = rows.into_iter().enumerate().partition(|(i, _)| i % 3 == 0);
+        let of = |v: Vec<(usize, Row)>| v.into_iter().map(|(_, r)| r).collect::<Vec<Row>>();
+        (Segment::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ties_by_arrival.seg")).unwrap(), of(old), of(new))
+    }
+
+    /// A segment from before equal lengths went by id merges as it did: its rows keep their own order,
+    /// new ones fall among them by length and id, and every answer is right.
+    #[test]
+    fn an_earlier_segment_keeps_its_own_order() {
+        let s = schema();
+        let (old, old_rows, new_rows) = earlier(&s);
+        let order = |seg: &Segment| seg.live_ids(None).collect::<Vec<u64>>();
+        let words = |r: &Row| r.texts[0].iter().flatten().map(|t| t.split_whitespace().count()).sum::<usize>();
+        let len: std::collections::HashMap<u64, usize> = old_rows.iter().chain(&new_rows).map(|r| (r.id, words(r))).collect();
+        assert!(order(&old).is_sorted_by_key(|id| len[id]) && !order(&old).is_sorted_by_key(|id| (len[id], *id)), "by length, equal lengths not by id");
+        assert!(bytes(&merged(&s, &[Part::new(old.clone(), None)])) == bytes(&old), "alone, with nothing to drop, it is copied");
+        let gone = |id: u64| id % 7 == 0;
+        let old_part = Part::new(old.clone(), Some(old.exclude(None, gone).unwrap()));
+        let new: Vec<Part> = new_rows.chunks(100).map(|c| build_rows(&s, c)).collect();
+        for at in 0..=new.len() {
+            let mut parts = new.clone();
+            parts.insert(at, old_part.clone());
+            let got = merged(&s, &parts);
+            got.verify_deep().unwrap();
+            let ids = order(&got);
+            assert!(ids.is_sorted_by_key(|id| len[id]));
+            for p in &parts {
+                let own: Vec<u64> = p.segment.live_ids(p.exclusion.as_ref()).collect();
+                let of_it: std::collections::HashSet<u64> = own.iter().copied().collect();
+                assert_eq!(ids.iter().copied().filter(|id| of_it.contains(id)).collect::<Vec<_>>(), own, "each input's rows in its order");
+            }
+            let live: Vec<Row> = old_rows.iter().filter(|r| !gone(r.id)).chain(&new_rows).cloned().collect();
+            assert_eq!(ids.len(), live.len());
+            let parts = [Part::new(got, None)];
+            for seed in 0..30 {
+                let p = oracle::random_pred(seed, &s, &(0..30).map(|i| format!("t{i}")).collect::<Vec<_>>());
+                let want = oracle::search(&live, &s, &p, &[]);
+                let search = Search::in_schema(s.clone().into(), parts.to_vec(), p.clone()).unwrap();
+                oracle::check_ranking(&search.top_k(20).unwrap(), &want, 20).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+                assert_eq!(search.count(&mut AllVisible).unwrap(), want.len() as u64, "{p:?}");
+            }
+        }
+    }
+}

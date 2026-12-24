@@ -12,8 +12,8 @@ bitbm25 parallel-build-restarted: <jsonb paths>
 
 A parallel `CREATE INDEX` or `REINDEX` met jsonb paths that its pre-pass hadn't seen: rows the
 pre-pass's snapshot couldn't see (`CREATE INDEX CONCURRENTLY`), or rows written since. A parallel
-worker can't add paths to the index's descriptor, so the participants stopped indexing, the leader
-added the paths they reported, and the build ran again serially.
+worker can't add paths to the index's descriptor, so the participants stopped indexing and the build
+ran again serially, which adds the paths in the order of the table's rows.
 
 ## Diagnose
 

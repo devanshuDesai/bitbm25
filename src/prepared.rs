@@ -177,8 +177,13 @@ fn shape(segs: &[SegView], schema: Option<&Schema>) -> io::Result<Shape> {
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
-    let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some()).unwrap_or(first);
-    let order = lead.order();
+    // A prepared merge's inputs are what builds, flushes and earlier merges left, and as a rule the
+    // first holds most of the rows. So where the schema names no order field, the output keeps the
+    // first one an input has, and rows without text stay input after input. `Merge::write_to` orders
+    // both anew, for a build's files; here that would cost more.
+    let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some());
+    let order = lead.map_or(Order::Added, |s| s.order());
+    let lead = lead.unwrap_or(first);
     let meta = match schema {
         Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or(lead.meta.order_field) },
         None => first.meta.clone(),
@@ -249,14 +254,14 @@ struct Sizing {
 
 /// Calls the host's stop at R7's intervals from the backend thread: at most `TICK` units of work
 /// between two calls, and every `TERM_TICK` terms.
-struct HostTicker<'a> {
+pub(crate) struct HostTicker<'a> {
     stop: &'a dyn Fn() -> bool,
     done: usize,
     terms: usize,
 }
 
 impl<'a> HostTicker<'a> {
-    fn new(stop: &'a dyn Fn() -> bool) -> Self {
+    pub(crate) fn new(stop: &'a dyn Fn() -> bool) -> Self {
         HostTicker { stop, done: 0, terms: 0 }
     }
 
@@ -744,7 +749,7 @@ impl crate::Merge {
         let cuts = batch_count(&segs, self.threads)?.min(groups).saturating_sub(1) as u64;
         let nb = cuts + 1;
         let npf = fields.iter().filter(|f| f.positions).count() as u64;
-        let e1 = 12 * live + 20 * n;
+        let e1 = rows_bytes(live, n);
         let e2 = 4 * all_rows + 24 * n + 8;
         let e3 = 16 * live;
         let e4 = fields.iter().map(|f| 4 * live + if f.nulls { live } else { 0 } + f.texts as u64).sum::<u64>() + seg::field_inputs_bytes(nf);
@@ -791,8 +796,7 @@ impl PreparedMerge {
         let (live, n, nf, nc) = (s.live as u64, s.keys.len() as u64, s.shape.nf as u64, s.shape.nc as u64);
         let threads = self.threads as u64;
         let largest = s.bounds.iter().copied().max().unwrap_or(0);
-        // the rows (row, input, its row there), and the length merge's heap and cursors
-        let e1 = 12 * live + 20 * n;
+        let e1 = rows_bytes(live, n);
         let e2 = 4 * s.all_rows as u64 + 24 * n + 8;
         let e3 = 16 * live;
         let e4 = s.fields.iter().map(|f| 4 * live + if f.nulls { live } else { 0 } + 8 * f.ext as u64 + f.texts as u64).sum::<u64>() + seg::field_inputs_bytes(s.shape.nf);
@@ -1236,6 +1240,130 @@ struct QueueState {
     workers: usize,
 }
 
+/// The field that orders the merge of a build's files where the schema names none (an index of only
+/// jsonb columns): the one a builder given all their live rows would pick, whichever each file's own
+/// rows had it pick. None if no file has a field.
+pub(crate) fn longest_field(segs: &[SegView]) -> Option<u16> {
+    let fields = segs.iter().map(|s| s.0.fields.len()).max().unwrap_or(0);
+    let sum = |f: usize| {
+        segs.iter().filter_map(|&(idx, del)| Some((idx.fields.get(f)?, del))).fold((0, 0), |(len, n), (fd, del)| {
+            let gone = (0..64 * del.len()).filter(|&r| !is_live(del, r) && !fd.is_null(r)); // (a build's files have none)
+            (len + fd.stats.total_len - gone.clone().map(|r| u64::from(fd.dl(r))).sum::<u64>(), n + fd.stats.n as u64 - gone.count() as u64)
+        })
+    };
+    seg::longest((0..fields).map(sum))
+}
+
+/// A live row of a merge: its length in the field that orders the output, its input, its row there.
+pub(crate) type MergedRow = (u32, u32, u32);
+
+/// An input's next row while `new_order` merges, as one number that orders them: its length (32 bits),
+/// its id (64), the input (32).
+type Head = std::cmp::Reverse<u128>;
+
+/// E1: the most `new_order` holds for `n` inputs with `live` rows left: the rows, and for each input
+/// its place in the heap and the row it is at.
+fn rows_bytes(live: u64, n: u64) -> u64 {
+    (size_of::<MergedRow>() as u64) * live + (size_of::<Head>() + size_of::<u32>()) as u64 * n
+}
+
+/// The inputs' live rows in the order the output numbers them, onto `rows`, and their ids onto `ids`,
+/// which have room for them: by their length in field `by`, equal lengths by id, as `Builder` numbers
+/// its rows, so a set of rows has one order under one `by`, however it was split; or as added, input
+/// after input.
+///
+/// Inputs that ascend by length are merged, without a sort. One written before equal lengths went by
+/// id keeps its own order among them: its rows, like every input's, then ascend in the output too.
+pub(crate) fn new_order(segs: &[SegView], order: Order, by: usize, rows: &mut Vec<MergedRow>, ids: &mut Vec<u64>, t: &mut impl Ticker) -> io::Result<()> {
+    let length = |k: usize, r: usize| segs[k].0.fields.get(by).map_or(0, |f| f.dl(r));
+    // (an input without a field has its rows by id, and every length 0; one built before any row had
+    // `by` has its rows by another field)
+    let ascends = |s: &SegView| s.0.fields.is_empty() || s.0.order() == Order::Length && s.0.meta.order_field.map(|f| f as usize) == Some(by);
+    if order != Order::Length || !segs.iter().all(ascends) {
+        for (k, &(idx, del)) in segs.iter().enumerate() {
+            pieces(idx.rows(), t, |p| rows.extend(p.filter(|&r| is_live(del, r)).map(|r| (length(k, r), k as u32, r as u32))))?;
+        }
+        if order == Order::Length {
+            rows.sort_unstable_by_key(|&(dl, k, r)| (dl, segs[k as usize].0.id(r as usize), k, r));
+        }
+        return pieces(rows.len(), t, |p| ids.extend(rows[p].iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize))));
+    }
+    if segs.iter().all(|s| s.0.fields.is_empty()) {
+        return by_id(segs, rows, ids, t);
+    }
+    let head = |k: usize, r: usize| std::cmp::Reverse(u128::from(length(k, r)) << 96 | u128::from(segs[k].0.id(r)) << 32 | k as u128);
+    let mut heap: std::collections::BinaryHeap<Head> = std::collections::BinaryHeap::with_capacity(segs.len());
+    heap.extend((0..segs.len()).filter(|&k| segs[k].0.rows() > 0).map(|k| head(k, 0)));
+    let mut at = vec![0u32; segs.len()]; // the row of each input in the heap, excluded or not
+    let mut told = 0; // rows the ticker was told of and that are still to be looked at
+    while let Some(std::cmp::Reverse(mut x)) = heap.pop() {
+        if told == 0 {
+            told = 1 << 16;
+            if t.tick(told) {
+                return Err(interrupted());
+            }
+        }
+        // the first input's rows for as long as they come before the next input's first, so the heap
+        // turns once a stretch, not once a row
+        let (k, until) = (x as u32 as usize, heap.peek().map_or(u128::MAX, |h| h.0));
+        let (idx, del) = segs[k];
+        let (from, n) = (at[k] as usize, idx.rows());
+        let mut r = from;
+        loop {
+            if is_live(del, r) {
+                rows.push(((x >> 96) as u32, k as u32, r as u32));
+                ids.push((x >> 32) as u64);
+            }
+            r += 1;
+            if r == n {
+                break;
+            }
+            let next = head(k, r);
+            x = next.0;
+            if x > until || r == from + told {
+                at[k] = r as u32;
+                heap.push(next);
+                break;
+            }
+        }
+        told -= r - from;
+        #[cfg(feature = "oracle")]
+        crate::oracle::op(r - from);
+    }
+    Ok(())
+}
+
+/// `new_order` where no input has a text field, by id alone. A build's files hold a table's pages in
+/// long stretches: the end of each is searched for, and its rows are copied. (A prepared merge never
+/// gets here, so E1 leaves the heap out: `shape`.)
+fn by_id(segs: &[SegView], rows: &mut Vec<MergedRow>, ids: &mut Vec<u64>, t: &mut impl Ticker) -> io::Result<()> {
+    // each input's next row, as (its id, the input, the row)
+    let first = |(k, s): (usize, &SegView)| (s.0.rows() > 0).then(|| std::cmp::Reverse((s.0.id(0), k, 0)));
+    let mut heap: std::collections::BinaryHeap<_> = segs.iter().enumerate().filter_map(first).collect();
+    while let Some(std::cmp::Reverse((_, k, from))) = heap.pop() {
+        let (idx, del) = segs[k];
+        let until = heap.peek().map_or((u64::MAX, k), |h| (h.0 .0, h.0 .1));
+        let (mut end, mut past) = (from + 1, idx.rows());
+        while end < past {
+            let mid = (end + past) / 2;
+            if (idx.id(mid), k) <= until {
+                end = mid + 1;
+            } else {
+                past = mid;
+            }
+        }
+        pieces(end - from, t, |p| {
+            let live = (from + p.start..from + p.end).filter(|&r| is_live(del, r));
+            rows.extend(live.clone().map(|r| (0, k as u32, r as u32)));
+            ids.extend(live.map(|r| idx.id(r)));
+        })?;
+        if end < idx.rows() {
+            heap.push(std::cmp::Reverse((idx.id(end), k, end)));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path, queue_bytes: u64, scratch_limit: Option<u64>, output_limit: Option<u64>, stop: &dyn Fn() -> bool) -> io::Result<Assembled> {
     let limit = scratch_limit.map(|m| seg::ScratchLimit::new(m, "scratch"));
@@ -1250,66 +1378,23 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
         return Err(interrupted());
     }
     let sh = &s.shape;
+    // E3: the ids, filled with the rows
+    let mut ids: Vec<u64> = Vec::new();
+    {
+        site!(Charge::E3Ids);
+        ids.try_reserve_exact(s.live).map_err(oom("a merge's ids"))?;
+    }
     // E1: every live row as (length in the order field, segment, row), in its new order
-    let mut rows: Vec<(u32, u32, u32)> = Vec::new();
+    let mut rows: Vec<MergedRow> = Vec::new();
     {
         site!(Charge::E1Rows);
         rows.try_reserve_exact(s.live).map_err(oom("a merge's rows"))?;
-        let ordered = |s_: usize| {
-            let idx = segs[s_].0;
-            idx.order() == Order::Length && idx.meta.order_field.map(|f| f as usize) == Some(sh.by)
-        };
-        if sh.order == Order::Length && (0..segs.len()).all(ordered) {
-            // each input already ascends by length: merge them (no sort)
-            let mut heap = std::collections::BinaryHeap::with_capacity(segs.len());
-            let mut next = vec![0usize; segs.len()];
-            // an input's next live row from `from` on: the ticker is told of the rows looked at, the
-            // excluded ones too, 2^16 at a time
-            let mut looked = 0usize;
-            let mut first_live = |k: usize, from: usize| -> io::Result<Option<usize>> {
-                for r in from..segs[k].0.rows() {
-                    if looked % (1 << 16) == 0 && t.tick(1 << 16) {
-                        return Err(interrupted());
-                    }
-                    looked += 1;
-                    #[cfg(feature = "oracle")]
-                    crate::oracle::op(1);
-                    if is_live(segs[k].1, r) {
-                        return Ok(Some(r));
-                    }
-                }
-                Ok(None)
-            };
-            let dl = |k: usize, r: usize| segs[k].0.fields.get(sh.by).map_or(0, |f| f.dl(r));
-            for k in 0..segs.len() {
-                if let Some(r) = first_live(k, 0)? {
-                    heap.push(std::cmp::Reverse((dl(k, r), k as u32, r as u32)));
-                    next[k] = r + 1;
-                }
-            }
-            while let Some(std::cmp::Reverse(mut x)) = heap.pop() {
-                // the first input's rows for as long as they come before the next input's first:
-                // its rows of one length always do, so the heap turns once a stretch, not a row
-                let (k, until) = (x.1 as usize, heap.peek().map(|h| h.0));
-                loop {
-                    rows.push(x);
-                    let Some(r) = first_live(k, next[k])? else { break };
-                    next[k] = r + 1;
-                    x = (dl(k, r), k as u32, r as u32);
-                    if until.is_some_and(|u| x > u) {
-                        heap.push(std::cmp::Reverse(x));
-                        break;
-                    }
-                }
-            }
-        } else {
-            for (k, &(idx, del)) in segs.iter().enumerate() {
-                pieces(idx.rows(), &mut t, |p| rows.extend(p.filter(|&r| is_live(del, r)).map(|r| (idx.fields.get(sh.by).map_or(0, |f| f.dl(r)), k as u32, r as u32))))?;
-            }
-            if sh.order == Order::Length {
-                rows.sort_unstable();
-            }
-        }
+        new_order(segs, sh.order, sh.by, &mut rows, &mut ids, &mut t)?;
+    }
+    // the twin oracles' negative control (I13): one id renamed here and nowhere else
+    #[cfg(feature = "oracle")]
+    if let Some((from, to)) = crate::oracle::merge_relabel() {
+        ids.iter_mut().filter(|id| **id == from).for_each(|id| *id = to);
     }
     if t.call() {
         return Err(interrupted());
@@ -1334,19 +1419,6 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
             new_of[k as usize][r as usize] = new as u32;
         }
     })?;
-    // E3: the ids
-    let ids: Vec<u64> = {
-        site!(Charge::E3Ids);
-        let mut ids = Vec::new();
-        ids.try_reserve_exact(rows.len()).map_err(oom("a merge's ids"))?;
-        pieces(rows.len(), &mut t, |p| ids.extend(rows[p].iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize))))?;
-        // the twin oracles' negative control (I13): one id renamed here and nowhere else
-        #[cfg(feature = "oracle")]
-        if let Some((from, to)) = crate::oracle::merge_relabel() {
-            ids.iter_mut().filter(|id| **id == from).for_each(|id| *id = to);
-        }
-        ids
-    };
     // E4: each field's rows
     let inputs: Vec<seg::FieldInput> = {
         site!(Charge::E4FieldRows);
@@ -1370,7 +1442,9 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
             let mut ext = Vec::new();
             ext.try_reserve_exact(s.fields[f].ext).map_err(oom("a merge's extents"))?;
             let mut over = false;
-            pieces(rows.len(), &mut t, |p| {
+            // (the sizing pass looked for them in these very rows)
+            let some = if s.fields[f].ext > 0 { rows.len() } else { 0 };
+            pieces(some, &mut t, |p| {
                 for new in p {
                     let x = &rows[new];
                     if let Some(e) = at(x).and_then(|fd| fd.extent(x.2 as usize)) {
@@ -1387,7 +1461,11 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
             }
             let mut dl = Vec::new();
             dl.try_reserve_exact(rows.len()).map_err(oom("a merge's lengths"))?;
-            pieces(rows.len(), &mut t, |p| dl.extend(rows[p].iter().map(|x| at(x).map_or(0, |fd| fd.dl(x.2 as usize)))))?;
+            if f == sh.by {
+                pieces(rows.len(), &mut t, |p| dl.extend(rows[p].iter().map(|x| x.0)))?;
+            } else {
+                pieces(rows.len(), &mut t, |p| dl.extend(rows[p].iter().map(|x| at(x).map_or(0, |fd| fd.dl(x.2 as usize)))))?;
+            }
             inputs.push(seg::FieldInput { cfg: sh.cfgs[f].try_clone()?, dl, nulls, ext });
         }
         inputs

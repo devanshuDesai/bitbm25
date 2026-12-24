@@ -86,6 +86,22 @@ a filter with '' 12 a block of 64 rows over 1,000 entries.
 - **Filters (group 2), done.** `ColumnData::place` finds a filter's constants among a column's codes once a
   segment, when the first block asks. A prefix is one range of codes and takes a comparison's path. A column kept
   as its values reads each row's keyword where it is, not as a copy.
+- **What the first two left slower, done.** On Zen 4, 330841af was still slower than 271eaf03 in three places, with
+  fewer instructions: a fuzzy pattern with a prefix (+2 to 3.5% in time), a regex with one (+1 to 4%), and a count
+  beside `n = constant` on a number column (+1.1%, six rounds of six, an exact copy level). Whether other registers
+  or another place in memory did it was not settled. Each of the three repeated work it had no use for, on main
+  too, and that is gone:
+  - A walk read each term's statistics, about 100 instructions on x86-64, and dropped them. `TermIter::next_name`
+    steps over them (`Meta::skip`).
+  - `Edits::within` checked each term as UTF-8 and counted its characters before the test for a dead start. That
+    test now comes first, and a term of ASCII isn't decoded.
+  - The loop over a PLAIN number column jumped by operator for each row. The orders that pass are three bits now,
+    found before the rows.
+
+  Against 271eaf03 on Zen 4: the count -1.3% (six rounds of six), fuzzy with a prefix of two -27 and -35% (two
+  binaries), patterns without a prefix -55 to -85%. `TermIter::next`, which merges use, goes through a shared step
+  now: merges of two segments of a million terms take 0.02 to 0.09% more instructions, and no difference in
+  time was shown. Builds and other merges take the same instructions.
 - **Rows and keys that are '' (group 3), not done.** What is left: 30 calls for each '' row of a build, 2 a row
   of `min()` once '' is the least, a few for each '' row of `bitbm25.facet`, and one for each comparison of a
   `partition_by` key with ''. Two ways were built and taken out:

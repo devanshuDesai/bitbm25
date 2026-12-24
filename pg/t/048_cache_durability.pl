@@ -77,7 +77,10 @@ is(built($u, 't'), '1', '(b) and its first query builds its file');
 my $crash = sub {
 	my $s = $u->background_psql('postgres');
 	my $pid = $s->query_safe('SELECT pg_backend_pid()');
+	# (a connection can succeed before the postmaster has noticed the kill: wait until it starts over)
+	my $at = -s $u->logfile;
 	kill 'KILL', $pid;
+	$u->wait_for_log(qr/all server processes terminated; reinitializing/, $at);
 	eval { $s->quit };
 	$u->poll_query_until('postgres', 'SELECT 1', '1') or die 'the server did not come back';
 };

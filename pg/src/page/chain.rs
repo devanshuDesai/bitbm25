@@ -310,7 +310,14 @@ pub(crate) enum ReadError {
     Shape { why: &'static str },
     /// The chain held another number of bytes than its reference says.
     Length { expected: u64, found: u64 },
+    /// Every page read was as its reference says, but since `generation` replay has changed the index
+    /// so often that one of them could be another's (`view::accept_range`).
+    Overtaken { generation: u64 },
 }
+
+/// A `ReadError` on its way up through a query's reads, which return one pointer for it: what they
+/// return is no larger than what they read.
+pub(crate) type Mismatch = Box<ReadError>;
 
 /// The most a chain read allocates before it has read the pages that hold the bytes (C11).
 const UP_FRONT: u64 = 1 << 20;
@@ -448,6 +455,7 @@ impl ReadError {
             ReadError::Link { ordinal, block, why } => format!("The link to page {ordinal} of the chain, block {block}, {why}."),
             ReadError::Shape { why } => format!("The chain's reference is impossible: {why}."),
             ReadError::Length { expected, found } => format!("The chain holds {found} bytes where its reference says {expected}."),
+            ReadError::Overtaken { generation } => format!("The query read the index's pending rows at generation {generation}; replay has moved it too far since."),
         }
     }
 }
@@ -462,7 +470,8 @@ pub(crate) fn stamp_mismatch_error(e: ReadError) -> ! {
 pub(crate) fn stamp_mismatch_error_in(e: ReadError, began_in_recovery: bool) -> ! {
     // SAFETY: a plain read of the recovery state.
     if began_in_recovery || unsafe { pg_sys::RecoveryInProgress() } {
-        crate::diag::Diag::new("replica-page-reused", PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay reused pages this query was reading; retry")
+        let what = if matches!(e, ReadError::Overtaken { .. }) { "replay may have reused pages this query was reading; retry" } else { "replay reused pages this query was reading; retry" };
+        crate::diag::Diag::new("replica-page-reused", PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, what)
             .detail(e.summary())
             .hint("Run the statement again.")
             .detail_log(format!("{e:?}"))
