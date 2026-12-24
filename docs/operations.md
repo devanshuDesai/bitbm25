@@ -285,7 +285,7 @@ the same bytes as its primary.
 
 A query on a standby can meet these races with replay. The extension raises SQLSTATE 40001 for each,
 with the error id `replica-page-reused`, and the client should retry. Planning, `verify`,
-`index_info` and `prewarm` can meet the first one too. Other errors remain possible
+`index_info`, `segment_count` and `prewarm` can meet the first one too. Other errors remain possible
 on a standby, as on any server.
 
 | Message | When it happens |

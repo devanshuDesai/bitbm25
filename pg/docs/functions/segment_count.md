@@ -32,3 +32,5 @@ SELECT bitbm25.segment_count('posts_body_idx');   -- 3
 - [not-a-bitbm25-index](../errors/not-a-bitbm25-index.md): `index` is not a bitbm25 index.
 - `permission denied`: as `index_info`, it needs SELECT on the index's table and the columns it
   covers.
+- [replica-page-reused](../errors/replica-page-reused.md): on a standby, replay reused the pages of
+  the list while it was read. Run it again.
