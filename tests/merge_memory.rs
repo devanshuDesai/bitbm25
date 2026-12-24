@@ -222,10 +222,10 @@ fn field() -> FieldSpec {
     f
 }
 
-/// `fields` such fields and `columns`, identity (base, paths), ordered by field 0.
+/// `fields` such fields and `columns`, identity (base, paths), ordered by field 0 if there is one.
 fn schema(base: u64, paths: u32, fields: usize, columns: Vec<ColumnSpec>) -> Schema {
     let mut s = Schema::new(SchemaId { base, paths }, (0..fields).map(|_| field()).collect(), columns);
-    s.order_field = Some(0);
+    s.order_field = (fields > 0).then_some(0);
     s
 }
 
@@ -1438,26 +1438,56 @@ fn excluded_rows_poll() {
     assert!(gap <= 1 << 20, "{gap} operations between stop calls");
 }
 
-/// F3: the output's rows are ordered by (length, input, row), as W0's are, whatever the inputs'
+/// F3: the output's rows are ordered by (length, id), as a builder orders them, whatever the inputs'
 /// lengths do: interleave, tie, lie apart in the inputs' order or against it, with rows excluded in
-/// any place and one input wholly.
+/// any place and one input wholly; and whether the inputs' ids follow each other's or lie among them.
+/// A segment written before equal lengths went by id is merged within the same charges.
 #[test]
 fn rows_take_the_output_order() {
     let _g = serial();
-    let part = |s: u64, len: &dyn Fn(u64) -> u64| input(None, s * 1_000..s * 1_000 + 300, 600 + s, |id, _| (vec![Some(words(len(id) as usize, |k| format!("r{}", (id as usize * 31 + k) % 53)))], vec![])).part;
+    let row = |len: u64, id: u64| words(len as usize, |k| format!("r{}", (id as usize * 31 + k) % 53));
+    let rows = |ids: std::ops::Range<u64>, len: &dyn Fn(u64) -> u64| input(None, ids, 600, |id, _| (vec![Some(row(len(id), id))], vec![])).part;
+    let part = |s: u64, len: &dyn Fn(u64) -> u64| rows(s * 1_000..s * 1_000 + 300, len);
+    let among = |s: u64, len: &dyn Fn(u64) -> u64| excluding(rows(0..1_500, len), move |id| id % 5 != s); // each input's ids lie among the others'
     let mixed = |id: u64| 1 + id * 7919 % 37;
-    let cases = [
-        mcase("interleaved", (0..5).map(|s| part(s, &mixed)).collect(), None),
-        mcase("tied", (0..5).map(|s| part(s, &|id| 4 + 3 * (id % 2))).collect(), None),
-        mcase("apart", (0..5).map(|s| part(s, &|id| 1 + 10 * s + id % 5)).collect(), None),
-        mcase("apart_reversed", (0..5).map(|s| part(s, &|id| 1 + 10 * (4 - s) + id % 5)).collect(), None),
-        mcase("excluded", (0..5).map(|s| excluding(part(s, &mixed), move |id| s == 2 || mixed(id) == 1 || mixed(id) > 30 || id % 3 == 0)).collect(), None),
+    let cases: [(&str, Vec<Part>, &dyn Fn(u64) -> u64); 7] = [
+        ("interleaved", (0..5).map(|s| part(s, &mixed)).collect(), &mixed),
+        ("tied", (0..5).map(|s| part(s, &|id| 4 + 3 * (id % 2))).collect(), &|id| 4 + 3 * (id % 2)),
+        ("apart", (0..5).map(|s| part(s, &|id| 1 + 10 * s + id % 5)).collect(), &|id| 1 + 10 * (id / 1_000) + id % 5),
+        ("apart_reversed", (0..5).map(|s| part(s, &|id| 1 + 10 * (4 - s) + id % 5)).collect(), &|id| 1 + 10 * (4 - id / 1_000) + id % 5),
+        ("excluded", (0..5).map(|s| excluding(part(s, &mixed), move |id| s == 2 || mixed(id) == 1 || mixed(id) > 30 || id % 3 == 0)).collect(), &mixed),
+        ("ids_among", (0..5).map(|s| among(s, &mixed)).collect(), &mixed),
+        ("ids_among_tied", (0..5).map(|s| among(s, &|_| 6)).collect(), &|_| 6),
     ];
-    for c in &cases {
+    for (name, parts, len) in cases {
+        let mut want: Vec<u64> = Vec::new();
+        parts.iter().for_each(|p| want.extend(p.segment.live_ids(p.exclusion.as_ref())));
+        want.sort_unstable_by_key(|&id| (len(id), id));
+        let c = mcase(name, parts, None);
+        let w0 = w0_output(&c, 1);
+        assert_eq!(opened(w0.clone()).unwrap().live_ids(None).collect::<Vec<_>>(), want, "{name}");
         for threads in [1, 4] {
-            let r = run(c, threads, |l| (16u64 << 20).max(l), Some(&w0_output(c, threads)));
+            let r = run(&c, threads, |l| (16u64 << 20).max(l), Some(&w0));
             assert!(r.violations.is_empty(), "{:#?}", r.violations);
         }
+    }
+    // an input built before any row had the field: its rows come first, by id
+    let (s0, s1) = (schema(3021, 0, 0, columns("i".chars())), schema(3021, 1, 1, columns("i".chars())));
+    let without = input(Some(&s0), 500..900, 601, |id, _| (vec![], vec![Value::Int(id as i64)])).part;
+    let with = input(Some(&s1), 0..500, 602, |id, _| (vec![Some(row(mixed(id), id))], vec![Value::Int(id as i64)])).part;
+    let c = mcase("without_the_field", vec![excluding(without, |id| id % 9 == 0), with], Some(s1));
+    let mut want: Vec<u64> = (0..900).filter(|id| *id < 500 || id % 9 != 0).collect();
+    want.sort_unstable_by_key(|&id| (if id < 500 { mixed(id) } else { 0 }, id));
+    assert_eq!(opened(w0_output(&c, 1)).unwrap().live_ids(None).collect::<Vec<_>>(), want, "without the field");
+    for threads in [1, 4] {
+        let r = run(&c, threads, |l| (16u64 << 20).max(l), Some(&w0_output(&c, threads)));
+        assert!(r.violations.is_empty(), "{:#?}", r.violations);
+    }
+    let earlier = || Part::new(Segment::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ties_by_arrival.seg")).unwrap(), None);
+    let c = mcase("earlier", vec![excluding(earlier(), |id| id % 3 == 0), excluding(earlier(), |id| id % 3 != 0)], None);
+    for threads in [1, 4] {
+        let r = run(&c, threads, |l| (16u64 << 20).max(l), Some(&w0_output(&c, threads)));
+        assert!(r.violations.is_empty(), "{:#?}", r.violations);
     }
 }
 

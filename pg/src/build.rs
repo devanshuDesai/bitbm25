@@ -207,7 +207,7 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
         }
         // the row's key range (spec §5): its builder
         let range = usize::from(s.desc.range_of_row(&s.key_cols, &row.values));
-        let b = s.builders[range].get_or_insert_with(|| s.desc.builder());
+        let b = s.builders[range].get_or_insert_with(|| s.desc.build_builder());
         // a row past the position limits names itself (C16: stored before the limit was in force)
         row.add_to(b, id).unwrap_or_else(|e| crate::pending::raise_raw_refusal(&PgRelation::from_pg(s.index), &s.desc, id, &row, e));
         s.rows += 1;
@@ -238,6 +238,12 @@ struct Sizing {
     limit: i64,
     /// `partition_by`'s key sample, when no statistics give the distribution.
     sample: Option<Sample>,
+    /// The last row's heap block. Under `synchronize_seqscans` the scan may begin where another scan
+    /// is and come round to the table's start, where paths are numbered from: it then looks for them
+    /// anew, and those it had found (`found`, after the `given` ones) follow.
+    block: u64,
+    given: usize,
+    found: Vec<PathDesc>,
 }
 
 /// Keys the pre-pass samples for `partition_by`'s cuts: Postgres's ANALYZE sample size for the
@@ -405,7 +411,7 @@ fn boundaries(index: &PgRelation, points: Vec<(Vec<bitbm25::Value<'static>>, f64
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn sizing_callback(_index: pg_sys::Relation, _tid: pg_sys::ItemPointer, values: *mut pg_sys::Datum, isnull: *mut bool, _alive: bool, state: *mut std::ffi::c_void) {
+unsafe extern "C-unwind" fn sizing_callback(_index: pg_sys::Relation, tid: pg_sys::ItemPointer, values: *mut pg_sys::Datum, isnull: *mut bool, _alive: bool, state: *mut std::ffi::c_void) {
     // SAFETY: the build scan's arguments; `state` is our Sizing.
     unsafe {
         let s = &mut *state.cast::<Sizing>();
@@ -424,6 +430,12 @@ unsafe extern "C-unwind" fn sizing_callback(_index: pg_sys::Relation, _tid: pg_s
             sample.offer(values, isnull);
         }
         if !s.desc.base.json_columns.is_empty() && (s.limit < 0 || s.seen < s.limit) {
+            let block = pack(*tid) >> 16;
+            if block < s.block {
+                s.found = s.desc.paths.clone();
+                s.desc = s.desc.with_only_paths(s.found[..s.given].to_vec());
+            }
+            s.block = block;
             let new = crate::row::new_paths(&s.desc, values, isnull);
             if !new.is_empty() {
                 s.desc = s.desc.with_paths(&new);
@@ -469,9 +481,11 @@ fn prepass(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexI
     }
     progress(PHASE_SCAN);
     let bytes = vec![(0, 0); desc.base.fields.len()];
-    let mut s = Sizing { desc, bytes, sizing, seen: 0, limit: prepass_limit(), sample };
+    let given = desc.paths.len();
+    let mut s = Sizing { desc, bytes, sizing, seen: 0, limit: prepass_limit(), sample, block: 0, given, found: Vec::new() };
     // SAFETY: a build scan with our callback and its state.
     unsafe { build_scan(heap, index, info, false, Some(sizing_callback), (&mut s as *mut Sizing).cast(), std::ptr::null_mut()) };
+    s.desc = s.desc.with_paths(&s.found);
     if sizing {
         // the largest average non-NULL size; ties to the first field
         let avg = |&(b, n): &(u64, u64)| if n == 0 { 0.0 } else { b as f64 / n as f64 };
@@ -604,8 +618,9 @@ fn summary(started: Instant, rows: u64, segs: &[(PathBuf, Segment)], workers: i3
 }
 
 /// Ruling R16's restart: a participant met a jsonb path the pre-pass's descriptor lacks, which a
-/// worker can't publish. The leader publishes the paths it reported, logs it (R32), and builds
-/// serially from the descriptor that leaves, whose own pre-pass only adds paths.
+/// worker can't publish. The leader logs the paths it reported (R32) and builds serially, which finds
+/// them again. They aren't published from here: which one a participant met first is chance, and the
+/// serial build numbers paths in the table's order.
 fn restart(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: &Descriptor, paths: &[PathDesc]) -> (f64, u64) {
     #[cfg(any(test, feature = "pg_test"))]
     RESTARTS.fetch_add(1, Relaxed);
@@ -614,13 +629,12 @@ fn restart(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexI
     } else {
         crate::synonyms::field_names(index, &desc.with_paths(paths))[desc.field_count()..].join(", ")
     };
-    let extended = if paths.is_empty() { desc.clone() } else { (*crate::descriptor::extend(index, paths)).clone() };
     crate::diag::Diag::new("parallel-build-restarted", PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format!("bitbm25 parallel-build-restarted: {shown}"))
         .detail("A participant of a parallel build met jsonb paths the pre-pass hadn't seen; the build ran again serially.")
         .hint("Nothing to do: the index is whole.")
         .log();
     injection_point(c"bitbm25-parallel-build-restart");
-    build_with(heap, index, info, extended, 0)
+    build_with(heap, index, info, desc.clone(), 0)
 }
 
 /// Ruling R26's row cut for a build into `target` segments by `participants` scanners: a file
@@ -874,8 +888,7 @@ impl Shared {
     }
 
     /// R16: the build restarts serially. The first participant to get here records `new` (as a
-    /// descriptor holding only them) for the leader to publish; the others' paths the serial build
-    /// finds itself.
+    /// descriptor holding only them) for the leader's log. The serial build finds every path itself.
     fn restart(&self, desc: &Descriptor, new: &[PathDesc]) {
         if self.head().restart.compare_exchange(0, 1, AcqRel, Acquire).is_err() {
             return;

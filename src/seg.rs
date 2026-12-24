@@ -49,8 +49,11 @@ const NONE: u32 = u32::MAX;
 /// How a segment numbers its rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Order {
-    /// Shortest rows first. Bounds for ranked search are tight; a host maps rows to its ids with
-    /// `Index::ids`.
+    /// Shortest rows first, equal lengths by id; without a text field, all rows by id. So `Builder`
+    /// and `Merge::write_to` give a set of rows one order, however it was split. Two merges can keep
+    /// more of their inputs' order: a prepared one under a schema without an order field
+    /// (`prepared::shape`), and any of a segment written before equal lengths went by id. Bounds for
+    /// ranked search are tight; a host maps rows to its ids with `Index::ids`.
     #[default]
     Length,
     /// As added (or, after a merge, segment by segment). Row masks then line up with the host's own
@@ -1649,7 +1652,7 @@ pub struct SegmentInfo {
     pub columns: u16,
     /// The field whose lengths order its rows: the one its first build picked, which the host
     /// records and passes as `Schema::order_field` from then on. None for an index with no text
-    /// field, whose rows stay in the order added.
+    /// field.
     pub order_field: Option<u16>,
     /// Typed columns that saw a value not of their kind (`Builder::mark_impure`).
     pub impure: Vec<u16>,
@@ -4644,6 +4647,28 @@ fn read_postings(bytes: &[u8], new_of: &[u32], positions: bool, entries: &mut Ve
     }
 }
 
+/// The rows of these lengths and ids, by length, equal lengths by id; all by id without lengths (no
+/// text field). A function of its own: inlined in `Builder::assemble`, its sorts made the loops over
+/// postings there 1% dearer.
+#[inline(never)]
+fn by_length(lengths: Option<&[u32]>, ids: &[u64]) -> Vec<u32> {
+    let mut rows: Vec<u32> = (0..ids.len() as u32).collect();
+    if !ids.is_sorted() {
+        rows.sort_by_key(|&r| ids[r as usize]);
+    }
+    if let Some(lengths) = lengths {
+        rows.sort_by_key(|&r| lengths[r as usize]);
+    }
+    rows
+}
+
+/// The field that orders rows where the schema names none: the longest on average, equal ones the
+/// first. `fields`: each one's tokens and non-NULL rows. None without a field.
+pub(crate) fn longest(fields: impl Iterator<Item = (u64, u64)>) -> Option<u16> {
+    let avg = fields.map(|(len, n)| len as f64 / n.max(1) as f64).enumerate();
+    avg.max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))).map(|(f, _)| f as u16)
+}
+
 impl Builder {
     /// A builder for a segment as `o` says. Fails on k1 outside [0, 1000], b outside [0, 1], or
     /// tuning it doesn't know.
@@ -4663,8 +4688,6 @@ impl Builder {
         let fields = schema.fields.iter().map(|f| FieldBuild::new(FieldCfg::of(f), f.analyzer.clone())).collect();
         let meta = SegMeta { schema: schema.id, order_field: schema.order_field };
         let columns = schema.columns.iter().map(|c| (c.clone(), false, Vec::new())).collect();
-        // with no text field, rows stay in the order added
-        let order = if schema.fields.is_empty() { Order::Added } else { order };
         Ok(Builder { meta, order, fields, columns, ..Builder::empty() })
     }
 
@@ -5006,24 +5029,17 @@ impl Builder {
 
     fn assemble(self) -> io::Result<Index> {
         self.interrupted()?;
-        let Builder { stop, mut meta, mut order, fields, terms, mut postings, ids, columns, .. } = self;
-        if fields.is_empty() {
-            (order, meta.order_field) = (Order::Added, None);
-        }
+        let Builder { stop, mut meta, order, fields, terms, mut postings, ids, columns, .. } = self;
         // The field that orders rows: the schema's, else (a first build) the longest on average.
-        let avg = |f: &FieldBuild| {
-            let n = f.dl.len() - f.nulls.iter().map(|w| w.count_ones() as usize).sum::<usize>();
-            f.dl.iter().map(|&d| d as f64).sum::<f64>() / n.max(1) as f64
+        meta.order_field = meta.order_field.or_else(|| {
+            let nulls = |f: &FieldBuild| f.nulls.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
+            longest(fields.iter().map(|f| (f.dl.iter().map(|&d| u64::from(d)).sum(), f.dl.len() as u64 - nulls(f))))
+        });
+        // Final row of each added row: by length, equal lengths by id, or as added.
+        let by_new = match order {
+            Order::Length => by_length(meta.order_field.map(|f| &fields[f as usize].dl[..]), &ids),
+            Order::Added => (0..ids.len() as u32).collect(),
         };
-        let by = meta.order_field.map_or_else(|| (0..fields.len()).max_by(|&a, &b| avg(&fields[a]).total_cmp(&avg(&fields[b])).then(b.cmp(&a))).unwrap_or(0), |f| f as usize);
-        if !fields.is_empty() {
-            meta.order_field = Some(by as u16);
-        }
-        // Final row of each added row: by length (ties in the order added), or as added.
-        let mut by_new: Vec<u32> = (0..ids.len() as u32).collect();
-        if order == Order::Length {
-            by_new.sort_by_key(|&r| fields.get(by).map_or(0, |f| f.dl[r as usize]));
-        }
         let mut new_of = vec![0u32; ids.len()];
         by_new.iter().enumerate().for_each(|(new, &old)| new_of[old as usize] = new as u32);
         let inputs = fields
