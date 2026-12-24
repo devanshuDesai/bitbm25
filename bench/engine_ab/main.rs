@@ -157,7 +157,11 @@ fn main() {
             });
         }
         "query" => {
-            let parts = vec![Part::new(segment(&docs, (0..).map(tid)), None)];
+            let mut o = BuildOptions::default();
+            o.positions = true; // for the phrases
+            let mut b = Builder::new(o).unwrap();
+            docs.iter().zip((0..).map(tid)).for_each(|(d, id)| b.add(id, d).unwrap());
+            let parts = vec![Part::new(b.finish().unwrap(), None)];
             let word = |r: &mut Rng, top: f64| Query::Term(format!("w{}", (top.powf((r.next() % 1_000_000) as f64 / 1_000_000.0)) as u64));
             let sets: Vec<Vec<Query>> = (0..100).map(|i| (0..2 + i % 3).map(|_| word(&mut r, 3000.0)).collect()).collect();
             let all = |q: &dyn Fn(&Vec<Query>) -> Query, f: &mut dyn FnMut(Search) -> u64| {
