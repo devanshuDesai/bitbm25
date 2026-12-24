@@ -6,7 +6,8 @@
 //!   order synth <docs> <out.txt> <queries.tsv>          the engine A/B's synthetic text, and its queries
 //!   order perm <fwd> <order> <out.perm>                 the rows' order of arrival (see `perm`)
 //!   order build <corpus> <perm> <length|added> <out.seg>
-//!   order parts <corpus> <perm> <cuts,...> <out.seg>    a part per cut of the arrival order, merged
+//!   order parts <corpus> <perm> <cuts,...> <out.seg>    a part per cut of the arrival order, merged as a build
+//!                                                       merges (PREPARED=1: as an inserter and VACUUM do)
 //!   order blocks <fwd> <perm> <length|added>            the (term, block) pairs of the order, by the terms' frequency
 //!   order bench <seg> <queries.tsv> <label>             instructions and counters by kind of query
 //!                                                       (DUMP=<file>: and each query's instructions)
@@ -729,10 +730,17 @@ fn main() {
             let open: Vec<Part> = parts.iter().map(|p| Part::new(Segment::open(p).unwrap(), None)).collect();
             let mut f = BufWriter::new(std::fs::File::create(arg(5)).unwrap());
             let dir = std::path::Path::new(arg(5)).parent().unwrap();
-            let info = Merge::new(open).unwrap().scratch(dir).write_to(&mut f).unwrap();
+            // PREPARED=1: the inserter's and VACUUM's merge, else the build's
+            let bytes = if std::env::var("PREPARED").is_ok() {
+                let a = Merge::new(open).unwrap().scratch(dir).prepare().unwrap().assemble().unwrap();
+                a.copy_to(&mut f, &|| false).unwrap();
+                a.len()
+            } else {
+                Merge::new(open).unwrap().scratch(dir).write_to(&mut f).unwrap().bytes
+            };
             f.flush().unwrap();
             let v = usage();
-            println!("merge\t{}\tbytes {}\tcrc {:016x}\tseconds {:.1}\tminstr {:.0}", arg(3), info.bytes, crc(arg(5)), t.elapsed().as_secs_f64(), (v.0 - u.0) as f64 / 1e6);
+            println!("merge\t{}\tbytes {}\tcrc {:016x}\tseconds {:.1}\tminstr {:.0}", arg(3), bytes, crc(arg(5)), t.elapsed().as_secs_f64(), (v.0 - u.0) as f64 / 1e6);
             parts.iter().for_each(|p| std::fs::remove_file(p).unwrap());
         }
         "bench" => bench(arg(2), arg(3), arg(4)),
