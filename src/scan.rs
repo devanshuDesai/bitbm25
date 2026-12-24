@@ -1594,7 +1594,8 @@ impl<'a> SegFilters<'a> {
 
     /// The rows of block `b` every one of the filters holds TRUE.
     pub(crate) fn all_true(&self, idx: &Index, b: u32, rows: u64) -> u64 {
-        (0..self.filters.len()).fold(rows, |m, i| if m == 0 { 0 } else { m & self.tri(idx, b, i, m).t })
+        // both lists at once: by index, each block would pay two bounds checks
+        self.filters.iter().zip(&self.placed).fold(rows, |m, (f, placed)| if m == 0 { 0 } else { m & filter_tri_all(idx, b, f, placed, m).t })
     }
 }
 

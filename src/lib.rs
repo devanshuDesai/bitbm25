@@ -2187,9 +2187,16 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
                 let mut start = from.clone();
                 from.extend_from_slice(pattern.prefix());
                 start.extend_from_slice(pattern.seek());
-                let every = from.is_empty(); // no field, no prefix: nothing to compare a term with
                 let mut terms = idx.terms_from(&start);
-                while terms.next().is_some() && (every || terms.term().starts_with(&from)) {
+                // A term that shares `from`'s length with the term before starts with it as that one did:
+                // only a group's first term is compared, which shares nothing, and the walk's first,
+                // which shares with a term that the walk hasn't checked.
+                let mut kept = usize::MAX;
+                while let Some((shared, _)) = terms.next_sharing() {
+                    if shared < kept && !terms.term().starts_with(&from) {
+                        break;
+                    }
+                    kept = from.len();
                     let term = &terms.term()[skip..];
                     match pattern.reach(term) {
                         // a term is UTF-8 unless the file is corrupt; each new one is charged as found,

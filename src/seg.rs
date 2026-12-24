@@ -3020,6 +3020,11 @@ pub(crate) struct TermIter<'a> {
 impl TermIter<'_> {
     /// Moves to the next term; `term` then names it.
     pub(crate) fn next(&mut self) -> Option<Meta> {
+        self.next_sharing().map(|(_, m)| m)
+    }
+
+    /// `next`, with how many leading bytes the term keeps of the one this walk read before it.
+    pub(crate) fn next_sharing(&mut self) -> Option<(usize, Meta)> {
         self.left = self.left.checked_sub(1)?;
         let lex = &self.idx.lex;
         let shared = get_varint(lex, &mut self.pos) as usize;
@@ -3028,7 +3033,7 @@ impl TermIter<'_> {
         self.term.extend_from_slice(lex.get(self.pos..self.pos.saturating_add(len)).unwrap_or(&[]));
         self.pos = self.pos.saturating_add(len);
         let field = key_field(&self.term, self.idx.multi());
-        Some(Meta::read(lex, &mut self.pos, self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field))
+        Some((shared, Meta::read(lex, &mut self.pos, self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field)))
     }
 
     /// How many terms `next` has yet to give.
