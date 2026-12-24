@@ -1471,6 +1471,18 @@ fn rows_take_the_output_order() {
             assert!(r.violations.is_empty(), "{:#?}", r.violations);
         }
     }
+    // an input built before any row had the field: its rows come first, by id
+    let (s0, s1) = (schema(3021, 0, 0, columns("i".chars())), schema(3021, 1, 1, columns("i".chars())));
+    let without = input(Some(&s0), 500..900, 601, |id, _| (vec![], vec![Value::Int(id as i64)])).part;
+    let with = input(Some(&s1), 0..500, 602, |id, _| (vec![Some(row(mixed(id), id))], vec![Value::Int(id as i64)])).part;
+    let c = mcase("without_the_field", vec![excluding(without, |id| id % 9 == 0), with], Some(s1));
+    let mut want: Vec<u64> = (0..900).filter(|id| *id < 500 || id % 9 != 0).collect();
+    want.sort_unstable_by_key(|&id| (if id < 500 { mixed(id) } else { 0 }, id));
+    assert_eq!(opened(w0_output(&c, 1)).unwrap().live_ids(None).collect::<Vec<_>>(), want, "without the field");
+    for threads in [1, 4] {
+        let r = run(&c, threads, |l| (16u64 << 20).max(l), Some(&w0_output(&c, threads)));
+        assert!(r.violations.is_empty(), "{:#?}", r.violations);
+    }
     let earlier = || Part::new(Segment::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ties_by_arrival.seg")).unwrap(), None);
     let c = mcase("earlier", vec![excluding(earlier(), |id| id % 3 == 0), excluding(earlier(), |id| id % 3 != 0)], None);
     for threads in [1, 4] {

@@ -3100,15 +3100,15 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path,
     };
     let by = meta.order_field.unwrap_or(0) as usize;
     // Every live row as (length in the order field, segment, row), in its new order.
-    let mut rows = Vec::with_capacity(segs.iter().map(|s| s.0.rows()).sum());
-    prepared::new_order(segs, order, by, &mut rows, &mut prepared::HostTicker::new(stop))?;
+    let most = segs.iter().map(|s| s.0.rows()).sum();
+    let (mut rows, mut ids) = (Vec::with_capacity(most), Vec::with_capacity(most));
+    prepared::new_order(segs, order, by, &mut rows, &mut ids, &mut prepared::HostTicker::new(stop))?;
     if rows.len() >= u32::MAX as usize {
         return Err(refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
     }
     const GONE: u32 = u32::MAX;
     let mut new_of: Vec<Vec<u32>> = segs.iter().map(|s| vec![GONE; s.0.rows()]).collect();
     rows.iter().enumerate().for_each(|(new, &(_, s, r))| new_of[s as usize][r as usize] = new as u32);
-    let ids = rows.iter().map(|&(_, s, r)| segs[s as usize].0.id(r as usize)).collect();
     let out_pos: Vec<bool> = cfgs.iter().map(|c| c.positions).collect();
     let inputs = cfgs
         .into_iter()
