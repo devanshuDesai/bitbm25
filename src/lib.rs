@@ -1391,9 +1391,9 @@ impl Search {
         const CHUNK: usize = 1 << 16;
         let (mut at, mut rest, mut failed) = (0, Vec::with_capacity(CHUNK), None);
         let bad = std::cell::Cell::new(false); // `failed` is set: the scan can stop
-        let mut flush = |rest: &mut Vec<u64>, sure: &mut u64| -> io::Result<()> {
+        let flush = |vis: &mut _, rest: &mut Vec<u64>, sure: &mut u64| -> io::Result<()> {
             rest.sort_unstable();
-            *sure += vis.count_visible(rest)?;
+            *sure += Visibility::count_visible(vis, rest)?;
             rest.clear();
             Ok(())
         };
@@ -1408,14 +1408,16 @@ impl Search {
                 ids.clear();
                 ids_of(idx, b, rows, &mut ids);
                 for &id in &ids {
-                    if covered(id) {
+                    // (a block's rows can span the heap, one page of which isn't all visible: most
+                    // rows are on pages that are)
+                    if covered(id) || vis.all_visible(id..=id) {
                         sure += 1;
                     } else {
                         rest.push(id);
                     }
                 }
                 if rest.len() >= CHUNK - 64 && !latch.stopped() {
-                    failed = flush(&mut rest, &mut sure).err();
+                    failed = flush(vis, &mut rest, &mut sure).err();
                     bad.set(failed.is_some());
                 }
             }),
@@ -1426,7 +1428,7 @@ impl Search {
         }
         latch.after()?;
         if !rest.is_empty() {
-            flush(&mut rest, &mut sure)?;
+            flush(vis, &mut rest, &mut sure)?;
         }
         Ok(sure)
     }
