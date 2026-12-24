@@ -3073,7 +3073,8 @@ impl TermIter<'_> {
     }
 
     /// Reads the next term's name, up to its statistics: how many leading bytes it keeps. (Inlined, and
-    /// apart from what reads the statistics: handed on together, the two cost `next` 7% on x86-64.)
+    /// apart from what reads the statistics: handed on together, the two cost `next` 7% more instructions
+    /// on x86-64, in a VACUUM's merge.)
     #[inline(always)]
     fn advance(&mut self) -> Option<usize> {
         self.left = self.left.checked_sub(1)?;
@@ -5772,12 +5773,19 @@ mod v7 {
                 assert_eq!(skipped, read, "{bytes:?} {positions}");
             }
         }
-        for positions in [false, true] {
+        // one field without positions, one with, and one of each
+        for fields in [&[false][..], &[true], &[true, false], &[false, true]] {
+            let field = |&positions: &bool| {
+                let mut f = crate::FieldSpec::new(Analyzer::whitespace());
+                f.positions = positions;
+                f
+            };
             let mut o = BuildOptions::default();
-            (o.analyzer, o.positions) = (Analyzer::whitespace(), positions);
+            o.schema = Some(Schema::new(SchemaId::default(), fields.iter().map(field).collect(), vec![]));
             let mut b = Builder::new(o).unwrap();
             for i in 0..3_000 {
-                b.add(i, &format!("w{i} w{} x{} all all", i % 90, i / 2)).unwrap(); // terms of one row, of two and of many
+                let text = format!("w{i} w{} x{} all all", i % 90, i / 2); // terms of one row, of two and of many
+                b.add_row(i, &vec![Some(crate::TextValue::One(&text)); fields.len()], &[]).unwrap();
             }
             let seg = b.finish().unwrap();
             let idx = seg.index();
@@ -5786,10 +5794,10 @@ mod v7 {
             while read.next().is_some() {
                 let shared = named.next_name().unwrap();
                 assert_eq!((named.term(), named.pos), (read.term(), read.pos));
-                assert_eq!(before.get(..shared), read.term().get(..shared), "what a term keeps of the one before");
+                assert!(shared <= before.len() && before.get(..shared) == read.term().get(..shared), "what a term keeps of the one before");
                 before = read.term().to_vec();
             }
-            assert!(named.next_name().is_none() && idx.terms_count() == 4_501);
+            assert!(named.next_name().is_none() && idx.terms_count() == 4_501 * fields.len());
         }
     }
 
