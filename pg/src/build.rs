@@ -888,8 +888,7 @@ impl Shared {
     }
 
     /// R16: the build restarts serially. The first participant to get here records `new` (as a
-    /// descriptor holding only them) for the leader to publish; the others' paths the serial build
-    /// finds itself.
+    /// descriptor holding only them) for the leader's log. The serial build finds every path itself.
     fn restart(&self, desc: &Descriptor, new: &[PathDesc]) {
         if self.head().restart.compare_exchange(0, 1, AcqRel, Acquire).is_err() {
             return;

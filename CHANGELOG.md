@@ -210,13 +210,18 @@ of it from `main` called themselves 0.1.0, and
   `bitbm25.enable_parallel_build`. A parallel build falls back to a serial one when no worker
   starts. A build that takes at least `bitbm25.build_summary_min_duration`, one minute by default,
   ends with a summary NOTICE, and `pg_stat_progress_create_index` names its phases.
-- Rows of one length are ordered by their place in the table, so a segment no longer depends on which
-  rows each worker of a build scanned, and neither does the speed of a query on it. A build that ends
-  with several segments can still divide the table among them by the workers' shares, which
-  `target_segment_count = 1` avoids. Segments written before are still read, and keep their order
-  until a `REINDEX`.
-- `count(*)` over a table with some pages not all-visible asks the visibility map about each matching
-  row's own page, and no longer sorts the rows on pages that are.
+- A build orders the rows of one length by their place in the table, and so all the rows of an index
+  without text. In an index of only `jsonb` columns, it orders a segment's rows by the path whose
+  texts are longest on average over all of them, not over those one worker scanned. So the order of
+  a segment's rows no longer depends on which worker scanned them, and neither does the speed of a
+  query on it. A build that ends with several segments can still divide the table among them
+  otherwise than the last build did: by the workers' shares, or, under `synchronize_seqscans`, by
+  where its scan began. `target_segment_count = 1` avoids that unless `max_merged_segment_size` is
+  set. Segments written before are still read, and keep their order until a `REINDEX`.
+- `count(*)` over a table with some pages not all-visible asks the visibility map about single
+  matching rows, each by its own page, and no longer sorts those on pages that are. It does so only
+  while that pays: once fewer than about one in four of the rows it asked about were on such a page,
+  the count asks about no more single rows, and sorts the rest as before.
 - Parallel scans under Gather and Gather Merge, capped by `bitbm25.max_parallel_workers`, which is
   0 by default. A parallel scan returns the rows and scores a serial one returns. Under a `LIMIT`,
   it can keep other rows among those tied on every `ORDER BY` key, so add a unique key to the
