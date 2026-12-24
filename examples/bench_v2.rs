@@ -14,16 +14,18 @@
 //!
 //! Covering (piece 7): a second index with eight covered columns (int, bigint, timestamptz,
 //! float8, numeric(12,2), keyword, keyword[], tstzrange) runs filtered and column-ordered top-k,
-//! aggregates (GROUP BY keyword, two keys, date_bin, count(DISTINCT), percentile_cont, moments),
+//! aggregates (GROUP BY keyword, two keys, date_bin, count(DISTINCT), percentile_cont, moments, a
+//! FILTER, half the rows' visibility asked about),
 //! facets beside a top 10, and array and range filters. `PLAIN=1` builds every column PLAIN (the
-//! encodings' baseline); `ONLY=<substring>` runs the matching workloads only.
+//! encodings' baseline); `ONLY=<substring>` runs the matching workloads only. `ONLY=covered` stops
+//! before this second index: `ONLY=vered/` runs every `covered/` workload of both.
 
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
 use std::borrow::Cow;
 
-use bitbm25::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, GroupKey, Part, PositionGaps, Pred, Query, RangeFlags, RangeOp, RangeValue, Schema, SchemaId, Search, Segment, SortKey, TextValue, TinqlOptions, Value, Weighting};
+use bitbm25::{Agg, AggOutput, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, GroupKey, Part, PositionGaps, Pred, Query, RangeFlags, RangeOp, RangeValue, Schema, SchemaId, Search, Segment, SortKey, TextValue, TinqlOptions, Value, Visibility, Weighting};
 
 /// Instructions this process has retired so far (macOS `proc_pid_rusage`, `ri_instructions`).
 #[cfg(target_os = "macos")]
@@ -194,7 +196,7 @@ fn main() -> std::io::Result<()> {
         }
         let passes: usize = std::env::var("LOOP").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
         let by = vec![SortKey::Column { col: 1, desc: false, nulls_first: false }];
-        let t0 = Instant::now();
+        let (before, t0) = (instructions(), Instant::now());
         let mut n = 0;
         for q in queries.iter().cycle().take(queries.len() * passes) {
             let s = Search::new(two.clone(), leaf(0, q))?;
@@ -204,6 +206,9 @@ fn main() -> std::io::Result<()> {
             };
         }
         let ms = t0.elapsed().as_secs_f64() * 1e3 / (queries.len() * passes) as f64;
+        if let (Some(a), Some(b)) = (before, instructions()) {
+            println!("instructions\t{name}/mean\t{}", b - a);
+        }
         println!("{name:<24} {:>5} queries {ms:>10.3} ms mean  ({n} results)", queries.len() * passes);
         Ok(())
     };
@@ -394,15 +399,15 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
     // whole-index aggregates, and facets beside each query's top 10
     let reps: usize = std::env::var("AGG_REPS").ok().and_then(|n| n.parse().ok()).unwrap_or(20);
     let all = Search::new(parts.clone(), Pred::True)?;
-    let agg = |name: &str, aggs: &[Agg], keys: &[GroupKey]| -> std::io::Result<()> {
+    let agg_seen = |name: &str, aggs: &[Agg], keys: &[GroupKey], run: &dyn Fn(&[Agg], &[GroupKey]) -> std::io::Result<AggOutput>| -> std::io::Result<()> {
         if only(name) {
             return Ok(());
         }
-        std::hint::black_box(all.aggregate_by(aggs, keys, usize::MAX, &mut AllVisible)?);
+        std::hint::black_box(run(aggs, keys)?);
         let before = instructions();
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
-            std::hint::black_box(all.aggregate_by(aggs, keys, usize::MAX, &mut AllVisible)?);
+            std::hint::black_box(run(aggs, keys)?);
         }
         let secs = t0.elapsed().as_secs_f64();
         if let (Some(a), Some(b)) = (before, instructions()) {
@@ -411,6 +416,7 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
         println!("{name:<32} agg    {reps:>5} runs    {:>10.1} qps", reps as f64 / secs);
         Ok(())
     };
+    let agg = |name: &str, aggs: &[Agg], keys: &[GroupKey]| agg_seen(name, aggs, keys, &|aggs, keys| all.aggregate_by(aggs, keys, usize::MAX, &mut AllVisible));
     agg("covered/count", &[Agg::Count(None)], &[])?;
     agg("covered/one-key-sum", &[Agg::Count(None), Agg::Sum(4)], &[GroupKey::Column(0)])?;
     agg("covered/group-keyword", &[Agg::Count(None)], &[GroupKey::Column(5)])?;
@@ -420,6 +426,9 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
     agg("covered/percentile-cont", &[Agg::Percentile { col: 3, fractions: vec![0.5, 0.9, 0.99], cont: true }], &[])?;
     agg("covered/moments", &[Agg::Moments(4)], &[])?;
     agg("covered/facet-tags", &[Agg::Facet(6)], &[])?;
+    let cheap = Pred::Filter(Filter::Cmp { col: 3, op: CmpOp::Lt, value: Value::Float(100.0) });
+    agg("covered/filtered-sum", &[Agg::Count(None), Agg::Filtered(Box::new(Agg::Sum(4)), cheap)], &[GroupKey::Column(5)])?;
+    agg_seen("covered/half-visible-sum", &[Agg::Count(None), Agg::Sum(4)], &[GroupKey::Column(5)], &|aggs, keys| all.aggregate_by(aggs, keys, usize::MAX, &mut HalfVisible))?;
     // facets beside a top 10: the window path's engine work (an aggregate, then the bounded top 10)
     if !only("covered/facets-top10") {
         let searches: Vec<Search> = queries.iter().filter_map(|q| Search::new(parts.clone(), leaf(q)).ok()).collect();
@@ -436,6 +445,23 @@ fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
         println!("{:<32} top10  {:>5} queries {:>10.1} qps", "covered/facets-top10", searches.len(), searches.len() as f64 / secs);
     }
     Ok(())
+}
+
+/// Every row is visible, and every other run of 1,024 ids must be asked about row by row, as the
+/// rows of a heap whose pages are half all-visible.
+struct HalfVisible;
+impl Visibility for HalfVisible {
+    fn all_visible(&mut self, ids: std::ops::RangeInclusive<u64>) -> bool {
+        ids.start() >> 10 == ids.end() >> 10 && ids.start() >> 10 & 1 == 0
+    }
+    fn count_visible(&mut self, ids: &[u64]) -> std::io::Result<u64> {
+        Ok(ids.len() as u64)
+    }
+    fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> std::io::Result<()> {
+        out.clear();
+        out.resize(ids.len(), true);
+        Ok(())
+    }
 }
 
 struct NoThreshold;
