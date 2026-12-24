@@ -375,6 +375,62 @@ mod tests {
         same_answers("b", "s", &queries);
     }
 
+    /// One table gives one index: the same descriptor and segment bytes whatever share of the table
+    /// each scanner of a build took, and from REINDEX. Indexes with columns and jsonb paths, with
+    /// paths found only during the build (the pre-pass saw 100 rows), with `partition_by`, and over
+    /// HOT chains, whose rows a scan doesn't meet in the order of the ids they are indexed under.
+    /// (`target_segment_count` fixes the number of segments, which depends on the scanners' shares
+    /// too.)
+    #[pg_test]
+    fn builds_of_one_table_are_the_same() {
+        wide("b", 20_000, None);
+        wide("p", 20_000, Some(5_000)); // every scanner is at work when one meets the first of k0 to k4
+        Spi::run(&format!(
+            "CREATE TABLE h (id int, body text, note int) WITH (fillfactor = 60);
+             INSERT INTO h SELECT i, 'w' || i % 7 || repeat(' f', i % 9), 0 FROM generate_series(1, 20000) i;
+             UPDATE h SET note = 1 WHERE id % 3 = 0;
+             CREATE TABLE n AS SELECT * FROM b;
+             ALTER TABLE b SET (parallel_workers = 4); ALTER TABLE p SET (parallel_workers = 4);
+             ALTER TABLE h SET (parallel_workers = 4); ALTER TABLE n SET (parallel_workers = 4);
+             ANALYZE b; ANALYZE p; ANALYZE h; SET maintenance_work_mem = '256MB'"
+        ))
+        .unwrap();
+        let one = format!("WITH ({WS}, positions = true, target_segment_count = 1)");
+        let ranges = format!("WITH ({WS}, partition_by = 'n', target_segment_count = 4)");
+        let indexes = [
+            ("columns and paths", "b", format!("(title, body, n, meta) {one}"), 1),
+            ("paths found during the build", "p", format!("(body, meta) {one}"), 1),
+            ("ranges from statistics", "b", format!("(body, n) {ranges}"), 4),
+            ("ranges from a sample", "n", format!("(body, n) {ranges}"), 4),
+            ("HOT chains", "h", format!("(body) {one}"), 1),
+        ];
+        let mut other = Vec::new();
+        for (what, table, columns, segments) in indexes {
+            crate::build::TEST_PREPASS_ROWS.store(if table == "p" { 100 } else { -1 }, Relaxed);
+            let built = || (desc_of("i").encode(), crate::testing::segment_bytes(&open_named("i")));
+            let mut first = None;
+            for workers in [0, 2, 4, 2, 4, 2, 4] {
+                Spi::run(&format!("SET max_parallel_maintenance_workers = {workers}")).unwrap();
+                crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
+                Spi::run(&format!("CREATE INDEX i ON {table} USING bitbm25 {columns}")).unwrap();
+                assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), workers, "{what}");
+                let got = built();
+                assert_eq!(got.1.len(), segments, "{what}");
+                let first = first.get_or_insert_with(|| got.clone());
+                if got != *first {
+                    other.push(format!("{what}, {workers} workers: {}", if got.0 == first.0 { "segments" } else { "descriptor" }));
+                }
+                Spi::run("REINDEX INDEX i").unwrap();
+                if built() != *first {
+                    other.push(format!("{what}, REINDEX with {workers} workers"));
+                }
+                Spi::run("DROP INDEX i").unwrap();
+            }
+        }
+        crate::build::TEST_PREPASS_ROWS.store(-1, Relaxed);
+        assert!(other.is_empty(), "other than the serial build's: {other:#?}");
+    }
+
     /// By default (one minute) a short build says nothing.
     #[pg_test]
     fn build_summary_default_quiet() {

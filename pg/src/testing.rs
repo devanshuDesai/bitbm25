@@ -108,6 +108,13 @@ pub(crate) fn meta_of(index: &str) -> crate::page::meta::Meta {
     crate::page::meta::read_meta(&open_named(index))
 }
 
+/// Each segment's bytes, read straight from the index's pages, oldest first.
+pub(crate) fn segment_bytes(rel: &PgRelation) -> Vec<Vec<u8>> {
+    let meta = crate::page::meta::read_meta(rel);
+    let read = |e: &crate::page::manifest::SegmentEntry| crate::page::chain::read_chain(rel, &e.chain, crate::page::stamp::Kind::Segment, meta.blocks).unwrap_or_else(|e| panic!("{e:?}")).as_ref().to_vec();
+    crate::page::manifest::read_manifest(rel, &meta).segments.iter().map(read).collect()
+}
+
 /// The index's segments and exclusions, read straight from its pages.
 pub(crate) fn parts_of(index: &str) -> Vec<::bitbm25::Part> {
     let rel = open_named(index);
@@ -273,6 +280,12 @@ mod bitbm25 {
     #[pg_extern]
     fn test_part_opens() -> i64 {
         crate::scan::cost::PART_OPENS.load(std::sync::atomic::Ordering::Relaxed) as i64
+    }
+
+    /// Each segment's bytes, oldest first.
+    #[pg_extern]
+    fn test_segment_bytes(index: pg_sys::Oid) -> SetOfIterator<'static, Vec<u8>> {
+        SetOfIterator::new(super::segment_bytes(&open(index)))
     }
 
     /// How many segments the index has.

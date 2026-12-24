@@ -604,8 +604,9 @@ fn summary(started: Instant, rows: u64, segs: &[(PathBuf, Segment)], workers: i3
 }
 
 /// Ruling R16's restart: a participant met a jsonb path the pre-pass's descriptor lacks, which a
-/// worker can't publish. The leader publishes the paths it reported, logs it (R32), and builds
-/// serially from the descriptor that leaves, whose own pre-pass only adds paths.
+/// worker can't publish. The leader logs the paths it reported (R32) and builds serially, which finds
+/// them again. They aren't published from here: which one a participant met first is chance, and the
+/// serial build numbers paths in the table's order.
 fn restart(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: &Descriptor, paths: &[PathDesc]) -> (f64, u64) {
     #[cfg(any(test, feature = "pg_test"))]
     RESTARTS.fetch_add(1, Relaxed);
@@ -614,13 +615,12 @@ fn restart(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexI
     } else {
         crate::synonyms::field_names(index, &desc.with_paths(paths))[desc.field_count()..].join(", ")
     };
-    let extended = if paths.is_empty() { desc.clone() } else { (*crate::descriptor::extend(index, paths)).clone() };
     crate::diag::Diag::new("parallel-build-restarted", PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format!("bitbm25 parallel-build-restarted: {shown}"))
         .detail("A participant of a parallel build met jsonb paths the pre-pass hadn't seen; the build ran again serially.")
         .hint("Nothing to do: the index is whole.")
         .log();
     injection_point(c"bitbm25-parallel-build-restart");
-    build_with(heap, index, info, extended, 0)
+    build_with(heap, index, info, desc.clone(), 0)
 }
 
 /// Ruling R26's row cut for a build into `target` segments by `participants` scanners: a file

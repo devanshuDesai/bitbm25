@@ -182,9 +182,7 @@ mod tests {
     }
 
     fn bytes_of(index: &str) -> Vec<Vec<u8>> {
-        let rel = crate::testing::open_named(index);
-        let m = manifest_of(index);
-        m.segments.iter().map(|e| crate::page::chain::read_chain(&rel, &e.chain, crate::page::stamp::Kind::Segment, crate::page::meta::read_meta(&rel).blocks).unwrap().as_ref().to_vec()).collect()
+        crate::testing::segment_bytes(&crate::testing::open_named(index))
     }
 
     /// The rows whose engine field `field` holds `word`, searched over the index's segments
