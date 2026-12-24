@@ -238,6 +238,12 @@ struct Sizing {
     limit: i64,
     /// `partition_by`'s key sample, when no statistics give the distribution.
     sample: Option<Sample>,
+    /// The last row's heap block. Under `synchronize_seqscans` the scan may begin where another scan
+    /// is and come round to the table's start, where paths are numbered from: it then looks for them
+    /// anew, and those it had found (`found`, after the `given` ones) follow.
+    block: u64,
+    given: usize,
+    found: Vec<PathDesc>,
 }
 
 /// Keys the pre-pass samples for `partition_by`'s cuts: Postgres's ANALYZE sample size for the
@@ -405,7 +411,7 @@ fn boundaries(index: &PgRelation, points: Vec<(Vec<bitbm25::Value<'static>>, f64
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn sizing_callback(_index: pg_sys::Relation, _tid: pg_sys::ItemPointer, values: *mut pg_sys::Datum, isnull: *mut bool, _alive: bool, state: *mut std::ffi::c_void) {
+unsafe extern "C-unwind" fn sizing_callback(_index: pg_sys::Relation, tid: pg_sys::ItemPointer, values: *mut pg_sys::Datum, isnull: *mut bool, _alive: bool, state: *mut std::ffi::c_void) {
     // SAFETY: the build scan's arguments; `state` is our Sizing.
     unsafe {
         let s = &mut *state.cast::<Sizing>();
@@ -424,6 +430,12 @@ unsafe extern "C-unwind" fn sizing_callback(_index: pg_sys::Relation, _tid: pg_s
             sample.offer(values, isnull);
         }
         if !s.desc.base.json_columns.is_empty() && (s.limit < 0 || s.seen < s.limit) {
+            let block = pack(*tid) >> 16;
+            if block < s.block {
+                s.found = s.desc.paths.clone();
+                s.desc = s.desc.with_only_paths(s.found[..s.given].to_vec());
+            }
+            s.block = block;
             let new = crate::row::new_paths(&s.desc, values, isnull);
             if !new.is_empty() {
                 s.desc = s.desc.with_paths(&new);
@@ -469,9 +481,11 @@ fn prepass(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexI
     }
     progress(PHASE_SCAN);
     let bytes = vec![(0, 0); desc.base.fields.len()];
-    let mut s = Sizing { desc, bytes, sizing, seen: 0, limit: prepass_limit(), sample };
+    let given = desc.paths.len();
+    let mut s = Sizing { desc, bytes, sizing, seen: 0, limit: prepass_limit(), sample, block: 0, given, found: Vec::new() };
     // SAFETY: a build scan with our callback and its state.
     unsafe { build_scan(heap, index, info, false, Some(sizing_callback), (&mut s as *mut Sizing).cast(), std::ptr::null_mut()) };
+    s.desc = s.desc.with_paths(&s.found);
     if sizing {
         // the largest average non-NULL size; ties to the first field
         let avg = |&(b, n): &(u64, u64)| if n == 0 { 0.0 } else { b as f64 / n as f64 };
