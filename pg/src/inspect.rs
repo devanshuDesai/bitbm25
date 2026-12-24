@@ -188,9 +188,10 @@ const SEGMENTS_LISTED: usize = 64;
 /// The most jsonb paths `index_info` lists (piece 7's discovery limits bound them anyway).
 const PATHS_LISTED: usize = 1000;
 
-/// A text[] catalog column of `relation`'s row, by SQL.
+/// A text[] catalog column of `relation`'s row, by SQL: a read, as `Spi::get_one` isn't (it assigns a
+/// transaction id, which a standby refuses).
 fn text_list(sql: &str) -> Vec<String> {
-    Spi::get_one::<Vec<Option<String>>>(sql).ok().flatten().unwrap_or_default().into_iter().flatten().collect()
+    Spi::connect(|c| c.select(sql, Some(1), &[])?.first().get_one::<Vec<Option<String>>>()).ok().flatten().unwrap_or_default().into_iter().flatten().collect()
 }
 
 /// `bitbm25.segment_count`: the segments the index's manifest lists, under `index_info`'s
