@@ -581,6 +581,18 @@ mod visibility {
         }
     }
 
+    /// Where no row is known visible, asking about rows alone is given up after a few hundred.
+    #[test]
+    fn rows_are_not_asked_about_in_vain() {
+        let docs = oracle::corpus(20_000, 39, 40);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 2, |i| i as u64, some);
+            let host = check(&c, &Query::Term("t0".into()), 0, |_| false);
+            let (passed, blocks) = (host.passed.concat().len() as u64, docs.len() as u64 / 64 + 2);
+            assert!(passed > 5_000 && host.calls <= blocks + 256 + 64, "{tuning}: {} questions about {passed} rows in {blocks} blocks", host.calls);
+        }
+    }
+
     #[test]
     fn fickle_host() {
         let docs = oracle::corpus(3000, 41, 40);

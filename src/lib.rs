@@ -1387,13 +1387,16 @@ impl Search {
         }
         let covered = |id: u64| merged.get(merged.partition_point(|r| r.1 < id)).is_some_and(|r| r.0 <= id);
         // Second pass, over the same blocks in the same order. A block's rows can span the heap, so
-        // one page of it can have had the block said false to: each row is asked about alone. The
-        // others go to the host a bounded chunk at a time, ids ascending within each.
+        // one page of it can have had the block said false to: each row is asked about alone, unless
+        // of those asked about, past the first few, fewer than one in eight was said true to (an ask
+        // costs about an eighth of what it saves). The others go to the host a bounded chunk at a
+        // time, ids ascending within each.
         const CHUNK: usize = 1 << 16;
         let (mut at, mut rest, mut failed) = (0, Vec::with_capacity(CHUNK), None);
+        let (mut asked, mut alone) = (0u64, 0u64); // rows asked about alone, and those said true to
         let bad = std::cell::Cell::new(false); // `failed` is set: the scan can stop
         let flush = |vis: &mut V, rest: &mut Vec<u64>, sure: &mut u64| -> io::Result<()> {
-            rest.sort(); // rows of one length come ascending: a stable sort merges those runs
+            rest.sort_unstable();
             *sure += vis.count_visible(rest)?;
             rest.clear();
             Ok(())
@@ -1408,8 +1411,12 @@ impl Search {
                 }
                 ids.clear();
                 ids_of(idx, b, rows, &mut ids);
+                let ask = asked < 256 + 8 * alone;
+                asked += if ask { ids.len() as u64 } else { 0 };
                 for &id in &ids {
-                    if vis.all_visible(id..=id) || covered(id) {
+                    if ask && vis.all_visible(id..=id) {
+                        alone += 1;
+                    } else if covered(id) {
                         sure += 1;
                     } else {
                         rest.push(id);
@@ -1429,7 +1436,7 @@ impl Search {
         if !rest.is_empty() {
             flush(vis, &mut rest, &mut sure)?;
         }
-        Ok(sure)
+        Ok(sure + alone)
     }
 
     /// Calls `f` with every matching, unexcluded row's id, in no promised order, until it returns
