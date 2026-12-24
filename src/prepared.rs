@@ -1238,13 +1238,14 @@ struct QueueState {
 /// A live row of a merge: its length in the field that orders the output, its input, its row there.
 pub(crate) type MergedRow = (u32, u32, u32);
 
-/// An input's next row while `new_order` merges: its length, its id, the input.
-type Head = (u32, u64, u32);
+/// An input's next row while `new_order` merges, as one number that orders them: its length (32 bits),
+/// its id (64), the input (32).
+type Head = std::cmp::Reverse<u128>;
 
 /// E1: the most `new_order` holds for `n` inputs with `live` rows left: the rows, and for each input
 /// its place in the heap and the row it is at.
 fn rows_bytes(live: u64, n: u64) -> u64 {
-    (size_of::<MergedRow>() as u64) * live + (size_of::<std::cmp::Reverse<Head>>() + size_of::<u32>()) as u64 * n
+    (size_of::<MergedRow>() as u64) * live + (size_of::<Head>() + size_of::<u32>()) as u64 * n
 }
 
 /// The inputs' live rows in the order the output numbers them, onto `rows`, which has room for them:
@@ -1282,8 +1283,8 @@ pub(crate) fn new_order(segs: &[SegView], order: Order, by: usize, rows: &mut Ve
         }
         Ok(None)
     };
-    let head = |k: usize, r: usize| -> Head { (length(k, r), segs[k].0.id(r), k as u32) };
-    let mut heap = std::collections::BinaryHeap::with_capacity(segs.len());
+    let head = |k: usize, r: usize| u128::from(length(k, r)) << 96 | u128::from(segs[k].0.id(r)) << 32 | k as u128;
+    let mut heap: std::collections::BinaryHeap<Head> = std::collections::BinaryHeap::with_capacity(segs.len());
     let mut at = vec![0u32; segs.len()]; // the row of each input in the heap
     for k in 0..segs.len() {
         if let Some(r) = live_from(k, 0)? {
@@ -1294,15 +1295,15 @@ pub(crate) fn new_order(segs: &[SegView], order: Order, by: usize, rows: &mut Ve
     while let Some(std::cmp::Reverse(mut x)) = heap.pop() {
         // the first input's rows for as long as they come before the next input's first, so the heap
         // turns once a stretch, not once a row
-        let (k, until) = (x.2 as usize, heap.peek().map(|h| h.0));
-        let mut r = at[k] as usize;
+        let (k, until) = (x as u32, heap.peek().map_or(u128::MAX, |h| h.0));
+        let mut r = at[k as usize];
         loop {
-            rows.push((x.0, k as u32, r as u32));
-            let Some(next) = live_from(k, r + 1)? else { break };
-            r = next;
-            x = head(k, r);
-            if until.is_some_and(|u| x > u) {
-                at[k] = r as u32;
+            rows.push(((x >> 96) as u32, k, r));
+            let Some(next) = live_from(k as usize, r as usize + 1)? else { break };
+            r = next as u32;
+            x = head(k as usize, next);
+            if x > until {
+                at[k as usize] = r;
                 heap.push(std::cmp::Reverse(x));
                 break;
             }
