@@ -1,11 +1,13 @@
 # Replicas (spec "Replicas and crash recovery"): a standby replays the index's pages and builds its
-# own cache files. Its answers are exact, or the query is cancelled as a serialization failure
-# (SQLSTATE 40001) for the client to retry: never wrong.
+# own cache files. A query that meets a page replay has reused opens its view again, at most three times,
+# and answers exactly for its own snapshot. A parallel worker, verify and a query that loses three times
+# end in a serialization failure (SQLSTATE 40001) for the client to retry. No answer is ever wrong.
 # Write-path Task 10 adds the inserter's merge replacing a segment a standby reader is walking (serial,
 # parallel worker, kind-2 overflow claimant; hot_standby_feedback on and off), core's own conflict, counts
 # and aggregates overtaken by a merge, and a short recovered file after promotion (the cases before
-# "count on standby"). T20_CASES=serial_on,serial_off,worker,kind2_on,kind2_off,conflict,count,aggregate,
-# short1,short2 runs those blocks only (a development aid: a full run has no setting).
+# "count on standby"). T20_CASES=reuse,verify,unseen,seen,repeatable,bound,inspect,leader,serial_on,serial_off,worker,
+# kind2_on,kind2_off,conflict,count,aggregate,short1,short2 leaves out those of these blocks it doesn't name (a
+# development aid: a full run has no setting).
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -31,6 +33,7 @@ $standby->init_from_backup($primary, 'base', has_streaming => 1);
 $standby->append_conf('postgresql.conf', "hot_standby_feedback = off\nwal_receiver_status_interval = 1s\nmax_standby_streaming_delay = 600s\nlog_recovery_conflict_waits = on");
 $standby->start;
 my $s = sub { $standby->safe_psql('postgres', $_[0]) };
+sub want { my $only = $ENV{T20_CASES} // ''; return $only eq '' || grep { $_ eq $_[0] } split /,/, $only }
 my @queries = ('a1', 'a2 b3', 'a0 OR c7', '[b1, b2] AND NOT a3', 'c250 OR c251');
 sub exact {
 	my ($label, $index) = @_;
@@ -108,11 +111,11 @@ sub catchup_parked
 	die $err;
 }
 # A query on the standby, started in the background and paused at an injection point of its own:
-# its session and park_mark.
+# its session and park_mark. The session logs each time it reads an index again (`rereads`).
 sub paused {
 	my ($point, $query) = @_;
 	my $session = $standby->background_psql('postgres', on_error_stop => 0);
-	$session->query_safe("SELECT injection_points_set_local(); SELECT injection_points_attach('$point', 'wait');");
+	$session->query_safe("SET log_min_messages = debug1; SELECT injection_points_set_local(); SELECT injection_points_attach('$point', 'wait');");
 	$session->query_until(qr/started/, "\\echo started\n$query;\n");
 	$standby->wait_for_event('client backend', $point);
 	return ($session, park_mark());
@@ -127,19 +130,31 @@ sub resumed {
 	$out =~ s/\s*finished\s*//;
 	return ($out, $err);
 }
+sub standby_feedback
+{
+	my ($feedback) = @_;
+	$standby->append_conf('postgresql.conf', "hot_standby_feedback = $feedback");
+	$standby->reload;
+	$primary->wait_for_replay_catchup($standby);
+}
+# The times a standby session of `paused` has read an index again since the park `$mark`.
+sub rereads {
+	my ($mark) = @_;
+	my $n = () = slurp_file($standby->logfile, $mark->{log}) =~ /DEBUG:  bitbm25: reading index \S+ again/g;
+	return $n;
+}
 # The primary replaces u's segment, lets its pages be recycled, and writes over them. Nothing here
 # conflicts with the paused query's snapshot in Postgres's own eyes: VACUUM only sees rows that
 # snapshot sees too, and the rows inserted afterwards are flushed by their inserts, not vacuumed.
 sub reuse_pages {
-	my ($mark) = @_;
+	my ($mark, $new) = @_;
 	$p->('VACUUM u');                       # flushes, and merges every segment: the old chains are retired
 	$p->('SELECT pg_current_xact_id()');
 	$p->('VACUUM u');                       # recycles them, if no snapshot it knows of may read them
-	$p->("INSERT INTO u SELECT $rows FROM generate_series(90001, 130000) g");    # flushes take the free pages
+	$p->($new // "INSERT INTO u SELECT $rows FROM generate_series(90001, 130000) g");    # flushes take the free pages
 	catchup_parked($mark);
 }
-my $search = q{SELECT count(*) FROM (SELECT id FROM u WHERE body ==> 'a1' OFFSET 0) x};
-for my $feedback ('off', 'on') {
+sub new_u {
 	$p->(qq{
 		DROP TABLE IF EXISTS u;
 		CREATE TABLE u (id int, body text);
@@ -147,6 +162,10 @@ for my $feedback ('off', 'on') {
 		CREATE INDEX u_idx ON u USING bitbm25 (body) WITH (tokenizer = 'whitespace');
 		INSERT INTO u SELECT $rows FROM generate_series(50001, 80000) g;
 	});
+}
+my $search = q{SELECT count(*) FROM (SELECT id FROM u WHERE body ==> 'a1' OFFSET 0) x};
+for my $feedback (want('reuse') ? ('off', 'on') : ()) {
+	new_u();
 	$standby->append_conf('postgresql.conf', "hot_standby_feedback = $feedback");
 	$standby->reload;
 	$primary->wait_for_replay_catchup($standby);
@@ -158,26 +177,22 @@ for my $feedback ('off', 'on') {
 	$primary->poll_query_until('postgres', "SELECT backend_xmin $wanted FROM pg_stat_replication") or die "feedback is not $feedback";
 	reuse_pages($mark);
 	my ($out, $err) = resumed($session, 'bitbm25-chain-after-first-page');
+	is("$out|$err", '12000|', "reuse with feedback $feedback: the paused query answers for the snapshot it began with");
 	if ($feedback eq 'off') {
-		like($err, qr/ERROR:\s+40001: replay reused pages this query was reading; retry/, 'reuse cancels: the standby query fails with SQLSTATE 40001');
-		is($s->($search), '20000', 'and its retry answers for the new state');
+		is(rereads($mark), 1, 'after it met a reused page, and read the index again once');
+		is($s->($search), '20000', 'and a query after it answers for the new state');
 	} else {
-		is("$out|$err", '12000|', 'feedback prevents cancel: the paused query answers for the state it began with');
+		is(rereads($mark), 0, 'feedback keeps the pages: it read them as they were');
 	}
 	exact("with hot_standby_feedback = $feedback, afterwards", 'u_idx');
 }
 $standby->append_conf('postgresql.conf', "hot_standby_feedback = off");
 $standby->reload;
 
-# verify on the standby while replay reuses a segment's pages (B1): a retry, 40001, as every
-# reader's; never index-corrupted, whose hint sends the operator to REINDEX a sound index
-$p->(qq{
-	DROP TABLE u;
-	CREATE TABLE u (id int, body text);
-	INSERT INTO u SELECT $rows FROM generate_series(1, 30000) g;
-	CREATE INDEX u_idx ON u USING bitbm25 (body) WITH (tokenizer = 'whitespace');
-	INSERT INTO u SELECT $rows FROM generate_series(50001, 80000) g;
-});
+# verify on the standby while replay reuses a segment's pages (B1): 40001 at once, as it checks the state it
+# began with and never another; never index-corrupted, whose hint sends the operator to REINDEX a sound index
+if (want('verify')) {
+new_u();
 $primary->wait_for_replay_catchup($standby);
 my ($verify, $verify_mark) = paused('bitbm25-chain-after-first-page', "\\set VERBOSITY verbose\nSELECT bitbm25.verify('u_idx'::regclass)");
 $primary->poll_query_until('postgres', "SELECT backend_xmin IS NULL FROM pg_stat_replication") or die "feedback is not off";
@@ -185,22 +200,180 @@ reuse_pages($verify_mark);
 my ($vout, $verr) = resumed($verify, 'bitbm25-chain-after-first-page');
 like($verr, qr/ERROR:\s+40001: replay reused pages this query was reading; retry/, 'verify on a standby during reuse: SQLSTATE 40001');
 unlike($verr, qr/XX001|REINDEX/, 'and no report of corruption');
+is(rereads($verify_mark), 0, 'and it read nothing again');
 $s->(q{SELECT bitbm25.verify('u_idx'::regclass)});
+}
+
+# ---- the functions that read the index as a query does, paused in a chain that replay reuses: they read it again ----
+if (want('inspect')) {
+	for my $case (['prewarm', q{SELECT bitbm25.prewarm('u_idx') > 0}, 't'], ['index_info', q{SELECT (bitbm25.index_info('u_idx')->'segments'->>'rows')::int >= 60000}, 't'], ['planning', q{EXPLAIN (COSTS OFF) SELECT id FROM u WHERE body ==> 'a1'}, qr/bitbm25/]) {
+		my ($what, $sql, $want) = @$case;
+		new_u();
+		$primary->wait_for_replay_catchup($standby);
+		my ($session, $mark) = paused('bitbm25-chain-after-first-page', "\\set VERBOSITY verbose\n$sql");
+		reuse_pages($mark);
+		my ($out, $err) = resumed($session, 'bitbm25-chain-after-first-page');
+		is($err, '', "$what on a standby during reuse: no error");
+		like($out, ref $want ? $want : qr/^$want$/, "$what: and its result");
+		is(rereads($mark), 1, "$what: after reading the index again once");
+	}
+}
+
+# ---- the kinds of query, each on a table of its own: rows of a build and rows inserted after it. A row's n is
+# covered, so `index-only` reads it from the index where the map says its page is all-visible. ----
+my %kinds = (
+	'plain' => q{SELECT count(*) || '|' || sum(id) FROM (SELECT id FROM T WHERE body ==> $1 OFFSET 0) x},
+	'ranked' => q{SELECT count(*) || '|' || sum(id) FROM (SELECT id FROM T WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 100000) x},
+	'index-only' => q{SELECT count(*) || '|' || sum(n) FROM (SELECT n FROM T WHERE body ==> $1 OFFSET 0) x},
+	'count' => q{SELECT count(*) FROM T WHERE body ==> $1},
+	'aggregate' => q{SELECT sum(n) || '|' || count(*) FROM T WHERE body ==> $1},
+);
+my %plans = ('plain' => qr/Custom Scan \(bitbm25\)/, 'ranked' => qr/bitbm25/, 'index-only' => qr/Output From Index: n/, 'count' => qr/bitbm25 count/, 'aggregate' => qr/bitbm25 count/);
+sub kind_sql { my ($kind, $t) = @_; return $kinds{$kind} =~ s/\bT\b/$t/r }
+# the query prepared, planned without its text, so no segment is read before it runs
+sub prepared { my ($kind, $t) = @_; return "SET plan_cache_mode = force_generic_plan; SET max_parallel_workers_per_gather = 0; SET bitbm25.enable_index_only = on;\nPREPARE s(text) AS " . kind_sql($kind, $t) . ';' }
+sub now_on { my ($node, $kind, $t) = @_; return $node->safe_psql('postgres', prepared($kind, $t) . "\nEXECUTE s('a1')") }
+sub kind_table {
+	my ($t) = @_;
+	$p->(qq{
+		CREATE TABLE $t (id int, body text, n int) WITH (vacuum_truncate = off, autovacuum_enabled = off);
+		INSERT INTO $t SELECT $rows, g FROM generate_series(1, 6000) g;
+		CREATE INDEX ${t}_idx ON $t USING bitbm25 (body, n) WITH (tokenizer = 'whitespace', dead_percent_threshold = 0);
+		INSERT INTO $t SELECT $rows, g FROM generate_series(10001, 16000) g;
+		VACUUM $t;
+		INSERT INTO $t SELECT $rows, g FROM generate_series(20001, 22000) g;
+	});
+}
+# VACUUM excludes what is dead, rewrites and merges, a second one recycles, and inserts take the pages
+sub churn {
+	my ($t, $from) = @_;
+	$p->("VACUUM $t");
+	$p->('SELECT pg_current_xact_id()');
+	$p->("VACUUM $t");
+	$p->("INSERT INTO $t SELECT $rows, g FROM generate_series($from, $from + 40000) g");
+}
+sub generation { my ($node, $t) = @_; return $node->safe_psql('postgres', "SELECT generation FROM bitbm25.measure_manifest_state('${t}_idx'::regclass)") }
+
+# rows the snapshot can't see leave the index while a query is paused in a chain: deleted before its snapshot,
+# then excluded, merged away and their pages reused. Each kind of query answers for its snapshot.
+if (want('unseen')) {
+	standby_feedback('off');
+	for my $kind (sort keys %kinds) {
+		(my $t = "un_$kind") =~ tr/-/_/;
+		kind_table($t);
+		$p->("DELETE FROM $t WHERE id % 3 = 0");
+		$primary->wait_for_replay_catchup($standby);
+		my $n0 = now_on($primary, $kind, $t);
+		like($s->(prepared($kind, $t) . "\nEXPLAIN EXECUTE s('a1')"), $plans{$kind}, "($kind, unseen rows) the plan");
+		my ($session, $mark) = paused('bitbm25-chain-after-first-page', "\\set VERBOSITY verbose\n" . prepared($kind, $t) . "\nEXECUTE s('a1')");
+		my $g = generation($standby, $t);
+		churn($t, 30001);
+		catchup_parked($mark);
+		cmp_ok(generation($standby, $t), '>', $g + 2, "($kind, unseen rows) replay went on: the index changed under the query");
+		my ($out, $err) = resumed($session, 'bitbm25-chain-after-first-page');
+		is("$out|$err", "$n0|", "($kind, unseen rows) exact for its snapshot");
+		is(rereads($mark), 1, "($kind, unseen rows) after reading the index again once");
+		is(now_on($standby, $kind, $t), now_on($primary, $kind, $t), "($kind, unseen rows) and a query after it answers as the primary does");
+	}
+}
+
+# rows the snapshot can see (the premise of reading the index again): deleted and vacuumed on the primary while
+# the query is paused, after its pages were reused. Replay stops at the heap's prune record, before the index's
+# record of the exclusion, for as long as the query runs. So the newest state it can open holds every row it sees.
+if (want('seen')) {
+	standby_feedback('off');
+	for my $kind (sort keys %kinds) {
+		(my $t = "se_$kind") =~ tr/-/_/;
+		kind_table($t);
+		$primary->wait_for_replay_catchup($standby);
+		my $n0 = now_on($primary, $kind, $t);
+		# (a count and an aggregate pause with their view open, before they read the visibility map)
+		my $point = $plans{$kind} =~ /count/ ? 'bitbm25-count-before-vm' : 'bitbm25-chain-after-first-page';
+		my ($session, $mark) = paused($point, "\\set VERBOSITY verbose\n" . prepared($kind, $t) . "\nEXECUTE s('a1')");
+		my $g0 = generation($standby, $t);
+		churn($t, 30001);
+		catchup_parked($mark);
+		my $g = generation($standby, $t);
+		cmp_ok($g, '>', $g0 + 2, "($kind, seen rows) the index changed under the query");
+		$p->("DELETE FROM $t WHERE id <= 4000");
+		churn($t, 80001);
+		$standby->poll_query_until('postgres', "SELECT wait_event = 'RecoveryConflictSnapshot' FROM pg_stat_activity WHERE backend_type = 'startup'") or die 'replay met no conflict';
+		is(generation($standby, $t), $g, "($kind, seen rows) replay waits at the heap's prune record, before any change to the index");
+		cmp_ok(generation($primary, $t), '>', $g + 2, "($kind, seen rows) which the primary has made");
+		my ($out, $err) = resumed($session, $point);
+		is("$out|$err", "$n0|", "($kind, seen rows) exact for its snapshot, the deleted rows included");
+		$primary->wait_for_catchup($standby, 'replay', $primary->lsn('insert'));
+		is(now_on($standby, $kind, $t), now_on($primary, $kind, $t), "($kind, seen rows) and replay goes on once it ends");
+	}
+}
+
+# a REPEATABLE READ transaction reads each statement's view from the index as replay has it then
+if (want('repeatable')) {
+	standby_feedback('off');
+	kind_table('rr');
+	$p->('DELETE FROM rr WHERE id % 3 = 0');
+	$primary->wait_for_replay_catchup($standby);
+	my $r = $standby->background_psql('postgres', on_error_stop => 0);
+	$r->query_safe('SET plan_cache_mode = force_generic_plan; SET max_parallel_workers_per_gather = 0; SET bitbm25.enable_index_only = on; BEGIN ISOLATION LEVEL REPEATABLE READ');
+	my $all = sub { join(' ', map { (my $q = kind_sql($_, 'rr')) =~ s/\$1/'a1'/; "$_ " . $r->query_safe($q) } sort keys %kinds) };
+	my $first = $all->();
+	my $mark = park_mark();
+	my $g = generation($standby, 'rr');
+	churn('rr', 30001);
+	catchup_parked($mark);
+	cmp_ok(generation($standby, 'rr'), '>', $g + 2, '(repeatable read) replay went on between two statements');
+	is($all->(), $first, "(repeatable read) the second statements answer as the first did: $first");
+	$r->query_safe('COMMIT');
+	$r->quit;
+}
+
+# the bound: replay reuses a page of every attempt's. The third is the last, and the error is the client's to
+# retry. Each round inserts more rows than the index holds, so the next one's VACUUM merges every segment.
+if (want('bound')) {
+	my $point = 'bitbm25-chain-after-first-page';
+	standby_feedback('off');
+	$p->(qq{
+		DROP TABLE IF EXISTS u;
+		CREATE TABLE u (id int, body text);
+		INSERT INTO u SELECT $rows FROM generate_series(1, 2000) g;
+		CREATE INDEX u_idx ON u USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+		INSERT INTO u SELECT $rows FROM generate_series(2001, 5000) g;
+	});
+	$primary->wait_for_replay_catchup($standby);
+	my ($session, $mark) = paused($point, "\\set VERBOSITY verbose\nSET plan_cache_mode = force_generic_plan;\nPREPARE s(text) AS SELECT count(*) FROM (SELECT id FROM u WHERE body ==> \$1 OFFSET 0) x;\nEXECUTE s('a1')");
+	my $id = 5000;
+	for my $attempt (1 .. 3) {
+		if ($attempt > 1) {
+			$s->("SELECT injection_points_wakeup('$point')");
+			my $deadline = time + 60;
+			sleep 1 while rereads($mark) < $attempt - 1 && time < $deadline;
+			is(rereads($mark), $attempt - 1, "(bound) attempt $attempt begins") or last;
+			$standby->wait_for_event('client backend', $point);
+		}
+		reuse_pages($mark, "INSERT INTO u SELECT $rows FROM generate_series($id + 1, 3 * $id) g");
+		$id *= 3;
+	}
+	my ($out, $err) = resumed($session, $point);
+	like($err, qr/ERROR:\s+40001: replay reused pages this query was reading; retry/, '(bound) the third attempt is the last: SQLSTATE 40001');
+	like($err, qr/HINT:  Run the statement again\..*replica-page-reused/s, '(bound) whose HINT says to run it again, and names replica-page-reused');
+	is($out, '', '(bound) and no answer');
+	is(rereads($mark), 2, '(bound) after two re-reads');
+	is($s->($search), $p->($search), '(bound) and running it again is exact');
+	exact('(bound) afterwards', 'u_idx');
+}
 
 # ---------------------------------------------------------------------------------------------
 # Write-path Task 10 (spec §4.3 and §7; plan I6, I10, I12, R32): the inserter's merge seen from a
 # standby. A reader is parked inside the walk of segment S1 (bitbm25.test_pause_chain and the point
 # bitbm25-chain-after-first-page-of; the standby logs `bitbm25 chain pause: pid chain next` first),
 # the primary's inserter merge replaces S1, and what replay does to the block the reader reads next
-# decides the answer: with hot_standby_feedback on S1's pages stay retired and the query is exact;
-# off, two recycling swaps free them, inserts reuse exactly the logged block, and the query ends in
-# 40001 with a HINT naming replica-page-reused and its retry is exact. The same for a parallel
-# worker, for a kind-2 overflow claimant, against core's own conflict, for counts and aggregates,
-# and for a short recovered file after promotion.
+# decides what it does: with hot_standby_feedback on S1's pages stay retired and it reads them; off, two
+# recycling swaps free them, inserts reuse exactly the logged block, and it opens its view again. Either way
+# the answer is exact. A parallel worker and a kind-2 overflow claimant must read the leader's own parts, so
+# they end in 40001 with a HINT naming replica-page-reused, and a retry is exact. Then core's own conflict,
+# counts and aggregates, and a short recovered file after promotion.
 $primary->append_conf('postgresql.conf', 'bitbm25.trace_swaps = on');
 $primary->reload;
-# T20_CASES=serial_on,serial_off,worker,kind2_on,kind2_off,conflict,count,aggregate,short1,short2 runs those blocks only (a development aid)
-sub want { my $only = $ENV{T20_CASES} // ''; return $only eq '' || grep { $_ eq $_[0] } split /,/, $only }
 my $OF = 'bitbm25-chain-after-first-page-of';
 my $LIMIT = 131072;
 my ($UNIT_ROWS, $UNIT_BIG) = (32, 76_000);    # a statement that flushes once, at its end, at the least limit
@@ -249,13 +422,6 @@ sub merged_ranks
 sub merged_segment { my ($t) = @_; my ($rank) = grep { $_ < 3 } merged_ranks(); return (chain_ids($t))[$rank] }
 sub retired_pages { my ($t, $chain) = @_; $p->("SELECT coalesce(string_agg(pages, ','), '') FROM bitbm25.test_retired('${t}_idx'::regclass) WHERE chain_id = $chain") }
 sub page_row { my ($t, $block) = @_; split /\|/, $p->("SELECT state || '|' || chain_id FROM bitbm25.test_page_map('${t}_idx'::regclass) WHERE block = $block") }
-sub standby_feedback
-{
-	my ($feedback) = @_;
-	$standby->append_conf('postgresql.conf', "hot_standby_feedback = $feedback");
-	$standby->reload;
-	$primary->wait_for_replay_catchup($standby);
-}
 # the pause line the standby logged since `$from`: pid, chain, the block the walk reads next
 sub pause_line
 {
@@ -307,7 +473,7 @@ sub serial_case
 	my $log0 = -s $standby->logfile;
 	my $r = $standby->background_psql('postgres', on_error_stop => 0);
 	my $rpid = $r->query_safe('SELECT pg_backend_pid()');
-	$r->query_safe("\\set VERBOSITY verbose\nSELECT injection_points_set_local(); SELECT injection_points_attach('$OF', 'wait'); SET plan_cache_mode = force_generic_plan; SET bitbm25.test_pause_chain = $S1;");
+	$r->query_safe("\\set VERBOSITY verbose\nSET log_min_messages = debug1; SELECT injection_points_set_local(); SELECT injection_points_attach('$OF', 'wait'); SET plan_cache_mode = force_generic_plan; SET bitbm25.test_pause_chain = $S1;");
 	$r->query_safe("PREPARE s(text) AS SELECT count(*) FROM (SELECT id FROM $t WHERE body ==> \$1 OFFSET 0) x");
 	$r->query_until(qr/started/, "\\echo started\nEXECUTE s('$word');\n");
 	$standby->wait_for_event('client backend', $OF);
@@ -350,22 +516,38 @@ sub serial_case
 		isnt($row[1], $S1, '(serial, feedback off) and not in S1\'s chain');
 		catchup_parked($mark);
 		($out, $err) = resumed($r, $OF);
-		like($err, qr/ERROR:\s+40001: replay reused pages this query was reading; retry/, '(serial, feedback off) the reader fails with SQLSTATE 40001');
-		like($err, qr/HINT:.*replica-page-reused/s, '(serial, feedback off) whose HINT names replica-page-reused');
+		is("$out|$err", "$n0|", "(serial, feedback off) the reader answers exactly for its snapshot ($n0)");
+		is(rereads($mark), 1, '(serial, feedback off) after it met the reused block, and read the index again once');
 		my $n1 = $p->("SELECT count(*) FROM $t WHERE body ==> '$word'");
-		is($s->("SELECT count(*) FROM (SELECT id FROM $t WHERE body ==> '$word' OFFSET 0) x"), $n1, '(serial, feedback off) and the retry is exact');
+		is($s->("SELECT count(*) FROM (SELECT id FROM $t WHERE body ==> '$word' OFFSET 0) x"), $n1, '(serial, feedback off) and a query after it is exact');
 	}
 	exact_on_standby("${t}_idx", $word, "(serial, feedback $feedback) afterwards");
 }
 serial_case($_) for grep { want("serial_$_") } ('on', 'off');
+
+# ---- a parallel query's leader opens the one view its workers read: paused in a chain that replay reuses, it opens
+# it again, and shares the new one ----
+my $PARALLEL = join(' ', map { "SET $_;" } 'max_parallel_workers_per_gather = 2', 'max_parallel_workers = 1', 'parallel_setup_cost = 0', 'parallel_tuple_cost = 0',
+	'min_parallel_table_scan_size = 0', 'bitbm25.max_parallel_workers = 2', 'bitbm25.parallel_min_matches = 0', 'parallel_leader_participation = off');
+if (want('leader')) {
+	standby_feedback('off');
+	new_u();
+	$primary->wait_for_replay_catchup($standby);
+	my $sql = q{SELECT count(*) FROM (SELECT id FROM u WHERE body ==> $1 OFFSET 0) x};
+	my $setup = "$PARALLEL SET plan_cache_mode = force_generic_plan;\nPREPARE s(text) AS $sql;";
+	like($s->("$setup\nEXPLAIN (COSTS OFF) EXECUTE s('a1')"), qr/Gather.*Parallel Custom Scan \(bitbm25\)/s, '(leader) the standby plans a parallel scan');
+	my ($session, $mark) = paused('bitbm25-chain-after-first-page', "\\set VERBOSITY verbose\n$setup\nEXECUTE s('a1')");
+	reuse_pages($mark);
+	my ($out, $err) = resumed($session, 'bitbm25-chain-after-first-page');
+	is("$out|$err", '12000|', '(leader) the query answers for its snapshot');
+	is(rereads($mark), 1, '(leader) after the leader read the index again once');
+}
 
 # ---- a parallel worker, the only claimant (I6): the leader's view is warm, S1's cache file is
 # removed while the leader is parked after its DSM set-up, and the worker that opens S1 is the one
 # parked in its walk. Planned for two workers, launched with one (max_parallel_workers = 1), the
 # leader not participating. Feedback off: replay's reuse of the block the worker reads next ends the
 # query in 40001, and its retry is exact. ----
-my $PARALLEL = join(' ', map { "SET $_;" } 'max_parallel_workers_per_gather = 2', 'max_parallel_workers = 1', 'parallel_setup_cost = 0', 'parallel_tuple_cost = 0',
-	'min_parallel_table_scan_size = 0', 'bitbm25.max_parallel_workers = 2', 'bitbm25.parallel_min_matches = 0', 'parallel_leader_participation = off');
 sub leader_session
 {
 	my $l = $standby->background_psql('postgres', on_error_stop => 0);
@@ -534,8 +716,7 @@ sub conflict_case
 }
 conflict_case() if want('conflict');
 
-# ---- counts and aggregates overtaken by an inserter merge: exact for the snapshot, or 40001 and an
-# exact retry ----
+# ---- counts and aggregates overtaken by an inserter merge: exact for the snapshot ----
 sub overtaken
 {
 	my ($t, $select, $what) = @_;
@@ -550,8 +731,8 @@ sub overtaken
 	my ($out, $err) = resumed($session, 'bitbm25-count-before-vm');
 	my $new = $p->($sql);
 	isnt($new, $old, "($what) the primary's statement changed the answer: $old, then $new");
-	ok($err =~ /ERROR:\s+40001/ ? $out eq '' : $out eq $old, "($what) on the standby, overtaken by the inserter's flush and merge: " . ($err =~ /40001/ ? '40001' : "exact ($out)"));
-	is($s->($sql), $new, "($what) the retry is exact");
+	is("$out|$err", "$old|", "($what) on the standby, overtaken by the inserter's flush and merge: exact for its snapshot");
+	is($s->($sql), $new, "($what) and the same statement after it is exact");
 }
 if (want('count')) { merge_table('mj'); overtaken('mj', q{SELECT count(*) FROM mj WHERE body ==> 'WORD'}, 'count') }
 if (want('aggregate'))
@@ -675,13 +856,11 @@ sub stale_count {
 my ($out, $err) = stale_count('k', 'DELETE FROM k WHERE id % 4 = 0', 'VACUUM k');
 is("$out|$err", '1500|', 'count on standby, exclusions only: exact');
 ($out, $err) = stale_count('j', 'DELETE FROM j WHERE id % 4 = 0', 'VACUUM j');
-like($err, qr/ERROR:\s+40001/, 'count on standby, a merge: cancelled with 40001');
-is($s->(q{SELECT count(*) FROM j WHERE body ==> 'apple'}), '1500', 'and the retry is exact');
+is("$out|$err", '1500|', 'count on standby, a merge: exact');
 ($out, $err) = stale_count('k', q{INSERT INTO k SELECT g, 'apple ' || g FROM generate_series(3001, 3100) g; DELETE FROM k WHERE id > 3000}, 'VACUUM k');
-like($err, qr/ERROR:\s+40001/, 'count on standby, a flush: cancelled with 40001');
-is($s->(q{SELECT count(*) FROM k WHERE body ==> 'apple'}), '1500', 'and the retry is exact');
+is("$out|$err", '1500|', 'count on standby, a flush: exact');
 
-# an aggregate on the standby during replayed VACUUM: exact, or 40001
+# an aggregate on the standby during replayed VACUUM: exact
 $p->(qq{
 	CREATE TABLE ka (id int, body text, v int) WITH (vacuum_truncate = off);
 	INSERT INTO ka SELECT g, 'apple ' || g, g FROM generate_series(1, 2000) g;
@@ -695,7 +874,7 @@ $p->('VACUUM ka');
 catchup_parked($agg_mark);
 ($out, $err) = resumed($agg, 'bitbm25-count-before-vm');
 my $want = $s->(q{SELECT sum(v) || '|' || count(*) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) x});
-ok($err =~ /ERROR:\s+40001/ || "$out" eq $want, "aggregate on standby during VACUUM: exact or 40001 ($out$err vs $want)");
+is("$out|$err", "$want|", 'aggregate on standby during VACUUM: exact');
 
 # percentile_cont in the index on the standby, in a new backend: the server's rounding is asked
 # read-only (recovery assigns no transaction id)
