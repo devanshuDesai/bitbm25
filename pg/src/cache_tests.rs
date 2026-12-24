@@ -267,7 +267,7 @@ mod tests {
         };
         for index in ["t_idx", "t_idx2"] {
             for e in &manifest_of(index).segments {
-                drop(crate::cache::ensure(&open_named(index), meta_of(index).incarnation, meta_of(index).blocks, false, e, crate::cache::Build::Alone));
+                drop(crate::cache::ensure(&open_named(index), meta_of(index).incarnation, meta_of(index).blocks, e, crate::cache::Build::Alone).unwrap());
             }
         }
         let (_, built, _) = counted(|| {

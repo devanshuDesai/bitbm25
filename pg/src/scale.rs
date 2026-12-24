@@ -197,21 +197,23 @@ pub(crate) fn prewarm(index: pgrx::PgRelation, mode: &str) -> i64 {
     // SAFETY: an open index's pg_index row.
     let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
     crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
-    let meta = crate::page::meta::read_meta(&rel);
-    let _ = crate::descriptor::read_descriptor(&rel, &meta); // refuses another analysis version
-    let m = crate::page::manifest::read_manifest(&rel, &meta);
-    let mut bytes = 0u64;
-    for e in &m.segments {
-        drop(crate::cache::ensure(&rel, meta.incarnation, meta.blocks, meta.read_in_recovery, e, crate::cache::Build::WaitForBuilder));
-        let path = crate::cache::segment_path(&rel, meta.incarnation, e);
-        match crate::cache::read_through(&path) {
-            Ok(n) => bytes += n,
-            // removed since `ensure` (a VACUUM merge retired the segment, its sweep the file):
-            // nothing a query will map
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => crate::diag::raise_io(&format!("read bitbm25 cache file {}", path.display()), err),
+    // (a second try counts from nothing, and finds the files the first one made)
+    let mut bytes = crate::page::reread::current(&rel, |meta| {
+        let _ = crate::descriptor::try_read_descriptor(&rel, meta)?; // refuses another analysis version
+        let mut bytes = 0u64;
+        for e in &crate::page::manifest::try_read_manifest(&rel, meta)?.segments {
+            drop(crate::cache::ensure(&rel, meta.incarnation, meta.blocks, e, crate::cache::Build::WaitForBuilder)?);
+            let path = crate::cache::segment_path(&rel, meta.incarnation, e);
+            match crate::cache::read_through(&path) {
+                Ok(n) => bytes += n,
+                // removed since `ensure` (a VACUUM merge retired the segment, its sweep the file):
+                // nothing a query will map
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => crate::diag::raise_io(&format!("read bitbm25 cache file {}", path.display()), err),
+            }
         }
-    }
+        Ok(bytes)
+    });
     if all {
         // SAFETY: the open index; each buffer released at once.
         unsafe {

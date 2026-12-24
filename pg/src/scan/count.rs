@@ -465,11 +465,10 @@ fn raise<T>(e: std::io::Error) -> T {
 /// - the same generation: the count stands;
 /// - only exclusions changed: the rows excluded meanwhile that the count took from the visibility
 ///   map are counted and subtracted;
-/// - segments or the pending list changed: on a primary the count is made again on the new state
-///   (which holds every row the snapshot sees: VACUUM drops only rows dead to every snapshot), at
-///   most three times, then with every match checked in the heap; during recovery the query is
-///   cancelled as a serialization failure, since rows the primary dropped may still be visible to
-///   an older snapshot here.
+/// - segments or the pending list changed: the count is made again on the new state, at most three
+///   times, then with every match checked in the heap. The new state holds every row the snapshot
+///   sees: VACUUM drops only rows dead to every snapshot, and on a standby replay stops before it
+///   drops one that a snapshot there still sees (`page::reread::current`).
 unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
     // SAFETY: an initialized scan node and its executor state.
     unsafe {
@@ -514,7 +513,6 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
                 corrected();
                 return n - over;
             }
-            stale_on_replica();
         }
         let view = crate::view::open_view(&rel);
         let mut vis = HeapVisibility::new((*s).heap, snapshot, false).counting(inner.counting.is_some());
@@ -523,16 +521,6 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
         let n = search(view.all_parts(), &view).map_or(Ok(0), |s| s.count(&mut vis)).unwrap_or_else(raise);
         count_fetches(inner, &vis);
         n
-    }
-}
-
-/// During recovery a changed index can't be made consistent with an older snapshot.
-unsafe fn stale_on_replica() {
-    // SAFETY: a plain read of the recovery state.
-    if unsafe { pg_sys::RecoveryInProgress() } {
-        crate::diag::Diag::new("replica-page-reused", PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay changed the index while this query counted its rows; retry")
-            .hint("Run the statement again.")
-            .raise();
     }
 }
 
@@ -588,8 +576,7 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
                         return out;
                     }
                 }
-                Some(_) => {} // run again: min, max, float sums and the rest don't subtract
-                None => stale_on_replica(),
+                _ => {} // run again: another manifest or pending list, or min, max, float sums and the rest, which don't subtract
             }
         }
         let view = crate::view::open_view(&rel);

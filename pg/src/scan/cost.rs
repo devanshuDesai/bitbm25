@@ -614,7 +614,7 @@ unsafe fn segments(index: *mut pg_sys::IndexOptInfo) -> f64 {
         let key = (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, meta.generation);
         let cached = CACHE.with(|c| c.borrow().get(&key).map(|e| e.0));
         let n = cached.unwrap_or_else(|| {
-            let n = crate::page::manifest::read_manifest(&r, &meta).segments.len() as u64;
+            let n = crate::page::reread::from(&r, &meta, |meta| Ok(crate::page::manifest::try_read_manifest(&r, meta)?.segments.len() as u64));
             CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 c.retain(|k, _| (k.0, k.1, k.2) != (key.0, key.1, key.2) || *k == key);
@@ -727,7 +727,7 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
         let key = (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, meta.generation);
         let cached = CACHE.with(|c| c.borrow().get(&key).map(|e| e.0));
         let n = cached.unwrap_or_else(|| {
-            let n = crate::page::manifest::read_manifest(&r, &meta).segments.len() as u64;
+            let n = crate::page::reread::from(&r, &meta, |meta| Ok(crate::page::manifest::try_read_manifest(&r, meta)?.segments.len() as u64));
             CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 c.retain(|k, _| (k.0, k.1, k.2) != (key.0, key.1, key.2) || *k == key);

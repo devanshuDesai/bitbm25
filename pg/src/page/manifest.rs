@@ -13,7 +13,7 @@ use pgrx::PgRelation;
 
 use super::alloc::{claim_for_swap, owner_kind, Claim, OwnerKind, Runs, PENDING_OWNER, RELEASED_OWNER};
 use super::blocks::check_runs;
-use super::chain::{read_chain_pages, read_chain_pages_until, stamp_mismatch_error, stamp_mismatch_error_in, walk, ChainRef, ChainWriter};
+use super::chain::{read_chain_pages, read_chain_pages_until, stamp_mismatch_error, stamp_mismatch_error_in, walk, ChainRef, ChainWriter, Mismatch};
 use super::meta::{new_chain_id, read_meta, update_meta_lsn, Meta, PendingPos};
 use super::stamp::Kind;
 use crate::cache::Publishable;
@@ -343,13 +343,18 @@ pub(crate) fn entries_from_bytes(b: &[u8]) -> Vec<SegmentEntry> {
 /// reference says are replay's reuse when the metapage was read in recovery
 /// (`Meta::read_in_recovery`), as `stamp_mismatch_error_in` has it.
 pub(crate) fn read_manifest(rel: &PgRelation, meta: &Meta) -> Manifest {
-    read_manifest_pages(rel, meta).0
+    try_read_manifest(rel, meta).unwrap_or_else(|e| stamp_mismatch_error_in(*e, meta.read_in_recovery))
+}
+
+/// `read_manifest`, or what a page of it was instead.
+pub(crate) fn try_read_manifest(rel: &PgRelation, meta: &Meta) -> Result<Manifest, Mismatch> {
+    read_manifest_pages(rel, meta).map(|(m, ..)| m)
 }
 
 /// The manifest `meta` points at, and the pages free now (`check_runs`' set: its free list less
 /// every in-flight claim's pages).
 pub(crate) fn read_manifest_free(rel: &PgRelation, meta: &Meta) -> (Manifest, Runs) {
-    let (m, _, free) = read_manifest_pages(rel, meta);
+    let (m, _, free) = read_manifest_pages(rel, meta).unwrap_or_else(|e| stamp_mismatch_error_in(*e, meta.read_in_recovery));
     (m, free)
 }
 
@@ -394,18 +399,15 @@ pub(crate) fn read_manifest_with(rel: &PgRelation, meta: &Meta, stop: fn() -> bo
 }
 
 /// The manifest `meta` points at, its own chain's pages and the pages free now.
-fn read_manifest_pages(rel: &PgRelation, meta: &Meta) -> (Manifest, Runs, Runs) {
-    let began_in_recovery = meta.read_in_recovery;
+fn read_manifest_pages(rel: &PgRelation, meta: &Meta) -> Result<(Manifest, Runs, Runs), Mismatch> {
     let (m, pages) = if meta.manifest.pages == 0 && meta.manifest.bytes == 0 {
         (Manifest::default(), Runs::default())
     } else {
-        match read_chain_pages(rel, &meta.manifest, Kind::Manifest, meta.blocks) {
-            Ok((bytes, pages)) => (decode(bytes.as_ref()), Runs::from_pages(pages)),
-            Err(e) => stamp_mismatch_error_in(e, began_in_recovery),
-        }
+        let (bytes, pages) = read_chain_pages(rel, &meta.manifest, Kind::Manifest, meta.blocks)?;
+        (decode(bytes.as_ref()), Runs::from_pages(pages))
     };
-    let free = check_runs(meta, &m, &pages).unwrap_or_else(|e| stamp_mismatch_error_in(e, began_in_recovery));
-    (m, pages, free)
+    let free = check_runs(meta, &m, &pages)?;
+    Ok((m, pages, free))
 }
 
 /// The pages of a chain, in order, walked through `Walk::read` (nothing read at or past `bound`);

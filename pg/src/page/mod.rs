@@ -6,6 +6,7 @@ pub(crate) mod blocks;
 pub(crate) mod chain;
 pub(crate) mod manifest;
 pub(crate) mod meta;
+pub(crate) mod reread;
 pub(crate) mod stamp;
 #[cfg(any(test, feature = "pg_test"))]
 mod tests;

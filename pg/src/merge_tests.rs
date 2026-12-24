@@ -2330,7 +2330,7 @@ pub(crate) mod tests {
         let meta = meta_of("ck_idx");
         let e = manifest_of("ck_idx").segments[0].clone();
         assert!(e.chain.bytes > 1 << 20, "two chunks at least: {} bytes", e.chain.bytes);
-        let seg = crate::cache::ensure(&rel, meta.incarnation, meta.blocks, false, &e, Build::WaitForBuilder);
+        let seg = crate::cache::ensure(&rel, meta.incarnation, meta.blocks, &e, Build::WaitForBuilder).unwrap();
         let read = |stop: &dyn Fn() -> bool| {
             let before = checksummed();
             let r = crate::cache::checksum_matches(&seg, &e, crate::cache::Scope::File, stop);

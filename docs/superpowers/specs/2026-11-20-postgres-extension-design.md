@@ -601,12 +601,11 @@ closure's, becomes an ERROR through pgrx.
      that leaves only the newly excluded rows (`exclude(None, |id| !newly_excluded(id))`, from the
      two exclusions' `live_ids`), and a second `count` whose `Visibility` says false to every range
      and counts the ids that lie in a recorded range.
-   - **Anything else changed** (a flush or a merge), on a primary: the count is discarded and
-     recomputed from the new state. That state holds every row the snapshot can see, because VACUUM
-     only drops rows that are dead to every snapshot. After three tries it falls back to checking
-     every candidate against the heap.
-   - **Anything else changed, on a replica:** the query is cancelled with SQLSTATE 40001 (retry).
-     Rows the primary dropped may still be visible to an older replica snapshot.
+   - **Anything else changed** (a flush or a merge): the count is discarded and recomputed from the
+     new state. That state holds every row the snapshot can see, because VACUUM only drops rows that
+     are dead to every snapshot, and a replica's replay stops before it drops one that a snapshot
+     there can see ("Replicas and crash recovery"). After three tries it falls back to checking every
+     candidate against the heap.
 
 Why this is exact: a page becomes all-visible only after its dead rows are gone, and the VACUUM that
 removed them published its exclusions and any flush before touching the heap. So any all-visible bit the
@@ -648,9 +647,16 @@ rankings with ties treated as equal.
   - Generic WAL carries no conflict information, so replay of the primary's page reuse can't be held
     back. Only a custom resource manager could add that, and it would need
     `shared_preload_libraries`.
-  - A replica scan whose pages are reused under it sees a stamp mismatch, and is cancelled with
-    SQLSTATE 40001, which tells the client to retry. TIN documents the same cancel for heavy replay.
-    It never continues on a newer index state.
+  - A replica query whose pages are reused under it sees a stamp mismatch, and reads the index again
+    from its metapage (`page::reread::current`), at most three times. It is then cancelled with
+    SQLSTATE 40001, which tells the client to retry. A process of a parallel query is cancelled at
+    the first mismatch once the leader has shared its view, since all must read the same one, and so
+    is `bitbm25.verify`.
+  - The newer state is right for the query's older snapshot. A row leaves the index only once
+    VACUUM's callback reports it dead, after the heap's prune record of it in the WAL. That record
+    does carry a conflict horizon, so replay waits there for every snapshot that can see the row, or
+    cancels it, and applies no later change to the index meanwhile. Rows that the newer state adds
+    are told apart in the heap. `t/020_replica.pl` ("seen rows") holds replay at that record.
   - With `hot_standby_feedback = on` (recommended, as for TIN), the primary's reuse horizon includes
     the replicas' snapshots, so this happens only within feedback lag.
   - Heap fetches are safe for the same snapshot reason as on the primary, and the count check holds
@@ -731,8 +737,8 @@ from source, configured with `--enable-injection-points` and `--enable-tap-tests
 - **Neighbour test:** in one backend, a bitbm25 query followed by a pg_search query still plans
   pg_search's custom scan.
 - **Replica test:** a streaming standby under inserts and VACUUM on the primary. Results on the standby
-  are exact. A scan paused while replay reuses its pages is cancelled with 40001 and never returns a
-  wrong answer, and with `hot_standby_feedback` it isn't cancelled.
+  are exact. A query paused while replay reuses its pages answers for its snapshot, and one that
+  loses three times is cancelled with 40001. With `hot_standby_feedback` its pages aren't reused.
 - **Cache tests:**
   - Delete the cache directory: results are unchanged.
   - Corrupt a cache file: `bitbm25.verify` reports it.

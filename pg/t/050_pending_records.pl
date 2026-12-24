@@ -360,8 +360,9 @@ SKIP: {
 # tail and its pages recycled, the empty list renumbered to X's ordinal - 1, and rows of the same
 # length appended into the captured blocks (test_pending_alloc_blocks) until the list ends at the
 # captured tail: the replacement has the captured shape. The generation advances by the flushes
-# 2^32 appended pages would imply. R wakes, reads the replacement, and the completion check raises
-# 40001 (replica-page-reused); its retry is exact. Flushes are an inserter's (the row count set over
+# 2^32 appended pages would imply. R wakes, reads the replacement, and the completion check refuses it: a
+# serial query opens its view again and answers for its snapshot, and a parallel worker, which must read the
+# range its leader named, raises 40001 (replica-page-reused), and a retry is exact. Flushes are an inserter's (the row count set over
 # the threshold) and pages recycle through test_recycle (VACUUM's Recycle swap): a VACUUM of the
 # heap would mark the new rows' pages all-visible, whose replay conflicts with R's snapshot and
 # cancels R for another reason.
@@ -373,7 +374,7 @@ SKIP: {
 	my $p = sub { $primary->safe_psql('postgres', $_[0]) };
 	$p->(q{CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points});
 	SKIP: {
-		skip 'needs an install built with injection points', 40 if $p->(q{SELECT to_regproc('bitbm25.test_pending_pages') IS NULL}) eq 't';
+		skip 'needs an install built with injection points', 60 if $p->(q{SELECT to_regproc('bitbm25.test_pending_pages') IS NULL}) eq 't';
 		$primary->backup('f_base');
 		my $new_standby = sub {
 			my ($name) = @_;
@@ -396,13 +397,16 @@ SKIP: {
 		my $par = 'SET max_parallel_workers_per_gather = 2; SET bitbm25.max_parallel_workers = 2; SET max_parallel_workers = 1; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; '
 		  . 'SET min_parallel_table_scan_size = 0; SET bitbm25.parallel_min_matches = 0; SET parallel_leader_participation = off; SET bitbm25.parallel_pending_bytes = 0;';
 
+		# a call that counts its terms' rows in the pending list, a record at a time, building nothing
+		my $snippet = sub { my ($t) = @_; "SELECT '0:' || bitbm25.snippets_bound('fill xxxxxxxxxx w3 yyyyyyyyyy base', '<b>', '</b>', 10, 0, 0, 'score', ARRAY['fill OR w3 OR base'], '${t}_idx'::regclass, 1::int2, NULL)::text" };
+
 		# one case on table $t: %o names its variant (skip_check, promote, other_chain, kind2,
-		# inside), and $s the standby it runs on
+		# inside, snippet), and $s the standby it runs on
 		my $case = sub {
 			my ($t, $s, %o) = @_;
 			my $idx = "${t}_idx";
 			my $what = join(',', sort grep { $o{$_} } keys %o) || 'plain';
-			my $sql = $o{kind2} ? $plain->($t) : $query->($t);
+			my $sql = $o{kind2} ? $plain->($t) : $o{snippet} ? $snippet->($t) : $query->($t);
 			my $base = $o{kind2} ? 20000 : 300;
 			$p->(qq{
 				CREATE TABLE $t (id int, body text);
@@ -429,7 +433,8 @@ SKIP: {
 			my $r = $s->background_psql('postgres', on_error_stop => 0);
 			$r->set_query_timer_restart();
 			my $rpid = $r->query_safe('SELECT pg_backend_pid()');
-			$r->query_safe("\\set VERBOSITY verbose");
+			$r->query_safe("\\set VERBOSITY verbose\nSET log_min_messages = debug1");
+			my $log0 = -s $s->logfile;
 			$r->query_safe('SET bitbm25.test_skip_completion_check = on') if $o{skip_check};
 			if ($o{kind2}) {
 				$r->query_safe($par);
@@ -454,10 +459,11 @@ SKIP: {
 
 			# the replacement, on the primary
 			my @tids;
+			my $flush = sub { $p->("SELECT bitbm25.test_set_pending_rows('$idx'::regclass, 16384); INSERT INTO $t SELECT g, $body FROM generate_series($_[0], $_[0]) g; SELECT bitbm25.test_set_pending_rows('$idx'::regclass, 0)") };
 			if ($o{other_chain}) {
+				$flush->(200001); # the list leaves X, so another chain's stamp there damages nothing
 				$p->("SELECT bitbm25.test_corrupt_stamp('$idx'::regclass, $x)");
 			} elsif (!$o{inside}) {
-				my $flush = sub { $p->("SELECT bitbm25.test_set_pending_rows('$idx'::regclass, 16384); INSERT INTO $t SELECT g, $body FROM generate_series($_[0], $_[0]) g; SELECT bitbm25.test_set_pending_rows('$idx'::regclass, 0)") };
 				$flush->(200001);
 				my $fill = $k - $n_tail - 1;
 				$p->("INSERT INTO $t SELECT g, $body FROM generate_series(200002, 200001 + $fill) g") if $fill > 0;
@@ -497,12 +503,20 @@ SKIP: {
 				unlike($err, qr/ERROR/, "$what: inside the window, no retry") or diag($err);
 				is($canon->($out), $canon->($p->($sql)), "$what: and the answer exact");
 			} else {
-				# the range check's wording, or a stamp mismatch's (another chain's page met first)
-				like($err, qr/ERROR:\s+40001: replay (?:may have )?reused pages/, "$what: R raises replica-page-reused (40001)") or diag($err);
-				unlike($err, qr/index-corrupted/, "$what: not index-corrupted");
+				my $again = () = slurp_file($s->logfile, $log0) =~ /DEBUG:  bitbm25: reading index $idx again.*\n/g;
+				if ($o{kind2}) {
+					like($err, qr/ERROR:\s+40001: replay may have reused pages/, "$what: R raises replica-page-reused (40001)") or diag($err);
+					unlike($err, qr/index-corrupted/, "$what: not index-corrupted");
+					is($again, 0, "$what: a worker reads its leader's range and no other");
+				} else {
+					# its rows are its snapshot's, and their scores those of the statistics the index has now
+					unlike($err, qr/ERROR/, "$what: R opens its view again, with no error") or diag($err);
+					is($canon->($out), join("\n", grep { /^(\d+)/ && $1 <= 100080 } split /\n/, $canon->($p->($sql))), "$what: and answers exactly for its snapshot");
+					is($again, 1, "$what: after reading the index again once");
+				}
 				$r->{stderr} = ''; # the woken statement's error, read with 'woke'
 				$r->query_safe('RESET bitbm25.test_pending_target_block; RESET bitbm25.test_pause_worker');
-				is($canon->($r->query_safe($sql)), $canon->($p->($sql)), "$what: the retry is exact") unless $o{other_chain};
+				is($canon->($r->query_safe($sql)), $canon->($p->($sql)), "$what: the same statement after it is exact");
 			}
 			$r->quit;
 		};
@@ -512,6 +526,7 @@ SKIP: {
 		$case->('f3', $standby, kind2 => 1);
 		$case->('f4', $standby, kind2 => 1, skip_check => 1);
 		$case->('f5', $standby, inside => 1);
+		$case->('f8', $standby, snippet => 1);
 		# 8: a fresh large-index reader: same generation accepted at any size
 		$primary->wait_for_replay_catchup($standby);
 		is($standby->safe_psql('postgres', q{SET bitbm25.test_validity_blocks = '4294967295'; } . $query->('f5')), $p->($query->('f5')), 'a fresh reader of a 2^32 - 1 block index: exact, no retry');

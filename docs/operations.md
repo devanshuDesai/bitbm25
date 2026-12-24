@@ -79,9 +79,10 @@ partition's index. `EXECUTE` on it is revoked from `PUBLIC`, and the role also n
 privilege that `index_info` needs.
 
 On a standby, replay can reuse pages that `verify` is reading. It then raises SQLSTATE 40001 with
-the error id `replica-page-reused`, not `index-corrupted`, so run it again. A standby can't tell a
-reused page from a damaged one. If the error goes on while nothing changes the index, treat it as
-damage, and run `verify` on the primary too.
+the error id `replica-page-reused`, not `index-corrupted`, so run it again. A query reads the index
+again by itself, but `verify` doesn't, since each try would read the whole index. A standby can't
+tell a reused page from a damaged one. If the error goes on while nothing changes the index, treat it
+as damage, and run `verify` on the primary too.
 
 ### Recover from corruption
 
@@ -283,28 +284,41 @@ space for its own cache. `bitbm25.prewarm` works on a standby too, except on an 
 unlogged table, which a standby can't read. `pg/t/043_prewarm.pl` checks that a standby prewarms
 the same bytes as its primary.
 
-A query on a standby can meet these races with replay. The extension raises SQLSTATE 40001 for each,
-with the error id `replica-page-reused`, and the client should retry. Planning, `verify`,
-`index_info`, `segment_count` and `prewarm` can meet the first one too. Other errors remain possible
-on a standby, as on any server.
+Replay can reuse an index page that a query on a standby is still reading: VACUUM on the primary
+recycled the page, and a new write took it. The query then reads the index again, as replay has it by
+then, and answers exactly for its own snapshot. The newer index still holds every row that the
+snapshot sees, because replay stops at the heap's own record of a row's removal while a query that
+sees the row runs. Scores come from the statistics of the index that the query read last. `count(*)`
+and aggregates computed in the index count again in the same way when replay publishes a flush or a
+merge under them. Planning, `index_info`, `segment_count` and `prewarm` read again too.
 
-| Message | When it happens |
-|---|---|
-| `replay reused pages this query was reading; retry` | VACUUM on the primary recycled index pages, new writes reused them, and replay reached the standby while a query there was still reading them. |
-| `replay may have reused pages this query was reading; retry` | A query that read the pending list finished after the primary had published so many changes that a page it read could have been reused. In practice, that is a query suspended across a very long run of flushes. |
-| `replay changed the index while this query counted its rows; retry` | A `count(*)` or an aggregate computed in the index was running when replay published a flush of the pending list or a merge. A change that only excludes deleted rows stays exact. |
+In these cases the extension still raises SQLSTATE 40001, with the error id `replica-page-reused`, and
+the client should retry:
 
-`hot_standby_feedback = on` stops the first case, except within feedback lag, and except for a
-snapshot taken just as a merge, a flush or a VACUUM replays, which is rare. With feedback on, the
-primary keeps the pages that a standby snapshot may read. Feedback doesn't stop the last case.
+- The query met a reused page on each of three tries.
+- A process of a parallel query met one after the leader shared its view of the index. All of them
+  must read the same segments and pending rows, so none can read the index again on its own. The
+  leader itself can meet one there when the pending rows pass `bitbm25.parallel_pending_bytes`, since
+  each process then reads them from the pages.
+- `verify` met one. It raises the error at the first.
+
+The message is `replay reused pages this query was reading; retry`. It is
+`replay may have reused pages this query was reading; retry` for a query that read the pending list
+and finished after the primary had published so many changes that a page it read could have been
+reused. In practice, that is a query suspended across a very long run of flushes. Other errors remain
+possible on a standby, as on any server, Postgres's own recovery conflicts among them.
+
+`hot_standby_feedback = on` keeps the pages that a standby snapshot may read, except within feedback
+lag, and except for a snapshot taken just as a merge, a flush or a VACUUM replays, which is rare. So
+it saves queries the second read, and it keeps most parallel queries and `verify` runs from the error.
 
 Feedback has a cost on the primary. A retired page returns to the free list only once no snapshot
 anywhere in the cluster, in any database, may still read it. With feedback on, standby snapshots
 count too, so the primary keeps retired pages longer and the index file grows to hold new ones.
 
-`max_standby_streaming_delay` doesn't hold back this replay. The index's WAL records carry no
-recovery-conflict information, and `pg/t/020_replica.pl` sees the first error with the delay set
-to 600 seconds.
+`max_standby_streaming_delay` doesn't hold back the reuse of index pages. The index's WAL records
+carry no recovery-conflict information, and `pg/t/020_replica.pl` sees pages reused under its queries
+with the delay set to 600 seconds.
 
 A logical replication subscriber's copy of a table can have its own bitbm25 index, which the
 initial copy and the apply worker fill. `pg/t/041_logical_subscriber.pl` runs 50 queries on each of

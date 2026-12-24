@@ -486,8 +486,8 @@ pub trait Visibility {
   changed, it reruns the same aggregate over just the newly excluded rows inside approved ranges and
   removes them (only counts, exact integer and numeric sums, and count buckets subtract; min, max,
   float sums and averages, and any other bucket statistic rerun from scratch); a flush or merge, it
-  recomputes, up to three times, then falls back to `visible` for every candidate; on a replica, any
-  change cancels with 40001. `count` keeps its current, cheaper protocol.
+  recomputes, up to three times, then falls back to `visible` for every candidate, on a replica as on
+  a primary. `count` keeps its current, cheaper protocol.
 - **`matches_only`** is `Pred` without leaves: no scoring, used for filter-only scans.
 - **Oracle** (`oracle` feature): exhaustive evaluation of `Pred`, orders and aggregates with exact
   integer and decimal arithmetic and f64 scores, against which the conformance suite checks.

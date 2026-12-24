@@ -415,10 +415,92 @@ mod tests {
         let schema = |read_in_recovery| Meta { schema: elsewhere(meta.schema), read_in_recovery, ..meta.clone() };
         assert!(meta.manifest.pages > 0, "{:?}", meta.manifest);
         let verify = |began: bool| crate::diag::catching(|| crate::verify::verify_captured(&rel, manifest(began), false)).expect_err("verify");
-        let scan = |began: bool| crate::diag::catching(|| drop(crate::view::open_captured(&rel, schema(began), false, None))).expect_err("scan");
-        let got = [verify(true), scan(true), verify(false), scan(false)];
-        let want = ["retry", "retry", "corrupt", "corrupt"];
-        assert!(got.iter().zip(want).all(|(g, w)| g.contains(w)), "verify's manifest and a scan's descriptor, began in recovery, then not: {got:?}");
+        let scan = |began: bool| crate::diag::catching(|| drop(crate::descriptor::read_descriptor(&rel, &schema(began))));
+        assert!(verify(true).contains("retry"), "verify's manifest, began in recovery");
+        assert_eq!(scan(true), Ok(()), "a scan's descriptor, began in recovery: read again, under the metapage as it is now");
+        assert!(verify(false).contains("corrupt"), "verify's manifest");
+        assert!(scan(false).is_err_and(|e| e.contains("corrupt")), "a scan's descriptor");
+    }
+
+    /// A read that meets another chain's page is made again where replay can have put it there, three
+    /// times in all, each under the metapage as it is by then and in one incarnation. Anywhere else, and
+    /// after the third, what it met is raised.
+    #[pg_test]
+    fn a_read_is_made_again_only_where_replay_runs() {
+        use crate::page::chain::ReadError;
+        use crate::page::meta::{update_meta, Meta};
+        chained();
+        let rel = open_named("c_idx");
+        // a read whose first `fail` tries meet such a page, the index changed by `change` meanwhile: the
+        // generations it was given, and what came of it
+        let read = |fail: usize, change: fn(&mut Meta)| {
+            let mut given = Vec::new();
+            let got = crate::diag::catching(|| {
+                crate::page::reread::current(&rel, |meta| {
+                    given.push(meta.generation);
+                    if given.len() > fail {
+                        return Ok("read");
+                    }
+                    update_meta(&rel, change);
+                    Err(ReadError::Shape { why: "a test's mismatch" }.into())
+                })
+            });
+            (given, got)
+        };
+        let swap = |m: &mut Meta| m.generation += 1;
+        let generation = || meta_of("c_idx").generation;
+        let g = generation();
+        assert_eq!(read(0, swap), (vec![g], Ok("read")));
+        let (given, got) = read(1, swap);
+        assert!(given == [g] && got.as_ref().is_err_and(|e| e.contains("corrupt")), "nothing is replayed: {given:?} {got:?}");
+        Spi::run("SET bitbm25.test_metapage_in_recovery = on").unwrap();
+        let g = generation();
+        assert_eq!(read(2, swap), (vec![g, g + 1, g + 2], Ok("read")));
+        let g = generation();
+        let (given, got) = read(3, swap);
+        assert!(given == [g, g + 1, g + 2] && got.as_ref().is_err_and(|e| e.contains("retry")), "the third try is the last: {given:?} {got:?}");
+        let g = generation();
+        let (given, got) = read(1, |m| m.incarnation ^= 1);
+        assert!(given == [g] && got.as_ref().is_err_and(|e| e.contains("retry")), "another incarnation: {given:?} {got:?}");
+        Spi::run("RESET bitbm25.test_metapage_in_recovery").unwrap();
+    }
+
+    /// A view that meets another chain's page leaves in the backend's caches and on the disk only what
+    /// it read whole, so that the next try, or the next query, reads the rest from the pages.
+    #[pg_test]
+    fn a_failed_view_leaves_nothing_half_read() {
+        use crate::cache::Build;
+        use crate::page::manifest::chain_pages;
+        use crate::page::stamp::Kind;
+        chained();
+        exclusion_swap("c_idx", "c");
+        let rel = open_named("c_idx");
+        let meta = meta_of("c_idx");
+        let e = manifest_of("c_idx").segments[0].clone();
+        let (id, ex) = (e.chain.chain_id, e.exclusion.expect("an exclusion chain"));
+        let second = chain_pages(&rel, &e.chain, Kind::Segment, meta.blocks)[1];
+        let path = crate::cache::segment_path(&rel, meta.incarnation, &e);
+        let files = || std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        let fails = |what: &str| assert!(crate::view::open_captured(&rel, &meta_of("c_idx"), true, Some(Build::WaitForBuilder)).is_err(), "{what}");
+        let mapped = || crate::view::slot_state(&rel, meta.incarnation, id).is_some();
+
+        std::fs::remove_file(&path).unwrap();
+        let without = files();
+        corrupt_link("c_idx", id, 0, 0);
+        fails("a segment's page");
+        assert!(!mapped() && files() == without, "no slot and no file, temporary ones included");
+        corrupt_link("c_idx", id, 0, second);
+        corrupt_link("c_idx", ex.chain_id, ex.pages - 1, second);
+        fails("an exclusion's page");
+        assert!(mapped() && files() == without + 1, "the segment read before it was read whole");
+        corrupt_link("c_idx", ex.chain_id, ex.pages - 1, pg_sys::InvalidBlockNumber);
+        let stamp = || Spi::run(&format!("SELECT bitbm25.test_corrupt_stamp('c_idx'::regclass, {})", meta.pending.tail.block)).unwrap();
+        stamp();
+        fails("a pending page");
+        assert!(crate::view::cached_parts(&rel).is_empty(), "no pending part");
+        stamp();
+        let count = |sql: &str| Spi::get_one::<i64>(sql).unwrap();
+        assert_eq!(count("SELECT count(*) FROM c WHERE body ==> 'w299'"), count("SELECT count(*) FROM c WHERE 'w299' = ANY (string_to_array(body, ' '))"));
     }
 
     /// Finding 3 (fixes-fr2): planning, index_info and prewarm read the metapage without the

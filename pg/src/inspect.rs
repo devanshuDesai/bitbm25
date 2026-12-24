@@ -188,9 +188,10 @@ const SEGMENTS_LISTED: usize = 64;
 /// The most jsonb paths `index_info` lists (piece 7's discovery limits bound them anyway).
 const PATHS_LISTED: usize = 1000;
 
-/// A text[] catalog column of `relation`'s row, by SQL.
+/// A text[] catalog column of `relation`'s row, by SQL: a read, as `Spi::get_one` isn't (it assigns a
+/// transaction id, which a standby refuses).
 fn text_list(sql: &str) -> Vec<String> {
-    Spi::get_one::<Vec<Option<String>>>(sql).ok().flatten().unwrap_or_default().into_iter().flatten().collect()
+    Spi::connect(|c| c.select(sql, Some(1), &[])?.first().get_one::<Vec<Option<String>>>()).ok().flatten().unwrap_or_default().into_iter().flatten().collect()
 }
 
 /// `bitbm25.segment_count`: the segments the index's manifest lists, under `index_info`'s
@@ -200,8 +201,14 @@ pub(crate) fn segment_count(index: PgRelation) -> i64 {
     // SAFETY: an open index's pg_index row.
     let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
     crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
-    let meta = crate::page::meta::read_meta(&rel);
-    crate::page::manifest::read_manifest(&rel, &meta).segments.len() as i64
+    crate::page::reread::current(&rel, |meta| Ok(crate::page::manifest::try_read_manifest(&rel, meta)?.segments.len() as i64))
+}
+
+/// What `index_info` opens a segment for: its schema, if it is one of those listed, and the key range
+/// its bounds place it in (`Ranges::place`), with `partition_by`.
+struct Opened {
+    schema: Option<bitbm25::SchemaId>,
+    range: Option<u16>,
 }
 
 /// `bitbm25.index_info`: what the index is and holds (spec "Inspection"): its options as stored
@@ -213,9 +220,22 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
     let (heap, nkeys) = unsafe { ((*(*rel.as_ptr()).rd_index).indrelid, (*(*rel.as_ptr()).rd_index).indnkeyatts) };
     crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
     let hidden = crate::functions::rls_applies(&rel);
-    let meta = crate::page::meta::read_meta(&rel);
-    let m = crate::page::manifest::read_manifest(&rel, &meta);
-    let d = crate::descriptor::read_descriptor(&rel, &meta);
+    // everything read from the index's pages. A segment is opened for its schema if it is listed, and
+    // for its key range with `partition_by`, one at a time: each open one holds its header on the heap
+    let (meta, m, d, segments) = crate::page::reread::current(&rel, |meta| {
+        let m = crate::page::manifest::try_read_manifest(&rel, meta)?;
+        let d = crate::descriptor::try_read_descriptor(&rel, meta)?;
+        let n = if d.ranges.is_some() { m.segments.len() } else { m.segments.len().min(SEGMENTS_LISTED) };
+        let cols = d.key_columns();
+        let mut segments = Vec::with_capacity(n);
+        for (i, e) in m.segments[..n].iter().enumerate() {
+            pgrx::check_for_interrupts();
+            let seg = crate::cache::ensure(&rel, meta.incarnation, meta.blocks, e, crate::cache::Build::WaitForBuilder)?;
+            let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| seg.column_bounds(c as u16)).collect();
+            segments.push(Opened { schema: (i < SEGMENTS_LISTED).then(|| seg.info().schema), range: d.ranges.as_ref().and_then(|r| r.place(&bounds)) });
+        }
+        Ok((meta.clone(), m, d, segments))
+    });
     let o = crate::options::from_relation(&rel);
     let names = crate::synonyms::field_names(&rel, &d);
     // SAFETY: an open index's tuple descriptor.
@@ -249,9 +269,9 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
         json!({"count": paths.len(), "first": paths.iter().take(PATHS_LISTED).collect::<Vec<_>>()})
     };
     let (rows, excluded, bytes) = m.segments.iter().fold((0u64, 0u64, 0u64), |(r, x, b), e| (r + e.rows, x + e.excluded, b + e.chain.bytes));
-    let first: Vec<Value> = m.segments.iter().take(SEGMENTS_LISTED).map(|e| {
-        let schema = crate::cache::ensure(&rel, meta.incarnation, meta.blocks, meta.read_in_recovery, e, crate::cache::Build::WaitForBuilder).info().schema;
-        json!({"rows": e.rows, "excluded": e.excluded, "bytes": e.chain.bytes, "schema": {"base": format!("{:016x}", schema.base), "paths": schema.paths}})
+    let first: Vec<Value> = m.segments.iter().zip(&segments).filter_map(|(e, opened)| {
+        let schema = opened.schema?;
+        Some(json!({"rows": e.rows, "excluded": e.excluded, "bytes": e.chain.bytes, "schema": {"base": format!("{:016x}", schema.base), "paths": schema.paths}}))
     }).collect();
     let dir = crate::cache::index_dir(&rel, meta.incarnation);
     let files: Vec<u64> = std::fs::read_dir(&dir).map(|es| es.filter_map(|e| e.ok()?.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).collect()).unwrap_or_default();
@@ -262,7 +282,7 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
         })
         .collect();
     let order_field = d.order_field.and_then(|f| names.get(f as usize).cloned());
-    let partition_by = partition_by_info(&rel, &meta, &m, &d, hidden, &column);
+    let partition_by = partition_by_info(&m, &segments, &d, hidden, &column);
     pgrx::JsonB(json!({
         "index": rel.name(),
         "table": crate::functions::table_name(heap),
@@ -303,21 +323,17 @@ fn claims_by_owner(in_flight: &[crate::page::alloc::Claim]) -> Value {
 /// whose bounds allow several ranges. The bounds and the counts are statistics of the rows: null
 /// under row-level security (R18), as `pg_stats` hides the histogram, `null_frac` and the
 /// frequencies (the columns and the range count stay). Null without the option.
-fn partition_by_info(rel: &PgRelation, meta: &crate::page::meta::Meta, m: &crate::page::manifest::Manifest, d: &crate::descriptor::Descriptor, hidden: bool, column: &dyn Fn(i16) -> String) -> Value {
+fn partition_by_info(m: &crate::page::manifest::Manifest, segments: &[Opened], d: &crate::descriptor::Descriptor, hidden: bool, column: &dyn Fn(i16) -> String) -> Value {
     if d.base.partition_by.is_empty() {
         return Value::Null;
     }
     let columns: Vec<String> = d.base.partition_by.iter().map(|&c| column(c)).collect();
     let Some(ranges) = &d.ranges else { return json!({"columns": columns, "ranges": null}) };
     let keys: Vec<&crate::descriptor::ColumnDesc> = d.base.partition_by.iter().map(|&c| d.base.columns.iter().find(|x| x.column == c).expect("partition_by names covered columns")).collect();
-    let cols: Vec<u16> = keys.iter().map(|k| d.base.columns.iter().position(|x| x.column == k.column).expect("a covered column") as u16).collect();
     let count = usize::from(ranges.count);
     let (mut rows, mut unplaced) = (vec![0u64; count + 1], 0u64);
-    for e in &m.segments {
-        pgrx::check_for_interrupts();
-        let seg = crate::cache::ensure(rel, meta.incarnation, meta.blocks, meta.read_in_recovery, e, crate::cache::Build::WaitForBuilder);
-        let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| seg.column_bounds(c)).collect();
-        match ranges.place(&bounds) {
+    for (e, opened) in m.segments.iter().zip(segments) {
+        match opened.range {
             Some(r) => rows[usize::from(r)] += e.rows,
             None => unplaced += e.rows,
         }

@@ -50,7 +50,7 @@ use bitbm25::Segment;
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::page::chain::{copy_chain, stamp_mismatch_error_in};
+use crate::page::chain::{copy_chain, stamp_mismatch_error, Mismatch, ReadError};
 use crate::page::manifest::{read_manifest, structure_lock, SegmentEntry, StructureGuard};
 use crate::page::meta::read_meta;
 use crate::page::stamp::Kind;
@@ -578,16 +578,15 @@ pub(crate) enum Build {
 /// retried, up to 8 rounds; the file system's other errors raise at once (`io-error`, DETAIL the step
 /// and the OS error: a failed sync of a file among them, so it is never used), and a file whose bytes
 /// are damaged is rebuilt from the pages and replaced (`publish`), as Postgres rebuilds its relcache
-/// init file. A page that isn't what the chain says is replay's reuse (40001) when recovery is in
-/// progress or `began_in_recovery` (the reading's capture began during it, R16), corruption otherwise.
-pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, how: Build) -> Segment {
-    ensure_built(rel, incarnation, blocks, began_in_recovery, e, how).0
+/// init file. Err: a page that isn't what the chain says, which leaves no file.
+pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, e: &SegmentEntry, how: Build) -> Result<Segment, Mismatch> {
+    ensure_built(rel, incarnation, blocks, e, how).map(|(seg, ..)| seg)
 }
 
 /// `ensure`, whether the mapping is one its own build verified (F6: the build's CRC over the
 /// bytes it wrote, or its checksum of a competitor's file it kept; `build`), which a VACUUM then
 /// needn't checksum again, and the mapped file's id (measure builds: `open_file`).
-pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, how: Build) -> (Segment, bool, Option<FileId>) {
+pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, e: &SegmentEntry, how: Build) -> Result<(Segment, bool, Option<FileId>), Mismatch> {
     crate::view::require_current_format([e]); // another format is old, not corrupt
     register_events();
     check_stamp_file();
@@ -604,7 +603,7 @@ pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, bega
     };
     let mapped = |(s, id): (Segment, Option<FileId>)| {
         MAPPED.fetch_add(1, Relaxed);
-        (s, false, id)
+        Ok((s, false, id))
     };
     let mut last = None;
     for _ in 0..8 {
@@ -629,14 +628,15 @@ pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, bega
                 pgrx::log!("bitbm25: rebuilding damaged cache file {}: {err}", path.display());
             }
         }
-        match build(rel, blocks, began_in_recovery, e, &path) {
+        match build(rel, blocks, e, &path) {
             Ok((v, id)) => {
                 BUILT.fetch_add(1, Relaxed);
                 MAPPED.fetch_add(1, Relaxed);
-                return (v.seg, true, id); // the mapping of the file at the path, verified
+                return Ok((v.seg, true, id)); // the mapping of the file at the path, verified
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
-            Err(err) => fail("build", err),
+            Err(Unbuilt::Page(err)) => return Err(err),
+            Err(Unbuilt::File(err)) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
+            Err(Unbuilt::File(err)) => fail("build", err),
         }
     }
     let last = last.map_or_else(String::new, |e| format!(", the last: {e}"));
@@ -1023,6 +1023,25 @@ fn step(name: &str, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{name}: {e}"))
 }
 
+/// Why a build made no file: a page of the segment's chain that isn't what the chain says, or the
+/// file system's error.
+enum Unbuilt {
+    Page(Mismatch),
+    File(io::Error),
+}
+
+impl From<ReadError> for Unbuilt {
+    fn from(e: ReadError) -> Unbuilt {
+        Unbuilt::Page(e.into())
+    }
+}
+
+impl From<io::Error> for Unbuilt {
+    fn from(e: io::Error) -> Unbuilt {
+        Unbuilt::File(e)
+    }
+}
+
 /// Copies the segment's pages into a temporary file, checks it, and makes it the cache file at
 /// `path`: synced (a permanent index's), then put in place (`publish`). The caller holds the file's
 /// `Builder` lock, or builds alone (a VACUUM), when another builder may put the file in place first;
@@ -1030,8 +1049,8 @@ fn step(name: &str, e: io::Error) -> io::Error {
 /// (NotFound) leaves nothing either, its file gone with it, and `ensure` retries. Its directory is
 /// synced only where the file replaced a damaged one: elsewhere the file is whole after a crash,
 /// since its bytes were synced before it was put in place, or absent and built again.
-fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<(Verified, Option<FileId>)> {
-    let (temp, file) = copy_out(rel, blocks, began_in_recovery, e, path)?;
+fn build(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) -> Result<(Verified, Option<FileId>), Unbuilt> {
+    let (temp, file) = copy_out(rel, blocks, e, path)?;
     // the engine's own checks of those bytes: a failed one (InvalidData) is the index's damage too;
     // an OS error, opening or mapping the file, stays the file's
     let content = |err: io::Error| {
@@ -1055,14 +1074,11 @@ fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntr
 
 /// The segment's pages copied into a temporary file beside `path`, their CRC the entry's. The file
 /// is removed however the build ends (a cancel unwinds through here), unless it is renamed.
-fn copy_out(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<(Temp, File)> {
+fn copy_out(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) -> Result<(Temp, File), Unbuilt> {
     at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")).map_err(|e| vanished(path, e)))?;
     let (temp, file) = Temp::beside(path)?;
     let mut w = Crc(BufWriter::new(Reported(file)), crc32fast::Hasher::new());
-    match copy_chain(rel, &e.chain, Kind::Segment, blocks, &mut w) {
-        Ok(r) => at("write", r)?,
-        Err(stamp) => stamp_mismatch_error_in(stamp, began_in_recovery),
-    }
+    at("write", copy_chain(rel, &e.chain, Kind::Segment, blocks, &mut w)?)?;
     at("write", w.flush())?;
     let crc = w.1.finalize();
     let file = at("write", w.0.into_inner().map_err(|e| e.into_error()))?.0;
@@ -1128,7 +1144,10 @@ fn map_file(f: &File) -> io::Result<Bytes> {
 /// `build` for `map_or_build`: the file's bytes mapped, and read back against the entry's CRC, with
 /// no header opened. None: another file was at `path`, and stays.
 fn build_mapped(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) -> io::Result<Option<Bytes>> {
-    let (temp, file) = copy_out(rel, blocks, false, e, path)?;
+    let (temp, file) = copy_out(rel, blocks, e, path).or_else(|e| match e {
+        Unbuilt::Page(e) => stamp_mismatch_error(*e),
+        Unbuilt::File(e) => Err(e),
+    })?;
     let bytes = at("map", File::open(&temp.0).and_then(|f| Segment::map_file(&f)))?;
     let mut crc = crc32fast::Hasher::new();
     for chunk in (*bytes).as_ref().chunks(1 << 20) {
