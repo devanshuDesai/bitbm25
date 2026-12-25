@@ -287,8 +287,9 @@ Each has a page in `docs/functions/`, which gives its volatility and parallel sa
 | `partition_by` | covered single-valued columns, comma-separated (integer, float, numeric, boolean, date, timestamp, timestamptz, uuid, or a keyword column under `COLLATE "C"`): the build splits the segments into key ranges | none |
 
 The defaults are TIN's default analysis. After `ALTER INDEX ... SET` changes a field's effective
-`k1`, `b` or analysis options, queries fail with `run REINDEX after changing k1, b or analysis
-options` until the index is rebuilt; inserts and VACUUM go on with the options it was built with.
+`k1`, `b` or analysis options, queries fail with `run REINDEX after changing k1, b, analysis options
+or a column's type` until the index is rebuilt; inserts and VACUUM go on with the options it was built
+with.
 An index-level change that every field overrides with its own option changes nothing the build
 recorded and needs no rebuild.
 

@@ -661,7 +661,7 @@ mod tests {
     /// Codex r5 blocking 3: a jsonb text sub-field takes the index's k1, b and analysis, stored
     /// with the index: its scores equal a text index's with the same options, and changing k1
     /// needs REINDEX.
-    #[pg_test(error = "run REINDEX after changing k1, b or analysis options")]
+    #[pg_test(error = "run REINDEX after changing k1, b, analysis options or a column's type")]
     fn json_fields_take_index_options() {
         Spi::run(
             "CREATE TABLE jo (id int, meta jsonb, body text);

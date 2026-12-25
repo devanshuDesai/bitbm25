@@ -323,6 +323,32 @@ fn column_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> (ColumnKind, bool) 
     refuse("column-type-unsupported", format!("bitbm25 can't cover column \"{column}\" of type {}", type_name(t, typmod)), hint)
 }
 
+/// Column `i` of `desc`, as Postgres's macro TupleDescAttr finds it (18 keeps them after the compact ones).
+pub(crate) unsafe fn attribute(desc: pg_sys::TupleDesc, i: usize) -> *const pg_sys::FormData_pg_attribute {
+    // SAFETY: a tuple descriptor with more than `i` columns.
+    unsafe {
+        #[cfg(feature = "pg17")]
+        let all = (*desc).attrs.as_ptr();
+        #[cfg(feature = "pg18")]
+        let all = desc.cast::<u8>().add(std::mem::offset_of!(pg_sys::TupleDescData, compact_attrs) + (*desc).natts as usize * std::mem::size_of::<pg_sys::CompactAttribute>()).cast::<pg_sys::FormData_pg_attribute>();
+        all.add(i)
+    }
+}
+
+/// Whether the covered columns of `index` have the types it was built with, so that the values it holds are
+/// the table's. Another modifier alone is another kind of value for a numeric that has another scale, or
+/// none; every other column only got wider.
+pub(crate) fn holds_column_types(index: &PgRelation, built: &BaseDescriptor) -> bool {
+    built.columns.iter().all(|c| {
+        // SAFETY: an open index's tuple descriptor, which has every column that it was built with.
+        let (t, typmod) = unsafe {
+            let a = attribute((*index.as_ptr()).rd_att, c.column as usize - 1);
+            ((*a).atttypid, (*a).atttypmod)
+        };
+        t == c.pg_type && (typmod == c.typmod || c.kind == ColumnKind::Keyword || column_kind(t, typmod, "").0 == c.kind)
+    })
+}
+
 /// What an index column's opclass makes it.
 pub(crate) enum Opclass {
     Text,

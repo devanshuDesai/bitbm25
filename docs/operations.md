@@ -666,7 +666,8 @@ queries build them again. Run the prewarm script after the move.
 
 `DROP DATABASE` leaves the database's cache files, and `SET TABLESPACE` those of the old place. A
 [sweep](#cache-size) in any database of the server removes them within an hour of queries. To have the
-space at once, delete `$PGDATA/bitbm25_cache/SWEPT` and run a query that uses a bitbm25 index. If no
+space at once, delete `$PGDATA/bitbm25_cache/SWEPT` and, in a new session, run a query that uses a
+bitbm25 index. If no
 database has such an index left, no backend runs a sweep, and you can delete `$PGDATA/bitbm25_cache`.
 
 `pg/t/066_copies.pl` tests all of this.

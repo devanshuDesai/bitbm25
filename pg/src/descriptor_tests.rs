@@ -87,7 +87,7 @@ mod tests {
         Spi::run("SELECT * FROM t WHERE body ==> 'x'").unwrap();
     }
 
-    #[pg_test(error = "run REINDEX after changing k1, b or analysis options")]
+    #[pg_test(error = "run REINDEX after changing k1, b, analysis options or a column's type")]
     fn option_change_needs_reindex() {
         Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
         Spi::run("ALTER INDEX t_idx SET (k1 = 2)").unwrap();

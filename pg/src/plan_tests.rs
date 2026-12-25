@@ -111,7 +111,7 @@ mod tests {
         plan("SELECT bitbm25.score(t.ctid), bitbm25.score(u.ctid) FROM t, u WHERE t.body ==> 'apple' AND u.body ==> 'apple' AND t.id = u.id");
     }
 
-    #[pg_test(error = "run REINDEX after changing k1, b or analysis options")]
+    #[pg_test(error = "run REINDEX after changing k1, b, analysis options or a column's type")]
     fn options_changed_needs_reindex() {
         setup();
         Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); ALTER INDEX t_idx SET (k1 = 2)").unwrap();

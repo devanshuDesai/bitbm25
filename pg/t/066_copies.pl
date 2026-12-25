@@ -136,5 +136,19 @@ isnt($cached->($app), '', '(d) app dropped: no sweep looks for its files before 
 $hours_pass->();
 same_answers(answers($node, 'plain', 'an unlogged table'), $plain, '(d) then another database answers as before');
 is($cached->($app), '', '(d) and its queries sweep the cache files of app from every tablespace');
+
+# (d) the look is made though its time can't be noted, as on a full disk, where the space is wanted most
+{
+	my $gone = $oid->('crashed');
+	my $noted = $node->data_dir . '/bitbm25_cache/SWEPT';
+	$sql->('DROP DATABASE crashed');
+	isnt($cached->($gone), '', '(d) crashed dropped: its cache files are still there');
+	unlink($noted) or die "$noted: $!";
+	mkdir($noted) or die "$noted: $!"; # (a file can't be written over a directory, by root neither)
+	$hours_pass->();
+	same_answers(answers($node, 'plain', 'an unlogged table'), $plain, '(d) then another database answers with SWEPT not writable');
+	is($cached->($gone), '', '(d) and its queries sweep the cache files of crashed all the same');
+	rmdir($noted) or die "$noted: $!";
+}
 $node->stop;
 done_testing();

@@ -1266,6 +1266,10 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             if count_filters(&built.tree.pred) == 0 || !built.tree.pred.candidate(&Default::default(), &Default::default()).narrows() {
                 continue;
             }
+            // values of another type than the column's now: no error, as the table's other paths answer
+            if !crate::descriptor::holds_column_types(&r, &desc.base) {
+                continue;
+            }
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
             let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree), &crate::scan::pred::key_filters(root, &built.tree, &built.exprs, &desc));
             // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
@@ -2410,18 +2414,6 @@ fn has_dismax(p: &PlanPred) -> bool {
     }
 }
 
-/// Column `i` of `desc`, as Postgres's macro TupleDescAttr finds it (18 keeps them after the compact ones).
-unsafe fn attribute(desc: pg_sys::TupleDesc, i: usize) -> *const pg_sys::FormData_pg_attribute {
-    // SAFETY: a tuple descriptor with more than `i` columns.
-    unsafe {
-        #[cfg(feature = "pg17")]
-        let all = (*desc).attrs.as_ptr();
-        #[cfg(feature = "pg18")]
-        let all = desc.cast::<u8>().add(std::mem::offset_of!(pg_sys::TupleDescData, compact_attrs) + (*desc).natts as usize * std::mem::size_of::<pg_sys::CompactAttribute>()).cast::<pg_sys::FormData_pg_attribute>();
-        all.add(i)
-    }
-}
-
 /// Raises the REINDEX error if the index's options, or its columns' types, were changed since it was built.
 pub(crate) fn check_built_with(index: pg_sys::Oid) {
     // SAFETY: the planner holds a lock on the indexes it considers.
@@ -2447,7 +2439,7 @@ pub(crate) fn check_built_with(index: pg_sys::Oid) {
             bytes((*cols.add(i)).cast());
         }
         for i in 0..(*(*r).rd_index).indnatts as usize {
-            let a = attribute((*r).rd_att, i);
+            let a = crate::descriptor::attribute((*r).rd_att, i);
             h.write(&(*a).atttypid.to_u32().to_le_bytes());
             h.write(&(*a).atttypmod.to_le_bytes());
         }
@@ -2472,7 +2464,7 @@ pub(crate) fn check_built_with(index: pg_sys::Oid) {
         });
     }
     if now.fingerprint() != stored.base.fingerprint() {
-        crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "run REINDEX after changing k1, b or analysis options")
+        crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "run REINDEX after changing k1, b, analysis options or a column's type")
             .detail(crate::descriptor::difference(&stored.base, &crate::descriptor::BaseDescriptor::from_catalog(&rel)))
             .hint(format!("REINDEX INDEX {} (rebuilds every row; blocks writes while it runs).", name_of(index)))
             .raise();
