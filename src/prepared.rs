@@ -1297,7 +1297,7 @@ pub(crate) fn new_order(segs: &[SegView], order: Order, ties: Ties, by: usize, r
     let ascends = |s: &SegView| s.0.fields.is_empty() || s.0.order() == Order::Length && s.0.meta.order_field.map(|f| f as usize) == Some(by);
     if order != Order::Length || !segs.iter().all(ascends) {
         for (k, &(idx, del)) in segs.iter().enumerate() {
-            pieces(idx.rows(), t, |p| rows.extend(p.filter(|&r| is_live(del, r)).map(|r| (length(segs, by, k, r), k as u32, r as u32))))?;
+            pieces(idx.rows(), t, |p| rows.extend(p.filter(|&r| is_live(del, r)).map(|r| (length(idx, by, r), k as u32, r as u32))))?;
         }
         match (order, ties) {
             (Order::Added, _) => {}
@@ -1313,18 +1313,18 @@ pub(crate) fn new_order(segs: &[SegView], order: Order, ties: Ties, by: usize, r
     }
 }
 
-/// Row `r` of input `k`'s length in field `by`.
+/// The length of an input's row `r` in field `by`.
 #[inline]
-fn length(segs: &[SegView], by: usize, k: usize, r: usize) -> u32 {
-    segs[k].0.fields.get(by).map_or(0, |f| f.dl(r))
+fn length(idx: &seg::Index, by: usize, r: usize) -> u32 {
+    idx.fields.get(by).map_or(0, |f| f.dl(r))
 }
 
 /// `new_order` for inputs that each ascend by length, equal lengths by id (`BY_ID`) or by input.
 fn merge_rows<const BY_ID: bool>(segs: &[SegView], by: usize, rows: &mut Vec<MergedRow>, ids: &mut Vec<u64>, t: &mut impl Ticker) -> io::Result<()> {
     let (input_at, id_at) = if BY_ID { (0, 32) } else { (64, 0) };
-    let head = |k: usize, r: usize| std::cmp::Reverse(u128::from(length(segs, by, k, r)) << 96 | (k as u128) << input_at | u128::from(segs[k].0.id(r)) << id_at);
+    let head = |k: usize, idx: &seg::Index, r: usize| std::cmp::Reverse(u128::from(length(idx, by, r)) << 96 | (k as u128) << input_at | u128::from(idx.id(r)) << id_at);
     let mut heap: std::collections::BinaryHeap<Head> = std::collections::BinaryHeap::with_capacity(segs.len());
-    heap.extend((0..segs.len()).filter(|&k| segs[k].0.rows() > 0).map(|k| head(k, 0)));
+    heap.extend((0..segs.len()).filter(|&k| segs[k].0.rows() > 0).map(|k| head(k, segs[k].0, 0)));
     let mut at = vec![0u32; segs.len()]; // the row of each input in the heap, excluded or not
     let mut told = 0; // rows the ticker was told of and that are still to be looked at
     while let Some(std::cmp::Reverse(mut x)) = heap.pop() {
@@ -1349,7 +1349,7 @@ fn merge_rows<const BY_ID: bool>(segs: &[SegView], by: usize, rows: &mut Vec<Mer
             if r == n {
                 break;
             }
-            let next = head(k, r);
+            let next = head(k, idx, r);
             x = next.0;
             if x > until || r == from + told {
                 at[k] = r as u32;
