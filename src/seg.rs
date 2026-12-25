@@ -4437,6 +4437,7 @@ pub struct Builder {
     key: Vec<u8>,                 // scratch: a lexicon key
     present: Vec<bool>,           // scratch: which fields an analyzed row holds
     settings: usize,              // heap bytes of the fields' and columns' settings
+    allowance: build_run::Allowance, // what `add_row_within` found room for
     poisoned: Option<(io::ErrorKind, String)>, // a row was added in part: every later call fails so
 }
 
@@ -4697,6 +4698,7 @@ impl Builder {
             key: Vec::new(),
             present: Vec::new(),
             settings: 0,
+            allowance: Default::default(),
             poisoned: None,
         }
     }
@@ -4814,6 +4816,21 @@ impl Builder {
     /// (`None` is NULL; missing trailing ones are NULL), `values` each covered column's. Fails,
     /// changing nothing, on more texts than fields or past a segment's limits.
     pub fn add_row(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<()> {
+        self.place_row(id, texts, values, None).map(drop)
+    }
+
+    /// `add_row`, unless the builder could then take more than `room` bytes, now or while `write_run`
+    /// writes it, or could leave less than `spare` of them: false, and nothing has changed. The words of the
+    /// row itself, which it is split into before that is known, are apart: about 30 bytes each.
+    ///
+    /// A host that gets false writes a run, of this builder or of another that shares the memory, and asks
+    /// again. Where there is nothing left to write, only `add_row` takes the row.
+    pub fn add_row_within(&mut self, room: usize, spare: usize, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<bool> {
+        self.place_row(id, texts, values, Some((room, spare)))
+    }
+
+    /// `add_row`; with `within`, `add_row_within`.
+    fn place_row(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value], within: Option<(usize, usize)>) -> io::Result<bool> {
         self.poison()?;
         if texts.len() > self.fields.len() {
             return Err(bad_input(format!("a row of {} texts for {} text fields", texts.len(), self.fields.len())));
@@ -4837,7 +4854,7 @@ impl Builder {
                 if last >= 0 && last as u64 >= crate::analyzer::position_limit() {
                     return Err(positions_limit());
                 }
-                return self.commit(id, texts, values);
+                return self.commit(id, texts, values, within);
             }
         }
         for (f, (field, text)) in self.fields.iter().zip(texts).enumerate() {
@@ -4849,7 +4866,7 @@ impl Builder {
                 .map_err(|_| positions_limit())?;
             }
         }
-        self.commit(id, texts, values)
+        self.commit(id, texts, values, within)
     }
 
     /// Adds a row with the host's `id` from its analyzed section (`RowAnalyzer::analyze_row`,
@@ -4937,11 +4954,12 @@ impl Builder {
             spans.push((buf.len() - t.len()..buf.len(), p, field));
         }
         let texts: Vec<Option<TextValue>> = (0..self.fields.len()).map(|f| (f == field as usize).then_some(TextValue::One(""))).collect();
-        self.commit(id, &texts, &[])
+        self.commit(id, &texts, &[], None).map(drop)
     }
 
     /// Adds the row whose terms are in `text` and `spans`; `texts` says which fields are NULL.
-    fn commit(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<()> {
+    /// False if it doesn't fit `within` (`add_row_within`).
+    fn commit(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value], within: Option<(usize, usize)>) -> io::Result<bool> {
         self.row_room()?;
         // the permutation below holds u32 indexes
         check_spans(self.spans.len())?;
@@ -5000,6 +5018,16 @@ impl Builder {
                 return Err(distinct_terms_limit(limit));
             }
         }
+        if let Some((room, spare)) = within {
+            let mut allowance = std::mem::take(&mut self.allowance);
+            let fits = build_run::fits(self, &mut allowance, room, spare, texts, values, &mut k);
+            self.allowance = allowance;
+            if !fits {
+                self.key = k;
+                return Ok(false);
+            }
+        }
+        let by_text = &self.by_text;
         let row = push_row(&mut self.ids, &mut self.columns, &mut self.fields, id, values, &self.lens, &self.exts, |f| texts.get(f).is_none_or(Option::is_none));
         let row = keep_error(&mut self.poisoned, row)?;
         let posted = by_text.chunk_by(same).try_for_each(|run| {
@@ -5015,7 +5043,8 @@ impl Builder {
             self.terms.post(name, row, run.len() as u32, positions)
         });
         self.key = k;
-        keep_error(&mut self.poisoned, posted)
+        keep_error(&mut self.poisoned, posted)?;
+        Ok(true)
     }
 
     /// Records that typed column `col` saw a value not of its kind (a jsonb path that isn't

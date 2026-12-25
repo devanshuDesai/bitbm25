@@ -9,7 +9,8 @@ use std::io;
 
 use super::NONE;
 use crate::analyzed::{self, Reserve};
-use crate::names::{Arena, Names, UNIT};
+use crate::chunked::taken;
+use crate::names::{slice_of, Arena, Names, UNIT};
 
 /// The units of a term's second slice, its third, and so on; the last size repeats.
 const SLICES: [u8; 13] = [2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128];
@@ -64,6 +65,27 @@ impl BuildTerms {
         (self.most as usize * UNIT).max(1 << 10)
     }
 
+    /// What a posting of `name` in row `row` adds, its varints after the tf `positions` bytes long: whether
+    /// the name is new, the units of its slices, the bytes that the name takes on its own, and the units
+    /// that the term then has.
+    pub(super) fn step(&self, name: &[u8], row: u32, tf: u32, positions: usize) -> Step {
+        let known = self.number_of(name).map(|t| *self.record(t).2);
+        let bytes = varint_len(row) + varint_len(tf) + positions;
+        let (new, mut units, own, mut room, mut more, before) = match known {
+            Some(c) => (false, 0, 0, c.room as usize, c.more as usize, c.held as usize),
+            None => {
+                let room = room_for(row, tf, positions > 0);
+                let (units, own) = slice_of(name.len(), room);
+                (true, units, own, room, 0, 0)
+            }
+        };
+        while room < bytes {
+            let slice = SLICES[more.min(SLICES.len() - 1)] as usize;
+            (units, room, more) = (units + slice, room + slice * UNIT - LINK, more + 1);
+        }
+        Step { new, units, own, held: before + units }
+    }
+
     /// Appends row `row`'s posting of the term `name`: the row's distance from the term's last (the row
     /// itself for the first), `tf`, and the gaps between its positions, which ascend, where the field
     /// keeps them. A term it doesn't hold is added. After an error the posting may be there in part.
@@ -109,6 +131,14 @@ impl BuildTerms {
         buf.extend_from_slice(self.arena.get(at, last - at));
         buf
     }
+}
+
+/// What a posting adds to a builder's terms (`BuildTerms::step`).
+pub(super) struct Step {
+    pub(super) new: bool,
+    pub(super) units: usize,
+    pub(super) own: usize,
+    pub(super) held: usize,
 }
 
 /// The bytes left for postings after a new term's name: two varints, and a byte or two a position.
@@ -159,6 +189,16 @@ impl<'r> Ordered<'r> {
     /// For terms whose postings take up to `most` bytes.
     pub(super) fn new(new_of: Option<&'r [u32]>, most: usize) -> Ordered<'r> {
         Ordered { new_of, most, rows: Vec::new(), tfs: Vec::new(), numbers: Vec::new(), ends: Vec::new(), positions: Vec::new(), keys: Vec::new(), by_row: Vec::new() }
+    }
+
+    /// What it takes at most for terms whose postings take up to `bytes`, over `rows` rows.
+    pub(super) fn heap(rows: usize, bytes: usize, positions: bool) -> usize {
+        let by_row = taken(rows * 4) + taken(rows.div_ceil(MANY) * 8);
+        // each array at its longest, which may be for another term than the others'
+        by_row + match positions {
+            true => 3 * taken(bytes / 3 * 4) + taken(bytes / 3 * 8) + taken(bytes * 4),
+            false => 2 * taken(bytes / 2 * 4),
+        }
     }
 
     /// Reads a term's `bytes` (`BuildTerms::postings`), with positions if its field keeps them.

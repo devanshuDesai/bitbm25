@@ -1,9 +1,19 @@
 //! A run of a build: a builder's rows as a segment, written front to back as they are encoded, so
-//! that the segment is never in memory.
+//! that the segment is never in memory; and how much memory that takes.
 //!
 //! The bytes are `Builder::finish`'s. What the builder holds goes as soon as it is written: the
 //! terms, then the ids, then a field or a column at a time. The sections that come after the one
 //! being written are kept in spools, which move to files past their share of the memory left.
+//!
+//! `work` bounds what writing takes beside the builder, and `fits` asks it before every row, so a
+//! build can always write what it holds within its memory. The bound follows the steps of `write`:
+//! 1. The order of the rows, as the added row at each of the segment's and the segment's row of each
+//!    added one, and room to sort by id: 12 bytes a row. Then only the second array stays.
+//! 2. The terms: beside it one field's lengths in that order (and its extents, if it has any), 16 bytes
+//!    for each term to sort them, where their table was, and the postings of one term, put together
+//!    (`BuildTerms::postings`) and in order (`Ordered`).
+//! 3. The ids and the fields: the terms are gone, and the first array of step 1 is made again.
+//! 4. The columns: only that array is left of these, and each column takes what `ColumnBuild::work` says.
 
 use std::io::{self, Seek, Write};
 
@@ -11,6 +21,192 @@ use super::build_terms::Ordered;
 use super::stream::{class, header_room, put_terms, write_positions, write_term, Against, Env, FieldPlan, Lexicon, Output, Section, Summary};
 use super::*;
 use crate::scratch::{Block, Kept, Scratch, Spool};
+
+/// What a run's buffers take at most, where no more memory is left for them: 8 KiB for the file's and as
+/// much for the section being written, 12 for a spool, and 8 for `Against`'s table. The terms have two
+/// spools, and two more with positions, and a column has three.
+fn buffers(b: &Builder) -> usize {
+    match (b.fields.is_empty(), b.fields.iter().any(|f| f.cfg.positions)) {
+        (true, _) => 48 << 10,
+        (_, false) => 52 << 10,
+        (_, true) => 76 << 10,
+    }
+}
+
+/// The rows, terms and so on that a builder has, or would have with a row more.
+struct Size {
+    rows: usize,
+    terms: usize,
+    /// The bytes of the postings of the term that has the most.
+    most: usize,
+    /// Whether a field with positions has rows whose extent passes their length.
+    wide: bool,
+    /// The largest `ColumnBuild::work`.
+    column: usize,
+}
+
+/// What writing a run of `b`, grown to `n`, takes at most beside what `b` holds.
+fn work_of(b: &Builder, n: &Size) -> usize {
+    let row = taken(n.rows * 4);
+    let positions = b.fields.iter().any(|f| f.cfg.positions);
+    let lengths = if n.wide { 2 * row } else { row };
+    let terms = match b.fields.is_empty() {
+        true => 0,
+        false => row + lengths + b.terms.sorting(n.terms) + taken(n.most) + Ordered::heap(n.rows, n.most, positions),
+    };
+    // (an array of 8 bytes a row, the ids, is gone by the time that the columns are written)
+    let columns = (row + n.column).saturating_sub(b.ids.bytes());
+    buffers(b) + settings(b) + taken(b.terms.longest()) + (3 * row).max(terms).max(columns)
+}
+
+/// What a run's header takes, and what is kept of each field and column to make it.
+fn settings(b: &Builder) -> usize {
+    let (nf, nc) = (b.fields.len(), b.columns.len());
+    let sections = 4 + 7 * nf + 4 * nc;
+    let field = size_of::<FieldPlan>() + size_of::<(u64, u64)>() + 64;
+    let column = size_of::<(ColumnSpec, bool)>() + size_of::<(&ColumnSpec, bool, [u16; 4])>() + 64;
+    b.settings + taken(nf * field) + taken(nc * column) + 2 * taken(sections * 40) + (8 << 10)
+}
+
+impl Builder {
+    /// What `write_run` takes at most beside what the builder holds, with a budget of the two.
+    pub fn run_bytes(&self) -> usize {
+        let column = self.columns.iter().map(|c| c.work(0, 0)).max().unwrap_or(0);
+        work_of(self, &Size { rows: self.ids.len(), terms: self.terms.len(), most: self.terms.most_bytes(), wide: self.wide(false), column })
+    }
+
+    /// `Size::wide`; `row`: with the row being added, whose lengths and extents are known.
+    fn wide(&self, row: bool) -> bool {
+        self.fields.iter().enumerate().any(|(f, field)| field.cfg.positions && (field.ext.len() > 0 || row && self.exts[f] > self.lens[f]))
+    }
+}
+
+/// What rows to come add to a builder, at most.
+#[derive(Clone, Copy, Default)]
+struct More {
+    rows: usize,
+    /// Their words, and the bytes of those.
+    words: usize,
+    text: usize,
+    /// The bytes that their values take, but for those of a word (`ColumnBuild::weight`).
+    values: usize,
+}
+
+impl More {
+    /// Takes `row` off; false, and nothing taken, if it is more than there is.
+    fn take(&mut self, row: &More) -> bool {
+        let fits = self.rows >= row.rows && self.words >= row.words && self.text >= row.text && self.values >= row.values;
+        if fits {
+            *self = More { rows: self.rows - row.rows, words: self.words - row.words, text: self.text - row.text, values: self.values - row.values };
+        }
+        fits
+    }
+}
+
+/// Rows that a builder has room for, as of the last time that was worked out.
+#[derive(Default)]
+pub(super) struct Allowance {
+    room: usize,
+    spare: usize,
+    /// `Size::wide` as it was then.
+    wide: bool,
+    left: More,
+}
+
+/// The most units that a word adds to the terms: a new name's slice but for its bytes, and a slice of the
+/// largest size.
+const WORD: usize = 140;
+
+/// `Builder::add_row_within`'s question, of the row whose terms are in `text`, `spans` and `by_text`: whether
+/// the builder with it, and a run of that or `spare` bytes, take at most `room`. `key` is room for a
+/// term's name, and `a` is what the builder keeps between two rows.
+///
+/// Counting all that is too much for every row. So it is worked out for many rows like this one, as if each
+/// of their words were a new term and needed a slice of the largest size too, and the next ones are taken off
+/// that. Only the last rows of a run are counted one by one.
+pub(super) fn fits(b: &Builder, a: &mut Allowance, room: usize, spare: usize, texts: &[Option<TextValue>], values: &[Value], key: &mut Vec<u8>) -> bool {
+    let row = More { rows: 1, words: b.spans.len(), text: b.text.len(), values: values.iter().zip(&b.columns).map(|(v, c)| c.weight(v)).sum() };
+    let wide = b.wide(true);
+    if a.room <= room && a.spare >= spare && a.wide == wide && a.left.take(&row) {
+        return true;
+    }
+    let left = room.saturating_sub(total(b, spare, wide, &More::default()));
+    let each = 8 * WORD * row.words + 4 * (row.text + row.values) + 16 * (1 + b.fields.len() + b.columns.len());
+    let mut n = (left / each).min(1 << 16);
+    while n > 0 {
+        let mut left = More { rows: n, words: n * row.words, text: n * row.text, values: n * row.values };
+        if total(b, spare, wide, &left) <= room {
+            left.take(&row);
+            *a = Allowance { room, spare, wide, left };
+            return true;
+        }
+        n /= 2;
+    }
+    *a = Allowance::default();
+    fits_exactly(b, room, spare, wide, texts, values, key)
+}
+
+/// What `b` and a run of it, or `spare` bytes, take at most with `more`.
+fn total(b: &Builder, spare: usize, wide: bool, more: &More) -> usize {
+    let rows = b.ids.len() + more.rows;
+    let mut held = b.memory_bytes().saturating_add(b.ids.growth(more.rows));
+    for f in &b.fields {
+        held += f.dl.growth(more.rows) + f.nulls.growth(rows) + f.ext.growth(more.rows);
+    }
+    let mut column = 0;
+    for c in &b.columns {
+        held = held.saturating_add(c.growth(more.rows, more.values));
+        column = column.max(c.work(more.rows, more.values));
+    }
+    let own = if more.text > crate::names::LONG { 2 * more.text + 64 * more.words } else { 0 };
+    held = held.saturating_add(b.terms.growth(more.words, WORD * more.words + more.text.div_ceil(8), own));
+    // (the arrays that a row is split into grow with the longest row)
+    held = held.saturating_add(2 * (more.words * (size_of::<Span>() + size_of::<u32>()) + more.text));
+    // one term has a posting a row, of two varints and one for each word if it has positions; what its
+    // slices leave unused is under a third of them, and the last
+    let longest = if more.rows == 0 { 0 } else { (10 * more.rows + 5 * more.words) * 3 / 2 + 8 * WORD };
+    let size = Size { rows, terms: b.terms.len() + more.words, most: b.terms.most_bytes() + longest, wide, column };
+    held.saturating_add(work_of(b, &size).max(spare))
+}
+
+/// `fits`, of this row alone and what it does add.
+fn fits_exactly(b: &Builder, room: usize, spare: usize, wide: bool, texts: &[Option<TextValue>], values: &[Value], key: &mut Vec<u8>) -> bool {
+    let row = b.ids.len();
+    let mut held = b.memory_bytes().saturating_add(b.ids.growth(1));
+    for (f, field) in b.fields.iter().enumerate() {
+        held += field.dl.growth(1) + if texts.get(f).is_none_or(Option::is_none) { field.nulls.growth(row) } else { 0 } + if b.exts[f] > b.lens[f] { field.ext.growth(1) } else { 0 };
+    }
+    let mut column = 0;
+    for (c, col) in b.columns.iter().enumerate() {
+        let weight = values.get(c).map_or(0, |v| col.weight(v));
+        held = held.saturating_add(col.growth(1, weight));
+        column = column.max(col.work(1, weight));
+    }
+    let multi = b.fields.len() > 1;
+    let same = |x: &u32, y: &u32| {
+        let (x, y) = (&b.spans[*x as usize], &b.spans[*y as usize]);
+        x.2 == y.2 && b.text[x.0.clone()] == b.text[y.0.clone()]
+    };
+    let (mut new, mut units, mut own, mut most) = (0, 0, 0, b.terms.most_bytes());
+    for run in b.by_text.chunk_by(same) {
+        let (span, _, f) = &b.spans[run[0] as usize];
+        key.clear();
+        if multi {
+            key.extend_from_slice(&f.to_be_bytes());
+        }
+        key.extend_from_slice(&b.text.as_bytes()[span.clone()]);
+        let mut last = 0;
+        let gaps = match b.fields[*f as usize].cfg.positions {
+            true => run.iter().map(|&i| varint_len(u64::from(b.spans[i as usize].1 - std::mem::replace(&mut last, b.spans[i as usize].1)))).sum(),
+            false => 0,
+        };
+        let step = b.terms.step(key, row as u32, run.len() as u32, gaps);
+        (new, units, own, most) = (new + step.new as usize, units + step.units, own + step.own, most.max(step.held * 8));
+    }
+    let held = held.saturating_add(b.terms.growth(new, units, own));
+    let run = work_of(b, &Size { rows: row + 1, terms: b.terms.len() + new, most, wide, column });
+    held.saturating_add(run.max(spare)) <= room
+}
 
 /// `Builder::write_run`, for a builder that no row failed in.
 pub(super) fn write(mut b: Builder, memory: usize, scratch: &dyn Scratch, out: &mut (impl Write + Seek)) -> io::Result<SegmentInfo> {
@@ -22,8 +218,9 @@ pub(super) fn write(mut b: Builder, memory: usize, scratch: &dyn Scratch, out: &
     };
     let env = Env::new(memory, scratch, stop);
     env.stop.call()?;
-    // the buffers share what the builder leaves
+    // what isn't the buffers' is taken as it was counted; the buffers share what is left
     let mut held = env.heap.room(b.memory_bytes());
+    let _work = env.heap.room(b.run_bytes() - buffers(&b) - settings(&b));
     let order = b.settle_order();
     let new_of = (order == Order::Length).then(|| b.row_order().1);
     let new_of = new_of.as_deref();

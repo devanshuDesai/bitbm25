@@ -14,8 +14,8 @@ enum Held {
     /// Of a kind that a word holds: the words, 0 for NULL, and the NULL rows.
     Words(Chunked<u64, 9>, Bits),
     Keywords(Box<Keywords>),
-    /// Of any other kind, and arrays; and the heap that they take themselves.
-    Values(Chunked<Value<'static>, 7>, usize),
+    /// Of any other kind, and arrays.
+    Values(Chunked<Value<'static>, 7>, Own),
 }
 
 /// The distinct keywords, and each row's number among them, or `NONE`.
@@ -23,6 +23,16 @@ enum Held {
 struct Keywords {
     names: Names<()>,
     rows: Chunked<u32, 10>,
+}
+
+/// What values take beside their places.
+#[derive(Default)]
+struct Own {
+    /// The heap of all of them, and of the one that takes the most.
+    bytes: usize,
+    most: usize,
+    /// The elements of all arrays.
+    elements: usize,
 }
 
 pub(crate) struct ColumnBuild {
@@ -37,7 +47,7 @@ impl ColumnBuild {
         let held = match (&spec.kind, spec.multi) {
             (Int | Float | Bool | Date | Timestamp | TimestampTz, false) => Held::Words(Chunked::default(), Bits::default()),
             (Keyword, false) => Held::Keywords(Box::default()),
-            _ => Held::Values(Chunked::default(), 0),
+            _ => Held::Values(Chunked::default(), Own::default()),
         };
         ColumnBuild { spec, impure: false, held }
     }
@@ -72,7 +82,8 @@ impl ColumnBuild {
             }),
             Held::Values(values, own) => {
                 let v = v.clone().into_owned();
-                *own += own_bytes(&v);
+                let bytes = own_bytes(&v);
+                *own = Own { bytes: own.bytes + bytes, most: own.most.max(bytes), elements: own.elements + elements(&v) };
                 values.push(v);
             }
         }
@@ -92,7 +103,52 @@ impl ColumnBuild {
         match &self.held {
             Held::Words(words, nulls) => words.bytes() + nulls.bytes(),
             Held::Keywords(k) => taken(size_of::<Keywords>()) + k.names.bytes() + k.rows.bytes(),
-            Held::Values(values, own) => values.bytes() + own,
+            Held::Values(values, own) => values.bytes() + own.bytes,
+        }
+    }
+
+    /// What `v` counts for in `growth` and `work`: a keyword's bytes, or the heap that a value takes.
+    #[inline]
+    pub(crate) fn weight(&self, v: &Value) -> usize {
+        match (&self.held, v) {
+            (Held::Words(..), _) => 0,
+            (_, Value::Keyword(k)) => k.len(),
+            (_, v) => own_bytes(v),
+        }
+    }
+
+    /// The heap that `rows` values more take at most, beside `bytes`, which weigh `weight` in all.
+    pub(crate) fn growth(&self, rows: usize, weight: usize) -> usize {
+        match &self.held {
+            Held::Words(words, nulls) => words.growth(rows) + nulls.growth(words.len() + rows),
+            Held::Keywords(k) => {
+                let long = if weight > crate::names::LONG { 2 * weight + 64 * rows } else { 0 };
+                k.rows.growth(rows) + k.names.growth(rows, 2 * rows + weight.div_ceil(8), long)
+            }
+            Held::Values(values, _) => values.growth(rows) + weight,
+        }
+    }
+
+    /// The heap that making the column of its values, and of `rows` more that weigh `weight`, takes at most
+    /// beside them, a run's buffers apart.
+    pub(crate) fn work(&self, more: usize, weight: usize) -> usize {
+        // a sequence's block of 64 codes has its 48 bytes in a vector that doubles
+        let plan = |codes: usize| if codes == 0 { 0 } else { 2 * taken(2 * codes.div_ceil(64).next_power_of_two().max(4) * 48) };
+        let rows = self.len() + more;
+        match &self.held {
+            Held::Words(..) => if self.spec.kind == ColumnKind::Float { plan(rows) } else { 0 },
+            Held::Keywords(k) => {
+                let n = k.names.len() + more;
+                k.names.sorting(n) + 2 * taken(n * 4) + index(n) + plan(rows)
+            }
+            Held::Values(_, own) => {
+                let n = own.elements + weight / size_of::<Value>(); // (an array takes that for each)
+                // a keyword's place in the set that sorts them: a sixth of a node of the tree, or of one above
+                let sorting = if self.spec.kind == ColumnKind::Keyword { taken(n * 16) + (n.div_ceil(5) + 1) * (taken(224) + taken(320) / 5) + index(n) } else { 0 };
+                // the value being read, and its block's least and greatest
+                let read = 4 * own.most.max(weight);
+                read + sorting + if self.spec.multi { plan(n) + plan(rows + 1) + taken(rows.div_ceil(64) * 8) } else { 0 }
+            }
         }
     }
 
@@ -157,6 +213,15 @@ fn own_bytes(v: &Value) -> usize {
         Value::Multi(els) => taken(els.len() * size_of::<Value>()) + els.iter().map(own_bytes).sum::<usize>(),
         _ => 0,
     }
+}
+
+fn elements(v: &Value) -> usize {
+    if let Value::Multi(els) = v { els.len() } else { 0 }
+}
+
+/// The index of a dictionary of `n` entries (`write_dict`).
+fn index(n: usize) -> usize {
+    taken(n.div_ceil(16) * 8)
 }
 
 /// Calls `f` with the plan of a dictionary of `n` entries, `entry` giving each and `code` as in

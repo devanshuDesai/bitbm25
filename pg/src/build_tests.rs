@@ -51,10 +51,11 @@ mod tests {
     #[pg_test]
     fn build_leaves_one_segment() {
         Spi::run("CREATE TABLE e (body text); CREATE INDEX e_idx ON e USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
-        // as many rows as fill 1 MB, and a tenth more
+        // as many rows as fit in 1 MB, and a tenth more
         let mut b = bitbm25::Builder::new(desc_of("e_idx").build_options()).unwrap();
         let docs = bitbm25::oracle::corpus(50_000, 5, 40);
-        let full = 1 + docs.iter().enumerate().position(|(i, d)| b.add(i as u64, d).map(|_| b.memory_bytes() > 1 << 20).unwrap()).expect("more than 1 MB");
+        let text = |d| [Some(bitbm25::TextValue::One(d))];
+        let full = docs.iter().enumerate().position(|(i, d)| !b.add_row_within(1 << 20, 0, i as u64, &text(d), &[]).unwrap()).expect("more than 1 MB");
         fill(full + full / 10, 5);
         Spi::run("SET maintenance_work_mem = '1MB'").unwrap();
         for sql in ["CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')", "REINDEX INDEX t_idx"] {

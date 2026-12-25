@@ -33,6 +33,9 @@ const SITES: usize = 256;
 
 static NOW: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// The live bytes, and their peak, with what an allocator adds to each block (`oracle::taken`).
+static REAL: AtomicI64 = AtomicI64::new(0);
+static REAL_PEAK: AtomicI64 = AtomicI64::new(0);
 static SITE_LIVE: [AtomicI64; SITES] = [const { AtomicI64::new(0) }; SITES];
 static SITE_PEAK: [AtomicI64; SITES] = [const { AtomicI64::new(0) }; SITES];
 /// Refuse an allocation that would take the live bytes past this (0: never).
@@ -71,6 +74,8 @@ fn charge(site: u8, n: i64) {
     }
     let now = if n >= 0 { NOW.fetch_add(n as usize, Relaxed) + n as usize } else { NOW.fetch_sub((-n) as usize, Relaxed) - (-n) as usize };
     PEAK.fetch_max(now, Relaxed);
+    let real = oracle::taken(n.unsigned_abs() as usize) as i64 * n.signum();
+    REAL_PEAK.fetch_max(REAL.fetch_add(real, Relaxed) + real, Relaxed);
     let s = SITE_LIVE[site as usize].fetch_add(n, Relaxed) + n;
     SITE_PEAK[site as usize].fetch_max(s, Relaxed);
 }
@@ -146,18 +151,26 @@ struct Peaks {
 /// The allocator's figures from now: the base the peaks of `peaks` are measured from.
 struct Base {
     now: usize,
+    real: i64,
     sites: [i64; SITES],
 }
 
 fn base() -> Base {
     let now = NOW.load(Relaxed);
     PEAK.store(now, Relaxed);
+    let real = REAL.load(Relaxed);
+    REAL_PEAK.store(real, Relaxed);
     let sites = std::array::from_fn(|s| {
         let v = SITE_LIVE[s].load(Relaxed);
         SITE_PEAK[s].store(v, Relaxed);
         v
     });
-    Base { now, sites }
+    Base { now, real, sites }
+}
+
+/// The peak since `base`, above `b`, with what an allocator adds.
+fn real_peak(b: &Base) -> usize {
+    (REAL_PEAK.load(Relaxed) - b.real) as usize
 }
 
 /// The peaks since `restart` (or `base`), above `b`.

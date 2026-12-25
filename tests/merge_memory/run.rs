@@ -1,8 +1,10 @@
-//! A run of a build (`Builder::write_run`): the segment that the builder writes otherwise.
+//! A run of a build (`Builder::write_run`): the segment that the builder writes otherwise, and a scan
+//! that stays within its memory.
 
 use std::io::Cursor;
 
-use bitbm25::oracle::{random_rows, Row};
+use bitbm25::oracle::{random_rows, Row, Site, IGNORED};
+use bitbm25::{PositionGaps, Scratch};
 
 use super::build::{assert_same, everything, filled, forms, plain_tags, Files};
 use super::*;
@@ -93,4 +95,148 @@ fn a_run_fails_cleanly() {
     for n in 1..=stops {
         assert_eq!(run(0, 0, n).0.unwrap_err().kind(), io::ErrorKind::Interrupted, "stop {n} of {stops}");
     }
+}
+
+fn word(s: String) -> Value<'static> {
+    Value::Keyword(s.into_bytes().into())
+}
+
+/// Distinct 16-digit numbers.
+fn hex(i: u64) -> String {
+    format!("{:016x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+type Make = fn(u64, &mut Rng) -> (Vec<Option<String>>, Vec<Value<'static>>);
+
+/// The rows of builds that hold most of what each part of a builder and of a run takes: (name, schema, row).
+fn scans() -> Vec<(&'static str, Schema, Make)> {
+    use ColumnKind as K;
+    let schema = |fields: Vec<FieldSpec>, columns: Vec<ColumnSpec>| {
+        let mut s = Schema::new(SchemaId { base: 4500, paths: 0 }, fields, columns);
+        s.order_field = None;
+        s
+    };
+    let one = |k: K| ColumnSpec::new(k, false);
+    /// Words as text has them: a few in most rows, and always new ones.
+    fn text(n: u64, r: &mut Rng) -> String {
+        let some: Vec<String> = (0..n).map(|_| format!("w{}", (400_000f64).powf((r.next() % 10_000) as f64 / 10_000.0) as u64)).collect();
+        some.join(" ")
+    }
+    vec![
+        ("short texts", schema(vec![plain_field()], vec![]), |_, r| (vec![Some(text(8, r))], vec![])),
+        ("short texts with positions", schema(vec![field()], vec![]), |_, r| (vec![Some(text(8, r))], vec![])),
+        ("long texts", schema(vec![plain_field()], vec![]), |_, r| (vec![Some(text(900, r))], vec![])),
+        ("long texts with positions", schema(vec![field()], vec![]), |_, r| (vec![Some(text(900, r))], vec![])),
+        ("new words", schema(vec![plain_field()], vec![]), |i, _| (vec![Some(words(4, |k| hex(4 * i + k as u64)))], vec![])),
+        // (dropped words leave gaps, first in a late row: positions then pass a row's length)
+        ("late gaps", schema(vec![{
+            let mut f = field();
+            (f.gaps, f.analyzer) = (PositionGaps::Preserve, "whitespace stoplist=the".parse().unwrap());
+            f
+        }], vec![]), |i, r| (vec![Some(format!("{}{}", text(2, r), if i > 1_200 { " the end" } else { "" }))], vec![])),
+        // one term in most rows, another at most positions: the arrays that hold a term are each at its longest
+        ("lopsided terms", schema(vec![field()], vec![]), |i, _| (vec![Some(if i.is_multiple_of(40) { "many ".repeat(600) } else { "most".into() })], vec![])),
+        ("one word", schema(vec![field()], vec![]), |_, _| (vec![Some("the the the the".into())], vec![])),
+        ("20 fields", schema((0..20).map(|f| if f % 3 == 0 { field() } else { plain_field() }).collect(), vec![one(K::Keyword); 20]), |i, r| {
+            let texts: Vec<Option<String>> = (0..20).map(|f| (r.next() % 4 > 0).then(|| if f % 7 == 0 { hex(20 * i + f) } else { text(1 + f % 4, r) })).collect();
+            let values = texts.iter().map(|t| t.clone().map_or(Value::Null, word)).collect();
+            (texts, values)
+        }),
+        ("an int", schema(vec![], vec![one(K::Int)]), |i, _| (vec![], vec![Value::Int(i as i64)])),
+        ("a long keyword", schema(vec![], vec![one(K::Keyword)]), |i, _| (vec![], vec![word(hex(i).repeat(12))])),
+        ("a short keyword", schema(vec![], vec![one(K::Keyword)]), |i, _| (vec![], vec![word(hex(i)[..8].into())])),
+        ("few keywords", schema(vec![], vec![one(K::Keyword); 3]), |i, _| (vec![], (0..3).map(|k| if i % 9 == 0 { Value::Null } else { word(format!("k{}", (i >> k) % 50)) }).collect())),
+        ("arrays", schema(vec![], vec![ColumnSpec::new(K::Keyword, true), ColumnSpec::new(K::Int, true), one(K::Range(Box::new(K::Int)))]), |i, r| {
+            let range = RangeValue { lower: Value::Int(i as i64), upper: Value::Null, flags: RangeFlags { upper_inf: true, ..Default::default() } };
+            let tags = (0..r.next() % 5).map(|k| word(hex(5 * i + k)[..10].into())).collect::<Vec<_>>();
+            (vec![], vec![Value::Multi(tags.into()), Value::Multi((0..r.next() % 6).map(|k| Value::Int(k as i64)).collect::<Vec<_>>().into()), Value::Range(Box::new(range))])
+        }),
+    ]
+}
+
+/// Adds rows as a scan does until `cuts` runs are written, in `memory`: a run each time a row doesn't fit.
+/// The most heap that took, with what an allocator adds, and the rows.
+fn scan(s: &Schema, make: Make, id: impl Fn(u64) -> u64, memory: usize, cuts: usize) -> (usize, u64) {
+    let new = || {
+        let mut o = BuildOptions::default();
+        o.schema = Some(s.clone());
+        Builder::new(o).unwrap().as_one_build()
+    };
+    let files = Files::new("scan");
+    let mut r = Rng(11);
+    let b0 = base();
+    let mut b = new();
+    let (mut i, mut done) = (0, 0);
+    loop {
+        let ignored = Site::enter(IGNORED); // the host's row
+        let (texts, values) = make(i, &mut r);
+        let views: Vec<Option<TextValue>> = texts.iter().map(|t| t.as_deref().map(TextValue::One)).collect();
+        drop(ignored);
+        while !b.add_row_within(memory, 0, id(i), &views, &values).unwrap() {
+            assert!(b.rows() > 0, "a row of a few words doesn't fit an empty builder");
+            let mut out = files.create().unwrap();
+            let rows = b.rows() as u64;
+            assert_eq!(std::mem::replace(&mut b, new()).write_run(memory, &files, &mut out).unwrap().rows, rows);
+            done += 1;
+        }
+        if done == cuts {
+            return (real_peak(&b0), i);
+        }
+        i += 1;
+    }
+}
+
+/// A scan takes no more than the memory it is given, down to the least that the extension gives one,
+/// whatever its rows hold, and more than half of it.
+#[test]
+fn a_scan_stays_within_its_memory() {
+    let _g = serial();
+    let mut wrong = Vec::new();
+    for (name, s, make) in scans() {
+        let empty = filled(Builder::as_one_build, &s, "", &[]);
+        let least = (256 << 10) + empty.memory_bytes() + empty.run_bytes();
+        drop(empty);
+        for memory in [least, 1 << 20, 6 << 20] {
+            // (rows out of order by id are sorted by it first)
+            for (order, id) in [("in order", (|i| i) as fn(u64) -> u64), ("out of order", |i| i ^ 1)] {
+                let (peak, rows) = scan(&s, make, id, memory, 2);
+                let share = 100 * peak / memory;
+                println!("{name}, {order}: {peak} of {memory}, {share}%, {rows} rows in 2 runs");
+                if peak > memory || share < 50 {
+                    wrong.push(format!("{name}, {order}: {peak} of {memory}, {share}%, {rows} rows"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A row that takes more than all the memory by itself is taken once there is nothing else, and written
+/// before the next one.
+#[test]
+fn a_row_past_the_memory_is_a_run() {
+    let _g = serial();
+    let s = one_field(true);
+    let mut b = filled(Builder::as_one_build, &s, "", &[]);
+    let memory = (256 << 10) + b.memory_bytes() + b.run_bytes();
+    let large = words(200_000, |k| hex(k as u64));
+    let row = |t: &'static str| [Some(TextValue::One(t))];
+    assert!(b.add_row_within(memory, 0, 1, &row("a b"), &[]).unwrap());
+    let texts = [Some(TextValue::One(&large))];
+    assert!(!b.add_row_within(memory, 0, 2, &texts, &[]).unwrap());
+    assert_eq!(b.rows(), 1, "a row that doesn't fit changes nothing");
+    let mut empty = filled(Builder::as_one_build, &s, "", &[]);
+    assert!(!empty.add_row_within(memory, 0, 2, &texts, &[]).unwrap());
+    empty.add_row(2, &texts, &[]).unwrap();
+    assert!(!empty.add_row_within(memory, 0, 3, &row("c"), &[]).unwrap(), "the next row waits");
+    let (files, mut out, mut want) = (Files::new("large"), Cursor::new(Vec::new()), Vec::new());
+    empty.write_run(memory, &files, &mut out).unwrap();
+    let mut alone = filled(Builder::as_one_build, &s, "", &[]);
+    alone.add_row(2, &texts, &[]).unwrap();
+    alone.write_to(&mut want).unwrap();
+    assert_same("a large row", out.get_ref(), &want);
+    // what another builder must keep free counts as its own run does
+    let mut b = filled(Builder::as_one_build, &s, "", &[]);
+    let spare = memory - b.memory_bytes();
+    assert!(!b.add_row_within(memory, spare, 4, &row("d"), &[]).unwrap() && b.add_row_within(memory, 0, 4, &row("d"), &[]).unwrap());
 }

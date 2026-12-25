@@ -7,16 +7,16 @@
 use std::io;
 
 use crate::analyzed::{self, out_of_memory, Reserve};
-use crate::chunked::{taken, Chunked};
+use crate::chunked::{list_growth, taken, Chunked};
 
 /// What slices are made of and addresses count, in bytes.
 pub(crate) const UNIT: usize = 8;
 /// The bytes that u32 addresses reach: 32 GiB.
 const MOST: usize = (1 << 32) * UNIT;
 /// The longest name in the arena: a longer one has an allocation of its own.
-const LONG: usize = 1 << 10;
+pub(crate) const LONG: usize = 1 << 10;
 /// The most units in a slice: a name's with what its user has after it, or one of its user's own.
-const WIDEST: usize = 160;
+pub(crate) const WIDEST: usize = 160;
 
 /// Slices of blocks of 32 KiB, none of which spans two.
 pub(crate) struct Arena {
@@ -26,6 +26,13 @@ pub(crate) struct Arena {
 }
 
 impl Arena {
+    /// The heap that slices of `units` in all take at most, however they are cut, beside what it has.
+    fn growth(&self, units: usize) -> usize {
+        // what a block has left when the next slice doesn't fit is less than one
+        let blocks = 1 + units / (Chunked::<u8, 15>::FULL / UNIT - WIDEST);
+        if units == 0 { 0 } else { self.bytes.growth((units + blocks * WIDEST) * UNIT) }
+    }
+
     /// The address of a new slice of `units`, its bytes 0.
     #[inline]
     pub(crate) fn slice(&mut self, units: usize, site: Reserve) -> io::Result<u32> {
@@ -55,6 +62,15 @@ impl Arena {
 
     pub(crate) fn word(&self, at: usize) -> u32 {
         u32::from_le_bytes(self.get(at, 4).try_into().expect("four bytes"))
+    }
+}
+
+/// The units of a slice that starts with a name of `len` bytes, `room` after it; and the bytes that such
+/// a name takes on its own.
+pub(crate) fn slice_of(len: usize, room: usize) -> (usize, usize) {
+    match len {
+        0..=LONG => ((2 + len + room).div_ceil(UNIT), 0),
+        _ => ((14 + room).div_ceil(UNIT), taken(len)),
     }
 }
 
@@ -109,6 +125,25 @@ impl<R: Copy> Names<R> {
         taken(self.slots.capacity() * 4)
     }
 
+    /// The heap that `new` names more take at most while they are added, beside `bytes`: in slices of
+    /// `units` in all, `long` bytes of them in allocations of their own.
+    pub(crate) fn growth(&self, new: usize, units: usize, long: usize) -> usize {
+        let names = if new == 0 {
+            0
+        } else {
+            // the old table goes before the new one is made
+            let table = taken(slots_for(self.len() + new) * 4).saturating_sub(self.table());
+            self.records.growth(new) + table
+        };
+        let own = if long > 0 { long + list_growth(self.long.capacity(), self.long.len() + new, size_of::<Box<[u8]>>()) } else { 0 };
+        names + self.arena.growth(units) + own
+    }
+
+    /// What `sorted` and a number for each name take at most, less the table, which goes first.
+    pub(crate) fn sorting(&self, names: usize) -> usize {
+        taken(names * 16).saturating_sub(self.table())
+    }
+
     /// Whether another row may take it past what its addresses reach. (A row's names and postings are
     /// far under 4 GiB: its texts are at most 1 GiB, and it has fewer than 2^32 terms.)
     pub(crate) fn nearly_full(&self) -> bool {
@@ -147,7 +182,11 @@ impl<R: Copy> Names<R> {
     }
 
     pub(crate) fn contains(&self, name: &[u8]) -> bool {
-        self.find(name, self.hash(name)).is_some()
+        self.number_of(name).is_some()
+    }
+
+    pub(crate) fn number_of(&self, name: &[u8]) -> Option<u32> {
+        self.find(name, self.hash(name))
     }
 
     /// Room in the table and among the records for `more` names. If it fails there may be no table

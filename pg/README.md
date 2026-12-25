@@ -338,8 +338,9 @@ deletes it can change scores, as the merge options can.
 
 `CREATE INDEX` and `REINDEX` use the parallel workers Postgres plans for them
 (`max_parallel_maintenance_workers`, or the table's `parallel_workers`): the leader and each worker
-scan part of the table into temporary files under `maintenance_work_mem` divided among them, and the
-leader merges them under all of it and publishes the result once; `bitbm25.enable_parallel_build = off`
+scan part of the table into temporary files within `maintenance_work_mem` divided among them, and the
+leader merges them within all of it and publishes the result once (a build needs a few hundred
+kilobytes a process at least, and takes them where the setting is lower); `bitbm25.enable_parallel_build = off`
 builds serially. A build ends with one segment whatever its size, unless `target_segment_count`,
 `partition_by` or `max_merged_segment_size` asks for more. Its files are Postgres's temporary files: in
 `temp_tablespaces`, or the index's tablespace where that is empty, and under each process's

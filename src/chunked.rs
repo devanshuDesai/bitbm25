@@ -22,7 +22,7 @@ pub(crate) const fn taken(n: usize) -> usize {
 }
 
 /// The heap of the block that a vector of `capacity` items grows into to hold `len`; 0 if it holds them.
-fn list_growth(capacity: usize, len: usize, item: usize) -> usize {
+pub(crate) fn list_growth(capacity: usize, len: usize, item: usize) -> usize {
     if len <= capacity { 0 } else { taken(len.max(2 * capacity).max(4) * item) }
 }
 
@@ -229,6 +229,15 @@ impl Bits {
 
     pub(crate) fn bytes(&self) -> usize {
         self.0.as_ref().map_or(0, |words| Self::OWN + words.bytes())
+    }
+
+    /// The heap that adding numbers up to `i` takes at most, beside `bytes`.
+    #[inline]
+    pub(crate) fn growth(&self, i: usize) -> usize {
+        match &self.0 {
+            Some(words) => words.growth((i / 64 + 1).saturating_sub(words.len())),
+            None => Self::OWN + Chunked::<u64, 6>::default().growth(i / 64 + 1),
+        }
     }
 }
 
