@@ -86,11 +86,12 @@ pub(crate) struct Names<R> {
     /// Names longer than `LONG`; the slice of such a name holds its place here.
     long: Vec<Box<[u8]>>,
     long_bytes: usize,
+    longest: usize,
 }
 
 impl<R> Default for Names<R> {
     fn default() -> Self {
-        Names { arena: Arena { bytes: Chunked::default(), most: MOST }, records: Chunked::default(), slots: Vec::new(), seed: 0, long: Vec::new(), long_bytes: 0 }
+        Names { arena: Arena { bytes: Chunked::default(), most: MOST }, records: Chunked::default(), slots: Vec::new(), seed: 0, long: Vec::new(), long_bytes: 0, longest: 0 }
     }
 }
 
@@ -112,6 +113,11 @@ impl<R: Copy> Names<R> {
     /// far under 4 GiB: its texts are at most 1 GiB, and it has fewer than 2^32 terms.)
     pub(crate) fn nearly_full(&self) -> bool {
         self.arena.bytes.len() > self.arena.most / 8 * 7
+    }
+
+    /// The length of the longest.
+    pub(crate) fn longest(&self) -> usize {
+        self.longest
     }
 
     fn hash(&self, name: &[u8]) -> u32 {
@@ -196,6 +202,7 @@ impl<R: Copy> Names<R> {
 
     fn insert(&mut self, name: &[u8], hash: u32, room: usize, of: impl FnOnce(u32, usize, usize) -> R) -> io::Result<u32> {
         analyzed::reservation(Reserve::Key)?;
+        self.longest = self.longest.max(name.len());
         let (mut head, mut n, mut len) = ([0u8; 14], 0, name.len());
         while len >= 0x80 {
             head[n] = len as u8 | 0x80;

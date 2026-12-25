@@ -294,6 +294,37 @@ pub(crate) fn merge(env: &Env, spec: &ColumnSpec, inputs: &[Option<&ColumnData>]
     Ok(tags)
 }
 
+/// Column `spec`, `c` of the output's columns, of values in memory, with their dictionary if they are
+/// keywords: `encode`'s sections.
+pub(crate) fn put(env: &Env, spec: &ColumnSpec, values: &dyn Source, dict: Option<&DictPlan>, out: &mut Output, c: usize) -> io::Result<[u16; 4]> {
+    let Sections { mut offs, mut vals, mut sum_offs, mut sums } = Sections::new(env, out)?;
+    let stop = &mut |n: usize| env.stop.tick(n).is_err();
+    let tags = encode_with(spec, values, dict, Pick::Smallest, [&mut offs, &mut vals, &mut Words(&mut sum_offs), &mut sums], None, stop)?;
+    // (`encode` closes the summaries' offsets itself)
+    let out = offs.0;
+    out.close_column(0, c)?;
+    out.copy_file(vals.finish()?, &env.stop)?;
+    out.close_column(1, c)?;
+    out.copy_file(sum_offs.finish()?, &env.stop)?;
+    out.close_column(2, c)?;
+    out.copy_file(sums.finish()?, &env.stop)?;
+    out.close_column(3, c)?;
+    Ok(tags)
+}
+
+/// A spool of words as `encode` writes them, one a call.
+struct Words<'p, 's>(&'p mut Spool<'s, u64>);
+
+impl Write for Words<'_, '_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.push(u64::from_le_bytes(b.try_into().map_err(io::Error::other)?))?;
+        Ok(8)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The tag a column's elements take if that makes it smaller (`encode_with`'s choice).
 fn may_take(spec: &ColumnSpec) -> Option<u16> {
     coded_tag(&spec.kind).filter(|&t| !forced_plain() && (spec.multi || t != PACKED))

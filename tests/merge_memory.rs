@@ -22,6 +22,8 @@ use serde_json::{json, Value as Json};
 
 #[path = "merge_memory/build.rs"]
 mod build;
+#[path = "merge_memory/run.rs"]
+mod run;
 
 // ---- the allocator ----
 

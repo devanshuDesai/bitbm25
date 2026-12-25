@@ -14,7 +14,7 @@
 //! segment spans two ranges.
 
 use std::ffi::{c_char, CStr, CString};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use crate::page::chain::{ChainWriter, WriteMode};
 use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry, StructureGuard};
 use crate::page::meta::new_chain_id;
 use crate::page::stamp::Kind;
-use crate::scratch::{Bytes, SharedFiles, TempFile, TempFiles};
+use crate::scratch::{Bytes, RunFiles, SharedFiles, TempFile, TempFiles};
 
 /// Segments a build cut because its builder reached `maintenance_work_mem`, files it wrote, and
 /// sizing passes it ran (for tests).
@@ -108,7 +108,7 @@ pub(crate) unsafe extern "C-unwind" fn ambuildphasename(phase: i64) -> *mut c_ch
 /// Where a scanner's runs go.
 enum Place {
     /// A serial build's: files of its own.
-    Own(TempFiles),
+    Own,
     /// A parallel build's participant's: the files they share, and its number.
     Shared(SharedFiles, usize),
 }
@@ -140,6 +140,8 @@ struct State {
     /// `partition_by`'s key columns, by engine column number; empty without it.
     key_cols: Vec<usize>,
     place: Place,
+    /// What a run's sections go to while it is written, and a serial build's runs.
+    files: TempFiles,
     /// Its runs so far. Their files stay open, so that `temp_file_limit` counts them.
     runs: Vec<(RunInfo, TempFile)>,
     rows: u64,
@@ -151,7 +153,7 @@ struct State {
 
 impl State {
     /// A build's state over `desc`: `budget` bytes of builders, R26's `cut_rows`, runs in `place`.
-    fn new(index: &PgRelation, desc: Arc<Descriptor>, budget: usize, cut_rows: Option<u64>, place: Place, parallel: Option<Shared>) -> State {
+    fn new(index: &PgRelation, desc: Arc<Descriptor>, budget: usize, cut_rows: Option<u64>, place: Place, files: TempFiles, parallel: Option<Shared>) -> State {
         let key_cols = desc.key_columns();
         let builders = desc.ranges.as_ref().map_or(1, |r| usize::from(r.count) + 1);
         State {
@@ -164,6 +166,7 @@ impl State {
             builder_rows: vec![0; builders],
             key_cols,
             place,
+            files,
             runs: Vec::new(),
             rows: 0,
             tmp: PgMemoryContexts::new("bitbm25 build row"),
@@ -175,14 +178,11 @@ impl State {
     fn cut(&mut self, range: usize) {
         let Some(b) = self.builders[range].take() else { return };
         self.builder_rows[range] = 0;
-        let file = match &self.place {
-            Place::Own(files) => files.file(),
+        let mut file = match &self.place {
+            Place::Own => self.files.file(),
             Place::Shared(files, participant) => files.file(&run_name(*participant, self.runs.len() as u64)),
         };
-        let path = file.path();
-        let mut out = BufWriter::new(file);
-        let written = b.write_to(&mut out).and_then(|info| out.into_inner().map(|file| (info, file)).map_err(|e| e.into_error()));
-        let (info, file) = written.unwrap_or_else(|e| crate::diag::raise_io(&format!("write {}", path.display()), e));
+        let info = b.write_run(self.limit, &RunFiles(self.files), &mut file).unwrap_or_else(|e| failed(&format!("write {}", file.path().display()), e));
         FILES.fetch_add(1, Relaxed);
         self.runs.push((RunInfo { range: range as u64, rows: info.rows, bytes: info.bytes }, file));
         injection_point(c"bitbm25-build-run");
@@ -570,7 +570,7 @@ fn build_with(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::Ind
             None => {} // no DSM segment or no worker launched: serially, below
         }
     }
-    let mut state = State::new(index, desc, mem, target.and_then(|t| row_cut(heap, t, 1)), Place::Own(files), None);
+    let mut state = State::new(index, desc, mem, target.and_then(|t| row_cut(heap, t, 1)), Place::Own, files, None);
     progress(PHASE_SCAN);
     // SAFETY: a build scan with our callback and its state.
     let heap_tuples = unsafe { build_scan(heap, index, info, true, Some(callback), (&mut state as *mut State).cast(), std::ptr::null_mut()) };
@@ -579,6 +579,17 @@ fn build_with(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::Ind
     let runs = runs.into_iter().map(|(info, file)| Run::new(info, file)).collect();
     finish(index, &desc, files, runs, rows, 0, started);
     (heap_tuples, rows)
+}
+
+/// Raises what the engine failed with while it wrote a build's temporary files (`what`, a verb and its
+/// object). Its refusals (a limit, a cancel) and an allocation it was refused are errors of their own. Any
+/// other is a file's, and so are bytes that no segment has: they aren't the index's here.
+fn failed(what: &str, e: std::io::Error) -> ! {
+    let refused = e.kind() != ErrorKind::InvalidData && bitbm25::diagnostic(&e).is_some();
+    if refused || e.kind() == ErrorKind::OutOfMemory {
+        crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
+    }
+    crate::diag::raise_io(what, e)
 }
 
 /// `maintenance_work_mem`, in bytes.
@@ -787,15 +798,7 @@ fn merge_runs(index: &PgRelation, desc: &Descriptor, files: TempFiles, mut runs:
         let (names, runs): (Vec<_>, _) = group.into_iter().map(|r| (r.path.display().to_string(), r.bytes)).unzip();
         let merge = BuildMerge::new(Some(schema.clone()), runs).tuning(&tuning);
         let merged = merge.and_then(|m| m.names(names).memory(memory()).interrupt(merge_interrupt).write_to(&files, &mut out));
-        let info = merged.unwrap_or_else(|e| {
-            // The engine's refusals (a limit, a cancel) and an allocation it was refused are errors of their
-            // own. Any other is a file's, and so are bytes that no segment has: they aren't the index's here.
-            let refused = e.kind() != ErrorKind::InvalidData && bitbm25::diagnostic(&e).is_some();
-            if refused || e.kind() == ErrorKind::OutOfMemory {
-                crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
-            }
-            crate::diag::raise_io("merge the temporary files of a bitbm25 build", e)
-        });
+        let info = merged.unwrap_or_else(|e| failed("merge the temporary files of a bitbm25 build", e));
         Run::new(RunInfo { range, rows: info.rows, bytes: info.bytes }, out)
     };
     loop {
@@ -1118,7 +1121,7 @@ unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_
     let h = shared.head();
     let budget = usize::try_from(h.budget).expect("a budget under maintenance_work_mem");
     let desc = Arc::new(shared.descriptor(&crate::row::key_types(index)));
-    let mut state = State::new(index, desc, budget, (h.cut_rows > 0).then_some(h.cut_rows), Place::Shared(files, participant), Some(shared));
+    let mut state = State::new(index, desc, budget, (h.cut_rows > 0).then_some(h.cut_rows), Place::Shared(files, participant), TempFiles::of(index), Some(shared));
     // SAFETY: the shared parallel scan (which the build scan ends), our callback and its state.
     let heap_tuples = unsafe {
         let scan = pg_sys::table_beginscan_parallel(heap, pscan);

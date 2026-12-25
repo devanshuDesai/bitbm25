@@ -4,6 +4,7 @@
 use super::*;
 use crate::chunked::{taken, Bits, Chunked};
 use crate::names::Names;
+use crate::seg::stream::{Env, Output};
 
 /// A row without a keyword.
 const NONE: u32 = u32::MAX;
@@ -140,6 +141,11 @@ impl ColumnBuild {
         let (spec, impure, rows) = (self.spec.clone(), self.impure, order.map_or(self.len(), <[u32]>::len));
         let (tags, secs) = self.sections(order, Pick::Smallest).expect("writing to memory");
         ColumnData::from_sections(spec, impure, tags, secs, rows).expect("a column encodes to what it reads")
+    }
+
+    /// Writes `finish`'s sections as column `c` of `out`; their tags.
+    pub(crate) fn write(self, env: &Env, order: Option<&[u32]>, out: &mut Output, c: usize) -> io::Result<[u16; 4]> {
+        self.read(order, |spec, values, dict| stream::put(env, spec, values, dict, out, c))
     }
 }
 

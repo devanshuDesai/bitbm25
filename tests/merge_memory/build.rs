@@ -10,21 +10,21 @@ use super::*;
 
 /// What a merge's files did.
 #[derive(Default)]
-struct Counts {
+pub(super) struct Counts {
     /// Files not yet deleted, all files made, and bytes written.
-    live: AtomicUsize,
-    made: AtomicUsize,
+    pub(super) live: AtomicUsize,
+    pub(super) made: AtomicUsize,
     bytes: AtomicU64,
     /// Calls that can fail (a file made, written or mapped) so far; the one that does (0: none), and
     /// whether that write writes half of its bytes first.
-    calls: AtomicU64,
-    fail: AtomicU64,
+    pub(super) calls: AtomicU64,
+    pub(super) fail: AtomicU64,
     short: AtomicBool,
     /// Whether a file is mapped at half of its length.
     cut: AtomicBool,
     /// Files mapped so far, and the one of which a byte changes before that (0: none).
-    maps: AtomicU64,
-    damage: AtomicU64,
+    pub(super) maps: AtomicU64,
+    pub(super) damage: AtomicU64,
 }
 
 impl Counts {
@@ -37,13 +37,13 @@ impl Counts {
 }
 
 /// Temporary files in a directory of their own, deleted as soon as nothing uses them.
-struct Files {
+pub(super) struct Files {
     dir: PathBuf,
-    counts: Arc<Counts>,
+    pub(super) counts: Arc<Counts>,
 }
 
 impl Files {
-    fn new(name: &str) -> Files {
+    pub(super) fn new(name: &str) -> Files {
         Files { dir: scratch(name), counts: Arc::default() }
     }
 }
@@ -204,7 +204,7 @@ fn difference(got: &[u8], want: &[u8]) -> String {
     format!("{} bytes, not {}; the first difference is at {at}; sections: {}", got.len(), want.len(), sections.join("; "))
 }
 
-fn assert_same(what: &str, got: &[u8], want: &[u8]) {
+pub(super) fn assert_same(what: &str, got: &[u8], want: &[u8]) {
     assert!(got == want, "{what}: {}", difference(got, want));
 }
 
@@ -224,7 +224,7 @@ fn encodings(parts: &[Part], c: u16) -> Vec<u16> {
 
 /// An array of a few keywords, which a run keeps plain where one row (`id % each == 9`) has so many
 /// that they take more bytes than the whole column does as codes.
-fn plain_tags(id: u64, each: u64, wide: usize) -> Value<'static> {
+pub(super) fn plain_tags(id: u64, each: u64, wide: usize) -> Value<'static> {
     let n = if id % each == 9 { wide } else { (id % 5) as usize };
     let tag = |i: usize| match (id as usize + i) % 11 {
         10 => Value::Null,
@@ -242,23 +242,24 @@ fn split(s: &Schema, rows: &[Row], k: usize, at: impl FnMut(usize) -> usize) -> 
 fn split_with(set: fn(Builder) -> Builder, s: &Schema, rows: &[Row], k: usize, mut at: impl FnMut(usize) -> usize) -> Vec<Part> {
     let mut to: Vec<Vec<&Row>> = vec![Vec::new(); k];
     rows.iter().enumerate().for_each(|(i, r)| to[at(i)].push(r));
-    to.into_iter()
-        .map(|rows| {
-            let mut o = BuildOptions::default();
-            o.schema = Some(s.clone());
-            let mut b = set(Builder::new(o).unwrap());
-            for r in rows {
-                let texts: Vec<Option<Vec<&str>>> = r.texts.iter().map(|t| t.as_ref().map(|t| t.iter().map(String::as_str).collect())).collect();
-                let texts: Vec<Option<TextValue>> = texts.iter().map(|t| t.as_ref().map(|t| TextValue::Many(t))).collect();
-                b.add_row(r.id, &texts, &r.values).unwrap();
-            }
-            Part::new(b.finish().unwrap(), None)
-        })
-        .collect()
+    to.into_iter().map(|rows| Part::new(filled(set, s, "", rows).finish().unwrap(), None)).collect()
+}
+
+/// A builder of `s`, tuned so, that `set` makes, holding `rows`.
+pub(super) fn filled<'r>(set: fn(Builder) -> Builder, s: &Schema, tuning: &str, rows: impl IntoIterator<Item = &'r Row>) -> Builder {
+    let mut o = BuildOptions::default();
+    (o.schema, o.tuning) = (Some(s.clone()), tuning.into());
+    let mut b = set(Builder::new(o).unwrap());
+    for r in rows {
+        let texts: Vec<Option<Vec<&str>>> = r.texts.iter().map(|t| t.as_ref().map(|t| t.iter().map(String::as_str).collect())).collect();
+        let texts: Vec<Option<TextValue>> = texts.iter().map(|t| t.as_ref().map(|t| TextValue::Many(t))).collect();
+        b.add_row(r.id, &texts, &r.values).unwrap();
+    }
+    b
 }
 
 /// Three fields (positions, positions with gaps, none) and a column of every kind, plain and array.
-fn everything(order_field: Option<u16>) -> Schema {
+pub(super) fn everything(order_field: Option<u16>) -> Schema {
     use ColumnKind as K;
     let mut gaps = field();
     gaps.gaps = PositionGaps::Preserve;
@@ -330,7 +331,7 @@ fn build_cases() -> Vec<MCase> {
 }
 
 /// A row whose terms are in from one row in ten thousand to all of them, with tfs from 1 past 255.
-fn forms(id: u64, r: &mut Rng) -> (Vec<Option<String>>, Vec<Value<'static>>) {
+pub(super) fn forms(id: u64, r: &mut Rng) -> (Vec<Option<String>>, Vec<Value<'static>>) {
     let mut t = String::from("all");
     for (k, one_in) in [2u64, 3, 5, 9, 17, 40, 100, 400, 2_000, 10_000].into_iter().enumerate() {
         if r.next() % one_in == 0 {

@@ -45,6 +45,7 @@ use crate::chunked::{taken, Bits, Chunked};
 use crate::column::{ColumnBuild, ColumnData};
 use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, ColumnSpec, Params, PositionGaps, Schema, SchemaId, Stats, TextValue, Value};
 
+mod build_run;
 mod build_terms;
 pub(crate) mod stream;
 
@@ -4760,6 +4761,16 @@ impl Builder {
         let seg = self.finish()?;
         seg.0.write_to(out)?;
         Ok(seg.info())
+    }
+
+    /// Writes the segment that `write_to` writes, without having it in memory: for the runs of a
+    /// build, which `BuildMerge` merges. `out` holds a segment only if this returns one.
+    ///
+    /// Beside what the builder holds it takes a few words a row and a term, and buffers. `memory` is
+    /// what all of that may take: with less left, more goes to `scratch`.
+    pub fn write_run(self, memory: usize, scratch: &dyn crate::Scratch, out: &mut (impl Write + Seek)) -> io::Result<SegmentInfo> {
+        self.poison()?;
+        build_run::write(self, memory, scratch, out)
     }
 
     /// `finish` for the crate's own tests, which set no interrupt.
