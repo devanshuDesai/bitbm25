@@ -18,7 +18,8 @@ use JSON::PP;
 
 my $primary = PostgreSQL::Test::Cluster->new('primary');
 $primary->init(allows_streaming => 1);
-$primary->append_conf('postgresql.conf', "autovacuum = off\nshared_preload_libraries = 'injection_points'");
+# (the standbys have no slot: without wal_keep_size a slow one asks for ever for WAL that a checkpoint removed)
+$primary->append_conf('postgresql.conf', "autovacuum = off\nshared_preload_libraries = 'injection_points'\nwal_keep_size = 2GB");
 $primary->start;
 my $p = sub { $primary->safe_psql('postgres', $_[0]) };
 my $rows = q{g, 'a' || (g % 5) || ' b' || (g % 11) || ' c' || (g % 300)};
