@@ -138,6 +138,11 @@ impl TempFile {
     }
 }
 
+/// The error of a file read back with other bytes than were written to it.
+pub(crate) fn changed() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "its bytes differ from what was written to it")
+}
+
 fn path_of(name: &CStr) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     Path::new(std::ffi::OsStr::from_bytes(name.to_bytes())).to_path_buf()

@@ -1847,6 +1847,14 @@ impl Segment {
         self.0.exclude_checksum_bytes().unwrap_or_else(|| self.serialized_len())
     }
 
+    /// The length and CRC32 that the segment's file had when it was written, by its header alone: the CRC32s
+    /// of the sections that it records, and the padding as zeros. A copy with this answer is whole; one of
+    /// bytes that have changed since has another. (Opening checked the header against its own checksum.)
+    /// `InvalidData` for a layout that `write_to` doesn't write. A segment built in memory: `checksum`.
+    pub fn written_checksum(&self) -> io::Result<(u64, u32)> {
+        self.0.written_checksum().unwrap_or_else(|| self.checksum(&|| false))
+    }
+
     /// R14 class A3: exactly what opening these bytes allocates (the section table twice, fields
     /// with their analyzer texts, columns), read from the header before anything is built. Err
     /// where opening would refuse the header.

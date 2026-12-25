@@ -392,17 +392,17 @@ if (wanted('j'))
 		builds($what, $workers);
 	}
 	# the file that is copied into the index, which no merge reads: what the runs were merged into, and the
-	# only run of a build with enough memory
-	for ([ 2, '1MB', 'bitbm25-parallel-build-before-publish' ], [ 0, '256MB', 'bitbm25-build-run' ])
+	# only run of a build with enough memory. And once more when it has been read for the cache file.
+	for ([ 2, '1MB', 'bitbm25-parallel-build-before-publish' ], [ 0, '256MB', 'bitbm25-build-run' ], [ 2, '1MB', 'bitbm25-build-publish' ], [ 0, '256MB', 'bitbm25-build-publish' ])
 	{
 		my ($workers, $mem, $point) = @$_;
-		my $what = "(j) $workers workers, $mem, the index's own file damaged";
+		my $what = "(j) $workers workers, $mem, the index's own file damaged at $point";
 		my $s = session($workers);
 		$s->query_safe(memory($mem, $workers));
 		park($s, $point, $create);
-		damage(0.5);
+		my $file = damage(0.5);
 		$q->("SELECT injection_points_detach('$point'); SELECT injection_points_wakeup('$point')");
-		like(finished($s), qr/ERROR:  58030: could not check \S*pgsql_tmp\S*\n.*See bitbm25 error io-error\./s, "$what: the build fails");
+		damaged(finished($s), 'copy \S*pgsql_tmp\S* into the index', $file, $what);
 		no_file("$what: no file is left");
 		no_index("$what: no index is left");
 		$s->quit;

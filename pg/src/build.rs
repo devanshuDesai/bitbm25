@@ -14,8 +14,7 @@
 //! segment spans two ranges.
 
 use std::ffi::{c_char, CStr, CString};
-use std::fs::File;
-use std::io::{BufWriter, ErrorKind};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
@@ -634,12 +633,8 @@ fn finish(index: &PgRelation, desc: &Descriptor, files: TempFiles, runs: Vec<Run
 /// Publishes a build's segments, one swap each, their cache files copied, CRC'd and synced before the
 /// structure lock. Each one's file goes as soon as it is in the index.
 fn publish_all(index: &PgRelation, segs: Vec<Run>) {
-    for seg in &segs {
-        // a merge checks what it reads; this file nothing has read yet
-        let checked = Segment::from_bytes(seg.bytes.clone()).and_then(|s| s.verify());
-        checked.unwrap_or_else(|e| crate::diag::raise_io(&format!("check {}", seg.path.display()), e));
-    }
     let drafts: Vec<crate::cache::Draft> = segs.iter().map(|s| crate::cache::Draft::copy(index, &s.path)).collect();
+    injection_point(c"bitbm25-build-publish");
     {
         let guard = structure_lock(index, true).expect("waited for");
         for (seg, draft) in segs.into_iter().zip(drafts) {
@@ -821,16 +816,20 @@ fn merge_runs(index: &PgRelation, desc: &Descriptor, files: TempFiles, mut runs:
 
 /// Copies a segment file into a new page chain and adds it to the manifest, its cache file (`draft`,
 /// copied from the same file before the structure lock) installed just before, so the first query
-/// maps it and builds nothing. Writing every segment's chain before publishing any would
-/// hold all of a build's pages in flight in the metapage at once. (A build's structure lock is
-/// uncontended: no other backend writes an index being built.)
+/// maps it and builds nothing. The chain's CRC, of the bytes that went into it, must be the one that the
+/// file had when it was written, so nothing that the storage changed since is published, whenever it did.
+/// Writing every segment's chain before publishing any would hold all of a build's pages in flight in the
+/// metapage at once. (A build's structure lock is uncontended: no other backend writes an index being built.)
 fn publish(index: &PgRelation, guard: &StructureGuard, run: Run, draft: crate::cache::Draft) {
     assert_eq!(guard.rel().oid(), index.oid(), "the structure lock of the index built");
-    let path = &run.path;
+    let fail = |e| -> ! { crate::diag::raise_io(&format!("copy {} into the index", run.path.display()), e) };
+    let written = Segment::from_bytes(run.bytes.clone()).and_then(|s| s.written_checksum()).unwrap_or_else(|e| fail(e));
     let mut w = ChainWriter::new(index, Kind::Segment, new_chain_id(index), WriteMode::Shared);
-    let mut f = File::open(path).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", path.display()), e));
-    std::io::copy(&mut f, &mut w).unwrap_or_else(|e| crate::diag::raise_io(&format!("copy {}", path.display()), e));
-    let (chain, crc, claims) = w.finish().unwrap_or_else(|e| crate::diag::raise_io("write a bitbm25 segment chain", e));
+    crate::cache::read_whole(&run.path, |b| w.write_all(b)).unwrap_or_else(|e| fail(e));
+    let (chain, crc, claims) = w.finish().unwrap_or_else(|e| fail(e));
+    if (chain.bytes, crc) != written {
+        fail(crate::scratch::changed());
+    }
     let entry = SegmentEntry { chain, rows: run.info.rows, format_version: *bitbm25::SEGMENT_FORMATS.end(), exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
     let (segs, installed) = crate::cache::install(guard, [(entry, Some(draft))]);
     swap(index, Delta::AddSegments { segs, flushed: None, claims });
@@ -1127,7 +1126,7 @@ unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_
         state.cut_all();
         if !state.runs.is_empty() {
             let list: Vec<u8> = state.runs.iter().flat_map(|(r, _)| [r.range, r.rows, r.bytes]).flat_map(u64::to_le_bytes).collect();
-            std::io::Write::write_all(&mut files.file(&list_name(participant)), &list).unwrap_or_else(|e| crate::diag::raise_io("write the list of a parallel build's runs", e));
+            files.file(&list_name(participant)).write_all(&list).unwrap_or_else(|e| crate::diag::raise_io("write the list of a parallel build's runs", e));
         }
         slot.runs.store(state.runs.len() as u64, Release);
     }

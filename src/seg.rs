@@ -2682,15 +2682,21 @@ impl Index {
     /// `Segment::exclude_checksum` of the held bytes; None for an index built in memory.
     pub(crate) fn exclude_checksum(&self, stop: &dyn Fn() -> bool) -> Option<io::Result<(u64, u32)>> {
         let (head, ids) = self.exclude_reads()?;
-        Some(file_checksum_reading(self.held_bytes()?, self.table.as_ref()?, head, ids, stop))
+        Some(file_checksum_reading(self.held_bytes()?, self.table.as_ref()?, head, Some(ids), stop))
+    }
+
+    /// `Segment::written_checksum` of the held bytes; None for an index built in memory.
+    pub(crate) fn written_checksum(&self) -> Option<io::Result<(u64, u32)>> {
+        let (head, _) = self.exclude_reads()?;
+        Some(file_checksum_reading(self.held_bytes()?, self.table.as_ref()?, head, None, &|| false))
     }
 }
 
 /// The length and CRC32 of file `b` whose sections `table` lists (offset, bytes, CRC32), reading
-/// only its first `head` bytes and section `ids` (checked against its CRC32, `stop` called before
+/// only its first `head` bytes and section `ids`, if any (checked against its CRC32, `stop` called before
 /// each MiB): each other section enters by its listed bytes and CRC32, the padding as zeros.
 /// InvalidData for a damaged ids section or a layout `write_to` doesn't write.
-fn file_checksum_reading(b: &[u8], table: &[(u64, u64, u32)], head: usize, ids: usize, stop: &dyn Fn() -> bool) -> io::Result<(u64, u32)> {
+fn file_checksum_reading(b: &[u8], table: &[(u64, u64, u32)], head: usize, ids: Option<usize>, stop: &dyn Fn() -> bool) -> io::Result<(u64, u32)> {
     if stop() {
         return Err(crate::interrupted());
     }
@@ -2708,7 +2714,7 @@ fn file_checksum_reading(b: &[u8], table: &[(u64, u64, u32)], head: usize, ids: 
         }
         file.update(&[0; 8][..(at - end) as usize]);
         end = off.checked_add(len).filter(|&e| e <= b.len() as u64).ok_or_else(|| invalid(format!("index section {k} is out of bounds")))?;
-        if k == ids {
+        if Some(k) == ids {
             let mut h = crc32fast::Hasher::new();
             for chunk in b[off as usize..end as usize].chunks(1 << 20) {
                 if stop() {
@@ -5678,6 +5684,8 @@ mod v7 {
         let want = (as_bytes(&good).len() as u64, crc32fast::hash(as_bytes(&good)));
         assert_eq!(seg.checksum(&|| false).unwrap(), want);
         assert_eq!(seg.exclude_checksum(&|| false).unwrap(), want);
+        assert_eq!(seg.written_checksum().unwrap(), want);
+        assert_eq!(built(true, 3_000).written_checksum().unwrap(), want, "one built in memory");
         let flipped = |at: usize, header: bool| {
             let mut w = good.clone();
             bytemuck_bytes(&mut w)[at] ^= 0x5a;
@@ -5708,6 +5716,7 @@ mod v7 {
         for (off, len) in sections_of(&good, &[S_LEX_HEADS, S_LEX, S_POST, S_POS, S_LENGTHS, S_BLEN]) {
             let s = flipped(off + len / 2, false).unwrap();
             assert_eq!(s.exclude_checksum(&|| false).unwrap(), want, "a section at {off} it doesn't read");
+            assert_eq!(s.written_checksum().unwrap(), want, "a section at {off}: what was written");
             assert_ne!(s.checksum(&|| false).unwrap(), want, "a section at {off}: the whole file's checksum");
         }
         assert_eq!(seg.exclude_checksum(&|| true).map_err(|e| e.kind()), Err(io::ErrorKind::Interrupted));

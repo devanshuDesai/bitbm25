@@ -724,17 +724,12 @@ impl Draft {
     }
 
     /// A draft copied from the local file `src` (a build's segment) through the same CRC as a
-    /// streamed one, in 1 MB reads, then synced.
+    /// streamed one, then synced.
     pub(crate) fn copy(rel: &PgRelation, src: &Path) -> Draft {
         let mut d = Draft::stream(rel);
-        let r = File::open(src).and_then(|mut f| {
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                match f.read(&mut buf)? {
-                    0 => return Ok(()),
-                    n => d.write(&buf[..n]),
-                }
-            }
+        let r = read_whole(src, |b| {
+            d.write(b);
+            Ok(())
         });
         if let Err(e) = r {
             d.0 = DraftState::Failed(step("read", e));
@@ -773,6 +768,19 @@ impl Draft {
             Ok(crc) => DraftState::Ready(temp, crc),
             Err(e) => DraftState::Failed(e),
         })
+    }
+}
+
+/// Calls `each` with the bytes of the file at `path`, 1 MB at a time. A cancel is heard before each.
+pub(crate) fn read_whole(path: &Path, mut each: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let mut f = File::open(path)?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        pgrx::check_for_interrupts();
+        match f.read(&mut buf)? {
+            0 => return Ok(()),
+            n => each(&buf[..n])?,
+        }
     }
 }
 
