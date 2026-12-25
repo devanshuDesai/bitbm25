@@ -2473,7 +2473,7 @@ pub(crate) fn check_built_with(index: pg_sys::Oid) {
     }
     if now.fingerprint() != stored.base.fingerprint() {
         crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "run REINDEX after changing k1, b or analysis options")
-            .detail(crate::descriptor::difference(&stored.base, &now))
+            .detail(crate::descriptor::difference(&stored.base, &crate::descriptor::BaseDescriptor::from_catalog(&rel)))
             .hint(format!("REINDEX INDEX {} (rebuilds every row; blocks writes while it runs).", name_of(index)))
             .raise();
     }

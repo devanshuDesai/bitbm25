@@ -30,12 +30,13 @@ sub wipe {
 	$node->start;
 }
 
-# The cache's files, each with its inode and modification time ('' with none).
+# The cache's files, each with its inode and modification time ('' with none). SWEPT is no copy of an
+# index: a query's sweep writes it, once an hour.
 sub cache_files {
 	my $dir = $node->data_dir . '/bitbm25_cache';
 	return '' unless -d $dir;
 	my @f;
-	find(sub { push @f, "$File::Find::name " . join(',', (stat($_))[1, 9]) if -f $_ }, $dir);
+	find(sub { push @f, "$File::Find::name " . join(',', (stat($_))[1, 9]) if -f $_ && $_ ne 'SWEPT' }, $dir);
 	return join("\n", sort @f);
 }
 
