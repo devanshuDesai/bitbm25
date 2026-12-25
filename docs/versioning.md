@@ -175,12 +175,92 @@ dropping one, for example when the PostgreSQL project ends its support. -->
 
 ### Major upgrades of Postgres
 
-`pg_upgrade` is untested with bitbm25 indexes today. A `pg_dump` and restore is untested too. A
-restore rebuilds every index with `CREATE INDEX` on the new server.
+`pg_upgrade` and a dump both carry bitbm25 indexes to a new major version. `pg_upgrade` moves each
+index's pages as they are, so every query gives the rows and the scores that it gave before. A dump
+holds no index pages. Its restore builds each index again from its table, as `REINDEX` does, so
+scores can change where the old index still counted deleted rows.
 
-The new cluster of a `pg_upgrade` has its own system identifier, so its first cache access tries to
-delete any cache it finds, as [the cache stamp](operations.md#the-cache-stamp) describes, and queries
-build new cache files.
-After any major upgrade, run `bitbm25.verify(index)` on each index, as
-[docs/operations.md](operations.md#check-an-index-with-bitbm25verify) describes, and prewarm the
-cache as [docs/operations.md](operations.md#prewarm-the-cache) describes.
+#### Upgrade with `pg_upgrade`
+
+`pg/t/065_pg_upgrade.pl` runs the commands of these steps as they are written here. In CI it upgrades
+to the version that the old server has already. Given an installation of an older Postgres, it
+upgrades from that one too.
+
+1. Install pg_bitbm25 for the new Postgres version, at the version that the old server has.
+
+   A later version works too, and step 6 then updates the extension. The exception is a release that
+   removed a function: `pg_upgrade` needs every C function that the old database names, so it stops.
+   The changelog says so for such a release. Upgrade pg_bitbm25 on the old server first, as
+   [How upgrades ship](#how-upgrades-ship) describes.
+2. Create the new cluster with `initdb`. Data checksums must be on in both clusters or off in both.
+   Postgres 18 turns them on by default and Postgres 17 doesn't, so for an old cluster without
+   checksums run `initdb --no-data-checksums`.
+3. Name the programs and the data directories of the two servers:
+
+   ```sh
+   export PGBINOLD=/usr/lib/postgresql/17/bin PGBINNEW=/usr/lib/postgresql/18/bin
+   export PGDATAOLD=/var/lib/postgresql/17/main PGDATANEW=/var/lib/postgresql/18/main
+   ```
+
+4. Stop both servers, and check that they can be upgraded:
+
+   ```sh
+   "$PGBINNEW/pg_upgrade" --check
+   ```
+
+   If it reports missing libraries and the file it names lists `pg_bitbm25`, the new Postgres has no
+   pg_bitbm25 yet.
+5. Upgrade. `--link` works too, and so does `--swap`, which Postgres 18 added:
+
+   ```sh
+   "$PGBINNEW/pg_upgrade"
+   ```
+
+6. Start the new server. If `pg_upgrade` wrote `update_extensions.sql` where you ran it, run that
+   script:
+
+   ```sh
+   "$PGBINNEW/psql" -X -v ON_ERROR_STOP=1 -d postgres -f update_extensions.sql
+   ```
+
+7. Collect the planner's statistics:
+
+   ```sh
+   "$PGBINNEW/vacuumdb" --all --analyze-in-stages
+   ```
+
+8. Build the cache files with the script from [Prewarm the cache](operations.md#prewarm-the-cache).
+   The new server starts with none, and without this step the first queries build them:
+
+   ```sh
+   /usr/local/bin/bitbm25-prewarm.sh
+   ```
+
+9. In each database, check every index. The query fails at the first one that is damaged:
+
+   ```sql
+   SELECT c.oid::regclass AS index, bitbm25.verify(c.oid::regclass)
+   FROM pg_class c
+   JOIN pg_am a ON a.oid = c.relam AND a.amname = 'bitbm25'
+   JOIN pg_index i ON i.indexrelid = c.oid
+   WHERE c.relkind = 'i' AND i.indisvalid;
+   ```
+
+The old server's cache files stay in its data directory and go when you delete it. An invalid index,
+such as one that a failed `CREATE INDEX CONCURRENTLY` left, is not carried over.
+
+#### Move with a dump
+
+`pg_dump` and `pg_restore` work with their usual options, `-j` included. Use the programs of the new
+version. The restore runs `CREATE EXTENSION`, so it needs pg_bitbm25 installed on the new server and
+a superuser. `pg/t/066_copies.pl` restores dumps on one server, and `pg/t/065_pg_upgrade.pl` restores
+one from an older Postgres when it is given one.
+
+Afterwards, run the prewarm script. The restore has written the cache files, so the script only reads
+them into memory.
+
+#### What isn't tested
+
+- Standbys upgraded with `rsync`, as the
+  [`pg_upgrade` documentation](https://www.postgresql.org/docs/18/pgupgrade.html) describes. Make
+  the standbys again from the new primary with `pg_basebackup`.
