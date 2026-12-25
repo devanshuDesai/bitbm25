@@ -18,7 +18,7 @@ An error raised through pg_bitbm25's diagnostic catalog ends its HINT with `See 
 | [io-error](io-error.md) | 58030 / 58P01 / 42501 / 53100 | A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath |
 | [metapage-full](metapage-full.md) | 54000 | The metapage has no room for another page claim; running writers, the pending list and writers that died all hold claims |
 | [not-a-bitbm25-index](not-a-bitbm25-index.md) | 42809 | A bitbm25 function was given a relation that is not a bitbm25 index |
-| [operator-without-index](operator-without-index.md) | 42704 / 0A000 | `==>` is only answered by a bitbm25 index scan: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside a WHERE clause |
+| [operator-without-index](operator-without-index.md) | 42704 / 0A000 | no bitbm25 index says how to read the left side of a `==>`: the column has none, a partial index doesn't cover the query, two indexes read it differently, or the planner can't tell whose column it is |
 | [index-not-found](index-not-found.md) | 42704 | `bitbm25.match_bound` called with an oid that names nothing |
 | [option-invalid](option-invalid.md) | 22023 | An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve') |
 | [option-unsupported](option-unsupported.md) | 0A000 | A TIN index option or value that pg_bitbm25 doesn't support yet |

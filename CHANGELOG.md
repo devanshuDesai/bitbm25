@@ -19,8 +19,11 @@ of it from `main` called themselves 0.1.0, and
 
 - An index access method named `bitbm25`, for Postgres 17 and 18. `CREATE EXTENSION pg_bitbm25`
   needs no `shared_preload_libraries` entry and no settings.
-- The `==>` operator on `text` and `text[]`. Only a bitbm25 index answers it. With no index on the
-  column, the query is an error, never a sequential scan.
+- The `==>` operator on `text` and `text[]`. A bitbm25 index says how both sides are read. With no
+  index on the column, the query is an error, never a guessed analyzer. In `WHERE` and `ON` the
+  index finds the rows. In a select list, `CASE`, `ORDER BY`, `GROUP BY`, `HAVING`, an aggregate's or
+  a window's `FILTER`, `UPDATE .. SET`, `RETURNING`, a `MERGE` condition and a policy's `WITH CHECK` on
+  `UPDATE`, the same `==>` gives the index's answer by testing each row.
 - `bitbm25.score(ctid)`, the row's exact BM25 score for the `==>` on its table, readable above that
   table's scan. A join can score each table separately. A call evaluated where no scan in the
   query searches raises `score-without-search`, and one that the planner can't bind to its table's
@@ -154,8 +157,8 @@ of it from `main` called themselves 0.1.0, and
   boolean columns take tens of bytes each where every aggregate is `count(*)`, a `count`, `min` or
   `max` of such a column, or a `sum` or `avg` of integers. A statement with `==>` in its `WHERE` and
   in an aggregate's `FILTER` that the index can compute is computed there whatever its estimated
-  memory and whatever Postgres's own plan would cost, under a `LIMIT` too: no other plan can
-  evaluate that `==>`. In the engine this is `Search::aggregate_spilling`, over files that the host
+  memory and whatever Postgres's own plan would cost, under a `LIMIT` too: any other plan would
+  test that `==>` on each row. In the engine this is `Search::aggregate_spilling`, over files that the host
   gives it (`Tapes`).
 - `bitbm25.facet(value, top)`, an aggregate that counts values into JSON buckets. Beside a top-k
   query whose order the scan gives, `count(*) OVER ()` and `bitbm25.facet(...) OVER ()` over empty

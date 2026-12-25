@@ -76,15 +76,23 @@ the repository root, builds the release set.
 - `text ==> text`: whether the row's text matches the query. The left side is the indexed column
   or expression; the right side is query text: fixed for the execution (a constant, a parameter, a
   stable expression), or from another relation (`p.body ==> a.topics` in a join's `WHERE` or `ON`)
-  or the same row (`body ==> q_col`). It is answered only by a bitbm25 index: with no index on
-  that column the query is an error, never a sequential scan with a guessed analyzer. The planner
+  or the same row (`body ==> q_col`). It needs a bitbm25 index that holds the left side: with none
+  the query is an error, never a guessed analyzer. The planner
   binds a `==>` whose text comes from a relation to its index as `bitbm25.match_bound(document,
   query, index, column)`, which a join node or a filter evaluates with the index's analysis, so
   every join method plans; such a row has no score. A `FULL JOIN` whose only condition is a `==>`
   is Postgres's own refusal (no merge- or hash-joinable condition): write it as a `LEFT JOIN ..
-  UNION ALL` of the unmatched rows. A `==>` in a select list, `ORDER BY`, `HAVING` or `RETURNING`
-  raises `operator-without-index`; move the match into a subquery's `WHERE`: `EXISTS (SELECT 1
-  FROM t t2 WHERE t2.id = t.id AND t2.col ==> ..)`.
+  UNION ALL` of the unmatched rows.
+- A `==>` outside `WHERE` and `ON` gives the index's answer too: in a select list, `CASE`, `ORDER
+  BY`, `GROUP BY`, `HAVING`, an aggregate's or a window's `FILTER`, `UPDATE .. SET`, `RETURNING`, a
+  `MERGE` condition, a policy's `WITH CHECK` on `UPDATE`. **`WHERE` is the fast place.** There the
+  index finds the matching rows; elsewhere each row that reaches the expression is analyzed and
+  tested (`bitbm25.match_bound` in `EXPLAIN`), several microseconds a row and more for long texts,
+  except in a `FILTER` whose aggregate the index computes (see the aggregates below). It adds
+  nothing to a score. The left side is NULL-strict: a NULL text gives NULL. A
+  partial index counts only if `WHERE` implies its predicate, and of several indexes on the column
+  all must read it alike. [operator-without-index](docs/errors/operator-without-index.md) lists
+  what stays an error, such as a `==>` on another query level's row or over a `UNION ALL`.
 - `col ==> ANY (ARRAY[q1, q2, ..])`: one leaf whose query is the `OR` of the elements (each
   parsed alone), with SQL's `= ANY` three values: a NULL array is UNKNOWN; an empty one FALSE; a
   NULL element makes a non-match UNKNOWN. The array is fixed for the execution (`ANY ($1)` plans
@@ -782,9 +790,10 @@ bitbm25.score(ctid) DESC LIMIT k` over the parent is a Merge Append of each part
 Scores read through aggregates, window functions or joins over the parent work: the planner binds
 each score to the row's partition (`tableoid`) and `ctid`. A `==>` whose query text comes from
 another table, in a join clause the join evaluates above the partitions (a hash or merge join, an
-outer, semi- or anti-join), is evaluated by `bitbm25.match_bound_part`, which analyzes each row
-with its own partition's index, rows exact as in each partition's scan; over an inheritance parent
-that clause is refused (`operator-without-index` shows the rewrite).
+outer, semi- or anti-join), and one outside `WHERE` and `ON`, is evaluated by
+`bitbm25.match_bound_part`, which analyzes each row with its own partition's index, rows exact as in
+each partition's scan; over an inheritance parent both are refused (`operator-without-index` shows
+the rewrite).
 
 Each partition scores with its own index's statistics by default, as TIN does: its rows are a
 collection of their own, so a term's weight differs from one partition to the next.
