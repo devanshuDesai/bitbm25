@@ -4437,6 +4437,7 @@ pub struct Builder {
     key: Vec<u8>,                 // scratch: a lexicon key
     present: Vec<bool>,           // scratch: which fields an analyzed row holds
     settings: usize,              // heap bytes of the fields' and columns' settings
+    empty: usize,                 // what `held` was before there was a row
     allowance: build_run::Allowance, // what `add_row_within` found room for
     poisoned: Option<(io::ErrorKind, String)>, // a row was added in part: every later call fails so
 }
@@ -4583,6 +4584,14 @@ impl crate::analyzed::AnalyzedSink for RowPost<'_> {
     }
 }
 
+/// Whether two of a row's terms are one: of the same field, if there are several, with the same bytes.
+fn same_term<'r>(text: &'r str, spans: &'r [Span], multi: bool) -> impl Fn(&u32, &u32) -> bool + 'r {
+    move |a, b| {
+        let (x, y) = (&spans[*a as usize], &spans[*b as usize]);
+        (!multi || x.2 == y.2) && text[x.0.clone()] == text[y.0.clone()]
+    }
+}
+
 /// `posted`, of a row's values or terms: its error is every later call's too (`Builder::poison`).
 fn keep_error<T>(poisoned: &mut Option<(io::ErrorKind, String)>, posted: io::Result<T>) -> io::Result<T> {
     if let Err(e) = &posted {
@@ -4677,6 +4686,7 @@ impl Builder {
         let texts: usize = self.fields.iter().map(|f| taken(f.cfg.analyzer.capacity()) + taken(f.cfg.search_analyzer.capacity())).sum();
         let kinds = self.columns.iter().filter(|c| matches!(c.spec.kind, crate::ColumnKind::Range(_))).count() * taken(size_of::<crate::ColumnKind>());
         self.settings = taken(self.fields.capacity() * size_of::<FieldBuild>()) + taken(self.columns.capacity() * size_of::<ColumnBuild>()) + texts + kinds;
+        self.empty = self.held();
         self
     }
 
@@ -4698,6 +4708,7 @@ impl Builder {
             key: Vec::new(),
             present: Vec::new(),
             settings: 0,
+            empty: 0,
             allowance: Default::default(),
             poisoned: None,
         }
@@ -4744,6 +4755,11 @@ impl Builder {
         if self.terms.nearly_full() || self.columns.iter().any(ColumnBuild::nearly_full) {
             return usize::MAX;
         }
+        self.held()
+    }
+
+    /// `memory_bytes`, however full it is.
+    fn held(&self) -> usize {
         let fields: usize = self.fields.iter().map(|f| f.dl.bytes() + f.nulls.bytes() + f.ext.bytes()).sum();
         let columns: usize = self.columns.iter().map(ColumnBuild::bytes).sum();
         let rows = fields + columns + self.ids.bytes();
@@ -4824,9 +4840,34 @@ impl Builder {
     /// row itself, which it is split into before that is known, are apart: about 30 bytes each.
     ///
     /// A host that gets false writes a run, of this builder or of another that shares the memory, and asks
-    /// again. Where there is nothing left to write, only `add_row` takes the row.
+    /// again with `add_refused`. Where there is nothing left to write, that takes the row without a limit.
     pub fn add_row_within(&mut self, room: usize, spare: usize, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<bool> {
         self.place_row(id, texts, values, Some((room, spare)))
+    }
+
+    /// `add_row_within`'s room and spare `within`, or none, for the row that it just refused, here or in
+    /// the builder that `take_refused` was given: the same `texts` and `values`, not analyzed again.
+    pub fn add_refused(&mut self, within: Option<(usize, usize)>, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<bool> {
+        self.poison()?;
+        self.commit(id, texts, values, within)
+    }
+
+    /// Takes the words of the row that `from`, a builder like this one, just refused, for `add_refused`.
+    /// Call it before `from` is written: `memory_bytes` says what they take here.
+    pub fn take_refused(&mut self, from: &mut Builder) {
+        // (without the room that a longer row before it needed)
+        fn moved<T>(from: &mut Vec<T>) -> Vec<T> {
+            let mut v = std::mem::take(from);
+            if v.capacity() / 2 > v.len() {
+                v.shrink_to_fit();
+            }
+            v
+        }
+        self.text = String::from_utf8(moved(&mut std::mem::take(&mut from.text).into_bytes())).expect("a string's bytes");
+        self.spans = moved(&mut from.spans);
+        self.by_text = moved(&mut from.by_text);
+        self.lens = moved(&mut from.lens);
+        self.exts = moved(&mut from.exts);
     }
 
     /// `add_row`; with `within`, `add_row_within`.
@@ -4854,6 +4895,7 @@ impl Builder {
                 if last >= 0 && last as u64 >= crate::analyzer::position_limit() {
                     return Err(positions_limit());
                 }
+                self.arrange()?;
                 return self.commit(id, texts, values, within);
             }
         }
@@ -4866,6 +4908,7 @@ impl Builder {
                 .map_err(|_| positions_limit())?;
             }
         }
+        self.arrange()?;
         self.commit(id, texts, values, within)
     }
 
@@ -4954,25 +4997,15 @@ impl Builder {
             spans.push((buf.len() - t.len()..buf.len(), p, field));
         }
         let texts: Vec<Option<TextValue>> = (0..self.fields.len()).map(|f| (f == field as usize).then_some(TextValue::One(""))).collect();
+        self.arrange()?;
         self.commit(id, &texts, &[], None).map(drop)
     }
 
-    /// Adds the row whose terms are in `text` and `spans`; `texts` says which fields are NULL.
-    /// False if it doesn't fit `within` (`add_row_within`).
-    fn commit(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value], within: Option<(usize, usize)>) -> io::Result<bool> {
-        self.row_room()?;
+    /// Puts the terms in `text` and `spans` in order, and counts the row's lengths.
+    fn arrange(&mut self) -> io::Result<()> {
         // the permutation below holds u32 indexes
         check_spans(self.spans.len())?;
-        let multi = self.fields.len() > 1;
         let (buf, spans) = (&self.text, &self.spans);
-        let key = |i: u32, k: &mut Vec<u8>| {
-            let (r, _, f) = &spans[i as usize];
-            k.clear();
-            if multi {
-                k.extend_from_slice(&f.to_be_bytes());
-            }
-            k.extend_from_slice(buf[r.clone()].as_bytes());
-        };
         // terms grouped by field and term, positions ascending within each
         let by_text = &mut self.by_text;
         by_text.clear();
@@ -4980,10 +5013,7 @@ impl Builder {
         // by text, then token order: a field's tokens come after the previous field's, and in
         // position order within it, so equal texts of one field are contiguous, positions ascending
         by_text.sort_unstable_by(|&a, &b| buf[spans[a as usize].0.clone()].cmp(&buf[spans[b as usize].0.clone()]).then(a.cmp(&b)));
-        let same = |a: &u32, b: &u32| {
-            let (x, y) = (&spans[*a as usize], &spans[*b as usize]);
-            (!multi || x.2 == y.2) && buf[x.0.clone()] == buf[y.0.clone()]
-        };
+        let same = same_term(buf, spans, self.fields.len() > 1);
         // per field: emitted terms and positions' extent (reused, no allocation per row); within
         // the span count, a field's terms fit a u32, and a position below its limit leaves room
         // past it
@@ -5002,6 +5032,24 @@ impl Builder {
         if buf.len() as u64 > limit && by_text.chunk_by(same).map(|r| spans[r[0] as usize].0.len() as u64).sum::<u64>() > limit {
             return Err(crate::refuse("builder-limit", format!("a row's distinct terms hold at most {} bytes", crate::analyzer::limit_text(limit))));
         }
+        Ok(())
+    }
+
+    /// Adds the row that `arrange` was called for; `texts` says which fields are NULL.
+    /// False if it doesn't fit `within` (`add_row_within`).
+    fn commit(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value], within: Option<(usize, usize)>) -> io::Result<bool> {
+        self.row_room()?;
+        let multi = self.fields.len() > 1;
+        let (buf, spans, by_text) = (&self.text, &self.spans, &self.by_text);
+        let key = |i: u32, k: &mut Vec<u8>| {
+            let (r, _, f) = &spans[i as usize];
+            k.clear();
+            if multi {
+                k.extend_from_slice(&f.to_be_bytes());
+            }
+            k.extend_from_slice(buf[r.clone()].as_bytes());
+        };
+        let same = same_term(buf, spans, multi);
         let mut k = std::mem::take(&mut self.key);
         // the terms it doesn't hold yet, counted only where they could pass the limit
         let limit = crate::analyzer::distinct_term_limit();
@@ -5013,7 +5061,7 @@ impl Builder {
                 }
                 false => !self.terms.contains(buf[spans[r[0] as usize].0.clone()].as_bytes()),
             };
-            if (self.terms.len() + by_text.chunk_by(same).filter(new).count()) as u64 > limit {
+            if (self.terms.len() + by_text.chunk_by(&same).filter(new).count()) as u64 > limit {
                 self.key = k;
                 return Err(distinct_terms_limit(limit));
             }
@@ -5027,7 +5075,6 @@ impl Builder {
                 return Ok(false);
             }
         }
-        let by_text = &self.by_text;
         let row = push_row(&mut self.ids, &mut self.columns, &mut self.fields, id, values, &self.lens, &self.exts, |f| texts.get(f).is_none_or(Option::is_none));
         let row = keep_error(&mut self.poisoned, row)?;
         let posted = by_text.chunk_by(same).try_for_each(|run| {

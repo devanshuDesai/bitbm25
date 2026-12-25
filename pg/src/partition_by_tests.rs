@@ -171,6 +171,29 @@ mod tests {
         assert_eq!(ranges("ps_idx").1, [8000, 2040, 5040, 4920]);
     }
 
+    /// Rows that take more than a build's memory by themselves, in every range among short ones: the
+    /// segments of a build with memory for the whole table.
+    #[pg_test]
+    fn partition_by_rows_past_the_memory() {
+        Spi::run(
+            "CREATE TABLE pl AS SELECT g id, g * 7 % 40 tenant,
+                CASE WHEN g % 9 = 0 THEN (SELECT string_agg('w' || i * g % 50000, ' ') FROM generate_series(1, 40000) i) ELSE 'w' || g || ' some words' END body
+             FROM generate_series(1, 360) g;
+             SET max_parallel_maintenance_workers = 0",
+        )
+        .unwrap();
+        let build = |memory: &str| {
+            crate::build::FILES.store(0, Relaxed);
+            Spi::run(&format!("SET maintenance_work_mem = '{memory}'; CREATE INDEX pl_idx ON pl USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)")).unwrap();
+            let bytes = crate::testing::segment_bytes(&crate::testing::open_named("pl_idx"));
+            Spi::run("DROP INDEX pl_idx").unwrap();
+            (bytes, crate::build::FILES.load(Relaxed))
+        };
+        let ((want, few), (got, many)) = (build("256MB"), build("64kB"));
+        assert!(want.len() == 4 && few == 4 && many > 40, "{} segments of {few} and {many} runs", want.len());
+        assert!(got == want, "the segments of {many} runs");
+    }
+
     fn queries() -> Vec<String> {
         let mut q = Vec::new();
         for i in 0..10u64 {

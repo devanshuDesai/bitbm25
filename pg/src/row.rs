@@ -388,10 +388,13 @@ impl OwnedRow {
     }
 
     /// `add_to` a build's builder if the row fits `within` (`Builder::add_row_within`'s room and spare;
-    /// None: it does); whether it did.
-    pub(crate) fn add_within(&self, b: &mut Builder, within: Option<(usize, usize)>, id: u64) -> io::Result<bool> {
-        let Some((room, spare)) = within else { return self.add_to(b, id).map(|_| true) };
-        let added = self.with_texts(|t| b.add_row_within(room, spare, id, t, &self.values))?;
+    /// None: it does); whether it did. `refused`: it didn't the last time (`Builder::add_refused`).
+    pub(crate) fn add_within(&self, b: &mut Builder, within: Option<(usize, usize)>, id: u64, refused: bool) -> io::Result<bool> {
+        let added = match within {
+            _ if refused => self.with_texts(|t| b.add_refused(within, id, t, &self.values))?,
+            None => return self.add_to(b, id).map(|_| true),
+            Some((room, spare)) => self.with_texts(|t| b.add_row_within(room, spare, id, t, &self.values))?,
+        };
         if added {
             self.impure.iter().for_each(|&c| b.mark_impure(c));
         }

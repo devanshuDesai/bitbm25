@@ -123,7 +123,7 @@ impl ColumnBuild {
             Held::Words(words, nulls) => words.growth(rows) + nulls.growth(words.len() + rows),
             Held::Keywords(k) => {
                 let long = if weight > crate::names::LONG { 2 * weight + 64 * rows } else { 0 };
-                k.rows.growth(rows) + k.names.growth(rows, 2 * rows + weight.div_ceil(8), long)
+                k.names.growth(rows, 2 * rows + weight.div_ceil(8), long).saturating_add(k.rows.growth(rows))
             }
             Held::Values(values, _) => values.growth(rows) + weight,
         }
@@ -149,6 +149,14 @@ impl ColumnBuild {
                 let read = 4 * own.most.max(weight);
                 read + sorting + if self.spec.multi { plan(n) + plan(rows + 1) + taken(rows.div_ceil(64) * 8) } else { 0 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arena(&mut self) -> &mut crate::names::Arena {
+        match &mut self.held {
+            Held::Keywords(k) => &mut k.names.arena,
+            _ => panic!("a column of keywords"),
         }
     }
 

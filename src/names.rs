@@ -27,10 +27,21 @@ pub(crate) struct Arena {
 
 impl Arena {
     /// The heap that slices of `units` in all take at most, however they are cut, beside what it has.
+    /// `usize::MAX` if they may leave it nearly full.
     fn growth(&self, units: usize) -> usize {
         // what a block has left when the next slice doesn't fit is less than one
         let blocks = 1 + units / (Chunked::<u8, 15>::FULL / UNIT - WIDEST);
-        if units == 0 { 0 } else { self.bytes.growth((units + blocks * WIDEST) * UNIT) }
+        let more = (units + blocks * WIDEST) * UNIT;
+        match units {
+            0 => 0,
+            _ if self.bytes.len() + more > self.nearly() => usize::MAX,
+            _ => self.bytes.growth(more),
+        }
+    }
+
+    /// The bytes past which it is nearly full.
+    fn nearly(&self) -> usize {
+        self.most / 8 * 7
     }
 
     /// The address of a new slice of `units`, its bytes 0.
@@ -77,9 +88,9 @@ pub(crate) fn slice_of(len: usize, room: usize) -> (usize, usize) {
 /// The most names without a table.
 const FEW: usize = 8;
 
-/// The table's slots for `names`.
+/// The table's slots for `names`: no more than hashes tell apart.
 fn slots_for(names: usize) -> usize {
-    if names <= FEW { 0 } else { (2 * names).next_power_of_two() }
+    if names <= FEW { 0 } else { (2 * names).next_power_of_two().min(1 << 32) }
 }
 
 /// A name's place, and what its user keeps of it.
@@ -94,7 +105,7 @@ struct Record<R> {
 pub(crate) struct Names<R> {
     pub(crate) arena: Arena,
     records: Chunked<Record<R>, 10>,
-    /// Each name's number plus 1, at its hash's top bits or after; 0: empty. At most half are used. None
+    /// Each name's number plus 1, at its hash's top bits or after; 0: empty. At most half are used, up to 2^31 names. None
     /// for up to `FEW` names, whose records are looked through.
     slots: Vec<u32>,
     /// The multiplier of the hashes (`analyzed::hash`), odd; 0 until there is a name.
@@ -136,7 +147,7 @@ impl<R: Copy> Names<R> {
             self.records.growth(new) + table
         };
         let own = if long > 0 { long + list_growth(self.long.capacity(), self.long.len() + new, size_of::<Box<[u8]>>()) } else { 0 };
-        names + self.arena.growth(units) + own
+        self.arena.growth(units).saturating_add(names + own)
     }
 
     /// What `sorted` and a number for each name take at most, less the table, which goes first.
@@ -147,7 +158,7 @@ impl<R: Copy> Names<R> {
     /// Whether another row may take it past what its addresses reach. (A row's names and postings are
     /// far under 4 GiB: its texts are at most 1 GiB, and it has fewer than 2^32 terms.)
     pub(crate) fn nearly_full(&self) -> bool {
-        self.arena.bytes.len() > self.arena.most / 8 * 7
+        self.arena.bytes.len() > self.arena.nearly()
     }
 
     /// The length of the longest.
@@ -317,5 +328,16 @@ impl<R: Copy> Names<R> {
         }));
         analyzed::sort_terms(&mut order, |n| self.name(n));
         order
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hash has 32 bits to find a place with.
+    #[test]
+    fn a_table_has_a_place_for_each_hash_at_most() {
+        assert_eq!([0, 8, 9, 1 << 30, 1 << 31, (1 << 31) + 1, u32::MAX as usize].map(slots_for), [0, 0, 32, 1 << 31, 1 << 32, 1 << 32, 1 << 32]);
     }
 }

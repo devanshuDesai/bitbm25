@@ -54,6 +54,11 @@ impl BuildTerms {
         self.names.reserve(more)
     }
 
+    #[cfg(test)]
+    pub(super) fn arena(&mut self) -> &mut Arena {
+        &mut self.names.arena
+    }
+
     /// `Names::sorted`.
     pub(super) fn sorted(&mut self) -> Vec<u128> {
         self.names.sorted()
@@ -191,22 +196,29 @@ impl<'r> Ordered<'r> {
         Ordered { new_of, most, rows: Vec::new(), tfs: Vec::new(), numbers: Vec::new(), ends: Vec::new(), positions: Vec::new(), keys: Vec::new(), by_row: Vec::new() }
     }
 
-    /// What it takes at most for terms whose postings take up to `bytes`, over `rows` rows.
-    pub(super) fn heap(rows: usize, bytes: usize, positions: bool) -> usize {
+    /// What it takes at most for terms whose postings take up to `bytes`, over `rows` rows: `plain` ones,
+    /// ones with `positions`, or both.
+    pub(super) fn heap(rows: usize, bytes: usize, plain: bool, positions: bool) -> usize {
         let by_row = taken(rows * 4) + taken(rows.div_ceil(MANY) * 8);
         // each array at its longest, which may be for another term than the others'
-        by_row + match positions {
-            true => 3 * taken(bytes / 3 * 4) + taken(bytes / 3 * 8) + taken(bytes * 4),
-            false => 2 * taken(bytes / 2 * 4),
-        }
+        let both = 2 * taken(Self::postings(bytes, !plain) * 4);
+        let with = match Self::postings(bytes, true) {
+            n if positions => taken(n * 4) + taken(n * 8) + taken(bytes * 4),
+            _ => 0,
+        };
+        by_row + both + with
+    }
+
+    /// The most postings in `bytes`: one takes two at least, and one more a position.
+    fn postings(bytes: usize, positions: bool) -> usize {
+        bytes / if positions { 3 } else { 2 }
     }
 
     /// Reads a term's `bytes` (`BuildTerms::postings`), with positions if its field keeps them.
     pub(super) fn read(&mut self, bytes: &[u8], positions: bool) {
         let varints = bytes.iter().filter(|&&b| b < 0x80).count();
         let df = if positions { postings_in(bytes) } else { varints / 2 };
-        // (a posting takes two bytes at least, and one more a position)
-        let most = if positions { self.most / 3 } else { self.most / 2 };
+        let most = Self::postings(self.most, positions);
         room(&mut self.rows, df, most);
         room(&mut self.tfs, df, most);
         if positions {

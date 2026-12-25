@@ -136,6 +136,8 @@ fn scans() -> Vec<(&'static str, Schema, Make)> {
         }], vec![]), |i, r| (vec![Some(format!("{}{}", text(2, r), if i > 1_200 { " the end" } else { "" }))], vec![])),
         // one term in most rows, another at most positions: the arrays that hold a term are each at its longest
         ("lopsided terms", schema(vec![field()], vec![]), |i, _| (vec![Some(if i.is_multiple_of(40) { "many ".repeat(600) } else { "most".into() })], vec![])),
+        // the arrays that hold a term are at their longest for the first field, and stay for the second
+        ("a word without positions before it has them", schema(vec![plain_field(), field()], vec![]), |_, _| (vec![Some("the".into()), Some("the the the the the the".into())], vec![])),
         ("one word", schema(vec![field()], vec![]), |_, _| (vec![Some("the the the the".into())], vec![])),
         ("20 fields", schema((0..20).map(|f| if f % 3 == 0 { field() } else { plain_field() }).collect(), vec![one(K::Keyword); 20]), |i, r| {
             let texts: Vec<Option<String>> = (0..20).map(|f| (r.next() % 4 > 0).then(|| if f % 7 == 0 { hex(20 * i + f) } else { text(1 + f % 4, r) })).collect();
@@ -172,11 +174,15 @@ fn scan(s: &Schema, make: Make, id: impl Fn(u64) -> u64, memory: usize, cuts: us
         let (texts, values) = make(i, &mut r);
         let views: Vec<Option<TextValue>> = texts.iter().map(|t| t.as_deref().map(TextValue::One)).collect();
         drop(ignored);
-        while !b.add_row_within(memory, 0, id(i), &views, &values).unwrap() {
+        let mut fits = b.add_row_within(memory, 0, id(i), &views, &values).unwrap();
+        while !fits {
             assert!(b.rows() > 0, "a row of a few words doesn't fit an empty builder");
-            let mut out = files.create().unwrap();
-            let rows = b.rows() as u64;
-            assert_eq!(std::mem::replace(&mut b, new()).write_run(memory, &files, &mut out).unwrap().rows, rows);
+            let (mut out, rows) = (files.create().unwrap(), b.rows() as u64);
+            let mut next = new();
+            next.take_refused(&mut b);
+            assert_eq!(b.write_run(memory - next.memory_bytes(), &files, &mut out).unwrap().rows, rows);
+            b = next;
+            fits = b.add_refused(Some((memory, 0)), id(i), &views, &values).unwrap();
             done += 1;
         }
         if done == cuts {
@@ -209,6 +215,37 @@ fn a_scan_stays_within_its_memory() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A row that a builder refused is the same row in the next one, whatever that one held before, and in the
+/// one that refused it.
+#[test]
+fn a_refused_row_goes_on() {
+    let _g = serial();
+    let s = everything(None);
+    let rows = random_rows(6, &s, 40);
+    let new = |rows: &[Row]| filled(Builder::as_one_build, &s, "", rows);
+    let bytes = |b: Builder| {
+        let mut out = Vec::new();
+        b.write_to(&mut out).unwrap();
+        out
+    };
+    for (i, row) in rows.iter().enumerate() {
+        let texts: Vec<Vec<&str>> = row.texts.iter().map(|t| t.iter().flatten().map(String::as_str).collect()).collect();
+        let views: Vec<Option<TextValue>> = row.texts.iter().zip(&texts).map(|(t, of)| t.as_ref().map(|_| if of.len() == 1 { TextValue::One(of[0]) } else { TextValue::Many(of) })).collect();
+        let (mut first, mut next) = (new(&rows[..i]), new(&rows[..i / 2]));
+        assert!(!first.add_row_within(0, 0, row.id, &views, &row.values).unwrap());
+        assert!(!first.add_refused(Some((0, 0)), row.id, &views, &row.values).unwrap());
+        next.take_refused(&mut first);
+        assert!(next.add_refused(None, row.id, &views, &row.values).unwrap());
+        assert!(bytes(first) == bytes(new(&rows[..i])), "row {i}: what refused it");
+        let want: Vec<Row> = rows[..i / 2].iter().chain([row]).cloned().collect();
+        assert!(bytes(next) == bytes(new(&want)), "row {i}: what took it");
+        let mut same = new(&rows[..i]);
+        assert!(!same.add_row_within(0, 0, row.id, &views, &row.values).unwrap());
+        assert!(same.add_refused(None, row.id, &views, &row.values).unwrap());
+        assert!(bytes(same) == bytes(new(&rows[..=i])), "row {i}: in the builder that refused it");
+    }
 }
 
 /// A row that takes more than all the memory by itself is taken once there is nothing else, and written

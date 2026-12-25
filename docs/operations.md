@@ -590,7 +590,7 @@ Memory under load is not measured yet. These are the consumers:
   that Postgres allows, the leader and each worker take 256 kB for their rows, and the merge takes
   256 kB, or 512 kB with keyword columns. Each column and jsonb path takes a little more.
 - Not counted are the row being read and its words, also while it is copied and split, and Postgres's own
-  scan. One row of 50 MB of text takes about 430 MB, whatever the setting is. Nor is what the system's
+  scan. One row of 50 MB of text takes about 350 MB, whatever the setting is. Nor is what the system's
   allocator keeps of the memory given back to it: a process can show a few megabytes more than the
   setting while it scans, and two or three times the setting while it merges.
 - A VACUUM merge runs only when its estimated memory fits in `maintenance_work_mem`, or in

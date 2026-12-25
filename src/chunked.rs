@@ -3,6 +3,10 @@
 use std::collections::TryReserveError;
 use std::ops::Index;
 
+/// The most that rounding up to pages adds to a block that is mapped: some Linux kernels for processors
+/// other than x86 have pages of 64 KiB, macOS has 16.
+const PAGE: usize = if cfg!(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "x86")))) { 64 << 10 } else { 16 << 10 };
+
 /// The most the system's allocator takes for a block of `n` bytes. glibc puts a header of 8 bytes before
 /// it and rounds up to 16, to 32 at least, or maps it in pages from 128 KiB on. macOS rounds up to a
 /// quarter of a power of two, to at least 512 bytes past 1,008 bytes, and past 32 KiB to 16 KiB and a
@@ -12,7 +16,7 @@ pub(crate) const fn taken(n: usize) -> usize {
         return 0;
     }
     if n > 32 << 10 {
-        return n + n / 128 + (16 << 10);
+        return n + n / 128 + if n > 120 << 10 { PAGE } else { 16 << 10 };
     }
     let quarter = if n > 64 { 1 << ((n - 1).ilog2() - 2) } else { 16 };
     let step = if n > 1_008 && quarter < 512 { 512 } else { quarter };

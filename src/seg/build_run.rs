@@ -48,15 +48,21 @@ struct Size {
 /// What writing a run of `b`, grown to `n`, takes at most beside what `b` holds.
 fn work_of(b: &Builder, n: &Size) -> usize {
     let row = taken(n.rows * 4);
-    let positions = b.fields.iter().any(|f| f.cfg.positions);
+    let any = |positions: bool| b.fields.iter().any(|f| f.cfg.positions == positions);
     let lengths = if n.wide { 2 * row } else { row };
     let terms = match b.fields.is_empty() {
         true => 0,
-        false => row + lengths + b.terms.sorting(n.terms) + taken(n.most) + Ordered::heap(n.rows, n.most, positions),
+        false => row + lengths + b.terms.sorting(n.terms) + taken(n.most) + Ordered::heap(n.rows, n.most, any(false), any(true)),
     };
     // (an array of 8 bytes a row, the ids, is gone by the time that the columns are written)
     let columns = (row + n.column).saturating_sub(b.ids.bytes());
-    buffers(b) + settings(b) + taken(b.terms.longest()) + (3 * row).max(terms).max(columns)
+    // (the next builder is there already where it has the row that this one has no room for)
+    buffers(b) + settings(b) + b.empty + taken(b.terms.longest()) + (3 * row).max(terms).max(columns)
+}
+
+/// What several things take in all: `usize::MAX` if one says that it can't be had.
+fn sum(of: impl IntoIterator<Item = usize>) -> usize {
+    of.into_iter().fold(0, usize::saturating_add)
 }
 
 /// What a run's header takes, and what is kept of each field and column to make it.
@@ -149,46 +155,35 @@ pub(super) fn fits(b: &Builder, a: &mut Allowance, room: usize, spare: usize, te
 /// What `b` and a run of it, or `spare` bytes, take at most with `more`.
 fn total(b: &Builder, spare: usize, wide: bool, more: &More) -> usize {
     let rows = b.ids.len() + more.rows;
-    let mut held = b.memory_bytes().saturating_add(b.ids.growth(more.rows));
-    for f in &b.fields {
-        held += f.dl.growth(more.rows) + f.nulls.growth(rows) + f.ext.growth(more.rows);
-    }
-    let mut column = 0;
-    for c in &b.columns {
-        held = held.saturating_add(c.growth(more.rows, more.values));
-        column = column.max(c.work(more.rows, more.values));
-    }
+    let fields = sum(b.fields.iter().map(|f| f.dl.growth(more.rows) + f.nulls.growth(rows) + f.ext.growth(more.rows)));
+    let columns = sum(b.columns.iter().map(|c| c.growth(more.rows, more.values)));
+    let column = b.columns.iter().map(|c| c.work(more.rows, more.values)).max().unwrap_or(0);
     let own = if more.text > crate::names::LONG { 2 * more.text + 64 * more.words } else { 0 };
-    held = held.saturating_add(b.terms.growth(more.words, WORD * more.words + more.text.div_ceil(8), own));
+    let terms = b.terms.growth(more.words, WORD * more.words + more.text.div_ceil(8), own);
     // (the arrays that a row is split into grow with the longest row)
-    held = held.saturating_add(2 * (more.words * (size_of::<Span>() + size_of::<u32>()) + more.text));
+    let words = 2 * (more.words * (size_of::<Span>() + size_of::<u32>()) + more.text);
     // one term has a posting a row, of two varints and one for each word if it has positions; what its
     // slices leave unused is under a third of them, and the last
     let longest = if more.rows == 0 { 0 } else { (10 * more.rows + 5 * more.words) * 3 / 2 + 8 * WORD };
     let size = Size { rows, terms: b.terms.len() + more.words, most: b.terms.most_bytes() + longest, wide, column };
-    held.saturating_add(work_of(b, &size).max(spare))
+    sum([b.held(), b.ids.growth(more.rows), fields, columns, terms, words, work_of(b, &size).max(spare)])
 }
 
 /// `fits`, of this row alone and what it does add.
 fn fits_exactly(b: &Builder, room: usize, spare: usize, wide: bool, texts: &[Option<TextValue>], values: &[Value], key: &mut Vec<u8>) -> bool {
     let row = b.ids.len();
-    let mut held = b.memory_bytes().saturating_add(b.ids.growth(1));
-    for (f, field) in b.fields.iter().enumerate() {
-        held += field.dl.growth(1) + if texts.get(f).is_none_or(Option::is_none) { field.nulls.growth(row) } else { 0 } + if b.exts[f] > b.lens[f] { field.ext.growth(1) } else { 0 };
-    }
-    let mut column = 0;
+    let fields = sum(b.fields.iter().enumerate().map(|(f, field)| {
+        let null = texts.get(f).is_none_or(Option::is_none);
+        field.dl.growth(1) + if null { field.nulls.growth(row) } else { 0 } + if b.exts[f] > b.lens[f] { field.ext.growth(1) } else { 0 }
+    }));
+    let (mut columns, mut column) = (0usize, 0);
     for (c, col) in b.columns.iter().enumerate() {
         let weight = values.get(c).map_or(0, |v| col.weight(v));
-        held = held.saturating_add(col.growth(1, weight));
-        column = column.max(col.work(1, weight));
+        (columns, column) = (columns.saturating_add(col.growth(1, weight)), column.max(col.work(1, weight)));
     }
     let multi = b.fields.len() > 1;
-    let same = |x: &u32, y: &u32| {
-        let (x, y) = (&b.spans[*x as usize], &b.spans[*y as usize]);
-        x.2 == y.2 && b.text[x.0.clone()] == b.text[y.0.clone()]
-    };
     let (mut new, mut units, mut own, mut most) = (0, 0, 0, b.terms.most_bytes());
-    for run in b.by_text.chunk_by(same) {
+    for run in b.by_text.chunk_by(same_term(&b.text, &b.spans, multi)) {
         let (span, _, f) = &b.spans[run[0] as usize];
         key.clear();
         if multi {
@@ -203,9 +198,8 @@ fn fits_exactly(b: &Builder, room: usize, spare: usize, wide: bool, texts: &[Opt
         let step = b.terms.step(key, row as u32, run.len() as u32, gaps);
         (new, units, own, most) = (new + step.new as usize, units + step.units, own + step.own, most.max(step.held * 8));
     }
-    let held = held.saturating_add(b.terms.growth(new, units, own));
     let run = work_of(b, &Size { rows: row + 1, terms: b.terms.len() + new, most, wide, column });
-    held.saturating_add(run.max(spare)) <= room
+    sum([b.held(), b.ids.growth(1), fields, columns, b.terms.growth(new, units, own), run.max(spare)]) <= room
 }
 
 /// `Builder::write_run`, for a builder that no row failed in.
@@ -219,11 +213,11 @@ pub(super) fn write(mut b: Builder, memory: usize, scratch: &dyn Scratch, out: &
     let env = Env::new(memory, scratch, stop);
     env.stop.call()?;
     // what isn't the buffers' is taken as it was counted; the buffers share what is left
-    let mut held = env.heap.room(b.memory_bytes());
-    let _work = env.heap.room(b.run_bytes() - buffers(&b) - settings(&b));
+    let mut held = env.heap.room(b.held());
+    let _work = env.heap.room(b.run_bytes() - buffers(&b) - settings(&b) - b.empty);
     let order = b.settle_order();
-    let new_of = (order == Order::Length).then(|| b.row_order().1);
-    let new_of = new_of.as_deref();
+    let new_rows = (order == Order::Length).then(|| b.row_order().1);
+    let new_of = new_rows.as_deref();
     let Builder { meta, fields, mut terms, ids, columns, .. } = b;
     let rows = ids.len();
 
@@ -278,7 +272,7 @@ pub(super) fn write(mut b: Builder, memory: usize, scratch: &dyn Scratch, out: &
     if let Some(pos) = &rest.pos {
         pos.check(read)?; // every field's, one after another
     }
-    drop(rest);
+    drop((rest, new_rows));
 
     let mut specs = env.heap.block(columns.len())?;
     let mut tags = env.heap.block(columns.len())?;
@@ -449,4 +443,37 @@ fn put_field(env: &Env, f: usize, field: &FieldBuild, plan: &FieldPlan, row: imp
         out.close(S_EXT, f)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ColumnKind;
+
+    /// Whatever the memory, a run ends before its terms or a column's keywords take more than addresses
+    /// reach, which would refuse the row.
+    #[test]
+    fn a_nearly_full_arena_ends_a_run() {
+        for keywords in [false, true] {
+            let mut schema = Schema::new(SchemaId { base: 1, paths: 0 }, vec![], vec![ColumnSpec::new(ColumnKind::Keyword, false)]);
+            schema.order_field = None;
+            let options = BuildOptions { schema: Some(schema), ..Default::default() };
+            let mut b = Builder::new(if keywords { options } else { BuildOptions::default() }).unwrap();
+            let arena = if keywords { b.columns[0].arena() } else { b.terms.arena() };
+            arena.most = 16 * (32 << 10);
+            let mut row = 0;
+            loop {
+                let word = format!("word{row}");
+                let (texts, values) = match keywords {
+                    true => (vec![], vec![Value::Keyword(word.as_bytes().into())]),
+                    false => (vec![Some(TextValue::One(&word))], vec![]),
+                };
+                if !b.add_row_within(1 << 50, 0, row, &texts, &values).unwrap() {
+                    break;
+                }
+                row += 1;
+            }
+            assert!(row > 10_000 && b.rows() as u64 == row, "{row} rows");
+        }
+    }
 }

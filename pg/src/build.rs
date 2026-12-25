@@ -193,15 +193,22 @@ impl State {
         }
     }
 
-    /// Writes range `range`'s builder out as the next run.
-    fn cut(&mut self, range: usize) {
-        let Some(b) = self.builders[range].take() else { return };
+    /// Writes range `range`'s builder out as the next run. `refused`: it has the words of a row that it had
+    /// no room for, which go to the next builder.
+    fn cut(&mut self, range: usize, refused: bool) {
+        let Some(mut b) = self.builders[range].take() else { return };
         self.builder_rows[range] = 0;
         let mut file = match &self.place {
             Place::Own => self.files.file(),
             Place::Shared(files, participant) => files.file(&run_name(*participant, self.runs.len() as u64)),
         };
-        self.resize(range, (0, 0));
+        let mut size = (0, 0);
+        if refused {
+            let next = self.builders[range].insert(self.desc.build_builder());
+            next.take_refused(&mut b);
+            size = (next.memory_bytes(), next.run_bytes());
+        }
+        self.resize(range, size);
         self.run = self.sizes.iter().map(|s| s.1).max().unwrap_or(0);
         let info = b.write_run(self.budget.saturating_sub(self.held), &RunFiles(self.files), &mut file).unwrap_or_else(|e| failed(&format!("write {}", file.path().display()), e));
         FILES.fetch_add(1, Relaxed);
@@ -220,15 +227,18 @@ impl State {
     /// the most is written out first, and the next, until it has. A row that takes more than all of the
     /// memory by itself is added once there is nothing else.
     fn add(&mut self, range: usize, row: &OwnedRow, id: u64) -> std::io::Result<()> {
+        let mut refused = false;
         loop {
             let b = self.builders[range].get_or_insert_with(|| self.desc.build_builder());
             // beside the other builders, and leaving enough to write any of them
             let room = self.budget.saturating_sub(self.held - self.sizes[range].0);
             let alone = self.builder_rows.iter().all(|&n| n == 0);
-            if !row.add_within(b, (!alone).then_some((room, self.run)), id)? {
+            if !row.add_within(b, (!alone).then_some((room, self.run)), id, refused)? {
+                refused = true;
                 CUTS.fetch_add(1, Relaxed);
                 let most = (0..self.sizes.len()).filter(|&r| self.builder_rows[r] > 0).max_by_key(|&r| self.sizes[r].0);
-                self.cut(most.expect("a builder has rows"));
+                let most = most.expect("a builder has rows");
+                self.cut(most, most == range);
                 continue;
             }
             if self.sizes.len() > 1 {
@@ -246,7 +256,7 @@ impl State {
     /// Writes every builder out.
     fn cut_all(&mut self) {
         for r in 0..self.builders.len() {
-            self.cut(r);
+            self.cut(r, false);
         }
     }
 }
@@ -285,7 +295,7 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
         // a row past the position limits names itself (C16: stored before the limit was in force)
         s.add(range, &row, id).unwrap_or_else(|e| crate::pending::raise_raw_refusal(&PgRelation::from_pg(s.index), &s.desc, id, &row, e));
         if s.cut_rows.is_some_and(|n| s.builder_rows[range] >= n) {
-            s.cut(range);
+            s.cut(range, false);
         }
     }
 }
