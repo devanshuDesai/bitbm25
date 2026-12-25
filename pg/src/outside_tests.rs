@@ -70,14 +70,15 @@ mod tests {
     }
 
     /// Each statement of `sqls` gives the reference's rows, planned with and without workers, and
-    /// its `==>` is `f` in the plan.
+    /// its `==>` is `f` in the plan (a Values Scan prints no expression: there the rows alone show
+    /// it, since a `==>` left as it is raises).
     fn equal_the_reference(f: &str, sqls: &[&str]) {
         for w in [0, 2] {
             workers(w);
             for sql in sqls {
                 let (got, want) = both(sql);
                 let p = verbose(&got);
-                assert!(p.contains(f) && (sql.contains("==>") || !p.contains("==>")), "{got}\n{p}");
+                assert!((p.contains(f) || p.contains("Values Scan")) && (sql.contains("==>") || !p.contains("==>")), "{got}\n{p}");
                 assert_eq!(rows(&got), rows(&want), "{w} workers: {got}\n{p}");
             }
         }
@@ -200,7 +201,8 @@ mod tests {
         for (doc, q) in [
             ("body", "red1"),
             ("v", "red3"),
-            ("tags", "\"y red2\""),
+            // (across two elements, which follow on by default)
+            ("tags", "\"red2 x\""),
             ("tags", "red2"),
             ("meta->>'k'", "red2"),
             ("meta->'a'->>'b'", "deep1"),
@@ -214,6 +216,13 @@ mod tests {
             assert!(verbose(&sql).contains("match_bound("), "{}", verbose(&sql));
             assert_eq!(rows(&format!("SELECT id FROM ({sql} OFFSET 0) s WHERE m ORDER BY id")), hits, "{doc} ==> {q}");
             assert_eq!(rows(&format!("SELECT id FROM ({sql} OFFSET 0) s WHERE (m IS NULL) <> n")), Vec::<String>::new(), "{doc}: NULL where the document is, and only there");
+        }
+        // elements that stand apart: a phrase within one, never across two
+        Spi::run("CREATE TABLE apart AS SELECT id, tags FROM d; CREATE INDEX ON apart USING bitbm25 (tags) WITH (positions = true, position_gaps = 'preserve')").unwrap();
+        for (q, found) in [("\"x y\"", true), ("\"red2 x\"", false)] {
+            let hits = rows(&format!("SELECT id FROM apart WHERE tags ==> '{q}' ORDER BY id"));
+            assert_eq!(!hits.is_empty(), found, "{q}");
+            assert_eq!(rows(&format!("SELECT id FROM (SELECT id, tags ==> '{q}' AS m FROM apart OFFSET 0) s WHERE m ORDER BY id")), hits, "{q}");
         }
         // the query of the same row, and of another table's
         let own = rows("SELECT id FROM d WHERE body ==> q ORDER BY id");
@@ -517,7 +526,8 @@ mod tests {
             let p = verbose(&got);
             assert!(p.contains("Custom Scan (bitbm25 count)") && !p.contains("Aggregate") && !p.contains("WindowAgg"), "{got}\n{p}");
             let bound = Spi::get_one::<pg_sys::Oid>("SELECT 't_idx'::regclass::oid").unwrap().unwrap();
-            assert!(p.contains(&format!("'{}'::oid", bound.to_u32())), "{got}\n{p}");
+            // (a window's value prints as a placeholder, not as the function it stands for)
+            assert!(p.contains(&format!("'{}'::oid", bound.to_u32())) || p.contains("bitbm25.window_value("), "{got}\n{p}");
             assert_eq!(rows(&got), rows(&want), "{got}");
         }
     }
