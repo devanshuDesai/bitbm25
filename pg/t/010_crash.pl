@@ -259,7 +259,10 @@ sub crash_case
 	}
 	else
 	{
+		# (a connection can succeed before the postmaster has noticed the kill: wait until it starts over)
+		my $at = -s $node->logfile;
 		kill 'KILL', $pid;
+		$node->wait_for_log(qr/all server processes terminated; reinitializing/, $at);
 		eval { $s->quit };
 		ok($node->poll_query_until('postgres', 'SELECT true'), "$label: the postmaster restarted the server after the kill");
 	}
