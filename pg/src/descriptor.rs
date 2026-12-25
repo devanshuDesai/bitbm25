@@ -497,6 +497,16 @@ impl BaseDescriptor {
         BaseDescriptor { fields, columns, json_columns, order_option, tuning: o.tuning, indexes_every_row, json, partition_by }
     }
 
+    /// The catalog's definition with the collation OIDs of `built`, to compare the two. Postgres builds
+    /// an index again when a column's collation changes (`CheckIndexCompatible`), so an OID that differs
+    /// names the same collation: `pg_upgrade` creates it under a new one and keeps the index's pages.
+    pub(crate) fn with_collations_of(mut self, built: &BaseDescriptor) -> BaseDescriptor {
+        for (now, was) in self.columns.iter_mut().zip(&built.columns) {
+            now.collation = was.collation;
+        }
+        self
+    }
+
     /// The base fingerprint: FNV-1a 64 over the encoding (std has no stable hash).
     pub(crate) fn fingerprint(&self) -> u64 {
         let mut out = Vec::new();

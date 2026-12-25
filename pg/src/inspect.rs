@@ -258,7 +258,8 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
         // SAFETY: catalog lookups returning palloc'd names (NULL for no collation).
         let (ty, coll) = unsafe {
             let ty = std::ffi::CStr::from_ptr(pg_sys::format_type_with_typemod(c.pg_type, c.typmod)).to_string_lossy().into_owned();
-            let n = pg_sys::get_collation_name(c.collation);
+            // (the index's: `pg_upgrade` gives a collation another OID than the descriptor holds)
+            let n = pg_sys::get_collation_name(att.get(c.column as usize - 1).map_or(pg_sys::InvalidOid, |a| a.attcollation));
             (ty, if n.is_null() { Value::Null } else { json!(std::ffi::CStr::from_ptr(n).to_string_lossy()) })
         };
         json!({"name": column(c.column), "kind": format!("{:?}", c.kind), "type": ty, "typmod": c.typmod, "collation": coll, "array": c.multi})

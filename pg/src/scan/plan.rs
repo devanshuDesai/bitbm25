@@ -2432,7 +2432,7 @@ fn check_built_with(index: pg_sys::Oid) {
         return;
     }
     let stored = crate::descriptor::read_descriptor(&rel, &meta);
-    let now = crate::descriptor::BaseDescriptor::from_catalog(&rel);
+    let now = crate::descriptor::BaseDescriptor::from_catalog(&rel).with_collations_of(&stored.base);
     if now.fingerprint() == stored.base.fingerprint() {
         CHECKED.with(|c| {
             let mut c = c.borrow_mut();
