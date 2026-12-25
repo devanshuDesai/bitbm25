@@ -10,7 +10,7 @@ use std::io::{self, Write};
 
 use super::*;
 use crate::seg::stream::{shared, Env, Output, Piece, RowOrder, Section};
-use crate::scratch::{sorted, Block, Kept, Regions, Spool, PIECE};
+use crate::scratch::{sorted, Block, Kept, Regions, Spool, Stop, PIECE};
 use crate::walk::{Key, Walk};
 use crate::{interrupted, Plain};
 
@@ -83,11 +83,11 @@ impl<'s> Planning<'s> {
         Ok(())
     }
 
-    fn finish(mut self) -> io::Result<Planned> {
+    fn finish(mut self, stop: &Stop) -> io::Result<Planned> {
         if self.cur.len > 0 {
             self.blocks.push(self.cur)?;
         }
-        let blocks = self.blocks.finish()?;
+        let blocks = self.blocks.finish()?.checked(stop)?;
         let gcd = blocks.iter().fold(0, |g, s| if g == 1 { 1 } else { gcd(g, s.gcd) }).max(1);
         let size = 16 + 8 * (blocks.len() + 1) + blocks.iter().map(|s| block_bytes(s, gcd)).sum::<usize>();
         Ok(Planned { blocks, n: self.n, gcd, size })
@@ -269,11 +269,11 @@ impl<'x, 'o, 's> Sections<'x, 'o, 's> {
         self.summary()?;
         let out = self.offs.0;
         out.close_column(0, c)?;
-        out.copy(&self.vals.finish()?, &env.stop)?;
+        out.copy_file(self.vals.finish()?, &env.stop)?;
         out.close_column(1, c)?;
-        out.copy(crate::as_bytes(&self.sum_offs.finish()?), &env.stop)?;
+        out.copy_file(self.sum_offs.finish()?, &env.stop)?;
         out.close_column(2, c)?;
-        out.copy(&self.sums.finish()?, &env.stop)?;
+        out.copy_file(self.sums.finish()?, &env.stop)?;
         out.close_column(3, c)
     }
 }
@@ -353,7 +353,7 @@ fn values(env: &Env, spec: &ColumnSpec, readers: &mut [Option<Reader>], rows: &R
             if spec.multi {
                 starts.push(Some(elems.n))?;
             }
-            let (elems, starts) = (elems.finish()?, starts.finish()?);
+            let (elems, starts) = (elems.finish(&env.stop)?, starts.finish(&env.stop)?);
             let coded = elems.size + if spec.multi { starts.size + rows.total.div_ceil(64) * 8 } else { 0 };
             (codable && coded < plain).then_some((tag, elems, starts))
         }
@@ -493,7 +493,7 @@ fn finish(env: &Env, spec: &ColumnSpec, starts: Option<Option<Writing>>, tag: Op
         Some(Some(mut starts)) => {
             starts.push(Some(total), &mut out.offs)?;
             nulls.reach(rows.div_ceil(64))?;
-            out.offs.0.copy(crate::as_bytes(&nulls.words.finish()?), &env.stop)?;
+            out.offs.0.copy_file(nulls.words.finish()?, &env.stop)?;
         }
     }
     Ok([if spec.multi && tag.is_some() { PACKED } else { PLAIN }, tag.unwrap_or(PLAIN), PLAIN, PLAIN])
@@ -643,11 +643,11 @@ fn make_dictionary(env: &Env, col: &ColumnData, order: Option<&[u32]>, arrays: &
             sorted(&env.heap, env.scratch, &env.stop, n, share / 2, by, fill, |r| code(r, &mut |nth, code| push(Nth { nth, code, zero: 0 })))
         };
         sorted(&env.heap, env.scratch, &env.stop, n, share / 2, |a: &Nth, b| a.nth.cmp(&b.nth), coded, |x| codes.push(x.code))?;
-        let codes = codes.finish_within(*arrays / 8)?;
+        let codes = codes.finish_within(*arrays / 8)?.checked(&env.stop)?;
         *arrays -= codes.heap_bytes().min(*arrays);
         codes
     };
-    let entries = entries.finish_within(*arrays / 8)?;
+    let entries = entries.finish_within(*arrays / 8)?.checked(&env.stop)?;
     *arrays -= entries.heap_bytes().min(*arrays);
     Ok(Local::Made { entries, codes })
 }
@@ -827,7 +827,7 @@ impl Merged {
                 env.stop.call()?;
             }
         }
-        Ok(Merged { n, index: index.finish()?, body: body.finish()?, global: global.finish()?, base, built: last })
+        Ok(Merged { n, index: index.finish()?.checked(&env.stop)?, body: body.finish()?.checked(&env.stop)?, global: global.finish(&env.stop)?, base, built: last })
     }
 
     /// Its bytes in a section, after their own length.
@@ -994,7 +994,7 @@ fn keywords(env: &Env, spec: &ColumnSpec, readers: &mut [Option<Reader>], rows: 
     if multi {
         starts.push(Some(elems.n))?;
     }
-    let (elems, starts) = (elems.finish()?, starts.finish()?);
+    let (elems, starts) = (elems.finish(&env.stop)?, starts.finish(&env.stop)?);
     let coded = elems.size + 8 + dict.len();
     let all = coded + if multi { starts.size + rows.total.div_ceil(64) * 8 } else { 0 };
     // (a reader decodes no row into more keyword bytes than the values section holds)
@@ -1118,12 +1118,12 @@ mod tests {
                         let env = Env::new(memory, &files, &|| false);
                         let mut plan2 = Planning::new(&env).unwrap();
                         codes.iter().for_each(|&c| plan2.push(c).unwrap());
-                        let plan2 = plan2.finish().unwrap();
+                        let plan2 = plan2.finish(&env.stop).unwrap();
                         assert_eq!((plan2.gcd, plan2.size), (plan.gcd(), plan.size()), "{n} codes, k {k}");
                         let mut got: Spool<u8> = env.spool().unwrap();
                         let mut w = Writing::new(&plan2, &mut got).unwrap();
                         codes.iter().for_each(|&c| w.push(c, &mut got).unwrap());
-                        assert!(got.finish().unwrap()[..] == want, "{n} codes, k {k}, a NULL in {one_null_in}");
+                        assert!(got.finish().unwrap().checked(&env.stop).unwrap()[..] == want, "{n} codes, k {k}, a NULL in {one_null_in}");
                     }
                 }
             }

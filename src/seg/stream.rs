@@ -10,7 +10,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use super::*;
-use crate::scratch::{vector, Block, Heap, Kept, Room, Scratch, Spool, Stop, PIECE, REGION};
+use crate::scratch::{vector, Block, Finished, Heap, Kept, Room, Scratch, Spool, Stop, PIECE, REGION};
 
 /// A stretch of the output's rows that one run holds one after another.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,7 +134,7 @@ impl<'p, 's> Pack<'p, 's> {
     }
 
     /// The `w` bits of `v`, which has no others; `w` from 1 to 64.
-    #[inline]
+    #[inline(always)] // as every piece of the encoder's loops: a call for each posting shows
     fn put(&mut self, v: u64, w: u32) -> io::Result<()> {
         self.acc |= v << self.used;
         let used = self.used + w;
@@ -156,59 +156,41 @@ impl<'p, 's> Pack<'p, 's> {
     }
 }
 
-/// Writes bits whose places ascend: the words between them are zeros.
+/// Writes bits whose places ascend: the words between them are zeros. (It asks for no interrupt but at
+/// its end: a call from `or` would have its words in memory, not in registers, for every posting. Where a
+/// term's rows are far apart, the zeros between them go out a buffer at a time, and the host sees that.)
 struct Sparse<'p, 's> {
     out: &'p mut Spool<'s, u64>,
-    stop: &'p Stop<'p>,
     acc: u64,
     at: usize, // the word `acc` is
 }
 
 impl<'p, 's> Sparse<'p, 's> {
-    fn new(out: &'p mut Spool<'s, u64>, stop: &'p Stop<'p>) -> Self {
-        Sparse { out, stop, acc: 0, at: 0 }
+    fn new(out: &'p mut Spool<'s, u64>) -> Self {
+        Sparse { out, acc: 0, at: 0 }
     }
 
     /// `bits`, which stay inside a word, from bit `pos` on.
-    #[inline]
+    #[inline(always)]
     fn or(&mut self, pos: usize, bits: u64) -> io::Result<()> {
-        let word = pos >> 6;
-        if self.at < word {
-            if word - self.at > PIECE {
-                self.skip(word)?;
-            }
-            while self.at < word {
-                self.word()?;
-            }
+        while self.at < pos >> 6 {
+            self.out.push(self.acc)?;
+            self.acc = 0;
+            self.at += 1;
         }
         self.acc |= bits << (pos & 63);
         Ok(())
     }
 
-    #[inline]
-    fn word(&mut self) -> io::Result<()> {
-        self.out.push(std::mem::take(&mut self.acc))?;
-        self.at += 1;
-        Ok(())
-    }
-
-    /// Words of a long gap, up to `PIECE` before the `word`-th.
-    #[cold]
-    fn skip(&mut self, word: usize) -> io::Result<()> {
-        while word - self.at > PIECE {
-            self.stop.tick(PIECE)?;
-            for _ in 0..PIECE {
-                self.word()?;
-            }
-        }
-        Ok(())
-    }
-
     /// Zeros up to `words` words in all.
-    fn done(mut self, words: usize) -> io::Result<()> {
-        self.skip(words.max(self.at))?;
+    fn done(mut self, words: usize, stop: &Stop) -> io::Result<()> {
         while self.at < words {
-            self.word()?;
+            self.out.push(self.acc)?;
+            self.acc = 0;
+            self.at += 1;
+            if self.at % PIECE == 0 {
+                stop.tick(PIECE)?;
+            }
         }
         Ok(())
     }
@@ -252,6 +234,7 @@ impl Against {
 
 /// For each of `n` ranges of `1 << shift` rows, calls `f` with its number and how many of `rows` come
 /// before it. (A range may be longer than a u32 counts: a rare term's samples are that far apart.)
+#[inline(always)]
 fn starts(rows: &[u32], shift: u32, n: usize, stop: &Stop, mut f: impl FnMut(usize, usize) -> io::Result<()>) -> io::Result<()> {
     let mut g = 0;
     for (c, rows) in rows.chunks(PIECE).enumerate() {
@@ -321,28 +304,28 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
         write_ef(rows, n_rows, l, s, post, stop)?;
     } else if bitmap <= bytes {
         m.kind |= FORM_BITMAP;
-        let mut w = Sparse::new(post, stop);
+        let mut w = Sparse::new(post);
         for rows in rows.chunks(PIECE) {
             stop.tick(rows.len())?;
             for &r in rows {
                 w.or(r as usize, 1)?;
             }
         }
-        w.done(blocks)?;
+        w.done(blocks, stop)?;
         let mut rank = Pack::new(post);
         starts(rows, SHIFT + 3, eighths, stop, |_, i| rank.put(i as u64, 32))?;
         rank.done()?;
     } else {
         m.kind |= FORM_BYTES;
         // which 8-row groups of each block hold a row
-        let mut w = Sparse::new(post, stop);
+        let mut w = Sparse::new(post);
         for rows in rows.chunks(PIECE) {
             stop.tick(rows.len())?;
             for &r in rows {
                 w.or((r >> 3) as usize, 1)?;
             }
         }
-        w.done(eighths)?;
+        w.done(eighths, stop)?;
         // the groups and the rows before every 8th block, and in all
         let (mut n, mut last, mut g) = (0u64, NONE, 0usize);
         for (c, rows) in rows.chunks(PIECE).enumerate() {
@@ -367,7 +350,7 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
             }
         }
         // each such group's rows, and a spare word
-        let mut w = Sparse::new(post, stop);
+        let mut w = Sparse::new(post);
         let (mut n, mut last) = (0usize, rows[0] >> 3);
         for rows in rows.chunks(PIECE) {
             stop.tick(rows.len())?;
@@ -377,7 +360,7 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
                 w.or(8 * n + (r & 7) as usize, 1)?;
             }
         }
-        w.done(groups.div_ceil(8) + 1)?;
+        w.done(groups.div_ceil(8) + 1, stop)?;
     }
     write_tfs(tfs, &mut m, post, stop)?;
 
@@ -387,7 +370,7 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
         m.kind |= BOUNDS;
     }
     let (n, shift) = by.unwrap_or((0, 0));
-    let mut w = Sparse::new(post, stop);
+    let mut w = Sparse::new(post);
     let (mut at, mut most) = (0usize, 0u8);
     for c in 0..df.div_ceil(PIECE) {
         let c = c * PIECE..df.min((c + 1) * PIECE);
@@ -408,11 +391,12 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
     if by.is_some() {
         w.or(8 * at, most as u64)?;
     }
-    w.done(n.div_ceil(8))?;
+    w.done(n.div_ceil(8), stop)?;
     Ok(m)
 }
 
 /// `Ef::write`, front to back.
+#[inline(always)]
 fn write_ef(rows: &[u32], universe: usize, l: u32, s: u32, out: &mut Spool<u64>, stop: &Stop) -> io::Result<()> {
     let (_, high, _) = Ef::words(rows.len(), universe, l, s);
     let mut low = Pack::new(out);
@@ -424,14 +408,14 @@ fn write_ef(rows: &[u32], universe: usize, l: u32, s: u32, out: &mut Spool<u64>,
         }
     }
     low.done()?;
-    let mut w = Sparse::new(out, stop);
+    let mut w = Sparse::new(out);
     for (c, rows) in rows.chunks(PIECE).enumerate() {
         stop.tick(rows.len())?;
         for (i, &r) in rows.iter().enumerate() {
             w.or((r >> l) as usize + c * PIECE + i, 1)?;
         }
     }
-    w.done(high)?;
+    w.done(high, stop)?;
     // a bucket starts after a zero for each one before it and a one for each row before it
     let buckets = ((universe.max(1) - 1) >> l) + 1;
     let mut samples = Pack::new(out);
@@ -1189,7 +1173,7 @@ impl Gather {
             }
             from = end;
         }
-        Ok(Spilled { rows: rows.finish()?, tfs: tfs.finish()?, positions: at.finish()? })
+        Ok(Spilled { rows: rows.finish()?.checked(&env.stop)?, tfs: tfs.finish()?.checked(&env.stop)?, positions: at.finish()?.checked(&env.stop)? })
     }
 }
 
@@ -1210,7 +1194,7 @@ fn list(env: &Env, p: &Postings, map: &[u32]) -> io::Result<Kept<Listed>> {
         Ok(())
     };
     crate::scratch::sorted(&env.heap, env.scratch, &env.stop, p.df, env.write(), |a: &Listed, b| a.new.cmp(&b.new), fill, |x| out.push(x))?;
-    out.finish_within(REGION) // each run may have one
+    out.finish_within(REGION)?.checked(&env.stop) // each run may have one
 }
 
 // ---- The lexicon.
@@ -1325,6 +1309,23 @@ impl<'s> Lexicon<'s> {
 }
 
 impl Index {
+    /// Reads every section and compares it with its checksum in the header.
+    pub(crate) fn check_sections(&self, stop: &Stop) -> io::Result<()> {
+        let (Some(table), Some(buf)) = (&self.table, &self.buf) else { return Ok(()) };
+        let bytes: &[u8] = (**buf).as_ref();
+        for &(off, len, want) in table {
+            let mut crc = crc32fast::Hasher::new();
+            for b in bytes[off as usize..(off + len) as usize].chunks(1 << 20) {
+                stop.call()?;
+                crc.update(b);
+            }
+            if crc.finalize() != want {
+                return Err(invalid("a run's bytes differ from what was written of it"));
+            }
+        }
+        Ok(())
+    }
+
     /// At least the length of its longest key, and at most that or `SHORT_GROUP`, without a key read
     /// into memory. A group of the lexicon is no shorter than its keys. A longer group is looked into: rare
     /// terms have their positions there too.
@@ -1433,6 +1434,29 @@ impl<'o> Output<'o> {
             self.put(b)?;
         }
         Ok(())
+    }
+
+    /// `copy`, and the checksum of the bytes: the section's own is made of it.
+    fn copy_summed(&mut self, b: &[u8], stop: &Stop) -> io::Result<crc32fast::Hasher> {
+        self.sum();
+        let before = std::mem::take(&mut self.crc);
+        self.copy(b, stop)?;
+        self.sum();
+        let crc = std::mem::replace(&mut self.crc, before);
+        self.crc.combine(&crc);
+        Ok(crc)
+    }
+
+    /// `copy` of an array, which is checked against what was written of it.
+    pub(crate) fn copy_file<T: crate::Plain>(&mut self, a: Finished<T>, stop: &Stop) -> io::Result<()> {
+        let crc = self.copy_summed(a.bytes(), stop)?;
+        a.check(crc)
+    }
+
+    /// Takes what the buffer has of the open section into its checksum.
+    fn sum(&mut self) {
+        self.crc.update(&self.buf[self.summed..]);
+        self.summed = self.buf.len();
     }
 
     /// Closes the open section: it is `kind`, of field or column `index`.
@@ -1628,7 +1652,7 @@ pub(crate) fn lengths<'s>(env: &Env<'s>, rows: &RowOrder, f: usize, wide: bool, 
             _ => out.extend_from((0..p.n).map(|i| fd.dl(p.row(i)))),
         }
     })?;
-    out.finish()
+    out.finish()?.checked(&env.stop)
 }
 
 /// `col`'s values of the piece `p`, each `2 << code` bytes wide, into the open section.
@@ -1656,12 +1680,12 @@ pub(crate) fn put_ids(env: &Env, rows: &RowOrder, out: &mut Output) -> io::Resul
 pub(crate) fn put_terms(env: &Env, out: &mut Output, post: Option<Spool<u64>>, heads: Spool<u32>, lex: Spool<u8>) -> io::Result<()> {
     if let Some(post) = post {
         out.close(S_POS, 0)?;
-        out.copy(as_bytes(&post.finish()?), &env.stop)?;
+        out.copy_file(post.finish()?, &env.stop)?;
     }
     out.close(S_POST, 0)?;
-    out.copy(as_bytes(&heads.finish()?), &env.stop)?;
+    out.copy_file(heads.finish()?, &env.stop)?;
     out.close(S_LEX_HEADS, 0)?;
-    out.copy(&lex.finish()?, &env.stop)?;
+    out.copy_file(lex.finish()?, &env.stop)?;
     out.close(S_LEX, 0)
 }
 
@@ -1699,11 +1723,13 @@ fn put_text(out: &mut Output, text: &dyn std::fmt::Display) -> io::Result<()> {
     done.map_err(io::Error::other)
 }
 
-/// Field `f`'s sections; `pos` its positions, if they aren't the file's first section.
-pub(crate) fn put_field(env: &Env, rows: &RowOrder, schema: Option<&Schema>, f: usize, plan: &FieldPlan, pos: &[u64], out: &mut Output) -> io::Result<()> {
+/// Field `f`'s sections; `pos` its positions, if they aren't the file's first section, which `read` has
+/// the checksum of after those of the fields before.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn put_field(env: &Env, rows: &RowOrder, schema: Option<&Schema>, f: usize, plan: &FieldPlan, pos: &[u8], read: &mut crc32fast::Hasher, out: &mut Output) -> io::Result<()> {
     let field = |p: &Piece| rows.runs[p.run].fields.get(f);
     if plan.cfg.positions && f > 0 {
-        out.copy(as_bytes(pos), &env.stop)?;
+        read.combine(&out.copy_summed(pos, &env.stop)?);
         out.close(S_POS, f)?;
     }
     rows.pieces(env, |p| put_column(out, field(&p).map(|fd| &fd.dl), &p, plan.dl_code))?;
@@ -1751,13 +1777,13 @@ pub(crate) fn put_field(env: &Env, rows: &RowOrder, schema: Option<&Schema>, f: 
     out.close(S_TEXTS, f)?;
     if plan.nulls {
         let mut bits: Spool<u64> = env.spool()?;
-        let mut w = Sparse::new(&mut bits, &env.stop);
+        let mut w = Sparse::new(&mut bits);
         rows.pieces(env, |p| match field(&p) {
             Some(fd) if !fd.has_nulls() => Ok(()),
             fd => (0..p.n).filter(|&i| fd.is_none_or(|fd| fd.is_null(p.row(i)))).try_for_each(|i| w.or(p.new + i, 1)),
         })?;
-        w.done(rows.total.div_ceil(64))?;
-        out.copy(as_bytes(&bits.finish()?), &env.stop)?;
+        w.done(rows.total.div_ceil(64), &env.stop)?;
+        out.copy_file(bits.finish()?, &env.stop)?;
         out.close(S_NULLS, f)?;
     }
     if plan.ext {
@@ -1808,8 +1834,8 @@ mod tests {
                 write_positions(rows, tfs, |i, _| &positions[i][..], &f, &mut pos2, &env.stop).unwrap();
             }
             assert_eq!(meta2, meta, "{what}");
-            assert!(post2.finish().unwrap()[..] == post, "{what}: postings");
-            assert!(pos2.finish().unwrap()[..] == pos, "{what}: positions");
+            assert!(post2.finish().unwrap().checked(&env.stop).unwrap()[..] == post, "{what}: postings");
+            assert!(pos2.finish().unwrap().checked(&env.stop).unwrap()[..] == pos, "{what}: positions");
         }
         meta.kind
     }
@@ -1903,7 +1929,7 @@ mod tests {
                         let mut got: Spool<u64> = env.spool().unwrap();
                         got.push(9).unwrap();
                         write_ef(&rows, n, l, s, &mut got, &env.stop).unwrap();
-                        assert!(got.finish().unwrap()[..] == want, "{df} of {n} rows from {}, a sample every {} buckets", rows[0], 1 << s);
+                        assert!(got.finish().unwrap().checked(&env.stop).unwrap()[..] == want, "{df} of {n} rows from {}, a sample every {} buckets", rows[0], 1 << s);
                     }
                 }
             }

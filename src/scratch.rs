@@ -18,6 +18,11 @@ use std::sync::Arc;
 use crate::{as_bytes, interrupted, Arr, Plain};
 
 /// Where a build's merge puts its working files: the host's temporary files.
+///
+/// The merge reads them through their maps. It compares every byte with a checksum of what was written
+/// the first time it reads it, the runs' too, so that one the storage has changed is an error
+/// (`InvalidData`). A page that the storage can't read at all is a fault of the mapping, which no
+/// error stands for: SIGBUS on Unix.
 pub trait Scratch {
     /// A new, empty file. It is deleted when it is dropped, or when what `ScratchFile::map` made of
     /// it is.
@@ -228,6 +233,46 @@ impl<T> Deref for Kept<T> {
     }
 }
 
+/// A finished array that nothing has read since it was written. Where it is in a file, its bytes are
+/// compared with those written, by their checksum, the first time they are read: a disk can change one
+/// without a word, and the merge would make a wrong segment of it.
+pub(crate) struct Finished<T> {
+    a: Kept<T>,
+    crc: Option<u32>, // of what was written to its file
+}
+
+impl<T: Plain> Finished<T> {
+    /// The array, read once for its checksum.
+    pub(crate) fn checked(self, stop: &Stop) -> io::Result<Kept<T>> {
+        if self.crc.is_some() {
+            let mut crc = crc32fast::Hasher::new();
+            for b in self.bytes().chunks(1 << 20) {
+                stop.call()?;
+                crc.update(b);
+            }
+            self.check(crc)?;
+        }
+        Ok(self.a)
+    }
+
+    /// Its bytes, for a reader that takes them all, in order, and then calls `check`.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        as_bytes(&self.a)
+    }
+
+    /// Whether `crc`, of the bytes read, is of those written.
+    pub(crate) fn check(&self, crc: crc32fast::Hasher) -> io::Result<()> {
+        match self.crc {
+            Some(want) if crc.finalize() != want => Err(damaged()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn damaged() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "a temporary file's bytes differ from what was written to it")
+}
+
 /// The least a spool's first buffer holds, in bytes.
 const FIRST: usize = 1 << 10;
 
@@ -240,23 +285,24 @@ pub(crate) struct Spool<'s, T> {
     share: usize, // items: the most `buf` holds
     file: Option<Box<dyn ScratchFile + 's>>,
     written: u64, // items in the file
+    crc: Option<crc32fast::Hasher>, // of those; None if it writes through to a file that has its own
 }
 
 impl<'s, T: Plain> Spool<'s, T> {
     /// An empty one with a share of `bytes`.
     pub(crate) fn new(heap: &Heap, scratch: &'s dyn Scratch, bytes: usize) -> io::Result<Spool<'s, T>> {
-        Ok(Spool { heap: heap.clone(), scratch, buf: heap.block(0)?, share: (bytes / std::mem::size_of::<T>()).max(1), file: None, written: 0 })
+        Ok(Spool { heap: heap.clone(), scratch, buf: heap.block(0)?, share: (bytes / std::mem::size_of::<T>()).max(1), file: None, written: 0, crc: Some(Default::default()) })
     }
 
     /// An empty one whose buffer is made now, for exactly `items`: the whole array, or a part of it
     /// at a time.
     pub(crate) fn sized(heap: &Heap, scratch: &'s dyn Scratch, items: usize) -> io::Result<Spool<'s, T>> {
-        Ok(Spool { heap: heap.clone(), scratch, buf: heap.block(items.max(1))?, share: items.max(1), file: None, written: 0 })
+        Ok(Spool { heap: heap.clone(), scratch, buf: heap.block(items.max(1))?, share: items.max(1), file: None, written: 0, crc: Some(Default::default()) })
     }
 
     /// One that writes through to `file`, `bytes` at a time.
     pub(crate) fn through(heap: &Heap, scratch: &'s dyn Scratch, bytes: usize, file: Box<dyn ScratchFile + 's>) -> io::Result<Spool<'s, T>> {
-        Ok(Spool { file: Some(file), ..Spool::sized(heap, scratch, bytes / std::mem::size_of::<T>())? })
+        Ok(Spool { file: Some(file), crc: None, ..Spool::sized(heap, scratch, bytes / std::mem::size_of::<T>())? })
     }
 
     /// How many items it has been given.
@@ -329,24 +375,27 @@ impl<'s, T: Plain> Spool<'s, T> {
         }
         let file = self.file.as_mut().expect("just made");
         file.write_all(as_bytes(&self.buf.v))?;
+        if let Some(crc) = &mut self.crc {
+            crc.update(as_bytes(&self.buf.v));
+        }
         self.written += self.buf.len() as u64;
         self.buf.clear();
         Ok(())
     }
 
     /// The whole array.
-    pub(crate) fn finish(mut self) -> io::Result<Kept<T>> {
+    pub(crate) fn finish(mut self) -> io::Result<Finished<T>> {
         if self.file.is_none() {
-            return Ok(self.buf.into());
+            return Ok(Finished { a: self.buf.into(), crc: None });
         }
         self.flush()?;
-        let (file, written) = (self.file.take().expect("checked above"), self.written);
+        let (file, written, crc) = (self.file.take().expect("checked above"), self.written, self.crc.take());
         drop(self); // its buffer, before anything reads the file
-        mapped(file, written)
+        Ok(Finished { a: mapped(file, written)?, crc: crc.map(crc32fast::Hasher::finalize) })
     }
 
     /// `finish`, the array kept in memory only if it takes at most `bytes` of it.
-    pub(crate) fn finish_within(mut self, bytes: usize) -> io::Result<Kept<T>> {
+    pub(crate) fn finish_within(mut self, bytes: usize) -> io::Result<Finished<T>> {
         if self.file.is_none() && !self.buf.is_empty() && self.buf.capacity() * std::mem::size_of::<T>() > bytes {
             self.flush()?;
         }
@@ -370,6 +419,8 @@ pub(crate) struct Regions<T> {
     /// the first of them goes.
     held: Block<u32>,
     at: Block<u64>,
+    /// Per region of a file, the checksum of what it was given.
+    crcs: Block<crc32fast::Hasher>,
     total: u64,
 }
 
@@ -393,7 +444,8 @@ impl<T: Plain + Default> Regions<T> {
             true => (heap.filled(total as usize, T::default())?, None),
             false => (heap.filled(n * each, T::default())?, Some(scratch.create()?)),
         };
-        Ok(Regions { items, file, each, held: heap.filled(n, 0)?, at, total })
+        let crcs = heap.filled(if fits { 0 } else { n }, crc32fast::Hasher::new())?;
+        Ok(Regions { items, file, each, held: heap.filled(n, 0)?, at, crcs, total })
     }
 
     /// `more` after what region `k` has.
@@ -421,21 +473,36 @@ impl<T: Plain + Default> Regions<T> {
         let n = std::mem::take(&mut self.held[k]) as usize;
         if let (Some(file), true) = (&mut self.file, n > 0) {
             file.seek(io::SeekFrom::Start(self.at[k] * std::mem::size_of::<T>() as u64))?;
-            file.write_all(as_bytes(&self.items[k * self.each..][..n]))?;
+            let bytes = as_bytes(&self.items[k * self.each..][..n]);
+            file.write_all(bytes)?;
+            self.crcs[k].update(bytes);
             self.at[k] += n as u64;
         }
         Ok(())
     }
 
-    /// The whole array, once every region is full.
-    pub(crate) fn finish(mut self) -> io::Result<Kept<T>> {
+    /// The whole array, once every region is full; read once for the regions' checksums.
+    pub(crate) fn finish(mut self, stop: &Stop) -> io::Result<Kept<T>> {
         for k in 0..self.at.len() {
             self.flush(k)?;
         }
         let Some(file) = self.file.take() else { return Ok(self.items.into()) };
-        let total = self.total;
-        drop(self);
-        mapped(file, total)
+        let Regions { items, at: ends, crcs, total, .. } = self;
+        drop(items);
+        let a = mapped(file, total)?;
+        let mut from = 0;
+        for (&end, crc) in ends.iter().zip(crcs.iter()) {
+            let mut read = crc32fast::Hasher::new();
+            for b in as_bytes(&a[from..end as usize]).chunks(1 << 20) {
+                stop.call()?;
+                read.update(b);
+            }
+            if read.finalize() != crc.clone().finalize() {
+                return Err(damaged());
+            }
+            from = end as usize;
+        }
+        Ok(a)
     }
 }
 
@@ -474,6 +541,7 @@ pub(crate) fn sorted<T: Plain>(
     let piece = if fits { PIECE } else { PIECE.min((share - share / 16) / size).max(2) };
     let mut buf = heap.block::<T>(if fits { n } else { piece })?;
     let mut file: Option<Box<dyn ScratchFile>> = None;
+    let mut crc = crc32fast::Hasher::new();
     fill(&mut |x| {
         if buf.len() == buf.capacity() {
             buf.sort_unstable_by(&cmp);
@@ -482,6 +550,7 @@ pub(crate) fn sorted<T: Plain>(
                 file = Some(scratch.create()?);
             }
             file.as_mut().expect("just made").write_all(as_bytes(&buf))?;
+            crc.update(as_bytes(&buf));
             buf.clear();
         }
         buf.push(x);
@@ -493,8 +562,9 @@ pub(crate) fn sorted<T: Plain>(
     }
     let Some(mut file) = file else { return merge_pieces(heap, stop, &buf, piece, &cmp, &mut each) };
     file.write_all(as_bytes(&buf))?;
+    crc.update(as_bytes(&buf));
     drop(buf);
-    let mut items: Kept<T> = mapped(file, n as u64)?;
+    let mut items: Kept<T> = Finished { a: mapped(file, n as u64)?, crc: Some(crc.finalize()) }.checked(stop)?;
     let mut piece = piece;
     while n.div_ceil(piece) > most {
         // larger pieces, `most` made one at a time
@@ -502,7 +572,7 @@ pub(crate) fn sorted<T: Plain>(
         for some in items.chunks(piece * most) {
             merge_pieces(heap, stop, some, piece, &cmp, &mut |x| out.push(x))?;
         }
-        items = out.finish()?;
+        items = out.finish()?.checked(stop)?;
         piece *= most;
     }
     merge_pieces(heap, stop, &items, piece, &cmp, &mut each)
@@ -668,8 +738,9 @@ pub(crate) mod tests {
                 r.extend(k, (got[k]..got[k] + n).map(|i| (k * 100_000 + i) as u32).collect::<Vec<_>>().into_iter()).unwrap();
                 got[k] += n;
             }
+            let stop = Stop::new(&|| false);
             let want: Vec<u32> = sizes.iter().enumerate().flat_map(|(k, &n)| (0..n).map(move |i| (k * 100_000 + i) as u32)).collect();
-            assert!(r.finish().unwrap()[..] == want, "in memory: {fits}");
+            assert!(r.finish(&stop).unwrap()[..] == want, "in memory: {fits}");
         }
     }
 
@@ -688,7 +759,7 @@ pub(crate) mod tests {
                 }
             }
             assert_eq!(s.len(), 30_000);
-            assert!(s.finish().unwrap()[..] == want, "{share} bytes");
+            assert!(s.finish().unwrap().checked(&Stop::new(&|| false)).unwrap()[..] == want, "{share} bytes");
             assert_eq!(files.0.get(), (share < 120_000) as usize);
             assert!(heap.peak() <= share * 3 / 2, "{share}: {}", heap.peak());
         }

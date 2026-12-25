@@ -22,6 +22,9 @@ struct Counts {
     short: AtomicBool,
     /// Whether a file is mapped at half of its length.
     cut: AtomicBool,
+    /// Files mapped so far, and the one of which a byte changes before that (0: none).
+    maps: AtomicU64,
+    damage: AtomicU64,
 }
 
 impl Counts {
@@ -114,6 +117,13 @@ impl ScratchFile for TempFile {
         self.counts.call()?;
         if self.counts.cut.load(Relaxed) {
             self.f.set_len(self.f.metadata()?.len() / 2 / 8 * 8)?;
+        }
+        if self.counts.maps.fetch_add(1, Relaxed) + 1 == self.counts.damage.load(Relaxed) {
+            use std::os::unix::fs::FileExt;
+            let at = self.f.metadata()?.len() * 2 / 3;
+            let mut b = [0];
+            self.f.read_exact_at(&mut b, at)?;
+            self.f.write_all_at(&[b[0] ^ 4], at)?;
         }
         Ok(Arc::new(Mapped { bytes: Segment::map_file(&self.f)?, _file: *self }))
     }
@@ -605,6 +615,40 @@ fn scratch_failure_is_an_error() {
             assert_eq!(build_merge(&c).memory(0).write_to(&files, &mut Full(room)).unwrap_err().kind(), io::ErrorKind::WriteZero);
         }
         assert_eq!(files.counts.live.load(Relaxed), 0);
+    }
+}
+
+/// A byte that changes in any working file, a merged segment's of a pass too, or in any section of a
+/// run, between its writing and its reading: an error, never a segment, and no file left.
+#[test]
+fn damaged_file_is_an_error() {
+    let _g = serial();
+    let c = spilling();
+    let files = Files::new("damaged");
+    let run = |n: u64| {
+        files.counts.maps.store(0, Relaxed);
+        files.counts.damage.store(n, Relaxed);
+        let r = build_merge(&c).memory(0).write_to(&files, &mut Cursor::new(Vec::new()));
+        assert_eq!(files.counts.live.load(Relaxed), 0, "file {n}: files left");
+        r
+    };
+    run(0).unwrap();
+    let maps = files.counts.maps.load(Relaxed);
+    assert!(maps > 30, "{maps} files");
+    let missed: Vec<u64> = (1..=maps).filter(|&n| !run(n).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)).collect();
+    assert!(missed.is_empty(), "of {maps} files, a changed byte of these went unseen: {missed:?}");
+    files.counts.damage.store(0, Relaxed);
+    let whole = runs(&c.parts);
+    let b: &[u8] = (*whole[1]).as_ref();
+    let u = |at: usize, n: usize| b[at..at + n].iter().rev().fold(0usize, |v, &b| v << 8 | b as usize);
+    let table = 64 + 64 * u(52, 2) + 8 * u(54, 2);
+    for e in (0..u(12, 4)).map(|i| table + 32 * i).filter(|&e| u(e + 16, 8) > 0) {
+        let mut words: Vec<u64> = b.chunks(8).map(|w| u64::from_ne_bytes(w.try_into().unwrap())).collect();
+        words[(u(e + 8, 8) + u(e + 16, 8) / 2) / 8] ^= 1 << (8 * ((u(e + 8, 8) + u(e + 16, 8) / 2) % 8));
+        let mut runs = runs(&c.parts);
+        runs[1] = Arc::new(Aligned(words, b.len()));
+        let r = BuildMerge::new(c.schema.clone(), runs).memory(0).write_to(&files, &mut Cursor::new(Vec::new()));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidData, "a changed byte in the section of kind {}", u(e, 2));
     }
 }
 

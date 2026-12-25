@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::seg::stream::{self, Against, Env, FieldPlan, Gather, Lexicon, Output, Part, RowOrder, Section, Stretch, Summary, Target};
 use crate::seg::{self, Index, Meta, Order, SegMeta};
-use crate::scratch::{sorted, vector, Block, Kept, Regions, Room, Scratch, Spool};
+use crate::scratch::{sorted, vector, Block, Finished, Kept, Regions, Room, Scratch, Spool};
 use crate::walk::{Key, Walk};
 use crate::{bad_input, column, interrupted, invalid, refuse, Buf, ColumnSpec, Schema, SegmentInfo};
 
@@ -221,7 +221,7 @@ fn number<'a>(env: &Env, runs: &'a [Index], numbering: &Numbering) -> io::Result
         for (k, idx) in runs.iter().enumerate() {
             stretches.push(Stretch { run: k as u32, len: idx.rows() as u32 })?;
         }
-        return Ok(RowOrder { runs, sorted, stretches: stretches.finish()?, total });
+        return Ok(RowOrder { runs, sorted, stretches: stretches.finish()?.checked(&env.stop)?, total });
     }
     let rank = |k: usize, place: usize| -> Rank {
         let r = sorted[k].as_ref().map_or(place, |s| s[place] as usize);
@@ -262,7 +262,7 @@ fn number<'a>(env: &Env, runs: &'a [Index], numbering: &Numbering) -> io::Result
             next.push(std::cmp::Reverse(rank(k, end)));
         }
     }
-    Ok(RowOrder { runs, sorted, stretches: stretches.finish()?, total })
+    Ok(RowOrder { runs, sorted, stretches: stretches.finish()?.checked(&env.stop)?, total })
 }
 
 /// A row of a run whose rows are put in order anew.
@@ -294,7 +294,7 @@ fn sort_rows(env: &Env, idx: &Index, by: usize, fits: bool) -> io::Result<Kept<u
     let fill = |push: &mut dyn FnMut(Row) -> io::Result<()>| (0..idx.rows()).try_for_each(|r| push(Row { id: idx.id(r), len: len(r), row: r as u32 }));
     let by = |a: &Row, b: &Row| (a.len, a.id, a.row).cmp(&(b.len, b.id, b.row));
     sorted(&env.heap, env.scratch, &env.stop, idx.rows(), env.share() / 2, by, fill, |r| out.push(r.row))?;
-    out.finish()
+    out.finish()?.checked(&env.stop)
 }
 
 /// For each run, the output's row of each of its rows; one run's after another's. In memory if
@@ -335,7 +335,7 @@ fn row_map(env: &Env, rows: &RowOrder, fits: bool) -> io::Result<Kept<u32>> {
         let by = |a: &Place, b: &Place| (a.run, a.row).cmp(&(b.run, b.row));
         sorted(&env.heap, env.scratch, &env.stop, anew, env.share() / 2, by, fill, |x| map.extend(x.run as usize, std::iter::once(x.new)))?;
     }
-    map.finish()
+    map.finish(&env.stop)
 }
 
 /// Merges `runs` into one segment.
@@ -344,6 +344,7 @@ fn merge(env: &Env, schema: Option<&Schema>, numbering: &Numbering, runs: Vec<Bu
     let mut opened = env.heap.block(runs.len())?;
     for run in runs {
         let (idx, room) = open(env, &run)?;
+        idx.check_sections(&env.stop)?; // the reads that follow trust what they find
         opened.push(idx);
         rooms.push(room);
     }
@@ -379,11 +380,15 @@ fn merge(env: &Env, schema: Option<&Schema>, numbering: &Numbering, runs: Vec<Bu
     let rows = number(env, runs, numbering)?;
     let Terms { n: terms, pos, spans } = Terms::write(env, &rows, &fields, &mut out)?;
     let ids_code = stream::put_ids(env, &rows, &mut out)?;
+    let mut read = crc32fast::Hasher::new();
     for f in 0..nf {
-        let (from, to) = spans[f];
-        stream::put_field(env, &rows, schema, f, &fields[f], pos.as_ref().map_or(&[], |p| &p[from as usize..to as usize]), &mut out)?;
+        let (from, to) = (8 * spans[f].0 as usize, 8 * spans[f].1 as usize);
+        stream::put_field(env, &rows, schema, f, &fields[f], pos.as_ref().map_or(&[], |p| &p.bytes()[from..to]), &mut read, &mut out)?;
     }
-    drop((pos, spans));
+    if let Some(pos) = pos {
+        pos.check(read)?; // every field's, one after another
+    }
+    drop(spans);
     let mut inputs = env.heap.block(runs.len())?;
     for c in 0..nc {
         inputs.clear();
@@ -400,7 +405,7 @@ struct Terms {
     n: usize,
     /// The positions of every field after the first, one field's after another's, and where each
     /// field's are.
-    pos: Option<Kept<u64>>,
+    pos: Option<Finished<u64>>,
     spans: Block<(u64, u64)>,
 }
 

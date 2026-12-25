@@ -139,8 +139,9 @@ fn map(path: &Path) -> io::Result<Bytes> {
 }
 
 impl Write for TempFile {
-    /// Past `temp_file_limit` this raises Postgres's own error.
+    /// Past `temp_file_limit` this raises Postgres's own error, and a cancel its own.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        pgrx::check_for_interrupts();
         let bytes = &bytes[..bytes.len().min(WRITE)];
         // SAFETY: an open file, and as many bytes as it says.
         let n = unsafe { pg_sys::FileWrite(self.file, bytes.as_ptr().cast(), bytes.len(), self.at as pg_sys::off_t, pg_sys::WaitEventIO::WAIT_EVENT_BUFFILE_WRITE) };

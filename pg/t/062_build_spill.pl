@@ -340,25 +340,29 @@ if (wanted('i'))
 	ok($node->log_contains(qr/temporary file: path "base\/pgsql_tmp\/pgsql_tmp\d+\.\d+\.fileset\/p\d+-\d+", size \d+/), "(i) and a parallel one's");
 }
 
-# (j) a run whose header changed on disk is refused as a file's error, not as a corrupt index
+# (j) a byte of a run that changed on disk, in its header or anywhere else, is a file's error: nothing of
+# it reaches the index
 if (wanted('j'))
 {
-	for my $workers (0, 2)
+	for ([ 0, 0 ], [ 0, 0.5 ], [ 2, 0.5 ], [ 2, 0.9 ])
 	{
+		my ($workers, $where) = @$_;
+		my $what = "(j) $workers workers, a run damaged at $where of its length";
 		my $s = session($workers);
 		park($s, 'bitbm25-build-merge', $create);
-		for my $file (grep { -s $_ > 4096 } files())
-		{
-			open my $f, '+<:raw', $file or die "$file: $!";
-			seek $f, 40, 0;
-			print $f 'damaged!';
-			close $f;
-		}
+		my ($file) = sort { -s $b <=> -s $a } files();
+		open my $f, '+<:raw', $file or die "$file: $!";
+		my $at = int((-s $file) * $where) + 40;
+		seek $f, $at, 0;
+		read $f, my $byte, 1;
+		seek $f, $at, 0;
+		print $f chr(ord($byte) ^ 4);
+		close $f;
 		$q->(q{SELECT injection_points_detach('bitbm25-build-merge'); SELECT injection_points_wakeup('bitbm25-build-merge')});
-		like(finished($s), qr/ERROR:  58030: could not merge the temporary files of a bitbm25 build\n.*See bitbm25 error io-error\./s, "(j) $workers workers: a damaged run fails the build");
-		no_file("(j) $workers workers: no file is left");
+		like(finished($s), qr/ERROR:  58030: could not merge the temporary files of a bitbm25 build\n.*See bitbm25 error io-error\./s, "$what: the build fails");
+		no_file("$what: no file is left");
 		$s->quit;
-		builds("(j) $workers workers", $workers);
+		builds($what, $workers);
 	}
 }
 
