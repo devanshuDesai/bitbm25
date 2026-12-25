@@ -2278,7 +2278,7 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
 pub(crate) fn score_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], sink: &mut dyn FnMut(&Index, u32, u64, &[f32; 64])) {
     let shape = Shape::Any;
     let mut s = Scan::<false>::new(seg, &shape);
-    s.filters = SegFilters::new(&plan.filters);
+    s.filters = SegFilters::new(seg.idx, &plan.filters);
     *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
     let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
     let (blocks, mut any, mut scores) = (seg.idx.blocks(), [0u64; WINDOW as usize], [0f32; 64]);
