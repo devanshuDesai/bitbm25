@@ -2,7 +2,7 @@
 # mappings it verified, across sessions.
 #   (a) a competing destination: VACUUM's build of a missing cache file parks after its copy while
 #       another session puts the wrong segment's bytes (a header-valid file) at its path; VACUUM
-#       checksums what it finds, logs cache-file-mismatch and renames its verified file over it,
+#       checksums what it finds, logs cache-file-mismatch and puts a verified file in its place,
 #       so a fresh session answers exactly. Positive control: a valid copy is kept (same inode),
 #       nothing logged.
 #   (b) S1 kept live across two attempts (RC-I18): an inserter merge cancelled at
@@ -171,6 +171,7 @@ for my $valid (0, 1)
 	two_segments($ta);
 	my ($s1) = files($ta);
 	my $chain = chain_of($s1);
+	my $whole = slurp_file($s1);
 	unlink $s1 or die "no cache file $s1";
 	my $log = -s $node->logfile;
 	my $vac = parked_vacuum($ta, 'bitbm25-cache-build-after-copy');
@@ -186,7 +187,9 @@ for my $valid (0, 1)
 	else
 	{
 		ok($node->log_contains(qr/cache file \S*$chain-\S* whose bytes differ.*cache-file-mismatch/, $log), "$case: the mismatch is logged, naming the file");
-		isnt((stat $s1)[1], $ino, "$case: the verified file replaced it");
+		# (by its bytes: VACUUM removes the wrong file before it makes the new one, which ext4 can give
+		# the same inode)
+		ok(slurp_file($s1) eq $whole, "$case: the verified file replaced it");
 	}
 	is($sql->("SELECT bitbm25.test_segments('${ta}_idx'::regclass)"), 1, "$case: the run was merged");
 	is($count->($ta, 'x17'), $heap->($ta, 'x17'), "$case: a fresh session answers as the heap does");
