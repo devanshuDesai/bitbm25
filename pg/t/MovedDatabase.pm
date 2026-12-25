@@ -30,7 +30,7 @@ my @matches = (
 	['a term', 'docs', q{body ==> 'w7'}, q{body ~ '\mw7\M'}],
 	['a phrase', 'docs', q{body ==> '"w1 w7"'}, q{body ~ '\mw1 w7\M'}],
 	['filters on covered columns', 'docs', q{body ==> 'w7 OR w8' AND cat = 'c3' AND n < 60}, q{body ~ '\mw[78]\M' AND cat = 'c3' AND n < 60}],
-	['a keyword under a collation of its own', 'coll', q{body ==> 'w7' AND k = 'k3'}, q{body ~ '\mw7\M' AND k = 'k3'}],
+	['a keyword under a collation of its own', 'coll', q{body ==> 'w7' AND k = 'k2'}, q{body ~ '\mw7\M' AND k = 'k2'}],
 	['jsonb', 'js', q{meta ->> 'title' ==> 'w7' AND (meta ->> 'n')::int8 < 60}, q{meta ->> 'title' ~ '\mw7\M' AND (meta ->> 'n')::int8 < 60}],
 	['an alias in a partial index', 'expr', q{bitbm25.alias(body, 'whole') ==> 'w7' AND live}, q{body ~ '\mw7\M' AND live}],
 	['an expression in a partial index', 'expr', q{upper(body) ==> 'w7' AND live}, q{body ~ '\mw7\M' AND live}],
