@@ -131,7 +131,7 @@ lives_on($node, 'crashed', '(e) a copy replayed from WAL', 40001);
 # ---- (d) nothing of a dropped database stays, from any tablespace ----
 $sql->('DROP DATABASE app');
 delete $plain->{'an unlogged table'}; # (emptied by the crash)
-answers($node, 'plain');
+answers($node, 'plain', 'an unlogged table');
 isnt($cached->($app), '', '(d) app dropped: no sweep looks for its files before an hour is over');
 $hours_pass->();
 same_answers(answers($node, 'plain', 'an unlogged table'), $plain, '(d) then another database answers as before');
