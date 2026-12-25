@@ -513,7 +513,6 @@ mod tests {
         drop(files.file());
         assert_eq!(temporary_files(), 0, "one never mapped goes too");
     }
-}
 
     /// Unwinds past what `hold` makes of a temporary file with 10 bytes, as an error does, once a cancel has
     /// come: nothing that is dropped may raise it, or the backend aborts and the server restarts.
@@ -558,3 +557,4 @@ mod tests {
             f
         });
     }
+}

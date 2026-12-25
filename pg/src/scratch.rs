@@ -153,6 +153,9 @@ impl Write for TempFile {
     /// Past `temp_file_limit` this raises Postgres's own error, and a cancel its own. But not while an
     /// error unwinds: a `BufWriter` it drops writes what it still holds, to a file that is about to go.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if std::thread::panicking() {
+            return Err(io::Error::other("the file goes with an error"));
+        }
         pgrx::check_for_interrupts();
         let bytes = &bytes[..bytes.len().min(WRITE)];
         // SAFETY: an open file, and as many bytes as it says.
@@ -168,9 +171,6 @@ impl Write for TempFile {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if std::thread::panicking() {
-            return Err(io::Error::other("the file goes with an error"));
-        }
         Ok(())
     }
 }
@@ -188,14 +188,28 @@ impl Seek for TempFile {
 }
 
 impl ScratchFile for TempFile {
+    fn name(&self) -> String {
+        self.path().display().to_string()
+    }
+
     fn map(self: Box<Self>) -> io::Result<Bytes> {
         self.mapped()
     }
 }
 
-    fn name(&self) -> String {
-        self.path().display().to_string()
-    }
+/// Runs `f`, which lets a file go, with interrupts held, as Postgres's own abort does. fd.c logs the file's
+/// size (`log_temp_files`) or what failed, and a report below ERROR ends in CHECK_FOR_INTERRUPTS, which
+/// would raise a pending cancel. Where `f` runs because an error unwinds, that second one would abort the
+/// backend and restart the server; and nothing holds them there yet, since an ERROR sets the count to 0.
+/// The cancel is heard at the next check, or goes with the statement that failed.
+fn holding(f: impl FnOnce()) {
+    // SAFETY: this backend's counter, as HOLD_INTERRUPTS raises it.
+    unsafe { pg_sys::InterruptHoldoffCount += 1 };
+    crate::inject::injection_point(c"bitbm25-build-file-closing");
+    f();
+    // SAFETY: as RESUME_INTERRUPTS lowers it.
+    unsafe { pg_sys::InterruptHoldoffCount -= 1 };
+}
 
 impl Drop for TempFile {
     fn drop(&mut self) {
@@ -216,20 +230,6 @@ fn grown(_bytes: i64) {
 /// A mapped file. The mapping goes first, then the file (fields are dropped in order).
 struct Mapped<F> {
     bytes: Bytes,
-/// Runs `f`, which lets a file go, with interrupts held, as Postgres's own abort does. fd.c logs the file's
-/// size (`log_temp_files`) or what failed, and a report below ERROR ends in CHECK_FOR_INTERRUPTS, which
-/// would raise a pending cancel. Where `f` runs because an error unwinds, that second one would abort the
-/// backend and restart the server; and nothing holds them there yet, since an ERROR sets the count to 0.
-/// The cancel is heard at the next check, or goes with the statement that failed.
-fn holding(f: impl FnOnce()) {
-    // SAFETY: this backend's counter, as HOLD_INTERRUPTS raises it.
-    unsafe { pg_sys::InterruptHoldoffCount += 1 };
-    crate::inject::injection_point(c"bitbm25-build-file-closing");
-    f();
-    // SAFETY: as RESUME_INTERRUPTS lowers it.
-    unsafe { pg_sys::InterruptHoldoffCount -= 1 };
-}
-
     _file: F,
 }
 
