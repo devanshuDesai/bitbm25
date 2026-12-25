@@ -195,14 +195,15 @@ for my $analyzed ('false', 'true') {
 }
 
 # A fresh reference (I22): a new backend's reference build over a capture read in session A, with
-# writers paused, is complete, and its peak is the same within 64 kB whether A holds 100 MB of
-# parts or none.
+# writers paused, is complete, and its peak is the same within 64 kB whether A holds 16 MB of
+# parts or none. (Each of its queries takes seconds: 100 MB took one past a session's timer of three
+# minutes on a slow machine.)
 {
 	$q->(q{
 		CREATE TABLE fr (id int, body text);
 		INSERT INTO fr VALUES (0, 'seed');
 		CREATE INDEX fr_idx ON fr USING bitbm25 (body) WITH (max_mutable_segment_size = 2147483647);
-		INSERT INTO fr SELECT g, 'w' || g % 10 || ' ' || bitbm25.test_entropy_text(g, 9000) FROM generate_series(1, 12000) g;
+		INSERT INTO fr SELECT g, 'w' || g % 10 || ' ' || bitbm25.test_entropy_text(g, 9000) FROM generate_series(1, 2000) g;
 	});
 	my $a = $node->background_psql('postgres', on_error_stop => 0);
 	$a->set_query_timer_restart();
@@ -214,7 +215,7 @@ for my $analyzed ('false', 'true') {
 	$a->query_safe('SET bitbm25.enable_pending_reuse = on');
 	$a->query_safe(q{SELECT count(*) FROM fr WHERE body ==> 'w1'});
 	my $held = $a->query_safe(q{SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr_idx'::regclass)});
-	cmp_ok($held, '>=', 100_000_000, "A holds 100 MB of parts ($held bytes)");
+	cmp_ok($held, '>=', 16_000_000, "A holds 16 MB of parts ($held bytes)");
 	my ($some, $c1) = split /,/, $fresh->();
 	is($c1, 'true', 'and complete with A holding them');
 	cmp_ok(abs($some - $none), '<=', 64 * 1024, "its peak is the same within 64 kB ($none, $some)");
