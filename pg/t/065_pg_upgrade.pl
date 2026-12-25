@@ -72,7 +72,8 @@ sub upgrade
 	my $collation = q{SELECT oid FROM pg_collation WHERE collname = 'own'};
 	my $file = q{SELECT pg_relation_filepath('docs_idx'), oid FROM pg_class WHERE relname = 'docs_idx'};
 	my $installed = q{SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'};
-	my %was = map { $_ => $old->safe_psql('app', $_) } $collation, $file, $installed;
+	my $objects = q{SELECT count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid AND d.refclassid = 'pg_extension'::regclass WHERE e.extname = 'pg_bitbm25' AND d.deptype = 'e'};
+	my %was = map { $_ => $old->safe_psql('app', $_) } $collation, $file, $installed, $objects;
 	$old->stop;
 
 	my $dir = PostgreSQL::Test::Utils::tempdir();
@@ -106,7 +107,8 @@ sub upgrade
 	isnt($new->safe_psql('app', $collation), $was{$collation}, "$what: a collation gets another OID");
 	is($new->safe_psql('app', q{SELECT to_regclass('docs_bad') IS NULL}), 't', "$what: an invalid index is left behind");
 	is(definitions($new, 'app'), $definitions, "$what: the indexes keep their definitions");
-	is($new->safe_psql('app', $installed), $was{$installed}, "$what: and the extension its version");
+	is($new->safe_psql('app', $installed), $was{$installed}, "$what: the extension keeps its version");
+	is($new->safe_psql('app', $objects), $was{$objects}, "$what: and every object of it");
 
 	my $offered = $new->safe_psql('app', q{SELECT default_version FROM pg_available_extensions WHERE name = 'pg_bitbm25'});
 	is(-e 'update_extensions.sql' ? 1 : 0, $offered ne $was{$installed} ? 1 : 0, "$what: pg_upgrade writes the script that updates an earlier pg_bitbm25");

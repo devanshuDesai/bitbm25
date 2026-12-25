@@ -49,7 +49,8 @@ my $indexes = q{FROM pg_class c JOIN pg_am a ON a.oid = c.relam JOIN pg_index i 
 
 # Fills the empty database `$db`, `placed` and its index in `$tablespace` if one is given. docs_idx ends
 # with 150 excluded rows and 40 pending ones, and docs_bad is what a failed CREATE INDEX CONCURRENTLY
-# leaves.
+# leaves. The setting on docs makes every build of docs_idx a parallel one, on an empty table too, as
+# pg_upgrade and pg_restore make it.
 sub setup
 {
 	my ($node, $db, $tablespace) = @_;
@@ -61,7 +62,7 @@ sub setup
 	$node->safe_psql($db, qq{
 		CREATE EXTENSION pg_bitbm25;
 		CREATE COLLATION own (provider = libc, locale = 'C');
-		CREATE TABLE docs (id int PRIMARY KEY, body text, cat text COLLATE "C", n int, price numeric(10, 2));
+		CREATE TABLE docs (id int PRIMARY KEY, body text, cat text COLLATE "C", n int, price numeric(10, 2)) WITH (parallel_workers = 2);
 		CREATE TABLE coll (id int, body text, k text COLLATE own);
 		CREATE TABLE js (id int, meta jsonb);
 		CREATE TABLE expr (id int, body text, live boolean);
@@ -93,7 +94,8 @@ sub setup
 }
 
 # What each query answers in `$db`, by name, but for those named in `@without`: the rows with their
-# scores, the best ten, a count, an aggregate, and what the two views hold.
+# scores, the best ten, a count, an aggregate, a highlight (which the planner binds through the
+# function's support function), and what the two views hold.
 sub answers
 {
 	my ($node, $db, @without) = @_;
@@ -101,6 +103,7 @@ sub answers
 	$ask{'the best ten'} = "SELECT id, bitbm25.score(ctid) FROM docs WHERE $either[0] ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10";
 	$ask{'a count'} = count_of($either[0]);
 	$ask{'an aggregate'} = aggregate_of($either[0]);
+	$ask{'a highlight'} = q{SELECT id, bitbm25.highlight(body) FROM docs WHERE body ==> 'w7' AND n < 10 ORDER BY id};
 	$ask{'a view'} = 'SELECT * FROM found ORDER BY id';
 	$ask{'a materialized view'} = 'SELECT * FROM kept ORDER BY id';
 	delete @ask{@without};
@@ -127,7 +130,7 @@ sub verified
 {
 	my ($node, $db, $what) = @_;
 	my ($ret, $out, $err) = $node->psql($db, "SELECT c.oid::regclass, bitbm25.verify(c.oid::regclass, deep => true) $indexes");
-	is($ret, 0, "$what: verify passes") or diag($err);
+	is($ret, 0, "$what: verify passes") or diag($err // '');
 	is(scalar(split /\n/, $out), 9, "$what: for each of the 9 indexes") or diag($out);
 }
 
