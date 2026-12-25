@@ -1862,7 +1862,8 @@ mod tests {
             }
         }
         let skill = std::fs::read_to_string(root.join("docs/agent-skill/SKILL.md")).unwrap();
-        assert!(skill.contains("when results look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`") || skill.contains("When results look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`"));
+        assert!(skill.contains("When results look wrong, run `explain_query`. When a query is slow, start with plain `EXPLAIN` and `index_info`."));
+        assert!(skill.contains("Run `EXPLAIN (ANALYZE)` only on a statement that is safe to run again: it executes the statement, writes included"), "the agent guide must say EXPLAIN (ANALYZE) runs the statement");
     }
 
     // ---- final review fixes ----

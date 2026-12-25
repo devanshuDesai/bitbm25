@@ -14,11 +14,11 @@ A file the index uses outside its pages (cache files, build scratch files) could
 
 ## Diagnose
 
-The DETAIL has the step that failed (`open`, `create`, `write`, `rename`, ...) and the OS error; the server log names the file. A cache file is rebuilt only when it is missing or its bytes are damaged; when its directory kept vanishing under the build (8 attempts), the DETAIL names the last error.
+The message names the operation and, for a build, its file. For a cache file, the DETAIL has the step that failed (`open`, `create`, `write`, `rename`, ...) and the OS error. For a build scratch file, the DETAIL has the OS error, or for a segment the engine rejected, the engine's reason. The server log names the file. A cache file is rebuilt only when it is missing or its bytes are damaged; when its directory kept vanishing under the build (8 attempts), the DETAIL names the last error.
 
 ## Fix
 
-Read the path in the server log, then free disk space or fix permissions on that filesystem and rerun. For a `map:` DETAIL, also check the process's memory and address-space limits. If a build reports an invalid scratch segment, check the scratch file and its storage before retrying the build. Cache files are in the data directory; build scratch files are in the index's tablespace.
+Read the path in the server log, then free disk space or fix permissions on that filesystem and rerun. For a `map:` DETAIL, also check the process's memory and address-space limits. If a build rejected a scratch segment, record its path from the message and check the storage of the index's tablespace before retrying the build. A failed build removes its scratch directory, so the file itself is normally gone; inspect it only if it remains. Cache files are in the data directory; build scratch files are in the index's tablespace.
 
 ## Example
 

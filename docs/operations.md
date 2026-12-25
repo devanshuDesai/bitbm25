@@ -475,9 +475,12 @@ rows, segments, bytes, workers and seconds.
   all take room. Look for long-running writers, and run `VACUUM` on the table, which frees the
   claims of writers that died.
 - **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** A file operation on a cache file or
-  build scratch file failed, and the DETAIL names the step and its error. Check the path in the
-  server log for free space, permissions and removal on that filesystem. If a build reports an
-  invalid scratch segment, check the scratch file and its storage before retrying. For a DETAIL that starts `map:`, the
+  build scratch file failed. The message names the operation, and the DETAIL has its error: the
+  OS error, or for a scratch segment the engine rejected, the engine's reason. Check the path in the
+  server log for free space, permissions and removal on that filesystem. If a build rejected a
+  scratch segment, record its path from the message and check the storage of the index's
+  tablespace before retrying. A failed build removes its scratch directory, so the file itself is
+  normally gone; inspect it only if it remains. For a DETAIL that starts `map:`, the
   system refused to open or map a cache file: also check the process's memory and address-space
   limits. This is not corruption. Cache files are in the data directory. A build's scratch files are
   in the index's tablespace.
