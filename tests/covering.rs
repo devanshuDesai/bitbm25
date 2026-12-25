@@ -1708,7 +1708,7 @@ mod spill {
         let s = kinds();
         let cols = [0u16, 4, 6, 7]; // int, bool, date, timestamp
         let mut spilled = 0;
-        for seed in 0..60 {
+        for seed in 0..72 {
             let mut next = rand(seed * 5 + 2);
             let mut all = rows(seed + 500, &s, 3_000);
             for r in &mut all {
@@ -1719,7 +1719,15 @@ mod spill {
                 }
             }
             let col = |next: &mut dyn FnMut() -> u64| cols[(next() % 4) as usize];
-            let keys: Vec<GroupKey> = (0..1 + next() % 3).map(|_| GroupKey::Column(col(&mut next))).collect();
+            // the last seeds: 7 to 9 keys (words hold 8), of which only the last tells its NULLs from its zeros
+            let keys: Vec<u16> = match seed {
+                0..60 => (0..1 + next() % 3).map(|_| col(&mut next)).collect(),
+                _ => {
+                    let (n, last) = (6 + seed as usize % 3, cols[seed as usize / 3 % 4]);
+                    cols.iter().cycle().filter(|&&c| c != last).take(n).chain([&last]).copied().collect()
+                }
+            };
+            let keys: Vec<GroupKey> = keys.into_iter().map(GroupKey::Column).collect();
             let aggs: Vec<Agg> = (0..1 + next() % 5)
                 .map(|_| {
                     let a = match next() % 6 {

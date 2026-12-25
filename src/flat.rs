@@ -274,9 +274,9 @@ impl Flat {
     fn new_group(&mut self, key: &[u64], nulls: u64, h: u64, m: &mut Meter) -> io::Result<usize> {
         let n = self.len();
         if (n + 1) * 4 > self.table.len() * 3 {
-            // the table is made again from the groups: the old one goes first
+            // the table is made again from the groups, at the size they need: the old one goes first
             m.give(buffer_of(&self.table));
-            let size = (self.table.len() * 2).max(16);
+            let size = ((n + 1) * 4 / 3 + 1).next_power_of_two().max(16);
             self.table = Vec::new();
             let mut table = m.exact(size)?;
             table.resize(size, 0);
