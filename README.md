@@ -25,9 +25,9 @@ the lower id.
 
 A segment orders its rows by length and groups them into 64-row blocks, so the rows of a block are
 about equally long. (A build orders equal lengths by id, and so all rows of an index without text.
-Later merges keep the order they find among equal lengths, and rows without text as they came.) A
-term's best possible score in a block then follows from the largest tf it has there and the block's
-shortest row; nothing about bounds is stored per posting.
+Later segments and merges keep both as they came.) A term's best possible score in a block then
+follows from the largest tf it has there and the block's shortest row; nothing about bounds is stored
+per posting.
 
 - **Postings,** per term, in whichever of four forms is smallest for it, as long as decoding stays
   fast: one or two rows inline in the lexicon; Elias-Fano over row numbers with a bucket per block;
