@@ -1,6 +1,6 @@
 //! The merge that ends a build: the runs a build cut, as one segment, written front to back.
 //!
-//! The segment is byte for byte `Merge::write_to`'s. That merge holds arrays as long as the table;
+//! The segment is byte for byte the one of `Merge::as_one_build`. That merge holds arrays as long as the table;
 //! this one reads every section of the output from the runs in the order it is written, since each
 //! run already has its rows, its terms and its keywords in the output's order. What it holds is a
 //! cursor per run, and buffers and arrays it can put in files (`scratch`).
@@ -12,9 +12,9 @@ use crate::seg::stream::{self, Against, Env, FieldPlan, Gather, Lexicon, Output,
 use crate::seg::{self, Index, Meta, Order, SegMeta};
 use crate::scratch::{called, sorted, vector, Block, Finished, Kept, Regions, Room, Scratch, Spool};
 use crate::walk::{Key, Walk};
-use crate::{bad_input, column, interrupted, invalid, refuse, Buf, ColumnSpec, Schema, SegmentInfo};
+use crate::{bad_input, column, interrupted, invalid, refuse, Buf, ColumnSpec, Schema, SegmentInfo, Ties};
 
-/// The merge that ends a CREATE INDEX: `Merge::write_to` for the runs one build wrote, inside a
+/// The merge that ends a CREATE INDEX: `Merge::as_one_build` for the runs one build wrote, inside a
 /// budget at any size, its working state in the host's temporary files.
 ///
 /// The runs are segment files of this build's `Builder`, oldest first, none of their rows left out.
@@ -75,7 +75,7 @@ impl BuildMerge {
         crate::check_inputs(runs.len())?;
         if runs.is_empty() {
             // no rows: the schema's segment, which has nothing to stream
-            let seg = crate::merged_in_memory(&[], schema, 1, &*stop)?;
+            let seg = crate::merged_in_memory(&[], schema, Ties::Ids, 1, &*stop)?;
             seg.write_to(out)?;
             return Ok(seg.info());
         }
@@ -592,7 +592,7 @@ mod tests {
             .map(|_| {
                 let mut o = BuildOptions::default();
                 o.schema = Some(s.clone());
-                Builder::new(o).unwrap()
+                Builder::new(o).unwrap().as_one_build()
             })
             .collect();
         for i in 0..n {
@@ -608,7 +608,7 @@ mod tests {
         b.into_iter().map(|b| Arc::into_inner(b.finish().unwrap().0).unwrap()).collect()
     }
 
-    /// The output's rows, and each run's rows in them, are what `Merge::write_to`'s sort gives: for a
+    /// The output's rows, and each run's rows in them, are what `Merge::as_one_build`'s sort gives: for a
     /// serial build's runs, a parallel one's, rows anywhere, no text, and runs in another field's
     /// order; in memory and in files.
     #[test]
@@ -624,7 +624,7 @@ mod tests {
                 let runs = runs(3_500, fields, own, &mut x, to, 5);
                 let views: Vec<crate::SegView> = runs.iter().map(|r| (r, &[][..])).collect();
                 let (mut want, mut ids) = (Vec::new(), Vec::new());
-                new_order(&views, Order::Length, by, &mut want, &mut ids, &mut HostTicker::new(&|| false)).unwrap();
+                new_order(&views, Order::Length, Ties::Ids, by, &mut want, &mut ids, &mut HostTicker::new(&|| false)).unwrap();
                 let numbering = Numbering { order: Order::Length, meta: SegMeta { schema: SchemaId::default(), order_field: (fields > 0).then_some(by as u16) } };
                 assert_eq!(numbering.ascends(&runs[0]), own.is_none_or(|own| own as usize == by));
                 for memory in [usize::MAX, 0] {

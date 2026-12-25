@@ -7,7 +7,7 @@
 //!                                                   prepared, then assembled under a scratch directory
 //!      | runs <docs> <runs> <how> <MiB> [<rows>]    the merge that ends a build, from its runs' files into
 //!                                                   a file, in that much memory (0: no limit); on a
-//!                                                   version without `BuildMerge`, `Merge::write_to`
+//!                                                   version without `BuildMerge`, `Merge::as_one_build`
 //!                                                   under a scratch directory, which takes what it needs
 //!      | query <docs>                               ranked queries and counts over one serial build
 //! <how> the rows were split: `appended` (each segment's ids after the last's), `dealt` (a run of 680
@@ -168,7 +168,7 @@ fn end_build(runs: &[std::path::PathBuf], what: &str, memory: usize, dir: &std::
 fn end_build(runs: &[std::path::PathBuf], what: &str, _: usize, dir: &std::path::Path, to: &std::path::Path) -> (u64, u64, u64) {
     let parts = runs.iter().map(|p| Part::new(bitbm25::Segment::open(p).unwrap(), None)).collect();
     let mut out = std::io::BufWriter::new(std::fs::File::create(to).unwrap());
-    let bytes = merge(parts, what).scratch(dir).write_to(&mut out).unwrap().bytes;
+    let bytes = merge(parts, what).as_one_build().scratch(dir).write_to(&mut out).unwrap().bytes;
     std::io::Write::flush(&mut out).unwrap();
     (bytes, bytes, bytes) // at least: it assembles the segment in a working file
 }
@@ -180,6 +180,9 @@ fn segment(docs: &[String], ids: impl Iterator<Item = u64>, what: &str, flush: b
         o.tuning = "order=added".into(); // as pg_bitbm25 flushes rows without text
     }
     let mut b = Builder::new(o).unwrap();
+    if !flush {
+        b = b.as_one_build();
+    }
     let mut r = Rng(0x2545f4914f6cdd1d ^ docs.len() as u64);
     for (d, id) in docs.iter().zip(ids) {
         match what {
@@ -218,6 +221,17 @@ fn merge(parts: Vec<Part>, what: &str) -> Merge {
     }
     .unwrap()
 }
+
+/// `as_one_build` for commits before it, whose builders and merges all kept one order. (Where the type
+/// has the method, that is the one called.)
+#[allow(dead_code)]
+trait Before: Sized {
+    fn as_one_build(self) -> Self {
+        self
+    }
+}
+impl Before for Merge {}
+impl Before for Builder {}
 
 /// Row `i`'s heap address: 16 rows a page, as (page, offset) packed for a Postgres host.
 fn tid(i: u64) -> u64 {
@@ -301,7 +315,7 @@ fn main() {
             std::fs::create_dir_all(&scratch).unwrap();
             let mut out = Vec::new();
             phase("parts", || {
-                tables.into_iter().for_each(|parts| drop(merge(parts, what(4)).scratch(&scratch).write_to(&mut out).unwrap()));
+                tables.into_iter().for_each(|parts| drop(merge(parts, what(4)).as_one_build().scratch(&scratch).write_to(&mut out).unwrap()));
                 format!("bytes\t{}", out.len())
             });
         }

@@ -97,11 +97,20 @@ a filter with '' 12 a block of 64 rows over 1,000 entries.
     test now comes first, and a term of ASCII isn't decoded.
   - The loop over a PLAIN number column jumped by operator for each row. The orders that pass are three bits now,
     found before the rows.
+  - A filter was set up again for each block it was asked about, 118 instructions beside its rows, and a ranked search
+    asks about 1.6 rows at a time. A top 10 under `n < constant` stayed 1.6% slower than 271eaf03 (16 layouts of each,
+    95% interval 0.3 to 3.0%), with no more instructions and no cause found. `ColumnData::ints` prepares a comparison
+    with 8-byte integers without a NULL once a segment: where they lie, and the range that passes. On an M4 against
+    271eaf03, in cycles: counts under such a filter -22 to -58%, top 10 up to -27%. On Zen 4: `count(*)` -12
+    and -16%, that top 10 no longer slower (16 layouts of each). The pattern and count figures below are from before
+    this step.
 
   Against 271eaf03 on Zen 4: the count -1.3% (six rounds of six), fuzzy with a prefix of two -27 and -35% (two
-  binaries), patterns without a prefix -55 to -85%. `TermIter::next`, which merges use, goes through a shared step
-  now: merges of two segments of a million terms take 0.02 to 0.09% more instructions, and no difference in
-  time was shown. Builds and other merges take the same instructions.
+  binaries), patterns without a prefix -55 to -85%. `TermIter::next`, which merges use, went through a step shared
+  with `next_name` at first: merges of two segments of a million terms took 0.02 to 0.09% more instructions, and a
+  VACUUM of 100,000 new rows 0.22% more. The two now share what reads a term's name and field, each on its own way
+  to the statistics. With that, `next` takes 1.7% fewer instructions there than 271eaf03's, and the whole VACUUM
+  0.02% fewer. Builds, and merges of 200,000 short rows, took the same instructions before and after the step.
 - **Rows and keys that are '' (group 3), not done.** What is left: 30 calls for each '' row of a build, 2 a row
   of `min()` once '' is the least, a few for each '' row of `bitbm25.facet`, and one for each comparison of a
   `partition_by` key with ''. Two ways were built and taken out:

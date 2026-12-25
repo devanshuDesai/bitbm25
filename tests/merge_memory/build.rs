@@ -1,4 +1,4 @@
-//! The merge that ends a build (`BuildMerge`): the bytes of `Merge::write_to` for the same runs, in
+//! The merge that ends a build (`BuildMerge`): the bytes of `Merge::as_one_build` for the same runs, in
 //! a budget, with files that fail and a host that interrupts.
 
 use std::io::{Cursor, Seek, SeekFrom, Write};
@@ -164,18 +164,20 @@ fn build_merge(c: &MCase) -> BuildMerge {
     BuildMerge::new(c.schema.clone(), runs(&c.parts))
 }
 
+/// What it is to write: the output of the merge that holds everything.
+fn one_build(c: &MCase) -> Vec<u8> {
+    let mut v = Vec::new();
+    merge_of(c, 1).as_one_build().write_to(&mut v).unwrap();
+    v
+}
+
 /// The merge's output in `memory` bytes, with its info checked and no file left.
 fn streamed(c: &MCase, memory: usize) -> Vec<u8> {
     let files = Files::new("streamed");
     let mut out = Cursor::new(Vec::new());
     let info = build_merge(c).memory(memory).write_to(&files, &mut out).unwrap_or_else(|e| panic!("{} in {memory}: {e}", c.name));
     assert_eq!(files.counts.live.load(Relaxed), 0, "{} in {memory}: files left", c.name);
-    let mut parts = c.parts.clone();
-    let m = match &c.schema {
-        Some(s) => Merge::in_schema(s.clone(), std::mem::take(&mut parts)),
-        None => Merge::new(std::mem::take(&mut parts)),
-    };
-    assert_eq!(info, m.unwrap().finish().unwrap().info(), "{} in {memory}", c.name);
+    assert_eq!(info, merge_of(c, 1).as_one_build().finish().unwrap().info(), "{} in {memory}", c.name);
     out.into_inner()
 }
 
@@ -227,7 +229,7 @@ fn plain_tags(id: u64, each: u64, wide: usize) -> Value<'static> {
     if id % 13 == 0 { Value::Null } else { Value::Multi((0..n).map(tag).collect::<Vec<_>>().into()) }
 }
 
-/// Rows of `s` in runs, `at(i)` saying which one row `i` is in.
+/// Rows of `s` in a build's runs, `at(i)` saying which one row `i` is in.
 fn split(s: &Schema, rows: &[Row], k: usize, mut at: impl FnMut(usize) -> usize) -> Vec<Part> {
     let mut to: Vec<Vec<&Row>> = vec![Vec::new(); k];
     rows.iter().enumerate().for_each(|(i, r)| to[at(i)].push(r));
@@ -235,7 +237,7 @@ fn split(s: &Schema, rows: &[Row], k: usize, mut at: impl FnMut(usize) -> usize)
         .map(|rows| {
             let mut o = BuildOptions::default();
             o.schema = Some(s.clone());
-            let mut b = Builder::new(o).unwrap();
+            let mut b = Builder::new(o).unwrap().as_one_build();
             for r in rows {
                 let texts: Vec<Option<Vec<&str>>> = r.texts.iter().map(|t| t.as_ref().map(|t| t.iter().map(String::as_str).collect())).collect();
                 let texts: Vec<Option<TextValue>> = texts.iter().map(|t| t.as_ref().map(|t| TextValue::Many(t))).collect();
@@ -352,7 +354,7 @@ fn floor(c: &MCase, term: usize) -> usize {
     tables.sort_unstable_by(|a, b| b.cmp(a));
     let keywords = c.schema.as_ref().is_some_and(|s| s.columns.iter().any(|c| c.kind == ColumnKind::Keyword));
     // the header: 64 bytes, 64 a field, 8 a column and 32 a section, which its first count says
-    let want = w0_output(c, 1);
+    let want = one_build(c);
     let u = |at: usize, n: usize| want[at..at + n].iter().rev().fold(0usize, |v, &b| v << 8 | b as usize);
     let header = 64 + 64 * u(52, 2) + 8 * u(54, 2) + 32 * u(12, 4) + 8;
     (256 << 10) + 3 * header + tables.iter().take(2).map(|t| t + 2 * term.max(4 << 10) + (4 << 10)).sum::<usize>() + (256 << 10) * keywords as usize
@@ -380,7 +382,7 @@ fn measured(c: &MCase, memory: usize) -> (Vec<u8>, usize, usize) {
 fn streamed_merge_is_w0() {
     let _g = serial();
     for c in all_cases() {
-        let want = w0_output(&c, 1);
+        let want = one_build(&c);
         for memory in [64 << 20, 1 << 20, 0] {
             assert_same(&format!("{} in {memory}", c.name), &streamed(&c, memory), &want);
         }
@@ -449,7 +451,7 @@ fn large_cases() -> Vec<MCase> {
 fn streamed_merge_heap_within_budget() {
     let _g = serial();
     for c in large_cases() {
-        let want = w0_output(&c, 1);
+        let want = one_build(&c);
         for memory in [0, 512 << 10, 1 << 20, 4 << 20, 32 << 20] {
             let (got, peak, _) = measured(&c, memory);
             assert_same(&format!("{} in {memory}", c.name), &got, &want);
@@ -482,7 +484,7 @@ fn streamed_merge_of_long_texts() {
     for (rows, word, times, budgets) in [(80, "z", 300_000, &[0, 1 << 20][..]), (80, "rare", 300_000, &[0, 1 << 20]), (1_000_000, "z", 14_000_000, &[64 << 20])] {
         let row = |id: u64| if id % (rows / 2) == 2 { format!("{word} ").repeat(times) } else { "z y".into() };
         let c = mcase(&format!("{rows} rows, {word} {times} times in two"), vec![added(0..rows / 2, row), added(rows / 2..rows, row)], None);
-        let (want, floor) = (w0_output(&c, 1), floor(&c, 1 << 10));
+        let (want, floor) = (one_build(&c), floor(&c, 1 << 10));
         for &memory in budgets {
             let (got, peak, _) = measured(&c, memory);
             assert_same(&c.name, &got, &want);
@@ -508,7 +510,7 @@ fn streamed_merge_of_long_settings() {
     };
     let row = |id: u64, _: &mut Rng| ((0..40).map(|f| (f == 0).then(|| format!("w{} w{}", id % 700, id % 11))).collect(), vec![]);
     let c = mcase("long settings", (0..2).map(|k| input(Some(&schema(40)), k * 9_000..(k + 1) * 9_000, 3 + k, row).part).collect(), Some(schema(41)));
-    let (want, floor) = (w0_output(&c, 1), floor(&c, 1 << 10));
+    let (want, floor) = (one_build(&c), floor(&c, 1 << 10));
     assert!(floor > 4 << 20, "{floor} bytes of settings and the rest");
     for memory in [0, floor - (64 << 10), floor + (64 << 10), 2 * floor] {
         let (got, peak, _) = measured(&c, memory);
@@ -527,7 +529,7 @@ fn streamed_merge_in_passes() {
     let mut r = Rng(8);
     let to: Vec<usize> = (0..1_200).map(|_| r.next() as usize % 300).collect();
     let c = mcase("300 runs", split(&s, &rows, 300, |i| to[i / 5]), Some(s));
-    let want = w0_output(&c, 1);
+    let want = one_build(&c);
     let mut last = 0;
     for memory in [usize::MAX, 32 << 20, 1 << 20, 0] {
         let (got, peak, passes) = measured(&c, memory);
@@ -540,7 +542,7 @@ fn streamed_merge_in_passes() {
     // rows as added, which only their runs' order numbers
     let c = mcase("40 runs as added", (0..40).map(|k| added(k * 30..(k + 1) * 30, |id| format!("a{} b", id % 7))).collect(), None);
     let (got, _, passes) = measured(&c, 0);
-    assert_same("40 runs as added", &got, &w0_output(&c, 1));
+    assert_same("40 runs as added", &got, &one_build(&c));
     assert_eq!(passes, 38);
     // eight at a time: a run takes this much
     let short = |id: u64, _: &mut Rng| (vec![Some(format!("p{} q", id % 90))], vec![]);
@@ -548,7 +550,7 @@ fn streamed_merge_in_passes() {
     let each = Segment::metadata_bytes((*runs(&c.parts)[0]).as_ref()).unwrap() as usize + (4 << 10);
     let budget = (2 * 9 * each).max((256 << 10) + 9 * each);
     let (got, peak, passes) = measured(&c, budget);
-    assert_same("500 runs", &got, &w0_output(&c, 1));
+    assert_same("500 runs", &got, &one_build(&c));
     assert!(peak <= budget, "held {peak} bytes of {budget}");
     assert!((70..=90).contains(&passes), "{passes} merges before the last one: 500 runs, 8 or 9 at a time, take 62 and then 8");
 }
@@ -774,6 +776,6 @@ fn merge_of_no_rows_is_w0() {
     let s = everything(None);
     for k in [0, 1, 3] {
         let c = mcase(&format!("{k} empty runs"), split(&s, &[], k, |_| 0), Some(s.clone()));
-        assert_same(&c.name, &streamed(&c, usize::MAX), &w0_output(&c, 1));
+        assert_same(&c.name, &streamed(&c, usize::MAX), &one_build(&c));
     }
 }

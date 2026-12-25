@@ -239,8 +239,9 @@ of it from `main` called themselves 0.1.0, and
   all of them, not over those one worker scanned. So the order of a segment's rows no longer depends
   on which worker scanned them, and neither does the speed of a query on it. Two builds of one table
   give the same segment. Only under `max_merged_segment_size`, or `target_segment_count` above 1 without
-  `partition_by`, can they divide the table among their segments differently. Segments written before
-  are still read, and keep their order until a `REINDEX`.
+  `partition_by`, can they divide the table among their segments differently. Inserts and `VACUUM` leave the
+  rows of one length in the order they came in, as before. Segments written before are still read, and keep
+  their order until a `REINDEX`.
 - `count(*)` over a table with some pages not all-visible asks the visibility map about single
   matching rows, each by its own page, and no longer sorts those on pages that are. It does so only
   while that pays: once fewer than about one in four of the rows it asked about were on such a page,
@@ -264,8 +265,8 @@ of it from `main` called themselves 0.1.0, and
   64 rows. Patterns that every term is tested against (such as `*foo*`) and filters with the empty
   string no longer compare empty strings, which glibc does slowly on processors such as Zen 4.
 - Patterns no longer read the statistics of the terms they pass, and fuzzy ones no longer decode terms
-  of ASCII. A comparison of a number column with a constant chooses what its operator asks for once for
-  each 64 rows, not for each row.
+  of ASCII. Where an integer or timestamp column (not an array) holds no NULL in a segment, comparing it
+  with a constant is prepared once for the segment, and takes a subtraction and a comparison for each row.
 - x86-64 builds target x86-64-v2, which has POPCNT and SSE4.2. The ranked scan uses SSE on x86-64.
 
 ### Packaging
@@ -304,6 +305,8 @@ of it from `main` called themselves 0.1.0, and
 - `RowAnalyzer` analyzes one row into bytes that `decode_analyzed` reads and a `Builder` adds without
   analyzing the text again. `PreparedMerge` sizes a merge before it runs, so that a host can admit it
   against a memory budget. `Merge::finish` returns the merged segment instead of writing it.
+  `Builder::as_one_build` and `Merge::as_one_build` give a build's rows one order, however its files
+  split them.
 - In Python, `bitbm25.build` writes an index file from batches of rows, several at once on its
   threads, through temporary segments. Its final merge holds arrays that grow with the number of
   rows. `bitbm25.highlight` and

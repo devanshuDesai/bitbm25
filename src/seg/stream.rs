@@ -2,9 +2,9 @@
 //! postings read from the runs in the output's order, and encoded without going back over what was
 //! written, so that neither has to fit in memory.
 //!
-//! The bytes are `Merge::write_to`'s. Its encoders (`write_term`, `write_positions`, `Meta::write`)
-//! have copies here instead of new callers: a second caller changes how the compiler lays out the
-//! first one's loops, and once cost that merge 0.76% more instructions.
+//! The bytes are those of `Merge::as_one_build`. That merge's encoders (`write_term`,
+//! `write_positions`, `Meta::write`) have copies here instead of new callers: a second caller changes how
+//! the compiler lays out the first one's loops, and once cost that merge 0.76% more instructions.
 
 use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;

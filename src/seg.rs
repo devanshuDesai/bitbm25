@@ -51,16 +51,27 @@ const NONE: u32 = u32::MAX;
 /// How a segment numbers its rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Order {
-    /// Shortest rows first, equal lengths by id; without a text field, all rows by id. So `Builder`
-    /// and `Merge::write_to` give a set of rows one order, however it was split. Two merges can keep
-    /// more of their inputs' order: a prepared one under a schema without an order field
-    /// (`prepared::shape`), and any of a segment written before equal lengths went by id. Bounds for
-    /// ranked search are tight; a host maps rows to its ids with `Index::ids`.
+    /// Shortest rows first, equal lengths as `Ties` says. Bounds for ranked search are tight; a host maps
+    /// rows to its ids with `Index::ids`. Without a text field, only a build's rows have an order to
+    /// take, their ids'; all others are `Added`.
     #[default]
     Length,
     /// As added (or, after a merge, segment by segment). Row masks then line up with the host's own
     /// row order, at the price of looser bounds for ranked search.
     Added,
+}
+
+/// Which of two rows of one length comes first (`Order::Length`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ties {
+    /// The one added first; in a merge the earlier input's, and an input's rows in its own order. What
+    /// inserts and VACUUM write goes so: where the heap reuses freed pages, ids come out of order and
+    /// lie among older segments', and by id a term's postings would have to be put in order anew.
+    Added,
+    /// The one of the lower id. One build's rows go so (`Builder::as_one_build`, `Merge::as_one_build`),
+    /// all of them if there is no text field: a build gives a set of rows one order, however its files
+    /// split it.
+    Ids,
 }
 
 /// Lower edges of the 256 length classes: every length up to 32, then steps of a sixteenth. A
@@ -3077,18 +3088,25 @@ pub(crate) struct TermIter<'a> {
 impl TermIter<'_> {
     /// Moves to the next term; `term` then names it.
     pub(crate) fn next(&mut self) -> Option<Meta> {
-        self.step(Meta::read).map(|(_, m)| m)
+        self.advance()?;
+        let (positions, field) = self.entry();
+        Some(Meta::read(&self.idx.lex, &mut self.pos, positions, field))
     }
 
     /// `next` for a caller with no use for the term's statistics: how many leading bytes the term
     /// keeps of the one this walk read before it.
     pub(crate) fn next_name(&mut self) -> Option<usize> {
-        self.step(|lex, pos, positions, _| Meta::skip(lex, pos, positions)).map(|(shared, _)| shared)
+        let shared = self.advance()?;
+        let (positions, _) = self.entry();
+        Meta::skip(&self.idx.lex, &mut self.pos, positions);
+        Some(shared)
     }
 
-    /// Moves to the next term, whose statistics `meta` reads or steps over (`Meta::read`).
-    #[inline]
-    fn step<T>(&mut self, meta: impl FnOnce(&[u8], &mut usize, bool, u16) -> T) -> Option<(usize, T)> {
+    /// Reads the next term's name, up to its statistics: how many leading bytes it keeps. (Inlined, and
+    /// apart from what reads the statistics: handed on together, the two cost `next` 7% more instructions
+    /// on x86-64, in a VACUUM's merge.)
+    #[inline(always)]
+    fn advance(&mut self) -> Option<usize> {
         self.left = self.left.checked_sub(1)?;
         let lex = &self.idx.lex;
         let shared = get_varint(lex, &mut self.pos) as usize;
@@ -3096,8 +3114,14 @@ impl TermIter<'_> {
         self.term.truncate(shared);
         self.term.extend_from_slice(lex.get(self.pos..self.pos.saturating_add(len)).unwrap_or(&[]));
         self.pos = self.pos.saturating_add(len);
+        Some(shared)
+    }
+
+    /// Whether the term's statistics have positions, and its field.
+    #[inline(always)]
+    fn entry(&self) -> (bool, u16) {
         let field = key_field(&self.term, self.idx.multi());
-        Some((shared, meta(lex, &mut self.pos, self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field)))
+        (self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field)
     }
 
     /// How many terms `next` has yet to give.
@@ -4395,6 +4419,7 @@ pub struct Builder {
     meta: SegMeta,
     held: usize, // heap bytes of the term names, postings and column values held
     order: Order,
+    ties: Ties,
     fields: Vec<FieldBuild>,
     text: String,                         // one row's terms, back to back, reused
     spans: Vec<(std::ops::Range<usize>, u32, u16)>, // each term's place in `text`, its position and field
@@ -4663,13 +4688,13 @@ fn read_postings(bytes: &[u8], new_of: &[u32], positions: bool, entries: &mut Ve
     }
 }
 
-/// The rows of these lengths and ids, by length, equal lengths by id; all by id without lengths (no
-/// text field). A function of its own: inlined in `Builder::assemble`, its sorts made the loops over
-/// postings there 1% dearer.
+/// The rows of these lengths and ids, by length, equal lengths as `ties` says; without lengths (no text
+/// field), by that alone. A function of its own: inlined in `Builder::assemble`, its sorts made the
+/// loops over postings there 1% dearer.
 #[inline(never)]
-fn by_length(lengths: Option<&[u32]>, ids: &[u64]) -> Vec<u32> {
+fn by_length(lengths: Option<&[u32]>, ids: &[u64], ties: Ties) -> Vec<u32> {
     let mut rows: Vec<u32> = (0..ids.len() as u32).collect();
-    if !ids.is_sorted() {
+    if ties == Ties::Ids && !ids.is_sorted() {
         rows.sort_by_key(|&r| ids[r as usize]);
     }
     if let Some(lengths) = lengths {
@@ -4713,6 +4738,7 @@ impl Builder {
             meta: SegMeta { schema: SchemaId::default(), order_field: None },
             held: 0,
             order: Order::default(),
+            ties: Ties::Added,
             fields: Vec::new(),
             text: String::new(),
             spans: Vec::new(),
@@ -4734,6 +4760,17 @@ impl Builder {
     /// with `Interrupted` as soon as it returns true.
     pub fn interrupt(mut self, f: impl Fn() -> bool + Send + 'static) -> Builder {
         self.stop = Some(Box::new(f));
+        self
+    }
+
+    /// The segment is one of the files that a build splits its rows into: rows of one length go by id,
+    /// whatever order they are added in, and so do all rows if there is no text field.
+    /// `Merge::as_one_build` merges such files. (Under `order=added` rows stay as added.)
+    ///
+    /// Only a build needs this. It costs more where ids come out of order, so without it rows of one
+    /// length, and rows without text, stay as added.
+    pub fn as_one_build(mut self) -> Builder {
+        self.ties = Ties::Ids;
         self
     }
 
@@ -5045,15 +5082,18 @@ impl Builder {
 
     fn assemble(self) -> io::Result<Index> {
         self.interrupted()?;
-        let Builder { stop, mut meta, order, fields, terms, mut postings, ids, columns, .. } = self;
+        let Builder { stop, mut meta, mut order, ties, fields, terms, mut postings, ids, columns, .. } = self;
+        if fields.is_empty() && ties == Ties::Added {
+            order = Order::Added;
+        }
         // The field that orders rows: the schema's, else (a first build) the longest on average.
         meta.order_field = meta.order_field.or_else(|| {
             let nulls = |f: &FieldBuild| f.nulls.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
             longest(fields.iter().map(|f| (f.dl.iter().map(|&d| u64::from(d)).sum(), f.dl.len() as u64 - nulls(f))))
         });
-        // Final row of each added row: by length, equal lengths by id, or as added.
+        // Final row of each added row: by length, or as added.
         let by_new = match order {
-            Order::Length => by_length(meta.order_field.map(|f| &fields[f as usize].dl[..]), &ids),
+            Order::Length => by_length(meta.order_field.map(|f| &fields[f as usize].dl[..]), &ids, ties),
             Order::Added => (0..ids.len() as u32).collect(),
         };
         let mut new_of = vec![0u32; ids.len()];
@@ -5795,21 +5835,31 @@ mod v7 {
                 assert_eq!(skipped, read, "{bytes:?} {positions}");
             }
         }
-        for positions in [false, true] {
+        // one field without positions, one with, and one of each
+        for fields in [&[false][..], &[true], &[true, false], &[false, true]] {
+            let field = |&positions: &bool| {
+                let mut f = crate::FieldSpec::new(Analyzer::whitespace());
+                f.positions = positions;
+                f
+            };
             let mut o = BuildOptions::default();
-            (o.analyzer, o.positions) = (Analyzer::whitespace(), positions);
+            o.schema = Some(Schema::new(SchemaId::default(), fields.iter().map(field).collect(), vec![]));
             let mut b = Builder::new(o).unwrap();
             for i in 0..3_000 {
-                b.add(i, &format!("w{i} w{} x{} all all", i % 90, i / 2)).unwrap(); // terms of one row, of two and of many
+                let text = format!("w{i} w{} x{} all all", i % 90, i / 2); // terms of one row, of two and of many
+                b.add_row(i, &vec![Some(crate::TextValue::One(&text)); fields.len()], &[]).unwrap();
             }
             let seg = b.finish().unwrap();
             let idx = seg.index();
             let (mut named, mut read) = (idx.terms(), idx.terms());
-            while let Some((shared, _)) = read.step(Meta::read) {
-                assert_eq!(named.next_name(), Some(shared));
-                assert_eq!(named.term(), read.term());
+            let mut before = Vec::new();
+            while read.next().is_some() {
+                let shared = named.next_name().unwrap();
+                assert_eq!((named.term(), named.pos), (read.term(), read.pos));
+                assert!(shared <= before.len() && before.get(..shared) == read.term().get(..shared), "what a term keeps of the one before");
+                before = read.term().to_vec();
             }
-            assert!(named.next_name().is_none() && idx.terms_count() == 4_501);
+            assert!(named.next_name().is_none() && idx.terms_count() == 4_501 * fields.len());
         }
     }
 

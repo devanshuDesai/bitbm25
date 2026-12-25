@@ -77,6 +77,38 @@ struct Coded {
     row_nulls: usize,     // in `raw_offs`: where its NULL-row bitmap starts
 }
 
+/// A comparison with every row's value in the same room (`ColumnData::ints`).
+pub(crate) struct Ints<'a> {
+    vals: &'a [u8], // a row's value: `tag`, then the integer
+    tag: u8,
+    from: i64, // TRUE for this integer and the `span` after it
+    span: u64,
+    not: bool, // ...or for all others
+}
+
+impl Ints<'_> {
+    const ROOM: usize = 9;
+
+    /// Block `b`'s rows among `rows` for which it is TRUE. None if one of them has no such value,
+    /// as only a corrupt column's can.
+    #[inline]
+    pub(crate) fn passing(&self, b: u32, rows: u64) -> Option<u64> {
+        let (mut t, mut m) = (0u64, rows);
+        while m != 0 {
+            let r = m.trailing_zeros();
+            m &= m - 1;
+            let at = (b as usize * 64 + r as usize) * Self::ROOM;
+            let (tag, x) = self.vals.get(at..at + Self::ROOM)?.split_first()?;
+            if *tag != self.tag {
+                return None;
+            }
+            let x = i64::from_le_bytes(x.try_into().expect("8 bytes"));
+            t |= (((x.wrapping_sub(self.from) as u64 <= self.span) != self.not) as u64) << r;
+        }
+        Some(t)
+    }
+}
+
 /// A row's value as `ColumnData::number` reads it.
 pub(crate) enum Number {
     Null,
@@ -1576,6 +1608,32 @@ impl ColumnData {
         }
     }
 
+    /// The comparison `f` ready for any of this column's blocks, if the column holds 8-byte integers (or
+    /// timestamps) as they are and no NULL, and the constant is a fixed-width integer too.
+    pub(crate) fn ints(&self, f: &crate::Filter) -> Option<Ints<'_>> {
+        use crate::{CmpOp, Filter};
+        let tag = match self.spec.kind {
+            ColumnKind::Int => 1,
+            ColumnKind::Timestamp | ColumnKind::TimestampTz => 10,
+            _ => return None,
+        };
+        let Filter::Cmp { op, value, .. } = f else { return None };
+        let c = match value {
+            Value::Int(x) | Value::Time(x) => *x,
+            Value::Date(x) => *x as i64,
+            _ => return None,
+        };
+        let (from, to, not) = match op {
+            CmpOp::Eq => (c, c, false),
+            CmpOp::Ne => (c, c, true),
+            CmpOp::Le => (i64::MIN, c, false),
+            CmpOp::Gt => (i64::MIN, c, true),
+            CmpOp::Ge => (c, i64::MAX, false),
+            CmpOp::Lt => (c, i64::MAX, true),
+        };
+        (self.stride == Ints::ROOM).then(|| Ints { vals: &self.vals, tag, from, span: to.wrapping_sub(from) as u64, not })
+    }
+
     pub(crate) fn is_null(&self, row: usize) -> bool {
         match &self.code {
             None => ColumnData::slice(&self.vals, &self.offs, row).first().is_none_or(|&t| t == 0), // `Value::Null`'s tag
@@ -2615,6 +2673,130 @@ mod tests {
                 assert_eq!(super::PLACED.get(), 2, "once for each of two segments of 100 blocks: {p:?}");
             }
         }
+    }
+
+    /// `Ints` says of each row what the comparison says of its integer, at both ends of their range, for
+    /// any of a block's rows. There is one only for 8-byte integers kept as they are, none of them NULL.
+    #[test]
+    fn ints_are_the_comparison() {
+        use crate::{CmpOp, Filter};
+        const EDGE: [i64; 9] = [i64::MIN, i64::MIN + 1, -7, -1, 0, 1, 7, i64::MAX - 1, i64::MAX];
+        const OPS: [CmpOp; 6] = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
+        let holds = |op: CmpOp, x: i64, c: i64| match op {
+            CmpOp::Eq => x == c,
+            CmpOp::Ne => x != c,
+            CmpOp::Lt => x < c,
+            CmpOp::Le => x <= c,
+            CmpOp::Gt => x > c,
+            CmpOp::Ge => x >= c,
+        };
+        let build = |kind: K, values: &[Value<'static>]| super::ColumnData::build(ColumnSpec::new(kind, false), false, values);
+        let cmp = |op, value| Filter::Cmp { col: 0, op, value };
+        let rows: Vec<i64> = (0..100).map(|i| EDGE[i * 5 % 9]).collect(); // two blocks, the second cut short
+        for (kind, of) in [(K::Int, Value::Int as fn(i64) -> Value<'static>), (K::Timestamp, Value::Time), (K::TimestampTz, Value::Time)] {
+            let mut col = build(kind, &rows.iter().map(|&x| of(x)).collect::<Vec<_>>());
+            for op in OPS {
+                for c in EDGE {
+                    let f = cmp(op, of(c));
+                    let ints = col.ints(&f).unwrap();
+                    for (b, all) in [(0u32, !0u64), (1, (1 << 36) - 1)] {
+                        let want = (0..64).filter(|r| all >> r & 1 == 1 && holds(op, rows[b as usize * 64 + r], c)).fold(0u64, |m, r| m | 1 << r);
+                        for among in [all, 0, 1, 0x8000_0000_0000_0001 & all, 0x0f0f_0f0f_0f0f_0f0f & all] {
+                            assert_eq!(ints.passing(b, among), Some(want & among), "{op:?} {c} in block {b} among {among:x}");
+                        }
+                    }
+                    assert_eq!(ints.passing(1, 1 << 36), None, "a row past the last");
+                }
+            }
+            // a tag that isn't the column's: the row by row reading decides (`number`: NULL)
+            let mut vals = col.vals.to_vec();
+            vals[3 * 9] = 0;
+            col.vals = vals.into();
+            let f = cmp(CmpOp::Ge, of(i64::MIN));
+            assert_eq!((col.ints(&f).unwrap().passing(0, 0b0111), col.ints(&f).unwrap().passing(0, 0b1111)), (Some(0b0111), None));
+        }
+        let ints = |kind: K, values: &[Value<'static>], f: &Filter| build(kind, values).ints(f).is_some();
+        let one = [Value::Int(1), Value::Int(2)];
+        assert!(ints(K::Int, &one, &cmp(CmpOp::Eq, Value::Int(1))));
+        assert!(!ints(K::Int, &[Value::Int(1), Value::Null], &cmp(CmpOp::Eq, Value::Int(1))), "a NULL");
+        assert!(!ints(K::Int, &one, &cmp(CmpOp::Eq, Value::Null)) && !ints(K::Int, &one, &cmp(CmpOp::Eq, Value::Float(1.0))), "another kind of constant");
+        assert!(!ints(K::Int, &one, &Filter::IsNull(0)) && !ints(K::Float, &[Value::Float(1.0)], &cmp(CmpOp::Eq, Value::Float(1.0))));
+        assert!(build_tagged(&ColumnSpec::new(K::Int, false), &(0..200).map(Value::Int).collect::<Vec<_>>(), super::PACKED).ints(&cmp(CmpOp::Eq, Value::Int(1))).is_none(), "codes");
+    }
+
+    /// Whole searches over two integer columns without NULLs in two segments: a comparison beside a word
+    /// that is in all of a block's rows, in some and in at most two, under a NOT, and beside one with the
+    /// other column, counted and ranked; and alone, counted.
+    #[test]
+    fn integer_filters_find_their_rows() {
+        use crate::{CmpOp, Filter, Pred, Query, Search, Weighting};
+        let x = |i: u64| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as i64 % 50 - 25;
+        let y = |i: u64| (i.wrapping_mul(0xD1B5_4A32_D192_ED03) >> 40) as i64 % 50 - 25;
+        for (kind, of) in [(K::Int, Value::Int as fn(i64) -> Value<'static>), (K::Timestamp, Value::Time)] {
+            let mut o = BuildOptions::default();
+            o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(kind, false), ColumnSpec::new(K::Int, false)]));
+            let segment = |rows: std::ops::Range<u64>| {
+                let mut b = Builder::new(o.clone()).unwrap();
+                for i in rows {
+                    let text = format!("all{}{}{}", if i % 5 == 0 { " some" } else { "" }, if i % 97 == 0 { " rare" } else { "" }, " pad".repeat(i as usize % 7));
+                    b.add_row(i, &[Some(TextValue::One(&text))], &[of(x(i)), Value::Int(y(i))]).unwrap();
+                }
+                Part::new(b.finish().unwrap(), None)
+            };
+            let parts = vec![segment(0..1_300), segment(1_300..2_000)];
+            for (op, holds) in [
+                (CmpOp::Eq, (|x, c| x == c) as fn(i64, i64) -> bool),
+                (CmpOp::Ne, |x, c| x != c),
+                (CmpOp::Lt, |x, c| x < c),
+                (CmpOp::Le, |x, c| x <= c),
+                (CmpOp::Gt, |x, c| x > c),
+                (CmpOp::Ge, |x, c| x >= c),
+            ] {
+                for c in [-26, -25, 0, 3, 24, 25] {
+                    let f = Pred::Filter(Filter::Cmp { col: 0, op, value: of(c) });
+                    let found = |p: Pred, want: &dyn Fn(u64) -> bool, what: &str| {
+                        let want: Vec<u64> = (0..2_000).filter(|&i| want(i)).collect();
+                        let s = Search::new(parts.clone(), p).unwrap();
+                        assert_eq!(s.count(&mut AllVisible).unwrap(), want.len() as u64, "{what} {op:?} {c}");
+                        let mut top: Vec<u64> = s.top_k(3_000).unwrap().iter().map(|t| t.0).collect();
+                        top.sort_unstable();
+                        assert_eq!(top, want, "{what} {op:?} {c}, ranked");
+                    };
+                    for (word, every) in [("all", 1), ("some", 5), ("rare", 97)] {
+                        let leaf = || Pred::Leaf { field: 0, query: Query::Term(word.into()), weight: Weighting::Bm25 };
+                        found(Pred::And(vec![leaf(), f.clone()]), &|i| i % every == 0 && holds(x(i), c), word);
+                        found(Pred::And(vec![leaf(), Pred::Not(Box::new(f.clone()))]), &|i| i % every == 0 && !holds(x(i), c), word);
+                        let other = Pred::Filter(Filter::Cmp { col: 1, op: CmpOp::Gt, value: Value::Int(-3) });
+                        found(Pred::And(vec![leaf(), other, f.clone()]), &|i| i % every == 0 && holds(x(i), c) && y(i) > -3, word);
+                    }
+                    assert_eq!(Search::new(parts.clone(), f).unwrap().count(&mut AllVisible).unwrap(), (0..2_000).filter(|&i| holds(x(i), c)).count() as u64, "alone {op:?} {c}");
+                }
+            }
+        }
+    }
+
+    /// A NULL's tag where the column has none, as only a damaged file has it: that row passes no
+    /// comparison, and its block's other rows are still told apart, whether few of them are asked about or
+    /// all.
+    #[test]
+    fn a_damaged_integer_fails_a_filter_alone() {
+        use crate::{scan::SegFilters, CmpOp, Filter};
+        let mut o = BuildOptions::default();
+        o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Int, false)]));
+        let mut b = Builder::new(o).unwrap();
+        for i in 0..128 {
+            b.add_row(i, &[Some(TextValue::One("x"))], &[Value::Int(i as i64)]).unwrap();
+        }
+        let mut idx = b.finish_index();
+        let filters = [Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Int(10) }];
+        assert_eq!(SegFilters::new(&idx, &filters).all_true(&idx, 0, !0), 0x3ff);
+        let mut vals = idx.columns[0].vals.to_vec();
+        vals[3 * 9] = 0;
+        idx.columns[0].vals = vals.into();
+        let f = SegFilters::new(&idx, &filters);
+        assert_eq!(f.all_true(&idx, 0, !0), 0x3ff & !(1 << 3), "all rows");
+        assert_eq!(f.all_true(&idx, 0, 1 << 2 | 1 << 3 | 1 << 12), 1 << 2, "three rows");
+        assert_eq!(f.all_true(&idx, 1, !0), 0);
     }
 
     /// Columns of edge values, each built encoded and `PLAIN`: equal values and summaries, the
