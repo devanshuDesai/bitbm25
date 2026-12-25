@@ -233,15 +233,18 @@ if (wanted('f'))
 	for (@places)
 	{
 		my ($point, $workers) = @$_;
-		# (unset, the setting lists nothing; set to '', the database's own tablespace)
+		# (unset, the setting lists nothing; set to '', the database's own tablespace, as when that is named)
 		for ([ 'RESET temp_tablespaces', '', '' ], [ 'RESET temp_tablespaces', 'ts2', 'ts2' ], [ "SET temp_tablespaces = ''", 'ts2', 'ts2' ],
+			[ 'SET temp_tablespaces = pg_default', 'ts2', '' ], [ "SET temp_tablespaces = '', ts1", 'ts2', 'ts1|default' ],
 			[ 'SET temp_tablespaces = ts1', 'ts2', 'ts1' ], [ 'SET temp_tablespaces = ts1', '', 'ts1' ])
 		{
 			my ($setting, $index, $there) = @$_;
 			my $s = session($workers);
 			$s->query_safe($setting);
 			park($s, $point, $create . ($index ? " TABLESPACE $index" : ''));
-			is(join(' ', map { $_ ? $_ : 'default' } grep { files($_ ? $dir{$_} : undef) } ('', 'ts1', 'ts2')), $there || 'default', "(f) $point, $workers workers, $setting, the index in '$index': where the files are");
+			my $found = join(' ', map { $_ ? $_ : 'default' } grep { files($_ ? $dir{$_} : undef) } ('', 'ts1', 'ts2'));
+			$there ||= 'default';
+			like($found, qr/^(?:$there)(?: (?:$there))?$/, "(f) $point, $workers workers, $setting, the index in '$index': where the files are");
 			$q->("SELECT injection_points_detach('$point'); SELECT injection_points_wakeup('$point')");
 			is(finished($s), '', '(f) and the build ends');
 			is($s->query_safe($digest), $want, '(f) with the index');

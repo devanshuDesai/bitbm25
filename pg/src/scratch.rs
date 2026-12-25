@@ -40,18 +40,34 @@ pub(crate) static FULL_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// tablespace where that names none.
 #[derive(Clone, Copy)]
 pub(crate) struct TempFiles {
-    tablespace: pg_sys::Oid, // invalid: the database's
+    tablespace: pg_sys::Oid, // the index's; invalid: where Postgres puts any
+}
+
+/// Whether `temp_tablespaces` names a tablespace. The text is asked, not the list that fd.c keeps: there the
+/// database's own tablespace is the same named (`pg_default`) as not (`''`).
+fn tablespaces_named() -> bool {
+    // SAFETY: the setting's text, copied for the parser, which cuts it into the names it lists.
+    unsafe {
+        let text = pg_sys::pstrdup(pg_sys::GetConfigOption(c"temp_tablespaces".as_ptr(), false, false));
+        let mut names = std::ptr::null_mut();
+        let parsed = pg_sys::SplitIdentifierString(text, b',' as std::ffi::c_char, &mut names);
+        let named = parsed && pgrx::PgList::<std::ffi::c_char>::from_pg(names).iter_ptr().any(|name| *name != 0);
+        pg_sys::list_free(names);
+        pg_sys::pfree(text.cast());
+        named
+    }
 }
 
 impl TempFiles {
     pub(crate) fn of(index: &PgRelation) -> TempFiles {
         // SAFETY: the open index's catalog row.
-        TempFiles { tablespace: unsafe { (*(*index.as_ptr()).rd_rel).reltablespace } }
+        let own = unsafe { (*(*index.as_ptr()).rd_rel).reltablespace };
+        TempFiles { tablespace: if tablespaces_named() { pg_sys::InvalidOid } else { own } }
     }
 
     /// Calls `f`, which makes temporary files, with the tablespaces they go to.
     fn placed<T>(self, f: impl FnOnce() -> T) -> T {
-        /// The transaction's list as good as it was: empty.
+        /// The transaction's list as good as it was: it named none.
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -59,18 +75,12 @@ impl TempFiles {
                 unsafe { pg_sys::SetTempTablespaces(std::ptr::null_mut(), 0) }
             }
         }
-        let (mut own, mut listed) = (self.tablespace, [pg_sys::InvalidOid; 2]);
+        let mut own = self.tablespace;
         // SAFETY: in a transaction. fd.c keeps the pointer it is given, which `Reset` takes back before
         // `own` goes, also from an error.
         unsafe {
             pg_sys::PrepareTempTablespaces();
-            // unset, or set to '', which lists the database's own tablespace, as no Oid
-            let empty = match pg_sys::GetTempTablespaces(listed.as_mut_ptr(), 2) {
-                0 => true,
-                1 => listed[0] == pg_sys::InvalidOid,
-                _ => false,
-            };
-            let _reset = (empty && own != pg_sys::InvalidOid).then(|| {
+            let _reset = (own != pg_sys::InvalidOid).then(|| {
                 pg_sys::SetTempTablespaces(&raw mut own, 1);
                 Reset
             });
