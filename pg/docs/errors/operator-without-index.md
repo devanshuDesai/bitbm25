@@ -21,7 +21,9 @@ In a `WHERE` or `ON` clause a scan of the index answers the `==>`. Anywhere else
 - a left side that no index of its table holds: a column without one, a constant, a trigger's `WHEN`, a `CHECK` constraint, PL/pgSQL's `NEW.body`;
 - outside `WHERE` and `ON`, a column whose only index is partial, with a predicate that `WHERE` doesn't imply, or retired;
 - outside `WHERE` and `ON`, a column that two indexes read differently: with another analyzer, search analyzer or `position_gaps` (in a `WHERE` this is [index-settings-conflict](index-settings-conflict.md));
+- outside `WHERE` and `ON`, a column of a partitioned table whose parent has no valid index: none, or one made `ON ONLY` it to which not every partition's index is attached. In a `WHERE` the partitions' own indexes are enough;
 - outside `WHERE`, `==> ANY (..)`, except in a `FILTER` whose aggregate the index computes;
+- a `==>` in the select list of a subquery on the nullable side of an outer join that only the outer query's `WHERE` reads: `.. LEFT JOIN (SELECT id, coalesce(body ==> 'w1', false) AS m FROM t) s ON .. WHERE s.m IS NOT TRUE`. Name `s.m` in the outer select list too, and it answers;
 - the output of a subquery that Postgres plans on its own (one with `LIMIT`, `DISTINCT` or `GROUP BY`): write the `==>` inside it;
 - a `==>` in a correlated subquery that Postgres doesn't pull up, whose document column is the outer query's row (it reaches the subquery as a parameter, not a column an index covers);
 - the row an `INSERT` writes: its `RETURNING`, `ON CONFLICT DO UPDATE` and a policy's `WITH CHECK`;
@@ -69,5 +71,5 @@ HINT:  CREATE INDEX ON t USING bitbm25 (body)  See bitbm25 error operator-withou
 
 ```
 ERROR:  ==> has no bitbm25 index to read its left side with
-HINT:  The left side must be a column or expression that a bitbm25 index of its own table holds: CREATE INDEX ON <table> USING bitbm25 (<column>). A partial index counts only if WHERE implies its predicate, and two indexes that read the column differently count only once one is dropped or retired. Over the output of a subquery or a UNION ALL, write the ==> inside it.  See bitbm25 error operator-without-index.
+HINT:  The left side must be a column or expression that a bitbm25 index of its own table holds: CREATE INDEX ON <table> USING bitbm25 (<column>). A partial index counts only if WHERE implies its predicate, and two indexes that read the column differently count only once one is dropped or retired. Over the output of a subquery, write the ==> inside it; in a UNION ALL, in each arm's WHERE.  See bitbm25 error operator-without-index.
 ```

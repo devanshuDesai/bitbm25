@@ -795,7 +795,8 @@ score or column order, and a scan below a join under `Join Limit Hint`, are pric
 
 `CREATE INDEX .. ON <parent> USING bitbm25 (..)` makes one index per partition, as Postgres's
 partitioned indexes do, and `==>` over the parent (or an inheritance parent) searches each
-partition the query doesn't prune through that partition's own index; a partition the query reads
+partition the query doesn't prune through that partition's own index (outside `WHERE` and `ON`, a `==>`
+needs the parent's index too, valid); a partition the query reads
 without one raises `operator-without-index`, naming it. Pruning is Postgres's. `ORDER BY
 bitbm25.score(ctid) DESC LIMIT k` over the parent is a Merge Append of each partition's top `k`.
 Scores read through aggregates, window functions or joins over the parent work: the planner binds

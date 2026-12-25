@@ -10,7 +10,7 @@ the index was built by another version of pg_bitbm25; run REINDEX (or: run REIND
 
 ## Causes
 
-The index's stored format or options differ from what this version or its current options need.
+The index's stored format or options differ from what this version or its current options need. Every `==>` that the index would answer is refused then: in a `WHERE`, in a join, and wherever else the planner binds one to the index.
 
 ## Diagnose
 

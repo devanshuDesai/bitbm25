@@ -9,7 +9,7 @@ use crate::am::bitbm25_handler;
 /// analyze its left side (one that did is a scan's leaf or a `bitbm25.match_bound` call by then).
 fn no_index() -> ! {
     crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> has no bitbm25 index to read its left side with")
-        .hint("The left side must be a column or expression that a bitbm25 index of its own table holds: CREATE INDEX ON <table> USING bitbm25 (<column>). A partial index counts only if WHERE implies its predicate, and two indexes that read the column differently count only once one is dropped or retired. Over the output of a subquery or a UNION ALL, write the ==> inside it.")
+        .hint("The left side must be a column or expression that a bitbm25 index of its own table holds: CREATE INDEX ON <table> USING bitbm25 (<column>). A partial index counts only if WHERE implies its predicate, and two indexes that read the column differently count only once one is dropped or retired. Over the output of a subquery, write the ==> inside it; in a UNION ALL, in each arm's WHERE.")
         .raise()
 }
 

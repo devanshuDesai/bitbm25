@@ -1417,7 +1417,9 @@ pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sy
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn build_filter(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps, clause: *mut pg_sys::Node, tree: &mut Tree, exprs: &mut Vec<*mut pg_sys::Node>) -> Result<PlanPred, Rule> {
     let empty = Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() };
-    let out = Built { tree: std::mem::replace(tree, empty), exprs: std::mem::take(exprs), leaf_exprs: Vec::new(), residual_nodes: Vec::new() };
+    // (by leaf number, and `tree` has leaves already)
+    let leaf_exprs = vec![std::ptr::null_mut(); tree.leaves.len()];
+    let out = Built { tree: std::mem::replace(tree, empty), exprs: std::mem::take(exprs), leaf_exprs, residual_nodes: Vec::new() };
     let mut cx = Ctx { root, rel, index, desc, others: &[], ops, out, filter: true, tie_depth: 0, level: 0 };
     // SAFETY: a planner expression of `rel`.
     let p = unsafe { cx.walk(clause) };

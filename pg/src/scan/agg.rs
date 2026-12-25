@@ -1217,15 +1217,48 @@ unsafe fn whole_index(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOpt
     }
 }
 
+/// Whether column `attno` of `table`, NOT NULL by the catalog, has a value in every row that a snapshot
+/// of this statement can see. The catalog is read as it is now: an older snapshot still sees the rows
+/// without one that were deleted before the column became NOT NULL. So the change must precede every
+/// snapshot here, as `get_relation_info` asks of an index with `indcheckxmin`; else the plan is not kept.
+unsafe fn never_null(root: *mut pg_sys::PlannerInfo, table: pg_sys::Oid, attno: i16) -> bool {
+    // SAFETY: catalog rows, whose headers are read; the transaction's own state.
+    unsafe {
+        let long_since = |row: pg_sys::HeapTuple| {
+            let h = (*row).t_data;
+            let (frozen, xmin) = (pg_sys::HEAP_XMIN_FROZEN as u16, (*h).t_choice.t_heap.t_xmin);
+            (*h).t_infomask & frozen == frozen
+                || pg_sys::TransactionIdPrecedes(xmin, pg_sys::TransactionXmin)
+                // (a change of our own: each later statement's snapshot is newer, unless there is but one)
+                || pg_sys::TransactionIdIsCurrentTransactionId(xmin) && pg_sys::XactIsoLevel < pg_sys::XACT_REPEATABLE_READ as i32
+        };
+        let column = pg_sys::SearchSysCache2(pg_sys::SysCacheIdentifier::ATTNUM as i32, pg_sys::Datum::from(table), pg_sys::Datum::from(attno));
+        let mut known = !column.is_null() && long_since(column);
+        if !column.is_null() {
+            pg_sys::ReleaseSysCache(column);
+        }
+        // (a constraint validated later leaves the column's row as it was)
+        #[cfg(feature = "pg18")]
+        {
+            let constraint = pg_sys::findNotNullConstraintAttnum(table, attno);
+            known = known && !constraint.is_null() && long_since(constraint);
+        }
+        if !known {
+            (*(*root).glob).transientPlan = true;
+        }
+        known
+    }
+}
+
 /// Whether `index` holds every row that the aggregates of `scan` read under `tree`. An index of
 /// texts alone leaves out a row whose texts are all NULL. No such row matters if a text column is
-/// NOT NULL, or if WHERE or each aggregate's FILTER asks for a match, which such a row never is.
-/// (A key is a covered column, so an index that computes groups holds every row.)
-unsafe fn holds_every_row(input: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, tree: &Tree, scan: &AggScan) -> bool {
+/// NOT NULL (`never_null`), or if WHERE or each aggregate's FILTER asks for a match, which such a row
+/// never is. (A key is a covered column, so an index that computes groups holds every row.)
+unsafe fn holds_every_row(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, tree: &Tree, scan: &AggScan) -> bool {
     // SAFETY: the planner's relation and index info: a heap attribute (0: an expression) per key.
     let not_null = |f: &crate::descriptor::FieldDesc| unsafe {
         let attno = *(*index).indexkeys.add(f.column as usize - 1);
-        attno > 0 && pg_sys::bms_is_member(attno, (*input).notnullattnums)
+        attno > 0 && pg_sys::bms_is_member(attno, (*input).notnullattnums) && never_null(root, (*(*(*root).simple_rte_array.add((*input).relid as usize))).relid, attno as i16)
     };
     let leaves_them_out = |p: &PlanPred| !Tree { pred: p.clone(), ..tree.clone() }.admits_every_row_given(false);
     desc.base.indexes_every_row || desc.base.fields.iter().any(not_null) || leaves_them_out(&tree.pred) || scan.aggs().iter().all(|a| a.filter.as_ref().is_some_and(leaves_them_out))
@@ -1464,7 +1497,7 @@ unsafe fn group_path(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptI
             Err(n) => return note(&paths, n),
         };
         if !scanned {
-            if !holds_every_row(input, info, &desc, &tree, &scan) {
+            if !holds_every_row(root, input, info, &desc, &tree, &scan) {
                 crate::scan::plan::warn(|| format!("aggregate not computed in the index: {} leaves out the rows whose text is NULL. Declare a text column NOT NULL, or index another column too", crate::scan::plan::name_of((*info).indexoid)));
                 return;
             }

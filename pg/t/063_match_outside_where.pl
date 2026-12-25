@@ -135,5 +135,25 @@ $node->safe_psql('postgres', 'VACUUM w');
 same('after the last VACUUM');
 $_->quit for $old, $writer;
 
+# A snapshot from before a column became NOT NULL sees the rows without a text that were deleted for it,
+# and an index of the text alone never held them: they are counted from the table
+$node->safe_psql('postgres', q{
+	CREATE TABLE n (id int, body text);
+	INSERT INTO n SELECT g, CASE WHEN g % 10 > 0 THEN 'x' || g % 3 END FROM generate_series(1, 2000) g;
+	CREATE INDEX n_idx ON n USING bitbm25 (body); ANALYZE n;
+});
+my $counts = "SELECT count(*), count(*) FILTER (WHERE body ==> 'x1') FROM n";
+$old = $node->background_psql('postgres');
+$old->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1');
+$node->safe_psql('postgres', 'DELETE FROM n WHERE body IS NULL; ALTER TABLE n ALTER body SET NOT NULL');
+is($old->query_safe($counts), '2000|600', 'an old snapshot counts the rows that were there');
+unlike($old->query_safe("EXPLAIN $counts"), qr/bitbm25 count/, 'by the table');
+like($node->safe_psql('postgres', "EXPLAIN $counts"), qr/bitbm25 count/, 'a new one by the index');
+is($node->safe_psql('postgres', $counts), '1800|600', 'those that are');
+$old->query_safe('COMMIT');
+is($old->query_safe($counts), '1800|600', 'as the old session does from then on');
+like($old->query_safe("EXPLAIN $counts"), qr/bitbm25 count/, 'by the index too');
+$old->quit;
+
 $node->stop;
 done_testing();

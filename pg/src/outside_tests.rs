@@ -352,6 +352,10 @@ mod tests {
                 "SELECT id, {m} FROM p WHERE body ==> 'w2' ORDER BY id LIMIT 30",
             ],
         );
+        // rows written from what is matched, which the partition's tableoid travels with
+        Spi::run("CREATE TABLE written (id int, m bool)").unwrap();
+        let (got, want) = both("INSERT INTO written SELECT id, {m} FROM p RETURNING id, m");
+        assert_eq!(changed(&got), changed(&want));
         for (one, other) in [("p", "o"), ("o", "p")] {
             // p as the target, and as the other table of the statement
             let set = if one == "p" { "flag = {p.m}" } else { "id = o.id" };
@@ -603,6 +607,14 @@ mod tests {
         // rows still pending in the index, changed and deleted ones
         Spi::run("INSERT INTO t SELECT id + 5000, k, body FROM t WHERE id <= 60; INSERT INTO hits SELECT id + 5000 FROM hits WHERE id <= 60; DELETE FROM t WHERE id % 11 = 0; UPDATE t SET k = 1 WHERE id % 13 = 0").unwrap();
         assert!(three_ways("SELECT k, count(*), count(*) FILTER (WHERE {m}) FROM t GROUP BY k ORDER BY k"));
+        // a dis-max whose tie-breaker splits its leaves, after other FILTERs' leaves and a WHERE's
+        let dismax = "SELECT count(*) FILTER (WHERE body ==> 'w1'), count(*) FILTER (WHERE body ==> 'w2'), count(*) FILTER (WHERE bitbm25.disjunction_max(ARRAY[body ==> 'w3', body ==> 'w1'], 0.3)) FROM t";
+        for w in ["", " WHERE body ==> 'w1 OR w2' AND NOT body ==> 'w5'"] {
+            let sql = format!("{dismax}{w}");
+            let got = rows(&sql);
+            assert_eq!(got, rows(&sql.replace("bitbm25.disjunction_max(ARRAY[body ==> 'w3', body ==> 'w1'], 0.3)", "body ==> 'w3 OR w1'")), "{sql}");
+            assert!(plan("COSTS OFF", &sql).contains("bitbm25 count"), "{sql}");
+        }
         // few rows
         Spi::run("CREATE TABLE few (LIKE t INCLUDING ALL)").unwrap();
         fill("few", 10);
