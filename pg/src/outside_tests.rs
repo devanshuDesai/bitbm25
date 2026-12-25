@@ -1,0 +1,523 @@
+//! Tests of a `==>` outside WHERE and ON (`shape::bind_outside`): wherever a statement may hold one,
+//! it answers as the index does. The reference is the index's own answer: the ids that `WHERE body
+//! ==> q` returns, and NULL for a row whose document is NULL.
+
+#[pgrx::pg_schema]
+mod tests {
+    use pgrx::prelude::*;
+
+    /// The query of the shapes below.
+    const Q: &str = "w1 OR w12";
+
+    /// `sql`'s rows as text, in its order.
+    fn rows(sql: &str) -> Vec<String> {
+        Spi::connect(|c| c.select(&format!("SELECT x::text FROM ({sql}) x"), None, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).map(|r| r.get::<String>(1).unwrap().unwrap()).collect())
+    }
+
+    /// The rows of a data-modifying statement, as `rows` gives them, by their first column.
+    fn changed(sql: &str) -> Vec<String> {
+        let mut v: Vec<String> = Spi::connect_mut(|c| c.update(&format!("WITH x AS ({sql}) SELECT x::text FROM x"), None, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        v.sort();
+        v
+    }
+
+    fn plan(options: &str, sql: &str) -> String {
+        Spi::connect(|c| c.select(&format!("EXPLAIN ({options}) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn verbose(sql: &str) -> String {
+        plan("VERBOSE, COSTS OFF", sql)
+    }
+
+    /// The first column of `sql`'s one row, or the SQLSTATE and message of the error it raises.
+    fn outcome(sql: &str) -> String {
+        if Spi::get_one::<bool>("SELECT to_regprocedure('pg_temp.outcome(text)') IS NULL").unwrap().unwrap() {
+            Spi::run(
+                "CREATE FUNCTION pg_temp.outcome(sql text) RETURNS text LANGUAGE plpgsql AS $f$
+                 DECLARE r text;
+                 BEGIN
+                   EXECUTE sql INTO r;
+                   RETURN 'gives ' || coalesce(r, 'NULL');
+                 EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE || ' ' || SQLERRM;
+                 END $f$",
+            )
+            .unwrap();
+        }
+        Spi::get_one::<String>(&format!("SELECT pg_temp.outcome({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap()
+    }
+
+    /// `workers` for each Gather wherever the planner may; 0 plans none.
+    fn workers(workers: i32) {
+        let cost = if workers > 0 { "0" } else { "1000" };
+        Spi::run(&format!(
+            "SET max_parallel_workers_per_gather = {workers}; SET parallel_setup_cost = {cost}; SET parallel_tuple_cost = {};
+             SET min_parallel_table_scan_size = 0; SET bitbm25.max_parallel_workers = {workers}; SET bitbm25.parallel_min_matches = 0",
+            if workers > 0 { "0" } else { "0.1" }
+        ))
+        .unwrap();
+    }
+
+    /// `{a.m}` of `sql` for each relation `a` (`{m}`: unqualified) as `a.body ==> Q`, and as what
+    /// the index answered: whether `a`'s id is in `hits`, NULL where its body is.
+    fn both(sql: &str) -> (String, String) {
+        let (mut got, mut want) = (sql.to_string(), sql.to_string());
+        for a in ["", "t.", "p.", "x.", "u1.", "u2."] {
+            let hole = format!("{{{a}m}}");
+            got = got.replace(&hole, &format!("({a}body ==> '{Q}')"));
+            want = want.replace(&hole, &format!("(CASE WHEN {a}body IS NOT NULL THEN {a}id IN (SELECT id FROM hits) END)"));
+        }
+        (got, want)
+    }
+
+    /// Each statement of `sqls` gives the reference's rows, planned with and without workers, and
+    /// its `==>` is `f` in the plan.
+    fn equal_the_reference(f: &str, sqls: &[&str]) {
+        for w in [0, 2] {
+            workers(w);
+            for sql in sqls {
+                let (got, want) = both(sql);
+                let p = verbose(&got);
+                assert!(p.contains(f) && (sql.contains("==>") || !p.contains("==>")), "{got}\n{p}");
+                assert_eq!(rows(&got), rows(&want), "{w} workers: {got}\n{p}");
+            }
+        }
+        workers(0);
+    }
+
+    /// `n` rows of name(id, k, body, flag), every 50th body NULL and every 70th empty.
+    fn fill(name: &str, n: i32) {
+        Spi::run(&format!(
+            "INSERT INTO {name} SELECT g, g % 7, CASE WHEN g % 50 = 0 THEN NULL WHEN g % 70 = 0 THEN '' ELSE 'w' || g % 10 || ' w' || g % 13 || ' W' || g % 29 END FROM generate_series(1, {n}) g"
+        ))
+        .unwrap();
+    }
+
+    /// t(id, k, body, flag) of 3,000 rows with a text-only index, `hits` (the ids whose body the
+    /// index finds for `Q`), and o(id, q), a table without one.
+    fn t_table() {
+        Spi::run("CREATE TABLE t (id int PRIMARY KEY, k int, body text, flag boolean)").unwrap();
+        fill("t", 3000);
+        Spi::run(&format!(
+            "CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE hits AS SELECT id FROM t WHERE body ==> '{Q}';
+             CREATE TABLE o AS SELECT g AS id, CASE WHEN g % 9 > 0 THEN 'w' || g % 10 END AS q FROM generate_series(-20, 400, 3) g;
+             CREATE TABLE flags AS SELECT true AS f; ANALYZE t, hits, o, flags"
+        ))
+        .unwrap();
+        let (hits, all) = (Spi::get_one::<i64>("SELECT count(*) FROM hits").unwrap().unwrap(), 2940);
+        assert!(hits > 100 && hits < all - 100, "{hits} of {all} rows match");
+    }
+
+    /// Every place of a SELECT that holds an expression.
+    #[pg_test]
+    fn select_shapes_equal_the_index() {
+        t_table();
+        equal_the_reference(
+            "match_bound(",
+            &[
+                "SELECT id, {m} FROM t ORDER BY id",
+                "SELECT id, NOT {m}, {m} IS NULL, CASE WHEN {m} THEN 'y' WHEN NOT {m} THEN 'n' ELSE '?' END FROM t ORDER BY id",
+                "SELECT id, {m} FROM t ORDER BY id LIMIT 10",
+                "SELECT id FROM t ORDER BY {m} DESC NULLS LAST, id",
+                "SELECT id, {m} AS hit FROM t ORDER BY hit, id DESC LIMIT 20",
+                "SELECT {m}, count(*), sum(id) FROM t GROUP BY 1 ORDER BY 1",
+                "SELECT count(*), min(id) FROM t GROUP BY {m}, k ORDER BY 1, 2",
+                "SELECT DISTINCT {m} FROM t ORDER BY 1",
+                "SELECT DISTINCT ON ({m}) {m}, id FROM t ORDER BY {m}, id",
+                "SELECT k, bool_or({m}), every({m}), max(CASE WHEN {m} THEN id END) FROM t GROUP BY k ORDER BY k",
+                "SELECT max(CASE WHEN {m} THEN id END) FROM t",
+                "SELECT k FROM t GROUP BY k HAVING bool_or({m} AND id < 9) ORDER BY k",
+                "SELECT k FROM t GROUP BY k HAVING count(*) FILTER (WHERE {m}) > 70 ORDER BY k",
+                "SELECT id, count(*) FILTER (WHERE {m}) OVER (PARTITION BY k ORDER BY id) FROM t ORDER BY id",
+                "SELECT id, row_number() OVER (ORDER BY {m} DESC NULLS LAST, id) FROM t ORDER BY id",
+                "SELECT id, sum(id) OVER (PARTITION BY {m} ORDER BY id) FROM t ORDER BY id",
+                "SELECT id, {m} FROM t WHERE k = 3 AND body ==> 'w2' ORDER BY id",
+                "SELECT id, bitbm25.score(ctid), {m} FROM t WHERE body ==> 'w2' ORDER BY id",
+                "SELECT id, {m} FROM t WHERE body ==> 'w2' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10",
+                "SELECT {m} FROM t UNION SELECT {m} FROM t WHERE k = 1 ORDER BY 1",
+                "WITH c AS MATERIALIZED (SELECT id, {m} AS m FROM t) SELECT count(*) FILTER (WHERE m), count(m) FROM c",
+                "SELECT id, {m} IN (SELECT f FROM flags) FROM t ORDER BY id",
+                "SELECT o.id, (SELECT count(*) FILTER (WHERE {m}) FROM t WHERE t.k = o.id) FROM o ORDER BY id",
+                "SELECT t.id, n FROM t, LATERAL generate_series(1, CASE WHEN {t.m} THEN 2 ELSE 0 END) n WHERE t.id < 200 ORDER BY 1, 2",
+                "SELECT t.id, v.b FROM t, LATERAL (VALUES (1, {t.m}), (2, NOT {t.m})) v(a, b) WHERE t.id < 200 ORDER BY t.id, v.a",
+            ],
+        );
+        // (a max is also planned as an ordered scan of its argument, which no matcher scan need answer)
+        Spi::run("SET bitbm25.enable_matcher_scan = off").unwrap();
+        equal_the_reference("match_bound(", &["SELECT max(CASE WHEN {m} THEN id END) FROM t"]);
+        Spi::run("RESET bitbm25.enable_matcher_scan").unwrap();
+        // the group's own column, whose text the index answered for on each of its rows
+        let having = "SELECT body, count(*) FROM t GROUP BY body HAVING count(*) > 1 AND ({m} OR count(*) > 100) ORDER BY body";
+        let (got, want) = (having.replace("{m}", &format!("body ==> '{Q}'")), having.replace("{m}", "body IN (SELECT body FROM t WHERE id IN (SELECT id FROM hits))"));
+        assert_eq!(rows(&got), rows(&want));
+        assert!(!rows(&got).is_empty());
+    }
+
+    /// An aggregate's FILTER where the index can't compute the aggregate: no WHERE, one it doesn't
+    /// narrow, DISTINCT, grouping sets, joins.
+    #[pg_test]
+    fn filters_equal_the_index() {
+        t_table();
+        equal_the_reference(
+            "match_bound(",
+            &[
+                "SELECT count(*), count(*) FILTER (WHERE {m}), count(*) FILTER (WHERE NOT {m}) FROM t",
+                "SELECT count(*), count(*) FILTER (WHERE {m}) FROM t WHERE id > 0",
+                "SELECT k, count(*) FILTER (WHERE {m} AND id > 9), sum(id) FILTER (WHERE {m} OR k = 1) FROM t GROUP BY k ORDER BY k",
+                "SELECT k, count(*) FILTER (WHERE {m}) FROM t WHERE body ==> 'w2' GROUP BY k ORDER BY k",
+                "SELECT DISTINCT count(*) FILTER (WHERE {m}) FROM t GROUP BY k ORDER BY 1",
+                "SELECT k, grouping(k), count(*) FILTER (WHERE {m}) FROM t GROUP BY ROLLUP (k) ORDER BY 2, 1",
+                "SELECT {m}, k % 2, count(*) FROM t GROUP BY GROUPING SETS (({m}), (k % 2), ()) ORDER BY 1, 2, 3",
+                "SELECT string_agg(id::text, ',' ORDER BY id) FILTER (WHERE {m}), count(DISTINCT k) FILTER (WHERE {m}) FROM t",
+                "SELECT count(*), count(*) FILTER (WHERE {t.m}) FROM t JOIN o ON o.id = t.id",
+                "SELECT o.id, {t.m} FROM o LEFT JOIN t ON t.id = o.id ORDER BY o.id",
+                "SELECT count(*) FILTER (WHERE {t.m}), count(*) FILTER (WHERE {t.m} IS NULL) FROM o FULL JOIN t ON t.id = o.id",
+                "SELECT o.id, s.m FROM o LEFT JOIN (SELECT id, {m} AS m FROM t) s ON s.id = o.id ORDER BY o.id",
+                "SELECT o.id, s.m FROM o LEFT JOIN (SELECT id, {m} AS m FROM t) s ON s.id = o.id WHERE s.m IS NOT FALSE ORDER BY o.id",
+                "SELECT count(*) FILTER (WHERE {t.m} AND NOT {x.m}) FROM t JOIN t x ON x.id = t.id + 1",
+            ],
+        );
+        // few rows: the index's scan survives beside a sequential one, or doesn't
+        Spi::run("CREATE TABLE few (LIKE t INCLUDING ALL)").unwrap();
+        fill("few", 10);
+        Spi::run("ANALYZE few").unwrap();
+        for w in ["", "WHERE id > 0", "WHERE k >= 0"] {
+            let (got, want) = both(&format!("SELECT count(*), count(*) FILTER (WHERE {{m}}) FROM few {w}"));
+            assert_eq!(rows(&got), rows(&want), "{w}");
+        }
+    }
+
+    /// Queries from a parameter, the same row and another table; documents that are an expression,
+    /// an alias, a jsonb path, an array and a varchar: each against the same `==>` in a WHERE.
+    #[pg_test]
+    fn documents_and_queries_equal_the_index() {
+        Spi::run(
+            "CREATE TABLE d (id int PRIMARY KEY, body text, v varchar(60), tags text[], meta jsonb, q text);
+             INSERT INTO d SELECT g, CASE WHEN g % 11 > 0 THEN 'Red' || g % 5 || ' blue' || g % 3 END, 'Red' || g % 7, CASE WHEN g % 6 > 0 THEN ARRAY['red' || g % 5, 'x y', NULL] END,
+               jsonb_build_object('k', 'red' || g % 4, 'a', jsonb_build_object('b', 'deep' || g % 3)), CASE WHEN g % 8 > 0 THEN 'red' || g % 5 END FROM generate_series(1, 400) g;
+             CREATE INDEX d_idx ON d USING bitbm25 (body, v, tags, meta, (lower(body || '!')), (bitbm25.alias(body, 'grams')) bitbm25_text_ops (tokenizer = 'ngram', ngram_min = 3, ngram_max = 3)) WITH (positions = true);
+             CREATE TABLE qs (n int, q text); INSERT INTO qs VALUES (1, 'red1'), (2, 'red2 OR blue1'), (3, NULL); ANALYZE d",
+        )
+        .unwrap();
+        for (doc, q) in [
+            ("body", "red1"),
+            ("v", "red3"),
+            ("tags", "\"y red2\""),
+            ("tags", "red2"),
+            ("meta->>'k'", "red2"),
+            ("meta->'a'->>'b'", "deep1"),
+            ("meta->>'missing'", "red2"),
+            ("lower(body || '!')", "red1 blue*"),
+            ("bitbm25.alias(body, 'grams')", "lue"),
+        ] {
+            let hits = rows(&format!("SELECT id FROM d WHERE {doc} ==> '{q}' ORDER BY id"));
+            assert_eq!(hits.is_empty(), doc.contains("missing"), "{doc}");
+            let sql = format!("SELECT id, {doc} ==> '{q}' AS m, {doc} IS NULL AS n FROM d");
+            assert!(verbose(&sql).contains("match_bound("), "{}", verbose(&sql));
+            assert_eq!(rows(&format!("SELECT id FROM ({sql} OFFSET 0) s WHERE m ORDER BY id")), hits, "{doc} ==> {q}");
+            assert_eq!(rows(&format!("SELECT id FROM ({sql} OFFSET 0) s WHERE (m IS NULL) <> n")), Vec::<String>::new(), "{doc}: NULL where the document is, and only there");
+        }
+        // the query of the same row, and of another table's
+        let own = rows("SELECT id FROM d WHERE body ==> q ORDER BY id");
+        assert!(!own.is_empty());
+        assert_eq!(rows("SELECT id FROM (SELECT id, body ==> q AS m FROM d OFFSET 0) s WHERE m ORDER BY id"), own);
+        let joined = "SELECT n, id FROM (SELECT qs.n, d.id, d.body ==> qs.q AS m FROM qs CROSS JOIN d OFFSET 0) s WHERE m ORDER BY 1, 2";
+        assert_eq!(rows(joined), rows("SELECT 1 AS n, id FROM d WHERE body ==> 'red1' UNION ALL SELECT 2, id FROM d WHERE body ==> 'red2 OR blue1' ORDER BY 1, 2"));
+        // a parameter: planned for its value, and for any value
+        Spi::run("PREPARE p(text) AS SELECT count(*) FILTER (WHERE body ==> $1) FROM d").unwrap();
+        let want: i64 = Spi::get_one("SELECT count(*) FROM d WHERE body ==> 'red1'").unwrap().unwrap();
+        for mode in ["force_custom_plan", "force_generic_plan"] {
+            Spi::run(&format!("SET plan_cache_mode = {mode}")).unwrap();
+            assert_eq!(Spi::get_one::<i64>("EXECUTE p('red1')").unwrap().unwrap(), want, "{mode}");
+        }
+        assert_eq!(Spi::get_one::<i64>("EXECUTE p(NULL)").unwrap().unwrap(), 0);
+    }
+
+    /// Views and SQL functions, whose `==>` Postgres flattens into the statement or plans on its own.
+    #[pg_test]
+    fn views_and_functions_equal_the_index() {
+        t_table();
+        Spi::run(&format!(
+            "CREATE VIEW v AS SELECT id, k, body, body ==> '{Q}' AS m FROM t; CREATE VIEW fenced WITH (security_barrier) AS SELECT * FROM v;
+             CREATE VIEW grouped AS SELECT k, count(*) FILTER (WHERE body ==> '{Q}') AS n FROM t GROUP BY k;
+             CREATE FUNCTION hit(body text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT $1 ==> '{Q}' $$;
+             CREATE FUNCTION hits_of(int) RETURNS bigint LANGUAGE sql STABLE AS $$ SELECT count(*) FILTER (WHERE body ==> '{Q}') FROM t WHERE k = $1 $$"
+        ))
+        .unwrap();
+        for (sql, want) in [
+            ("SELECT id, m FROM v ORDER BY id", "SELECT id, {m} FROM t ORDER BY id"),
+            ("SELECT id, m FROM fenced ORDER BY id", "SELECT id, {m} FROM t ORDER BY id"),
+            ("SELECT k, n FROM grouped ORDER BY k", "SELECT k, count(*) FILTER (WHERE {m}) FROM t GROUP BY k ORDER BY k"),
+            ("SELECT id, hit(body) FROM t ORDER BY id", "SELECT id, {m} FROM t ORDER BY id"),
+            ("SELECT k, hits_of(k) FROM generate_series(0, 6) k ORDER BY k", "SELECT k, count(*) FILTER (WHERE {m}) FROM t GROUP BY k ORDER BY k"),
+        ] {
+            assert_eq!(rows(sql), rows(&both(want).1), "{sql}");
+        }
+    }
+
+    /// UPDATE's SET, RETURNING, a MERGE's conditions and actions: on u1 as `==>`, on u2, which holds
+    /// the same rows, as the reference; both end alike.
+    #[pg_test]
+    fn writes_equal_the_index() {
+        t_table();
+        Spi::run("CREATE TABLE u1 (LIKE t INCLUDING ALL); CREATE TABLE u2 (LIKE t INCLUDING ALL); INSERT INTO u1 SELECT * FROM t WHERE id <= 400; INSERT INTO u2 SELECT * FROM u1; ANALYZE u1, u2").unwrap();
+        for sql in [
+            "UPDATE {t} SET flag = {m} WHERE id > 20 RETURNING id, flag",
+            "UPDATE {t} SET k = k + 1 WHERE k = 2 RETURNING id, {m}, k",
+            "UPDATE {t} SET flag = NOT {t.m} FROM o WHERE o.id = {t}.id RETURNING {t}.id, o.q, flag, {t.m}",
+            "DELETE FROM {t} WHERE k = 5 RETURNING id, {m}",
+            "MERGE INTO {t} USING o ON o.id = {t}.id WHEN MATCHED AND {t.m} THEN UPDATE SET k = -1 WHEN MATCHED AND NOT {t.m} THEN DELETE WHEN MATCHED THEN UPDATE SET flag = {t.m} RETURNING {t}.id, merge_action(), {t.m}",
+            "MERGE INTO {t} USING (SELECT * FROM o WHERE id < 90) o ON o.id = {t}.id WHEN NOT MATCHED BY SOURCE AND {t.m} THEN UPDATE SET k = -2 RETURNING {t}.id, {t.m}",
+        ] {
+            let run = |t: &str| {
+                let (got, want) = both(&sql.replace("{t.m}", &format!("{{{t}.m}}")).replace("{t}", t));
+                changed(if t == "u1" { &got } else { &want })
+            };
+            let got = run("u1");
+            assert_eq!(got, run("u2"), "{sql}");
+            assert!(!got.is_empty(), "{sql}");
+            assert_eq!(rows("SELECT * FROM u1 ORDER BY id"), rows("SELECT * FROM u2 ORDER BY id"), "{sql}");
+        }
+        // the new version's text decides in RETURNING
+        assert_eq!(changed("UPDATE u1 SET body = CASE WHEN id = 1 THEN 'fresh w1' ELSE 'stale' END WHERE id IN (1, 3) RETURNING id, body ==> 'w1'"), ["(1,t)", "(3,f)"]);
+        #[cfg(feature = "pg18")]
+        assert_eq!(changed("UPDATE u1 SET body = CASE WHEN id = 1 THEN 'stale' ELSE 'fresh w1' END WHERE id IN (1, 3) RETURNING id, old.body ==> 'w1', new.body ==> 'w1'"), ["(1,t,f)", "(3,f,t)"]);
+    }
+
+    /// A row-level security policy's WITH CHECK, on the row an UPDATE makes.
+    #[pg_test]
+    fn with_check_on_update() {
+        Spi::run(
+            "CREATE TABLE sec (id int, body text); INSERT INTO sec VALUES (1, 'open one'), (2, 'open two'); CREATE INDEX ON sec USING bitbm25 (body);
+             ALTER TABLE sec ENABLE ROW LEVEL SECURITY; CREATE POLICY see ON sec FOR SELECT USING (true);
+             CREATE POLICY keep ON sec FOR UPDATE USING (true) WITH CHECK (body ==> 'open');
+             CREATE ROLE clerk; GRANT SELECT, UPDATE ON sec TO clerk; SET ROLE clerk",
+        )
+        .unwrap();
+        Spi::run("UPDATE sec SET body = 'open again' WHERE id = 1").unwrap();
+        let refused = outcome("UPDATE sec SET body = 'closed' WHERE id = 2");
+        Spi::run("RESET ROLE").unwrap();
+        assert!(refused.starts_with("42501 new row violates row-level security policy"), "{refused}");
+        assert_eq!(rows("SELECT * FROM sec ORDER BY id"), ["(1,\"open again\")", "(2,\"open two\")"]);
+    }
+
+    /// p(id, k, body, flag), three partitions by id whose own indexes analyze differently (the
+    /// second by whitespace alone, case kept), and `hits`.
+    fn p_table() {
+        Spi::run(
+            "CREATE TABLE p (id int, k int, body text, flag boolean) PARTITION BY RANGE (id);
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (MINVALUE) TO (1000);
+             CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (1000) TO (2000);
+             CREATE TABLE p3 (flag boolean, body text, k int, id int); ALTER TABLE p ATTACH PARTITION p3 FOR VALUES FROM (2000) TO (MAXVALUE)",
+        )
+        .unwrap();
+        fill("p", 3000);
+        Spi::run(&format!(
+            "UPDATE p SET body = replace(body, 'w1 ', 'W1, ') WHERE id % 3 = 0;
+             CREATE INDEX p_idx ON ONLY p USING bitbm25 (body);
+             CREATE INDEX p1_i ON p1 USING bitbm25 (body); CREATE INDEX p2_i ON p2 USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve'); CREATE INDEX p3_i ON p3 USING bitbm25 (body);
+             ALTER INDEX p_idx ATTACH PARTITION p1_i; ALTER INDEX p_idx ATTACH PARTITION p2_i; ALTER INDEX p_idx ATTACH PARTITION p3_i;
+             CREATE TABLE hits AS SELECT id FROM p WHERE body ==> '{Q}'; CREATE TABLE o AS SELECT g AS id FROM generate_series(-20, 3000, 7) g; ANALYZE p, hits, o"
+        ))
+        .unwrap();
+        // the partitions do read one text differently
+        assert_eq!(rows("SELECT id FROM p WHERE id IN (21, 1011) AND body ==> 'w1'"), ["(21)"]);
+    }
+
+    /// Over a partitioned table each row is read as its own partition's index reads it.
+    #[pg_test]
+    fn partitions_equal_their_indexes() {
+        p_table();
+        equal_the_reference(
+            "match_bound_part(",
+            &[
+                "SELECT id, {m} FROM p ORDER BY id",
+                "SELECT {m}, count(*), sum(id) FROM p GROUP BY 1 ORDER BY 1",
+                "SELECT count(*), count(*) FILTER (WHERE {m}) FROM p",
+                "SELECT k, count(*) FILTER (WHERE {m}) FROM p WHERE id > 500 GROUP BY k HAVING bool_or({m}) ORDER BY k",
+                "SELECT k, count(*) FILTER (WHERE {m}) FROM p GROUP BY ROLLUP (k) ORDER BY 1",
+                "SELECT id, count(*) FILTER (WHERE {m}) OVER (PARTITION BY k ORDER BY id) FROM p ORDER BY id",
+                "SELECT o.id, {p.m} FROM o LEFT JOIN p ON p.id = o.id ORDER BY o.id",
+                "SELECT o.id, s.m FROM o LEFT JOIN (SELECT id, {m} AS m FROM p) s ON s.id = o.id ORDER BY o.id",
+                "SELECT p.id, n FROM p, LATERAL generate_series(1, CASE WHEN {p.m} THEN 2 ELSE 0 END) n WHERE p.id < 1100 ORDER BY 1, 2",
+                "SELECT id, {m} FROM p WHERE body ==> 'w2' ORDER BY id LIMIT 30",
+            ],
+        );
+        for (one, other) in [("p", "o"), ("o", "p")] {
+            // p as the target, and as the other table of the statement
+            let set = if one == "p" { "flag = {p.m}" } else { "id = o.id" };
+            for sql in [
+                format!("UPDATE {one} SET {set} FROM {other} WHERE p.id = o.id AND p.id < 1500 RETURNING p.id, {{p.m}}"),
+                format!("MERGE INTO {one} USING {other} ON p.id = o.id WHEN MATCHED AND {{p.m}} THEN UPDATE SET {set} RETURNING p.id, {{p.m}}"),
+                format!("DELETE FROM {one} USING {other} WHERE p.id = o.id AND p.id > 2500 RETURNING p.id, {{p.m}}"),
+            ] {
+                let (got, want) = both(&sql);
+                // (each run on the same rows: the first one's changes are undone)
+                Spi::run("CREATE TABLE p_copy AS SELECT * FROM p; CREATE TABLE o_copy AS SELECT * FROM o").unwrap();
+                let got_rows = changed(&got);
+                Spi::run("TRUNCATE p, o; INSERT INTO p SELECT * FROM p_copy; INSERT INTO o SELECT * FROM o_copy").unwrap();
+                assert_eq!(got_rows, changed(&want), "{sql}");
+                assert!(!got_rows.is_empty(), "{sql}");
+                Spi::run("TRUNCATE p, o; INSERT INTO p SELECT * FROM p_copy; INSERT INTO o SELECT * FROM o_copy; DROP TABLE p_copy, o_copy").unwrap();
+            }
+        }
+        // a row that an UPDATE moves is read by its new partition's index, its old version by the old one's
+        Spi::run("INSERT INTO p VALUES (-5, 0, 'W1, moved')").unwrap();
+        assert_eq!(rows("SELECT body ==> 'w1' AS m FROM p WHERE id = -5"), ["(t)"]);
+        #[cfg(feature = "pg18")]
+        assert_eq!(changed("UPDATE p SET id = 1999 WHERE id = -5 RETURNING old.id, new.id, old.body ==> 'w1', new.body ==> 'w1', body ==> 'w1'"), ["(-5,1999,t,f,f)"]);
+        #[cfg(not(feature = "pg18"))]
+        assert_eq!(changed("UPDATE p SET id = 1999 WHERE id = -5 RETURNING id, body ==> 'w1'"), ["(1999,f)"]);
+        // a partition without an index under the table's names itself
+        Spi::run("CREATE TABLE p0 (id int, k int, body text, flag boolean); ").unwrap();
+        assert!(outcome("SELECT bitbm25.match_bound_part('w1', 'w1', 'p0'::regclass, 'p_idx'::regclass, 1::int2)").contains("==> on a row of \"p0\", which has no index under \"p_idx\""));
+    }
+
+    /// Every query form, on each row: the select list's answer is WHERE's, or both raise the same.
+    /// The queries are the TIN comparison's, over its texts, as five indexes read them.
+    #[pg_test]
+    fn every_query_form_equals_the_index() {
+        let texts: Vec<String> = include_str!("../../fixtures/tin-analysis/corpus.txt").lines().map(String::from).collect();
+        Spi::run("CREATE TABLE docs (id int, body text)").unwrap();
+        for (i, text) in texts.iter().enumerate() {
+            Spi::run_with_args("INSERT INTO docs VALUES ($1, $2)", &[(i as i32 + 1).into(), text.as_str().into()]).unwrap();
+        }
+        Spi::run("INSERT INTO docs VALUES (0, ''), (-1, NULL); INSERT INTO docs SELECT 1000 + n, t FROM bitbm25.test_corpus(300, 41, 40) WITH ORDINALITY AS c(t, n)").unwrap();
+        let mut checked = (0, 0);
+        let mut check = |table: &str, q: &str| {
+            let q = pgrx::spi::quote_literal(q);
+            let digest = "coalesce(string_agg(id::text, ',' ORDER BY id), 'none')";
+            let want = outcome(&format!("SELECT {digest} FROM {table} WHERE body ==> {q}"));
+            // (rows whose document isn't NULL have an answer)
+            let got = outcome(&format!("SELECT {digest} || CASE WHEN count(*) FILTER (WHERE m IS NULL AND body IS NOT NULL) > 0 THEN ' and NULLs' ELSE '' END FROM (SELECT id, body, body ==> {q} AS m FROM {table} OFFSET 0) s WHERE m OR m IS NULL AND body IS NOT NULL"));
+            assert_eq!(got, want, "{table}: {q}");
+            if want.starts_with("gives ") { checked.0 += 1 } else { checked.1 += 1 }
+        };
+        let options = ["positions = true", "tokenizer = 'whitespace', positions = true", "positions = true, position_gaps = 'preserve'", "positions = true, position_gaps = 'collapse'", "positions = false"];
+        for (i, with) in options.iter().enumerate() {
+            Spi::run(&format!("CREATE TABLE docs{i} AS SELECT * FROM docs; CREATE INDEX ON docs{i} USING bitbm25 (body) WITH ({with}); ANALYZE docs{i}")).unwrap();
+            for line in include_str!("../t/lead_queries.txt").lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                check(&format!("docs{i}"), line.split('\t').nth(1).expect("a query"));
+            }
+        }
+        // TIN's analysis options
+        for long in ["truncate", "discard"] {
+            for graphemes in ["retain", "discard"] {
+                for gaps in ["collapse", "preserve"] {
+                    let table = format!("a_{long}_{graphemes}_{gaps}");
+                    Spi::run(&format!("CREATE TABLE {table} AS SELECT * FROM docs WHERE id < 1100; CREATE INDEX ON {table} USING bitbm25 (body) WITH (long_tokens = '{long}', graphemes = '{graphemes}', max_token_bytes = 4, position_gaps = '{gaps}', positions = true)")).unwrap();
+                    for line in include_str!("../t/lead_analysis_queries.txt").lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                        check(&table, line.split('\t').nth(1).expect("a query"));
+                    }
+                }
+            }
+        }
+        assert!(checked.0 > 800 && checked.1 > 20, "{checked:?} queries answered and refused");
+    }
+
+    /// Which index reads the document: a partial one only where WHERE (or a policy) implies its
+    /// predicate, never a retired one, and none where two read it differently.
+    #[pg_test]
+    fn the_index_that_reads_the_document() {
+        const NONE: &str = "0A000 ==> has no bitbm25 index to read its left side with";
+        Spi::run("CREATE TABLE c (id int, live boolean, body text); INSERT INTO c VALUES (1, true, 'Alpha,beta'), (2, false, 'beta'); CREATE INDEX c_live ON c USING bitbm25 (body) WHERE live").unwrap();
+        let all = "SELECT string_agg((body ==> 'beta')::text, ',' ORDER BY id) FROM c";
+        assert_eq!(outcome(all), NONE);
+        assert_eq!(outcome(&format!("{all} WHERE live")), "gives true");
+        assert_eq!(outcome("SELECT string_agg(coalesce((c.body ==> 'beta')::text, '-'), ',' ORDER BY g) FROM generate_series(1, 2) g LEFT JOIN c ON c.id = g AND c.live"), "gives true,-");
+        assert_eq!(outcome("SELECT string_agg((c.body ==> 'beta')::text, ',') FROM c FULL JOIN (SELECT 1 AS id) o ON o.id = c.id AND c.live"), NONE);
+        // a second index that reads the text alike, then one that doesn't
+        Spi::run("CREATE INDEX c_all ON c USING bitbm25 (body, id)").unwrap();
+        assert_eq!(outcome(all), "gives true,true");
+        Spi::run("CREATE INDEX c_ws ON c USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        assert_eq!(outcome(all), NONE);
+        Spi::run("ALTER INDEX c_all SET (retired = true); ALTER INDEX c_live SET (retired = true)").unwrap();
+        assert_eq!(outcome(all), "gives false,true");
+        Spi::run("ALTER INDEX c_all RESET (retired); ALTER INDEX c_ws SET (retired = true)").unwrap();
+        assert_eq!(outcome(all), "gives true,true");
+        // of two that differ in the positions they keep, the one that has them answers phrases
+        let phrase = all.replace("beta", "\"alpha beta\"");
+        assert!(outcome(&phrase).contains("position"), "{}", outcome(&phrase));
+        Spi::run("DROP INDEX c_ws; CREATE INDEX c_pos ON c USING bitbm25 (body) WITH (positions = true)").unwrap();
+        assert_eq!((outcome(all).as_str(), outcome(&phrase).as_str()), ("gives true,true", "gives true,false"));
+        // position gaps change a phrase's answer
+        Spi::run("CREATE INDEX c_gaps ON c USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve')").unwrap();
+        assert_eq!(outcome(all), NONE);
+        // a partitioned table's two indexes agree at the top, but not in a partition
+        Spi::run(
+            "CREATE TABLE cp (id int, body text) PARTITION BY RANGE (id); CREATE TABLE cp1 PARTITION OF cp FOR VALUES FROM (0) TO (10); INSERT INTO cp VALUES (1, 'Alpha,beta');
+             CREATE INDEX cp_a ON cp USING bitbm25 (body); CREATE INDEX cp_b ON ONLY cp USING bitbm25 (body); CREATE INDEX cp1_b ON cp1 USING bitbm25 (body) WITH (tokenizer = 'whitespace')",
+        )
+        .unwrap();
+        assert_eq!(outcome("SELECT body ==> 'beta' FROM cp"), "gives true");
+        Spi::run("ALTER INDEX cp_b ATTACH PARTITION cp1_b").unwrap();
+        assert_eq!(outcome("SELECT body ==> 'beta' FROM cp"), NONE);
+    }
+
+    /// What stays an error, with the words that say why.
+    #[pg_test]
+    fn what_no_index_reads_is_refused() {
+        const NONE: &str = "0A000 ==> has no bitbm25 index to read its left side with";
+        Spi::run(
+            "CREATE TABLE bare (id int, body text); INSERT INTO bare VALUES (1, 'x'); CREATE TABLE t (id int, body text); INSERT INTO t VALUES (1, 'x'); CREATE INDEX t_idx ON t USING bitbm25 (body);
+             CREATE TABLE old (id int, body text); CREATE TABLE young () INHERITS (old); INSERT INTO young VALUES (1, 'x'); CREATE INDEX ON old USING bitbm25 (body); CREATE INDEX ON young USING bitbm25 (body)",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT body ==> 'x' FROM bare",
+            "SELECT 'x'::text ==> 'x'",
+            "SELECT upper(body) ==> 'x' FROM t",
+            "SELECT max(body) ==> 'x' FROM t",
+            "SELECT body ==> 'x' FROM old",
+            "SELECT s.body ==> 'x' FROM (SELECT body FROM t LIMIT 1) s",
+            "SELECT body ==> 'x' FROM (SELECT body FROM t UNION ALL SELECT body FROM t) u",
+        ] {
+            assert_eq!(outcome(sql), NONE, "{sql}");
+        }
+        assert_eq!(outcome("SELECT body ==> 'x' FROM ONLY old UNION ALL SELECT body ==> 'x' FROM t LIMIT 1"), NONE, "a flattened UNION ALL's arm");
+        // a row must reach it: a statement that never evaluates it runs
+        assert_eq!(outcome("SELECT count(CASE WHEN id > 1 THEN body ==> 'x' END) FROM bare"), "gives 0");
+        // a query the parser refuses is refused at the first row that has a document
+        assert_eq!(outcome("SELECT body ==> '(' FROM t"), outcome("SELECT 1 FROM t WHERE body ==> '('"));
+    }
+
+    /// Postgres prices a FILTER by its own copy of the expression: a `==>` costs a match there too,
+    /// not one operator, so workers share a count that few rows would not be worth them for.
+    #[pg_test]
+    fn a_filter_costs_its_matches() {
+        t_table();
+        let total = |sql: &str| {
+            let p = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) {sql}")).unwrap().unwrap().0;
+            p[0]["Plan"]["Total Cost"].as_f64().unwrap()
+        };
+        Spi::run("SET max_parallel_workers_per_gather = 0; SET bitbm25.enable_aggregate_scan = off").unwrap();
+        let (plain, filtered) = (total("SELECT count(*) FROM t"), total(&format!("SELECT count(*) FILTER (WHERE body ==> '{Q}') FROM t")));
+        // 3,000 rows at 6,000 operators of 0.0025 a match
+        assert!(filtered - plain > 40_000.0, "{plain} with no FILTER, {filtered} with it");
+        assert!(filtered - plain < 50_000.0, "{plain} with no FILTER, {filtered} with it");
+        Spi::run("SET max_parallel_workers_per_gather = 2; SET min_parallel_table_scan_size = 0; SET parallel_setup_cost = 1000").unwrap();
+        let p = plan("COSTS OFF", &format!("SELECT count(*) FILTER (WHERE body ==> '{Q}') FROM t"));
+        assert!(p.contains("Partial Aggregate"), "{p}");
+        assert!(!plan("COSTS OFF", "SELECT count(*) FILTER (WHERE body = 'w1') FROM t").contains("Partial"));
+    }
+
+    /// A FILTER the index computes is planned as it always was: the index's aggregate alone, its
+    /// `==>` a leaf of the scan's tree, through whichever index of those that agree.
+    #[pg_test]
+    fn a_filter_the_index_computes_stays_there() {
+        t_table();
+        Spi::run("CREATE INDEX t_both ON t USING bitbm25 (body, k, id)").unwrap();
+        // (t_both covers k; the match is bound to t_idx, the older one)
+        for sql in [
+            "SELECT k, count(*), sum(id) FILTER (WHERE {m}) FROM t WHERE body ==> 'w2' AND k >= 0 GROUP BY k ORDER BY k",
+            "SELECT count(*) FILTER (WHERE NOT {m} OR k = 1) FROM t WHERE body ==> 'w2' AND k >= 0",
+            "SELECT id, count(*) FILTER (WHERE {m}) OVER () FROM t WHERE body ==> 'w2' AND k >= 0 ORDER BY bitbm25.score(ctid) DESC, id LIMIT 5",
+        ] {
+            let (got, want) = both(sql);
+            let p = verbose(&got);
+            assert!(p.contains("Custom Scan (bitbm25 count)") && !p.contains("Aggregate") && !p.contains("WindowAgg"), "{got}\n{p}");
+            let bound = Spi::get_one::<pg_sys::Oid>("SELECT 't_idx'::regclass::oid").unwrap().unwrap();
+            assert!(p.contains(&format!("'{}'::oid", bound.to_u32())), "{got}\n{p}");
+            assert_eq!(rows(&got), rows(&want), "{got}");
+        }
+    }
+}

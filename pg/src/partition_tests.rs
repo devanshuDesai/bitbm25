@@ -149,7 +149,7 @@ mod tests {
         )
         .unwrap();
         let f = fields("SELECT id FROM (SELECT id, body FROM t UNION ALL SELECT id, body FROM t) u WHERE body ==> 'w1'");
-        assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "==> can only be used with a bitbm25 index scan"), "{f:?}");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "==> has no bitbm25 index to read its left side with"), "{f:?}");
         assert!(f[3].ends_with("See bitbm25 error operator-without-index."), "{f:?}");
         let mut want = ids("SELECT id FROM t WHERE body ==> 'w1'");
         want.extend(ids("SELECT id FROM t WHERE body ==> 'w2'"));
@@ -1113,7 +1113,7 @@ mod tests {
         )
         .unwrap();
         let f = fields("SELECT d.id FROM q JOIN ih d ON d.tenant = q.n AND d.body ==> q.t");
-        assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "==> can only be used with a bitbm25 index scan"), "{f:?}");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "==> has no bitbm25 index to read its left side with"), "{f:?}");
         // a foreign-table partition (no index: partitioned indexes skip it) whose row reaches the join
         Spi::run(
             "CREATE EXTENSION file_fdw; CREATE SERVER bitbm25_jf FOREIGN DATA WRAPPER file_fdw;

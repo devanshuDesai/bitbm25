@@ -1724,7 +1724,7 @@ unsafe fn const_text_array(n: *mut pg_sys::Node) -> Option<Vec<String>> {
 /// join quals above it, an outer join's ON only on its nullable side, a semi-join's on its
 /// preserved side; nulling removed, simplified as the planner would (no root: no support
 /// function runs again), as an implicit-AND list.
-unsafe fn restriction_clauses(q: *mut pg_sys::Query, varno: i32) -> *mut pg_sys::List {
+pub(crate) unsafe fn restriction_clauses(q: *mut pg_sys::Query, varno: i32) -> *mut pg_sys::List {
     unsafe fn collect(node: *mut pg_sys::Node, varno: i32, out: &mut Vec<*mut pg_sys::Node>) -> bool {
         // SAFETY: a jointree.
         unsafe {

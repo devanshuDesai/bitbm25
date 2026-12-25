@@ -1211,7 +1211,8 @@ struct StateEstimate {
     groups: f64,
     /// What its temporary files cost before its first group and after it (`cost::spill`).
     spill: (f64, f64),
-    /// A FILTER holds a `==>`, which Postgres's aggregation can't answer: this scan alone can.
+    /// A FILTER holds a `==>`, which Postgres's aggregation would test on each row: this scan is
+    /// the only plan.
     alone: bool,
 }
 

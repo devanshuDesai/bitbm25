@@ -2305,6 +2305,13 @@ fn part_function_missing(name: &str) -> ! {
         .raise()
 }
 
+unsafe extern "C-unwind" {
+    /// Postgres's expression walker without the guard pgrx's binding of it puts around each call:
+    /// for a walk that runs inside one guard (`pg_guard_ffi_boundary`), whose callback is unguarded too.
+    #[link_name = "expression_tree_walker_impl"]
+    pub(crate) fn unguarded_walker(node: *mut pg_sys::Node, walker: pg_sys::tree_walker_callback, context: *mut c_void) -> bool;
+}
+
 /// `rel`'s ctid calls under `nodes` (each node itself too, unless `inside`), in the walker's
 /// order, not looking inside one. The walk runs unguarded inside one guard: pgrx's guard on each
 /// `pg_sys` call (a sigsetjmp) and on each `#[pg_guard]` callback, twice per node, cost every
@@ -2323,11 +2330,6 @@ unsafe fn ctid_calls_in(nodes: &[*mut pg_sys::Node], relids: &[pg_sys::Index], i
         relids: &'a [pg_sys::Index],
         calls: Vec<*mut pg_sys::FuncExpr>,
     }
-    unsafe extern "C-unwind" {
-        /// pgrx's binding of it guards each call; this one doesn't.
-        #[link_name = "expression_tree_walker_impl"]
-        fn walker(node: *mut pg_sys::Node, walker: pg_sys::tree_walker_callback, context: *mut c_void) -> bool;
-    }
     unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
         // SAFETY: the walker protocol; `cx` is a Found.
         unsafe {
@@ -2342,7 +2344,7 @@ unsafe fn ctid_calls_in(nodes: &[*mut pg_sys::Node], relids: &[pg_sys::Index], i
                 f.calls.push(node.cast());
                 return false;
             }
-            walker(node, Some(find), cx)
+            unguarded_walker(node, Some(find), cx)
         }
     }
     let mut found = Found { relids, calls: Vec::new() };
@@ -2352,7 +2354,7 @@ unsafe fn ctid_calls_in(nodes: &[*mut pg_sys::Node], relids: &[pg_sys::Index], i
         pg_sys::ffi::pg_guard_ffi_boundary(|| {
             for &n in nodes {
                 if inside {
-                    walker(n, Some(find), cx);
+                    unguarded_walker(n, Some(find), cx);
                 } else {
                     find(n, cx);
                 }

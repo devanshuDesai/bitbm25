@@ -48,19 +48,18 @@ mod tests {
         .unwrap();
     }
 
-    /// Lead decision 1 (ruling 26): a `==>` outside the quals keeps raising
-    /// `operator-without-index`, and its HINT gives the rewrite that works.
+    /// A `==>` outside the quals whose text comes from another table: for each pair, whether the
+    /// post matches its author's text, NULL where either is.
     #[pg_test]
-    fn select_list_match_raises_with_rewrite_hint() {
+    fn select_list_match_answers_per_pair() {
         authors_posts();
-        let f = fields("SELECT a.id, p.id, p.body ==> a.topics FROM authors a, posts p");
-        assert_eq!(f[0], "0A000", "{f:?}");
-        assert!(f[3].contains("EXISTS (SELECT 1 FROM t t2 WHERE t2.id = t.id AND t2.col ==> "), "{f:?}");
-        assert!(f[3].ends_with("See bitbm25 error operator-without-index."), "{f:?}");
+        let sql = "SELECT a.id, p.id, p.body ==> a.topics FROM authors a, posts p WHERE p.author = a.id ORDER BY 2";
+        let got = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<bool>(3).unwrap())).collect::<Vec<_>>());
+        assert_eq!(got, [(1, 1, Some(true)), (1, 2, Some(true)), (2, 3, Some(true)), (2, 4, None), (3, 5, None)]);
     }
 
-    /// The HINT's rewrite returns the rows the select-list `==>` means: for each pair, whether the
-    /// post matches its author's text as a constant query would.
+    /// The same through a subquery's WHERE: for each pair, whether the post matches its author's
+    /// text as a constant query would.
     #[pg_test]
     fn select_list_rewrite_returns_the_right_rows() {
         authors_posts();
