@@ -49,8 +49,8 @@ my $indexes = q{FROM pg_class c JOIN pg_am a ON a.oid = c.relam JOIN pg_index i 
 
 # Fills the empty database `$db`, `placed` and its index in `$tablespace` if one is given. docs_idx ends
 # with 150 excluded rows and 40 pending ones, and docs_bad is what a failed CREATE INDEX CONCURRENTLY
-# leaves. The setting on docs makes every build of docs_idx a parallel one, on an empty table too, as
-# pg_upgrade and pg_restore make it.
+# leaves. The setting on docs makes every build of docs_idx a parallel one, also pg_upgrade's, whose
+# table is empty.
 sub setup
 {
 	my ($node, $db, $tablespace) = @_;
