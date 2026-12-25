@@ -513,3 +513,47 @@ mod tests {
         assert_eq!(temporary_files(), 0, "one never mapped goes too");
     }
 }
+
+    /// Unwinds past what `hold` makes of a temporary file with 10 bytes, as an error does, once a cancel has
+    /// come: nothing that is dropped may raise it, or the backend aborts and the server restarts.
+    fn dropped_by_an_error<T>(hold: fn(crate::scratch::TempFile) -> T) {
+        use std::io::Write;
+        Spi::run("SET log_temp_files = 0; CREATE TABLE x (body text); CREATE INDEX x_idx ON x USING bitbm25 (body)").unwrap();
+        let files = crate::scratch::TempFiles::of(&crate::testing::open_named("x_idx"));
+        // SAFETY: the flags that the signal's handler sets.
+        let cancel = |on: i32| unsafe { (pg_sys::QueryCancelPending, pg_sys::InterruptPending) = (on, on) };
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut f = files.file();
+            f.write_all(&[1; 10]).unwrap();
+            let _held = hold(f);
+            assert_eq!(temporary_files(), 1);
+            cancel(1);
+            std::panic::resume_unwind(Box::new("an error"));
+        }));
+        cancel(0);
+        assert_eq!(unwound.unwrap_err().downcast_ref(), Some(&"an error"));
+        assert_eq!(temporary_files(), 0);
+        // SAFETY: a plain read.
+        assert_eq!(unsafe { pg_sys::InterruptHoldoffCount }, 0);
+    }
+
+    #[pg_test]
+    fn error_drops_a_file_while_a_cancel_waits() {
+        dropped_by_an_error(|f| f);
+    }
+
+    #[pg_test]
+    fn error_drops_a_mapped_file_while_a_cancel_waits() {
+        dropped_by_an_error(|f| f.mapped().unwrap());
+    }
+
+    /// (What the buffer holds is written as it is dropped.)
+    #[pg_test]
+    fn error_drops_a_buffered_file_while_a_cancel_waits() {
+        use std::io::Write;
+        dropped_by_an_error(|f| {
+            let mut f = std::io::BufWriter::new(f);
+            f.write_all(&[2; 10]).unwrap();
+            f
+        });
+    }

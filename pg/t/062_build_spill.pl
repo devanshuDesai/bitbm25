@@ -3,7 +3,8 @@
 # ends early: (a) a cancel, (b) a terminated backend, (c) temp_file_limit, (d) a savepoint rolled
 # back, (e) a parallel worker terminated, (f) temp_tablespaces, (g) a crash of the server and of a
 # backend; and (h) the options that say how many segments a build ends with, (i) one table's index, of
-# one segment whatever the memory, the workers and the command, (j) a file damaged on disk.
+# one segment whatever the memory, the workers and the command, (j) a file damaged on disk, (k) a second
+# cancel while the files of the first error go.
 # T62_CASES=<regex on a case's letter> runs the matching cases only (a development aid).
 #
 # The servers Postgres's tests run on have assertions: a file closed twice, or by another than its
@@ -58,7 +59,7 @@ sub files
 	return @found;
 }
 sub no_file { my ($what) = @_; is(join(' ', files()), '', $what) }
-sub no_index { my ($what) = @_; is($q->(q{SELECT count(*) FROM pg_class WHERE relname = 't_idx'}), '0', $what) }
+sub no_index { my ($what) = @_; is($q->(q{SELECT count(*) FROM pg_class WHERE relname = 't_idx'}), '0', $what) or $q->('DROP INDEX t_idx') }
 # the index `$create` makes past its memory is the one with enough
 sub builds
 {
@@ -387,6 +388,47 @@ if (wanted('j'))
 		no_file("$what: no file is left");
 		no_index("$what: no index is left");
 		$s->quit;
+		builds($what, $workers);
+	}
+}
+
+# (k) a second cancel while the error that ended the build, a cancel or another, deletes its files. fd.c logs
+# each one's size, and ends that report in CHECK_FOR_INTERRUPTS: raised there, the cancel would abort the
+# backend, and the server would start over.
+if (wanted('k'))
+{
+	$node->append_conf('postgresql.conf', 'restart_after_crash = on');
+	$node->reload;
+	my $point = 'bitbm25-build-file-closing';
+	for ([ 0, 'a cancel in the merge' ], [ 2, 'a cancel in the merge' ], [ 0, 'temp_file_limit in the scan' ])
+	{
+		my ($workers, $first) = @$_;
+		my $what = "(k) $workers workers, $first, then a cancel";
+		my $s = session($workers);
+		my $pid = $s->query_safe('SELECT pg_backend_pid()');
+		my $at = -s $node->logfile;
+		if ($first =~ /limit/)
+		{
+			$s->query_safe('SET temp_file_limit = 1500');
+			park($s, $point, $create);
+		}
+		else
+		{
+			park($s, 'bitbm25-build-merge', $create);
+			$q->("SELECT injection_points_attach('$point', 'wait'); SELECT pg_cancel_backend($pid)");
+			$node->wait_for_event('client backend', $point);
+		}
+		cmp_ok(scalar files(), '>', 1, "$what: files");
+		$q->("SELECT pg_cancel_backend($pid)");
+		eval { $q->("SELECT injection_points_detach('$point'); SELECT injection_points_wakeup('$point')") };
+		my $err = eval { finished($s) } // 'the session was lost';
+		like($err, $first =~ /limit/ ? limit_error(1500) : qr/ERROR:  57014: canceling statement due to user request/, "$what: the build fails by the first");
+		is(eval { $s->query_safe('SELECT 1') } // 'lost', '1', "$what: the session goes on");
+		unlike(slurp_file($node->logfile, $at), qr/was terminated by signal|all server processes terminated/, "$what: and so does the server");
+		eval { $s->quit };
+		ok($node->poll_query_until('postgres', 'SELECT true'), "$what: which takes connections");
+		no_file("$what: its files are gone");
+		no_index("$what: no index is left");
 		builds($what, $workers);
 	}
 }

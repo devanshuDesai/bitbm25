@@ -6,7 +6,8 @@
 //! it as it unwinds, before the transaction or the savepoint ends. These values live in the build's
 //! own frames alone: none is left to a memory context, which would drop it after the resource owner
 //! had closed the file and fd.c given its number to another. What a FATAL error leaves, fd.c deletes as
-//! the process exits, and what a crash leaves, the next start does.
+//! the process exits, and what a crash leaves, the next start does. Files are let go with interrupts held
+//! (`holding`): an error raised while another unwinds would abort the backend.
 //!
 //! A parallel build's runs are in a `SharedFileSet`, whose files outlive the worker that wrote them.
 //! Its last process to leave the shared memory deletes what is still in it.
@@ -139,7 +140,8 @@ fn map(path: &Path) -> io::Result<Bytes> {
 }
 
 impl Write for TempFile {
-    /// Past `temp_file_limit` this raises Postgres's own error, and a cancel its own.
+    /// Past `temp_file_limit` this raises Postgres's own error, and a cancel its own. But not while an
+    /// error unwinds: a `BufWriter` it drops writes what it still holds, to a file that is about to go.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         pgrx::check_for_interrupts();
         let bytes = &bytes[..bytes.len().min(WRITE)];
@@ -156,6 +158,9 @@ impl Write for TempFile {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if std::thread::panicking() {
+            return Err(io::Error::other("the file goes with an error"));
+        }
         Ok(())
     }
 }
@@ -181,8 +186,8 @@ impl ScratchFile for TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         // SAFETY: the file this opened, which nothing else closes while this lives (see the module). It
-        // is deleted, unless a set holds it. Failures are logged: this raises nothing.
-        unsafe { pg_sys::FileClose(self.file) }
+        // is deleted, unless a set holds it.
+        holding(|| unsafe { pg_sys::FileClose(self.file) });
         grown(-(self.len as i64));
     }
 }
@@ -197,6 +202,20 @@ fn grown(_bytes: i64) {
 /// A mapped file. The mapping goes first, then the file (fields are dropped in order).
 struct Mapped<F> {
     bytes: Bytes,
+/// Runs `f`, which lets a file go, with interrupts held, as Postgres's own abort does. fd.c logs the file's
+/// size (`log_temp_files`) or what failed, and a report below ERROR ends in CHECK_FOR_INTERRUPTS, which
+/// would raise a pending cancel. Where `f` runs because an error unwinds, that second one would abort the
+/// backend and restart the server; and nothing holds them there yet, since an ERROR sets the count to 0.
+/// The cancel is heard at the next check, or goes with the statement that failed.
+fn holding(f: impl FnOnce()) {
+    // SAFETY: this backend's counter, as HOLD_INTERRUPTS raises it.
+    unsafe { pg_sys::InterruptHoldoffCount += 1 };
+    crate::inject::injection_point(c"bitbm25-build-file-closing");
+    f();
+    // SAFETY: as RESUME_INTERRUPTS lowers it.
+    unsafe { pg_sys::InterruptHoldoffCount -= 1 };
+}
+
     _file: F,
 }
 
@@ -239,8 +258,10 @@ impl SharedFiles {
         struct Taken(CString, i64);
         impl Drop for Taken {
             fn drop(&mut self) {
-                // SAFETY: a path; failures are logged. (It touches no shared memory.)
-                unsafe { pg_sys::PathNameDeleteTemporaryFile(self.0.as_ptr(), false) };
+                // SAFETY: a path. (It touches no shared memory.)
+                holding(|| unsafe {
+                    pg_sys::PathNameDeleteTemporaryFile(self.0.as_ptr(), false);
+                });
                 grown(-self.1);
             }
         }
