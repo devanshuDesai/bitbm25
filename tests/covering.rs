@@ -1440,7 +1440,7 @@ mod spill {
     use super::groups::{rand, random_pred};
     use super::tapes::{MemTapes, BLOCK};
     use super::*;
-    use bitbm25::{agg_fits, diagnostic, key_fits, Agg, AggOutput, Aggregated, AllVisible, CmpOp, Diagnostic, Filter, Group, GroupKey, IntWidth, Query, Spilled, TruncUnit, Visibility};
+    use bitbm25::{agg_fits, agg_reference_by, diagnostic, key_fits, Agg, AggOutput, Aggregated, AllVisible, CmpOp, Diagnostic, Filter, Group, GroupKey, IntWidth, Query, Spilled, TruncUnit, Visibility};
     use std::collections::HashMap;
     use std::io;
 
@@ -1698,6 +1698,63 @@ mod spill {
                 assert_eq!(by_key(&fits.groups), by_key(&spills.groups), "{aggs:?} by {keys:?}");
             }
         }
+    }
+
+    /// Groups whose keys and states are numbers, which are held in words: any such keys and aggregates, some
+    /// under FILTERs, NULLs and the kinds' least and greatest values among them, give the reference's groups in
+    /// memory, in its order, and from the tapes.
+    #[test]
+    fn groups_of_numbers_equal_the_reference() {
+        let s = kinds();
+        let cols = [0u16, 4, 6, 7]; // int, bool, date, timestamp
+        let mut spilled = 0;
+        for seed in 0..60 {
+            let mut next = rand(seed * 5 + 2);
+            let mut all = rows(seed + 500, &s, 3_000);
+            for r in &mut all {
+                if next() % 40 == 0 {
+                    r.values[0] = [Value::Int(i64::MIN), Value::Int(i64::MAX), Value::Int(-1), Value::Null][(next() % 4) as usize].clone();
+                    r.values[6] = [Value::Date(i32::MIN), Value::Date(i32::MAX), Value::Null][(next() % 3) as usize].clone();
+                    r.values[7] = [Value::Time(i64::MIN), Value::Time(i64::MAX), Value::Null][(next() % 3) as usize].clone();
+                }
+            }
+            let col = |next: &mut dyn FnMut() -> u64| cols[(next() % 4) as usize];
+            let keys: Vec<GroupKey> = (0..1 + next() % 3).map(|_| GroupKey::Column(col(&mut next))).collect();
+            let aggs: Vec<Agg> = (0..1 + next() % 5)
+                .map(|_| {
+                    let a = match next() % 6 {
+                        0 => Agg::Count(None),
+                        1 => Agg::Count(Some(col(&mut next))),
+                        2 => Agg::Sum(0),
+                        3 => Agg::Avg(0),
+                        4 => Agg::Min(col(&mut next)),
+                        _ => Agg::Max(col(&mut next)),
+                    };
+                    if next() % 3 == 0 { Agg::Filtered(Box::new(a), random_pred(&mut next)) } else { a }
+                })
+                .collect();
+            let pred = random_pred(&mut next);
+            let what = format!("seed {seed}: {aggs:?} by {keys:?}");
+            let want = agg_reference_by(&all, &s, &pred, &aggs, &keys).unwrap();
+            let search = Search::new(all.chunks(1_100).map(|c| build_rows(&s, c)).collect(), pred).unwrap();
+            let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+            assert_same(&got.groups, &want, &what);
+            let place = |v: &Value| match v {
+                Value::Int(x) | Value::Time(x) => (0, *x),
+                Value::Date(x) => (0, *x as i64),
+                Value::Bool(x) => (0, *x as i64),
+                _ => (1, 0),
+            };
+            let order: Vec<Vec<(i32, i64)>> = got.groups.iter().map(|g| g.key.iter().map(place).collect()).collect();
+            assert!(order.is_sorted(), "{what}: {order:?}");
+            for budget in [100 << 10, 24 << 10] {
+                let ran = spilling(&search, &aggs, &keys, budget, 512, seed % 2 == 0).unwrap();
+                let seen = if seed % 2 == 0 { search.aggregate_by(&aggs, &keys, usize::MAX, &mut Third).unwrap() } else { want.clone() };
+                assert_same(&ran.groups, &seen, &format!("{what}, {budget} bytes"));
+                spilled += ran.spilled.is_some() as usize;
+            }
+        }
+        assert!(spilled > 30, "{spilled} runs wrote");
     }
 
     /// Splitting ends where every value, or every group, is the same: neither a hash nor a range tells

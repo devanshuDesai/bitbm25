@@ -21,8 +21,9 @@ use std::hash::BuildHasher;
 use std::io;
 use std::ops::Range;
 
-use crate::agg::{self, Acc, Agg, AggOutput, AggState, Cx, Finished, Group, GroupKey, Groups, Item, KeyIn};
+use crate::agg::{self, Acc, Agg, AggOutput, AggState, Cx, Finished, Group, GroupKey, Groups, Item, KeyIn, Made};
 use crate::aggregate::{id_range, place, Asked, Asking, Overflow, Rows};
+use crate::flat::{hash_words, Flat, Mix};
 use crate::meter::{held, refused, reserved, Meter};
 use crate::scan::Sink;
 use crate::{bad_input, seg, views, Latch, Search, SegView, SortKey, SortValue, Value, Visibility};
@@ -75,7 +76,7 @@ pub struct AggParts {
     budget: usize,
     format: Format,
     run: Run,
-    made: Option<Box<dyn Iterator<Item = io::Result<Group>>>>, // the groups in memory now
+    made: Option<Made>, // the groups in memory now
     top: Vec<usize>, // per aggregate, the buckets of a facet to make
     spilled: Option<Spilled>,
 }
@@ -148,7 +149,7 @@ impl Search {
         let mut over = None;
         match self.grouped(&asked, budget_bytes, vis, &mut over) {
             Ok(Finished::Whole(out)) => Ok(Aggregated::Whole(out)),
-            Ok(Finished::Each { groups, .. }) => Ok(parts(asked, budget_bytes, Some(Box::new(groups)), Vec::new(), None)),
+            Ok(Finished::Each { groups, .. }) => Ok(parts(asked, budget_bytes, Some(groups), Vec::new(), None)),
             Err(e) => match over {
                 Some(over) => {
                     let budget = budget_bytes.max(16 << 10).max(16 * tapes.buffer() + 2 * tapes.held());
@@ -188,7 +189,7 @@ impl Search {
         let keyed = !asked.keys.is_empty();
         let n = if keyed { fan(over.share, &m, &**tapes.borrow()) } else { 1 };
         // without a key every row is of the one group, whose tape is the last
-        let mut to = Split { outs: Outs::new(n + keyed as usize, format.size(), &**tapes.borrow(), &mut m)?, hasher: Default::default(), tapes: n, largest: over.largest };
+        let mut to = Split { outs: Outs::new(n + keyed as usize, format.size(), &**tapes.borrow(), &mut m)?, hasher: Default::default(), words: asked.words.as_ref().map(|_| Mix::new()), tapes: n, largest: over.largest };
         let mut rows = Rows::new(&views, asked, &mut m)?;
         // the rows to ask about, and their records: as many as a sixteenth of the budget holds
         let size = format.size();
@@ -608,6 +609,7 @@ impl Reader {
 struct Split {
     outs: Outs,
     hasher: std::collections::hash_map::RandomState,
+    words: Option<Mix>, // the hasher of keys that are words
     tapes: usize, // the largest group's is one more
     largest: Option<Vec<u8>>,
 }
@@ -617,7 +619,7 @@ impl Split {
         let i = match &self.largest {
             Some(k) if k[..] == *key => self.tapes,
             // the hash's top bits
-            _ => (self.hasher.hash_one(key) as u128 * self.tapes as u128 >> 64) as usize,
+            _ => (self.words.map_or_else(|| self.hasher.hash_one(key), |mix| hash_words(mix, key)) as u128 * self.tapes as u128 >> 64) as usize,
         };
         self.outs.put(i, rec, more, tapes)
     }
@@ -700,10 +702,10 @@ impl Spiller<'_> {
     }
 
     /// The next groups of `run`, read from as many tapes as it takes to find a tape that fits.
-    fn next(&mut self, run: &mut Run) -> io::Result<Option<Box<dyn Iterator<Item = io::Result<Group>>>>> {
+    fn next(&mut self, run: &mut Run) -> io::Result<Option<Made>> {
         while let Some(tape) = run.tapes.pop() {
-            let made: Box<dyn Iterator<Item = io::Result<Group>>> = match self.load(run, &tape)? {
-                Loaded::Groups(g) => Box::new(g.made()),
+            let made: Made = match self.load(run, &tape)? {
+                Loaded::Groups(g) => g.made(),
                 Loaded::Over { .. } if tape.one => Box::new(std::iter::once(Ok(self.one_group(run, &tape)?))),
                 Loaded::Over { rows, largest } => {
                     self.split(run, &tape, rows, largest)?;
@@ -758,10 +760,13 @@ impl Spiller<'_> {
         let mut r = self.read(tape, &mut m)?;
         let mut rows = Rows::new(self.views, &run.asked, &mut m)?;
         let mut groups = Groups::new(run.asked.aggs.clone(), &|c| self.search.scale_of(c), !run.asked.keys.is_empty(), Cx::new(m));
+        groups.flat = run.asked.words.clone().map(|plan| Box::new(Flat::new(plan)));
         let (mut key, mut first) = (Vec::with_capacity(1), Vec::new());
         let read = self.each(run, tape, &mut r, &mut rows, &mut |rows, t| {
+            let holds = |i: usize| Format::holds(t.rec, &run.asked.per_agg[i]);
             let added = match t.element {
-                None => rows.add(&mut groups, t.part, t.row, &|i| Format::holds(t.rec, &run.asked.per_agg[i]), &|_| format.score(t.rec)),
+                None if run.asked.words.is_some() => rows.add_words(&mut groups, t.part, t.row, &holds),
+                None => rows.add(&mut groups, t.part, t.row, &holds, &|_| format.score(t.rec)),
                 Some((_, v)) => {
                     key.push(agg::copied(v)?);
                     let id = self.views[t.part].0.id(t.row);
@@ -790,7 +795,7 @@ impl Spiller<'_> {
         let n = self.fan(read as f64 / tape.rows as f64, &m);
         let element = matches!(run.take, Take::Values { elements: Some(_), .. });
         let size = Format { element, ..*self.format }.size();
-        let mut to = Split { outs: Outs::new(n + 1, size, &**self.tapes.borrow(), &mut m)?, hasher: Default::default(), tapes: n, largest: Some(largest) };
+        let mut to = Split { outs: Outs::new(n + 1, size, &**self.tapes.borrow(), &mut m)?, hasher: Default::default(), words: run.asked.words.as_ref().map(|_| Mix::new()), tapes: n, largest: Some(largest) };
         let mut r = self.read(tape, &mut m)?;
         let mut rows = Rows::new(self.views, &run.asked, &mut m)?;
         let mut key = Vec::new();
@@ -815,7 +820,7 @@ impl Spiller<'_> {
     fn sized(&mut self, run: &Run, tape: &Tape) -> io::Result<Group> {
         self.spilled.batches += 1;
         let format = self.format_of(tape);
-        let asked = Asked { aggs: run.asked.aggs.iter().map(agg::sized).collect(), keys: Vec::new(), preds: Vec::new(), per_agg: Vec::new(), exact: true };
+        let asked = Asked { aggs: run.asked.aggs.iter().map(agg::sized).collect(), keys: Vec::new(), preds: Vec::new(), per_agg: Vec::new(), exact: true, words: None };
         let mut m = self.meter(std::mem::size_of_val(&run.tapes[..]))?;
         let mut r = self.read(tape, &mut m)?;
         let mut rows = Rows::new(self.views, &asked, &mut m)?;

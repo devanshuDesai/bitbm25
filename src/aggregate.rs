@@ -7,6 +7,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::agg::{self, Agg, AggOutput, Cx, Finished, GroupKey, Groups, KeyIn};
+use crate::flat::{code_of, Flat, Plan};
 use crate::meter::{buffer_of, reserved, Meter};
 use crate::scan::{self, Sink};
 use crate::{bad_input, check_ext, column, not_yet, pred, refuse, search_tree, seg, views, AllVisible, ColumnKind, Latch, Pred, Search, SegView, Value, Visibility};
@@ -21,6 +22,8 @@ pub(crate) struct Asked {
     /// Every key is of a kind whose equal values are one value (no -0.0, 1.0 vs 1.00, ...): their
     /// canonical bytes stand for them, a dictionary-coded keyword's taken from its code.
     pub(crate) exact: bool,
+    /// How the groups are held in words, where they can be: then the keys' bytes are these.
+    pub(crate) words: Option<Arc<Plan>>,
 }
 
 impl Search {
@@ -84,7 +87,8 @@ impl Search {
         let mut preds: Vec<Pred> = Vec::new();
         let per_agg = aggs.iter().map(|a| agg::filters(a).into_iter().map(|p| preds.iter().position(|q| q == p).unwrap_or_else(|| { preds.push(p.clone()); preds.len() - 1 })).collect()).collect();
         let exact = keys.iter().all(|k| matches!(k, GroupKey::Column(c) if !self.columns[*c as usize].multi && matches!(self.columns[*c as usize].kind, ColumnKind::Int | ColumnKind::Bool | ColumnKind::Uuid | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Keyword)));
-        Ok(Asked { aggs: aggs.into(), keys: keys.to_vec(), preds, per_agg, exact })
+        let words = if keys.is_empty() { None } else { Plan::of(aggs, keys, &self.columns).map(Arc::new) };
+        Ok(Asked { aggs: aggs.into(), keys: keys.to_vec(), preds, per_agg, exact, words })
     }
 
     /// FILTER predicate `p` as a search of its own, over the same parts.
@@ -129,6 +133,7 @@ impl Search {
         let mut rows = Rows::new(&views, asked, &mut meter).map_err(|e| passed(e, 0.25, None, budget))?;
         let before = meter.used();
         let mut groups = Groups::new(asked.aggs.clone(), &|c| self.scale_of(c), !asked.keys.is_empty(), Cx::new(meter));
+        groups.flat = asked.words.clone().map(|plan| Box::new(Flat::new(plan)));
         let mut met = Met { visited: 0.0, direct: None, waiting: 0 };
         if let Err(e) = self.fill(asked, &views, &beside, &mut rows, &mut groups, vis, &latch, &mut met) {
             return Err(passed(e, met.share(groups.rows()), groups.largest(), groups.cx.meter.peak()));
@@ -170,8 +175,21 @@ impl Search {
     fn fill(&self, asked: &Asked, views: &[SegView], beside: &Beside, rows: &mut Rows, groups: &mut Groups, vis: &mut impl Visibility, latch: &Latch, met: &mut Met) -> io::Result<()> {
         let score = |id: u64| beside.scores.get(&id).copied().unwrap_or(0.0);
         let add = |rows: &mut Rows, groups: &mut Groups, part: usize, row: usize| rows.add(groups, part, row, &|i: usize| asked.per_agg[i].iter().all(|&f| beside.masks[f][part][row >> 6] >> (row & 63) & 1 == 1), &score);
+        // the same for groups held in words
+        let add_words = |rows: &Rows, groups: &mut Groups, part: usize, row: usize| {
+            let holds = |i: usize| asked.per_agg[i].iter().all(|&f| beside.masks[f][part][row >> 6] >> (row & 63) & 1 == 1);
+            rows.add_words(groups, part, row, &holds)
+        };
+        let words = groups.flat.is_some();
         let add_block = |rows: &mut Rows, groups: &mut Groups, part: usize, b: u32, mut m: u64| -> io::Result<()> {
             rows.unpack(part, b, m);
+            if words {
+                while m != 0 {
+                    add_words(rows, groups, part, (b << seg::SHIFT | m.trailing_zeros()) as usize)?;
+                    m &= m - 1;
+                }
+                return Ok(());
+            }
             while m != 0 {
                 add(rows, groups, part, (b << seg::SHIFT | m.trailing_zeros()) as usize)?;
                 m &= m - 1;
@@ -254,7 +272,7 @@ impl Search {
                 m &= m - 1;
                 let id = views[s as usize].0.id(r as usize);
                 if covered(id) {
-                    add(rows, groups, s as usize, r as usize)?;
+                    if words { add_words(rows, groups, s as usize, r as usize)? } else { add(rows, groups, s as usize, r as usize)? }
                 } else {
                     rest.push((id, s, r));
                 }
@@ -266,7 +284,7 @@ impl Search {
             latch.check()?;
             for (&(_, s, r), &yes) in chunk.iter().zip(asking.visible(chunk.iter().map(|x| x.0), vis)?) {
                 if yes {
-                    add(rows, groups, s as usize, r as usize)?;
+                    if words { add_words(rows, groups, s as usize, r as usize)? } else { add(rows, groups, s as usize, r as usize)? }
                 }
             }
         }
@@ -413,12 +431,15 @@ impl<'a> Rows<'a> {
         value(self.views[part].0, &self.blk, row, c)
     }
 
-    /// A row's key as canonical bytes, as `Groups` compares keys.
+    /// A row's key as canonical bytes, as `Groups` compares keys; as its words, where it holds them so.
     pub(crate) fn key_bytes(&mut self, part: usize, row: usize, m: &mut Meter) -> io::Result<&Vec<u8>> {
         let Rows { views, asked, dict_keys, blk, key, bytes, memo, .. } = self;
         let idx = views[part].0;
         let value = |c: u16| value(idx, blk, row, c);
-        if dict_keys[part] {
+        if let Some(plan) = &asked.words {
+            bytes.clear();
+            plan.key_into(&|c| code_of(&value(c)), bytes);
+        } else if dict_keys[part] {
             memo.key(idx, &asked.keys, part, row, &value, bytes, m)?;
         } else {
             key.clear(); // (`add` leaves a key that no group took)
@@ -430,7 +451,19 @@ impl<'a> Rows<'a> {
         Ok(bytes)
     }
 
-    /// Adds a row to `groups`: `pass` says which aggregates' FILTERs hold, `score` its score.
+    /// Adds a row to `groups`, which are held in words: `pass` as `add`'s.
+    #[inline]
+    pub(crate) fn add_words(&self, groups: &mut Groups, part: usize, row: usize, pass: &dyn Fn(usize) -> bool) -> io::Result<()> {
+        groups.flat.as_mut().expect("held in words").add(&|c| self.code(part, row, c), pass, &mut groups.cx.meter)
+    }
+
+    /// A row's value in column `c`, one of numbers, as a code.
+    #[inline]
+    pub(crate) fn code(&self, part: usize, row: usize, c: u16) -> Option<u64> {
+        code_of(&self.value(part, row, c))
+    }
+
+    /// Adds a row to `groups`, which aren't held in words: `pass` says which aggregates' FILTERs hold, `score` its score.
     #[inline]
     pub(crate) fn add(&mut self, groups: &mut Groups, part: usize, row: usize, pass: &dyn Fn(usize) -> bool, score: &dyn Fn(u64) -> f32) -> io::Result<()> {
         let Rows { views, asked, dict_keys, blk, key, bytes, memo, .. } = self;
