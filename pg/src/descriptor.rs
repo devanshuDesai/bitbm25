@@ -1152,6 +1152,11 @@ pub(crate) fn extend(index: &PgRelation, new: &[PathDesc]) -> Arc<Descriptor> {
     read_descriptor(index, &crate::page::meta::read_meta(index))
 }
 
+/// The first covered column whose kind or type isn't the one it was built with: as built, and now.
+pub(crate) fn changed_column<'a>(built: &'a BaseDescriptor, now: &'a BaseDescriptor) -> Option<(&'a ColumnDesc, &'a ColumnDesc)> {
+    built.columns.iter().zip(&now.columns).find(|(a, b)| (&a.kind, a.pg_type) != (&b.kind, b.pg_type))
+}
+
 /// What differs between the descriptor an index was built with and its catalog definition now,
 /// for the REINDEX error's DETAIL.
 pub(crate) fn difference(built: &BaseDescriptor, now: &BaseDescriptor) -> String {
@@ -1167,7 +1172,7 @@ pub(crate) fn difference(built: &BaseDescriptor, now: &BaseDescriptor) -> String
             return format!("Index column {col} was built with positions = {}, position_gaps = {:?}; its options now differ.", a.positions, a.gaps);
         }
     }
-    if let Some((a, b)) = built.columns.iter().zip(&now.columns).find(|(a, b)| (&a.kind, a.pg_type) != (&b.kind, b.pg_type)) {
+    if let Some((a, b)) = changed_column(built, now) {
         return format!("Index column {} was built from {}; the table's column is {} now.", a.column, type_name(a.pg_type, a.typmod), type_name(b.pg_type, b.typmod));
     }
     if built.tuning != now.tuning {

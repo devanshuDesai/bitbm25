@@ -34,6 +34,15 @@ fn row_error(what: String) -> ! {
     crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, what).hint("This is a bug in pg_bitbm25; please report it with the row's types.").raise()
 }
 
+/// A number with more digits after the point than its column of the index holds. Postgres's own values
+/// have their column's scale, so the column had this one when the index was built and has another now.
+fn scale_error(text: &str, scale: i16) -> ! {
+    crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, format!("numeric {text:.40} does not fit a bitbm25 index of the table"))
+        .detail(format!("The index holds this column with {scale} digits after the point, as the column's type was when it was built."))
+        .hint("REINDEX the table's bitbm25 index that has this column (rebuilds every row; blocks writes while it runs).")
+        .raise()
+}
+
 /// A text datum of a text-like type (text, varchar, citext), detoasted.
 pub(crate) unsafe fn text_of(d: pg_sys::Datum) -> String {
     // SAFETY: a varlena of a text-like type; the copy owns its bytes.
@@ -150,8 +159,10 @@ pub(crate) unsafe fn scalar(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind)
                 // ponytail: through numeric_out's text; read the digit array if the gate's build
                 // check flags numeric-heavy tables
                 let text = numeric_text(d);
-                // (Postgres's own values are always exact at their column's scale)
-                numeric_at(&text, kind).unwrap_or_else(|| row_error(format!("numeric {text:.40} doesn't convert to {kind:?}")))
+                numeric_at(&text, kind).unwrap_or_else(|| match kind {
+                    ColumnKind::Numeric { scale } => scale_error(&text, *scale),
+                    _ => row_error(format!("numeric {text:.40} doesn't convert to {kind:?}")),
+                })
             }
             ColumnKind::Bool => Value::Bool(d.value() != 0),
             ColumnKind::Uuid => {

@@ -2100,5 +2100,31 @@ mod tests {
         // (a numeric without a scale isn't held as one with two digits)
         let detail = Spi::get_one::<String>("SELECT pg_temp.refusal('SELECT count(*) FROM wd WHERE body ==> ''w1'' AND n > 1000')").unwrap().unwrap();
         assert_eq!(detail, "Index column 4 was built from numeric(10,2); the table's column is numeric now.");
+        // a number that the index can't hold as it was built: the row is refused, with what to do
+        let detail = Spi::get_one::<String>("SELECT pg_temp.refusal('INSERT INTO wd (id, body, n) VALUES (1001, ''w1'', 1.234)')").unwrap().unwrap();
+        assert_eq!(detail, "The index holds this column with 2 digits after the point, as the column's type was when it was built.");
+    }
+
+    /// A query that filters and holds no `==>` passes over an index whose column has another type now: its
+    /// other plans answer. An option that no filter reads leaves the index to it.
+    #[pg_test]
+    fn a_filter_passes_over_an_index_of_another_type() {
+        Spi::run(
+            "CREATE TABLE fo (id int, body text, n numeric(10,2)); INSERT INTO fo SELECT g, 'w' || g % 5, g FROM generate_series(1, 20000) g;
+             CREATE INDEX fo_idx ON fo USING bitbm25 (body, n); ANALYZE fo; SET LOCAL enable_seqscan = off",
+        )
+        .unwrap();
+        let sum = "SELECT sum(n)::text FROM fo WHERE n > 19999";
+        let answer = || Spi::get_one::<String>(sum).unwrap().unwrap();
+        assert!(plan_of(sum).contains("fo_idx"), "{}", plan_of(sum));
+        assert_eq!(answer(), "20000.00");
+        Spi::run("ALTER INDEX fo_idx SET (k1 = 2)").unwrap();
+        assert!(plan_of(sum).contains("fo_idx"), "k1 is nothing to a filter: {}", plan_of(sum));
+        Spi::run("ALTER TABLE fo ALTER n TYPE numeric; INSERT INTO fo VALUES (0, 'w1', 5000000.5); DELETE FROM fo WHERE id = 20000").unwrap();
+        assert_eq!(answer(), "5000000.5", "the digits that were inserted: {}", plan_of(sum));
+        assert!(!plan_of(sum).contains("fo_idx"), "{}", plan_of(sum));
+        Spi::run("REINDEX INDEX fo_idx").unwrap();
+        assert!(plan_of(sum).contains("fo_idx"), "built again: {}", plan_of(sum));
+        assert_eq!(answer(), "5000000.5");
     }
 }

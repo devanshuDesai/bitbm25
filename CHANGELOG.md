@@ -363,8 +363,10 @@ of it from `main` called themselves 0.1.0, and
   replacing it.
 - A covered column made wider in place (a longer `varchar`, more digits before a `numeric`'s point, a
   finer timestamp) keeps its index usable. Every query on it failed with `reindex-required` in a new
-  session. And a change that does need a `REINDEX`, a `numeric` that loses its scale, is noticed by
-  sessions that had used the index before it, which went on with the old scale.
+  session. And a change that does need a `REINDEX`, a `numeric` that loses its scale, is noticed
+  everywhere: by sessions that had used the index before it, which went on with the old scale; by
+  queries that filter without `==>`, which now use another plan until then; and by a write of a number
+  with more digits, which failed with an error that called itself a bug.
 - An aggregate computed in the index that meets a heap page it can't read raises that page's error. It
   raised `buffer ... is not owned by resource owner`, and the session's later index builds failed.
 
