@@ -408,6 +408,19 @@ if (wanted('j'))
 		$s->quit;
 		builds($what, $workers);
 	}
+	# the list of a participant's runs: the key range of the first
+	{
+		my $point = 'bitbm25-parallel-build-scanned';
+		my $s = session(2);
+		park($s, $point, "CREATE INDEX t_idx $on WITH ($with, partition_by = 'id', target_segment_count = 8)");
+		my ($list) = sort grep { m{/p\d+$} } files();
+		my $file = flip($list, 0);
+		$q->("SELECT injection_points_detach('$point'); SELECT injection_points_wakeup('$point')");
+		damaged(finished($s), "read \\S*pgsql_tmp\\S*, the list of a parallel build's runs", $file, '(j) a list of runs');
+		no_file('(j) a list of runs: no file is left');
+		no_index('(j) a list of runs: no index is left');
+		$s->quit;
+	}
 }
 
 # (k) a second cancel while the error that ended the build, a cancel or another, deletes its files. fd.c logs

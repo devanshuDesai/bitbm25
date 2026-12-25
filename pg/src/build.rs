@@ -882,6 +882,7 @@ struct Slot {
     rows: AtomicU64,
     heap_tuples: AtomicU64, // an f64's bits
     runs: AtomicU64,        // which `list_name`'s file lists
+    list_crc: AtomicU32,    // that file's bytes'
 }
 
 fn shared_len(participants: usize, desc: usize) -> usize {
@@ -1052,7 +1053,7 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
             paths_len: AtomicU32::new(0),
         });
         for i in 0..participants as usize {
-            head.add(1).cast::<Slot>().add(i).write(Slot { rows: AtomicU64::new(0), heap_tuples: AtomicU64::new(0), runs: AtomicU64::new(0) });
+            head.add(1).cast::<Slot>().add(i).write(Slot { rows: AtomicU64::new(0), heap_tuples: AtomicU64::new(0), runs: AtomicU64::new(0), list_crc: AtomicU32::new(0) });
         }
         let shared = Shared(head);
         std::ptr::copy_nonoverlapping(desc_bytes.as_ptr(), shared.bytes(), desc_bytes.len());
@@ -1127,6 +1128,7 @@ unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_
         if !state.runs.is_empty() {
             let list: Vec<u8> = state.runs.iter().flat_map(|(r, _)| [r.range, r.rows, r.bytes]).flat_map(u64::to_le_bytes).collect();
             files.file(&list_name(participant)).write_all(&list).unwrap_or_else(|e| crate::diag::raise_io("write the list of a parallel build's runs", e));
+            slot.list_crc.store(crc32fast::hash(&list), Relaxed);
         }
         slot.runs.store(state.runs.len() as u64, Release);
     }
@@ -1136,14 +1138,19 @@ unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_
 
 /// The participants' runs, by range, then participant, then number (R15).
 fn participants_runs(shared: Shared, files: SharedFiles) -> Vec<Run> {
+    injection_point(c"bitbm25-parallel-build-scanned");
     let take = |name: &CStr| files.take(name).unwrap_or_else(|e| crate::diag::raise_io(&format!("open a parallel build's file {}", name.to_string_lossy()), e));
     let mut listed = Vec::new();
     for participant in 0..shared.head().participants as usize {
-        let n = shared.slot(participant).runs.load(Acquire);
+        let slot = shared.slot(participant);
+        let n = slot.runs.load(Acquire);
         if n == 0 {
             continue;
         }
-        let (list, _) = take(&list_name(participant));
+        let (list, path) = take(&list_name(participant));
+        if crc32fast::hash((*list).as_ref()) != slot.list_crc.load(Relaxed) {
+            crate::diag::raise_io(&format!("read {}, the list of a parallel build's runs", path.display()), crate::scratch::changed());
+        }
         let numbers: Vec<u64> = (*list).as_ref().as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
         assert_eq!(numbers.len() as u64, 3 * n, "participant {participant}'s list of runs");
         listed.extend(numbers.chunks(3).zip(0..).map(|(r, i)| (r[0], participant, i, RunInfo { range: r[0], rows: r[1], bytes: r[2] })));
