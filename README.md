@@ -23,11 +23,11 @@ the lower id.
 
 ## How it works
 
-A segment orders its rows by length, equal lengths by id, and groups them into 64-row blocks, so the
-rows of a block are about equally long. (Without text there is no length: a build orders such rows by
-id, and later segments keep them as they came.) A term's best possible score in a block then follows
-from the largest tf it has there and the block's shortest row; nothing about bounds is stored per
-posting.
+A segment orders its rows by length and groups them into 64-row blocks, so the rows of a block are
+about equally long. (A build orders equal lengths by id, and so all rows of an index without text.
+Later segments and merges keep both as they came.) A term's best possible score in a block then
+follows from the largest tf it has there and the block's shortest row; nothing about bounds is stored
+per posting.
 
 - **Postings,** per term, in whichever of four forms is smallest for it, as long as decoding stays
   fast: one or two rows inline in the lexicon; Elias-Fano over row numbers with a bucket per block;
@@ -413,7 +413,9 @@ several threads (two in a collection, so queries keep the other cores) and writt
 file is the same whatever the number of threads. What to merge is `merge_plan`'s: the longest run
 of newest segments whose oldest holds no more live rows than the newer ones together. So each
 segment holds more than all newer ones, there are at most about log2(rows) segments, and each row
-is rewritten about log2(rows) times at most.
+is rewritten about log2(rows) times at most. `BuildMerge` is for the runs that one build of an index
+wrote: it makes the one segment that `Merge::as_one_build` would, inside a memory budget at any size, with its
+working state in the host's temporary files (`Scratch`).
 
 **Statistics.** Left-out rows count toward the statistics (n, df, average length) until a merge drops
 them, as in Lucene, Tantivy and ParadeDB. A segment more than a fifth deleted is rewritten at the

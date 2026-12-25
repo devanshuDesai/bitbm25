@@ -45,10 +45,10 @@ my $n = 0;
 
 my $with = q{tokenizer = 'whitespace'};
 my %index = (
-	'text' => "(body) WITH ($with, target_segment_count = 1)",
-	'columns and jsonb paths' => "(body, n, meta) WITH ($with, target_segment_count = 1)",
-	'only jsonb' => "(meta) WITH ($with, target_segment_count = 1)",
-	'no text' => "(n) WITH (target_segment_count = 1)",
+	'text' => "(body) WITH ($with)",
+	'columns and jsonb paths' => "(body, n, meta) WITH ($with)",
+	'only jsonb' => "(meta) WITH ($with)",
+	'no text' => '(n)',
 	'partition_by' => "(body, n) WITH ($with, partition_by = 'n', target_segment_count = 4)",
 );
 my $digest = sub { "SELECT string_agg(md5(b), ' ') FROM bitbm25.test_segment_bytes('i$n'::regclass) b" };

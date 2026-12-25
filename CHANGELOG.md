@@ -229,15 +229,26 @@ of it from `main` called themselves 0.1.0, and
   `bitbm25.enable_parallel_build`. A parallel build falls back to a serial one when no worker
   starts. A build that takes at least `bitbm25.build_summary_min_duration`, one minute by default,
   ends with a summary NOTICE, and `pg_stat_progress_create_index` names its phases.
+- `CREATE INDEX` and `REINDEX` stay within `maintenance_work_mem` while they merge what they wrote,
+  whatever the table's size, down to the few hundred kilobytes that a merge needs. The memory of that
+  merge grew with the table before.
+- `CREATE INDEX` and `REINDEX` always end with one segment, unless `target_segment_count`,
+  `partition_by` or `max_merged_segment_size` asks for more. A build a little larger than
+  `maintenance_work_mem` could end with two before.
+- The files of a build are Postgres's temporary files. They go to `temp_tablespaces`, or to the
+  index's tablespace where that is empty, and `log_temp_files` and `pg_stat_database` count them. They
+  count toward `temp_file_limit` too, so a build that passed under a low limit can now fail with
+  SQLSTATE 53400: see [temp-file-limit](pg/docs/errors/temp-file-limit.md). A terminated backend no
+  longer leaves its build's files behind until the server restarts.
 - A build orders the rows of one length by their place in the table, and so all the rows of an index
   without text (`engine_tuning = 'order=added'` leaves both as they came). In an index of only
   `jsonb` columns, it orders a segment's rows by the path whose texts are longest on average over
   all of them, not over those one worker scanned. So the order of a segment's rows no longer depends
-  on which worker scanned them, and neither does the speed of a query on it. A build that ends with
-  several segments can still divide the table among them otherwise than the last build did: by the
-  workers' shares, or, under `synchronize_seqscans`, by where its scan began. `target_segment_count
-  = 1` avoids that unless `max_merged_segment_size` is set. Segments written before are still read,
-  and keep their order until a `REINDEX`.
+  on which worker scanned them, and neither does the speed of a query on it. Two builds of one table
+  give the same segment. Only under `max_merged_segment_size`, or `target_segment_count` above 1 without
+  `partition_by`, can they divide the table among their segments differently. Inserts and `VACUUM` leave the
+  rows of one length in the order they came in, as before. Segments written before are still read, and keep
+  their order until a `REINDEX`.
 - `count(*)` over a table with some pages not all-visible asks the visibility map about single
   matching rows, each by its own page, and no longer sorts those on pages that are. It does so only
   while that pays: once fewer than about one in four of the rows it asked about were on such a page,
@@ -261,8 +272,8 @@ of it from `main` called themselves 0.1.0, and
   64 rows. Patterns that every term is tested against (such as `*foo*`) and filters with the empty
   string no longer compare empty strings, which glibc does slowly on processors such as Zen 4.
 - Patterns no longer read the statistics of the terms they pass, and fuzzy ones no longer decode terms
-  of ASCII. A comparison of a number column with a constant chooses what its operator asks for once for
-  each 64 rows, not for each row.
+  of ASCII. Where an integer or timestamp column (not an array) holds no NULL in a segment, comparing it
+  with a constant is prepared once for the segment, and takes a subtraction and a comparison for each row.
 - x86-64 builds target x86-64-v2, which has POPCNT and SSE4.2. The ranked scan uses SSE on x86-64.
 
 ### Packaging
@@ -301,6 +312,8 @@ of it from `main` called themselves 0.1.0, and
 - `RowAnalyzer` analyzes one row into bytes that `decode_analyzed` reads and a `Builder` adds without
   analyzing the text again. `PreparedMerge` sizes a merge before it runs, so that a host can admit it
   against a memory budget. `Merge::finish` returns the merged segment instead of writing it.
+  `Builder::as_one_build` and `Merge::as_one_build` give a build's rows one order, however its files
+  split them.
 - In Python, `bitbm25.build` writes an index file from batches of rows, several at once on its
   threads, through temporary segments. Its final merge holds arrays that grow with the number of
   rows. `bitbm25.highlight` and

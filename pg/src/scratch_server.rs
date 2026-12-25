@@ -6,7 +6,8 @@
 //! The engine tells the process's observer every change in the bytes its scratch files hold, on
 //! whatever thread makes it, so the observer only adds to atomics and never calls PostgreSQL. It is
 //! installed when the library loads, and the segment is attached right then (last in `_PG_init`),
-//! so a process's scratch counts from before it can grow (finding 8). Every entry point that writes
+//! so a process's scratch counts from before it can grow (finding 8). A build's temporary files are
+//! the extension's, which tell the meter themselves (`crate::scratch`). Every entry point that writes
 //! scratch (the inserter's attempt, `ambulkdelete`, `amvacuumcleanup`, `ambuild` and a parallel
 //! build's worker) calls `attach` again: it attaches a process that is not attached yet (a
 //! preloaded library's backend, which `_PG_init` never reached) and reports what that process grew

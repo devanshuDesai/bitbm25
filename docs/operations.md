@@ -470,8 +470,9 @@ event. An inserter tries the structure lock, sleeps for up to 10 ms and tries ag
 in `pg_locks`, and `lock_timeout` doesn't apply to it. A cancel, `statement_timeout` or
 `transaction_timeout` ends it. A backend that waits for another's cache-file build, and a VACUUM that
 waits for an inserter's merge to finish, show `Lock:page`. Index page reads go through Postgres's
-buffer manager and show its usual wait events. The scratch files of builds and merges use plain file
-I/O, which reports no wait event. A backend's first write to a bitbm25 index takes a short lock to
+buffer manager and show its usual wait events. A build that writes its temporary files shows
+`BuffileWrite`, as a sort does. The scratch files of VACUUM's and inserters' merges use plain file I/O,
+which reports no wait event. A backend's first write to a bitbm25 index takes a short lock to
 check that no other build of the library is writing, which shows as the `LWLock` event
 `pg_bitbm25 builds`.
 
@@ -490,11 +491,15 @@ rows, segments, bytes, workers and seconds.
   claims of writers that died.
 - **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** A file operation on a cache file or
   build scratch file failed, and the DETAIL names the step and its error. Check the path in the
-  server log for free space, permissions and removal on that filesystem. If a build reports an
-  invalid scratch segment, check the scratch file and its storage before retrying. For a DETAIL that starts `map:`, the
-  system refused to open or map a cache file: also check the process's memory and address-space
-  limits. This is not corruption. Cache files are in the data directory. A build's scratch files are
-  in the index's tablespace.
+  server log for free space, permissions and removal on that filesystem. If the HINT says that a
+  file's bytes changed after they were written, check that disk before retrying. For a DETAIL that
+  starts `map:`, the system refused to open or map a cache file: also check the process's memory and
+  address-space limits. This is not corruption. Cache files are in the data directory. A build's scratch files are
+  in `temp_tablespaces`, or in the index's tablespace where that is empty. Those of other merges are in
+  the index's tablespace.
+- **SQLSTATE 53400, `temporary file size exceeds "temp_file_limit"`.** A build or an aggregate needs
+  more temporary files than a process may have: see its
+  [page](../pg/docs/errors/temp-file-limit.md).
 - **SQLSTATE 55000, error id `reindex-required`.** The index uses a format that this version of
   pg_bitbm25 can't read, which `verify`, `prewarm` and `index_info` report for the formats each reads
 ([docs/versioning.md](versioning.md#the-on-disk-format)), or an
@@ -529,8 +534,8 @@ rows, segments, bytes, workers and seconds.
   over a threshold. Every query
   searches the list until it is flushed.
 - **Free disk space.** Watch the data directory, which holds the cache files, and each
-  tablespace's `pgsql_tmp`, which holds build scratch files and the temporary files of sorts, hashes
-  and aggregates.
+  tablespace's `pgsql_tmp`, which holds the scratch files of merges and the temporary files of builds,
+  sorts, hashes and aggregates.
 
 ## Capacity planning
 
@@ -565,18 +570,21 @@ Leave room for growth on top of the steady size:
   later VACUUM, once no snapshot in the cluster may read them. Long transactions in any database,
   and standby feedback, delay that.
 - The index file never shrinks except through `REINDEX`. Freed pages are reused.
-- A build writes its segments to the tablespace's `pgsql_tmp` first, merges them there, then copies
-  the result into index pages and tries to write each segment's cache file. The scratch files exist
-  beside the new index until the build ends.
+- A build writes sorted runs to temporary files first, in `temp_tablespaces` or, where that is empty,
+  in the index's tablespace. It merges them into another such file, then copies that into index pages
+  and tries to write its cache file. While it merges, the runs, the merged segment and the merge's
+  working files are on disk at once: about twice the index's size, and more where the merge needs more
+  memory than it has. The runs go when they are merged, the rest when the segment is in the index.
 
 ### Memory
 
 Memory under load is not measured yet. These are the consumers:
 
 - A build gives the leader and each worker a share of `maintenance_work_mem` for its builder. A
-  builder writes a segment file each time it passes its share. The merge at the end of a build
-  doesn't follow that budget. Its memory grows with the number of rows and the size of the largest
-  term.
+  builder writes a run to a temporary file each time it passes its share. The merge at the end of a
+  build has all of `maintenance_work_mem`, stays within it whatever the table's size, and writes what
+  doesn't fit to temporary files. It needs a few hundred kilobytes at least, and takes them where the
+  setting is lower.
 - A VACUUM merge runs only when its estimated memory fits in `maintenance_work_mem`, or in
   `autovacuum_work_mem` in an autovacuum worker when that is set. VACUUM merges a run of segments that
   doesn't fit in parts that do. It limits the work it spends on merges that turn out not to fit, so it
@@ -674,7 +682,10 @@ The merge budget and the merge options below can leave it unmerged.
 ### `maintenance_work_mem`
 
 - **Builds.** `CREATE INDEX` and `REINDEX` split `maintenance_work_mem` among the leader's and the
-  workers' builders. The final merge of a build doesn't follow it. Postgres plans the workers from
+  workers' builders, and then merge what they wrote within all of it. A low setting makes a build
+  slower, with more runs to merge and more temporary files. A build ends with one segment, unless
+  `target_segment_count`, `partition_by` or `max_merged_segment_size` asks for more. Postgres plans the
+  workers from
   `max_parallel_maintenance_workers` or the table's `parallel_workers`.
   `bitbm25.enable_parallel_build = off` builds serially.
 - **VACUUM merges.** VACUUM estimates each merge's memory against `maintenance_work_mem`, or

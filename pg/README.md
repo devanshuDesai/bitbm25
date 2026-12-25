@@ -282,7 +282,7 @@ Each has a page in `docs/functions/`, which gives its volatility and parallel sa
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
 | `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
-| `target_segment_count` | 1 to 4096: the segments a build aims for (TIN's `initial_segment_count`, which is refused in its favour), and, without `partition_by`, the fewest segments a VACUUM or inserter merge of live segments leaves (TIN's `target_segment_count`) | unset: builds and merges follow the engine's merge plan |
+| `target_segment_count` | 1 to 4096: the segments a build aims for (TIN's `initial_segment_count`, which is refused in its favour), and, without `partition_by`, the fewest segments a VACUUM or inserter merge of live segments leaves (TIN's `target_segment_count`) | unset: a build ends with one segment, and merges follow the engine's merge plan |
 | `max_merged_segment_size` | kilobytes, at least 64: the most the inputs of a merge of several segments may hold (TIN gives bytes: divide by 1024; an integer option in bytes would stop at 2 GB) | unset: no cap |
 | `partition_by` | covered single-valued columns, comma-separated (integer, float, numeric, boolean, date, timestamp, timestamptz, uuid, or a keyword column under `COLLATE "C"`): the build splits the segments into key ranges | none |
 
@@ -338,8 +338,12 @@ deletes it can change scores, as the merge options can.
 
 `CREATE INDEX` and `REINDEX` use the parallel workers Postgres plans for them
 (`max_parallel_maintenance_workers`, or the table's `parallel_workers`): the leader and each worker
-scan part of the table into scratch files under `maintenance_work_mem` divided among them, and the
-leader merges and publishes them once; `bitbm25.enable_parallel_build = off` builds serially. A build
+scan part of the table into temporary files under `maintenance_work_mem` divided among them, and the
+leader merges them under all of it and publishes the result once; `bitbm25.enable_parallel_build = off`
+builds serially. A build ends with one segment whatever its size, unless `target_segment_count`,
+`partition_by` or `max_merged_segment_size` asks for more. Its files are Postgres's temporary files: in
+`temp_tablespaces`, or the index's tablespace where that is empty, and under each process's
+`temp_file_limit`. A build
 that takes at least `bitbm25.build_summary_min_duration` (default 1 minute; -1 never) ends with
 `NOTICE: bitbm25 build: <rows> rows, <segments> segments, <bytes> bytes, <workers> workers, <seconds> s`,
 and `pg_stat_progress_create_index` names its phases (scanning table, merging segments, publishing

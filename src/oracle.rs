@@ -1329,3 +1329,11 @@ pub fn section_bytes_match(seg: &crate::Segment) -> bool {
     let _s = Site::enter(IGNORED);
     seg.index().section_bytes() == seg.index().size_bytes()
 }
+
+/// What the last `BuildMerge` charged to its budget at its height, and how many merges it made
+/// before the one that wrote its output.
+pub static BUILD_MERGE_HELD: AtomicUsize = AtomicUsize::new(0);
+pub static BUILD_MERGE_PASSES: AtomicUsize = AtomicUsize::new(0);
+
+/// The site of every array a `BuildMerge` allocates.
+pub const BUILD_MERGE_SITE: u8 = 200;

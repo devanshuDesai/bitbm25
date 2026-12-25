@@ -573,7 +573,7 @@ impl<'a, 's, const C: bool> Scan<'a, 's, C> {
             }
         };
         let lists = (0..n).map(|_| None).collect();
-        Scan { seg, one, fp, fof, shape, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into(), leaf_tri: Default::default(), filters: SegFilters::new(&[]), counted: Default::default() }
+        Scan { seg, one, fp, fof, shape, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into(), leaf_tri: Default::default(), filters: Default::default(), counted: Default::default() }
     }
 
     /// Plan term `j`'s field's constants.
@@ -1435,7 +1435,7 @@ fn run_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
     }
     let shape = Shape::Any;
     let mut s = Scan::<C>::new(seg, &shape);
-    s.filters = SegFilters::new(&plan.filters);
+    s.filters = SegFilters::new(seg.idx, &plan.filters);
     let blocks = seg.idx.blocks();
     let mut any = [0u64; WINDOW as usize];
     for b0 in (0..blocks).step_by(WINDOW as usize) {
@@ -1471,7 +1471,7 @@ const MANY_TERMS: usize = 64;
 fn run_tree_windowed<const C: bool>(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
     let shape = Shape::Any;
     let mut s = Scan::<C>::new(seg, &shape);
-    s.filters = SegFilters::new(&plan.filters);
+    s.filters = SegFilters::new(seg.idx, &plan.filters);
     let blocks = seg.idx.blocks();
     // (the window shrinks so the masks stay within 4 MB however many terms the plan has)
     let present = seg.terms.iter().flatten().count().max(1);
@@ -1573,29 +1573,42 @@ fn valid_rows(idx: &Index, b: u32) -> u64 {
     if rows >= 64 { !0 } else { (1u64 << rows) - 1 }
 }
 
-/// A search's column filters over one segment, each with where its constants lie among its column's
-/// codes: the same for every block, so found once, when the first block asks (`ColumnData::place`).
-pub(crate) struct SegFilters<'a> {
-    filters: &'a [Filter],
-    placed: Vec<std::cell::OnceCell<Option<Placed>>>,
+/// The most rows of a block that are read faster one by one than through the block's summary.
+const SUMMARY_PAYS: u32 = 8;
+
+/// A search's column filters over one segment.
+#[derive(Default)]
+pub(crate) struct SegFilters<'a>(Vec<SegFilter<'a>>);
+
+/// A filter, with what is the same for every block and so found once: how it reads an integer column
+/// (`ColumnData::ints`), and where its constants lie among a column's codes, when the first block asks
+/// (`ColumnData::place`).
+struct SegFilter<'a> {
+    filter: &'a Filter,
+    ints: Option<crate::column::Ints<'a>>,
+    placed: std::cell::OnceCell<Option<Placed>>,
 }
 
 impl<'a> SegFilters<'a> {
-    pub(crate) fn new(filters: &'a [Filter]) -> SegFilters<'a> {
-        SegFilters { filters, placed: filters.iter().map(|_| Default::default()).collect() }
+    pub(crate) fn new(idx: &'a Index, filters: &'a [Filter]) -> SegFilters<'a> {
+        let ints = |f| idx.columns.get(filter_col(f) as usize).and_then(|c| c.ints(f));
+        SegFilters(filters.iter().map(|filter| SegFilter { filter, ints: ints(filter), placed: Default::default() }).collect())
     }
 
     /// Filter `i` over block `b`'s rows of `idx` among `mask`, three-valued: summaries first, then
     /// row by row.
     fn tri(&self, idx: &Index, b: u32, i: usize, mask: u64) -> Tri {
-        let t = filter_tri_all(idx, b, &self.filters[i], &self.placed[i], mask);
+        let t = filter_tri_all(idx, b, &self.0[i], mask);
         Tri { t: t.t & mask, u: t.u & mask }
     }
 
     /// The rows of block `b` every one of the filters holds TRUE.
     pub(crate) fn all_true(&self, idx: &Index, b: u32, rows: u64) -> u64 {
-        // both lists at once: by index, each block would pay two bounds checks
-        self.filters.iter().zip(&self.placed).fold(rows, |m, (f, placed)| if m == 0 { 0 } else { m & filter_tri_all(idx, b, f, placed, m).t })
+        self.0.iter().fold(rows, |m, f| {
+            // most calls ask about a row or two, which are read faster than the block's summary
+            let few = f.ints.as_ref().filter(|_| m.count_ones() <= SUMMARY_PAYS).and_then(|ints| ints.passing(b, m));
+            few.unwrap_or_else(|| if m == 0 { 0 } else { m & filter_tri_all(idx, b, f, m).t })
+        })
     }
 }
 
@@ -1677,9 +1690,10 @@ fn range_truth(op: CmpOp, c: &Value, lo: &Value, hi: &Value) -> Option<(bool, bo
     })
 }
 
-/// `SegFilters::tri` for filter `f`, placed (`placed`) or not yet; rows outside `mask` may be in it.
-fn filter_tri_all(idx: &Index, b: u32, f: &Filter, placed: &std::cell::OnceCell<Option<Placed>>, mask: u64) -> Tri {
+/// `SegFilters::tri` for one filter; rows outside `mask` may be in it.
+fn filter_tri_all(idx: &Index, b: u32, filter: &SegFilter, mask: u64) -> Tri {
     {
+        let f = filter.filter;
         let valid = valid_rows(idx, b);
         let Some(col) = idx.columns.get(filter_col(f) as usize) else {
             // a column this segment lacks (built before it existed) is NULL in every row
@@ -1689,11 +1703,13 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, placed: &std::cell::OnceCell<
                 None => Tri { t: 0, u: valid },
             };
         };
-        // a few rows read faster one by one than through the block's summary
-        if mask.count_ones() > 8 {
+        if mask.count_ones() > SUMMARY_PAYS {
             if let Some(t) = summarized(b, col, f, valid) {
                 return t;
             }
+        }
+        if let Some(t) = filter.ints.as_ref().and_then(|ints| ints.passing(b, valid & mask)) {
+            return Tri { t, u: 0 }; // (none is NULL)
         }
         // an encoded column: its codes, out of line (a PLAIN one pays one test here)
         if col.coded() {
@@ -1705,7 +1721,7 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, placed: &std::cell::OnceCell<
                     }
                 }
             }
-            return coded_tri(col, b, f, placed, valid, mask);
+            return coded_tri(col, b, filter, valid, mask);
         }
         // a comparison of a fixed-width number column with a constant: read the numbers in place
         if let (Filter::Cmp { op, value, .. }, false) = (f, col.spec.multi) {
@@ -1761,8 +1777,9 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, placed: &std::cell::OnceCell<
 
 /// Filter `f` over block `b` of an encoded column: from its codes when it can, else row by row.
 #[inline(never)]
-fn coded_tri(col: &crate::column::ColumnData, b: u32, f: &Filter, placed: &std::cell::OnceCell<Option<Placed>>, valid: u64, mask: u64) -> Tri {
-    let placed = placed.get_or_init(|| col.place(f)).as_ref();
+fn coded_tri(col: &crate::column::ColumnData, b: u32, filter: &SegFilter, valid: u64, mask: u64) -> Tri {
+    let f = filter.filter;
+    let placed = filter.placed.get_or_init(|| col.place(f)).as_ref();
     if let Some((t, u)) = placed.and_then(|p| col.code_filter(b, p, valid & mask)) {
         return Tri { t, u };
     }
@@ -1998,7 +2015,7 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
     }
     let shape = Shape::Any;
     let mut s = Scan::<false>::new(seg, &shape);
-    s.filters = SegFilters::new(&plan.filters);
+    s.filters = SegFilters::new(seg.idx, &plan.filters);
     *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
     let (idx, blocks) = (seg.idx, seg.idx.blocks());
     let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
@@ -2261,7 +2278,7 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
 pub(crate) fn score_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], sink: &mut dyn FnMut(&Index, u32, u64, &[f32; 64])) {
     let shape = Shape::Any;
     let mut s = Scan::<false>::new(seg, &shape);
-    s.filters = SegFilters::new(&plan.filters);
+    s.filters = SegFilters::new(seg.idx, &plan.filters);
     *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
     let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
     let (blocks, mut any, mut scores) = (seg.idx.blocks(), [0u64; WINDOW as usize], [0f32; 64]);

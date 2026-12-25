@@ -20,6 +20,9 @@ use bitbm25::oracle;
 use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, RangeFlags, RangeValue, Schema, SchemaId, Segment, SegmentInfo, Sized, TextValue, Value, MERGE_FIXED};
 use serde_json::{json, Value as Json};
 
+#[path = "merge_memory/build.rs"]
+mod build;
+
 // ---- the allocator ----
 
 /// Each block carries a header before it: its size and the site it is charged to.
@@ -1438,10 +1441,11 @@ fn excluded_rows_poll() {
     assert!(gap <= 1 << 20, "{gap} operations between stop calls");
 }
 
-/// F3: the output's rows are ordered by (length, id), as a builder orders them, whatever the inputs'
+/// F3: the output's rows are ordered by (length, input, row), as W0's are, whatever the inputs'
 /// lengths do: interleave, tie, lie apart in the inputs' order or against it, with rows excluded in
 /// any place and one input wholly; and whether the inputs' ids follow each other's or lie among them.
-/// A segment written before equal lengths went by id is merged within the same charges.
+/// A build's merge of the same inputs orders them by (length, id), as a builder does. A segment written
+/// before equal lengths went by id is merged within the same charges.
 #[test]
 fn rows_take_the_output_order() {
     let _g = serial();
@@ -1459,13 +1463,22 @@ fn rows_take_the_output_order() {
         ("ids_among", (0..5).map(|s| among(s, &mixed)).collect(), &mixed),
         ("ids_among_tied", (0..5).map(|s| among(s, &|_| 6)).collect(), &|_| 6),
     ];
+    let ids = |segment: Vec<u8>| opened(segment).unwrap().live_ids(None).collect::<Vec<_>>();
+    let build = |c: &MCase| {
+        let mut v = Vec::new();
+        merge_of(c, 1).as_one_build().write_to(&mut v).unwrap();
+        ids(v)
+    };
     for (name, parts, len) in cases {
         let mut want: Vec<u64> = Vec::new();
         parts.iter().for_each(|p| want.extend(p.segment.live_ids(p.exclusion.as_ref())));
-        want.sort_unstable_by_key(|&id| (len(id), id));
+        want.sort_by_key(|&id| len(id)); // (stable: input after input)
         let c = mcase(name, parts, None);
         let w0 = w0_output(&c, 1);
-        assert_eq!(opened(w0.clone()).unwrap().live_ids(None).collect::<Vec<_>>(), want, "{name}");
+        assert_eq!(ids(w0.clone()), want, "{name}");
+        assert_eq!(want.is_sorted_by_key(|&id| (len(id), id)), !name.starts_with("ids_among"), "{name}: input after input is not by id");
+        want.sort_by_key(|&id| (len(id), id));
+        assert_eq!(build(&c), want, "{name}, as a build's");
         for threads in [1, 4] {
             let r = run(&c, threads, |l| (16u64 << 20).max(l), Some(&w0));
             assert!(r.violations.is_empty(), "{:#?}", r.violations);
@@ -1478,7 +1491,8 @@ fn rows_take_the_output_order() {
     let c = mcase("without_the_field", vec![excluding(without, |id| id % 9 == 0), with], Some(s1));
     let mut want: Vec<u64> = (0..900).filter(|id| *id < 500 || id % 9 != 0).collect();
     want.sort_unstable_by_key(|&id| (if id < 500 { mixed(id) } else { 0 }, id));
-    assert_eq!(opened(w0_output(&c, 1)).unwrap().live_ids(None).collect::<Vec<_>>(), want, "without the field");
+    assert_eq!(ids(w0_output(&c, 1)), want, "without the field");
+    assert_eq!(build(&c), want, "without the field, as a build's");
     for threads in [1, 4] {
         let r = run(&c, threads, |l| (16u64 << 20).max(l), Some(&w0_output(&c, threads)));
         assert!(r.violations.is_empty(), "{:#?}", r.violations);

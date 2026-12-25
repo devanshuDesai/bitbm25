@@ -291,7 +291,7 @@ pub(crate) fn write(a: &Analyzer, out: &mut fmt::Formatter) -> fmt::Result {
         Tokenizer::Whitespace => out.write_str("whitespace")?,
         Tokenizer::Simple => out.write_str("simple")?,
         Tokenizer::Literal => out.write_str("literal")?,
-        Tokenizer::Regex(p) => write!(out, "regex regex={}", pct_encode(&p.source))?,
+        Tokenizer::Regex(p) => write!(out, "regex regex={}", Pct(&p.source))?,
         Tokenizer::SourceCode => out.write_str("source_code")?,
         Tokenizer::ChineseCompatible { convert } => {
             out.write_str("chinese_compatible")?;
@@ -353,7 +353,9 @@ pub(crate) fn write(a: &Analyzer, out: &mut fmt::Formatter) -> fmt::Result {
         write!(out, " stop={}", names.join(","))?;
     }
     if !f.stoplist.is_empty() {
-        write!(out, " stoplist={}", pct_encode(&f.stoplist.join(" ")))?;
+        for (i, word) in f.stoplist.iter().enumerate() {
+            write!(out, "{}{}", if i == 0 { " stoplist=" } else { "%20" }, Pct(word))?;
+        }
     }
     if f.min_token > 0 {
         write!(out, " mintoken={}", f.min_token)?;
@@ -383,15 +385,23 @@ pub(crate) fn write(a: &Analyzer, out: &mut fmt::Formatter) -> fmt::Result {
 
 /// RFC 3986 percent-encoding: unreserved characters kept, every other byte `%XX` (upper-case hex).
 pub fn pct_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+    Pct(s).to_string()
+}
+
+/// `pct_encode`'s text, never held whole.
+struct Pct<'a>(&'a str);
+
+impl fmt::Display for Pct<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        for b in self.0.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                write!(out, "{}", b as char)?;
+            } else {
+                write!(out, "%{b:02X}")?;
+            }
         }
+        Ok(())
     }
-    out
 }
 
 /// The text `pct_encode` made: `None` for a malformed escape or bytes that aren't UTF-8.

@@ -172,7 +172,8 @@ pub(crate) mod tests {
         let before = crate::insert_merge::counters().merges;
         insert("pg", 0, 4000, 200);
         assert_eq!(crate::insert_merge::counters().merges, before + 1, "the merge passed its gate: {:?}", crate::insert_merge::last());
-        let held: i64 = Spi::get_one("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'").unwrap().unwrap();
+        // this backend's alone: the tests beside this one take advisory locks too
+        let held: i64 = Spi::get_one("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()").unwrap().unwrap();
         assert_eq!(held, 0, "the gate's lock was released once taken");
         // a negative key is no key
         assert!(crate::diag::catching(|| Spi::run("SET bitbm25.measure_publication_gate = -1").unwrap()).is_err());

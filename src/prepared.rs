@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 use crate::bits::{Ticker, TICK};
-use crate::seg::{self, EncodeStop, Meta, Order, PositionsStop, SHIFT};
+use crate::seg::{self, EncodeStop, Meta, Order, PositionsStop, Ties, SHIFT};
 use crate::walk::{Key, Least, Walk};
 use crate::{bad_input, column, interrupted, refuse, refused, Params, Part, Schema, SchemaId, SegView, Segment, SegmentInfo};
 
@@ -177,17 +177,7 @@ fn shape(segs: &[SegView], schema: Option<&Schema>) -> io::Result<Shape> {
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
-    // A prepared merge's inputs are what builds, flushes and earlier merges left, and as a rule the
-    // first holds most of the rows. So where the schema names no order field, the output keeps the
-    // first one an input has, and rows without text stay input after input. `Merge::write_to` orders
-    // both anew, for a build's files; here that would cost more.
-    let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some());
-    let order = lead.map_or(Order::Added, |s| s.order());
-    let lead = lead.unwrap_or(first);
-    let meta = match schema {
-        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or(lead.meta.order_field) },
-        None => first.meta.clone(),
-    };
+    let (order, meta) = output_order(segs, schema, Ties::Added);
     let by = meta.order_field.unwrap_or(0) as usize;
     let nc = schema.map_or(first.columns.len(), |s| s.columns.len());
     if schema.is_none() && segs.iter().any(|s| s.0.columns.len() != nc) {
@@ -683,6 +673,9 @@ impl crate::Merge {
     }
 
     fn sized(self, limit: Option<(u64, u64)>) -> io::Result<Sized> {
+        if self.ties != Ties::Added {
+            return Err(bad_input("a prepared merge keeps its parts' order of equal lengths: the files of one build (Merge::as_one_build) merge by Merge::write_to or finish"));
+        }
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
         let s = {
             let views = crate::views(&self.parts);
@@ -1240,10 +1233,34 @@ struct QueueState {
     workers: usize,
 }
 
+/// The order of a merge's output, and the identity and order field it records, for at least one input.
+///
+/// The order is that of the first input that a field orders: one without a field, or merged only from
+/// such, can be in the order added because it had nothing to order by. As a rule the first input holds
+/// most of the rows. So where the schema names no order field, the output keeps the first one an input
+/// has, and rows without text stay input after input. A build's merge (`Ties::Ids`) orders both anew.
+pub(crate) fn output_order(segs: &[SegView], schema: Option<&Schema>, ties: Ties) -> (Order, seg::SegMeta) {
+    let first = segs[0].0;
+    let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some());
+    let order = match ties {
+        Ties::Added => lead.map_or(Order::Added, |s| s.order()),
+        Ties::Ids => lead.unwrap_or(first).order(),
+    };
+    let field = || match ties {
+        Ties::Added => lead?.meta.order_field,
+        Ties::Ids => longest_field(segs),
+    };
+    let meta = match schema {
+        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or_else(field) },
+        None => first.meta.clone(),
+    };
+    (order, meta)
+}
+
 /// The field that orders the merge of a build's files where the schema names none (an index of only
 /// jsonb columns): the one a builder given all their live rows would pick, whichever each file's own
 /// rows had it pick. None if no file has a field.
-pub(crate) fn longest_field(segs: &[SegView]) -> Option<u16> {
+fn longest_field(segs: &[SegView]) -> Option<u16> {
     let fields = segs.iter().map(|s| s.0.fields.len()).max().unwrap_or(0);
     let sum = |f: usize| {
         segs.iter().filter_map(|&(idx, del)| Some((idx.fields.get(f)?, del))).fold((0, 0), |(len, n), (fd, del)| {
@@ -1257,43 +1274,57 @@ pub(crate) fn longest_field(segs: &[SegView]) -> Option<u16> {
 /// A live row of a merge: its length in the field that orders the output, its input, its row there.
 pub(crate) type MergedRow = (u32, u32, u32);
 
-/// An input's next row while `new_order` merges, as one number that orders them: its length (32 bits),
-/// its id (64), the input (32).
+/// An input's next row while `merge_rows` merges, as one number that orders them: its length (32 bits),
+/// then its input (32) and its id (64), or the id and then the input where ties go by id.
 type Head = std::cmp::Reverse<u128>;
 
-/// E1: the most `new_order` holds for `n` inputs with `live` rows left: the rows, and for each input
-/// its place in the heap and the row it is at.
+/// E1: the most `new_order` holds for `n` inputs with `live` rows left, however ties go: the rows, and
+/// for each input its place in the heap and the row it is at. (`by_id`'s heap is a build's alone.)
 fn rows_bytes(live: u64, n: u64) -> u64 {
     (size_of::<MergedRow>() as u64) * live + (size_of::<Head>() + size_of::<u32>()) as u64 * n
 }
 
 /// The inputs' live rows in the order the output numbers them, onto `rows`, and their ids onto `ids`,
-/// which have room for them: by their length in field `by`, equal lengths by id, as `Builder` numbers
-/// its rows, so a set of rows has one order under one `by`, however it was split; or as added, input
-/// after input.
+/// which have room for them: by their length in field `by`, equal lengths as `ties` says; or as added,
+/// input after input. By id, a set of rows has one order under one `by`, however it was split.
 ///
-/// Inputs that ascend by length are merged, without a sort. One written before equal lengths went by
-/// id keeps its own order among them: its rows, like every input's, then ascend in the output too.
-pub(crate) fn new_order(segs: &[SegView], order: Order, by: usize, rows: &mut Vec<MergedRow>, ids: &mut Vec<u64>, t: &mut impl Ticker) -> io::Result<()> {
-    let length = |k: usize, r: usize| segs[k].0.fields.get(by).map_or(0, |f| f.dl(r));
-    // (an input without a field has its rows by id, and every length 0; one built before any row had
-    // `by` has its rows by another field)
+/// Inputs that ascend by length are merged, without a sort. One whose equal lengths don't go by id
+/// keeps its own order among them either way: its rows, like every input's, then ascend in the output
+/// too.
+pub(crate) fn new_order(segs: &[SegView], order: Order, ties: Ties, by: usize, rows: &mut Vec<MergedRow>, ids: &mut Vec<u64>, t: &mut impl Ticker) -> io::Result<()> {
+    // (an input without a field has every length 0 and, in a build, its rows by id; one built before
+    // any row had `by` has its rows by another field)
     let ascends = |s: &SegView| s.0.fields.is_empty() || s.0.order() == Order::Length && s.0.meta.order_field.map(|f| f as usize) == Some(by);
     if order != Order::Length || !segs.iter().all(ascends) {
         for (k, &(idx, del)) in segs.iter().enumerate() {
-            pieces(idx.rows(), t, |p| rows.extend(p.filter(|&r| is_live(del, r)).map(|r| (length(k, r), k as u32, r as u32))))?;
+            pieces(idx.rows(), t, |p| rows.extend(p.filter(|&r| is_live(del, r)).map(|r| (length(idx, by, r), k as u32, r as u32))))?;
         }
-        if order == Order::Length {
-            rows.sort_unstable_by_key(|&(dl, k, r)| (dl, segs[k as usize].0.id(r as usize), k, r));
+        match (order, ties) {
+            (Order::Added, _) => {}
+            (Order::Length, Ties::Added) => rows.sort_unstable(),
+            (Order::Length, Ties::Ids) => rows.sort_unstable_by_key(|&(dl, k, r)| (dl, segs[k as usize].0.id(r as usize), k, r)),
         }
         return pieces(rows.len(), t, |p| ids.extend(rows[p].iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize))));
     }
-    if segs.iter().all(|s| s.0.fields.is_empty()) {
-        return by_id(segs, rows, ids, t);
+    match ties {
+        Ties::Added => merge_rows::<false>(segs, by, rows, ids, t),
+        Ties::Ids if segs.iter().all(|s| s.0.fields.is_empty()) => by_id(segs, rows, ids, t),
+        Ties::Ids => merge_rows::<true>(segs, by, rows, ids, t),
     }
-    let head = |k: usize, r: usize| std::cmp::Reverse(u128::from(length(k, r)) << 96 | u128::from(segs[k].0.id(r)) << 32 | k as u128);
+}
+
+/// The length of an input's row `r` in field `by`.
+#[inline]
+fn length(idx: &seg::Index, by: usize, r: usize) -> u32 {
+    idx.fields.get(by).map_or(0, |f| f.dl(r))
+}
+
+/// `new_order` for inputs that each ascend by length, equal lengths by id (`BY_ID`) or by input.
+fn merge_rows<const BY_ID: bool>(segs: &[SegView], by: usize, rows: &mut Vec<MergedRow>, ids: &mut Vec<u64>, t: &mut impl Ticker) -> io::Result<()> {
+    let (input_at, id_at) = if BY_ID { (0, 32) } else { (64, 0) };
+    let head = |k: usize, idx: &seg::Index, r: usize| std::cmp::Reverse(u128::from(length(idx, by, r)) << 96 | (k as u128) << input_at | u128::from(idx.id(r)) << id_at);
     let mut heap: std::collections::BinaryHeap<Head> = std::collections::BinaryHeap::with_capacity(segs.len());
-    heap.extend((0..segs.len()).filter(|&k| segs[k].0.rows() > 0).map(|k| head(k, 0)));
+    heap.extend((0..segs.len()).filter(|&k| segs[k].0.rows() > 0).map(|k| head(k, segs[k].0, 0)));
     let mut at = vec![0u32; segs.len()]; // the row of each input in the heap, excluded or not
     let mut told = 0; // rows the ticker was told of and that are still to be looked at
     while let Some(std::cmp::Reverse(mut x)) = heap.pop() {
@@ -1305,20 +1336,20 @@ pub(crate) fn new_order(segs: &[SegView], order: Order, by: usize, rows: &mut Ve
         }
         // the first input's rows for as long as they come before the next input's first, so the heap
         // turns once a stretch, not once a row
-        let (k, until) = (x as u32 as usize, heap.peek().map_or(u128::MAX, |h| h.0));
+        let (k, until) = ((x >> input_at) as u32 as usize, heap.peek().map_or(u128::MAX, |h| h.0));
         let (idx, del) = segs[k];
         let (from, n) = (at[k] as usize, idx.rows());
         let mut r = from;
         loop {
             if is_live(del, r) {
                 rows.push(((x >> 96) as u32, k as u32, r as u32));
-                ids.push((x >> 32) as u64);
+                ids.push((x >> id_at) as u64);
             }
             r += 1;
             if r == n {
                 break;
             }
-            let next = head(k, r);
+            let next = head(k, idx, r);
             x = next.0;
             if x > until || r == from + told {
                 at[k] = r as u32;
@@ -1333,9 +1364,8 @@ pub(crate) fn new_order(segs: &[SegView], order: Order, by: usize, rows: &mut Ve
     Ok(())
 }
 
-/// `new_order` where no input has a text field, by id alone. A build's files hold a table's pages in
-/// long stretches: the end of each is searched for, and its rows are copied. (A prepared merge never
-/// gets here, so E1 leaves the heap out: `shape`.)
+/// `new_order` for a build's files without a text field, by id alone. They hold a table's pages in
+/// long stretches: the end of each is searched for, and its rows are copied.
 fn by_id(segs: &[SegView], rows: &mut Vec<MergedRow>, ids: &mut Vec<u64>, t: &mut impl Ticker) -> io::Result<()> {
     // each input's next row, as (its id, the input, the row)
     let first = |(k, s): (usize, &SegView)| (s.0.rows() > 0).then(|| std::cmp::Reverse((s.0.id(0), k, 0)));
@@ -1389,7 +1419,7 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
     {
         site!(Charge::E1Rows);
         rows.try_reserve_exact(s.live).map_err(oom("a merge's rows"))?;
-        new_order(segs, sh.order, sh.by, &mut rows, &mut ids, &mut t)?;
+        new_order(segs, sh.order, Ties::Added, sh.by, &mut rows, &mut ids, &mut t)?;
     }
     // the twin oracles' negative control (I13): one id renamed here and nowhere else
     #[cfg(feature = "oracle")]
@@ -1845,6 +1875,14 @@ impl Segment {
     /// for a segment built in memory).
     pub fn exclude_checksum_bytes(&self) -> u64 {
         self.0.exclude_checksum_bytes().unwrap_or_else(|| self.serialized_len())
+    }
+
+    /// The length and CRC32 that the segment's file had when it was written, by its header alone: the CRC32s
+    /// of the sections that it records, and the padding as zeros. A copy with this answer is whole; one of
+    /// bytes that have changed since has another. (Opening checked the header against its own checksum.)
+    /// `InvalidData` for a layout that `write_to` doesn't write. A segment built in memory: `checksum`.
+    pub fn written_checksum(&self) -> io::Result<(u64, u32)> {
+        self.0.written_checksum().unwrap_or_else(|| self.checksum(&|| false))
     }
 
     /// R14 class A3: exactly what opening these bytes allocates (the section table twice, fields

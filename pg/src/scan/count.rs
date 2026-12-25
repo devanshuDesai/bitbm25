@@ -787,6 +787,12 @@ impl HeapVisibility {
 
 impl Drop for HeapVisibility {
     fn drop(&mut self) {
+        // Where an error unwinds, the abort releases it all: pins by their owner, the rest with its memory.
+        // It can't be ended here then: heapam lets a page go before it reads the next, and if that raises
+        // `fetch` still names the first, whose release would raise a second error (t/064).
+        if std::thread::panicking() {
+            return;
+        }
         // SAFETY: what `new` made, released once.
         unsafe {
             pg_sys::ExecDropSingleTupleTableSlot(self.slot);

@@ -454,7 +454,7 @@ fn raise_kind(e: io::Error, at: EngineAt) -> ! {
         // an allocation the engine refused is PostgreSQL's `out of memory`, wherever it is raised (F12)
         io::ErrorKind::OutOfMemory => out_of_memory(msg),
         io::ErrorKind::Interrupted => canceled(),
-        _ => raise_io("bitbm25 engine I/O", e),
+        _ => raise_io("read or write a file of a bitbm25 index", e),
     };
     match at {
         EngineAt::Query { text, cursor, relation: Some((heap, index)), .. } => d.query_span(text, 0..text.len(), cursor).relation(heap, index).raise(),
@@ -702,7 +702,8 @@ fn index_def(index: pg_sys::Oid) -> IndexDef {
     })
 }
 
-/// A file error (cache files, build scratch files): Postgres's file-access SQLSTATEs.
+/// A file error (cache files, build scratch files): Postgres's file-access SQLSTATEs. `what` failed, as a
+/// verb and its object.
 pub(crate) fn raise_io(what: &str, e: io::Error) -> ! {
     let code = match e.kind() {
         io::ErrorKind::NotFound => PgSqlErrorCode::ERRCODE_UNDEFINED_FILE,
@@ -710,9 +711,15 @@ pub(crate) fn raise_io(what: &str, e: io::Error) -> ! {
         io::ErrorKind::StorageFull => PgSqlErrorCode::ERRCODE_DISK_FULL,
         _ => PgSqlErrorCode::ERRCODE_IO_ERROR,
     };
+    let hint = match e.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            "The file's bytes changed after they were written, which its storage did: check that disk and the system's log for errors, then run the statement again. The server log names the file."
+        }
+        _ => "Check free space and permissions in the data directory; the server log names the file.",
+    };
     Diag::new("io-error", code, format!("could not {what}"))
         .detail(e.to_string())
-        .hint("Check free space and permissions in the data directory; the server log names the file.")
+        .hint(hint)
         .detail_log(format!("{what}: {e:?}"))
         .raise()
 }

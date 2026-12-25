@@ -20,6 +20,26 @@ mod tests {
         (0..n).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect()
     }
 
+    /// A claim is its transaction's, in parallel mode too once that has an id, as a parallel build's has
+    /// when it publishes. One that has none yet can't be given one there, and claims as a VACUUM.
+    #[pg_test]
+    fn claims_in_parallel_mode_are_the_transactions() {
+        use crate::page::alloc::{owner, VACUUM_OWNER};
+        let parallel = || {
+            // SAFETY: entered and left again, with no parallel context; `owner` raises nothing in it.
+            unsafe {
+                pg_sys::EnterParallelMode();
+                let owner = owner();
+                pg_sys::ExitParallelMode();
+                owner
+            }
+        };
+        assert_eq!(parallel(), VACUUM_OWNER);
+        let own = owner();
+        assert_ne!(own, VACUUM_OWNER);
+        assert_eq!(parallel(), own);
+    }
+
     #[pg_test]
     fn chain_round_trip() {
         let idx = index();
@@ -542,6 +562,12 @@ mod tests {
         let _lock = structure_lock(&idx, true);
         // SAFETY: a plain read of the transaction counter.
         let next = || unsafe { pg_sys::ReadNextFullTransactionId() }.value;
+        // the ids a swap can have read: the tests beside this one move the server's counter too
+        let during = |f: &dyn Fn()| {
+            let from = next();
+            f();
+            from..=next()
+        };
         let state = || {
             let meta = read_meta(&idx);
             let horizons: Vec<u64> = read_manifest(&idx, &meta).retired.iter().map(|r| r.horizon).collect();
@@ -556,24 +582,29 @@ mod tests {
         };
         let retired = state().2.len(); // by CREATE INDEX, whose last swap published the descriptor
         advance();
-        add(100); // each swap retires the manifest before its own
-        let first = next();
-        assert_eq!((state().1, &state().2[retired..]), (Some(first), &[AT_PUBLICATION][..]));
+        let ids = during(&|| add(100)); // each swap retires the manifest before its own
+        let first = state().1.unwrap();
+        assert!(ids.contains(&first), "{first} of {ids:?}");
+        assert_eq!(state().2[retired..], [AT_PUBLICATION]);
         advance();
-        assert!(next() > first, "the counter moved on");
-        add(200);
-        let second = next();
-        assert_eq!((state().1, &state().2[retired..]), (Some(second), &[first, AT_PUBLICATION][..]), "the first swap's id is beside its chain now");
+        let ids = during(&|| add(200));
+        assert!(*ids.start() > first, "the counter moved on");
         let before = state();
+        assert!(ids.contains(&before.1.unwrap()), "{:?} of {ids:?}", before.1);
+        assert_eq!(before.2[retired..], [first, AT_PUBLICATION], "the first swap's id is beside its chain now");
         swap(&idx, Delta::Recycle);
         assert_eq!(state(), before, "nothing to free, nothing published");
         update_meta(&idx, |m| m.retired_at = None);
         advance();
-        let third = next();
-        swap(&idx, Delta::Recycle);
+        let ids = during(&|| {
+            swap(&idx, Delta::Recycle);
+        });
         let after = state();
-        assert_eq!((after.0, after.1, after.2.last()), (before.0 + 1, Some(third), Some(&AT_PUBLICATION)), "after an older build's write VACUUM's recycling publishes");
-        assert_eq!(after.2[..after.2.len() - 1], vec![third; before.2.len()], "and every chain has the id read then");
+        assert_eq!((after.0, after.2.last()), (before.0 + 1, Some(&AT_PUBLICATION)), "after an older build's write VACUUM's recycling publishes");
+        assert!(ids.contains(&after.1.unwrap()), "{:?} of {ids:?}", after.1);
+        let given = after.2[0];
+        assert!(ids.contains(&given), "{given} of {ids:?}");
+        assert_eq!(after.2[..after.2.len() - 1], vec![given; before.2.len()], "and every chain has the id read then");
         swap(&idx, Delta::Recycle);
         assert_eq!(state().0, before.0 + 1, "once");
     }
