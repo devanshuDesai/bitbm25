@@ -101,6 +101,16 @@ fn merge(parts: Vec<Part>, what: &str) -> Merge {
     .unwrap()
 }
 
+/// `Merge::as_one_build` for commits before it, whose merges all kept one order. (Where `Merge` has the
+/// method, that is the one called.)
+#[allow(dead_code)]
+trait Before: Sized {
+    fn as_one_build(self) -> Self {
+        self
+    }
+}
+impl Before for Merge {}
+
 /// Row `i`'s heap address: 16 rows a page, as (page, offset) packed for a Postgres host.
 fn tid(i: u64) -> u64 {
     (i / 16) << 16 | (i % 16 + 1)
@@ -182,7 +192,7 @@ fn main() {
             std::fs::create_dir_all(&scratch).unwrap();
             let mut out = Vec::new();
             phase("parts", || {
-                tables.into_iter().for_each(|parts| drop(merge(parts, what(4)).scratch(&scratch).write_to(&mut out).unwrap()));
+                tables.into_iter().for_each(|parts| drop(merge(parts, what(4)).as_one_build().scratch(&scratch).write_to(&mut out).unwrap()));
                 format!("bytes\t{}", out.len())
             });
         }
