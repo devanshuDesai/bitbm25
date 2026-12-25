@@ -165,7 +165,8 @@ if (wanted('[cd]'))
 }
 if (wanted('c'))
 {
-	for ([ 0, 0.5, 0 ], [ 0, 1.3, 1 ], [ 2, 0.1, 0 ], [ 2, 0.7, 1 ])
+	# (the last says nothing of where: with workers that start late, the leader's own runs pass that limit)
+	for ([ 0, 0.5, 0 ], [ 0, 1.3, 1 ], [ 2, 0.1, 0 ], [ 2, 0.7 ])
 	{
 		my ($workers, $share, $merging) = @$_;
 		my $kb = int($runs * $share);
@@ -174,7 +175,7 @@ if (wanted('c'))
 		$s->query_safe("SET temp_file_limit = '${kb}kB'; SELECT injection_points_attach('bitbm25-build-merge', 'notice')");
 		my $err = try($s, $create);
 		like($err, limit_error($kb), "$what: the build fails");
-		is($err =~ /notice triggered for injection point bitbm25-build-merge/ ? 1 : 0, $merging, "$what: " . ($merging ? 'in its merge' : 'in its scan'));
+		is($err =~ /notice triggered for injection point bitbm25-build-merge/ ? 1 : 0, $merging, "$what: " . ($merging ? 'in its merge' : 'in its scan')) if defined $merging;
 		no_file("$what: no file is left");
 		no_index("$what: no index is left");
 		$s->query_safe(q{RESET temp_file_limit; SELECT injection_points_detach('bitbm25-build-merge')});
