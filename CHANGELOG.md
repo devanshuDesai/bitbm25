@@ -151,8 +151,8 @@ of it from `main` called themselves 0.1.0, and
   groups come out in no order. `EXPLAIN (ANALYZE)` shows `Batches`, `Memory Usage` and `Disk Usage` for it.
   What an aggregate holds is now charged in full, so some that ran in memory before write temporary
   files at the same `work_mem`. A statement with `==>` in an aggregate's `FILTER` is computed in the
-  index whatever its estimated memory. In the engine this is `Search::aggregate_spilling`, over files
-  that the host gives it (`Tapes`).
+  index whatever its estimated memory and whatever Postgres's own plan would cost, under a `LIMIT`
+  too. In the engine this is `Search::aggregate_spilling`, over files that the host gives it (`Tapes`).
 - `bitbm25.facet(value, top)`, an aggregate that counts values into JSON buckets. Beside a top-k
   query whose order the scan gives, `count(*) OVER ()` and `bitbm25.facet(...) OVER ()` over empty
   windows can be computed once over every match in the index.

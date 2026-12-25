@@ -1200,6 +1200,28 @@ mod tests {
         assert!(some.batches <= 2, "{} of {} read", some.batches, all.batches);
     }
 
+    /// `==>` in a FILTER is answered in the index alone, whatever Postgres's own plan would cost: under a
+    /// LIMIT, over a key that an index of its own gives in order, and in a window.
+    #[pg_test]
+    fn filters_that_search_leave_no_choice() {
+        Spi::run(
+            "CREATE TABLE fl (id int, body text, k int); INSERT INTO fl SELECT g, CASE WHEN g % 3 = 0 THEN 'x y' ELSE 'x' END, g * 7919 % 50021 FROM generate_series(1, 100000) g;
+             CREATE INDEX fl_idx ON fl USING bitbm25 (body, id, k); CREATE INDEX fl_k ON fl (k) INCLUDE (body, id); ANALYZE fl;
+             UPDATE pg_class SET relallvisible = relpages WHERE oid = 'fl'::regclass; SET LOCAL work_mem = '64MB'",
+        )
+        .unwrap();
+        for (sql, rows) in [
+            ("SELECT k, count(*) FILTER (WHERE body ==> 'y') FROM fl WHERE body ==> 'x' GROUP BY k LIMIT 10", 10),
+            ("SELECT k, count(*) FILTER (WHERE body ==> 'y') FROM fl WHERE body ==> 'x' GROUP BY k ORDER BY k LIMIT 10", 10),
+            ("SELECT k FROM fl WHERE body ==> 'x' GROUP BY k HAVING count(*) FILTER (WHERE body ==> 'y') > 0 LIMIT 1", 1),
+            ("SELECT id, count(*) FILTER (WHERE body ==> 'y') OVER () FROM fl WHERE body ==> 'x' ORDER BY bitbm25.score(ctid) DESC LIMIT 90000", 90000),
+        ] {
+            let plan = plan_of(sql);
+            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate") && !plan.contains("WindowAgg"), "{sql}: {plan}");
+            assert_eq!(count(&format!("SELECT count(*) FROM ({sql}) s")), rows, "{sql}");
+        }
+    }
+
     /// Window aggregates beside a top k: a facet of 20,000 values, each row with the whole answer.
     #[pg_test]
     fn window_aggregates_spill() {

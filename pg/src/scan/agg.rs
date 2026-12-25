@@ -1205,13 +1205,21 @@ unsafe fn agg_plans(cx: &Cx, aggrefs: &[(*mut pg_sys::Aggref, Option<usize>)], t
     }
 }
 
-/// The groups `keys` make of `input`'s rows (1 without keys), and the bytes the scan's state takes
+/// What planning takes an aggregate scan to be.
+struct StateEstimate {
+    /// The groups (1 without keys).
+    groups: f64,
+    /// A FILTER holds a `==>`, which Postgres's aggregation can't answer: this scan alone can.
+    alone: bool,
+}
+
+/// The groups `keys` make of `input`'s rows, and the bytes the scan's state takes
 /// by Postgres's own group estimates and column widths, with what the engine keeps beside the
-/// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem, unless a FILTER
-/// holds a `==>`: Postgres's aggregation can't answer that, so no estimate leaves it to it. A group count
+/// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem, unless the scan
+/// stands alone. A group count
 /// estimated without statistics is a guess (I2): the memory check takes the input rows for it, an
 /// upper bound, while the path's rows keep the guess.
-unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, keys: &[*mut pg_sys::Node], scan: &AggScan, agg_args: &[Option<*mut pg_sys::Node>]) -> Result<f64, NotPushed> {
+unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, keys: &[*mut pg_sys::Node], scan: &AggScan, agg_args: &[Option<*mut pg_sys::Node>]) -> Result<StateEstimate, NotPushed> {
     // SAFETY: the planner's structures and expressions of the rel.
     unsafe {
         let rows = (*input).rows.max(1.0);
@@ -1264,10 +1272,11 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
         }
         let hidden = 1.0 - (*input).allvisfrac;
         bytes += rows * hidden * 24.0 + rows.min((tuples / 64.0).ceil()) * (16.0 + 8.0 * hidden);
-        if bytes > pg_sys::work_mem as f64 * 1024.0 && !filters.iter().any(|f| f.has_leaf()) {
+        let alone = filters.iter().any(|f| f.has_leaf());
+        if bytes > pg_sys::work_mem as f64 * 1024.0 && !alone {
             return Err(NotPushed { rule: Rule::AggregateUnsupported, what: format!("estimated state of {} bytes exceeds work_mem", bytes as u64) });
         }
-        Ok(groups)
+        Ok(StateEstimate { groups, alone })
     }
 }
 
@@ -1351,7 +1360,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
         // the FILTER trees' leaves and values join the scan's (B3)
         let mut tree = private.tree.clone();
         let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
-        let planned = (|| -> Result<Option<(AggScan, Vec<*mut pg_sys::Node>, Vec<Option<*mut pg_sys::Node>>, f64)>, NotPushed> {
+        let planned = (|| -> Result<Option<(AggScan, Vec<*mut pg_sys::Node>, Vec<Option<*mut pg_sys::Node>>, StateEstimate)>, NotPushed> {
             // 1. the keys, in GROUP BY order
             let (mut items, mut key_exprs) = (Vec::new(), Vec::new());
             for sgc in PgList::<pg_sys::SortGroupClause>::from_pg((*parse).groupClause).iter_ptr() {
@@ -1371,12 +1380,12 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             items.extend(plans.into_iter().map(Item::Agg));
             let scan = AggScan { items };
             // 4. memory: Postgres's own group estimates and column widths
-            let groups = state_estimate(root, input, &key_exprs, &scan, &agg_args)?;
+            let state = state_estimate(root, input, &key_exprs, &scan, &agg_args)?;
             let mut tuple = key_exprs;
             tuple.extend(aggrefs.iter().map(|&(a, _)| a.cast::<pg_sys::Node>()));
-            Ok(Some((scan, tuple, agg_args, groups)))
+            Ok(Some((scan, tuple, agg_args, state)))
         })();
-        let (scan, tuple, _, groups) = match planned {
+        let (scan, tuple, _, StateEstimate { groups, alone }) = match planned {
             Ok(Some(p)) => p,
             Ok(None) => return,
             Err(n) => return note(&paths, n),
@@ -1389,7 +1398,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
         // 5. the path
         let rows = if scan.keys().is_empty() { 1.0 } else { groups };
         let list = agg_private(root, input, private, tree, &scan, &tuple, (*parse).havingQual, &exprs);
-        add_count_path(output, target, rows, (cost, cost), list, None, false);
+        add_count_path(output, target, rows, (cost, cost), list, None, alone);
     }
 }
 
@@ -1506,7 +1515,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_columns(), scores: private.scores.keys.clone() };
         let mut tree = private.tree.clone();
         let funcs = window_funcs(&args((*target).exprs));
-        let planned = (|| -> Result<(AggScan, f64), NotPushed> {
+        let planned = (|| -> Result<(AggScan, StateEstimate), NotPushed> {
             let mut aggrefs = Vec::new();
             for &f in &funcs {
                 let a = aggref_of(f);
@@ -1522,10 +1531,10 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
                 return Err(cx.no(Rule::AggregateUnsupported, aggrefs[i].0.cast()));
             }
             let scan = AggScan { items: plans.into_iter().map(Item::Agg).collect() };
-            let groups = state_estimate(root, input, &[], &scan, &agg_args)?;
-            Ok((scan, groups))
+            let state = state_estimate(root, input, &[], &scan, &agg_args)?;
+            Ok((scan, state))
         })();
-        let (scan, groups) = match planned {
+        let (scan, StateEstimate { groups, alone }) = match planned {
             Ok(p) => p,
             Err(n) => return note(&paths, n),
         };
@@ -1560,7 +1569,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         // decision 25 (option C): with a generic parameter driving the estimate, the count beside
         // the top k is the window's plan (as the relation's unordered scan goes for a top k; a
         // window function leaves the scan no k of its own, I-1)
-        let alone = crate::scale::ENABLE_GENERIC_ORDER_PUSHDOWN.get() && crate::scan::match_operators().is_some_and(|op| crate::scan::plan::generic_drives(root, input, op));
+        let alone = alone || crate::scale::ENABLE_GENERIC_ORDER_PUSHDOWN.get() && crate::scan::match_operators().is_some_and(|op| crate::scan::plan::generic_drives(root, input, op));
         add_count_path(output, target, (*child).path.rows, ((*child).path.startup_cost + cost, (*child).path.total_cost + cost), list, Some(child), alone);
     }
 }
