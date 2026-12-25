@@ -1250,6 +1250,44 @@ mod tests {
         assert!(blocks == 3125 && disk >= blocks * (248 + 256) / 1024 - 16, "{disk} kB");
     }
 
+    /// What the tapes hold beside their buffers stays a small share of the least budget (work_mem = 64kB),
+    /// however deep the splits go: 30 levels, a tape of each split again and the others waiting. Each tape
+    /// gives back its own bytes.
+    #[pg_test]
+    fn deep_splits_hold_little() {
+        use bitbm25::Tapes;
+        let budget = 256 << 10;
+        // SAFETY: the test's own memory.
+        let mut tapes = crate::scan::spill::LogTapes::new(unsafe { pg_sys::CurrentMemoryContext }, budget);
+        let bytes = |level: usize, i: usize| [level as u8, i as u8].repeat(6000);
+        let (mut waiting, mut most) = (Vec::new(), 0);
+        for level in 0..30 {
+            most = most.max(tapes.held());
+            // (a split reads the last tape beside those it writes)
+            let split = waiting.pop();
+            if let Some((t, l, i)) = split {
+                let mut buf = vec![0; 12000];
+                assert_eq!(tapes.read(t, &mut buf).unwrap(), 12000);
+                assert!(buf == bytes(l, i), "level {l}, tape {i}");
+            }
+            let made: Vec<_> = (0..5).map(|i| (tapes.create().unwrap(), level, i)).collect();
+            made.iter().for_each(|&(t, l, i)| tapes.write(t, &bytes(l, i)).unwrap());
+            split.iter().for_each(|x| tapes.close(x.0));
+            made.iter().for_each(|x| tapes.rewind(x.0, true).unwrap());
+            waiting.extend(made);
+        }
+        assert!(most <= budget / 3, "{most} bytes");
+        while let Some((t, l, i)) = waiting.pop() {
+            let mut buf = vec![0; 12001];
+            assert_eq!(tapes.read(t, &mut buf).unwrap(), 12000);
+            assert!(buf[..12000] == bytes(l, i), "level {l}, tape {i}");
+            tapes.close(t);
+        }
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM pg_ls_tmpdir() WHERE name LIKE 'pgsql_tmp' || pg_backend_pid() || '.%'").unwrap(), Some(0));
+        assert!(tapes.disk() >= 30 * 5 * 12000, "{}", tapes.disk());
+        tapes.close_all();
+    }
+
     /// Window aggregates beside a top k: a facet of 20,000 values, each row with the whole answer.
     #[pg_test]
     fn window_aggregates_spill() {

@@ -6,6 +6,8 @@
 //! logtape.c can't use its blocks for another tape. Instead a set is closed with the last of its
 //! tapes, and its file is gone. So of what is written there is on disk at once only each split's
 //! tapes, for the splits that are being read: about the first split's, with a part of them again.
+//! An open set takes memory, though (`SET`). Where those of many levels would take a share of a small
+//! budget that the groups need, a split's tapes join the file of the tape that is split.
 //!
 //! The files are the resource owner's that is current when the first tape is made. An error, a cancel,
 //! a rolled back savepoint and an abort delete them there. The statement's memory goes before that
@@ -45,10 +47,13 @@ fn called() {
 pub(crate) struct LogTapes {
     /// The execution's memory: each set's context is below it.
     run: pg_sys::MemoryContext,
+    /// The most sets, unless there is none to join.
+    most: usize,
     /// The resource owner at the first tape. Later sets are its too, as a file's later segments are.
     owner: pg_sys::ResourceOwner,
     sets: Vec<Set>, // a closed one's place goes to a later set
-    writing: Option<usize>, // the set that the next tape joins: no tape of it has been read
+    writing: Option<usize>, // the set that the next tape joins, in the middle of a pass
+    reading: usize, // the set of the tape read last
     tapes: Vec<Tape>, // by `TapeId`; a closed one's place goes to a later tape
     closed: Vec<u32>,
     disk: u64, // the most blocks that the sets had at once, as far as a set was closed since
@@ -70,11 +75,11 @@ struct Tape {
 }
 
 impl LogTapes {
-    /// Tapes in the memory of `run`. Nothing is made before the first.
-    pub(crate) fn new(run: pg_sys::MemoryContext) -> LogTapes {
+    /// Tapes in the memory of `run`, for an aggregate of `budget` bytes. Nothing is made before the first.
+    pub(crate) fn new(run: pg_sys::MemoryContext, budget: usize) -> LogTapes {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-        LogTapes { run, owner: std::ptr::null_mut(), sets: Vec::new(), writing: None, tapes: Vec::new(), closed: Vec::new(), disk: 0, held: Cell::new(0), opened: Cell::new(0) }
+        LogTapes { run, most: budget / 8 / SET, owner: std::ptr::null_mut(), sets: Vec::new(), writing: None, reading: 0, tapes: Vec::new(), closed: Vec::new(), disk: 0, held: Cell::new(0), opened: Cell::new(0) }
     }
 
     /// The most bytes that were on disk at once.
@@ -190,6 +195,7 @@ impl Tapes for LogTapes {
     fn create(&mut self) -> io::Result<TapeId> {
         let set = match self.writing {
             Some(i) => i,
+            None if self.open().count() >= self.most && self.sets.get(self.reading).is_some_and(|s| !s.set.is_null()) => self.reading,
             None => self.make_set(),
         };
         self.writing = Some(set);
@@ -241,6 +247,7 @@ impl Tapes for LogTapes {
     fn read(&mut self, t: TapeId, buf: &mut [u8]) -> io::Result<usize> {
         crate::inject::injection_point(c"bitbm25-agg-spill-batch");
         called();
+        self.reading = self.tapes[t.0 as usize].set;
         // SAFETY: a tape that was rewound.
         Ok(self.with(t, true, |tape| unsafe { pg_sys::LogicalTapeRead(tape, buf.as_mut_ptr().cast::<c_void>(), buf.len()) }))
     }

@@ -652,7 +652,7 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
             PASSES.fetch_add(1, Relaxed);
             count_pending(inner, &view);
             let (search_all, aggs) = search(view.all_parts(), &view);
-            let mut tapes = LogTapes::new(inner.cx);
+            let mut tapes = LogTapes::new(inner.cx, budget);
             let run = search_all.aggregate_spilling(&aggs, keys, budget, &mut vis, &mut tapes);
             count_fetches(inner, &vis);
             let current = crate::page::meta::read_meta(&rel).generation == view.generation;
@@ -684,7 +684,7 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
         PASSES.fetch_add(1, Relaxed);
         count_pending(inner, &view);
         let (search_all, aggs) = search(view.all_parts(), &view);
-        let mut tapes = LogTapes::new(inner.cx);
+        let mut tapes = LogTapes::new(inner.cx, budget);
         let out = search_all.aggregate_spilling(&aggs, keys, budget, &mut vis, &mut tapes);
         count_fetches(inner, &vis);
         (out.unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e)), tapes)
