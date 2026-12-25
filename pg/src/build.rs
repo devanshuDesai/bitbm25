@@ -713,7 +713,7 @@ fn merge_files(state: &State, budget: usize, target: Option<u32>, cap: Option<u6
         // A build merges whatever its budget: the engine's need grows with rows and the largest
         // term only, and a build that left segments unmerged would leave the work to VACUUM.
         let _ = budget;
-        match Merge::in_schema(Arc::new(state.desc.engine_schema()), parts).and_then(|m| m.scratch(&state.dir).interrupt(crate::diag::engine_interrupt).write_to(&mut out)) {
+        match Merge::in_schema(Arc::new(state.desc.engine_schema()), parts).and_then(|m| m.as_one_build().scratch(&state.dir).interrupt(crate::diag::engine_interrupt).write_to(&mut out)) {
             Ok(_) => {}
             Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         }

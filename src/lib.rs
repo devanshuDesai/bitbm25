@@ -2780,14 +2780,14 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], field: u16, q: &'q Query, ext: Optio
 /// or none do.
 #[cfg(test)]
 pub(crate) fn merge(segs: &[SegView]) -> io::Result<Index> {
-    Ok(merged(segs, None, None, 1, NEVER)?.finish())
+    Ok(merged(segs, None, prepared::Ties::Inputs, None, 1, NEVER)?.finish())
 }
 
 /// `merge` written straight to a file at `path`, on `threads` threads (0: one per core), holding a
 /// few batches of terms per thread in memory rather than the whole result. `scratch` is a directory
 /// for its temporary files. The file is the same whatever the number of threads.
 pub(crate) fn merge_to(segs: &[SegView], scratch: &Path, path: &Path, threads: usize) -> io::Result<()> {
-    merged(segs, None, Some((scratch, path, None)), threads, NEVER)?.finish_durable_file()
+    merged(segs, None, prepared::Ties::Inputs, Some((scratch, path, None)), threads, NEVER)?.finish_durable_file()
 }
 
 /// The segment byte formats this build reads (`SegmentInfo::format_version`).
@@ -2862,6 +2862,9 @@ pub fn merge_plan(segs: &[SegmentStats], rewrite_excluded_fraction: f64) -> Vec<
 /// One segment from several: their unexcluded rows, ids kept. Its heap use stays within
 /// `max(memory, memory_needed())` bytes when it has a scratch directory for postings and
 /// positions; mapped inputs and scratch files don't count.
+///
+/// Rows go by length, and rows of one length part after part, each part's in its own order, unless
+/// the parts are one build's (`as_one_build`).
 pub struct Merge {
     parts: Vec<Part>,
     threads: usize,
@@ -2869,13 +2872,13 @@ pub struct Merge {
     scratch: Option<std::path::PathBuf>,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
     schema: Option<Arc<Schema>>, // the index's current one (`in_schema`)
+    ties: prepared::Ties,
 }
 
 impl Merge {
     /// Checks the parts: they must share k1/b and agree on positions (`InvalidInput`), and each
     /// exclusion must be its segment's. The output keeps the tuning of the first part that a field
-    /// orders. Where none is, `write_to` keeps the first part's, and a prepared merge keeps the rows
-    /// part after part (`order=added`). Pass parts oldest first.
+    /// orders; where none is, the rows stay part after part (`order=added`). Pass parts oldest first.
     pub fn new(parts: Vec<Part>) -> io::Result<Merge> {
         check_inputs(parts.len())?;
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
@@ -2891,7 +2894,7 @@ impl Merge {
                 return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
             }
         }
-        Ok(Merge { parts, threads: 1, memory: None, scratch: None, stop: None, schema: None })
+        Ok(Merge { parts, threads: 1, memory: None, scratch: None, stop: None, schema: None, ties: prepared::Ties::Inputs })
     }
 
     /// The fewest heap bytes the merge needs: about 80 per input row, the output's lexicon, what
@@ -2912,6 +2915,18 @@ impl Merge {
 
     pub fn memory_needed(&self) -> usize {
         merge_needs(&views(&self.parts), self.threads)
+    }
+
+    /// The parts are the files that the scanners of one build wrote: the output is the segment that one
+    /// builder given all their rows would write, whichever scanner had which. Rows of one length go by
+    /// id, and so do all rows if there is no text field. Where the schema names no order field, it is
+    /// the one that is longest over all the rows. (Files built as `order=added` stay part after part.)
+    ///
+    /// Only a build needs this. It costs more where the parts' ids lie among each other's, so other
+    /// merges don't ask for it, and `prepare` refuses it (`InvalidInput`).
+    pub fn as_one_build(mut self) -> Merge {
+        self.ties = prepared::Ties::Ids;
+        self
     }
 
     /// The most threads the merge may start (default 1). Batches of terms are encoded on them and
@@ -2949,7 +2964,7 @@ impl Merge {
         self.admit(&views)?;
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
         let Some(dir) = &self.scratch else {
-            let seg = merged_in_memory(&views, self.schema.as_deref(), self.threads, &*stop)?;
+            let seg = merged_in_memory(&views, self.schema.as_deref(), self.ties, self.threads, &*stop)?;
             seg.write_to(out)?;
             return Ok(seg.info());
         };
@@ -2957,7 +2972,7 @@ impl Merge {
         // which needs a seek), then copied to `out` front to back; the directory goes with it.
         let tmp = seg::TempDir::new_in(dir, "merge")?;
         let path = tmp.0.join("merged.seg");
-        merged(&views, self.schema.as_deref(), Some((&tmp.0, &path, Some(&tmp.1))), self.threads, &*stop)?.finish_scratch_file()?;
+        merged(&views, self.schema.as_deref(), self.ties, Some((&tmp.0, &path, Some(&tmp.1))), self.threads, &*stop)?.finish_scratch_file()?;
         let info = Segment::open(&path)?.info();
         io::copy(&mut File::open(&path)?, out)?;
         Ok(info)
@@ -2973,7 +2988,7 @@ impl Merge {
             return Err(bad_input("Merge::finish holds the merged segment, its postings and positions in memory, where neither a scratch directory nor a memory budget applies: use write_to for those"));
         }
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
-        merged_in_memory(&views(&self.parts), self.schema.as_deref(), self.threads, &*stop)
+        merged_in_memory(&views(&self.parts), self.schema.as_deref(), self.ties, self.threads, &*stop)
     }
 
     /// W0's admission, before anything is merged: a budget needs a scratch directory, and must
@@ -3047,11 +3062,12 @@ const MERGE_BATCH: u64 = 16 << 20;
 
 /// A merge without a scratch directory: the segment assembled in memory (`Merge::write_to`'s
 /// path without one, and `Merge::finish`).
-fn merged_in_memory(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<Segment> {
-    Ok(Segment(Arc::new(merged(segs, schema, None, threads, stop)?.finish())))
+fn merged_in_memory(segs: &[SegView], schema: Option<&Schema>, ties: prepared::Ties, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<Segment> {
+    Ok(Segment(Arc::new(merged(segs, schema, ties, None, threads, stop)?.finish())))
 }
 
-fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path, Option<&seg::Held>)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
+#[allow(clippy::too_many_arguments)]
+fn merged(segs: &[SegView], schema: Option<&Schema>, ties: prepared::Ties, file: Option<(&Path, &Path, Option<&seg::Held>)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
     let Some(&(first, _)) = segs.first() else {
         // no rows: the schema's segment (its identity, fields and columns), else today's one field
         let field = |cfg: seg::FieldCfg| seg::FieldInput { cfg, dl: Vec::new(), nulls: None, ext: Vec::new() };
@@ -3099,19 +3115,12 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path,
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
-    // the order: the first part's that a field ordered (one without a field, or merged only from such,
-    // can be in the order added because it had nothing to order by)
-    let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some()).unwrap_or(first);
-    let order = lead.order();
-    let meta = match schema {
-        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or_else(|| prepared::longest_field(segs)) },
-        None => first.meta.clone(),
-    };
+    let (order, meta) = prepared::output_order(segs, schema, ties);
     let by = meta.order_field.unwrap_or(0) as usize;
     // Every live row as (length in the order field, segment, row), in its new order.
     let most = segs.iter().map(|s| s.0.rows()).sum();
     let (mut rows, mut ids) = (Vec::with_capacity(most), Vec::with_capacity(most));
-    prepared::new_order(segs, order, by, &mut rows, &mut ids, &mut prepared::HostTicker::new(stop))?;
+    prepared::new_order(segs, order, ties, by, &mut rows, &mut ids, &mut prepared::HostTicker::new(stop))?;
     if rows.len() >= u32::MAX as usize {
         return Err(refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
     }

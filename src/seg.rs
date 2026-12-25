@@ -49,11 +49,11 @@ const NONE: u32 = u32::MAX;
 /// How a segment numbers its rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Order {
-    /// Shortest rows first, equal lengths by id; without a text field, all rows by id. So `Builder`
-    /// and `Merge::write_to` give a set of rows one order, however it was split. Two merges can keep
-    /// more of their inputs' order: a prepared one under a schema without an order field
-    /// (`prepared::shape`), and any of a segment written before equal lengths went by id. Bounds for
-    /// ranked search are tight; a host maps rows to its ids with `Index::ids`.
+    /// Shortest rows first. `Builder` and the merge of one build's files (`Merge::as_one_build`) put
+    /// equal lengths in the order of their ids, and all rows if there is no text field, so a build
+    /// gives a set of rows one order, however its files split it. Every other merge leaves equal lengths
+    /// input after input, each one's in its own order (`prepared::Ties`), and rows without text as
+    /// `Added`. Bounds for ranked search are tight; a host maps rows to its ids with `Index::ids`.
     #[default]
     Length,
     /// As added (or, after a merge, segment by segment). Row masks then line up with the host's own
