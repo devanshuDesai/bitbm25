@@ -543,6 +543,8 @@ impl<'a> Ctx<'a> {
             let Some((source, target)) = self.target_of(left) else { return self.residual(n, Rule::OtherIndex) };
             let d = self.source_desc(source);
             let absent = match &target {
+                // (a FILTER's match can be tested on each row, which reads the path itself)
+                LeafTarget::Path(col, path) if self.filter && tag(n) == pg_sys::NodeTag::T_FuncExpr && past_limits(d, *col, path) => return self.residual(n, Rule::JsonPathNotIndexed),
                 LeafTarget::Path(col, path) if past_limits(d, *col, path) => path_not_indexed(path),
                 LeafTarget::Path(col, path) => !d.paths.iter().any(|p| p.column == *col && &p.path == path),
                 LeafTarget::Field(_) => false,

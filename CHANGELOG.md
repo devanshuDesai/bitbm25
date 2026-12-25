@@ -174,7 +174,9 @@ of it from `main` called themselves 0.1.0, and
 - `bitbm25.disjunction_max(ARRAY[...], tie_breaker)`.
 - Joins. A `LATERAL` subquery searches once per outer row and scores each search. A join clause
   such as `p.body ==> a.topics` plans a parameterized scan inside a nested loop, and
-  `bitbm25.match_bound` evaluates it at a hash or merge join.
+  `bitbm25.match_bound` evaluates it at a hash or merge join. There it now refuses an index whose
+  options changed since it was built (`reindex-required`), as a search in `WHERE` does, where it
+  answered by the old options before: run `REINDEX INDEX <index>`.
 - The planner can combine several bitbm25 indexes in one query into one scan, which intersects or
   unites their results. Some ordered plans of `ORDER BY bitbm25.score(ctid) DESC LIMIT k` over
   several indexes stop once the k-th row is certain. Others read every candidate, or read the heap

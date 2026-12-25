@@ -550,11 +550,32 @@ mod tests {
         assert!(three_ways("SELECT count(*) FILTER (WHERE NOT {m}), count(*) FILTER (WHERE {m}) FROM t HAVING count(*) FILTER (WHERE {m}) > 0"));
         assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t"));
         assert!(!three_ways("SELECT count(*) FILTER (WHERE {m}) FROM t HAVING count(*) > 0"));
+        // (nor does an index of an expression hold them, whatever its column says)
+        Spi::run("CREATE TABLE expr_t (id int, body text NOT NULL); INSERT INTO expr_t SELECT id, coalesce(body, 'none') FROM t; CREATE INDEX ON expr_t USING bitbm25 ((nullif(body, 'none')))").unwrap();
+        let sql = "SELECT count(*), count(*) FILTER (WHERE nullif(body, 'none') ==> 'w1') FROM expr_t";
+        assert!(!plan("COSTS OFF", sql).contains("bitbm25"));
+        assert_eq!(rows(sql), [format!("(3000,{})", rows("SELECT id FROM t WHERE body ==> 'w1'").len())]);
         // the same table, its text never NULL
         Spi::run("CREATE TABLE full_t AS SELECT * FROM t WHERE body IS NOT NULL; CREATE INDEX ON full_t USING bitbm25 (body); ANALYZE full_t").unwrap();
         assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM full_t"));
         Spi::run("ALTER TABLE full_t ALTER body SET NOT NULL").unwrap();
         assert!(three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM full_t"));
+        // a plan made while it was NOT NULL is made again when it no longer is; a constraint that
+        // isn't validated says nothing of the rows there
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE whole AS SELECT count(*), count(*) FILTER (WHERE body ==> 'w1') FROM full_t").unwrap();
+        let counted = |all: i64| assert_eq!(Spi::get_one::<i64>("EXECUTE whole").unwrap().unwrap(), all);
+        counted(2940);
+        Spi::run("ALTER TABLE full_t ALTER body DROP NOT NULL; INSERT INTO full_t VALUES (0, 0, NULL)").unwrap();
+        counted(2941);
+        #[cfg(feature = "pg18")]
+        {
+            Spi::run("ALTER TABLE full_t ADD CONSTRAINT said NOT NULL body NOT VALID").unwrap();
+            counted(2941);
+            assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM full_t"));
+        }
+        // a varchar column's text
+        Spi::run("CREATE TABLE vc (id int, body varchar(60) NOT NULL); INSERT INTO vc SELECT id, body FROM t WHERE body IS NOT NULL; CREATE INDEX ON vc USING bitbm25 (body); ANALYZE vc").unwrap();
+        assert!(three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM vc"));
         // an index that covers another column holds every row, those without a text too
         Spi::run("CREATE INDEX t_more ON t USING bitbm25 (body, k, id)").unwrap();
         for sql in [
@@ -609,6 +630,28 @@ mod tests {
         Spi::run("RESET ROLE").unwrap();
         assert_eq!(seen, 1500);
         assert!(three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t"));
+    }
+
+    /// A jsonb path: rows without it are in the index all the same, and one deeper than the index
+    /// goes is tested on each row, beside a WHERE too.
+    #[pg_test]
+    fn aggregates_over_jsonb_paths() {
+        let deep = |leaf: &str| (0..21).rev().fold(format!("\"{leaf}\""), |v, i| format!("{{\"p{i}\": {v}}}"));
+        let path = (0..20).map(|i| format!("->'p{i}'")).collect::<String>() + "->>'p20'";
+        Spi::run(&format!(
+            "CREATE TABLE js (id int, body text, meta jsonb); CREATE INDEX js_idx ON js USING bitbm25 (body, meta);
+             INSERT INTO js SELECT g, 'x', CASE g % 4 WHEN 0 THEN NULL WHEN 1 THEN '{{\"k\": \"red one\"}}' WHEN 2 THEN '{{\"k\": null}}' ELSE '{}' END::jsonb FROM generate_series(1, 400) g; ANALYZE js",
+            deep("red two")
+        ))
+        .unwrap();
+        for w in ["", "WHERE body ==> 'x'"] {
+            let near = format!("SELECT count(*), count(*) FILTER (WHERE meta->>'k' ==> 'red'), count(*) FILTER (WHERE NOT meta->>'k' ==> 'two') FROM js {w}");
+            assert!(plan("COSTS OFF", &near).contains("bitbm25 count"), "{}", plan("COSTS OFF", &near));
+            assert_eq!(rows(&near), ["(400,100,100)"], "{w}");
+            let far = format!("SELECT count(*), count(*) FILTER (WHERE meta{path} ==> 'two') FROM js {w}");
+            assert!(!plan("COSTS OFF", &far).contains("bitbm25 count"), "{}", plan("COSTS OFF", &far));
+            assert_eq!(rows(&far), ["(400,100)"], "{w}");
+        }
     }
 
     /// An index whose options changed since it was built is refused outside WHERE as in it.
