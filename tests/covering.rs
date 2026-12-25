@@ -1757,6 +1757,41 @@ mod spill {
         assert!(spilled > 30, "{spilled} runs wrote");
     }
 
+    /// A group whose DISTINCTs and facets are of numbers reads its rows once, and each value once more
+    /// after it was written: at most 8 bytes a row for a DISTINCT, 16 for a facet, which are written once
+    /// too. Few values with many rows aren't written at all.
+    #[test]
+    fn a_distinct_reads_its_rows_once() {
+        const ROWS: u64 = 60_000;
+        let s = schema(&[(K::Int, false), (K::Timestamp, false), (K::Int, false), (K::Float, false)]);
+        let row = |id: u64| Row {
+            id,
+            texts: vec![None],
+            values: vec![Value::Int((id * 7919 % 50_021) as i64), Value::Time((id * 31 % 40_009) as i64), Value::Int(id as i64 % 9), Value::Float(if id % 3 == 0 { -0.0 } else { (id % 30_011) as f64 })],
+            excluded: false,
+        };
+        let rows: Vec<Row> = (0..ROWS).map(row).collect();
+        let search = Search::new(rows.chunks(25_000).map(|c| build_rows(&s, c)).collect(), Pred::True).unwrap();
+        for (aggs, values) in [
+            (vec![Agg::CountDistinct(0)], 8),
+            (vec![Agg::Count(None), Agg::Max(0), Agg::SumDistinct(0), Agg::CountDistinct(2), Agg::Facet(2)], 8),
+            (vec![Agg::CountDistinct(3), Agg::Facet(1), Agg::AvgDistinct(0)], 8 + 16 + 8),
+        ] {
+            for third in [false, true] {
+                let whole = match third {
+                    true => search.aggregate_by(&aggs, &[], usize::MAX, &mut Third).unwrap(),
+                    false => search.aggregate_by(&aggs, &[], usize::MAX, &mut AllVisible).unwrap(),
+                };
+                let ran = spilling(&search, &aggs, &[], 512 << 10, 512, third).unwrap();
+                assert_same(&ran.groups, &whole, &format!("{aggs:?}"));
+                let spilled = ran.spilled.expect("it wrote");
+                assert!(spilled.levels > 1, "{spilled:?}");
+                let most = ROWS * (8 + values);
+                assert!(ran.tapes.read <= most && ran.tapes.written <= most, "{aggs:?}: read {}, wrote {}, of at most {most}", ran.tapes.read, ran.tapes.written);
+            }
+        }
+    }
+
     /// Splitting ends where every value, or every group, is the same: neither a hash nor a range tells
     /// such rows apart.
     #[test]

@@ -7,7 +7,9 @@
 //! largest group so far get a tape of their own: every split leaves fewer groups in each tape, so
 //! splitting ends whatever the hash does. A tape known to hold one group is split by aggregate
 //! instead (`Spiller::one_group`). The states of one size (counts, sums, extremes) are made in one
-//! pass. A DISTINCT or a facet is a GROUP BY of its own, over the values. A percentile or a collect
+//! pass, and in the same pass the values of each DISTINCT and facet are gathered, where 8 bytes hold
+//! one: past their memory the values themselves are written, by their hash (`Coded`). Of other values
+//! a DISTINCT or a facet is a GROUP BY of its own. A percentile or a collect
 //! is split by ranges of values about sampled ones: what equals a sampled value leaves the ranges,
 //! so they too get smaller at every split.
 //!
@@ -17,16 +19,17 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::io;
 use std::ops::Range;
 
 use crate::agg::{self, Acc, Agg, AggOutput, AggState, Cx, Finished, Group, GroupKey, Groups, Item, KeyIn, Made};
 use crate::aggregate::{id_range, place, Asked, Asking, Overflow, Rows};
-use crate::flat::{hash_words, Flat, Mix};
-use crate::meter::{held, refused, reserved, Meter};
+use crate::flat::{hash_words, one_word, value_of, Flat, Mix};
+use crate::meter::{buffer_of, held, refused, reserved, Meter};
 use crate::scan::Sink;
-use crate::{bad_input, seg, views, Latch, Search, SegView, SortKey, SortValue, Value, Visibility};
+use crate::{bad_input, seg, views, ColumnKind, Latch, Search, SegView, SortKey, SortValue, Value, Visibility};
 
 /// One of a host's temporary files (`Tapes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -517,10 +520,15 @@ impl Outs {
         Ok(())
     }
 
+    /// Writes what is gathered of every tape's rows.
+    fn flush(&mut self, tapes: &mut dyn Tapes) -> io::Result<()> {
+        self.outs.iter_mut().filter(|o| !o.stage.is_empty()).try_for_each(|o| o.flush(tapes))
+    }
+
     /// Ends the writing: each tape and its rows, None for one that got no row.
     fn finish(mut self, keep: bool, tapes: &mut dyn Tapes, spilled: &mut Spilled, m: &mut Meter) -> io::Result<Vec<Option<(TapeId, u64)>>> {
         let mut out = reserved(self.outs.len())?;
-        self.outs.iter_mut().filter(|o| o.rows > 0).try_for_each(|o| o.flush(tapes))?;
+        self.flush(tapes)?;
         for o in &self.outs {
             if let Some(t) = o.tape {
                 tapes.rewind(t, keep)?;
@@ -704,13 +712,16 @@ impl Spiller<'_> {
     /// The next groups of `run`, read from as many tapes as it takes to find a tape that fits.
     fn next(&mut self, run: &mut Run) -> io::Result<Option<Made>> {
         while let Some(tape) = run.tapes.pop() {
-            let made: Made = match self.load(run, &tape)? {
-                Loaded::Groups(g) => g.made(),
-                Loaded::Over { .. } if tape.one => Box::new(std::iter::once(Ok(self.one_group(run, &tape)?))),
-                Loaded::Over { rows, largest } => {
+            // (one group is made in one pass, whether it would fit or not, where it needs no other)
+            let one = tape.one && run.asked.aggs.iter().all(|a| self.code(a).is_some() || agg::sized(a) == *a);
+            let loaded = if one { None } else { Some(self.load(run, &tape)?) };
+            let made: Made = match loaded {
+                Some(Loaded::Groups(g)) => g.made(),
+                Some(Loaded::Over { rows, largest }) if !tape.one => {
                     self.split(run, &tape, rows, largest)?;
                     continue;
                 }
+                _ => Box::new(std::iter::once(Ok(self.one_group(run, &tape)?))),
             };
             self.done(&tape)?;
             return Ok(Some(made));
@@ -814,10 +825,28 @@ impl Spiller<'_> {
         Ok(())
     }
 
+    /// What aggregate `a` gathers by code, if it is a DISTINCT or a facet of a column whose equal values
+    /// are one value of 8 bytes: its column, and whether the rows of each value are counted.
+    fn code(&self, a: &Agg) -> Option<(u16, bool)> {
+        let c = agg::input(a)?;
+        let column = &self.search.columns[c as usize];
+        match agg::base_agg(a) {
+            // (floats are only counted: their code is one for -0.0 and 0.0)
+            Agg::CountDistinct(_) if one_word(column) || !column.multi && column.kind == ColumnKind::Float => Some((c, false)),
+            // (nothing else that is one word sums)
+            Agg::SumDistinct(_) | Agg::AvgDistinct(_) if one_word(column) => Some((c, false)),
+            Agg::Facet(_) if one_word(column) => Some((c, true)),
+            _ => None,
+        }
+    }
+
     /// The states of one size of the one group on `tape` (`agg::sized`), its key and its rows. Only
     /// the states and the key, which the output has too, are held past the budget. The group is made
     /// without a key, so that no row's is computed or looked up but where its id is the lowest yet.
-    fn sized(&mut self, run: &Run, tape: &Tape) -> io::Result<Group> {
+    ///
+    /// Beside them the values of the first aggregates that `code` takes, as many as there are buffers
+    /// for: each with its aggregate's place.
+    fn sized(&mut self, run: &Run, tape: &Tape) -> io::Result<(Group, Vec<(usize, Option<Codes>)>)> {
         self.spilled.batches += 1;
         let format = self.format_of(tape);
         let asked = Asked { aggs: run.asked.aggs.iter().map(agg::sized).collect(), keys: Vec::new(), preds: Vec::new(), per_agg: Vec::new(), exact: true, words: None };
@@ -825,8 +854,21 @@ impl Spiller<'_> {
         let mut r = self.read(tape, &mut m)?;
         let mut rows = Rows::new(self.views, &asked, &mut m)?;
         let mut group = Groups::new(asked.aggs.clone(), &|c| self.search.scale_of(c), false, Cx::new(Meter::unlimited()));
+        let most = most_tapes(&m, &**self.tapes.borrow());
+        let mut by_code: Vec<(usize, (u16, bool))> = run.asked.aggs.iter().enumerate().filter_map(|(i, a)| Some((i, self.code(a)?))).collect();
+        by_code.truncate((most / 2).max(1));
+        let mut gathered = reserved(by_code.len())?;
+        for &(i, (c, counts)) in &by_code {
+            gathered.push((i, c, Coded::new(counts, Mix::new(), tape.rows, by_code.len(), most, &mut m)?));
+        }
         let (mut lowest, mut key) = (None, Vec::new());
         self.each(run, tape, &mut r, &mut rows, &mut |rows, t| {
+            for (_, c, coded) in gathered.iter_mut().filter(|x| Format::holds(t.rec, &run.asked.per_agg[x.0])) {
+                match rows.code(t.part, t.row, *c) {
+                    Some(code) => coded.add(code, 1, &mut **self.tapes.borrow_mut(), &mut m)?,
+                    None => coded.nulls += 1,
+                }
+            }
             let id = rows.id(t.part, t.row);
             if lowest.is_none_or(|l| id < l) {
                 lowest = Some(id);
@@ -837,18 +879,32 @@ impl Spiller<'_> {
             }
             rows.add(&mut group, t.part, t.row, &|i| Format::holds(t.rec, &run.asked.per_agg[i]), &|_| format.score(t.rec))
         })?;
-        self.spilled.peak = self.spilled.peak.max(m.used() + group.cx.meter.peak());
+        self.spilled.peak = self.spilled.peak.max(m.peak() + group.cx.meter.peak());
         let g = group.made().next().ok_or_else(|| bad_input("a tape of one group without a row"))??;
-        Ok(Group { key, ..g })
+        m.give(r.charged);
+        // (every tape of the pass is written before one is rewound)
+        gathered.iter_mut().filter_map(|x| x.2.outs.as_mut()).try_for_each(|o| o.flush(&mut **self.tapes.borrow_mut()))?;
+        let mut codes = reserved(gathered.len())?;
+        for (i, _, c) in gathered {
+            codes.push((i, Some(c.finish(tape.level + 1, &mut **self.tapes.borrow_mut(), self.spilled, &mut m)?)));
+        }
+        Ok((Group { key, ..g }, codes))
     }
 
     /// The one group of `tape`, whose states together pass the budget: those of one size in a pass,
     /// then every other aggregate by itself.
     fn one_group(&mut self, run: &Run, tape: &Tape) -> io::Result<Group> {
-        let mut g = self.sized(run, tape)?;
+        let (mut g, mut coded) = self.sized(run, tape)?;
         let tape = &Tape { shared: true, one: false, ..*tape };
-        self.beside += std::mem::size_of_val(&run.tapes[..]);
-        for (i, (a, s)) in run.asked.aggs.iter().zip(&mut g.states).enumerate() {
+        let written = |x: &(usize, Option<Codes>)| x.1.as_ref().map_or(0, |c| buffer_of(&c.tapes));
+        let beside = std::mem::size_of_val(&run.tapes[..]) + coded.iter().map(written).sum::<usize>();
+        self.beside += beside;
+        // those gathered in memory first: they are gone before anything else is read
+        coded.sort_unstable_by_key(|x| written(x) > 0);
+        for (i, codes) in &mut coded {
+            self.values_of(agg::base_agg(&run.asked.aggs[*i]), codes.take().expect("one each"), self.top[*i], &mut g.states[*i])?;
+        }
+        for (i, (a, s)) in run.asked.aggs.iter().zip(&mut g.states).enumerate().filter(|x| coded.iter().all(|c| c.0 != x.0)) {
             let filters = &run.asked.per_agg[i];
             match agg::base_agg(a) {
                 base @ (Agg::CountDistinct(c) | Agg::SumDistinct(c) | Agg::AvgDistinct(c) | Agg::Facet(c)) => self.values(base, *c, filters, self.top[i], tape, s)?,
@@ -877,8 +933,43 @@ impl Spiller<'_> {
                 _ => {}
             }
         }
-        self.beside -= std::mem::size_of_val(&run.tapes[..]);
+        self.beside -= beside;
         Ok(g)
+    }
+
+    /// A DISTINCT aggregate or a facet (`base`) of the values gathered in `codes`, folded into `s`.
+    fn values_of(&mut self, base: &Agg, codes: Codes, top: usize, s: &mut AggState) -> io::Result<()> {
+        let c = agg::input(base).expect("a column's");
+        let kind = self.search.columns[c as usize].kind.clone();
+        let mut into = Folded::new(base, self.search.scale_of(c), top);
+        if codes.nulls > 0 {
+            into.add(Value::Null, codes.nulls, s)?;
+        }
+        let (mut seen, mut left) = (Some(codes.seen), codes.tapes);
+        loop {
+            for (code, rows) in seen.take().into_iter().flatten() {
+                into.add(value_of(&kind, code), rows, s)?;
+            }
+            let Some(tape) = left.pop() else { return into.finish(s) };
+            self.spilled.batches += 1;
+            let mut m = self.meter(std::mem::size_of_val(&left[..]))?;
+            let mut r = Reader::new((tape.id, tape.rows), code_size(tape.counts), &**self.tapes.borrow(), &mut m)?;
+            let most = most_tapes(&m, &**self.tapes.borrow());
+            let mut coded = Coded::new(tape.counts, tape.mix, tape.rows, 1, most, &mut m)?;
+            while let Some(rec) = r.current(&self.tapes, self.latch)? {
+                let word = |i: usize| u64::from_ne_bytes(rec[i..i + 8].try_into().expect("8 bytes"));
+                let (code, rows) = (word(0), if tape.counts { word(8) } else { 1 });
+                r.advance();
+                coded.add(code, rows, &mut **self.tapes.borrow_mut(), &mut m)?;
+            }
+            self.tapes.borrow_mut().close(tape.id);
+            m.give(r.charged);
+            let codes = coded.finish(tape.level + 1, &mut **self.tapes.borrow_mut(), self.spilled, &mut m)?;
+            self.spilled.peak = self.spilled.peak.max(m.peak());
+            left.try_reserve(codes.tapes.len()).map_err(|_| refused(std::mem::size_of_val(&codes.tapes[..])))?;
+            left.extend(codes.tapes);
+            seen = Some(codes.seen);
+        }
     }
 
     /// A DISTINCT aggregate or a facet (`base`, over column `c`) of the group on `tape`: a GROUP BY
@@ -888,33 +979,14 @@ impl Spiller<'_> {
         let asked = self.search.asked(&[Agg::Count(None)], &[GroupKey::Column(c)])?;
         let elements = self.search.columns[c as usize].multi.then_some(c);
         let mut run = Run { asked, take: Take::Values { filters: filters.to_vec(), elements }, tapes: vec![*tape] };
-        let (scale, free) = (self.search.scale_of(c), &mut Meter::unlimited());
-        let mut acc = Acc::default();
+        let mut into = Folded::new(base, self.search.scale_of(c), top);
         while let Some(groups) = self.next(&mut run)? {
             for g in groups {
                 let g = g?;
-                let v = g.key.into_iter().next().expect("one key");
-                match base {
-                    Agg::Facet(_) => {
-                        s.buckets.try_reserve(1).map_err(|_| refused(std::mem::size_of::<(Value, u64)>()))?;
-                        s.buckets.push((v, g.rows));
-                        if s.buckets.len() >= top.saturating_mul(2).max(64) {
-                            keep_top(s, top);
-                        }
-                    }
-                    Agg::CountDistinct(_) => acc.see(&v),
-                    _ => acc.sum_in(&v, scale, free)?,
-                }
+                into.add(g.key.into_iter().next().expect("one key"), g.rows, s)?;
             }
         }
-        match base {
-            Agg::Facet(_) => {
-                s.buckets.sort_unstable_by(agg::by_rows);
-                keep_top(s, top);
-            }
-            base => *s = agg::checked_state(base, acc, scale)?,
-        }
-        Ok(())
+        into.finish(s)
     }
 
     /// A percentile's values, of the group on `tape`.
@@ -1110,6 +1182,133 @@ impl Spiller<'_> {
     }
 }
 
+/// A DISTINCT aggregate or a facet as its distinct values come.
+struct Folded<'a> {
+    base: &'a Agg,
+    scale: i16,
+    top: usize,
+    acc: Acc,
+}
+
+impl Folded<'_> {
+    fn new(base: &Agg, scale: i16, top: usize) -> Folded<'_> {
+        Folded { base, scale, top, acc: Acc::default() }
+    }
+
+    fn add(&mut self, v: Value<'static>, rows: u64, s: &mut AggState) -> io::Result<()> {
+        match self.base {
+            Agg::Facet(_) => {
+                s.buckets.try_reserve(1).map_err(|_| refused(std::mem::size_of::<(Value, u64)>()))?;
+                s.buckets.push((v, rows));
+                if s.buckets.len() >= self.top.saturating_mul(2).max(64) {
+                    keep_top(s, self.top);
+                }
+            }
+            Agg::CountDistinct(_) => self.acc.see(&v),
+            _ => self.acc.sum_in(&v, self.scale, &mut Meter::unlimited())?,
+        }
+        Ok(())
+    }
+
+    fn finish(self, s: &mut AggState) -> io::Result<()> {
+        match self.base {
+            Agg::Facet(_) => {
+                s.buckets.sort_unstable_by(agg::by_rows);
+                keep_top(s, self.top);
+            }
+            base => *s = agg::checked_state(base, self.acc, self.scale)?,
+        }
+        Ok(())
+    }
+}
+
+/// One DISTINCT aggregate's or facet's values as `sized` meets them, by code, with their rows: in
+/// memory while they fit their share of it. Then they go to tapes by their hash, each once so far,
+/// and every later one as it comes. (So a few values with many rows are never written, and a value a
+/// row is written once.)
+struct Coded {
+    counts: bool, // a record has the value's rows beside its code
+    mix: Mix,
+    parts: usize, // a power of two
+    seen: HashMap<u64, u64, Mix>,
+    share: Meter,
+    outs: Option<Outs>,
+    nulls: u64,
+}
+
+/// What `Coded` gathered: the values, or the tapes that have them.
+struct Codes {
+    seen: HashMap<u64, u64, Mix>,
+    tapes: Vec<CodeTape>,
+    nulls: u64,
+}
+
+struct CodeTape {
+    id: TapeId,
+    rows: u64,
+    level: u32,
+    counts: bool,
+    mix: Mix,
+}
+
+impl Coded {
+    /// For at most `rows` codes, beside `among - 1` others that are gathered in the same pass: half the
+    /// budget is for them all in memory, and `most` for all their tapes.
+    fn new(counts: bool, mix: Mix, rows: u64, among: usize, most: usize, m: &mut Meter) -> io::Result<Coded> {
+        let share = m.share(2) / among;
+        m.take(share)?;
+        // so many that each fits, were every row's code another: a code takes 58 bytes at most, as the
+        // table grows
+        let want = (rows as f64 * 64.0 / share as f64).ceil() as usize;
+        let parts = want.next_power_of_two().min((most / among + 1).next_power_of_two() / 2).max(2);
+        Ok(Coded { counts, mix, parts, seen: HashMap::with_hasher(mix), share: Meter::new(share), outs: None, nulls: 0 })
+    }
+
+    fn add(&mut self, code: u64, rows: u64, tapes: &mut dyn Tapes, m: &mut Meter) -> io::Result<()> {
+        if self.outs.is_none() {
+            if let Some(n) = self.seen.get_mut(&code) {
+                *n += rows;
+                return Ok(());
+            }
+            if self.share.entry(&mut self.seen).is_ok() {
+                self.seen.insert(code, rows);
+                return Ok(());
+            }
+            self.outs = Some(Outs::new(self.parts, self.size(), tapes, m)?);
+            for (code, rows) in std::mem::replace(&mut self.seen, HashMap::with_hasher(self.mix)) {
+                self.write(code, rows, tapes)?;
+            }
+        }
+        self.write(code, rows, tapes)
+    }
+
+    fn size(&self) -> usize {
+        code_size(self.counts)
+    }
+
+    fn write(&mut self, code: u64, rows: u64, tapes: &mut dyn Tapes) -> io::Result<()> {
+        let (i, rows) = (self.mix.part(code, self.parts), rows.to_ne_bytes());
+        self.outs.as_mut().expect("made before").put(i, &code.to_ne_bytes(), if self.counts { &rows } else { &[] }, tapes)
+    }
+
+    /// The values, or their tapes, which have been through `level` splits.
+    fn finish(self, level: u32, tapes: &mut dyn Tapes, spilled: &mut Spilled, m: &mut Meter) -> io::Result<Codes> {
+        let (counts, mix) = (self.counts, self.mix.after(self.parts));
+        let made = self.outs.map(|o| o.finish(false, tapes, spilled, m)).transpose()?.unwrap_or_default();
+        let mut tapes = reserved(made.len())?;
+        tapes.extend(made.into_iter().flatten().map(|(id, rows)| CodeTape { id, rows, level, counts, mix }));
+        if !tapes.is_empty() {
+            spilled.levels = spilled.levels.max(level);
+        }
+        Ok(Codes { seen: self.seen, tapes, nulls: self.nulls })
+    }
+}
+
+/// A code's bytes on a tape, with its rows' number if it has that.
+fn code_size(counts: bool) -> usize {
+    8 + 8 * counts as usize
+}
+
 /// Keeps the first `n` buckets of a facet and the NULLs', in order, and counts the others' rows.
 fn keep_top(s: &mut AggState, n: usize) {
     if s.buckets.len() <= n {
@@ -1133,7 +1332,13 @@ const MAX_RANGES: usize = 64;
 /// `Spiller::fan`.
 fn fan(share: f64, m: &Meter, tapes: &dyn Tapes) -> usize {
     let want = (1.5 / share.max(1.5 / MAX_TAPES as f64)).ceil() as usize;
-    want.clamp(4, MAX_TAPES).next_power_of_two().min((m.share(4) / open_bytes(tapes)).saturating_sub(1)).max(2)
+    want.clamp(4, MAX_TAPES).next_power_of_two().min(most_tapes(m, tapes)).max(2)
+}
+
+/// The most tapes to write at once: a quarter of what `m` has to share holds their buffers and one
+/// more's.
+fn most_tapes(m: &Meter, tapes: &dyn Tapes) -> usize {
+    (m.share(4) / open_bytes(tapes)).saturating_sub(1)
 }
 
 /// `t`'s key as canonical bytes, into `out`.

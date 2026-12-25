@@ -25,12 +25,15 @@ doesn't fit again. (A facet over an array splits its elements, 4 bytes more for 
 - The parts of one split share a file, which is deleted when the last of them has been read. So the
   files on disk at once hold each row once, and once more the rows of a part that is being split again.
   As for a HashAggregate, Postgres sets blocks aside for each part while they are written, which leaves
-  gaps: a file of 16 MB of rows in 129 parts took 24 MB.
+  gaps: a file of 16 MB of rows in 33 parts took 30 MB.
 - At the smallest settings of `work_mem` (64 kB) a split of a split's part writes into the file that is there,
   which then holds its rows once more for each such split until all its parts have been read.
 - What is written in all is about the rows' size times the splits a row goes through: one for many
-  small groups. A group too large by itself is read once for each of its `DISTINCT` aggregates, facets,
-  percentiles and ordered aggregates, and each of those can write its rows again.
+  small groups. A group too large by itself is read once for its counts, sums and extremes. The same
+  pass writes the values of its `DISTINCT` aggregates and facets over integers, dates, timestamps and
+  booleans, and of `count(DISTINCT)` over floats: 8 bytes a row for each, 16 for a facet, or nothing for
+  one whose values fit in memory. For each other `DISTINCT` aggregate and facet, and for each percentile
+  and ordered aggregate, the group is read again, and its rows can be written again.
 - `FILTER`s first write a second file, of 16 bytes and 8 more for each `FILTER` for each block of 64 rows
   that holds a match. Several `FILTER`s write it again one by one, so two such files are there at once.
 

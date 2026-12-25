@@ -13,7 +13,7 @@ use crate::agg::{self, Agg, AggOutput, AggState, BigSum, Finished, Group, Sum};
 use crate::meter::{buffer_of, reserved, Meter};
 use crate::{ColumnKind, ColumnSpec, GroupKey, Value};
 
-/// A value of a kind that `one_word` takes, in 8 bytes; None for NULL. Equal values have
+/// A value of a kind that `one_word` takes, or a float, in 8 bytes; None for NULL. Equal values have
 /// one code.
 #[inline]
 pub(crate) fn code_of(v: &Value) -> Option<u64> {
@@ -21,6 +21,8 @@ pub(crate) fn code_of(v: &Value) -> Option<u64> {
         Value::Int(x) | Value::Time(x) => Some(x as u64),
         Value::Date(x) => Some(x as u64),
         Value::Bool(x) => Some(x as u64),
+        Value::Float(x) if x.is_nan() => Some(f64::NAN.to_bits()),
+        Value::Float(x) => Some((x + 0.0).to_bits()), // (-0.0 with 0.0)
         _ => None,
     }
 }
@@ -32,25 +34,28 @@ pub(crate) fn value_of(kind: &ColumnKind, code: u64) -> Value<'static> {
         ColumnKind::Date => Value::Date(code as i32),
         ColumnKind::Timestamp | ColumnKind::TimestampTz => Value::Time(code as i64),
         ColumnKind::Bool => Value::Bool(code != 0),
+        ColumnKind::Float => Value::Float(f64::from_bits(code)),
         _ => Value::Int(code as i64),
     }
 }
 
 /// Whether equal values of column `c` are one value, which `code_of` and `value_of` turn into 8 bytes
 /// and back. (Codes order as their values do, as signed integers.)
-fn one_word(c: &ColumnSpec) -> bool {
+pub(crate) fn one_word(c: &ColumnSpec) -> bool {
     !c.multi && matches!(c.kind, ColumnKind::Int | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Bool)
 }
 
-/// Codes' hash, of which every bit depends on every bit of the code and no two codes have the same.
+/// Codes' hash, of which every bit depends on every bit of the code and no two codes have the same;
+/// and how many of its top bits the codes at hand share, from the splits before.
 #[derive(Clone, Copy)]
 pub(crate) struct Mix {
     seed: u64,
+    used: u32,
 }
 
 impl Mix {
     pub(crate) fn new() -> Mix {
-        Mix { seed: RandomState::new().hash_one(0) }
+        Mix { seed: RandomState::new().hash_one(0), used: 0 }
     }
 
     #[inline]
@@ -60,6 +65,40 @@ impl Mix {
         h = (h ^ h >> 33).wrapping_mul(0xff51_afd7_ed55_8ccd);
         h = (h ^ h >> 33).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
         h ^ h >> 33
+    }
+
+    /// For the codes that one of `parts` got.
+    pub(crate) fn after(self, parts: usize) -> Mix {
+        Mix { used: self.used + parts.trailing_zeros(), ..self }
+    }
+
+    /// Which of `parts`, a power of two, `code` goes to: the next bits. (Once all are used the codes at
+    /// hand are one code.)
+    #[inline]
+    pub(crate) fn part(self, code: u64, parts: usize) -> usize {
+        (self.of(code).checked_shl(self.used).unwrap_or(0) >> (64 - parts.trailing_zeros())) as usize
+    }
+}
+
+impl BuildHasher for Mix {
+    type Hasher = Mixed;
+    fn build_hasher(&self) -> Mixed {
+        Mixed(*self, 0)
+    }
+}
+
+pub(crate) struct Mixed(Mix, u64);
+
+impl std::hash::Hasher for Mixed {
+    fn finish(&self) -> u64 {
+        self.1
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("codes are hashed as u64s")
+    }
+    fn write_u64(&mut self, code: u64) {
+        // (a table takes its tags from the top bits, which are the ones used)
+        self.1 = self.0.of(code).rotate_left(32);
     }
 }
 
