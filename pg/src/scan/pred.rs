@@ -515,10 +515,9 @@ impl<'a> Ctx<'a> {
     unsafe fn filter_leaf(&mut self, n: *mut pg_sys::Node) -> PlanPred {
         // SAFETY: as above.
         unsafe {
-            let args = PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::FuncExpr>()).args);
-            match (args.get_ptr(0), args.get_ptr(1), args.get_ptr(2)) {
-                (Some(doc), Some(query), Some(ix)) if crate::scan::shape::reads_as(self.rel, self.index, strip(ix), doc) => self.leaf_on(n, doc, query),
-                _ => self.unrecognized(n),
+            match crate::scan::shape::unbound(self.rel, self.index, n.cast()) {
+                Some((doc, query)) => self.leaf_on(n, doc, query),
+                None => self.unrecognized(n),
             }
         }
     }

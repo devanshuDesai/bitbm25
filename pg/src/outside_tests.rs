@@ -183,14 +183,6 @@ mod tests {
                 "SELECT count(*) FILTER (WHERE {t.m} AND NOT {x.m}) FROM t JOIN t x ON x.id = t.id + 1",
             ],
         );
-        // few rows: the index's scan survives beside a sequential one, or doesn't
-        Spi::run("CREATE TABLE few (LIKE t INCLUDING ALL)").unwrap();
-        fill("few", 10);
-        Spi::run("ANALYZE few").unwrap();
-        for w in ["", "WHERE id > 0", "WHERE k >= 0"] {
-            let (got, want) = both(&format!("SELECT count(*), count(*) FILTER (WHERE {{m}}) FROM few {w}"));
-            assert_eq!(rows(&got), rows(&want), "{w}");
-        }
     }
 
     /// Queries from a parameter, the same row and another table; documents that are an expression,
@@ -528,5 +520,108 @@ mod tests {
             assert!(p.contains(&format!("'{}'::oid", bound.to_u32())), "{got}\n{p}");
             assert_eq!(rows(&got), rows(&want), "{got}");
         }
+    }
+
+    // ---- the aggregate from the whole index ----
+
+    /// `sql`'s rows from the index's aggregate, from Postgres's over each row, and by the
+    /// reference, which are one; and whether the planner took the index's by its cost.
+    fn three_ways(sql: &str) -> bool {
+        let (got, want) = both(sql);
+        let took = plan("COSTS OFF", &got).contains("Custom Scan (bitbm25 count)");
+        let first = rows(&got);
+        Spi::run("SET bitbm25.enable_aggregate_scan = off").unwrap();
+        let p = plan("COSTS OFF", &got);
+        assert!(!p.contains("bitbm25 count"), "{p}");
+        let second = rows(&got);
+        Spi::run("RESET bitbm25.enable_aggregate_scan").unwrap();
+        assert_eq!(first, second, "{got}: the index's rows, then Postgres's");
+        assert_eq!(first, rows(&want), "{got}");
+        took
+    }
+
+    /// With no WHERE, or one that no scan of the index is left for, an aggregate whose FILTER
+    /// searches is computed from every row the index holds, when it holds every row they read.
+    #[pg_test]
+    fn aggregates_of_the_whole_index() {
+        t_table();
+        // text alone, NULL in some rows: only what asks for a match in each aggregate
+        assert!(three_ways("SELECT count(*) FILTER (WHERE {m}) FROM t"));
+        assert!(three_ways("SELECT count(*) FILTER (WHERE NOT {m}), count(*) FILTER (WHERE {m}) FROM t HAVING count(*) FILTER (WHERE {m}) > 0"));
+        assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t"));
+        assert!(!three_ways("SELECT count(*) FILTER (WHERE {m}) FROM t HAVING count(*) > 0"));
+        // the same table, its text never NULL
+        Spi::run("CREATE TABLE full_t AS SELECT * FROM t WHERE body IS NOT NULL; CREATE INDEX ON full_t USING bitbm25 (body); ANALYZE full_t").unwrap();
+        assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM full_t"));
+        Spi::run("ALTER TABLE full_t ALTER body SET NOT NULL").unwrap();
+        assert!(three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM full_t"));
+        // an index that covers another column holds every row, those without a text too
+        Spi::run("CREATE INDEX t_more ON t USING bitbm25 (body, k, id)").unwrap();
+        for sql in [
+            "SELECT count(*), count(*) FILTER (WHERE {m}), count(*) FILTER (WHERE NOT {m}) FROM t",
+            "SELECT count(*), count(*) FILTER (WHERE {m}) FROM t WHERE id > 0",
+            "SELECT count(*), sum(id) FILTER (WHERE {m} AND k < 3), max(id) FILTER (WHERE {m}), array_agg(id ORDER BY id) FILTER (WHERE {m} AND id < 99) FROM t",
+            "SELECT k, count(*), count(*) FILTER (WHERE {m}) FROM t GROUP BY k ORDER BY k",
+            "SELECT k, avg(id) FILTER (WHERE {m}) FROM t WHERE k <> 2 GROUP BY k HAVING count(*) FILTER (WHERE {m}) > 70 ORDER BY k",
+        ] {
+            assert!(three_ways(sql), "{sql}");
+        }
+        // no scan narrowed it: EXPLAIN says so
+        let p = plan("COSTS OFF", &both("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t").0);
+        assert!(p.contains("Predicate: true") && p.contains("Index: t_more"), "{p}");
+        // rows still pending in the index, changed and deleted ones
+        Spi::run("INSERT INTO t SELECT id + 5000, k, body FROM t WHERE id <= 60; INSERT INTO hits SELECT id + 5000 FROM hits WHERE id <= 60; DELETE FROM t WHERE id % 11 = 0; UPDATE t SET k = 1 WHERE id % 13 = 0").unwrap();
+        assert!(three_ways("SELECT k, count(*), count(*) FILTER (WHERE {m}) FROM t GROUP BY k ORDER BY k"));
+        // few rows
+        Spi::run("CREATE TABLE few (LIKE t INCLUDING ALL)").unwrap();
+        fill("few", 10);
+        Spi::run("ANALYZE few").unwrap();
+        for w in ["", "WHERE id > 0", "WHERE k >= 0"] {
+            assert!(three_ways(&format!("SELECT count(*), count(*) FILTER (WHERE {{m}}) FROM few {w}")), "{w}");
+        }
+        // what holds no ==> plans as ever
+        for sql in ["SELECT count(*) FROM t", "SELECT count(*), max(id) FILTER (WHERE k = 1) FROM t", "SELECT k, count(*) FROM t GROUP BY k"] {
+            assert!(!plan("COSTS OFF", sql).contains("bitbm25"), "{sql}");
+        }
+    }
+
+    /// Where the index's aggregate would miss rows, show hidden ones or outgrow its memory, each row
+    /// is tested instead.
+    #[pg_test]
+    fn aggregates_the_index_leaves_to_postgres() {
+        t_table();
+        Spi::run("DROP INDEX t_idx; CREATE INDEX t_part ON t USING bitbm25 (body, k, id) WHERE k < 3").unwrap();
+        assert!(three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t WHERE k < 3"));
+        assert!(outcome("SELECT count(*) FILTER (WHERE body ==> 'w1') FROM t").starts_with("0A000"), "a partial index that WHERE doesn't imply");
+        Spi::run("CREATE INDEX t_more ON t USING bitbm25 (body, k, id)").unwrap();
+        // a condition the index doesn't cover, a sample, an expression it doesn't compute
+        assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t WHERE flag IS NULL"));
+        assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t TABLESAMPLE SYSTEM (100)"));
+        assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m} AND flag IS NULL) FROM t"));
+        // more groups than work_mem holds by estimate: Postgres's own plan, whose memory it bounds
+        Spi::run("SET work_mem = '64kB'").unwrap();
+        assert!(!three_ways("SELECT id, count(*), count(*) FILTER (WHERE {m}) FROM t GROUP BY id ORDER BY id"));
+        Spi::run("RESET work_mem").unwrap();
+        // a policy that hides rows; the owner, whom none restricts
+        Spi::run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY odd ON t USING (id % 2 = 1); CREATE ROLE reader; GRANT SELECT ON t, hits TO reader; SET ROLE reader").unwrap();
+        assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t"));
+        let seen: i64 = Spi::get_one("SELECT count(*) FROM t").unwrap().unwrap();
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(seen, 1500);
+        assert!(three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t"));
+    }
+
+    /// An index whose options changed since it was built is refused outside WHERE as in it.
+    #[pg_test]
+    fn an_index_to_rebuild_is_refused_outside_where_too() {
+        t_table();
+        Spi::run("ALTER INDEX t_idx SET (tokenizer = 'whitespace')").unwrap();
+        let refused = outcome("SELECT 1 FROM t WHERE body ==> 'w1'");
+        assert!(refused.contains("REINDEX"), "{refused}");
+        for sql in ["SELECT body ==> 'w1' FROM t", "SELECT count(*), count(*) FILTER (WHERE body ==> 'w1') FROM t", "SELECT count(*) FILTER (WHERE body ==> 'w1') FROM t"] {
+            assert_eq!(outcome(sql), refused, "{sql}");
+        }
+        Spi::run("REINDEX INDEX t_idx").unwrap();
+        assert!(outcome("SELECT count(*) FILTER (WHERE body ==> 'w1') FROM t").starts_with("gives "));
     }
 }

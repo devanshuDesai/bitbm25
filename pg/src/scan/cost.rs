@@ -375,6 +375,24 @@ unsafe fn leaf_estimate(root: *mut pg_sys::PlannerInfo, args: *mut pg_sys::List,
     }
 }
 
+/// What the matches in an aggregate's FILTERs cost beside its scan: the postings of each
+/// (document, query) of `matches` over `rel`'s rows.
+pub(crate) unsafe fn filter_searches(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, matches: impl Iterator<Item = (*mut pg_sys::Node, *mut pg_sys::Node)>) -> f64 {
+    matches
+        .map(|(document, query)| {
+            // SAFETY: the planner's relation and expressions of it.
+            unsafe {
+                let mut args = PgList::<pg_sys::Node>::new();
+                args.push(document);
+                args.push(query);
+                let rows = (*rel).tuples;
+                let postings = rows * leaf_estimate(root, args.into_pg(), (*rel).relid as i32).1;
+                posting_blocks(postings, rows) * c_block() + postings * c_row()
+            }
+        })
+        .sum()
+}
+
 /// The postings fraction the `==>`s under `node` read (0 without one).
 unsafe fn node_postings(root: *mut pg_sys::PlannerInfo, relid: i32, node: *mut pg_sys::Node, ops: &crate::scan::MatchOps) -> f64 {
     // SAFETY: planner expression nodes, read by tag.

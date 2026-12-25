@@ -138,6 +138,14 @@ pub(crate) enum IndexOut {
 }
 
 impl Private {
+    /// An unordered scan of `index` for `tree`, under a key of its own, whose bound scores are
+    /// `scores`; `parent`: `parent_oid`'s.
+    pub(crate) unsafe fn row_scan(index: *mut pg_sys::IndexOptInfo, tree: Tree, scores: super::variants::Scores, parent: pg_sys::Oid) -> Private {
+        // SAFETY: the planner's index info.
+        let index = unsafe { (*index).indexoid };
+        Private { index, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree, sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1, parent }
+    }
+
     pub(crate) fn ordered(&self) -> bool {
         !self.keys.is_empty()
     }
@@ -665,7 +673,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         }
         let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree), &crate::scan::pred::key_filters(root, &built.tree, &built.exprs, &desc));
         mark("estimate");
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1, parent: parent_oid(root, rel) };
+        let base = Private::row_scan(index, built.tree.clone(), scores, parent_oid(root, rel));
         if PLANNER_WARNINGS.get() {
             for (text, rule) in residual_reasons(&built.tree) {
                 warn(|| format!("{text} is not pushed down: {}", rule.message()));
@@ -1227,7 +1235,7 @@ unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
         let scores = bind_scores(root, rel, &built.tree, &desc);
         // as in set_rel_pathlist (review I1): no score that drops a join-bound leaf on another index
         let scores = if join_bound_indexes(rel).iter().all(|&o| o == (*index).indexoid) { scores } else { Default::default() };
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1, parent: parent_oid(root, rel) };
+        let base = Private::row_scan(index, built.tree, scores, parent_oid(root, rel));
         param_paths(root, rel, index, &desc, op, &base);
     }
 }
@@ -1260,7 +1268,7 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
             let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree), &crate::scan::pred::key_filters(root, &built.tree, &built.exprs, &desc));
             // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
-            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores: Default::default(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1, parent: parent_oid(root, rel) };
+            let base = Private::row_scan(i, built.tree.clone(), Default::default(), parent_oid(root, rel));
             add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), std::ptr::null_mut());
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
                 let mut p = Private { keys, key_names: names, k: limit_hint(root, &pathkeys), ..base };
@@ -2402,7 +2410,7 @@ fn has_dismax(p: &PlanPred) -> bool {
 }
 
 /// Raises the REINDEX error if the index's options were changed since it was built.
-fn check_built_with(index: pg_sys::Oid) {
+pub(crate) fn check_built_with(index: pg_sys::Oid) {
     // SAFETY: the planner holds a lock on the indexes it considers.
     let rel = unsafe { PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE) };
     let meta = crate::page::meta::read_meta(&rel);

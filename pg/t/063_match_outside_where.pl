@@ -50,11 +50,20 @@ $s->query_safe(q{
 	CREATE VIEW v AS SELECT id, body ==> 'y2' AS hit FROM t});
 my $rule = $s->query_safe("SELECT pg_get_viewdef('v')");
 like($rule, qr/body ==> 'y2'/, "the view's rule");
-$s->query_safe(q{SET plan_cache_mode = force_generic_plan; PREPARE q(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM t});
+$s->query_safe(q{SET plan_cache_mode = force_generic_plan; 
+	PREPARE q(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM t;
+	PREPARE r(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM t HAVING count(*) > 0});
+like($s->query_safe("EXPLAIN EXECUTE q('y2')"), qr/bitbm25 count/, 'one from the index');
+unlike($s->query_safe("EXPLAIN EXECUTE r('y2')"), qr/bitbm25/, "one on each row (the index lacks the rows without a text, which count(*) counts)");
+# what both answer
+sub run_both {
+	my ($q, $r) = (run_plan("EXECUTE q('y2')"), run_plan("EXECUTE r('y2')"));
+	return $q eq $r ? $q : "$q by the index, $r by row";
+}
 sub run_plan {
 	my ($sql) = @_;
 	$s->{stderr} = '';
-	my $out = $s->query($sql // "EXECUTE q('y2')");
+	my $out = $s->query($sql);
 	my $err = $s->{stderr};
 	$s->{stderr} = '';
 	return $err =~ /ERROR:\s+(.*)/ ? "error: $1" : $out;
@@ -68,29 +77,63 @@ sub kept {
 }
 my $folded = $node->safe_psql('postgres', "SELECT count(*) FROM t WHERE body ==> 'x1'");
 my $none = 'error: ==> has no bitbm25 index to read its left side with';
-is(run_plan(), "$hits|$folded", 'a generic plan');
-is(run_plan(), "$hits|$folded", 'and again');
+is(run_both(), "$hits|$folded", 'a generic plan');
+is(run_both(), "$hits|$folded", 'and again');
 kept($hits, 'before a change');
 kept($hits, 'and again');
 $node->safe_psql('postgres', 'REINDEX INDEX CONCURRENTLY t_idx');
-is(run_plan(), "$hits|$folded", 'after REINDEX CONCURRENTLY, whose index has another oid');
+is(run_both(), "$hits|$folded", 'after REINDEX CONCURRENTLY, whose index has another oid');
 kept($hits, 'after REINDEX CONCURRENTLY');
 $node->safe_psql('postgres', 'REINDEX INDEX t_idx');
-is(run_plan(), "$hits|$folded", 'after REINDEX');
+is(run_both(), "$hits|$folded", 'after REINDEX');
 $node->safe_psql('postgres', 'ALTER INDEX t_idx SET (retired = true)');
-is(run_plan(), $none, 'once the index is retired');
+is(run_both(), $none, 'once the index is retired');
 $node->safe_psql('postgres', 'ALTER INDEX t_idx RESET (retired)');
-is(run_plan(), "$hits|$folded", 'and back');
+is(run_both(), "$hits|$folded", 'and back');
 $node->safe_psql('postgres', 'DROP INDEX t_idx');
-is(run_plan(), $none, 'once it is dropped');
+is(run_both(), $none, 'once it is dropped');
 kept($none, 'once it is dropped');
 $node->safe_psql('postgres', 'CREATE INDEX t_again ON t USING bitbm25 (body)');
-is(run_plan(), "$hits|$folded", 'by an index of another name');
+is(run_both(), "$hits|$folded", 'by an index of another name');
 kept($hits, 'by an index of another name');
 $node->safe_psql('postgres', 'DROP INDEX t_again');
 $node->safe_psql('postgres', "CREATE INDEX t_ws ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve')");
-is(run_plan(), "$hits|0", 'and read as the next index reads it');
+is(run_both(), "$hits|0", 'and read as the next index reads it');
 $s->quit;
+
+# The aggregate from the whole index under every state of the visibility map and of the index: each
+# answer against Postgres's own over the rows, in the same snapshot
+$node->safe_psql('postgres', q{
+	CREATE TABLE w (id int, k int, body text);
+	INSERT INTO w SELECT g, g % 7, CASE WHEN g % 10 > 0 THEN 'x' || (g % 3) || ' y' || (g % 5) END FROM generate_series(1, 20000) g;
+	CREATE INDEX w_idx ON w USING bitbm25 (body, k, id);
+});
+my $agg = "SELECT k, count(*), count(*) FILTER (WHERE body ==> 'y2 x1'), sum(id) FILTER (WHERE NOT body ==> 'y2') FROM w GROUP BY k ORDER BY k";
+like($node->safe_psql('postgres', "EXPLAIN $agg"), qr/bitbm25 count/, 'planned from the index');
+sub same { # in `$s` (its snapshot), or a new session
+	my ($name, $s) = @_;
+	my $run = sub { return $s ? $s->query_safe($_[0]) : $node->safe_psql('postgres', $_[0]) };
+	my $own = $run->("SET bitbm25.enable_aggregate_scan = off; $agg");
+	is($run->("SET bitbm25.enable_aggregate_scan = on; $agg"), $own, $name);
+	return $own;
+}
+my $first = same('no page all-visible');
+$node->safe_psql('postgres', 'VACUUM ANALYZE w');
+is(same('every page all-visible'), $first, 'the same rows');
+my $old = $node->background_psql('postgres');
+$old->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM w');
+$node->safe_psql('postgres', "DELETE FROM w WHERE id % 5 = 1; UPDATE w SET body = 'x1 y2' WHERE id % 97 = 0; INSERT INTO w SELECT g, g % 7, 'x1 y2 new' FROM generate_series(30001, 30500) g");
+my $writer = $node->background_psql('postgres');
+$writer->query_safe("BEGIN; DELETE FROM w WHERE id % 3 = 0; INSERT INTO w SELECT g, 1, 'x1 y2' FROM generate_series(40001, 40100) g");
+is(same('a snapshot before the changes', $old), $first, 'sees none of them');
+isnt(same('beside an open transaction, with rows pending'), $first, 'a new snapshot sees the committed ones');
+$node->safe_psql('postgres', 'VACUUM w');
+is(same('after a VACUUM beside the old snapshot', $old), $first, 'which still sees what it saw');
+$old->query_safe('COMMIT');
+$writer->query_safe('COMMIT');
+$node->safe_psql('postgres', 'VACUUM w');
+same('after the last VACUUM');
+$_->quit for $old, $writer;
 
 $node->stop;
 done_testing();
