@@ -1209,6 +1209,8 @@ unsafe fn agg_plans(cx: &Cx, aggrefs: &[(*mut pg_sys::Aggref, Option<usize>)], t
 struct StateEstimate {
     /// The groups (1 without keys).
     groups: f64,
+    /// What its temporary files cost before its first group and after it (`cost::spill`).
+    spill: (f64, f64),
     /// A FILTER holds a `==>`, which Postgres's aggregation can't answer: this scan alone can.
     alone: bool,
 }
@@ -1267,7 +1269,8 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
             }
         }
         bytes += filters.len() as f64 * tuples / 8.0;
-        if scan.aggs().iter().any(|a| matches!(&a.agg, Agg::Collect { order, .. } if order.contains(&SortKey::Score))) {
+        let scored = scan.aggs().iter().any(|a| matches!(&a.agg, Agg::Collect { order, .. } if order.contains(&SortKey::Score)));
+        if scored {
             bytes += rows * 32.0;
         }
         let hidden = 1.0 - (*input).allvisfrac;
@@ -1276,7 +1279,9 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
         if bytes > pg_sys::work_mem as f64 * 1024.0 && !alone {
             return Err(NotPushed { rule: Rule::AggregateUnsupported, what: format!("estimated state of {} bytes exceeds work_mem", bytes as u64) });
         }
-        Ok(StateEstimate { groups, alone })
+        // (a row on file: where it stands, its FILTERs' results, its score)
+        let width = 8.0 + 4.0 * (filters.len().div_ceil(32) + scored as usize) as f64;
+        Ok(StateEstimate { groups, spill: crate::scan::cost::spill(rows, width, bytes, memory() as f64), alone })
     }
 }
 
@@ -1385,7 +1390,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             tuple.extend(aggrefs.iter().map(|&(a, _)| a.cast::<pg_sys::Node>()));
             Ok(Some((scan, tuple, agg_args, state)))
         })();
-        let (scan, tuple, _, StateEstimate { groups, alone }) = match planned {
+        let (scan, tuple, _, StateEstimate { groups, spill, alone }) = match planned {
             Ok(Some(p)) => p,
             Ok(None) => return,
             Err(n) => return note(&paths, n),
@@ -1394,11 +1399,11 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
         // (no per-row charge for the aggregates and keys: Postgres's Agg charges its transition
         // and grouping work per row above its scan, and the engine's replaces it, so the same
         // charge here would only tie this path with the row scan where no page is all-visible)
-        let cost = crate::scan::cost::count(&est, input) + groups * pg_sys::cpu_tuple_cost;
+        let cost = crate::scan::cost::count(&est, input) + groups * pg_sys::cpu_tuple_cost + spill.0;
         // 5. the path
         let rows = if scan.keys().is_empty() { 1.0 } else { groups };
         let list = agg_private(root, input, private, tree, &scan, &tuple, (*parse).havingQual, &exprs);
-        add_count_path(output, target, rows, (cost, cost), list, None, alone);
+        add_count_path(output, target, rows, (cost, cost + spill.1), list, None, alone);
     }
 }
 
@@ -1534,7 +1539,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
             let state = state_estimate(root, input, &[], &scan, &agg_args)?;
             Ok((scan, state))
         })();
-        let (scan, StateEstimate { groups, alone }) = match planned {
+        let (scan, StateEstimate { groups, spill, alone }) = match planned {
             Ok(p) => p,
             Err(n) => return note(&paths, n),
         };
@@ -1563,7 +1568,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         (*child).path.startup_cost = startup;
         (*child).path.total_cost = startup + (total - startup) * fraction;
         // the window aggregates: one group over every match
-        let cost = crate::scan::cost::window_count(&est, input, k) + groups * pg_sys::cpu_tuple_cost;
+        let cost = crate::scan::cost::window_count(&est, input, k) + groups * pg_sys::cpu_tuple_cost + spill.0 + spill.1;
         let tuple: Vec<*mut pg_sys::Node> = funcs.iter().map(|&f| f.cast()).collect();
         let list = agg_private(root, input, private, tree, &scan, &tuple, std::ptr::null_mut(), &exprs);
         // decision 25 (option C): with a generic parameter driving the estimate, the count beside
@@ -1584,6 +1589,11 @@ pub(crate) fn budget() -> usize {
     if let Some(bytes) = crate::mutations::agg_budget() {
         return bytes;
     }
+    memory()
+}
+
+/// Four times `work_mem`, in bytes.
+fn memory() -> usize {
     // SAFETY: a plain read of the GUC.
     let kb = unsafe { pg_sys::work_mem }.max(0) as usize;
     kb.saturating_mul(1024).saturating_mul(4)

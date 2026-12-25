@@ -1222,6 +1222,18 @@ mod tests {
         }
     }
 
+    /// An aggregate that fits its budget by estimate costs nothing more. One that doesn't costs each row's
+    /// writing and reading once a level, and has as many levels as its batches need.
+    #[pg_test]
+    fn spill_costs_its_files() {
+        let (mb, blocks) = (1048576.0, |rows: f64| rows * 8.0 / 8192.0);
+        assert_eq!(crate::scan::cost::spill(1e6, 8.0, 16.0 * mb, 16.0 * mb), (0.0, 0.0));
+        // (random_page_cost 4, seq_page_cost 1, cpu_tuple_cost 0.01)
+        assert_eq!(crate::scan::cost::spill(1e6, 8.0, 17.0 * mb, 16.0 * mb), (2.0 * blocks(1e6) * 4.0 + 2.0 * 1e6 * 0.01, 2.0 * blocks(1e6)));
+        let (one, two) = (crate::scan::cost::spill(1e6, 8.0, mb, mb / 4.0), crate::scan::cost::spill(1e6, 8.0, 4.1 * mb, mb / 4.0)); // 5 parts a level: 4 batches, then 17
+        assert!((two.0 / one.0 - 2.0).abs() < 1e-9 && (two.1 / one.1 - 2.0).abs() < 1e-9, "{one:?} {two:?}");
+    }
+
     /// Window aggregates beside a top k: a facet of 20,000 values, each row with the whole answer.
     #[pg_test]
     fn window_aggregates_spill() {
