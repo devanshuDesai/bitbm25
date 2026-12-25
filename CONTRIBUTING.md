@@ -158,7 +158,7 @@ files than `pg/specs/` or `pg/t/` holds. It keeps each suite's output in `pg/che
 `./check.sh 17` takes the same steps with Postgres 17, on port 28817 by default. CI doesn't run
 `pg/test-check.sh` or `pg/test-check-target.sh`, the tests of `check.sh` itself.
 
-These steps leave out three groups of tests:
+These steps leave out four groups of tests:
 
 - The in-backend tests of the large-data tokenizers, which run only with their cargo features.
   pgrx drops and creates its `pgrx_tests` database with `dropdb` and `createdb`, and `PGHOSTADDR`
@@ -186,6 +186,11 @@ These steps leave out three groups of tests:
 - The cases of `pg/t/050_pending_records.pl` and `pg/t/059_upgrade.pl` that need another build. They
   skip themselves unless `BITBM25_PREV_INSTALL` names a copy of the Postgres installation with an
   earlier build installed into it, or `BITBM25_TWO_BUILDS` a directory with two builds of the library.
+
+- The upgrade from an older Postgres in `pg/t/065_pg_upgrade.pl`. Without a setting, the test upgrades
+  only within one version. Set `BITBM25_OLD_INSTALL` to an installation of Postgres 17 to test the
+  upgrade to 18. Install pg_bitbm25 into both with the same features, because `pg_upgrade` needs every
+  C function of the old one in the new one.
 
 To run some TAP tests alone, name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the
 isolation specs. The block first installs the test build with injection points, because

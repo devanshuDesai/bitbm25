@@ -946,8 +946,11 @@ indexes of every database on a server and stops at the first error.
   since the last VACUUM) fails with `bitbm25 metapage is full`. VACUUM frees the claims of writers
   that died before it claims pages of its own, so only claims of writers that were running when it
   began can refuse VACUUM.
-- Untested this round: `pg_upgrade`, databases created from a template that has an index. A
-  logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`), and so is
+- `pg_upgrade` carries an index to the new server (`t/065_pg_upgrade.pl`), a dump builds it again,
+  and a database copied from a template has its own copy (`t/066_copies.pl`).
+  [docs/versioning.md](../docs/versioning.md#major-upgrades-of-postgres) gives the steps and lists
+  what isn't tested.
+- A logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`), and so is
   an index on a temporary table: inserts past a flush, `DELETE`, `VACUUM`, queries, `verify` and
   errors under a locked page (`t/058_error_under_buffer.pl`).
 - Not yet measured: write throughput under load, memory.

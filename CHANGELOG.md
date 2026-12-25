@@ -76,6 +76,11 @@ of it from `main` called themselves 0.1.0, and
   the index again, and answers exactly for its own snapshot. SQLSTATE 40001 is left for the client to
   retry when that happens on each of three tries, in a process of a parallel query once the leader
   has shared its view, or in `bitbm25.verify`.
+- `pg_upgrade` carries an index to a new major version of Postgres, by `--copy`, `--link` or `--swap`,
+  and every query answers as before. Dumps, and databases copied from a template or moved to another
+  tablespace, are tested too. [docs/versioning.md](docs/versioning.md#major-upgrades-of-postgres) gives
+  the steps.
+- A sweep removes the cache files of databases that were dropped or moved out of a tablespace.
 - `bitbm25.verify(index, deep)` checks the segments of an index's current manifest, their
   exclusions, the pending list and those segments' cache files on the server where it runs. It
   reports the first problem and repairs nothing.
