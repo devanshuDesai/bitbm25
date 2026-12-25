@@ -2120,6 +2120,8 @@ mod tests {
         assert_eq!(answer(), "20000.00");
         Spi::run("ALTER INDEX fo_idx SET (k1 = 2)").unwrap();
         assert!(plan_of(sum).contains("fo_idx"), "k1 is nothing to a filter: {}", plan_of(sum));
+        Spi::run("ALTER TABLE fo ALTER n TYPE numeric(14,2)").unwrap();
+        assert!(plan_of(sum).contains("fo_idx"), "a wider column's values are held as they are: {}", plan_of(sum));
         Spi::run("ALTER TABLE fo ALTER n TYPE numeric; INSERT INTO fo VALUES (0, 'w1', 5000000.5); DELETE FROM fo WHERE id = 20000").unwrap();
         assert_eq!(answer(), "5000000.5", "the digits that were inserted: {}", plan_of(sum));
         assert!(!plan_of(sum).contains("fo_idx"), "{}", plan_of(sum));
