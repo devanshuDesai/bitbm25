@@ -414,7 +414,7 @@ mod tests {
 
     /// CREATE INDEX and REINDEX hold no more than maintenance_work_mem while they merge, or the floor that
     /// `BuildMerge::memory` documents, and give the segment that a build with memory for the whole table
-    /// gives. The merge before `BuildMerge` held over 20 MB here.
+    /// gives. The merge before `BuildMerge` held 9 to 16 MB here.
     #[pg_test]
     fn build_past_memory_is_the_same_index() {
         let index = long(20_000);

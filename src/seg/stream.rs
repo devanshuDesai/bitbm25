@@ -172,21 +172,43 @@ impl<'p, 's> Sparse<'p, 's> {
     /// `bits`, which stay inside a word, from bit `pos` on.
     #[inline]
     fn or(&mut self, pos: usize, bits: u64) -> io::Result<()> {
-        self.reach(pos >> 6)?;
+        let word = pos >> 6;
+        if self.at < word {
+            if word - self.at > PIECE {
+                self.skip(word)?;
+            }
+            while self.at < word {
+                self.word()?;
+            }
+        }
         self.acc |= bits << (pos & 63);
         Ok(())
     }
 
-    /// The words before the `word`-th.
     #[inline]
-    fn reach(&mut self, word: usize) -> io::Result<()> {
-        while self.at < word {
-            self.out.push(self.acc)?;
-            self.acc = 0;
-            self.at += 1;
-            if self.at % PIECE == 0 {
-                self.stop.tick(PIECE)?;
+    fn word(&mut self) -> io::Result<()> {
+        self.out.push(std::mem::take(&mut self.acc))?;
+        self.at += 1;
+        Ok(())
+    }
+
+    /// Words of a long gap, up to `PIECE` before the `word`-th.
+    #[cold]
+    fn skip(&mut self, word: usize) -> io::Result<()> {
+        while word - self.at > PIECE {
+            self.stop.tick(PIECE)?;
+            for _ in 0..PIECE {
+                self.word()?;
             }
+        }
+        Ok(())
+    }
+
+    /// Zeros up to `words` words in all.
+    fn done(mut self, words: usize) -> io::Result<()> {
+        self.skip(words.max(self.at))?;
+        while self.at < words {
+            self.word()?;
         }
         Ok(())
     }
@@ -232,23 +254,26 @@ impl Against {
 /// before it. (A range may be longer than a u32 counts: a rare term's samples are that far apart.)
 fn starts(rows: &[u32], shift: u32, n: usize, stop: &Stop, mut f: impl FnMut(usize, usize) -> io::Result<()>) -> io::Result<()> {
     let mut g = 0;
-    let mut upto = |end: usize, i: usize| -> io::Result<()> {
-        while g < end {
-            f(g, i)?;
-            g += 1;
-            if g % PIECE == 0 {
-                stop.tick(PIECE)?;
-            }
-        }
-        Ok(())
-    };
     for (c, rows) in rows.chunks(PIECE).enumerate() {
         stop.tick(rows.len())?;
         for (i, &r) in rows.iter().enumerate() {
-            upto((r as u64 >> shift) as usize + 1, c * PIECE + i)?;
+            while g <= (r as u64 >> shift) as usize {
+                f(g, c * PIECE + i)?;
+                g += 1;
+                if g % PIECE == 0 {
+                    stop.tick(PIECE)?;
+                }
+            }
         }
     }
-    upto(n, rows.len())
+    while g < n {
+        f(g, rows.len())?;
+        g += 1;
+        if g % PIECE == 0 {
+            stop.tick(PIECE)?;
+        }
+    }
+    Ok(())
 }
 
 /// `write_term`, front to back: each part of the encoding is made from the start of `rows` and
@@ -303,7 +328,7 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
                 w.or(r as usize, 1)?;
             }
         }
-        w.reach(blocks)?;
+        w.done(blocks)?;
         let mut rank = Pack::new(post);
         starts(rows, SHIFT + 3, eighths, stop, |_, i| rank.put(i as u64, 32))?;
         rank.done()?;
@@ -317,7 +342,7 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
                 w.or((r >> 3) as usize, 1)?;
             }
         }
-        w.reach(eighths)?;
+        w.done(eighths)?;
         // the groups and the rows before every 8th block, and in all
         let (mut n, mut last, mut g) = (0u64, NONE, 0usize);
         for (c, rows) in rows.chunks(PIECE).enumerate() {
@@ -352,7 +377,7 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
                 w.or(8 * n + (r & 7) as usize, 1)?;
             }
         }
-        w.reach(groups.div_ceil(8) + 1)?;
+        w.done(groups.div_ceil(8) + 1)?;
     }
     write_tfs(tfs, &mut m, post, stop)?;
 
@@ -383,7 +408,7 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
     if by.is_some() {
         w.or(8 * at, most as u64)?;
     }
-    w.reach(n.div_ceil(8))?;
+    w.done(n.div_ceil(8))?;
     Ok(m)
 }
 
@@ -406,7 +431,7 @@ fn write_ef(rows: &[u32], universe: usize, l: u32, s: u32, out: &mut Spool<u64>,
             w.or((r >> l) as usize + c * PIECE + i, 1)?;
         }
     }
-    w.reach(high)?;
+    w.done(high)?;
     // a bucket starts after a zero for each one before it and a one for each row before it
     let buckets = ((universe.max(1) - 1) >> l) + 1;
     let mut samples = Pack::new(out);
@@ -1731,7 +1756,7 @@ pub(crate) fn put_field(env: &Env, rows: &RowOrder, schema: Option<&Schema>, f: 
             Some(fd) if !fd.has_nulls() => Ok(()),
             fd => (0..p.n).filter(|&i| fd.is_none_or(|fd| fd.is_null(p.row(i)))).try_for_each(|i| w.or(p.new + i, 1)),
         })?;
-        w.reach(rows.total.div_ceil(64))?;
+        w.done(rows.total.div_ceil(64))?;
         out.copy(as_bytes(&bits.finish()?), &env.stop)?;
         out.close(S_NULLS, f)?;
     }
