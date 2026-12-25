@@ -237,6 +237,8 @@ of it from `main` called themselves 0.1.0, and
 - `CREATE INDEX` and `REINDEX` stay within `maintenance_work_mem` while they merge what they wrote,
   whatever the table's size, down to the few hundred kilobytes that a merge needs. The memory of that
   merge grew with the table before.
+- Builds, flushes of inserted rows and searches over rows not yet flushed hold less memory and do less
+  work: rows take a quarter to four fifths less of it than before, and long keywords a seventh.
 - `CREATE INDEX` and `REINDEX` always end with one segment, unless `target_segment_count`,
   `partition_by` or `max_merged_segment_size` asks for more. A build a little larger than
   `maintenance_work_mem` could end with two before.

@@ -417,7 +417,7 @@ mod tests {
     /// gives. The merge before `BuildMerge` held 9 to 16 MB here.
     #[pg_test]
     fn build_past_memory_is_the_same_index() {
-        let index = long(20_000);
+        let index = long(25_000);
         Spi::run(&format!("SET maintenance_work_mem = '256MB'; CREATE INDEX l_idx {index}")).unwrap();
         let want = bytes_of("l_idx");
         assert_eq!(want.len(), 1);

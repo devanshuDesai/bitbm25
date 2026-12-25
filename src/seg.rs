@@ -38,10 +38,14 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 
+use build_terms::{BuildTerms, Ordered};
+
 use crate::bits::{self, Ef, Packer, Ticker, TICK};
-use crate::column::ColumnData;
+use crate::chunked::{taken, Bits, Chunked};
+use crate::column::{ColumnBuild, ColumnData};
 use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, ColumnSpec, Params, PositionGaps, Schema, SchemaId, Stats, TextValue, Value};
 
+mod build_terms;
 pub(crate) mod stream;
 
 pub(crate) const SHIFT: u32 = 6; // 64 rows per block
@@ -3941,16 +3945,20 @@ impl<F: Seek> Seek for ScratchFile<F> {
 }
 
 impl Assembler {
-    pub(crate) fn new(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, columns: Vec<crate::column::Out>, ids: Vec<u64>) -> Self {
+    pub(crate) fn new(order: Order, meta: SegMeta, mut inputs: Vec<FieldInput>, columns: Vec<crate::column::Out>, ids: Vec<u64>) -> Self {
         let fields: Vec<FieldEnc> = inputs
-            .iter()
+            .iter_mut()
             .map(|f| {
                 let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
                 let n = (0..f.dl.len()).filter(|&r| !null(r)).count();
                 let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
-                let mut wid = f.dl.clone();
-                f.ext.iter().for_each(|&(r, e)| wid[r as usize] = wid[r as usize].max(e));
-                FieldEnc { params: f.cfg.params, avgdl, dl: f.dl.clone().into(), wid: wid.into(), positions: f.cfg.positions }
+                let dl: Arc<[u32]> = std::mem::take(&mut f.dl).into(); // the encoder's from now on
+                let mut wid = dl.clone();
+                if !f.ext.is_empty() {
+                    let wid = Arc::make_mut(&mut wid);
+                    f.ext.iter().for_each(|&(r, e)| wid[r as usize] = wid[r as usize].max(e));
+                }
+                FieldEnc { params: f.cfg.params, avgdl, dl, wid, positions: f.cfg.positions }
             })
             .collect();
         let pos = inputs.iter().map(|f| f.cfg.positions.then(|| Words::Mem(Vec::new()))).collect();
@@ -4172,10 +4180,11 @@ impl Assembler {
             Ok(v)
         }
         let mut out = vec(self.inputs.len())?;
-        for f in &self.inputs {
+        for (f, enc) in self.inputs.iter().zip(&*self.enc.fields) {
+            let dl = &enc.dl[..];
             let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
-            let mut blen = vec(f.dl.len().div_ceil(64))?;
-            blen.extend((0..f.dl.len().div_ceil(64)).map(|b| (b * 64..(b * 64 + 64).min(f.dl.len())).filter(|&r| !null(r)).map(|r| f.dl[r]).min().map_or(255, len_class)));
+            let mut blen = vec(dl.len().div_ceil(64))?;
+            blen.extend((0..dl.len().div_ceil(64)).map(|b| (b * 64..(b * 64 + 64).min(dl.len())).filter(|&r| !null(r)).map(|r| dl[r]).min().map_or(255, len_class)));
             let nulls = match &f.nulls {
                 None => None,
                 Some(n) => {
@@ -4196,8 +4205,8 @@ impl Assembler {
                     Some((rows, ends))
                 }
             };
-            let n = f.dl.len() - f.nulls.as_ref().map_or(0, |n| n.iter().filter(|&&x| x).count());
-            out.push((Column::try_new(f.dl.iter().map(|&d| d as u64), 2)?, blen, nulls, ext, Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params)));
+            let n = dl.len() - f.nulls.as_ref().map_or(0, |n| n.iter().filter(|&&x| x).count());
+            out.push((Column::try_new(dl.iter().map(|&d| d as u64), 2)?, blen, nulls, ext, Stats::new(n, dl.iter().map(|&d| d as u64).sum(), f.cfg.params)));
         }
         Ok(out)
     }
@@ -4405,49 +4414,52 @@ impl Closed {
     }
 }
 
-/// Per-term state while building: per row, (row delta, tf, then the gaps between its positions if
-/// they are kept) as LEB128 varints, which is far smaller than the final arrays' growth slack would be.
-struct BuildTerm {
-    bytes: Vec<u8>,
-    last: u32, // last row added, or NONE
-}
+/// A term of the row being added: its place in the row's text, its position and its field.
+type Span = (std::ops::Range<usize>, u32, u16);
 
 /// Streaming index construction: docs are added one at a time and not retained, so a corpus never
 /// has to be in memory alongside its index. Ids are the host's, in any order.
 pub struct Builder {
     stop: Option<Box<dyn Fn() -> bool + Send>>, // the host's interrupt check
     meta: SegMeta,
-    held: usize, // heap bytes of the term names, postings and column values held
     order: Order,
     ties: Ties,
     fields: Vec<FieldBuild>,
     text: String,                         // one row's terms, back to back, reused
-    spans: Vec<(std::ops::Range<usize>, u32, u16)>, // each term's place in `text`, its position and field
+    spans: Vec<Span>, // each term's place in `text`, its position and field
     by_text: Vec<u32>,                    // the row's terms, sorted by field, term and position
-    terms: std::collections::HashMap<Vec<u8>, u32>, // by lexicon key (the field first if several)
-    postings: Vec<BuildTerm>,
-    ids: Vec<u64>,
-    columns: Vec<(ColumnSpec, bool, Vec<Value<'static>>)>, // each column's spec, impurity and values
-    pending: Vec<Value<'static>>, // the values of the row being added
+    terms: BuildTerms,                    // by lexicon key (the field first if several)
+    ids: Chunked<u64, 12>,
+    columns: Vec<ColumnBuild>,
     lens: Vec<u32>,               // scratch: the row's emitted terms per field
     exts: Vec<u32>,               // scratch: its positions' extent per field
     key: Vec<u8>,                 // scratch: a lexicon key
     present: Vec<bool>,           // scratch: which fields an analyzed row holds
-    poisoned: Option<(io::ErrorKind, String)>, // an analyzed row's pass 2 failed: every later call fails so
+    settings: usize,              // heap bytes of the fields' and columns' settings
+    poisoned: Option<(io::ErrorKind, String)>, // a row was added in part: every later call fails so
 }
 
 /// One text field while building: its configuration, analyzer and per-row figures.
 struct FieldBuild {
     cfg: FieldCfg,
     analyzer: Analyzer,
-    dl: Vec<u32>,
-    nulls: Vec<u64>,        // one bit per row, set for NULL; empty while none is
-    ext: Vec<(u32, u32)>,  // (row, extent) for rows whose extent passes their length
+    dl: Chunked<u32, 10>,
+    nulls: Bits,
+    ext: Chunked<(u32, u32), 6>, // (row, extent) for rows whose extent passes their length
 }
 
 impl FieldBuild {
     fn new(cfg: FieldCfg, analyzer: Analyzer) -> FieldBuild {
-        FieldBuild { cfg, analyzer, dl: Vec::new(), nulls: Vec::new(), ext: Vec::new() }
+        FieldBuild { cfg, analyzer, dl: Chunked::default(), nulls: Bits::default(), ext: Chunked::default() }
+    }
+
+    /// The rows that aren't NULL.
+    fn rows(&self) -> u64 {
+        (self.dl.len() - self.nulls.len()) as u64
+    }
+
+    fn total_len(&self) -> u64 {
+        self.dl.iter().map(|&d| u64::from(d)).sum()
     }
 }
 
@@ -4472,71 +4484,25 @@ fn check_spans(n: usize) -> io::Result<()> {
     }
 }
 
-/// Records the next row: its id, the pending column values, and each field's NULL bit (`null`),
-/// length (`lens`) and positions' extent (`exts`, kept where it passes the length). Returns its
-/// number.
-#[allow(clippy::too_many_arguments)]
-fn push_row(
-    ids: &mut Vec<u64>,
-    pending: &mut Vec<Value<'static>>,
-    columns: &mut [(ColumnSpec, bool, Vec<Value<'static>>)],
-    held: &mut usize,
-    fields: &mut [FieldBuild],
-    id: u64,
-    lens: &[u32],
-    exts: &[u32],
-    null: impl Fn(usize) -> bool,
-) -> u32 {
-    let row = ids.len() as u32;
+/// Records the next row: its id, the columns' values (missing trailing ones are NULL), and each
+/// field's NULL bit (`null`), length (`lens`) and positions' extent (`exts`, kept where it passes the
+/// length). Returns its number. After an error it is there in part.
+fn push_row(ids: &mut Chunked<u64, 12>, columns: &mut [ColumnBuild], fields: &mut [FieldBuild], id: u64, values: &[Value], lens: &[u32], exts: &[u32], null: impl Fn(usize) -> bool) -> io::Result<u32> {
+    let row = ids.len();
     ids.push(id);
-    let mut values = std::mem::take(pending).into_iter();
-    for c in columns {
-        let v = values.next().unwrap_or(Value::Null);
-        *held += crate::agg::heap(&v);
-        c.2.push(v);
+    for (i, c) in columns.iter_mut().enumerate() {
+        c.push(values.get(i).unwrap_or(&Value::Null))?;
     }
     for (f, field) in fields.iter_mut().enumerate() {
-        let null = null(f);
-        if null && field.nulls.is_empty() {
-            field.nulls = vec![0; (row as usize + 1).div_ceil(64)];
-        }
-        if !field.nulls.is_empty() {
-            field.nulls.resize((row as usize + 1).div_ceil(64), 0);
-            field.nulls[row as usize / 64] |= (null as u64) << (row % 64);
+        if null(f) {
+            field.nulls.insert(row);
         }
         field.dl.push(lens[f]);
         if exts[f] > lens[f] {
-            field.ext.push((row, exts[f]));
+            field.ext.push((row as u32, exts[f]));
         }
     }
-    row
-}
-
-/// Appends row `row`'s posting of the term keyed `key`: the row delta, `tf`, and the positions
-/// (ascending) where the field keeps them; a new term is added first.
-fn post(terms: &mut std::collections::HashMap<Vec<u8>, u32>, postings: &mut Vec<BuildTerm>, held: &mut usize, key: &[u8], row: u32, tf: usize, positions: Option<impl Iterator<Item = u32>>) {
-    let term = match terms.get(key) {
-        Some(&t) => t,
-        None => {
-            postings.push(BuildTerm { bytes: Vec::new(), last: NONE });
-            *held += key.len();
-            terms.insert(key.to_vec(), postings.len() as u32 - 1);
-            postings.len() as u32 - 1
-        }
-    };
-    let p = &mut postings[term as usize];
-    let cap = p.bytes.capacity();
-    put_varint(&mut p.bytes, if p.last == NONE { row } else { row - p.last } as u64);
-    put_varint(&mut p.bytes, tf as u64);
-    if let Some(positions) = positions {
-        let mut last = 0;
-        for at in positions {
-            put_varint(&mut p.bytes, (at - last) as u64);
-            last = at;
-        }
-    }
-    p.last = row;
-    *held += p.bytes.capacity() - cap;
+    Ok(row as u32)
 }
 
 /// `add_analyzed`'s first pass over a section: the decoder validates it whole, and this checks
@@ -4549,7 +4515,7 @@ struct RowCheck<'a> {
     lens: &'a mut Vec<u32>,
     exts: &'a mut Vec<u32>,
     total: u64,
-    terms: &'a std::collections::HashMap<Vec<u8>, u32>,
+    terms: &'a BuildTerms,
     multi: bool,
     key: &'a mut Vec<u8>,
     field: u16,
@@ -4575,9 +4541,9 @@ impl crate::analyzed::AnalyzedSink for RowCheck<'_> {
         let known = match self.multi {
             true => {
                 lexicon_key_checked(self.key, self.field, term)?;
-                self.terms.contains_key(&self.key[..])
+                self.terms.contains(self.key)
             }
-            false => self.terms.contains_key(term),
+            false => self.terms.contains(term),
         };
         if !known {
             self.new += 1;
@@ -4589,9 +4555,7 @@ impl crate::analyzed::AnalyzedSink for RowCheck<'_> {
 
 /// `add_analyzed`'s second pass: posts each term of a section the first pass accepted.
 struct RowPost<'a> {
-    terms: &'a mut std::collections::HashMap<Vec<u8>, u32>,
-    postings: &'a mut Vec<BuildTerm>,
-    held: &'a mut usize,
+    terms: &'a mut BuildTerms,
     fields: &'a [FieldBuild],
     key: &'a mut Vec<u8>,
     row: u32,
@@ -4605,49 +4569,24 @@ impl crate::analyzed::AnalyzedSink for RowPost<'_> {
     }
 
     fn term(&mut self, term: &[u8], tf: u32, positions: &[u32]) -> io::Result<()> {
-        let keep = self.fields[self.field as usize].cfg.positions.then_some(positions);
-        if self.fields.len() > 1 {
-            lexicon_key_checked(self.key, self.field, term)?;
-            post_checked(self.terms, self.postings, self.held, &self.key[..], self.row, tf as usize, keep)
-        } else {
-            post_checked(self.terms, self.postings, self.held, term, self.row, tf as usize, keep)
-        }
+        let keep = self.fields[self.field as usize].cfg.positions.then(|| positions.iter().copied());
+        let name = match self.fields.len() > 1 {
+            true => {
+                lexicon_key_checked(self.key, self.field, term)?;
+                &self.key[..]
+            }
+            false => term,
+        };
+        self.terms.post(name, self.row, tf, keep)
     }
 }
 
-/// `post` for an analyzed row's second pass, every buffer it grows fallible (C4, I20): the new
-/// key, then the posting list before the posting is appended. The term map and the posting
-/// lists' vector were reserved for the row's new keys before the pass, so neither grows here.
-fn post_checked(terms: &mut std::collections::HashMap<Vec<u8>, u32>, postings: &mut Vec<BuildTerm>, held: &mut usize, key: &[u8], row: u32, tf: usize, positions: Option<&[u32]>) -> io::Result<()> {
-    use crate::analyzed::{reserve, reserve_exact, Reserve};
-    let term = match terms.get(key) {
-        Some(&t) => t,
-        None => {
-            let mut k = Vec::new();
-            reserve_exact(&mut k, key.len(), Reserve::Key)?;
-            k.extend_from_slice(key);
-            postings.push(BuildTerm { bytes: Vec::new(), last: NONE });
-            *held += key.len();
-            terms.insert(k, postings.len() as u32 - 1);
-            postings.len() as u32 - 1
-        }
-    };
-    let p = &mut postings[term as usize];
-    let cap = p.bytes.capacity();
-    // two varints of at most 5 bytes each (u32), and one of at most 5 per position
-    reserve(&mut p.bytes, 10 + 5 * positions.map_or(0, <[u32]>::len), Reserve::Posting)?;
-    put_varint(&mut p.bytes, if p.last == NONE { row } else { row - p.last } as u64);
-    put_varint(&mut p.bytes, tf as u64);
-    if let Some(positions) = positions {
-        let mut last = 0;
-        for &at in positions {
-            put_varint(&mut p.bytes, (at - last) as u64);
-            last = at;
-        }
+/// `posted`, of a row's values or terms: its error is every later call's too (`Builder::poison`).
+fn keep_error<T>(poisoned: &mut Option<(io::ErrorKind, String)>, posted: io::Result<T>) -> io::Result<T> {
+    if let Err(e) = &posted {
+        *poisoned = Some((e.kind(), e.to_string()));
     }
-    p.last = row;
-    *held += p.bytes.capacity() - cap;
-    Ok(())
+    posted
 }
 
 /// What the decoder reads per field of `fields`: its term limit and whether it keeps positions.
@@ -4665,42 +4604,41 @@ fn lexicon_key_checked(key: &mut Vec<u8>, field: u16, term: &[u8]) -> io::Result
     Ok(())
 }
 
-/// One term's postings from its build bytes (`post`'s varints): each as (new row, tf, where its
-/// positions start in `at`) in `entries`, and its positions, if `positions`, in `at`; both cleared
-/// first. Never inlined: inside `assemble`, whose frame holds much more, its byte loop lost its
-/// registers and read 0.1% more of W0's build instructions (task 9).
-#[inline(never)]
-fn read_postings(bytes: &[u8], new_of: &[u32], positions: bool, entries: &mut Vec<(u32, u32, usize)>, at: &mut Vec<u32>) {
-    let (mut pos, mut row) = (0, 0u32);
-    entries.clear();
-    at.clear();
-    while pos < bytes.len() {
-        row += get_varint(bytes, &mut pos) as u32;
-        let tf = get_varint(bytes, &mut pos) as u32;
-        entries.push((new_of[row as usize], tf, at.len()));
-        if positions {
-            let mut last = 0;
-            for _ in 0..tf {
-                last += get_varint(bytes, &mut pos) as u32;
-                at.push(last);
-            }
-        }
-    }
-}
+/// The bits of a length that one pass of `by_length` sorts by.
+const DIGIT: u32 = 11;
 
 /// The rows of these lengths and ids, by length, equal lengths as `ties` says; without lengths (no text
-/// field), by that alone. A function of its own: inlined in `Builder::assemble`, its sorts made the
-/// loops over postings there 1% dearer.
+/// field), by that alone. And the place of each row among them. A function of its own: inlined in
+/// `Builder::assemble`, its loops made the ones over postings there dearer.
 #[inline(never)]
-fn by_length(lengths: Option<&[u32]>, ids: &[u64], ties: Ties) -> Vec<u32> {
-    let mut rows: Vec<u32> = (0..ids.len() as u32).collect();
-    if ties == Ties::Ids && !ids.is_sorted() {
+fn by_length(lengths: Option<&Chunked<u32, 10>>, ids: &Chunked<u64, 12>, ties: Ties) -> (Vec<u32>, Vec<u32>) {
+    let n = ids.len();
+    let (mut rows, mut other): (Vec<u32>, Vec<u32>) = ((0..n as u32).collect(), vec![0; n]);
+    if ties == Ties::Ids && !ids.iter().is_sorted() {
         rows.sort_by_key(|&r| ids[r as usize]);
     }
     if let Some(lengths) = lengths {
-        rows.sort_by_key(|&r| lengths[r as usize]);
+        let most = lengths.iter().copied().max().unwrap_or(0);
+        if n < 1 << (DIGIT - 3) {
+            rows.sort_by_key(|&r| lengths[r as usize]);
+        } else {
+            // by the lowest digit first, rows of the same digit staying in their order
+            for shift in (0..32 - most.leading_zeros()).step_by(DIGIT as usize) {
+                let digit = |r: u32| (lengths[r as usize] >> shift) as usize & ((1 << DIGIT) - 1);
+                let mut at = [0u32; 1 << DIGIT];
+                rows.iter().for_each(|&r| at[digit(r)] += 1);
+                at.iter_mut().fold(0, |sum, n| sum + std::mem::replace(n, sum));
+                for &r in &rows {
+                    let to = &mut at[digit(r)];
+                    other[*to as usize] = r;
+                    *to += 1;
+                }
+                std::mem::swap(&mut rows, &mut other);
+            }
+        }
     }
-    rows
+    rows.iter().enumerate().for_each(|(new, &old)| other[old as usize] = new as u32);
+    (rows, other)
 }
 
 /// The field that orders rows where the schema names none: the longest on average, equal ones the
@@ -4728,15 +4666,22 @@ impl Builder {
         }
         let fields = schema.fields.iter().map(|f| FieldBuild::new(FieldCfg::of(f), f.analyzer.clone())).collect();
         let meta = SegMeta { schema: schema.id, order_field: schema.order_field };
-        let columns = schema.columns.iter().map(|c| (c.clone(), false, Vec::new())).collect();
-        Ok(Builder { meta, order, fields, columns, ..Builder::empty() })
+        let columns = schema.columns.iter().map(|c| ColumnBuild::new(c.clone())).collect();
+        Ok(Builder { meta, order, fields, columns, ..Builder::empty() }.settled())
+    }
+
+    /// This builder, whose fields and columns are its last, their settings counted.
+    fn settled(mut self) -> Builder {
+        let texts: usize = self.fields.iter().map(|f| taken(f.cfg.analyzer.capacity()) + taken(f.cfg.search_analyzer.capacity())).sum();
+        let kinds = self.columns.iter().filter(|c| matches!(c.spec.kind, crate::ColumnKind::Range(_))).count() * taken(size_of::<crate::ColumnKind>());
+        self.settings = taken(self.fields.capacity() * size_of::<FieldBuild>()) + taken(self.columns.capacity() * size_of::<ColumnBuild>()) + texts + kinds;
+        self
     }
 
     fn empty() -> Builder {
         Builder {
             stop: None,
             meta: SegMeta { schema: SchemaId::default(), order_field: None },
-            held: 0,
             order: Order::default(),
             ties: Ties::Added,
             fields: Vec::new(),
@@ -4744,14 +4689,13 @@ impl Builder {
             spans: Vec::new(),
             by_text: Vec::new(),
             terms: Default::default(),
-            postings: Vec::new(),
-            ids: Vec::new(),
+            ids: Chunked::default(),
             columns: Vec::new(),
-            pending: Vec::new(),
             lens: Vec::new(),
             exts: Vec::new(),
             key: Vec::new(),
             present: Vec::new(),
+            settings: 0,
             poisoned: None,
         }
     }
@@ -4781,8 +4725,7 @@ impl Builder {
         }
     }
 
-    /// The error an analyzed row's second pass left, which every later call returns: its rows
-    /// are half posted.
+    /// The error that a row left when it was added in part, which every later call returns.
     fn poison(&self) -> io::Result<()> {
         match &self.poisoned {
             None => Ok(()),
@@ -4790,16 +4733,20 @@ impl Builder {
         }
     }
 
-    /// About how many heap bytes the builder holds now: what a host cuts segments by. It never
-    /// goes down while rows are added.
+    /// The heap bytes that the builder takes now, with what the allocator adds to them, but for its
+    /// analyzers' word lists: what a host cuts segments by. It never goes down while rows are added.
+    /// `usize::MAX` once its terms and postings, or a column's keywords, take 28 GiB: it refuses a row
+    /// that takes them past 32.
     pub fn memory_bytes(&self) -> usize {
-        use std::mem::size_of;
-        let fields: usize = self.fields.iter().map(|f| f.dl.capacity() * 4 + f.nulls.capacity() * 8 + f.ext.capacity() * 8).sum();
-        let columns: usize = self.columns.iter().map(|c| c.2.capacity() * size_of::<Value>()).sum();
-        let rows = fields + columns + self.ids.capacity() * size_of::<u64>();
-        let terms = self.terms.capacity() * (size_of::<(Vec<u8>, u32)>() + 1) + self.postings.capacity() * size_of::<BuildTerm>();
-        let scratch = self.text.capacity() + self.spans.capacity() * size_of::<(std::ops::Range<usize>, u32, u16)>() + self.by_text.capacity() * 4;
-        rows + terms + scratch + self.held
+        if self.terms.nearly_full() || self.columns.iter().any(ColumnBuild::nearly_full) {
+            return usize::MAX;
+        }
+        let fields: usize = self.fields.iter().map(|f| f.dl.bytes() + f.nulls.bytes() + f.ext.bytes()).sum();
+        let columns: usize = self.columns.iter().map(ColumnBuild::bytes).sum();
+        let rows = fields + columns + self.ids.bytes();
+        let words = taken(self.text.capacity()) + taken(self.spans.capacity() * size_of::<Span>()) + taken(self.by_text.capacity() * 4);
+        let scratch = words + taken(self.lens.capacity() * 4) + taken(self.exts.capacity() * 4) + taken(self.key.capacity()) + taken(self.present.capacity());
+        rows + self.terms.bytes() + scratch + self.settings
     }
 
     /// The segment, in memory. Fails only if interrupted.
@@ -4829,7 +4776,7 @@ impl Builder {
         }
         let cfg = FieldCfg { params, positions: true, gaps: PositionGaps::Collapse, analyzer: analyzer.to_string(), search_analyzer: String::new() };
         let meta = SegMeta { schema: SchemaId::default(), order_field: Some(0) };
-        Ok(Builder { meta, fields: vec![FieldBuild::new(cfg, analyzer)], ..Builder::empty() })
+        Ok(Builder { meta, fields: vec![FieldBuild::new(cfg, analyzer)], ..Builder::empty() }.settled())
     }
 
     /// How the segment will number its rows (`Order::Length` unless set).
@@ -4860,7 +4807,7 @@ impl Builder {
         if texts.len() > self.fields.len() {
             return Err(bad_input(format!("a row of {} texts for {} text fields", texts.len(), self.fields.len())));
         }
-        self.take_values(values)?;
+        self.check_values(values)?;
         let (buf, spans) = (&mut self.text, &mut self.spans);
         buf.clear();
         spans.clear();
@@ -4879,7 +4826,7 @@ impl Builder {
                 if last >= 0 && last as u64 >= crate::analyzer::position_limit() {
                     return Err(positions_limit());
                 }
-                return self.commit(id, texts);
+                return self.commit(id, texts, values);
             }
         }
         for (f, (field, text)) in self.fields.iter().zip(texts).enumerate() {
@@ -4891,7 +4838,7 @@ impl Builder {
                 .map_err(|_| positions_limit())?;
             }
         }
-        self.commit(id, texts)
+        self.commit(id, texts, values)
     }
 
     /// Adds a row with the host's `id` from its analyzed section (`RowAnalyzer::analyze_row`,
@@ -4904,7 +4851,7 @@ impl Builder {
     /// past a segment's limits `builder-limit` as in `add_row`.
     pub fn add_analyzed(&mut self, id: u64, record_fields: usize, section: &[u8], values: &[Value]) -> io::Result<()> {
         self.poison()?;
-        self.take_values(values)?;
+        self.check_values(values)?;
         self.row_room()?;
         let n = self.fields.len();
         (self.present.clear(), self.lens.clear(), self.exts.clear());
@@ -4922,23 +4869,22 @@ impl Builder {
             crate::analyzed::decode(record_fields, n, field_limits(&self.fields), section, &mut check, stop)?;
             let (new, new_bytes) = (check.new, check.new_bytes);
             let limit = crate::analyzer::distinct_term_limit();
-            if (self.postings.len() + new) as u64 > limit {
+            if (self.terms.len() + new) as u64 > limit {
                 return Err(distinct_terms_limit(limit));
             }
-            // the row's new keys get their map slots and posting lists before any is posted
-            let fail = |_| crate::analyzed::out_of_memory(crate::analyzed::Reserve::Map);
-            crate::analyzed::reservation(crate::analyzed::Reserve::Map)?;
-            self.terms.try_reserve(new).map_err(fail)?;
-            crate::analyzed::reserve(&mut self.postings, new, crate::analyzed::Reserve::Map)?;
+            // the row's new terms get their places before any is posted
+            let reserved = self.terms.reserve(new);
+            keep_error(&mut self.poisoned, reserved)?;
             (new, new_bytes)
         };
         #[cfg(feature = "oracle")]
         crate::oracle::set_new_key_bytes(new_bytes as u64);
         let _ = (new, new_bytes);
         let present = &self.present;
-        let row = push_row(&mut self.ids, &mut self.pending, &mut self.columns, &mut self.held, &mut self.fields, id, &self.lens, &self.exts, |f| !present[f]);
+        let row = push_row(&mut self.ids, &mut self.columns, &mut self.fields, id, values, &self.lens, &self.exts, |f| !present[f]);
+        let row = keep_error(&mut self.poisoned, row)?;
         let fields = &self.fields;
-        let mut posts = RowPost { terms: &mut self.terms, postings: &mut self.postings, held: &mut self.held, fields, key: &mut self.key, row, field: 0 };
+        let mut posts = RowPost { terms: &mut self.terms, fields, key: &mut self.key, row, field: 0 };
         // the same bytes, decoded the same way: what the first pass accepted, this one does, but
         // memory or the host's stop can still fail it half posted, which poisons the builder
         let posted = {
@@ -4946,22 +4892,15 @@ impl Builder {
             let _pass = crate::oracle::Pass::enter(crate::oracle::PASS2);
             crate::analyzed::decode(record_fields, n, field_limits(fields), section, &mut posts, stop)
         };
-        if let Err(e) = &posted {
-            self.poisoned = Some((e.kind(), e.to_string()));
-        }
-        posted
+        keep_error(&mut self.poisoned, posted)
     }
 
-    /// Checks `values`, each covered column's, and holds them for the row being added.
-    fn take_values(&mut self, values: &[Value]) -> io::Result<()> {
+    /// Checks `values`, each covered column's.
+    fn check_values(&self, values: &[Value]) -> io::Result<()> {
         if values.len() > self.columns.len() {
             return Err(bad_input(format!("a row of {} values for {} columns", values.len(), self.columns.len())));
         }
-        for (i, (v, c)) in values.iter().zip(&self.columns).enumerate() {
-            crate::column::check_value(i, &c.0, v)?;
-        }
-        self.pending = values.iter().map(|v| v.clone().into_owned()).collect();
-        Ok(())
+        values.iter().zip(&self.columns).enumerate().try_for_each(|(i, (v, c))| crate::column::check_value(i, &c.spec, v))
     }
 
     /// Whether another row fits (2^32 - 1 rows), and the host's interrupt every 1,024 rows.
@@ -4987,11 +4926,11 @@ impl Builder {
             spans.push((buf.len() - t.len()..buf.len(), p, field));
         }
         let texts: Vec<Option<TextValue>> = (0..self.fields.len()).map(|f| (f == field as usize).then_some(TextValue::One(""))).collect();
-        self.commit(id, &texts)
+        self.commit(id, &texts, &[])
     }
 
     /// Adds the row whose terms are in `text` and `spans`; `texts` says which fields are NULL.
-    fn commit(&mut self, id: u64, texts: &[Option<TextValue>]) -> io::Result<()> {
+    fn commit(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<()> {
         self.row_room()?;
         // the permutation below holds u32 indexes
         check_spans(self.spans.len())?;
@@ -5034,44 +4973,45 @@ impl Builder {
         if buf.len() as u64 > limit && by_text.chunk_by(same).map(|r| spans[r[0] as usize].0.len() as u64).sum::<u64>() > limit {
             return Err(crate::refuse("builder-limit", format!("a row's distinct terms hold at most {} bytes", crate::analyzer::limit_text(limit))));
         }
-        // one field: a term's key is its text, looked up in place
         let mut k = std::mem::take(&mut self.key);
-        let new_terms = by_text
-            .chunk_by(same)
-            .filter(|r| {
-                if multi {
-                    key(r[0], &mut k);
-                    !self.terms.contains_key(&k)
-                } else {
-                    !self.terms.contains_key(buf[spans[r[0] as usize].0.clone()].as_bytes())
-                }
-            })
-            .count();
+        // the terms it doesn't hold yet, counted only where they could pass the limit
         let limit = crate::analyzer::distinct_term_limit();
-        if (self.postings.len() + new_terms) as u64 > limit {
-            self.key = k;
-            return Err(distinct_terms_limit(limit));
-        }
-        let row = push_row(&mut self.ids, &mut self.pending, &mut self.columns, &mut self.held, &mut self.fields, id, &self.lens, &self.exts, |f| texts.get(f).is_none_or(Option::is_none));
-        for run in by_text.chunk_by(same) {
-            let field = spans[run[0] as usize].2 as usize;
-            let positions = self.fields[field].cfg.positions.then(|| run.iter().map(|&i| spans[i as usize].1));
-            if multi {
-                key(run[0], &mut k);
-                post(&mut self.terms, &mut self.postings, &mut self.held, &k, row, run.len(), positions);
-            } else {
-                post(&mut self.terms, &mut self.postings, &mut self.held, buf[spans[run[0] as usize].0.clone()].as_bytes(), row, run.len(), positions);
+        if (self.terms.len() + spans.len()) as u64 > limit {
+            let new = |r: &&[u32]| match multi {
+                true => {
+                    key(r[0], &mut k);
+                    !self.terms.contains(&k)
+                }
+                false => !self.terms.contains(buf[spans[r[0] as usize].0.clone()].as_bytes()),
+            };
+            if (self.terms.len() + by_text.chunk_by(same).filter(new).count()) as u64 > limit {
+                self.key = k;
+                return Err(distinct_terms_limit(limit));
             }
         }
+        let row = push_row(&mut self.ids, &mut self.columns, &mut self.fields, id, values, &self.lens, &self.exts, |f| texts.get(f).is_none_or(Option::is_none));
+        let row = keep_error(&mut self.poisoned, row)?;
+        let posted = by_text.chunk_by(same).try_for_each(|run| {
+            let field = spans[run[0] as usize].2 as usize;
+            let positions = self.fields[field].cfg.positions.then(|| run.iter().map(|&i| spans[i as usize].1));
+            let name = match multi {
+                true => {
+                    key(run[0], &mut k);
+                    &k[..]
+                }
+                false => buf[spans[run[0] as usize].0.clone()].as_bytes(), // one field: a term's key is its text
+            };
+            self.terms.post(name, row, run.len() as u32, positions)
+        });
         self.key = k;
-        Ok(())
+        keep_error(&mut self.poisoned, posted)
     }
 
     /// Records that typed column `col` saw a value not of its kind (a jsonb path that isn't
     /// type-pure), which the host passed as `Null`. The segment reports it (`SegmentInfo::impure`).
     pub fn mark_impure(&mut self, col: u16) {
         if let Some(c) = self.columns.get_mut(col as usize) {
-            c.1 = true;
+            c.impure = true;
         }
     }
 
@@ -5080,65 +5020,62 @@ impl Builder {
         self.ids.len()
     }
 
-    fn assemble(self) -> io::Result<Index> {
-        self.interrupted()?;
-        let Builder { stop, mut meta, mut order, ties, fields, terms, mut postings, ids, columns, .. } = self;
-        if fields.is_empty() && ties == Ties::Added {
-            order = Order::Added;
+    /// How the segment numbers its rows, no more of which are added; the field that orders them is
+    /// `meta`'s from now on: the schema's, else (a first build) the longest on average.
+    fn settle_order(&mut self) -> Order {
+        (self.text, self.spans, self.by_text) = Default::default(); // the last row's words
+        self.meta.order_field = self.meta.order_field.or_else(|| longest(self.fields.iter().map(|f| (f.total_len(), f.rows()))));
+        match self.fields.is_empty() && self.ties == Ties::Added {
+            true => Order::Added,
+            false => self.order,
         }
-        // The field that orders rows: the schema's, else (a first build) the longest on average.
-        meta.order_field = meta.order_field.or_else(|| {
-            let nulls = |f: &FieldBuild| f.nulls.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
-            longest(fields.iter().map(|f| (f.dl.iter().map(|&d| u64::from(d)).sum(), f.dl.len() as u64 - nulls(f))))
-        });
-        // Final row of each added row: by length, or as added.
-        let by_new = match order {
-            Order::Length => by_length(meta.order_field.map(|f| &fields[f as usize].dl[..]), &ids, ties),
-            Order::Added => (0..ids.len() as u32).collect(),
+    }
+
+    /// The added row at each of the segment's, and the segment's row of each added one, under
+    /// `Order::Length`.
+    fn row_order(&self) -> (Vec<u32>, Vec<u32>) {
+        by_length(self.meta.order_field.map(|f| &self.fields[f as usize].dl), &self.ids, self.ties)
+    }
+
+    fn assemble(mut self) -> io::Result<Index> {
+        self.interrupted()?;
+        let order = self.settle_order();
+        let (by_new, new_of) = match order {
+            Order::Length => self.row_order(),
+            Order::Added => ((0..self.ids.len() as u32).collect(), (0..self.ids.len() as u32).collect()),
         };
-        let mut new_of = vec![0u32; ids.len()];
-        by_new.iter().enumerate().for_each(|(new, &old)| new_of[old as usize] = new as u32);
-        let inputs = fields
-            .iter()
-            .map(|f| {
-                let null = |r: u32| f.nulls.get(r as usize / 64).is_some_and(|w| w >> (r % 64) & 1 == 1);
-                let nulls = (!f.nulls.is_empty()).then(|| by_new.iter().map(|&r| null(r)).collect());
-                let mut ext: Vec<(u32, u32)> = f.ext.iter().map(|&(r, e)| (new_of[r as usize], e)).collect();
-                ext.sort_unstable();
-                FieldInput { cfg: f.cfg.clone(), dl: by_new.iter().map(|&r| f.dl[r as usize]).collect(), nulls, ext }
-            })
-            .collect();
+        let Builder { stop, meta, fields, mut terms, ids, columns, .. } = self;
         let positions: Vec<bool> = fields.iter().map(|f| f.cfg.positions).collect();
         let multi = fields.len() > 1;
-        let columns = columns.into_iter().map(|(spec, impure, vals)| crate::column::Out::Mem(ColumnData::build(spec, impure, &by_new.iter().map(|&r| vals[r as usize].clone()).collect::<Vec<_>>()))).collect();
+        let inputs = fields
+            .into_iter()
+            .map(|f| {
+                let nulls = (!f.nulls.is_empty()).then(|| by_new.iter().map(|&r| f.nulls.has(r as usize)).collect());
+                let mut ext: Vec<(u32, u32)> = f.ext.iter().map(|&(r, e)| (new_of[r as usize], e)).collect();
+                ext.sort_unstable();
+                FieldInput { dl: by_new.iter().map(|&r| f.dl[r as usize]).collect(), cfg: f.cfg, nulls, ext }
+            })
+            .collect();
+        let columns = columns.into_iter().map(|c| crate::column::Out::Mem(c.finish(Some(&by_new)))).collect();
         let mut asm = Assembler::new(order, meta, inputs, columns, by_new.iter().map(|&r| ids[r as usize]).collect());
-        let mut names: Vec<(Vec<u8>, u32)> = terms.into_iter().collect();
-        names.sort_unstable();
-        // One term's postings as (new row, tf, where its positions start in `at`), then in row order.
-        let (mut entries, mut at) = (Vec::new(), Vec::new());
-        let (mut rows, mut tfs, mut sorted) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, (name, t)) in names.into_iter().enumerate() {
+        drop((ids, by_new));
+        let names = terms.sorted();
+        let mut term = Ordered::new((order == Order::Length).then_some(&new_of[..]), terms.most_bytes());
+        let (mut sorted, mut buf) = (Vec::new(), Vec::new());
+        for (i, t) in names.into_iter().map(|t| t as u32).enumerate() {
             if i % 1024 == 1023 && stop.as_ref().is_some_and(|f| f()) {
                 return Err(crate::interrupted());
             }
-            let positions = positions[key_field(&name, multi) as usize];
-            let bytes = std::mem::take(&mut postings[t as usize].bytes); // freed after this term
-            read_postings(&bytes, &new_of, positions, &mut entries, &mut at);
-            if order == Order::Length {
-                entries.sort_unstable();
-            }
-            rows.clear();
-            tfs.clear();
+            let name = terms.name(t);
+            let positions = positions[key_field(name, multi) as usize];
+            term.read(terms.postings(t, &mut buf), positions);
             sorted.clear();
-            for &(row, tf, start) in &entries {
-                rows.push(row);
-                tfs.push(tf);
-                if positions {
-                    sorted.extend_from_slice(&at[start..start + tf as usize]);
-                }
+            if positions {
+                (0..term.rows.len()).for_each(|i| sorted.extend_from_slice(term.positions(i)));
             }
-            asm.term(&name, &rows, &tfs, &sorted).expect("appending to memory can't fail");
+            asm.term(name, &term.rows, &term.tfs, &sorted).expect("appending to memory can't fail");
         }
+        drop((terms, term, sorted, buf));
         Ok(asm.finish())
     }
 }
@@ -5194,6 +5131,35 @@ mod tests {
         let e = check_spans(u32::MAX as usize + 1).unwrap_err();
         assert!(matches!(crate::diagnostic(&e), Some(crate::Diagnostic::Refused { id: "builder-limit", .. })), "{e}");
         assert!(check_spans(0).is_ok());
+    }
+
+    /// Rows go by length, equal lengths as added or by id, however many and however long they are.
+    #[test]
+    fn rows_go_by_length() {
+        let mut x = 5u64;
+        let mut next = |n: u64| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (x >> 20) % n
+        };
+        for n in [0usize, 1, 2, 255, 256, 5_000] {
+            for most in [1, 40, 3_000, 1 << 23, 1 << 32] {
+                for (ties, spread) in [(Ties::Added, 0), (Ties::Ids, 0), (Ties::Ids, 1_000_000)] {
+                    let (mut lengths, mut ids) = (Chunked::default(), Chunked::default());
+                    for i in 0..n {
+                        lengths.push(next(most) as u32);
+                        ids.push(if spread > 0 { next(spread) * 10_000 + i as u64 } else { i as u64 });
+                    }
+                    let id = |r: u32| if ties == Ties::Ids { ids[r as usize] } else { 0 };
+                    for by in [None, Some(&lengths)] {
+                        let mut want: Vec<u32> = (0..n as u32).collect();
+                        want.sort_by_key(|&r| (by.map_or(0, |l| l[r as usize]), id(r)));
+                        let (rows, places) = by_length(by, &ids, ties);
+                        assert!(rows == want, "{n} rows of up to {most}, {ties:?}, ids {spread}");
+                        assert!(rows.iter().enumerate().all(|(new, &r)| places[r as usize] as usize == new));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

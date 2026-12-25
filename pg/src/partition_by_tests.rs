@@ -160,7 +160,7 @@ mod tests {
     #[pg_test]
     fn partition_by_one_segment_per_range() {
         tenants("ps", 60);
-        Spi::run("SET maintenance_work_mem = '1MB'; SET max_parallel_maintenance_workers = 0").unwrap();
+        Spi::run("SET maintenance_work_mem = '64kB'; SET max_parallel_maintenance_workers = 0").unwrap();
         crate::build::FILES.store(0, Relaxed);
         Spi::run("CREATE INDEX ps_idx ON ps USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
         assert!(crate::build::FILES.load(Relaxed) > 8, "several files per range: {}", crate::build::FILES.load(Relaxed));
