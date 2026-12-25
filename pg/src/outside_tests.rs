@@ -154,7 +154,7 @@ mod tests {
         equal_the_reference("match_bound(", &["SELECT max(CASE WHEN {m} THEN id END) FROM t"]);
         Spi::run("RESET bitbm25.enable_matcher_scan").unwrap();
         // the group's own column, whose text the index answered for on each of its rows
-        let having = "SELECT body, count(*) FROM t GROUP BY body HAVING count(*) > 1 AND ({m} OR count(*) > 100) ORDER BY body";
+        let having = "SELECT body, count(*) FROM t GROUP BY body HAVING count(*) > 0 AND ({m} OR count(*) > 100) ORDER BY body";
         let (got, want) = (having.replace("{m}", &format!("body ==> '{Q}'")), having.replace("{m}", "body IN (SELECT body FROM t WHERE id IN (SELECT id FROM hits))"));
         assert_eq!(rows(&got), rows(&want));
         assert!(!rows(&got).is_empty());
@@ -616,8 +616,7 @@ mod tests {
         }
     }
 
-    /// Where the index's aggregate would miss rows, show hidden ones or outgrow its memory, each row
-    /// is tested instead.
+    /// Where the index's aggregate would miss rows or show hidden ones, each row is tested instead.
     #[pg_test]
     fn aggregates_the_index_leaves_to_postgres() {
         t_table();
@@ -629,9 +628,11 @@ mod tests {
         assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t WHERE flag IS NULL"));
         assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m}) FROM t TABLESAMPLE SYSTEM (100)"));
         assert!(!three_ways("SELECT count(*), count(*) FILTER (WHERE {m} AND flag IS NULL) FROM t"));
-        // more groups than work_mem holds by estimate: Postgres's own plan, whose memory it bounds
+        // more groups than work_mem holds, and no page all-visible: the index's all the same, over
+        // temporary files, which cost less than a match a row
         Spi::run("SET work_mem = '64kB'").unwrap();
-        assert!(!three_ways("SELECT id, count(*), count(*) FILTER (WHERE {m}) FROM t GROUP BY id ORDER BY id"));
+        assert!(three_ways("SELECT id, count(*), count(*) FILTER (WHERE {m}) FROM t GROUP BY id ORDER BY id"));
+        assert!(three_ways("SELECT count(*), count(DISTINCT id) FILTER (WHERE NOT {m}) FROM t"));
         Spi::run("RESET work_mem").unwrap();
         // a policy that hides rows; the owner, whom none restricts
         Spi::run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY odd ON t USING (id % 2 = 1); CREATE ROLE reader; GRANT SELECT ON t, hits TO reader; SET ROLE reader").unwrap();

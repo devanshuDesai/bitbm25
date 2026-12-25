@@ -1265,8 +1265,9 @@ struct StateEstimate {
 
 /// The groups `keys` make of `input`'s rows, and the bytes the scan's state takes
 /// by Postgres's own group estimates and column widths, with what the engine keeps beside the
-/// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem, unless the scan
-/// stands alone. A group count
+/// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem, unless a FILTER
+/// holds a `==>`. Any other plan tests that on each row, which costs far more than the temporary files
+/// that this one is priced with. A group count
 /// estimated without statistics is a guess (I2): the memory check takes the input rows for it, an
 /// upper bound, while the path's rows keep the guess.
 /// `scanned`: a path of `input` makes the scan (`base`).
@@ -1324,13 +1325,13 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
         }
         let hidden = 1.0 - (*input).allvisfrac;
         bytes += rows * hidden * 24.0 + rows.min((tuples / 64.0).ceil()) * (16.0 + 8.0 * hidden);
-        let alone = scanned && filters.iter().any(|f| f.has_leaf());
-        if bytes > pg_sys::work_mem as f64 * 1024.0 && !alone {
+        let matches = filters.iter().any(|f| f.has_leaf());
+        if bytes > pg_sys::work_mem as f64 * 1024.0 && !matches {
             return Err(NotPushed { rule: Rule::AggregateUnsupported, what: format!("estimated state of {} bytes exceeds work_mem", bytes as u64) });
         }
         // (a row on file: where it stands, its FILTERs' results, its score)
         let width = 8.0 + 4.0 * (filters.len().div_ceil(32) + scored as usize) as f64;
-        Ok(StateEstimate { groups, spill: crate::scan::cost::spill(rows, width, bytes, memory() as f64), alone })
+        Ok(StateEstimate { groups, spill: crate::scan::cost::spill(rows, width, bytes, memory() as f64), alone: scanned && matches })
     }
 }
 
