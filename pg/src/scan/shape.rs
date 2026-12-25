@@ -883,7 +883,8 @@ pub(crate) unsafe fn filters_match(root: *mut pg_sys::PlannerInfo) -> bool {
     }
     // SAFETY: the planner's aggregates (`preprocess_aggrefs` lists every one of the statement).
     unsafe {
-        let mut filters = PgList::<pg_sys::AggTransInfo>::from_pg((*root).aggtransinfos).iter_ptr().map(|t| (*t).aggfilter.cast::<pg_sys::Node>()).filter(|f| !f.is_null()).peekable();
+        let infos = PgList::<pg_sys::AggTransInfo>::from_pg((*root).aggtransinfos);
+        let mut filters = infos.iter_ptr().map(|t| (*t).aggfilter.cast::<pg_sys::Node>()).filter(|f| !f.is_null()).peekable();
         if filters.peek().is_none() {
             return false;
         }
