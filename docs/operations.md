@@ -428,8 +428,8 @@ take can differ from their lengths. The value doesn't tell which segments have a
 build the missing files, run `bitbm25.prewarm`.
 
 VACUUM tries to delete the cache files of segments whose pages it recycles. On any server, a backend
-that opens the index also runs a sweep, at most once a minute, that removes stale files, and the
-files of databases that were dropped or moved out of a tablespace.
+that opens the index also runs a sweep, at most once a minute, that removes stale files. Once an hour
+one of them removes the files of databases that were dropped or moved out of a tablespace.
 
 A backend lets go of the cache files of merged-away segments when it next opens the index. Until
 then, an idle pooled connection can hold the disk space of deleted files, which a directory listing
@@ -657,9 +657,10 @@ and VACUUM in one database neither change nor block the other's index.
 `ALTER DATABASE ... SET TABLESPACE` moves the pages. Cache files are kept by tablespace, so the next
 queries build them again. Run the prewarm script after the move.
 
-`DROP DATABASE` leaves the database's cache files, and `SET TABLESPACE` those of the old place. The
-next [sweep](#cache-size) in any database of the server removes them. If no database has a bitbm25
-index left, no backend runs a sweep, and you can delete `$PGDATA/bitbm25_cache`.
+`DROP DATABASE` leaves the database's cache files, and `SET TABLESPACE` those of the old place. A
+[sweep](#cache-size) in any database of the server removes them within an hour of queries. To have the
+space at once, delete `$PGDATA/bitbm25_cache/SWEPT` and run a query that uses a bitbm25 index. If no
+database has such an index left, no backend runs a sweep, and you can delete `$PGDATA/bitbm25_cache`.
 
 `pg/t/066_copies.pl` tests all of this.
 

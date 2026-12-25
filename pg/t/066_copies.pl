@@ -32,6 +32,11 @@ my %spc = split /[|\n]/, $sql->('SELECT spcname, oid FROM pg_tablespace');
 # the tablespaces in which `$db` has cache files, by its OID
 my $cached = sub { my ($db) = @_; return join ' ', map { m{^(\d+)/$db$} ? $1 : () } split / /, cache_dirs($node) };
 my $spaces = sub { return join ' ', sort map { $spc{$_} } @_ };
+# the last look for databases that are gone, two hours ago: the next session's sweep looks again
+my $hours_pass = sub {
+	my $then = time - 7200;
+	utime($then, $then, $node->data_dir . '/bitbm25_cache/SWEPT') == 1 or die 'no look was noted';
+};
 
 # ---- (a) a dump restored ----
 reindex($node, 'plain'); # a restore builds its indexes of live rows alone
@@ -63,6 +68,7 @@ for my $strategy (qw(wal_log file_copy))
 	is($cached->($copy_oid), $spaces->(qw(apart pg_default)), "(b) $copy has cache files of its own");
 
 	$sql->("DROP DATABASE $copy");
+	$hours_pass->();
 	same_answers(answers($node, 'app'), $before, "(b) the source of $copy, after the copy is dropped");
 	is($cached->($copy_oid), '', "(d) $copy dropped: its cache files are gone");
 	is($cached->($app_oid), $spaces->(qw(apart pg_default)), "(d) and the source's are not");
@@ -92,6 +98,7 @@ lives_on($node, 'app', '(b) the source after its own', 20001);
 my $app = $oid->('app');
 my $before = answers($node, 'app');
 $sql->('ALTER DATABASE app SET TABLESPACE elsewhere');
+$hours_pass->();
 same_answers(answers($node, 'app'), $before, '(c) the database moved');
 verified($node, 'app', '(c) the database moved');
 is($cached->($app), $spaces->(qw(apart elsewhere)), '(d) its cache files are where it is now, and no longer where it was');
@@ -104,6 +111,7 @@ lives_on($node, 'app', '(c) the database moved', 30001);
 	my $there = answers($node, 'app');
 	$sql->('CHECKPOINT');
 	rename($home, "$home.away") or die "$home: $!";
+	$hours_pass->();
 	same_answers(answers($node, 'plain'), $plain, '(d) beside a tablespace that is away');
 	is($cached->($app), $spaces->(qw(apart elsewhere)), '(d) which keeps its cache');
 	rename("$home.away", $home) or die "$home: $!";
@@ -123,7 +131,10 @@ lives_on($node, 'crashed', '(e) a copy replayed from WAL', 40001);
 # ---- (d) nothing of a dropped database stays, from any tablespace ----
 $sql->('DROP DATABASE app');
 delete $plain->{'an unlogged table'}; # (emptied by the crash)
-same_answers(answers($node, 'plain', 'an unlogged table'), $plain, '(d) app dropped: another database answers as before');
+answers($node, 'plain');
+isnt($cached->($app), '', '(d) app dropped: no sweep looks for its files before an hour is over');
+$hours_pass->();
+same_answers(answers($node, 'plain', 'an unlogged table'), $plain, '(d) then another database answers as before');
 is($cached->($app), '', '(d) and its queries sweep the cache files of app from every tablespace');
 $node->stop;
 done_testing();
