@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 use crate::bits::{Ticker, TICK};
-use crate::seg::{self, EncodeStop, Meta, Order, PositionsStop, SHIFT};
+use crate::seg::{self, EncodeStop, Meta, Order, PositionsStop, Ties, SHIFT};
 use crate::walk::{Key, Least, Walk};
 use crate::{bad_input, column, interrupted, refuse, refused, Params, Part, Schema, SchemaId, SegView, Segment, SegmentInfo};
 
@@ -177,7 +177,7 @@ fn shape(segs: &[SegView], schema: Option<&Schema>) -> io::Result<Shape> {
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
-    let (order, meta) = output_order(segs, schema, Ties::Inputs);
+    let (order, meta) = output_order(segs, schema, Ties::Added);
     let by = meta.order_field.unwrap_or(0) as usize;
     let nc = schema.map_or(first.columns.len(), |s| s.columns.len());
     if schema.is_none() && segs.iter().any(|s| s.0.columns.len() != nc) {
@@ -673,7 +673,7 @@ impl crate::Merge {
     }
 
     fn sized(self, limit: Option<(u64, u64)>) -> io::Result<Sized> {
-        if self.ties != Ties::Inputs {
+        if self.ties != Ties::Added {
             return Err(bad_input("a prepared merge keeps its parts' order of equal lengths: the files of one build (Merge::as_one_build) merge by Merge::write_to or finish"));
         }
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
@@ -1233,17 +1233,6 @@ struct QueueState {
     workers: usize,
 }
 
-/// Which of two rows of one length comes first in a merge's output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Ties {
-    /// The earlier input's, and an input's rows in its own order. Merges of inserts and VACUUM go so:
-    /// where the heap reuses freed pages, a new segment's ids lie among the old ones', and by id a
-    /// term's postings would have to be interleaved.
-    Inputs,
-    /// The one of the lower id, as `Builder` orders rows (`Merge::as_one_build`).
-    Ids,
-}
-
 /// The order of a merge's output, and the identity and order field it records, for at least one input.
 ///
 /// The order is that of the first input that a field orders: one without a field, or merged only from
@@ -1254,11 +1243,11 @@ pub(crate) fn output_order(segs: &[SegView], schema: Option<&Schema>, ties: Ties
     let first = segs[0].0;
     let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some());
     let order = match ties {
-        Ties::Inputs => lead.map_or(Order::Added, |s| s.order()),
+        Ties::Added => lead.map_or(Order::Added, |s| s.order()),
         Ties::Ids => lead.unwrap_or(first).order(),
     };
     let field = || match ties {
-        Ties::Inputs => lead?.meta.order_field,
+        Ties::Added => lead?.meta.order_field,
         Ties::Ids => longest_field(segs),
     };
     let meta = match schema {
@@ -1312,13 +1301,13 @@ pub(crate) fn new_order(segs: &[SegView], order: Order, ties: Ties, by: usize, r
         }
         match (order, ties) {
             (Order::Added, _) => {}
-            (Order::Length, Ties::Inputs) => rows.sort_unstable(),
+            (Order::Length, Ties::Added) => rows.sort_unstable(),
             (Order::Length, Ties::Ids) => rows.sort_unstable_by_key(|&(dl, k, r)| (dl, segs[k as usize].0.id(r as usize), k, r)),
         }
         return pieces(rows.len(), t, |p| ids.extend(rows[p].iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize))));
     }
     match ties {
-        Ties::Inputs => merge_rows::<false>(segs, by, rows, ids, t),
+        Ties::Added => merge_rows::<false>(segs, by, rows, ids, t),
         Ties::Ids if segs.iter().all(|s| s.0.fields.is_empty()) => by_id(segs, rows, ids, t),
         Ties::Ids => merge_rows::<true>(segs, by, rows, ids, t),
     }
@@ -1430,7 +1419,7 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
     {
         site!(Charge::E1Rows);
         rows.try_reserve_exact(s.live).map_err(oom("a merge's rows"))?;
-        new_order(segs, sh.order, Ties::Inputs, sh.by, &mut rows, &mut ids, &mut t)?;
+        new_order(segs, sh.order, Ties::Added, sh.by, &mut rows, &mut ids, &mut t)?;
     }
     // the twin oracles' negative control (I13): one id renamed here and nowhere else
     #[cfg(feature = "oracle")]

@@ -49,16 +49,27 @@ const NONE: u32 = u32::MAX;
 /// How a segment numbers its rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Order {
-    /// Shortest rows first. `Builder` and the merge of one build's files (`Merge::as_one_build`) put
-    /// equal lengths in the order of their ids, and all rows if there is no text field, so a build
-    /// gives a set of rows one order, however its files split it. Every other merge leaves equal lengths
-    /// input after input, each one's in its own order (`prepared::Ties`), and rows without text as
-    /// `Added`. Bounds for ranked search are tight; a host maps rows to its ids with `Index::ids`.
+    /// Shortest rows first, equal lengths as `Ties` says. Bounds for ranked search are tight; a host maps
+    /// rows to its ids with `Index::ids`. Without a text field, only a build's rows have an order to
+    /// take, their ids'; all others are `Added`.
     #[default]
     Length,
     /// As added (or, after a merge, segment by segment). Row masks then line up with the host's own
     /// row order, at the price of looser bounds for ranked search.
     Added,
+}
+
+/// Which of two rows of one length comes first (`Order::Length`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ties {
+    /// The one added first; in a merge the earlier input's, and an input's rows in its own order. What
+    /// inserts and VACUUM write goes so: where the heap reuses freed pages, ids come out of order and
+    /// lie among older segments', and by id a term's postings would have to be put in order anew.
+    Added,
+    /// The one of the lower id. One build's rows go so (`Builder::as_one_build`, `Merge::as_one_build`),
+    /// all of them if there is no text field: a build gives a set of rows one order, however its files
+    /// split it.
+    Ids,
 }
 
 /// Lower edges of the 256 length classes: every length up to 32, then steps of a sixteenth. A
@@ -4393,6 +4404,7 @@ pub struct Builder {
     meta: SegMeta,
     held: usize, // heap bytes of the term names, postings and column values held
     order: Order,
+    ties: Ties,
     fields: Vec<FieldBuild>,
     text: String,                         // one row's terms, back to back, reused
     spans: Vec<(std::ops::Range<usize>, u32, u16)>, // each term's place in `text`, its position and field
@@ -4661,13 +4673,13 @@ fn read_postings(bytes: &[u8], new_of: &[u32], positions: bool, entries: &mut Ve
     }
 }
 
-/// The rows of these lengths and ids, by length, equal lengths by id; all by id without lengths (no
-/// text field). A function of its own: inlined in `Builder::assemble`, its sorts made the loops over
-/// postings there 1% dearer.
+/// The rows of these lengths and ids, by length, equal lengths as `ties` says; without lengths (no text
+/// field), by that alone. A function of its own: inlined in `Builder::assemble`, its sorts made the
+/// loops over postings there 1% dearer.
 #[inline(never)]
-fn by_length(lengths: Option<&[u32]>, ids: &[u64]) -> Vec<u32> {
+fn by_length(lengths: Option<&[u32]>, ids: &[u64], ties: Ties) -> Vec<u32> {
     let mut rows: Vec<u32> = (0..ids.len() as u32).collect();
-    if !ids.is_sorted() {
+    if ties == Ties::Ids && !ids.is_sorted() {
         rows.sort_by_key(|&r| ids[r as usize]);
     }
     if let Some(lengths) = lengths {
@@ -4711,6 +4723,7 @@ impl Builder {
             meta: SegMeta { schema: SchemaId::default(), order_field: None },
             held: 0,
             order: Order::default(),
+            ties: Ties::Added,
             fields: Vec::new(),
             text: String::new(),
             spans: Vec::new(),
@@ -4732,6 +4745,17 @@ impl Builder {
     /// with `Interrupted` as soon as it returns true.
     pub fn interrupt(mut self, f: impl Fn() -> bool + Send + 'static) -> Builder {
         self.stop = Some(Box::new(f));
+        self
+    }
+
+    /// The segment is one of the files that a build splits its rows into: rows of one length go by id,
+    /// whatever order they are added in, and so do all rows if there is no text field.
+    /// `Merge::as_one_build` merges such files. (Under `order=added` rows stay as added.)
+    ///
+    /// Only a build needs this. It costs more where ids come out of order, so without it rows of one
+    /// length, and rows without text, stay as added.
+    pub fn as_one_build(mut self) -> Builder {
+        self.ties = Ties::Ids;
         self
     }
 
@@ -5043,15 +5067,18 @@ impl Builder {
 
     fn assemble(self) -> io::Result<Index> {
         self.interrupted()?;
-        let Builder { stop, mut meta, order, fields, terms, mut postings, ids, columns, .. } = self;
+        let Builder { stop, mut meta, mut order, ties, fields, terms, mut postings, ids, columns, .. } = self;
+        if fields.is_empty() && ties == Ties::Added {
+            order = Order::Added;
+        }
         // The field that orders rows: the schema's, else (a first build) the longest on average.
         meta.order_field = meta.order_field.or_else(|| {
             let nulls = |f: &FieldBuild| f.nulls.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
             longest(fields.iter().map(|f| (f.dl.iter().map(|&d| u64::from(d)).sum(), f.dl.len() as u64 - nulls(f))))
         });
-        // Final row of each added row: by length, equal lengths by id, or as added.
+        // Final row of each added row: by length, or as added.
         let by_new = match order {
-            Order::Length => by_length(meta.order_field.map(|f| &fields[f as usize].dl[..]), &ids),
+            Order::Length => by_length(meta.order_field.map(|f| &fields[f as usize].dl[..]), &ids, ties),
             Order::Added => (0..ids.len() as u32).collect(),
         };
         let mut new_of = vec![0u32; ids.len()];

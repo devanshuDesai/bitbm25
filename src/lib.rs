@@ -133,7 +133,7 @@ pub use seg::take_scratch_peak;
 pub use seg::set_scratch_observer;
 pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
 pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
-pub(crate) use seg::{Index, Order};
+pub(crate) use seg::{Index, Order, Ties};
 
 use scan::{QTerm, Seg, Sink};
 #[cfg(test)]
@@ -2780,14 +2780,14 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], field: u16, q: &'q Query, ext: Optio
 /// or none do.
 #[cfg(test)]
 pub(crate) fn merge(segs: &[SegView]) -> io::Result<Index> {
-    Ok(merged(segs, None, prepared::Ties::Inputs, None, 1, NEVER)?.finish())
+    Ok(merged(segs, None, Ties::Added, None, 1, NEVER)?.finish())
 }
 
 /// `merge` written straight to a file at `path`, on `threads` threads (0: one per core), holding a
 /// few batches of terms per thread in memory rather than the whole result. `scratch` is a directory
 /// for its temporary files. The file is the same whatever the number of threads.
 pub(crate) fn merge_to(segs: &[SegView], scratch: &Path, path: &Path, threads: usize) -> io::Result<()> {
-    merged(segs, None, prepared::Ties::Inputs, Some((scratch, path, None)), threads, NEVER)?.finish_durable_file()
+    merged(segs, None, Ties::Added, Some((scratch, path, None)), threads, NEVER)?.finish_durable_file()
 }
 
 /// The segment byte formats this build reads (`SegmentInfo::format_version`).
@@ -2872,7 +2872,7 @@ pub struct Merge {
     scratch: Option<std::path::PathBuf>,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
     schema: Option<Arc<Schema>>, // the index's current one (`in_schema`)
-    ties: prepared::Ties,
+    ties: Ties,
 }
 
 impl Merge {
@@ -2894,7 +2894,7 @@ impl Merge {
                 return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
             }
         }
-        Ok(Merge { parts, threads: 1, memory: None, scratch: None, stop: None, schema: None, ties: prepared::Ties::Inputs })
+        Ok(Merge { parts, threads: 1, memory: None, scratch: None, stop: None, schema: None, ties: Ties::Added })
     }
 
     /// The fewest heap bytes the merge needs: about 80 per input row, the output's lexicon, what
@@ -2917,15 +2917,16 @@ impl Merge {
         merge_needs(&views(&self.parts), self.threads)
     }
 
-    /// The parts are the files that the scanners of one build wrote: the output is the segment that one
-    /// builder given all their rows would write, whichever scanner had which. Rows of one length go by
-    /// id, and so do all rows if there is no text field. Where the schema names no order field, it is
-    /// the one that is longest over all the rows. (Files built as `order=added` stay part after part.)
+    /// The parts are the files that the scanners of one build wrote (`Builder::as_one_build`): the output
+    /// is the segment that one such builder given all their rows would write, whichever scanner had
+    /// which. Rows of one length go by id, and so do all rows if there is no text field. Where the
+    /// schema names no order field, it is the one that is longest over all the rows. (Files built as
+    /// `order=added` stay part after part.)
     ///
     /// Only a build needs this. It costs more where the parts' ids lie among each other's, so other
     /// merges don't ask for it, and `prepare` refuses it (`InvalidInput`).
     pub fn as_one_build(mut self) -> Merge {
-        self.ties = prepared::Ties::Ids;
+        self.ties = Ties::Ids;
         self
     }
 
@@ -3062,12 +3063,12 @@ const MERGE_BATCH: u64 = 16 << 20;
 
 /// A merge without a scratch directory: the segment assembled in memory (`Merge::write_to`'s
 /// path without one, and `Merge::finish`).
-fn merged_in_memory(segs: &[SegView], schema: Option<&Schema>, ties: prepared::Ties, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<Segment> {
+fn merged_in_memory(segs: &[SegView], schema: Option<&Schema>, ties: Ties, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<Segment> {
     Ok(Segment(Arc::new(merged(segs, schema, ties, None, threads, stop)?.finish())))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn merged(segs: &[SegView], schema: Option<&Schema>, ties: prepared::Ties, file: Option<(&Path, &Path, Option<&seg::Held>)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
+fn merged(segs: &[SegView], schema: Option<&Schema>, ties: Ties, file: Option<(&Path, &Path, Option<&seg::Held>)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
     let Some(&(first, _)) = segs.first() else {
         // no rows: the schema's segment (its identity, fields and columns), else today's one field
         let field = |cfg: seg::FieldCfg| seg::FieldInput { cfg, dl: Vec::new(), nulls: None, ext: Vec::new() };
