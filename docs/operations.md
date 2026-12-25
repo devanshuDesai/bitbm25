@@ -428,7 +428,8 @@ take can differ from their lengths. The value doesn't tell which segments have a
 build the missing files, run `bitbm25.prewarm`.
 
 VACUUM tries to delete the cache files of segments whose pages it recycles. On any server, a backend
-that opens the index also runs a sweep, at most once a minute, that removes stale files.
+that opens the index also runs a sweep, at most once a minute, that removes stale files, and the
+files of databases that were dropped or moved out of a tablespace.
 
 A backend lets go of the cache files of merged-away segments when it next opens the index. Until
 then, an idle pooled connection can hold the disk space of deleted files, which a directory listing
@@ -642,10 +643,25 @@ check an index, run `bitbm25.verify` on it, as
 [Check an index with `bitbm25.verify`](#check-an-index-with-bitbm25verify) describes.
 `deep => false` gives a faster check that skips re-encoding every term.
 
-A logical dump with `pg_dump` is not tested. Restoring one runs `CREATE EXTENSION` and each
-`CREATE INDEX`, which builds the index again from its table.
+A logical dump with `pg_dump` holds each index's definition, not its pages. Restoring it builds the
+index again from its table, as [Move with a dump](versioning.md#move-with-a-dump) describes.
 
 After a crash, an unlogged table is empty, and its bitbm25 index is empty and valid.
+
+## Copy, move or drop a database
+
+`CREATE DATABASE ... TEMPLATE` copies a database's bitbm25 indexes with their pages, by either
+strategy. The copy answers as its template does and builds cache files of its own. Afterwards, writes
+and VACUUM in one database neither change nor block the other's index.
+
+`ALTER DATABASE ... SET TABLESPACE` moves the pages. Cache files are kept by tablespace, so the next
+queries build them again. Run the prewarm script after the move.
+
+`DROP DATABASE` leaves the database's cache files, and `SET TABLESPACE` those of the old place. The
+next [sweep](#cache-size) in any database of the server removes them. If no database has a bitbm25
+index left, no backend runs a sweep, and you can delete `$PGDATA/bitbm25_cache`.
+
+`pg/t/066_copies.pl` tests all of this.
 
 ## Maintenance
 
@@ -827,5 +843,6 @@ queries, use the switchover above, not `ALTER INDEX ... SET` followed by `REINDE
 - Idle pooled connections can hold the disk space of deleted cache files.
 - Many writers in flight, or many writers that crashed since the last VACUUM, can fill the
   metapage, and writes then fail with `bitbm25 metapage is full`.
-- `pg_upgrade`, and databases created from a template that has an index, are not tested.
+- [What isn't tested](versioning.md#what-isnt-tested) lists the ways to a new major version of Postgres
+  that no test covers.
 - Write throughput under load and memory are not measured yet.

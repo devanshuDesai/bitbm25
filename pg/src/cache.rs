@@ -1344,7 +1344,8 @@ fn relfilenumber_in_use(spc: pg_sys::Oid, relnum: u32) -> bool {
 /// Removes this database's cache files nobody will use again: final files of this index absent from
 /// its manifest (whose segments are `listed`, as the caller read them; `remove_unlisted`),
 /// temporary files no process is writing (`stale_temp`), and directories of old incarnations or of
-/// relations no transaction has or may still have (`relfilenumber_in_use`). At most once a minute
+/// relations no transaction has or may still have (`relfilenumber_in_use`); and the cache of every
+/// database that is gone from its tablespace (`sweep_databases`). At most once a minute
 /// per backend unless forced. Best effort, and never an error of the statement that ran it (review
 /// M5): it runs in an internal subtransaction (`diag::catching`), and whatever fails (a file system
 /// error, a lock or catalog read refused, a standby's recovery conflict) is logged and waits for
@@ -1405,6 +1406,44 @@ fn sweep_now(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry]) {
     if !doomed.is_empty() {
         sync_removal(db_dir);
     }
+    sweep_databases();
+}
+
+/// Removes the cache of each database that has no directory in its tablespace any more, in any database
+/// of the server: it was dropped, or moved to another tablespace, so no backend opens an index there and
+/// sweeps for it. Postgres makes a database's directory in a tablespace before the first relation's file
+/// there, so a cache without one is nobody's. It costs a listing of the root and of each tablespace's
+/// directory, and a `stat` for each database that has a cache.
+fn sweep_databases() {
+    for (spc, dir) in numbered(Path::new(ROOT)) {
+        let gone: Vec<PathBuf> = numbered(&dir).into_iter().filter(|&(db, _)| database_gone(spc, db)).map(|(_, cache)| cache).collect();
+        for cache in &gone {
+            let _ = fs::remove_dir_all(cache);
+        }
+        if !gone.is_empty() {
+            sync_removal(&dir);
+        }
+    }
+}
+
+/// The entries of `dir` whose names are numbers, as the cache names tablespaces and databases.
+fn numbered(dir: &Path) -> Vec<(u32, PathBuf)> {
+    fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| Some((e.file_name().to_str()?.parse::<u32>().ok()?, e.path()))).collect()
+}
+
+/// Whether database `db` has no directory in tablespace `spc`.
+fn database_gone(spc: u32, db: u32) -> bool {
+    if spc == pg_sys::GLOBALTABLESPACE_OID.to_u32() {
+        return false; // (no index is there, and GetDatabasePath asserts that no database is)
+    }
+    // SAFETY: a palloc'd, NUL-terminated path, copied and freed.
+    let path = unsafe {
+        let p = pg_sys::GetDatabasePath(pg_sys::Oid::from(db), pg_sys::Oid::from(spc));
+        let path = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+        pg_sys::pfree(p.cast());
+        path
+    };
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 /// Whether a temporary file named `<name>.tmp.<rest>` is no process's: its process is gone, or
