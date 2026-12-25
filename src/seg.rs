@@ -1982,9 +1982,14 @@ struct FieldHead<'a> {
 /// The header of a segment file whose sections, in file order, are `secs` (kind, index, length,
 /// crc), up to its checksum's end.
 fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fields: &[FieldHead], columns: &[(&ColumnSpec, bool, [u16; 4])], secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
+    header_in(Vec::with_capacity(header_bytes(fields.len(), columns.len(), secs.len())), order, ids_code, rows, terms, meta, fields, columns, secs)
+}
+
+/// `header`, in `h`, which is empty.
+#[allow(clippy::too_many_arguments)]
+fn header_in(mut h: Vec<u8>, order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fields: &[FieldHead], columns: &[(&ColumnSpec, bool, [u16; 4])], secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
     let (table, crc_at) = header_layout(fields.len(), columns.len(), secs.len());
     let data_at = (crc_at + 4).next_multiple_of(8);
-    let mut h = Vec::with_capacity(data_at);
     h.extend_from_slice(MAGIC);
     h.extend_from_slice(&VERSION.to_le_bytes());
     h.extend_from_slice(&(secs.len() as u32).to_le_bytes());

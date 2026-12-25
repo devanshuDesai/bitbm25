@@ -10,7 +10,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use super::*;
-use crate::scratch::{Block, Heap, Kept, Scratch, Spool, Stop, PIECE, REGION};
+use crate::scratch::{vector, Block, Heap, Kept, Room, Scratch, Spool, Stop, PIECE, REGION};
 
 /// A stretch of the output's rows that one run holds one after another.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,7 +29,7 @@ pub(crate) struct Env<'s> {
     pub(crate) heap: Heap,
     pub(crate) scratch: &'s dyn Scratch,
     pub(crate) stop: Stop<'s>,
-    pub(crate) write: usize,
+    write: std::cell::Cell<usize>,
 }
 
 /// The write buffers a merge may have open at once, spools that grow counted at half as much again:
@@ -39,17 +39,29 @@ const BUFFERS: usize = 14;
 impl<'s> Env<'s> {
     /// For a merge in `memory` bytes.
     pub(crate) fn new(memory: usize, scratch: &'s dyn Scratch, stop: &'s dyn Fn() -> bool) -> Env<'s> {
-        Env { heap: Heap::new(memory), scratch, stop: Stop::new(stop), write: (memory / 128).clamp(8 << 10, 1 << 20) }
+        let env = Env { heap: Heap::new(memory), scratch, stop: Stop::new(stop), write: Default::default() };
+        env.size_buffers();
+        env
+    }
+
+    /// Sizes the write buffers made from now on by what is left of the budget.
+    pub(crate) fn size_buffers(&self) {
+        self.write.set((self.heap.left() / 128).clamp(8 << 10, 1 << 20));
+    }
+
+    /// The bytes of a write buffer.
+    pub(crate) fn write(&self) -> usize {
+        self.write.get()
     }
 
     /// What is left of the budget for something whose size is a choice.
     pub(crate) fn share(&self) -> usize {
-        self.heap.left().saturating_sub(BUFFERS * self.write)
+        self.heap.left().saturating_sub(BUFFERS * self.write())
     }
 
     /// A spool whose share is one write buffer.
     pub(crate) fn spool<T: crate::Plain>(&self) -> io::Result<Spool<'s, T>> {
-        Spool::new(&self.heap, self.scratch, self.write)
+        Spool::new(&self.heap, self.scratch, self.write())
     }
 }
 
@@ -147,33 +159,34 @@ impl<'p, 's> Pack<'p, 's> {
 /// Writes bits whose places ascend: the words between them are zeros.
 struct Sparse<'p, 's> {
     out: &'p mut Spool<'s, u64>,
+    stop: &'p Stop<'p>,
     acc: u64,
     at: usize, // the word `acc` is
 }
 
 impl<'p, 's> Sparse<'p, 's> {
-    fn new(out: &'p mut Spool<'s, u64>) -> Self {
-        Sparse { out, acc: 0, at: 0 }
+    fn new(out: &'p mut Spool<'s, u64>, stop: &'p Stop<'p>) -> Self {
+        Sparse { out, stop, acc: 0, at: 0 }
     }
 
     /// `bits`, which stay inside a word, from bit `pos` on.
     #[inline]
     fn or(&mut self, pos: usize, bits: u64) -> io::Result<()> {
-        while self.at < pos >> 6 {
-            self.out.push(self.acc)?;
-            self.acc = 0;
-            self.at += 1;
-        }
+        self.reach(pos >> 6)?;
         self.acc |= bits << (pos & 63);
         Ok(())
     }
 
-    /// Zeros up to `words` words in all.
-    fn done(mut self, words: usize) -> io::Result<()> {
-        while self.at < words {
+    /// The words before the `word`-th.
+    #[inline]
+    fn reach(&mut self, word: usize) -> io::Result<()> {
+        while self.at < word {
             self.out.push(self.acc)?;
             self.acc = 0;
             self.at += 1;
+            if self.at % PIECE == 0 {
+                self.stop.tick(PIECE)?;
+            }
         }
         Ok(())
     }
@@ -216,26 +229,26 @@ impl Against {
 }
 
 /// For each of `n` ranges of `1 << shift` rows, calls `f` with its number and how many of `rows` come
-/// before it.
+/// before it. (A range may be longer than a u32 counts: a rare term's samples are that far apart.)
 fn starts(rows: &[u32], shift: u32, n: usize, stop: &Stop, mut f: impl FnMut(usize, usize) -> io::Result<()>) -> io::Result<()> {
     let mut g = 0;
+    let mut upto = |end: usize, i: usize| -> io::Result<()> {
+        while g < end {
+            f(g, i)?;
+            g += 1;
+            if g % PIECE == 0 {
+                stop.tick(PIECE)?;
+            }
+        }
+        Ok(())
+    };
     for (c, rows) in rows.chunks(PIECE).enumerate() {
         stop.tick(rows.len())?;
         for (i, &r) in rows.iter().enumerate() {
-            while g <= (r >> shift) as usize {
-                f(g, c * PIECE + i)?;
-                g += 1;
-            }
+            upto((r as u64 >> shift) as usize + 1, c * PIECE + i)?;
         }
     }
-    while g < n {
-        f(g, rows.len())?;
-        g += 1;
-        if g % PIECE == 0 {
-            stop.tick(PIECE)?;
-        }
-    }
-    Ok(())
+    upto(n, rows.len())
 }
 
 /// `write_term`, front to back: each part of the encoding is made from the start of `rows` and
@@ -283,28 +296,28 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
         write_ef(rows, n_rows, l, s, post, stop)?;
     } else if bitmap <= bytes {
         m.kind |= FORM_BITMAP;
-        let mut w = Sparse::new(post);
+        let mut w = Sparse::new(post, stop);
         for rows in rows.chunks(PIECE) {
             stop.tick(rows.len())?;
             for &r in rows {
                 w.or(r as usize, 1)?;
             }
         }
-        w.done(blocks)?;
+        w.reach(blocks)?;
         let mut rank = Pack::new(post);
         starts(rows, SHIFT + 3, eighths, stop, |_, i| rank.put(i as u64, 32))?;
         rank.done()?;
     } else {
         m.kind |= FORM_BYTES;
         // which 8-row groups of each block hold a row
-        let mut w = Sparse::new(post);
+        let mut w = Sparse::new(post, stop);
         for rows in rows.chunks(PIECE) {
             stop.tick(rows.len())?;
             for &r in rows {
                 w.or((r >> 3) as usize, 1)?;
             }
         }
-        w.done(eighths)?;
+        w.reach(eighths)?;
         // the groups and the rows before every 8th block, and in all
         let (mut n, mut last, mut g) = (0u64, NONE, 0usize);
         for (c, rows) in rows.chunks(PIECE).enumerate() {
@@ -313,6 +326,9 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
                 while g <= (r >> (SHIFT + 3)) as usize {
                     post.push(n | ((c * PIECE + i) as u64) << 32)?;
                     g += 1;
+                    if g % PIECE == 0 {
+                        stop.tick(PIECE)?;
+                    }
                 }
                 n += (r >> 3 != last) as u64;
                 last = r >> 3;
@@ -321,9 +337,12 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
         while g <= eighths {
             post.push(n | (df as u64) << 32)?;
             g += 1;
+            if g % PIECE == 0 {
+                stop.tick(PIECE)?;
+            }
         }
         // each such group's rows, and a spare word
-        let mut w = Sparse::new(post);
+        let mut w = Sparse::new(post, stop);
         let (mut n, mut last) = (0usize, rows[0] >> 3);
         for rows in rows.chunks(PIECE) {
             stop.tick(rows.len())?;
@@ -333,7 +352,7 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
                 w.or(8 * n + (r & 7) as usize, 1)?;
             }
         }
-        w.done(groups.div_ceil(8) + 1)?;
+        w.reach(groups.div_ceil(8) + 1)?;
     }
     write_tfs(tfs, &mut m, post, stop)?;
 
@@ -343,7 +362,7 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
         m.kind |= BOUNDS;
     }
     let (n, shift) = by.unwrap_or((0, 0));
-    let mut w = Sparse::new(post);
+    let mut w = Sparse::new(post, stop);
     let (mut at, mut most) = (0usize, 0u8);
     for c in 0..df.div_ceil(PIECE) {
         let c = c * PIECE..df.min((c + 1) * PIECE);
@@ -364,7 +383,7 @@ pub(crate) fn write_term(rows: &[u32], tfs: &[u32], f: &mut Against, post: &mut 
     if by.is_some() {
         w.or(8 * at, most as u64)?;
     }
-    w.done(n.div_ceil(8))?;
+    w.reach(n.div_ceil(8))?;
     Ok(m)
 }
 
@@ -380,14 +399,14 @@ fn write_ef(rows: &[u32], universe: usize, l: u32, s: u32, out: &mut Spool<u64>,
         }
     }
     low.done()?;
-    let mut w = Sparse::new(out);
+    let mut w = Sparse::new(out, stop);
     for (c, rows) in rows.chunks(PIECE).enumerate() {
         stop.tick(rows.len())?;
         for (i, &r) in rows.iter().enumerate() {
             w.or((r >> l) as usize + c * PIECE + i, 1)?;
         }
     }
-    w.done(high)?;
+    w.reach(high)?;
     // a bucket starts after a zero for each one before it and a one for each row before it
     let buckets = ((universe.max(1) - 1) >> l) + 1;
     let mut samples = Pack::new(out);
@@ -700,17 +719,22 @@ fn read_positions(p: &Postings, first: usize, tfs: &[u32], out: &mut [u32], stop
         Positions::Inline { lex, at } => {
             for (&start, &tf) in at[first..].iter().zip(tfs) {
                 let (mut pos, mut last) = (start, 0);
-                for o in &mut out[n..n + tf as usize] {
-                    last += get_varint(lex, &mut pos) as u32;
-                    *o = last;
+                for out in out[n..n + tf as usize].chunks_mut(PIECE) {
+                    stop.tick(out.len())?;
+                    for o in out {
+                        last += get_varint(lex, &mut pos) as u32;
+                        *o = last;
+                    }
                 }
                 n += tf as usize;
             }
         }
         Positions::Packed { chunks, data } => {
-            let (mut i, mut bit, mut width) = (first, 0, 0);
+            let (mut i, mut bit, mut width, mut told) = (first, 0, 0, 0);
             for &tf in tfs {
                 if i % 64 == 0 || i == first {
+                    stop.tick((n - told).min(PIECE))?;
+                    told = n;
                     let chunk = chunks[i >> 6];
                     (bit, width) = ((chunk & (!0 >> 8)) as usize, (chunk >> 56) as u32);
                     if i % 64 != 0 {
@@ -732,7 +756,7 @@ fn read_positions(p: &Postings, first: usize, tfs: &[u32], out: &mut [u32], stop
                 while k < tf {
                     let mut w = bits::window(data, from);
                     if k as usize % PIECE < 64 && tf as usize > PIECE {
-                        stop.tick(64)?;
+                        stop.tick(PIECE)?;
                     }
                     while w != 0 && k < tf {
                         let high = (from + w.trailing_zeros() as usize - high_at) as u32 - k;
@@ -745,6 +769,54 @@ fn read_positions(p: &Postings, first: usize, tfs: &[u32], out: &mut [u32], stop
                 }
                 n += tf as usize;
                 bit += pos_bits(tf, width);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The positions of a run's `nth` posting, whose tf is `tf`, onto `out`, however many they are.
+fn copy_positions(p: &Postings, nth: usize, tf: u32, out: &mut Spool<u32>, stop: &Stop) -> io::Result<()> {
+    match p.positions {
+        Positions::None => {}
+        Positions::Inline { lex, at } => {
+            let (mut pos, mut last) = (at[nth], 0);
+            for k in 0..tf as usize {
+                if k % PIECE == 0 {
+                    stop.tick(PIECE)?;
+                }
+                last += get_varint(lex, &mut pos) as u32;
+                out.push(last)?;
+            }
+        }
+        Positions::Packed { chunks, data } => {
+            let chunk = chunks[nth >> 6];
+            let width = (chunk >> 56) as u32;
+            let mut bit = (chunk & (!0 >> 8)) as usize;
+            if !nth.is_multiple_of(64) {
+                bit += p.pos_bits_between(nth & !63, nth, width);
+            }
+            if tf == 1 {
+                return out.push(bits::get(data, bit, width));
+            }
+            // as `read_positions`
+            let l = width - tf.ilog2();
+            let high_at = bit + (tf * l) as usize;
+            let (mut k, mut from, mut told) = (0u32, high_at, 0);
+            while k < tf {
+                if k >= told {
+                    stop.tick(PIECE)?;
+                    told = k + PIECE as u32;
+                }
+                let mut w = bits::window(data, from);
+                while w != 0 && k < tf {
+                    let high = (from + w.trailing_zeros() as usize - high_at) as u32 - k;
+                    let low = if l > 0 { bits::get(data, bit + (k * l) as usize, l) } else { 0 };
+                    out.push(high << l | low)?;
+                    k += 1;
+                    w &= w - 1;
+                }
+                from += 64;
             }
         }
     }
@@ -849,16 +921,9 @@ impl Gather {
     /// or the arena can't hold them. `maps`: for each run, the output's row of each of its rows, which
     /// ascends unless `sorted` has the run.
     pub(crate) fn read(&mut self, env: &Env, parts: &[Part], most: usize, positions: bool, maps: &[&[u32]], sorted: &[Option<Kept<u32>>]) -> io::Result<Option<Gathered<'_>>> {
-        let limit = self.limit;
-        self.read_in(env, parts, most, positions, maps, sorted, limit)
-    }
-
-    /// `read`, in an arena of at most `limit` words.
-    #[allow(clippy::too_many_arguments)]
-    fn read_in(&mut self, env: &Env, parts: &[Part], most: usize, positions: bool, maps: &[&[u32]], sorted: &[Option<Kept<u32>>], limit: usize) -> io::Result<Option<Gathered<'_>>> {
         let mut need = most;
         let (n, total, merged, second) = loop {
-            if need > limit {
+            if need > self.limit {
                 return Ok(None);
             }
             if need > self.arena.len() {
@@ -1040,9 +1105,10 @@ impl Spilled {
 
 impl Gather {
     /// `read` for a term of any size: a stretch of the output's rows at a time, each as large as the
-    /// arena takes, into files. A stretch of one row is taken whatever its positions need.
+    /// arena takes, into files. One row is one posting of one run: where the arena can't take its
+    /// positions either, they are copied as they are read.
     pub(crate) fn read_stretches(&mut self, env: &Env, parts: &mut [Part], positions: bool, maps: &[&[u32]], sorted: &[Option<Kept<u32>>], total: usize) -> io::Result<Spilled> {
-        let part = || Spool::sized(&env.heap, env.scratch, env.write / 4);
+        let part = || Spool::sized(&env.heap, env.scratch, env.write() / 4);
         let (mut rows, mut tfs, mut at): (Spool<u32>, Spool<u32>, Spool<u32>) = (part()?, part()?, part()?);
         for part in parts.iter_mut() {
             if sorted[part.run].is_some() {
@@ -1064,14 +1130,7 @@ impl Gather {
                 };
                 part.rows = start..start + rest as u32;
             }
-            let limit = if len == 1 { usize::MAX } else { self.limit };
-            match self.read_in(env, parts, most.min(end - from).max(1), positions, maps, sorted, limit)? {
-                None if len == 1 => return Err(invalid("a run's term holds more rows than its lexicon says")),
-                // again from the same row, half as far
-                None => {
-                    parts.iter_mut().for_each(|p| p.rows.end = p.rows.start);
-                    len = (len / 2).max(1);
-                }
+            match self.read(env, parts, most.min(end - from).max(1), positions, maps, sorted)? {
                 Some(got) => {
                     rows.extend(got.rows)?;
                     tfs.extend(got.tfs)?;
@@ -1084,9 +1143,26 @@ impl Gather {
                     if got.rows.len() < most / 4 {
                         len = len.saturating_mul(2).min(total);
                     }
-                    from = end;
+                }
+                None if len == 1 => {
+                    let (row, tf) = match self.read(env, parts, 1, false, maps, sorted)? {
+                        Some(Gathered { rows: &[row], tfs: &[tf], .. }) => (row, tf),
+                        _ => return Err(invalid("a run's term holds more rows than its lexicon says")),
+                    };
+                    rows.push(row)?;
+                    tfs.push(tf)?;
+                    let j = (0..parts.len()).find(|&j| self.from[j] < self.from[j + 1]).expect("the posting is a part's");
+                    let first = self.first[j] as usize;
+                    copy_positions(&parts[j].p, parts[j].listed.as_ref().map_or(first, |list| list[first].nth as usize), tf, &mut at, &env.stop)?;
+                }
+                // again from the same row, half as far
+                None => {
+                    parts.iter_mut().for_each(|p| p.rows.end = p.rows.start);
+                    len = (len / 2).max(1);
+                    continue;
                 }
             }
+            from = end;
         }
         Ok(Spilled { rows: rows.finish()?, tfs: tfs.finish()?, positions: at.finish()? })
     }
@@ -1108,11 +1184,14 @@ fn list(env: &Env, p: &Postings, map: &[u32]) -> io::Result<Kept<Listed>> {
         }
         Ok(())
     };
-    crate::scratch::sorted(&env.heap, env.scratch, &env.stop, p.df, env.write, |a: &Listed, b| a.new.cmp(&b.new), fill, |x| out.push(x))?;
+    crate::scratch::sorted(&env.heap, env.scratch, &env.stop, p.df, env.write(), |a: &Listed, b| a.new.cmp(&b.new), fill, |x| out.push(x))?;
     out.finish_within(REGION) // each run may have one
 }
 
 // ---- The lexicon.
+
+/// The bytes of a group of keys that `key_room` takes for the longest of them.
+const SHORT_GROUP: usize = 4 << 10;
 
 /// `LexWriter`, its two arrays going to spools.
 pub(crate) struct Lexicon<'s> {
@@ -1221,6 +1300,40 @@ impl<'s> Lexicon<'s> {
 }
 
 impl Index {
+    /// At least the length of its longest key, and at most that or `SHORT_GROUP`, without a key read
+    /// into memory. A group of the lexicon is no shorter than its keys. A longer group is looked into: rare
+    /// terms have their positions there too.
+    pub(crate) fn key_room(&self, stop: &Stop) -> io::Result<usize> {
+        let (lex, heads) = (&self.lex[..], &self.lex_heads[..]);
+        let mut longest = 0;
+        for (g, heads_of) in heads.chunks(PIECE).enumerate() {
+            stop.tick(heads_of.len())?;
+            for (i, &at) in heads_of.iter().enumerate() {
+                let g = g * PIECE + i;
+                let len = heads.get(g + 1).map_or(lex.len(), |&e| e as usize).min(lex.len()).saturating_sub(at as usize);
+                if len <= longest.max(SHORT_GROUP) {
+                    longest = longest.max(len);
+                    continue;
+                }
+                stop.tick(LEX_GROUP)?;
+                let (mut pos, mut field) = (at as usize, [0; 2]);
+                for _ in 0..LEX_GROUP.min(self.n_terms.saturating_sub(g * LEX_GROUP)) {
+                    let shared = get_varint(lex, &mut pos) as usize;
+                    let len = get_varint(lex, &mut pos) as usize;
+                    longest = longest.max(shared.saturating_add(len).min(lex.len()));
+                    // the key's first two bytes, which say its field
+                    for (i, b) in field.iter_mut().enumerate().skip(shared) {
+                        *b = lex.get(pos.saturating_add(i - shared)).copied().unwrap_or(0);
+                    }
+                    pos = pos.saturating_add(len);
+                    let f = key_field(&field, self.multi()) as usize;
+                    Meta::skip(lex, &mut pos, self.fields.get(f).is_some_and(|f| f.pos.is_some()));
+                }
+            }
+        }
+        Ok(longest)
+    }
+
     /// The postings of `m`, which has one or two, as another segment's lexicon would keep them; their
     /// rows are this segment's.
     pub(crate) fn inline(&self, m: &Meta) -> impl Iterator<Item = Inline<'_>> {
@@ -1259,10 +1372,10 @@ pub(crate) struct Output<'o> {
 }
 
 impl<'o> Output<'o> {
-    /// A file of `sections` sections after a header of `head` bytes.
-    pub(crate) fn new(env: &Env, to: &'o mut dyn Target, head: usize, sections: usize) -> io::Result<Output<'o>> {
+    /// A file whose header takes `head` bytes, and its sections' entries `secs`.
+    pub(crate) fn new(env: &Env, to: &'o mut dyn Target, head: usize, secs: Block<(u16, u16, u64, u32)>) -> io::Result<Output<'o>> {
         to.seek(SeekFrom::Start(head as u64))?;
-        Ok(Output { to, buf: env.heap.block(env.write.max(8))?, summed: 0, len: 0, crc: crc32fast::Hasher::new(), secs: env.heap.block(sections)?, bytes: head as u64 })
+        Ok(Output { to, buf: env.heap.block(env.write())?, summed: 0, len: 0, crc: crc32fast::Hasher::new(), secs, bytes: head as u64 })
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1318,17 +1431,25 @@ impl<'o> Output<'o> {
         self.close(S_COL_OFFS + k, c)
     }
 
-    /// Writes the header: the file's length.
-    pub(crate) fn finish(mut self, env: &Env, s: &Summary) -> io::Result<u64> {
+    /// Writes the header, in the room that `header_room` made for it: the file's length.
+    pub(crate) fn finish(mut self, env: &Env, s: &Summary, room: Room) -> io::Result<u64> {
         self.flush()?;
-        let _room = env.heap.room(header_bytes(s.fields.len(), s.columns.len(), self.secs.len()) + s.fields.len() * std::mem::size_of::<FieldHead>());
-        let heads: Vec<FieldHead> = s.fields.iter().map(|f| FieldHead { cfg: &f.cfg, dl_code: f.dl_code, rows: f.n, total_len: f.total_len, avgdl: f.avgdl }).collect();
-        let head = header(s.order, s.ids_code, s.rows as u64, s.terms as u64, s.meta, &heads, s.columns, &self.secs);
+        drop(room);
+        let mut heads = env.heap.block(s.fields.len())?;
+        s.fields.iter().for_each(|f| heads.push(FieldHead { cfg: &f.cfg, dl_code: f.dl_code, rows: f.n, total_len: f.total_len, avgdl: f.avgdl }));
+        let bytes = header_bytes(s.fields.len(), s.columns.len(), self.secs.len());
+        let _room = env.heap.room(bytes);
+        let head = header_in(vector(bytes)?, s.order, s.ids_code, s.rows as u64, s.terms as u64, s.meta, &heads, s.columns, &self.secs);
         self.to.seek(SeekFrom::Start(0))?;
         self.to.write_all(&head)?;
         self.to.flush()?;
         Ok(self.bytes)
     }
+}
+
+/// Room for the header of a segment of so many fields, columns and sections, which is made last.
+pub(crate) fn header_room(env: &Env, fields: usize, columns: usize, sections: usize) -> Room {
+    env.heap.room(header_bytes(fields, columns, sections) + fields * std::mem::size_of::<FieldHead>())
 }
 
 /// What a segment's header says beside its sections.
@@ -1462,7 +1583,7 @@ fn extents(fd: &FieldData, p: &Piece, at: &mut u32, mut f: impl FnMut(usize, u32
 /// Field `f`'s length of each row in the output's order, or with `wide` the larger of it and the
 /// row's extent. In memory if `fits`, else in a file.
 pub(crate) fn lengths<'s>(env: &Env<'s>, rows: &RowOrder, f: usize, wide: bool, fits: bool) -> io::Result<Kept<u32>> {
-    let mut out: Spool<u32> = Spool::sized(&env.heap, env.scratch, if fits { rows.total } else { env.write / 4 })?;
+    let mut out: Spool<u32> = Spool::sized(&env.heap, env.scratch, if fits { rows.total } else { env.write() / 4 })?;
     let mut at = env.heap.filled(if wide { rows.runs.len() } else { 0 }, 0u32)?;
     rows.pieces(env, |p| {
         let Some(fd) = rows.runs[p.run].fields.get(f) else { return out.extend_from((0..p.n).map(|_| 0)) };
@@ -1527,6 +1648,32 @@ fn class(least: Option<u32>) -> u8 {
     }
 }
 
+/// An analyzer's text form as a field's texts have it: its length, then its bytes, never held whole.
+fn put_text(out: &mut Output, text: &dyn std::fmt::Display) -> io::Result<()> {
+    use std::fmt::Write;
+    struct Length(u32);
+    impl Write for Length {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 += s.len() as u32;
+            Ok(())
+        }
+    }
+    struct Bytes<'x, 'o>(&'x mut Output<'o>, io::Result<()>);
+    impl Write for Bytes<'_, '_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.1 = self.0.put(s.as_bytes());
+            self.1.as_ref().map_or(Err(std::fmt::Error), |_| Ok(()))
+        }
+    }
+    let mut n = Length(0);
+    write!(n, "{text}").map_err(io::Error::other)?;
+    out.put(&n.0.to_le_bytes())?;
+    let mut to = Bytes(out, Ok(()));
+    let done = write!(to, "{text}");
+    to.1?;
+    done.map_err(io::Error::other)
+}
+
 /// Field `f`'s sections; `pos` its positions, if they aren't the file's first section.
 pub(crate) fn put_field(env: &Env, rows: &RowOrder, schema: Option<&Schema>, f: usize, plan: &FieldPlan, pos: &[u64], out: &mut Output) -> io::Result<()> {
     let field = |p: &Piece| rows.runs[p.run].fields.get(f);
@@ -1561,28 +1708,30 @@ pub(crate) fn put_field(env: &Env, rows: &RowOrder, schema: Option<&Schema>, f: 
         out.put(&[class(least)])?;
     }
     out.close(S_BLEN, f)?;
-    {
-        let own;
-        let cfg = match having(rows.runs, f) {
-            Some(fd) => &fd.cfg,
-            None => {
-                own = FieldCfg::of(&schema.expect("a field no run has is the schema's").fields[f]);
-                &own
+    match having(rows.runs, f) {
+        Some(fd) => {
+            put_text(out, &fd.cfg.analyzer)?;
+            put_text(out, &fd.cfg.search_analyzer)?;
+        }
+        // as `FieldCfg::of` has them
+        None => {
+            let spec = &schema.expect("a field no run has is the schema's").fields[f];
+            put_text(out, &spec.analyzer)?;
+            match &spec.search_analyzer {
+                Some(a) => put_text(out, a)?,
+                None => put_text(out, &"")?,
             }
-        };
-        // the settings made for a field no run has, and the section's bytes
-        let _room = env.heap.room(3 * (8 + texts_len(cfg)));
-        out.put(&cfg.texts())?;
-        out.close(S_TEXTS, f)?;
+        }
     }
+    out.close(S_TEXTS, f)?;
     if plan.nulls {
         let mut bits: Spool<u64> = env.spool()?;
-        let mut w = Sparse::new(&mut bits);
+        let mut w = Sparse::new(&mut bits, &env.stop);
         rows.pieces(env, |p| match field(&p) {
             Some(fd) if !fd.has_nulls() => Ok(()),
             fd => (0..p.n).filter(|&i| fd.is_none_or(|fd| fd.is_null(p.row(i)))).try_for_each(|i| w.or(p.new + i, 1)),
         })?;
-        w.done(rows.total.div_ceil(64))?;
+        w.reach(rows.total.div_ceil(64))?;
         out.copy(as_bytes(&bits.finish()?), &env.stop)?;
         out.close(S_NULLS, f)?;
     }
@@ -1608,21 +1757,62 @@ mod tests {
     use super::*;
     use crate::scratch::tests::Files;
 
-    /// Terms in every form of rows, frequencies and bounds encode to `write_term`'s and
-    /// `write_positions`' words, whether the words stay in memory or go to a file; and are read back.
-    #[test]
-    fn streamed_term_is_write_term() {
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
+    /// A term's words, and its positions', by `write_term` and `write_positions` of the prepared
+    /// merge's kind and of this module's, in memory and through files: the same. Returns its kind.
+    /// `dl` and `wid` make its field's lengths and widths, an entry for each of the segment's rows.
+    /// Without `positions` only the first is asked.
+    fn same_term(what: &str, rows: &[u32], tfs: &[u32], positions: Option<&[Vec<u32>]>, dl: &dyn Fn() -> Kept<u32>, wid: &dyn Fn() -> Kept<u32>) -> u8 {
+        let (mut post, mut pos) = (vec![5u64], vec![6u64, 7]);
+        let p = Params::default();
+        let mut meta = super::super::write_term(rows, tfs, &dl(), 41.5, p, &mut post);
+        let positions = positions.filter(|_| rows.len() > 2);
+        if let Some(positions) = positions {
+            meta.pos = pos.len() as u64;
+            super::super::write_positions(rows, tfs, &positions.concat(), &wid(), &mut pos);
+        }
+        for memory in [0, usize::MAX] {
+            let files = Files::default();
+            let env = Env::new(memory, &files, &|| false);
+            let mut f = Against::new(&env, p, 41.5, dl(), Some(wid())).unwrap();
+            let (mut post2, mut pos2): (Spool<u64>, Spool<u64>) = (env.spool().unwrap(), env.spool().unwrap());
+            post2.push(5).unwrap();
+            pos2.extend(&[6, 7]).unwrap();
+            let mut meta2 = write_term(rows, tfs, &mut f, &mut post2, &env.stop).unwrap();
+            if let Some(positions) = positions {
+                meta2.set_pos(pos2.len());
+                write_positions(rows, tfs, |i, _| &positions[i][..], &f, &mut pos2, &env.stop).unwrap();
+            }
+            assert_eq!(meta2, meta, "{what}");
+            assert!(post2.finish().unwrap()[..] == post, "{what}: postings");
+            assert!(pos2.finish().unwrap()[..] == pos, "{what}: positions");
+        }
+        meta.kind
+    }
+
+    fn xorshift(mut x: u64) -> impl FnMut() -> u64 {
+        move || {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
             x >> 11
-        };
+        }
+    }
+
+    /// Terms in every form of rows, frequencies and bounds encode to `write_term`'s and
+    /// `write_positions`' words, whether the words stay in memory or go to a file; and are read back.
+    #[test]
+    fn streamed_term_is_write_term() {
+        let mut next = xorshift(0x9e37_79b9_7f4a_7c15);
         let mut kinds = std::collections::BTreeSet::new();
         for n in [1usize, 63, 64, 65, 512, 4_097, 70_000, 300_000] {
             let dl: Vec<u32> = (0..n).map(|r| 1 + (r * 40 / n) as u32 * 9 + (next() % 3) as u32).collect();
             let wid: Vec<u32> = dl.iter().map(|&d| d + (next() % 20) as u32 * 50).collect();
+            let heap = Heap::new(usize::MAX);
+            let kept = |v: &[u32]| {
+                let mut b = heap.block(v.len()).unwrap();
+                b.extend(v);
+                Kept::from(b)
+            };
             for one_in in [1u64, 2, 5, 9, 14, 30, 130, 3_000, 40_000] {
                 for shape in 0..5u64 {
                     // together in stretches, or anywhere
@@ -1650,36 +1840,7 @@ mod tests {
                             p
                         })
                         .collect();
-                    let (mut post, mut pos) = (vec![5u64], vec![6u64, 7]);
-                    let p = Params::default();
-                    let mut meta = super::super::write_term(&rows, &tfs, &dl, 41.5, p, &mut post);
-                    if rows.len() > 2 {
-                        meta.pos = pos.len() as u64;
-                        super::super::write_positions(&rows, &tfs, &positions.concat(), &wid, &mut pos);
-                    }
-                    for memory in [0, usize::MAX] {
-                        let files = Files::default();
-                        let env = Env::new(memory, &files, &|| false);
-                        let kept = |v: &[u32]| {
-                            let mut b = env.heap.block(v.len()).unwrap();
-                            b.extend(v);
-                            Kept::from(b)
-                        };
-                        let mut f = Against::new(&env, p, 41.5, kept(&dl), Some(kept(&wid))).unwrap();
-                        let (mut post2, mut pos2): (Spool<u64>, Spool<u64>) = (env.spool().unwrap(), env.spool().unwrap());
-                        post2.push(5).unwrap();
-                        pos2.extend(&[6, 7]).unwrap();
-                        let mut meta2 = write_term(&rows, &tfs, &mut f, &mut post2, &env.stop).unwrap();
-                        if rows.len() > 2 {
-                            meta2.set_pos(pos2.len());
-                            write_positions(&rows, &tfs, |i, _| &positions[i][..], &f, &mut pos2, &env.stop).unwrap();
-                        }
-                        let what = format!("{} of {n} rows, shape {shape}", rows.len());
-                        assert_eq!(meta2, meta, "{what}");
-                        assert!(post2.finish().unwrap()[..] == post, "{what}: postings");
-                        assert!(pos2.finish().unwrap()[..] == pos, "{what}: positions");
-                    }
-                    kinds.insert(meta.kind);
+                    kinds.insert(same_term(&format!("{} of {n} rows, shape {shape}", rows.len()), &rows, &tfs, Some(&positions), &|| kept(&dl), &|| kept(&wid)));
                 }
             }
         }
@@ -1687,6 +1848,95 @@ mod tests {
         for rows in [0, FORM_BITMAP, FORM_BYTES] {
             for tfs in [0, TF_SMALL, TF_BYTES] {
                 assert!(kinds.iter().any(|k| k & FORM_MASK == rows && k & TF_MASK == tfs), "no term of rows {rows} and frequencies {tfs}");
+            }
+        }
+    }
+
+    /// The most rows a segment holds, and numbers of rows around the powers of two where a width or a
+    /// shift that follows them changes.
+    const UNIVERSES: [usize; 14] =
+        [1 << 16, (1 << 20) + 1, (1 << 26) - 1, 1 << 26, (1 << 26) + 1, (3 << 26) - 1, 3 << 26, (3 << 26) + 1, 1 << 30, (1 << 31) - 1, 1 << 31, (1 << 31) + 1, u32::MAX as usize - 64, u32::MAX as usize - 1];
+
+    /// `df` rows of `n`: at the start, at the end, and from one end to the other.
+    fn spread(df: usize, n: usize) -> [Vec<u32>; 3] {
+        [(0..df).map(|i| i as u32).collect(), (n - df..n).map(|r| r as u32).collect(), (0..df).map(|i| (i * (n - 1) / (df - 1)) as u32).collect()]
+    }
+
+    /// `write_ef` writes `Ef::write`'s words, however few rows there are of however many: a sample's
+    /// stretch of rows can be longer than a u32 counts.
+    #[test]
+    fn streamed_ef_is_ef_in_any_universe() {
+        for n in UNIVERSES {
+            for df in [3, 4, 7, 64, 65, 1_000] {
+                for rows in spread(df, n) {
+                    let l = (n / df).ilog2().max(SHIFT);
+                    for s in [3, 6] {
+                        let mut want = vec![9];
+                        Ef::write(&rows, n, l, s, &mut want);
+                        let files = Files::default();
+                        let env = Env::new(usize::MAX, &files, &|| false);
+                        let mut got: Spool<u64> = env.spool().unwrap();
+                        got.push(9).unwrap();
+                        write_ef(&rows, n, l, s, &mut got, &env.stop).unwrap();
+                        assert!(got.finish().unwrap()[..] == want, "{df} of {n} rows from {}, a sample every {} buckets", rows[0], 1 << s);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `streamed_term_is_write_term` for terms in segments of any size, their rows' lengths and
+    /// positions up to 32 bits too.
+    #[test]
+    fn streamed_term_is_write_term_in_any_universe() {
+        let mut next = xorshift(0x2545_f491_4f6c_dd1d);
+        let wide = [1u32, 2, 3, 1 << 16, (1 << 31) - 1, 1 << 31, (1 << 31) + 1, u32::MAX];
+        for n in UNIVERSES {
+            for df in [1, 2, 3, 4, 64, 65, 300] {
+                for rows in spread(df.max(2), n) {
+                    let rows = &rows[..df];
+                    let wids: Vec<u32> = rows.iter().map(|_| wide[next() as usize % wide.len()]).collect();
+                    let tfs: Vec<u32> = rows.iter().map(|_| [1, 1, 2, 3, 4, 18, 19, 255, 3_000][next() as usize % 9]).collect();
+                    let positions: Vec<Vec<u32>> = wids
+                        .iter()
+                        .zip(&tfs)
+                        .map(|(&wid, &tf)| {
+                            let mut p: Vec<u32> = (0..tf).map(|k| if k == 0 { wid - 1 } else { (next() % wid as u64) as u32 }).collect();
+                            p.sort_unstable();
+                            p
+                        })
+                        .collect();
+                    let table = |x: &[u32]| crate::scratch::tests::zeros_but(n, rows.iter().map(|&r| r as usize).zip(x.iter().copied()));
+                    same_term(&format!("{df} of {n} rows from {}", rows[0]), rows, &tfs, Some(&positions), &|| table(&wids), &|| table(&wids));
+                }
+            }
+        }
+        // the mask forms, which need a row in a few of the segment's
+        let n = (1 << 26) + 1;
+        for (form, rows) in [(FORM_BITMAP, (0..n as u32).step_by(8).collect::<Vec<_>>()), (FORM_BYTES, ((n - (1 << 23)) as u32..n as u32).collect())] {
+            let tfs = vec![1; rows.len()];
+            let none = || crate::scratch::tests::zeros_but(n, std::iter::empty());
+            assert_eq!(same_term(&format!("form {form} of {n} rows"), &rows, &tfs, None, &none, &none) & FORM_MASK, form);
+        }
+    }
+
+    /// The rows of a term in a segment of any size are read back.
+    #[test]
+    fn rows_are_read_in_any_universe() {
+        for n in UNIVERSES {
+            for rows in spread(5, n) {
+                let l = (n / 5).ilog2().max(SHIFT);
+                let mut words = Vec::new();
+                Ef::write(&rows, n, l, 6, &mut words);
+                let p = Postings { df: 5, rows: Rows::Ef(Ef::read(&words, 5, n, l, 6).0), tfs: Tfs::Ones, bounds: None, top: 0, segs: None, positions: Positions::None };
+                let map = crate::scratch::tests::zeros_but(n, rows.iter().map(|&r| (r as usize, !r)));
+                let new: Vec<u32> = rows.iter().map(|&r| !r).collect();
+                for (from, to) in [(0, 5), (0, 1), (4, 5), (1, 4)] {
+                    let range = if from == 0 { 0 } else { rows[from] }..if to == 5 { n as u32 } else { rows[to - 1] + 1 };
+                    let mut out = [0; 5];
+                    assert_eq!(read_rows(&p, range.clone(), &map, &mut out), Some((from, to - from)), "{range:?} of {n}");
+                    assert_eq!(out[..to - from], new[from..to], "{range:?} of {n}");
+                }
             }
         }
     }

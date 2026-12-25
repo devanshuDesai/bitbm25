@@ -28,7 +28,8 @@ pub trait Scratch {
 /// limit on temporary files) is an error.
 pub trait ScratchFile: Write + Seek {
     /// The finished file's bytes, mapped read-only at an address aligned to 8 bytes. The file is
-    /// deleted when the last user drops them.
+    /// deleted when the last user drops them. The merge doesn't flush a file before this: bytes that the
+    /// host still holds back go to the file here.
     fn map(self: Box<Self>) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>>;
 }
 
@@ -107,13 +108,8 @@ impl Heap {
 
     /// An empty block with room for exactly `n` items.
     pub(crate) fn block<T>(&self, n: usize) -> io::Result<Block<T>> {
-        let bytes = n.saturating_mul(std::mem::size_of::<T>());
-        let room = self.room(bytes);
-        #[cfg(feature = "oracle")]
-        let _site = crate::oracle::Site::enter(crate::oracle::BUILD_MERGE_SITE);
-        let mut v = Vec::new();
-        v.try_reserve_exact(n).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, format!("{bytes} bytes for a build's merge")))?;
-        Ok(Block { v, _room: room })
+        let room = self.room(n.saturating_mul(std::mem::size_of::<T>()));
+        Ok(Block { v: vector(n)?, _room: room })
     }
 
     /// A block of `n` items, all `x`.
@@ -122,6 +118,15 @@ impl Heap {
         b.v.resize(n, x);
         Ok(b)
     }
+}
+
+/// An empty vector with room for exactly `n` items, for a caller that has charged them.
+pub(crate) fn vector<T>(n: usize) -> io::Result<Vec<T>> {
+    #[cfg(feature = "oracle")]
+    let _site = crate::oracle::Site::enter(crate::oracle::BUILD_MERGE_SITE);
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, format!("{} bytes for a build's merge", n.saturating_mul(std::mem::size_of::<T>()))))?;
+    Ok(v)
 }
 
 /// Bytes charged to a heap until this is dropped.
@@ -462,9 +467,9 @@ pub(crate) fn sorted<T: Plain>(
     mut each: impl FnMut(T) -> io::Result<()>,
 ) -> io::Result<()> {
     let size = std::mem::size_of::<T>();
-    // the merge of the pieces keeps two u32s for each: a sixteenth of the share, and the rest is
-    // the items', or as much of them as makes a piece
-    let most = (share / 16 / 8).max(2);
+    // the merge of the pieces keeps a u32 and a u64 for each: a sixteenth of the share, and the rest
+    // is the items', or as much of them as makes a piece
+    let most = (share / 16 / 12).max(2);
     let fits = n <= (share - share / 16) / size && n.div_ceil(PIECE) <= most;
     let piece = if fits { PIECE } else { PIECE.min((share - share / 16) / size).max(2) };
     let mut buf = heap.block::<T>(if fits { n } else { piece })?;
@@ -514,8 +519,8 @@ fn merge_pieces<T: Plain>(heap: &Heap, stop: &Stop, items: &[T], piece: usize, c
         return Ok(());
     }
     // a heap of the pieces, by the item each is at
-    let (mut order, mut at) = (heap.block::<u32>(n)?, heap.filled(n, 0u32)?);
-    let sink = |order: &mut [u32], at: &[u32], mut i: usize| {
+    let (mut order, mut at) = (heap.block::<u32>(n)?, heap.filled(n, 0u64)?);
+    let sink = |order: &mut [u32], at: &[u64], mut i: usize| {
         let item = |k: u32| &items[k as usize * piece + at[k as usize] as usize];
         loop {
             let mut least = i;
@@ -572,6 +577,15 @@ pub(crate) mod tests {
     /// Unlinked files in the system's temporary directory; how many were made.
     #[derive(Default)]
     pub(crate) struct Files(pub(crate) Cell<usize>);
+
+    /// `n` items, zeros but for `some`: a table with an entry a row, for as many rows as a segment
+    /// holds, which takes no more memory than what is looked at.
+    pub(crate) fn zeros_but(n: usize, some: impl Iterator<Item = (usize, u32)>) -> Kept<u32> {
+        let mut map = memmap2::MmapMut::map_anon(4 * n.max(1)).unwrap();
+        some.for_each(|(i, x)| map[4 * i..][..4].copy_from_slice(&x.to_ne_bytes()));
+        let bytes: crate::Buf = Arc::new(map.make_read_only().unwrap());
+        Kept { a: Arr::mapped(&bytes, 0, 4 * n as u64).unwrap(), room: None }
+    }
 
     struct File(std::fs::File);
 

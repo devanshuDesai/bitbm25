@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::seg::stream::{self, Against, Env, FieldPlan, Gather, Lexicon, Output, Part, RowOrder, Section, Stretch, Summary, Target};
 use crate::seg::{self, Index, Meta, Order, SegMeta};
-use crate::scratch::{sorted, Block, Kept, Regions, Room, Scratch, Spool};
+use crate::scratch::{sorted, vector, Block, Kept, Regions, Room, Scratch, Spool};
 use crate::walk::{Key, Walk};
 use crate::{bad_input, column, interrupted, invalid, refuse, Buf, ColumnSpec, Schema, SegmentInfo};
 
@@ -37,11 +37,10 @@ impl BuildMerge {
     /// makes temporary files for the rest. Mapped runs and files don't count, nor does what the
     /// host's own `Scratch` allocates.
     ///
-    /// It needs some whatever it is given: 256 KiB; the output's header; what opening the two largest
-    /// runs takes (`Segment::metadata_bytes`), their longest term twice and 4 KiB for each; 256 KiB
-    /// for keywords, if a column has any, which a dictionary puts together up to 64 KiB long; and,
-    /// where they don't fit, the positions one row has of one term (4 bytes each) and one analyzer's
-    /// text. A budget under that is taken as that.
+    /// It needs some whatever it is given: 256 KiB; three times the output's header; for each of the two
+    /// largest runs, what opening it takes (`Segment::metadata_bytes`), its longest term twice, or 8 KiB
+    /// if that is more, and 4 KiB; and 256 KiB for keywords, if a column has any, which a dictionary
+    /// puts together up to 64 KiB long. A budget under that is taken as that.
     pub fn memory(mut self, bytes: usize) -> BuildMerge {
         self.memory = bytes;
         self
@@ -84,9 +83,9 @@ const WORK: usize = 256 << 10;
 const RUN: usize = 4 << 10;
 
 /// The most of the heap that `idx`, opened, takes while it is merged.
-fn cost(idx: &Index, tables: usize) -> usize {
+fn cost(env: &Env, idx: &Index, tables: usize) -> io::Result<usize> {
     let keyword = idx.columns.iter().map(column::rebuilt_entry_bound).max().unwrap_or(0);
-    tables + 2 * idx.longest_key_bound() + keyword + RUN
+    Ok(tables + 2 * idx.key_room(&env.stop)? + keyword + RUN)
 }
 
 /// Merges neighbouring runs into files until one merge can take what is left: every run costs some
@@ -97,7 +96,7 @@ fn passes(env: &Env, schema: Option<&Schema>, numbering: &Numbering, mut runs: V
     let limit = (budget / 2).min(budget.saturating_sub(WORK));
     let cost_of = |run: &Buf| -> io::Result<usize> {
         let (idx, room) = open(env, run)?;
-        Ok(cost(&idx, room.bytes()))
+        cost(env, &idx, room.bytes())
     };
     let mut total = 0usize;
     for run in &runs {
@@ -122,11 +121,12 @@ fn passes(env: &Env, schema: Option<&Schema>, numbering: &Numbering, mut runs: V
             continue;
         }
         let mut file = env.scratch.create()?;
-        let some: Vec<Buf> = runs[at..at + n].to_vec();
+        let mut some = vector(n)?;
+        some.extend(runs.drain(at..at + n)); // their files go with them, before this one is read
         merge(env, schema, numbering, some, &mut file)?;
         let merged: Buf = file.map()?;
         total = total - sum + cost_of(&merged)?;
-        runs.splice(at..at + n, [merged]); // the files of those go with them
+        runs.insert(at, merged); // (where at least two were)
         at = if at + 1 < runs.len() { at + 1 } else { 0 };
         #[cfg(feature = "oracle")]
         crate::oracle::BUILD_MERGE_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -229,7 +229,7 @@ fn number<'a>(env: &Env, runs: &'a [Index], numbering: &Numbering) -> io::Result
     };
     let mut at = env.heap.filled(runs.len(), 0u32)?;
     let _room = env.heap.room(runs.len() * size_of::<std::cmp::Reverse<Rank>>());
-    let mut next = std::collections::BinaryHeap::with_capacity(runs.len());
+    let mut next = std::collections::BinaryHeap::from(vector(runs.len())?);
     next.extend((0..runs.len()).filter(|&k| runs[k].rows() > 0).map(|k| std::cmp::Reverse(rank(k, 0))));
     while let Some(std::cmp::Reverse((_, _, run))) = next.pop() {
         let (k, n) = (run as usize, runs[run as usize].rows());
@@ -289,7 +289,7 @@ unsafe impl crate::Plain for Place {}
 
 /// The rows of a run that doesn't ascend, by length in field `by` and id; in memory if `fits`.
 fn sort_rows(env: &Env, idx: &Index, by: usize, fits: bool) -> io::Result<Kept<u32>> {
-    let mut out: Spool<u32> = Spool::sized(&env.heap, env.scratch, if fits { idx.rows() } else { env.write / 4 })?;
+    let mut out: Spool<u32> = Spool::sized(&env.heap, env.scratch, if fits { idx.rows() } else { env.write() / 4 })?;
     let len = |r: usize| idx.fields.get(by).map_or(0, |f| f.dl(r));
     let fill = |push: &mut dyn FnMut(Row) -> io::Result<()>| (0..idx.rows()).try_for_each(|r| push(Row { id: idx.id(r), len: len(r), row: r as u32 }));
     let by = |a: &Row, b: &Row| (a.len, a.id, a.row).cmp(&(b.len, b.id, b.row));
@@ -318,7 +318,7 @@ fn row_map(env: &Env, rows: &RowOrder, fits: bool) -> io::Result<Kept<u32>> {
         })?;
         return Ok(map.into());
     }
-    let mut map = Regions::new(&env.heap, env.scratch, sizes, false, env.write)?;
+    let mut map = Regions::new(&env.heap, env.scratch, sizes, false, env.write())?;
     rows.pieces(env, |p| match p.range() {
         Some(_) => map.extend(p.run, p.new as u32..(p.new + p.n) as u32),
         None => Ok(()),
@@ -370,8 +370,11 @@ fn merge(env: &Env, schema: Option<&Schema>, numbering: &Numbering, runs: Vec<Bu
         columns.push((spec, having().any(|col| col.impure), [0; 4]));
     }
     let sections = 4 + fields.iter().map(FieldPlan::sections).sum::<usize>() + 4 * nc;
-    let mut out = Output::new(env, out, seg::header_bytes(nf, nc, sections), sections)?;
+    let secs = env.heap.block(sections)?;
+    let head = stream::header_room(env, nf, nc, sections);
     env.heap.leave(WORK);
+    env.size_buffers();
+    let mut out = Output::new(env, out, seg::header_bytes(nf, nc, sections), secs)?;
 
     let rows = number(env, runs, numbering)?;
     let Terms { n: terms, pos, spans } = Terms::write(env, &rows, &fields, &mut out)?;
@@ -388,7 +391,7 @@ fn merge(env: &Env, schema: Option<&Schema>, numbering: &Numbering, runs: Vec<Bu
         columns[c].2 = column::stream::merge(env, columns[c].0, &inputs, &rows, &mut out, c)?;
     }
     let summary = Summary { order: numbering.order, ids_code, rows: rows.total, terms, meta: &numbering.meta, fields: &fields, columns: &columns };
-    let bytes = out.finish(env, &summary)?;
+    let bytes = out.finish(env, &summary, head)?;
     Ok(summary.info(bytes))
 }
 
@@ -416,28 +419,30 @@ impl Terms {
     fn write(env: &Env, rows: &RowOrder, fields: &[FieldPlan], out: &mut Output) -> io::Result<Terms> {
         let (runs, nf, n) = (rows.runs, fields.len(), rows.runs.len());
         // the walk over the runs' keys
-        let longest = runs.iter().map(|idx| idx.longest_key_bound() + 2).max().unwrap_or(0);
-        let _keys = env.heap.room(runs.iter().map(Index::longest_key_bound).sum::<usize>() + Walk::bytes(n) as usize);
+        let mut longest = env.heap.block(n)?;
+        for idx in runs {
+            longest.push(idx.key_room(&env.stop)?);
+        }
+        let _keys = env.heap.room(longest.iter().sum::<usize>() + Walk::bytes(n) as usize);
+        let longest_key = longest.iter().max().map_or(0, |n| n + 2);
         let mut iters = env.heap.block(n)?;
         let mut heads = env.heap.block(n)?;
-        for idx in runs {
-            let mut key = Vec::new();
-            key.try_reserve_exact(idx.longest_key_bound()).map_err(|_| no_memory("a term"))?;
-            let mut it = idx.terms_in(key);
+        for (idx, &longest) in runs.iter().zip(longest.iter()) {
+            let mut it = idx.terms_in(vector(longest)?);
             heads.push(it.next());
             iters.push(it);
         }
         let mut walk = Walk::new(n).map_err(|_| no_memory("the runs' next terms"))?;
         let mut parts = env.heap.block(n)?;
-        let mut lex = Lexicon::new(env, longest)?;
+        let mut lex = Lexicon::new(env, longest_key)?;
         let mut spans = env.heap.filled(nf, (0u64, 0u64))?;
         // The first field's positions, or else the postings, go straight to the file, whose first
         // section they are.
         let mut post: Option<Spool<u64>> = match fields.first().is_some_and(|f| f.cfg.positions) {
-            true => Some(Spool::sized(&env.heap, env.scratch, env.write / 8)?),
+            true => Some(Spool::sized(&env.heap, env.scratch, env.write() / 8)?),
             false => None,
         };
-        let mut section = Spool::through(&env.heap, env.scratch, env.write, Box::new(Section(out)))?;
+        let mut section = Spool::through(&env.heap, env.scratch, env.write(), Box::new(Section(out)))?;
         let mut rest: Spool<u64> = env.spool()?;
 
         // The arrays as long as the rows go to memory while half of what is left holds them, else to

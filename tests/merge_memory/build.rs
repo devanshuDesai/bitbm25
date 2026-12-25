@@ -329,18 +329,18 @@ fn all_cases() -> Vec<MCase> {
     w0_cases().into_iter().chain(r14_cases()).filter(|c| c.parts.iter().all(|p| p.exclusion.is_none())).chain(build_cases()).collect()
 }
 
-/// The least a merge of `c` holds, whatever its budget: `BuildMerge::memory` documents it. The longest
-/// term is `term` bytes long, and a row's largest posting has `positions`.
-fn floor(c: &MCase, term: usize, positions: usize) -> usize {
-    let tables = runs(&c.parts).iter().map(|r| Segment::metadata_bytes((**r).as_ref()).unwrap() as usize).max().unwrap_or(0);
-    let (fields, columns, keywords, text) = c.schema.as_ref().map_or((1, 0, false, 0), |s| {
-        let text = s.fields.iter().map(|f| f.analyzer.to_string().len()).max().unwrap_or(0);
-        (s.fields.len(), s.columns.len(), s.columns.iter().any(|c| c.kind == ColumnKind::Keyword), text)
-    });
-    // the header: 64 bytes a field with up to 7 sections of 32, 8 a column with 4; and as much again
-    // of what goes into it
-    let header = 2 * (fields * (64 + 7 * 32) + columns * (8 + 4 * 32));
-    (256 << 10) + header + 2 * (tables + 2 * term + (4 << 10)) + (256 << 10) * keywords as usize + 4 * positions + 3 * text
+/// The least a merge of `c` holds, whatever its budget, as `BuildMerge::memory` documents it. The
+/// longest term is `term` bytes long.
+fn floor(c: &MCase, term: usize) -> usize {
+    let runs = runs(&c.parts);
+    let mut tables: Vec<usize> = runs.iter().map(|r| Segment::metadata_bytes((**r).as_ref()).unwrap() as usize).collect();
+    tables.sort_unstable_by(|a, b| b.cmp(a));
+    let keywords = c.schema.as_ref().is_some_and(|s| s.columns.iter().any(|c| c.kind == ColumnKind::Keyword));
+    // the header: 64 bytes, 64 a field, 8 a column and 32 a section, which its first count says
+    let want = w0_output(c, 1);
+    let u = |at: usize, n: usize| want[at..at + n].iter().rev().fold(0usize, |v, &b| v << 8 | b as usize);
+    let header = 64 + 64 * u(52, 2) + 8 * u(54, 2) + 32 * u(12, 4) + 8;
+    (256 << 10) + 3 * header + tables.iter().take(2).map(|t| t + 2 * term.max(4 << 10) + (4 << 10)).sum::<usize>() + (256 << 10) * keywords as usize
 }
 
 /// Merges `c` in `memory` and returns the output, the most heap the merge held as the allocator
@@ -438,7 +438,7 @@ fn streamed_merge_heap_within_budget() {
         for memory in [0, 512 << 10, 1 << 20, 4 << 20, 32 << 20] {
             let (got, peak, _) = measured(&c, memory);
             assert_same(&format!("{} in {memory}", c.name), &got, &want);
-            let floor = floor(&c, 1 << 10, 0);
+            let floor = floor(&c, 1 << 10);
             assert!(peak <= memory.max(floor), "{}: held {peak} bytes of {memory}, floor {floor}", c.name);
         }
     }
@@ -450,23 +450,56 @@ fn streamed_merge_heap_within_budget() {
 fn streamed_merge_floor() {
     let _g = serial();
     for c in all_cases() {
-        let (term, positions) = match &c.name[..] {
-            "dl_70000" | "one wide run" => (1 << 10, 100),
-            "long_key_max" => (66 << 10, 0),
-            _ => (1 << 10, 0),
-        };
-        let floor = floor(&c, term, positions);
+        let floor = floor(&c, if c.name == "long_key_max" { 66 << 10 } else { 1 << 10 });
         for memory in [0, 512 << 10, 2 << 20] {
             let (_, peak, _) = measured(&c, memory);
             assert!(peak <= memory.max(floor), "{}: held {peak} bytes of {memory}, floor {floor}", c.name);
         }
     }
-    // one row's positions of one term, past everything else
-    let row = |id: u64| if id == 2 { words(300_000, |_| "z".into()) } else { "z y".into() };
-    let c = mcase("one large posting", vec![added(0..40, row), added(40..80, row)], None);
-    let (got, peak, _) = measured(&c, 0);
-    assert_same(&c.name, &got, &w0_output(&c, 1));
-    assert!(peak > 300_000 * 4 && peak <= floor(&c, 1 << 10, 300_000), "held {peak}, floor {}", floor(&c, 1 << 10, 300_000));
+}
+
+/// One row's positions of one term are no part of the floor: a text that repeats a word, whose
+/// positions alone pass the budget, beside rows whose arrays fill it; and words in one row or two of
+/// all, whose positions are in the lexicon, for which a run's longest term isn't mistaken.
+#[test]
+fn streamed_merge_of_long_texts() {
+    let _g = serial();
+    for (rows, word, times, budgets) in [(80, "z", 300_000, &[0, 1 << 20][..]), (80, "rare", 300_000, &[0, 1 << 20]), (1_000_000, "z", 14_000_000, &[64 << 20])] {
+        let row = |id: u64| if id % (rows / 2) == 2 { format!("{word} ").repeat(times) } else { "z y".into() };
+        let c = mcase(&format!("{rows} rows, {word} {times} times in two"), vec![added(0..rows / 2, row), added(rows / 2..rows, row)], None);
+        let (want, floor) = (w0_output(&c, 1), floor(&c, 1 << 10));
+        for &memory in budgets {
+            let (got, peak, _) = measured(&c, memory);
+            assert_same(&c.name, &got, &want);
+            assert!(peak <= memory.max(floor), "{}: held {peak} bytes of {memory}, floor {floor}", c.name);
+        }
+    }
+}
+
+/// Runs whose headers alone take what a budget has leave the write buffers no more than the floor's 256
+/// KiB: 40 fields with a long list of stopwords each, twice, which every run's settings hold, and one more
+/// that no run has, whose text goes to the output without being held.
+#[test]
+fn streamed_merge_of_long_settings() {
+    let _g = serial();
+    let words: Vec<String> = (0..7_000).map(|i| format!("s{i}")).collect();
+    let mut f = plain_field();
+    f.analyzer = format!("whitespace stoplist={}", words.join("%20")).parse().unwrap();
+    f.search_analyzer = Some(f.analyzer.clone());
+    let schema = |n: usize| {
+        let mut s = Schema::new(SchemaId { base: 4400, paths: n as u32 }, vec![f.clone(); n], vec![]);
+        s.order_field = Some(0);
+        s
+    };
+    let row = |id: u64, _: &mut Rng| ((0..40).map(|f| (f == 0).then(|| format!("w{} w{}", id % 700, id % 11))).collect(), vec![]);
+    let c = mcase("long settings", (0..2).map(|k| input(Some(&schema(40)), k * 9_000..(k + 1) * 9_000, 3 + k, row).part).collect(), Some(schema(41)));
+    let (want, floor) = (w0_output(&c, 1), floor(&c, 1 << 10));
+    assert!(floor > 4 << 20, "{floor} bytes of settings and the rest");
+    for memory in [0, floor - (64 << 10), floor + (64 << 10), 2 * floor] {
+        let (got, peak, _) = measured(&c, memory);
+        assert_same(&format!("long settings in {memory}"), &got, &want);
+        assert!(peak <= memory.max(floor), "held {peak} bytes of {memory}, floor {floor}");
+    }
 }
 
 /// More runs than the budget opens at once are merged in passes, neighbours first, into the same
@@ -484,7 +517,7 @@ fn streamed_merge_in_passes() {
     for memory in [usize::MAX, 32 << 20, 1 << 20, 0] {
         let (got, peak, passes) = measured(&c, memory);
         assert_same(&format!("300 runs in {memory}"), &got, &want);
-        assert!(peak <= memory.max(floor(&c, 1 << 10, 0)), "held {peak} bytes of {memory}, floor {}", floor(&c, 1 << 10, 0));
+        assert!(peak <= memory.max(floor(&c, 1 << 10)), "held {peak} bytes of {memory}, floor {}", floor(&c, 1 << 10));
         assert!(passes >= last, "{passes} merges before the last one in {memory}, {last} in more");
         last = passes;
     }
@@ -498,8 +531,7 @@ fn streamed_merge_in_passes() {
     let short = |id: u64, _: &mut Rng| (vec![Some(format!("p{} q", id % 90))], vec![]);
     let c = mcase("500 runs", (0..500).map(|k| input(None, k * 20..(k + 1) * 20, k, short).part).collect(), None);
     let each = Segment::metadata_bytes((*runs(&c.parts)[0]).as_ref()).unwrap() as usize + (4 << 10);
-    let budget = 2 * 9 * each;
-    let budget = budget.max((256 << 10) + 9 * each);
+    let budget = (2 * 9 * each).max((256 << 10) + 9 * each);
     let (got, peak, passes) = measured(&c, budget);
     assert_same("500 runs", &got, &w0_output(&c, 1));
     assert!(peak <= budget, "held {peak} bytes of {budget}");

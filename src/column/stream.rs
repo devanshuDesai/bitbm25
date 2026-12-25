@@ -433,12 +433,29 @@ fn values(env: &Env, spec: &ColumnSpec, readers: &mut [Option<Reader>], rows: &R
             }
             if (p.new + i) % 64 == 63 || p.new + i + 1 == rows.total {
                 out.summary()?;
-                sum.write(&mut out.sums)?;
+                put_summary(&mut sum, &mut out.sums)?;
             }
         }
         Ok(())
     })?;
     finish(env, spec, writing.map(|w| w.1), plan.as_ref().map(|p| p.0), total, nulls, rows.total, out)
+}
+
+/// `Summ::write`, the bytes of a numeric too long for 16 passed straight through.
+fn put_summary(sum: &mut Summ, w: &mut Spool<u8>) -> io::Result<()> {
+    w.extend(&[std::mem::take(&mut sum.nulls), std::mem::take(&mut sum.flags)])?;
+    for v in [sum.min.take(), sum.max.take()] {
+        match v {
+            None => w.push(0)?,
+            Some(Value::WideNumeric(b)) => {
+                w.push(14)?;
+                w.extend(&(b.len() as u32).to_le_bytes())?;
+                w.extend(&b)?;
+            }
+            Some(v) => drop(v.write_to(w)?),
+        }
+    }
+    Ok(())
 }
 
 /// The rows that are NULL in an encoded array column: a bit for each row.
@@ -763,7 +780,7 @@ impl Merged {
             cursors.push(c);
         }
         let sizes = (0..locals.len()).map(|k| cursors[k].n);
-        let mut global = Regions::new(&env.heap, env.scratch, sizes, all * std::mem::size_of::<Global>() <= fits, env.write)?;
+        let mut global = Regions::new(&env.heap, env.scratch, sizes, all * std::mem::size_of::<Global>() <= fits, env.write())?;
         let (mut index, mut body): (Spool<u64>, Spool<u8>) = (env.spool()?, env.spool()?);
         let _room = env.heap.room(Walk::bytes(locals.len()) as usize);
         let mut walk = Walk::new(locals.len()).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "a merge's keyword walk"))?;
@@ -1060,4 +1077,56 @@ fn keywords(env: &Env, spec: &ColumnSpec, readers: &mut [Option<Reader>], rows: 
         Ok(())
     })?;
     finish(env, spec, writing.map(|w| w.1), encode.then_some(DICT), total, nulls, rows.total, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::tests::Files;
+
+    /// A sequence is planned and written as `SeqPlan` and `SeqWriter` do it, for codes at the ends of
+    /// 32 and of 64 bits, with every width of code, divisors that large, and NULLs.
+    #[test]
+    fn streamed_sequence_is_seq_plan() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x >> 11
+        };
+        let ends = [0, 1, 2, (1 << 32) - 2, (1 << 32) - 1, 1 << 32, (1 << 32) + 1, (1 << 63) - 1, 1 << 63, (1 << 63) + 1, u64::MAX - 1, u64::MAX];
+        for n in [0usize, 1, 2, 63, 64, 65, 128, 1_000] {
+            // codes among the ends, or steps of `1 << k` or three times that from one of them
+            for k in 0..=64u32 {
+                for one_null_in in [u64::MAX, 3, 1] {
+                    let codes: Vec<Option<u64>> = (0..n)
+                        .map(|_| {
+                            let (null, end, step) = (next() % one_null_in == 0 && one_null_in < u64::MAX, ends[next() as usize % ends.len()], next() % 64);
+                            let far = 1u64.checked_shl(k).map_or(end, |unit| step.wrapping_mul(unit).wrapping_mul(1 + 2 * (n as u64 % 2)));
+                            (!null).then_some(far)
+                        })
+                        .collect();
+                    let mut plan = SeqPlan::default();
+                    codes.iter().for_each(|&c| plan.push(c));
+                    plan.finish();
+                    let mut want = Vec::new();
+                    let mut w = SeqWriter::new(&plan, &mut want).unwrap();
+                    codes.iter().for_each(|&c| w.push(c, &mut want).unwrap());
+                    for memory in [0, usize::MAX] {
+                        let files = Files::default();
+                        let env = Env::new(memory, &files, &|| false);
+                        let mut plan2 = Planning::new(&env).unwrap();
+                        codes.iter().for_each(|&c| plan2.push(c).unwrap());
+                        let plan2 = plan2.finish().unwrap();
+                        assert_eq!((plan2.gcd, plan2.size), (plan.gcd(), plan.size()), "{n} codes, k {k}");
+                        let mut got: Spool<u8> = env.spool().unwrap();
+                        let mut w = Writing::new(&plan2, &mut got).unwrap();
+                        codes.iter().for_each(|&c| w.push(c, &mut got).unwrap());
+                        assert!(got.finish().unwrap()[..] == want, "{n} codes, k {k}, a NULL in {one_null_in}");
+                    }
+                }
+            }
+        }
+    }
 }

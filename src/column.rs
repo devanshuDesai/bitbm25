@@ -946,8 +946,7 @@ impl<'a> Summ<'a> {
         }
     }
 
-    /// Writes the block's summary and starts the next; returns its length. Always inlined (`Blk::codes`).
-    #[inline(always)]
+    /// Writes the block's summary and starts the next; returns its length.
     fn write(&mut self, w: &mut dyn Write) -> io::Result<usize> {
         w.write_all(&[self.nulls, self.flags])?;
         let n = 2 + self.min.take().unwrap_or(Value::Null).write_to(w)? + self.max.take().unwrap_or(Value::Null).write_to(w)?;
