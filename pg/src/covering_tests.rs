@@ -2039,4 +2039,23 @@ mod tests {
         assert_eq!(ids("SELECT id FROM nf WHERE body ==> 'x' AND nr @> 123456789012345678901234567890123456790"), [1, 2, 3]);
         assert_eq!(ids("SELECT id FROM nf WHERE body ==> 'x' AND (un > 1e399 OR p > 1e40)"), [1]);
     }
+
+    /// A column's new collation builds its index again. Postgres does that, and the check of an index
+    /// against its definition counts on it: it compares no collation's OID (`with_collations_of`).
+    #[pg_test]
+    fn a_new_collation_rebuilds_the_index() {
+        Spi::run(
+            "CREATE COLLATION own FROM \"C\"; CREATE COLLATION other FROM \"C\";
+             CREATE TABLE cl (id int, body text, k text COLLATE own); INSERT INTO cl SELECT g, 'w' || g % 5, 'k' || g % 3 FROM generate_series(1, 300) g;
+             CREATE INDEX cl_idx ON cl USING bitbm25 (body, k bitbm25_keyword_ops)",
+        )
+        .unwrap();
+        let file = || Spi::get_one::<pg_sys::Oid>("SELECT pg_relation_filenode('cl_idx')::oid").unwrap().unwrap();
+        let count = || Spi::get_one::<i64>("SELECT count(*) FROM cl WHERE body ==> 'w1' AND k = 'k2'").unwrap().unwrap();
+        let (was, n) = (file(), count());
+        assert_eq!(n, 20);
+        Spi::run("ALTER TABLE cl ALTER k TYPE text COLLATE other").unwrap();
+        assert_ne!(file(), was, "another file");
+        assert_eq!(count(), n);
+    }
 }

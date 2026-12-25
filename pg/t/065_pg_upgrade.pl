@@ -38,7 +38,7 @@ sub shell
 	local %ENV = (%ENV, %env);
 	my ($in, $out) = ('', '');
 	print "# Running: $command\n";
-	IPC::Run::run(['bash', '-c', $command], '<', \$in, '>&', \$out);
+	IPC::Run::run(['bash', '-ec', $command], '<', \$in, '>&', \$out);
 	print $out;
 	return ($? >> 8, $out);
 }
@@ -118,7 +118,7 @@ sub upgrade
 		is($status, 0, "$what: which runs");
 		is($new->safe_psql('app', $installed), $offered, "$what: and updates it to $offered");
 	}
-	($status) = shell($analyze, %env);
+	($status) = shell($new->pg_version < 18 ? $analyze =~ s/ --missing-stats-only//r : $analyze, %env);
 	is($status, 0, "$what: vacuumdb");
 	($status) = shell($prewarm, %env);
 	is($status, 0, "$what: the prewarm script");

@@ -188,10 +188,15 @@ upgrades from that one too.
 
 1. Install pg_bitbm25 for the new Postgres version, at the version that the old server has.
 
-   A later version works too, and step 6 then updates the extension. The exception is a release that
-   removed a function: `pg_upgrade` needs every C function that the old database names, so it stops.
-   The changelog says so for such a release. Upgrade pg_bitbm25 on the old server first, as
-   [How upgrades ship](#how-upgrades-ship) describes.
+   A later version works too, and step 6 then updates the extension. Read the changelog between the two
+   versions first:
+
+   - If it says to rebuild indexes, run `REINDEX` on them after step 6. Until then their queries fail
+     with `reindex-required`.
+   - If it says that a C function was removed, `pg_upgrade` can't go there, since it needs every function
+     that the old database names. `--check` passes, and `pg_upgrade` stops while it restores the schema,
+     before it moves a file. Upgrade pg_bitbm25 on the old server first, as
+     [How upgrades ship](#how-upgrades-ship) describes.
 2. Create the new cluster with `initdb`. Data checksums must be on in both clusters or off in both.
    Postgres 18 turns them on by default and Postgres 17 doesn't, so for an old cluster without
    checksums run `initdb --no-data-checksums`.
@@ -202,6 +207,8 @@ upgrades from that one too.
    export PGDATAOLD=/var/lib/postgresql/17/main PGDATANEW=/var/lib/postgresql/18/main
    ```
 
+   Each is the directory that holds the server's `postgresql.conf`. A cluster made by the packages of
+   Debian and Ubuntu has it apart from the data: there `PGDATAOLD` is `/etc/postgresql/17/main`.
 4. Stop both servers, and check that they can be upgraded:
 
    ```sh
@@ -223,11 +230,15 @@ upgrades from that one too.
    "$PGBINNEW/psql" -X -v ON_ERROR_STOP=1 -d postgres -f update_extensions.sql
    ```
 
-7. Collect the planner's statistics:
+7. Collect the planner's statistics that `pg_upgrade` didn't carry over, then all of them anew:
 
    ```sh
-   "$PGBINNEW/vacuumdb" --all --analyze-in-stages
+   "$PGBINNEW/vacuumdb" --all --analyze-in-stages --missing-stats-only
+   "$PGBINNEW/vacuumdb" --all --analyze-only
    ```
+
+   To Postgres 17 no statistics are carried over, and its `vacuumdb` has no `--missing-stats-only`: leave
+   that option out.
 
 8. Build the cache files with the script from [Prewarm the cache](operations.md#prewarm-the-cache).
    The new server starts with none, and without this step the first queries build them:
@@ -261,6 +272,7 @@ them into memory.
 
 #### What isn't tested
 
+- `pg_upgrade --clone` and `--copy-file-range`, which copy the files as `--copy` does, by other means.
 - Standbys upgraded with `rsync`, as the
   [`pg_upgrade` documentation](https://www.postgresql.org/docs/18/pgupgrade.html) describes. Make
   the standbys again from the new primary with `pg_basebackup`.

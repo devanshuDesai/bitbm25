@@ -97,6 +97,19 @@ verified($node, 'app', '(c) the database moved');
 is($cached->($app), $spaces->(qw(apart elsewhere)), '(d) its cache files are where it is now, and no longer where it was');
 lives_on($node, 'app', '(c) the database moved', 30001);
 
+# (d) a tablespace whose volume is away, as when the server starts before it is mounted: no database of it
+# is gone, whatever another database's sweep finds
+{
+	my $home = $sql->(q{SELECT pg_tablespace_location(oid) FROM pg_tablespace WHERE spcname = 'elsewhere'});
+	my $there = answers($node, 'app');
+	$sql->('CHECKPOINT');
+	rename($home, "$home.away") or die "$home: $!";
+	same_answers(answers($node, 'plain'), $plain, '(d) beside a tablespace that is away');
+	is($cached->($app), $spaces->(qw(apart elsewhere)), '(d) which keeps its cache');
+	rename("$home.away", $home) or die "$home: $!";
+	same_answers(answers($node, 'app'), $there, '(d) and its database answers when it is back');
+}
+
 # ---- (e) a crash after a copy by wal_log, before any checkpoint ----
 $before = answers($node, 'app', 'an unlogged table');
 $sql->('CREATE DATABASE crashed TEMPLATE app STRATEGY wal_log');
