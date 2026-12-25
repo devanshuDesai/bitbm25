@@ -1229,14 +1229,14 @@ impl ColumnData {
         })
     }
 
-    /// The heap of the block headers that reading the rows leaves behind (`heads_of`): the elements', and
-    /// the row starts'.
+    /// The heap of the block headers that a merge's reads leave behind (`heads_of`): an array's elements',
+    /// and its row starts'. (A merge reads a column of one value a row without them: `element_ref`.)
     pub(crate) fn heads_bytes(&self) -> [u64; 2] {
         let of = |seq: &Seq| match seq.blocks().saturating_mul(std::mem::size_of::<Head>()) {
             n if n > CACHE_CAP => 0,
             n => n as u64,
         };
-        self.code.as_ref().map_or([0; 2], |c| [of(&c.elems), c.starts.as_ref().map_or(0, of)])
+        self.code.as_ref().and_then(|c| Some([of(&c.elems), of(c.starts.as_ref()?)])).unwrap_or_default()
     }
 
     /// Block `k`'s header of sequence `seq`: kept, or parsed now.
@@ -3032,6 +3032,35 @@ mod tests {
 
     /// Security review: a merge refuses an input dictionary out of order or undecodable
     /// (`index-corrupt`) rather than dropping or miscoding its values.
+    /// `heads_bytes` is what a merge leaves in its input: for arrays, and nothing for other columns or
+    /// past `CACHE_CAP`.
+    #[test]
+    fn a_merge_keeps_the_headers_that_are_counted() {
+        use super::{ColumnBuild, ColumnData, Head};
+        use crate::ColumnKind;
+        let word = |i: usize| Value::Keyword(format!("word {}", i % 9).into_bytes().into());
+        let int = |i: usize| Value::Int(i as i64 % 50);
+        let cases: [(ColumnKind, bool, &dyn Fn(usize) -> Value<'static>); 5] = [
+            (ColumnKind::Keyword, false, &word),
+            (ColumnKind::Float, false, &|i| Value::Float((i % 5) as f64)),
+            (ColumnKind::Int, false, &int),
+            (ColumnKind::Keyword, true, &|i| Value::Multi((0..i % 3).map(word).collect::<Vec<_>>().into())),
+            (ColumnKind::Int, true, &|i| Value::Multi((0..i % 3).map(int).collect::<Vec<_>>().into())),
+        ];
+        for (kind, multi, value) in cases {
+            for n in [500, 20_000] {
+                let spec = ColumnSpec::new(kind.clone(), multi);
+                let c = ColumnBuild::of(spec.clone(), &(0..n).map(value).collect::<Vec<_>>()).finish(None);
+                let kept = |c: &ColumnData| c.heads.iter().filter_map(|h| h.get()).map(|h| (h.capacity() * std::mem::size_of::<Head>()) as u64).sum::<u64>();
+                assert_eq!(kept(&c), 0, "{kind:?}: nothing has read it");
+                let rows: Vec<(u32, u32, u32)> = (0..n as u32).map(|r| (0, 0, r)).collect();
+                super::merge_column(&spec, false, &[Some(&c)], &rows, None, "t").unwrap();
+                assert_eq!(kept(&c), c.heads_bytes().iter().sum::<u64>(), "{kind:?}, multi {multi}, {n} rows, {:?}", c.tags());
+                assert!(kept(&c) > 0 || !multi || n > 500, "{kind:?}: an array's are kept");
+            }
+        }
+    }
+
     #[test]
     fn merge_refuses_corrupt_dictionaries() {
         let spec = ColumnSpec::new(K::Keyword, false);

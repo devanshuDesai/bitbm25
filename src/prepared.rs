@@ -239,7 +239,7 @@ struct Sizing {
     lex_bytes: usize,
     field_pos_words: Vec<usize>,
     fields: Vec<seg::FieldShape>,
-    /// The largest column's merge, and the block headers that all the inputs' columns keep.
+    /// The largest column's merge, and the block headers that all the inputs' array columns keep.
     columns: u64,
 }
 
