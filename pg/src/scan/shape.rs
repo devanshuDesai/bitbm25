@@ -743,54 +743,97 @@ pub(crate) unsafe fn bind_outside(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
 /// MERGE's actions and join condition, WITH CHECK OPTIONs, and the functions and VALUES of its
 /// LATERAL items. A `min(x)` or `max(x)` is planned a second time as `SELECT x .. WHERE x IS NOT
 /// NULL ORDER BY x LIMIT 1`, whose WHERE holds a copy of the target: its `==>`s are no search
-/// either. One unguarded walk inside one guard, as `plan::ctid_calls_in`'s: every statement over a
-/// table with a bitbm25 index pays it.
+/// either.
+///
+/// Every statement over a table with a bitbm25 index pays this walk, so it reads the nodes that make up
+/// most targets by itself (`look`) and leaves the others to Postgres's walker, inside a guard.
 unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*mut pg_sys::OpExpr> {
-    use crate::scan::plan::unguarded_walker;
     struct Found {
         op: MatchOps,
         out: Vec<*mut pg_sys::OpExpr>,
+        guarded: bool, // inside Postgres's walker
     }
-    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
-        // SAFETY: the walker protocol; `cx` is a Found.
+    /// The `==>`s at and under `node`. (No deeper than Postgres's own walks of the same expressions,
+    /// which checked the stack before.)
+    unsafe fn look(mut node: *mut pg_sys::Node, f: &mut Found) {
+        // SAFETY: the statement's expressions, read by their tags.
         unsafe {
-            if node.is_null() {
-                return false;
+            while !node.is_null() {
+                node = match tag(node) {
+                    pg_sys::NodeTag::T_Var | pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => return,
+                    pg_sys::NodeTag::T_TargetEntry => (*node.cast::<pg_sys::TargetEntry>()).expr.cast(),
+                    pg_sys::NodeTag::T_OpExpr => {
+                        let o = node.cast::<pg_sys::OpExpr>();
+                        if f.op.has((*o).opno) {
+                            f.out.push(o);
+                        }
+                        (*o).args.cast()
+                    }
+                    pg_sys::NodeTag::T_FuncExpr => (*node.cast::<pg_sys::FuncExpr>()).args.cast(),
+                    pg_sys::NodeTag::T_BoolExpr => (*node.cast::<pg_sys::BoolExpr>()).args.cast(),
+                    pg_sys::NodeTag::T_RelabelType => (*node.cast::<pg_sys::RelabelType>()).arg.cast(),
+                    pg_sys::NodeTag::T_Aggref => {
+                        let a = node.cast::<pg_sys::Aggref>();
+                        look((*a).aggdirectargs.cast(), f);
+                        look((*a).args.cast(), f);
+                        (*a).aggfilter.cast()
+                    }
+                    pg_sys::NodeTag::T_List => {
+                        let l = node.cast::<pg_sys::List>();
+                        for i in 0..(*l).length as usize {
+                            look((*(*l).elements.add(i)).ptr_value.cast(), f);
+                        }
+                        return;
+                    }
+                    _ => return under(node, f),
+                }
             }
-            let f = &mut *cx.cast::<Found>();
-            if tag(node) == pg_sys::NodeTag::T_OpExpr && f.op.has((*node.cast::<pg_sys::OpExpr>()).opno) {
-                f.out.push(node.cast());
-            }
-            unguarded_walker(node, Some(find), cx)
         }
     }
-    let mut found = Found { op, out: Vec::new() };
-    let cx = (&raw mut found).cast::<c_void>();
+    /// The `==>`s under `node`, a node of any other kind.
+    #[inline(never)]
+    unsafe fn under(node: *mut pg_sys::Node, f: &mut Found) {
+        use crate::scan::plan::unguarded_walker;
+        unsafe extern "C-unwind" fn each(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+            // SAFETY: the walker protocol; `cx` is a Found.
+            unsafe { look(node, &mut *cx.cast::<Found>()) };
+            false
+        }
+        let inside = std::mem::replace(&mut f.guarded, true);
+        let cx = (f as *mut Found).cast::<c_void>();
+        // SAFETY: as above; the walker can raise (a stack too deep), so its first call has a guard.
+        unsafe {
+            match inside {
+                true => unguarded_walker(node, Some(each), cx),
+                false => pg_sys::ffi::pg_guard_ffi_boundary(|| unguarded_walker(node, Some(each), cx)),
+            };
+            (*cx.cast::<Found>()).guarded = inside;
+        }
+    }
+    let mut found = Found { op, out: Vec::new(), guarded: false };
     // SAFETY: the statement's expressions and range table, read only.
     unsafe {
         let parse = (*root).parse;
-        pg_sys::ffi::pg_guard_ffi_boundary(|| {
-            for n in [(*root).processed_tlist.cast(), (*parse).havingQual, (*parse).returningList.cast(), (*parse).mergeActionList.cast(), (*parse).mergeJoinCondition, (*parse).withCheckOptions.cast()] {
-                find(n, cx);
-            }
-            if (*root).hasLateralRTEs {
-                for i in 1..(*root).simple_rel_array_size as usize {
-                    let rte = *(*root).simple_rte_array.add(i);
-                    if !rte.is_null() && (*rte).lateral {
-                        for n in [(*rte).functions.cast(), (*rte).values_lists.cast(), (*rte).tablefunc.cast()] {
-                            find(n, cx);
-                        }
+        for n in [(*root).processed_tlist.cast(), (*parse).havingQual, (*parse).returningList.cast(), (*parse).mergeActionList.cast(), (*parse).mergeJoinCondition, (*parse).withCheckOptions.cast()] {
+            look(n, &mut found);
+        }
+        if (*root).hasLateralRTEs {
+            for i in 1..(*root).simple_rel_array_size as usize {
+                let rte = *(*root).simple_rte_array.add(i);
+                if !rte.is_null() && (*rte).lateral {
+                    for n in [(*rte).functions.cast(), (*rte).values_lists.cast(), (*rte).tablefunc.cast()] {
+                        look(n, &mut found);
                     }
                 }
             }
-        });
+        }
         if !found.out.is_empty() {
             let first = PgList::<pg_sys::Node>::from_pg((*(*parse).jointree).quals.cast()).get_ptr(0);
             let target = PgList::<pg_sys::TargetEntry>::from_pg((*root).processed_tlist).get_ptr(0);
             if let (Some(q), Some(t)) = (first.filter(|&q| tag(q) == pg_sys::NodeTag::T_NullTest), target) {
                 let x = (*q.cast::<pg_sys::NullTest>()).arg;
                 if pg_sys::equal(x.cast(), (*t).expr.cast()) {
-                    pg_sys::ffi::pg_guard_ffi_boundary(|| find(x.cast(), cx));
+                    look(x.cast(), &mut found);
                 }
             }
         }
