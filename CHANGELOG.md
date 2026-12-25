@@ -83,7 +83,7 @@ of it from `main` called themselves 0.1.0, and
   and every query answers as before. Dumps, and databases copied from a template or moved to another
   tablespace, are tested too. [docs/versioning.md](docs/versioning.md#major-upgrades-of-postgres) gives
   the steps.
-- A sweep removes the cache files of databases that were dropped or moved out of a tablespace.
+- An hourly sweep removes the cache files of databases that were dropped or moved out of a tablespace.
 - `bitbm25.verify(index, deep)` checks the segments of an index's current manifest, their
   exclusions, the pending list and those segments' cache files on the server where it runs. It
   reports the first problem and repairs nothing.
@@ -361,6 +361,12 @@ of it from `main` called themselves 0.1.0, and
   query ends. The index itself was sound, so nothing needs a REINDEX.
 - `Index::save` refuses while `<path>.tmp` exists, which a crash can leave, instead of following or
   replacing it.
+- A covered column made wider in place (a longer `varchar`, more digits before a `numeric`'s point, a
+  finer timestamp) keeps its index usable. Every query on it failed with `reindex-required` in a new
+  session. And a change that does need a `REINDEX`, a `numeric` that loses its scale, is noticed by
+  sessions that had used the index before it, which went on with the old scale.
+- An aggregate computed in the index that meets a heap page it can't read raises that page's error. It
+  raised `buffer ... is not owned by resource owner`, and the session's later index builds failed.
 
 ## 0.1.0
 

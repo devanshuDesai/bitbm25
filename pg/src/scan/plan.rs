@@ -2410,14 +2410,27 @@ fn has_dismax(p: &PlanPred) -> bool {
     }
 }
 
-/// Raises the REINDEX error if the index's options were changed since it was built.
+/// Column `i` of `desc`, as Postgres's macro TupleDescAttr finds it (18 keeps them after the compact ones).
+unsafe fn attribute(desc: pg_sys::TupleDesc, i: usize) -> *const pg_sys::FormData_pg_attribute {
+    // SAFETY: a tuple descriptor with more than `i` columns.
+    unsafe {
+        #[cfg(feature = "pg17")]
+        let all = (*desc).attrs.as_ptr();
+        #[cfg(feature = "pg18")]
+        let all = desc.cast::<u8>().add(std::mem::offset_of!(pg_sys::TupleDescData, compact_attrs) + (*desc).natts as usize * std::mem::size_of::<pg_sys::CompactAttribute>()).cast::<pg_sys::FormData_pg_attribute>();
+        all.add(i)
+    }
+}
+
+/// Raises the REINDEX error if the index's options, or its columns' types, were changed since it was built.
 pub(crate) fn check_built_with(index: pg_sys::Oid) {
     // SAFETY: the planner holds a lock on the indexes it considers.
     let rel = unsafe { PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE) };
     let meta = crate::page::meta::read_meta(&rel);
     // per backend, the catalog's definition is checked once for each content of the index's options
-    // (index and per-column) and descriptor: a change to either is a new key, so ALTER INDEX is
-    // always checked; planning a query again pays a hash, not a descriptor built from the catalog
+    // (index and per-column), of its columns' types and of its descriptor: a change to one is a new key,
+    // so ALTER INDEX is always checked, and so is an ALTER TABLE that keeps the index's file; planning
+    // a query again pays a hash, not a descriptor built from the catalog
     // SAFETY: the open index's relcache entry and its per-column options.
     let key = unsafe {
         let r = rel.as_ptr();
@@ -2433,6 +2446,11 @@ pub(crate) fn check_built_with(index: pg_sys::Oid) {
         for i in 0..(*(*r).rd_index).indnatts as usize {
             bytes((*cols.add(i)).cast());
         }
+        for i in 0..(*(*r).rd_index).indnatts as usize {
+            let a = attribute((*r).rd_att, i);
+            h.write(&(*a).atttypid.to_u32().to_le_bytes());
+            h.write(&(*a).atttypmod.to_le_bytes());
+        }
         let l = (*r).rd_locator;
         (l.relNumber.to_u32(), meta.incarnation, meta.schema.chain_id, h.finish())
     };
@@ -2443,7 +2461,7 @@ pub(crate) fn check_built_with(index: pg_sys::Oid) {
         return;
     }
     let stored = crate::descriptor::read_descriptor(&rel, &meta);
-    let now = crate::descriptor::BaseDescriptor::from_catalog(&rel).with_collations_of(&stored.base);
+    let now = crate::descriptor::BaseDescriptor::from_catalog(&rel).as_built(&stored.base);
     if now.fingerprint() == stored.base.fingerprint() {
         CHECKED.with(|c| {
             let mut c = c.borrow_mut();

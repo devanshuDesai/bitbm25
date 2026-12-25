@@ -497,12 +497,17 @@ impl BaseDescriptor {
         BaseDescriptor { fields, columns, json_columns, order_option, tuning: o.tuning, indexes_every_row, json, partition_by }
     }
 
-    /// The catalog's definition with the collation OIDs of `built`, to compare the two. Postgres builds
-    /// an index again when a column's collation changes (`CheckIndexCompatible`), so an OID that differs
-    /// names the same collation: `pg_upgrade` creates it under a new one and keeps the index's pages.
-    pub(crate) fn with_collations_of(mut self, built: &BaseDescriptor) -> BaseDescriptor {
+    /// The catalog's definition as `built` would say it, where the two differ in what no stored value
+    /// depends on, to compare them:
+    /// - a collation's OID. Postgres builds an index again when a column's collation changes
+    ///   (`CheckIndexCompatible`), so another OID names the same collation: `pg_upgrade` creates it under a
+    ///   new one and keeps the index's pages;
+    /// - a type's modifier. Postgres keeps an index whose column only got wider (a longer varchar, more
+    ///   digits, a finer timestamp), and a value is held as it is. The scale that a numeric is held at is
+    ///   in the column's kind, which is compared.
+    pub(crate) fn as_built(mut self, built: &BaseDescriptor) -> BaseDescriptor {
         for (now, was) in self.columns.iter_mut().zip(&built.columns) {
-            now.collation = was.collation;
+            (now.collation, now.typmod) = (was.collation, was.typmod);
         }
         self
     }
@@ -1161,6 +1166,9 @@ pub(crate) fn difference(built: &BaseDescriptor, now: &BaseDescriptor) -> String
         if a.positions != b.positions || a.gaps != b.gaps {
             return format!("Index column {col} was built with positions = {}, position_gaps = {:?}; its options now differ.", a.positions, a.gaps);
         }
+    }
+    if let Some((a, b)) = built.columns.iter().zip(&now.columns).find(|(a, b)| (&a.kind, a.pg_type) != (&b.kind, b.pg_type)) {
+        return format!("Index column {} was built from {}; the table's column is {} now.", a.column, type_name(a.pg_type, a.typmod), type_name(b.pg_type, b.typmod));
     }
     if built.tuning != now.tuning {
         return format!("The index was built with engine_tuning = '{}'; its options now say '{}'.", built.tuning, now.tuning);

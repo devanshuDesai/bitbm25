@@ -2041,7 +2041,7 @@ mod tests {
     }
 
     /// A column's new collation builds its index again. Postgres does that, and the check of an index
-    /// against its definition counts on it: it compares no collation's OID (`with_collations_of`).
+    /// against its definition counts on it: it compares no collation's OID (`as_built`).
     #[pg_test]
     fn a_new_collation_rebuilds_the_index() {
         Spi::run(
@@ -2057,5 +2057,48 @@ mod tests {
         Spi::run("ALTER TABLE cl ALTER k TYPE text COLLATE other").unwrap();
         assert_ne!(file(), was, "another file");
         assert_eq!(count(), n);
+    }
+
+    /// A covered column made wider keeps its index: Postgres rewrites neither for a longer varchar, more
+    /// digits before a numeric's point or a finer timestamp, and the index holds the values themselves.
+    /// Another scale is another kind of column, which asks for a REINDEX.
+    #[pg_test]
+    fn a_wider_column_keeps_its_index() {
+        Spi::run(
+            "CREATE TABLE wd (id int, body text, v varchar(10), c varchar(10) COLLATE \"C\", n numeric(10,2), ts timestamp(3));
+             INSERT INTO wd SELECT g, 'w' || g % 5, 'v' || g % 7, 'v' || g % 7, g + 0.25, '2026-01-01'::timestamp + g * interval '1 day' FROM generate_series(1, 200) g;
+             CREATE INDEX wd_idx ON wd USING bitbm25 (body, v bitbm25_keyword_ops, c bitbm25_keyword_ops, n, ts)",
+        )
+        .unwrap();
+        let file = || Spi::get_one::<pg_sys::Oid>("SELECT pg_relation_filenode('wd_idx')::oid").unwrap().unwrap();
+        Spi::run(
+            "CREATE FUNCTION pg_temp.refusal(sql text) RETURNS text LANGUAGE plpgsql AS $f$
+             DECLARE d text;
+             BEGIN EXECUTE sql; RETURN 'answered';
+             EXCEPTION WHEN object_not_in_prerequisite_state THEN GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL; RETURN d; END $f$",
+        )
+        .unwrap();
+        let count = |w: &str| Spi::get_one::<i64>(&format!("SELECT count(*) FROM wd WHERE body ==> 'w1' AND {w}")).unwrap().unwrap();
+        let was = file();
+        for (column, wider, value, found) in [
+            ("v", "varchar(20)", "'v2345678901234'", "v = 'v2345678901234'"),
+            ("v", "varchar", "'v234567890123456789012'", "v = 'v234567890123456789012'"),
+            // (TYPE without a COLLATE takes the type's own, and that builds the index again)
+            ("c", "varchar(20) COLLATE \"C\"", "'v2345678901234'", "c > 'v2' AND c < 'v3'"),
+            ("n", "numeric(14,2)", "123456789012.75", "n > 1000"),
+            ("ts", "timestamp", "'2030-01-01 00:00:00.123456'", "ts > '2030-01-01 00:00:00.123455'"),
+        ] {
+            let before = count("id > 0");
+            Spi::run(&format!("ALTER TABLE wd ALTER {column} TYPE {wider}")).unwrap();
+            assert_eq!(file(), was, "{column} {wider}: the index's file is kept");
+            assert_eq!(count("id > 0"), before, "{column} {wider}");
+            Spi::run(&format!("INSERT INTO wd (id, body, {column}) VALUES (1000, 'w1', {value})")).unwrap();
+            assert_eq!(count(found), 1, "{column} {wider}: {found}");
+        }
+        Spi::run("ALTER TABLE wd ALTER n TYPE numeric").unwrap();
+        assert_eq!(file(), was);
+        // (a numeric without a scale isn't held as one with two digits)
+        let detail = Spi::get_one::<String>("SELECT pg_temp.refusal('SELECT count(*) FROM wd WHERE body ==> ''w1'' AND n > 1000')").unwrap().unwrap();
+        assert_eq!(detail, "Index column 4 was built from numeric(10,2); the table's column is numeric now.");
     }
 }
