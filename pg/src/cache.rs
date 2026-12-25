@@ -1413,14 +1413,16 @@ fn sweep_now(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry], force:
 
 /// Whether the cache of databases that are gone is to be looked for: once an hour on the whole server, by
 /// the backend that finds the last time (a file's) that long ago. Every session's first query asks, so it
-/// is one `stat`.
+/// is one `stat`. Where the time can't be noted, on a full disk say, each of them looks: the space may be
+/// what is wanted.
 fn databases_due() -> bool {
     let last = Path::new(ROOT).join("SWEPT");
     let recent = |m: fs::Metadata| m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() < 3600));
     if fs::metadata(&last).is_ok_and(recent) {
         return false;
     }
-    fs::write(&last, "the last look for the cache of databases that are gone\n").is_ok()
+    let _ = fs::write(&last, "the last look for the cache of databases that are gone\n");
+    true
 }
 
 /// Removes the cache of each database that has no directory in its tablespace any more, in any database
