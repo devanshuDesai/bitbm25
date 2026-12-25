@@ -3,7 +3,7 @@
 # ends early: (a) a cancel, (b) a terminated backend, (c) temp_file_limit, (d) a savepoint rolled
 # back, (e) a parallel worker terminated, (f) temp_tablespaces, (g) a crash of the server and of a
 # backend; and (h) the options that say how many segments a build ends with, (i) one table's index, of
-# one segment whatever the memory, the workers and the command, (j) a run damaged on disk.
+# one segment whatever the memory, the workers and the command, (j) a file damaged on disk.
 # T62_CASES=<regex on a case's letter> runs the matching cases only (a development aid).
 #
 # The servers Postgres's tests run on have assertions: a file closed twice, or by another than its
@@ -340,8 +340,22 @@ if (wanted('i'))
 	ok($node->log_contains(qr/temporary file: path "base\/pgsql_tmp\/pgsql_tmp\d+\.\d+\.fileset\/p\d+-\d+", size \d+/), "(i) and a parallel one's");
 }
 
-# (j) a byte of a run that changed on disk, in its header or anywhere else, is a file's error: nothing of
-# it reaches the index
+# changes a byte of the largest temporary file, at `$where` of its length
+sub damage
+{
+	my ($where) = @_;
+	my ($file) = sort { -s $b <=> -s $a } files();
+	open my $f, '+<:raw', $file or die "$file: $!";
+	my $at = int((-s $file) * $where) + 40;
+	seek $f, $at, 0;
+	read $f, my $byte, 1;
+	seek $f, $at, 0;
+	print $f chr(ord($byte) ^ 4);
+	close $f;
+}
+
+# (j) a byte of a build's file that changed on disk, in its header or anywhere else, is a file's error:
+# nothing of it reaches the index
 if (wanted('j'))
 {
 	for ([ 0, 0 ], [ 0, 0.5 ], [ 2, 0.5 ], [ 2, 0.9 ])
@@ -350,17 +364,27 @@ if (wanted('j'))
 		my $what = "(j) $workers workers, a run damaged at $where of its length";
 		my $s = session($workers);
 		park($s, 'bitbm25-build-merge', $create);
-		my ($file) = sort { -s $b <=> -s $a } files();
-		open my $f, '+<:raw', $file or die "$file: $!";
-		my $at = int((-s $file) * $where) + 40;
-		seek $f, $at, 0;
-		read $f, my $byte, 1;
-		seek $f, $at, 0;
-		print $f chr(ord($byte) ^ 4);
-		close $f;
+		damage($where);
 		$q->(q{SELECT injection_points_detach('bitbm25-build-merge'); SELECT injection_points_wakeup('bitbm25-build-merge')});
 		like(finished($s), qr/ERROR:  58030: could not merge the temporary files of a bitbm25 build\n.*See bitbm25 error io-error\./s, "$what: the build fails");
 		no_file("$what: no file is left");
+		$s->quit;
+		builds($what, $workers);
+	}
+	# the file that is copied into the index, which no merge reads: what the runs were merged into, and the
+	# only run of a build with enough memory
+	for ([ 2, '1MB', 'bitbm25-parallel-build-before-publish' ], [ 0, '256MB', 'bitbm25-build-run' ])
+	{
+		my ($workers, $mem, $point) = @$_;
+		my $what = "(j) $workers workers, $mem, the index's own file damaged";
+		my $s = session($workers);
+		$s->query_safe(memory($mem, $workers));
+		park($s, $point, $create);
+		damage(0.5);
+		$q->("SELECT injection_points_detach('$point'); SELECT injection_points_wakeup('$point')");
+		like(finished($s), qr/ERROR:  58030: could not check \S*pgsql_tmp\S*\n.*See bitbm25 error io-error\./s, "$what: the build fails");
+		no_file("$what: no file is left");
+		no_index("$what: no index is left");
 		$s->quit;
 		builds($what, $workers);
 	}

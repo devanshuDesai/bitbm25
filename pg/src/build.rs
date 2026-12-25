@@ -634,6 +634,11 @@ fn finish(index: &PgRelation, desc: &Descriptor, files: TempFiles, runs: Vec<Run
 /// Publishes a build's segments, one swap each, their cache files copied, CRC'd and synced before the
 /// structure lock. Each one's file goes as soon as it is in the index.
 fn publish_all(index: &PgRelation, segs: Vec<Run>) {
+    for seg in &segs {
+        // a merge checks what it reads; this file nothing has read yet
+        let checked = Segment::from_bytes(seg.bytes.clone()).and_then(|s| s.verify());
+        checked.unwrap_or_else(|e| crate::diag::raise_io(&format!("check {}", seg.path.display()), e));
+    }
     let drafts: Vec<crate::cache::Draft> = segs.iter().map(|s| crate::cache::Draft::copy(index, &s.path)).collect();
     {
         let guard = structure_lock(index, true).expect("waited for");
@@ -818,8 +823,6 @@ fn merge_runs(index: &PgRelation, desc: &Descriptor, files: TempFiles, mut runs:
 fn publish(index: &PgRelation, guard: &StructureGuard, run: Run, draft: crate::cache::Draft) {
     assert_eq!(guard.rel().oid(), index.oid(), "the structure lock of the index built");
     let path = &run.path;
-    // (its header is this build's; `info` would read the whole file for its checksums)
-    Segment::from_bytes(run.bytes.clone()).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", path.display()), e));
     let mut w = ChainWriter::new(index, Kind::Segment, new_chain_id(index), WriteMode::Shared);
     let mut f = File::open(path).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", path.display()), e));
     std::io::copy(&mut f, &mut w).unwrap_or_else(|e| crate::diag::raise_io(&format!("copy {}", path.display()), e));
