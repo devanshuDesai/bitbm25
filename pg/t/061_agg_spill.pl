@@ -164,7 +164,7 @@ if (wanted('e')) {
 	$s->query_safe('ROLLBACK TO a');
 	is($rows->('FETCH ALL FROM c'), 20001, '(e) and after it was rolled back');
 	$s->query_safe('COMMIT');
-	# WITH HOLD: the commit runs it again from its first row (SCROLL) or to its end, and its files go then
+	# WITH HOLD: the commit reads the rest of the rows, and with them the files go
 	for my $scroll ('NO SCROLL', 'SCROLL') {
 		$s->query_safe("BEGIN; SET LOCAL cursor_tuple_fraction = 1; DECLARE c $scroll CURSOR WITH HOLD FOR SELECT hashtextextended(a::text, 0) FROM ($agg) a");
 		my @got = split /\n/, $s->query_safe('FETCH 10 FROM c');
