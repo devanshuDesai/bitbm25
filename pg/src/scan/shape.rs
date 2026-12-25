@@ -131,9 +131,19 @@ pub(crate) fn dismax_oid() -> Option<pg_sys::Oid> {
 /// `bitbm25.match_bound`'s two overloads (`text`, `text[]` document), looked up once per backend.
 pub(crate) fn match_bound_oids() -> Option<[pg_sys::Oid; 2]> {
     use pg_sys::{INT2OID, OIDOID, TEXTARRAYOID, TEXTOID};
-    let a = crate::scan::cached(c"match_bound_text", || crate::scan::bitbm25_function(c"match_bound", &[TEXTOID, TEXTOID, OIDOID, INT2OID], false))?;
-    let b = crate::scan::cached(c"match_bound_array", || crate::scan::bitbm25_function(c"match_bound", &[TEXTARRAYOID, TEXTOID, OIDOID, INT2OID], false))?;
-    Some([a, b])
+    thread_local! {
+        /// The answer, and the access method and user it is for, as `scan::cached` keeps one function's.
+        static PAIR: std::cell::Cell<Option<(pg_sys::Oid, pg_sys::Oid, Option<[pg_sys::Oid; 2]>)>> = const { std::cell::Cell::new(None) };
+    }
+    // SAFETY: the current user.
+    let (am, user) = (crate::am::bitbm25_am(), unsafe { pg_sys::GetUserId() });
+    if let Some((.., pair)) = PAIR.with(|p| p.get()).filter(|p| (p.0, p.1) == (am, user)) {
+        return pair;
+    }
+    let of = |document| crate::scan::bitbm25_function(c"match_bound", &[document, TEXTOID, OIDOID, INT2OID], false);
+    let pair = of(TEXTOID).zip(of(TEXTARRAYOID)).map(|(a, b)| [a, b]);
+    PAIR.with(|p| p.set(Some((am, user, pair))));
+    pair
 }
 
 /// `bitbm25.match_bound_part`'s two overloads, looked up once per backend.
@@ -755,23 +765,27 @@ pub(crate) unsafe fn bind_outside(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
             });
             pg_sys::predicate_implied_by((*i).indpred, clauses, false)
         });
-        // every relid: root->outer_join_rels isn't known yet, and 18's grouping step nulls too
-        let nulling = pg_sys::bms_add_range(std::ptr::null_mut(), 1, pg_sys::list_length((*parse).rtable));
         for o in found {
             let Some((left, right)) = match_args(o.cast(), op) else { continue };
-            let doc = operand(left, nulling);
-            // (match_index_to_operand passes over a Var's version, but compares an expression whole)
-            #[cfg(feature = "pg18")]
-            for v in vars_in(doc) {
-                (*v).varreturningtype = pg_sys::VarReturningType::VAR_RETURNING_DEFAULT;
-            }
-            let holding: Vec<*mut pg_sys::IndexOptInfo> = live.iter().copied().filter(|&i| Bind::column(i, doc).is_some()).collect();
+            let doc = if tag(left) == pg_sys::NodeTag::T_Var && (*left.cast::<pg_sys::Var>()).varnullingrels.is_null() {
+                left // (match_index_to_operand passes over its version)
+            } else {
+                // every relid: root->outer_join_rels isn't known yet, and 18's grouping step nulls too
+                let doc = operand(left, pg_sys::bms_add_range(std::ptr::null_mut(), 1, pg_sys::list_length((*parse).rtable)));
+                // (match_index_to_operand compares an expression whole, its Vars' versions too)
+                #[cfg(feature = "pg18")]
+                for v in vars_in(doc) {
+                    (*v).varreturningtype = pg_sys::VarReturningType::VAR_RETURNING_DEFAULT;
+                }
+                doc
+            };
+            let holding: Vec<(*mut pg_sys::IndexOptInfo, i16)> = live.iter().filter_map(|&i| Bind::column(i, doc).map(|c| (i, c))).collect();
             // (of several, one that keeps positions: it answers the phrases another refuses)
-            let Some(&first) = holding.iter().min_by_key(|&&i| (holding.len() > 1 && !field((*i).indexoid, attribute(i, doc)).positions, (*i).indexoid.to_u32())) else { continue };
-            if !holding.iter().all(|&i| read_alike(first, i, doc)) {
+            let Some(&(first, column)) = holding.iter().min_by_key(|&&(i, _)| (holding.len() > 1 && !field((*i).indexoid, attribute(i, doc)).positions, (*i).indexoid.to_u32())) else { continue };
+            if !holding.iter().all(|&(i, _)| read_alike(first, i, doc)) {
                 continue;
             }
-            let target = ((*first).indexoid, Bind::column(first, doc).expect("the document's column"));
+            let target = ((*first).indexoid, column);
             let call = bound_call(o, (left, right), bound, target, part);
             *o.cast::<pg_sys::FuncExpr>() = *call;
             // RETURNING and MERGE's actions read another table's columns from junk entries of the
@@ -900,7 +914,7 @@ pub(crate) unsafe fn unbound(rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::I
         let (doc, query) = (args.get_ptr(0)?, args.get_ptr(1)?);
         let (oid, column) = (pg_sys::Oid::from(constant(2)?.value() as u32), constant(3)?.value() as i16);
         let own = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr().find(|&i| (*i).indexoid == oid)?;
-        (Bind::column(own, doc) == Some(column) && Bind::column(index, doc).is_some() && read_alike(own, index, doc)).then_some((doc, query))
+        (Bind::column(own, doc) == Some(column) && (own == index || Bind::column(index, doc).is_some() && read_alike(own, index, doc))).then_some((doc, query))
     }
 }
 
