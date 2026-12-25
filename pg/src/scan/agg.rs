@@ -1412,6 +1412,9 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             return;
         }
         let paths = row_paths(input);
+        if paths.is_empty() && !crate::scan::shape::has_filter(root) {
+            return;
+        }
         let bases = if paths.is_empty() { whole_index(root, input) } else { base(input, paths).into_iter().collect() };
         for base in bases {
             group_path(root, input, output, base);

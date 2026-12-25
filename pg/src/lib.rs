@@ -248,15 +248,22 @@ pub extern "C-unwind" fn _PG_init() {
 }
 
 /// The planner's hook once it has read a relation's indexes, before it builds anything from the
-/// statement: each `==>` outside WHERE and ON is bound to its index (`shape::bind_outside`).
-#[pg_guard]
+/// statement: each `==>` outside WHERE and ON is bound to its index (`shape::bind_outside`). It runs for
+/// each table of every statement, so what tells most of them apart is read without pgrx's guard.
 unsafe extern "C-unwind" fn get_relation_info(root: *mut pg_sys::PlannerInfo, table: pg_sys::Oid, inhparent: bool, rel: *mut pg_sys::RelOptInfo) {
-    // SAFETY: as below.
+    #[pg_guard]
+    unsafe extern "C-unwind" fn bind(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) {
+        // SAFETY: as below.
+        unsafe { scan::shape::bind_outside(root, rel) }
+    }
+    // SAFETY: as below. An error of the hook before ours passes over this frame, which holds nothing.
     unsafe {
         if let Some(prev) = PREV_GET_RELATION_INFO {
             prev(root, table, inhparent, rel);
         }
-        scan::shape::bind_outside(root, rel);
+        if scan::shape::may_hold(root, rel) {
+            bind(root, rel);
+        }
     }
 }
 

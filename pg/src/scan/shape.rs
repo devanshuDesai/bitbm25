@@ -667,6 +667,57 @@ pub(crate) unsafe fn bind_matches(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
 // `bind_outside` writes a call over the operator's own node
 const _: () = assert!(std::mem::size_of::<pg_sys::FuncExpr>() <= std::mem::size_of::<pg_sys::OpExpr>());
 
+/// Whether `root`'s statement may hold a `==>` outside WHERE and ON for `rel`'s indexes to read. Not if
+/// `rel` has no bitbm25 index, or if the statement has nothing beside its targets and they are columns,
+/// constants, and operators, functions and aggregates of such: what most are.
+///
+/// Plain reads, which can't fail: the hook calls this for each table of every statement, and pgrx's guard
+/// and Postgres's walker cost planning more than the rest of it.
+pub(crate) unsafe fn may_hold(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> bool {
+    unsafe fn elements<'a, T>(list: *mut pg_sys::List) -> &'a [*mut T] {
+        // SAFETY: the planner's list, whose cells are pointers.
+        unsafe { if list.is_null() { &[] } else { std::slice::from_raw_parts((*list).elements.cast(), (*list).length as usize) } }
+    }
+    /// (No deeper than Postgres's own walks of the same expressions, which checked the stack before.)
+    unsafe fn any(list: *mut pg_sys::List, op: MatchOps) -> bool {
+        // SAFETY: a list of the statement's expressions, read by their tags.
+        unsafe {
+            for &n in elements::<pg_sys::Node>(list) {
+                let n = if !n.is_null() && tag(n) == pg_sys::NodeTag::T_TargetEntry { (*n.cast::<pg_sys::TargetEntry>()).expr.cast() } else { n };
+                if n.is_null() {
+                    continue;
+                }
+                let args = match tag(n) {
+                    pg_sys::NodeTag::T_Var | pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => continue,
+                    pg_sys::NodeTag::T_OpExpr if !op.has((*n.cast::<pg_sys::OpExpr>()).opno) => (*n.cast::<pg_sys::OpExpr>()).args,
+                    pg_sys::NodeTag::T_FuncExpr => (*n.cast::<pg_sys::FuncExpr>()).args,
+                    pg_sys::NodeTag::T_Aggref if (*n.cast::<pg_sys::Aggref>()).aggfilter.is_null() && (*n.cast::<pg_sys::Aggref>()).aggdirectargs.is_null() => (*n.cast::<pg_sys::Aggref>()).args,
+                    _ => return true,
+                };
+                if !args.is_null() && any(args, op) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+    // SAFETY: the planner's structures for this relation.
+    unsafe {
+        // (a child's expressions are made from its parent's)
+        if (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL || (*rel).indexlist.is_null() {
+            return false;
+        }
+        let Some(am) = crate::am::known_am() else { return true };
+        if !elements::<pg_sys::IndexOptInfo>((*rel).indexlist).iter().any(|&i| (*i).relam == am) {
+            return false;
+        }
+        let Some(op) = crate::scan::known_operators(am) else { return true };
+        let parse = (*root).parse;
+        let more = !(*parse).havingQual.is_null() || !(*parse).returningList.is_null() || !(*parse).mergeActionList.is_null() || !(*parse).withCheckOptions.is_null() || (*root).hasLateralRTEs;
+        more || any((*root).processed_tlist, op)
+    }
+}
+
 /// Binds each `==>` that `root`'s statement holds outside WHERE and ON (`matches_outside`), and
 /// whose document a bitbm25 index of `rel` holds, as `bitbm25.match_bound(document, query, index,
 /// column)` (`match_bound_part` over a partitioned table), which evaluates in any expression. One
@@ -682,8 +733,7 @@ pub(crate) unsafe fn bind_outside(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
     // SAFETY: the planner's structures for this relation; preprocessing copied the statement's
     // expressions for this planning, WHERE's and ON's apart from the ones changed here.
     unsafe {
-        // (a child's expressions are made from its parent's)
-        if (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL || !crate::am::has_bitbm25_index(rel) {
+        if !crate::am::has_bitbm25_index(rel) {
             return;
         }
         let Some(op) = crate::scan::match_operators() else { return };
@@ -743,97 +793,54 @@ pub(crate) unsafe fn bind_outside(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
 /// MERGE's actions and join condition, WITH CHECK OPTIONs, and the functions and VALUES of its
 /// LATERAL items. A `min(x)` or `max(x)` is planned a second time as `SELECT x .. WHERE x IS NOT
 /// NULL ORDER BY x LIMIT 1`, whose WHERE holds a copy of the target: its `==>`s are no search
-/// either.
-///
-/// Every statement over a table with a bitbm25 index pays this walk, so it reads the nodes that make up
-/// most targets by itself (`look`) and leaves the others to Postgres's walker, inside a guard.
+/// either. One unguarded walk inside one guard, as `plan::ctid_calls_in`'s, for the statements that
+/// `may_hold` doesn't clear.
 unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*mut pg_sys::OpExpr> {
+    use crate::scan::plan::unguarded_walker;
     struct Found {
         op: MatchOps,
         out: Vec<*mut pg_sys::OpExpr>,
-        guarded: bool, // inside Postgres's walker
     }
-    /// The `==>`s at and under `node`. (No deeper than Postgres's own walks of the same expressions,
-    /// which checked the stack before.)
-    unsafe fn look(mut node: *mut pg_sys::Node, f: &mut Found) {
-        // SAFETY: the statement's expressions, read by their tags.
+    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is a Found.
         unsafe {
-            while !node.is_null() {
-                node = match tag(node) {
-                    pg_sys::NodeTag::T_Var | pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => return,
-                    pg_sys::NodeTag::T_TargetEntry => (*node.cast::<pg_sys::TargetEntry>()).expr.cast(),
-                    pg_sys::NodeTag::T_OpExpr => {
-                        let o = node.cast::<pg_sys::OpExpr>();
-                        if f.op.has((*o).opno) {
-                            f.out.push(o);
-                        }
-                        (*o).args.cast()
-                    }
-                    pg_sys::NodeTag::T_FuncExpr => (*node.cast::<pg_sys::FuncExpr>()).args.cast(),
-                    pg_sys::NodeTag::T_BoolExpr => (*node.cast::<pg_sys::BoolExpr>()).args.cast(),
-                    pg_sys::NodeTag::T_RelabelType => (*node.cast::<pg_sys::RelabelType>()).arg.cast(),
-                    pg_sys::NodeTag::T_Aggref => {
-                        let a = node.cast::<pg_sys::Aggref>();
-                        look((*a).aggdirectargs.cast(), f);
-                        look((*a).args.cast(), f);
-                        (*a).aggfilter.cast()
-                    }
-                    pg_sys::NodeTag::T_List => {
-                        let l = node.cast::<pg_sys::List>();
-                        for i in 0..(*l).length as usize {
-                            look((*(*l).elements.add(i)).ptr_value.cast(), f);
-                        }
-                        return;
-                    }
-                    _ => return under(node, f),
-                }
+            if node.is_null() {
+                return false;
             }
+            let f = &mut *cx.cast::<Found>();
+            if tag(node) == pg_sys::NodeTag::T_OpExpr && f.op.has((*node.cast::<pg_sys::OpExpr>()).opno) {
+                f.out.push(node.cast());
+            }
+            unguarded_walker(node, Some(find), cx)
         }
     }
-    /// The `==>`s under `node`, a node of any other kind.
-    #[inline(never)]
-    unsafe fn under(node: *mut pg_sys::Node, f: &mut Found) {
-        use crate::scan::plan::unguarded_walker;
-        unsafe extern "C-unwind" fn each(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
-            // SAFETY: the walker protocol; `cx` is a Found.
-            unsafe { look(node, &mut *cx.cast::<Found>()) };
-            false
-        }
-        let inside = std::mem::replace(&mut f.guarded, true);
-        let cx = (f as *mut Found).cast::<c_void>();
-        // SAFETY: as above; the walker can raise (a stack too deep), so its first call has a guard.
-        unsafe {
-            match inside {
-                true => unguarded_walker(node, Some(each), cx),
-                false => pg_sys::ffi::pg_guard_ffi_boundary(|| unguarded_walker(node, Some(each), cx)),
-            };
-            (*cx.cast::<Found>()).guarded = inside;
-        }
-    }
-    let mut found = Found { op, out: Vec::new(), guarded: false };
+    let mut found = Found { op, out: Vec::new() };
+    let cx = (&raw mut found).cast::<c_void>();
     // SAFETY: the statement's expressions and range table, read only.
     unsafe {
         let parse = (*root).parse;
-        for n in [(*root).processed_tlist.cast(), (*parse).havingQual, (*parse).returningList.cast(), (*parse).mergeActionList.cast(), (*parse).mergeJoinCondition, (*parse).withCheckOptions.cast()] {
-            look(n, &mut found);
-        }
-        if (*root).hasLateralRTEs {
-            for i in 1..(*root).simple_rel_array_size as usize {
-                let rte = *(*root).simple_rte_array.add(i);
-                if !rte.is_null() && (*rte).lateral {
-                    for n in [(*rte).functions.cast(), (*rte).values_lists.cast(), (*rte).tablefunc.cast()] {
-                        look(n, &mut found);
+        pg_sys::ffi::pg_guard_ffi_boundary(|| {
+            for n in [(*root).processed_tlist.cast(), (*parse).havingQual, (*parse).returningList.cast(), (*parse).mergeActionList.cast(), (*parse).mergeJoinCondition, (*parse).withCheckOptions.cast()] {
+                find(n, cx);
+            }
+            if (*root).hasLateralRTEs {
+                for i in 1..(*root).simple_rel_array_size as usize {
+                    let rte = *(*root).simple_rte_array.add(i);
+                    if !rte.is_null() && (*rte).lateral {
+                        for n in [(*rte).functions.cast(), (*rte).values_lists.cast(), (*rte).tablefunc.cast()] {
+                            find(n, cx);
+                        }
                     }
                 }
             }
-        }
+        });
         if !found.out.is_empty() {
             let first = PgList::<pg_sys::Node>::from_pg((*(*parse).jointree).quals.cast()).get_ptr(0);
             let target = PgList::<pg_sys::TargetEntry>::from_pg((*root).processed_tlist).get_ptr(0);
             if let (Some(q), Some(t)) = (first.filter(|&q| tag(q) == pg_sys::NodeTag::T_NullTest), target) {
                 let x = (*q.cast::<pg_sys::NullTest>()).arg;
                 if pg_sys::equal(x.cast(), (*t).expr.cast()) {
-                    look(x.cast(), &mut found);
+                    pg_sys::ffi::pg_guard_ffi_boundary(|| find(x.cast(), cx));
                 }
             }
         }
@@ -897,6 +904,12 @@ pub(crate) unsafe fn unbound(rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::I
     }
 }
 
+/// Whether an aggregate of the statement has a FILTER.
+pub(crate) unsafe fn has_filter(root: *mut pg_sys::PlannerInfo) -> bool {
+    // SAFETY: the planner's aggregates (`preprocess_aggrefs` lists every one of the statement).
+    unsafe { PgList::<pg_sys::AggTransInfo>::from_pg((*root).aggtransinfos).iter_ptr().any(|t| !(*t).aggfilter.is_null()) }
+}
+
 /// Whether an aggregate of the statement has a match in its FILTER, and every match in one is
 /// bound to its index: Postgres can compute it by testing each row, so an aggregate that the index
 /// computes from its own rows is offered beside that. (`==> ANY`, and a `==>` that indexes read
@@ -927,10 +940,7 @@ pub(crate) unsafe fn filters_match(root: *mut pg_sys::PlannerInfo) -> bool {
     // SAFETY: the planner's aggregates (`preprocess_aggrefs` lists every one of the statement).
     unsafe {
         let infos = PgList::<pg_sys::AggTransInfo>::from_pg((*root).aggtransinfos);
-        let mut filters = infos.iter_ptr().map(|t| (*t).aggfilter.cast::<pg_sys::Node>()).filter(|f| !f.is_null()).peekable();
-        if filters.peek().is_none() {
-            return false;
-        }
+        let mut filters = infos.iter_ptr().map(|t| (*t).aggfilter.cast::<pg_sys::Node>()).filter(|f| !f.is_null());
         let (Some(op), Some(bound)) = (crate::scan::match_operators(), match_bound_oids()) else { return false };
         let mut found = Found { op, bound, calls: 0 };
         !filters.any(|f| find(f, (&raw mut found).cast())) && found.calls > 0
