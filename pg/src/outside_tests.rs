@@ -121,6 +121,13 @@ mod tests {
                 "SELECT id, {m} AS hit FROM t ORDER BY hit, id DESC LIMIT 20",
                 "SELECT {m}, count(*), sum(id) FROM t GROUP BY 1 ORDER BY 1",
                 "SELECT count(*), min(id) FROM t GROUP BY {m}, k ORDER BY 1, 2",
+                // (one expression in several places: each is bound alike, so Postgres finds them equal)
+                "SELECT {m} FROM t GROUP BY {m} ORDER BY {m}",
+                "SELECT {m}, NOT {m}, count(*) FROM t GROUP BY {m} HAVING {m} OR count(*) > 0 ORDER BY {m} DESC",
+                "SELECT DISTINCT {m}, k FROM t ORDER BY {m}, k",
+                "SELECT {m}, count(*) OVER (PARTITION BY {m}), id FROM t ORDER BY {m}, id",
+                "SELECT o.id, (SELECT bool_or({m}) AND NOT bool_and({m}) FROM t WHERE k = o.id % 7) FROM o ORDER BY id",
+                "SELECT id, {m} IN (SELECT {m} FROM t WHERE id < 9) FROM t ORDER BY id",
                 "SELECT DISTINCT {m} FROM t ORDER BY 1",
                 "SELECT DISTINCT ON ({m}) {m}, id FROM t ORDER BY {m}, id",
                 "SELECT k, bool_or({m}), every({m}), max(CASE WHEN {m} THEN id END) FROM t GROUP BY k ORDER BY k",
@@ -332,6 +339,8 @@ mod tests {
             &[
                 "SELECT id, {m} FROM p ORDER BY id",
                 "SELECT {m}, count(*), sum(id) FROM p GROUP BY 1 ORDER BY 1",
+                "SELECT {m} FROM p GROUP BY {m} ORDER BY {m}",
+                "SELECT DISTINCT ON ({m}) {m}, id FROM p ORDER BY {m}, id",
                 "SELECT count(*), count(*) FILTER (WHERE {m}) FROM p",
                 "SELECT k, count(*) FILTER (WHERE {m}) FROM p WHERE id > 500 GROUP BY k HAVING bool_or({m}) ORDER BY k",
                 "SELECT k, count(*) FILTER (WHERE {m}) FROM p GROUP BY ROLLUP (k) ORDER BY 1",

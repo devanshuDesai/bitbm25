@@ -90,8 +90,9 @@ the repository root, builds the release set.
   tested (`bitbm25.match_bound` in `EXPLAIN`), several microseconds a row and more for long texts,
   except in a `FILTER` whose aggregate the index computes (see the aggregates below). It adds
   nothing to a score. The left side is NULL-strict: a NULL text gives NULL. A
-  partial index counts only if `WHERE` implies its predicate, and of several indexes on the column
-  all must read it alike. [operator-without-index](docs/errors/operator-without-index.md) lists
+  partial index counts only if `WHERE` implies its predicate. Where several indexes hold the column,
+  they must have the same analyzers and `position_gaps`; the oldest of those with `positions = true`
+  answers, or the oldest if none has it. [operator-without-index](docs/errors/operator-without-index.md) lists
   what stays an error, such as a `==>` on another query level's row or over a `UNION ALL`.
 - `col ==> ANY (ARRAY[q1, q2, ..])`: one leaf whose query is the `OR` of the elements (each
   parsed alone), with SQL's `= ANY` three values: a NULL array is UNKNOWN; an empty one FALSE; a
