@@ -218,8 +218,9 @@ of it from `main` called themselves 0.1.0, and
   on which worker scanned them, and neither does the speed of a query on it. A build that ends with
   several segments can still divide the table among them otherwise than the last build did: by the
   workers' shares, or, under `synchronize_seqscans`, by where its scan began. `target_segment_count
-  = 1` avoids that unless `max_merged_segment_size` is set. Segments written before are still read,
-  and keep their order until a `REINDEX`.
+  = 1` avoids that unless `max_merged_segment_size` is set. The merges of inserts and `VACUUM` leave
+  rows of one length segment after segment, as before. Segments written before are still read, and
+  keep their order until a `REINDEX`.
 - `count(*)` over a table with some pages not all-visible asks the visibility map about single
   matching rows, each by its own page, and no longer sorts those on pages that are. It does so only
   while that pays: once fewer than about one in four of the rows it asked about were on such a page,
@@ -283,6 +284,7 @@ of it from `main` called themselves 0.1.0, and
 - `RowAnalyzer` analyzes one row into bytes that `decode_analyzed` reads and a `Builder` adds without
   analyzing the text again. `PreparedMerge` sizes a merge before it runs, so that a host can admit it
   against a memory budget. `Merge::finish` returns the merged segment instead of writing it.
+  `Merge::as_one_build` orders the files of one build as one builder given all their rows would.
 - In Python, `bitbm25.build` writes an index file from batches of rows, several at once on its
   threads, through temporary segments. Its final merge holds arrays that grow with the number of
   rows. `bitbm25.highlight` and
