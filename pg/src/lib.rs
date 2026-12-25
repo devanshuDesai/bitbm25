@@ -98,6 +98,7 @@ mod scale;
 #[cfg(any(test, feature = "pg_test"))]
 mod scale_build_tests;
 mod scan;
+mod scratch;
 mod sql;
 mod synonyms;
 mod tinql;

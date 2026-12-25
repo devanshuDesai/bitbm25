@@ -1,26 +1,27 @@
 //! CREATE INDEX and REINDEX (spec "Building"). The heap scan feeds the engine's `Builder`; when it
-//! holds `maintenance_work_mem`, it is written to a file in `pgsql_tmp` and a new one starts. At the
-//! end those files are merged as `merge_plan` says, still in `pgsql_tmp` (mapped, so memory stays
-//! bounded), and only the segments left are copied into the index's pages.
+//! holds `maintenance_work_mem`, it is written to a temporary file as a run and a new one starts. At
+//! the end the runs are merged within the same memory (`BuildMerge`), into a temporary file again, and
+//! the one segment they become is copied into the index's pages. (Options make it several: `groups`.)
 //!
 //! With workers Postgres plans for the build (`ii_ParallelWorkers`, execution-scale spec §2), the
 //! leader and each worker run the build callback over a shared parallel heap scan, each writing its
-//! files `p<participant>-<n>.seg` into the leader's scratch directory (ruling R15); the leader then
-//! merges every participant's files and publishes once, as a serial build does.
+//! runs `p<participant>-<n>` into the files they share (ruling R15); the leader then merges every
+//! participant's runs, with all of the memory, and publishes once, as a serial build does. The files
+//! go with the shared memory, so the parallel context is left only after that (`Parallel`).
 //!
 //! With `partition_by` (execution-scale spec §5) the pre-pass chooses key ranges, and every
-//! participant routes each row to its range's builder (files `[p<participant>-]r<range>-<n>.seg`);
-//! each range's files are merged apart, so no segment spans two ranges.
+//! participant routes each row to its range's builder; each range's runs are merged apart, so no
+//! segment spans two ranges.
 
-use std::ffi::c_char;
+use std::ffi::{c_char, CStr, CString};
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bitbm25::{BuildOptions, Builder, Merge, Part, Segment};
+use bitbm25::{BuildMerge, BuildOptions, Builder, Segment};
 use pgrx::prelude::*;
 use pgrx::{PgMemoryContexts, PgRelation};
 
@@ -32,12 +33,17 @@ use crate::page::chain::{ChainWriter, WriteMode};
 use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry, StructureGuard};
 use crate::page::meta::new_chain_id;
 use crate::page::stamp::Kind;
+use crate::scratch::{Bytes, SharedFiles, TempFile, TempFiles};
 
 /// Segments a build cut because its builder reached `maintenance_work_mem`, files it wrote, and
 /// sizing passes it ran (for tests).
 pub(crate) static CUTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FILES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SIZING_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// The most heap the last build's merges held at once.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static MERGE_HEAP: AtomicU64 = AtomicU64::new(0);
 
 /// Where the last build's `partition_by` cuts came from: "statistics" or "sample".
 #[cfg(any(test, feature = "pg_test"))]
@@ -100,6 +106,23 @@ pub(crate) unsafe extern "C-unwind" fn ambuildphasename(phase: i64) -> *mut c_ch
     name.as_ptr().cast_mut() // a static string, as btbuildphasename returns
 }
 
+/// Where a scanner's runs go.
+enum Place {
+    /// A serial build's: files of its own.
+    Own(TempFiles),
+    /// A parallel build's participant's: the files they share, and its number.
+    Shared(SharedFiles, usize),
+}
+
+/// What a run holds.
+#[derive(Clone, Copy)]
+struct RunInfo {
+    /// Its key range (0 without `partition_by`).
+    range: u64,
+    rows: u64,
+    bytes: u64,
+}
+
 struct State {
     index: pg_sys::Relation,
     /// One builder per key range (`partition_by`: the descriptor's ranges, then the NULL range),
@@ -117,13 +140,9 @@ struct State {
     builder_rows: Vec<u64>,
     /// `partition_by`'s key columns, by engine column number; empty without it.
     key_cols: Vec<usize>,
-    /// Where files go (the leader's scratch directory, which a worker never owns) and their names'
-    /// prefix: `build-` serially, `p<participant>-` in a parallel build.
-    dir: PathBuf,
-    prefix: String,
-    files: Vec<PathBuf>,
-    /// Each file's key range (0 without `partition_by`).
-    file_ranges: Vec<u16>,
+    place: Place,
+    /// Its runs so far. Their files stay open, so that `temp_file_limit` counts them.
+    runs: Vec<(RunInfo, TempFile)>,
     rows: u64,
     tmp: PgMemoryContexts,
     /// A parallel build's shared state: a row with a jsonb path the descriptor lacks restarts the
@@ -132,9 +151,8 @@ struct State {
 }
 
 impl State {
-    /// A build's state over `desc`: `budget` bytes of builders, R26's `cut_rows`, files named
-    /// `prefix`.. in `dir`.
-    fn new(index: &PgRelation, desc: Arc<Descriptor>, budget: usize, cut_rows: Option<u64>, dir: PathBuf, prefix: String, parallel: Option<Shared>) -> State {
+    /// A build's state over `desc`: `budget` bytes of builders, R26's `cut_rows`, runs in `place`.
+    fn new(index: &PgRelation, desc: Arc<Descriptor>, budget: usize, cut_rows: Option<u64>, place: Place, parallel: Option<Shared>) -> State {
         let key_cols = desc.key_columns();
         let builders = desc.ranges.as_ref().map_or(1, |r| usize::from(r.count) + 1);
         State {
@@ -146,27 +164,29 @@ impl State {
             cut_rows: if key_cols.is_empty() { cut_rows } else { None },
             builder_rows: vec![0; builders],
             key_cols,
-            dir,
-            prefix,
-            files: Vec::new(),
-            file_ranges: Vec::new(),
+            place,
+            runs: Vec::new(),
             rows: 0,
             tmp: PgMemoryContexts::new("bitbm25 build row"),
             parallel,
         }
     }
 
-    /// Writes range `range`'s builder out as the next file.
+    /// Writes range `range`'s builder out as the next run.
     fn cut(&mut self, range: usize) {
         let Some(b) = self.builders[range].take() else { return };
         self.builder_rows[range] = 0;
-        let name = if self.key_cols.is_empty() { format!("{}{}.seg", self.prefix, self.files.len()) } else { format!("{}r{range}-{}.seg", self.prefix, self.files.len()) };
-        let path = self.dir.join(name);
-        let mut out = BufWriter::new(File::create(&path).unwrap_or_else(|e| crate::diag::raise_io(&format!("create {}", path.display()), e)));
-        b.write_to(&mut out).and_then(|_| std::io::Write::flush(&mut out)).unwrap_or_else(|e| crate::diag::raise_io(&format!("write {}", path.display()), e));
+        let file = match &self.place {
+            Place::Own(files) => files.file(),
+            Place::Shared(files, participant) => files.file(&run_name(*participant, self.runs.len() as u64)),
+        };
+        let path = file.path();
+        let mut out = BufWriter::new(file);
+        let written = b.write_to(&mut out).and_then(|info| out.into_inner().map(|file| (info, file)).map_err(|e| e.into_error()));
+        let (info, file) = written.unwrap_or_else(|e| crate::diag::raise_io(&format!("write {}", path.display()), e));
         FILES.fetch_add(1, Relaxed);
-        self.files.push(path);
-        self.file_ranges.push(u16::try_from(range).expect("ranges fit u16"));
+        self.runs.push((RunInfo { range: range as u64, rows: info.rows, bytes: info.bytes }, file));
+        injection_point(c"bitbm25-build-run");
     }
 
     /// Writes every builder out.
@@ -536,45 +556,67 @@ fn build_with(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::Ind
     if workers > 0 {
         injection_point(c"bitbm25-parallel-build-after-prepass");
     }
-    // SAFETY: a plain read of the GUC (kilobytes).
-    let mem = unsafe { pg_sys::maintenance_work_mem } as usize * 1024;
-    // SAFETY: the index's catalog row.
-    let tablespace = unsafe { (*(*index.as_ptr()).rd_rel).reltablespace };
-    let o = crate::options::from_relation(index);
-    let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
+    let mem = memory();
+    let target = crate::options::from_relation(index).target_segment_count;
     let desc = crate::descriptor::read_descriptor(index, &crate::page::meta::read_meta(index));
-    let scratch = scratch_dir(tablespace);
+    let files = TempFiles::of(index);
     if workers > 0 {
-        match parallel_scan(heap, index, info, &desc, workers, &scratch.0, mem, o.target_segment_count) {
-            Some(Scanned::Files { state, heap_tuples, launched }) => {
-                finish(index, &state, mem, o.target_segment_count, cap, launched, started);
-                return (heap_tuples, state.rows);
+        match parallel_scan(heap, index, info, &desc, workers, files, mem, target) {
+            Some(Scanned::Runs { parallel, runs, rows, heap_tuples, launched }) => {
+                finish(index, &desc, files, runs, rows, launched, started);
+                parallel.end();
+                return (heap_tuples, rows);
             }
-            Some(Scanned::Restart { paths }) => {
-                drop(scratch); // the participants' files: nothing of them was published
-                return restart(heap, index, info, &desc, &paths);
-            }
+            Some(Scanned::Restart { paths }) => return restart(heap, index, info, &desc, &paths),
             None => {} // no DSM segment or no worker launched: serially, below
         }
     }
-    let mut state = State::new(index, desc, mem, o.target_segment_count.and_then(|t| row_cut(heap, t, 1)), scratch.0.clone(), "build-".into(), None);
+    let mut state = State::new(index, desc, mem, target.and_then(|t| row_cut(heap, t, 1)), Place::Own(files), None);
     progress(PHASE_SCAN);
     // SAFETY: a build scan with our callback and its state.
     let heap_tuples = unsafe { build_scan(heap, index, info, true, Some(callback), (&mut state as *mut State).cast(), std::ptr::null_mut()) };
     state.cut_all();
-    finish(index, &state, mem, o.target_segment_count, cap, 0, started);
-    (heap_tuples, state.rows)
+    let State { desc, runs, rows, .. } = state;
+    let runs = runs.into_iter().map(|(info, file)| Run::new(info, file)).collect();
+    finish(index, &desc, files, runs, rows, 0, started);
+    (heap_tuples, rows)
 }
 
-/// Merges the build's files, publishes the segments left (checking they hold every row the scan
+/// `maintenance_work_mem`, in bytes.
+fn memory() -> usize {
+    // SAFETY: a plain read of the GUC (kilobytes).
+    unsafe { pg_sys::maintenance_work_mem as usize * 1024 }
+}
+
+/// A finished file in the segment format: a run, or what several were merged into. The file goes with
+/// the last user of its bytes.
+struct Run {
+    info: RunInfo,
+    bytes: Bytes,
+    path: PathBuf,
+}
+
+impl Run {
+    fn new(info: RunInfo, file: TempFile) -> Run {
+        let path = file.path();
+        let bytes = file.mapped().unwrap_or_else(|e| crate::diag::raise_io(&format!("map {}", path.display()), e));
+        Run { info, bytes, path }
+    }
+}
+
+/// Merges the build's runs, publishes the segments left (checking they hold every row the scan
 /// added), and reports the build when it took at least `bitbm25.build_summary_min_duration`.
 /// `workers`: those launched; `started`: when the build began.
-fn finish(index: &PgRelation, state: &State, mem: usize, target: Option<u32>, cap: Option<u64>, workers: i32, started: Instant) {
+fn finish(index: &PgRelation, desc: &Descriptor, files: TempFiles, runs: Vec<Run>, rows: u64, workers: i32, started: Instant) {
     progress(PHASE_MERGE);
-    let segs = merge_files(state, mem, target, cap);
-    let held: u64 = segs.iter().map(|(_, s)| s.info().rows).sum();
-    if held != state.rows {
-        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("a bitbm25 build's segments hold {held} rows, its scan added {}", state.rows))
+    #[cfg(any(test, feature = "pg_test"))]
+    let heap = crate::measure::AttemptScope::open();
+    let segs = merge_runs(index, desc, files, runs);
+    #[cfg(any(test, feature = "pg_test"))]
+    MERGE_HEAP.store(heap.peak() as u64, Relaxed);
+    let held: u64 = segs.iter().map(|s| s.info.rows).sum();
+    if held != rows {
+        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("a bitbm25 build's segments hold {held} rows, its scan added {rows}"))
             .hint("This is a bug in pg_bitbm25; please report it.")
             .raise();
     }
@@ -582,34 +624,34 @@ fn finish(index: &PgRelation, state: &State, mem: usize, target: Option<u32>, ca
         injection_point(c"bitbm25-parallel-build-before-publish");
     }
     progress(PHASE_PUBLISH);
+    let (segments, bytes) = (segs.len(), segs.iter().map(|s| s.info.bytes).sum());
     if !segs.is_empty() {
-        publish_all(index, &segs);
+        publish_all(index, segs);
     }
-    summary(started, state.rows, &segs, workers);
+    summary(started, rows, segments, bytes, workers);
 }
 
 /// Publishes a build's segments, one swap each, their cache files copied, CRC'd and synced before the
-/// structure lock.
-fn publish_all(index: &PgRelation, segs: &[(PathBuf, Segment)]) {
-    let drafts: Vec<crate::cache::Draft> = segs.iter().map(|(path, _)| crate::cache::Draft::copy(index, path)).collect();
+/// structure lock. Each one's file goes as soon as it is in the index.
+fn publish_all(index: &PgRelation, segs: Vec<Run>) {
+    let drafts: Vec<crate::cache::Draft> = segs.iter().map(|s| crate::cache::Draft::copy(index, &s.path)).collect();
     {
         let guard = structure_lock(index, true).expect("waited for");
-        for ((path, seg), draft) in segs.iter().zip(drafts) {
-            publish(index, &guard, path, seg, draft);
+        for (seg, draft) in segs.into_iter().zip(drafts) {
+            publish(index, &guard, seg, draft);
         }
     }
     crate::cache::sync_index_dir(index);
 }
 
 /// The build summary NOTICE (spec §2), for a build of at least `build_summary_min_duration`.
-fn summary(started: Instant, rows: u64, segs: &[(PathBuf, Segment)], workers: i32) {
+fn summary(started: Instant, rows: u64, segments: usize, bytes: u64, workers: i32) {
     let min = crate::scale::BUILD_SUMMARY_MIN_DURATION.get();
     let took = started.elapsed();
     if min < 0 || took.as_millis() < u128::from(min.unsigned_abs()) {
         return;
     }
-    let bytes: u64 = segs.iter().map(|(_, s)| s.info().bytes).sum();
-    let text = format!("bitbm25 build: {rows} rows, {} segments, {bytes} bytes, {workers} workers, {:.3} s", segs.len(), took.as_secs_f64());
+    let text = format!("bitbm25 build: {rows} rows, {segments} segments, {bytes} bytes, {workers} workers, {:.3} s", took.as_secs_f64());
     #[cfg(any(test, feature = "pg_test"))]
     {
         *LAST_SUMMARY.lock().unwrap() = Some(text.clone());
@@ -696,79 +738,76 @@ pub(crate) fn split_by_cap(bytes: &[u64], cap: Option<u64>) -> Vec<std::ops::Ran
     runs
 }
 
-/// Merges the build's files: under `partition_by`, each key range's apart (one segment per range,
-/// or runs under the cap); else into `target` segments when the index sets `target_segment_count`
-/// (ruling R26: `deal`'s groups, each merged into one), else as `merge_plan` says until it says
-/// nothing more (one segment, as a rule). Under `max_merged_segment_size` (`cap`, bytes) a group
-/// is merged in runs whose inputs fit it (R27); a run of one file is that file.
-fn merge_files(state: &State, budget: usize, target: Option<u32>, cap: Option<u64>) -> Vec<(PathBuf, Segment)> {
-    let open = |p: &PathBuf| Segment::open(p).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", p.display()), e));
-    let mut segs: Vec<(PathBuf, Segment)> = state.files.iter().map(|p| (p.clone(), open(p))).collect();
-    let mut n = segs.len();
-    let mut merge = |group: &[(PathBuf, Segment)]| -> (PathBuf, Segment) {
-        let parts: Vec<Part> = group.iter().map(|(_, s)| Part::new(s.clone(), None)).collect();
-        let path = state.dir.join(format!("merge-{n}.seg"));
-        n += 1;
-        let mut out = BufWriter::new(File::create(&path).unwrap_or_else(|e| crate::diag::raise_io(&format!("create {}", path.display()), e)));
-        // A build merges whatever its budget: the engine's need grows with rows and the largest
-        // term only, and a build that left segments unmerged would leave the work to VACUUM.
-        let _ = budget;
-        match Merge::in_schema(Arc::new(state.desc.engine_schema()), parts).and_then(|m| m.scratch(&state.dir).interrupt(crate::diag::engine_interrupt).write_to(&mut out)) {
-            Ok(_) => {}
-            Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
-        }
-        std::io::Write::flush(&mut out).unwrap_or_else(|e| crate::diag::raise_io(&format!("write {}", path.display()), e));
-        let seg = open(&path);
-        (path, seg)
-    };
-    let bytes = |segs: &[(PathBuf, Segment)]| -> Vec<u64> { segs.iter().map(|(_, s)| s.info().bytes).collect() };
-    if !state.key_cols.is_empty() {
-        // partition_by (spec §5): each range's files merged apart, into one segment, or in runs
-        // under the cap, never across ranges (target_segment_count is the range count)
-        let mut out = Vec::new();
+/// The runs that become one segment each, all of them, neighbours in order: under `partition_by`
+/// (`keyed`) each key range's (never across ranges: `target` is their count); else `target` groups
+/// (`target_segment_count`, ruling R26: `deal`); else all of them, whatever `merge_plan` would keep
+/// apart. Each is cut into parts whose bytes fit `cap` (`max_merged_segment_size`, R27).
+fn groups(runs: &[Run], keyed: bool, target: Option<u32>, cap: Option<u64>) -> Vec<std::ops::Range<usize>> {
+    let bytes: Vec<u64> = runs.iter().map(|r| r.info.bytes).collect();
+    let whole: Vec<std::ops::Range<usize>> = if keyed {
         let mut at = 0;
-        let mut order: Vec<usize> = (0..segs.len()).collect();
-        order.sort_by_key(|&i| (state.file_ranges[i], i));
-        while at < order.len() {
-            let range = state.file_ranges[order[at]];
-            let end = at + order[at..].iter().take_while(|&&i| state.file_ranges[i] == range).count();
-            let group: Vec<(PathBuf, Segment)> = order[at..end].iter().map(|&i| segs[i].clone()).collect();
-            for run in split_by_cap(&bytes(&group), cap) {
-                out.push(if run.len() == 1 { group[run.start].clone() } else { merge(&group[run]) });
-            }
-            at = end;
-        }
-        return out;
+        runs.chunk_by(|a, b| a.info.range == b.info.range)
+            .map(|range| {
+                at += range.len();
+                at - range.len()..at
+            })
+            .collect()
+    } else if let Some(t) = target {
+        deal(&runs.iter().map(|r| r.info.rows).collect::<Vec<_>>(), usize::try_from(t).expect("a u32 fits usize"))
+    } else {
+        std::iter::once(0..runs.len()).collect()
+    };
+    whole.into_iter().flat_map(|g| split_by_cap(&bytes[g.clone()], cap).into_iter().map(move |r| g.start + r.start..g.start + r.end)).collect()
+}
+
+/// The merge's interrupt check, a place for tests to stop it.
+fn merge_interrupt() -> bool {
+    injection_point(c"bitbm25-build-merge");
+    crate::diag::engine_interrupt()
+}
+
+/// Merges the build's runs, in order, as `groups` says: each group into one segment, within
+/// `maintenance_work_mem` whatever its size. A group of one is that run.
+fn merge_runs(index: &PgRelation, desc: &Descriptor, files: TempFiles, mut runs: Vec<Run>) -> Vec<Run> {
+    let o = crate::options::from_relation(index);
+    let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
+    let keyed = !desc.key_columns().is_empty();
+    if keyed {
+        runs.sort_by_key(|r| r.info.range); // (stable: a range's runs keep their order)
     }
-    if let Some(t) = target {
-        let rows: Vec<u64> = segs.iter().map(|(_, s)| s.info().rows).collect();
-        let mut out = Vec::new();
-        for g in deal(&rows, usize::try_from(t).expect("a u32 fits usize")) {
-            let group = &segs[g];
-            for run in split_by_cap(&bytes(group), cap) {
-                out.push(if run.len() == 1 { group[run.start].clone() } else { merge(&group[run]) });
-            }
-        }
-        return out;
+    if runs.is_empty() {
+        return runs;
     }
+    let schema = Arc::new(desc.engine_schema());
+    let merge = |group: Vec<Run>| -> Run {
+        let range = group[0].info.range;
+        let mut out = files.file();
+        // the only handles to the runs: their files go once they are merged
+        let runs = group.into_iter().map(|r| r.bytes).collect();
+        let merged = BuildMerge::new(Some(schema.clone()), runs).memory(memory()).interrupt(merge_interrupt).write_to(&files, &mut out);
+        let info = merged.unwrap_or_else(|e| match e.kind() {
+            // the runs' own bytes, or a working file's, not the index's
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => crate::diag::raise_io("merge the temporary files of a bitbm25 build", e),
+            _ => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+        });
+        Run::new(RunInfo { range, rows: info.rows, bytes: info.bytes }, out)
+    };
     loop {
-        let stats: Vec<_> = segs.iter().map(|(_, s)| bitbm25::SegmentStats::new(s.info().rows, 0, s.info().bytes)).collect();
-        let sizes = bytes(&segs);
-        // the plan's groups, cut under the cap: runs of one are left as they are
-        let runs: Vec<std::ops::Range<usize>> = bitbm25::merge_plan(&stats, 0.2)
+        let groups = groups(&runs, keyed, o.target_segment_count, cap);
+        let merges = groups.iter().any(|g| g.len() > 1);
+        let mut rest = runs.into_iter();
+        runs = groups
             .iter()
-            .flat_map(|g| split_by_cap(&sizes[g[0]..=g[g.len() - 1]], cap).into_iter().map(move |r| g[0] + r.start..g[0] + r.end))
-            .filter(|r| r.len() >= 2)
+            .map(|g| match g.len() {
+                1 => rest.next().expect("a group's runs"),
+                n => merge(rest.by_ref().take(n).collect()),
+            })
             .collect();
-        if runs.is_empty() {
-            break;
-        }
-        for r in runs.iter().rev() {
-            let merged = merge(&segs[r.clone()]);
-            segs.splice(r.clone(), [merged]);
+        // under a cap alone, two merged segments may fit it together where their runs didn't
+        if !merges || cap.is_none() || keyed || o.target_segment_count.is_some() {
+            return runs;
         }
     }
-    segs
 }
 
 /// Copies a segment file into a new page chain and adds it to the manifest, its cache file (`draft`,
@@ -776,14 +815,16 @@ fn merge_files(state: &State, budget: usize, target: Option<u32>, cap: Option<u6
 /// maps it and builds nothing. Writing every segment's chain before publishing any would
 /// hold all of a build's pages in flight in the metapage at once. (A build's structure lock is
 /// uncontended: no other backend writes an index being built.)
-fn publish(index: &PgRelation, guard: &StructureGuard, path: &PathBuf, seg: &Segment, draft: crate::cache::Draft) {
+fn publish(index: &PgRelation, guard: &StructureGuard, run: Run, draft: crate::cache::Draft) {
     assert_eq!(guard.rel().oid(), index.oid(), "the structure lock of the index built");
+    let path = &run.path;
+    // (its header is this build's; `info` would read the whole file for its checksums)
+    Segment::from_bytes(run.bytes.clone()).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", path.display()), e));
     let mut w = ChainWriter::new(index, Kind::Segment, new_chain_id(index), WriteMode::Shared);
     let mut f = File::open(path).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", path.display()), e));
     std::io::copy(&mut f, &mut w).unwrap_or_else(|e| crate::diag::raise_io(&format!("copy {}", path.display()), e));
     let (chain, crc, claims) = w.finish().unwrap_or_else(|e| crate::diag::raise_io("write a bitbm25 segment chain", e));
-    let info = seg.info();
-    let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
+    let entry = SegmentEntry { chain, rows: run.info.rows, format_version: *bitbm25::SEGMENT_FORMATS.end(), exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
     let (segs, installed) = crate::cache::install(guard, [(entry, Some(draft))]);
     swap(index, Delta::AddSegments { segs, flushed: None, claims });
     installed.published();
@@ -797,14 +838,14 @@ const KEY_SCAN: u64 = 0xB17B_2500_0000_0002;
 const KEY_QUERY: u64 = 0xB17B_2500_0000_0003;
 const KEY_BUFFER_USAGE: u64 = 0xB17B_2500_0000_0004;
 const KEY_WAL_USAGE: u64 = 0xB17B_2500_0000_0005;
+const KEY_FILES: u64 = 0xB17B_2500_0000_0006;
 
 /// Room for the jsonb paths a restart reports (R16); paths that don't fit are found again by the
 /// serial build, whose own scan extends the descriptor.
 const PATHS_BYTES: usize = 64 * 1024;
 
 /// What a parallel build's participants share, at the head of its DSM chunk. One `Slot` per
-/// participant follows, then the descriptor's bytes, the scratch directory's path, and the room
-/// for the paths a restart reports.
+/// participant follows, then the descriptor's bytes, and the room for the paths a restart reports.
 #[repr(C)]
 struct BuildShared {
     /// The leader's build of the library, first in every build (`upgrade::check_leader`).
@@ -824,7 +865,6 @@ struct BuildShared {
     /// Any worker's `ii_BrokenHotChain` (nbtsort's `brokenhotchain`).
     broken_hot_chain: AtomicBool,
     desc_len: u32,
-    scratch_len: u32,
     paths_len: AtomicU32,
 }
 
@@ -835,10 +875,20 @@ const _: () = assert!(std::mem::offset_of!(BuildShared, build) == 0);
 struct Slot {
     rows: AtomicU64,
     heap_tuples: AtomicU64, // an f64's bits
+    runs: AtomicU64,        // which `list_name`'s file lists
 }
 
-fn shared_len(participants: usize, desc: usize, scratch: usize) -> usize {
-    size_of::<BuildShared>() + participants * size_of::<Slot>() + desc + scratch + PATHS_BYTES
+fn shared_len(participants: usize, desc: usize) -> usize {
+    size_of::<BuildShared>() + participants * size_of::<Slot>() + desc + PATHS_BYTES
+}
+
+/// The names of a participant's `n`-th run, and of the list of its runs, among the shared files.
+fn run_name(participant: usize, n: u64) -> CString {
+    CString::new(format!("p{participant}-{n}")).expect("no NUL")
+}
+
+fn list_name(participant: usize) -> CString {
+    CString::new(format!("p{participant}")).expect("no NUL")
 }
 
 /// The shared state of a parallel build, in its DSM segment (valid until the leader destroys the
@@ -858,7 +908,7 @@ impl Shared {
         unsafe { &*self.0.add(1).cast::<Slot>().add(participant) }
     }
 
-    /// The variable part: the descriptor, the scratch path, the reported paths.
+    /// The variable part: the descriptor, the reported paths.
     fn bytes(&self) -> *mut u8 {
         // SAFETY: within the chunk `shared_len` sized.
         unsafe { self.0.add(1).cast::<Slot>().add(self.head().participants as usize).cast::<u8>() }
@@ -869,18 +919,10 @@ impl Shared {
         Descriptor::decode(unsafe { std::slice::from_raw_parts(self.bytes(), self.head().desc_len as usize) }, key_types)
     }
 
-    fn scratch(&self) -> PathBuf {
-        use std::os::unix::ffi::OsStrExt;
-        let h = self.head();
-        // SAFETY: scratch_len bytes the leader copied in after the descriptor.
-        let bytes = unsafe { std::slice::from_raw_parts(self.bytes().add(h.desc_len as usize), h.scratch_len as usize) };
-        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
-    }
-
     fn paths_area(&self) -> *mut u8 {
         let h = self.head();
-        // SAFETY: PATHS_BYTES after the scratch path, within the chunk.
-        unsafe { self.bytes().add(h.desc_len as usize + h.scratch_len as usize) }
+        // SAFETY: PATHS_BYTES after the descriptor, within the chunk.
+        unsafe { self.bytes().add(h.desc_len as usize) }
     }
 
     fn restarting(&self) -> bool {
@@ -914,11 +956,35 @@ impl Shared {
 
 /// What a parallel scan leaves.
 enum Scanned {
-    /// The participants' files, listed (R15), in a State the leader merges; with the heap tuples
-    /// all participants saw and the workers launched.
-    Files { state: State, heap_tuples: f64, launched: i32 },
+    /// The participants' runs, by range, participant and number (R15), in files of the parallel
+    /// context, which is still open; the rows they hold, the heap tuples all participants saw, and the
+    /// workers launched.
+    Runs { parallel: Parallel, runs: Vec<Run>, rows: u64, heap_tuples: f64, launched: i32 },
     /// A participant met jsonb paths the descriptor lacks (R16): these, or none if they didn't fit.
     Restart { paths: Vec<PathDesc> },
+}
+
+/// An open parallel context, whose shared memory the participants' files go with. The build merges
+/// and publishes in it, as btree writes its pages before `_bt_end_parallel`. There is no `Drop`: after
+/// an error, the end of the transaction or the savepoint leaves it, once every `Run` has gone.
+struct Parallel {
+    pcxt: *mut pg_sys::ParallelContext,
+    /// CREATE INDEX CONCURRENTLY's.
+    registered: Option<pg_sys::Snapshot>,
+}
+
+impl Parallel {
+    /// Leaves it, which deletes what is left of the files.
+    fn end(self) {
+        // SAFETY: the context that `parallel_scan` made, as `_bt_end_parallel` ends one.
+        unsafe {
+            if let Some(snapshot) = self.registered {
+                pg_sys::UnregisterSnapshot(snapshot);
+            }
+            pg_sys::DestroyParallelContext(self.pcxt);
+            pg_sys::ExitParallelMode();
+        }
+    }
 }
 
 /// `shm_toc_estimate_chunk`.
@@ -928,16 +994,15 @@ fn estimate_chunk(e: &mut pg_sys::shm_toc_estimator, bytes: usize) {
 }
 
 /// The build's heap scan, run by the leader and `workers` planned workers over a parallel scan
-/// (spec §2, as `_bt_begin_parallel`): `Files` or `Restart` once every participant is done and the
-/// parallel context is gone, or None when no DSM segment or no worker could be had (the caller
-/// builds serially). `desc` is the published descriptor, `scratch` the leader's directory.
+/// (spec §2, as `_bt_begin_parallel`): `Runs` or `Restart` once every participant is done, or None
+/// when no DSM segment or no worker could be had (the caller builds serially). `desc` is the published
+/// descriptor; the runs go where `files` would.
 #[allow(clippy::unnecessary_cast)] // the query id is int64 on 18, uint64 on 17
-fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: &Descriptor, workers: i32, scratch: &Path, mem: usize, target: Option<u32>) -> Option<Scanned> {
-    use std::os::unix::ffi::OsStrExt;
+#[allow(clippy::too_many_arguments)]
+fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: &Descriptor, workers: i32, files: TempFiles, mem: usize, target: Option<u32>) -> Option<Scanned> {
     let participants = u32::try_from(workers).expect("workers > 0") + 1;
     let desc_bytes = desc.encode();
-    let scratch_bytes = scratch.as_os_str().as_bytes();
-    let len = shared_len(participants as usize, desc_bytes.len(), scratch_bytes.len());
+    let len = shared_len(participants as usize, desc_bytes.len());
     // SAFETY: the sequence `_bt_begin_parallel` and `_bt_end_parallel` run, on the leader's open
     // heap and index; every pointer below is into the DSM segment InitializeParallelDSM made.
     unsafe {
@@ -946,28 +1011,22 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
         let pcxt = pg_sys::CreateParallelContext(c"pg_bitbm25".as_ptr(), c"bitbm25_parallel_build_main".as_ptr(), workers);
         // the build's snapshot: SnapshotAny, or under CREATE INDEX CONCURRENTLY a registered MVCC one
         let snapshot = if concurrent { pg_sys::RegisterSnapshot(pg_sys::GetTransactionSnapshot()) } else { &raw mut pg_sys::SnapshotAnyData };
-        let close = |pcxt: *mut pg_sys::ParallelContext| {
-            if concurrent {
-                pg_sys::UnregisterSnapshot(snapshot);
-            }
-            pg_sys::DestroyParallelContext(pcxt);
-            pg_sys::ExitParallelMode();
-        };
+        let parallel = Parallel { pcxt, registered: concurrent.then_some(snapshot) };
         let scan_len = pg_sys::table_parallelscan_estimate(heap, snapshot);
         let query = (!pg_sys::debug_query_string.is_null()).then(|| std::ffi::CStr::from_ptr(pg_sys::debug_query_string).to_bytes_with_nul());
         let n = usize::try_from(workers).expect("workers > 0");
         let e = &mut (*pcxt).estimator;
-        for bytes in [len, scan_len, n * size_of::<pg_sys::BufferUsage>(), n * size_of::<pg_sys::WalUsage>()] {
+        for bytes in [len, scan_len, n * size_of::<pg_sys::BufferUsage>(), n * size_of::<pg_sys::WalUsage>(), size_of::<pg_sys::SharedFileSet>()] {
             estimate_chunk(e, bytes);
         }
-        e.number_of_keys += 4;
+        e.number_of_keys += 5;
         if let Some(q) = query {
             estimate_chunk(e, q.len());
             e.number_of_keys += 1;
         }
         pg_sys::InitializeParallelDSM(pcxt);
         if (*pcxt).seg.is_null() {
-            close(pcxt);
+            parallel.end();
             return None;
         }
         let toc = (*pcxt).toc;
@@ -984,15 +1043,13 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
             participants,
             broken_hot_chain: AtomicBool::new(false),
             desc_len: u32::try_from(desc_bytes.len()).expect("a descriptor under 4 GB"),
-            scratch_len: u32::try_from(scratch_bytes.len()).expect("a path under 4 GB"),
             paths_len: AtomicU32::new(0),
         });
         for i in 0..participants as usize {
-            head.add(1).cast::<Slot>().add(i).write(Slot { rows: AtomicU64::new(0), heap_tuples: AtomicU64::new(0) });
+            head.add(1).cast::<Slot>().add(i).write(Slot { rows: AtomicU64::new(0), heap_tuples: AtomicU64::new(0), runs: AtomicU64::new(0) });
         }
         let shared = Shared(head);
         std::ptr::copy_nonoverlapping(desc_bytes.as_ptr(), shared.bytes(), desc_bytes.len());
-        std::ptr::copy_nonoverlapping(scratch_bytes.as_ptr(), shared.bytes().add(desc_bytes.len()), scratch_bytes.len());
         pg_sys::shm_toc_insert(toc, KEY_SHARED, head.cast());
         let pscan = pg_sys::shm_toc_allocate(toc, scan_len).cast::<pg_sys::ParallelTableScanDescData>();
         pg_sys::table_parallelscan_initialize(heap, pscan, snapshot);
@@ -1006,18 +1063,22 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
         pg_sys::shm_toc_insert(toc, KEY_BUFFER_USAGE, buffer.cast());
         let wal = pg_sys::shm_toc_allocate(toc, n * size_of::<pg_sys::WalUsage>()).cast::<pg_sys::WalUsage>();
         pg_sys::shm_toc_insert(toc, KEY_WAL_USAGE, wal.cast());
+        let set = pg_sys::shm_toc_allocate(toc, size_of::<pg_sys::SharedFileSet>()).cast::<pg_sys::SharedFileSet>();
+        files.share(set, (*pcxt).seg);
+        pg_sys::shm_toc_insert(toc, KEY_FILES, set.cast());
+        let shared_files = SharedFiles::new(set);
         pg_sys::LaunchParallelWorkers(pcxt);
         let launched = (*pcxt).nworkers_launched;
         #[cfg(any(test, feature = "pg_test"))]
         WORKERS_LAUNCHED.store(u64::try_from(launched).unwrap_or(0), Relaxed);
         if launched == 0 {
             pg_sys::WaitForParallelWorkersToFinish(pcxt);
-            close(pcxt);
+            parallel.end();
             return None;
         }
         // the leader scans too (it sets and obeys the restart flag as a worker does)
         progress(PHASE_SCAN);
-        let mut state = participate(heap, index, info, shared, pscan, 0, true);
+        participate(heap, index, info, shared, shared_files, pscan, 0, true);
         pg_sys::WaitForParallelWorkersToFinish(pcxt);
         for i in 0..usize::try_from(launched).expect("launched >= 0") {
             pg_sys::InstrAccumParallelQuery(buffer.add(i), wal.add(i));
@@ -1031,72 +1092,73 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
             rows += shared.slot(i).rows.load(Acquire);
             heap_tuples += f64::from_bits(shared.slot(i).heap_tuples.load(Acquire));
         }
-        close(pcxt);
         if let Some(paths) = restart {
+            parallel.end(); // with the participants' files: nothing of them was published
             return Some(Scanned::Restart { paths });
         }
-        (state.files, state.file_ranges) = participant_files(scratch).into_iter().unzip();
-        state.rows = rows;
-        Some(Scanned::Files { state, heap_tuples, launched })
+        let runs = participants_runs(shared, shared_files);
+        Some(Scanned::Runs { parallel, runs, rows, heap_tuples, launched })
     }
 }
 
 /// One participant's share of a parallel build: the build callback over the blocks the shared
-/// scan hands it, cutting `p<participant>-<n>.seg` files at its budget into the leader's scratch
-/// directory (R15), its counts into its slot. The State it returns no longer points at `shared`.
-unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, shared: Shared, pscan: pg_sys::ParallelTableScanDesc, participant: usize, report: bool) -> State {
+/// scan hands it, its runs cut at its budget into the shared files (R15), with a list of them, and
+/// its counts into its slot. Its files are closed when this returns.
+#[allow(clippy::too_many_arguments)]
+unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, shared: Shared, files: SharedFiles, pscan: pg_sys::ParallelTableScanDesc, participant: usize, report: bool) {
     let h = shared.head();
     let budget = usize::try_from(h.budget).expect("a budget under maintenance_work_mem");
-    let mut state = State::new(index, Arc::new(shared.descriptor(&crate::row::key_types(index))), budget, (h.cut_rows > 0).then_some(h.cut_rows), shared.scratch(), format!("p{participant}-"), Some(shared));
+    let desc = Arc::new(shared.descriptor(&crate::row::key_types(index)));
+    let mut state = State::new(index, desc, budget, (h.cut_rows > 0).then_some(h.cut_rows), Place::Shared(files, participant), Some(shared));
     // SAFETY: the shared parallel scan (which the build scan ends), our callback and its state.
     let heap_tuples = unsafe {
         let scan = pg_sys::table_beginscan_parallel(heap, pscan);
         build_scan(heap, index, info, report, Some(callback), (&mut state as *mut State).cast(), scan)
     };
+    let slot = shared.slot(participant);
     if !shared.restarting() {
         state.cut_all();
+        if !state.runs.is_empty() {
+            let list: Vec<u8> = state.runs.iter().flat_map(|(r, _)| [r.range, r.rows, r.bytes]).flat_map(u64::to_le_bytes).collect();
+            std::io::Write::write_all(&mut files.file(&list_name(participant)), &list).unwrap_or_else(|e| crate::diag::raise_io("write the list of a parallel build's runs", e));
+        }
+        slot.runs.store(state.runs.len() as u64, Release);
     }
-    let slot = shared.slot(participant);
     slot.rows.store(state.rows, Release);
     slot.heap_tuples.store(heap_tuples.to_bits(), Release);
-    state.parallel = None;
-    state
 }
 
-/// The participants' files in the scratch directory (R15), with their key ranges, by range, then
-/// participant, then number: `p<participant>-<n>.seg`, or `p<participant>-r<range>-<n>.seg` under
-/// `partition_by`. Any other name is no participant's (the row check after the merge catches a
-/// file missing).
-fn participant_files(dir: &Path) -> Vec<(PathBuf, u16)> {
-    let key = |name: &str| -> Option<(u16, u32, u64)> {
-        let (p, rest) = name.strip_prefix('p')?.strip_suffix(".seg")?.split_once('-')?;
-        let (range, n) = match rest.strip_prefix('r') {
-            Some(r) => {
-                let (r, n) = r.split_once('-')?;
-                (r.parse().ok()?, n)
-            }
-            None => (0, rest),
-        };
-        Some((range, p.parse().ok()?, n.parse().ok()?))
-    };
-    let mut files = Vec::new();
-    for e in std::fs::read_dir(dir).unwrap_or_else(|e| crate::diag::raise_io(&format!("list {}", dir.display()), e)) {
-        let e = e.unwrap_or_else(|e| crate::diag::raise_io(&format!("list {}", dir.display()), e));
-        if let Some(k) = e.file_name().to_str().and_then(key) {
-            files.push((k, e.path()));
+/// The participants' runs, by range, then participant, then number (R15).
+fn participants_runs(shared: Shared, files: SharedFiles) -> Vec<Run> {
+    let take = |name: &CStr| files.take(name).unwrap_or_else(|e| crate::diag::raise_io(&format!("open a parallel build's file {}", name.to_string_lossy()), e));
+    let mut listed = Vec::new();
+    for participant in 0..shared.head().participants as usize {
+        let n = shared.slot(participant).runs.load(Acquire);
+        if n == 0 {
+            continue;
         }
+        let (list, _) = take(&list_name(participant));
+        let numbers: Vec<u64> = (*list).as_ref().as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
+        assert_eq!(numbers.len() as u64, 3 * n, "participant {participant}'s list of runs");
+        listed.extend(numbers.chunks(3).zip(0..).map(|(r, i)| (r[0], participant, i, RunInfo { range: r[0], rows: r[1], bytes: r[2] })));
     }
-    files.sort();
-    files.into_iter().map(|(k, p)| (p, k.0)).collect()
+    listed.sort_unstable_by_key(|&(range, participant, i, _)| (range, participant, i));
+    listed
+        .into_iter()
+        .map(|(_, participant, i, info)| {
+            let (bytes, path) = take(&run_name(participant, i));
+            Run { info, bytes, path }
+        })
+        .collect()
 }
 
 /// A parallel build's worker (`CreateParallelContext`'s entry point), as `_bt_parallel_build_main`:
 /// it opens the heap and index with the locks the leader holds, scans its share of the heap into
-/// files in the leader's scratch directory, and reports its counts. It publishes nothing.
+/// runs in the files they share, and reports its counts. It publishes nothing.
 #[pg_guard]
 #[no_mangle]
 #[allow(clippy::unnecessary_cast)] // the query id is int64 on 18, uint64 on 17
-pub unsafe extern "C-unwind" fn bitbm25_parallel_build_main(_seg: *mut pg_sys::dsm_segment, toc: *mut pg_sys::shm_toc) {
+pub unsafe extern "C-unwind" fn bitbm25_parallel_build_main(seg: *mut pg_sys::dsm_segment, toc: *mut pg_sys::shm_toc) {
     #[cfg(feature = "measure")]
     crate::scratch_server::scratch_server_attach();
     // SAFETY: the toc the leader filled; the relations it holds open and locked.
@@ -1123,7 +1185,9 @@ pub unsafe extern "C-unwind" fn bitbm25_parallel_build_main(_seg: *mut pg_sys::d
         let worker = usize::try_from(pg_sys::ParallelWorkerNumber).expect("a parallel worker");
         let pscan = pg_sys::shm_toc_lookup(toc, KEY_SCAN, false).cast();
         let index = PgRelation::from_pg(index_rel);
-        drop(participate(heap, &index, info, shared, pscan, worker + 1, false));
+        let set = pg_sys::shm_toc_lookup(toc, KEY_FILES, false).cast();
+        pg_sys::SharedFileSetAttach(set, seg);
+        participate(heap, &index, info, shared, SharedFiles::new(set), pscan, worker + 1, false);
         if (*info).ii_BrokenHotChain {
             h.broken_hot_chain.store(true, Release);
         }

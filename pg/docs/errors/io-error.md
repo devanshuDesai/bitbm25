@@ -10,7 +10,9 @@ could not <operation> <file>
 
 ## Causes
 
-A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath. A build scratch segment whose contents the engine rejects after it was opened (a damaged header) is reported here too. That includes the operating system refusing to open or map a cache file (a DETAIL that starts `map:`), which is not corruption. A flush, a merge or a build raises it too when it can't clear the path of its new segment's cache file: something is there that can't be removed, such as a file that a crash left, or the operating system won't say whether anything is. Nothing is published then. A cache build whose copy fails its checksum or the engine's checks raises [index-corrupted](index-corrupted.md) instead.
+A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath. A build's temporary file whose contents the engine rejects (a damaged header, a file that has become shorter) is reported here too. That includes the operating system refusing to open or map a cache file (a DETAIL that starts `map:`), which is not corruption. A flush, a merge or a build raises it too when it can't clear the path of its new segment's cache file: something is there that can't be removed, such as a file that a crash left, or the operating system won't say whether anything is. Nothing is published then. A cache build whose copy fails its checksum or the engine's checks raises [index-corrupted](index-corrupted.md) instead.
+
+A build reads its temporary files through a memory map, and checks their headers and lengths but not every byte. Other damage by the storage can go into the index, where [verify](../functions/verify.md) finds what breaks the format. A disk that can't read a mapped page ends the backend with a SIGBUS, after which Postgres restarts every session.
 
 An aggregate that writes Postgres's temporary files can meet a full disk too. That error is Postgres's own (`could not write to file "base/pgsql_tmp/...": No space left on device`, 53100) and names no page here.
 
@@ -20,7 +22,7 @@ The DETAIL has the step that failed (`open`, `create`, `write`, `rename`, ...) a
 
 ## Fix
 
-Read the path in the server log, then free disk space or fix permissions on that filesystem and rerun. For a `map:` DETAIL, also check the process's memory and address-space limits. If a build reports an invalid scratch segment, check the scratch file and its storage before retrying the build. Cache files are in the data directory; build scratch files are in the index's tablespace.
+Read the path in the server log, then free disk space or fix permissions on that filesystem and rerun. For a `map:` DETAIL, also check the process's memory and address-space limits. If a build can't merge its temporary files, check their storage before retrying the build. Cache files are in the data directory; a build's temporary files are in `temp_tablespaces`, or in the index's tablespace where that is empty; the scratch files of other merges are in the index's tablespace.
 
 ## Example
 

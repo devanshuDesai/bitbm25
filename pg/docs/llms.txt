@@ -130,7 +130,7 @@
 - [synonym-rule-invalid](errors/synonym-rule-invalid.md): A synonym rule doesn't parse, or a term has a word the field's search analyzer drops
 - [synonym-too-many-alternatives](errors/synonym-too-many-alternatives.md): A run has more synonym alternatives than max_alternatives
 - [table-access-method](errors/table-access-method.md): The table uses another table access method
-- [temp-file-limit](errors/temp-file-limit.md): Postgres's own: a session's temporary files, an aggregate's included, would take more than temp_file_limit
+- [temp-file-limit](errors/temp-file-limit.md): Postgres's own: a process's temporary files, a build's and an aggregate's included, would take more than temp_file_limit
 - [tinql-at-least-too-wide](errors/tinql-at-least-too-wide.md): An `AT LEAST` inside a span past 64 combinations
 - [tinql-bad-range-bound](errors/tinql-bad-range-bound.md): A bound of `A TO B` analyzes to no term or to several
 - [tinql-bad-regex](errors/tinql-bad-regex.md): The regex after `MATCHES` (or a wildcard's) doesn't compile

@@ -28,15 +28,15 @@ like($err, qr/canceling statement due to statement timeout/, 'by the timeout, as
 is($node->safe_psql('postgres', q{SELECT count(*) FROM (SELECT id FROM t WHERE body ==> 'g' OFFSET 0) x}), '300000',
 	'and the next query works');
 
-# CREATE INDEX cancelled part way: its scratch directory in pgsql_tmp goes with it
+# CREATE INDEX cancelled part way: its files in pgsql_tmp go with it (t/062 cancels at each stage)
 ($ret, $out, $err) = $node->psql('postgres', q{
 	SET maintenance_work_mem = '1MB';
 	SET statement_timeout = '300ms';
 	CREATE INDEX t_again ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace');
 });
 like($err, qr/canceling statement due to statement timeout/, 'CREATE INDEX was cancelled');
-my @scratch = glob($node->data_dir . '/base/pgsql_tmp/*bitbm25*');
-is(scalar(@scratch), 0, "and left no scratch directory (@scratch)");
+my @scratch = glob($node->data_dir . '/base/pgsql_tmp/*');
+is(scalar(@scratch), 0, "and left no temporary file (@scratch)");
 
 # bitbm25.expand_synonyms asks for interrupts as it goes (cleanup-1 item 6): a huge expansion,
 # every left-side length from 1 to 256 tried at each of 60,000 words, stops at the timeout

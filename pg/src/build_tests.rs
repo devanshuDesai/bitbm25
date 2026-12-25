@@ -46,6 +46,26 @@ mod tests {
         Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
     }
 
+    /// A build ends with one segment, also where its first run holds more rows than all later ones
+    /// (which `merge_plan` keeps apart in an index that grew): CREATE INDEX and REINDEX.
+    #[pg_test]
+    fn build_leaves_one_segment() {
+        Spi::run("CREATE TABLE e (body text); CREATE INDEX e_idx ON e USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        // as many rows as fill 1 MB, and a tenth more
+        let mut b = bitbm25::Builder::new(desc_of("e_idx").build_options()).unwrap();
+        let docs = bitbm25::oracle::corpus(50_000, 5, 40);
+        let full = 1 + docs.iter().enumerate().position(|(i, d)| b.add(i as u64, d).map(|_| b.memory_bytes() > 1 << 20).unwrap()).expect("more than 1 MB");
+        fill(full + full / 10, 5);
+        Spi::run("SET maintenance_work_mem = '1MB'").unwrap();
+        for sql in ["CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')", "REINDEX INDEX t_idx"] {
+            crate::build::FILES.store(0, std::sync::atomic::Ordering::Relaxed);
+            Spi::run(sql).unwrap();
+            assert_eq!(crate::build::FILES.load(std::sync::atomic::Ordering::Relaxed), 2, "{sql}: a full run and a small one");
+            assert_eq!(manifest_of("t_idx").segments.iter().map(|s| s.rows as usize).collect::<Vec<_>>(), [full + full / 10], "{sql}");
+        }
+        assert_matches_oracle("t", "body", "t_idx", &bitbm25::Query::Term("t1".into()), 50);
+    }
+
     #[pg_test]
     fn build_cuts_segments_at_memory() {
         fill(50_000, 5);
@@ -53,10 +73,7 @@ mod tests {
         crate::build::CUTS.store(0, std::sync::atomic::Ordering::Relaxed);
         Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
         assert!(crate::build::CUTS.load(std::sync::atomic::Ordering::Relaxed) > 1, "the build cut more than one segment");
-        let m = manifest_of("t_idx");
-        let stats: Vec<_> = m.segments.iter().map(|s| s.stats()).collect();
-        assert!(bitbm25::merge_plan(&stats, 0.2).is_empty(), "the segments are as merge_plan leaves them");
-        assert_eq!(m.segments.iter().map(|s| s.rows).sum::<u64>(), 50_000);
+        assert_eq!(manifest_of("t_idx").segments.iter().map(|s| s.rows).collect::<Vec<_>>(), [50_000], "merged into one");
         assert_matches_oracle("t", "body", "t_idx", &bitbm25::Query::Term("t1".into()), 50);
     }
 
@@ -378,5 +395,121 @@ mod tests {
         Spi::run("INSERT INTO t SELECT i, 'body ' || i FROM generate_series(1, 1000) i").unwrap();
         assert!(crate::testing::descriptor_reads() - before <= 1, "the descriptor is read from pages at most once over 1,000 inserts");
     }
-}
 
+    // ---- builds past maintenance_work_mem (scratch.rs; what ends one early: t/062) ----
+
+    /// `n` rows of a title, a longer body whose positions a merge once held whole, keywords and ids; and
+    /// what an index of them says beside its columns.
+    fn long(n: usize) -> &'static str {
+        Spi::run(&format!(
+            "CREATE TABLE l (id int, title text, body text, tag text);
+             INSERT INTO l SELECT i, 'w' || i % 50 || ' w' || i % 13,
+                 (SELECT string_agg('t' || ((i::bigint * k * 7919 + k * k) % 3000), ' ') FROM generate_series(1, 60 + i % 40) k),
+                 'tag' || i * 7919 % 20011
+             FROM generate_series(1, {n}) i"
+        ))
+        .unwrap();
+        "ON l USING bitbm25 (title, body, tag bitbm25_keyword_ops, id) WITH (tokenizer = 'whitespace', positions = true)"
+    }
+
+    /// CREATE INDEX and REINDEX hold no more than maintenance_work_mem while they merge, or the floor that
+    /// `BuildMerge::memory` documents, and give the segment that a build with memory for the whole table
+    /// gives. The merge before `BuildMerge` held over 20 MB here.
+    #[pg_test]
+    fn build_past_memory_is_the_same_index() {
+        let index = long(20_000);
+        Spi::run(&format!("SET maintenance_work_mem = '256MB'; CREATE INDEX l_idx {index}")).unwrap();
+        let want = bytes_of("l_idx");
+        assert_eq!(want.len(), 1);
+        let mut wrong = Vec::new();
+        for (setting, most) in [("64kB", 600 << 10), ("1MB", 1 << 20), ("2MB", 2 << 20)] {
+            Spi::run(&format!("SET maintenance_work_mem = '{setting}'")).unwrap();
+            for sql in ["REINDEX INDEX l_idx".to_string(), format!("DROP INDEX l_idx; CREATE INDEX l_idx {index}")] {
+                crate::build::FILES.store(0, Relaxed);
+                Spi::run(&sql).unwrap();
+                assert!(crate::build::FILES.load(Relaxed) > 4, "{setting}: {} runs", crate::build::FILES.load(Relaxed));
+                assert!(bytes_of("l_idx") == want, "{setting}, {sql}: the segment");
+                let held = crate::build::MERGE_HEAP.load(Relaxed);
+                if held > most {
+                    wrong.push(format!("{setting}, {sql}: {held} bytes"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "merges past their memory: {wrong:#?}");
+    }
+
+    /// This backend's files in the default tablespace's `pgsql_tmp`, and those of its parallel builds.
+    /// (Other tests' backends have theirs there too.)
+    fn temporary_files() -> usize {
+        let mine = format!("pgsql_tmp{}.", std::process::id());
+        std::fs::read_dir("base/pgsql_tmp").map_or(0, |d| d.filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(&mine)).count())
+    }
+
+    /// A write that the disk has no room for, whichever of a build's it is: `io-error` with 53100, and
+    /// no file is left while the transaction goes on. The build after it is right.
+    #[pg_test]
+    fn full_disk_is_an_error() {
+        let index = long(4_000);
+        Spi::run(&format!("CREATE INDEX l_idx {index}")).unwrap();
+        let want = bytes_of("l_idx");
+        Spi::run(
+            "DROP INDEX l_idx; SET maintenance_work_mem = '1MB'; ALTER TABLE l SET (parallel_workers = 2); ANALYZE l;
+             CREATE FUNCTION pg_temp.state(q text) RETURNS text LANGUAGE plpgsql AS $f$
+             DECLARE s text; h text;
+             BEGIN EXECUTE q; RETURN 'built'; EXCEPTION WHEN OTHERS THEN GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, h = PG_EXCEPTION_HINT; RETURN s || ' ' || h; END $f$",
+        )
+        .unwrap();
+        for workers in [0, 2] {
+            Spi::run(&format!("SET max_parallel_maintenance_workers = {workers}")).unwrap();
+            let mut at = 1;
+            loop {
+                crate::scratch::FULL_AT.store(at, Relaxed);
+                let state: String = Spi::get_one_with_args("SELECT pg_temp.state($1)", &[format!("CREATE INDEX l_idx {index}").into()]).unwrap().unwrap();
+                assert_eq!(temporary_files(), 0, "{workers} workers, write {at}");
+                if state == "built" {
+                    break;
+                }
+                assert!(state.starts_with("53100 ") && state.ends_with("See bitbm25 error io-error."), "{workers} workers, write {at}: {state}");
+                at += 1 + at / 4;
+            }
+            assert!(crate::scratch::FULL_AT.swap(0, Relaxed) > 0, "the last build had fewer writes");
+            assert!(at > 40, "{workers} workers: a build of {at} writes at most");
+            assert!(bytes_of("l_idx") == want, "{workers} workers: the segment");
+            Spi::run("DROP INDEX l_idx").unwrap();
+        }
+    }
+
+    /// A temporary file holds what is written where it is written, is mapped whole, empty or not, and
+    /// goes with the last user of its bytes. The server's scratch meter counts it until then.
+    #[pg_test]
+    fn temporary_file_goes_with_its_bytes() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let live = || crate::scratch_server::METER.mine();
+        let before = live();
+        Spi::run("CREATE TABLE x (body text); CREATE INDEX x_idx ON x USING bitbm25 (body)").unwrap();
+        let files = crate::scratch::TempFiles::of(&crate::testing::open_named("x_idx"));
+        let mut f = files.file();
+        let path = f.path();
+        f.write_all(&[1; 10]).unwrap();
+        assert_eq!(f.seek(SeekFrom::Start(20)).unwrap(), 20);
+        f.write_all(&[2; 5]).unwrap();
+        assert_eq!(f.seek(SeekFrom::Current(-10)).unwrap(), 15);
+        f.write_all(&[3; 2]).unwrap();
+        assert_eq!(f.seek(SeekFrom::End(-1)).unwrap(), 24);
+        assert!(f.seek(SeekFrom::Current(-25)).is_err());
+        assert_eq!((live() - before, temporary_files()), (25, 1));
+        let want = [&[1u8; 10][..], &[0; 5], &[3; 2], &[0; 3], &[2; 5]].concat();
+        let mut read = Vec::new();
+        std::fs::File::open(&path).unwrap().read_to_end(&mut read).unwrap();
+        assert_eq!(read, want, "by its path");
+        let (bytes, empty) = (f.mapped().unwrap(), files.file().mapped().unwrap());
+        assert_eq!(((*bytes).as_ref(), (*empty).as_ref()), (&want[..], &[][..]));
+        let again = bytes.clone();
+        drop((bytes, empty));
+        assert_eq!((live() - before, temporary_files()), (25, 1), "its bytes have a user");
+        drop(again);
+        assert_eq!((live() - before, temporary_files()), (0, 0));
+        drop(files.file());
+        assert_eq!(temporary_files(), 0, "one never mapped goes too");
+    }
+}

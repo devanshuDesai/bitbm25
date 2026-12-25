@@ -150,7 +150,8 @@ pub(crate) fn written(claims: &[Claim]) -> Runs {
 pub(crate) const PENDING_OWNER: pg_sys::TransactionId = pg_sys::InvalidTransactionId;
 
 /// The owner of what a parallel VACUUM's leader claims: in parallel mode no transaction id can be
-/// assigned (and a table with two more indexes puts a plain VACUUM in it). One VACUUM runs on a
+/// assigned (and a table with two more indexes puts a plain VACUUM in it), so one without an id yet
+/// claims under this. One VACUUM runs on a
 /// table at a time, and each ends by publishing or abandoning everything it claimed, so whatever
 /// this owner still holds when a VACUUM reclaims is a dead VACUUM's.
 pub(crate) const VACUUM_OWNER: pg_sys::TransactionId = pg_sys::FrozenTransactionId;
@@ -159,12 +160,16 @@ pub(crate) const VACUUM_OWNER: pg_sys::TransactionId = pg_sys::FrozenTransaction
 /// writer's claim, so it must never be the one refused for want of room.
 const RESERVE: usize = 512;
 
-/// Who claims for this backend: its transaction, assigned an id if it has none.
+/// Who claims for this backend: its transaction, assigned an id if it has none. (A parallel build has
+/// one before it enters parallel mode, in which it publishes: it claims for its descriptor first.)
 pub(crate) fn owner() -> pg_sys::TransactionId {
     // SAFETY: plain reads of this backend's transaction state; an id is assigned outside
     // parallel mode only.
     unsafe {
-        if pg_sys::IsInParallelMode() {
+        let own = pg_sys::GetCurrentTransactionIdIfAny();
+        if own != pg_sys::InvalidTransactionId {
+            own
+        } else if pg_sys::IsInParallelMode() {
             VACUUM_OWNER
         } else {
             pg_sys::GetCurrentTransactionId()

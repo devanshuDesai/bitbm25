@@ -381,8 +381,6 @@ mod tests {
     /// two keys' texts are about as long (each scanner's rows can say another is the longer), of no
     /// text at all, with `partition_by`, and over HOT chains, whose rows a scan doesn't meet in the
     /// order of the ids they are indexed under.
-    /// (`target_segment_count` fixes the number of segments, which depends on the scanners' shares
-    /// too.)
     #[pg_test]
     fn builds_of_one_table_are_the_same() {
         wide("b", 20_000, None);
@@ -399,7 +397,7 @@ mod tests {
              ANALYZE b; ANALYZE p; ANALYZE h; SET maintenance_work_mem = '256MB'"
         ))
         .unwrap();
-        let one = format!("WITH ({WS}, positions = true, target_segment_count = 1)");
+        let one = format!("WITH ({WS}, positions = true)");
         let ranges = format!("WITH ({WS}, partition_by = 'n', target_segment_count = 4)");
         let indexes = [
             ("columns and paths", "b", format!("(title, body, n, meta) {one}"), 1),

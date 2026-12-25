@@ -20,6 +20,26 @@ mod tests {
         (0..n).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect()
     }
 
+    /// A claim is its transaction's, in parallel mode too once that has an id, as a parallel build's has
+    /// when it publishes. One that has none yet can't be given one there, and claims as a VACUUM.
+    #[pg_test]
+    fn claims_in_parallel_mode_are_the_transactions() {
+        use crate::page::alloc::{owner, VACUUM_OWNER};
+        let parallel = || {
+            // SAFETY: entered and left again, with no parallel context; `owner` raises nothing in it.
+            unsafe {
+                pg_sys::EnterParallelMode();
+                let owner = owner();
+                pg_sys::ExitParallelMode();
+                owner
+            }
+        };
+        assert_eq!(parallel(), VACUUM_OWNER);
+        let own = owner();
+        assert_ne!(own, VACUUM_OWNER);
+        assert_eq!(parallel(), own);
+    }
+
     #[pg_test]
     fn chain_round_trip() {
         let idx = index();

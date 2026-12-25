@@ -22,8 +22,8 @@ pub(crate) struct IndexOptions {
     /// Index-level defaults for text fields.
     pub(crate) positions: bool,
     pub(crate) gaps: PositionGaps,
-    /// `target_segment_count`: the segments a build makes and the fewest merges leave (unset: one
-    /// built segment, merges as `merge_plan` says). Never in the descriptor: ALTER INDEX sets it.
+    /// `target_segment_count`: the segments a build makes and the fewest merges leave (unset: a build
+    /// makes one, merges leave what `merge_plan` says). Never in the descriptor: ALTER INDEX sets it.
     pub(crate) target_segment_count: Option<u32>,
     /// `max_merged_segment_size`, in kB: the most bytes a merge's inputs may hold (ruling R27).
     pub(crate) max_merged_segment_kb: Option<u64>,
