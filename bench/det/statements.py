@@ -140,7 +140,7 @@ INSERT INTO bare SELECT id, body, k FROM a WHERE body ==> 'b7'
 
 SERIAL = "SET max_parallel_workers_per_gather = 0;"
 WORKERS = "SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; SET bitbm25.max_parallel_workers = 2; SET bitbm25.parallel_min_matches = 0;"
-BOUND = re.compile(r"bitbm25\.match_bound\(((?:[^(),']|\((?:[^()']|'[^']*')*\))+), ('(?:[^']|'')*'::text), '\d+'::oid, '\d+'::smallint\)")
+BOUND = re.compile(r"bitbm25\.match_bound\(((?:[^(),']|\((?:[^()']|'[^']*')*\))+), ('(?:[^']|'')*'::text|\$\d+), '\d+'::oid, '\d+'::smallint\)")
 
 
 class Side:
