@@ -1234,6 +1234,22 @@ mod tests {
         assert!((two.0 / one.0 - 2.0).abs() < 1e-9 && (two.1 / one.1 - 2.0).abs() < 1e-9, "{one:?} {two:?}");
     }
 
+    /// `Disk Usage` has the FILTERs' files, which are gone before the rows' are written: where one row of
+    /// a block matches, 30 FILTERs take 256 bytes for it, beside the 248 of the file they are written from.
+    #[pg_test]
+    fn disk_usage_has_the_filters_files() {
+        Spi::run(
+            "CREATE TABLE du (id int, body text); INSERT INTO du SELECT g, CASE WHEN g % 64 = 0 THEN 'x' ELSE 'z' END FROM generate_series(1, 200000) g;
+             CREATE INDEX du_idx ON du USING bitbm25 (body, id); SET LOCAL work_mem = '64MB'; SET LOCAL bitbm25.test_agg_budget = 262144",
+        )
+        .unwrap();
+        let filters = (1..=30).map(|i| format!("count(*) FILTER (WHERE id > {i})")).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT id, {filters} FROM du WHERE body ==> 'x' GROUP BY id");
+        let blocks = count("SELECT count(*) FROM du WHERE body ==> 'x'");
+        let disk = spill(&sql).expect("it wrote").disk as i64;
+        assert!(blocks == 3125 && disk >= blocks * (248 + 256) / 1024 - 16, "{disk} kB");
+    }
+
     /// Window aggregates beside a top k: a facet of 20,000 values, each row with the whole answer.
     #[pg_test]
     fn window_aggregates_spill() {

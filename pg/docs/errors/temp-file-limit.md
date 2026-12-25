@@ -30,7 +30,7 @@ doesn't fit again. (A facet over an array splits its elements, 4 bytes more for 
   small groups. A group too large by itself is read once for each of its `DISTINCT` aggregates, facets,
   percentiles and ordered aggregates, and each of those can write its rows again.
 - `FILTER`s first write a second file, of 16 bytes and 8 more for each `FILTER` for each block of 64 rows
-  that holds a match.
+  that holds a match. Several `FILTER`s write it again one by one, so two such files are there at once.
 
 ## Diagnose
 
