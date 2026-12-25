@@ -175,20 +175,11 @@ impl Search {
     fn fill(&self, asked: &Asked, views: &[SegView], beside: &Beside, rows: &mut Rows, groups: &mut Groups, vis: &mut impl Visibility, latch: &Latch, met: &mut Met) -> io::Result<()> {
         let score = |id: u64| beside.scores.get(&id).copied().unwrap_or(0.0);
         let add = |rows: &mut Rows, groups: &mut Groups, part: usize, row: usize| rows.add(groups, part, row, &|i: usize| asked.per_agg[i].iter().all(|&f| beside.masks[f][part][row >> 6] >> (row & 63) & 1 == 1), &score);
-        // the same for groups held in words
-        let add_words = |rows: &Rows, groups: &mut Groups, part: usize, row: usize| {
-            let holds = |i: usize| asked.per_agg[i].iter().all(|&f| beside.masks[f][part][row >> 6] >> (row & 63) & 1 == 1);
-            rows.add_words(groups, part, row, &holds)
-        };
         let words = groups.flat.is_some();
         let add_block = |rows: &mut Rows, groups: &mut Groups, part: usize, b: u32, mut m: u64| -> io::Result<()> {
             rows.unpack(part, b, m);
             if words {
-                while m != 0 {
-                    add_words(rows, groups, part, (b << seg::SHIFT | m.trailing_zeros()) as usize)?;
-                    m &= m - 1;
-                }
-                return Ok(());
+                return rows.add_block_words(groups, beside, part, b, m);
             }
             while m != 0 {
                 add(rows, groups, part, (b << seg::SHIFT | m.trailing_zeros()) as usize)?;
@@ -272,7 +263,7 @@ impl Search {
                 m &= m - 1;
                 let id = views[s as usize].0.id(r as usize);
                 if covered(id) {
-                    if words { add_words(rows, groups, s as usize, r as usize)? } else { add(rows, groups, s as usize, r as usize)? }
+                    if words { rows.add_block_words(groups, beside, s as usize, b, 1 << (r & 63))? } else { add(rows, groups, s as usize, r as usize)? }
                 } else {
                     rest.push((id, s, r));
                 }
@@ -284,7 +275,7 @@ impl Search {
             latch.check()?;
             for (&(_, s, r), &yes) in chunk.iter().zip(asking.visible(chunk.iter().map(|x| x.0), vis)?) {
                 if yes {
-                    if words { add_words(rows, groups, s as usize, r as usize)? } else { add(rows, groups, s as usize, r as usize)? }
+                    if words { rows.add_block_words(groups, beside, s as usize, r >> seg::SHIFT, 1 << (r & 63))? } else { add(rows, groups, s as usize, r as usize)? }
                 }
             }
         }
@@ -455,6 +446,19 @@ impl<'a> Rows<'a> {
     #[inline]
     pub(crate) fn add_words(&self, groups: &mut Groups, part: usize, row: usize, pass: &dyn Fn(usize) -> bool) -> io::Result<()> {
         groups.flat.as_mut().expect("held in words").add(&|c| self.code(part, row, c), pass, &mut groups.cx.meter)
+    }
+
+    /// Adds rows `m` of block `b` to `groups`, which are held in words. (A function of its own: with this
+    /// loop in it, the block of the others is a call from each visit.)
+    #[inline(never)]
+    fn add_block_words(&self, groups: &mut Groups, beside: &Beside, part: usize, b: u32, mut m: u64) -> io::Result<()> {
+        while m != 0 {
+            let r = m.trailing_zeros();
+            let holds = |i: usize| self.asked.per_agg[i].iter().all(|&f| beside.masks[f][part][b as usize] >> r & 1 == 1);
+            self.add_words(groups, part, (b << seg::SHIFT | r) as usize, &holds)?;
+            m &= m - 1;
+        }
+        Ok(())
     }
 
     /// A row's value in column `c`, one of numbers, as a code.
