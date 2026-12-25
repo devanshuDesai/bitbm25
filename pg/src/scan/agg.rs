@@ -15,6 +15,7 @@ use crate::descriptor::Descriptor;
 use crate::diag::{raise_engine, Diag, EngineAt};
 use crate::scan::plan::Private;
 use crate::scan::pred::{btree_cmp, covered_column, deparse, deterministic, is_c_collation, strip, Col, PlanPred, Rule, Tree};
+use crate::scan::Elements;
 
 /// Whether the aggregate scan may be planned (`bitbm25.enable_aggregate_scan`).
 pub(crate) fn enabled() -> bool {
@@ -415,7 +416,7 @@ unsafe fn tag(n: *const pg_sys::Node) -> pg_sys::NodeTag {
 
 unsafe fn args(l: *mut pg_sys::List) -> Vec<*mut pg_sys::Node> {
     // SAFETY: a List of nodes.
-    unsafe { PgList::<pg_sys::Node>::from_pg(l).iter_ptr().collect() }
+    unsafe { PgList::<pg_sys::Node>::from_pg(l).ptrs().collect() }
 }
 
 /// A non-NULL `Const` (ruling A3: a `Param` leaves the aggregate to Postgres).
@@ -730,8 +731,8 @@ impl Cx<'_> {
                 return Ok((AggPlan { agg: Agg::Count(None), fin: Fin::Rows, filter: None, result, input: InvalidOid }, None));
             }
             // the inputs (an ORDER BY's own expressions are resjunk entries after them)
-            let inputs: Vec<*mut Node> = PgList::<TargetEntry>::from_pg((*a).args).iter_ptr().filter(|&t| !(*t).resjunk).map(|t| (*t).expr.cast()).collect();
-            let sorts: Vec<*mut SortGroupClause> = PgList::<SortGroupClause>::from_pg((*a).aggorder).iter_ptr().collect();
+            let inputs: Vec<*mut Node> = PgList::<TargetEntry>::from_pg((*a).args).ptrs().filter(|&t| !(*t).resjunk).map(|t| (*t).expr.cast()).collect();
+            let sorts: Vec<*mut SortGroupClause> = PgList::<SortGroupClause>::from_pg((*a).aggorder).ptrs().collect();
             let Some((&arg, rest)) = inputs.split_first() else { return Err(no(Rule::AggregateUnsupported)) };
             let input = exprType(arg);
             let fits = |agg: &Agg, c: &Col| if bitbm25::agg_fits(agg, &self.columns[c.col as usize]) { Ok(()) } else { Err(no(Rule::AggregateUnsupported)) };
@@ -878,7 +879,7 @@ impl Cx<'_> {
                     if crate::scan::plan::is_score_of(e, self.rel) {
                         // `bitbm25.score_bound(ctid, K)` of this scan, best first
                         let f = e.cast::<pg_sys::FuncExpr>();
-                        let k = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(1).and_then(|k| const_int(k));
+                        let k = PgList::<pg_sys::Node>::from_pg((*f).args).at(1).and_then(|k| const_int(k));
                         let bound = Some((*f).funcid) == crate::scan::score_bound_function() && k.is_some_and(|k| self.scores.contains(&k));
                         return if bound && cmp == Some(CmpOp::Gt) { Ok(SortKey::Score) } else { Err(no(Rule::AggregateUnsupported)) };
                     }
@@ -1098,8 +1099,8 @@ unsafe fn row_paths(rel: *mut pg_sys::RelOptInfo) -> Vec<*mut pg_sys::CustomPath
     unsafe {
         let partial = PgList::<pg_sys::Path>::from_pg((*rel).partial_pathlist);
         PgList::<pg_sys::Path>::from_pg((*rel).pathlist)
-            .iter_ptr()
-            .chain(partial.iter_ptr())
+            .ptrs()
+            .chain(partial.ptrs())
             .filter_map(|p| {
                 let p = if tag(p.cast()) == pg_sys::NodeTag::T_ProjectionPath { (*p.cast::<pg_sys::ProjectionPath>()).subpath } else { p };
                 let ours = tag(p.cast()) == pg_sys::NodeTag::T_CustomPath
@@ -1127,7 +1128,7 @@ unsafe fn note_text(paths: &[*mut pg_sys::CustomPath], text: String) {
             p.agg_note = text.clone();
             let mut l = PgList::<pg_sys::Node>::from_pg(p.to_list());
             for i in 1..old.len() {
-                l.push(old.get_ptr(i).unwrap());
+                l.push(old.at(i).unwrap());
             }
             (*cp).custom_private = l.into_pg();
         }
@@ -1175,11 +1176,11 @@ unsafe fn base(input: *mut pg_sys::RelOptInfo, paths: Vec<*mut pg_sys::CustomPat
         if private.scores.needs_execution() {
             return None;
         }
-        let exprs: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).get_ptr(1).unwrap_or(std::ptr::null_mut()).cast()).iter_ptr().collect();
+        let exprs: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).at(1).unwrap_or(std::ptr::null_mut()).cast()).ptrs().collect();
         if !exact(&private.tree, private.index, &exprs) {
             return None;
         }
-        let info = PgList::<pg_sys::IndexOptInfo>::from_pg((*input).indexlist).iter_ptr().find(|&i| (*i).indexoid == private.index)?;
+        let info = PgList::<pg_sys::IndexOptInfo>::from_pg((*input).indexlist).ptrs().find(|&i| (*i).indexoid == private.index)?;
         let rel = PgRelation::with_lock(private.index, pg_sys::NoLock as pg_sys::LOCKMODE);
         let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
         Some(Base { paths, private, exprs, info, desc })
@@ -1469,7 +1470,7 @@ unsafe fn group_path(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptI
         let planned = (|| -> Result<Option<(AggScan, Vec<*mut pg_sys::Node>, Vec<Option<*mut pg_sys::Node>>, StateEstimate)>, NotPushed> {
             // 1. the keys, in GROUP BY order
             let (mut items, mut key_exprs) = (Vec::new(), Vec::new());
-            for sgc in PgList::<pg_sys::SortGroupClause>::from_pg((*parse).groupClause).iter_ptr() {
+            for sgc in PgList::<pg_sys::SortGroupClause>::from_pg((*parse).groupClause).ptrs() {
                 let e = pg_sys::get_sortgroupclause_expr(sgc, (*parse).targetList).cast::<pg_sys::Node>();
                 items.push(Item::Key(cx.key_plan(e, sgc)?));
                 key_exprs.push(e);
@@ -1620,7 +1621,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         }
         // every window empty: no partition, no order, the default frame
         let windows = PgList::<pg_sys::WindowClause>::from_pg((*parse).windowClause);
-        if windows.iter_ptr().any(|w| !(*w).partitionClause.is_null() || !(*w).orderClause.is_null() || (*w).frameOptions != pg_sys::FRAMEOPTION_DEFAULTS as i32) {
+        if windows.ptrs().any(|w| !(*w).partitionClause.is_null() || !(*w).orderClause.is_null() || (*w).frameOptions != pg_sys::FRAMEOPTION_DEFAULTS as i32) {
             return;
         }
         let Some(k) = limit_and_offset(parse) else { return };
@@ -1667,7 +1668,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         let mut bounded = Private::from_list((*ordered).custom_private);
         (bounded.k, bounded.first) = (k, crate::scan::cost::first_refill(&est, k));
         let mut list = PgList::<pg_sys::Node>::from_pg(bounded.to_list());
-        PgList::<pg_sys::Node>::from_pg((*ordered).custom_private).iter_ptr().skip(1).for_each(|n| list.push(n));
+        PgList::<pg_sys::Node>::from_pg((*ordered).custom_private).ptrs().skip(1).for_each(|n| list.push(n));
         (*child).custom_private = list.into_pg();
         (*child).path.pathtarget = (*input).reltarget;
         let all = (*child).path.rows.max(1.0);

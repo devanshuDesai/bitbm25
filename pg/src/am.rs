@@ -3,6 +3,7 @@
 
 use pgrx::prelude::*;
 use pgrx::{PgList, PgMemoryContexts, PgRelation};
+use crate::scan::Elements;
 
 /// The handler Postgres calls for the access method's routine table.
 #[pg_extern(sql = "
@@ -89,7 +90,7 @@ pub(crate) unsafe fn has_bitbm25_index(rel: *mut pg_sys::RelOptInfo) -> bool {
     // SAFETY: the planner's list of IndexOptInfo for this relation.
     unsafe {
         let list = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist);
-        let found = list.iter_ptr().any(|i| (*i).relam == am);
+        let found = list.ptrs().any(|i| (*i).relam == am);
         found
     }
 }

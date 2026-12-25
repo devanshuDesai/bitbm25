@@ -18,6 +18,7 @@ pub(crate) enum Source {
 }
 
 use pgrx::pg_sys;
+use crate::scan::Elements;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Form {
@@ -328,7 +329,7 @@ unsafe fn path_indexes(p: *mut pg_sys::Path, out: &mut Vec<pg_sys::Oid>) {
                 }
             }
             pg_sys::NodeTag::T_BitmapOrPath => {
-                for c in pgrx::PgList::<pg_sys::Path>::from_pg((*p.cast::<pg_sys::BitmapOrPath>()).bitmapquals).iter_ptr() {
+                for c in pgrx::PgList::<pg_sys::Path>::from_pg((*p.cast::<pg_sys::BitmapOrPath>()).bitmapquals).ptrs() {
                     path_indexes(c, out);
                 }
             }
@@ -425,7 +426,7 @@ pub(crate) fn atoms_hold_every_leaf(tree: &Tree, sources: &[Source]) -> bool {
 pub(crate) unsafe fn probe_indexes(rel: *mut pg_sys::RelOptInfo) -> bool {
     let am = crate::am::bitbm25_am();
     // SAFETY: the planner's index list of the relation.
-    unsafe { pgrx::PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr().any(|i| (*i).relam != am && (*i).amhasgetbitmap && ((*i).indpred.is_null() || (*i).predOK)) }
+    unsafe { pgrx::PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).ptrs().any(|i| (*i).relam != am && (*i).amhasgetbitmap && ((*i).indpred.is_null() || (*i).predOK)) }
 }
 
 /// The cheapest bitmap qual for `clause`: an index path over one atom, or a BitmapOr of each arm's.
@@ -437,7 +438,7 @@ unsafe fn bitmap_qual(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
     unsafe {
         if (*clause).type_ == pg_sys::NodeTag::T_BoolExpr && (*clause.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::OR_EXPR {
             let mut arms = pgrx::PgList::<pg_sys::Path>::new();
-            for a in pgrx::PgList::<pg_sys::Node>::from_pg((*clause.cast::<pg_sys::BoolExpr>()).args).iter_ptr() {
+            for a in pgrx::PgList::<pg_sys::Node>::from_pg((*clause.cast::<pg_sys::BoolExpr>()).args).ptrs() {
                 arms.push(bitmap_qual(root, rel, a, level)?);
             }
             return Some(pg_sys::create_bitmap_or_path(root, rel, arms.into_pg()).cast());
@@ -449,7 +450,7 @@ unsafe fn bitmap_qual(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         }
         let am = crate::am::bitbm25_am();
         let mut best: Option<(*mut pg_sys::Path, f64)> = None;
-        for index in pgrx::PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr() {
+        for index in pgrx::PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).ptrs() {
             if (*index).relam == am || !(*index).amhasgetbitmap || !((*index).indpred.is_null() || (*index).predOK) {
                 continue;
             }
@@ -497,7 +498,7 @@ unsafe fn index_clause(root: *mut pg_sys::PlannerInfo, index: *mut pg_sys::Index
             pg_sys::NodeTag::T_OpExpr => {
                 let op = clause.cast::<pg_sys::OpExpr>();
                 let args = pgrx::PgList::<pg_sys::Node>::from_pg((*op).args);
-                let (Some(l), Some(r), 2) = (args.get_ptr(0), args.get_ptr(1), args.len()) else { return None };
+                let (Some(l), Some(r), 2) = (args.at(0), args.at(1), args.len()) else { return None };
                 if !coll_ok((*op).inputcollid) {
                     return None;
                 }
@@ -513,7 +514,7 @@ unsafe fn index_clause(root: *mut pg_sys::PlannerInfo, index: *mut pg_sys::Index
             pg_sys::NodeTag::T_ScalarArrayOpExpr => {
                 let op = clause.cast::<pg_sys::ScalarArrayOpExpr>();
                 let args = pgrx::PgList::<pg_sys::Node>::from_pg((*op).args);
-                let (Some(l), Some(r)) = (args.get_ptr(0), args.get_ptr(1)) else { return None };
+                let (Some(l), Some(r)) = (args.at(0), args.at(1)) else { return None };
                 ((*op).useOr && (*index).amsearcharray && coll_ok((*op).inputcollid) && on(l) && free(r) && pg_sys::op_in_opfamily((*op).opno, opfamily)).then(|| make(rinfo))
             }
             pg_sys::NodeTag::T_NullTest => {

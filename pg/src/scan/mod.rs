@@ -18,6 +18,35 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use pgrx::prelude::*;
 
+/// Plain reads of a list of pointers. pgrx's own (`get_ptr`, `iter_ptr`) ask Postgres's `list_nth` for
+/// each element, inside a guard (a sigsetjmp): a fifth of the guards in the planning of a `==>`.
+pub(crate) trait Elements<T> {
+    /// Element `i`, if there are that many.
+    fn at(&self, i: usize) -> Option<*mut T>;
+    /// The elements in order, those appended meanwhile among them.
+    fn ptrs(&self) -> impl Iterator<Item = *mut T> + '_;
+}
+
+impl<T> Elements<T> for pgrx::PgList<T> {
+    #[inline]
+    fn at(&self, i: usize) -> Option<*mut T> {
+        let list = self.as_ptr();
+        // SAFETY: the list that a PgList was made for (or none), whose cells are read up to its length.
+        unsafe {
+            if list.is_null() || i >= (*list).length as usize {
+                return None;
+            }
+            assert!((*list).type_ == pg_sys::NodeTag::T_List, "a list of pointers");
+            Some((*(*list).elements.add(i)).ptr_value.cast())
+        }
+    }
+
+    #[inline]
+    fn ptrs(&self) -> impl Iterator<Item = *mut T> + '_ {
+        (0..).map_while(|i| self.at(i))
+    }
+}
+
 /// The two `==>` operators (`text ==> text`, `text[] ==> text`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MatchOps(pub(crate) [pg_sys::Oid; 2]);

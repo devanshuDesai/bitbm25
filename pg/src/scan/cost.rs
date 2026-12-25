@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use bitbm25::{FieldStats, Query};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
+use crate::scan::Elements;
 
 /// `DEFAULT_TS_MATCH_SEL`'s value: a `==>` whose query isn't known at planning, or whose index
 /// statistics the user may not see.
@@ -170,7 +171,7 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
     // SAFETY: the planner's structures for the relation.
     unsafe {
         let am = crate::am::bitbm25_am();
-        for i in PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr() {
+        for i in PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).ptrs() {
             if (*i).relam != am {
                 continue;
             }
@@ -343,7 +344,7 @@ unsafe fn leaf_estimate(root: *mut pg_sys::PlannerInfo, args: *mut pg_sys::List,
     // SAFETY: the planner's arguments to a restriction estimator.
     unsafe {
         let a = PgList::<pg_sys::Node>::from_pg(args);
-        let (Some(left), Some(right)) = (a.get_ptr(0), a.get_ptr(1)) else { return DEFAULT };
+        let (Some(left), Some(right)) = (a.at(0), a.at(1)) else { return DEFAULT };
         let right = pg_sys::estimate_expression_value(root, right);
         if (*right).type_ != pg_sys::NodeTag::T_Const {
             return DEFAULT;
@@ -402,7 +403,7 @@ unsafe fn node_postings(root: *mut pg_sys::PlannerInfo, relid: i32, node: *mut p
         }
         match (*node).type_ {
             pg_sys::NodeTag::T_OpExpr if ops.0.contains(&(*node.cast::<pg_sys::OpExpr>()).opno) => leaf_estimate(root, (*node.cast::<pg_sys::OpExpr>()).args, relid).1,
-            pg_sys::NodeTag::T_BoolExpr => PgList::<pg_sys::Node>::from_pg((*node.cast::<pg_sys::BoolExpr>()).args).iter_ptr().map(|a| node_postings(root, relid, a, ops)).sum(),
+            pg_sys::NodeTag::T_BoolExpr => PgList::<pg_sys::Node>::from_pg((*node.cast::<pg_sys::BoolExpr>()).args).ptrs().map(|a| node_postings(root, relid, a, ops)).sum(),
             _ => 0.0,
         }
     }
@@ -520,7 +521,7 @@ pub(crate) unsafe fn source_selectivity(root: *mut pg_sys::PlannerInfo, rel: *mu
                 let all = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
                 let mut l = PgList::<pg_sys::RestrictInfo>::new();
                 for (at, _) in multi::owned_conjuncts(tree, k, sources) {
-                    if let Some(r) = all.get_ptr(at) {
+                    if let Some(r) = all.at(at) {
                         l.push(r);
                     }
                 }
@@ -690,7 +691,7 @@ unsafe fn matching(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo,
     unsafe {
         // the key columns' heap attributes (an expression's columns for an expression column)
         let desc = crate::descriptor::read_descriptor(r, meta);
-        let (mut attrs, mut exprs): (*mut pg_sys::Bitmapset, _) = (std::ptr::null_mut(), PgList::<pg_sys::Node>::from_pg((*index).indexprs).iter_ptr().collect::<Vec<_>>().into_iter());
+        let (mut attrs, mut exprs): (*mut pg_sys::Bitmapset, _) = (std::ptr::null_mut(), PgList::<pg_sys::Node>::from_pg((*index).indexprs).ptrs().collect::<Vec<_>>().into_iter());
         let mut nth_expr = Vec::new();
         for c in 0..(*index).ncolumns as usize {
             let heap = *(*index).indexkeys.add(c);
@@ -759,7 +760,7 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
         // the postings the ==>s read (a filter-only tree reads its matches' column values)
         let ops = crate::scan::match_operators();
         let frac: f64 = match (&ops, restrictions.is_null()) {
-            (Some(ops), false) => PgList::<pg_sys::RestrictInfo>::from_pg(restrictions).iter_ptr().map(|r| node_postings(root, (*rel).relid as i32, (*r).clause.cast(), ops)).sum(),
+            (Some(ops), false) => PgList::<pg_sys::RestrictInfo>::from_pg(restrictions).ptrs().map(|r| node_postings(root, (*rel).relid as i32, (*r).clause.cast(), ops)).sum(),
             _ => 0.0,
         };
         let postings = if frac > 0.0 { ((*rel).tuples * frac * share).max(1.0) } else { matches };
