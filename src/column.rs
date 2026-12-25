@@ -2720,7 +2720,7 @@ mod tests {
     }
 
     /// Whole searches over two integer columns without NULLs in two segments: a comparison beside a word
-    /// that is in all of a block's rows, in some and in one or none, under a NOT, and beside one with the
+    /// that is in all of a block's rows, in some and in at most two, under a NOT, and beside one with the
     /// other column, counted and ranked; and alone, counted.
     #[test]
     fn integer_filters_find_their_rows() {
