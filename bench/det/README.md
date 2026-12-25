@@ -41,6 +41,10 @@ With both fixed, the same group-by's spread fell to about ±0.1%.
   from it: no ASLR, the same seeds); each run is one psql connection, counted by `pidinstr` before
   and after a file's statements, less the median of an open file's runs:
   `backend_ab.py REPS 'A <pg-dir> <data-dir> <port> [postgres args]' 'B ...' <workload.sql> <open.sql>`.
+- `statements.py`: two installed builds of the extension over one set of about 1,000 statements:
+  whether they plan alike (`plans`), and what planning and running a few of them costs (`counts`),
+  on Linux too, by callgrind. It makes and fills its own clusters (`statements_setup.sql`):
+  `statements.py plans|counts <base-prefix> <head-prefix> <port> <workdir>`.
 
 ## Use
 

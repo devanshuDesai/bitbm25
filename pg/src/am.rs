@@ -3,6 +3,7 @@
 
 use pgrx::prelude::*;
 use pgrx::{PgList, PgMemoryContexts, PgRelation};
+use crate::scan::Elements;
 
 /// The handler Postgres calls for the access method's routine table.
 #[pg_extern(sql = "
@@ -89,7 +90,7 @@ pub(crate) unsafe fn has_bitbm25_index(rel: *mut pg_sys::RelOptInfo) -> bool {
     // SAFETY: the planner's list of IndexOptInfo for this relation.
     unsafe {
         let list = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist);
-        let found = list.iter_ptr().any(|i| (*i).relam == am);
+        let found = list.ptrs().any(|i| (*i).relam == am);
         found
     }
 }
@@ -100,15 +101,22 @@ fn am_oid() -> Option<pg_sys::Oid> {
     (oid != pg_sys::InvalidOid).then_some(oid)
 }
 
+/// `bitbm25_am`'s answer while pg_am is unchanged, plus 1; 0: not looked up. (Not a thread-local, whose
+/// address a library has to ask for.)
+static AM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 thread_local! {
-    /// `bitbm25_am`'s answer while pg_am is unchanged.
-    static AM: std::cell::Cell<Option<pg_sys::Oid>> = const { std::cell::Cell::new(None) };
     static AM_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The access method's oid, if `bitbm25_am` has it already.
+#[inline]
+pub(crate) fn known_am() -> Option<pg_sys::Oid> {
+    AM.load(std::sync::atomic::Ordering::Relaxed).checked_sub(1).map(|am| pg_sys::Oid::from(am as u32))
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn am_invalidated(_arg: pg_sys::Datum, _cacheid: std::ffi::c_int, _hash: u32) {
-    AM.with(|a| a.set(None));
+    AM.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The bitbm25 access method's oid (InvalidOid if the extension isn't installed here), looked up
@@ -116,7 +124,7 @@ unsafe extern "C-unwind" fn am_invalidated(_arg: pg_sys::Datum, _cacheid: std::f
 /// clears it: the planner asks several times a plan, and those catalog-cache searches by name
 /// cost planning about 2% (Task 22's gate).
 pub(crate) fn bitbm25_am() -> pg_sys::Oid {
-    if let Some(am) = AM.with(|a| a.get()) {
+    if let Some(am) = known_am() {
         return am;
     }
     if !AM_CALLBACK.with(|c| c.replace(true)) {
@@ -125,7 +133,7 @@ pub(crate) fn bitbm25_am() -> pg_sys::Oid {
     }
     // SAFETY: a catalog lookup by name; missing_ok makes it return InvalidOid rather than error.
     let am = unsafe { pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true) };
-    AM.with(|a| a.set(Some(am)));
+    AM.store(u64::from(am.to_u32()) + 1, std::sync::atomic::Ordering::Relaxed);
     am
 }
 

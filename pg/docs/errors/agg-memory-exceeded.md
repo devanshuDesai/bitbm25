@@ -34,7 +34,7 @@ of a very large group can end that way.
 
 Upgrade. In an older version, raise `work_mem` for the statement to at least the HINT's value, or let
 Postgres aggregate: `SET bitbm25.enable_aggregate_scan = off`. With the setting off, a statement with
-`==>` inside an aggregate's `FILTER` fails, since Postgres can't evaluate `==>` row by row.
+`==>` inside an aggregate's `FILTER` fails in a version that can't evaluate `==>` row by row.
 
 An aggregate that writes temporary files is slower than one that fits. To keep one in memory, raise
 `work_mem` for the statement, and run `ANALYZE` on the table if its statistics are stale.

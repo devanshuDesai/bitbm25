@@ -84,6 +84,8 @@ mod plan7_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod query_shape_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod outside_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod tree_tests;
 mod page;
 #[cfg(any(test, feature = "pg_test"))]
@@ -208,6 +210,7 @@ pub(crate) mod alloc_probe {
 
 ::pgrx::pg_module_magic!(name, version);
 
+static mut PREV_GET_RELATION_INFO: pg_sys::get_relation_info_hook_type = None;
 static mut PREV_SET_REL_PATHLIST: pg_sys::set_rel_pathlist_hook_type = None;
 static mut PREV_CREATE_UPPER_PATHS: pg_sys::create_upper_paths_hook_type = None;
 
@@ -231,6 +234,8 @@ pub extern "C-unwind" fn _PG_init() {
     unsafe { pg_sys::MarkGUCPrefixReserved(c"bitbm25".as_ptr()) };
     // SAFETY: _PG_init runs once per backend, before any planning that could call the hooks.
     unsafe {
+        PREV_GET_RELATION_INFO = pg_sys::get_relation_info_hook;
+        pg_sys::get_relation_info_hook = Some(get_relation_info);
         PREV_SET_REL_PATHLIST = pg_sys::set_rel_pathlist_hook;
         pg_sys::set_rel_pathlist_hook = Some(set_rel_pathlist);
         PREV_CREATE_UPPER_PATHS = pg_sys::create_upper_paths_hook;
@@ -240,6 +245,26 @@ pub extern "C-unwind" fn _PG_init() {
     // server-wide scratch meter counts from before this process can write scratch)
     #[cfg(feature = "measure")]
     scratch_server::install();
+}
+
+/// The planner's hook once it has read a relation's indexes, before it builds anything from the
+/// statement: each `==>` outside WHERE and ON is bound to its index (`shape::bind_outside`). It runs for
+/// each table of every statement, so what tells most of them apart is read without pgrx's guard.
+unsafe extern "C-unwind" fn get_relation_info(root: *mut pg_sys::PlannerInfo, table: pg_sys::Oid, inhparent: bool, rel: *mut pg_sys::RelOptInfo) {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn bind(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) {
+        // SAFETY: as below.
+        unsafe { scan::shape::bind_outside(root, rel) }
+    }
+    // SAFETY: as below. An error of the hook before ours passes over this frame, which holds nothing.
+    unsafe {
+        if let Some(prev) = PREV_GET_RELATION_INFO {
+            prev(root, table, inhparent, rel);
+        }
+        if scan::shape::may_hold(root, rel) {
+            bind(root, rel);
+        }
+    }
 }
 
 /// The planner's hook for a base relation's paths. For now it only notes relations with a bitbm25

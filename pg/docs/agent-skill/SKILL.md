@@ -16,7 +16,7 @@ SELECT id, bitbm25.score(ctid) AS s, bitbm25.highlight(body)
 FROM posts WHERE body ==> 'apple pie' ORDER BY s DESC LIMIT 10;
 ```
 
-- `column ==> 'tinql'` is answered only by a bitbm25 index scan; the right side is fixed for the execution (a constant, a `$n`, a stable expression).
+- `column ==> 'tinql'` needs a bitbm25 index on the column. Search in `WHERE`, where the index finds the rows. In a select list, `CASE`, `ORDER BY`, `FILTER`, `HAVING` or `RETURNING` it gives the same answer, but tests each row.
 - `bitbm25.score(ctid)` is the row's exact BM25 score for the `==>` on its table.
 - `bitbm25.highlight(body)`, `bitbm25.snippet(body)` with no `query =>` bind the statement's `==>` on the same column; elsewhere pass `query => '...'`.
 - `body ==> ANY (ARRAY['q1', 'q2'])` is one `==>` over the `OR` of its elements; `bitbm25.disjunction_max(ARRAY[title ==> 'q', body ==> 'q'], 0.3)` scores a row by its best element's score plus 0.3 times the other matching elements' scores; `bitbm25.alias(col, 'name')` indexes and searches one column under a second analysis; a join's `p.body ==> a.topics` works (scored in a nested loop or a `LATERAL` subquery).

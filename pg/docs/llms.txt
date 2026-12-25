@@ -96,7 +96,7 @@
 - [mlt-terms-dropped](errors/mlt-terms-dropped.md): A NOTICE: `more_like_this` dropped selected terms that no word of the document reproduces through the field's search analyzer
 - [not-a-bitbm25-index](errors/not-a-bitbm25-index.md): A bitbm25 function was given a relation that is not a bitbm25 index
 - [not-supported-yet](errors/not-supported-yet.md): A construct a later version of pg_bitbm25 adds
-- [operator-without-index](errors/operator-without-index.md): `==>` is only answered by a bitbm25 index scan: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside a WHERE clause
+- [operator-without-index](errors/operator-without-index.md): no bitbm25 index says how to read the left side of a `==>`: the column has none, a partial index doesn't cover the query, two indexes read it differently, or the planner can't tell whose column it is
 - [option-invalid](errors/option-invalid.md): An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve')
 - [option-unsupported](errors/option-unsupported.md): A TIN index option or value that pg_bitbm25 doesn't support yet
 - [parallel-build-restarted](errors/parallel-build-restarted.md): Informational (LOG): a parallel build met jsonb paths its pre-pass hadn't seen and ran again serially

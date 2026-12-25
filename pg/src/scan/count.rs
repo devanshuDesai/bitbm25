@@ -20,6 +20,7 @@ use crate::scan::plan::Private;
 use crate::scan::pred::PlanPred;
 use crate::scan::spill::LogTapes;
 use crate::view::View;
+use crate::scan::Elements;
 
 /// Heap rows fetched by counts in this backend (`bitbm25.test_heap_fetches`).
 pub(crate) static HEAP_FETCHES: AtomicU64 = AtomicU64::new(0);
@@ -80,15 +81,15 @@ unsafe extern "C-unwind" fn plan(
     // SAFETY: the planner's arguments; a CustomScan node made as makeNode makes it.
     unsafe {
         let all = PgList::<pg_sys::Node>::from_pg((*best).custom_private);
-        let at = |i: usize| all.get_ptr(i).unwrap_or(std::ptr::null_mut());
+        let at = |i: usize| all.at(i).unwrap_or(std::ptr::null_mut());
         let cs = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomScan>()).cast::<pg_sys::CustomScan>();
         (*cs).scan.plan.type_ = pg_sys::NodeTag::T_CustomScan;
         (*cs).scan.plan.targetlist = tlist;
         (*cs).scan.scanrelid = 0; // no relation scanned
-        let mut tuple: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(at(4).cast()).iter_ptr().collect();
-        if let Some(child) = PgList::<pg_sys::Plan>::from_pg(custom_plans).get_ptr(0) {
+        let mut tuple: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(at(4).cast()).ptrs().collect();
+        if let Some(child) = PgList::<pg_sys::Plan>::from_pg(custom_plans).at(0) {
             let funcs = std::mem::take(&mut tuple);
-            tuple = PgList::<pg_sys::TargetEntry>::from_pg((*child).targetlist).iter_ptr().map(|t| (*t).expr.cast()).collect();
+            tuple = PgList::<pg_sys::TargetEntry>::from_pg((*child).targetlist).ptrs().map(|t| (*t).expr.cast()).collect();
             let values: Vec<*mut pg_sys::Node> = funcs.iter().enumerate().map(|(i, &f)| window_value(i, f.cast())).collect();
             (*cs).scan.plan.targetlist = replace_nodes(tlist.cast(), &funcs, &values).cast();
             tuple.extend(values);
@@ -342,7 +343,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
     unsafe {
         let cs = (*node).ss.ps.plan.cast::<pg_sys::CustomScan>();
         // window mode: the child, EXPLAIN's too
-        if let Some(child) = PgList::<pg_sys::Plan>::from_pg((*cs).custom_plans).get_ptr(0) {
+        if let Some(child) = PgList::<pg_sys::Plan>::from_pg((*cs).custom_plans).at(0) {
             let mut l = PgList::<pg_sys::PlanState>::new();
             l.push(pg_sys::ExecInitNode(child, estate, eflags));
             (*node).custom_ps = l.into_pg();
@@ -352,8 +353,8 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         }
         let s = node.cast::<CountState>();
         let list = PgList::<pg_sys::Node>::from_pg((*cs).custom_private);
-        let heap = pg_sys::Oid::from((*list.get_ptr(1).unwrap().cast::<pg_sys::Integer>()).ival as u32);
-        let plan = list.get_ptr(3).unwrap().cast::<pg_sys::Const>();
+        let heap = pg_sys::Oid::from((*list.at(1).unwrap().cast::<pg_sys::Integer>()).ival as u32);
+        let plan = list.at(3).unwrap().cast::<pg_sys::Const>();
         let private = Private::from_list((*cs).custom_private);
         (*s).heap = pg_sys::table_open(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         (*s).index = pg_sys::index_open(private.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
@@ -363,7 +364,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
         let scan = AggScan::decode(<&[u8] as FromDatum>::from_polymorphic_datum((*plan).constvalue, false, pg_sys::BYTEAOID).unwrap_or(&[]), &desc);
         let (mut exprs, mut carets) = (Vec::new(), Vec::new());
-        for e in PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs).iter_ptr() {
+        for e in PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs).ptrs() {
             exprs.push(pg_sys::ExecInitExpr(e, &mut (*node).ss.ps));
             carets.push(pg_sys::exprLocation(e.cast())); // (a caret only when an error needs one)
         }
@@ -388,7 +389,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
         if inner.counting.is_none() && !(*s).css.ss.ps.instrument.is_null() {
             inner.counting = Some(Box::default());
         }
-        if let Some(child) = PgList::<pg_sys::PlanState>::from_pg((*s).css.custom_ps).get_ptr(0) {
+        if let Some(child) = PgList::<pg_sys::PlanState>::from_pg((*s).css.custom_ps).at(0) {
             return window_next(s, inner, child, slot);
         }
         if inner.rows.is_none() {
@@ -958,7 +959,7 @@ unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
     // SAFETY: our node; what `begin` opened.
     unsafe {
         let s = node.cast::<CountState>();
-        PgList::<pg_sys::PlanState>::from_pg((*node).custom_ps).iter_ptr().for_each(|c| pg_sys::ExecEndNode(c));
+        PgList::<pg_sys::PlanState>::from_pg((*node).custom_ps).ptrs().for_each(|c| pg_sys::ExecEndNode(c));
         if let Some(rows) = (*s).inner.as_mut().and_then(|inner| inner.rows.as_mut()) {
             rows.close();
         }
@@ -995,7 +996,7 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
                 pg_sys::MemoryContextReset(inner.cx);
             }
         }
-        for c in PgList::<pg_sys::PlanState>::from_pg((*node).custom_ps).iter_ptr() {
+        for c in PgList::<pg_sys::PlanState>::from_pg((*node).custom_ps).ptrs() {
             if (*c).chgParam.is_null() {
                 pg_sys::ExecReScan(c);
             }

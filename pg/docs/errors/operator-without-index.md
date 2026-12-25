@@ -4,7 +4,7 @@
 
 ==> on <table>.<column> needs a bitbm25 index on that column
 
-==> can only be used with a bitbm25 index scan
+==> has no bitbm25 index to read its left side with
 
 ## SQLSTATE
 
@@ -12,19 +12,23 @@
 
 ## Causes
 
-`==>` is only answered by a bitbm25 index: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside the clauses an index scan answers.
+`==>` reads its left side as a bitbm25 index of that column does, and there is no such index: the column has none, a partial index doesn't cover the query, or the planner can't tell which table's column the left side is. There is no default analyzer: the answer would change when someone creates the index.
 
 Over a partitioned table or an inheritance parent, each partition (or child) is searched through its own bitbm25 index, so every one the query doesn't prune needs one, as Postgres's partitioned indexes give it (`CREATE INDEX ON <parent> USING bitbm25 (..)`). The message names the partition without one: a partition attached after `CREATE INDEX ON ONLY <parent>` that never got its own, or an inheritance child (or the inheritance parent itself, whose own rows are searched through its own index).
 
-An index answers a `==>` in a `WHERE` clause or a join's `ON` clause. These shapes call the operator itself and raise `==> can only be used with a bitbm25 index scan` (0A000):
+In a `WHERE` or `ON` clause a scan of the index answers the `==>`. Anywhere else the planner binds it to the index of its column as `bitbm25.match_bound`, which tests each row. These call the operator itself, and raise `==> has no bitbm25 index to read its left side with` (0A000) at the first row that reaches it:
 
-- a select-list column: `SELECT p.body ==> a.topics FROM ..`;
-- `ORDER BY`, `GROUP BY`, `HAVING` or a window expression holding `==>`;
-- an aggregate's `FILTER`, unless the index computes the whole aggregate. It never does without a `WHERE`, nor under `SELECT DISTINCT` or grouping sets, over a join or over a partitioned table. Where the `WHERE` has no `==>` of its own, that depends on costs;
-- `RETURNING` of `INSERT`, `UPDATE` or `DELETE`, and a `MERGE` action's condition;
+- a left side that no index of its table holds: a column without one, a constant, a trigger's `WHEN`, a `CHECK` constraint, PL/pgSQL's `NEW.body`;
+- outside `WHERE` and `ON`, a column whose only index is partial, with a predicate that `WHERE` doesn't imply, or retired;
+- outside `WHERE` and `ON`, a column that two indexes read differently: with another analyzer, search analyzer or `position_gaps` (in a `WHERE` this is [index-settings-conflict](index-settings-conflict.md));
+- outside `WHERE` and `ON`, a column of a partitioned table whose parent has no valid index: none, or one made `ON ONLY` it to which not every partition's index is attached. In a `WHERE` the partitions' own indexes are enough;
+- outside `WHERE`, `==> ANY (..)`, except in a `FILTER` whose aggregate the index computes;
+- a `==>` in the select list of a subquery on the nullable side of an outer join that only the outer query's `WHERE` reads: `.. LEFT JOIN (SELECT id, coalesce(body ==> 'w1', false) AS m FROM t) s ON .. WHERE s.m IS NOT TRUE`. Name `s.m` in the outer select list too, and it answers;
+- the output of a subquery that Postgres plans on its own (one with `LIMIT`, `DISTINCT` or `GROUP BY`): write the `==>` inside it;
 - a `==>` in a correlated subquery that Postgres doesn't pull up, whose document column is the outer query's row (it reaches the subquery as a parameter, not a column an index covers);
-- a `==>` over a `UNION ALL` whose arms Postgres flattens into the outer query, `SELECT .. FROM (SELECT id, body FROM t UNION ALL SELECT id, body FROM t) u WHERE u.body ==> ..` (one table can stand in two arms, and their scans couldn't be told apart);
-- over an inheritance parent, a `==>` whose query text comes from another table, in a join clause the join itself evaluates (a hash or merge join, the parent outside a `LEFT JOIN`, a semi- or anti-join): the children's indexes belong to no index of the parent that could say how to analyze each row. A nested loop that passes the query text into each child's scan answers it, but which join Postgres picks depends on costs. Over a partitioned table the same join answers: the planner binds the clause to `bitbm25.match_bound_part`, which analyzes each row with its own partition's index.
+- the row an `INSERT` writes: its `RETURNING`, `ON CONFLICT DO UPDATE` and a policy's `WITH CHECK`;
+- a `==>` in or over a `UNION ALL` whose arms Postgres flattens into the outer query, unless it is in an arm's own `WHERE`: `SELECT .. FROM (SELECT id, body FROM t UNION ALL SELECT id, body FROM t) u WHERE u.body ==> ..` (one table can stand in two arms, and their scans couldn't be told apart);
+- over an inheritance parent, a `==>` outside `WHERE` and `ON`, and one whose query text comes from another table, in a join clause the join itself evaluates (a hash or merge join, the parent outside a `LEFT JOIN`, a semi- or anti-join): the children's indexes belong to no index of the parent that could say how to analyze each row. A nested loop that passes the query text into each child's scan answers it, but which join Postgres picks depends on costs. Over a partitioned table the same join answers: the planner binds the clause to `bitbm25.match_bound_part`, which analyzes each row with its own partition's index.
 
 ## Diagnose
 
@@ -34,12 +38,13 @@ An index answers a `==>` in a `WHERE` clause or a join's `ON` clause. These shap
 
 CREATE INDEX ON <table> USING bitbm25 (<column>); or add the partial index's predicate to the query.
 
-For a match outside `WHERE`, search in a subquery's `WHERE` over the searched table, joined back by its key:
+Of two indexes that read the column differently, drop one or take it out of planning: `ALTER INDEX <index> SET (retired = true)`.
+
+Where the planner can't tell the table (an outer query's row, an inserted row), search in a subquery's `WHERE` over the searched table, joined back by its key:
 
 ```sql
-SELECT a.id, p.id,
-       EXISTS (SELECT 1 FROM posts p2 WHERE p2.id = p.id AND p2.body ==> a.topics) AS matches
-FROM authors a, posts p;
+SELECT d.id, (SELECT count(*) FROM alerts a WHERE EXISTS (SELECT 1 FROM docs d2 WHERE d2.id = d.id AND d2.body ==> a.query)) AS alerts
+FROM docs d;
 ```
 
 For a join over an inheritance parent, search in a subquery that the query text reaches as a parameter (`OFFSET 0` keeps Postgres from flattening it), or partition the table declaratively:
@@ -65,6 +70,6 @@ HINT:  CREATE INDEX ON t USING bitbm25 (body)  See bitbm25 error operator-withou
 ```
 
 ```
-ERROR:  ==> can only be used with a bitbm25 index scan
-HINT:  Use ==> in a WHERE clause on a column a bitbm25 index covers: CREATE INDEX ON <table> USING bitbm25 (<column>). For a match outside WHERE (a select-list column, ORDER BY, HAVING, RETURNING), search in a subquery's WHERE instead: EXISTS (SELECT 1 FROM t t2 WHERE t2.id = t.id AND t2.col ==> <query>).  See bitbm25 error operator-without-index.
+ERROR:  ==> has no bitbm25 index to read its left side with
+HINT:  The left side must be a column or expression that a bitbm25 index of its own table holds: CREATE INDEX ON <table> USING bitbm25 (<column>). A partial index counts only if WHERE implies its predicate, and two indexes that read the column differently count only once one is dropped or retired. Over the output of a subquery, write the ==> inside it; in a UNION ALL, in each arm's WHERE.  See bitbm25 error operator-without-index.
 ```

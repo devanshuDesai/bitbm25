@@ -5,28 +5,29 @@ use pgrx::prelude::*;
 #[allow(unused_imports)] // named in `requires` below
 use crate::am::bitbm25_handler;
 
-/// The operator's HINT when something calls it: an index answers `==>` only in a WHERE clause
-/// (or a join's ON), so a match wanted elsewhere moves into a subquery's WHERE.
-const OUTSIDE_QUALS_HINT: &str = "Use ==> in a WHERE clause on a column a bitbm25 index covers: CREATE INDEX ON <table> USING bitbm25 (<column>). For a match outside WHERE (a select-list column, ORDER BY, HAVING, RETURNING), search in a subquery's WHERE instead: EXISTS (SELECT 1 FROM t t2 WHERE t2.id = t.id AND t2.col ==> <query>).";
-
-/// `text ==> text`: whether the text matches the query. It is answered only by a bitbm25 scan,
-/// which the planner hook makes the only plan for it; called anywhere else, it is an error.
-#[pg_operator(stable, parallel_safe)]
-#[opname(==>)]
-fn bitbm25_match(_document: &str, _query: &str) -> bool {
-    crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> can only be used with a bitbm25 index scan")
-        .hint(OUTSIDE_QUALS_HINT)
+/// What the operator raises when a row reaches it: the planner found no index that says how to
+/// analyze its left side (one that did is a scan's leaf or a `bitbm25.match_bound` call by then).
+fn no_index() -> ! {
+    crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> has no bitbm25 index to read its left side with")
+        .hint("The left side must be a column or expression that a bitbm25 index of its own table holds: CREATE INDEX ON <table> USING bitbm25 (<column>). A partial index counts only if WHERE implies its predicate, and two indexes that read the column differently count only once one is dropped or retired. Over the output of a subquery, write the ==> inside it; in a UNION ALL, in each arm's WHERE.")
         .raise()
 }
 
+/// `text ==> text`: whether the text matches the query, as the bitbm25 index of its left side
+/// analyzes both. The planner's hooks answer it: in WHERE and ON by an index scan, elsewhere by
+/// `bitbm25.match_bound` on each row. The function itself runs only where no index was found.
+#[pg_operator(stable, parallel_safe)]
+#[opname(==>)]
+fn bitbm25_match(_document: &str, _query: &str) -> bool {
+    no_index()
+}
+
 /// `text[] ==> text`: an array of texts as one field (elements separated as the field's
-/// `position_gaps` says). Answered only by a bitbm25 scan, as `text ==> text`.
+/// `position_gaps` says), answered as `text ==> text`.
 #[pg_operator(stable, parallel_safe)]
 #[opname(==>)]
 fn bitbm25_match_array(_document: pgrx::Array<&str>, _query: &str) -> bool {
-    crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> can only be used with a bitbm25 index scan")
-        .hint(OUTSIDE_QUALS_HINT)
-        .raise()
+    no_index()
 }
 
 /// The opclass parameters of a text field (opclass support function 1).

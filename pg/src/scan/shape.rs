@@ -1,6 +1,7 @@
 //! Query shape's SQL forms (piece 3): `bitbm25.alias` for several analyses of one column,
 //! `bitbm25.match_bound` (a `==>` bound to its index, which evaluates anywhere: query text from
-//! another relation or the same row), and the settings of multi-source plans.
+//! another relation or the same row, and every `==>` outside WHERE and ON), and the settings of
+//! multi-source plans.
 
 use std::ffi::c_void;
 
@@ -8,6 +9,7 @@ use pgrx::prelude::*;
 use pgrx::PgList;
 
 use crate::scan::MatchOps;
+use crate::scan::Elements;
 
 /// Which multi-source form a query is forced to (`bitbm25.debug_multi_index`), where it applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, pgrx::PostgresGucEnum)]
@@ -70,8 +72,9 @@ mod bitbm25 {
 
     /// `document ==> query` evaluated as `index`'s key column `column` (1-based) analyzes it:
     /// the form the planner gives a `==>` whose query text comes from another relation or the
-    /// same row, so a join node or a filter evaluates it (query-shape ruling 26). Callable by
-    /// anyone; the index is opened and checked first.
+    /// same row, so a join node or a filter evaluates it (query-shape ruling 26), and a `==>`
+    /// outside WHERE and ON (`bind_outside`). Callable by anyone; the index is opened and checked
+    /// first.
     #[pg_extern(stable, strict, parallel_safe)]
     fn match_bound(document: &str, query: &str, index: pg_sys::Oid, column: i16, fcinfo: pg_sys::FunctionCallInfo) -> bool {
         // SAFETY: this call's fcinfo.
@@ -89,7 +92,8 @@ mod bitbm25 {
     /// `match_bound` over a partitioned table (review M1): `document ==> query` evaluated as the
     /// index of the row's partition (`tableoid`) attached under the partitioned index `index`
     /// analyzes its key column `column`, the form the planner gives a `==>` that a join evaluates
-    /// above the table's Append. Callable by anyone; the indexes are opened and checked first.
+    /// above the table's Append, or that stands outside WHERE and ON. Callable by anyone; the
+    /// indexes are opened and checked first.
     #[pg_extern(stable, strict, parallel_safe)]
     fn match_bound_part(document: &str, query: &str, tableoid: pg_sys::Oid, index: pg_sys::Oid, column: i16, fcinfo: pg_sys::FunctionCallInfo) -> bool {
         // SAFETY: this call's fcinfo.
@@ -128,9 +132,19 @@ pub(crate) fn dismax_oid() -> Option<pg_sys::Oid> {
 /// `bitbm25.match_bound`'s two overloads (`text`, `text[]` document), looked up once per backend.
 pub(crate) fn match_bound_oids() -> Option<[pg_sys::Oid; 2]> {
     use pg_sys::{INT2OID, OIDOID, TEXTARRAYOID, TEXTOID};
-    let a = crate::scan::cached(c"match_bound_text", || crate::scan::bitbm25_function(c"match_bound", &[TEXTOID, TEXTOID, OIDOID, INT2OID], false))?;
-    let b = crate::scan::cached(c"match_bound_array", || crate::scan::bitbm25_function(c"match_bound", &[TEXTARRAYOID, TEXTOID, OIDOID, INT2OID], false))?;
-    Some([a, b])
+    thread_local! {
+        /// The answer, and the access method and user it is for, as `scan::cached` keeps one function's.
+        static PAIR: std::cell::Cell<Option<(pg_sys::Oid, pg_sys::Oid, Option<[pg_sys::Oid; 2]>)>> = const { std::cell::Cell::new(None) };
+    }
+    // SAFETY: the current user.
+    let (am, user) = (crate::am::bitbm25_am(), unsafe { pg_sys::GetUserId() });
+    if let Some((.., pair)) = PAIR.with(|p| p.get()).filter(|p| (p.0, p.1) == (am, user)) {
+        return pair;
+    }
+    let of = |document| crate::scan::bitbm25_function(c"match_bound", &[document, TEXTOID, OIDOID, INT2OID], false);
+    let pair = of(TEXTOID).zip(of(TEXTARRAYOID)).map(|(a, b)| [a, b]);
+    PAIR.with(|p| p.set(Some((am, user, pair))));
+    pair
 }
 
 /// `bitbm25.match_bound_part`'s two overloads, looked up once per backend.
@@ -160,6 +174,8 @@ fn bound_field(index: pg_sys::Oid, column: i16) -> Bound {
     // SAFETY: a relation open, its kind and access method read, closed keeping the lock.
     unsafe { relkind_of(index) };
     let rel = crate::am::open_bitbm25_index(index);
+    // (as the index's own scan is refused)
+    crate::scan::plan::check_built_with(index);
     let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
     let heap = unsafe { (*rel.as_ptr()).rd_index.as_ref().map_or(pg_sys::InvalidOid, |i| i.indrelid) };
     let (field, leaf_column) = match desc.base.fields.iter().position(|f| f.column == column) {
@@ -279,8 +295,8 @@ unsafe fn evaluate_part(fcinfo: pg_sys::FunctionCallInfo, document: ::bitbm25::T
         let Some(&leaf) = leaves.get(&table) else {
             let (t, i) = (crate::scan::plan::name_of(table), crate::scan::plan::name_of(index));
             crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("==> on a row of \"{t}\", which has no index under \"{i}\", is not supported yet"))
-                .detail(format!("A join evaluates this ==> (its query text comes from another table) on each row with the index of the row's partition under \"{i}\"; \"{t}\" has none (a foreign table, which partitioned indexes skip, or a partition whose own index was never attached)."))
-                .hint(format!("Attach the partition's index (ALTER INDEX {i} ATTACH PARTITION <its index>), or keep \"{t}\"'s rows out of the join."))
+                .detail(format!("This ==> is evaluated on each row (its query text comes from another table, or it stands outside WHERE) with the index of the row's partition under \"{i}\"; \"{t}\" has none (a foreign table, which partitioned indexes skip, or a partition whose own index was never attached)."))
+                .hint(format!("Attach the partition's index (ALTER INDEX {i} ATTACH PARTITION <its index>), or keep \"{t}\"'s rows out of the statement."))
                 .raise()
         };
         bound_field(leaf, column)
@@ -333,7 +349,42 @@ unsafe fn match_args(n: *mut pg_sys::Node, op: MatchOps) -> Option<(*mut pg_sys:
             return None;
         }
         let args = PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::OpExpr>()).args);
-        (args.len() == 2).then(|| (args.get_ptr(0).unwrap(), args.get_ptr(1).unwrap()))
+        (args.len() == 2).then(|| (args.at(0).unwrap(), args.at(1).unwrap()))
+    }
+}
+
+/// `left` as an index operand: a copy with every nulling bit of `nulling` removed and no-op
+/// PlaceHolderVars taken off (above an outer join a document carries the join's nulling bit, and
+/// `match_index_to_operand` matches only a Var with none).
+unsafe fn operand(left: *mut pg_sys::Node, nulling: *mut pg_sys::Bitmapset) -> *mut pg_sys::Node {
+    // SAFETY: planner expressions; remove_nulling_relids works on a copy.
+    unsafe {
+        let mut n = pg_sys::remove_nulling_relids(pg_sys::copyObjectImpl(left.cast()).cast(), nulling, std::ptr::null_mut());
+        while !n.is_null() && tag(n) == pg_sys::NodeTag::T_PlaceHolderVar {
+            n = (*n.cast::<pg_sys::PlaceHolderVar>()).phexpr.cast();
+        }
+        crate::scan::pred::strip(n)
+    }
+}
+
+/// The match `o` of `left` with `right` as a call on index `index`'s key column `column`:
+/// `bitbm25.match_bound`, or over the partitioned table `part` `bitbm25.match_bound_part`
+/// (`bound`: that function's overloads).
+unsafe fn bound_call(o: *mut pg_sys::OpExpr, (left, right): (*mut pg_sys::Node, *mut pg_sys::Node), bound: [pg_sys::Oid; 2], (index, column): (pg_sys::Oid, i16), part: Option<pg_sys::Index>) -> *mut pg_sys::FuncExpr {
+    // SAFETY: new nodes over the operator's own arguments.
+    unsafe {
+        let cell = |n: *mut pg_sys::Node| pg_sys::ListCell { ptr_value: n.cast() };
+        let index = cell(pg_sys::makeConst(pg_sys::OIDOID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(index), false, true).cast());
+        let column = cell(pg_sys::makeConst(pg_sys::INT2OID, -1, pg_sys::InvalidOid, 2, pg_sys::Datum::from(column), false, true).cast());
+        let list = pg_sys::NodeTag::T_List;
+        let args = match part {
+            Some(table) => pg_sys::list_make5_impl(list, cell(left), cell(right), cell(tableoid_of(left, table).cast()), index, column),
+            None => pg_sys::list_make4_impl(list, cell(left), cell(right), index, column),
+        };
+        let func = bound[(pg_sys::exprType(left) == pg_sys::TEXTARRAYOID) as usize];
+        let f = pg_sys::makeFuncExpr(func, pg_sys::BOOLOID, args, pg_sys::InvalidOid, (*o).inputcollid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL);
+        (*f).location = (*o).location;
+        f
     }
 }
 
@@ -366,23 +417,6 @@ impl Bind {
         !self.same_row || unsafe { !pg_sys::pull_varnos(self.root, right).is_null() }
     }
 
-    /// `left` as an index operand: a copy with every nulling bit removed and no-op
-    /// PlaceHolderVars taken off (an outer join's qual clones carry the lower join's nulling bit,
-    /// and `match_index_to_operand` matches only a Var with none).
-    unsafe fn operand(&self, left: *mut pg_sys::Node) -> *mut pg_sys::Node {
-        // SAFETY: planner expressions; remove_nulling_relids works on a copy.
-        unsafe {
-            let mut n = pg_sys::remove_nulling_relids(pg_sys::copyObjectImpl(left.cast()).cast(), (*self.root).outer_join_rels, std::ptr::null_mut());
-            while !n.is_null() && tag(n) == pg_sys::NodeTag::T_PlaceHolderVar {
-                n = (*n.cast::<pg_sys::PlaceHolderVar>()).phexpr.cast();
-            }
-            while !n.is_null() && tag(n) == pg_sys::NodeTag::T_RelabelType {
-                n = (*n.cast::<pg_sys::RelabelType>()).arg.cast();
-            }
-            n
-        }
-    }
-
     /// The index key column (1-based) a `==>` on `doc` binds to in `index` (`bind_on`): a text
     /// key holding it, or the jsonb key a path expression reads.
     unsafe fn column(index: *mut pg_sys::IndexOptInfo, doc: *mut pg_sys::Node) -> Option<i16> {
@@ -397,7 +431,7 @@ impl Bind {
     unsafe fn target(&self, left: *mut pg_sys::Node) -> Option<(pg_sys::Oid, i16)> {
         // SAFETY: as above.
         unsafe {
-            let doc = self.operand(left);
+            let doc = operand(left, (*self.root).outer_join_rels);
             let found: Vec<(*mut pg_sys::IndexOptInfo, i16)> = self.eligible.iter().filter_map(|&i| Self::column(i, doc).map(|c| (i, c))).collect();
             let &(first, col) = found.iter().min_by_key(|(i, _)| (**i).indexoid.to_u32())?;
             crate::scan::plan::check_same_settings(&found.iter().map(|f| f.0).collect::<Vec<_>>(), doc);
@@ -434,23 +468,9 @@ impl Bind {
                             Some(p) => b.target_part(p, left),
                             None => b.target(left),
                         };
-                        if let Some((oid, col)) = found {
+                        if let Some(target) = found {
                             b.n += 1;
-                            let o = node.cast::<pg_sys::OpExpr>();
-                            let index = pg_sys::makeConst(pg_sys::OIDOID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(oid), false, true);
-                            let column = pg_sys::makeConst(pg_sys::INT2OID, -1, pg_sys::InvalidOid, 2, pg_sys::Datum::from(col), false, true);
-                            let mut args = PgList::<pg_sys::Node>::new();
-                            args.push(left);
-                            args.push(right);
-                            if let Some(p) = &b.part {
-                                args.push(tableoid_of(left, (*p.parent).relid).cast());
-                            }
-                            args.push(index.cast());
-                            args.push(column.cast());
-                            let func = if pg_sys::exprType(left) == pg_sys::TEXTARRAYOID { b.bound[1] } else { b.bound[0] };
-                            let f = pg_sys::makeFuncExpr(func, pg_sys::BOOLOID, args.into_pg(), pg_sys::InvalidOid, (*o).inputcollid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL);
-                            (*f).location = (*o).location;
-                            return f.cast();
+                            return bound_call(node.cast(), (left, right), b.bound, target, b.part.as_ref().map(|p| (*p.parent).relid)).cast();
                         }
                     }
                 }
@@ -488,7 +508,7 @@ impl Bind {
             match tag(n) {
                 pg_sys::NodeTag::T_RestrictInfo => self.rinfo(n.cast()),
                 pg_sys::NodeTag::T_BoolExpr => {
-                    for a in PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::BoolExpr>()).args).iter_ptr() {
+                    for a in PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::BoolExpr>()).args).ptrs() {
                         self.arms(a);
                     }
                 }
@@ -500,12 +520,13 @@ impl Bind {
 
 /// The `tableoid` Var of relation `relid` beside the document `doc` of that relation: nulled by
 /// the outer joins that null the document's Var (and a PlaceHolderVar around it), so the join
-/// evaluating the clause finds it in its input as it finds the document.
+/// evaluating the clause finds it in its input as it finds the document; and of the same row
+/// version in a RETURNING list (18's `old` and `new`).
 unsafe fn tableoid_of(doc: *mut pg_sys::Node, relid: pg_sys::Index) -> *mut pg_sys::Var {
     unsafe fn nulling(n: *mut pg_sys::Node, relid: pg_sys::Index) -> *mut pg_sys::Bitmapset {
         // SAFETY: a planner expression's Vars and PlaceHolderVars.
         unsafe {
-            for x in PgList::<pg_sys::Node>::from_pg(pg_sys::pull_var_clause(n, pg_sys::PVC_INCLUDE_PLACEHOLDERS as i32)).iter_ptr() {
+            for x in PgList::<pg_sys::Node>::from_pg(pg_sys::pull_var_clause(n, pg_sys::PVC_INCLUDE_PLACEHOLDERS as i32)).ptrs() {
                 match tag(x) {
                     pg_sys::NodeTag::T_Var if (*x.cast::<pg_sys::Var>()).varno as pg_sys::Index == relid => return pg_sys::bms_copy((*x.cast::<pg_sys::Var>()).varnullingrels),
                     pg_sys::NodeTag::T_PlaceHolderVar => {
@@ -522,6 +543,10 @@ unsafe fn tableoid_of(doc: *mut pg_sys::Node, relid: pg_sys::Index) -> *mut pg_s
     unsafe {
         let v = pg_sys::makeVar(relid as _, pg_sys::TableOidAttributeNumber as pg_sys::AttrNumber, pg_sys::OIDOID, -1, pg_sys::InvalidOid, 0);
         (*v).varnullingrels = nulling(doc, relid);
+        #[cfg(feature = "pg18")]
+        if let Some(&d) = vars_in(doc).first() {
+            (*v).varreturningtype = (*d).varreturningtype;
+        }
         v
     }
 }
@@ -553,18 +578,26 @@ unsafe fn has_match(n: *mut pg_sys::Node, op: MatchOps, same_row: Option<*mut pg
     unsafe { walk(n, (&mut cx as *mut Cx).cast()) }
 }
 
+/// The Vars in `n`, at any depth.
+#[cfg(feature = "pg18")]
+unsafe fn vars_in(n: *mut pg_sys::Node) -> Vec<*mut pg_sys::Var> {
+    let flags = pg_sys::PVC_RECURSE_AGGREGATES | pg_sys::PVC_RECURSE_WINDOWFUNCS | pg_sys::PVC_RECURSE_PLACEHOLDERS;
+    // SAFETY: a planner expression.
+    unsafe { PgList::<pg_sys::Var>::from_pg(pg_sys::pull_var_clause(n, flags as i32)).ptrs().collect() }
+}
+
 /// `rel`'s bitbm25 indexes a `==>` may be bound to: valid, not retired, and a partial one only
-/// when the relation's restrictions imply its predicate; every one of them (retired ones
-/// included: un-retiring one replans the statement) joins the plan's dependencies.
-unsafe fn eligible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Vec<*mut pg_sys::IndexOptInfo> {
+/// when the relation's restrictions imply its predicate (`implied`); every one of them (retired
+/// ones included: un-retiring one replans the statement) joins the plan's dependencies.
+pub(crate) unsafe fn eligible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, implied: impl Fn(*mut pg_sys::IndexOptInfo) -> bool) -> Vec<*mut pg_sys::IndexOptInfo> {
     // SAFETY: the planner's index infos for `rel`.
     unsafe {
         let am = crate::am::bitbm25_am();
-        let all: Vec<*mut pg_sys::IndexOptInfo> = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr().filter(|&i| (*i).relam == am).collect();
+        let all: Vec<*mut pg_sys::IndexOptInfo> = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).ptrs().filter(|&i| (*i).relam == am).collect();
         for &i in &all {
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
         }
-        all.into_iter().filter(|&i| ((*i).indpred.is_null() || (*i).predOK) && !crate::options::is_retired(&pgrx::PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE))).collect()
+        all.into_iter().filter(|&i| ((*i).indpred.is_null() || implied(i)) && !crate::options::is_retired(&pgrx::PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE))).collect()
     }
 }
 
@@ -587,7 +620,7 @@ pub(crate) unsafe fn bind_parent_matches(root: *mut pg_sys::PlannerInfo, child: 
             return 0;
         }
         let joins = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo);
-        if !joins.iter_ptr().any(|r| has_match((*r).clause.cast(), op, None)) {
+        if !joins.ptrs().any(|r| has_match((*r).clause.cast(), op, None)) {
             return 0;
         }
         let table = (**(*root).simple_rte_array.add(parent as usize)).relid;
@@ -595,14 +628,14 @@ pub(crate) unsafe fn bind_parent_matches(root: *mut pg_sys::PlannerInfo, child: 
             return 0;
         }
         let Some(bound) = match_bound_part_oids() else { return 0 };
-        let own = eligible(root, child);
+        let own = eligible(root, child, |i| (*i).predOK);
         let attached: Vec<(pg_sys::Oid, pg_sys::Oid)> = own
             .iter()
             .filter_map(|&i| PgList::<pg_sys::Oid>::from_pg(pg_sys::get_partition_ancestors((*i).indexoid)).iter_oid().find(|&a| pg_sys::IndexGetRelation(a, false) == table).map(|a| ((*i).indexoid, a)))
             .collect();
         let eligible = own.into_iter().filter(|&i| attached.iter().any(|a| a.0 == (*i).indexoid)).collect();
         let mut b = Bind { root, op, bound, eligible, same_row: false, part: Some(Part { parent: rel, child, attached }), n: 0 };
-        for r in joins.iter_ptr() {
+        for r in joins.ptrs() {
             b.rinfo(r);
         }
         b.n
@@ -621,21 +654,310 @@ pub(crate) unsafe fn bind_matches(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
     unsafe {
         let joins = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo);
         let base = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
-        let in_joins = joins.iter_ptr().any(|r| has_match((*r).clause.cast(), op, None));
+        let in_joins = joins.ptrs().any(|r| has_match((*r).clause.cast(), op, None));
         // (has_match's same-row test over the found ==>s: an `x ==> q` whose q holds a Var)
         let same_row = || base_matches.iter().any(|&m| match_args(m, op).is_some_and(|(_, right)| !pg_sys::pull_varnos(root, right).is_null()));
         if !in_joins && !same_row() {
             return 0;
         }
         let Some(bound) = match_bound_oids() else { return 0 };
-        let mut b = Bind { root, op, bound, eligible: eligible(root, rel), same_row: false, part: None, n: 0 };
-        for r in joins.iter_ptr() {
+        let mut b = Bind { root, op, bound, eligible: eligible(root, rel, |i| (*i).predOK), same_row: false, part: None, n: 0 };
+        for r in joins.ptrs() {
             b.rinfo(r);
         }
         b.same_row = true;
-        for r in base.iter_ptr() {
+        for r in base.ptrs() {
             b.rinfo(r);
         }
         b.n
+    }
+}
+
+// ---- a `==>` outside WHERE and ON ----
+
+// `bind_outside` writes a call over the operator's own node
+const _: () = assert!(std::mem::size_of::<pg_sys::FuncExpr>() <= std::mem::size_of::<pg_sys::OpExpr>());
+
+/// Whether `root`'s statement may hold a `==>` outside WHERE and ON for `rel`'s indexes to read. Not if
+/// `rel` has no bitbm25 index, or if the statement has nothing beside its targets and they are columns,
+/// constants, and operators, functions and aggregates of such: what most are.
+///
+/// Plain reads, which can't fail: the hook calls this for each table of every statement, and pgrx's guard
+/// and Postgres's walker cost planning more than the rest of it.
+pub(crate) unsafe fn may_hold(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> bool {
+    unsafe fn elements<'a, T>(list: *mut pg_sys::List) -> &'a [*mut T] {
+        // SAFETY: the planner's list, whose cells are pointers.
+        unsafe { if list.is_null() { &[] } else { std::slice::from_raw_parts((*list).elements.cast(), (*list).length as usize) } }
+    }
+    /// (No deeper than Postgres's own walks of the same expressions, which checked the stack before.)
+    unsafe fn any(list: *mut pg_sys::List, op: MatchOps) -> bool {
+        // SAFETY: a list of the statement's expressions, read by their tags.
+        unsafe {
+            for &n in elements::<pg_sys::Node>(list) {
+                let n = if !n.is_null() && tag(n) == pg_sys::NodeTag::T_TargetEntry { (*n.cast::<pg_sys::TargetEntry>()).expr.cast() } else { n };
+                if n.is_null() {
+                    continue;
+                }
+                let args = match tag(n) {
+                    pg_sys::NodeTag::T_Var | pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => continue,
+                    pg_sys::NodeTag::T_OpExpr if !op.has((*n.cast::<pg_sys::OpExpr>()).opno) => (*n.cast::<pg_sys::OpExpr>()).args,
+                    pg_sys::NodeTag::T_FuncExpr => (*n.cast::<pg_sys::FuncExpr>()).args,
+                    pg_sys::NodeTag::T_Aggref if (*n.cast::<pg_sys::Aggref>()).aggfilter.is_null() && (*n.cast::<pg_sys::Aggref>()).aggdirectargs.is_null() => (*n.cast::<pg_sys::Aggref>()).args,
+                    _ => return true,
+                };
+                if !args.is_null() && any(args, op) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+    // SAFETY: the planner's structures for this relation.
+    unsafe {
+        // (a child's expressions are made from its parent's)
+        if (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL || (*rel).indexlist.is_null() {
+            return false;
+        }
+        let Some(am) = crate::am::known_am() else { return true };
+        if !elements::<pg_sys::IndexOptInfo>((*rel).indexlist).iter().any(|&i| (*i).relam == am) {
+            return false;
+        }
+        let Some(op) = crate::scan::known_operators(am) else { return true };
+        let parse = (*root).parse;
+        let more = !(*parse).havingQual.is_null() || !(*parse).returningList.is_null() || !(*parse).mergeActionList.is_null() || !(*parse).withCheckOptions.is_null() || (*root).hasLateralRTEs;
+        more || any((*root).processed_tlist, op)
+    }
+}
+
+/// Binds each `==>` that `root`'s statement holds outside WHERE and ON (`matches_outside`), and
+/// whose document a bitbm25 index of `rel` holds, as `bitbm25.match_bound(document, query, index,
+/// column)` (`match_bound_part` over a partitioned table), which evaluates in any expression. One
+/// that no index holds, or that two read differently, stays: the operator raises when a row
+/// reaches it, and a statement that never evaluates it plans as ever.
+///
+/// Called from `get_relation_info_hook`. By then the clauses that filter rows are in the jointree
+/// (HAVING's without an aggregate too), which this leaves alone, so scans see the `==>`s they
+/// always saw; and Postgres has made no relation's target, join clause or sort key yet, all of
+/// which copy the expressions bound here. What already points at them (`AggTransInfo.aggfilter`,
+/// which Postgres prices) sees the call as well: it is written over the operator's node.
+pub(crate) unsafe fn bind_outside(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) {
+    // SAFETY: the planner's structures for this relation; preprocessing copied the statement's
+    // expressions for this planning, WHERE's and ON's apart from the ones changed here.
+    unsafe {
+        if !crate::am::has_bitbm25_index(rel) {
+            return;
+        }
+        let Some(op) = crate::scan::match_operators() else { return };
+        let found = matches_outside(root, op);
+        if found.is_empty() {
+            return;
+        }
+        let (parse, relid) = ((*root).parse, (*rel).relid);
+        let rte = *(*root).simple_rte_array.add(relid as usize);
+        // (of the tables with `inh`, Postgres lists indexes for the partitioned ones alone)
+        let part = (*rte).inh.then_some(relid);
+        let Some(bound) = (if part.is_some() { match_bound_part_oids() } else { match_bound_oids() }) else { return };
+        let clauses = std::cell::OnceCell::<*mut pg_sys::List>::new();
+        let live = eligible(root, rel, |i| {
+            // (predOK isn't set yet)
+            let clauses = *clauses.get_or_init(|| {
+                let quals = crate::functions::restriction_clauses(parse, relid as i32);
+                PgList::<pg_sys::List>::from_pg((*rte).securityQuals).ptrs().fold(quals, |all, q| pg_sys::list_concat(all, q))
+            });
+            pg_sys::predicate_implied_by((*i).indpred, clauses, false)
+        });
+        for o in found {
+            let Some((left, right)) = match_args(o.cast(), op) else { continue };
+            let doc = if tag(left) == pg_sys::NodeTag::T_Var && (*left.cast::<pg_sys::Var>()).varnullingrels.is_null() {
+                left // (match_index_to_operand passes over its version)
+            } else {
+                // every relid: root->outer_join_rels isn't known yet, and 18's grouping step nulls too
+                let doc = operand(left, pg_sys::bms_add_range(std::ptr::null_mut(), 1, pg_sys::list_length((*parse).rtable)));
+                // (match_index_to_operand compares an expression whole, its Vars' versions too)
+                #[cfg(feature = "pg18")]
+                for v in vars_in(doc) {
+                    (*v).varreturningtype = pg_sys::VarReturningType::VAR_RETURNING_DEFAULT;
+                }
+                doc
+            };
+            let holding: Vec<(*mut pg_sys::IndexOptInfo, i16)> = live.iter().filter_map(|&i| Bind::column(i, doc).map(|c| (i, c))).collect();
+            // (of several, one that keeps positions: it answers the phrases another refuses)
+            let Some(&(first, column)) = holding.iter().min_by_key(|&&(i, _)| (holding.len() > 1 && !field((*i).indexoid, attribute(i, doc)).positions, (*i).indexoid.to_u32())) else { continue };
+            if !holding.iter().all(|&(i, _)| read_alike(first, i, doc)) {
+                continue;
+            }
+            let target = ((*first).indexoid, column);
+            let call = bound_call(o, (left, right), bound, target, part);
+            *o.cast::<pg_sys::FuncExpr>() = *call;
+            // RETURNING and MERGE's actions read another table's columns from junk entries of the
+            // scan's target, which Postgres has made: the row's tableoid joins them
+            if part.is_some() && (*parse).resultRelation != 0 && (*parse).resultRelation as pg_sys::Index != relid {
+                let tableoid = PgList::<pg_sys::Expr>::from_pg((*call).args).at(2).expect("match_bound_part's tableoid");
+                let tlist = (*root).processed_tlist;
+                if pg_sys::tlist_member(tableoid, tlist).is_null() {
+                    let entry = pg_sys::makeTargetEntry(tableoid, pg_sys::list_length(tlist) as i16 + 1, std::ptr::null_mut(), true);
+                    (*root).processed_tlist = pg_sys::lappend(tlist, entry.cast());
+                }
+            }
+        }
+    }
+}
+
+/// The `==>`s of `root`'s statement outside WHERE and ON: in its targets (the select list, ORDER
+/// BY, GROUP BY, aggregates and windows with their FILTERs, UPDATE's SET), HAVING, RETURNING,
+/// MERGE's actions and join condition, WITH CHECK OPTIONs, and the functions and VALUES of its
+/// LATERAL items. A `min(x)` or `max(x)` is planned a second time as `SELECT x .. WHERE x IS NOT
+/// NULL ORDER BY x LIMIT 1`, whose WHERE holds a copy of the target: its `==>`s are no search
+/// either. One unguarded walk inside one guard, as `plan::ctid_calls_in`'s, for the statements that
+/// `may_hold` doesn't clear.
+unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*mut pg_sys::OpExpr> {
+    use crate::scan::plan::unguarded_walker;
+    struct Found {
+        op: MatchOps,
+        out: Vec<*mut pg_sys::OpExpr>,
+    }
+    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is a Found.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            let f = &mut *cx.cast::<Found>();
+            if tag(node) == pg_sys::NodeTag::T_OpExpr && f.op.has((*node.cast::<pg_sys::OpExpr>()).opno) {
+                f.out.push(node.cast());
+            }
+            unguarded_walker(node, Some(find), cx)
+        }
+    }
+    let mut found = Found { op, out: Vec::new() };
+    let cx = (&raw mut found).cast::<c_void>();
+    // SAFETY: the statement's expressions and range table, read only.
+    unsafe {
+        let parse = (*root).parse;
+        pg_sys::ffi::pg_guard_ffi_boundary(|| {
+            for n in [(*root).processed_tlist.cast(), (*parse).havingQual, (*parse).returningList.cast(), (*parse).mergeActionList.cast(), (*parse).mergeJoinCondition, (*parse).withCheckOptions.cast()] {
+                find(n, cx);
+            }
+            if (*root).hasLateralRTEs {
+                for i in 1..(*root).simple_rel_array_size as usize {
+                    let rte = *(*root).simple_rte_array.add(i);
+                    if !rte.is_null() && (*rte).lateral {
+                        for n in [(*rte).functions.cast(), (*rte).values_lists.cast(), (*rte).tablefunc.cast()] {
+                            find(n, cx);
+                        }
+                    }
+                }
+            }
+        });
+        if !found.out.is_empty() {
+            let first = PgList::<pg_sys::Node>::from_pg((*(*parse).jointree).quals.cast()).at(0);
+            let target = PgList::<pg_sys::TargetEntry>::from_pg((*root).processed_tlist).at(0);
+            if let (Some(q), Some(t)) = (first.filter(|&q| tag(q) == pg_sys::NodeTag::T_NullTest), target) {
+                let x = (*q.cast::<pg_sys::NullTest>()).arg;
+                if pg_sys::equal(x.cast(), (*t).expr.cast()) {
+                    pg_sys::ffi::pg_guard_ffi_boundary(|| find(x.cast(), cx));
+                }
+            }
+        }
+    }
+    found.out
+}
+
+/// The attribute of `index`, which holds `doc`, whose options read it: its text key's, or 0, the
+/// index's own options, for a jsonb path.
+unsafe fn attribute(index: *mut pg_sys::IndexOptInfo, doc: *mut pg_sys::Node) -> i16 {
+    // SAFETY: the planner's index info and an expression.
+    match unsafe { crate::scan::pred::bind_on(index, doc) } {
+        Some(crate::scan::pred::KeyBind::Text(k)) => k as i16 + 1,
+        _ => 0,
+    }
+}
+
+/// The options of attribute `attribute` of the locked index `index`, partitioned or not.
+unsafe fn field(index: pg_sys::Oid, attribute: i16) -> crate::options::FieldOptions {
+    // SAFETY: the caller holds a lock on the index.
+    crate::options::field_options(&unsafe { pgrx::PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE) }, attribute)
+}
+
+/// Whether the indexes `a` and `b` read `doc`, which both hold, the same way: with the same
+/// analyzers and position gaps; over a partitioned table, in every partition.
+unsafe fn read_alike(a: *mut pg_sys::IndexOptInfo, b: *mut pg_sys::IndexOptInfo, doc: *mut pg_sys::Node) -> bool {
+    // SAFETY: the planner's index infos; their indexes, and their partitions', opened under a lock.
+    unsafe {
+        let settings = |i: *mut pg_sys::IndexOptInfo| {
+            let attribute = attribute(i, doc);
+            let mut each: Vec<_> = PgList::<pg_sys::Oid>::from_pg(pg_sys::find_all_inheritors((*i).indexoid, pg_sys::AccessShareLock as pg_sys::LOCKMODE, std::ptr::null_mut()))
+                .iter_oid()
+                .filter(|&i| pg_sys::get_rel_relkind(i) == pg_sys::RELKIND_INDEX as std::ffi::c_char)
+                .map(|i| {
+                    let f = field(i, attribute);
+                    (pg_sys::IndexGetRelation(i, false).to_u32(), f.analyzer, f.search_analyzer, f.gaps)
+                })
+                .collect();
+            each.sort_by_key(|e| e.0);
+            each
+        };
+        a == b || settings(a) == settings(b)
+    }
+}
+
+/// The document and query of the `bitbm25.match_bound` call `call`, if `index`, an index of `rel`,
+/// reads the document as the call's own index and column do (`bind_outside` chose them among the
+/// indexes that agree; a call someone wrote may name any).
+pub(crate) unsafe fn unbound(rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, call: *mut pg_sys::FuncExpr) -> Option<(*mut pg_sys::Node, *mut pg_sys::Node)> {
+    // SAFETY: the planner's index infos and the call's arguments.
+    unsafe {
+        let args = PgList::<pg_sys::Node>::from_pg((*call).args);
+        let constant = |k: usize| {
+            let c = args.at(k).map(|a| crate::scan::pred::strip(a)).filter(|&a| tag(a) == pg_sys::NodeTag::T_Const)?.cast::<pg_sys::Const>();
+            (!(*c).constisnull).then(|| (*c).constvalue)
+        };
+        let (doc, query) = (args.at(0)?, args.at(1)?);
+        let (oid, column) = (pg_sys::Oid::from(constant(2)?.value() as u32), constant(3)?.value() as i16);
+        let own = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).ptrs().find(|&i| (*i).indexoid == oid)?;
+        (Bind::column(own, doc) == Some(column) && (own == index || Bind::column(index, doc).is_some() && read_alike(own, index, doc))).then_some((doc, query))
+    }
+}
+
+/// Whether an aggregate of the statement has a FILTER.
+pub(crate) unsafe fn has_filter(root: *mut pg_sys::PlannerInfo) -> bool {
+    // SAFETY: the planner's aggregates (`preprocess_aggrefs` lists every one of the statement).
+    unsafe { PgList::<pg_sys::AggTransInfo>::from_pg((*root).aggtransinfos).ptrs().any(|t| !(*t).aggfilter.is_null()) }
+}
+
+/// Whether an aggregate of the statement has a match in its FILTER, and every match in one is
+/// bound to its index: Postgres can compute it by testing each row, so an aggregate that the index
+/// computes from its own rows is offered beside that. (`==> ANY`, and a `==>` that indexes read
+/// differently, stay the operator's to refuse.)
+pub(crate) unsafe fn filters_match(root: *mut pg_sys::PlannerInfo) -> bool {
+    struct Found {
+        op: MatchOps,
+        bound: [pg_sys::Oid; 2],
+        calls: usize,
+    }
+    #[pg_guard]
+    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is a Found.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            let f = &mut *cx.cast::<Found>();
+            match tag(node) {
+                pg_sys::NodeTag::T_FuncExpr => f.calls += f.bound.contains(&(*node.cast::<pg_sys::FuncExpr>()).funcid) as usize,
+                pg_sys::NodeTag::T_OpExpr if f.op.has((*node.cast::<pg_sys::OpExpr>()).opno) => return true,
+                pg_sys::NodeTag::T_ScalarArrayOpExpr if f.op.has((*node.cast::<pg_sys::ScalarArrayOpExpr>()).opno) => return true,
+                _ => {}
+            }
+            pg_sys::expression_tree_walker_impl(node, Some(find), cx)
+        }
+    }
+    // SAFETY: the planner's aggregates (`preprocess_aggrefs` lists every one of the statement).
+    unsafe {
+        let infos = PgList::<pg_sys::AggTransInfo>::from_pg((*root).aggtransinfos);
+        let mut filters = infos.ptrs().map(|t| (*t).aggfilter.cast::<pg_sys::Node>()).filter(|f| !f.is_null());
+        let (Some(op), Some(bound)) = (crate::scan::match_operators(), match_bound_oids()) else { return false };
+        let mut found = Found { op, bound, calls: 0 };
+        !filters.any(|f| find(f, (&raw mut found).cast())) && found.calls > 0
     }
 }

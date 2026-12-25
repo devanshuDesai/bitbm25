@@ -14,8 +14,38 @@ pub(crate) mod spill;
 pub(crate) mod variants;
 
 use std::ffi::CStr;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use pgrx::prelude::*;
+
+/// Plain reads of a list of pointers. pgrx's own (`get_ptr`, `iter_ptr`) ask Postgres's `list_nth` for
+/// each element, inside a guard (a sigsetjmp): a fifth of the guards in the planning of a `==>`.
+pub(crate) trait Elements<T> {
+    /// Element `i`, if there are that many.
+    fn at(&self, i: usize) -> Option<*mut T>;
+    /// The elements in order, those appended meanwhile among them.
+    fn ptrs(&self) -> impl Iterator<Item = *mut T> + '_;
+}
+
+impl<T> Elements<T> for pgrx::PgList<T> {
+    #[inline]
+    fn at(&self, i: usize) -> Option<*mut T> {
+        let list = self.as_ptr();
+        // SAFETY: the list that a PgList was made for (or none), whose cells are read up to its length.
+        unsafe {
+            if list.is_null() || i >= (*list).length as usize {
+                return None;
+            }
+            assert!((*list).type_ == pg_sys::NodeTag::T_List, "a list of pointers");
+            Some((*(*list).elements.add(i)).ptr_value.cast())
+        }
+    }
+
+    #[inline]
+    fn ptrs(&self) -> impl Iterator<Item = *mut T> + '_ {
+        (0..).map_while(|i| self.at(i))
+    }
+}
 
 /// The two `==>` operators (`text ==> text`, `text[] ==> text`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,22 +81,27 @@ fn cached(name: &'static std::ffi::CStr, lookup: fn() -> Option<pg_sys::Oid>) ->
     oid
 }
 
+/// `match_operators`' answer, and the access method's oid it is for (0: none yet).
+static OPERATORS: (AtomicU32, AtomicU32, AtomicU32) = (AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0));
+
+/// `match_operators`, if they were looked up for the access method `am`.
+#[inline]
+pub(crate) fn known_operators(am: pg_sys::Oid) -> Option<MatchOps> {
+    let of = |o: &AtomicU32| pg_sys::Oid::from(o.load(Relaxed));
+    (am != pg_sys::InvalidOid && of(&OPERATORS.0) == am && of(&OPERATORS.1) != pg_sys::InvalidOid).then(|| MatchOps([of(&OPERATORS.1), of(&OPERATORS.2)]))
+}
+
 pub(crate) fn match_operators() -> Option<MatchOps> {
     // (per backend, by the access method's oid: GetDefaultOpClass scans pg_opclass, and the
     // extension made again gets a new oid)
-    thread_local! {
-        static CACHED: std::cell::Cell<Option<(pg_sys::Oid, Option<MatchOps>)>> = const { std::cell::Cell::new(None) };
-    }
     // SAFETY: catalog lookups that return InvalidOid for what isn't there.
     unsafe {
         let am = crate::am::bitbm25_am();
         if am == pg_sys::InvalidOid {
             return None;
         }
-        if let Some((a, ops)) = CACHED.with(|c| c.get()) {
-            if a == am {
-                return ops;
-            }
+        if let Some(ops) = known_operators(am) {
+            return Some(ops);
         }
         let op = |ty: pg_sys::Oid| {
             let class = pg_sys::GetDefaultOpClass(ty, am);
@@ -76,9 +111,11 @@ pub(crate) fn match_operators() -> Option<MatchOps> {
             pg_sys::get_opfamily_member(pg_sys::get_opclass_family(class), ty, pg_sys::TEXTOID, 1)
         };
         let text = op(pg_sys::TEXTOID);
-        let ops = (text != pg_sys::InvalidOid).then(|| MatchOps([text, op(pg_sys::TEXTARRAYOID)]));
-        CACHED.with(|c| c.set(Some((am, ops))));
-        ops
+        let ops = (text != pg_sys::InvalidOid).then(|| MatchOps([text, op(pg_sys::TEXTARRAYOID)]))?;
+        OPERATORS.1.store(ops.0[0].to_u32(), Relaxed);
+        OPERATORS.2.store(ops.0[1].to_u32(), Relaxed);
+        OPERATORS.0.store(am.to_u32(), Relaxed);
+        Some(ops)
     }
 }
 

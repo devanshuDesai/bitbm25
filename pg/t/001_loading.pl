@@ -30,7 +30,7 @@ for my $q (
 
 my ($ret, $stdout, $stderr) = $node->psql('postgres', q{SELECT 'a' ==> 'a'});
 isnt($ret, 0, 'a bare ==> fails');
-like($stderr, qr/==> can only be used with a bitbm25 index scan/, 'with the message for no index');
+like($stderr, qr/==> has no bitbm25 index to read its left side with/, 'with the message for no index');
 
 $node->stop;
 done_testing();

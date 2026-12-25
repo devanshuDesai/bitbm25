@@ -6,6 +6,7 @@ use pgrx::prelude::*;
 use pgrx::{FromDatum, IntoDatum, PgRelation};
 
 use crate::diag::Diag;
+use crate::scan::Elements;
 
 /// The analysis options a function takes as arguments (ruling R24), in their argument order:
 /// TIN's `tin.tokenize` options, then Analysis's.
@@ -1246,7 +1247,7 @@ unsafe fn tag(n: *const pg_sys::Node) -> T {
 
 unsafe fn nodes(l: *mut pg_sys::List) -> Vec<*mut pg_sys::Node> {
     // SAFETY: a List of nodes (or NIL).
-    unsafe { PgList::<pg_sys::Node>::from_pg(l).iter_ptr().collect() }
+    unsafe { PgList::<pg_sys::Node>::from_pg(l).ptrs().collect() }
 }
 
 /// `bitbm25_highlight_support`: a highlight or snippet call becomes its `_bound` twin when its
@@ -1724,7 +1725,7 @@ unsafe fn const_text_array(n: *mut pg_sys::Node) -> Option<Vec<String>> {
 /// join quals above it, an outer join's ON only on its nullable side, a semi-join's on its
 /// preserved side; nulling removed, simplified as the planner would (no root: no support
 /// function runs again), as an implicit-AND list.
-unsafe fn restriction_clauses(q: *mut pg_sys::Query, varno: i32) -> *mut pg_sys::List {
+pub(crate) unsafe fn restriction_clauses(q: *mut pg_sys::Query, varno: i32) -> *mut pg_sys::List {
     unsafe fn collect(node: *mut pg_sys::Node, varno: i32, out: &mut Vec<*mut pg_sys::Node>) -> bool {
         // SAFETY: a jointree.
         unsafe {
@@ -2081,9 +2082,9 @@ pub(crate) fn plan_recording(sql: &str, types: &[pg_sys::Oid]) -> (Vec<serde_jso
         pg_sys::MemoryContextSwitchTo(cxt);
         let types = types.to_vec();
         PgTryBuilder::new(move || {
-            for raw in PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(c.as_ptr())).iter_ptr() {
+            for raw in PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(c.as_ptr())).ptrs() {
                 let qs = pg_sys::pg_analyze_and_rewrite_fixedparams(raw, c.as_ptr(), types.as_ptr(), types.len() as i32, std::ptr::null_mut());
-                for q in PgList::<pg_sys::Query>::from_pg(qs).iter_ptr() {
+                for q in PgList::<pg_sys::Query>::from_pg(qs).ptrs() {
                     if (*q).commandType != pg_sys::CmdType::CMD_UTILITY {
                         pg_sys::pg_plan_query(q, c.as_ptr(), pg_sys::CURSOR_OPT_PARALLEL_OK as i32, std::ptr::null_mut());
                     }

@@ -848,8 +848,7 @@ mod tests {
                 assert_eq!(zero_sign(got), zero_sign(want), "{tail} where {where_}");
             }
         }
-        // a FILTER with ==>, against an `id IN (SELECT ...)` reference (Postgres's Agg can't
-        // evaluate ==> per row; m4)
+        // a FILTER with ==>, against an `id IN (SELECT ...)` reference (m4)
         let direct = "SELECT cat, count(*) FILTER (WHERE body ==> 'b'), sum(i) FILTER (WHERE body ==> 'b' AND i > 0), \
                       array_agg(id ORDER BY id) FILTER (WHERE NOT body ==> 'b'), count(*) FROM ag WHERE body ==> 'a' GROUP BY cat";
         let plan = plan_of(direct);
