@@ -75,17 +75,42 @@ So it shows on any machine what only some are slow at. Before the fix: `*foo3*` 
 a filter with '' 12 a block of 64 rows over 1,000 entries.
 
 - **Patterns (group 1), done.** The walk of the lexicon starts at the pattern's lower bound and ends where the
-  prefix does, so `Pattern::reach` doesn't compare them again. A walk without a prefix compares nothing.
+  prefix does, so `Pattern::reach` doesn't compare them again. A walk without a prefix compares its first term only.
   A test for "no prefix" on every term made two ordinary patterns 2 to 4% slower in time on Zen 4 and on an
   M4, with fewer instructions. Now the lexicon's own shared lengths say that a term starts as the one before
-  it did, and only a group's first term is compared. In cycles on the M4 against 271eaf03: fuzzy with a prefix
+  it did: a group's first term is compared, and one that shares less than the prefix, which ends the walk. In cycles on the M4 against 271eaf03: fuzzy with a prefix
   -6%, a regex with one -6%, `a12*999foo3` -32%; patterns without a prefix keep their gain. Dropping the test
   alone cured the fuzzy case and cost the regex `.*99999foo3` its gain.
 - **Filters beside a search** went over the filters and their placed constants by index: two bounds checks a
-  block. They are taken from both lists at once.
+  filter and block. They are taken from both lists at once.
 - **Filters (group 2), done.** `ColumnData::place` finds a filter's constants among a column's codes once a
   segment, when the first block asks. A prefix is one range of codes and takes a comparison's path. A column kept
   as its values reads each row's keyword where it is, not as a copy.
+- **What the first two left slower, done.** On Zen 4, 330841af was still slower than 271eaf03 in three places, with
+  fewer instructions: a fuzzy pattern with a prefix (+2 to 3.5% in time), a regex with one (+1 to 4%), and a count
+  beside `n = constant` on a number column (+1.1%, six rounds of six, an exact copy level). Whether other registers
+  or another place in memory did it was not settled. Each of the three repeated work it had no use for, on main
+  too, and that is gone:
+  - A walk read each term's statistics, about 100 instructions on x86-64, and dropped them. `TermIter::next_name`
+    steps over them (`Meta::skip`).
+  - `Edits::within` checked each term as UTF-8 and counted its characters before the test for a dead start. That
+    test now comes first, and a term of ASCII isn't decoded.
+  - The loop over a PLAIN number column jumped by operator for each row. The orders that pass are three bits now,
+    found before the rows.
+  - A filter was set up again for each block it was asked about, 118 instructions beside its rows, and a ranked search
+    asks about 1.6 rows at a time. A top 10 under `n < constant` stayed 1.6% slower than 271eaf03 (16 layouts of each,
+    95% interval 0.3 to 3.0%), with no more instructions and no cause found. `ColumnData::ints` prepares a comparison
+    with 8-byte integers without a NULL once a segment: where they lie, and the range that passes. On an M4 against
+    271eaf03, in cycles: counts under such a filter -22 to -58%, top 10 up to -27%. On Zen 4: `count(*)` -12
+    and -16%, that top 10 no longer slower (16 layouts of each). The pattern and count figures below are from before
+    this step.
+
+  Against 271eaf03 on Zen 4: the count -1.3% (six rounds of six), fuzzy with a prefix of two -27 and -35% (two
+  binaries), patterns without a prefix -55 to -85%. `TermIter::next`, which merges use, went through a step shared
+  with `next_name` at first: merges of two segments of a million terms took 0.02 to 0.09% more instructions, and a
+  VACUUM of 100,000 new rows 0.22% more. The two now share what reads a term's name and field, each on its own way
+  to the statistics. With that, `next` takes 1.7% fewer instructions there than 271eaf03's, and the whole VACUUM
+  0.02% fewer. Builds, and merges of 200,000 short rows, took the same instructions before and after the step.
 - **Rows and keys that are '' (group 3), not done.** What is left: 30 calls for each '' row of a build, 2 a row
   of `min()` once '' is the least, a few for each '' row of `bitbm25.facet`, and one for each comparison of a
   `partition_by` key with ''. Two ways were built and taken out:
@@ -103,3 +128,7 @@ aggregates within 0.02%. Two traps on the way:
   shows differences of 1 to 7% that aren't there.
 - A filter that read rows through `value_ref` gave `element_ref` a second caller. It was then compiled out of the
   merge's loop: +43 instructions a row, in every process. The filter has its own reader now (`plain_ref`).
+
+The figures above are of 81ef172f. The walk by shared lengths came after it and also changed `TermIter::next`,
+which builds and merges use. Measured with `bench/empty_compares.rs rows` against 913adff6 on an M4 (three
+processes a side), instructions: builds -0.2 to -1.5%, merges -1.2 to +0.0%, min, facet and group by within 0.03%.

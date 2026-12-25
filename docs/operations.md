@@ -309,8 +309,8 @@ reused. In practice, that is a query suspended across a very long run of flushes
 possible on a standby, as on any server, Postgres's own recovery conflicts among them.
 
 `hot_standby_feedback = on` keeps the pages that a standby snapshot may read, except within feedback
-lag, and except for a snapshot taken just as a merge or a flush replays, which is rare. So it saves
-queries the second read, and it keeps most parallel queries and `verify` runs from the error.
+lag, and except for a snapshot taken just as a merge, a flush or a VACUUM replays, which is rare. So
+it saves queries the second read, and it keeps most parallel queries and `verify` runs from the error.
 
 Feedback has a cost on the primary. A retired page returns to the free list only once no snapshot
 anywhere in the cluster, in any database, may still read it. With feedback on, standby snapshots
