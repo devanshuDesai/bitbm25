@@ -1229,6 +1229,16 @@ impl ColumnData {
         })
     }
 
+    /// The heap of the block headers that reading the rows leaves behind (`heads_of`): the elements', and
+    /// the row starts'.
+    pub(crate) fn heads_bytes(&self) -> [u64; 2] {
+        let of = |seq: &Seq| match seq.blocks().saturating_mul(std::mem::size_of::<Head>()) {
+            n if n > CACHE_CAP => 0,
+            n => n as u64,
+        };
+        self.code.as_ref().map_or([0; 2], |c| [of(&c.elems), c.starts.as_ref().map_or(0, of)])
+    }
+
     /// Block `k`'s header of sequence `seq`: kept, or parsed now.
     #[inline]
     fn head(&self, seq: &Seq, b: &[u8], which: usize, k: usize) -> Option<Head> {
@@ -2173,7 +2183,8 @@ fn wide_kept(kind: &ColumnKind, vals: usize) -> usize {
 /// merged entries (reserved exactly, sorted in place), the merge's heads and the dictionary's
 /// index; and the widest live row decoded whole, each range element in its own box (G5), with its
 /// rebuilt keywords (at most the largest input's values section, `elements_of`), the summary's two
-/// kept values and the entries rebuilt around them.
+/// kept values and the entries rebuilt around them. What the inputs keep once they are read
+/// (`heads_bytes`) is apart: every column's stays.
 pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData>], live: usize, kept: &dyn Fn(usize, usize) -> bool, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<u64> {
     let keyword = spec.kind == ColumnKind::Keyword;
     let (mut elements, mut plain, mut widest) = (0usize, 0usize, 0usize);

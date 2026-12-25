@@ -240,6 +240,8 @@ of it from `main` called themselves 0.1.0, and
   times as much for long keywords, and the memory of the merge after it grew with the table.
 - Builds, flushes of inserted rows and searches over rows not yet flushed hold rows in less memory than
   before, down to a fifth, and do less work.
+- The memory that VACUUM and an inserting statement reserve for a merge now covers the block headers it
+  keeps of the segments it reads: about 5 MB for each encoded column of 10 million rows.
 - `CREATE INDEX` and `REINDEX` always end with one segment, unless `target_segment_count`,
   `partition_by` or `max_merged_segment_size` asks for more. A build a little larger than
   `maintenance_work_mem` could end with two before.

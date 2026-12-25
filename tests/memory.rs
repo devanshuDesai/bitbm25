@@ -395,6 +395,7 @@ mod aggregates {
         let mut want: Vec<u64> = (0..ROWS).collect();
         want.sort_by_key(|id| id * 7_919 % ROWS);
         let budget = 168 << 10;
+        search.aggregate_by(&aggs, &[], usize::MAX, &mut AllVisible).unwrap(); // (the columns' caches filled)
         let mut tapes = MemTapes::apart(BLOCK, apart);
         let (_, peak) = peak_of(|| spilling(&search, &aggs, &[], budget, false, &mut tapes, &mut |g| apart(&mut || assert!(g.states[0].values.iter().zip(&want).all(|(v, id)| *v == Value::Int(*id as i64))))).unwrap());
         // (and the row of the table at hand: its order key read, then copied into its item)

@@ -273,7 +273,11 @@ fn input(s: Option<&Schema>, ids: std::ops::Range<u64>, seed: u64, mut row: impl
         let texts: Vec<Option<TextValue>> = texts.iter().map(|t| t.as_deref().map(TextValue::One)).collect();
         b.add_row(id, &texts, &values).unwrap();
     }
-    let seg = b.finish().unwrap();
+    // (as a host maps it: a debug build has read all of what `finish` returns, and so has filled the
+    // caches that a merge would otherwise fill)
+    let mut bytes = Vec::new();
+    b.write_to(&mut bytes).unwrap();
+    let seg = Segment::from_bytes(Arc::new(bytes)).unwrap();
     let about = json!({
         "ids": [ids.start, ids.end],
         "seed": seed,
