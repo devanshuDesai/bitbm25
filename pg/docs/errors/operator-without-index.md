@@ -20,6 +20,7 @@ An index answers a `==>` in a `WHERE` clause or a join's `ON` clause. These shap
 
 - a select-list column: `SELECT p.body ==> a.topics FROM ..`;
 - `ORDER BY`, `GROUP BY`, `HAVING` or a window expression holding `==>`;
+- an aggregate's `FILTER`, unless the index computes the whole aggregate. It never does without a `WHERE`, nor under `SELECT DISTINCT` or grouping sets, over a join or over a partitioned table. Where the `WHERE` has no `==>` of its own, that depends on costs;
 - `RETURNING` of `INSERT`, `UPDATE` or `DELETE`, and a `MERGE` action's condition;
 - a `==>` in a correlated subquery that Postgres doesn't pull up, whose document column is the outer query's row (it reaches the subquery as a parameter, not a column an index covers);
 - a `==>` over a `UNION ALL` whose arms Postgres flattens into the outer query, `SELECT .. FROM (SELECT id, body FROM t UNION ALL SELECT id, body FROM t) u WHERE u.body ==> ..` (one table can stand in two arms, and their scans couldn't be told apart);

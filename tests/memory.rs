@@ -247,6 +247,8 @@ mod aggregates {
         let half = vec![0.5, 0.1];
         vec![
             ("counts by int", vec![Agg::Count(None), Agg::Count(Some(TAGS))], each.clone()),
+            ("counts and sums of ints by int", vec![Agg::Count(None), Agg::Sum(INT)], each.clone()),
+            ("extremes of ints by two ints", vec![Agg::Min(INT), Agg::Max(FEW), Agg::Count(Some(INT))], vec![GroupKey::Column(FEW), GroupKey::Column(INT)]),
             ("sums by int", vec![Agg::Sum(INT), Agg::Avg(FLOAT), Agg::Sum(MONEY)], each.clone()),
             ("numeric sum by int", vec![Agg::Sum(ANY)], each.clone()),
             ("extremes by name", vec![Agg::Min(NAME), Agg::Max(ANY), Agg::Max(INT)], vec![GroupKey::Column(NAME)]),

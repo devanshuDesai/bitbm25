@@ -1205,13 +1205,23 @@ unsafe fn agg_plans(cx: &Cx, aggrefs: &[(*mut pg_sys::Aggref, Option<usize>)], t
     }
 }
 
-/// The groups `keys` make of `input`'s rows (1 without keys), and the bytes the scan's state takes
+/// What planning takes an aggregate scan to be.
+struct StateEstimate {
+    /// The groups (1 without keys).
+    groups: f64,
+    /// What its temporary files cost before its first group and after it (`cost::spill`).
+    spill: (f64, f64),
+    /// A FILTER holds a `==>`, which Postgres's aggregation can't answer: this scan alone can.
+    alone: bool,
+}
+
+/// The groups `keys` make of `input`'s rows, and the bytes the scan's state takes
 /// by Postgres's own group estimates and column widths, with what the engine keeps beside the
-/// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem, unless a FILTER
-/// holds a `==>`: Postgres's aggregation can't answer that, so no estimate leaves it to it. A group count
+/// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem, unless the scan
+/// stands alone. A group count
 /// estimated without statistics is a guess (I2): the memory check takes the input rows for it, an
 /// upper bound, while the path's rows keep the guess.
-unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, keys: &[*mut pg_sys::Node], scan: &AggScan, agg_args: &[Option<*mut pg_sys::Node>]) -> Result<f64, NotPushed> {
+unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, keys: &[*mut pg_sys::Node], scan: &AggScan, agg_args: &[Option<*mut pg_sys::Node>]) -> Result<StateEstimate, NotPushed> {
     // SAFETY: the planner's structures and expressions of the rel.
     unsafe {
         let rows = (*input).rows.max(1.0);
@@ -1259,15 +1269,19 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
             }
         }
         bytes += filters.len() as f64 * tuples / 8.0;
-        if scan.aggs().iter().any(|a| matches!(&a.agg, Agg::Collect { order, .. } if order.contains(&SortKey::Score))) {
+        let scored = scan.aggs().iter().any(|a| matches!(&a.agg, Agg::Collect { order, .. } if order.contains(&SortKey::Score)));
+        if scored {
             bytes += rows * 32.0;
         }
         let hidden = 1.0 - (*input).allvisfrac;
         bytes += rows * hidden * 24.0 + rows.min((tuples / 64.0).ceil()) * (16.0 + 8.0 * hidden);
-        if bytes > pg_sys::work_mem as f64 * 1024.0 && !filters.iter().any(|f| f.has_leaf()) {
+        let alone = filters.iter().any(|f| f.has_leaf());
+        if bytes > pg_sys::work_mem as f64 * 1024.0 && !alone {
             return Err(NotPushed { rule: Rule::AggregateUnsupported, what: format!("estimated state of {} bytes exceeds work_mem", bytes as u64) });
         }
-        Ok(groups)
+        // (a row on file: where it stands, its FILTERs' results, its score)
+        let width = 8.0 + 4.0 * (filters.len().div_ceil(32) + scored as usize) as f64;
+        Ok(StateEstimate { groups, spill: crate::scan::cost::spill(rows, width, bytes, memory() as f64), alone })
     }
 }
 
@@ -1351,7 +1365,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
         // the FILTER trees' leaves and values join the scan's (B3)
         let mut tree = private.tree.clone();
         let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
-        let planned = (|| -> Result<Option<(AggScan, Vec<*mut pg_sys::Node>, Vec<Option<*mut pg_sys::Node>>, f64)>, NotPushed> {
+        let planned = (|| -> Result<Option<(AggScan, Vec<*mut pg_sys::Node>, Vec<Option<*mut pg_sys::Node>>, StateEstimate)>, NotPushed> {
             // 1. the keys, in GROUP BY order
             let (mut items, mut key_exprs) = (Vec::new(), Vec::new());
             for sgc in PgList::<pg_sys::SortGroupClause>::from_pg((*parse).groupClause).iter_ptr() {
@@ -1371,12 +1385,12 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             items.extend(plans.into_iter().map(Item::Agg));
             let scan = AggScan { items };
             // 4. memory: Postgres's own group estimates and column widths
-            let groups = state_estimate(root, input, &key_exprs, &scan, &agg_args)?;
+            let state = state_estimate(root, input, &key_exprs, &scan, &agg_args)?;
             let mut tuple = key_exprs;
             tuple.extend(aggrefs.iter().map(|&(a, _)| a.cast::<pg_sys::Node>()));
-            Ok(Some((scan, tuple, agg_args, groups)))
+            Ok(Some((scan, tuple, agg_args, state)))
         })();
-        let (scan, tuple, _, groups) = match planned {
+        let (scan, tuple, _, StateEstimate { groups, spill, alone }) = match planned {
             Ok(Some(p)) => p,
             Ok(None) => return,
             Err(n) => return note(&paths, n),
@@ -1385,11 +1399,11 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
         // (no per-row charge for the aggregates and keys: Postgres's Agg charges its transition
         // and grouping work per row above its scan, and the engine's replaces it, so the same
         // charge here would only tie this path with the row scan where no page is all-visible)
-        let cost = crate::scan::cost::count(&est, input) + groups * pg_sys::cpu_tuple_cost;
+        let cost = crate::scan::cost::count(&est, input) + groups * pg_sys::cpu_tuple_cost + spill.0;
         // 5. the path
         let rows = if scan.keys().is_empty() { 1.0 } else { groups };
         let list = agg_private(root, input, private, tree, &scan, &tuple, (*parse).havingQual, &exprs);
-        add_count_path(output, target, rows, (cost, cost), list, None, false);
+        add_count_path(output, target, rows, (cost, cost + spill.1), list, None, alone);
     }
 }
 
@@ -1506,7 +1520,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_columns(), scores: private.scores.keys.clone() };
         let mut tree = private.tree.clone();
         let funcs = window_funcs(&args((*target).exprs));
-        let planned = (|| -> Result<(AggScan, f64), NotPushed> {
+        let planned = (|| -> Result<(AggScan, StateEstimate), NotPushed> {
             let mut aggrefs = Vec::new();
             for &f in &funcs {
                 let a = aggref_of(f);
@@ -1522,10 +1536,10 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
                 return Err(cx.no(Rule::AggregateUnsupported, aggrefs[i].0.cast()));
             }
             let scan = AggScan { items: plans.into_iter().map(Item::Agg).collect() };
-            let groups = state_estimate(root, input, &[], &scan, &agg_args)?;
-            Ok((scan, groups))
+            let state = state_estimate(root, input, &[], &scan, &agg_args)?;
+            Ok((scan, state))
         })();
-        let (scan, groups) = match planned {
+        let (scan, StateEstimate { groups, spill, alone }) = match planned {
             Ok(p) => p,
             Err(n) => return note(&paths, n),
         };
@@ -1554,13 +1568,13 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         (*child).path.startup_cost = startup;
         (*child).path.total_cost = startup + (total - startup) * fraction;
         // the window aggregates: one group over every match
-        let cost = crate::scan::cost::window_count(&est, input, k) + groups * pg_sys::cpu_tuple_cost;
+        let cost = crate::scan::cost::window_count(&est, input, k) + groups * pg_sys::cpu_tuple_cost + spill.0 + spill.1;
         let tuple: Vec<*mut pg_sys::Node> = funcs.iter().map(|&f| f.cast()).collect();
         let list = agg_private(root, input, private, tree, &scan, &tuple, std::ptr::null_mut(), &exprs);
         // decision 25 (option C): with a generic parameter driving the estimate, the count beside
         // the top k is the window's plan (as the relation's unordered scan goes for a top k; a
         // window function leaves the scan no k of its own, I-1)
-        let alone = crate::scale::ENABLE_GENERIC_ORDER_PUSHDOWN.get() && crate::scan::match_operators().is_some_and(|op| crate::scan::plan::generic_drives(root, input, op));
+        let alone = alone || crate::scale::ENABLE_GENERIC_ORDER_PUSHDOWN.get() && crate::scan::match_operators().is_some_and(|op| crate::scan::plan::generic_drives(root, input, op));
         add_count_path(output, target, (*child).path.rows, ((*child).path.startup_cost + cost, (*child).path.total_cost + cost), list, Some(child), alone);
     }
 }
@@ -1575,6 +1589,11 @@ pub(crate) fn budget() -> usize {
     if let Some(bytes) = crate::mutations::agg_budget() {
         return bytes;
     }
+    memory()
+}
+
+/// Four times `work_mem`, in bytes.
+fn memory() -> usize {
     // SAFETY: a plain read of the GUC.
     let kb = unsafe { pg_sys::work_mem }.max(0) as usize;
     kb.saturating_mul(1024).saturating_mul(4)
@@ -1704,6 +1723,23 @@ unsafe fn numeric_of(text: &str) -> pg_sys::Datum {
     let c = std::ffi::CString::new(text).unwrap();
     // SAFETY: numeric_in(cstring, oid, typmod).
     unsafe { call(pg_sys::numeric_in, &[pg_sys::Datum::from(c.as_ptr()), pg_sys::Datum::from(pg_sys::InvalidOid), pg_sys::Datum::from(-1i32)]) }
+}
+
+/// `digits` / 10^`scale` as a numeric of that display scale, without a text between, where the digits fit
+/// a bigint.
+unsafe fn short_numeric(digits: i128, scale: i16) -> Option<pg_sys::Datum> {
+    let digits = i64::try_from(digits).ok()?;
+    // SAFETY: numeric.c's own, for any bigint and a scale in its range.
+    (scale <= 1000).then(|| pg_sys::Datum::from(unsafe { pg_sys::int64_div_fast_to_numeric(digits, scale.into()) }))
+}
+
+/// The digits of `b`, if it is finite and they fit an i128.
+fn digits_of(b: &BigSum) -> Option<i128> {
+    if b.magnitude.len() > 15 || b.nan + b.pos_inf + b.neg_inf > 0 {
+        return None;
+    }
+    let digits = b.magnitude.iter().fold(0, |d, &x| d << 8 | x as i128);
+    Some(if b.negative { -digits } else { digits })
 }
 
 /// A float aggregate result, after Postgres's overflow rule: an infinite result from finite
@@ -1959,7 +1995,11 @@ pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState, calls: &mut Calls) -> 
                 match st.sum.as_ref() {
                     None => null,
                     Some(Sum::Exact(b)) => {
-                        let n = numeric_of(&big_text(b));
+                        let digits = digits_of(b);
+                        if let (false, pg_sys::INT8OID, 0, Some(sum)) = (avg, a.result, b.scale, digits.and_then(|d| i64::try_from(d).ok())) {
+                            return (pg_sys::Datum::from(sum), false);
+                        }
+                        let n = digits.and_then(|d| short_numeric(d, b.scale)).unwrap_or_else(|| numeric_of(&big_text(b)));
                         if avg {
                             let count = call(pg_sys::int8_numeric, &[pg_sys::Datum::from(st.count as i64)]);
                             (call(pg_sys::numeric_div, &[n, count]), false)
@@ -2040,6 +2080,7 @@ unsafe fn value_datum(v: &Value, t: pg_sys::Oid) -> (pg_sys::Datum, bool) {
             (Value::Int(i), _) => pg_sys::Datum::from(*i),
             (Value::Float(f), pg_sys::FLOAT4OID) => (*f as f32).into_datum().unwrap(),
             (Value::Float(f), _) => f.into_datum().unwrap(),
+            (Value::Numeric(bitbm25::Decimal::Finite { digits, scale }), _) if i64::try_from(*digits).is_ok() && *scale <= 1000 => short_numeric(*digits, *scale).expect("they fit"),
             (Value::Numeric(_) | Value::WideNumeric(_), _) => numeric_of(&v.numeric_text().unwrap_or_else(|| Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("a numeric aggregate value outside Postgres's bounds: {v:.80?}")).raise())),
             (Value::Bool(b), _) => pg_sys::Datum::from(*b),
             (Value::Date(d), _) => pg_sys::Datum::from(*d),

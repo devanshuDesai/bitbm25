@@ -4,7 +4,7 @@
 # savepoint rolled back, (e) a cursor closed, read to its end, and left open by an abort, (f) a
 # rescan, (g) parallel settings, (h) temp_tablespaces, (i) a cancel's promptness, (j) VACUUM between
 # the index's view and the visibility map, and while the rows are written, on a primary and (k) on a
-# standby. T61_CASES=<regex on a case's letter> runs the matching cases only (a development aid).
+# standby, (l) rows added and flushed while the rows are written. T61_CASES=<regex on a case's letter> runs the matching cases only (a development aid).
 #
 # The servers Postgres's tests run on have assertions: a file closed twice, or by another than its
 # resource owner, ends the backend there. A file that a statement leaves to its resource owner on
@@ -14,6 +14,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use Math::BigInt;
 
 my $cases = $ENV{T61_CASES};
 sub wanted { return !defined $cases || $_[0] =~ /$cases/ }
@@ -163,6 +164,19 @@ if (wanted('e')) {
 	$s->query_safe('ROLLBACK TO a');
 	is($rows->('FETCH ALL FROM c'), 20001, '(e) and after it was rolled back');
 	$s->query_safe('COMMIT');
+	# WITH HOLD: the commit reads the rest of the rows, and with them the files go
+	for my $scroll ('NO SCROLL', 'SCROLL') {
+		$s->query_safe("BEGIN; SET LOCAL cursor_tuple_fraction = 1; DECLARE c $scroll CURSOR WITH HOLD FOR SELECT hashtextextended(a::text, 0) FROM ($agg) a");
+		my @got = split /\n/, $s->query_safe('FETCH 10 FROM c');
+		cmp_ok(files($node), '>', 0, "(e) files of a $scroll cursor WITH HOLD");
+		$s->query_safe('COMMIT');
+		is(files($node), 0, '(e) which the commit deletes');
+		push @got, split /\n/, $s->query_safe('FETCH ALL FROM c');
+		my $sum = Math::BigInt->bzero;
+		$sum->badd($_) for @got;
+		is(@got . " $sum", $own, '(e) every row, once');
+		$s->query_safe('CLOSE c');
+	}
 	$s->quit;
 }
 
@@ -220,14 +234,15 @@ if (wanted('h')) {
 }
 
 # (i) a cancel that comes with the n-th call on the tapes is seen within a few more, while the rows are
-# written and while they are read back
+# written and while they are read back. (How many calls a run makes varies by a twentieth with its
+# hash's seed: the last cancel comes well before any run's end.)
 if (wanted('i')) {
 	my $s = session($node);
 	my $calls = sub { return $s->query_safe('SELECT bitbm25.test_agg_tape_calls()') };    # (the last run's)
 	is($s->query_safe(digest($agg)), $own, '(i) a whole run');
 	my $all = $calls->();
 	cmp_ok($all, '>', 400, '(i) takes many calls');
-	for my $n (20, int($all / 2), $all - 100) {
+	for my $n (20, int($all / 2), int($all * 3 / 4)) {
 		$s->query_safe("SET bitbm25.test_cancel_in_spill = $n");
 		like(try($s, digest($agg)), qr/ERROR:  57014/, "(i) a cancel at call $n of $all");
 		$s->query_safe('SET bitbm25.test_cancel_in_spill = 0');
@@ -295,6 +310,31 @@ if (wanted('k')) {
 	vacuumed_under($standby, 'k', 'vs');
 	unlike(slurp_file($standby->logfile), qr/WARNING|TRAP|PANIC/, '(k) and leaves nothing to its resource owner');
 	$standby->stop;
+}
+
+# (l) rows added and flushed to the index while a statement writes its files: it starts over on the new
+# index, and its answer is its snapshot's
+if (wanted('l')) {
+	$node->safe_psql('postgres', q{
+		CREATE TABLE f (id int, body text);
+		INSERT INTO f SELECT g, 'x' FROM generate_series(1, 40000) g;
+		CREATE INDEX f_idx ON f USING bitbm25 (body, id) WITH (tokenizer = 'whitespace');
+		VACUUM ANALYZE f;
+	});
+	for my $sql ('SELECT id, count(*) FROM f WHERE body ==> \'x\' GROUP BY id', 'SELECT count(DISTINCT id), sum(id) FROM f WHERE body ==> \'x\'') {
+		my $want = $node->safe_psql('postgres', 'SET bitbm25.enable_aggregate_scan = off; ' . digest($sql));
+		my $s = session($node);
+		$s->query_safe('SELECT bitbm25.test_count_passes()');
+		park($node, $s, 'bitbm25-agg-spill-pass', digest($sql));
+		$node->safe_psql('postgres', q{INSERT INTO f SELECT g, 'x' FROM generate_series(100001, 101000) g; VACUUM f});    # (which flushes them)
+		wake($node, 'bitbm25-agg-spill-pass');
+		my ($out, $err) = finished($s);
+		is("$out|$err", "$want|", '(l) the answer of the snapshot');
+		is($s->query_safe('SELECT bitbm25.test_count_passes()'), 2, '(l) after one more run');
+		is(files($node), 0, '(l) no file is left');
+		isnt($s->query_safe(digest($sql)), $want, '(l) the next statement sees the new rows');
+		$s->quit;
+	}
 }
 
 unlike(slurp_file($node->logfile), qr/WARNING|TRAP|PANIC|was terminated by signal/, 'no statement left a file to its resource owner, and no backend crashed');

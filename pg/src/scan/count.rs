@@ -230,8 +230,15 @@ struct OutRow {
 enum Rows {
     /// All of them.
     Made(std::vec::IntoIter<OutRow>),
-    /// Each made as it is asked for: the aggregate passed its budget.
-    Parts { parts: AggParts, tapes: LogTapes, shape: Shape },
+    /// Each made as it is asked for: the aggregate passed its budget. (In a box: a scan has room for
+    /// this whether it needs it or not.)
+    Parts(Box<Parts>),
+}
+
+struct Parts {
+    groups: AggParts,
+    tapes: LogTapes,
+    shape: Shape,
 }
 
 impl Rows {
@@ -239,20 +246,20 @@ impl Rows {
     fn next(&mut self) -> Option<OutRow> {
         match self {
             Rows::Made(rows) => rows.next(),
-            Rows::Parts { parts, tapes, shape } => parts.next_group(tapes).unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e)).map(|g| shape.row(g)),
+            Rows::Parts(p) => p.groups.next_group(&mut p.tapes).unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e)).map(|g| p.shape.row(g)),
         }
     }
 
     /// Ends an execution that may not have read its last row. Not one that failed (`LogTapes`).
     fn close(&mut self) {
-        if let Rows::Parts { tapes, .. } = self {
-            tapes.close_all();
+        if let Rows::Parts(p) = self {
+            p.tapes.close_all();
         }
     }
 
     fn spill(&self) -> Option<Spill> {
-        let Rows::Parts { parts, tapes, .. } = self else { return None };
-        parts.spilled().map(|s| Spill { batches: s.batches, memory: s.peak as u64, disk: tapes.disk() })
+        let Rows::Parts(p) = self else { return None };
+        p.groups.spilled().map(|s| Spill { batches: s.batches, memory: s.peak as u64, disk: p.tapes.disk() })
     }
 }
 
@@ -481,14 +488,14 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Rows {
             }
             Rows::Made(groups.into_iter())
         }
-        Aggregated::Parts(mut parts) => {
+        Aggregated::Parts(mut groups) => {
             for (i, a) in plans.iter().enumerate() {
                 // (a negative top raises, for a group with rows: `finalize`)
                 if let Fin::Facet { top: Some(top @ 0..) } = a.fin {
-                    parts.facet_top(i, top as usize);
+                    groups.facet_top(i, top as usize);
                 }
             }
-            Rows::Parts { parts, tapes, shape }
+            Rows::Parts(Box::new(Parts { groups, tapes, shape }))
         }
     }
 }
@@ -645,7 +652,7 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
             PASSES.fetch_add(1, Relaxed);
             count_pending(inner, &view);
             let (search_all, aggs) = search(view.all_parts(), &view);
-            let mut tapes = LogTapes::new(inner.cx);
+            let mut tapes = LogTapes::new(inner.cx, budget);
             let run = search_all.aggregate_spilling(&aggs, keys, budget, &mut vis, &mut tapes);
             count_fetches(inner, &vis);
             let current = crate::page::meta::read_meta(&rel).generation == view.generation;
@@ -677,7 +684,7 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
         PASSES.fetch_add(1, Relaxed);
         count_pending(inner, &view);
         let (search_all, aggs) = search(view.all_parts(), &view);
-        let mut tapes = LogTapes::new(inner.cx);
+        let mut tapes = LogTapes::new(inner.cx, budget);
         let out = search_all.aggregate_spilling(&aggs, keys, budget, &mut vis, &mut tapes);
         count_fetches(inner, &vis);
         (out.unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e)), tapes)

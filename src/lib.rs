@@ -40,6 +40,7 @@ mod collection;
 mod column;
 mod exclusion;
 mod explain;
+mod flat;
 mod heap_bound;
 mod highlight;
 #[doc(hidden)]

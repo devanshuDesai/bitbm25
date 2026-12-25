@@ -2932,7 +2932,7 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
             text(c"Partition Statistics", "global".into());
         }
         // an aggregate that wrote temporary files, as `show_hashagg_info` shows one
-        if let (true, Some(s)) = ((*es).analyze, super::count::spill_of(node)) {
+        if let Some(s) = (*es).analyze.then(|| super::count::spill_of(node)).flatten() {
             let (memory, disk) = (s.memory.div_ceil(1024), s.disk.div_ceil(1024));
             if (*es).format == pg_sys::ExplainFormat::EXPLAIN_FORMAT_TEXT {
                 text(c"Batches", format!("{}  Memory Usage: {memory}kB  Disk Usage: {disk}kB", s.batches));

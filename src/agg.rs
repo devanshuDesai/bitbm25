@@ -694,6 +694,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::flat::Flat;
 use crate::meter::{held, reserved, table_of, Meter};
 use crate::value::pg_cmp;
 use crate::Decimal;
@@ -1328,7 +1329,8 @@ impl Acc {
     }
 
     /// `add` for the aggregates that sum: `v` counted and folded into the sum, no min or max kept.
-    #[inline]
+    /// (One function with `fold` in it, however many call it: a call more a row is 25 instructions.)
+    #[inline(never)]
     pub(crate) fn sum_in(&mut self, v: &Value<'static>, scale: i16, m: &mut Meter) -> io::Result<()> {
         if *v == Value::Null {
             return Ok(());
@@ -1369,6 +1371,7 @@ impl Acc {
     }
 
     /// Non-NULL `v` folded into the sum at `scale` (the column's, or `RUNNING`).
+    #[inline(always)]
     fn fold(&mut self, v: &Value<'static>, scale: i16, m: &mut Meter) -> io::Result<()> {
         match *v {
             Value::Int(i) => self.ints.add(i as i128, m)?,
@@ -2239,6 +2242,7 @@ pub(crate) struct Groups {
     collided: HashMap<Box<[u8]>, Entry>,
     key_bytes: Vec<u8>,    // the indexed groups' key bytes, end to end
     single: Option<Entry>, // the one group without keys
+    pub(crate) flat: Option<Box<Flat>>, // the groups instead, where words hold them (boxed: the others' stay as near)
     pub(crate) cx: Cx,
 }
 
@@ -2251,28 +2255,8 @@ pub(crate) enum Finished {
     Each { groups: Made, need: usize },
 }
 
-/// Finished groups whose output rows are made one at a time, sorted by `cmp_tuple` if `finish`
-/// made them.
-pub(crate) struct Made {
-    aggs: Arc<[Agg]>, // the call's own, shared
-    scales: Vec<i16>,
-    groups: Box<dyn Iterator<Item = Entry>>,
-    left: usize,
-}
-
-impl Iterator for Made {
-    type Item = io::Result<Group>;
-
-    fn next(&mut self) -> Option<io::Result<Group>> {
-        let e = self.groups.next()?;
-        self.left -= 1;
-        Some(group(&self.aggs, &self.scales, e))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.left, Some(self.left))
-    }
-}
+/// Finished groups' output rows, made one at a time, sorted by `cmp_tuple` if `finish` made them.
+pub(crate) type Made = Box<dyn Iterator<Item = io::Result<Group>>>;
 
 /// Group `e`'s output row.
 #[inline(always)]
@@ -2314,7 +2298,7 @@ pub(crate) fn sized(a: &Agg) -> Agg {
 impl Groups {
     pub(crate) fn new(aggs: Arc<[Agg]>, scale: &dyn Fn(u16) -> i16, keyed: bool, cx: Cx) -> Groups {
         let scales = aggs.iter().map(|a| agg_scale(a, scale)).collect();
-        Groups { aggs, scales, keyed, hasher: Default::default(), index: Default::default(), collided: Default::default(), key_bytes: Vec::new(), single: None, cx }
+        Groups { aggs, scales, keyed, hasher: Default::default(), index: Default::default(), collided: Default::default(), key_bytes: Vec::new(), single: None, flat: None, cx }
     }
 
     /// A group's states, before any row.
@@ -2429,24 +2413,36 @@ impl Groups {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries().next().is_none()
+        match &self.flat {
+            Some(flat) => flat.len() == 0,
+            None => self.entries().next().is_none(),
+        }
     }
 
     /// The rows added.
     pub(crate) fn rows(&self) -> u64 {
-        self.entries().map(|e| e.rows).sum()
+        match &self.flat {
+            Some(flat) => flat.rows(),
+            None => self.entries().map(|e| e.rows).sum(),
+        }
     }
 
     /// The key of the group with the most rows, as canonical bytes. None without groups.
     pub(crate) fn largest(&self) -> Option<Vec<u8>> {
+        if let Some(flat) = &self.flat {
+            return flat.largest();
+        }
         let indexed = self.single.iter().chain(self.index.values()).map(|e| (e.rows, &self.key_bytes[e.bytes.clone()]));
         indexed.chain(self.collided.iter().map(|(k, e)| (e.rows, &k[..]))).max_by_key(|x| x.0).map(|x| x.1.to_vec())
     }
 
     /// The groups in no order, their output rows made one at a time. Their codes are settled.
     pub(crate) fn made(self) -> Made {
-        let left = self.entries().count();
-        Made { aggs: self.aggs, scales: self.scales, groups: Box::new(self.single.into_iter().chain(self.index.into_values()).chain(self.collided.into_values())), left }
+        if let Some(flat) = self.flat {
+            return Box::new(flat.made());
+        }
+        let (aggs, scales) = (self.aggs, self.scales);
+        Box::new(self.single.into_iter().chain(self.index.into_values()).chain(self.collided.into_values()).map(move |e| group(&aggs, &scales, e)))
     }
 
     /// Codes counted as values (`Acc::settle`), and DISTINCT sums at their last scale, in every group.
@@ -2476,6 +2472,9 @@ impl Groups {
     /// The output: without a key one group even over no rows; groups sorted by `cmp_tuple`. Fails
     /// (`agg-memory-exceeded`) where settling or sorting the groups would pass the budget.
     pub(crate) fn finish(mut self, decode: &dyn Fn(u32, u16, u64) -> Value<'static>) -> io::Result<Finished> {
+        if let Some(flat) = self.flat.take() {
+            return flat.finish(&mut self.cx.meter);
+        }
         self.settle(decode)?;
         let m = &mut self.cx.meter;
         let n = self.index.len() + self.collided.len() + !self.keyed as usize;
@@ -2495,7 +2494,7 @@ impl Groups {
         let (aggs, scales) = (self.aggs, self.scales);
         let more = output_bytes(&aggs, &groups, m);
         if m.passes(more) {
-            return Ok(Finished::Each { need: m.used().saturating_add(more), groups: Made { aggs, scales, left: n, groups: Box::new(groups.into_iter()) } });
+            return Ok(Finished::Each { need: m.used().saturating_add(more), groups: Box::new(groups.into_iter().map(move |e| group(&aggs, &scales, e))) });
         }
         m.take(more)?;
         let mut out = reserved(n)?;

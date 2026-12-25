@@ -892,6 +892,23 @@ pub(crate) fn count(e: &Estimate, rel: *mut pg_sys::RelOptInfo) -> f64 {
     e.segments * c_segment() + e.posting_blocks * c_block() + e.postings * c_row() + unsafe { count_heap(e, rel) }
 }
 
+/// What an aggregate over `rows` rows costs more, before its first group and after it, where its states
+/// take `bytes` by estimate and may take `budget`: its temporary files, as cost_agg prices a
+/// HashAggregate's. Each level of splits writes every row, `width` bytes of it, and reads it again.
+pub(crate) fn spill(rows: f64, width: f64, bytes: f64, budget: f64) -> (f64, f64) {
+    let batches = (bytes / budget).ceil();
+    if batches <= 1.0 {
+        return (0.0, 0.0);
+    }
+    // as many parts a level as a quarter of the budget holds buffers for (`Spiller::fan`)
+    let parts = (budget / 4.0 / (1.5 * pg_sys::BLCKSZ as f64)).clamp(4.0, 1024.0);
+    let depth = (batches.ln() / parts.ln()).ceil();
+    let pages = 2.0 * depth * rows * width / pg_sys::BLCKSZ as f64;
+    // SAFETY: the cost settings.
+    let (write, read, cpu) = unsafe { (pages * pg_sys::random_page_cost, pages * pg_sys::seq_page_cost, 2.0 * depth * rows * pg_sys::cpu_tuple_cost) };
+    (write + cpu, read)
+}
+
 /// The cost of a window's count beside its ordered child bounded by k (`count`), less the heap the
 /// child is charged (`row_scan`'s under its Limit: its k rows'): the child fetches its rows first,
 /// and on pages not all-visible the count then reads the page of every match, theirs among them,
