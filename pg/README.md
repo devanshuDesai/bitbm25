@@ -168,6 +168,12 @@ the repository root, builds the release set.
   `Custom Scan (bitbm25 count)`. Groups that need more memory than four times `work_mem` go through
   Postgres's temporary files. They come out in no order then, so a query that needs one says so
   with `ORDER BY`.
+- An aggregate with a `==>` in a `FILTER` can be computed in the index without a `WHERE` too:
+  `SELECT count(*), count(*) FILTER (WHERE body ==> 'apple') FROM posts`. The index must hold every
+  row that the aggregates read. One that covers any column besides its texts does. An index of
+  texts alone leaves out the rows whose texts are all NULL, so declare the text column `NOT NULL`, or
+  index another column with it. Otherwise each row is tested, which on a large table takes thousands
+  of times as long; `SET bitbm25.planner_warnings = on` says so.
 - `bitbm25.verify(index, deep => true)` checks the segments of the index's current manifest, their
   exclusions, the pending list, the descriptor, and the segments' cache files on this server
   (`deep => false` skips re-encoding every term). It can't check the maps that backends already

@@ -158,7 +158,9 @@ of it from `main` called themselves 0.1.0, and
   `max` of such a column, or a `sum` or `avg` of integers. A statement with `==>` in its `WHERE` and
   in an aggregate's `FILTER` that the index can compute is computed there whatever its estimated
   memory and whatever Postgres's own plan would cost, under a `LIMIT` too: any other plan would
-  test that `==>` on each row. In the engine this is `Search::aggregate_spilling`, over files that the host
+  test that `==>` on each row. Without a `WHERE`, an aggregate with a `==>` in a `FILTER` is computed
+  from the whole index when that costs less than testing each row, and the index holds every row: it
+  covers a column besides its texts, or a text column is `NOT NULL`. In the engine this is `Search::aggregate_spilling`, over files that the host
   gives it (`Tapes`).
 - `bitbm25.facet(value, top)`, an aggregate that counts values into JSON buckets. Beside a top-k
   query whose order the scan gives, `count(*) OVER ()` and `bitbm25.facet(...) OVER ()` over empty
