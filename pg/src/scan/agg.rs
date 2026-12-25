@@ -1725,6 +1725,23 @@ unsafe fn numeric_of(text: &str) -> pg_sys::Datum {
     unsafe { call(pg_sys::numeric_in, &[pg_sys::Datum::from(c.as_ptr()), pg_sys::Datum::from(pg_sys::InvalidOid), pg_sys::Datum::from(-1i32)]) }
 }
 
+/// `digits` / 10^`scale` as a numeric of that display scale, without a text between, where the digits fit
+/// a bigint.
+unsafe fn short_numeric(digits: i128, scale: i16) -> Option<pg_sys::Datum> {
+    let digits = i64::try_from(digits).ok()?;
+    // SAFETY: numeric.c's own, for any bigint and a scale in its range.
+    (scale <= 1000).then(|| pg_sys::Datum::from(unsafe { pg_sys::int64_div_fast_to_numeric(digits, scale.into()) }))
+}
+
+/// The digits of `b`, if it is finite and they fit an i128.
+fn digits_of(b: &BigSum) -> Option<i128> {
+    if b.magnitude.len() > 15 || b.nan + b.pos_inf + b.neg_inf > 0 {
+        return None;
+    }
+    let digits = b.magnitude.iter().fold(0, |d, &x| d << 8 | x as i128);
+    Some(if b.negative { -digits } else { digits })
+}
+
 /// A float aggregate result, after Postgres's overflow rule: an infinite result from finite
 /// inputs raises `value out of range: overflow`.
 fn checked_float(f: f64, st: &AggState) -> f64 {
@@ -1978,7 +1995,11 @@ pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState, calls: &mut Calls) -> 
                 match st.sum.as_ref() {
                     None => null,
                     Some(Sum::Exact(b)) => {
-                        let n = numeric_of(&big_text(b));
+                        let digits = digits_of(b);
+                        if let (false, pg_sys::INT8OID, 0, Some(sum)) = (avg, a.result, b.scale, digits.and_then(|d| i64::try_from(d).ok())) {
+                            return (pg_sys::Datum::from(sum), false);
+                        }
+                        let n = digits.and_then(|d| short_numeric(d, b.scale)).unwrap_or_else(|| numeric_of(&big_text(b)));
                         if avg {
                             let count = call(pg_sys::int8_numeric, &[pg_sys::Datum::from(st.count as i64)]);
                             (call(pg_sys::numeric_div, &[n, count]), false)
@@ -2059,6 +2080,7 @@ unsafe fn value_datum(v: &Value, t: pg_sys::Oid) -> (pg_sys::Datum, bool) {
             (Value::Int(i), _) => pg_sys::Datum::from(*i),
             (Value::Float(f), pg_sys::FLOAT4OID) => (*f as f32).into_datum().unwrap(),
             (Value::Float(f), _) => f.into_datum().unwrap(),
+            (Value::Numeric(bitbm25::Decimal::Finite { digits, scale }), _) if i64::try_from(*digits).is_ok() && *scale <= 1000 => short_numeric(*digits, *scale).expect("they fit"),
             (Value::Numeric(_) | Value::WideNumeric(_), _) => numeric_of(&v.numeric_text().unwrap_or_else(|| Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("a numeric aggregate value outside Postgres's bounds: {v:.80?}")).raise())),
             (Value::Bool(b), _) => pg_sys::Datum::from(*b),
             (Value::Date(d), _) => pg_sys::Datum::from(*d),
