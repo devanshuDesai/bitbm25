@@ -10,16 +10,19 @@ use std::sync::Arc;
 
 use crate::seg::stream::{self, Against, Env, FieldPlan, Gather, Lexicon, Output, Part, RowOrder, Section, Stretch, Summary, Target};
 use crate::seg::{self, Index, Meta, Order, SegMeta};
-use crate::scratch::{called, sorted, vector, Block, Finished, Kept, Regions, Room, Scratch, Spool};
+use crate::scratch::{called, sorted, vector, Block, Finished, Kept, Regions, Room, Scratch, Spool, Stop};
 use crate::walk::{Key, Walk};
 use crate::{bad_input, column, interrupted, invalid, refuse, Buf, ColumnSpec, Schema, SegmentInfo, Ties};
 
 /// The merge that ends a CREATE INDEX: `Merge::as_one_build` for the runs one build wrote, inside a
 /// budget at any size, its working state in the host's temporary files.
 ///
-/// The runs are segment files of this build's `Builder`, oldest first, none of their rows left out.
+/// The runs are segment files of this build's `Builder`, oldest first, none of their rows left out. The
+/// output's rows go by length, equal lengths by id, and all by id without a text field: a run whose rows
+/// don't, since its builder wasn't asked for that (`Builder::as_one_build`), is put in order anew.
 pub struct BuildMerge {
     schema: Option<Arc<Schema>>,
+    order: Order,
     runs: Vec<Run>,
     memory: usize,
     stop: Box<dyn Fn() -> bool>,
@@ -37,7 +40,14 @@ impl BuildMerge {
     /// index's current one, as for `Merge::in_schema`; None for runs built without one.
     pub fn new(schema: Option<Arc<Schema>>, runs: Vec<Arc<dyn AsRef<[u8]> + Send + Sync>>) -> BuildMerge {
         let runs = runs.into_iter().map(|bytes| Run { bytes, name: String::new() }).collect();
-        BuildMerge { schema, runs, memory: usize::MAX, stop: Box::new(|| false) }
+        BuildMerge { schema, order: Order::Length, runs, memory: usize::MAX, stop: Box::new(|| false) }
+    }
+
+    /// The tuning that the build gave its builders (`BuildOptions::tuning`; default: none). Under
+    /// `order=added` the rows stay as they came, run after run.
+    pub fn tuning(mut self, text: &str) -> io::Result<BuildMerge> {
+        self.order = seg::parse_tuning(text)?;
+        Ok(self)
     }
 
     /// What the host calls each run's file, in the runs' order, for the error of one whose bytes have
@@ -70,7 +80,7 @@ impl BuildMerge {
     /// Writes the merged segment to `out`, from its first byte, and says what it wrote. `out` holds
     /// a segment only if this returns one.
     pub fn write_to(self, scratch: &dyn Scratch, out: &mut (impl io::Write + io::Seek)) -> io::Result<SegmentInfo> {
-        let BuildMerge { schema, runs, memory, stop } = self;
+        let BuildMerge { schema, order, runs, memory, stop } = self;
         let schema = schema.as_deref();
         crate::check_inputs(runs.len())?;
         if runs.is_empty() {
@@ -81,7 +91,7 @@ impl BuildMerge {
         }
         let env = Env::new(memory, scratch, &*stop);
         env.stop.call()?;
-        let numbering = Numbering::new(&env, schema, &runs)?;
+        let numbering = Numbering::new(&env, schema, order, &runs)?;
         let runs = passes(&env, schema, &numbering, runs)?;
         let info = merge(&env, schema, &numbering, runs, out)?;
         #[cfg(feature = "oracle")]
@@ -156,8 +166,8 @@ struct Numbering {
 }
 
 impl Numbering {
-    fn new(env: &Env, schema: Option<&Schema>, runs: &[Run]) -> io::Result<Numbering> {
-        let (mut first, mut lead) = (None, None);
+    fn new(env: &Env, schema: Option<&Schema>, order: Order, runs: &[Run]) -> io::Result<Numbering> {
+        let mut first = None;
         let mut rows = 0;
         // each field's tokens and non-NULL rows, for the longest where the schema names no order field
         let count = schema.filter(|s| s.order_field.is_none()).map_or(0, |s| s.fields.len());
@@ -168,10 +178,10 @@ impl Numbering {
                 crate::check_schema(s, std::iter::once(&idx))?;
             }
             rows += idx.rows();
-            first.get_or_insert((idx.order(), idx.meta.clone()));
-            if idx.meta.order_field.is_some() {
-                lead.get_or_insert(idx.order());
+            if order == Order::Added && idx.order() != order {
+                return Err(bad_input("a run's rows go by length, where its build keeps them as they came"));
             }
+            first.get_or_insert(idx.meta.clone());
             for (sum, fd) in lens.iter_mut().zip(&idx.fields) {
                 *sum = (sum.0 + fd.stats.total_len, sum.1 + fd.stats.n as u64);
             }
@@ -180,12 +190,12 @@ impl Numbering {
         if rows >= u32::MAX as usize {
             return Err(refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
         }
-        let (order, meta) = first.expect("a merge of no runs is made elsewhere");
+        let meta = first.expect("a merge of no runs is made elsewhere");
         let meta = match schema {
             Some(s) => SegMeta { schema: s.id, order_field: s.order_field.or_else(|| seg::longest(lens.iter().copied())) },
             None => meta,
         };
-        Ok(Numbering { order: lead.unwrap_or(order), meta })
+        Ok(Numbering { order, meta })
     }
 
     /// The field whose lengths order the rows.
@@ -193,10 +203,19 @@ impl Numbering {
         self.meta.order_field.unwrap_or(0) as usize
     }
 
-    /// Whether the rows of `idx` already ascend in the output's order. (A run without a text field
-    /// has its rows by id. One built before any row had the field has its rows by another.)
-    fn ascends(&self, idx: &Index) -> bool {
-        self.order != Order::Length || idx.fields.is_empty() || idx.order() == Order::Length && idx.meta.order_field == self.meta.order_field
+    /// Whether the rows of `idx` already ascend in the output's order. Its header says which field's
+    /// lengths they go by: a run built before any row had this one goes by another. It doesn't say
+    /// whether equal lengths go by id, so the ids are read: where one doesn't pass the last, its row must
+    /// be the longer. (Without a text field all lengths are 0.)
+    fn ascends(&self, idx: &Index, stop: &Stop) -> io::Result<bool> {
+        if self.order != Order::Length {
+            return Ok(true);
+        }
+        if !idx.fields.is_empty() && (idx.order() != Order::Length || idx.meta.order_field != self.meta.order_field) {
+            return Ok(false);
+        }
+        let len = |r: usize| idx.fields.get(self.by()).map_or(0, |f| f.dl(r));
+        idx.ids_ascend_but(stop, |r| len(r - 1) < len(r))
     }
 }
 
@@ -224,11 +243,15 @@ type Rank = (u32, u64, u32);
 /// that is once a length.
 fn number<'a>(env: &Env, runs: &'a [Index], numbering: &Numbering) -> io::Result<RowOrder<'a>> {
     let by = numbering.by();
-    let mut sorted = env.heap.block(runs.len())?;
-    let anew: usize = runs.iter().filter(|idx| !numbering.ascends(idx)).map(Index::rows).sum();
-    let fits = anew * size_of::<u32>() <= env.share() / 4;
+    let mut ascends = env.heap.block(runs.len())?;
     for idx in runs {
-        sorted.push(match numbering.ascends(idx) {
+        ascends.push(numbering.ascends(idx, &env.stop)?);
+    }
+    let anew: usize = runs.iter().zip(&ascends[..]).filter(|r| !r.1).map(|r| r.0.rows()).sum();
+    let fits = anew * size_of::<u32>() <= env.share() / 4;
+    let mut sorted = env.heap.block(runs.len())?;
+    for (idx, &ascends) in runs.iter().zip(&ascends[..]) {
+        sorted.push(match ascends {
             true => None,
             false => Some(sort_rows(env, idx, by, fits)?),
         });
@@ -626,7 +649,8 @@ mod tests {
                 let (mut want, mut ids) = (Vec::new(), Vec::new());
                 new_order(&views, Order::Length, Ties::Ids, by, &mut want, &mut ids, &mut HostTicker::new(&|| false)).unwrap();
                 let numbering = Numbering { order: Order::Length, meta: SegMeta { schema: SchemaId::default(), order_field: (fields > 0).then_some(by as u16) } };
-                assert_eq!(numbering.ascends(&runs[0]), own.is_none_or(|own| own as usize == by));
+                let stop = Stop::new(&|| false);
+                assert_eq!(numbering.ascends(&runs[0], &stop).unwrap(), own.is_none_or(|own| own as usize == by));
                 for memory in [usize::MAX, 0] {
                     let files = Files::default();
                     let env = Env::new(memory, &files, &|| false);

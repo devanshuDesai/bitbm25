@@ -779,12 +779,14 @@ fn merge_runs(index: &PgRelation, desc: &Descriptor, files: TempFiles, mut runs:
         return runs;
     }
     let schema = Arc::new(desc.engine_schema());
+    let tuning = desc.build_options().tuning;
     let merge = |group: Vec<Run>| -> Run {
         let range = group[0].info.range;
         let mut out = files.file();
         // the only handles to the runs: their files go once they are merged
         let (names, runs): (Vec<_>, _) = group.into_iter().map(|r| (r.path.display().to_string(), r.bytes)).unzip();
-        let merged = BuildMerge::new(Some(schema.clone()), runs).names(names).memory(memory()).interrupt(merge_interrupt).write_to(&files, &mut out);
+        let merge = BuildMerge::new(Some(schema.clone()), runs).tuning(&tuning);
+        let merged = merge.and_then(|m| m.names(names).memory(memory()).interrupt(merge_interrupt).write_to(&files, &mut out));
         let info = merged.unwrap_or_else(|e| {
             // The engine's refusals (a limit, a cancel) and an allocation it was refused are errors of their
             // own. Any other is a file's, and so are bytes that no segment has: they aren't the index's here.

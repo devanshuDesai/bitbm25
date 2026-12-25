@@ -438,6 +438,22 @@ mod tests {
         assert!(wrong.is_empty(), "merges past their memory: {wrong:#?}");
     }
 
+    /// Under `engine_tuning = 'order=added'` the rows stay in the scan's order, through a merge too.
+    #[pg_test]
+    fn rows_as_added_stay_so_past_memory() {
+        let index = long(5_000).replace("positions = true", "positions = true, engine_tuning = 'order=added'");
+        let build = |memory: &str| {
+            crate::build::FILES.store(0, Relaxed);
+            Spi::run(&format!("SET maintenance_work_mem = '{memory}'; CREATE INDEX l_idx {index}")).unwrap();
+            let bytes = bytes_of("l_idx");
+            Spi::run("DROP INDEX l_idx").unwrap();
+            (bytes, crate::build::FILES.load(Relaxed))
+        };
+        let ((want, one), (got, several)) = (build("256MB"), build("1MB"));
+        assert!(one == 1 && several > 1, "{one} and {several} runs");
+        assert!(got == want, "the segment of {several} runs");
+    }
+
     /// This backend's files in the default tablespace's `pgsql_tmp`, and those of its parallel builds.
     /// (Other tests' backends have theirs there too.)
     fn temporary_files() -> usize {

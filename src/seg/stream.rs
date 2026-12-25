@@ -1326,6 +1326,27 @@ impl Index {
         Ok(())
     }
 
+    /// Whether each row's id passes the one before it, but for rows that `may` be lower.
+    pub(crate) fn ids_ascend_but(&self, stop: &Stop, may: impl Fn(usize) -> bool) -> io::Result<bool> {
+        fn go<T: Copy + PartialOrd>(ids: &[T], stop: &Stop, may: impl Fn(usize) -> bool) -> io::Result<bool> {
+            for from in (1..ids.len()).step_by(64) {
+                stop.tick(64)?;
+                let to = ids.len().min(from + 64);
+                // all are compared, without a branch between, as several at once
+                let falls = ids[from - 1..to - 1].iter().zip(&ids[from..to]).fold(false, |f, (a, b)| f | (a >= b));
+                if falls && (from..to).any(|r| ids[r - 1] >= ids[r] && !may(r)) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        match &self.ids {
+            Column::U16(ids) => go(ids, stop, may),
+            Column::U32(ids) => go(ids, stop, may),
+            Column::U64(ids) => go(ids, stop, may),
+        }
+    }
+
     /// At least the length of its longest key, and at most that or `SHORT_GROUP`, without a key read
     /// into memory. A group of the lexicon is no shorter than its keys. A longer group is looked into: rare
     /// terms have their positions there too.

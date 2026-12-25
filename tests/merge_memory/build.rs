@@ -160,8 +160,12 @@ fn runs(parts: &[Part]) -> Vec<Run> {
         .collect()
 }
 
+/// The merge of `c`'s parts as the runs of one build, whose tuning is the first one's that a field orders.
+/// (A builder that isn't a build's calls rows without text `order=added`.)
 fn build_merge(c: &MCase) -> BuildMerge {
-    BuildMerge::new(c.schema.clone(), runs(&c.parts))
+    let infos: Vec<_> = c.parts.iter().map(|p| p.segment.info()).collect();
+    let lead = infos.iter().find(|i| i.order_field.is_some()).or(infos.first());
+    BuildMerge::new(c.schema.clone(), runs(&c.parts)).tuning(lead.map_or("", |i| i.tuning.as_str())).unwrap()
 }
 
 /// What it is to write: the output of the merge that holds everything.
@@ -230,14 +234,19 @@ fn plain_tags(id: u64, each: u64, wide: usize) -> Value<'static> {
 }
 
 /// Rows of `s` in a build's runs, `at(i)` saying which one row `i` is in.
-fn split(s: &Schema, rows: &[Row], k: usize, mut at: impl FnMut(usize) -> usize) -> Vec<Part> {
+fn split(s: &Schema, rows: &[Row], k: usize, at: impl FnMut(usize) -> usize) -> Vec<Part> {
+    split_with(Builder::as_one_build, s, rows, k, at)
+}
+
+/// `split` with the builders that `set` makes.
+fn split_with(set: fn(Builder) -> Builder, s: &Schema, rows: &[Row], k: usize, mut at: impl FnMut(usize) -> usize) -> Vec<Part> {
     let mut to: Vec<Vec<&Row>> = vec![Vec::new(); k];
     rows.iter().enumerate().for_each(|(i, r)| to[at(i)].push(r));
     to.into_iter()
         .map(|rows| {
             let mut o = BuildOptions::default();
             o.schema = Some(s.clone());
-            let mut b = Builder::new(o).unwrap().as_one_build();
+            let mut b = set(Builder::new(o).unwrap());
             for r in rows {
                 let texts: Vec<Option<Vec<&str>>> = r.texts.iter().map(|t| t.as_ref().map(|t| t.iter().map(String::as_str).collect())).collect();
                 let texts: Vec<Option<TextValue>> = texts.iter().map(|t| t.as_ref().map(|t| TextValue::Many(t))).collect();
@@ -364,8 +373,7 @@ fn floor(c: &MCase, term: usize) -> usize {
 /// counts it, and how many merges came before the last. The output is a file, not the heap's.
 fn measured(c: &MCase, memory: usize) -> (Vec<u8>, usize, usize) {
     let files = Files::new("measured");
-    let runs = runs(&c.parts);
-    let merge = BuildMerge::new(c.schema.clone(), runs).memory(memory);
+    let merge = build_merge(c).memory(memory);
     let mut out = files.create().unwrap();
     let b = base();
     merge.write_to(&files, &mut out).unwrap_or_else(|e| panic!("{} in {memory}: {e}", c.name));
@@ -385,6 +393,30 @@ fn streamed_merge_is_w0() {
         let want = one_build(&c);
         for memory in [64 << 20, 1 << 20, 0] {
             assert_same(&format!("{} in {memory}", c.name), &streamed(&c, memory), &want);
+        }
+    }
+}
+
+/// A build's rows go by length and id, and without a text field by id, whoever built its runs: one whose
+/// builder wasn't asked for that (`Builder::as_one_build`) has equal lengths, or all rows, as they were
+/// added. Here ids come out of order, as from a table's reused pages.
+#[test]
+fn runs_of_any_builder_merge_by_id() {
+    let _g = serial();
+    let mut no_text = Schema::new(SchemaId { base: 4004, paths: 0 }, vec![], vec![ColumnSpec::new(ColumnKind::Int, false)]);
+    no_text.order_field = None;
+    for (name, s) in [("text", everything(Some(0))), ("no order field", everything(None)), ("no text", no_text)] {
+        let mut rows = random_rows(35, &s, 3_000);
+        rows.sort_by_key(|r| r.id * 7_919 % 10_007);
+        let runs_of = |set: fn(Builder) -> Builder| split_with(set, &s, &rows, 3, |i| i / 40 % 3);
+        let (asked, plain) = (mcase(name, runs_of(Builder::as_one_build), Some(s.clone())), mcase(name, runs_of(|b| b), Some(s.clone())));
+        assert!(runs(&asked.parts).iter().zip(&runs(&plain.parts)).all(|(a, b)| (**a).as_ref() != (**b).as_ref()), "{name}: the runs' rows go otherwise");
+        let want = one_build(&asked);
+        for memory in [0, usize::MAX] {
+            assert_same(&format!("{name} in {memory}, a build's runs"), &streamed(&asked, memory), &want);
+            let mut out = Cursor::new(Vec::new());
+            BuildMerge::new(plain.schema.clone(), runs(&plain.parts)).memory(memory).write_to(&Files::new("plain"), &mut out).unwrap();
+            assert_same(&format!("{name} in {memory}, any runs"), &out.into_inner(), &want);
         }
     }
 }
@@ -743,7 +775,8 @@ fn refused_memory_is_an_error() {
     }
 }
 
-/// What `Merge::write_to` refuses, this merge does.
+/// What `Merge::write_to` refuses, this merge does; and a run that goes by length in a build that keeps its
+/// rows as they came, and a tuning that isn't one.
 #[test]
 fn streamed_merge_refuses_what_w0_does() {
     let _g = serial();
@@ -765,6 +798,10 @@ fn streamed_merge_refuses_what_w0_does() {
         let got = BuildMerge::new(Some(Arc::new(s.clone())), runs(&parts)).write_to(&Files::new("refusing"), &mut Cursor::new(Vec::new())).unwrap_err();
         assert_eq!((got.kind(), refusal(&got), got.to_string()), (want.kind(), refusal(&want), want.to_string()), "{name}");
     }
+    let merge = || BuildMerge::new(Some(Arc::new(s.clone())), runs(&[a()]));
+    let e = merge().tuning("order=added").unwrap().write_to(&Files::new("by length"), &mut Cursor::new(Vec::new())).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+    assert!(merge().tuning("order=other").is_err());
     let e = BuildMerge::new(None, vec![Arc::new(Aligned(vec![7; 64], 512))]).write_to(&Files::new("garbage"), &mut Cursor::new(Vec::new())).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
 }
