@@ -345,18 +345,33 @@ if (wanted('i'))
 	ok($node->log_contains(qr/temporary file: path "base\/pgsql_tmp\/pgsql_tmp\d+\.\d+\.fileset\/p\d+-\d+", size \d+/), "(i) and a parallel one's");
 }
 
-# changes a byte of the largest temporary file, at `$where` of its length
-sub damage
+# changes a bit of byte `$at` of `$file`, and says how the build's session names that
+sub flip
 {
-	my ($where) = @_;
-	my ($file) = sort { -s $b <=> -s $a } files();
+	my ($file, $at) = @_;
 	open my $f, '+<:raw', $file or die "$file: $!";
-	my $at = int((-s $file) * $where) + 40;
 	seek $f, $at, 0;
 	read $f, my $byte, 1;
 	seek $f, $at, 0;
 	print $f chr(ord($byte) ^ 4);
 	close $f;
+	return $file =~ s/^.*(?=base\/pgsql_tmp)//r;
+}
+
+# `flip` of the largest temporary file, at `$where` of its length
+sub damage
+{
+	my ($where) = @_;
+	my ($file) = sort { -s $b <=> -s $a } files();
+	return flip($file, int((-s $file) * $where) + 40);
+}
+# the error of such a file: what failed, which file, and that the disk is to be looked at
+sub damaged
+{
+	my ($err, $did, $file, $what) = @_;
+	like($err, qr/ERROR:  58030: could not $did\n/, "$what: the build fails");
+	like($err, qr/\Q$file\E/, "$what: naming the file");
+	like($err, qr/HINT:  The file's bytes changed after they were written, .*check that disk.*See bitbm25 error io-error\./, "$what: and what to do");
 }
 
 # (j) a byte of a build's file that changed on disk, in its header or anywhere else, is a file's error:
@@ -369,9 +384,9 @@ if (wanted('j'))
 		my $what = "(j) $workers workers, a run damaged at $where of its length";
 		my $s = session($workers);
 		park($s, 'bitbm25-build-merge', $create);
-		damage($where);
+		my $file = damage($where);
 		$q->(q{SELECT injection_points_detach('bitbm25-build-merge'); SELECT injection_points_wakeup('bitbm25-build-merge')});
-		like(finished($s), qr/ERROR:  58030: could not merge the temporary files of a bitbm25 build\n.*See bitbm25 error io-error\./s, "$what: the build fails");
+		damaged(finished($s), 'merge the temporary files of a bitbm25 build', $file, $what);
 		no_file("$what: no file is left");
 		$s->quit;
 		builds($what, $workers);

@@ -456,7 +456,7 @@ mod tests {
             "DROP INDEX l_idx; SET maintenance_work_mem = '1MB'; ALTER TABLE l SET (parallel_workers = 2); ANALYZE l;
              CREATE FUNCTION pg_temp.state(q text) RETURNS text LANGUAGE plpgsql AS $f$
              DECLARE s text; h text;
-             BEGIN EXECUTE q; RETURN 'built'; EXCEPTION WHEN OTHERS THEN GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, h = PG_EXCEPTION_HINT; RETURN s || ' ' || h; END $f$",
+             BEGIN EXECUTE q; RETURN 'built'; EXCEPTION WHEN OTHERS THEN GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, h = PG_EXCEPTION_HINT; RETURN s || ' ' || SQLERRM || ' ' || h; END $f$",
         )
         .unwrap();
         for workers in [0, 2] {
@@ -469,7 +469,8 @@ mod tests {
                 if state == "built" {
                     break;
                 }
-                assert!(state.starts_with("53100 ") && state.ends_with("See bitbm25 error io-error."), "{workers} workers, write {at}: {state}");
+                let what = ["53100 could not write ", "53100 could not merge the temporary files of a bitbm25 build "];
+                assert!(what.iter().any(|w| state.starts_with(w)) && state.ends_with("See bitbm25 error io-error."), "{workers} workers, write {at}: {state}");
                 at += 1 + at / 4;
             }
             assert!(crate::scratch::FULL_AT.swap(0, Relaxed) > 0, "the last build had fewer writes");

@@ -193,6 +193,10 @@ impl ScratchFile for TempFile {
     }
 }
 
+    fn name(&self) -> String {
+        self.path().display().to_string()
+    }
+
 impl Drop for TempFile {
     fn drop(&mut self) {
         // SAFETY: the file this opened, which nothing else closes while this lives (see the module). It

@@ -20,9 +20,9 @@ use crate::{as_bytes, interrupted, Arr, Plain};
 /// Where a build's merge puts its working files: the host's temporary files.
 ///
 /// The merge reads them through their maps. It compares every byte with a checksum of what was written
-/// the first time it reads it, the runs' too, so that one the storage has changed is an error
-/// (`InvalidData`). A page that the storage can't read at all is a fault of the mapping, which no
-/// error stands for: SIGBUS on Unix.
+/// the first time it reads it, the runs' too, so that one the storage has changed by then is an error
+/// (`InvalidData`) with the file's name. A page that the storage can't read at all is a fault of the
+/// mapping, which no error stands for: SIGBUS on Unix.
 pub trait Scratch {
     /// A new, empty file. It is deleted when it is dropped, or when what `ScratchFile::map` made of
     /// it is.
@@ -32,6 +32,11 @@ pub trait Scratch {
 /// One temporary file: written, then mapped. A write that can't be made whole (a full disk, a
 /// limit on temporary files) is an error.
 pub trait ScratchFile: Write + Seek {
+    /// What the host calls it, for the error of one whose bytes have changed.
+    fn name(&self) -> String {
+        String::new()
+    }
+
     /// The finished file's bytes, mapped read-only at an address aligned to 8 bytes. The file is
     /// deleted when the last user drops them. The merge doesn't flush a file before this: bytes that the
     /// host still holds back go to the file here.
@@ -239,6 +244,7 @@ impl<T> Deref for Kept<T> {
 pub(crate) struct Finished<T> {
     a: Kept<T>,
     crc: Option<u32>, // of what was written to its file
+    name: String,     // its file's
 }
 
 impl<T: Plain> Finished<T> {
@@ -263,14 +269,20 @@ impl<T: Plain> Finished<T> {
     /// Whether `crc`, of the bytes read, is of those written.
     pub(crate) fn check(&self, crc: crc32fast::Hasher) -> io::Result<()> {
         match self.crc {
-            Some(want) if crc.finalize() != want => Err(damaged()),
+            Some(want) if crc.finalize() != want => Err(damaged(&self.name)),
             _ => Ok(()),
         }
     }
 }
 
-fn damaged() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "a temporary file's bytes differ from what was written to it")
+/// The error of the temporary file `name`, whose bytes aren't those that were written to it.
+pub(crate) fn damaged(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("the bytes of {} differ from what was written to it", called(name)))
+}
+
+/// `name`, or what stands for a file the host has no name for.
+pub(crate) fn called(name: &str) -> &str {
+    if name.is_empty() { "a temporary file" } else { name }
 }
 
 /// The least a spool's first buffer holds, in bytes.
@@ -386,12 +398,12 @@ impl<'s, T: Plain> Spool<'s, T> {
     /// The whole array.
     pub(crate) fn finish(mut self) -> io::Result<Finished<T>> {
         if self.file.is_none() {
-            return Ok(Finished { a: self.buf.into(), crc: None });
+            return Ok(Finished { a: self.buf.into(), crc: None, name: String::new() });
         }
         self.flush()?;
         let (file, written, crc) = (self.file.take().expect("checked above"), self.written, self.crc.take());
         drop(self); // its buffer, before anything reads the file
-        Ok(Finished { a: mapped(file, written)?, crc: crc.map(crc32fast::Hasher::finalize) })
+        mapped(file, written, crc.map(crc32fast::Hasher::finalize))
     }
 
     /// `finish`, the array kept in memory only if it takes at most `bytes` of it.
@@ -489,7 +501,7 @@ impl<T: Plain + Default> Regions<T> {
         let Some(file) = self.file.take() else { return Ok(self.items.into()) };
         let Regions { items, at: ends, crcs, total, .. } = self;
         drop(items);
-        let a = mapped(file, total)?;
+        let Finished { a, name, .. } = mapped(file, total, None)?;
         let mut from = 0;
         for (&end, crc) in ends.iter().zip(crcs.iter()) {
             let mut read = crc32fast::Hasher::new();
@@ -498,7 +510,7 @@ impl<T: Plain + Default> Regions<T> {
                 read.update(b);
             }
             if read.finalize() != crc.clone().finalize() {
-                return Err(damaged());
+                return Err(damaged(&name));
             }
             from = end as usize;
         }
@@ -506,17 +518,18 @@ impl<T: Plain + Default> Regions<T> {
     }
 }
 
-/// The `n` items written to `file`.
-fn mapped<T: Plain>(file: Box<dyn ScratchFile + '_>, n: u64) -> io::Result<Kept<T>> {
+/// The `n` items written to `file`, `crc` their bytes' checksum.
+fn mapped<T: Plain>(file: Box<dyn ScratchFile + '_>, n: u64, crc: Option<u32>) -> io::Result<Finished<T>> {
     if n == 0 {
-        return Ok(Kept { a: Vec::new().into(), room: None });
+        return Ok(Finished { a: Kept { a: Vec::new().into(), room: None }, crc: None, name: String::new() });
     }
+    let name = file.name();
     let bytes = file.map()?;
     let (want, got) = (n * std::mem::size_of::<T>() as u64, (*bytes).as_ref().len() as u64);
     if got != want {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("a temporary file holds {got} of the {want} bytes written to it")));
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{} holds {got} of the {want} bytes written to it", called(&name))));
     }
-    Ok(Kept { a: Arr::mapped(&bytes, 0, want)?, room: None })
+    Ok(Finished { a: Kept { a: Arr::mapped(&bytes, 0, want)?, room: None }, crc, name })
 }
 
 /// Calls `each` with the `n` items that `fill` gives its argument, ascending by `cmp`, in about
@@ -564,7 +577,7 @@ pub(crate) fn sorted<T: Plain>(
     file.write_all(as_bytes(&buf))?;
     crc.update(as_bytes(&buf));
     drop(buf);
-    let mut items: Kept<T> = Finished { a: mapped(file, n as u64)?, crc: Some(crc.finalize()) }.checked(stop)?;
+    let mut items: Kept<T> = mapped(file, n as u64, Some(crc.finalize()))?.checked(stop)?;
     let mut piece = piece;
     while n.div_ceil(piece) > most {
         // larger pieces, `most` made one at a time

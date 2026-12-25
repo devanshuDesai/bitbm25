@@ -18,11 +18,11 @@ An aggregate that writes Postgres's temporary files can meet a full disk too. Th
 
 ## Diagnose
 
-The DETAIL has the step that failed (`open`, `create`, `write`, `rename`, ...) and the OS error; the server log names the file. A cache file is rebuilt only when it is missing or its bytes are damaged; when its directory kept vanishing under the build (8 attempts), the DETAIL names the last error.
+The DETAIL has the step that failed (`open`, `create`, `write`, `rename`, ...) and the OS error; the server log names the file. A cache file is rebuilt only when it is missing or its bytes are damaged; when its directory kept vanishing under the build (8 attempts), the DETAIL names the last error. If the bytes of a build's temporary file changed, the message or the DETAIL names the file.
 
 ## Fix
 
-Read the path in the server log, then free disk space or fix permissions on that filesystem and rerun. For a `map:` DETAIL, also check the process's memory and address-space limits. If a build can't merge its temporary files, check their storage before retrying the build. Cache files are in the data directory; a build's temporary files are in `temp_tablespaces`, or in the index's tablespace where that is empty; the scratch files of other merges are in the index's tablespace.
+Read the path in the server log, then free disk space or fix permissions on that filesystem and rerun. For a `map:` DETAIL, also check the process's memory and address-space limits. If the HINT says that a file's bytes changed after they were written, the storage did that: look at the disk's health and the system's log before you run the statement again. Cache files are in the data directory; a build's temporary files are in `temp_tablespaces`, or in the index's tablespace where that is empty; the scratch files of other merges are in the index's tablespace.
 
 ## Example
 

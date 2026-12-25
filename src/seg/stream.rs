@@ -10,7 +10,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use super::*;
-use crate::scratch::{vector, Block, Finished, Heap, Kept, Room, Scratch, Spool, Stop, PIECE, REGION};
+use crate::scratch::{damaged, vector, Block, Finished, Heap, Kept, Room, Scratch, Spool, Stop, PIECE, REGION};
 
 /// A stretch of the output's rows that one run holds one after another.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1309,8 +1309,8 @@ impl<'s> Lexicon<'s> {
 }
 
 impl Index {
-    /// Reads every section and compares it with its checksum in the header.
-    pub(crate) fn check_sections(&self, stop: &Stop) -> io::Result<()> {
+    /// Reads every section and compares it with its checksum in the header. `name`: its file's.
+    pub(crate) fn check_sections(&self, stop: &Stop, name: &str) -> io::Result<()> {
         let (Some(table), Some(buf)) = (&self.table, &self.buf) else { return Ok(()) };
         let bytes: &[u8] = (**buf).as_ref();
         for &(off, len, want) in table {
@@ -1320,7 +1320,7 @@ impl Index {
                 crc.update(b);
             }
             if crc.finalize() != want {
-                return Err(invalid("a run's bytes differ from what was written of it"));
+                return Err(damaged(name));
             }
         }
         Ok(())

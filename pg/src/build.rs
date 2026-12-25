@@ -15,7 +15,7 @@
 
 use std::ffi::{c_char, CStr, CString};
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, ErrorKind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
@@ -788,12 +788,16 @@ fn merge_runs(index: &PgRelation, desc: &Descriptor, files: TempFiles, mut runs:
         let range = group[0].info.range;
         let mut out = files.file();
         // the only handles to the runs: their files go once they are merged
-        let runs = group.into_iter().map(|r| r.bytes).collect();
-        let merged = BuildMerge::new(Some(schema.clone()), runs).memory(memory()).interrupt(merge_interrupt).write_to(&files, &mut out);
-        let info = merged.unwrap_or_else(|e| match e.kind() {
-            // the runs' own bytes, or a working file's, not the index's
-            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => crate::diag::raise_io("merge the temporary files of a bitbm25 build", e),
-            _ => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+        let (names, runs): (Vec<_>, _) = group.into_iter().map(|r| (r.path.display().to_string(), r.bytes)).unzip();
+        let merged = BuildMerge::new(Some(schema.clone()), runs).names(names).memory(memory()).interrupt(merge_interrupt).write_to(&files, &mut out);
+        let info = merged.unwrap_or_else(|e| {
+            // The engine's refusals (a limit, a cancel) and an allocation it was refused are errors of their
+            // own. Any other is a file's, and so are bytes that no segment has: they aren't the index's here.
+            let refused = e.kind() != ErrorKind::InvalidData && bitbm25::diagnostic(&e).is_some();
+            if refused || e.kind() == ErrorKind::OutOfMemory {
+                crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
+            }
+            crate::diag::raise_io("merge the temporary files of a bitbm25 build", e)
         });
         Run::new(RunInfo { range, rows: info.rows, bytes: info.bytes }, out)
     };

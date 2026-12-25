@@ -491,10 +491,10 @@ rows, segments, bytes, workers and seconds.
   claims of writers that died.
 - **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** A file operation on a cache file or
   build scratch file failed, and the DETAIL names the step and its error. Check the path in the
-  server log for free space, permissions and removal on that filesystem. If a build
-  can't merge its temporary files, check their storage before retrying. For a DETAIL that starts `map:`, the
-  system refused to open or map a cache file: also check the process's memory and address-space
-  limits. This is not corruption. Cache files are in the data directory. A build's scratch files are
+  server log for free space, permissions and removal on that filesystem. If the HINT says that a
+  file's bytes changed after they were written, check that disk before retrying. For a DETAIL that
+  starts `map:`, the system refused to open or map a cache file: also check the process's memory and
+  address-space limits. This is not corruption. Cache files are in the data directory. A build's scratch files are
   in `temp_tablespaces`, or in the index's tablespace where that is empty. Those of other merges are in
   the index's tablespace.
 - **SQLSTATE 53400, `temporary file size exceeds "temp_file_limit"`.** A build or an aggregate needs

@@ -112,6 +112,11 @@ impl Seek for TempFile {
 }
 
 impl ScratchFile for TempFile {
+    fn name(&self) -> String {
+        let _s = Site::enter(IGNORED);
+        self.path.display().to_string()
+    }
+
     fn map(self: Box<Self>) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
         let _s = Site::enter(IGNORED);
         self.counts.call()?;
@@ -635,21 +640,31 @@ fn damaged_file_is_an_error() {
     run(0).unwrap();
     let maps = files.counts.maps.load(Relaxed);
     assert!(maps > 30, "{maps} files");
-    let missed: Vec<u64> = (1..=maps).filter(|&n| !run(n).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)).collect();
-    assert!(missed.is_empty(), "of {maps} files, a changed byte of these went unseen: {missed:?}");
+    let dir = files.dir.display().to_string();
+    let missed: Vec<u64> = (1..=maps).filter(|&n| !run(n).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData && e.to_string().contains(&dir))).collect();
+    assert!(missed.is_empty(), "of {maps} files, a changed byte of these went unseen, or without the file's name: {missed:?}");
     files.counts.damage.store(0, Relaxed);
     let whole = runs(&c.parts);
     let b: &[u8] = (*whole[1]).as_ref();
     let u = |at: usize, n: usize| b[at..at + n].iter().rev().fold(0usize, |v, &b| v << 8 | b as usize);
     let table = 64 + 64 * u(52, 2) + 8 * u(54, 2);
+    let damaged_run = |merge: BuildMerge, what: &str| {
+        let r = merge.names((0..).map(|i| format!("<{i}>")).take(c.parts.len())).memory(0).write_to(&files, &mut Cursor::new(Vec::new()));
+        let e = r.unwrap_err();
+        assert!(e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("<1>"), "{what}: {e}");
+    };
     for e in (0..u(12, 4)).map(|i| table + 32 * i).filter(|&e| u(e + 16, 8) > 0) {
         let mut words: Vec<u64> = b.chunks(8).map(|w| u64::from_ne_bytes(w.try_into().unwrap())).collect();
         words[(u(e + 8, 8) + u(e + 16, 8) / 2) / 8] ^= 1 << (8 * ((u(e + 8, 8) + u(e + 16, 8) / 2) % 8));
         let mut runs = runs(&c.parts);
         runs[1] = Arc::new(Aligned(words, b.len()));
-        let r = BuildMerge::new(c.schema.clone(), runs).memory(0).write_to(&files, &mut Cursor::new(Vec::new()));
-        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidData, "a changed byte in the section of kind {}", u(e, 2));
+        damaged_run(BuildMerge::new(c.schema.clone(), runs), &format!("a changed byte in the section of kind {}", u(e, 2)));
     }
+    let mut head: Vec<u64> = b.chunks(8).map(|w| u64::from_ne_bytes(w.try_into().unwrap())).collect();
+    head[5] ^= 4;
+    let mut runs = runs(&c.parts);
+    runs[1] = Arc::new(Aligned(head, b.len()));
+    damaged_run(BuildMerge::new(c.schema.clone(), runs), "a changed byte in the header");
 }
 
 /// The host's stop, at every one of its calls: `Interrupted`, and no file left; nor where the host

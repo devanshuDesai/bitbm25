@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::seg::stream::{self, Against, Env, FieldPlan, Gather, Lexicon, Output, Part, RowOrder, Section, Stretch, Summary, Target};
 use crate::seg::{self, Index, Meta, Order, SegMeta};
-use crate::scratch::{sorted, vector, Block, Finished, Kept, Regions, Room, Scratch, Spool};
+use crate::scratch::{called, sorted, vector, Block, Finished, Kept, Regions, Room, Scratch, Spool};
 use crate::walk::{Key, Walk};
 use crate::{bad_input, column, interrupted, invalid, refuse, Buf, ColumnSpec, Schema, SegmentInfo};
 
@@ -20,9 +20,15 @@ use crate::{bad_input, column, interrupted, invalid, refuse, Buf, ColumnSpec, Sc
 /// The runs are segment files of this build's `Builder`, oldest first, none of their rows left out.
 pub struct BuildMerge {
     schema: Option<Arc<Schema>>,
-    runs: Vec<Buf>,
+    runs: Vec<Run>,
     memory: usize,
     stop: Box<dyn Fn() -> bool>,
+}
+
+/// A segment to merge, in a file: one of the host's runs, or what a pass made of several.
+struct Run {
+    bytes: Buf,
+    name: String, // what the host calls the file
 }
 
 impl BuildMerge {
@@ -30,7 +36,15 @@ impl BuildMerge {
     /// They are opened as they are merged, and let go as soon as they have been. `schema`: the
     /// index's current one, as for `Merge::in_schema`; None for runs built without one.
     pub fn new(schema: Option<Arc<Schema>>, runs: Vec<Arc<dyn AsRef<[u8]> + Send + Sync>>) -> BuildMerge {
+        let runs = runs.into_iter().map(|bytes| Run { bytes, name: String::new() }).collect();
         BuildMerge { schema, runs, memory: usize::MAX, stop: Box::new(|| false) }
+    }
+
+    /// What the host calls each run's file, in the runs' order, for the error of one whose bytes have
+    /// changed.
+    pub fn names(mut self, names: impl IntoIterator<Item = String>) -> BuildMerge {
+        self.runs.iter_mut().zip(names).for_each(|(run, name)| run.name = name);
+        self
     }
 
     /// The most heap the merge may hold (default: no limit), whatever the runs' size and number. It
@@ -91,10 +105,10 @@ fn cost(env: &Env, idx: &Index, tables: usize) -> io::Result<usize> {
 /// Merges neighbouring runs into files until one merge can take what is left: every run costs some
 /// memory, and all of them together get half of the budget. As few are merged before the last
 /// merge as that allows. Neighbours, so that rows that tie by length and id keep their runs' order.
-fn passes(env: &Env, schema: Option<&Schema>, numbering: &Numbering, mut runs: Vec<Buf>) -> io::Result<Vec<Buf>> {
+fn passes(env: &Env, schema: Option<&Schema>, numbering: &Numbering, mut runs: Vec<Run>) -> io::Result<Vec<Run>> {
     let budget = env.heap.left();
     let limit = (budget / 2).min(budget.saturating_sub(WORK));
-    let cost_of = |run: &Buf| -> io::Result<usize> {
+    let cost_of = |run: &Run| -> io::Result<usize> {
         let (idx, room) = open(env, run)?;
         cost(env, &idx, room.bytes())
     };
@@ -124,7 +138,7 @@ fn passes(env: &Env, schema: Option<&Schema>, numbering: &Numbering, mut runs: V
         let mut some = vector(n)?;
         some.extend(runs.drain(at..at + n)); // their files go with them, before this one is read
         merge(env, schema, numbering, some, &mut file)?;
-        let merged: Buf = file.map()?;
+        let merged = Run { name: file.name(), bytes: file.map()? };
         total = total - sum + cost_of(&merged)?;
         runs.insert(at, merged); // (where at least two were)
         at = if at + 1 < runs.len() { at + 1 } else { 0 };
@@ -142,7 +156,7 @@ struct Numbering {
 }
 
 impl Numbering {
-    fn new(env: &Env, schema: Option<&Schema>, runs: &[Buf]) -> io::Result<Numbering> {
+    fn new(env: &Env, schema: Option<&Schema>, runs: &[Run]) -> io::Result<Numbering> {
         let (mut first, mut lead) = (None, None);
         let mut rows = 0;
         // each field's tokens and non-NULL rows, for the longest where the schema names no order field
@@ -187,10 +201,14 @@ impl Numbering {
 }
 
 /// A run opened, and the room for what that holds.
-fn open(env: &Env, run: &Buf) -> io::Result<(Index, Room)> {
-    let m = seg::metadata_bytes((**run).as_ref())?;
+fn open(env: &Env, run: &Run) -> io::Result<(Index, Room)> {
+    let named = |e: io::Error| match e.kind() {
+        io::ErrorKind::InvalidData => io::Error::new(e.kind(), format!("{}: {e}", called(&run.name))),
+        _ => e,
+    };
+    let m = seg::metadata_bytes((*run.bytes).as_ref()).map_err(named)?;
     let mut room = env.heap.room(m.peak() as usize);
-    let idx = Index::from_bytes(run.clone())?;
+    let idx = Index::from_bytes(run.bytes.clone()).map_err(named)?;
     room.shrink(m.retained() as usize);
     Ok((idx, room))
 }
@@ -339,12 +357,12 @@ fn row_map(env: &Env, rows: &RowOrder, fits: bool) -> io::Result<Kept<u32>> {
 }
 
 /// Merges `runs` into one segment.
-fn merge(env: &Env, schema: Option<&Schema>, numbering: &Numbering, runs: Vec<Buf>, out: &mut dyn Target) -> io::Result<SegmentInfo> {
+fn merge(env: &Env, schema: Option<&Schema>, numbering: &Numbering, runs: Vec<Run>, out: &mut dyn Target) -> io::Result<SegmentInfo> {
     let mut rooms = env.heap.block(runs.len())?;
     let mut opened = env.heap.block(runs.len())?;
     for run in runs {
         let (idx, room) = open(env, &run)?;
-        idx.check_sections(&env.stop)?; // the reads that follow trust what they find
+        idx.check_sections(&env.stop, &run.name)?; // the reads that follow trust what they find
         opened.push(idx);
         rooms.push(room);
     }
