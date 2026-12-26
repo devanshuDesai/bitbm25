@@ -116,13 +116,20 @@ impl Names {
             }
         });
         let mut words = [const { None }; 64];
-        each(left, |r| match here.keyword_at(names[r].at) {
-            Some(w) => {
-                names[r].hash = (hash_of(self.mix, &w) >> 32) as u32;
-                words[r] = Some(w);
+        let mut rows = left;
+        while rows != 0 {
+            let r = rows.trailing_zeros() as usize;
+            rows &= rows - 1;
+            match here.keyword_at(names[r].at) {
+                Some(Cow::Borrowed(w)) => {
+                    names[r].hash = (hash_of(self.mix, w) >> 32) as u32;
+                    words[r] = Some(Cow::Borrowed(w));
+                }
+                // (rebuilt, as in a dictionary too large to keep whole: only one is held at a time)
+                Some(Cow::Owned(_)) => return Ok([0; 64]),
+                None => nulls |= 1 << r, // (its bytes are corrupt)
             }
-            None => nulls |= 1 << r, // (its bytes are corrupt)
-        });
+        }
         if own && nulls != 0 && self.null.is_none() {
             return Ok([0; 64]);
         }

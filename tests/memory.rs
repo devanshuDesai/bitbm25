@@ -398,6 +398,35 @@ mod aggregates {
         }
     }
 
+    /// Long keywords that begin alike, in dictionaries whose entries are rebuilt as they are read: what a run
+    /// holds of them beside its charge is one row's, however many are looked up.
+    #[test]
+    fn rebuilt_keywords_are_held_one_at_a_time() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const WORDS: u64 = 20_000;
+        const LONG: usize = 8_000; // (64 of them, a block, are more than the room that a table leaves after it grew)
+        let mut o = BuildOptions::default();
+        o.schema = Some(Schema::new(SchemaId::default(), vec![], vec![ColumnSpec::new(ColumnKind::Keyword, false)]));
+        let mut b = Builder::new(o).unwrap();
+        for i in 0..2 * WORDS {
+            b.add_row(i, &[], &[kw(format!("{}{:06}", "k".repeat(LONG), i * 7 % WORDS))]).unwrap();
+        }
+        let search = Search::new(vec![Part::new(b.finish().unwrap(), None)], Pred::True).unwrap();
+        let run = |budget: usize| {
+            let (mut groups, mut tapes) = (0, MemTapes::apart(BLOCK, apart));
+            spilling(&search, &[Agg::Count(None)], &[GroupKey::Column(0)], budget, false, &mut tapes, &mut |_| groups += 1).unwrap();
+            assert_eq!(groups, WORDS);
+            tapes.made() == 0
+        };
+        run(1 << 30); // (the column's caches filled)
+        let need = least(64 << 20, run);
+        let (_, peak) = peak_of(|| run(need));
+        // (the row at hand: its keyword, one that it is compared with, and its group's output)
+        let row = 3 * (LONG + 6) + std::mem::size_of::<Group>() + 1_024;
+        eprintln!("held {peak}, charged {need}, a row of {row}");
+        assert!(peak <= need + row + (4 << 10), "held {peak}, charged {need}, with a row of {row}");
+    }
+
     /// A distinct sum shows its largest value's scale, each as its lowest id has it. Where those ids
     /// come last the sum grows at the end, thousands of digits in every group: that is charged too.
     #[test]
