@@ -234,9 +234,15 @@ of it from `main` called themselves 0.1.0, and
   `bitbm25.enable_parallel_build`. A parallel build falls back to a serial one when no worker
   starts. A build that takes at least `bitbm25.build_summary_min_duration`, one minute by default,
   ends with a summary NOTICE, and `pg_stat_progress_create_index` names its phases.
-- `CREATE INDEX` and `REINDEX` stay within `maintenance_work_mem` while they merge what they wrote,
-  whatever the table's size, down to the few hundred kilobytes that a merge needs. The memory of that
-  merge grew with the table before.
+- `CREATE INDEX` and `REINDEX` stay within `maintenance_work_mem`, whatever the table's size, down to
+  the few hundred kilobytes that a build needs. The row being read isn't counted: one of 50 MB takes
+  several times that much. Before, the scan of the table took up to twice the setting for text and six
+  times as much for long keywords, and the memory of the merge after it grew with the table.
+- Builds, flushes of inserted rows and searches over rows not yet flushed hold rows in less memory than
+  before, down to a fifth, and do less work.
+- The memory that VACUUM and an inserting statement reserve for a merge now covers the block headers it
+  keeps of the segments' array columns: about 5 MB for 10 million rows, and as much again for each
+  element that a row has on average.
 - `CREATE INDEX` and `REINDEX` always end with one segment, unless `target_segment_count`,
   `partition_by` or `max_merged_segment_size` asks for more. A build a little larger than
   `maintenance_work_mem` could end with two before.

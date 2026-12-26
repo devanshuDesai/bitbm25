@@ -6,6 +6,7 @@
 //! dictionaries, each read front to back; a run that kept its keywords plain gets one made first.
 //! From then on a keyword is its code, and is looked up only where its bytes are written.
 
+use std::cell::RefCell;
 use std::io::{self, Write};
 
 use super::*;
@@ -292,6 +293,91 @@ pub(crate) fn merge(env: &Env, spec: &ColumnSpec, inputs: &[Option<&ColumnData>]
     };
     out.close(env, c)?;
     Ok(tags)
+}
+
+/// Column `spec`, `c` of the output's columns, of values in memory, with their dictionary if they are
+/// keywords: `encode`'s sections.
+pub(crate) fn put(env: &Env, spec: &ColumnSpec, values: &dyn Source, dict: Option<&DictPlan>, out: &mut Output, c: usize) -> io::Result<[u16; 4]> {
+    let Sections { mut offs, mut vals, mut sum_offs, mut sums } = Sections::new(env, out)?;
+    let stop = &mut |n: usize| env.stop.tick(n).is_err();
+    let mut direct = false;
+    // (`encode` closes the summaries' offsets itself)
+    let tags = if !spec.multi && may_take(spec).is_some() {
+        let front = RefCell::new(Front { out: &mut *offs.0, vals: &mut vals, c, offs: false, direct: false });
+        let tags = encode_with(spec, values, dict, Pick::Smallest, [&mut Offsets(&front), &mut Values(&front), &mut Words(&mut sum_offs), &mut sums], None, stop)?;
+        direct = front.into_inner().direct;
+        tags
+    } else {
+        encode_with(spec, values, dict, Pick::Smallest, [&mut offs, &mut vals, &mut Words(&mut sum_offs), &mut sums], None, stop)?
+    };
+    let out = offs.0;
+    if !direct {
+        out.close_column(0, c)?;
+        out.copy_file(vals.finish()?, &env.stop)?;
+    }
+    out.close_column(1, c)?;
+    out.copy_file(sum_offs.finish()?, &env.stop)?;
+    out.close_column(2, c)?;
+    out.copy_file(sums.finish()?, &env.stop)?;
+    out.close_column(3, c)?;
+    Ok(tags)
+}
+
+/// The first two sections of a column of one value a row that may be encoded. If it is, its offsets'
+/// section is empty, and its values go to the output as they come; else they wait for the offsets.
+struct Front<'f, 'o, 's> {
+    out: &'f mut Output<'o>,
+    vals: &'f mut Spool<'s, u8>,
+    c: usize,
+    /// Whether an offset has come, which is before any value if one does.
+    offs: bool,
+    direct: bool,
+}
+
+struct Offsets<'r, 'f, 'o, 's>(&'r RefCell<Front<'f, 'o, 's>>);
+struct Values<'r, 'f, 'o, 's>(&'r RefCell<Front<'f, 'o, 's>>);
+
+impl Write for Offsets<'_, '_, '_, '_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let f = &mut *self.0.borrow_mut();
+        f.offs = true;
+        f.out.put(b)?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Write for Values<'_, '_, '_, '_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let f = &mut *self.0.borrow_mut();
+        if !f.offs && !f.direct {
+            f.out.close_column(0, f.c)?;
+            f.direct = true;
+        }
+        match f.direct {
+            true => f.out.put(b)?,
+            false => f.vals.extend(b)?,
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A spool of words as `encode` writes them, one a call.
+struct Words<'p, 's>(&'p mut Spool<'s, u64>);
+
+impl Write for Words<'_, '_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.push(u64::from_le_bytes(b.try_into().map_err(io::Error::other)?))?;
+        Ok(8)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The tag a column's elements take if that makes it smaller (`encode_with`'s choice).

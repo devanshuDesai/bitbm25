@@ -581,11 +581,18 @@ Leave room for growth on top of the steady size:
 
 Memory under load is not measured yet. These are the consumers:
 
-- A build gives the leader and each worker a share of `maintenance_work_mem` for its builder. A
-  builder writes a run to a temporary file each time it passes its share. The merge at the end of a
-  build has all of `maintenance_work_mem`, stays within it whatever the table's size, and writes what
-  doesn't fit to temporary files. It needs a few hundred kilobytes at least, and takes them where the
-  setting is lower.
+- A build gives the leader and each worker an equal share of `maintenance_work_mem`. Each holds the rows
+  it has read in its share, and writes them to a temporary file, as a run, before they would pass it.
+  The share covers what writing the run takes too, and what the memory allocator adds. The merge at the
+  end of a build has all of `maintenance_work_mem`, stays within it whatever the table's size, and
+  writes what doesn't fit to temporary files.
+- Some memory a build needs whatever the setting is. Even at `maintenance_work_mem = '64kB'`, the least
+  that Postgres allows, the leader and each worker take 256 kB for their rows, and the merge takes
+  256 kB, or 512 kB with keyword columns. Each column and jsonb path takes a little more.
+- Not counted are the row being read and its words, also while it is copied and split, and Postgres's own
+  scan. One row of 50 MB of text takes about 350 MB, whatever the setting is. Nor is what the system's
+  allocator keeps of the memory given back to it: a process can show a few megabytes more than the
+  setting while it scans, and two or three times the setting while it merges.
 - A VACUUM merge runs only when its estimated memory fits in `maintenance_work_mem`, or in
   `autovacuum_work_mem` in an autovacuum worker when that is set. VACUUM merges a run of segments that
   doesn't fit in parts that do. It limits the work it spends on merges that turn out not to fit, so it
@@ -699,8 +706,9 @@ The merge budget and the merge options below can leave it unmerged.
 
 ### `maintenance_work_mem`
 
-- **Builds.** `CREATE INDEX` and `REINDEX` split `maintenance_work_mem` among the leader's and the
-  workers' builders, and then merge what they wrote within all of it. A low setting makes a build
+- **Builds.** `CREATE INDEX` and `REINDEX` split `maintenance_work_mem` among the leader and the
+  workers for their scan of the table, and then merge what they wrote within all of it. Both stay within
+  it, down to a few hundred kilobytes ([Memory](#memory) says what isn't counted). A low setting makes a build
   slower, with more runs to merge and more temporary files. A build ends with one segment, unless
   `target_segment_count`, `partition_by` or `max_merged_segment_size` asks for more. Postgres plans the
   workers from

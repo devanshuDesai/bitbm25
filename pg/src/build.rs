@@ -1,7 +1,8 @@
-//! CREATE INDEX and REINDEX (spec "Building"). The heap scan feeds the engine's `Builder`; when it
-//! holds `maintenance_work_mem`, it is written to a temporary file as a run and a new one starts. At
-//! the end the runs are merged within the same memory (`BuildMerge`), into a temporary file again, and
-//! the one segment they become is copied into the index's pages. (Options make it several: `groups`.)
+//! CREATE INDEX and REINDEX (spec "Building"). The heap scan feeds the engine's `Builder`; before a row
+//! that would take it, or writing it, past `maintenance_work_mem`, it is written to a temporary file as a
+//! run and a new one starts. At the end the runs are merged within the same memory (`BuildMerge`), into a
+//! temporary file again, and the one segment they become is copied into the index's pages. (Options make
+//! it several: `groups`.)
 //!
 //! With workers Postgres plans for the build (`ii_ParallelWorkers`, execution-scale spec §2), the
 //! leader and each worker run the build callback over a shared parallel heap scan, each writing its
@@ -11,10 +12,11 @@
 //!
 //! With `partition_by` (execution-scale spec §5) the pre-pass chooses key ranges, and every
 //! participant routes each row to its range's builder; each range's runs are merged apart, so no
-//! segment spans two ranges.
+//! segment spans two ranges. The builders share the participant's memory: where it is spent, the one that
+//! holds the most is written.
 
 use std::ffi::{c_char, CStr, CString};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
@@ -32,7 +34,7 @@ use crate::page::chain::{ChainWriter, WriteMode};
 use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry, StructureGuard};
 use crate::page::meta::new_chain_id;
 use crate::page::stamp::Kind;
-use crate::scratch::{Bytes, SharedFiles, TempFile, TempFiles};
+use crate::scratch::{Bytes, RunFiles, SharedFiles, TempFile, TempFiles};
 
 /// Segments a build cut because its builder reached `maintenance_work_mem`, files it wrote, and
 /// sizing passes it ran (for tests).
@@ -105,10 +107,17 @@ pub(crate) unsafe extern "C-unwind" fn ambuildphasename(phase: i64) -> *mut c_ch
     name.as_ptr().cast_mut() // a static string, as btbuildphasename returns
 }
 
+/// The least memory that a scanner with `builders` over `desc` works in: 256 KiB beside what their settings
+/// take. A lower `maintenance_work_mem`, or a lower share of it, is taken as that.
+fn least(desc: &Descriptor, builders: usize) -> usize {
+    let empty = desc.build_builder();
+    (256 << 10) + builders * empty.memory_bytes() + empty.run_bytes()
+}
+
 /// Where a scanner's runs go.
 enum Place {
     /// A serial build's: files of its own.
-    Own(TempFiles),
+    Own,
     /// A parallel build's participant's: the files they share, and its number.
     Shared(SharedFiles, usize),
 }
@@ -129,8 +138,13 @@ struct State {
     builders: Vec<Option<Builder>>,
     desc: Arc<Descriptor>,
     types: Vec<pg_sys::Oid>,
-    /// Each builder's memory: the build's budget over the builders.
-    limit: usize,
+    /// What each builder holds and what writing it takes beside that, a little rounded up, where there are
+    /// several; all that they hold, and the most that writing one takes.
+    sizes: Vec<(usize, usize)>,
+    held: usize,
+    run: usize,
+    /// What all of them, and writing any one of them, may take.
+    budget: usize,
     /// Ruling R26's row cut: with `target_segment_count`, a file every this many rows as well, so
     /// a build writes at least about that many files. None under `partition_by`, whose ranges are
     /// the segments.
@@ -140,6 +154,8 @@ struct State {
     /// `partition_by`'s key columns, by engine column number; empty without it.
     key_cols: Vec<usize>,
     place: Place,
+    /// What a run's sections go to while it is written, and a serial build's runs.
+    files: TempFiles,
     /// Its runs so far. Their files stay open, so that `temp_file_limit` counts them.
     runs: Vec<(RunInfo, TempFile)>,
     rows: u64,
@@ -150,20 +166,26 @@ struct State {
 }
 
 impl State {
-    /// A build's state over `desc`: `budget` bytes of builders, R26's `cut_rows`, runs in `place`.
-    fn new(index: &PgRelation, desc: Arc<Descriptor>, budget: usize, cut_rows: Option<u64>, place: Place, parallel: Option<Shared>) -> State {
+    /// A build's state over `desc`: `budget` bytes for its builders and their runs, or the least that it
+    /// works in, R26's `cut_rows`, runs in `place`.
+    fn new(index: &PgRelation, desc: Arc<Descriptor>, budget: usize, cut_rows: Option<u64>, place: Place, files: TempFiles, parallel: Option<Shared>) -> State {
         let key_cols = desc.key_columns();
         let builders = desc.ranges.as_ref().map_or(1, |r| usize::from(r.count) + 1);
+        let budget = budget.max(least(&desc, builders));
         State {
             index: index.as_ptr(),
             builders: (0..builders).map(|_| None).collect(),
             desc,
             types: crate::row::key_types(index),
-            limit: budget / builders,
+            sizes: vec![(0, 0); builders],
+            held: 0,
+            run: 0,
+            budget,
             cut_rows: if key_cols.is_empty() { cut_rows } else { None },
             builder_rows: vec![0; builders],
             key_cols,
             place,
+            files,
             runs: Vec::new(),
             rows: 0,
             tmp: PgMemoryContexts::new("bitbm25 build row"),
@@ -171,27 +193,70 @@ impl State {
         }
     }
 
-    /// Writes range `range`'s builder out as the next run.
-    fn cut(&mut self, range: usize) {
-        let Some(b) = self.builders[range].take() else { return };
+    /// Writes range `range`'s builder out as the next run. `refused`: it has the words of a row that it had
+    /// no room for, which go to the next builder.
+    fn cut(&mut self, range: usize, refused: bool) {
+        let Some(mut b) = self.builders[range].take() else { return };
         self.builder_rows[range] = 0;
-        let file = match &self.place {
-            Place::Own(files) => files.file(),
+        let mut file = match &self.place {
+            Place::Own => self.files.file(),
             Place::Shared(files, participant) => files.file(&run_name(*participant, self.runs.len() as u64)),
         };
-        let path = file.path();
-        let mut out = BufWriter::new(file);
-        let written = b.write_to(&mut out).and_then(|info| out.into_inner().map(|file| (info, file)).map_err(|e| e.into_error()));
-        let (info, file) = written.unwrap_or_else(|e| crate::diag::raise_io(&format!("write {}", path.display()), e));
+        let mut size = (0, 0);
+        if refused {
+            let next = self.builders[range].insert(self.desc.build_builder());
+            next.take_refused(&mut b);
+            size = (next.memory_bytes(), next.run_bytes());
+        }
+        self.resize(range, size);
+        self.run = self.sizes.iter().map(|s| s.1).max().unwrap_or(0);
+        let info = b.write_run(self.budget.saturating_sub(self.held), &RunFiles(self.files), &mut file).unwrap_or_else(|e| failed(&format!("write {}", file.path().display()), e));
         FILES.fetch_add(1, Relaxed);
         self.runs.push((RunInfo { range: range as u64, rows: info.rows, bytes: info.bytes }, file));
         injection_point(c"bitbm25-build-run");
     }
 
+    /// Records what range `range`'s builder holds and what writing it takes.
+    fn resize(&mut self, range: usize, size: (usize, usize)) {
+        let old = std::mem::replace(&mut self.sizes[range], size);
+        self.held = self.held - old.0 + size.0;
+        self.run = self.run.max(size.1);
+    }
+
+    /// Adds a row to range `range`'s builder. Where the memory has no room for it, the builder that holds
+    /// the most is written out first, and the next, until it has. A row that takes more than all of the
+    /// memory by itself is added once there is nothing else.
+    fn add(&mut self, range: usize, row: &OwnedRow, id: u64) -> std::io::Result<()> {
+        let mut refused = false;
+        loop {
+            let b = self.builders[range].get_or_insert_with(|| self.desc.build_builder());
+            // beside the other builders, and leaving enough to write any of them
+            let room = self.budget.saturating_sub(self.held - self.sizes[range].0);
+            let alone = self.builder_rows.iter().all(|&n| n == 0);
+            if !row.add_within(b, (!alone).then_some((room, self.run)), id, refused)? {
+                refused = true;
+                CUTS.fetch_add(1, Relaxed);
+                let most = (0..self.sizes.len()).filter(|&r| self.builder_rows[r] > 0).max_by_key(|&r| self.sizes[r].0);
+                let most = most.expect("a builder has rows");
+                self.cut(most, most == range);
+                continue;
+            }
+            if self.sizes.len() > 1 {
+                // (in steps, so that the others' room changes seldom)
+                let up = |n: usize| n.min(self.budget).next_multiple_of(self.budget / 256);
+                let size = (up(b.memory_bytes()), up(b.run_bytes()));
+                self.resize(range, size);
+            }
+            self.rows += 1;
+            self.builder_rows[range] += 1;
+            return Ok(());
+        }
+    }
+
     /// Writes every builder out.
     fn cut_all(&mut self) {
         for r in 0..self.builders.len() {
-            self.cut(r);
+            self.cut(r, false);
         }
     }
 }
@@ -218,6 +283,7 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
             // segment that references it, and the row is converted again under it
             s.cut_all();
             s.desc = crate::descriptor::extend(&PgRelation::from_pg(s.index), &row.new_paths);
+            s.budget = s.budget.max(least(&s.desc, s.builders.len()));
             row = PgMemoryContexts::For(tmp).switch_to(|_| OwnedRow::from_datums(&s.desc, values, isnull, &s.types));
         }
         pg_sys::MemoryContextReset(tmp);
@@ -226,16 +292,10 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
         }
         // the row's key range (spec §5): its builder
         let range = usize::from(s.desc.range_of_row(&s.key_cols, &row.values));
-        let b = s.builders[range].get_or_insert_with(|| s.desc.build_builder());
         // a row past the position limits names itself (C16: stored before the limit was in force)
-        row.add_to(b, id).unwrap_or_else(|e| crate::pending::raise_raw_refusal(&PgRelation::from_pg(s.index), &s.desc, id, &row, e));
-        s.rows += 1;
-        s.builder_rows[range] += 1;
-        if b.memory_bytes() > s.limit {
-            CUTS.fetch_add(1, Relaxed);
-            s.cut(range);
-        } else if s.cut_rows.is_some_and(|n| s.builder_rows[range] >= n) {
-            s.cut(range);
+        s.add(range, &row, id).unwrap_or_else(|e| crate::pending::raise_raw_refusal(&PgRelation::from_pg(s.index), &s.desc, id, &row, e));
+        if s.cut_rows.is_some_and(|n| s.builder_rows[range] >= n) {
+            s.cut(range, false);
         }
     }
 }
@@ -570,7 +630,7 @@ fn build_with(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::Ind
             None => {} // no DSM segment or no worker launched: serially, below
         }
     }
-    let mut state = State::new(index, desc, mem, target.and_then(|t| row_cut(heap, t, 1)), Place::Own(files), None);
+    let mut state = State::new(index, desc, mem, target.and_then(|t| row_cut(heap, t, 1)), Place::Own, files, None);
     progress(PHASE_SCAN);
     // SAFETY: a build scan with our callback and its state.
     let heap_tuples = unsafe { build_scan(heap, index, info, true, Some(callback), (&mut state as *mut State).cast(), std::ptr::null_mut()) };
@@ -579,6 +639,17 @@ fn build_with(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::Ind
     let runs = runs.into_iter().map(|(info, file)| Run::new(info, file)).collect();
     finish(index, &desc, files, runs, rows, 0, started);
     (heap_tuples, rows)
+}
+
+/// Raises what the engine failed with while it wrote a build's temporary files (`what`, a verb and its
+/// object). Its refusals (a limit, a cancel) and an allocation it was refused are errors of their own. Any
+/// other is a file's, and so are bytes that no segment has: they aren't the index's here.
+fn failed(what: &str, e: std::io::Error) -> ! {
+    let refused = e.kind() != ErrorKind::InvalidData && bitbm25::diagnostic(&e).is_some();
+    if refused || e.kind() == ErrorKind::OutOfMemory {
+        crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
+    }
+    crate::diag::raise_io(what, e)
 }
 
 /// `maintenance_work_mem`, in bytes.
@@ -787,15 +858,7 @@ fn merge_runs(index: &PgRelation, desc: &Descriptor, files: TempFiles, mut runs:
         let (names, runs): (Vec<_>, _) = group.into_iter().map(|r| (r.path.display().to_string(), r.bytes)).unzip();
         let merge = BuildMerge::new(Some(schema.clone()), runs).tuning(&tuning);
         let merged = merge.and_then(|m| m.names(names).memory(memory()).interrupt(merge_interrupt).write_to(&files, &mut out));
-        let info = merged.unwrap_or_else(|e| {
-            // The engine's refusals (a limit, a cancel) and an allocation it was refused are errors of their
-            // own. Any other is a file's, and so are bytes that no segment has: they aren't the index's here.
-            let refused = e.kind() != ErrorKind::InvalidData && bitbm25::diagnostic(&e).is_some();
-            if refused || e.kind() == ErrorKind::OutOfMemory {
-                crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
-            }
-            crate::diag::raise_io("merge the temporary files of a bitbm25 build", e)
-        });
+        let info = merged.unwrap_or_else(|e| failed("merge the temporary files of a bitbm25 build", e));
         Run::new(RunInfo { range, rows: info.rows, bytes: info.bytes }, out)
     };
     loop {
@@ -1118,7 +1181,7 @@ unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_
     let h = shared.head();
     let budget = usize::try_from(h.budget).expect("a budget under maintenance_work_mem");
     let desc = Arc::new(shared.descriptor(&crate::row::key_types(index)));
-    let mut state = State::new(index, desc, budget, (h.cut_rows > 0).then_some(h.cut_rows), Place::Shared(files, participant), Some(shared));
+    let mut state = State::new(index, desc, budget, (h.cut_rows > 0).then_some(h.cut_rows), Place::Shared(files, participant), TempFiles::of(index), Some(shared));
     // SAFETY: the shared parallel scan (which the build scan ends), our callback and its state.
     let heap_tuples = unsafe {
         let scan = pg_sys::table_beginscan_parallel(heap, pscan);

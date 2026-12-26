@@ -1087,6 +1087,12 @@ thread_local! {
 /// The site of the oracle's own bookkeeping, which a test's allocator leaves uncounted.
 pub const IGNORED: u8 = 255;
 
+/// The most the system's allocator takes for a block of `n` bytes, by the rule that a builder's memory is
+/// counted by.
+pub fn taken(n: usize) -> usize {
+    crate::chunked::taken(n)
+}
+
 /// Charges this thread's allocations to `site` while it lives (C22's per-site attribution).
 pub struct Site(u8);
 

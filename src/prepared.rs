@@ -239,6 +239,7 @@ struct Sizing {
     lex_bytes: usize,
     field_pos_words: Vec<usize>,
     fields: Vec<seg::FieldShape>,
+    /// The largest column's merge, and the block headers that all the inputs' array columns keep.
     columns: u64,
 }
 
@@ -353,7 +354,8 @@ fn position_fields(segs: &[SegView], schema: Option<&Schema>) -> usize {
 
 /// R14 E13 from metadata alone (C19): per input an iterator with its key at its longest bound
 /// and its head; the name; the cut table at the longest output key; the per-batch records and
-/// their per-field positions; the bounds; the per-field and per-input tables.
+/// their per-field positions; the bounds; the per-field and per-input tables; and what reading the
+/// widths of arrays keeps of the inputs (`heads_bytes`).
 pub(crate) fn sizing_bound(segs: &[SegView], schema: Option<&Schema>, threads: usize) -> Option<u64> {
     let n = segs.len() as u64;
     let nf = schema.map_or_else(|| segs.first().map_or(0, |s| s.0.fields.len()), |s| s.fields.len()) as u64;
@@ -374,7 +376,8 @@ pub(crate) fn sizing_bound(segs: &[SegView], schema: Option<&Schema>, threads: u
     });
     let nc = schema.map_or_else(|| segs.first().map_or(0, |s| s.0.columns.len()), |s| s.columns.len());
     let shape = shape_bytes(texts, nc, segs.len());
-    iters.checked_add(heads)?.checked_add(longest)?.checked_add(cuts)?.checked_add(records)?.checked_add(fields)?.checked_add(inputs)?.checked_add(shape)?.checked_add(4096)
+    let starts: u64 = segs.iter().flat_map(|s| s.0.columns.iter().take(nc)).map(|c| c.heads_bytes()[1]).sum();
+    iters.checked_add(heads)?.checked_add(starts)?.checked_add(longest)?.checked_add(cuts)?.checked_add(records)?.checked_add(fields)?.checked_add(inputs)?.checked_add(shape)?.checked_add(4096)
 }
 
 /// What `shape` allocates and assembly keeps (E8, E13; F8): each field's settings and texts, two
@@ -436,9 +439,10 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
     }
     // columns: the largest one's merge (E7, C20); the host's stop called every `COLUMN_TICK`
     // rows, as the column merge calls it in assembly (G7)
-    let mut columns = 0u64;
+    let (mut columns, mut heads) = (0u64, 0u64);
     for c in 0..shape.nc {
         let inputs: Vec<Option<&column::ColumnData>> = segs.iter().map(|s| s.0.columns.get(c)).collect();
+        heads += inputs.iter().flatten().flat_map(|c| c.heads_bytes()).sum::<u64>();
         let kept = |s: usize, r: usize| is_live(segs[s].1, r);
         let mut tick = |k: usize| {
             #[cfg(feature = "oracle")]
@@ -448,6 +452,7 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
         };
         columns = columns.max(column::merge_column_bound(&shape.specs[c], &inputs, live, &kept, &mut tick)?);
     }
+    columns += heads;
     // the cut table, as output keys: W0's, at the largest lexicon's group heads
     let nbatches = batch_count(segs, threads).ok_or_else(|| bad_input("a merge's thread count is past what its batch count holds"))?;
     let mut cuts: Vec<Vec<u8>> = Vec::new();
