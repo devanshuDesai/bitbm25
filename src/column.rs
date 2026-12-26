@@ -128,6 +128,9 @@ pub(crate) struct Summary<'a> {
     pub(crate) max: Value<'a>,
 }
 
+/// The most heap that `ColumnData::column_bounds_with` keeps for one column's two values.
+const KEPT_BOUNDS: usize = 1024;
+
 /// A whole column's summary, from its blocks' (`ColumnData::column_bounds`).
 pub(crate) struct Bounds<'a> {
     /// The least and greatest non-NULL value (of every element, for arrays) in Postgres's order;
@@ -1088,14 +1091,28 @@ impl ColumnData {
         self.bounds.get_or_init(|| self.bounds_polled(&|| false).expect("never stopped"))
     }
 
-    /// `column_bounds` for a host's maintenance (I12): computed with `stop` called every 4,096
-    /// block summaries (`Interrupted` as soon as it returns true), kept once computed.
-    pub(crate) fn column_bounds_with(&self, stop: &dyn Fn() -> bool) -> io::Result<&Bounds<'static>> {
+    /// `column_bounds` for a host's maintenance (I12), its values borrowed: computed with `stop` called
+    /// every 4,096 block summaries (`Interrupted` as soon as it returns true), and kept once computed if
+    /// their heap is within `KEPT_BOUNDS` and what is left of `keep`, which it is taken from. Others are
+    /// read again at each call.
+    pub(crate) fn column_bounds_with(&self, keep: &mut usize, stop: &dyn Fn() -> bool) -> io::Result<Bounds<'_>> {
         if let Some(b) = self.bounds.get() {
-            return Ok(b);
+            let min_max = b.min_max.as_ref().map(|(lo, hi)| (lo.borrowed(), hi.borrowed()));
+            return Ok(Bounds { min_max, nulls: b.nulls, flags: b.flags });
         }
-        let b = self.bounds_polled(stop)?;
-        Ok(self.bounds.get_or_init(|| b))
+        let b = self.bounds_in_place(stop)?;
+        // (each allocation with 16 bytes of the allocator's; a value of another kind has none)
+        let heap = |v: &Value| match v {
+            Value::Keyword(v) | Value::WideNumeric(v) => v.len() + 16,
+            _ => 0,
+        };
+        let heap = b.min_max.as_ref().map_or(0, |(lo, hi)| heap(lo) + heap(hi));
+        if heap <= KEPT_BOUNDS.min(*keep) {
+            *keep -= heap;
+            let min_max = b.min_max.clone().map(|(lo, hi)| (lo.into_owned(), hi.into_owned()));
+            let _ = self.bounds.set(Bounds { min_max, nulls: b.nulls, flags: b.flags });
+        }
+        Ok(b)
     }
 
     fn bounds_polled(&self, stop: &dyn Fn() -> bool) -> io::Result<Bounds<'static>> {
@@ -1103,7 +1120,7 @@ impl ColumnData {
         Ok(Bounds { min_max: b.min_max.map(|(lo, hi)| (lo.into_owned(), hi.into_owned())), nulls: b.nulls, flags: b.flags })
     }
 
-    /// `column_bounds_with`, its values borrowed from the column's bytes and nothing kept: no
+    /// `column_bounds`, its values borrowed from the column's bytes and nothing kept: no
     /// allocation holds a value, however long.
     pub(crate) fn bounds_in_place(&self, stop: &dyn Fn() -> bool) -> io::Result<Bounds<'_>> {
         {

@@ -1791,13 +1791,16 @@ fn acquire(queue: &Queue, b: usize, bound: u64, quota: u64) -> Option<Reserved<'
 
 impl Segment {
     /// I12: column `column`'s bounds (as `column_bounds` gives them) with `stop` called every
-    /// 4,096 block summaries: `Interrupted` as soon as it returns true.
-    pub fn column_bounds_with(&self, column: u16, stop: &dyn Fn() -> bool) -> io::Result<crate::ColumnBounds> {
+    /// 4,096 block summaries: `Interrupted` as soon as it returns true. They are kept with the
+    /// segment, for the next call, where their heap is at most 1 KiB and within `keep`, which it is
+    /// taken from: `keep` is all that a host's calls can add to its heap. Longer ones are borrowed
+    /// from the segment's bytes, and read again at each call.
+    pub fn column_bounds_with(&self, column: u16, keep: &mut usize, stop: &dyn Fn() -> bool) -> io::Result<crate::ColumnBoundsRef<'_>> {
         match self.index().columns.get(column as usize) {
-            None => Ok(crate::ColumnBounds { min_max: None, nulls: true }),
+            None => Ok(crate::ColumnBoundsRef { min_max: None, nulls: true }),
             Some(c) => {
-                let b = c.column_bounds_with(stop)?;
-                Ok(crate::ColumnBounds { min_max: b.min_max.clone(), nulls: b.nulls != 0 })
+                let b = c.column_bounds_with(keep, stop)?;
+                Ok(crate::ColumnBoundsRef { min_max: b.min_max, nulls: b.nulls != 0 })
             }
         }
     }

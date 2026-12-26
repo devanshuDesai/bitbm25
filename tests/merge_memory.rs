@@ -1875,11 +1875,41 @@ fn column_bounds_polls() {
     let seg = input(Some(&s), 0..(1 << 20), 48, row).part.segment;
     let calls = AtomicUsize::new(0);
     let w0 = oracle::WORK.load(Relaxed);
-    let e = seg.column_bounds_with(0, &|| calls.fetch_add(1, Relaxed) >= 1).err().expect("stopped");
+    let mut keep = 2048;
+    let e = seg.column_bounds_with(0, &mut keep, &|| calls.fetch_add(1, Relaxed) >= 1).err().expect("stopped");
     assert_eq!(e.kind(), io::ErrorKind::Interrupted);
     assert!(oracle::WORK.load(Relaxed) - w0 <= 4_096, "walked {} summaries", oracle::WORK.load(Relaxed) - w0);
-    let b = seg.column_bounds_with(0, &|| false).unwrap();
-    assert_eq!(b, seg.column_bounds(0));
+    let b = seg.column_bounds_with(0, &mut keep, &|| false).unwrap();
+    let min_max = b.min_max.map(|(lo, hi)| (lo.into_owned(), hi.into_owned()));
+    assert_eq!(bitbm25::ColumnBounds { min_max, nulls: b.nulls }, seg.column_bounds(0));
+    assert_eq!(keep, 2048, "an int's bounds take no heap");
+}
+
+/// `Segment::column_bounds_with` keeps short values, so a second call reads no block summary, and
+/// reads long ones, and those past the host's `keep`, in place at each call.
+#[test]
+fn column_bounds_kept_if_short() {
+    let _g = serial();
+    // the summaries read by each of two calls, and what is left of `keep`
+    let reads = |key: usize, mut keep: usize| {
+        let s = Schema::new(SchemaId { base: 3007, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Keyword, false)]);
+        let row = |id: u64, _: &mut Rng| (vec![Some("c".into())], vec![Value::Keyword(format!("{id:0key$}").into_bytes().into())]);
+        let seg = input(Some(&s), 0..1000, 48, row).part.segment;
+        let mut read = || {
+            let w0 = oracle::WORK.load(Relaxed);
+            let b = seg.column_bounds_with(0, &mut keep, &|| false).unwrap();
+            let (lo, hi) = (format!("{:0key$}", 0), format!("{:0key$}", 999));
+            assert_eq!(b.min_max, Some((Value::Keyword(lo.into_bytes().into()), Value::Keyword(hi.into_bytes().into()))));
+            oracle::WORK.load(Relaxed) - w0
+        };
+        let (first, second) = (read(), read());
+        assert!(first > 1, "{first} summaries");
+        (second == first, second, keep)
+    };
+    assert_eq!(reads(100, 4096), (false, 0, 4096 - 232), "kept");
+    let (again, _, left) = reads(100, 200);
+    assert!(again && left == 200, "past what the host allows");
+    assert!(reads(1000, 4096).0, "past 1 KiB in all");
 }
 
 /// G7 (Codex I10): column sizing calls the host's stop every `COLUMN_TICK` (65,536) rows, as the

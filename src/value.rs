@@ -61,6 +61,15 @@ impl Value<'static> {
 }
 
 impl Value<'_> {
+    /// This value, its bytes borrowed: no keyword or wide numeric is copied.
+    pub(crate) fn borrowed(&self) -> Value<'_> {
+        match self {
+            Value::WideNumeric(v) => Value::WideNumeric(Cow::Borrowed(v)),
+            Value::Keyword(v) => Value::Keyword(Cow::Borrowed(v)),
+            v => v.clone().into_owned().shorten(),
+        }
+    }
+
     pub fn into_owned(self) -> Value<'static> {
         match self {
             Value::Null => Value::Null,
