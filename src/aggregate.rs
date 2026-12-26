@@ -461,7 +461,8 @@ impl<'a> Rows<'a> {
         Ok(())
     }
 
-    /// A row's value in column `c`, one of numbers, as a code.
+    /// A row's value in column `c`, of a kind that `flat::code_of` takes, as its code; None for NULL
+    /// alone. Groups in words read int, date, timestamps and bool by it, and `Spiller::code` a float too.
     #[inline]
     pub(crate) fn code(&self, part: usize, row: usize, c: u16) -> Option<u64> {
         match self.views[part].0.columns.get(c as usize).filter(|col| !col.coded()) {

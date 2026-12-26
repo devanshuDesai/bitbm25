@@ -1800,23 +1800,51 @@ mod spill {
         }
     }
 
-    /// The distinct floats of one group past the budget are counted however their column is stored: as
-    /// they are too, which a segment keeps where some value has no code.
+    /// The distinct values of one group past the budget are what memory without a limit gives, whatever
+    /// their kind and however their column is stored: every kind that is gathered by its 8 bytes (int, date,
+    /// timestamps, bool, and float for a count), and those that aren't. A segment keeps a column as it is
+    /// where some value has no code, or where that is faster.
     #[test]
-    fn distinct_floats_of_a_plain_column_are_counted() {
-        let s = schema(&[(K::Int, false), (K::Float, false)]);
+    fn distinct_values_of_one_group_equal_whole() {
+        let kinds = [K::Int, K::Float, K::Date, K::Timestamp, K::TimestampTz, K::Bool, K::Numeric { scale: 2 }, K::NumericAny, K::Uuid, K::Keyword];
+        let s = schema(&kinds.iter().map(|k| (k.clone(), false)).collect::<Vec<_>>());
         let mut next = rand(77);
-        let row = |id: u64, x: f64| Row { id, texts: vec![None], values: vec![Value::Int(1), Value::Float(x)], excluded: false };
-        let floats: Vec<f64> = (0..10_000).map(|_| f64::from_bits(next())).filter(|x| x.is_finite()).collect();
-        let rows: Vec<Row> = floats.iter().chain(&floats).zip(0..).map(|(x, id)| row(id, *x)).collect(); // (each twice)
-        bitbm25::force_plain_columns(true);
-        let part = build_rows(&s, &rows);
-        bitbm25::force_plain_columns(false);
-        let search = Search::new(vec![part], Pred::True).unwrap();
-        for keys in [vec![], vec![GroupKey::Column(0)]] {
-            let ran = spilling(&search, &[Agg::CountDistinct(1)], &keys, 64 << 10, 512, false).unwrap();
-            assert!(ran.spilled.is_some());
-            assert_eq!(ran.groups[0].states[0].distinct, Some(floats.len() as u64));
+        let mut rows = oracle::random_rows(3, &s, 12_000);
+        for r in &mut rows {
+            if next() % 50 == 0 {
+                r.values = vec![Value::Null; kinds.len()];
+                continue;
+            }
+            let x = next() % 6_000;
+            let floats = [f64::NAN, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY, 5e-324, -1.5];
+            r.values = vec![
+                Value::Int(if x < 3 { [i64::MIN, i64::MAX, -1][x as usize] } else { x as i64 }),
+                Value::Float(if x < 700 { floats[(x % 7) as usize] } else { x as f64 * 1.1f64.powi((x % 300) as i32 - 150) }),
+                Value::Date(if x < 3 { [i32::MIN, i32::MAX, -1][x as usize] } else { x as i32 }),
+                Value::Time(if x < 3 { [i64::MIN, i64::MAX, -1][x as usize] } else { x as i64 }),
+                Value::Time(-(x as i64)),
+                Value::Bool(x % 3 == 0),
+                Value::Numeric(if x < 9 { [Decimal::NaN, Decimal::PosInf, Decimal::NegInf][(x % 3) as usize] } else { Decimal::Finite { digits: x as i128, scale: 2 } }),
+                Value::Numeric(Decimal::Finite { digits: (x / 10) as i128 * 10, scale: (next() % 2) as i16 }),
+                Value::Uuid((x as u128).to_be_bytes()),
+                Value::Keyword(Cow::Owned(format!("value {x}").into_bytes())),
+            ];
+        }
+        for plain in [true, false] {
+            bitbm25::force_plain_columns(plain);
+            let parts = rows.chunks(5_000).map(|c| build_rows(&s, c)).collect();
+            bitbm25::force_plain_columns(false);
+            let search = Search::new(parts, Pred::True).unwrap();
+            for (c, spec) in (0..).zip(&s.columns) {
+                for agg in [Agg::CountDistinct(c), Agg::SumDistinct(c), Agg::AvgDistinct(c), Agg::Facet(c)].into_iter().filter(|a| agg_fits(a, spec)) {
+                    let what = format!("{agg:?} of {:?}, plain {plain}", spec.kind);
+                    let want = search.aggregate_by(std::slice::from_ref(&agg), &[], usize::MAX, &mut AllVisible).unwrap();
+                    assert!(want.groups[0].states[0].count > 0, "{what}");
+                    let ran = spilling(&search, &[agg], &[], 32 << 10, 512, false).unwrap();
+                    assert!(ran.spilled.is_some() || spec.kind == K::Bool, "{what}: it fitted");
+                    assert_same(&ran.groups, &want, &what);
+                }
+            }
         }
     }
 

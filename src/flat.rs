@@ -13,8 +13,8 @@ use crate::agg::{self, Agg, AggOutput, AggState, BigSum, Finished, Group, Sum};
 use crate::meter::{buffer_of, reserved, Meter};
 use crate::{ColumnKind, ColumnSpec, GroupKey, Value};
 
-/// A value of a kind that `one_word` takes, or a float, in 8 bytes; None for NULL. Equal values have
-/// one code.
+/// A value of a kind that `one_word` takes, or a float, in 8 bytes; None for NULL alone. Equal values
+/// have one code.
 #[inline]
 pub(crate) fn code_of(v: &Value) -> Option<u64> {
     match *v {
@@ -23,7 +23,10 @@ pub(crate) fn code_of(v: &Value) -> Option<u64> {
         Value::Bool(x) => Some(x as u64),
         Value::Float(x) if x.is_nan() => Some(f64::NAN.to_bits()),
         Value::Float(x) => Some((x + 0.0).to_bits()), // (-0.0 with 0.0)
-        _ => None,
+        _ => {
+            debug_assert!(*v == Value::Null, "{v:?} has no code");
+            None
+        }
     }
 }
 
