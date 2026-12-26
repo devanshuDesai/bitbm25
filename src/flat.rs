@@ -401,7 +401,7 @@ impl Flat {
             self.ahead[i] = [0; 64];
             if let Some((ok, at)) = rows.places(self.plan.keys[i].0) {
                 let own = self.plan.held == 0;
-                self.ahead[i] = names.numbers(i, &self.parts, part, (m, ok), at, own, self.mix, &mut self.memos, meter)?;
+                self.ahead[i] = names.numbers(i, &self.parts, part, (m, ok), at, own, &mut self.memos, meter)?;
             }
         }
         Ok(())
@@ -416,10 +416,10 @@ impl Flat {
     /// `place` for a row with a keyword among its keys.
     #[inline(never)]
     fn place_named(&mut self, rows: &Rows, part: usize, row: usize, m: &mut Meter) -> io::Result<usize> {
-        let Flat { plan, parts, names, memos, mix, ahead, .. } = self;
+        let Flat { plan, parts, names, memos, ahead, .. } = self;
         let mut number = |i: usize, c: u16, m: &mut Meter| match ahead[i][row & 63] {
             0 => match rows.place(part, row, c) {
-                Some(at) => names[i].number(i, parts, part, at, *mix, memos, m),
+                Some(at) => names[i].number(i, parts, part, at, memos, m),
                 None => Ok(None),
             },
             n => Ok(Some(n - 1)),
@@ -476,7 +476,7 @@ impl Flat {
 
     /// Whether key `i` of group `g` is NULL.
     fn is_null(&self, g: usize, i: usize) -> bool {
-        self.words[g * self.plan.width + self.plan.held] >> NULLS + i as u32 & 1 == 1
+        self.words[g * self.plan.width + self.plan.held] >> (NULLS + i as u32) & 1 == 1
     }
 
     /// The word of key `i` of group `g`: its code, or its keyword's number.

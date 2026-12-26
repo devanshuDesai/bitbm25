@@ -16,6 +16,7 @@ use crate::{ColumnKind, Part};
 /// The keywords met as one key of the groups: each has a number, its place in `met`.
 pub(crate) struct Names {
     col: u16,
+    mix: Mix,
     met: Vec<Name>,
     text: usize, // the bytes of all of them
     table: Table,
@@ -38,7 +39,7 @@ const NONE: u32 = u32::MAX;
 fn hash_of(mix: Mix, b: &[u8]) -> u64 {
     // 8 bytes at a time, then the last 8, some of them again
     let Some(last) = b.last_chunk::<8>() else { return mix.of(b.iter().fold(b.len() as u64, |h, &x| h << 8 | x as u64)) };
-    let whole = b[..b.len() - 1].chunks_exact(8).fold(b.len() as u64, |h, w| mix.of(h ^ u64::from_le_bytes(w.try_into().expect("8 bytes"))));
+    let whole = b[..b.len() - 1].as_chunks::<8>().0.iter().fold(b.len() as u64, |h, w| mix.of(h ^ u64::from_le_bytes(*w)));
     mix.of(whole ^ u64::from_le_bytes(*last))
 }
 
@@ -51,7 +52,7 @@ fn doubled(hash: u32) -> u64 {
 
 impl Names {
     pub(crate) fn new(col: u16) -> Names {
-        Names { col, met: Vec::new(), text: 0, table: Table::default(), null: None }
+        Names { col, mix: Mix::new(), met: Vec::new(), text: 0, table: Table::default(), null: None }
     }
 
     fn column<'p>(&self, parts: &'p [Part], part: u32) -> &'p ColumnData {
@@ -61,18 +62,18 @@ impl Names {
     /// The number of the keyword at `at` of part `part`, for key `key` of `memos`. None where its bytes
     /// are corrupt, which is NULL.
     #[inline]
-    pub(crate) fn number(&mut self, key: usize, parts: &[Part], part: usize, at: u32, mix: Mix, memos: &mut Memos, m: &mut Meter) -> io::Result<Option<u32>> {
+    pub(crate) fn number(&mut self, key: usize, parts: &[Part], part: usize, at: u32, memos: &mut Memos, m: &mut Meter) -> io::Result<Option<u32>> {
         match memos.get(key, part, at) {
             Some(n) => Ok(Some(n - 1)),
-            None => self.look_up(key, parts, part, at, mix, memos, m),
+            None => self.look_up(key, parts, part, at, memos, m),
         }
     }
 
     #[inline(never)]
-    fn look_up(&mut self, key: usize, parts: &[Part], part: usize, at: u32, mix: Mix, memos: &mut Memos, m: &mut Meter) -> io::Result<Option<u32>> {
+    fn look_up(&mut self, key: usize, parts: &[Part], part: usize, at: u32, memos: &mut Memos, m: &mut Meter) -> io::Result<Option<u32>> {
         let here = self.column(parts, part as u32);
         let Some(word) = here.keyword_at(at) else { return Ok(None) };
-        let n = self.find(parts, &word, Name { part: part as u32, at, hash: (hash_of(mix, &word) >> 32) as u32 }, memos, m)?;
+        let n = self.find(parts, &word, Name { part: part as u32, at, hash: (hash_of(self.mix, &word) >> 32) as u32 }, memos, m)?;
         memos.keep(key, part, at, n + 1, here, m)?;
         Ok(Some(n))
     }
@@ -103,7 +104,7 @@ impl Names {
     /// group's place (`own`), NULL's first is given only then, so a block that has it is left to `number`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn numbers(&mut self, key: usize, parts: &[Part], part: usize, (rows, ok): (u64, u64), at: &[u64; 64], own: bool, mix: Mix, memos: &mut Memos, m: &mut Meter) -> io::Result<[u32; 64]> {
+    pub(crate) fn numbers(&mut self, key: usize, parts: &[Part], part: usize, (rows, ok): (u64, u64), at: &[u64; 64], own: bool, memos: &mut Memos, m: &mut Meter) -> io::Result<[u32; 64]> {
         let here = self.column(parts, part as u32);
         let mut names = [Name { part: part as u32, at: 0, hash: 0 }; 64];
         let (mut out, mut left, mut nulls) = ([0; 64], 0u64, rows & !ok);
@@ -117,7 +118,7 @@ impl Names {
         let mut words = [const { None }; 64];
         each(left, |r| match here.keyword_at(names[r].at) {
             Some(w) => {
-                names[r].hash = (hash_of(mix, &w) >> 32) as u32;
+                names[r].hash = (hash_of(self.mix, &w) >> 32) as u32;
                 words[r] = Some(w);
             }
             None => nulls |= 1 << r, // (its bytes are corrupt)
@@ -369,13 +370,13 @@ mod tests {
     #[test]
     fn colliding_keywords_stay_apart() {
         let parts = parts(&[&["one", "two", "six"], &["two", "ten", "one"]]);
-        let (mix, mut m) = (Mix::new(), Meter::new(1 << 20));
+        let mut m = Meter::new(1 << 20);
         let (mut names, mut memos) = (Names::new(0), Memos::new(1, &m));
-        let mut number = |names: &mut Names, part, row| names.number(0, &parts, part, place(&parts, part, row), mix, &mut memos, &mut m).unwrap().unwrap();
+        let mut number = |names: &mut Names, part, row| names.number(0, &parts, part, place(&parts, part, row), &mut memos, &mut m).unwrap().unwrap();
         assert_eq!(number(&mut names, 0, 0), 0);
         // "two" and "ten" find "one" under their hashes, as if theirs were its
         for w in ["two", "ten"] {
-            names.table.enter(doubled((hash_of(mix, w.as_bytes()) >> 32) as u32), 0);
+            names.table.enter(doubled((hash_of(names.mix, w.as_bytes()) >> 32) as u32), 0);
         }
         let got: Vec<u32> = [(0, 1), (1, 0), (1, 1), (1, 2), (0, 2), (0, 1)].map(|(part, row)| number(&mut names, part, row)).into();
         assert_eq!(got, [1, 1, 2, 0, 3, 1]);
@@ -383,9 +384,9 @@ mod tests {
         // a block at a time too; with a NULL that has no number yet, not at all where numbers are places
         let (mut names, mut memos, mut at) = (Names::new(0), Memos::new(1, &m), [0; 64]);
         (0..3).for_each(|row| at[row] = place(&parts, 0, row) as u64);
-        names.number(0, &parts, 0, at[0] as u32, mix, &mut memos, &mut m).unwrap();
-        names.table.enter(doubled((hash_of(mix, b"two") >> 32) as u32), 0);
-        let mut block = |names: &mut Names, ok, own| names.numbers(0, &parts, 0, (0b111, ok), &at, own, mix, &mut memos, &mut m).unwrap()[..4].to_vec();
+        names.number(0, &parts, 0, at[0] as u32, &mut memos, &mut m).unwrap();
+        names.table.enter(doubled((hash_of(names.mix, b"two") >> 32) as u32), 0);
+        let mut block = |names: &mut Names, ok, own| names.numbers(0, &parts, 0, (0b111, ok), &at, own, &mut memos, &mut m).unwrap()[..4].to_vec();
         assert_eq!(block(&mut names, 0b110, true), [0; 4]);
         assert_eq!(names.met.len(), 1);
         assert_eq!(block(&mut names, 0b101, false), [1, 0, 2, 0]);
