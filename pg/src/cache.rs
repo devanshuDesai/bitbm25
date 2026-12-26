@@ -1344,8 +1344,8 @@ fn relfilenumber_in_use(spc: pg_sys::Oid, relnum: u32) -> bool {
 /// Removes this database's cache files nobody will use again: final files of this index absent from
 /// its manifest (whose segments are `listed`, as the caller read them; `remove_unlisted`),
 /// temporary files no process is writing (`stale_temp`), and directories of old incarnations or of
-/// relations no transaction has or may still have (`relfilenumber_in_use`); and once an hour the cache of
-/// every database that is gone from its tablespace (`sweep_databases`). At most once a minute
+/// relations no transaction has or may still have (`relfilenumber_in_use`); and once an hour what
+/// no backend sweeps for, in every database (`sweep_databases`). At most once a minute
 /// per backend unless forced. Best effort, and never an error of the statement that ran it (review
 /// M5): it runs in an internal subtransaction (`diag::catching`), and whatever fails (a file system
 /// error, a lock or catalog read refused, a standby's recovery conflict) is logged and waits for
@@ -1411,8 +1411,8 @@ fn sweep_now(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry], force:
     }
 }
 
-/// Whether the cache of databases that are gone is to be looked for: once an hour on the whole server, by
-/// the backend that finds the last time (a file's) that long ago. Every session's first query asks, so it
+/// Whether the cache of databases and indexes that are gone is to be looked for: once an hour on the whole
+/// server, by the backend that finds the last time (a file's) that long ago. Every session's first query asks, so it
 /// is one `stat`. Where the time can't be noted, on a full disk say, each of them looks: the space may be
 /// what is wanted.
 fn databases_due() -> bool {
@@ -1421,23 +1421,43 @@ fn databases_due() -> bool {
     if fs::metadata(&last).is_ok_and(recent) {
         return false;
     }
-    let _ = fs::write(&last, "the last look for the cache of databases that are gone\n");
+    let _ = fs::write(&last, "the last look for the cache of databases and indexes that are gone\n");
     true
 }
 
-/// Removes the cache of each database that has no directory in its tablespace any more, in any database
-/// of the server: it was dropped, or moved to another tablespace, so no backend opens an index there and
-/// sweeps for it. Postgres makes a database's directory in a tablespace before the first relation's file
-/// there, so a cache without one is nobody's, unless the whole tablespace is away (`database_gone`). It
-/// costs a listing of the root and of each tablespace's directory, and a `stat` for each database that has
-/// a cache: 0.1 ms for fifty.
+/// Removes what no backend sweeps for, in any database of the server. First the cache of each database
+/// that has no directory in its tablespace any more: it was dropped, or moved to another. Postgres makes a
+/// database's directory in a tablespace before the first relation's file there, so a cache without one is
+/// nobody's, unless the whole tablespace is away (`database_gone`). Then, in the other databases, the
+/// directory of each index whose file is gone (`indexes_gone`): dropped, or moved to another tablespace,
+/// with no other bitbm25 index beside it whose queries would sweep; and the database's own, once empty. (A
+/// backend about to use a directory that goes empty makes it again: `vanished`.) It costs a listing of the
+/// root and of each tablespace's and each database's directory, and a `stat` for each database and each
+/// index that has a cache.
 fn sweep_databases() {
     for (spc, dir) in numbered(Path::new(ROOT)) {
-        let gone: Vec<PathBuf> = numbered(&dir).into_iter().filter(|&(db, _)| database_gone(spc, db)).map(|(_, cache)| cache).collect();
-        for cache in &gone {
-            let _ = fs::remove_dir_all(cache);
+        if spc == pg_sys::GLOBALTABLESPACE_OID.to_u32() {
+            continue; // (no index is there, and GetDatabasePath asserts that no database is)
         }
-        if !gone.is_empty() {
+        let mut removed = false;
+        for (db, cache) in numbered(&dir) {
+            let home = database_dir(spc, db);
+            if database_gone(&home) {
+                let _ = fs::remove_dir_all(&cache);
+                removed = true;
+                continue;
+            }
+            let gone = indexes_gone(&cache, &home);
+            for index in &gone {
+                let _ = fs::remove_dir_all(index);
+            }
+            let emptied = fs::remove_dir(&cache).is_ok(); // (fails unless it is empty)
+            if !gone.is_empty() && !emptied {
+                sync_removal(&cache);
+            }
+            removed |= emptied;
+        }
+        if removed {
             sync_removal(&dir);
         }
     }
@@ -1448,24 +1468,45 @@ fn numbered(dir: &Path) -> Vec<(u32, PathBuf)> {
     fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| Some((e.file_name().to_str()?.parse::<u32>().ok()?, e.path()))).collect()
 }
 
-/// Whether database `db` has no directory in tablespace `spc`, which is there itself or was dropped. (A
-/// tablespace whose volume isn't mounted has its link in the data directory, and no directory of
-/// Postgres's behind it.)
-fn database_gone(spc: u32, db: u32) -> bool {
-    if spc == pg_sys::GLOBALTABLESPACE_OID.to_u32() {
-        return false; // (no index is there, and GetDatabasePath asserts that no database is)
-    }
+/// The directory of database `db` in tablespace `spc`, which isn't `pg_global`.
+fn database_dir(spc: u32, db: u32) -> PathBuf {
     // SAFETY: a palloc'd, NUL-terminated path, copied and freed.
-    let path = unsafe {
+    unsafe {
         let p = pg_sys::GetDatabasePath(pg_sys::Oid::from(db), pg_sys::Oid::from(spc));
         let path = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
         pg_sys::pfree(p.cast());
-        path
-    };
-    let missing = |p: &Path| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
-    let database = Path::new(&path);
+        path.into()
+    }
+}
+
+fn missing(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Whether the database whose directory in a tablespace is `database` has none there, and the tablespace
+/// is there itself or was dropped. (A tablespace whose volume isn't mounted has its link in the data
+/// directory, and no directory of Postgres's behind it.)
+fn database_gone(database: &Path) -> bool {
     let home = database.parent().expect("a directory of databases");
     missing(database) && (!missing(home) || home.parent().is_some_and(missing))
+}
+
+/// The directories in `cache`, a database's cache in one tablespace, of the indexes with no file in
+/// `database`, its directory there. Postgres makes an index's file before the index can have a cache, and
+/// unlinks it only once a drop or a move is committed (on a primary, at the next checkpoint). So a live
+/// index is never one of them, whether a drop was rolled back or a crash came between, on a standby as on
+/// a primary. A temporary index's file is `t<backend>_<relfilenumber>`. Where `database` can't be listed,
+/// as with its volume away, none is known to be gone.
+fn indexes_gone(cache: &Path, database: &Path) -> Vec<PathBuf> {
+    let index = |e: fs::DirEntry| Some((e.file_name().to_str()?.split_once('-')?.0.parse::<u32>().ok()?, e.path()));
+    let mut gone: Vec<(u32, PathBuf)> = fs::read_dir(cache).into_iter().flatten().flatten().filter_map(index).collect();
+    gone.retain(|(relnum, _)| missing(&database.join(relnum.to_string())));
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let Ok(files) = fs::read_dir(database).and_then(|d| d.collect::<io::Result<Vec<_>>>()) else { return Vec::new() };
+    let temporary: std::collections::HashSet<u32> = files.iter().filter_map(|f| f.file_name().to_str()?.strip_prefix('t')?.split_once('_')?.1.parse().ok()).collect();
+    gone.into_iter().filter(|(relnum, _)| !temporary.contains(relnum)).map(|(_, dir)| dir).collect()
 }
 
 /// Whether a temporary file named `<name>.tmp.<rest>` is no process's: its process is gone, or

@@ -429,7 +429,10 @@ build the missing files, run `bitbm25.prewarm`.
 
 VACUUM tries to delete the cache files of segments whose pages it recycles. On any server, a backend
 that opens the index also runs a sweep, at most once a minute, that removes stale files. Once an hour
-one of them removes the files of databases that were dropped or moved out of a tablespace.
+one of them removes the files of databases that were dropped or moved out of a tablespace. The same
+sweep removes the files of an index that was dropped or moved to another tablespace, where its database
+has no other bitbm25 index in the old tablespace whose queries would remove them. On a primary, it
+finds such an index only after the next checkpoint, which deletes the index's own file.
 
 A backend lets go of the cache files of merged-away segments when it next opens the index. Until
 then, an idle pooled connection can hold the disk space of deleted files, which a directory listing
@@ -664,11 +667,12 @@ and VACUUM in one database neither change nor block the other's index.
 `ALTER DATABASE ... SET TABLESPACE` moves the pages. Cache files are kept by tablespace, so the next
 queries build them again. Run the prewarm script after the move.
 
-`DROP DATABASE` leaves the database's cache files, and `SET TABLESPACE` those of the old place. A
-[sweep](#cache-size) in any database of the server removes them within an hour of queries. To have the
-space at once, delete `$PGDATA/bitbm25_cache/SWEPT` and, in a new session, run a query that uses a
-bitbm25 index. If no
-database has such an index left, no backend runs a sweep, and you can delete `$PGDATA/bitbm25_cache`.
+`DROP DATABASE` and `DROP INDEX` leave the cache files, and `SET TABLESPACE` those of the old place.
+A [sweep](#cache-size) in any database of the server removes them within an hour of queries, for an
+index counted from the next checkpoint. To have the space at once, run `CHECKPOINT`, delete
+`$PGDATA/bitbm25_cache/SWEPT` and, in a new session, run a query that uses a bitbm25 index. If no
+database has such an index left, no backend runs a sweep, and you can delete
+`$PGDATA/bitbm25_cache`.
 
 `pg/t/066_copies.pl` tests all of this.
 
