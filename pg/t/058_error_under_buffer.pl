@@ -107,7 +107,7 @@ sub error_case {
 	}
 	($out, $err) = run_in($s, 'SELECT pg_backend_pid()');
 	is($out, $pid, "$name: the same backend answers") or diag($err);
-	$node->poll_query_until('postgres', 'SELECT true');
+	$node->poll_query_until('postgres', undef, '');
 	ok(!$node->log_contains(qr/TRAP:|terminated by signal|reinitializing/, $log), "$name: no TRAP, no crash, no restart in the server log");
 	($out, $err) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');
 	is($out, '0', "$name: the hold-off count is 0") or diag($err);
@@ -173,7 +173,7 @@ for my $c (['(e)', 'false', qr/^raised under the metapage$/], ['(f)', 'true', qr
 	like($out, $want, "$name: the error is caught") or diag($err);
 	($out, $err) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');
 	is($out, $before, "$name: the hold-off count is as before the call") or diag($err);
-	$node->poll_query_until('postgres', 'SELECT true');
+	$node->poll_query_until('postgres', undef, '');
 	ok(!$node->log_contains(qr/TRAP:|terminated by signal|reinitializing/, $log), "$name: no TRAP, no crash, no restart in the server log");
 	# liveness only: the subtransaction's abort would release a content lock the drop had kept
 	my $timed_out = 0;

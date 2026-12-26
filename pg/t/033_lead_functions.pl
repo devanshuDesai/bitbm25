@@ -83,8 +83,9 @@ for my $q (@queries) {
 	my $set = $q =~ /[^"\s]~\d/ ? "SET bitbm25.fuzzy_transposition_cost = 2;\n" : '';
 	for my $table ('docs', 'docs_ws', 'docs_en') {
 		for my $t ('', ", $tags") {
-			# each matching row's highlight, of the first 200 matches
-			my $sql = "SELECT coalesce(md5(string_agg(id || ':' || %s(body$t), E'\\n' ORDER BY id)), '') FROM (SELECT * FROM $table WHERE body ==> :'q' ORDER BY id LIMIT 200) m WHERE body ==> :'q'";
+			# each matching row's highlight, of the first 200 matches (named by id: the ==> that highlight
+			# reads must be on the table, not on the output of a subquery with a LIMIT)
+			my $sql = "SELECT coalesce(md5(string_agg(id || ':' || %s(body$t), E'\\n' ORDER BY id)), '') FROM $table WHERE body ==> :'q' AND id IN (SELECT id FROM $table WHERE body ==> :'q' ORDER BY id LIMIT 200)";
 			my ($ret, $ours, $our_err) = $node->psql('postgres', $set . sprintf($sql, 'bitbm25.highlight'), extra_params => ['-v', "q=$q"]);
 			my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n" . sprintf($sql, 'tin.highlight') . ';', q => $q);
 			is($ret == 0 ? $ours : "error: $our_err", $their_err eq '' ? $theirs : "error: $their_err", "highlight $table$t: $q");
