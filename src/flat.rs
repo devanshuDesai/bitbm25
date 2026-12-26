@@ -728,18 +728,11 @@ fn tallied(g: &[u64], kind: &ColumnKind, c: u16, wide: &mut [Acc]) -> io::Result
     Ok(match kind {
         ColumnKind::Float => {
             let [min, max] = [g[3], g[4]].map(|x| Some(Value::Float(f64::from_bits(x))));
-            AggState { count, sum: Some(Sum::Float(double(sum, scale))), min, max, ..Default::default() }
+            AggState { count, sum: Some(Sum::Float(agg::scaled(sum as f64, scale))), min, max, ..Default::default() }
         }
         ColumnKind::NumericAny => AggState { count, sum: Some(Sum::Exact(exact(sum, scale as i16, false))), ..Default::default() },
         k => AggState { count, sum: Some(Sum::Exact(exact(sum, agg::sum_scale(k), true))), ..Default::default() },
     })
-}
-
-/// The double nearest to `sum` x 2^(`at` - 1074), of two the even one. (An i128's cast rounds so, and
-/// what it is multiplied by is a power of two: only a product past every double, or one that had no
-/// bit to lose, isn't exact.)
-fn double(sum: i128, at: u64) -> f64 {
-    sum as f64 * f64::from_bits(if at < 52 { 1 << at } else { (at - 51) << 52 })
 }
 
 /// The column `c` of the part that place `at` is in.

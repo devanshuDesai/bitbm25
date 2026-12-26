@@ -1709,6 +1709,27 @@ mod tests {
         assert_eq!(fields(sql)[..2], ["22003", "value out of range: overflow"], "{sql}");
     }
 
+    /// The sum and the average of one float are the float, as Postgres's are, from the least to the largest:
+    /// without GROUP BY and by a key. So is what is left where larger ones cancel.
+    #[pg_test]
+    fn sums_of_one_float_at_every_magnitude() {
+        Spi::run(
+            "CREATE TABLE fm (id int, body text, f float8);
+             INSERT INTO fm SELECT g, 'every w' || (g + 323), ((CASE g % 2 WHEN 0 THEN '1.7e' ELSE '-1.7e' END) || g)::float8 FROM generate_series(-323, 308, 3) g;
+             INSERT INTO fm VALUES (400, 'last', 1e300), (400, 'last', -1e300), (400, 'last', 1e-300);
+             CREATE INDEX fm_idx ON fm USING bitbm25 (body, id, f); ANALYZE fm",
+        )
+        .unwrap();
+        for w in (0..=631).step_by(3) {
+            let (got, want) = both("sum(f), avg(f)", "fm", &format!("body ==> 'w{w}'"), "");
+            assert_eq!(got, want, "1.7e{}", w - 323);
+        }
+        for (select, word, tail) in [("id, sum(f), avg(f)", "every", "GROUP BY id"), ("sum(f)", "last", ""), ("id, sum(f)", "last", "GROUP BY id")] {
+            let (got, want) = both(select, "fm", &format!("body ==> '{word}'"), tail);
+            assert_eq!(got, want, "{select} of {word}");
+        }
+    }
+
     // ---- review fixes ----
 
     /// `coalesce` over a numeric array key (C1): a constant whose elements are at the column's

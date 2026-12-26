@@ -871,10 +871,6 @@ impl Big {
         self.mag.last().map_or(0, |&top| 32 * (self.mag.len() as u32 - 1) + (32 - top.leading_zeros()))
     }
 
-    fn bit(&self, i: u32) -> bool {
-        self.mag.get((i / 32) as usize).is_some_and(|l| l >> (i % 32) & 1 == 1)
-    }
-
     fn big_endian(&self) -> Vec<u8> {
         let n = (self.bits() as usize).div_ceil(8);
         let mut b = Vec::with_capacity(n);
@@ -884,24 +880,20 @@ impl Big {
 
     /// This value times 2^-1074, rounded to the nearest f64 (ties to even).
     fn to_f64_scaled(&self) -> f64 {
-        let n = self.bits();
-        let v = if n <= 53 {
-            let m = self.mag.iter().rev().fold(0u64, |a, &l| a << 32 | l as u64);
-            m as f64 * f64::from_bits(1) // exact: below 2^53 ulps of the smallest subnormal
-        } else {
-            let shift = n - 53;
-            let mut m = (0..53).fold(0u64, |a, k| a << 1 | self.bit(n - 1 - k) as u64);
-            let half = self.bit(shift - 1);
-            let rest = (0..shift - 1).any(|k| self.bit(k));
-            if half && (rest || m & 1 == 1) {
-                m += 1;
-            }
-            // m × 2^(shift − 1074), m at most 2^53
-            let e = shift as i32 - 1074;
-            m as f64 * 2f64.powi(e.min(1023)) * 2f64.powi((e - e.min(1023)).max(0))
-        };
+        // (the four highest limbs have 97 bits at least: the last of them is far below what a double
+        // holds, and stands for every limb under them)
+        let below = self.mag.len().saturating_sub(4);
+        let high = self.mag[below..].iter().rev().fold(0u128, |a, &l| a << 32 | l as u128);
+        let v = scaled((high | self.mag[..below].iter().any(|&l| l != 0) as u128) as f64, 32 * below as u64);
         if self.neg { -v } else { v }
     }
+}
+
+/// `m` x 2^(`at` - 1074), of a whole number `m` (an integer's cast to a double rounds to the nearest, and of
+/// two to the even one). It is exact: a product past every double is infinite, and any other has no bit
+/// below the least double's. (`at` is below 2,098.)
+pub(crate) fn scaled(m: f64, at: u64) -> f64 {
+    m * f64::from_bits(if at < 52 { 1 << at } else { (at - 51) << 52 })
 }
 
 /// An exact sum of integers, `low` + `big`: all of it in `low` until that would overflow.

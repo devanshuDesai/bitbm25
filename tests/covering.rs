@@ -1440,7 +1440,7 @@ mod spill {
     use super::groups::{rand, random_pred};
     use super::tapes::{MemTapes, BLOCK};
     use super::*;
-    use bitbm25::{agg_fits, agg_reference_by, diagnostic, key_fits, Agg, AggOutput, Aggregated, AllVisible, CmpOp, Diagnostic, Filter, Group, GroupKey, IntWidth, Query, Spilled, Sum, TruncUnit, Visibility};
+    use bitbm25::{agg_fits, agg_reference_by, diagnostic, key_fits, Agg, AggOutput, AggState, Aggregated, AllVisible, CmpOp, Diagnostic, Filter, Group, GroupKey, IntWidth, Query, Spilled, Sum, TruncUnit, Visibility};
     use std::collections::HashMap;
     use std::io;
 
@@ -2070,6 +2070,67 @@ mod spill {
         let search = Search::new(vec![build_rows(&s, &both)], Pred::True).unwrap();
         for (g, by) in search.aggregate(&[Agg::Sum(2)], &[0], &mut AllVisible).unwrap().groups.iter().zip(0..) {
             assert_eq!(g.states[0].sum, Some(Sum::Float(1.3 + 1.7 * 2f64.powi(-by))), "1.3 + 1.7 x 2^-{by}"); // (one sum of two doubles is rounded once)
+        }
+    }
+
+    /// A float sum is rounded once, to the nearest double and of two to the even one, at every exponent: a
+    /// value alone, and a value with half its last bit, with a hair more and with a hair less than that;
+    /// either sign, half of them after a sum far above has come and gone. What each must give is the value's
+    /// bits, or the next ones.
+    #[test]
+    fn float_sums_round_at_every_exponent() {
+        let s = schema(&[(K::Int, false), (K::Float, false)]);
+        let mut next = rand(17);
+        let least = 5e-324;
+        let mut groups: Vec<(Vec<f64>, f64)> = Vec::new();
+        for exp in 0..2047u64 {
+            let top = f64::from_bits(exp << 52 | ((1 << 52) - 1));
+            let half = (top - f64::from_bits(top.to_bits() - 1)) / 2.0; // (0 where the last bit is the least double)
+            for frac in [0, 1, (1 << 52) - 1, next() >> 12] {
+                let bits = exp << 52 | frac;
+                let x = f64::from_bits(bits);
+                let mut sums = vec![(vec![x], bits)];
+                if half > 0.0 {
+                    sums.extend([(vec![x, half], bits + (bits & 1)), (vec![x, half, least], bits + 1), (vec![x, half, -least], bits)]);
+                }
+                for (values, want) in sums {
+                    for sign in [1.0, -1.0] {
+                        let mut values: Vec<f64> = values.iter().map(|v| v * sign).collect();
+                        if next() % 2 == 0 {
+                            values.splice(0..0, [f64::MAX, -f64::MAX]);
+                        }
+                        groups.push((values, f64::from_bits(want) * sign));
+                    }
+                }
+            }
+        }
+        let rows = groups.iter().zip(0..).flat_map(|((values, _), g)| values.iter().map(move |&x| vec![Value::Int(g), Value::Float(x)]));
+        let rows: Vec<Row> = rows.zip(0..).map(|(values, id)| Row { id, texts: vec![None], values, excluded: false }).collect();
+        let parts: Vec<Part> = rows.chunks(70_001).map(|c| build_rows(&s, c)).collect();
+        let aggs = [Agg::Sum(1), Agg::Avg(1)];
+        let check = |found: &[AggState], g: usize, how: &str| {
+            for st in found {
+                let Some(Sum::Float(x)) = st.sum else { panic!("{how}: {st:?}") };
+                assert!(x == groups[g].1, "{how}: {:?} gave {x:e}, not {:e}", groups[g].0, groups[g].1); // (a sum of 0 has no sign)
+            }
+        };
+        for g in (0..groups.len()).step_by(13) {
+            let one = Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Eq, value: Value::Int(g as i64) });
+            let out = Search::new(parts.clone(), one).unwrap().aggregate(&aggs, &[], &mut AllVisible).unwrap();
+            check(&out.groups[0].states, g, "without a key");
+        }
+        let search = Search::new(parts, Pred::True).unwrap();
+        let keys = [GroupKey::Column(0)];
+        let whole = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap().groups;
+        let entries = in_entries(&search, &aggs, &keys, false).groups;
+        let ran = spilling(&search, &aggs, &keys, 1 << 20, 512, false).unwrap();
+        assert!(ran.spilled.is_some());
+        for (found, how) in [(whole, "by a key"), (entries, "in the other layout"), (ran.groups, "from the tapes")] {
+            assert_eq!(found.len(), groups.len());
+            for group in &found {
+                let Value::Int(g) = group.key[0] else { panic!("{:?}", group.key) };
+                check(&group.states, g as usize, how);
+            }
         }
     }
 
