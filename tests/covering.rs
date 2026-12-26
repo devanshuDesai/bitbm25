@@ -1800,6 +1800,26 @@ mod spill {
         }
     }
 
+    /// The distinct floats of one group past the budget are counted however their column is stored: as
+    /// they are too, which a segment keeps where some value has no code.
+    #[test]
+    fn distinct_floats_of_a_plain_column_are_counted() {
+        let s = schema(&[(K::Int, false), (K::Float, false)]);
+        let mut next = rand(77);
+        let row = |id: u64, x: f64| Row { id, texts: vec![None], values: vec![Value::Int(1), Value::Float(x)], excluded: false };
+        let floats: Vec<f64> = (0..10_000).map(|_| f64::from_bits(next())).filter(|x| x.is_finite()).collect();
+        let rows: Vec<Row> = floats.iter().chain(&floats).zip(0..).map(|(x, id)| row(id, *x)).collect(); // (each twice)
+        bitbm25::force_plain_columns(true);
+        let part = build_rows(&s, &rows);
+        bitbm25::force_plain_columns(false);
+        let search = Search::new(vec![part], Pred::True).unwrap();
+        for keys in [vec![], vec![GroupKey::Column(0)]] {
+            let ran = spilling(&search, &[Agg::CountDistinct(1)], &keys, 64 << 10, 512, false).unwrap();
+            assert!(ran.spilled.is_some());
+            assert_eq!(ran.groups[0].states[0].distinct, Some(floats.len() as u64));
+        }
+    }
+
     /// Splitting ends where every value, or every group, is the same: neither a hash nor a range tells
     /// such rows apart.
     #[test]

@@ -1591,8 +1591,8 @@ impl ColumnData {
         }
     }
 
-    /// Row `row`'s value in a PLAIN column of integers, dates, timestamps or booleans as
-    /// `flat::code_of` has it, read straight from its bytes.
+    /// Row `row`'s value in a PLAIN column as `flat::code_of` has it: an integer, a date, a timestamp
+    /// or a boolean straight from its bytes.
     #[inline]
     pub(crate) fn plain_code(&self, row: usize) -> Option<u64> {
         let b = match self.stride {
@@ -1603,7 +1603,8 @@ impl ColumnData {
             [1 | 10, x @ ..] => x.first_chunk().map(|x| u64::from_le_bytes(*x)),
             [9, x @ ..] => x.first_chunk().map(|x| i32::from_le_bytes(*x) as u64),
             [7, x, ..] => Some((*x != 0) as u64),
-            _ => None,
+            [0, ..] | [] => None,
+            _ => crate::flat::code_of(&self.value(row)),
         }
     }
 
