@@ -261,6 +261,28 @@ mod tests {
         assert_eq!(both("x*"), format!("{{{},{},<b>x</b>}}", long(600), long(257)));
     }
 
+    /// What fills `$QUERY_PART` and `$QUERY_LABEL`, on our side alone: Lead writes a part in its internal
+    /// notation there (`SPAN(BEFORE(a, b))`), so t/033 compares highlights under the default tags.
+    #[pg_test]
+    fn highlight_parts_and_labels() {
+        for (doc, query, label, part) in [
+            ("t1", "T1", "t1", "t1"),
+            ("t1 t2", "\"t1 t2\"", "t1-t2", "&quot;t1 t2&quot;"),
+            ("email", "email*", "matches-email", "MATCHES email.*"),
+            ("t1", "t2~1", "t2-1", "t2~1"),
+            ("t1", "t0 TO t2", "t0-to-t2", "t0 TO t2"),
+            ("b", "b AFTER a", "b-after-a", "b AFTER a"),
+            ("fuji apple", "apple OR \"fuji apple\"", "apple fuji-apple", "apple; &quot;fuji apple&quot;"),
+            ("été", "été", "ete", "ete"),
+            ("東", "東", "", "東"),
+        ] {
+            let doc = if query.contains("AFTER") { format!("a {doc}") } else { doc.to_string() };
+            let got = text(&format!("SELECT bitbm25.highlight('{doc}', '<b class=\"$QUERY_LABEL\" title=\"$QUERY_PART\">', '</b>', '{query}')")).unwrap();
+            let tag = format!("<b class=\"{label}\" title=\"{part}\">");
+            assert!(got.contains(&tag), "{query} in {doc}: {got}, not {tag}");
+        }
+    }
+
     #[pg_test]
     fn highlight_not_excluded() {
         assert_eq!(text("SELECT bitbm25.highlight('a b c', query => 'a OR (b AND NOT c)', tokenizer => 'whitespace')").unwrap(), "<b>a</b> <b>b</b> c");
@@ -2234,6 +2256,39 @@ mod tests {
 
     fn plan_of(sql: &str) -> String {
         Spi::connect(|c| c.select(&format!("EXPLAIN (VERBOSE, COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// A score without elision is BM25's: for every row that a query of terms finds, the formula
+    /// computed in SQL from `tokenize`'s tokens, within 1e-6 (a `real` has 6e-8). t/033 can't ask this of
+    /// Lead, whose `tin.full_score` rounds what it computes from.
+    #[pg_test]
+    fn score_is_the_bm25_formula() {
+        Spi::run("CREATE TABLE fs (id int, body text); INSERT INTO fs SELECT n, t FROM bitbm25.test_corpus(3000, 41, 40) WITH ORDINALITY AS c(t, n); INSERT INTO fs VALUES (3001, NULL), (3002, ''), (3003, 'running runs run t1 t1 t1'), (3004, repeat('t7 ', 500))").unwrap();
+        let mut rows = 0;
+        for (index, options) in [("positions = true", ""), ("stemmer = 'en', tokenizer = 'whitespace'", ", stemmer => 'en', tokenizer => 'whitespace'")] {
+            Spi::run(&format!(
+                "DROP INDEX IF EXISTS fs_idx; CREATE INDEX fs_idx ON fs USING bitbm25 (body) WITH ({index});
+                 DROP TABLE IF EXISTS tf; CREATE TABLE tf AS SELECT id, token, count(*)::float8 AS tf FROM fs, bitbm25.tokenize(body{options}) GROUP BY 1, 2"
+            ))
+            .unwrap();
+            for (query, terms) in [("t1", "t1"), ("t0 OR t7 OR t150", "t0,t7,t150"), ("t1 AND t3", "t1,t3"), ("running OR t1", if options.is_empty() { "running,t1" } else { "run,t1" }), ("t290 OR nosuchterm", "t290")] {
+                for (k1, b) in [(1.2, 0.75), (0.9, 0.4), (2.0, 0.0), (0.0, 1.0)] {
+                    let (worst, n, apart) = Spi::get_three::<f64, i64, i64>(&format!(
+                        "WITH f AS (SELECT count(body)::float8 AS n, (SELECT sum(tf) FROM tf) / count(body) AS avgdl FROM fs),
+                              dl AS (SELECT id, sum(tf) AS dl FROM tf GROUP BY id),
+                              df AS (SELECT token, count(*)::float8 AS df FROM tf WHERE token = ANY ('{{{terms}}}') GROUP BY token),
+                              want AS (SELECT id, sum(ln(1 + (n - df + 0.5) / (df + 0.5)) * tf * ({k1} + 1) / (tf + {k1} * (1 - {b} + {b} * dl / avgdl))) AS score
+                                       FROM tf JOIN df USING (token) JOIN dl USING (id), f GROUP BY id),
+                              got AS (SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => {k1}, b => {b})::float8 AS score FROM fs WHERE body ==> '{query}')
+                         SELECT max(abs(got.score / want.score - 1)), count(got.id), count(*) FILTER (WHERE want.id IS NULL) FROM got LEFT JOIN want USING (id)"
+                    ))
+                    .unwrap();
+                    assert!(worst.unwrap() < 1e-6 && apart == Some(0), "{query} with k1 {k1}, b {b} ({index}): {worst:?} apart, {apart:?} rows without a term");
+                    rows += n.unwrap();
+                }
+            }
+        }
+        assert!(rows > 20_000, "only {rows} scores compared");
     }
 
     #[pg_test]

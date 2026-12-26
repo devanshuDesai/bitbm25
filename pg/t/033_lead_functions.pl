@@ -1,10 +1,16 @@
 # Piece 4's functions against PlanetScale's Lead (the open-source, TIN-compatible extension; AGPL,
 # run and never copied): the same 20,000 texts as t/030_lead_compat.pl, at TIN's defaults, under
-# tokenizer 'whitespace' and with stemmer 'en'; equal highlights (default tags and both
-# placeholders) for the `same` queries of t/lead_queries.txt, equal tokenize output for every
-# option TIN's tin.tokenize takes, equal maybe_quote; scores, max_score and score_inspect within
-# relative 1e-4 (part B). Needs a Lead server (scripts/lead-fixtures.sh
-# shows the image); set LEAD_PORT (and LEAD_PASSWORD, default "fixtures").
+# tokenizer 'whitespace' and with stemmer 'en'; equal highlights for the `same` queries of
+# t/lead_queries.txt, equal tokenize output for every option TIN's tin.tokenize takes, equal
+# maybe_quote; score and max_score within relative 3e-4, score_inspect within 1e-4 (part B). Needs a
+# Lead server (scripts/lead-fixtures.sh shows the image); set LEAD_PORT (and LEAD_PASSWORD, default
+# "fixtures").
+# Two things are compared elsewhere, without Lead (pg/src/functions_tests.rs):
+# - $QUERY_PART and $QUERY_LABEL (highlight_parts_and_labels): Lead fills them with its internal
+#   notation, SPAN(BEFORE(a, b)) for a BEFORE b, and we with the part as TINQL writes it. So
+#   highlights are compared with the default tags alone.
+# - our score without elision (score_is_the_bm25_formula): Lead's tin.full_score rounds what it
+#   computes from, which moves one term's score by up to 6.8%, so ours is held to the formula.
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -77,23 +83,20 @@ close($qf);
 # the plan's named cases, then the file's
 unshift @queries, 'a BEFORE b', 'email*', '*tion', 't?1', 'apple~1', '"apple pie"', 'apple AND NOT pie', 'running';
 @queries = @queries[0 .. ($#queries < 199 ? $#queries : 199)];
-my $tags = q{'<b class="$QUERY_LABEL" title="$QUERY_PART">', '</b>'};
 my $n = 0;
 for my $q (@queries) {
 	my $set = $q =~ /[^"\s]~\d/ ? "SET bitbm25.fuzzy_transposition_cost = 2;\n" : '';
 	for my $table ('docs', 'docs_ws', 'docs_en') {
-		for my $t ('', ", $tags") {
-			# each matching row's highlight, of the first 200 matches (named by id: the ==> that highlight
-			# reads must be on the table, not on the output of a subquery with a LIMIT)
-			my $sql = "SELECT coalesce(md5(string_agg(id || ':' || %s(body$t), E'\\n' ORDER BY id)), '') FROM $table WHERE body ==> :'q' AND id IN (SELECT id FROM $table WHERE body ==> :'q' ORDER BY id LIMIT 200)";
-			my ($ret, $ours, $our_err) = $node->psql('postgres', $set . sprintf($sql, 'bitbm25.highlight'), extra_params => ['-v', "q=$q"]);
-			my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n" . sprintf($sql, 'tin.highlight') . ';', q => $q);
-			is($ret == 0 ? $ours : "error: $our_err", $their_err eq '' ? $theirs : "error: $their_err", "highlight $table$t: $q");
-			$n++;
-		}
+		# each matching row's highlight, of the first 200 matches (named by id: the ==> that highlight
+		# reads must be on the table, not on the output of a subquery with a LIMIT)
+		my $sql = "SELECT coalesce(md5(string_agg(id || ':' || %s(body), E'\\n' ORDER BY id)), '') FROM $table WHERE body ==> :'q' AND id IN (SELECT id FROM $table WHERE body ==> :'q' ORDER BY id LIMIT 200)";
+		my ($ret, $ours, $our_err) = $node->psql('postgres', $set . sprintf($sql, 'bitbm25.highlight'), extra_params => ['-v', "q=$q"]);
+		my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n" . sprintf($sql, 'tin.highlight') . ';', q => $q);
+		is($ret == 0 ? $ours : "error: $our_err", $their_err eq '' ? $theirs : "error: $their_err", "highlight $table: $q");
+		$n++;
 	}
 }
-cmp_ok($n, '>=', 6 * 100, "$n highlight comparisons");
+cmp_ok($n, '>=', 3 * 100, "$n highlight comparisons");
 
 # (ordered by bytes from here on: Lead's image has a database of another locale)
 # ---- lead_tokenize_equal ----
@@ -121,40 +124,36 @@ my $ours = $node->safe_psql('postgres', "SELECT string_agg(bitbm25.maybe_quote(w
 my ($theirs) = lead("SELECT string_agg(tin.maybe_quote(w), E'\\n' ORDER BY w COLLATE \"C\") FROM (VALUES $wv) v(w);");
 is($ours, $theirs, scalar(@words) . " words quoted alike");
 
-# ---- lead_scores_equal (part B): the scoring functions within relative 1e-4 ----
+# ---- lead_scores_equal (part B): the scoring functions within what Lead rounds ----
 # the score_stop_words both sides apply under TIN's default elision (dense_ratio 0.1)
 my $sc = q{CREATE TABLE docs_sc AS SELECT * FROM docs; CREATE INDEX docs_sc_idx ON docs_sc USING %s (body) WITH (score_stop_words = 'the,and,of'%s);};
 $node->safe_psql('postgres', sprintf($sc, 'bitbm25', ', positions = true')); # (Lead's always has them)
 lead('DROP TABLE IF EXISTS docs_sc; ' . sprintf($sc, 'tin', ''));
 
-# Rows `key|v1|v2..` of both sides: the same keys in order, each value within relative 1e-4.
+# Rows `key|v1|v2..` of both sides: the same keys in order, each value within relative $most.
 sub close_rows {
-	my ($ours, $theirs, $name) = @_;
+	my ($ours, $theirs, $most, $name) = @_;
 	my @o = split /\n/, $ours;
 	my @t = split /\n/, $theirs;
 	my @bad = grep {
 		my ($ok, @ov) = split /\|/, $o[$_];
 		my ($tk, @tv) = split /\|/, ($t[$_] // '');
-		$ok ne ($tk // '') || @ov != @tv || grep { abs($ov[$_] - $tv[$_]) > 1e-4 * (abs($tv[$_]) || 1) } 0 .. $#ov;
+		$ok ne ($tk // '') || @ov != @tv || grep { abs($ov[$_] - $tv[$_]) > $most * (abs($tv[$_]) || 1) } 0 .. $#ov;
 	} 0 .. $#o;
 	ok(@o == @t && !@bad, $name) or diag("ours: @o[0 .. ($#o < 2 ? $#o : 2)]\ntheirs: @t[0 .. ($#t < 2 ? $#t : 2)]");
 }
 
-# (ours, Lead's) value columns, for the first 50 matching rows by id
-my @calls = (
-	['bitbm25.score(ctid, dense_ratio => NULL, k1 => 0.9, b => 0.4)', 'tin.full_score(ctid, 0.9, 0.4)'],
-	['bitbm25.score(ctid, dense_ratio => 0.1), bitbm25.max_score(ctid)', 'tin.score(ctid), tin.max_score(ctid)'],
-);
 my $m = 0;
 for my $q (@queries[0 .. ($#queries < 59 ? $#queries : 59)]) {
-	for my $c (@calls) {
-		my $sql = "SELECT id, %s FROM docs_sc WHERE body ==> :'q' ORDER BY id LIMIT 50";
-		my ($ret, $ours, $our_err) = $node->psql('postgres', sprintf($sql, $c->[0]), extra_params => ['-v', "q=$q"]);
-		my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n" . sprintf($sql, $c->[1]) . ';', q => $q);
+	# the first 50 matching rows by id
+	my $sql = "SELECT id, %s FROM docs_sc WHERE body ==> :'q' ORDER BY id LIMIT 50";
+	{
+		my ($ret, $ours, $our_err) = $node->psql('postgres', sprintf($sql, 'bitbm25.score(ctid, dense_ratio => 0.1), bitbm25.max_score(ctid)'), extra_params => ['-v', "q=$q"]);
+		my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n" . sprintf($sql, 'tin.score(ctid), tin.max_score(ctid)') . ';', q => $q);
 		if ($ret != 0 || $their_err ne '') {
-			is($ret == 0 ? '' : "error: $our_err", $their_err eq '' ? '' : "error: $their_err", "$c->[1]: $q");
+			is($ret == 0 ? '' : "error: $our_err", $their_err eq '' ? '' : "error: $their_err", "score and max_score: $q");
 		} else {
-			close_rows($ours, $theirs, "$c->[1]: $q");
+			close_rows($ours, $theirs, 3e-4, "score and max_score: $q");
 		}
 		$m++;
 	}
@@ -165,10 +164,10 @@ for my $q (@queries[0 .. ($#queries < 59 ? $#queries : 59)]) {
 	if ($ret != 0 || $their_err ne '') {
 		is($ret == 0 ? '' : "error: $our_err", $their_err eq '' ? '' : "error: $their_err", "score_inspect: $q");
 	} else {
-		close_rows($ours, $theirs, "score_inspect: $q");
+		close_rows($ours, $theirs, 1e-4, "score_inspect: $q");
 	}
 }
-cmp_ok($m, '>=', 2 * 50, "$m score comparisons");
+cmp_ok($m, '>=', 50, "$m score comparisons");
 
 $node->stop;
 done_testing();
