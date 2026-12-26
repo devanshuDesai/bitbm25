@@ -159,10 +159,11 @@ pub(crate) fn head(word: &[u8], from: usize) -> u64 {
     u64::from_be_bytes(head)
 }
 
-/// For each key, a number (from 1) for the codes of one part's dictionary. Only a cache: without it a
-/// keyword is found by its bytes. One is made once a quarter as many rows of the part were looked up so
-/// as it has entries, 4 bytes each, and only where a code has two rows or more: so it takes at most 16
-/// bytes for a row met. The next part's takes its place, and it gives way to what can't be left out.
+/// For each key, the numbers (from 1) of the codes of one part's dictionary. Only a cache: without it a
+/// keyword is found by its bytes. It takes 4 bytes for each entry of the dictionary, and is made where an
+/// entry has two rows or more, once a quarter as many rows as there are entries were looked up by their
+/// bytes: at most 16 bytes for a row met. The next part's takes its place, and it gives way to what can't
+/// be left out.
 pub(crate) struct Memos {
     by_key: Vec<Memo>,
     most: usize, // the most bytes of one
@@ -173,7 +174,7 @@ pub(crate) struct Memos {
 struct Memo {
     part: usize,
     numbers: Vec<u32>, // by code; 0 for one not met since it was made
-    missed: usize, // the rows looked up without
+    missed: usize, // the rows of the part that were looked up by their bytes, before it was made
 }
 
 impl Memos {

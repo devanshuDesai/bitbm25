@@ -1,8 +1,8 @@
-//! Groups held in words of 8 bytes: where every key is a column whose values are one word each or a
-//! keyword, which gets a number for one (`keywords`), and every aggregate a count, a sum or average, or
-//! an extreme. A group is one run of words in a vector:
-//! 48 bytes for a count and a sum by one key, and some 16 more in the table that finds it, where an
-//! entry of `Groups`, whose states fit every aggregate, takes several hundred, in three allocations.
+//! Groups held in words of 8 bytes: where every key is a column whose values are one word each, or a
+//! keyword, whose number is its word (`keywords`), and every aggregate a count, a sum or average, or an
+//! extreme. A group is one run of words in a vector: 48 bytes for a count and a sum by one key, and some
+//! 16 more in the table that finds it, where an entry of `Groups`, whose states fit every aggregate,
+//! takes several hundred, in three allocations.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -194,6 +194,11 @@ impl Plan {
         self.named
     }
 
+    /// Whether a key or an aggregate reads a column of keywords.
+    pub(crate) fn reads_keywords(&self) -> bool {
+        self.named || self.keep.iter().any(|k| k.1 == ColumnKind::Keyword)
+    }
+
     /// A row's key, for whose keys `word` has a word each: the words, and which keys are NULL.
     #[inline]
     fn key(&self, mut word: impl FnMut(usize, u16, &ColumnKind) -> Option<u64>) -> ([u64; MAX_KEYS], u64) {
@@ -262,7 +267,7 @@ pub(crate) struct Flat {
 pub(crate) struct Table(Vec<u64>);
 
 impl Table {
-    /// The number of the item whose hash is `h` and that is the `same`.
+    /// The number of the item that has hash `h` and is `same`, given its number: hashes can be equal.
     #[inline]
     pub(crate) fn find(&self, h: u64, same: impl Fn(usize) -> bool) -> Option<usize> {
         if self.0.is_empty() {
@@ -473,6 +478,7 @@ impl Flat {
     /// Group `g`'s key.
     fn key(&self, g: usize) -> io::Result<Vec<Value<'static>>> {
         let mut key = reserved(self.plan.keys.len())?;
+        // (numbers alone, whose groups cost little else: the words at once)
         if !self.plan.named {
             let g = &self.words[g * self.plan.width..];
             let nulls = g[self.plan.held] >> NULLS;

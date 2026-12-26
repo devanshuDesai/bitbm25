@@ -302,7 +302,7 @@ struct Beside {
 pub(crate) struct Overflow {
     /// The share of the rows that filled it.
     pub(crate) share: f64,
-    /// The key of the group with the most rows, as canonical bytes.
+    /// The key of the group with the most rows, as `Groups::largest` gives it.
     pub(crate) largest: Option<Vec<u8>>,
     pub(crate) peak: usize,
 }
@@ -382,6 +382,7 @@ pub(crate) struct Rows<'a> {
     key: Vec<Value<'static>>,        // the row's key
     bytes: Vec<u8>,                  // ... as canonical bytes
     memo: Memo,
+    places: bool, // groups in words read keywords
     marks: Option<Box<Marks>>, // what splits read keywords as, for groups in words (`split_by`)
 }
 
@@ -395,7 +396,7 @@ impl<'a> Rows<'a> {
         // (as many columns as a sixteenth of the budget holds a block's codes of: others are read by row)
         coded.truncate(m.share(16) / std::mem::size_of::<(u16, u64, [u64; 64])>());
         let blk = m.exact(coded.len())?;
-        Ok(Rows { views, asked, dict_keys, coded, blk, buf: [0; 64], key: Vec::with_capacity(keys.len()), bytes: Vec::new(), memo: Memo::new(if asked.words.is_some() { 0 } else { views.len() * keys.len() }, m)?, marks: None })
+        Ok(Rows { views, asked, dict_keys, coded, blk, buf: [0; 64], key: Vec::with_capacity(keys.len()), bytes: Vec::new(), memo: Memo::new(if asked.words.is_some() { 0 } else { views.len() * keys.len() }, m)?, places: asked.words.as_ref().is_some_and(|plan| plan.reads_keywords()), marks: None })
     }
 
     /// Block `b`'s codes for rows `m` unpacked at once (its header read once, not per row): the
@@ -404,12 +405,21 @@ impl<'a> Rows<'a> {
     pub(crate) fn unpack(&mut self, part: usize, b: u32, m: u64) {
         self.blk.clear();
         for &c in &self.coded {
-            let Some(col) = self.views[part].0.columns.get(c as usize) else { continue };
-            let mut ok = col.block_codes(b, m, &mut self.buf);
-            if ok.is_none() && self.asked.words.is_some() {
-                ok = col.block_places(b, m, &mut self.buf); // (groups in words read a keyword by its place alone)
+            if let Some(ok) = self.views[part].0.columns.get(c as usize).and_then(|col| col.block_codes(b, m, &mut self.buf)) {
+                self.blk.push((c, ok, self.buf));
             }
-            if let Some(ok) = ok {
+        }
+        if self.places {
+            self.unpack_places(part, b, m);
+        }
+    }
+
+    /// `unpack` for the keywords that groups in words read by their places. (Apart from the others, whose
+    /// loop is an instruction a value longer with this one beside it.)
+    #[inline(never)]
+    fn unpack_places(&mut self, part: usize, b: u32, m: u64) {
+        for &c in &self.coded {
+            if let Some(ok) = self.views[part].0.columns.get(c as usize).and_then(|col| col.block_places(b, m, &mut self.buf)) {
                 self.blk.push((c, ok, self.buf));
             }
         }
@@ -518,7 +528,10 @@ impl<'a> Rows<'a> {
 
     /// Whether a row's value in column `c` is NULL.
     pub(crate) fn is_null(&self, part: usize, row: usize, c: u16) -> bool {
-        self.views[part].0.columns.get(c as usize).is_none_or(|col| col.is_null(row))
+        match self.blk.iter().find(|x| x.0 == c) {
+            Some((_, ok, _)) => ok >> (row & 63) & 1 == 0,
+            None => self.views[part].0.columns.get(c as usize).is_none_or(|col| col.is_null(row)),
+        }
     }
 
     /// Adds a row to `groups`, which aren't held in words: `pass` says which aggregates' FILTERs hold, `score` its score.

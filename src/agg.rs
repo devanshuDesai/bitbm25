@@ -2441,7 +2441,8 @@ impl Groups {
         }
     }
 
-    /// The key of the group with the most rows, as canonical bytes. None without groups.
+    /// The key of the group with the most rows, as canonical bytes, or of groups in words as
+    /// `Plan::whole_key` makes it. None without groups.
     pub(crate) fn largest(&self) -> Option<Vec<u8>> {
         if let Some(flat) = &self.flat {
             return flat.largest();
