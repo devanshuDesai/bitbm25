@@ -194,6 +194,7 @@ impl Search {
         // without a key every row is of the one group, whose tape is the last
         let mut to = Split { outs: Outs::new(n + keyed as usize, format.size(), &**tapes.borrow(), &mut m)?, hasher: Default::default(), words: asked.words.as_ref().map(|_| Mix::new()), tapes: n, largest: over.largest };
         let mut rows = Rows::new(&views, asked, &mut m)?;
+        rows.split_by(&mut to.largest, &m);
         // the rows to ask about, and their records: as many as a sixteenth of the budget holds
         let size = format.size();
         let most = (m.share(16) / (size + std::mem::size_of::<(u64, u32)>())).clamp(64, u32::MAX as usize);
@@ -712,8 +713,9 @@ impl Spiller<'_> {
     /// The next groups of `run`, read from as many tapes as it takes to find a tape that fits.
     fn next(&mut self, run: &mut Run) -> io::Result<Option<Made>> {
         while let Some(tape) = run.tapes.pop() {
-            // (one group is made in one pass, whether it would fit or not, where it needs no other)
-            let one = tape.one && run.asked.aggs.iter().all(|a| self.code(a).is_some() || agg::sized(a) == *a);
+            // (one group is made in one pass, whether it would fit or not, where it needs no other; in words it
+            // fits but for thousands of aggregates)
+            let one = tape.one && run.asked.words.is_none() && run.asked.aggs.iter().all(|a| self.code(a).is_some() || agg::sized(a) == *a);
             let loaded = if one { None } else { Some(self.load(run, &tape)?) };
             let made: Made = match loaded {
                 Some(Loaded::Groups(g)) => g.made(),
@@ -771,7 +773,7 @@ impl Spiller<'_> {
         let mut r = self.read(tape, &mut m)?;
         let mut rows = Rows::new(self.views, &run.asked, &mut m)?;
         let mut groups = Groups::new(run.asked.aggs.clone(), &|c| self.search.scale_of(c), !run.asked.keys.is_empty(), Cx::new(m));
-        groups.flat = run.asked.words.clone().map(|plan| Box::new(Flat::new(plan, self.search.parts.clone())));
+        groups.flat = run.asked.words.clone().map(|plan| Box::new(Flat::new(plan, self.search.parts.clone(), &groups.cx.meter)));
         let (mut key, mut first) = (Vec::with_capacity(1), Vec::new());
         let read = self.each(run, tape, &mut r, &mut rows, &mut |rows, t| {
             let holds = |i: usize| Format::holds(t.rec, &run.asked.per_agg[i]);
@@ -786,7 +788,10 @@ impl Spiller<'_> {
             };
             if added.is_err() && groups.is_empty() {
                 // not one group fits: this row's is the largest
-                key_of(rows, &t, &mut first, &mut groups.cx.meter)?;
+                match run.asked.words {
+                    Some(_) => first = rows.whole_key(t.part, t.row),
+                    None => key_of(rows, &t, &mut first, &mut groups.cx.meter)?,
+                }
             }
             added
         });
@@ -809,6 +814,7 @@ impl Spiller<'_> {
         let mut to = Split { outs: Outs::new(n + 1, size, &**self.tapes.borrow(), &mut m)?, hasher: Default::default(), words: run.asked.words.as_ref().map(|_| Mix::new()), tapes: n, largest: Some(largest) };
         let mut r = self.read(tape, &mut m)?;
         let mut rows = Rows::new(self.views, &run.asked, &mut m)?;
+        rows.split_by(&mut to.largest, &m);
         let mut key = Vec::new();
         self.each(run, tape, &mut r, &mut rows, &mut |rows, t| {
             key_of(rows, &t, &mut key, &mut m)?;

@@ -1,5 +1,6 @@
-//! Groups held in words of 8 bytes: where every key is a column whose values are one word each, and
-//! every aggregate a count, a sum or average, or an extreme. A group is one run of words in a vector:
+//! Groups held in words of 8 bytes: where every key is a column whose values are one word each or a
+//! keyword, which gets a number for one (`keywords`), and every aggregate a count, a sum or average, or
+//! an extreme. A group is one run of words in a vector:
 //! 48 bytes for a count and a sum by one key, and some 16 more in the table that finds it, where an
 //! entry of `Groups`, whose states fit every aggregate, takes several hundred, in three allocations.
 
@@ -12,6 +13,7 @@ use std::sync::Arc;
 
 use crate::agg::{self, Acc, Agg, AggOutput, AggState, BigSum, Finished, Group, Sum, MAX_DSCALE};
 use crate::aggregate::Rows;
+use crate::keywords::{head, shared, Memos, Names, LARGEST};
 use crate::meter::{buffer_of, held, reserved, Meter};
 use crate::value::pg_cmp;
 use crate::{column, ColumnKind, ColumnSpec, Decimal, GroupKey, Part, Value};
@@ -136,10 +138,13 @@ enum Keep {
     Extreme(usize, u16, Ordering),
 }
 
-/// How a call's groups are held in words: each is `width` of them, its keys' codes (0 for NULL), which
-/// keys are NULL with its rows, and what its aggregates keep.
+/// How a call's groups are held in words: each is `width` of them, its keys' codes or their keywords'
+/// numbers (0 for NULL), which keys are NULL with its rows, and what its aggregates keep. One keyword
+/// alone is no word of its group: its number is the group's own.
 pub(crate) struct Plan {
     keys: Vec<(u16, ColumnKind)>,
+    named: bool, // some key is a keyword
+    held: usize, // the words of a group before its rows
     keep: Vec<(Keep, ColumnKind)>, // per aggregate; its column's kind
     width: usize,
 }
@@ -153,8 +158,11 @@ impl Plan {
         }
         let word = |c: u16| Some(&columns[c as usize]).filter(|s| one_word(s)).map(|s| s.kind.clone());
         let kind = |c: u16| columns[c as usize].kind.clone();
-        let keys = keys.iter().map(|k| if let GroupKey::Column(c) = k { Some((*c, word(*c)?)) } else { None }).collect::<Option<Vec<_>>>()?;
-        let mut width = keys.len() + 1;
+        let keyword = |c: u16| Some(ColumnKind::Keyword).filter(|k| columns[c as usize].kind == *k && !columns[c as usize].multi);
+        let keys = keys.iter().map(|k| if let GroupKey::Column(c) = k { Some((*c, word(*c).or_else(|| keyword(*c))?)) } else { None }).collect::<Option<Vec<_>>>()?;
+        let named = keys.iter().any(|k| k.1 == ColumnKind::Keyword);
+        let held = if named && keys.len() == 1 { 0 } else { keys.len() };
+        let mut width = held + 1;
         let keep = aggs.iter().map(|a| {
             let at = width;
             let (keep, kind, words) = match *agg::base_agg(a) {
@@ -173,15 +181,25 @@ impl Plan {
             Some((keep, kind))
         });
         let keep = keep.collect::<Option<Vec<_>>>()?;
-        Some(Plan { keys, keep, width })
+        Some(Plan { keys, named, held, keep, width })
     }
 
-    /// A row's key, whose columns' codes `code` has: a word each, and which of them are NULL.
+    /// The columns of the keys, and their kinds.
+    pub(crate) fn keys(&self) -> &[(u16, ColumnKind)] {
+        &self.keys
+    }
+
+    /// Whether some key is a keyword.
+    pub(crate) fn named(&self) -> bool {
+        self.named
+    }
+
+    /// A row's key, for whose keys `word` has a word each: the words, and which keys are NULL.
     #[inline]
-    fn key(&self, code: &dyn Fn(u16) -> Option<u64>) -> ([u64; MAX_KEYS], u64) {
+    fn key(&self, mut word: impl FnMut(usize, u16, &ColumnKind) -> Option<u64>) -> ([u64; MAX_KEYS], u64) {
         let (mut key, mut nulls) = ([0; MAX_KEYS], 0);
-        for (i, (c, _)) in self.keys.iter().enumerate() {
-            match code(*c) {
+        for (i, (c, kind)) in self.keys.iter().enumerate() {
+            match word(i, *c, kind) {
                 Some(x) => key[i] = x,
                 None => nulls |= 1 << i,
             }
@@ -191,9 +209,31 @@ impl Plan {
 
     /// `key` as bytes: its words, then which are NULL.
     #[inline]
-    pub(crate) fn key_into(&self, code: &dyn Fn(u16) -> Option<u64>, out: &mut Vec<u8>) {
-        let (key, nulls) = self.key(code);
+    pub(crate) fn key_into(&self, word: impl FnMut(usize, u16, &ColumnKind) -> Option<u64>, out: &mut Vec<u8>) {
+        let (key, nulls) = self.key(word);
         key[..self.keys.len()].iter().chain([&nulls]).for_each(|w| out.extend_from_slice(&w.to_ne_bytes()));
+    }
+
+    /// Which keys are NULL in what `key_into` made.
+    pub(crate) fn nulls_of(&self, key: &[u8]) -> u64 {
+        u64::from_ne_bytes(key[8 * self.keys.len()..][..8].try_into().expect("8 bytes"))
+    }
+
+    /// A key that tells its group from every other in any pass: as `key_into` makes it, `LARGEST` for a
+    /// keyword's word, and after that the keywords, each after its length.
+    pub(crate) fn whole_key(&self, code: &dyn Fn(usize, u16) -> Option<u64>, keyword: &dyn Fn(usize, u16) -> Option<Vec<u8>>) -> Vec<u8> {
+        let (mut out, mut words) = (Vec::new(), Vec::new());
+        let word = |i: usize, c: u16, kind: &ColumnKind| match kind {
+            ColumnKind::Keyword => keyword(i, c).map(|w| {
+                words.extend((w.len() as u32).to_ne_bytes());
+                words.extend(w);
+                LARGEST as u64
+            }),
+            _ => code(i, c),
+        };
+        self.key_into(word, &mut out);
+        out.append(&mut words);
+        out
     }
 }
 
@@ -209,13 +249,72 @@ pub(crate) struct Flat {
     parts: Arc<[Part]>, // what the words' places are in
     words: Vec<u64>,
     wide: Vec<Acc>, // the sums that three words don't hold
-    table: Vec<u64>, // open addressing: 0, or the top half of a key's hash above its group's number from 1
+    table: Table, // the groups by their keys' hashes; empty where a keyword's number is its group's
+    names: Vec<Names>, // per key, where one is a keyword
+    memos: Memos,
+    text: usize, // the bytes of every group's keywords, where they share them
     mix: Mix,
 }
 
+/// Items found by their hash: open addressing, each slot 0, or the top half of an item's hash above its
+/// number from 1.
+#[derive(Default)]
+pub(crate) struct Table(Vec<u64>);
+
+impl Table {
+    /// The number of the item whose hash is `h` and that is the `same`.
+    #[inline]
+    pub(crate) fn find(&self, h: u64, same: impl Fn(usize) -> bool) -> Option<usize> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut at = h as usize & (self.0.len() - 1);
+        while self.0[at] != 0 {
+            let e = self.0[at];
+            if e >> 32 == h >> 32 && same(e as u32 as usize - 1) {
+                return Some(e as u32 as usize - 1);
+            }
+            at = (at + 1) & (self.0.len() - 1);
+        }
+        None
+    }
+
+    /// How many slots it takes for one item more than `n`; None where it has them.
+    #[inline]
+    pub(crate) fn short(&self, n: usize) -> Option<usize> {
+        ((n + 1) * 4 > self.0.len() * 3).then(|| ((n + 1) * 4 / 3 + 1).next_power_of_two().max(16))
+    }
+
+    /// `size` slots for `items`, each a number and its hash. The slots it has go first.
+    pub(crate) fn resize(&mut self, size: usize, items: impl Iterator<Item = (usize, u64)>, m: &mut Meter) -> io::Result<()> {
+        self.drop_slots(m);
+        let mut slots = m.exact(size)?;
+        slots.resize(size, 0);
+        self.0 = slots;
+        items.for_each(|(i, h)| self.enter(h, i));
+        Ok(())
+    }
+
+    pub(crate) fn drop_slots(&mut self, m: &mut Meter) {
+        m.give(buffer_of(&self.0));
+        self.0 = Vec::new();
+    }
+
+    /// Item `i`, whose hash is `h` and which isn't in it.
+    pub(crate) fn enter(&mut self, h: u64, i: usize) {
+        let mut at = h as usize & (self.0.len() - 1);
+        while self.0[at] != 0 {
+            at = (at + 1) & (self.0.len() - 1);
+        }
+        self.0[at] = h >> 32 << 32 | (i as u64 + 1);
+    }
+}
+
 impl Flat {
-    pub(crate) fn new(plan: Arc<Plan>, parts: Arc<[Part]>) -> Flat {
-        Flat { plan, parts, words: Vec::new(), wide: Vec::new(), table: Vec::new(), mix: Mix::new() }
+    /// For the rows of `parts`; what it keeps to find keywords by is a share of `m`'s budget.
+    pub(crate) fn new(plan: Arc<Plan>, parts: Arc<[Part]>, m: &Meter) -> Flat {
+        let names: Vec<Names> = if plan.named { plan.keys.iter().map(|k| Names::new(k.0)).collect() } else { Vec::new() };
+        Flat { memos: Memos::new(names.len(), m), plan, parts, words: Vec::new(), wide: Vec::new(), table: Table::default(), names, text: 0, mix: Mix::new() }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -229,10 +328,14 @@ impl Flat {
     /// Adds row `row` of part `part`: `pass` says which aggregates' FILTERs hold.
     #[inline]
     pub(crate) fn add(&mut self, rows: &Rows, part: usize, row: usize, pass: &dyn Fn(usize) -> bool, m: &mut Meter) -> io::Result<()> {
-        let k = self.plan.keys.len();
         let code = |c: u16| rows.code(part, row, c);
-        let (key, nulls) = self.plan.key(&code);
-        let at = self.place(&key[..k], nulls, m)?;
+        let k = self.plan.held;
+        let at = if self.plan.named {
+            self.place_named(rows, part, row, m)?
+        } else {
+            let (key, nulls) = self.plan.key(|_, c, _| code(c));
+            self.place(&key[..k], nulls, m)?
+        };
         let group = &mut self.words[at..at + self.plan.width];
         group[k] += 1;
         for (i, (keep, kind)) in self.plan.keep.iter().enumerate() {
@@ -275,74 +378,123 @@ impl Flat {
     }
 
     /// Where the words of the group of `key` begin: its own, or a new group's.
-    #[inline]
+    #[inline(always)] // (called from two places, it is a call a row)
     fn place(&mut self, key: &[u64], nulls: u64, m: &mut Meter) -> io::Result<usize> {
-        let (k, h) = (key.len(), Flat::hash(self.mix, key, nulls));
-        if !self.table.is_empty() {
-            let mut i = h as usize & (self.table.len() - 1);
-            while self.table[i] != 0 {
-                let e = self.table[i];
-                if e >> 32 == h >> 32 {
-                    let at = (e as u32 as usize - 1) * self.plan.width;
-                    if self.words[at + k] >> NULLS == nulls && self.words[at..at + k].iter().zip(key).all(|(x, y)| x == y) {
-                        return Ok(at);
-                    }
-                }
-                i = (i + 1) & (self.table.len() - 1);
-            }
+        let (k, width, h) = (key.len(), self.plan.width, Flat::hash(self.mix, key, nulls));
+        let words = &self.words;
+        match self.table.find(h, |i| words[i * width + k] >> NULLS == nulls && words[i * width..i * width + k].iter().zip(key).all(|(x, y)| x == y)) {
+            Some(i) => Ok(i * width),
+            None => self.new_group(key, nulls, h, m),
         }
-        self.new_group(key, nulls, h, m)
+    }
+
+    /// `place` for a row with a keyword among its keys.
+    #[inline(never)]
+    fn place_named(&mut self, rows: &Rows, part: usize, row: usize, m: &mut Meter) -> io::Result<usize> {
+        let Flat { plan, parts, names, memos, mix, .. } = self;
+        let mut number = |i: usize, c: u16, m: &mut Meter| match rows.place(part, row, c) {
+            Some(at) => names[i].number(i, parts, part, at, *mix, memos, m),
+            None => Ok(None),
+        };
+        if plan.held > 0 {
+            let mut refused = None;
+            let (key, nulls) = plan.key(|i, c, kind| match kind {
+                ColumnKind::Keyword => number(i, c, m).unwrap_or_else(|e| { refused = Some(e); None }).map(|n| n as u64),
+                _ => rows.code(part, row, c),
+            });
+            let held = plan.held;
+            return match refused {
+                None => self.place(&key[..held], nulls, m),
+                Some(e) => Err(e),
+            };
+        }
+        let (n, nulls) = match number(0, plan.keys[0].0, m)? {
+            Some(n) => (n, 0),
+            None => (names[0].null(memos, m)?, 1),
+        };
+        let at = n as usize * plan.width;
+        if at == self.words.len() { self.new_group(&[], nulls, 0, m) } else { Ok(at) }
     }
 
     #[inline(never)]
     fn new_group(&mut self, key: &[u64], nulls: u64, h: u64, m: &mut Meter) -> io::Result<usize> {
-        let n = self.len();
-        if (n + 1) * 4 > self.table.len() * 3 {
-            // the table is made again from the groups, at the size they need: the old one goes first
-            m.give(buffer_of(&self.table));
-            let size = ((n + 1) * 4 / 3 + 1).next_power_of_two().max(16);
-            self.table = Vec::new();
-            let mut table = m.exact(size)?;
-            table.resize(size, 0);
-            self.table = table;
-            for (i, g) in self.words.chunks_exact(self.plan.width).enumerate() {
-                let h = Flat::hash(self.mix, &g[..key.len()], g[key.len()] >> NULLS);
-                enter(&mut self.table, h, i);
-            }
+        let (n, width) = (self.len(), self.plan.width);
+        let own = self.plan.held == 0;
+        // the table is made again from the groups, at the size they need
+        let size = if own { None } else { self.table.short(n) };
+        let grown = if self.words.capacity() - self.words.len() < width { (2 * self.words.capacity()).max(self.words.len() + width) } else { 0 };
+        if self.plan.named && (size.is_some() || grown > 0) {
+            self.memos.give_way((size.unwrap_or(0) + grown) * 8, m);
+        }
+        if let Some(size) = size {
+            let (mix, k) = (self.mix, key.len());
+            self.table.resize(size, self.words.chunks_exact(width).map(|g| Flat::hash(mix, &g[..k], g[k] >> NULLS)).enumerate(), m)?;
         }
         if n >= u32::MAX as usize {
             return Err(m.refusal(0));
         }
-        m.room(&mut self.words, self.plan.width)?;
+        m.room(&mut self.words, width)?;
         self.words.extend_from_slice(key);
         self.words.push(nulls << NULLS);
-        self.words.resize((n + 1) * self.plan.width, 0);
-        enter(&mut self.table, h, n);
-        Ok(n * self.plan.width)
+        self.words.resize((n + 1) * width, 0);
+        if !own {
+            self.table.enter(h, n);
+        }
+        if self.plan.named && !own {
+            self.text += (0..self.plan.keys.len()).filter_map(|i| self.keyword(n, i)).map(|w| w.len()).sum::<usize>();
+        }
+        Ok(n * width)
+    }
+
+    /// Whether key `i` of group `g` is NULL.
+    fn is_null(&self, g: usize, i: usize) -> bool {
+        self.words[g * self.plan.width + self.plan.held] >> NULLS + i as u32 & 1 == 1
+    }
+
+    /// The word of key `i` of group `g`: its code, or its keyword's number.
+    fn word(&self, g: usize, i: usize) -> u64 {
+        if self.plan.held == 0 { g as u64 } else { self.words[g * self.plan.width + i] }
+    }
+
+    /// Key `i` of group `g`, if it is a keyword and not NULL.
+    fn keyword(&self, g: usize, i: usize) -> Option<Cow<'_, [u8]>> {
+        if self.plan.keys[i].1 != ColumnKind::Keyword || self.is_null(g, i) {
+            return None;
+        }
+        self.names[i].keyword(&self.parts, self.word(g, i) as u32)
     }
 
     /// The rows added.
     #[inline(never)]
     pub(crate) fn rows(&self) -> u64 {
-        self.words.chunks_exact(self.plan.width).map(|g| g[self.plan.keys.len()] << MAX_KEYS >> MAX_KEYS).sum()
+        self.words.chunks_exact(self.plan.width).map(|g| g[self.plan.held] << MAX_KEYS >> MAX_KEYS).sum()
     }
 
-    fn key(&self, i: usize) -> io::Result<Vec<Value<'static>>> {
-        let g = &self.words[i * self.plan.width..];
-        let nulls = g[self.plan.keys.len()] >> NULLS;
+    /// Group `g`'s key.
+    fn key(&self, g: usize) -> io::Result<Vec<Value<'static>>> {
         let mut key = reserved(self.plan.keys.len())?;
-        key.extend(self.plan.keys.iter().enumerate().map(|(i, (_, kind))| if nulls >> i & 1 == 1 { Value::Null } else { value_of(kind, g[i]) }));
+        if !self.plan.named {
+            let g = &self.words[g * self.plan.width..];
+            let nulls = g[self.plan.held] >> NULLS;
+            key.extend(self.plan.keys.iter().enumerate().map(|(i, (_, kind))| if nulls >> i & 1 == 1 { Value::Null } else { value_of(kind, g[i]) }));
+            return Ok(key);
+        }
+        for (i, (_, kind)) in self.plan.keys.iter().enumerate() {
+            key.push(match kind {
+                ColumnKind::Keyword => self.keyword(g, i).map_or(Ok(Value::Null), owned)?,
+                _ if self.is_null(g, i) => Value::Null,
+                _ => value_of(kind, self.word(g, i)),
+            });
+        }
         Ok(key)
     }
 
-    /// The key of the group with the most rows, as `Plan::key_into` makes it. None without groups.
+    /// The key of the group with the most rows, as `Plan::whole_key` makes it. None without groups.
     #[inline(never)]
     pub(crate) fn largest(&self) -> Option<Vec<u8>> {
-        let rows = |i: usize| self.words[i * self.plan.width + self.plan.keys.len()] << MAX_KEYS;
-        let i = (0..self.len()).max_by_key(|&i| rows(i))?;
-        let key = &self.words[i * self.plan.width..][..self.plan.keys.len() + 1];
-        let (nulls, codes) = key.split_last().expect("a word more than the keys");
-        Some(codes.iter().chain([&(nulls >> NULLS)]).flat_map(|w| w.to_ne_bytes()).collect())
+        let rows = |g: usize| self.words[g * self.plan.width + self.plan.held] << MAX_KEYS;
+        let g = (0..self.len()).max_by_key(|&g| rows(g))?;
+        Some(self.plan.whole_key(&|i, _| (!self.is_null(g, i)).then(|| self.word(g, i)), &|i, _| self.keyword(g, i).map(Cow::into_owned)))
     }
 
     /// Group `i`'s output row.
@@ -363,7 +515,7 @@ impl Flat {
                 }
             });
         }
-        Ok(Group { key: self.key(i)?, rows: g[self.plan.keys.len()] << MAX_KEYS >> MAX_KEYS, states })
+        Ok(Group { key: self.key(i)?, rows: g[self.plan.held] << MAX_KEYS >> MAX_KEYS, states })
     }
 }
 
@@ -377,18 +529,25 @@ impl Flat {
     #[inline(never)]
     pub(crate) fn finish(mut self, m: &mut Meter) -> io::Result<Finished> {
         use std::mem::size_of;
-        m.give(buffer_of(&self.table));
-        self.table = Vec::new();
+        self.table.drop_slots(m);
+        self.names.iter_mut().for_each(|x| x.settle(m));
+        self.memos.forget(m);
         let (n, k) = (self.len(), self.plan.keys.len());
         // each group's first key, to sort by without a look at the group, and its number
         let mut order: Vec<(u64, u32)> = m.exact(n)?;
-        order.extend(self.words.chunks_exact(self.plan.width).zip(0..).map(|(g, i)| (if g[k] >> NULLS & 1 == 1 { u64::MAX } else { g[0] ^ 1 << 63 }, i)));
-        order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| self.cmp(a.1, b.1)));
+        if self.plan.keys[0].1 == ColumnKind::Keyword {
+            order.extend((0..n as u32).map(|g| (0, g)));
+            self.sort_by_keyword(&mut order, 0, 16);
+        } else {
+            let held = self.plan.held;
+            order.extend(self.words.chunks_exact(self.plan.width).zip(0..).map(|(g, i)| (if g[held] >> NULLS & 1 == 1 { u64::MAX } else { g[0] ^ 1 << 63 }, i)));
+            order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| self.cmp(a.1, b.1)));
+        }
         // (a wide sum's value takes 4 bytes more than its limbs, which are dropped, and a copy of them)
         let sums = self.plan.keep.iter().filter(|x| matches!(x.0, Keep::Sum(..) | Keep::Tally(..))).count();
         let row = size_of::<Group>() + k * size_of::<Value>() + self.plan.keep.len() * size_of::<AggState>() + sums * 16;
-        // what the extremes read from their places take on the heap
-        let mut read = 0usize;
+        // what the keywords take on the heap, and the extremes read from their places
+        let mut read = if k == 1 && self.plan.named { self.names[0].text() } else { self.text };
         for (keep, kind) in &self.plan.keep {
             if let (Keep::Extreme(w, c, _), ColumnKind::Keyword | ColumnKind::Numeric { .. } | ColumnKind::NumericAny) = (*keep, kind) {
                 for g in self.words.chunks_exact(self.plan.width).filter(|g| g[w] > 0) {
@@ -409,12 +568,37 @@ impl Flat {
         Ok(Finished::Whole(AggOutput { groups }))
     }
 
-    /// The order of groups `a` and `b`: key by key, NULLs last.
-    fn cmp(&self, a: u32, b: u32) -> std::cmp::Ordering {
-        let k = self.plan.keys.len();
-        let [a, b] = [a, b].map(|i| &self.words[i as usize * self.plan.width..][..k + 1]);
-        let key = |g: &[u64], i: usize| (g[k] >> NULLS + i as u32 & 1, g[i] as i64);
-        (0..k).map(|i| key(a, i).cmp(&key(b, i))).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+    /// Sorts groups `order` whose first keys are keywords (or NULL) that share their first `from` bytes: by
+    /// the 8 bytes after all that they share, and where those are the same again so, `depth` times at most
+    /// before two keywords are compared whole. (Most keywords of a column begin alike, but for a few.)
+    fn sort_by_keyword(&self, order: &mut [(u64, u32)], from: usize, depth: u32) {
+        let word = |g: u32| self.keyword(g as usize, 0);
+        let from = shared(order.iter().filter_map(|x| word(x.1)), from);
+        order.iter_mut().for_each(|x| x.0 = word(x.1).map_or(u64::MAX, |w| head(&w, from)));
+        order.sort_unstable_by_key(|x| x.0);
+        let n = order.len();
+        for run in order.chunk_by_mut(|a, b| a.0 == b.0).filter(|run| run.len() > 1) {
+            if depth == 0 || run.len() < 16 || run.len() == n {
+                run.sort_unstable_by(|a, b| self.cmp(a.1, b.1));
+            } else {
+                self.sort_by_keyword(run, from, depth - 1);
+            }
+        }
+    }
+
+    /// The order of groups `a` and `b`: key by key, NULLs last. (Out of line, so that the sort's own
+    /// compare, of two integers, stays in its loops.)
+    #[inline(never)]
+    fn cmp(&self, a: u32, b: u32) -> Ordering {
+        let (a, b) = (a as usize, b as usize);
+        let one = |i: usize| match (self.is_null(a, i), self.is_null(b, i)) {
+            (false, false) => match self.plan.keys[i].1 {
+                ColumnKind::Keyword => self.names[i].cmp(&self.parts, self.word(a, i) as u32, self.word(b, i) as u32),
+                _ => (self.word(a, i) as i64).cmp(&(self.word(b, i) as i64)),
+            },
+            (x, y) => x.cmp(&y),
+        };
+        (0..self.plan.keys.len()).map(one).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
     }
 }
 
@@ -538,16 +722,22 @@ fn column_of(parts: &[Part], c: u16, at: u64) -> &column::ColumnData {
 /// The value at row `at`, or of the keyword there, of a column of `kind`.
 fn value_at(col: &column::ColumnData, kind: &ColumnKind, at: u32) -> io::Result<Value<'static>> {
     match kind {
-        ColumnKind::Keyword => col.keyword_at(at).map_or(Ok(Value::Null), |k| match k {
-            Cow::Borrowed(k) => {
-                let mut own = reserved(k.len())?;
-                own.extend_from_slice(k);
-                Ok(Value::Keyword(Cow::Owned(own)))
-            }
-            Cow::Owned(k) => Ok(Value::Keyword(Cow::Owned(k))),
-        }),
+        ColumnKind::Keyword => col.keyword_at(at).map_or(Ok(Value::Null), owned),
         _ => Ok(col.value(at as usize)),
     }
+}
+
+/// `word` as a value of its own.
+fn owned(word: Cow<[u8]>) -> io::Result<Value<'static>> {
+    let own = match word {
+        Cow::Borrowed(w) => {
+            let mut own = reserved(w.len())?;
+            own.extend_from_slice(w);
+            own
+        }
+        Cow::Owned(w) => w,
+    };
+    Ok(Value::Keyword(Cow::Owned(own)))
 }
 
 /// The heap bytes `value_at` takes.
@@ -591,13 +781,4 @@ fn extreme(g: &mut [u64], (c, kind): (u16, &ColumnKind), want: Ordering, parts: 
 /// The sum whose halves are the first two of `words`.
 fn sum_at(words: &[u64]) -> i128 {
     (words[1] as i128) << 64 | words[0] as i128
-}
-
-/// Group `i`, whose key's hash is `h` and which isn't in `table`, into it.
-fn enter(table: &mut [u64], h: u64, i: usize) {
-    let mut at = h as usize & (table.len() - 1);
-    while table[at] != 0 {
-        at = (at + 1) & (table.len() - 1);
-    }
-    table[at] = h >> 32 << 32 | (i as u64 + 1);
 }

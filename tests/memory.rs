@@ -279,6 +279,9 @@ mod aggregates {
             ("numeric sum by int", vec![Agg::Sum(ANY)], each.clone()),
             ("extremes by name", vec![Agg::Min(NAME), Agg::Max(ANY), Agg::Max(INT)], vec![GroupKey::Column(NAME)]),
             ("count by word", vec![Agg::Count(None)], words.clone()),
+            ("sums and extremes by word", vec![Agg::Sum(INT), Agg::Avg(MONEY), Agg::Sum(ANY), Agg::Min(NAME)], words.clone()),
+            ("sums by name", vec![Agg::Count(None), Agg::Sum(FLOAT)], vec![GroupKey::Column(NAME)]),
+            ("sum by few and word", vec![Agg::Sum(INT)], vec![GroupKey::Column(FEW), GroupKey::Column(WORD)]),
             ("count by two keys", vec![Agg::Count(None)], vec![GroupKey::Column(NAME), GroupKey::Column(WORD)]),
             ("moments by word", vec![Agg::Moments(INT), Agg::Moments(MONEY)], words.clone()),
             ("numeric moments by word", vec![Agg::Moments(ANY)], words.clone()),
@@ -352,6 +355,47 @@ mod aggregates {
             }
         }
         assert!(over.is_empty(), "past the charge:\n{}", over.join("\n"));
+    }
+
+    /// Groups by keywords cost what their rows do: numbers by code are kept only for rows that pay for them,
+    /// however large the dictionary is, and they give way where the groups need their room: the least budget is
+    /// that of segments where no word has two rows, which have no such numbers, and an integer key's, and an
+    /// eighth more.
+    #[test]
+    fn a_large_dictionary_costs_what_its_rows_do() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const WORDS: u64 = 60_000; // 240 kB of numbers
+        let part = |rows: std::ops::Range<u64>| {
+            let mut o = BuildOptions::default();
+            o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Keyword, false), ColumnSpec::new(ColumnKind::Int, false)]));
+            let mut b = Builder::new(o).unwrap();
+            for i in rows {
+                let (text, word) = (if i % 1_000 == 0 { "x few" } else { "x" }, i * 7 % WORDS);
+                b.add_row(i, &[Some(TextValue::One(text))], &[kw(format!("word {word:06}")), Value::Int(word as i64)]).unwrap();
+            }
+            Part::new(b.finish().unwrap(), None)
+        };
+        let (one, singly) = (vec![part(0..3 * WORDS)], (0..3).map(|p| part(p * WORDS..(p + 1) * WORDS)).collect::<Vec<_>>());
+        for (term, groups) in [("few", 60), ("x", WORDS)] {
+            let search = Search::new(one.clone(), Query::Term(term.into())).unwrap();
+            let once = Search::new(singly.clone(), Query::Term(term.into())).unwrap();
+            let run = |key: u16| search.aggregate_by(&[Agg::Count(None)], &[GroupKey::Column(key)], usize::MAX, &mut AllVisible).unwrap();
+            let whole = run(0); // (and the columns' caches filled)
+            assert_eq!((whole.groups.len() as u64, whole.groups[0].rows), (groups, 3));
+            let peak = |key: u16| peak_of(|| drop(run(key))).1;
+            // the groups are held, and their rows made as they are asked for
+            let fits = |search: &Search, key: u16, budget: usize| {
+                let mut tapes = MemTapes::apart(BLOCK, apart);
+                search.aggregate_spilling(&[Agg::Count(None)], &[GroupKey::Column(key)], budget, &mut AllVisible, &mut tapes).unwrap();
+                tapes.made() == 0
+            };
+            let [need, int, single] = [(&search, 0), (&search, 1), (&once, 0)].map(|(s, key)| least(64 << 20, |b| fits(s, key, b)));
+            eprintln!("{term}: {need} bytes for {groups} groups, {int} by an integer, {} and {} held", peak(0), peak(1));
+            assert!((need..need + (512 << 10)).step_by(4 << 10).all(|b| fits(&search, 0, b)), "{term}: a larger budget than {need} didn't do");
+            assert!(need <= int + int / 8 && need <= single + 1_024, "{term}: {need} bytes, {int} by an integer, {single} with a row a word");
+            // (a row's own keyword, 11 bytes, and at most 16 for each row met of the numbers)
+            assert!(peak(0) <= peak(1) + (groups * 11 + 3 * groups * 16) as usize + 1_024, "{term}: {} held, {} by an integer", peak(0), peak(1));
+        }
     }
 
     /// A distinct sum shows its largest value's scale, each as its lowest id has it. Where those ids
@@ -496,7 +540,8 @@ mod aggregates {
         let mut over = Vec::new();
         for (name, parts, aggs, keys, budget) in [
             ("the last word", &words, grow, vec![GroupKey::Column(0)], 256 << 10),
-            ("the last word, 1,000 sums", &words, vec![Agg::Sum(1); 1_000], vec![GroupKey::Column(0)], 128 << 10),
+            ("the last word, 1,000 sums", &words, [vec![Agg::CountDistinct(1)], vec![Agg::Sum(1); 1_000]].concat(), vec![GroupKey::Column(0)], 128 << 10),
+            ("the last word, 1,000 sums in words", &words, vec![Agg::Sum(1); 1_000], vec![GroupKey::Column(0)], 20 << 10),
             ("1,000 columns", &wide, (0..1_000).map(|c| Agg::Count(Some(c))).collect(), vec![], 128 << 10),
         ] {
             let search = Search::new(parts.clone(), Query::Term("z".into())).unwrap();
@@ -513,7 +558,8 @@ mod aggregates {
             apart(&mut || got = Vec::new());
             // (the call's list of aggregates is copied, and again for the pass over one group)
             let asked = 2 * std::mem::size_of_val(&aggs[..]);
-            if peak > budget.max(row) + row + asked + (4 << 10) {
+            // (once something is written, a budget less than sixteen tapes' buffers is taken as that)
+            if peak > budget.max(16 * BLOCK).max(row) + row + asked + (4 << 10) {
                 over.push(format!("{name}: held {peak} under {budget}, with a row of {row}"));
             }
         }

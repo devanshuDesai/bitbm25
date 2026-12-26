@@ -1700,16 +1700,20 @@ mod spill {
         }
     }
 
-    /// Groups held in words, with keys that are numbers and any counts, sums and extremes, some under
-    /// FILTERs, over several segments, deleted rows and rows that must be asked about, NULLs and the kinds'
-    /// least and greatest values: the reference's groups in memory and from the tapes, and in memory the
-    /// other layout's to the last bit, in its order.
+    /// Groups held in words, with keys that are numbers or keywords and any counts, sums and extremes, some
+    /// under FILTERs, over several segments whose dictionaries differ, deleted rows and rows that must be
+    /// asked about, NULLs, the kinds' least and greatest values, and empty, long and nearly equal keywords:
+    /// the reference's groups in memory and from the tapes, and in memory the other layout's to the last bit,
+    /// in its order.
     #[test]
     fn groups_in_words_equal_the_reference() {
         let s = kinds();
-        let keyed = [0u16, 4, 6, 7]; // int, bool, date, timestamp
-        let mut spilled = 0;
-        for seed in 0..92 {
+        let keyed = [0u16, 4, 6, 7, 8, 12, 8, 12]; // int, bool, date, timestamp, two keywords
+        let kw = |b: Vec<u8>| Value::Keyword(Cow::Owned(b));
+        let long = |last: u8| kw([&[b'l'; 1_500][..], &[last]].concat());
+        let awkward = [kw(vec![]), kw(b"v".into()), kw(b"value".into()), kw(b"value 00".into()), long(b'a'), long(b'b'), kw(vec![0xff; 8]), kw(vec![0xff; 9]), kw(vec![0; 3]), kw(vec![0; 4]), Value::Null];
+        let (mut spilled, mut levels) = (0, 0);
+        for seed in 0..152 {
             let mut next = rand(seed * 5 + 2);
             let mut all = rows(seed + 500, &s, 3_000);
             for (i, r) in all.iter_mut().enumerate() {
@@ -1717,6 +1721,9 @@ mod spill {
                 if i / 1_100 == 1 && next() % 2 == 0 {
                     r.values[8] = Value::Keyword(Cow::Owned(format!("early {}", next() % 60).into_bytes()));
                     r.values[12] = Value::Keyword(Cow::Owned(format!("early {}", next() % 6).into_bytes()));
+                }
+                if next() % 8 == 0 {
+                    r.values[8] = awkward[(next() % awkward.len() as u64) as usize].clone();
                 }
                 if next() % 40 == 0 {
                     r.values[0] = [Value::Int(i64::MIN), Value::Int(i64::MAX), Value::Int(-1), Value::Null][(next() % 4) as usize].clone();
@@ -1726,7 +1733,7 @@ mod spill {
             }
             // the last seeds: 7 to 9 keys (words hold 8), of which only the last tells its NULLs from its zeros
             let keys: Vec<u16> = match seed {
-                0..80 => (0..1 + next() % 3).map(|_| keyed[(next() % keyed.len() as u64) as usize]).collect(),
+                0..140 => (0..1 + next() % 3).map(|_| keyed[(next() % keyed.len() as u64) as usize]).collect(),
                 _ => {
                     let (n, last) = (6 + seed as usize % 3, keyed[seed as usize / 3 % keyed.len()]);
                     keyed.iter().cycle().filter(|&&c| c != last).take(n).chain([&last]).copied().collect()
@@ -1750,7 +1757,9 @@ mod spill {
             let pred = random_pred(&mut next);
             let what = format!("seed {seed}: {aggs:?} by {keys:?}");
             let want = agg_reference_by(&all, &s, &pred, &aggs, &keys).unwrap();
+            bitbm25::force_plain_columns(seed % 5 == 4); // (keywords without a dictionary, as they are where most differ)
             let mut parts: Vec<Part> = all.chunks(1_100).map(|c| build_rows(&s, c)).collect();
+            bitbm25::force_plain_columns(false);
             if seed % 4 > 1 {
                 parts.reverse(); // the lowest ids come last
             }
@@ -1763,9 +1772,10 @@ mod spill {
                 let ran = spilling(&search, &aggs, &keys, budget, 512, third).unwrap();
                 assert_same(&ran.groups, &seen, &format!("{what}, {budget} bytes"));
                 spilled += ran.spilled.is_some() as usize;
+                levels = levels.max(ran.spilled.map_or(0, |s| s.levels));
             }
         }
-        assert!(spilled > 60, "{spilled} runs wrote");
+        assert!(spilled > 100 && levels > 1, "{spilled} runs wrote, in {levels} levels at most");
     }
 
     /// A group whose DISTINCTs and facets are of numbers reads its rows once, and each value once more

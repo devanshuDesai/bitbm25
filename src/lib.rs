@@ -44,6 +44,7 @@ mod explain;
 mod flat;
 mod heap_bound;
 mod highlight;
+mod keywords;
 #[doc(hidden)]
 #[cfg(feature = "lab")]
 pub mod lab;

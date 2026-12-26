@@ -1213,6 +1213,11 @@ impl ColumnData {
         }
     }
 
+    /// How many entries its dictionary has: 0 without one.
+    pub(crate) fn entries(&self) -> usize {
+        self.code.as_ref().and_then(|c| c.dict).map_or(0, |d| d.len())
+    }
+
     /// Whether the column is encoded (not `PLAIN`).
     #[inline]
     pub(crate) fn coded(&self) -> bool {

@@ -1,6 +1,7 @@
 //! `Search`'s aggregates: the rows a search matches and its host sees, folded into groups
 //! (`agg::Groups`) within a budget.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 
 use crate::agg::{self, Agg, AggOutput, Cx, Finished, GroupKey, Groups, KeyIn};
 use crate::flat::{code_of, Flat, Plan};
+use crate::keywords::Marks;
 use crate::meter::{buffer_of, reserved, Meter};
 use crate::scan::{self, Sink};
 use crate::{bad_input, check_ext, column, not_yet, pred, refuse, search_tree, seg, views, AllVisible, ColumnKind, Latch, Pred, Search, SegView, Value, Visibility};
@@ -133,7 +135,7 @@ impl Search {
         let mut rows = Rows::new(&views, asked, &mut meter).map_err(|e| passed(e, 0.25, None, budget))?;
         let before = meter.used();
         let mut groups = Groups::new(asked.aggs.clone(), &|c| self.scale_of(c), !asked.keys.is_empty(), Cx::new(meter));
-        groups.flat = asked.words.clone().map(|plan| Box::new(Flat::new(plan, self.parts.clone())));
+        groups.flat = asked.words.clone().map(|plan| Box::new(Flat::new(plan, self.parts.clone(), &groups.cx.meter)));
         let mut met = Met { visited: 0.0, direct: None, waiting: 0 };
         if let Err(e) = self.fill(asked, &views, &beside, &mut rows, &mut groups, vis, &latch, &mut met) {
             return Err(passed(e, met.share(groups.rows()), groups.largest(), groups.cx.meter.peak()));
@@ -380,6 +382,7 @@ pub(crate) struct Rows<'a> {
     key: Vec<Value<'static>>,        // the row's key
     bytes: Vec<u8>,                  // ... as canonical bytes
     memo: Memo,
+    marks: Option<Box<Marks>>, // what splits read keywords as, for groups in words (`split_by`)
 }
 
 impl<'a> Rows<'a> {
@@ -392,7 +395,7 @@ impl<'a> Rows<'a> {
         // (as many columns as a sixteenth of the budget holds a block's codes of: others are read by row)
         coded.truncate(m.share(16) / std::mem::size_of::<(u16, u64, [u64; 64])>());
         let blk = m.exact(coded.len())?;
-        Ok(Rows { views, asked, dict_keys, coded, blk, buf: [0; 64], key: Vec::with_capacity(keys.len()), bytes: Vec::new(), memo: Memo::new(views.len() * keys.len(), m)? })
+        Ok(Rows { views, asked, dict_keys, coded, blk, buf: [0; 64], key: Vec::with_capacity(keys.len()), bytes: Vec::new(), memo: Memo::new(if asked.words.is_some() { 0 } else { views.len() * keys.len() }, m)?, marks: None })
     }
 
     /// Block `b`'s codes for rows `m` unpacked at once (its header read once, not per row): the
@@ -427,15 +430,41 @@ impl<'a> Rows<'a> {
         value(self.views[part].0, &self.blk, row, c)
     }
 
-    /// A row's key as canonical bytes, as `Groups` compares keys; as its words, where it holds them so.
+    /// The keys that `key_bytes` gives next are for a split: `largest`, the largest group's as `Groups`
+    /// has it, becomes what they have for it.
+    pub(crate) fn split_by(&mut self, largest: &mut Option<Vec<u8>>, m: &Meter) {
+        self.marks = self.asked.words.as_ref().filter(|plan| plan.named()).map(|plan| Box::new(Marks::new(plan, largest, m)));
+    }
+
+    /// A row's key as `Groups::largest` has one, for groups in words.
+    pub(crate) fn whole_key(&self, part: usize, row: usize) -> Vec<u8> {
+        let plan = self.asked.words.as_ref().expect("held in words");
+        let keyword = |_, c: u16| self.place(part, row, c).and_then(|at| self.views[part].0.columns[c as usize].keyword_at(at)).map(Cow::into_owned);
+        plan.whole_key(&|_, c| self.code(part, row, c), &keyword)
+    }
+
+    /// A row's key as canonical bytes, as `Groups` compares keys; for groups in words as words, a keyword's
+    /// as `split_by` has them.
     pub(crate) fn key_bytes(&mut self, part: usize, row: usize, m: &mut Meter) -> io::Result<&Vec<u8>> {
+        if let Some(plan) = &self.asked.words {
+            let (mut bytes, mut marks, mut refused) = (std::mem::take(&mut self.bytes), self.marks.take(), None);
+            bytes.clear();
+            let word = |i: usize, c: u16, kind: &ColumnKind| match kind {
+                ColumnKind::Keyword => {
+                    let marks = marks.as_mut().expect("rows with keywords are split by `split_by`");
+                    let mark = marks.mark(i, &self.views[part].0.columns[c as usize], part, self.place(part, row, c)?, m);
+                    mark.unwrap_or_else(|e| { refused = Some(e); None }).map(|x| x as u64)
+                }
+                _ => self.code(part, row, c),
+            };
+            plan.key_into(word, &mut bytes);
+            (self.bytes, self.marks) = (bytes, marks);
+            return refused.map_or(Ok(&self.bytes), Err);
+        }
         let Rows { views, asked, dict_keys, blk, key, bytes, memo, .. } = self;
         let idx = views[part].0;
         let value = |c: u16| value(idx, blk, row, c);
-        if let Some(plan) = &asked.words {
-            bytes.clear();
-            plan.key_into(&|c| code_of(&value(c)), bytes);
-        } else if dict_keys[part] {
+        if dict_keys[part] {
             memo.key(idx, &asked.keys, part, row, &value, bytes, m)?;
         } else {
             key.clear(); // (`add` leaves a key that no group took)
