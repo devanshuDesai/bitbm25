@@ -90,18 +90,19 @@ while (my $line = <$qf>) {
 	chomp $line;
 	next if $line =~ /^#/ || $line eq '';
 	my ($expect, $q) = split /\t/, $line, 2;
+	utf8::encode(my $shown = $q);    # (the harness's log takes bytes)
 	for my $s (@sets) {
 		my $t = $s->[0];
 		# how many rows match, and a digest of which
 		my $sql = "SELECT count(*) || ' rows ' || coalesce(md5(string_agg(id::text, ',' ORDER BY id)), '') FROM $t WHERE body ==> :'q'";
 		my ($r, $ours, $our_err) = $node->psql('postgres', $sql, extra_params => ['-v', "q=$q"]);
 		if ($expect eq 'refused') {
-			like($our_err, qr/tinql-unsupported-construct/, "$t: $q is refused as not supported yet");
+			like($our_err, qr/tinql-unsupported-construct/, "$t: $shown is refused as not supported yet");
 			$refused++;
 			next;
 		}
 		my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n$sql;", $q);
-		is($r == 0 ? $ours : "error: $our_err", $their_err eq '' ? $theirs : "error: $their_err", "$t: $q");
+		is($r == 0 ? $ours : "error: $our_err", $their_err eq '' ? $theirs : "error: $their_err", "$t: $shown");
 		$same++;
 	}
 }
