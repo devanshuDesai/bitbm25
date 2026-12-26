@@ -201,6 +201,9 @@ of it from `main` called themselves 0.1.0, and
 - Highlighting with `bitbm25.highlight`, `highlight_ansi` and `highlight_info`. A call with no
   `query` argument binds the statement's `==>` on the same column, on the same expression, or on the
   same `jsonb` sub-field. The call takes its analysis from the index key that answers that `==>`.
+- `begin_tag` in `bitbm25.highlight` can hold `$QUERY_PART`, the parts of the query that matched, with `; `
+  between them, and `$QUERY_LABEL`, the same as names for CSS classes: `"t1 t2"` is `t1-t2`, with no `-`
+  at either end.
 - Snippets with `bitbm25.snippet`, `snippets` and `snippet_positions`.
 - `bitbm25.highlight_memory_limit`, 1 GB by default, limits the memory of one highlight or snippet
   call that grows with its document and its query. A call that would pass it fails with
@@ -375,6 +378,11 @@ of it from `main` called themselves 0.1.0, and
   with more digits, which failed with an error that called itself a bug.
 - An aggregate computed in the index that meets a heap page it can't read raises that page's error. It
   raised `buffer ... is not owned by resource owner`, and the session's later index builds failed.
+- A `sum` or `avg` of `float8` nearer to zero than about 1e-292, computed in the index without
+  `GROUP BY`, is what Postgres gives. It was 0. So was a group's, where larger values cancelled.
+- A word longer than `max_token_bytes`, which is indexed in pieces, is highlighted whole when any of its
+  pieces matches, in snippets too. Only a match on its first piece was, so a row could be found and come
+  back with nothing marked.
 
 ## 0.1.0
 
