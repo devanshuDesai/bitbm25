@@ -83,7 +83,8 @@ of it from `main` called themselves 0.1.0, and
   and every query answers as before. Dumps, and databases copied from a template or moved to another
   tablespace, are tested too. [docs/versioning.md](docs/versioning.md#major-upgrades-of-postgres) gives
   the steps.
-- An hourly sweep removes the cache files of databases that were dropped or moved out of a tablespace.
+- An hourly sweep removes the cache files of databases that were dropped or moved out of a tablespace,
+  and those of dropped or moved indexes that no other index's queries would sweep.
 - `bitbm25.verify(index, deep)` checks the segments of an index's current manifest, their
   exclusions, the pending list and those segments' cache files on the server where it runs. It
   reports the first problem and repairs nothing.
