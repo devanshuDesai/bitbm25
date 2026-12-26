@@ -1440,7 +1440,7 @@ mod spill {
     use super::groups::{rand, random_pred};
     use super::tapes::{MemTapes, BLOCK};
     use super::*;
-    use bitbm25::{agg_fits, agg_reference_by, diagnostic, key_fits, Agg, AggOutput, Aggregated, AllVisible, CmpOp, Diagnostic, Filter, Group, GroupKey, IntWidth, Query, Spilled, TruncUnit, Visibility};
+    use bitbm25::{agg_fits, agg_reference_by, diagnostic, key_fits, Agg, AggOutput, Aggregated, AllVisible, CmpOp, Diagnostic, Filter, Group, GroupKey, IntWidth, Query, Spilled, Sum, TruncUnit, Visibility};
     use std::collections::HashMap;
     use std::io;
 
@@ -1845,6 +1845,106 @@ mod spill {
                     assert_same(&ran.groups, &want, &what);
                 }
             }
+        }
+    }
+
+
+    /// `aggs` by `keys` in the layout that fits every aggregate: asked with one that no words hold,
+    /// whose state is left out.
+    fn in_entries(search: &Search, aggs: &[Agg], keys: &[GroupKey], third: bool) -> AggOutput {
+        let aggs: Vec<Agg> = aggs.iter().cloned().chain([Agg::CountDistinct(0)]).collect();
+        let mut out = match third {
+            true => search.aggregate_by(&aggs, keys, usize::MAX, &mut Third).unwrap(),
+            false => search.aggregate_by(&aggs, keys, usize::MAX, &mut AllVisible).unwrap(),
+        };
+        out.groups.iter_mut().for_each(|g| drop(g.states.pop()));
+        out
+    }
+
+    /// Sums and averages of numerics and floats held in words are exact whatever comes: values that pass
+    /// an i128 or its scale, wide digits, NaN, infinities, floats far apart, of the least or the largest
+    /// magnitude, or that cancel. Each is the reference's, and the other layout's to the last bit.
+    #[test]
+    fn sums_in_words_stay_exact() {
+        const GROUPS: u64 = 400;
+        let s = schema(&[(K::Int, false), (K::Numeric { scale: 2 }, false), (K::NumericAny, false), (K::Float, false)]);
+        let dec = |digits: i128, scale: i16| Value::Numeric(Decimal::Finite { digits, scale });
+        let wide = |t: &str, scale| Value::numeric_from_text(t, scale).unwrap();
+        let sixty = "7".repeat(60);
+        let specials = [Value::Numeric(Decimal::NaN), Value::Numeric(Decimal::PosInf), Value::Numeric(Decimal::NegInf)];
+        let mut money: Vec<Value> = [i128::MAX, i128::MIN, i128::MAX - 1, i128::MAX / 2, i128::MIN / 2, 1, -1, 0].map(|d| dec(d, 2)).into();
+        money.extend([wide(&format!("{sixty}.25"), Some(2)), wide(&format!("-{sixty}.25"), Some(2))]);
+        let mut any: Vec<Value> = [(i128::MAX, 0), (i128::MIN, 0), (1, 38), (-1, 39), (7, 60), (0, 45), (0, 0), (1, 16_383), (i128::MAX / 9, 1), (i128::MIN, 20)].map(|(d, scale)| dec(d, scale)).into();
+        any.extend([wide(&format!("{sixty}.5"), None), wide(&format!("-0.{sixty}"), None)]);
+        for v in [&mut money, &mut any] {
+            v.extend(specials.clone());
+        }
+        let floats = [f64::MAX, -f64::MAX, f64::MIN_POSITIVE, -5e-324, 5e-324, 2.2250738585072011e-308, 1e300, -1e300, 1e-300, 9007199254740993.0, 9007199254740992.0, 1.0, 0.5, 0.0, -0.0, 1e23, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::EPSILON];
+        let few = Pred::Filter(Filter::Cmp { col: 1, op: CmpOp::Lt, value: dec(0, 2) });
+        for seed in 0..12u64 {
+            let mut next = rand(seed + 900);
+            let mut rows = oracle::random_rows(seed, &s, 6_000);
+            for r in &mut rows {
+                let group = next() % GROUPS;
+                // (a third of the groups has ordinary values alone, a third one awkward among a dozen)
+                let awkward = match group % 3 { 0 => false, 1 => next() % 12 == 0, _ => next() % 2 == 0 };
+                let x = (next() % 2_000_000) as i128 - 1_000_000;
+                r.values[0] = Value::Int(group as i64);
+                r.values[1] = if awkward { money[(next() % money.len() as u64) as usize].clone() } else { dec(x, 2) };
+                r.values[2] = if awkward { any[(next() % any.len() as u64) as usize].clone() } else { dec(x, (next() % 5) as i16) };
+                r.values[3] = Value::Float(if awkward { floats[(next() % 20) as usize] } else { x as f64 / 100.0 * 2f64.powi((next() % 9) as i32) });
+                for v in &mut r.values[1..4] {
+                    if next() % 20 == 0 {
+                        *v = Value::Null;
+                    }
+                }
+            }
+            let aggs = [Agg::Sum(1), Agg::Avg(2), Agg::Sum(3), Agg::Filtered(Box::new(Agg::Sum(2)), few.clone()), Agg::Avg(1), Agg::Count(None)];
+            let keys = [GroupKey::Column(0)];
+            let search = Search::new(rows.chunks(2_100).map(|c| build_rows(&s, c)).collect(), Pred::True).unwrap();
+            let want = agg_reference_by(&rows, &s, &Pred::True, &aggs, &keys).unwrap();
+            let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+            assert_same(&got.groups, &want, &format!("seed {seed}"));
+            assert_eq!(format!("{:?}", got.groups), format!("{:?}", in_entries(&search, &aggs, &keys, false).groups), "seed {seed}: the other layout");
+            for budget in [100 << 10, 24 << 10] {
+                let ran = spilling(&search, &aggs, &keys, budget, 512, false).unwrap();
+                assert_same(&ran.groups, &want, &format!("seed {seed}, {budget} bytes"));
+            }
+        }
+    }
+
+    /// Two values apart by any power, and the first taken away again: what is left is the second, to its
+    /// last bit, wherever an i128 ends to hold both. And the two of them.
+    #[test]
+    fn sums_in_words_end_where_an_i128_does() {
+        let s = schema(&[(K::Int, false), (K::NumericAny, false), (K::Float, false)]);
+        let dec = |digits: i128, scale: i16| Value::Numeric(Decimal::Finite { digits, scale });
+        let mut rows = Vec::new();
+        let mut both = Vec::new();
+        for by in 0..160i64 {
+            let low = 1.7 * 2f64.powi(-by as i32);
+            for x in [1.3, low] {
+                both.push(Row { id: both.len() as u64, texts: vec![None], values: vec![Value::Int(by), Value::Null, Value::Float(x)], excluded: false });
+            }
+            let (a, b) = ((dec(17, 0), 1.3), (dec(23, by as i16), low));
+            for (of, order) in [[a.clone(), b.clone(), (dec(-17, 0), -1.3)], [b, a, (dec(-17, 0), -1.3)]].into_iter().enumerate() {
+                for (v, x) in order {
+                    rows.push(Row { id: rows.len() as u64, texts: vec![None], values: vec![Value::Int(2 * by + of as i64), v, Value::Float(x)], excluded: false });
+                }
+            }
+        }
+        let search = Search::new(vec![build_rows(&s, &rows)], Pred::True).unwrap();
+        let out = search.aggregate(&[Agg::Sum(1), Agg::Sum(2)], &[0], &mut AllVisible).unwrap();
+        assert_eq!(out.groups.len(), 320);
+        for (g, i) in out.groups.iter().zip(0..) {
+            let (by, n, x) = (i / 2, &g.states[0], &g.states[1]);
+            let Some(Sum::Exact(n)) = &n.sum else { panic!("{n:?}") };
+            assert_eq!((n.negative, &n.magnitude[..], n.scale), (false, &[23u8][..], by), "10^-{by}");
+            assert_eq!(x.sum, Some(Sum::Float(1.7 * 2f64.powi(-by as i32))), "2^-{by}");
+        }
+        let search = Search::new(vec![build_rows(&s, &both)], Pred::True).unwrap();
+        for (g, by) in search.aggregate(&[Agg::Sum(2)], &[0], &mut AllVisible).unwrap().groups.iter().zip(0..) {
+            assert_eq!(g.states[0].sum, Some(Sum::Float(1.3 + 1.7 * 2f64.powi(-by))), "1.3 + 1.7 x 2^-{by}"); // (one sum of two doubles is rounded once)
         }
     }
 

@@ -1,17 +1,18 @@
 //! Groups held in words of 8 bytes: where every key is a column whose values are one word each, and
-//! every aggregate a count, an integer sum or average, or an extreme of such a column. A group is one
-//! run of words in a vector: 48 bytes for a count and a sum by one key, and some 16 more in the
-//! table that finds it, where an entry of `Groups`, whose states fit every aggregate, takes several
-//! hundred, in three allocations.
+//! every aggregate a count, a sum or average, or an extreme of such a column. A group is one run of
+//! words in a vector: 48 bytes for a count and a sum by one key, and some 16 more in the table that
+//! finds it, where an entry of `Groups`, whose states fit every aggregate, takes several hundred, in
+//! three allocations.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io;
 use std::sync::Arc;
 
-use crate::agg::{self, Agg, AggOutput, AggState, BigSum, Finished, Group, Sum};
+use crate::agg::{self, Acc, Agg, AggOutput, AggState, BigSum, Finished, Group, Sum, MAX_DSCALE};
+use crate::aggregate::Rows;
 use crate::meter::{buffer_of, reserved, Meter};
-use crate::{ColumnKind, ColumnSpec, GroupKey, Value};
+use crate::{ColumnKind, ColumnSpec, Decimal, GroupKey, Value};
 
 /// A value of a kind that `one_word` takes, or a float, in 8 bytes; None for NULL alone. Equal values
 /// have one code.
@@ -120,6 +121,8 @@ enum Keep {
     Count(usize, u16),
     /// Three words: such values, and their sum's halves.
     Sum(usize, u16),
+    /// The words of a `tally`: three, and two more for a column of floats.
+    Tally(usize, u16),
     /// Two words: such values, and the least of them.
     Least(usize, u16),
     /// ... and the greatest.
@@ -149,7 +152,10 @@ impl Plan {
             let (keep, kind, words) = match *agg::base_agg(a) {
                 Agg::Count(None) => (Keep::Rows(at), ColumnKind::Int, 1),
                 Agg::Count(Some(c)) => (Keep::Count(at, c), word(c)?, 1),
-                Agg::Sum(c) | Agg::Avg(c) => (Keep::Sum(at, c), word(c).filter(|k| *k == ColumnKind::Int)?, 3),
+                Agg::Sum(c) | Agg::Avg(c) => match &columns[c as usize].kind {
+                    ColumnKind::Int => (Keep::Sum(at, c), word(c)?, 3),
+                    k => (Keep::Tally(at, c), k.clone(), if *k == ColumnKind::Float { 5 } else { 3 }),
+                },
                 Agg::Min(c) => (Keep::Least(at, c), word(c)?, 2),
                 Agg::Max(c) => (Keep::Greatest(at, c), word(c)?, 2),
                 _ => return None,
@@ -192,13 +198,14 @@ pub(crate) fn hash_words(mix: Mix, key: &[u8]) -> u64 {
 pub(crate) struct Flat {
     plan: Arc<Plan>,
     words: Vec<u64>,
+    wide: Vec<Acc>, // the sums that three words don't hold
     table: Vec<u64>, // open addressing: 0, or the top half of a key's hash above its group's number from 1
     mix: Mix,
 }
 
 impl Flat {
     pub(crate) fn new(plan: Arc<Plan>) -> Flat {
-        Flat { plan, words: Vec::new(), table: Vec::new(), mix: Mix::new() }
+        Flat { plan, words: Vec::new(), wide: Vec::new(), table: Vec::new(), mix: Mix::new() }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -209,15 +216,16 @@ impl Flat {
         key.iter().fold(nulls, |h, &x| mix.of(h ^ x))
     }
 
-    /// Adds a row: `code` has its columns' codes, `pass` says which aggregates' FILTERs hold.
+    /// Adds row `row` of part `part`: `pass` says which aggregates' FILTERs hold.
     #[inline]
-    pub(crate) fn add(&mut self, code: &dyn Fn(u16) -> Option<u64>, pass: &dyn Fn(usize) -> bool, m: &mut Meter) -> io::Result<()> {
+    pub(crate) fn add(&mut self, rows: &Rows, part: usize, row: usize, pass: &dyn Fn(usize) -> bool, m: &mut Meter) -> io::Result<()> {
         let k = self.plan.keys.len();
-        let (key, nulls) = self.plan.key(code);
+        let code = |c: u16| rows.code(part, row, c);
+        let (key, nulls) = self.plan.key(&code);
         let at = self.place(&key[..k], nulls, m)?;
         let group = &mut self.words[at..at + self.plan.width];
         group[k] += 1;
-        for (i, (keep, _)) in self.plan.keep.iter().enumerate() {
+        for (i, (keep, kind)) in self.plan.keep.iter().enumerate() {
             if !pass(i) {
                 continue;
             }
@@ -232,6 +240,7 @@ impl Flat {
                         (group[w + 1], group[w + 2]) = (sum as u64, (sum >> 64) as u64);
                     }
                 }
+                Keep::Tally(w, c) => tally(&mut group[w..], kind, &rows.value(part, row, c), &mut self.wide, m)?,
                 Keep::Least(w, c) => {
                     if let Some(x) = code(c) {
                         if group[w] == 0 || (x as i64) < group[w + 1] as i64 {
@@ -325,13 +334,14 @@ impl Flat {
     }
 
     /// Group `i`'s output row.
-    fn group(&self, i: usize) -> io::Result<Group> {
+    fn group(&mut self, i: usize) -> io::Result<Group> {
         let g = &self.words[i * self.plan.width..(i + 1) * self.plan.width];
         let mut states = reserved(self.plan.keep.len())?;
         for (keep, kind) in &self.plan.keep {
             states.push(match *keep {
                 Keep::Rows(w) | Keep::Count(w, _) => AggState { count: g[w], ..Default::default() },
-                Keep::Sum(w, _) => AggState { count: g[w], sum: (g[w] > 0).then(|| Sum::Exact(exact(sum_at(&g[w + 1..])))), ..Default::default() },
+                Keep::Sum(w, _) => AggState { count: g[w], sum: (g[w] > 0).then(|| Sum::Exact(exact(sum_at(&g[w + 1..]), 0, true))), ..Default::default() },
+                Keep::Tally(w, c) => tallied(&g[w..], kind, c, &mut self.wide)?,
                 Keep::Least(w, _) => AggState { count: g[w], min: (g[w] > 0).then(|| value_of(kind, g[w + 1])), ..Default::default() },
                 Keep::Greatest(w, _) => AggState { count: g[w], max: (g[w] > 0).then(|| value_of(kind, g[w + 1])), ..Default::default() },
             });
@@ -342,7 +352,7 @@ impl Flat {
 
 impl Flat {
     /// The groups' output rows, made one at a time, in no order.
-    pub(crate) fn made(self) -> impl Iterator<Item = io::Result<Group>> {
+    pub(crate) fn made(mut self) -> impl Iterator<Item = io::Result<Group>> {
         (0..self.len()).map(move |i| self.group(i))
     }
 
@@ -357,9 +367,10 @@ impl Flat {
         let mut order: Vec<(u64, u32)> = m.exact(n)?;
         order.extend(self.words.chunks_exact(self.plan.width).zip(0..).map(|(g, i)| (if g[k] >> NULLS & 1 == 1 { u64::MAX } else { g[0] ^ 1 << 63 }, i)));
         order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| self.cmp(a.1, b.1)));
-        let sums = self.plan.keep.iter().filter(|x| matches!(x.0, Keep::Sum(..))).count();
+        // (a wide sum's value takes 4 bytes more than its limbs, which are dropped, and a copy of them)
+        let sums = self.plan.keep.iter().filter(|x| matches!(x.0, Keep::Sum(..) | Keep::Tally(..))).count();
         let row = size_of::<Group>() + k * size_of::<Value>() + self.plan.keep.len() * size_of::<AggState>() + sums * 16;
-        let more = n.saturating_mul(row);
+        let more = n.saturating_mul(row).saturating_add(m.sum_room());
         let need = m.used().saturating_add(more);
         let whole = !m.passes(more);
         let mut made = order.into_iter().map(move |(_, i)| self.group(i as usize));
@@ -381,10 +392,115 @@ impl Flat {
     }
 }
 
-/// A sum as `Acc::sum` gives an integer column's.
-fn exact(sum: i128) -> BigSum {
+/// A sum of `sum` at `scale`, as `Acc::sum` gives it.
+fn exact(sum: i128, scale: i16, fixed_scale: bool) -> BigSum {
     let bytes = sum.unsigned_abs().to_be_bytes();
-    BigSum { negative: sum < 0, magnitude: bytes[sum.unsigned_abs().leading_zeros() as usize / 8..].to_vec(), fixed_scale: true, ..Default::default() }
+    BigSum { negative: sum < 0, magnitude: bytes[sum.unsigned_abs().leading_zeros() as usize / 8..].to_vec(), scale, fixed_scale, ..Default::default() }
+}
+
+/// A `tally`'s first word: the values that aren't NULL in its low bits, above them the scale its sum is
+/// at, and at the top whether the sum is wide, an `Acc` whose place the next word has.
+const WIDE: u64 = 1 << 63;
+const SCALE: u32 = 48;
+
+/// Adds `v` to the sum in words `g`: how many, and its halves. It is exact whatever comes: a numeric
+/// sum in units of its scale, the column's or the largest of its values yet, a float sum in units of
+/// 2^(scale - 1074), the lowest bit of its values yet, and beside it the least and the greatest of
+/// them. What an i128 doesn't hold so (a sum past it, an infinity, NaN, a wide numeric) moves the sum
+/// as it stands to an `Acc`, which goes on from there.
+#[inline]
+fn tally(g: &mut [u64], kind: &ColumnKind, v: &Value<'static>, wide: &mut Vec<Acc>, m: &mut Meter) -> io::Result<()> {
+    let (head, sum) = (g[0], sum_at(&g[1..]));
+    let next = match (v, kind) {
+        (Value::Null, _) => return Ok(()),
+        _ if head & WIDE != 0 => None,
+        (Value::Numeric(Decimal::Finite { digits, scale }), ColumnKind::Numeric { scale: s }) if scale == s => sum.checked_add(*digits).map(|sum| (sum, 0)),
+        (Value::Numeric(Decimal::Finite { digits, scale }), ColumnKind::NumericAny) if (0..=MAX_DSCALE).contains(scale) => at_largest(sum, head >> SCALE, *digits, *scale as u64),
+        (Value::Float(x), _) if x.is_finite() => {
+            let x = x + 0.0; // (-0.0 as 0.0, as `Acc::fold`)
+            let (lo, hi) = if head == 0 { (x, x) } else { (f64::from_bits(g[3]).min(x), f64::from_bits(g[4]).max(x)) };
+            (g[3], g[4]) = (lo.to_bits(), hi.to_bits());
+            at_lowest(sum, head >> SCALE, x)
+        }
+        _ => None,
+    };
+    match next {
+        Some((sum, scale)) => {
+            g[0] = scale << SCALE | (head << (64 - SCALE) >> (64 - SCALE)) + 1;
+            (g[1], g[2]) = (sum as u64, (sum >> 64) as u64);
+            Ok(())
+        }
+        None => widened(g, kind, v, wide, m),
+    }
+}
+
+/// `tally` where words don't do.
+#[cold]
+#[inline(never)]
+fn widened(g: &mut [u64], kind: &ColumnKind, v: &Value<'static>, wide: &mut Vec<Acc>, m: &mut Meter) -> io::Result<()> {
+    if g[0] & WIDE == 0 {
+        let (count, scale, sum) = (g[0] << (64 - SCALE) >> (64 - SCALE), g[0] >> SCALE, sum_at(&g[1..]));
+        let acc = match kind {
+            // (a float that is finite is in the range already)
+            ColumnKind::Float => Acc::of_floats(count, sum, scale as usize, (count > 0).then(|| (f64::from_bits(g[3]), f64::from_bits(g[4]))), m)?,
+            k => Acc::of_sum(count, sum, scale as i16, agg::sum_scale(k), m)?,
+        };
+        m.push(wide, acc)?;
+        (g[0], g[1]) = (WIDE, wide.len() as u64 - 1);
+    }
+    wide[g[1] as usize].sum_in(v, agg::sum_scale(kind), m)
+}
+
+/// `sum` at scale `at` and `digits` at `scale`, added at the larger one; None past an i128.
+#[inline]
+fn at_largest(sum: i128, at: u64, digits: i128, scale: u64) -> Option<(i128, u64)> {
+    let up = |x: i128, by: u64| if by == 0 { Some(x) } else { 10i128.checked_pow(by as u32)?.checked_mul(x) };
+    let to = at.max(scale);
+    Some((up(sum, to - at)?.checked_add(up(digits, to - scale)?)?, to))
+}
+
+/// `sum` in units of 2^(`at` - 1074) and `x`, added in units of the lower one of `at` and `x`'s lowest
+/// bit; None past an i128.
+#[inline]
+fn at_lowest(sum: i128, at: u64, x: f64) -> Option<(i128, u64)> {
+    let (exp, frac) = (x.to_bits() >> 52 & 0x7ff, x.to_bits() & ((1 << 52) - 1));
+    let (bits, low) = if exp == 0 { (frac as i128, 0) } else { ((frac | 1 << 52) as i128, exp - 1) };
+    let x = if x < 0.0 { -bits } else { bits };
+    if x == 0 {
+        return Some((sum, at));
+    }
+    if sum == 0 {
+        return Some((x, low));
+    }
+    let up = |x: i128, by: u64| (by < x.unsigned_abs().leading_zeros() as u64).then(|| x << by);
+    let to = at.min(low);
+    Some((up(sum, at - to)?.checked_add(up(x, low - to)?)?, to))
+}
+
+/// The state of the sum in words `g`, of column `c`.
+fn tallied(g: &[u64], kind: &ColumnKind, c: u16, wide: &mut [Acc]) -> io::Result<AggState> {
+    if g[0] & WIDE != 0 {
+        return agg::checked_state(&Agg::Sum(c), std::mem::take(&mut wide[g[1] as usize]), agg::sum_scale(kind));
+    }
+    let (count, scale, sum) = (g[0] << (64 - SCALE) >> (64 - SCALE), g[0] >> SCALE, sum_at(&g[1..]));
+    if count == 0 {
+        return Ok(AggState::default());
+    }
+    Ok(match kind {
+        ColumnKind::Float => {
+            let [min, max] = [g[3], g[4]].map(|x| Some(Value::Float(f64::from_bits(x))));
+            AggState { count, sum: Some(Sum::Float(double(sum, scale))), min, max, ..Default::default() }
+        }
+        ColumnKind::NumericAny => AggState { count, sum: Some(Sum::Exact(exact(sum, scale as i16, false))), ..Default::default() },
+        k => AggState { count, sum: Some(Sum::Exact(exact(sum, agg::sum_scale(k), true))), ..Default::default() },
+    })
+}
+
+/// The double nearest to `sum` x 2^(`at` - 1074), of two the even one. (An i128's cast rounds so, and
+/// what it is multiplied by is a power of two: only a product past every double, or one that had no
+/// bit to lose, isn't exact.)
+fn double(sum: i128, at: u64) -> f64 {
+    sum as f64 * f64::from_bits(if at < 52 { 1 << at } else { (at - 51) << 52 })
 }
 
 /// The sum whose halves are the first two of `words`.

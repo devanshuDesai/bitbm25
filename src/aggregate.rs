@@ -445,7 +445,7 @@ impl<'a> Rows<'a> {
     /// Adds a row to `groups`, which are held in words: `pass` as `add`'s.
     #[inline]
     pub(crate) fn add_words(&self, groups: &mut Groups, part: usize, row: usize, pass: &dyn Fn(usize) -> bool) -> io::Result<()> {
-        groups.flat.as_mut().expect("held in words").add(&|c| self.code(part, row, c), pass, &mut groups.cx.meter)
+        groups.flat.as_mut().expect("held in words").add(self, part, row, pass, &mut groups.cx.meter)
     }
 
     /// Adds rows `m` of block `b` to `groups`, which are held in words. (A function of its own: with this

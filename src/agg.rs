@@ -981,7 +981,7 @@ struct WideSum {
 
 /// Postgres's largest display scale (`NUMERIC_DSCALE_MAX`): an unconstrained numeric's is in
 /// 0..=16383.
-const MAX_DSCALE: i16 = 16_383;
+pub(crate) const MAX_DSCALE: i16 = 16_383;
 
 /// `m`'s decimal digits, ASCII, in `buf` (std's formatting: a u128 past u64 is split by 10^19,
 /// not divided digit by digit).
@@ -1297,6 +1297,31 @@ fn narrow(v: &Value, scale: i16) -> Option<i128> {
 }
 
 impl Acc {
+    /// The state after `count` numerics whose sum is `sum` at scale `at`, of a column whose sums are at
+    /// `scale`.
+    pub(crate) fn of_sum(count: u64, sum: i128, at: i16, scale: i16, m: &mut Meter) -> io::Result<Acc> {
+        let mut acc = Acc { count, ..Default::default() };
+        match scale {
+            RUNNING if count > 0 => acc.add_running(sum, at, scale, m)?,
+            _ => acc.ints.low = sum,
+        }
+        Ok(acc)
+    }
+
+    /// The state after `count` finite floats whose sum is `sum` x 2^(`at` - 1074); `range` has the least and
+    /// the greatest of them.
+    pub(crate) fn of_floats(count: u64, sum: i128, at: usize, range: Option<(f64, f64)>, m: &mut Meter) -> io::Result<Acc> {
+        let mut acc = Acc { count, float: true, frange: range, ..Default::default() };
+        let (u, by) = (sum.unsigned_abs(), at as u32 % 32);
+        let low = u << by;
+        let limbs = [low as u32, (low >> 32) as u32, (low >> 64) as u32, (low >> 96) as u32, (u >> 96 >> (32 - by)) as u32];
+        let n = 5 - limbs.iter().rev().take_while(|&&l| l == 0).count();
+        if n > 0 {
+            acc.ints.big.add_at(sum < 0, &limbs[..n], at / 32, m)?;
+        }
+        Ok(acc)
+    }
+
     /// Adds `v` (row `id`): counted, compared for min and max, and with `sum` (the column's
     /// scale or `RUNNING`, for the aggregates that sum) folded into the sum.
     /// The reference's; the engine keeps only what each aggregate outputs (`keep`, `sum_in`).
