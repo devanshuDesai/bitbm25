@@ -1790,6 +1790,43 @@ mod tests {
         }
     }
 
+    /// No aggregate leaves the index for what the engine says that its groups take: where that is more than
+    /// the estimate for any aggregate, which fits work_mem here, the lesser counts. Just past a doubling
+    /// of the groups, many names or float sums take more. (The pages are said to be all visible, as after
+    /// a VACUUM.)
+    #[pg_test]
+    fn estimate_takes_no_plan_away() {
+        let text = |g: &str| format!("'k' || lpad({g}::text, 8, '0')");
+        let texts = |n: usize| (1..=n).map(|i| format!("t{i}")).collect::<Vec<_>>().join(", ");
+        let floats = (1..=6).map(|i| format!("avg(f{i})")).collect::<Vec<_>>().join(", ");
+        let mut left = Vec::new();
+        for (groups, key, aggs) in [(19_200, texts(3), "count(*)"), (30_300, texts(2), ""), (16_800, texts(2), "count(*), sum(v)"), (12_800, texts(8), "count(*)"), (8_430, "k".to_string(), &floats)] {
+            let columns = |of: &dyn Fn(usize) -> String, n| (1..=n).map(of).collect::<Vec<_>>().join(", ");
+            Spi::run(&format!(
+                "DROP TABLE IF EXISTS ep; CREATE TABLE ep (body text, k int, v int, {}, {});
+                 INSERT INTO ep SELECT 'x', g, g % 7, {}, {} FROM generate_series(1, {groups}) g;
+                 CREATE INDEX ep_idx ON ep USING bitbm25 (body, k, v, {}, {}); ANALYZE ep;
+                 UPDATE pg_class SET relallvisible = relpages WHERE oid = 'ep'::regclass; SET LOCAL work_mem = '4MB'",
+                columns(&|i| format!("t{i} text COLLATE \"C\""), 8),
+                columns(&|i| format!("f{i} float8"), 6),
+                columns(&|_| text("g"), 8),
+                columns(&|i| format!("g / {i}.0"), 6),
+                columns(&|i| format!("t{i} bitbm25_keyword_ops"), 8),
+                columns(&|i| format!("f{i}"), 6),
+            ))
+            .unwrap();
+            let select = if aggs.is_empty() { key.clone() } else { format!("{key}, {aggs}") };
+            let sql = format!("SELECT {select} FROM ep WHERE body ==> 'x' GROUP BY {key}");
+            let plan = plan_of(&sql);
+            if !plan.contains("bitbm25 count") {
+                left.push(format!("{groups} groups of {aggs} by {key}: {plan}"));
+            } else {
+                assert_eq!(Spi::get_one::<i64>(&format!("SELECT count(*) FROM ({sql}) s")).unwrap(), Some(groups));
+            }
+        }
+        assert!(left.is_empty(), "{}", left.join("\n"));
+    }
+
     /// Without statistics estimate_num_groups guesses (200 groups): the memory check takes the
     /// input rows for the groups instead (I2), so 100,000 distinct ids stay with Postgres (whose
     /// HashAggregate spills) rather than passing the run's budget; a small table never analyzed is

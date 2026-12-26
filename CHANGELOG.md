@@ -160,7 +160,8 @@ of it from `main` called themselves 0.1.0, and
   `Disk Usage` for it. What an aggregate holds is now charged in full, so some that ran in memory
   before write temporary files at the same `work_mem`. Groups by integer, date, timestamp,
   boolean and text columns take tens of bytes each where every aggregate is a `count`, `sum`, `avg`,
-  `min` or `max`. A statement with `==>` in its `WHERE` and
+  `min` or `max`. The planner counts them so, and computes more of these in the index at the same
+  `work_mem`. A statement with `==>` in its `WHERE` and
   in an aggregate's `FILTER` that the index can compute is computed there whatever its estimated
   memory and whatever Postgres's own plan would cost, under a `LIMIT` too: any other plan would
   test that `==>` on each row. Without a `WHERE`, an aggregate with a `==>` in a `FILTER` is computed
