@@ -80,8 +80,11 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
         stacked |= inc == 0;
         // ranges can overlap without stacking: `ngram` with min = max, the characters of one
         // converted phrase (`convert=`), one grapheme NFKC makes two tokens of
-        overlap |= !span.is_empty() && span.start < end;
-        cut |= span.is_empty();
+        if span.is_empty() {
+            cut = true;
+        } else {
+            overlap |= span.start < end;
+        }
         end = end.max(span.end);
         pos += inc.min(1) as i64; // collapsed, as `matches` places a row's terms
         terms.push(term.to_string());
@@ -129,22 +132,24 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
             }
         }
     }
-    // a later piece of a long word, an empty range at its end, is no word of its own
-    let mut word = 0;
-    for i in (0..spans.len()).filter(|_| cut) {
-        if !spans[i].is_empty() {
-            word = i;
-        } else if lit[i] && spans[word].end == spans[i].start {
-            lit[word] = true;
+    if cut {
+        // a later piece of a long word, an empty range at its end, is no word of its own
+        let mut word = 0;
+        for i in 0..spans.len() {
+            if !spans[i].is_empty() {
+                word = i;
+            } else if lit[i] && spans[word].end == spans[i].start {
+                lit[word] = true;
+            }
+        }
+        if !stacked && !overlap {
+            return spans.into_iter().zip(lit).filter(|(span, _)| !span.is_empty()).unzip();
         }
     }
-    if stacked || overlap {
-        return partition(&spans, &lit);
+    if !stacked && !overlap {
+        return (spans, lit);
     }
-    if cut {
-        return spans.into_iter().zip(lit).filter(|(span, _)| !span.is_empty()).unzip();
-    }
-    (spans, lit)
+    partition(&spans, &lit)
 }
 
 /// The most tokens `words` reads from a stacking analyzer's text (about 40 bytes each).
@@ -522,7 +527,7 @@ impl Highlighter {
             };
             // a row that doesn't match marks nothing: its parts are numbered, no token looked up
             let row = Row::of(&read.toks, &names, &read.terms, &self.regexes, matched)?;
-            let mut w = Walk { row: &row, ids: &self.shape.numbered.ids, next: 0, raw: Vec::new(), held: Vec::new(), mark: matched, terms: with_tokens, left, charged: 0, then };
+            let mut w = Walk { row: &row, ids: &self.shape.numbered.ids, next: 0, raw: Vec::new(), held: Vec::new(), mark: matched, cut: false, terms: with_tokens, left, charged: 0, then };
             for q in &self.queries {
                 w.query(q)?;
             }
@@ -1274,6 +1279,8 @@ struct Walk<'r> {
     /// The tokens of each raw mark, one mark's after another's (kept only for marks' `terms`).
     held: Vec<u32>,
     mark: bool,
+    /// Whether a later piece of a long word marked it.
+    cut: bool,
     /// Whether marks get their terms (a snippet scores them): else no token is held.
     terms: bool,
     /// What the budget leaves past the bound, what has been charged against it, and the
@@ -1302,16 +1309,22 @@ impl Walk<'_> {
     /// One mark per token, for a term or pattern part (in the bound: no charge).
     fn tokens(&mut self, part: u32, toks: &[u32]) -> io::Result<()> {
         for &i in toks {
-            let range = self.row.word(i as usize);
-            if !range.is_empty() {
-                let from = self.held.len();
-                if self.terms {
-                    room(&mut self.held, Reserve::Marks)?;
-                    self.held.push(i);
+            let t = &self.row.toks[i as usize];
+            let mut range = t.range.clone();
+            if range.is_empty() {
+                range = self.row.first_piece(i as usize);
+                if range.is_empty() {
+                    continue;
                 }
-                room(&mut self.raw, Reserve::Marks)?;
-                self.raw.push(RawMark { element: self.row.toks[i as usize].element, range, part, toks: from..self.held.len() });
+                self.cut = true;
             }
+            let from = self.held.len();
+            if self.terms {
+                room(&mut self.held, Reserve::Marks)?;
+                self.held.push(i);
+            }
+            room(&mut self.raw, Reserve::Marks)?;
+            self.raw.push(RawMark { element: t.element, range, part, toks: from..self.held.len() });
         }
         Ok(())
     }
@@ -1431,12 +1444,27 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Has the marks `g` of one long word hold one piece of it, the first that terms and patterns matched.
+    /// (With a phrase's among them, which holds several, each keeps its own.)
+    #[cold]
+    fn one_piece(&self, g: &mut [RawMark]) {
+        let first = g.iter().map(|r| r.toks.start).min_by_key(|&k| self.held[k]).expect("a mark");
+        if g.iter().all(|r| r.toks.len() == 1) {
+            for r in g.iter_mut().filter(|r| self.row.toks[self.held[r.toks.start] as usize].range.is_empty()) {
+                r.toks = first..first + 1;
+            }
+        }
+    }
+
     /// The raw marks, those of one element and range joined, ascending.
     fn finish(&mut self) -> io::Result<Vec<Mark>> {
         let mut raw = std::mem::take(&mut self.raw);
         // in place: the marks of equal element and range are joined, their parts and tokens sorted
         raw.sort_unstable_by_key(|r| (r.element, r.range.start, r.range.end));
         let same = |a: &RawMark, b: &RawMark| a.element == b.element && a.range == b.range;
+        if self.cut && self.terms {
+            raw.chunk_by_mut(same).for_each(|g| self.one_piece(g));
+        }
         let mut out = Vec::new();
         reserve_exact(&mut out, raw.chunk_by(same).count(), Reserve::Marks)?;
         let mut toks: Vec<u32> = Vec::new();
@@ -1461,14 +1489,6 @@ impl Walk<'_> {
                 }
                 toks.sort_unstable();
                 toks.dedup();
-                // (terms and patterns that matched several pieces of one word: it scores as the first)
-                if g.len() > 1 && g.iter().all(|r| r.toks.len() == 1) {
-                    let mut n = 0;
-                    toks.retain(|&i| {
-                        n += 1;
-                        n == 1 || !self.row.toks[i as usize].range.is_empty()
-                    });
-                }
                 if each {
                     self.charge(toks.len() as u64 * std::mem::size_of::<String>() as u64)?;
                 }
@@ -1889,6 +1909,8 @@ mod tests {
             assert_eq!(marks(form, "\"x y\""), [m(&(0..259), "x y")]);
             assert_eq!(marks(form, &format!("\"y x {long}\"")), [m(&(258..519), "y x x256 x")]);
             assert_eq!(marks(form, &format!("\"{long}\"")), [m(&one, "x256 x"), m(&two, "x256 x")]);
+            assert_eq!(marks(form, &format!("x* OR \"{long}\"")), [m(&one, "x256 x"), m(&(260..261), "x"), m(&two, "x256 x"), m(&three, "x256")]);
+            assert_eq!(marks(form, "x OR xy OR xxx*"), [m(&one, "x256"), m(&(260..261), "x"), m(&two, "x256"), m(&three, "x256")]);
             // (from the second word's last piece to the third's first)
             assert_eq!(marks(form, "x THEN/0 xxx*"), [m(&(260..519), "x x256"), m(&(262..778), "x x256")]);
         }
