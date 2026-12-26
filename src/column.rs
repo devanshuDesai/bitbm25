@@ -1591,6 +1591,22 @@ impl ColumnData {
         }
     }
 
+    /// Row `row`'s value in a PLAIN column of integers, dates, timestamps or booleans as
+    /// `flat::code_of` has it, read straight from its bytes.
+    #[inline]
+    pub(crate) fn plain_code(&self, row: usize) -> Option<u64> {
+        let b = match self.stride {
+            0 => ColumnData::slice(&self.vals, &self.offs, row),
+            w => self.vals.get(row * w..row * w + w).unwrap_or(&[]),
+        };
+        match b {
+            [1 | 10, x @ ..] => x.first_chunk().map(|x| u64::from_le_bytes(*x)),
+            [9, x @ ..] => x.first_chunk().map(|x| i32::from_le_bytes(*x) as u64),
+            [7, x, ..] => Some((*x != 0) as u64),
+            _ => None,
+        }
+    }
+
     /// The comparison `f` ready for any of this column's blocks, if the column holds 8-byte integers (or
     /// timestamps) as they are and no NULL, and the constant is a fixed-width integer too.
     pub(crate) fn ints(&self, f: &crate::Filter) -> Option<Ints<'_>> {

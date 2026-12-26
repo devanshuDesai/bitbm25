@@ -260,7 +260,7 @@ impl Flat {
                 let e = self.table[i];
                 if e >> 32 == h >> 32 {
                     let at = (e as u32 as usize - 1) * self.plan.width;
-                    if self.words[at..at + k] == *key && self.words[at + k] >> NULLS == nulls {
+                    if self.words[at + k] >> NULLS == nulls && self.words[at..at + k].iter().zip(key).all(|(x, y)| x == y) {
                         return Ok(at);
                     }
                 }

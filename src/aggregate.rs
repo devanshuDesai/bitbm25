@@ -464,7 +464,10 @@ impl<'a> Rows<'a> {
     /// A row's value in column `c`, one of numbers, as a code.
     #[inline]
     pub(crate) fn code(&self, part: usize, row: usize, c: u16) -> Option<u64> {
-        code_of(&self.value(part, row, c))
+        match self.views[part].0.columns.get(c as usize).filter(|col| !col.coded()) {
+            Some(col) => col.plain_code(row),
+            None => code_of(&self.value(part, row, c)),
+        }
     }
 
     /// Adds a row to `groups`, which aren't held in words: `pass` says which aggregates' FILTERs hold, `score` its score.
