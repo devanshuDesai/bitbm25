@@ -218,6 +218,49 @@ mod tests {
         assert_eq!(text("SELECT bitbm25.highlight('t0 t1', query => 't0 OR (t1 AND t9)', tokenizer => 'whitespace')").unwrap(), "<b>t0</b> <b>t1</b>");
     }
 
+    /// A word over `max_token_bytes` is indexed in pieces, and a match on any of them marks the word: in
+    /// tags, arrays, JSON, ANSI and snippets, once however many match. What cuts or drops such a word
+    /// instead leaves no later piece to match.
+    #[pg_test]
+    fn highlight_long_words() {
+        let marked = |doc: &str, query: &str, options: &str| text(&format!("SELECT bitbm25.highlight('{doc}', query => '{query}', max_token_bytes => 4{options})")).unwrap();
+        for (doc, query, want) in [
+            ("abcdefghij x", "ij", "<b>abcdefghij</b> x"),
+            ("abcdefghij x", "abcd", "<b>abcdefghij</b> x"),
+            ("abcdefghij x", "i*", "<b>abcdefghij</b> x"),
+            ("abcdefghij x", "ik~1", "<b>abcdefghij</b> x"),
+            ("aaaaaaaaa a aa", "a*", "<b>aaaaaaaaa</b> <b>a</b> <b>aa</b>"),
+            ("abcdefghij x", "\"ij x\"", "<b>abcdefghij x</b>"),
+            ("x abcdefghij y", "\"x abcd efgh\"", "<b>x abcdefghij</b> y"),
+            ("abcdefghij", "\"efgh ij\"", "<b>abcdefghij</b>"),
+            ("abcdij efghij, ij abcdik", "ij", "<b>abcdij</b> <b>efghij</b>, <b>ij</b> abcdik"),
+            ("abcdefghij x", "ij AND NOT x", "abcdefghij x"),
+        ] {
+            assert_eq!(marked(doc, query, ""), want, "{query} in {doc}");
+            let none = marked(doc, "ij", ", long_tokens => 'discard'");
+            assert_eq!(none, doc.replace(" ij ", " <b>ij</b> "), "{doc}, discarded");
+        }
+        assert_eq!(marked("abcdefghij ij", "ij", ", long_tokens => 'truncate'"), "abcdefghij <b>ij</b>");
+        assert_eq!(marked("abcdefghij ij", "abc*", ", long_tokens => 'truncate'"), "<b>abcdefghij</b> ij");
+        let got = text("SELECT bitbm25.highlight(ARRAY['x', 'abcdef ef'], query => 'ef', max_token_bytes => 4)::text");
+        assert_eq!(got.unwrap(), "{x,\"<b>abcdef</b> <b>ef</b>\"}");
+        let got = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.highlight_info('x abcdefghij', query => 'e* OR ij', max_token_bytes => 4)").unwrap().unwrap().0;
+        assert_eq!(got["marks"], serde_json::json!([[2, 12, ["MATCHES e.*", "ij"]]]));
+        assert_eq!(text("SELECT bitbm25.highlight_ansi('abcdef', query => 'ef', max_token_bytes => 4)").unwrap(), "\x1b[1mabcdef\x1b[22m");
+
+        // the default, 256 bytes, on an index's field
+        Spi::run("CREATE TABLE lw (id int, body text); INSERT INTO lw VALUES (1, repeat('x', 257) || ' y'), (2, 'y y y ' || repeat('x', 600) || ' ' || repeat('x', 257) || ' y y y x'); CREATE INDEX ON lw USING bitbm25 (body)").unwrap();
+        let long = |n: usize| format!("<b>{}</b>", "x".repeat(n));
+        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM lw WHERE body ==> 'x' AND id = 1"), format!("{} y", long(257)));
+        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM lw WHERE body ==> 'x' AND id = 2"), format!("y y y {} {} y y y <b>x</b>", "x".repeat(600), long(257)));
+        // (a fragment opens at a word too long for it, and holds it whole)
+        assert_eq!(runs("SELECT bitbm25.snippet(body, max_num_chars => 5) FROM lw WHERE body ==> 'x' AND id = 1"), long(257));
+        assert_eq!(runs("SELECT bitbm25.snippet_positions(body)::text FROM lw WHERE body ==> 'x' AND id = 2"), "{{607,864},{871,872}}");
+        let both = |query: &str| runs(&format!("SELECT bitbm25.snippets(body, max_num_chars => 5, sort_by => 'position')::text FROM lw WHERE body ==> '{query}' AND id = 2"));
+        assert_eq!(both("x"), format!("{{{},<b>x</b>}}", long(257)));
+        assert_eq!(both("x*"), format!("{{{},{},<b>x</b>}}", long(600), long(257)));
+    }
+
     #[pg_test]
     fn highlight_not_excluded() {
         assert_eq!(text("SELECT bitbm25.highlight('a b c', query => 'a OR (b AND NOT c)', tokenizer => 'whitespace')").unwrap(), "<b>a</b> <b>b</b> c");
