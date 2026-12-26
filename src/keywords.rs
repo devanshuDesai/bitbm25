@@ -237,8 +237,9 @@ pub(crate) fn head(word: &[u8], from: usize) -> u64 {
 /// For each key, the numbers (from 1) of the codes of one part's dictionary. Only a cache: without it a
 /// keyword is found by its bytes. It takes 4 bytes for each entry of the dictionary, and is made where an
 /// entry has two rows or more, once a quarter as many rows as there are entries were looked up by their
-/// bytes: at most 16 bytes for a row met. The next part's takes its place, and it gives way to what can't
-/// be left out.
+/// bytes: at most 16 bytes for a row met. The next part's takes its place, and it gives way where the
+/// budget has no room for it beside the groups' words, the names of their keywords and the tables that
+/// find either: to these alone, not to a sum that has outgrown its words.
 pub(crate) struct Memos {
     by_key: Vec<Memo>,
     most: usize, // the most bytes of one
@@ -354,7 +355,7 @@ impl Marks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BuildOptions, Builder, ColumnSpec, Schema, SchemaId, Value};
+    use crate::{Agg, BuildOptions, Builder, ColumnSpec, GroupKey, Schema, SchemaId, Value};
 
     /// Parts whose one column has these keywords, a row each.
     fn parts(of: &[&[&'static str]]) -> Vec<Part> {
@@ -399,7 +400,7 @@ mod tests {
         assert_eq!(block(&mut names, 0b101, false), [1, 0, 2, 0]);
         assert_eq!(block(&mut names, 0b111, true), [1, 3, 2, 0]);
 
-        let plan = Plan::of(&[], &[crate::GroupKey::Column(0)], &[ColumnSpec::new(ColumnKind::Keyword, false)]).unwrap();
+        let plan = Plan::of(&[], &[GroupKey::Column(0)], &[ColumnSpec::new(ColumnKind::Keyword, false)]).unwrap();
         let mut largest = Some(plan.whole_key(&|_, _| None, &|_, _| Some(b"two".to_vec())));
         let mut marks = Marks::new(&plan, &mut largest, &m);
         assert_eq!(largest.unwrap(), [LARGEST as u64, 0].map(u64::to_ne_bytes).concat());
@@ -407,6 +408,58 @@ mod tests {
         assert_eq!([mark(0, 1), mark(1, 0)], [LARGEST; 2]);
         assert!([mark(0, 0), mark(0, 2), mark(1, 1)].iter().all(|&x| x > LARGEST));
         assert_eq!(mark(0, 0), mark(1, 2), "one keyword, two marks");
+    }
+
+    /// Dictionaries too large to keep whole rebuild a keyword each time it is read (here past 4 kB). Beside
+    /// a small one that is kept, three such parts give the reference's groups, by their keys and in their
+    /// order, and its least and greatest keywords: found, ordered and compared between the parts, whose
+    /// codes have nothing in common.
+    #[test]
+    fn rebuilt_keywords_are_one_between_parts() {
+        let column = |kind| ColumnSpec::new(kind, false);
+        let s = Schema::new(SchemaId::default(), vec![], vec![column(ColumnKind::Int), column(ColumnKind::Keyword), column(ColumnKind::Keyword)]);
+        // (many begin alike for longer than a sort's 8 bytes, some are the start of others, and the parts'
+        // least and greatest differ)
+        let word = |x: u64| match x % 3 {
+            0 => format!("{:0>60}", x),
+            1 => format!("{:0>60}{}", x / 40, "+".repeat(x as usize % 40)),
+            _ => format!("{x:05} {}", "tail ".repeat(9)),
+        };
+        let kw = |x: u64| Value::Keyword(Cow::Owned(word(x).into_bytes()));
+        let (mut rows, mut parts, mut x) = (Vec::new(), Vec::new(), 1u64);
+        for (part, n) in [2_000, 40, 3_000, 2_500].into_iter().enumerate() {
+            let from = rows.len();
+            for id in from..from + n {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let (a, b) = ((x >> 33) % 700 + 150 * part as u64, (x >> 43) % 500 + 90 * (4 - part) as u64);
+                let values = vec![Value::Int((x >> 53) as i64 % 40), if a % 50 == 7 { Value::Null } else { kw(a) }, if b % 9 == 0 { Value::Null } else { kw(b) }];
+                rows.push(crate::oracle::Row { id: id as u64, texts: vec![], values, excluded: false });
+            }
+            let mut o = BuildOptions::default();
+            o.schema = Some(s.clone());
+            let mut b = Builder::new(o).unwrap();
+            rows[from..].iter().for_each(|r| b.add_row(r.id, &[], &r.values).unwrap());
+            let segment = b.finish().unwrap();
+            for c in &segment.index().columns[1..] {
+                let rebuilt = (0..c.entries() as u32).any(|at| matches!(c.keyword_at(at), Some(Cow::Owned(_))));
+                assert_eq!(rebuilt, n > 40, "part {part}");
+            }
+            parts.push(Part::new(segment, None));
+        }
+        let search = crate::Search::new(parts, crate::Pred::True).unwrap();
+        let aggs = [Agg::Count(None), Agg::Min(1), Agg::Max(1), Agg::Min(2), Agg::Max(2), Agg::Count(Some(2))];
+        for keys in [&[1u16][..], &[0, 1], &[2, 1], &[0]] {
+            let keys: Vec<GroupKey> = keys.iter().map(|&c| GroupKey::Column(c)).collect();
+            assert!(Plan::of(&aggs, &keys, &s.columns).is_some(), "not held in words");
+            let want = crate::agg_reference_by(&rows, &s, &crate::Pred::True, &aggs, &keys).unwrap();
+            let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut crate::AllVisible).unwrap();
+            let shown = |out: &crate::AggOutput| out.groups.iter().map(|g| format!("{g:?}")).collect::<Vec<_>>();
+            let (got, want) = (shown(&got), shown(&want));
+            for (g, w) in got.iter().zip(&want) {
+                assert!(g == w, "by {keys:?}\n got {g}\nwant {w}");
+            }
+            assert_eq!(got.len(), want.len(), "by {keys:?}");
+        }
     }
 
     /// `head` orders as the keywords do, where it tells them apart.
