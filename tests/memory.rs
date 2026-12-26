@@ -274,6 +274,8 @@ mod aggregates {
             ("counts and sums of ints by int", vec![Agg::Count(None), Agg::Sum(INT)], each.clone()),
             ("extremes of ints by two ints", vec![Agg::Min(INT), Agg::Max(FEW), Agg::Count(Some(INT))], vec![GroupKey::Column(FEW), GroupKey::Column(INT)]),
             ("sums by int", vec![Agg::Sum(INT), Agg::Avg(FLOAT), Agg::Sum(MONEY)], each.clone()),
+            ("extremes and counts by int", vec![Agg::Min(NAME), Agg::Max(WORD), Agg::Max(ANY), Agg::Min(MONEY), Agg::Count(Some(NAME))], each.clone()),
+            ("extremes by few", vec![Agg::Min(NAME), Agg::Max(ANY), Agg::Sum(ANY)], vec![GroupKey::Column(FEW)]),
             ("numeric sum by int", vec![Agg::Sum(ANY)], each.clone()),
             ("extremes by name", vec![Agg::Min(NAME), Agg::Max(ANY), Agg::Max(INT)], vec![GroupKey::Column(NAME)]),
             ("count by word", vec![Agg::Count(None)], words.clone()),

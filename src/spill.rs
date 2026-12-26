@@ -771,7 +771,7 @@ impl Spiller<'_> {
         let mut r = self.read(tape, &mut m)?;
         let mut rows = Rows::new(self.views, &run.asked, &mut m)?;
         let mut groups = Groups::new(run.asked.aggs.clone(), &|c| self.search.scale_of(c), !run.asked.keys.is_empty(), Cx::new(m));
-        groups.flat = run.asked.words.clone().map(|plan| Box::new(Flat::new(plan)));
+        groups.flat = run.asked.words.clone().map(|plan| Box::new(Flat::new(plan, self.search.parts.clone())));
         let (mut key, mut first) = (Vec::with_capacity(1), Vec::new());
         let read = self.each(run, tape, &mut r, &mut rows, &mut |rows, t| {
             let holds = |i: usize| Format::holds(t.rec, &run.asked.per_agg[i]);

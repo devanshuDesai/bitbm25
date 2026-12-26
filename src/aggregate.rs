@@ -133,7 +133,7 @@ impl Search {
         let mut rows = Rows::new(&views, asked, &mut meter).map_err(|e| passed(e, 0.25, None, budget))?;
         let before = meter.used();
         let mut groups = Groups::new(asked.aggs.clone(), &|c| self.scale_of(c), !asked.keys.is_empty(), Cx::new(meter));
-        groups.flat = asked.words.clone().map(|plan| Box::new(Flat::new(plan)));
+        groups.flat = asked.words.clone().map(|plan| Box::new(Flat::new(plan, self.parts.clone())));
         let mut met = Met { visited: 0.0, direct: None, waiting: 0 };
         if let Err(e) = self.fill(asked, &views, &beside, &mut rows, &mut groups, vis, &latch, &mut met) {
             return Err(passed(e, met.share(groups.rows()), groups.largest(), groups.cx.meter.peak()));
@@ -401,7 +401,12 @@ impl<'a> Rows<'a> {
     pub(crate) fn unpack(&mut self, part: usize, b: u32, m: u64) {
         self.blk.clear();
         for &c in &self.coded {
-            if let Some(ok) = self.views[part].0.columns.get(c as usize).and_then(|col| col.block_codes(b, m, &mut self.buf)) {
+            let Some(col) = self.views[part].0.columns.get(c as usize) else { continue };
+            let mut ok = col.block_codes(b, m, &mut self.buf);
+            if ok.is_none() && self.asked.words.is_some() {
+                ok = col.block_places(b, m, &mut self.buf); // (groups in words read a keyword by its place alone)
+            }
+            if let Some(ok) = ok {
                 self.blk.push((c, ok, self.buf));
             }
         }
@@ -469,6 +474,21 @@ impl<'a> Rows<'a> {
             Some(col) => col.plain_code(row),
             None => code_of(&self.value(part, row, c)),
         }
+    }
+
+    /// Where a row's keyword is in column `c` (`ColumnData::keyword_place`), for groups in words. None for
+    /// NULL.
+    #[inline]
+    pub(crate) fn place(&self, part: usize, row: usize, c: u16) -> Option<u32> {
+        match self.blk.iter().find(|x| x.0 == c) {
+            Some((_, ok, codes)) => (ok >> (row & 63) & 1 == 1).then(|| u32::try_from(codes[row & 63]).unwrap_or(u32::MAX)),
+            None => self.views[part].0.columns.get(c as usize).and_then(|col| col.keyword_place(row)),
+        }
+    }
+
+    /// Whether a row's value in column `c` is NULL.
+    pub(crate) fn is_null(&self, part: usize, row: usize, c: u16) -> bool {
+        self.views[part].0.columns.get(c as usize).is_none_or(|col| col.is_null(row))
     }
 
     /// Adds a row to `groups`, which aren't held in words: `pass` says which aggregates' FILTERs hold, `score` its score.

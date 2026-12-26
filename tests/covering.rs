@@ -1700,43 +1700,49 @@ mod spill {
         }
     }
 
-    /// Groups whose keys and states are numbers, which are held in words: any such keys and aggregates, some
-    /// under FILTERs, NULLs and the kinds' least and greatest values among them, give the reference's groups in
-    /// memory, in its order, and from the tapes.
+    /// Groups held in words, with keys that are numbers and any counts, sums and extremes, some under
+    /// FILTERs, over several segments, deleted rows and rows that must be asked about, NULLs and the kinds'
+    /// least and greatest values: the reference's groups in memory and from the tapes, and in memory the
+    /// other layout's to the last bit, in its order.
     #[test]
-    fn groups_of_numbers_equal_the_reference() {
+    fn groups_in_words_equal_the_reference() {
         let s = kinds();
-        let cols = [0u16, 4, 6, 7]; // int, bool, date, timestamp
+        let keyed = [0u16, 4, 6, 7]; // int, bool, date, timestamp
         let mut spilled = 0;
-        for seed in 0..72 {
+        for seed in 0..92 {
             let mut next = rand(seed * 5 + 2);
             let mut all = rows(seed + 500, &s, 3_000);
-            for r in &mut all {
+            for (i, r) in all.iter_mut().enumerate() {
+                // (the second segment's dictionaries begin with words the others lack: one code, other words)
+                if i / 1_100 == 1 && next() % 2 == 0 {
+                    r.values[8] = Value::Keyword(Cow::Owned(format!("early {}", next() % 60).into_bytes()));
+                    r.values[12] = Value::Keyword(Cow::Owned(format!("early {}", next() % 6).into_bytes()));
+                }
                 if next() % 40 == 0 {
                     r.values[0] = [Value::Int(i64::MIN), Value::Int(i64::MAX), Value::Int(-1), Value::Null][(next() % 4) as usize].clone();
                     r.values[6] = [Value::Date(i32::MIN), Value::Date(i32::MAX), Value::Null][(next() % 3) as usize].clone();
                     r.values[7] = [Value::Time(i64::MIN), Value::Time(i64::MAX), Value::Null][(next() % 3) as usize].clone();
                 }
             }
-            let col = |next: &mut dyn FnMut() -> u64| cols[(next() % 4) as usize];
             // the last seeds: 7 to 9 keys (words hold 8), of which only the last tells its NULLs from its zeros
             let keys: Vec<u16> = match seed {
-                0..60 => (0..1 + next() % 3).map(|_| col(&mut next)).collect(),
+                0..80 => (0..1 + next() % 3).map(|_| keyed[(next() % keyed.len() as u64) as usize]).collect(),
                 _ => {
-                    let (n, last) = (6 + seed as usize % 3, cols[seed as usize / 3 % 4]);
-                    cols.iter().cycle().filter(|&&c| c != last).take(n).chain([&last]).copied().collect()
+                    let (n, last) = (6 + seed as usize % 3, keyed[seed as usize / 3 % keyed.len()]);
+                    keyed.iter().cycle().filter(|&&c| c != last).take(n).chain([&last]).copied().collect()
                 }
             };
             let keys: Vec<GroupKey> = keys.into_iter().map(GroupKey::Column).collect();
             let aggs: Vec<Agg> = (0..1 + next() % 5)
                 .map(|_| {
+                    let (any, sums, scalar) = ((next() % 13) as u16, (next() % 4) as u16, [0u16, 1, 2, 3, 4, 5, 6, 7, 8, 12][(next() % 10) as usize]);
                     let a = match next() % 6 {
                         0 => Agg::Count(None),
-                        1 => Agg::Count(Some(col(&mut next))),
-                        2 => Agg::Sum(0),
-                        3 => Agg::Avg(0),
-                        4 => Agg::Min(col(&mut next)),
-                        _ => Agg::Max(col(&mut next)),
+                        1 => Agg::Count(Some(any)),
+                        2 => Agg::Sum(sums),
+                        3 => Agg::Avg(sums),
+                        4 => Agg::Min(scalar),
+                        _ => Agg::Max(scalar),
                     };
                     if next() % 3 == 0 { Agg::Filtered(Box::new(a), random_pred(&mut next)) } else { a }
                 })
@@ -1744,25 +1750,22 @@ mod spill {
             let pred = random_pred(&mut next);
             let what = format!("seed {seed}: {aggs:?} by {keys:?}");
             let want = agg_reference_by(&all, &s, &pred, &aggs, &keys).unwrap();
-            let search = Search::new(all.chunks(1_100).map(|c| build_rows(&s, c)).collect(), pred).unwrap();
+            let mut parts: Vec<Part> = all.chunks(1_100).map(|c| build_rows(&s, c)).collect();
+            if seed % 4 > 1 {
+                parts.reverse(); // the lowest ids come last
+            }
+            let (search, third) = (Search::new(parts, pred).unwrap(), seed % 2 == 0);
             let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
             assert_same(&got.groups, &want, &what);
-            let place = |v: &Value| match v {
-                Value::Int(x) | Value::Time(x) => (0, *x),
-                Value::Date(x) => (0, *x as i64),
-                Value::Bool(x) => (0, *x as i64),
-                _ => (1, 0),
-            };
-            let order: Vec<Vec<(i32, i64)>> = got.groups.iter().map(|g| g.key.iter().map(place).collect()).collect();
-            assert!(order.is_sorted(), "{what}: {order:?}");
-            for budget in [100 << 10, 24 << 10] {
-                let ran = spilling(&search, &aggs, &keys, budget, 512, seed % 2 == 0).unwrap();
-                let seen = if seed % 2 == 0 { search.aggregate_by(&aggs, &keys, usize::MAX, &mut Third).unwrap() } else { want.clone() };
+            let seen = if third { search.aggregate_by(&aggs, &keys, usize::MAX, &mut Third).unwrap() } else { got };
+            assert_eq!(format!("{:?}", seen.groups), format!("{:?}", in_entries(&search, &aggs, &keys, third).groups), "{what}: the other layout");
+            for budget in [100 << 10, 24 << 10, 16 << 10] {
+                let ran = spilling(&search, &aggs, &keys, budget, 512, third).unwrap();
                 assert_same(&ran.groups, &seen, &format!("{what}, {budget} bytes"));
                 spilled += ran.spilled.is_some() as usize;
             }
         }
-        assert!(spilled > 30, "{spilled} runs wrote");
+        assert!(spilled > 60, "{spilled} runs wrote");
     }
 
     /// A group whose DISTINCTs and facets are of numbers reads its rows once, and each value once more

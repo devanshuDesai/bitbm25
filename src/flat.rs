@@ -1,9 +1,10 @@
 //! Groups held in words of 8 bytes: where every key is a column whose values are one word each, and
-//! every aggregate a count, a sum or average, or an extreme of such a column. A group is one run of
-//! words in a vector: 48 bytes for a count and a sum by one key, and some 16 more in the table that
-//! finds it, where an entry of `Groups`, whose states fit every aggregate, takes several hundred, in
-//! three allocations.
+//! every aggregate a count, a sum or average, or an extreme. A group is one run of words in a vector:
+//! 48 bytes for a count and a sum by one key, and some 16 more in the table that finds it, where an
+//! entry of `Groups`, whose states fit every aggregate, takes several hundred, in three allocations.
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io;
@@ -11,8 +12,9 @@ use std::sync::Arc;
 
 use crate::agg::{self, Acc, Agg, AggOutput, AggState, BigSum, Finished, Group, Sum, MAX_DSCALE};
 use crate::aggregate::Rows;
-use crate::meter::{buffer_of, reserved, Meter};
-use crate::{ColumnKind, ColumnSpec, Decimal, GroupKey, Value};
+use crate::meter::{buffer_of, held, reserved, Meter};
+use crate::value::pg_cmp;
+use crate::{column, ColumnKind, ColumnSpec, Decimal, GroupKey, Part, Value};
 
 /// A value of a kind that `one_word` takes, or a float, in 8 bytes; None for NULL alone. Equal values
 /// have one code.
@@ -119,6 +121,8 @@ enum Keep {
     Rows(usize),
     /// One word: the column's values that aren't NULL.
     Count(usize, u16),
+    /// The same, of a column whose values aren't one word.
+    Present(usize, u16),
     /// Three words: such values, and their sum's halves.
     Sum(usize, u16),
     /// The words of a `tally`: three, and two more for a column of floats.
@@ -127,6 +131,9 @@ enum Keep {
     Least(usize, u16),
     /// ... and the greatest.
     Greatest(usize, u16),
+    /// Two words, of a column whose values aren't one word: such values, and where the least (`Less`) or the
+    /// greatest (`Greater`) of them is, its part above its row there, or its keyword's place.
+    Extreme(usize, u16, Ordering),
 }
 
 /// How a call's groups are held in words: each is `width` of them, its keys' codes (0 for NULL), which
@@ -145,19 +152,21 @@ impl Plan {
             return None;
         }
         let word = |c: u16| Some(&columns[c as usize]).filter(|s| one_word(s)).map(|s| s.kind.clone());
+        let kind = |c: u16| columns[c as usize].kind.clone();
         let keys = keys.iter().map(|k| if let GroupKey::Column(c) = k { Some((*c, word(*c)?)) } else { None }).collect::<Option<Vec<_>>>()?;
         let mut width = keys.len() + 1;
         let keep = aggs.iter().map(|a| {
             let at = width;
             let (keep, kind, words) = match *agg::base_agg(a) {
                 Agg::Count(None) => (Keep::Rows(at), ColumnKind::Int, 1),
-                Agg::Count(Some(c)) => (Keep::Count(at, c), word(c)?, 1),
-                Agg::Sum(c) | Agg::Avg(c) => match &columns[c as usize].kind {
-                    ColumnKind::Int => (Keep::Sum(at, c), word(c)?, 3),
-                    k => (Keep::Tally(at, c), k.clone(), if *k == ColumnKind::Float { 5 } else { 3 }),
+                Agg::Count(Some(c)) => (if one_word(&columns[c as usize]) { Keep::Count(at, c) } else { Keep::Present(at, c) }, kind(c), 1),
+                Agg::Sum(c) | Agg::Avg(c) => match kind(c) {
+                    ColumnKind::Int => (Keep::Sum(at, c), ColumnKind::Int, 3),
+                    ColumnKind::Float => (Keep::Tally(at, c), ColumnKind::Float, 5),
+                    k => (Keep::Tally(at, c), k, 3),
                 },
-                Agg::Min(c) => (Keep::Least(at, c), word(c)?, 2),
-                Agg::Max(c) => (Keep::Greatest(at, c), word(c)?, 2),
+                Agg::Min(c) => (if one_word(&columns[c as usize]) { Keep::Least(at, c) } else { Keep::Extreme(at, c, Ordering::Less) }, kind(c), 2),
+                Agg::Max(c) => (if one_word(&columns[c as usize]) { Keep::Greatest(at, c) } else { Keep::Extreme(at, c, Ordering::Greater) }, kind(c), 2),
                 _ => return None,
             };
             width += words;
@@ -197,6 +206,7 @@ pub(crate) fn hash_words(mix: Mix, key: &[u8]) -> u64 {
 /// The groups of one call.
 pub(crate) struct Flat {
     plan: Arc<Plan>,
+    parts: Arc<[Part]>, // what the words' places are in
     words: Vec<u64>,
     wide: Vec<Acc>, // the sums that three words don't hold
     table: Vec<u64>, // open addressing: 0, or the top half of a key's hash above its group's number from 1
@@ -204,8 +214,8 @@ pub(crate) struct Flat {
 }
 
 impl Flat {
-    pub(crate) fn new(plan: Arc<Plan>) -> Flat {
-        Flat { plan, words: Vec::new(), wide: Vec::new(), table: Vec::new(), mix: Mix::new() }
+    pub(crate) fn new(plan: Arc<Plan>, parts: Arc<[Part]>) -> Flat {
+        Flat { plan, parts, words: Vec::new(), wide: Vec::new(), table: Vec::new(), mix: Mix::new() }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -232,6 +242,8 @@ impl Flat {
             match *keep {
                 Keep::Rows(w) => group[w] += 1,
                 Keep::Count(w, c) => group[w] += code(c).is_some() as u64,
+                Keep::Present(w, c) => group[w] += !rows.is_null(part, row, c) as u64,
+                Keep::Extreme(w, c, want) => extreme(&mut group[w..], (c, kind), want, &self.parts, rows, part, row),
                 Keep::Sum(w, c) => {
                     if let Some(x) = code(c) {
                         // (2^64 values of 2^63 don't pass an i128)
@@ -339,11 +351,16 @@ impl Flat {
         let mut states = reserved(self.plan.keep.len())?;
         for (keep, kind) in &self.plan.keep {
             states.push(match *keep {
-                Keep::Rows(w) | Keep::Count(w, _) => AggState { count: g[w], ..Default::default() },
+                Keep::Rows(w) | Keep::Count(w, _) | Keep::Present(w, _) => AggState { count: g[w], ..Default::default() },
                 Keep::Sum(w, _) => AggState { count: g[w], sum: (g[w] > 0).then(|| Sum::Exact(exact(sum_at(&g[w + 1..]), 0, true))), ..Default::default() },
                 Keep::Tally(w, c) => tallied(&g[w..], kind, c, &mut self.wide)?,
                 Keep::Least(w, _) => AggState { count: g[w], min: (g[w] > 0).then(|| value_of(kind, g[w + 1])), ..Default::default() },
                 Keep::Greatest(w, _) => AggState { count: g[w], max: (g[w] > 0).then(|| value_of(kind, g[w + 1])), ..Default::default() },
+                Keep::Extreme(w, c, want) => {
+                    let v = if g[w] > 0 { Some(value_at(column_of(&self.parts, c, g[w + 1]), kind, g[w + 1] as u32)?) } else { None };
+                    let (min, max) = if want == Ordering::Less { (v, None) } else { (None, v) };
+                    AggState { count: g[w], min, max, ..Default::default() }
+                }
             });
         }
         Ok(Group { key: self.key(i)?, rows: g[self.plan.keys.len()] << MAX_KEYS >> MAX_KEYS, states })
@@ -370,7 +387,16 @@ impl Flat {
         // (a wide sum's value takes 4 bytes more than its limbs, which are dropped, and a copy of them)
         let sums = self.plan.keep.iter().filter(|x| matches!(x.0, Keep::Sum(..) | Keep::Tally(..))).count();
         let row = size_of::<Group>() + k * size_of::<Value>() + self.plan.keep.len() * size_of::<AggState>() + sums * 16;
-        let more = n.saturating_mul(row).saturating_add(m.sum_room());
+        // what the extremes read from their places take on the heap
+        let mut read = 0usize;
+        for (keep, kind) in &self.plan.keep {
+            if let (Keep::Extreme(w, c, _), ColumnKind::Keyword | ColumnKind::Numeric { .. } | ColumnKind::NumericAny) = (*keep, kind) {
+                for g in self.words.chunks_exact(self.plan.width).filter(|g| g[w] > 0) {
+                    read += heap_at(column_of(&self.parts, c, g[w + 1]), kind, g[w + 1] as u32);
+                }
+            }
+        }
+        let more = n.saturating_mul(row).saturating_add(read).saturating_add(m.sum_room());
         let need = m.used().saturating_add(more);
         let whole = !m.passes(more);
         let mut made = order.into_iter().map(move |(_, i)| self.group(i as usize));
@@ -501,6 +527,65 @@ fn tallied(g: &[u64], kind: &ColumnKind, c: u16, wide: &mut [Acc]) -> io::Result
 /// bit to lose, isn't exact.)
 fn double(sum: i128, at: u64) -> f64 {
     sum as f64 * f64::from_bits(if at < 52 { 1 << at } else { (at - 51) << 52 })
+}
+
+/// The column `c` of the part that place `at` is in.
+#[inline]
+fn column_of(parts: &[Part], c: u16, at: u64) -> &column::ColumnData {
+    &parts[(at >> 32) as usize].segment.index().columns[c as usize]
+}
+
+/// The value at row `at`, or of the keyword there, of a column of `kind`.
+fn value_at(col: &column::ColumnData, kind: &ColumnKind, at: u32) -> io::Result<Value<'static>> {
+    match kind {
+        ColumnKind::Keyword => col.keyword_at(at).map_or(Ok(Value::Null), |k| match k {
+            Cow::Borrowed(k) => {
+                let mut own = reserved(k.len())?;
+                own.extend_from_slice(k);
+                Ok(Value::Keyword(Cow::Owned(own)))
+            }
+            Cow::Owned(k) => Ok(Value::Keyword(Cow::Owned(k))),
+        }),
+        _ => Ok(col.value(at as usize)),
+    }
+}
+
+/// The heap bytes `value_at` takes.
+fn heap_at(col: &column::ColumnData, kind: &ColumnKind, at: u32) -> usize {
+    match kind {
+        ColumnKind::Keyword => col.keyword_at(at).map_or(0, |k| k.len()),
+        _ => held(&col.value(at as usize)),
+    }
+}
+
+/// Counts row `row` of part `part` in words `g`, and keeps its place if its value in column `c` comes
+/// before (`want` Less) or after (Greater) the one whose place they have; of equal ones, as
+/// `Acc::extreme`, the one with the lowest id. Within a dictionary the places order as the keywords do.
+#[inline(never)]
+fn extreme(g: &mut [u64], (c, kind): (u16, &ColumnKind), want: Ordering, parts: &[Part], rows: &Rows, part: usize, row: usize) {
+    let (old, at) = (g[1], |x: u32| (part as u64) << 32 | x as u64);
+    let new = if *kind == ColumnKind::Keyword {
+        let Some(x) = rows.place(part, row, c) else { return };
+        let new = at(x);
+        let better = || {
+            let (a, b) = (column_of(parts, c, new), column_of(parts, c, old));
+            // (equal keywords are one value: whose place it is doesn't show)
+            if new >> 32 == old >> 32 && a.is_dict() { x.cmp(&(old as u32)) } else { a.keyword_at(x).cmp(&b.keyword_at(old as u32)) }
+        };
+        if g[0] == 0 || better() == want { new } else { old }
+    } else {
+        let v = rows.value(part, row, c);
+        if v == Value::Null {
+            return;
+        }
+        let better = || match pg_cmp(&v, &column_of(parts, c, old).value(old as u32 as usize)) {
+            Some(Ordering::Equal) => rows.id(part, row) < parts[(old >> 32) as usize].segment.index().id(old as u32 as usize),
+            o => o == Some(want),
+        };
+        if g[0] == 0 || better() { at(row as u32) } else { old }
+    };
+    g[0] += 1;
+    g[1] = new;
 }
 
 /// The sum whose halves are the first two of `words`.

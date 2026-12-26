@@ -1191,6 +1191,28 @@ impl ColumnData {
         }
     }
 
+    /// Where row `row`'s keyword is in this scalar column, for `keyword_at`: its code, or without a
+    /// dictionary the row. None for NULL.
+    #[inline]
+    pub(crate) fn keyword_place(&self, row: usize) -> Option<u32> {
+        match &self.code {
+            Some(c) => self.code_at(c, row).map(|k| u32::try_from(k).unwrap_or(u32::MAX)), // (past every dictionary)
+            None => (!self.is_null(row)).then_some(row as u32),
+        }
+    }
+
+    /// The keyword at `at` (`keyword_place`); None where its bytes are corrupt, which `value` reads as
+    /// NULL.
+    pub(crate) fn keyword_at(&self, at: u32) -> Option<Cow<'_, [u8]>> {
+        match self.code.as_ref().map(|c| c.dict) {
+            Some(d) => self.entry(&d?, at as usize),
+            None => match self.plain_ref(at as usize) {
+                Value::Keyword(k) => Some(k),
+                _ => None,
+            },
+        }
+    }
+
     /// Whether the column is encoded (not `PLAIN`).
     #[inline]
     pub(crate) fn coded(&self) -> bool {
@@ -1516,6 +1538,18 @@ impl ColumnData {
     #[inline]
     pub(crate) fn block_codes(&self, b: u32, want: u64, out: &mut [u64; 64]) -> Option<u64> {
         let c = self.code.as_ref().filter(|c| c.scalar_packed)?;
+        self.codes_in(c, b, want, out)
+    }
+
+    /// `block_codes` of a scalar `DICT` column: its keywords' places (`keyword_place`).
+    pub(crate) fn block_places(&self, b: u32, want: u64, out: &mut [u64; 64]) -> Option<u64> {
+        let c = self.code.as_ref().filter(|c| c.dict.is_some() && !self.spec.multi)?;
+        self.codes_in(c, b, want, out)
+    }
+
+    /// `block_codes` of an encoded scalar column.
+    #[inline(always)]
+    fn codes_in(&self, c: &Coded, b: u32, want: u64, out: &mut [u64; 64]) -> Option<u64> {
         let Some(h) = self.head(&c.elems, &self.vals, 0, b as usize).filter(|h| h.width <= 64) else { return Some(0) }; // corrupt: NULL
         let rows = match c.elems.n.saturating_sub(b as usize * 64) {
             k if k >= 64 => !0u64,
