@@ -95,9 +95,11 @@ for my $q (@queries) {
 }
 cmp_ok($n, '>=', 6 * 100, "$n highlight comparisons");
 
+# (ordered by bytes from here on: Lead's image has a database of another locale)
 # ---- lead_tokenize_equal ----
+# (but for tokenizer => 'literal', which Lead 1.0.6 refuses)
 my @opts = (
-	'', "tokenizer => 'whitespace'", "tokenizer => 'literal'", "case_folding => 'preserve'", "accent_folding => 'preserve'",
+	'', "tokenizer => 'whitespace'", "case_folding => 'preserve'", "accent_folding => 'preserve'",
 	"long_tokens => 'truncate'", "long_tokens => 'discard'", "max_token_bytes => 8", "graphemes => 'retain'",
 	"position_gaps => 'collapse'", "stemmer => 'en'", "stemmer => 'fr'",
 );
@@ -106,8 +108,8 @@ $node->safe_psql('postgres', "CREATE TABLE tt (t text); INSERT INTO tt VALUES $t
 lead("DROP TABLE IF EXISTS tt; CREATE TABLE tt (t text); INSERT INTO tt VALUES $texts;");
 for my $o (@opts) {
 	my $args = $o eq '' ? '' : ", $o";
-	my $ours = $node->safe_psql('postgres', "SELECT md5(string_agg((SELECT coalesce(string_agg(token, ' '), '') FROM bitbm25.tokenize(t$args)), E'\\n' ORDER BY t)) FROM tt");
-	my ($theirs, $their_err) = lead("SELECT md5(string_agg((SELECT coalesce(string_agg(x, ' '), '') FROM tin.tokenize(t$args) x), E'\\n' ORDER BY t)) FROM tt;");
+	my $ours = $node->safe_psql('postgres', "SELECT md5(string_agg((SELECT coalesce(string_agg(token, ' '), '') FROM bitbm25.tokenize(t$args)), E'\\n' ORDER BY t COLLATE \"C\")) FROM tt");
+	my ($theirs, $their_err) = lead("SELECT md5(string_agg((SELECT coalesce(string_agg(x, ' '), '') FROM tin.tokenize(t$args) x), E'\\n' ORDER BY t COLLATE \"C\")) FROM tt;");
 	is($ours, $their_err eq '' ? $theirs : "error: $their_err", "tokenize($o) over 500 texts");
 }
 
@@ -115,15 +117,15 @@ for my $o (@opts) {
 my @words = (qw(apple AND OR NOT and near NEAR THEN WITHIN BEFORE AFTER ENCLOSES MATCHES TO ALL OF IN FIRST LAST WORDS), '*', 'a*', '*a', 'a?b', 't~2', 'a~0:1', 'say "hi"', 'a b', 'x_y', '[x]', 'wi-fi', '47,000', 'a\\b', 'é', 'Ünïcödé', 'a^2', '(a)', 'a)', 'a:b', 'TO', '-a', '+a', '"', '_');
 push @words, map { "w$_" . ('*', '', '~1', ' x', '"', '_')[$_ % 6] } 0 .. 200 - @words;
 my $wv = join(",\n", map { (my $w = $_) =~ s/'/''/g; "('$w')" } @words);
-my $ours = $node->safe_psql('postgres', "SELECT string_agg(bitbm25.maybe_quote(w), E'\\n' ORDER BY w) FROM (VALUES $wv) v(w)");
-my ($theirs) = lead("SELECT string_agg(tin.maybe_quote(w), E'\\n' ORDER BY w) FROM (VALUES $wv) v(w);");
+my $ours = $node->safe_psql('postgres', "SELECT string_agg(bitbm25.maybe_quote(w), E'\\n' ORDER BY w COLLATE \"C\") FROM (VALUES $wv) v(w)");
+my ($theirs) = lead("SELECT string_agg(tin.maybe_quote(w), E'\\n' ORDER BY w COLLATE \"C\") FROM (VALUES $wv) v(w);");
 is($ours, $theirs, scalar(@words) . " words quoted alike");
 
 # ---- lead_scores_equal (part B): the scoring functions within relative 1e-4 ----
 # the score_stop_words both sides apply under TIN's default elision (dense_ratio 0.1)
-my $sc = q{CREATE TABLE docs_sc AS SELECT * FROM docs; CREATE INDEX docs_sc_idx ON docs_sc USING %s (body) WITH (score_stop_words = 'the,and,of');};
-$node->safe_psql('postgres', sprintf($sc, 'bitbm25'));
-lead('DROP TABLE IF EXISTS docs_sc; ' . sprintf($sc, 'tin'));
+my $sc = q{CREATE TABLE docs_sc AS SELECT * FROM docs; CREATE INDEX docs_sc_idx ON docs_sc USING %s (body) WITH (score_stop_words = 'the,and,of'%s);};
+$node->safe_psql('postgres', sprintf($sc, 'bitbm25', ', positions = true')); # (Lead's always has them)
+lead('DROP TABLE IF EXISTS docs_sc; ' . sprintf($sc, 'tin', ''));
 
 # Rows `key|v1|v2..` of both sides: the same keys in order, each value within relative 1e-4.
 sub close_rows {
@@ -157,7 +159,7 @@ for my $q (@queries[0 .. ($#queries < 59 ? $#queries : 59)]) {
 		$m++;
 	}
 	# score_inspect at TIN's default dense_ratio (ours defaults to NULL: spec call 4)
-	my $ins = "SELECT term, weight FROM %s ORDER BY term";
+	my $ins = "SELECT term, weight FROM %s ORDER BY term COLLATE \"C\"";
 	my ($ret, $ours, $our_err) = $node->psql('postgres', sprintf($ins, "bitbm25.score_inspect('docs_sc_idx', :'q', dense_ratio => 0.1)"), extra_params => ['-v', "q=$q"]);
 	my ($theirs, $their_err) = lead(sprintf($ins, "tin.score_inspect('docs_sc_idx', :'q')") . ';', q => $q);
 	if ($ret != 0 || $their_err ne '') {
