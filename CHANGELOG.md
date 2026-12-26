@@ -379,8 +379,9 @@ of it from `main` called themselves 0.1.0, and
   with more digits, which failed with an error that called itself a bug.
 - An aggregate computed in the index that meets a heap page it can't read raises that page's error. It
   raised `buffer ... is not owned by resource owner`, and the session's later index builds failed.
-- A `sum` or `avg` of `float8` nearer to zero than about 1e-292, computed in the index without
-  `GROUP BY`, is what Postgres gives. It was 0. So was a group's, where larger values cancelled.
+- A `sum` or `avg` of `float8` whose sum is between about 4.5e-308 and 5e-293 in size, computed in the
+  index, is what Postgres gives. It was 0 without `GROUP BY`, beside an aggregate such as
+  `count(DISTINCT ...)` in any group, and in a group where larger values had cancelled.
 - A word longer than `max_token_bytes`, which is indexed in pieces, is highlighted whole when any of its
   pieces matches, in snippets too. Only a match on its first piece was, so a row could be found and come
   back with nothing marked.
