@@ -604,25 +604,32 @@ impl Dict {
         let hi = if blk + 1 < self.n.div_ceil(16) { self.entries.checked_add(word(b, self.index + 8 * blk + 8)? as usize)? } else { self.end };
         let s = b.get(lo..hi.min(self.end))?;
         let n0 = half(s, 0)?;
-        let mut cur: Cow<[u8]> = Cow::Borrowed(s.get(4..4usize.checked_add(n0)?)?);
-        let mut at = 4 + n0;
-        for _ in 0..i % 16 {
+        // what each entry up to `i` shares with the one before, and the rest of it
+        let mut steps: [(usize, &[u8]); 16] = [(0, s.get(4..4usize.checked_add(n0)?)?); 16];
+        let (mut at, mut full, last) = (4 + n0, n0, i % 16);
+        for step in &mut steps[1..=last] {
             let (shared, len) = (half(s, at)?, half(s, at + 4)?);
             let suffix = s.get(at + 8..(at + 8).checked_add(len)?)?;
-            at += 8 + len;
-            cur = if shared == 0 {
-                Cow::Borrowed(suffix)
-            } else {
-                if shared > cur.len() || shared + len > BIG_ENTRY {
-                    return None;
-                }
-                let mut v = Vec::with_capacity(shared + len);
-                v.extend_from_slice(&cur[..shared]);
-                v.extend_from_slice(suffix);
-                Cow::Owned(v)
-            };
+            if shared > 0 && (shared > full || shared + len > BIG_ENTRY) {
+                return None;
+            }
+            (at, full, *step) = (at + 8 + len, shared + len, (shared, suffix));
         }
-        Some(cur)
+        let (shared, suffix) = steps[last];
+        if shared == 0 {
+            return Some(Cow::Borrowed(suffix));
+        }
+        let mut v = vec![0; full];
+        v[shared..].copy_from_slice(suffix);
+        // the bytes before, from the end: an entry has those past what it shares itself
+        let mut left = shared;
+        for (shared, suffix) in steps[..last].iter().rev() {
+            if *shared < left {
+                v[*shared..left].copy_from_slice(&suffix[..left - shared]);
+                left = *shared;
+            }
+        }
+        Some(Cow::Owned(v))
     }
 
     /// Every entry rebuilt back to back, block by block (one buffer, no walk per entry); None if
@@ -3009,6 +3016,33 @@ mod tests {
             let live: Vec<&Row> = rows.iter().filter(|r| crate::value::filter_truth(&f, &r.values) == Some(true)).collect();
             assert_eq!(n, live.len() as u64, "{f:?}");
         }
+    }
+
+    /// A dictionary's entry rebuilt alone is the one that `expand` rebuilds after all before it, whatever
+    /// each shares with the last; and where its bytes, or those of an entry it is built on, are corrupt,
+    /// there is none.
+    #[test]
+    fn entries_rebuilt_alone_are_the_dictionarys() {
+        let mut words: Vec<Vec<u8>> = (0..400u32).map(|i| format!("{}{}", &"abcdefghij"[..(i % 11) as usize], i * 7919 % 1000).into_bytes()).collect();
+        words.extend((0..40).map(|i| [vec![b'l'; 30 * i], vec![b'm'; i % 3]].concat()));
+        words.extend([super::BIG_ENTRY - 1, super::BIG_ENTRY, super::BIG_ENTRY + 1, super::BIG_ENTRY + 2].map(|n| vec![b'z'; n]));
+        words.sort();
+        words.dedup();
+        let entry = |i: usize| Ok(std::borrow::Cow::Borrowed(&words[i][..]));
+        let (body, index) = super::write_dict(words.len(), &entry, None).unwrap();
+        let mut b = Vec::new();
+        super::write_planned_dict(words.len(), body, &index, &entry, &mut b).unwrap();
+        let all = |b: &[u8]| -> Vec<Option<Vec<u8>>> {
+            let d = super::Dict::parse(b, 0).unwrap();
+            (0..d.len()).map(|i| d.entry(b, i).map(|e| e.into_owned())).collect()
+        };
+        assert!(all(&b).iter().zip(&words).all(|(e, w)| e.as_ref() == Some(w)));
+        // block 0's second entry says it shares more than the first one has: the first is there, no other
+        let at = super::Dict::parse(&b, 0).unwrap().entries + 4 + words[0].len();
+        b[at..at + 4].copy_from_slice(&(words[0].len() as u32 + 1).to_le_bytes());
+        let got = all(&b);
+        assert_eq!(got[0].as_ref(), Some(&words[0]));
+        assert!(got[1..16].iter().all(|e| e.is_none()) && got[16..].iter().zip(&words[16..]).all(|(e, w)| e.as_ref() == Some(w)));
     }
 
     /// Security review: a crafted `DICT` array column whose one row holds many elements all coding
