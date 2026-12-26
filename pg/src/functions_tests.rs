@@ -261,6 +261,22 @@ mod tests {
         assert_eq!(both("x*"), format!("{{{},{},<b>x</b>}}", long(600), long(257)));
     }
 
+    /// A long word marked by its later piece and by a span that matched none of its tokens, through every
+    /// function that reads marks, a snippet's scores among them.
+    #[pg_test]
+    fn long_word_beside_an_empty_span() {
+        Spi::run("CREATE TABLE le (body text); INSERT INTO le VALUES (repeat('x', 257)); CREATE INDEX ON le USING bitbm25 (body) WITH (positions = true)").unwrap();
+        let long = "x".repeat(257);
+        for q in ["x OR ([(* NOT ENCLOSES zz) qq] IN FIRST 9 WORDS)", "([(* NOT ENCLOSES zz) qq] IN FIRST 9 WORDS) OR x*"] {
+            for (call, want) in [("highlight", format!("<b>{long}</b>")), ("snippet", format!("<b>{long}</b>")), ("snippets", format!("{{<b>{long}</b>}}")), ("snippet_positions", "{{0,257}}".to_string())] {
+                assert_eq!(runs(&format!("SELECT bitbm25.{call}(repeat('x', 257), query => '{q}')::text")), want, "{call}: {q}");
+                assert_eq!(runs(&format!("SELECT bitbm25.{call}(body)::text FROM le WHERE body ==> '{q}'")), want, "{call}, bound: {q}");
+            }
+            let marks = Spi::get_one::<pgrx::JsonB>(&format!("SELECT bitbm25.highlight_info(repeat('x', 257), query => '{q}')->'marks'")).unwrap().unwrap().0;
+            assert_eq!((marks.as_array().unwrap().len(), &marks[0][0], &marks[0][1]), (1, &serde_json::json!(0), &serde_json::json!(257)), "{q}");
+        }
+    }
+
     /// What fills `$QUERY_PART` and `$QUERY_LABEL`, on our side alone: Lead writes a part in its internal
     /// notation there (`SPAN(BEFORE(a, b))`), so t/033 compares highlights under the default tags.
     #[pg_test]

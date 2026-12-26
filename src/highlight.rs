@@ -1445,13 +1445,17 @@ impl Walk<'_> {
     }
 
     /// Has the marks `g` of one long word hold one piece of it, the first that terms and patterns matched.
-    /// (With a phrase's among them, which holds several, each keeps its own.)
+    /// (With a phrase's among them, which holds several, each keeps its own. A span's can hold none.)
     #[cold]
     fn one_piece(&self, g: &mut [RawMark]) {
-        let first = g.iter().map(|r| r.toks.start).min_by_key(|&k| self.held[k]).expect("a mark");
-        if g.iter().all(|r| r.toks.len() == 1) {
-            for r in g.iter_mut().filter(|r| self.row.toks[self.held[r.toks.start] as usize].range.is_empty()) {
-                r.toks = first..first + 1;
+        if g.iter().any(|r| r.toks.len() > 1) {
+            return;
+        }
+        let token = |r: &RawMark| self.held[r.toks.clone()].first().copied();
+        let Some(first) = g.iter().filter(|r| !r.toks.is_empty()).min_by_key(|r| token(r)).map(|r| r.toks.clone()) else { return };
+        for r in g {
+            if token(r).is_some_and(|i| self.row.toks[i as usize].range.is_empty()) {
+                r.toks = first.clone();
             }
         }
     }
@@ -1918,6 +1922,30 @@ mod tests {
         assert_eq!(marks("standard long=truncate", "x"), [m(&(260..261), "x")]);
         assert_eq!(marks("standard long=truncate", "x*").len(), 4);
         assert_eq!(marks("standard long=discard", "x*"), [m(&(260..261), "x")]);
+    }
+
+    /// A span can mark a word that none of its slots matched: here the whole row, for a `*` that encloses
+    /// no zz. Such a mark holds no token, and beside marks that a term or a pattern made by the word's
+    /// pieces, in either order, the word still scores as the first of those.
+    #[test]
+    fn a_mark_without_tokens_beside_a_piece() {
+        let a: Analyzer = "whitespace maxtoken=256".parse().unwrap();
+        let long = "x".repeat(257);
+        let row = "([(* NOT ENCLOSES zz) qq] IN FIRST 9 WORDS)";
+        for (q, terms) in [
+            (row.to_string(), &[][..]),
+            (format!("x OR {row}"), &["x"]),
+            (format!("{row} OR x"), &["x"]),
+            (format!("x* OR {row}"), &[&long[..256]]),
+            (format!("{row} OR x*"), &[&long[..256]]),
+            (format!("x OR {row} OR xx*"), &[&long[..256]]),
+            (format!("x OR {row} OR \"{long}\""), &[&long[..256], "x"]),
+        ] {
+            let parsed = Query::parse_tin_leaf(&a, PositionGaps::Collapse, &q, &Default::default()).unwrap().0;
+            let h = highlights(&a, PositionGaps::Collapse, TextValue::One(&long), &[parsed]).unwrap();
+            let [mark] = &h.marks[..] else { panic!("{q}: {:?}", h.marks) };
+            assert_eq!((mark.range.clone(), &mark.terms[..]), (0..257, &terms.iter().map(|t| t.to_string()).collect::<Vec<_>>()[..]), "{q}");
+        }
     }
 
     #[test]
