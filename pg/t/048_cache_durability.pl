@@ -82,7 +82,7 @@ my $crash = sub {
 	kill 'KILL', $pid;
 	$u->wait_for_log(qr/all server processes terminated; reinitializing/, $at);
 	eval { $s->quit };
-	$u->poll_query_until('postgres', 'SELECT 1', '1') or die 'the server did not come back';
+	$u->poll_query_until('postgres', undef, '') or die 'the server did not come back';
 };
 my @dirs;
 for my $round (1 .. 2)
