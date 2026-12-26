@@ -497,6 +497,7 @@ impl<'a> Rows<'a> {
     /// loop in it, the block of the others is a call from each visit.)
     #[inline(never)]
     fn add_block_words(&self, groups: &mut Groups, beside: &Beside, part: usize, b: u32, mut m: u64) -> io::Result<()> {
+        groups.flat.as_mut().expect("held in words").block(self, part, m, &mut groups.cx.meter)?;
         while m != 0 {
             let r = m.trailing_zeros();
             let holds = |i: usize| self.asked.per_agg[i].iter().all(|&f| beside.masks[f][part][b as usize] >> r & 1 == 1);
@@ -524,6 +525,11 @@ impl<'a> Rows<'a> {
             Some((_, ok, codes)) => (ok >> (row & 63) & 1 == 1).then(|| u32::try_from(codes[row & 63]).unwrap_or(u32::MAX)),
             None => self.views[part].0.columns.get(c as usize).and_then(|col| col.keyword_place(row)),
         }
+    }
+
+    /// `place` for all rows of the block at hand, where it was unpacked: which have one, and theirs.
+    pub(crate) fn places(&self, c: u16) -> Option<(u64, &[u64; 64])> {
+        self.blk.iter().find(|x| x.0 == c).map(|x| (x.1, &x.2))
     }
 
     /// Whether a row's value in column `c` is NULL.

@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::io;
 
+use crate::aggregate::each;
 use crate::column::ColumnData;
 use crate::flat::{Mix, Plan, Table};
 use crate::meter::{buffer_of, Meter};
@@ -71,17 +72,83 @@ impl Names {
     fn look_up(&mut self, key: usize, parts: &[Part], part: usize, at: u32, mix: Mix, memos: &mut Memos, m: &mut Meter) -> io::Result<Option<u32>> {
         let here = self.column(parts, part as u32);
         let Some(word) = here.keyword_at(at) else { return Ok(None) };
-        let hash = (hash_of(mix, &word) >> 32) as u32;
-        let same = |i: usize| self.keyword(parts, i as u32).is_some_and(|w| w == word);
-        let n = match self.table.find(doubled(hash), same) {
-            Some(n) => n as u32,
-            None => {
-                self.text += word.len();
-                self.meet(Name { part: part as u32, at, hash }, memos, m)?
-            }
-        };
+        let n = self.find(parts, &word, Name { part: part as u32, at, hash: (hash_of(mix, &word) >> 32) as u32 }, memos, m)?;
         memos.keep(key, part, at, n + 1, here, m)?;
         Ok(Some(n))
+    }
+
+    /// The number of `word`, whose place and hash `here` has: its own, or a new one.
+    #[inline(always)]
+    fn find(&mut self, parts: &[Part], word: &[u8], here: Name, memos: &mut Memos, m: &mut Meter) -> io::Result<u32> {
+        let same = |i: usize| self.keyword(parts, i as u32).is_some_and(|w| *w == *word);
+        if let Some(n) = self.table.find(doubled(here.hash), same) {
+            return Ok(n as u32);
+        }
+        self.text += word.len();
+        self.meet(here, memos, m)
+    }
+
+    /// Whether they are so many that a lookup waits for memory: `numbers` is for these.
+    pub(crate) fn many(&self) -> bool {
+        self.met.len() >= 1 << 14
+    }
+
+    /// `number` for a block of part `part`: for its rows `rows`, of which those in `ok` have keywords, at
+    /// `at`. From 1, or 0 for a row that `number` is still to be asked about. A lookup reads the keyword, the
+    /// table, a name and that name's keyword, each somewhere else in memory. Here all of the block's take one
+    /// step before any takes the next, so they wait side by side: in a million groups that takes a third off
+    /// the whole time.
+    ///
+    /// New keywords get their numbers in the rows' order, before the rows are added. Where a number is its
+    /// group's place (`own`), NULL's first is given only then, so a block that has it is left to `number`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn numbers(&mut self, key: usize, parts: &[Part], part: usize, (rows, ok): (u64, u64), at: &[u64; 64], own: bool, mix: Mix, memos: &mut Memos, m: &mut Meter) -> io::Result<[u32; 64]> {
+        let here = self.column(parts, part as u32);
+        let mut names = [Name { part: part as u32, at: 0, hash: 0 }; 64];
+        let (mut out, mut left, mut nulls) = ([0; 64], 0u64, rows & !ok);
+        each(rows & ok, |r| {
+            names[r].at = u32::try_from(at[r]).unwrap_or(u32::MAX);
+            match memos.get(key, part, names[r].at) {
+                Some(n) => out[r] = n,
+                None => left |= 1 << r,
+            }
+        });
+        let mut words = [const { None }; 64];
+        each(left, |r| match here.keyword_at(names[r].at) {
+            Some(w) => {
+                names[r].hash = (hash_of(mix, &w) >> 32) as u32;
+                words[r] = Some(w);
+            }
+            None => nulls |= 1 << r, // (its bytes are corrupt)
+        });
+        if own && nulls != 0 && self.null.is_none() {
+            return Ok([0; 64]);
+        }
+        left &= !nulls;
+        // the first name with such a hash, which is nearly always the keyword's if it has one
+        let mut like = [None; 64];
+        each(left, |r| like[r] = self.table.find(doubled(names[r].hash), |_| true));
+        let mut met = [None; 64];
+        each(left, |r| met[r] = like[r].map(|n| self.met[n]));
+        each(left, |r| {
+            let of = |x: Name| self.column(parts, x.part).keyword_at(x.at);
+            if met[r].and_then(of) != words[r] {
+                like[r] = None;
+            }
+        });
+        while left != 0 {
+            let r = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let n = match (like[r], &words[r]) {
+                (Some(n), _) => n as u32,
+                (None, Some(word)) => self.find(parts, word, names[r], memos, m)?,
+                (None, None) => continue,
+            };
+            memos.keep(key, part, names[r].at, n + 1, here, m)?;
+            out[r] = n + 1;
+        }
+        Ok(out)
     }
 
     /// NULL's number, where a key has no word to say that it is NULL.
@@ -312,6 +379,17 @@ mod tests {
         }
         let got: Vec<u32> = [(0, 1), (1, 0), (1, 1), (1, 2), (0, 2), (0, 1)].map(|(part, row)| number(&mut names, part, row)).into();
         assert_eq!(got, [1, 1, 2, 0, 3, 1]);
+
+        // a block at a time too; with a NULL that has no number yet, not at all where numbers are places
+        let (mut names, mut memos, mut at) = (Names::new(0), Memos::new(1, &m), [0; 64]);
+        (0..3).for_each(|row| at[row] = place(&parts, 0, row) as u64);
+        names.number(0, &parts, 0, at[0] as u32, mix, &mut memos, &mut m).unwrap();
+        names.table.enter(doubled((hash_of(mix, b"two") >> 32) as u32), 0);
+        let mut block = |names: &mut Names, ok, own| names.numbers(0, &parts, 0, (0b111, ok), &at, own, mix, &mut memos, &mut m).unwrap()[..4].to_vec();
+        assert_eq!(block(&mut names, 0b110, true), [0; 4]);
+        assert_eq!(names.met.len(), 1);
+        assert_eq!(block(&mut names, 0b101, false), [1, 0, 2, 0]);
+        assert_eq!(block(&mut names, 0b111, true), [1, 3, 2, 0]);
 
         let plan = Plan::of(&[], &[crate::GroupKey::Column(0)], &[ColumnSpec::new(ColumnKind::Keyword, false)]).unwrap();
         let mut largest = Some(plan.whole_key(&|_, _| None, &|_, _| Some(b"two".to_vec())));

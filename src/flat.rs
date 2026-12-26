@@ -258,6 +258,7 @@ pub(crate) struct Flat {
     names: Vec<Names>, // per key, where one is a keyword
     memos: Memos,
     text: usize, // the bytes of every group's keywords, where they share them
+    ahead: Vec<[u32; 64]>, // per key, the numbers (from 1) of the block's rows that `look_ahead` has looked up
     mix: Mix,
 }
 
@@ -319,7 +320,7 @@ impl Flat {
     /// For the rows of `parts`; what it keeps to find keywords by is a share of `m`'s budget.
     pub(crate) fn new(plan: Arc<Plan>, parts: Arc<[Part]>, m: &Meter) -> Flat {
         let names: Vec<Names> = if plan.named { plan.keys.iter().map(|k| Names::new(k.0)).collect() } else { Vec::new() };
-        Flat { memos: Memos::new(names.len(), m), plan, parts, words: Vec::new(), wide: Vec::new(), table: Table::default(), names, text: 0, mix: Mix::new() }
+        Flat { memos: Memos::new(names.len(), m), ahead: vec![[0; 64]; names.len()], plan, parts, words: Vec::new(), wide: Vec::new(), table: Table::default(), names, text: 0, mix: Mix::new() }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -393,13 +394,35 @@ impl Flat {
         }
     }
 
+    /// Looks up the keywords of rows `m` of the block that `rows` has unpacked, all of which are added next.
+    #[inline(never)]
+    fn look_ahead(&mut self, rows: &Rows, part: usize, m: u64, meter: &mut Meter) -> io::Result<()> {
+        for (i, names) in self.names.iter_mut().enumerate().filter(|x| x.1.many()) {
+            self.ahead[i] = [0; 64];
+            if let Some((ok, at)) = rows.places(self.plan.keys[i].0) {
+                let own = self.plan.held == 0;
+                self.ahead[i] = names.numbers(i, &self.parts, part, (m, ok), at, own, self.mix, &mut self.memos, meter)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Before rows `m` of the block that `rows` has unpacked, if it has, are added, every one of them.
+    #[inline]
+    pub(crate) fn block(&mut self, rows: &Rows, part: usize, m: u64, meter: &mut Meter) -> io::Result<()> {
+        if self.plan.named { self.look_ahead(rows, part, m, meter) } else { Ok(()) }
+    }
+
     /// `place` for a row with a keyword among its keys.
     #[inline(never)]
     fn place_named(&mut self, rows: &Rows, part: usize, row: usize, m: &mut Meter) -> io::Result<usize> {
-        let Flat { plan, parts, names, memos, mix, .. } = self;
-        let mut number = |i: usize, c: u16, m: &mut Meter| match rows.place(part, row, c) {
-            Some(at) => names[i].number(i, parts, part, at, *mix, memos, m),
-            None => Ok(None),
+        let Flat { plan, parts, names, memos, mix, ahead, .. } = self;
+        let mut number = |i: usize, c: u16, m: &mut Meter| match ahead[i][row & 63] {
+            0 => match rows.place(part, row, c) {
+                Some(at) => names[i].number(i, parts, part, at, *mix, memos, m),
+                None => Ok(None),
+            },
+            n => Ok(Some(n - 1)),
         };
         if plan.held > 0 {
             let mut refused = None;

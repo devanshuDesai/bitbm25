@@ -1987,6 +1987,57 @@ mod spill {
         assert!(levels.iter().all(|&n| n > 0), "runs in memory, split once, and more often: {levels:?}");
     }
 
+    /// More keywords than a cache holds, which are looked up a block at a time: new ones in every block, many
+    /// times over in later segments, and the first NULL among new ones, after all of that. As one key and
+    /// beside another the groups are the other layout's, in its order; so too where the last rows must be
+    /// asked about, which come one by one after the blocks.
+    #[test]
+    fn many_keywords_are_looked_up_by_blocks() {
+        struct Late;
+        impl Visibility for Late {
+            fn all_visible(&mut self, ids: std::ops::RangeInclusive<u64>) -> bool {
+                *ids.end() < 45_000
+            }
+            fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+                Ok(ids.len() as u64)
+            }
+        }
+        let s = schema(&[(K::Int, false), (K::Keyword, false), (K::Keyword, false)]);
+        let mut next = rand(5);
+        let kw = |x: u64| Value::Keyword(Cow::Owned(format!("value {x:07}").into_bytes()));
+        // (the first NULL from 25,100 on is in the middle of its block)
+        for null_from in [0, 25_100, 60_000] {
+            let rows: Vec<Row> = (0..60_000u64)
+                .map(|id| {
+                    let new = if id < 40_000 { id * 7_919 % 40_000 } else { next() % 50_000 };
+                    let word = |salt: u64| if id >= null_from && next_null(id, salt) { Value::Null } else { kw(new + salt) };
+                    Row { id, texts: vec![None], values: vec![Value::Int((id % 3) as i64), word(0), word(1)], excluded: false }
+                })
+                .collect();
+            fn next_null(id: u64, salt: u64) -> bool {
+                (id + salt) % 97 == 5
+            }
+            for plain in [false, true] {
+                bitbm25::force_plain_columns(plain);
+                let parts = rows.chunks(13_000).map(|c| build_rows(&s, c)).collect();
+                bitbm25::force_plain_columns(false);
+                let search = Search::new(parts, Pred::True).unwrap();
+                let aggs = [Agg::Count(None), Agg::Sum(0), Agg::Min(2)];
+                for keys in [&[1u16][..], &[1, 0], &[0, 2, 1]] {
+                    let keys: Vec<GroupKey> = keys.iter().map(|&c| GroupKey::Column(c)).collect();
+                    let what = format!("NULLs from {null_from}, plain {plain}, by {keys:?}");
+                    let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+                    assert!(format!("{:?}", got.groups) == format!("{:?}", in_entries(&search, &aggs, &keys, false).groups), "{what}");
+                    let late = search.aggregate_by(&aggs, &keys, usize::MAX, &mut Late).unwrap();
+                    assert!(format!("{:?}", late.groups) == format!("{:?}", got.groups), "{what}, the last rows asked about");
+                    let ran = spilling(&search, &aggs, &keys, 1 << 20, 512, false).unwrap();
+                    assert!(ran.spilled.is_some(), "{what}");
+                    assert_same(&ran.groups, &got, &what);
+                }
+            }
+        }
+    }
+
     /// Two values apart by any power, and the first taken away again: what is left is the second, to its
     /// last bit, wherever an i128 ends to hold both. And the two of them.
     #[test]
