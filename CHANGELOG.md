@@ -329,7 +329,8 @@ of it from `main` called themselves 0.1.0, and
   analyzing the text again. `PreparedMerge` sizes a merge before it runs, so that a host can admit it
   against a memory budget. `Merge::finish` returns the merged segment instead of writing it.
   `Builder::as_one_build` and `Merge::as_one_build` give a build's rows one order, however its files
-  split them.
+  split them. `BuildMerge` makes that merge's segment inside a memory budget, and `BuildMerge::tuning`
+  takes the tuning that the build gave its builders.
 - In Python, `bitbm25.build` writes an index file from batches of rows, several at once on its
   threads, through temporary segments. Its final merge holds arrays that grow with the number of
   rows. `bitbm25.highlight` and
