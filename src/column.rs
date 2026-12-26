@@ -604,25 +604,32 @@ impl Dict {
         let hi = if blk + 1 < self.n.div_ceil(16) { self.entries.checked_add(word(b, self.index + 8 * blk + 8)? as usize)? } else { self.end };
         let s = b.get(lo..hi.min(self.end))?;
         let n0 = half(s, 0)?;
-        let mut cur: Cow<[u8]> = Cow::Borrowed(s.get(4..4usize.checked_add(n0)?)?);
-        let mut at = 4 + n0;
-        for _ in 0..i % 16 {
+        // what each entry up to `i` shares with the one before, and the rest of it
+        let mut steps: [(usize, &[u8]); 16] = [(0, s.get(4..4usize.checked_add(n0)?)?); 16];
+        let (mut at, mut full, last) = (4 + n0, n0, i % 16);
+        for step in &mut steps[1..=last] {
             let (shared, len) = (half(s, at)?, half(s, at + 4)?);
             let suffix = s.get(at + 8..(at + 8).checked_add(len)?)?;
-            at += 8 + len;
-            cur = if shared == 0 {
-                Cow::Borrowed(suffix)
-            } else {
-                if shared > cur.len() || shared + len > BIG_ENTRY {
-                    return None;
-                }
-                let mut v = Vec::with_capacity(shared + len);
-                v.extend_from_slice(&cur[..shared]);
-                v.extend_from_slice(suffix);
-                Cow::Owned(v)
-            };
+            if shared > 0 && (shared > full || shared + len > BIG_ENTRY) {
+                return None;
+            }
+            (at, full, *step) = (at + 8 + len, shared + len, (shared, suffix));
         }
-        Some(cur)
+        let (shared, suffix) = steps[last];
+        if shared == 0 {
+            return Some(Cow::Borrowed(suffix));
+        }
+        let mut v = vec![0; full];
+        v[shared..].copy_from_slice(suffix);
+        // the bytes before, from the end: an entry has those past what it shares itself
+        let mut left = shared;
+        for (shared, suffix) in steps[..last].iter().rev() {
+            if *shared < left {
+                v[*shared..left].copy_from_slice(&suffix[..left - shared]);
+                left = *shared;
+            }
+        }
+        Some(Cow::Owned(v))
     }
 
     /// Every entry rebuilt back to back, block by block (one buffer, no walk per entry); None if
@@ -1191,6 +1198,33 @@ impl ColumnData {
         }
     }
 
+    /// Where row `row`'s keyword is in this scalar column, for `keyword_at`: its code, or without a
+    /// dictionary the row. None for NULL.
+    #[inline]
+    pub(crate) fn keyword_place(&self, row: usize) -> Option<u32> {
+        match &self.code {
+            Some(c) => self.code_at(c, row).map(|k| u32::try_from(k).unwrap_or(u32::MAX)), // (past every dictionary)
+            None => (!self.is_null(row)).then_some(row as u32),
+        }
+    }
+
+    /// The keyword at `at` (`keyword_place`); None where its bytes are corrupt, which `value` reads as
+    /// NULL.
+    pub(crate) fn keyword_at(&self, at: u32) -> Option<Cow<'_, [u8]>> {
+        match self.code.as_ref().map(|c| c.dict) {
+            Some(d) => self.entry(&d?, at as usize),
+            None => match self.plain_ref(at as usize) {
+                Value::Keyword(k) => Some(k),
+                _ => None,
+            },
+        }
+    }
+
+    /// How many entries its dictionary has: 0 without one.
+    pub(crate) fn entries(&self) -> usize {
+        self.code.as_ref().and_then(|c| c.dict).map_or(0, |d| d.len())
+    }
+
     /// Whether the column is encoded (not `PLAIN`).
     #[inline]
     pub(crate) fn coded(&self) -> bool {
@@ -1516,6 +1550,18 @@ impl ColumnData {
     #[inline]
     pub(crate) fn block_codes(&self, b: u32, want: u64, out: &mut [u64; 64]) -> Option<u64> {
         let c = self.code.as_ref().filter(|c| c.scalar_packed)?;
+        self.codes_in(c, b, want, out)
+    }
+
+    /// `block_codes` of a scalar `DICT` column: its keywords' places (`keyword_place`).
+    pub(crate) fn block_places(&self, b: u32, want: u64, out: &mut [u64; 64]) -> Option<u64> {
+        let c = self.code.as_ref().filter(|c| c.dict.is_some() && !self.spec.multi)?;
+        self.codes_in(c, b, want, out)
+    }
+
+    /// `block_codes` of an encoded scalar column.
+    #[inline(always)]
+    fn codes_in(&self, c: &Coded, b: u32, want: u64, out: &mut [u64; 64]) -> Option<u64> {
         let Some(h) = self.head(&c.elems, &self.vals, 0, b as usize).filter(|h| h.width <= 64) else { return Some(0) }; // corrupt: NULL
         let rows = match c.elems.n.saturating_sub(b as usize * 64) {
             k if k >= 64 => !0u64,
@@ -1588,6 +1634,23 @@ impl ColumnData {
             Some(9) => at(4).map_or(Number::Other, |x| Number::Int(i32::from_le_bytes(x.try_into().expect("4 bytes")) as i64)),
             Some(2) => at(8).map_or(Number::Other, |x| Number::Float(f64::from_bits(u64::from_le_bytes(x.try_into().expect("8 bytes"))))),
             _ => Number::Other,
+        }
+    }
+
+    /// Row `row`'s value in a PLAIN column as `flat::code_of` has it: an integer, a date, a timestamp
+    /// or a boolean straight from its bytes.
+    #[inline]
+    pub(crate) fn plain_code(&self, row: usize) -> Option<u64> {
+        let b = match self.stride {
+            0 => ColumnData::slice(&self.vals, &self.offs, row),
+            w => self.vals.get(row * w..row * w + w).unwrap_or(&[]),
+        };
+        match b {
+            [1 | 10, x @ ..] => x.first_chunk().map(|x| u64::from_le_bytes(*x)),
+            [9, x @ ..] => x.first_chunk().map(|x| i32::from_le_bytes(*x) as u64),
+            [7, x, ..] => Some((*x != 0) as u64),
+            [0, ..] | [] => None,
+            _ => crate::flat::code_of(&self.value(row)),
         }
     }
 
@@ -2953,6 +3016,33 @@ mod tests {
             let live: Vec<&Row> = rows.iter().filter(|r| crate::value::filter_truth(&f, &r.values) == Some(true)).collect();
             assert_eq!(n, live.len() as u64, "{f:?}");
         }
+    }
+
+    /// A dictionary's entry rebuilt alone is the one that `expand` rebuilds after all before it, whatever
+    /// each shares with the last; and where its bytes, or those of an entry it is built on, are corrupt,
+    /// there is none.
+    #[test]
+    fn entries_rebuilt_alone_are_the_dictionarys() {
+        let mut words: Vec<Vec<u8>> = (0..400u32).map(|i| format!("{}{}", &"abcdefghij"[..(i % 11) as usize], i * 7919 % 1000).into_bytes()).collect();
+        words.extend((0..40).map(|i| [vec![b'l'; 30 * i], vec![b'm'; i % 3]].concat()));
+        words.extend([super::BIG_ENTRY - 1, super::BIG_ENTRY, super::BIG_ENTRY + 1, super::BIG_ENTRY + 2].map(|n| vec![b'z'; n]));
+        words.sort();
+        words.dedup();
+        let entry = |i: usize| Ok(std::borrow::Cow::Borrowed(&words[i][..]));
+        let (body, index) = super::write_dict(words.len(), &entry, None).unwrap();
+        let mut b = Vec::new();
+        super::write_planned_dict(words.len(), body, &index, &entry, &mut b).unwrap();
+        let all = |b: &[u8]| -> Vec<Option<Vec<u8>>> {
+            let d = super::Dict::parse(b, 0).unwrap();
+            (0..d.len()).map(|i| d.entry(b, i).map(|e| e.into_owned())).collect()
+        };
+        assert!(all(&b).iter().zip(&words).all(|(e, w)| e.as_ref() == Some(w)));
+        // block 0's second entry says it shares more than the first one has: the first is there, no other
+        let at = super::Dict::parse(&b, 0).unwrap().entries + 4 + words[0].len();
+        b[at..at + 4].copy_from_slice(&(words[0].len() as u32 + 1).to_le_bytes());
+        let got = all(&b);
+        assert_eq!(got[0].as_ref(), Some(&words[0]));
+        assert!(got[1..16].iter().all(|e| e.is_none()) && got[16..].iter().zip(&words[16..]).all(|(e, w)| e.as_ref() == Some(w)));
     }
 
     /// Security review: a crafted `DICT` array column whose one row holds many elements all coding

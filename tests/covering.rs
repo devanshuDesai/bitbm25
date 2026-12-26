@@ -1440,7 +1440,7 @@ mod spill {
     use super::groups::{rand, random_pred};
     use super::tapes::{MemTapes, BLOCK};
     use super::*;
-    use bitbm25::{agg_fits, agg_reference_by, diagnostic, key_fits, Agg, AggOutput, Aggregated, AllVisible, CmpOp, Diagnostic, Filter, Group, GroupKey, IntWidth, Query, Spilled, TruncUnit, Visibility};
+    use bitbm25::{agg_fits, agg_reference_by, diagnostic, key_fits, Agg, AggOutput, AggState, Aggregated, AllVisible, CmpOp, Diagnostic, Filter, Group, GroupKey, IntWidth, Query, Spilled, Sum, TruncUnit, Visibility};
     use std::collections::HashMap;
     use std::io;
 
@@ -1700,43 +1700,56 @@ mod spill {
         }
     }
 
-    /// Groups whose keys and states are numbers, which are held in words: any such keys and aggregates, some
-    /// under FILTERs, NULLs and the kinds' least and greatest values among them, give the reference's groups in
-    /// memory, in its order, and from the tapes.
+    /// Groups held in words, with keys that are numbers or keywords and any counts, sums and extremes, some
+    /// under FILTERs, over several segments whose dictionaries differ, deleted rows and rows that must be
+    /// asked about, NULLs, the kinds' least and greatest values, and empty, long and nearly equal keywords:
+    /// the reference's groups in memory and from the tapes, and in memory the other layout's to the last bit,
+    /// in its order.
     #[test]
-    fn groups_of_numbers_equal_the_reference() {
+    fn groups_in_words_equal_the_reference() {
         let s = kinds();
-        let cols = [0u16, 4, 6, 7]; // int, bool, date, timestamp
-        let mut spilled = 0;
-        for seed in 0..72 {
+        let keyed = [0u16, 4, 6, 7, 8, 12, 8, 12]; // int, bool, date, timestamp, two keywords
+        let kw = |b: Vec<u8>| Value::Keyword(Cow::Owned(b));
+        let long = |last: u8| kw([&[b'l'; 1_500][..], &[last]].concat());
+        let awkward = [kw(vec![]), kw(b"v".into()), kw(b"value".into()), kw(b"value 00".into()), long(b'a'), long(b'b'), kw(vec![0xff; 8]), kw(vec![0xff; 9]), kw(vec![0; 3]), kw(vec![0; 4]), Value::Null];
+        let (mut spilled, mut levels) = (0, 0);
+        for seed in 0..152 {
             let mut next = rand(seed * 5 + 2);
             let mut all = rows(seed + 500, &s, 3_000);
-            for r in &mut all {
+            for (i, r) in all.iter_mut().enumerate() {
+                // (the second segment's dictionaries begin with words the others lack: one code, other words)
+                if i / 1_100 == 1 && next() % 2 == 0 {
+                    r.values[8] = Value::Keyword(Cow::Owned(format!("early {}", next() % 60).into_bytes()));
+                    r.values[12] = Value::Keyword(Cow::Owned(format!("early {}", next() % 6).into_bytes()));
+                }
+                if next() % 8 == 0 {
+                    r.values[8] = awkward[(next() % awkward.len() as u64) as usize].clone();
+                }
                 if next() % 40 == 0 {
                     r.values[0] = [Value::Int(i64::MIN), Value::Int(i64::MAX), Value::Int(-1), Value::Null][(next() % 4) as usize].clone();
                     r.values[6] = [Value::Date(i32::MIN), Value::Date(i32::MAX), Value::Null][(next() % 3) as usize].clone();
                     r.values[7] = [Value::Time(i64::MIN), Value::Time(i64::MAX), Value::Null][(next() % 3) as usize].clone();
                 }
             }
-            let col = |next: &mut dyn FnMut() -> u64| cols[(next() % 4) as usize];
             // the last seeds: 7 to 9 keys (words hold 8), of which only the last tells its NULLs from its zeros
             let keys: Vec<u16> = match seed {
-                0..60 => (0..1 + next() % 3).map(|_| col(&mut next)).collect(),
+                0..140 => (0..1 + next() % 3).map(|_| keyed[(next() % keyed.len() as u64) as usize]).collect(),
                 _ => {
-                    let (n, last) = (6 + seed as usize % 3, cols[seed as usize / 3 % 4]);
-                    cols.iter().cycle().filter(|&&c| c != last).take(n).chain([&last]).copied().collect()
+                    let (n, last) = (6 + seed as usize % 3, keyed[seed as usize / 3 % keyed.len()]);
+                    keyed.iter().cycle().filter(|&&c| c != last).take(n).chain([&last]).copied().collect()
                 }
             };
             let keys: Vec<GroupKey> = keys.into_iter().map(GroupKey::Column).collect();
             let aggs: Vec<Agg> = (0..1 + next() % 5)
                 .map(|_| {
+                    let (any, sums, scalar) = ((next() % 13) as u16, (next() % 4) as u16, [0u16, 1, 2, 3, 4, 5, 6, 7, 8, 12][(next() % 10) as usize]);
                     let a = match next() % 6 {
                         0 => Agg::Count(None),
-                        1 => Agg::Count(Some(col(&mut next))),
-                        2 => Agg::Sum(0),
-                        3 => Agg::Avg(0),
-                        4 => Agg::Min(col(&mut next)),
-                        _ => Agg::Max(col(&mut next)),
+                        1 => Agg::Count(Some(any)),
+                        2 => Agg::Sum(sums),
+                        3 => Agg::Avg(sums),
+                        4 => Agg::Min(scalar),
+                        _ => Agg::Max(scalar),
                     };
                     if next() % 3 == 0 { Agg::Filtered(Box::new(a), random_pred(&mut next)) } else { a }
                 })
@@ -1744,25 +1757,25 @@ mod spill {
             let pred = random_pred(&mut next);
             let what = format!("seed {seed}: {aggs:?} by {keys:?}");
             let want = agg_reference_by(&all, &s, &pred, &aggs, &keys).unwrap();
-            let search = Search::new(all.chunks(1_100).map(|c| build_rows(&s, c)).collect(), pred).unwrap();
+            bitbm25::force_plain_columns(seed % 5 == 4); // (keywords without a dictionary, as they are where most differ)
+            let mut parts: Vec<Part> = all.chunks(1_100).map(|c| build_rows(&s, c)).collect();
+            bitbm25::force_plain_columns(false);
+            if seed % 4 > 1 {
+                parts.reverse(); // the lowest ids come last
+            }
+            let (search, third) = (Search::new(parts, pred).unwrap(), seed % 2 == 0);
             let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
             assert_same(&got.groups, &want, &what);
-            let place = |v: &Value| match v {
-                Value::Int(x) | Value::Time(x) => (0, *x),
-                Value::Date(x) => (0, *x as i64),
-                Value::Bool(x) => (0, *x as i64),
-                _ => (1, 0),
-            };
-            let order: Vec<Vec<(i32, i64)>> = got.groups.iter().map(|g| g.key.iter().map(place).collect()).collect();
-            assert!(order.is_sorted(), "{what}: {order:?}");
-            for budget in [100 << 10, 24 << 10] {
-                let ran = spilling(&search, &aggs, &keys, budget, 512, seed % 2 == 0).unwrap();
-                let seen = if seed % 2 == 0 { search.aggregate_by(&aggs, &keys, usize::MAX, &mut Third).unwrap() } else { want.clone() };
+            let seen = if third { search.aggregate_by(&aggs, &keys, usize::MAX, &mut Third).unwrap() } else { got };
+            assert_eq!(format!("{:?}", seen.groups), format!("{:?}", in_entries(&search, &aggs, &keys, third).groups), "{what}: the other layout");
+            for budget in [100 << 10, 24 << 10, 16 << 10] {
+                let ran = spilling(&search, &aggs, &keys, budget, 512, third).unwrap();
                 assert_same(&ran.groups, &seen, &format!("{what}, {budget} bytes"));
                 spilled += ran.spilled.is_some() as usize;
+                levels = levels.max(ran.spilled.map_or(0, |s| s.levels));
             }
         }
-        assert!(spilled > 30, "{spilled} runs wrote");
+        assert!(spilled > 100 && levels > 1, "{spilled} runs wrote, in {levels} levels at most");
     }
 
     /// A group whose DISTINCTs and facets are of numbers reads its rows once, and each value once more
@@ -1798,6 +1811,357 @@ mod spill {
                 assert!(ran.tapes.read <= most && ran.tapes.written <= most, "{aggs:?}: read {}, wrote {}, of at most {most}", ran.tapes.read, ran.tapes.written);
             }
         }
+    }
+
+    /// The distinct values of one group past the budget are what memory without a limit gives, whatever
+    /// their kind and however their column is stored: every kind that is gathered by its 8 bytes (int, date,
+    /// timestamps, bool, and float for a count), and those that aren't. A segment keeps a column as it is
+    /// where some value has no code, or where that is faster.
+    #[test]
+    fn distinct_values_of_one_group_equal_whole() {
+        let kinds = [K::Int, K::Float, K::Date, K::Timestamp, K::TimestampTz, K::Bool, K::Numeric { scale: 2 }, K::NumericAny, K::Uuid, K::Keyword];
+        let s = schema(&kinds.iter().map(|k| (k.clone(), false)).collect::<Vec<_>>());
+        let mut next = rand(77);
+        let mut rows = oracle::random_rows(3, &s, 12_000);
+        for r in &mut rows {
+            if next() % 50 == 0 {
+                r.values = vec![Value::Null; kinds.len()];
+                continue;
+            }
+            let x = next() % 6_000;
+            let floats = [f64::NAN, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY, 5e-324, -1.5];
+            r.values = vec![
+                Value::Int(if x < 3 { [i64::MIN, i64::MAX, -1][x as usize] } else { x as i64 }),
+                Value::Float(if x < 700 { floats[(x % 7) as usize] } else { x as f64 * 1.1f64.powi((x % 300) as i32 - 150) }),
+                Value::Date(if x < 3 { [i32::MIN, i32::MAX, -1][x as usize] } else { x as i32 }),
+                Value::Time(if x < 3 { [i64::MIN, i64::MAX, -1][x as usize] } else { x as i64 }),
+                Value::Time(-(x as i64)),
+                Value::Bool(x % 3 == 0),
+                Value::Numeric(if x < 9 { [Decimal::NaN, Decimal::PosInf, Decimal::NegInf][(x % 3) as usize] } else { Decimal::Finite { digits: x as i128, scale: 2 } }),
+                Value::Numeric(Decimal::Finite { digits: (x / 10) as i128 * 10, scale: (next() % 2) as i16 }),
+                Value::Uuid((x as u128).to_be_bytes()),
+                Value::Keyword(Cow::Owned(format!("value {x}").into_bytes())),
+            ];
+        }
+        for plain in [true, false] {
+            bitbm25::force_plain_columns(plain);
+            let parts = rows.chunks(5_000).map(|c| build_rows(&s, c)).collect();
+            bitbm25::force_plain_columns(false);
+            let search = Search::new(parts, Pred::True).unwrap();
+            for (c, spec) in (0..).zip(&s.columns) {
+                for agg in [Agg::CountDistinct(c), Agg::SumDistinct(c), Agg::AvgDistinct(c), Agg::Facet(c)].into_iter().filter(|a| agg_fits(a, spec)) {
+                    let what = format!("{agg:?} of {:?}, plain {plain}", spec.kind);
+                    let want = search.aggregate_by(std::slice::from_ref(&agg), &[], usize::MAX, &mut AllVisible).unwrap();
+                    assert!(want.groups[0].states[0].count > 0, "{what}");
+                    let ran = spilling(&search, &[agg], &[], 32 << 10, 512, false).unwrap();
+                    assert!(ran.spilled.is_some() || spec.kind == K::Bool, "{what}: it fitted");
+                    assert_same(&ran.groups, &want, &what);
+                }
+            }
+        }
+    }
+
+
+    /// `aggs` by `keys` in the layout that fits every aggregate: asked with one that no words hold,
+    /// whose state is left out.
+    fn in_entries(search: &Search, aggs: &[Agg], keys: &[GroupKey], third: bool) -> AggOutput {
+        let aggs: Vec<Agg> = aggs.iter().cloned().chain([Agg::CountDistinct(0)]).collect();
+        let mut out = match third {
+            true => search.aggregate_by(&aggs, keys, usize::MAX, &mut Third).unwrap(),
+            false => search.aggregate_by(&aggs, keys, usize::MAX, &mut AllVisible).unwrap(),
+        };
+        out.groups.iter_mut().for_each(|g| drop(g.states.pop()));
+        out
+    }
+
+    /// Sums and averages of numerics and floats held in words are exact whatever comes: values that pass
+    /// an i128 or its scale, wide digits, NaN, infinities, floats far apart, of the least or the largest
+    /// magnitude, or that cancel. Each is the reference's, and the other layout's to the last bit.
+    #[test]
+    fn sums_in_words_stay_exact() {
+        const GROUPS: u64 = 400;
+        let s = schema(&[(K::Int, false), (K::Numeric { scale: 2 }, false), (K::NumericAny, false), (K::Float, false)]);
+        let dec = |digits: i128, scale: i16| Value::Numeric(Decimal::Finite { digits, scale });
+        let wide = |t: &str, scale| Value::numeric_from_text(t, scale).unwrap();
+        let sixty = "7".repeat(60);
+        let specials = [Value::Numeric(Decimal::NaN), Value::Numeric(Decimal::PosInf), Value::Numeric(Decimal::NegInf)];
+        let mut money: Vec<Value> = [i128::MAX, i128::MIN, i128::MAX - 1, i128::MAX / 2, i128::MIN / 2, 1, -1, 0].map(|d| dec(d, 2)).into();
+        money.extend([wide(&format!("{sixty}.25"), Some(2)), wide(&format!("-{sixty}.25"), Some(2))]);
+        let mut any: Vec<Value> = [(i128::MAX, 0), (i128::MIN, 0), (1, 38), (-1, 39), (7, 60), (0, 45), (0, 0), (1, 16_383), (i128::MAX / 9, 1), (i128::MIN, 20)].map(|(d, scale)| dec(d, scale)).into();
+        any.extend([wide(&format!("{sixty}.5"), None), wide(&format!("-0.{sixty}"), None)]);
+        for v in [&mut money, &mut any] {
+            v.extend(specials.clone());
+        }
+        let floats = [f64::MAX, -f64::MAX, f64::MIN_POSITIVE, -5e-324, 5e-324, 2.2250738585072011e-308, 1e300, -1e300, 1e-300, 9007199254740993.0, 9007199254740992.0, 1.0, 0.5, 0.0, -0.0, 1e23, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::EPSILON];
+        let few = Pred::Filter(Filter::Cmp { col: 1, op: CmpOp::Lt, value: dec(0, 2) });
+        for seed in 0..12u64 {
+            let mut next = rand(seed + 900);
+            let mut rows = oracle::random_rows(seed, &s, 6_000);
+            for r in &mut rows {
+                let group = next() % GROUPS;
+                // (a third of the groups has ordinary values alone, a third one awkward among a dozen)
+                let awkward = match group % 3 { 0 => false, 1 => next() % 12 == 0, _ => next() % 2 == 0 };
+                let x = (next() % 2_000_000) as i128 - 1_000_000;
+                r.values[0] = Value::Int(group as i64);
+                r.values[1] = if awkward { money[(next() % money.len() as u64) as usize].clone() } else { dec(x, 2) };
+                r.values[2] = if awkward { any[(next() % any.len() as u64) as usize].clone() } else { dec(x, (next() % 5) as i16) };
+                r.values[3] = Value::Float(if awkward { floats[(next() % 20) as usize] } else { x as f64 / 100.0 * 2f64.powi((next() % 9) as i32) });
+                for v in &mut r.values[1..4] {
+                    if next() % 20 == 0 {
+                        *v = Value::Null;
+                    }
+                }
+            }
+            let aggs = [Agg::Sum(1), Agg::Avg(2), Agg::Sum(3), Agg::Filtered(Box::new(Agg::Sum(2)), few.clone()), Agg::Avg(1), Agg::Count(None)];
+            let keys = [GroupKey::Column(0)];
+            let search = Search::new(rows.chunks(2_100).map(|c| build_rows(&s, c)).collect(), Pred::True).unwrap();
+            let want = agg_reference_by(&rows, &s, &Pred::True, &aggs, &keys).unwrap();
+            let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+            assert_same(&got.groups, &want, &format!("seed {seed}"));
+            assert_eq!(format!("{:?}", got.groups), format!("{:?}", in_entries(&search, &aggs, &keys, false).groups), "seed {seed}: the other layout");
+            for budget in [100 << 10, 24 << 10] {
+                let ran = spilling(&search, &aggs, &keys, budget, 512, false).unwrap();
+                assert_same(&ran.groups, &want, &format!("seed {seed}, {budget} bytes"));
+            }
+        }
+    }
+
+    /// A segment has the columns of the schema it was built under, and a schema grows (a jsonb path that a
+    /// later row brings): a column that a part lacks is NULL in all its rows. As a key and under every
+    /// aggregate, with that part first and last, in memory and from the tapes: the reference's groups, and
+    /// the other layout's.
+    #[test]
+    fn columns_that_a_part_lacks_are_null() {
+        let kinds = [(K::Int, false), (K::Int, false), (K::Keyword, false), (K::Numeric { scale: 2 }, false), (K::Float, false), (K::Int, false), (K::NumericAny, false), (K::Keyword, false)];
+        // the parts' schemas: without any keyword, without the numbers after the first, and whole
+        let schemas = [(2, 0), (3, 1), (8, 2)].map(|(n, paths)| {
+            let mut s = schema(&kinds[..n]);
+            s.id = SchemaId { base: 7, paths };
+            s
+        });
+        let whole = Arc::new(schemas[2].clone());
+        let few = Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Int(4) });
+        let mut levels = [0; 3];
+        // (`skew`: most rows that have a keyword have one keyword, else NULL has the most rows)
+        for (last, skew) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut next = rand(31 + last as u64 + 2 * skew as u64);
+            let mut all = Vec::new();
+            for (i, s) in schemas.iter().enumerate() {
+                for _ in 0..[300, 900, 2_400][i] {
+                    let x = next() % 1_500;
+                    let kw = |x: u64| Value::Keyword(Cow::Owned(format!("value {x:05}").into_bytes()));
+                    let word = if skew && next() % 5 > 0 { 7 } else { x };
+                    let dec = |scale| Value::Numeric(Decimal::Finite { digits: x as i128 * 7 - 900, scale });
+                    let mut values = vec![Value::Int((x % 9) as i64), Value::Int(x as i64 * 3), kw(word), dec(2), Value::Float(x as f64 / 4.0), Value::Int(-(x as i64)), dec((x % 4) as i16), kw(x % 40)];
+                    let had = s.columns.len();
+                    values[had..].fill(Value::Null);
+                    all.push((i, Row { id: all.len() as u64, texts: vec![None], values, excluded: x % 17 == 0 }));
+                }
+            }
+            let mut parts: Vec<Part> = (0..3).map(|i| build_rows(&schemas[i], &all.iter().filter(|r| r.0 == i).map(|r| r.1.clone()).collect::<Vec<_>>())).collect();
+            if last {
+                parts.reverse();
+            }
+            let rows: Vec<Row> = all.into_iter().map(|r| r.1).collect();
+            let search = Search::in_schema(whole.clone(), parts, Pred::True).unwrap();
+            let of = |c: u16| [vec![Agg::Count(Some(c)), Agg::Min(c), Agg::Max(c)], if matches!(kinds[c as usize].0, K::Keyword) { vec![] } else { vec![Agg::Sum(c), Agg::Avg(c)] }].concat();
+            let every: Vec<Agg> = (2..8).flat_map(of).chain([Agg::Filtered(Box::new(Agg::Max(2)), few.clone())]).collect();
+            for keys in [&[2u16][..], &[2, 0], &[0, 2], &[5], &[0, 5], &[7], &[7, 2, 5], &[0]] {
+                let keys: Vec<GroupKey> = keys.iter().map(|&c| GroupKey::Column(c)).collect();
+                for aggs in [vec![Agg::Count(None)], every.clone()] {
+                    let what = format!("last {last}, skew {skew}, {} aggregates by {keys:?}", aggs.len());
+                    let want = agg_reference_by(&rows, &whole, &Pred::True, &aggs, &keys).unwrap();
+                    let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+                    assert_same(&got.groups, &want, &what);
+                    for third in [false, true] {
+                        let seen = in_entries(&search, &aggs, &keys, third);
+                        for budget in [100 << 10, 24 << 10, 3 << 10] {
+                            let ran = spilling(&search, &aggs, &keys, budget, 256, third).unwrap();
+                            assert_same(&ran.groups, &seen, &format!("{what}, {budget} bytes, asked about {third}"));
+                            levels[ran.spilled.map_or(0, |s| s.levels as usize).min(2)] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(levels.iter().all(|&n| n > 0), "runs in memory, split once, and more often: {levels:?}");
+    }
+
+    /// More keywords than a cache holds, which are looked up a block at a time: new ones in every block, many
+    /// times over in later segments, and the first NULL among new ones, after all of that. As one key and
+    /// beside another the groups are the other layout's, in its order; so too where the last rows must be
+    /// asked about, which come one by one after the blocks.
+    #[test]
+    fn many_keywords_are_looked_up_by_blocks() {
+        struct Late;
+        impl Visibility for Late {
+            fn all_visible(&mut self, ids: std::ops::RangeInclusive<u64>) -> bool {
+                *ids.end() < 45_000
+            }
+            fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+                Ok(ids.len() as u64)
+            }
+        }
+        let s = schema(&[(K::Int, false), (K::Keyword, false), (K::Keyword, false)]);
+        let mut next = rand(5);
+        let kw = |x: u64| Value::Keyword(Cow::Owned(format!("value {x:07}").into_bytes()));
+        // (the first NULL from 25,100 on is in the middle of its block)
+        for null_from in [0, 25_100, 60_000] {
+            let rows: Vec<Row> = (0..60_000u64)
+                .map(|id| {
+                    let new = if id < 40_000 { id * 7_919 % 40_000 } else { next() % 50_000 };
+                    let word = |salt: u64| if id >= null_from && next_null(id, salt) { Value::Null } else { kw(new + salt) };
+                    Row { id, texts: vec![None], values: vec![Value::Int((id % 3) as i64), word(0), word(1)], excluded: false }
+                })
+                .collect();
+            fn next_null(id: u64, salt: u64) -> bool {
+                (id + salt) % 97 == 5
+            }
+            for plain in [false, true] {
+                bitbm25::force_plain_columns(plain);
+                let parts = rows.chunks(13_000).map(|c| build_rows(&s, c)).collect();
+                bitbm25::force_plain_columns(false);
+                let search = Search::new(parts, Pred::True).unwrap();
+                let aggs = [Agg::Count(None), Agg::Sum(0), Agg::Min(2)];
+                for keys in [&[1u16][..], &[1, 0], &[0, 2, 1]] {
+                    let keys: Vec<GroupKey> = keys.iter().map(|&c| GroupKey::Column(c)).collect();
+                    let what = format!("NULLs from {null_from}, plain {plain}, by {keys:?}");
+                    let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+                    assert!(format!("{:?}", got.groups) == format!("{:?}", in_entries(&search, &aggs, &keys, false).groups), "{what}");
+                    let late = search.aggregate_by(&aggs, &keys, usize::MAX, &mut Late).unwrap();
+                    assert!(format!("{:?}", late.groups) == format!("{:?}", got.groups), "{what}, the last rows asked about");
+                    let ran = spilling(&search, &aggs, &keys, 1 << 20, 512, false).unwrap();
+                    assert!(ran.spilled.is_some(), "{what}");
+                    assert_same(&ran.groups, &got, &what);
+                }
+            }
+        }
+    }
+
+    /// Two values apart by any power, and the first taken away again: what is left is the second, to its
+    /// last bit, wherever an i128 ends to hold both. And the two of them.
+    #[test]
+    fn sums_in_words_end_where_an_i128_does() {
+        let s = schema(&[(K::Int, false), (K::NumericAny, false), (K::Float, false)]);
+        let dec = |digits: i128, scale: i16| Value::Numeric(Decimal::Finite { digits, scale });
+        let mut rows = Vec::new();
+        let mut both = Vec::new();
+        for by in 0..160i64 {
+            let low = 1.7 * 2f64.powi(-by as i32);
+            for x in [1.3, low] {
+                both.push(Row { id: both.len() as u64, texts: vec![None], values: vec![Value::Int(by), Value::Null, Value::Float(x)], excluded: false });
+            }
+            let (a, b) = ((dec(17, 0), 1.3), (dec(23, by as i16), low));
+            for (of, order) in [[a.clone(), b.clone(), (dec(-17, 0), -1.3)], [b, a, (dec(-17, 0), -1.3)]].into_iter().enumerate() {
+                for (v, x) in order {
+                    rows.push(Row { id: rows.len() as u64, texts: vec![None], values: vec![Value::Int(2 * by + of as i64), v, Value::Float(x)], excluded: false });
+                }
+            }
+        }
+        let search = Search::new(vec![build_rows(&s, &rows)], Pred::True).unwrap();
+        let out = search.aggregate(&[Agg::Sum(1), Agg::Sum(2)], &[0], &mut AllVisible).unwrap();
+        assert_eq!(out.groups.len(), 320);
+        for (g, i) in out.groups.iter().zip(0..) {
+            let (by, n, x) = (i / 2, &g.states[0], &g.states[1]);
+            let Some(Sum::Exact(n)) = &n.sum else { panic!("{n:?}") };
+            assert_eq!((n.negative, &n.magnitude[..], n.scale), (false, &[23u8][..], by), "10^-{by}");
+            assert_eq!(x.sum, Some(Sum::Float(1.7 * 2f64.powi(-by as i32))), "2^-{by}");
+        }
+        let search = Search::new(vec![build_rows(&s, &both)], Pred::True).unwrap();
+        for (g, by) in search.aggregate(&[Agg::Sum(2)], &[0], &mut AllVisible).unwrap().groups.iter().zip(0..) {
+            assert_eq!(g.states[0].sum, Some(Sum::Float(1.3 + 1.7 * 2f64.powi(-by))), "1.3 + 1.7 x 2^-{by}"); // (one sum of two doubles is rounded once)
+        }
+    }
+
+    /// A float sum is rounded once, to the nearest double and of two to the even one, at every exponent: a
+    /// value alone, and a value with half its last bit, with a hair more and with a hair less than that;
+    /// either sign, half of them after a sum far above has come and gone. What each must give is the value's
+    /// bits, or the next ones.
+    #[test]
+    fn float_sums_round_at_every_exponent() {
+        let s = schema(&[(K::Int, false), (K::Float, false)]);
+        let mut next = rand(17);
+        let least = 5e-324;
+        let mut groups: Vec<(Vec<f64>, f64)> = Vec::new();
+        for exp in 0..2047u64 {
+            let top = f64::from_bits(exp << 52 | ((1 << 52) - 1));
+            let half = (top - f64::from_bits(top.to_bits() - 1)) / 2.0; // (0 where the last bit is the least double)
+            for frac in [0, 1, (1 << 52) - 1, next() >> 12] {
+                let bits = exp << 52 | frac;
+                let x = f64::from_bits(bits);
+                let mut sums = vec![(vec![x], bits)];
+                if half > 0.0 {
+                    sums.extend([(vec![x, half], bits + (bits & 1)), (vec![x, half, least], bits + 1), (vec![x, half, -least], bits)]);
+                }
+                for (values, want) in sums {
+                    for sign in [1.0, -1.0] {
+                        let mut values: Vec<f64> = values.iter().map(|v| v * sign).collect();
+                        if next() % 2 == 0 {
+                            values.splice(0..0, [f64::MAX, -f64::MAX]);
+                        }
+                        groups.push((values, f64::from_bits(want) * sign));
+                    }
+                }
+            }
+        }
+        let rows = groups.iter().zip(0..).flat_map(|((values, _), g)| values.iter().map(move |&x| vec![Value::Int(g), Value::Float(x)]));
+        let rows: Vec<Row> = rows.zip(0..).map(|(values, id)| Row { id, texts: vec![None], values, excluded: false }).collect();
+        let parts: Vec<Part> = rows.chunks(70_001).map(|c| build_rows(&s, c)).collect();
+        let aggs = [Agg::Sum(1), Agg::Avg(1)];
+        let check = |found: &[AggState], g: usize, how: &str| {
+            for st in found {
+                let Some(Sum::Float(x)) = st.sum else { panic!("{how}: {st:?}") };
+                assert!(x == groups[g].1, "{how}: {:?} gave {x:e}, not {:e}", groups[g].0, groups[g].1); // (a sum of 0 has no sign)
+            }
+        };
+        for g in (0..groups.len()).step_by(13) {
+            let one = Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Eq, value: Value::Int(g as i64) });
+            let out = Search::new(parts.clone(), one).unwrap().aggregate(&aggs, &[], &mut AllVisible).unwrap();
+            check(&out.groups[0].states, g, "without a key");
+        }
+        let search = Search::new(parts, Pred::True).unwrap();
+        let keys = [GroupKey::Column(0)];
+        let whole = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap().groups;
+        let entries = in_entries(&search, &aggs, &keys, false).groups;
+        let ran = spilling(&search, &aggs, &keys, 1 << 20, 512, false).unwrap();
+        assert!(ran.spilled.is_some());
+        for (found, how) in [(whole, "by a key"), (entries, "in the other layout"), (ran.groups, "from the tapes")] {
+            assert_eq!(found.len(), groups.len());
+            for group in &found {
+                let Value::Int(g) = group.key[0] else { panic!("{:?}", group.key) };
+                check(&group.states, g as usize, how);
+            }
+        }
+    }
+
+    /// What a host is told that groups in words take (`bytes_in_words`) is enough to make them, beside what
+    /// the rows read take, and half of it isn't: around the counts where what holds them doubles.
+    #[test]
+    fn groups_in_words_take_what_a_host_is_told() {
+        let s = schema(&[(K::Int, false), (K::Int, false), (K::Keyword, false), (K::Numeric { scale: 2 }, false), (K::Float, false)]);
+        for n in [1_000, 4_096, 4_097, 10_000, 24_000, 25_000] {
+            let row = |id: u64| {
+                let k = id * 7_919 % n;
+                let name = Value::Keyword(Cow::Owned(format!("order {k:09}").into_bytes()));
+                Row { id, texts: vec![None], values: vec![Value::Int(k as i64), Value::Int(id as i64), name, Value::Numeric(Decimal::Finite { digits: id as i128, scale: 2 }), Value::Float(id as f64)], excluded: false }
+            };
+            let search = Search::new(vec![build_rows(&s, &(0..2 * n).map(row).collect::<Vec<_>>())], Pred::True).unwrap();
+            for keys in [&[0u16][..], &[2], &[2, 0], &[0, 1, 2]] {
+                let groups = if keys.contains(&1) { 2 * n } else { n };
+                let keys: Vec<GroupKey> = keys.iter().map(|&c| GroupKey::Column(c)).collect();
+                for aggs in [vec![], vec![Agg::Count(None)], vec![Agg::Count(None), Agg::Sum(1)], vec![Agg::Sum(3)], vec![Agg::Avg(4), Agg::Max(2)]] {
+                    let told = bitbm25::bytes_in_words(&aggs, &keys, &s.columns, groups as usize).unwrap();
+                    let ran = |budget: usize| spilling(&search, &aggs, &keys, budget, 512, false).unwrap().spilled;
+                    let what = format!("{groups} groups of {aggs:?} by {keys:?}, {told} bytes");
+                    assert!(ran(told + (16 << 10) + n as usize).is_none(), "{what}: not enough");
+                    assert!(ran(told / 2).is_some(), "{what}: half is enough");
+                }
+            }
+        }
+        let count = [Agg::Count(None)];
+        assert_eq!(bitbm25::bytes_in_words(&count, &[], &s.columns, 1), None);
+        assert_eq!(bitbm25::bytes_in_words(&count, &[GroupKey::Column(4)], &s.columns, 1), None);
+        assert_eq!(bitbm25::bytes_in_words(&[Agg::CountDistinct(0)], &[GroupKey::Column(0)], &s.columns, 1), None);
     }
 
     /// Splitting ends where every value, or every group, is the same: neither a hash nor a range tells

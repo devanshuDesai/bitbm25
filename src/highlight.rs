@@ -14,7 +14,7 @@ use crate::{Analyzer, Matcher, PositionGaps, Query, Span, TextValue};
 /// The byte ranges in `text`, ascending, of the words that make it match `q`: one range per word,
 /// none if the text doesn't match (`Query::matches`). In a text that matches:
 /// - a term highlights every word that analyzes to it, and a pattern (prefix, wildcard, fuzzy or
-///   regex) every word whose term it matches;
+///   regex) every word whose term it matches; of a word cut into several terms, any of them;
 /// - a phrase highlights the words of each place it occurs, and its words nowhere else;
 /// - an AND or an OR highlights what its parts do, whether or not each part matches by itself;
 /// - a NOT highlights nothing.
@@ -75,12 +75,16 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
     // ponytail: a String per word, so a call holds about 100 bytes per word of the text; ids for the
     // row's distinct terms would hold less, if hosts pass texts of many megabytes.
     let (mut terms, mut spans, mut at) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut pos, mut stacked, mut overlap, mut end) = (-1i64, false, false, 0);
+    let (mut pos, mut stacked, mut overlap, mut cut, mut end) = (-1i64, false, false, false, 0);
     analyzer.for_each_token(text, |term, span, inc| {
         stacked |= inc == 0;
         // ranges can overlap without stacking: `ngram` with min = max, the characters of one
         // converted phrase (`convert=`), one grapheme NFKC makes two tokens of
-        overlap |= !span.is_empty() && span.start < end;
+        if span.is_empty() {
+            cut = true;
+        } else {
+            overlap |= span.start < end;
+        }
         end = end.max(span.end);
         pos += inc.min(1) as i64; // collapsed, as `matches` places a row's terms
         terms.push(term.to_string());
@@ -126,6 +130,20 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
                     by_pos[&(at[i] + k as u32, word.as_str())].iter().for_each(|&j| lit[j] = true);
                 }
             }
+        }
+    }
+    if cut {
+        // a later piece of a long word, an empty range at its end, is no word of its own
+        let mut word = 0;
+        for i in 0..spans.len() {
+            if !spans[i].is_empty() {
+                word = i;
+            } else if lit[i] && spans[word].end == spans[i].start {
+                lit[word] = true;
+            }
+        }
+        if !stacked && !overlap {
+            return spans.into_iter().zip(lit).filter(|(span, _)| !span.is_empty()).unzip();
         }
     }
     if !stacked && !overlap {
@@ -205,7 +223,8 @@ fn leaves<'q>(q: &'q Query, terms: &mut HashSet<&'q str>, phrases: &mut Vec<&'q 
 /// One stretch of a field's value that a query marks: in array element `element` (0 for a plain
 /// text), the bytes `range` of that element's text; the query parts (`Highlights::parts`) that
 /// mark it, ascending; and the row term of each token inside it that a part matched, in text
-/// order (what a snippet scores it by).
+/// order (what a snippet scores it by); of a long word's pieces, but in a phrase or span, the first
+/// matched alone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mark {
     pub element: u32,
@@ -244,7 +263,8 @@ pub struct Highlights {
 /// it. The row matches when some query's `Matcher` matches it (over the prefix read); then every
 /// query marks, as an `Or`'s children do (Lead's `collect_highlight_matches`):
 /// - a term marks its occurrences; a prefix, wildcard, fuzzy term, regex or range the occurrences
-///   of every row term it matches (a fuzzy literal's `Or[Term(t), Unscored(Fuzzy)]` is one part);
+///   of every row term it matches (a fuzzy literal's `Or[Term(t), Unscored(Fuzzy)]` is one part); an
+///   occurrence that is a piece of a longer word marks the word;
 /// - `And` and `Or` mark what each child marks, whether or not it matches by itself; `Not`, `All`
 ///   and `*` mark nothing;
 /// - a phrase or span marks, as Lead's `collect_span_marks`, every interval of the participating
@@ -507,7 +527,7 @@ impl Highlighter {
             };
             // a row that doesn't match marks nothing: its parts are numbered, no token looked up
             let row = Row::of(&read.toks, &names, &read.terms, &self.regexes, matched)?;
-            let mut w = Walk { row: &row, ids: &self.shape.numbered.ids, next: 0, raw: Vec::new(), held: Vec::new(), mark: matched, terms: with_tokens, left, charged: 0, then };
+            let mut w = Walk { row: &row, ids: &self.shape.numbered.ids, next: 0, raw: Vec::new(), held: Vec::new(), mark: matched, cut: None, terms: with_tokens, left, charged: 0, then };
             for q in &self.queries {
                 w.query(q)?;
             }
@@ -667,8 +687,9 @@ fn copy_mark(m: &Mark) -> io::Result<Mark> {
 
 /// `text` (one element) with `begin` and `end` around each of `marks` (merged, ascending, as
 /// `merge_touching` gives them). In `begin`, `$QUERY_PART` becomes the mark's parts' texts
-/// (`parts`), each HTML-escaped (`&`, `<`, `>`, `"`, `'`, as `encode_minimal`), space-separated
-/// in part order, and `$QUERY_LABEL` their labels. The text itself is not escaped (TIN).
+/// (`parts`), each HTML-escaped (`&`, `<`, `>`, `"`, `'`, as `encode_minimal`), in part order with
+/// `; ` between them, and `$QUERY_LABEL` their labels, with spaces. The text itself is not escaped
+/// (TIN).
 pub fn render_tags(text: &str, marks: &[Mark], parts: &[String], begin: &str, end: &str) -> io::Result<String> {
     let _pass = pass();
     let mut out = String::new();
@@ -699,7 +720,7 @@ fn fill(out: &mut String, tag: &str, m: &Mark, parts: &[String]) -> io::Result<(
         if let Some(r) = after.strip_prefix("$QUERY_PART") {
             for (k, t) in texts().enumerate() {
                 if k > 0 {
-                    put(out, " ")?;
+                    put(out, "; ")?;
                 }
                 escape_into(out, t)?;
             }
@@ -1239,6 +1260,9 @@ struct Walk<'r> {
     /// The tokens of each raw mark, one mark's after another's (kept only for marks' `terms`).
     held: Vec<u32>,
     mark: bool,
+    /// The tokens that have later pieces of their word after them, ascending: none until a mark needs one
+    /// (`find_cut`).
+    cut: Option<Vec<u32>>,
     /// Whether marks get their terms (a snippet scores them): else no token is held.
     terms: bool,
     /// What the budget leaves past the bound, what has been charged against it, and the
@@ -1264,19 +1288,55 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Lists the tokens that later pieces of a long word (empty ranges at its end) come after, once a call.
+    /// Few texts have any, so nothing is kept for it as the tokens are read; the list is charged past the
+    /// bound.
+    #[cold]
+    #[inline(never)]
+    fn find_cut(&mut self) -> io::Result<()> {
+        if self.cut.is_none() {
+            let toks = self.row.toks;
+            let cut = || (1..toks.len()).filter(|&i| toks[i].range.is_empty() && !toks[i - 1].range.is_empty()).map(|i| i as u32 - 1);
+            let (n, mut found) = (cut().count(), Vec::new());
+            self.charge((n * std::mem::size_of::<u32>()) as u64)?;
+            reserve_exact(&mut found, n, Reserve::Marks)?;
+            found.extend(cut());
+            self.cut = Some(found);
+        }
+        Ok(())
+    }
+
+    /// The bytes of the word that token `i` is of: its own, or for a later piece (after `find_cut`) those of
+    /// the last token before it that has any. (Its own too where that one ends elsewhere: a character can be
+    /// rewritten to a stopword, which is dropped, and more.)
+    fn word(&self, i: usize) -> Range<usize> {
+        let (t, cut) = (&self.row.toks[i], self.cut.as_deref().unwrap_or(&[]));
+        let word = match cut.partition_point(|&w| (w as usize) < i) {
+            k if k > 0 && t.range.is_empty() => &self.row.toks[cut[k - 1] as usize],
+            _ => t,
+        };
+        if (word.element, word.range.end) == (t.element, t.range.end) { word.range.clone() } else { t.range.clone() }
+    }
+
     /// One mark per token, for a term or pattern part (in the bound: no charge).
     fn tokens(&mut self, part: u32, toks: &[u32]) -> io::Result<()> {
         for &i in toks {
             let t = &self.row.toks[i as usize];
-            if !t.range.is_empty() {
-                let from = self.held.len();
-                if self.terms {
-                    room(&mut self.held, Reserve::Marks)?;
-                    self.held.push(i);
+            let mut range = t.range.clone();
+            if range.is_empty() {
+                self.find_cut()?;
+                range = self.word(i as usize);
+                if range.is_empty() {
+                    continue;
                 }
-                room(&mut self.raw, Reserve::Marks)?;
-                self.raw.push(RawMark { element: t.element, range: t.range.clone(), part, toks: from..self.held.len() });
             }
+            let from = self.held.len();
+            if self.terms {
+                room(&mut self.held, Reserve::Marks)?;
+                self.held.push(i);
+            }
+            room(&mut self.raw, Reserve::Marks)?;
+            self.raw.push(RawMark { element: t.element, range, part, toks: from..self.held.len() });
         }
         Ok(())
     }
@@ -1375,8 +1435,11 @@ impl Walk<'_> {
             // position); at an interval's end only the matched ones, when there are some
             let first = || (g..end).take_while(|&i| toks[i].pos == p0);
             let last = || (g..end).rev().take_while(|&i| toks[i].pos == p1);
-            let start = if p0 == s { first().filter(|&i| hit(i)).map(|i| toks[i].range.start).min() } else { None };
-            let start = start.or_else(|| first().map(|i| toks[i].range.start).min()).unwrap_or(0);
+            if first().any(|i| toks[i].range.is_empty()) {
+                self.find_cut()?;
+            }
+            let start = if p0 == s { first().filter(|&i| hit(i)).map(|i| self.word(i).start).min() } else { None };
+            let start = start.or_else(|| first().map(|i| self.word(i).start).min()).unwrap_or(0);
             let stop = if p1 == e { last().filter(|&i| hit(i)).map(|i| toks[i].range.end).max() } else { None };
             let stop = stop.or_else(|| last().map(|i| toks[i].range.end).max()).unwrap_or(0);
             if start < stop {
@@ -1396,12 +1459,31 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Has the marks `g` of one long word hold one piece of it, the first that terms and patterns matched.
+    /// (With a phrase's among them, which holds several, each keeps its own. A span's can hold none.)
+    #[cold]
+    fn one_piece(&self, g: &mut [RawMark]) {
+        if g.iter().any(|r| r.toks.len() > 1) {
+            return;
+        }
+        let token = |r: &RawMark| self.held[r.toks.clone()].first().copied();
+        let Some(first) = g.iter().filter(|r| !r.toks.is_empty()).min_by_key(|r| token(r)).map(|r| r.toks.clone()) else { return };
+        for r in g {
+            if token(r).is_some_and(|i| self.row.toks[i as usize].range.is_empty()) {
+                r.toks = first.clone();
+            }
+        }
+    }
+
     /// The raw marks, those of one element and range joined, ascending.
     fn finish(&mut self) -> io::Result<Vec<Mark>> {
         let mut raw = std::mem::take(&mut self.raw);
         // in place: the marks of equal element and range are joined, their parts and tokens sorted
         raw.sort_unstable_by_key(|r| (r.element, r.range.start, r.range.end));
         let same = |a: &RawMark, b: &RawMark| a.element == b.element && a.range == b.range;
+        if self.cut.is_some() && self.terms {
+            raw.chunk_by_mut(same).for_each(|g| self.one_piece(g));
+        }
         let mut out = Vec::new();
         reserve_exact(&mut out, raw.chunk_by(same).count(), Reserve::Marks)?;
         let mut toks: Vec<u32> = Vec::new();
@@ -1776,6 +1858,154 @@ mod tests {
         assert!(enough, "the generator exercises every case: {matched} {silent} {stray} {cut} {unfit}");
     }
 
+    /// A word over `maxtoken` is highlighted by a match on any of its pieces, once and whole, and snippets
+    /// are cut around it as around any word.
+    #[test]
+    fn any_piece_highlights_its_word() {
+        let a: Analyzer = "whitespace maxtoken=4".parse().unwrap();
+        let mut r = Rng(0x2545F4914F6CDD1D);
+        let mut later = 0; // rows where only later pieces match some word
+        for _ in 0..3_000 {
+            let letters = |r: &mut Rng, n: u64| (0..n).map(|_| ["a", "b"][r.next(2) as usize]).collect::<String>();
+            let (mut text, mut words, mut terms, mut word_of) = (String::new(), Vec::new(), Vec::new(), Vec::new());
+            for w in 0..1 + r.next(6) as usize {
+                let n = 1 + r.next(14);
+                let word = letters(&mut r, n);
+                text += [" ", "", "  "][if w == 0 { 1 } else { 2 * r.next(2) as usize }];
+                words.push(text.len()..text.len() + word.len());
+                for piece in word.as_bytes().chunks(4) {
+                    terms.push(String::from_utf8(piece.to_vec()).unwrap());
+                    word_of.push(w);
+                }
+                text += &word;
+            }
+            assert_eq!(a.terms(&text), terms);
+            let from = r.next(terms.len() as u64) as usize;
+            let own = Query::Phrase(terms[from..].iter().take(1 + r.next(4) as usize).cloned().collect());
+            let n = 1 + r.next(4);
+            let term = letters(&mut r, n);
+            let one = match r.next(4) {
+                0 => Query::Prefix(term),
+                1 => Query::Fuzzy { term, distance: 1, prefix: 0, transpositions: false },
+                2 => Query::Wildcard(format!("{term}*")),
+                _ => Query::Term(term),
+            };
+            for q in [own.clone(), one.clone(), Query::Or(vec![own.clone(), one.clone()]), Query::And(vec![one, Query::Not(Box::new(own))])] {
+                let hit = brute(&q, &terms);
+                let mut lit: Vec<usize> = hit.iter().map(|&i| word_of[i]).collect();
+                lit.dedup();
+                later += lit.iter().any(|&w| !hit.contains(&word_of.iter().position(|&x| x == w).unwrap())) as u32;
+                let lit: Vec<Range<usize>> = lit.into_iter().map(|w| words[w].clone()).collect();
+                assert_eq!(highlight(&a, &q, &text), lit, "{q:?} in {text:?}");
+                for max in [0, 3, 7, 12, 20, 40, text.len()] {
+                    assert_eq!(snippet(&a, &q, &text, max, "<b>", "</b>"), brute_snippet(&text, &words, &lit, max), "{max} bytes of {text:?} for {q:?}");
+                }
+            }
+        }
+        assert!(later > 1_000, "only {later} rows matched later pieces alone");
+    }
+
+    /// Every token without bytes of its own, a word's later piece or another token of one character or phrase
+    /// that was rewritten, ends where the last one with bytes does, whose word it is: also where dictionary
+    /// words come before the word that holds them, and where several tokens share one range.
+    #[test]
+    fn empty_ranges_follow_their_word() {
+        let (jieba, convert) = (cfg!(feature = "jieba"), cfg!(feature = "chinese-convert"));
+        let forms = [
+            (true, "standard maxtoken=4"),
+            (true, "source_code maxtoken=4"),
+            (true, "standard stem=english stop=english maxtoken=4"),
+            (jieba, "jieba maxtoken=6"),
+            (jieba, "jieba maxtoken=4"),
+            (jieba, "jieba search_mode=off maxtoken=6"),
+            (convert, "chinese_compatible convert=s2twp maxtoken=4"),
+            (jieba && convert, "jieba convert=s2twp maxtoken=6"),
+            (jieba && convert, "jieba convert=t2s maxtoken=4"),
+            (cfg!(feature = "lindera-ja"), "lindera_ja nfkc=on maxtoken=4"),
+            (cfg!(feature = "lindera-ja"), "lindera_ja nfkc=on maxtoken=6"),
+        ];
+        let texts = ["中华人民共和国的软件和互联网程序员", "鼠標裏面的矽二極管 abcdefghij 軟體", "㍿ﾊﾝﾊﾞｰｸﾞ㌔㍍ ㍻時代 abcdefghij ㋿", "getHTTPServerNames the running_internationalization", "ＦＵＬＬＷＩＤＴＨ㍿㍿ ﷺ x"];
+        for form in forms.into_iter().filter(|f| f.0).map(|f| f.1) {
+            let (a, mut empty): (Analyzer, _) = (form.parse().unwrap(), 0);
+            for text in texts {
+                let value = TextValue::One(text);
+                let toks = place(&a, PositionGaps::Collapse, value, Most::UNBOUNDED).unwrap().toks;
+                for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.range.is_empty()) {
+                    let word = toks[..i].iter().rev().find(|t| !t.range.is_empty()).unwrap_or_else(|| panic!("{form}: {text}: token {i} is of no word"));
+                    assert_eq!(word.range.end, t.range.end, "{form}: {text}: token {i}");
+                    empty += 1;
+                }
+            }
+            assert!(empty > 0, "{form}: no token without bytes");
+        }
+        if jieba {
+            let (a, text) = ("jieba maxtoken=6".parse::<Analyzer>().unwrap(), "中华人民共和国");
+            for q in [Query::Term("人民".into()), Query::Term("国".into()), Query::Prefix("共和".into())] {
+                let h = highlights(&a, PositionGaps::Collapse, TextValue::One(text), std::slice::from_ref(&q)).unwrap();
+                let merged = merge_touching(&h.marks, &|| false).unwrap();
+                assert_eq!((merged.iter().map(|m| m.range.clone()).collect::<Vec<_>>(), highlight(&a, &q, text)), (vec![0..21], vec![0..21]), "{q:?}");
+            }
+        }
+    }
+
+    /// The same through the marks of the SQL functions. Of what each mark scores by, a word's pieces count
+    /// as one term, the first that a part matched, but for a phrase's, which it has all of.
+    #[test]
+    fn any_piece_marks_its_word() {
+        let long = "x".repeat(257);
+        let text = format!("{long} y x {long} {long}y");
+        let word = |at: usize| at..at + 257;
+        let (one, two, three) = (word(0), word(262), 520..778);
+        let marks = |form: &str, q: &str| {
+            let a: Analyzer = form.parse().unwrap();
+            let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, q, &Default::default()).unwrap().0;
+            let h = highlights(&a, PositionGaps::Collapse, TextValue::One(&text), &[q]).unwrap();
+            h.marks.into_iter().map(|m| (m.range, m.terms.iter().map(|t| if t.len() == 256 { "x256" } else { &t[..] }).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>()
+        };
+        let m = |r: &Range<usize>, terms: &str| (r.clone(), terms.to_string());
+        for form in ["standard", "whitespace maxtoken=256"] {
+            assert_eq!(marks(form, "x"), [m(&one, "x"), m(&(260..261), "x"), m(&two, "x")]);
+            assert_eq!(marks(form, "xy"), [m(&three, "xy")]);
+            assert_eq!(marks(form, "x*"), [m(&one, "x256"), m(&(260..261), "x"), m(&two, "x256"), m(&three, "x256")]);
+            assert_eq!(marks(form, "xz~1"), [m(&one, "x"), m(&(260..261), "x"), m(&two, "x"), m(&three, "xy")]);
+            assert_eq!(marks(form, "\"x y\""), [m(&(0..259), "x y")]);
+            assert_eq!(marks(form, &format!("\"y x {long}\"")), [m(&(258..519), "y x x256 x")]);
+            assert_eq!(marks(form, &format!("\"{long}\"")), [m(&one, "x256 x"), m(&two, "x256 x")]);
+            assert_eq!(marks(form, &format!("x* OR \"{long}\"")), [m(&one, "x256 x"), m(&(260..261), "x"), m(&two, "x256 x"), m(&three, "x256")]);
+            assert_eq!(marks(form, "x OR xy OR xxx*"), [m(&one, "x256"), m(&(260..261), "x"), m(&two, "x256"), m(&three, "x256")]);
+            // (from the second word's last piece to the third's first)
+            assert_eq!(marks(form, "x THEN/0 xxx*"), [m(&(260..519), "x x256"), m(&(262..778), "x x256")]);
+        }
+        // a word that isn't cut in pieces is marked by what it was cut to, or has no term
+        assert_eq!(marks("standard long=truncate", "x"), [m(&(260..261), "x")]);
+        assert_eq!(marks("standard long=truncate", "x*").len(), 4);
+        assert_eq!(marks("standard long=discard", "x*"), [m(&(260..261), "x")]);
+    }
+
+    /// A span can mark a word that none of its slots matched: here the whole row, for a `*` that encloses
+    /// no zz. Such a mark holds no token, and beside marks that a term or a pattern made by the word's
+    /// pieces, in either order, the word still scores as the first of those.
+    #[test]
+    fn a_mark_without_tokens_beside_a_piece() {
+        let a: Analyzer = "whitespace maxtoken=256".parse().unwrap();
+        let long = "x".repeat(257);
+        let row = "([(* NOT ENCLOSES zz) qq] IN FIRST 9 WORDS)";
+        for (q, terms) in [
+            (row.to_string(), &[][..]),
+            (format!("x OR {row}"), &["x"]),
+            (format!("{row} OR x"), &["x"]),
+            (format!("x* OR {row}"), &[&long[..256]]),
+            (format!("{row} OR x*"), &[&long[..256]]),
+            (format!("x OR {row} OR xx*"), &[&long[..256]]),
+            (format!("x OR {row} OR \"{long}\""), &[&long[..256], "x"]),
+        ] {
+            let parsed = Query::parse_tin_leaf(&a, PositionGaps::Collapse, &q, &Default::default()).unwrap().0;
+            let h = highlights(&a, PositionGaps::Collapse, TextValue::One(&long), &[parsed]).unwrap();
+            let [mark] = &h.marks[..] else { panic!("{q}: {:?}", h.marks) };
+            assert_eq!((mark.range.clone(), &mark.terms[..]), (0..257, &terms.iter().map(|t| t.to_string()).collect::<Vec<_>>()[..]), "{q}");
+        }
+    }
+
     #[test]
     fn highlight_examples() {
         let ws = Analyzer::whitespace();
@@ -1832,17 +2062,38 @@ mod tests {
     /// the highlight with that heap (its terms counted each), and a byte less refuses it.
     #[test]
     fn mark_terms_charged_exactly() {
-        let a = Analyzer::whitespace();
-        let text = "a abcdefghijklmnop a b a abcdefghijklmnop ".repeat(50);
-        let q = Query::parse_tin_leaf(&a, PositionGaps::default(), "a OR abcdefghijklmnop OR \"a b\"", &Default::default()).unwrap().0;
-        let hl = Highlighter::new(&[q]).unwrap();
-        let then = Downstream { per_mark: 64, per_term: 40, per_term_byte: 2, ..Downstream::default() };
-        let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::default(), TextValue::One(&text), true, &Budget { bytes, then });
-        let all = within(u64::MAX).unwrap();
-        assert!(all.marks.iter().any(|m| m.terms.len() > 1), "a phrase mark holds two terms");
-        let exact = within(all.heap).map(|h| (h.heap, h.marks == all.marks));
-        assert_eq!(exact.map_err(|e| e.kind()), Ok((all.heap, true)), "admitted at the heap counted without a limit");
-        assert_eq!(within(all.heap - 1).map(|h| h.heap).map_err(|e| e.kind()), Err(io::ErrorKind::QuotaExceeded), "refused a byte under it");
+        for form in ["whitespace", "whitespace maxtoken=4"] {
+            let a: Analyzer = form.parse().unwrap();
+            let text = "a abcdefghijklmnop a b a abcdefghijklmnop ".repeat(50);
+            let q = Query::parse_tin_leaf(&a, PositionGaps::default(), "a OR abcdefghijklmnop OR \"a b\" OR ijkl", &Default::default()).unwrap().0;
+            let hl = Highlighter::new(&[q]).unwrap();
+            let then = Downstream { per_mark: 64, per_term: 40, per_term_byte: 2, ..Downstream::default() };
+            let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::default(), TextValue::One(&text), true, &Budget { bytes, then });
+            let all = within(u64::MAX).unwrap();
+            assert!(all.marks.iter().any(|m| m.terms.len() > 1), "a phrase mark holds two terms");
+            let exact = within(all.heap).map(|h| (h.heap, h.marks == all.marks));
+            assert_eq!(exact.map_err(|e| e.kind()), Ok((all.heap, true)), "admitted at the heap counted without a limit");
+            assert_eq!(within(all.heap - 1).map(|h| h.heap).map_err(|e| e.kind()), Err(io::ErrorKind::QuotaExceeded), "refused a byte under it");
+        }
+    }
+
+    /// Two words of 100,000 pieces, each of which a pattern matches, take what the pieces do as words of
+    /// their own: a piece's word is looked up, not walked back to.
+    #[test]
+    fn words_of_many_pieces_take_linear_time() {
+        let a: Analyzer = "whitespace maxtoken=4".parse().unwrap();
+        let pieces: Vec<String> = (0..100_000u32).map(|i| format!("{:04x}", i % 65_536)).collect();
+        let hl = Highlighter::new(&[Query::Wildcard("*".into())]).unwrap();
+        let time = |text: &str, marks: usize| {
+            let run = || {
+                let t = std::time::Instant::now();
+                assert_eq!(hl.highlights(&a, PositionGaps::Collapse, TextValue::One(text)).unwrap().marks.len(), marks);
+                t.elapsed()
+            };
+            (0..3).map(|_| run()).min().unwrap()
+        };
+        let (long, apart) = (time(&[pieces.concat(), pieces.concat()].join(" "), 2), time(&[pieces.join(" "), pieces.join(" ")].join(" "), 200_000));
+        assert!(long < apart * 3 + std::time::Duration::from_millis(50), "two words of 100,000 pieces in {long:?}, the pieces apart in {apart:?}");
     }
 
     #[test]
@@ -2007,7 +2258,16 @@ mod tests {
     pub(crate) fn brute_marks(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, q: &Query) -> Vec<(u32, Range<usize>)> {
         let read = place(analyzer, gaps, value, most_of(analyzer, value)).unwrap();
         let names = read.names().unwrap();
-        let toks: &[Tok] = &read.toks.iter().map(|t| Tok { term: names[t.term as usize].to_string(), pos: t.pos, element: t.element, range: t.range.clone() }).collect::<Vec<_>>();
+        // (a later piece of a long word is placed with an empty range at its end: here with the word's, the
+        // last range before it that isn't empty)
+        let mut word = (0, 0..0);
+        let mut whole = |t: &Placed| {
+            if !t.range.is_empty() {
+                word = (t.element, t.range.clone());
+            }
+            if (word.0, word.1.end) == (t.element, t.range.end) { word.1.clone() } else { t.range.clone() }
+        };
+        let toks: &[Tok] = &read.toks.iter().map(|t| Tok { term: names[t.term as usize].to_string(), pos: t.pos, element: t.element, range: whole(t) }).collect::<Vec<_>>();
         // the matcher analyzes the elements read itself, apart from `place`
         let (elements, _, _) = read_elements(analyzer, value).unwrap();
         if !q.matcher().unwrap().matches_value(analyzer, gaps, TextValue::Many(&elements)).unwrap() {
@@ -2176,21 +2436,33 @@ mod tests {
     }
 
     /// `highlights`' marks equal `brute`'s on random TINQL over random rows (both gap modes,
-    /// arrays, and stacked n-gram tokens), and so do TIN's merges of them.
+    /// arrays, stacked n-gram tokens, and words cut into pieces), and so do TIN's merges of them.
     #[test]
     fn marks_equal_brute() {
         let opts = crate::TinqlOptions { positions: true, ..Default::default() };
         let mut r = Rng(0x853C49E6748FEA9B);
         let (mut checked, mut skipped, mut marked) = (0, 0, 0);
         let ngram: Analyzer = "ngram ngram=2,3".parse().unwrap();
-        for i in 0..4_300u64 {
-            let (a, words): (Analyzer, Vec<String>) = if i < 4_000 {
-                (Analyzer::whitespace(), (0..6).map(|k| format!("t{k}")).collect())
-            } else {
-                (ngram.clone(), ["t1", "t12", "t2t", "1t", "t"].iter().map(|s| s.to_string()).collect())
+        let cut: Analyzer = "whitespace maxtoken=4".parse().unwrap();
+        let touching: Analyzer = "regex regex=%5Ba-z%5D%2B%5B0-9%5D maxtoken=4".parse().unwrap(); // [a-z]+[0-9]
+        let of = |words: &[&str]| words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for i in 0..if cfg!(feature = "jieba") { 10_300 } else { 8_300u64 } {
+            let (a, words): (Analyzer, Vec<String>) = match i {
+                0..4_000 => (Analyzer::whitespace(), (0..6).map(|k| format!("t{k}")).collect()),
+                4_000..4_300 => (ngram.clone(), of(&["t1", "t12", "t2t", "1t", "t"])),
+                // long words, in pieces, then such words that touch
+                4_300..6_300 => (cut.clone(), of(&["t1", "t2", "longt1", "longt2", "longwordt3", "t1  t4", "longlong", "t1t1t2t2t3"])),
+                6_300..8_300 => (touching.clone(), of(&["t1", "t2t3", "longt1", "longt1longt2", "longwordt3t1longt4", "longlong2longt2"])),
+                // words in pieces, whose dictionary words come before them, in pieces too
+                _ => ("jieba maxtoken=6".parse().unwrap(), of(&["中华人民共和国", "人民", "共和国", "中华", "国", "中华人民共和国中华人民共和国", "北京大学生"])),
             };
             let gaps = if i % 2 == 0 { PositionGaps::Collapse } else { PositionGaps::Preserve };
-            let text = random_tinql(i, 1 + (i % 4) as u32);
+            let mut text = random_tinql(i, 1 + (i % 4) as u32);
+            if i >= 8_300 {
+                for (t, word) in [("t0", "国"), ("t1", "人民"), ("t2", "中华"), ("t3", "共和"), ("t4", "大学")] {
+                    text = text.replace(t, word);
+                }
+            }
             let q = match Query::parse_tin_field(&a, gaps, &text, &opts) {
                 Ok(q) if q.check().is_ok() => q,
                 _ => {

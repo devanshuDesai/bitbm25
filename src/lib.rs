@@ -44,6 +44,7 @@ mod explain;
 mod flat;
 mod heap_bound;
 mod highlight;
+mod keywords;
 #[doc(hidden)]
 #[cfg(feature = "lab")]
 pub mod lab;
@@ -118,6 +119,7 @@ pub use build_merge::BuildMerge;
 pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use explain::{explain, label, quote_term, render, ExplainNode, Expansion, Explained, TermInfo};
+pub use flat::bytes_in_words;
 pub use heap_bound::{table_heap, Budget, Downstream};
 pub use highlight::{best_fragment, fragment_html, fragments, highlight, highlights, mark_scores, merge_touching, placed_tokens, render_tags, snippet, top_fragments, FieldHighlighter, Fragment, Highlighter, Highlights, Mark};
 pub use merge_search::{MergeSearch, RunMember, Tried};

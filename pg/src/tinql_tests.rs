@@ -338,7 +338,7 @@ mod tests {
             *seen.entry(kind).or_default() += 1;
         }
         // query shape (piece 3): boosts and AT LEAST moved from refused to same, error and superset
-        assert!(seen["same"] >= 132 && seen["superset"] >= 5 && !seen.contains_key("refused") && seen["error"] >= 10 && seen["differs"] >= 4, "{seen:?}");
+        assert!(seen["same"] >= 132 && seen["superset"] >= 4 && !seen.contains_key("refused") && seen["error"] >= 10 && seen["differs"] >= 5, "{seen:?}");
         assert!(matched > runs / 2, "most same lines match rows: {matched} of {runs} runs");
     }
 

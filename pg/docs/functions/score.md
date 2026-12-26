@@ -15,7 +15,7 @@ STABLE, PARALLEL SAFE.
 ## Arguments
 
 - `tid`: the row's `ctid`, of a table a `==>` searches.
-- `dense_ratio` (finite, at least 0): a term is dense when its document frequency in its field is at least `dense_ratio` times the field's rows; a dense term contributes nothing unless the query pins it (an explicit `^`, `^1.0` included) or `term_add` names it. With `dense_ratio` given, the index's `score_stop_words` contribute nothing either. `dense_ratio > 1` elides nothing but the stop words. `bitbm25.score(ctid, dense_ratio => 0.1)` is TIN's default `tin.score`; NULL elides nothing, TIN's `tin.full_score`.
+- `dense_ratio` (finite, at least 0): a term is dense when its document frequency in its field is at least `dense_ratio` times the field's rows; a dense term contributes nothing unless the query pins it (an explicit `^`, `^1.0` included) or `term_add` names it. With `dense_ratio` given, the index's `score_stop_words` contribute nothing either. `dense_ratio > 1` elides nothing but the stop words. `bitbm25.score(ctid, dense_ratio => 0.1)` is TIN's default `tin.score`; NULL elides nothing, TIN's `tin.full_score`; Lead rounds that function's inputs, so its scores can differ from these, which are BM25's to a `real`'s precision, by several percent.
 - `k1` (0 to 10000), `b` (0 to 1): BM25's parameters for this call, for every field it scores; NULL takes each field's own.
 - `term_add`: texts analyzed with each scored field's index analyzer; a term a leaf already scores keeps its weight and is pinned, any other is added with weight 1, counted once per row where some leaf on that field holds.
 - `term_replace`: the same texts in place of the field's own scored terms.

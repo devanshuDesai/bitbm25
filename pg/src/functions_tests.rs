@@ -218,6 +218,87 @@ mod tests {
         assert_eq!(text("SELECT bitbm25.highlight('t0 t1', query => 't0 OR (t1 AND t9)', tokenizer => 'whitespace')").unwrap(), "<b>t0</b> <b>t1</b>");
     }
 
+    /// A word over `max_token_bytes` is indexed in pieces, and a match on any of them marks the word: in
+    /// tags, arrays, JSON, ANSI and snippets, once however many match. What cuts or drops such a word
+    /// instead leaves no later piece to match.
+    #[pg_test]
+    fn highlight_long_words() {
+        let marked = |doc: &str, query: &str, options: &str| text(&format!("SELECT bitbm25.highlight('{doc}', query => '{query}', max_token_bytes => 4{options})")).unwrap();
+        for (doc, query, want) in [
+            ("abcdefghij x", "ij", "<b>abcdefghij</b> x"),
+            ("abcdefghij x", "abcd", "<b>abcdefghij</b> x"),
+            ("abcdefghij x", "i*", "<b>abcdefghij</b> x"),
+            ("abcdefghij x", "ik~1", "<b>abcdefghij</b> x"),
+            ("aaaaaaaaa a aa", "a*", "<b>aaaaaaaaa</b> <b>a</b> <b>aa</b>"),
+            ("abcdefghij x", "\"ij x\"", "<b>abcdefghij x</b>"),
+            ("x abcdefghij y", "\"x abcd efgh\"", "<b>x abcdefghij</b> y"),
+            ("abcdefghij", "\"efgh ij\"", "<b>abcdefghij</b>"),
+            ("abcdij efghij, ij abcdik", "ij", "<b>abcdij</b> <b>efghij</b>, <b>ij</b> abcdik"),
+            ("abcdefghij x", "ij AND NOT x", "abcdefghij x"),
+        ] {
+            assert_eq!(marked(doc, query, ""), want, "{query} in {doc}");
+            let none = marked(doc, "ij", ", long_tokens => 'discard'");
+            assert_eq!(none, doc.replace(" ij ", " <b>ij</b> "), "{doc}, discarded");
+        }
+        assert_eq!(marked("abcdefghij ij", "ij", ", long_tokens => 'truncate'"), "abcdefghij <b>ij</b>");
+        assert_eq!(marked("abcdefghij ij", "abc*", ", long_tokens => 'truncate'"), "<b>abcdefghij</b> ij");
+        let got = text("SELECT bitbm25.highlight(ARRAY['x', 'abcdef ef'], query => 'ef', max_token_bytes => 4)::text");
+        assert_eq!(got.unwrap(), "{x,\"<b>abcdef</b> <b>ef</b>\"}");
+        let got = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.highlight_info('x abcdefghij', query => 'e* OR ij', max_token_bytes => 4)").unwrap().unwrap().0;
+        assert_eq!(got["marks"], serde_json::json!([[2, 12, ["MATCHES e.*", "ij"]]]));
+        assert_eq!(text("SELECT bitbm25.highlight_ansi('abcdef', query => 'ef', max_token_bytes => 4)").unwrap(), "\x1b[1mabcdef\x1b[22m");
+
+        // the default, 256 bytes, on an index's field
+        Spi::run("CREATE TABLE lw (id int, body text); INSERT INTO lw VALUES (1, repeat('x', 257) || ' y'), (2, 'y y y ' || repeat('x', 600) || ' ' || repeat('x', 257) || ' y y y x'); CREATE INDEX ON lw USING bitbm25 (body)").unwrap();
+        let long = |n: usize| format!("<b>{}</b>", "x".repeat(n));
+        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM lw WHERE body ==> 'x' AND id = 1"), format!("{} y", long(257)));
+        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM lw WHERE body ==> 'x' AND id = 2"), format!("y y y {} {} y y y <b>x</b>", "x".repeat(600), long(257)));
+        // (a fragment opens at a word too long for it, and holds it whole)
+        assert_eq!(runs("SELECT bitbm25.snippet(body, max_num_chars => 5) FROM lw WHERE body ==> 'x' AND id = 1"), long(257));
+        assert_eq!(runs("SELECT bitbm25.snippet_positions(body)::text FROM lw WHERE body ==> 'x' AND id = 2"), "{{607,864},{871,872}}");
+        let both = |query: &str| runs(&format!("SELECT bitbm25.snippets(body, max_num_chars => 5, sort_by => 'position')::text FROM lw WHERE body ==> '{query}' AND id = 2"));
+        assert_eq!(both("x"), format!("{{{},<b>x</b>}}", long(257)));
+        assert_eq!(both("x*"), format!("{{{},{},<b>x</b>}}", long(600), long(257)));
+    }
+
+    /// A long word marked by its later piece and by a span that matched none of its tokens, through every
+    /// function that reads marks, a snippet's scores among them.
+    #[pg_test]
+    fn long_word_beside_an_empty_span() {
+        Spi::run("CREATE TABLE le (body text); INSERT INTO le VALUES (repeat('x', 257)); CREATE INDEX ON le USING bitbm25 (body) WITH (positions = true)").unwrap();
+        let long = "x".repeat(257);
+        for q in ["x OR ([(* NOT ENCLOSES zz) qq] IN FIRST 9 WORDS)", "([(* NOT ENCLOSES zz) qq] IN FIRST 9 WORDS) OR x*"] {
+            for (call, want) in [("highlight", format!("<b>{long}</b>")), ("snippet", format!("<b>{long}</b>")), ("snippets", format!("{{<b>{long}</b>}}")), ("snippet_positions", "{{0,257}}".to_string())] {
+                assert_eq!(runs(&format!("SELECT bitbm25.{call}(repeat('x', 257), query => '{q}')::text")), want, "{call}: {q}");
+                assert_eq!(runs(&format!("SELECT bitbm25.{call}(body)::text FROM le WHERE body ==> '{q}'")), want, "{call}, bound: {q}");
+            }
+            let marks = Spi::get_one::<pgrx::JsonB>(&format!("SELECT bitbm25.highlight_info(repeat('x', 257), query => '{q}')->'marks'")).unwrap().unwrap().0;
+            assert_eq!((marks.as_array().unwrap().len(), &marks[0][0], &marks[0][1]), (1, &serde_json::json!(0), &serde_json::json!(257)), "{q}");
+        }
+    }
+
+    /// What fills `$QUERY_PART` and `$QUERY_LABEL`, on our side alone: Lead writes a part in its internal
+    /// notation there (`SPAN(BEFORE(a, b))`), so t/033 compares highlights under the default tags.
+    #[pg_test]
+    fn highlight_parts_and_labels() {
+        for (doc, query, label, part) in [
+            ("t1", "T1", "t1", "t1"),
+            ("t1 t2", "\"t1 t2\"", "t1-t2", "&quot;t1 t2&quot;"),
+            ("email", "email*", "matches-email", "MATCHES email.*"),
+            ("t1", "t2~1", "t2-1", "t2~1"),
+            ("t1", "t0 TO t2", "t0-to-t2", "t0 TO t2"),
+            ("b", "b AFTER a", "b-after-a", "b AFTER a"),
+            ("fuji apple", "apple OR \"fuji apple\"", "apple fuji-apple", "apple; &quot;fuji apple&quot;"),
+            ("été", "été", "ete", "ete"),
+            ("東", "東", "", "東"),
+        ] {
+            let doc = if query.contains("AFTER") { format!("a {doc}") } else { doc.to_string() };
+            let got = text(&format!("SELECT bitbm25.highlight('{doc}', '<b class=\"$QUERY_LABEL\" title=\"$QUERY_PART\">', '</b>', '{query}')")).unwrap();
+            let tag = format!("<b class=\"{label}\" title=\"{part}\">");
+            assert!(got.contains(&tag), "{query} in {doc}: {got}, not {tag}");
+        }
+    }
+
     #[pg_test]
     fn highlight_not_excluded() {
         assert_eq!(text("SELECT bitbm25.highlight('a b c', query => 'a OR (b AND NOT c)', tokenizer => 'whitespace')").unwrap(), "<b>a</b> <b>b</b> c");
@@ -2191,6 +2272,39 @@ mod tests {
 
     fn plan_of(sql: &str) -> String {
         Spi::connect(|c| c.select(&format!("EXPLAIN (VERBOSE, COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// A score without elision is BM25's: for every row that a query of terms finds, the formula
+    /// computed in SQL from `tokenize`'s tokens, within 1e-6 (a `real` has 6e-8). t/033 can't ask this of
+    /// Lead, whose `tin.full_score` rounds what it computes from.
+    #[pg_test]
+    fn score_is_the_bm25_formula() {
+        Spi::run("CREATE TABLE fs (id int, body text); INSERT INTO fs SELECT n, t FROM bitbm25.test_corpus(3000, 41, 40) WITH ORDINALITY AS c(t, n); INSERT INTO fs VALUES (3001, NULL), (3002, ''), (3003, 'running runs run t1 t1 t1'), (3004, repeat('t7 ', 500))").unwrap();
+        let mut rows = 0;
+        for (index, options) in [("positions = true", ""), ("stemmer = 'en', tokenizer = 'whitespace'", ", stemmer => 'en', tokenizer => 'whitespace'")] {
+            Spi::run(&format!(
+                "DROP INDEX IF EXISTS fs_idx; CREATE INDEX fs_idx ON fs USING bitbm25 (body) WITH ({index});
+                 DROP TABLE IF EXISTS tf; CREATE TABLE tf AS SELECT id, token, count(*)::float8 AS tf FROM fs, bitbm25.tokenize(body{options}) GROUP BY 1, 2"
+            ))
+            .unwrap();
+            for (query, terms) in [("t1", "t1"), ("t0 OR t7 OR t150", "t0,t7,t150"), ("t1 AND t3", "t1,t3"), ("running OR t1", if options.is_empty() { "running,t1" } else { "run,t1" }), ("t290 OR nosuchterm", "t290")] {
+                for (k1, b) in [(1.2, 0.75), (0.9, 0.4), (2.0, 0.0), (0.0, 1.0)] {
+                    let (worst, n, apart) = Spi::get_three::<f64, i64, i64>(&format!(
+                        "WITH f AS (SELECT count(body)::float8 AS n, (SELECT sum(tf) FROM tf) / count(body) AS avgdl FROM fs),
+                              dl AS (SELECT id, sum(tf) AS dl FROM tf GROUP BY id),
+                              df AS (SELECT token, count(*)::float8 AS df FROM tf WHERE token = ANY ('{{{terms}}}') GROUP BY token),
+                              want AS (SELECT id, sum(ln(1 + (n - df + 0.5) / (df + 0.5)) * tf * ({k1} + 1) / (tf + {k1} * (1 - {b} + {b} * dl / avgdl))) AS score
+                                       FROM tf JOIN df USING (token) JOIN dl USING (id), f GROUP BY id),
+                              got AS (SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => {k1}, b => {b})::float8 AS score FROM fs WHERE body ==> '{query}')
+                         SELECT max(abs(got.score / want.score - 1)), count(got.id), count(*) FILTER (WHERE want.id IS NULL) FROM got LEFT JOIN want USING (id)"
+                    ))
+                    .unwrap();
+                    assert!(worst.unwrap() < 1e-6 && apart == Some(0), "{query} with k1 {k1}, b {b} ({index}): {worst:?} apart, {apart:?} rows without a term");
+                    rows += n.unwrap();
+                }
+            }
+        }
+        assert!(rows > 20_000, "only {rows} scores compared");
     }
 
     #[pg_test]

@@ -9,8 +9,8 @@
 #                       query-language spec's calls) with the rows Lead gives the equivalent
 # The corpus is fixtures/tin-analysis/corpus.txt and oracle::corpus rows (terms t0 to t299).
 # Lines with a fuzzy term run under SET bitbm25.fuzzy_transposition_cost = 2 (TIN's, Lead's only).
-# A line may end with only=<table>,...: the tables it applies to (wi-fi~2 splits under the default
-# tokenizer, where Lead rejects it, and is one fuzzy term under whitespace).
+# A line may end with only=<table>,...: the tables it applies to (`...` is punctuation, which drops
+# out, under the default tokenizer, and a term under whitespace).
 same	t1
 same	T1
 same	t1 t2
@@ -124,7 +124,7 @@ same	t1~0:300
 same	t1~1:9
 same	"t1 _ t2 __ t3"~1
 same	"[t1 NEAR/3 t2 t3 THEN/0 t4] t5"
-same	"[t1,t2] t3"
+differs	"[t1,t2] t3"	t1 or t2, then t3, as outside quotes; Lead reads t1,t2 as one word inside them
 same	t1 TO t2
 # a phrase across the corpus's fold-to-nothing token (preserve and collapse differ inside it)
 # waits for piece 6's increment rule; until then it is not listed
@@ -172,5 +172,4 @@ superset	* NOT ENCLOSES t1	* AND NOT t1
 # `*` spans the row's extent: rows of t1 with no third position (strings; arrays under preserve
 # are pinned in tests/query_language.rs)
 superset	(* ENCLOSES t1) IN FIRST 2 WORDS	t1 AND NOT ((MATCHES .*) IN WORDS 3 TO 3)
-superset	wi-fi~2	"wi [fi~2]"	only=docs,docs_pre,docs_col
-same	wi-fi~2	only=docs_ws
+same	wi-fi~2

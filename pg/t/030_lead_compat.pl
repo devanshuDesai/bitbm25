@@ -154,8 +154,8 @@ while (my $line = <$qf>) {
 cmp_ok($n{same}, '>=', 4 * 130, "$n{same} comparisons with Lead");
 is($n{refused}, 0, "no line is refused since query shape");
 cmp_ok($n{error}, '>=', 4 * 10, "$n{error} rejected by both");
-cmp_ok($n{superset}, '>=', 4 * 4 + 3, "$n{superset} supersets");
-cmp_ok($n{differs}, '>=', 4 * 3 + 3, "$n{differs} known differences");
+cmp_ok($n{superset}, '>=', 4 * 4, "$n{superset} supersets");
+cmp_ok($n{differs}, '>=', 4 * 4 + 3, "$n{differs} known differences");
 if ($layout eq 'parallel') {
 	# the comparisons' scans had workers: one of them, planned
 	like($node->safe_psql('postgres', "EXPLAIN (COSTS OFF) SELECT id FROM docs WHERE body ==> 't1 OR t2'"), qr/Workers Planned: 2/, 'scans plan two workers');

@@ -513,7 +513,7 @@ mod cost {
 
     /// `tagged` and `tagged_array`: the merge, and `render_tags`' output, the document and each
     /// mark's tags (grown: `fill` pushes past the exact reservation), a `$QUERY_PART` filling a
-    /// part's text HTML-escaped (6 bytes a byte at most) and a space, a `$QUERY_LABEL` its label
+    /// part's text HTML-escaped (6 bytes a byte at most) and `; `, a `$QUERY_LABEL` its label
     /// (`explain::label`: at most 2 bytes a byte) and a space, once per part of the mark (each
     /// part of a merged mark is one raw mark's); an array's output slots (its present elements'
     /// slices are held apart, `tagged_array`; fixes-fr6 I1).
@@ -527,7 +527,7 @@ mod cost {
         // a tag without `$` fills nothing, and one byte search says so: the two substring
         // searches would cost a short value's highlight more than the rest of its bound
         let (fill, label) = if begin.contains('$') { (count("$QUERY_PART"), count("$QUERY_LABEL")) } else { (S(0), S(0)) };
-        let tags = n(begin.len()) + n(end.len()) + fill * (S(1) + S(6) * n(longest)) + label * (S(1) + S(2) * n(longest));
+        let tags = n(begin.len()) + n(end.len()) + fill * (S(2) + S(6) * n(longest)) + label * (S(1) + S(2) * n(longest));
         let slot = S(size_of::<Option<String>>() as u64);
         Downstream { fixed: (S(3) * n(bytes) + S(2) * n(longest) + n(elements) * slot + n(parts / 8) + S(64)).0, per_mark: (S(MERGED) + S(3) * tags).0, ..Downstream::default() }
     }

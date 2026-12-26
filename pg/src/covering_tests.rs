@@ -1123,6 +1123,83 @@ mod tests {
         assert!(spill(direct).is_none(), "it fits, and EXPLAIN shows temporary files");
     }
 
+    /// Groups by text, alone and beside other keys, with the counts, sums and extremes that are held in
+    /// words: over built and flushed segments, pending rows, updated and deleted ones, with NULL, '' and
+    /// texts of more than a kilobyte that differ at their end, NaN, infinities and sums past 38 digits. In
+    /// memory and from temporary files the rows are Postgres's.
+    #[pg_test]
+    fn groups_by_text_equal_postgres() {
+        let insert = |from: i32, to: i32, word: &str| {
+            format!(
+                "INSERT INTO gt SELECT g, CASE WHEN g % 3 = 0 THEN 'a b' ELSE 'a' END,
+                   CASE WHEN g % 31 = 0 THEN NULL WHEN g % 37 = 0 THEN '' WHEN g % 41 = 0 THEN repeat('l', 1500) || g % 3 ELSE '{word} ' || g * 7919 % 2003 END,
+                   CASE WHEN g % 43 = 0 THEN NULL ELSE '{word}' || g % 12 END, g % 7, g * 37 % 1000 - 500,
+                   CASE WHEN g % 97 = 0 THEN 'NaN' WHEN g % 19 = 0 THEN NULL ELSE (g * 37 % 100000 - 50000) / 100.0 END,
+                   CASE g % 89 WHEN 0 THEN 'NaN' WHEN 1 THEN 'Infinity' WHEN 2 THEN '-Infinity' WHEN 3 THEN 1e60 + 0.25 WHEN 4 THEN 99999999999999999999999999999999999999 WHEN 5 THEN NULL ELSE round(g / 8.0, g % 5) END,
+                   CASE WHEN g % 79 = 0 THEN 'Infinity' WHEN g % 23 = 0 THEN NULL ELSE g % 1000 / 4.0 - 100 END
+                 FROM generate_series({from}, {to}) g"
+            )
+        };
+        Spi::run(&format!(
+            "CREATE TABLE gt (id int, body text, t text COLLATE \"C\", w text COLLATE \"C\", k int, v int8, m numeric(12, 2), n numeric, f float8);
+             {}; CREATE INDEX gt_idx ON gt USING bitbm25 (body, id, t bitbm25_keyword_ops, w bitbm25_keyword_ops, k, v, m, n, f) WITH (max_mutable_segment_size = 131072);
+             {}; {}; UPDATE gt SET w = 'after', m = m + 1 WHERE id % 59 = 0; DELETE FROM gt WHERE id % 53 = 0; {};
+             ANALYZE gt; SET LOCAL work_mem = '64MB'",
+            insert(1, 5000, "name"),
+            insert(5001, 8000, "early"),
+            insert(8001, 10000, "name"),
+            insert(10001, 10040, "late"),
+        ))
+        .unwrap();
+        let aggs = "count(*), count(t), count(n), sum(v), avg(v), sum(m), avg(m), sum(n), avg(n), sum(f), avg(f), min(t), max(w), min(m), max(m), min(n), max(n), min(f), max(f), min(v), sum(m) FILTER (WHERE k > 3), max(t) FILTER (WHERE v < 0)";
+        for budget in [0, 1, 60_000] {
+            Spi::run(&format!("SET LOCAL bitbm25.test_agg_budget = {budget}")).unwrap();
+            for (keys, tail) in [("t", "GROUP BY t"), ("w", "GROUP BY w"), ("t, k", "GROUP BY t, k"), ("k, w, t", "GROUP BY k, w, t"), ("k", "GROUP BY k")] {
+                for where_ in ["body ==> 'a'", "body ==> 'b' AND v > 0"] {
+                    let (got, want) = both(&format!("{keys}, {aggs}"), "gt", where_, tail);
+                    assert!(got == want, "{tail} where {where_}, {budget} bytes: {:?}", got.iter().zip(&want).find(|(a, b)| a != b));
+                }
+                let wrote = spill(&format!("SELECT {keys}, {aggs} FROM gt WHERE body ==> 'a' {tail}")).is_some();
+                assert!(if budget == 0 { !wrote } else { wrote || !keys.contains('t') }, "{tail}, {budget} bytes: temporary files {wrote}");
+            }
+        }
+        // in memory they come in their keys' order
+        Spi::run("SET LOCAL bitbm25.test_agg_budget = 0").unwrap();
+        let sorted: Option<bool> = Spi::get_one("SELECT array_agg(t) = array_agg(t ORDER BY t) FROM (SELECT t FROM gt WHERE body ==> 'a' GROUP BY t) s").unwrap();
+        assert_eq!(sorted, Some(true));
+    }
+
+    /// A jsonb path that only later rows bring: the segments from before it lack its column, whose rows are
+    /// of NULL's group. Grouped by it, and by the paths that came before and after, in memory and past a
+    /// small `work_mem`, the rows are Postgres's.
+    #[pg_test]
+    fn groups_by_a_later_path_spill() {
+        let insert = |from: i32, to: i32, doc: &str| format!("INSERT INTO jp SELECT g, CASE WHEN g % 3 = 0 THEN 'a b' ELSE 'a' END, g % 5, {doc} FROM generate_series({from}, {to}) g");
+        Spi::run(&format!(
+            "CREATE TABLE jp (id int, body text, k int, doc jsonb); {}; CREATE INDEX jp_idx ON jp USING bitbm25 (body, id, k, doc)",
+            insert(1, 3000, "jsonb_build_object('first', 'f' || g % 700)")
+        ))
+        .unwrap();
+        for (from, to, doc) in [(3001, 9000, "jsonb_build_object('path', 'p' || g * 7919 % 4001, 'first', 'f' || g % 700)"), (9001, 12000, "jsonb_build_object('path', 'p' || g % 4001, 'last', repeat('l', 300) || g % 900)")] {
+            Spi::run(&insert(from, to, doc)).unwrap();
+            flush("jp_idx");
+        }
+        Spi::run(&format!("{}; ANALYZE jp; SET LOCAL work_mem = '64kB'", insert(12001, 12050, "jsonb_build_object('path', 'new' || g % 7)"))).unwrap();
+        // (`==>` in a FILTER is computed in the index whatever its estimate says)
+        let aggs = "count(*), count(*) FILTER (WHERE body ==> 'b'), sum(id), avg(k), count(doc->>'path'), min(id)";
+        for budget in [0, 1, 1 << 24] {
+            Spi::run(&format!("SET LOCAL bitbm25.test_agg_budget = {budget}")).unwrap();
+            for (keys, by) in [("doc->>'path'", "1"), ("doc->>'path', k", "1, 2"), ("k, doc->>'path'", "1, 2"), ("doc->>'last'", "1"), ("doc->>'first', doc->>'path'", "1, 2")] {
+                let direct = format!("SELECT {keys}, {aggs} FROM jp WHERE body ==> 'a' GROUP BY {by}");
+                let plan = plan_of(&direct);
+                assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{direct}: {plan}");
+                let want = format!("SELECT {keys}, {} FROM jp GROUP BY {by}", aggs.replace("body ==> 'b'", "id % 3 = 0"));
+                assert_eq!(digest(&direct), digest(&want), "{keys}, {budget} bytes");
+                assert_eq!(spill(&direct).is_some(), budget < 1 << 24, "{keys}, {budget} bytes");
+            }
+        }
+    }
+
     /// Errors that a row's key or value raises are Postgres's in a spilled aggregate too: a key's while
     /// rows are written, a percentile's cast while its group is made.
     #[pg_test]
@@ -1632,6 +1709,27 @@ mod tests {
         assert_eq!(fields(sql)[..2], ["22003", "value out of range: overflow"], "{sql}");
     }
 
+    /// The sum and the average of one float are the float, as Postgres's are, from the least to the largest:
+    /// without GROUP BY and by a key. So is what is left where larger ones cancel.
+    #[pg_test]
+    fn sums_of_one_float_at_every_magnitude() {
+        Spi::run(
+            "CREATE TABLE fm (id int, body text, f float8);
+             INSERT INTO fm SELECT g, 'every w' || (g + 323), ((CASE g % 2 WHEN 0 THEN '1.7e' ELSE '-1.7e' END) || g)::float8 FROM generate_series(-323, 308, 3) g;
+             INSERT INTO fm VALUES (400, 'last', 1e300), (400, 'last', -1e300), (400, 'last', 1e-300);
+             CREATE INDEX fm_idx ON fm USING bitbm25 (body, id, f); ANALYZE fm",
+        )
+        .unwrap();
+        for w in (0..=631).step_by(3) {
+            let (got, want) = both("sum(f), avg(f)", "fm", &format!("body ==> 'w{w}'"), "");
+            assert_eq!(got, want, "1.7e{}", w - 323);
+        }
+        for (select, word, tail) in [("id, sum(f), avg(f)", "every", "GROUP BY id"), ("sum(f)", "last", ""), ("id, sum(f)", "last", "GROUP BY id")] {
+            let (got, want) = both(select, "fm", &format!("body ==> '{word}'"), tail);
+            assert_eq!(got, want, "{select} of {word}");
+        }
+    }
+
     // ---- review fixes ----
 
     /// `coalesce` over a numeric array key (C1): a constant whose elements are at the column's
@@ -1671,6 +1769,62 @@ mod tests {
         assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("bitbm25 count"), "{plan}");
         let (got, want) = both("cat, count(*), sum(id)", "es", "body ==> 'x'", "GROUP BY cat");
         assert_eq!(got, want);
+    }
+
+    /// Groups that the engine holds in words are taken for what it says that they need: 10,000 by an
+    /// integer or a text fit a work_mem where the estimate for any aggregate said that they don't, which
+    /// is still the one for those that words don't hold.
+    #[pg_test]
+    fn estimate_knows_groups_in_words() {
+        Spi::run(
+            "CREATE TABLE ew (id int, body text, k int, t text COLLATE \"C\", v int); INSERT INTO ew SELECT g, 'x', g, 'key ' || g, g % 7 FROM generate_series(1, 10000) g;
+             CREATE INDEX ew_idx ON ew USING bitbm25 (body, id, k, t bitbm25_keyword_ops, v); ANALYZE ew",
+        )
+        .unwrap();
+        for (work_mem, key, aggs) in [("1MB", "k", "count(*)"), ("2MB", "t", "count(*), sum(v)")] {
+            Spi::run(&format!("SET LOCAL work_mem = '{work_mem}'")).unwrap();
+            let (got, want) = both(&format!("{key}, {aggs}"), "ew", "body ==> 'x'", &format!("GROUP BY {key}"));
+            assert_eq!(got, want, "{aggs} by {key}");
+            let plan = plan_of(&format!("SELECT {key}, {aggs}, count(DISTINCT v) FROM ew WHERE body ==> 'x' GROUP BY {key}"));
+            assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("bitbm25 count"), "{plan}");
+        }
+    }
+
+    /// No aggregate leaves the index for what the engine says that its groups take: where that is more than
+    /// the estimate for any aggregate, which fits work_mem here, the lesser counts. Just past a doubling
+    /// of the groups, many names or float sums take more. (The pages are said to be all visible, as after
+    /// a VACUUM.)
+    #[pg_test]
+    fn estimate_takes_no_plan_away() {
+        let text = |g: &str| format!("'k' || lpad({g}::text, 8, '0')");
+        let texts = |n: usize| (1..=n).map(|i| format!("t{i}")).collect::<Vec<_>>().join(", ");
+        let floats = (1..=6).map(|i| format!("avg(f{i})")).collect::<Vec<_>>().join(", ");
+        let mut left = Vec::new();
+        for (groups, key, aggs) in [(19_200, texts(3), "count(*)"), (30_300, texts(2), ""), (16_800, texts(2), "count(*), sum(v)"), (12_800, texts(8), "count(*)"), (8_430, "k".to_string(), &floats)] {
+            let columns = |of: &dyn Fn(usize) -> String, n| (1..=n).map(of).collect::<Vec<_>>().join(", ");
+            Spi::run(&format!(
+                "DROP TABLE IF EXISTS ep; CREATE TABLE ep (body text, k int, v int, {}, {});
+                 INSERT INTO ep SELECT 'x', g, g % 7, {}, {} FROM generate_series(1, {groups}) g;
+                 CREATE INDEX ep_idx ON ep USING bitbm25 (body, k, v, {}, {}); ANALYZE ep;
+                 UPDATE pg_class SET relallvisible = relpages WHERE oid = 'ep'::regclass; SET LOCAL work_mem = '4MB'",
+                columns(&|i| format!("t{i} text COLLATE \"C\""), 8),
+                columns(&|i| format!("f{i} float8"), 6),
+                columns(&|_| text("g"), 8),
+                columns(&|i| format!("g / {i}.0"), 6),
+                columns(&|i| format!("t{i} bitbm25_keyword_ops"), 8),
+                columns(&|i| format!("f{i}"), 6),
+            ))
+            .unwrap();
+            let select = if aggs.is_empty() { key.clone() } else { format!("{key}, {aggs}") };
+            let sql = format!("SELECT {select} FROM ep WHERE body ==> 'x' GROUP BY {key}");
+            let plan = plan_of(&sql);
+            if !plan.contains("bitbm25 count") {
+                left.push(format!("{groups} groups of {aggs} by {key}: {plan}"));
+            } else {
+                assert_eq!(Spi::get_one::<i64>(&format!("SELECT count(*) FROM ({sql}) s")).unwrap(), Some(groups));
+            }
+        }
+        assert!(left.is_empty(), "{}", left.join("\n"));
     }
 
     /// Without statistics estimate_num_groups guesses (200 groups): the memory check takes the
