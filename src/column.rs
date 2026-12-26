@@ -1101,9 +1101,9 @@ impl ColumnData {
             return Ok(Bounds { min_max, nulls: b.nulls, flags: b.flags });
         }
         let b = self.bounds_in_place(stop)?;
-        // (each allocation with 16 bytes of the allocator's; a value of another kind has none)
+        // (a value of another kind has none)
         let heap = |v: &Value| match v {
-            Value::Keyword(v) | Value::WideNumeric(v) => v.len() + 16,
+            Value::Keyword(v) | Value::WideNumeric(v) => crate::chunked::taken(v.len()),
             _ => 0,
         };
         let heap = b.min_max.as_ref().map_or(0, |(lo, hi)| heap(lo) + heap(hi));

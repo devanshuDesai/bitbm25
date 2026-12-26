@@ -1411,8 +1411,8 @@ fn sweep_now(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry], force:
     }
 }
 
-/// Whether the cache of databases that are gone is to be looked for: once an hour on the whole server, by
-/// the backend that finds the last time (a file's) that long ago. Every session's first query asks, so it
+/// Whether the cache of databases and indexes that are gone is to be looked for: once an hour on the whole
+/// server, by the backend that finds the last time (a file's) that long ago. Every session's first query asks, so it
 /// is one `stat`. Where the time can't be noted, on a full disk say, each of them looks: the space may be
 /// what is wanted.
 fn databases_due() -> bool {
@@ -1421,7 +1421,7 @@ fn databases_due() -> bool {
     if fs::metadata(&last).is_ok_and(recent) {
         return false;
     }
-    let _ = fs::write(&last, "the last look for the cache of databases that are gone\n");
+    let _ = fs::write(&last, "the last look for the cache of databases and indexes that are gone\n");
     true
 }
 
