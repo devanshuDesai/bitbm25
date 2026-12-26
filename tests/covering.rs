@@ -1926,6 +1926,67 @@ mod spill {
         }
     }
 
+    /// A segment has the columns of the schema it was built under, and a schema grows (a jsonb path that a
+    /// later row brings): a column that a part lacks is NULL in all its rows. As a key and under every
+    /// aggregate, with that part first and last, in memory and from the tapes: the reference's groups, and
+    /// the other layout's.
+    #[test]
+    fn columns_that_a_part_lacks_are_null() {
+        let kinds = [(K::Int, false), (K::Int, false), (K::Keyword, false), (K::Numeric { scale: 2 }, false), (K::Float, false), (K::Int, false), (K::NumericAny, false), (K::Keyword, false)];
+        // the parts' schemas: without any keyword, without the numbers after the first, and whole
+        let schemas = [(2, 0), (3, 1), (8, 2)].map(|(n, paths)| {
+            let mut s = schema(&kinds[..n]);
+            s.id = SchemaId { base: 7, paths };
+            s
+        });
+        let whole = Arc::new(schemas[2].clone());
+        let few = Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Int(4) });
+        let mut levels = [0; 3];
+        // (`skew`: most rows that have a keyword have one keyword, else NULL has the most rows)
+        for (last, skew) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut next = rand(31 + last as u64 + 2 * skew as u64);
+            let mut all = Vec::new();
+            for (i, s) in schemas.iter().enumerate() {
+                for _ in 0..[300, 900, 2_400][i] {
+                    let x = next() % 1_500;
+                    let kw = |x: u64| Value::Keyword(Cow::Owned(format!("value {x:05}").into_bytes()));
+                    let word = if skew && next() % 5 > 0 { 7 } else { x };
+                    let dec = |scale| Value::Numeric(Decimal::Finite { digits: x as i128 * 7 - 900, scale });
+                    let mut values = vec![Value::Int((x % 9) as i64), Value::Int(x as i64 * 3), kw(word), dec(2), Value::Float(x as f64 / 4.0), Value::Int(-(x as i64)), dec((x % 4) as i16), kw(x % 40)];
+                    let had = s.columns.len();
+                    values[had..].fill(Value::Null);
+                    all.push((i, Row { id: all.len() as u64, texts: vec![None], values, excluded: x % 17 == 0 }));
+                }
+            }
+            let mut parts: Vec<Part> = (0..3).map(|i| build_rows(&schemas[i], &all.iter().filter(|r| r.0 == i).map(|r| r.1.clone()).collect::<Vec<_>>())).collect();
+            if last {
+                parts.reverse();
+            }
+            let rows: Vec<Row> = all.into_iter().map(|r| r.1).collect();
+            let search = Search::in_schema(whole.clone(), parts, Pred::True).unwrap();
+            let of = |c: u16| [vec![Agg::Count(Some(c)), Agg::Min(c), Agg::Max(c)], if matches!(kinds[c as usize].0, K::Keyword) { vec![] } else { vec![Agg::Sum(c), Agg::Avg(c)] }].concat();
+            let every: Vec<Agg> = (2..8).flat_map(of).chain([Agg::Filtered(Box::new(Agg::Max(2)), few.clone())]).collect();
+            for keys in [&[2u16][..], &[2, 0], &[0, 2], &[5], &[0, 5], &[7], &[7, 2, 5], &[0]] {
+                let keys: Vec<GroupKey> = keys.iter().map(|&c| GroupKey::Column(c)).collect();
+                for aggs in [vec![Agg::Count(None)], every.clone()] {
+                    let what = format!("last {last}, skew {skew}, {} aggregates by {keys:?}", aggs.len());
+                    let want = agg_reference_by(&rows, &whole, &Pred::True, &aggs, &keys).unwrap();
+                    let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+                    assert_same(&got.groups, &want, &what);
+                    for third in [false, true] {
+                        let seen = in_entries(&search, &aggs, &keys, third);
+                        for budget in [100 << 10, 24 << 10, 3 << 10] {
+                            let ran = spilling(&search, &aggs, &keys, budget, 256, third).unwrap();
+                            assert_same(&ran.groups, &seen, &format!("{what}, {budget} bytes, asked about {third}"));
+                            levels[ran.spilled.map_or(0, |s| s.levels as usize).min(2)] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(levels.iter().all(|&n| n > 0), "runs in memory, split once, and more often: {levels:?}");
+    }
+
     /// Two values apart by any power, and the first taken away again: what is left is the second, to its
     /// last bit, wherever an i128 ends to hold both. And the two of them.
     #[test]

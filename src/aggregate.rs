@@ -451,8 +451,9 @@ impl<'a> Rows<'a> {
             bytes.clear();
             let word = |i: usize, c: u16, kind: &ColumnKind| match kind {
                 ColumnKind::Keyword => {
+                    let at = self.place(part, row, c)?; // (first: a part can lack the column)
                     let marks = marks.as_mut().expect("rows with keywords are split by `split_by`");
-                    let mark = marks.mark(i, &self.views[part].0.columns[c as usize], part, self.place(part, row, c)?, m);
+                    let mark = marks.mark(i, &self.views[part].0.columns[c as usize], part, at, m);
                     mark.unwrap_or_else(|e| { refused = Some(e); None }).map(|x| x as u64)
                 }
                 _ => self.code(part, row, c),

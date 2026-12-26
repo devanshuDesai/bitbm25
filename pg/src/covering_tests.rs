@@ -1123,6 +1123,83 @@ mod tests {
         assert!(spill(direct).is_none(), "it fits, and EXPLAIN shows temporary files");
     }
 
+    /// Groups by text, alone and beside other keys, with the counts, sums and extremes that are held in
+    /// words: over built and flushed segments, pending rows, updated and deleted ones, with NULL, '' and
+    /// texts of more than a kilobyte that differ at their end, NaN, infinities and sums past 38 digits. In
+    /// memory and from temporary files the rows are Postgres's.
+    #[pg_test]
+    fn groups_by_text_equal_postgres() {
+        let insert = |from: i32, to: i32, word: &str| {
+            format!(
+                "INSERT INTO gt SELECT g, CASE WHEN g % 3 = 0 THEN 'a b' ELSE 'a' END,
+                   CASE WHEN g % 31 = 0 THEN NULL WHEN g % 37 = 0 THEN '' WHEN g % 41 = 0 THEN repeat('l', 1500) || g % 3 ELSE '{word} ' || g * 7919 % 2003 END,
+                   CASE WHEN g % 43 = 0 THEN NULL ELSE '{word}' || g % 12 END, g % 7, g * 37 % 1000 - 500,
+                   CASE WHEN g % 97 = 0 THEN 'NaN' WHEN g % 19 = 0 THEN NULL ELSE (g * 37 % 100000 - 50000) / 100.0 END,
+                   CASE g % 89 WHEN 0 THEN 'NaN' WHEN 1 THEN 'Infinity' WHEN 2 THEN '-Infinity' WHEN 3 THEN 1e60 + 0.25 WHEN 4 THEN 99999999999999999999999999999999999999 WHEN 5 THEN NULL ELSE round(g / 8.0, g % 5) END,
+                   CASE WHEN g % 79 = 0 THEN 'Infinity' WHEN g % 23 = 0 THEN NULL ELSE g % 1000 / 4.0 - 100 END
+                 FROM generate_series({from}, {to}) g"
+            )
+        };
+        Spi::run(&format!(
+            "CREATE TABLE gt (id int, body text, t text COLLATE \"C\", w text COLLATE \"C\", k int, v int8, m numeric(12, 2), n numeric, f float8);
+             {}; CREATE INDEX gt_idx ON gt USING bitbm25 (body, id, t bitbm25_keyword_ops, w bitbm25_keyword_ops, k, v, m, n, f) WITH (max_mutable_segment_size = 131072);
+             {}; {}; UPDATE gt SET w = 'after', m = m + 1 WHERE id % 59 = 0; DELETE FROM gt WHERE id % 53 = 0; {};
+             ANALYZE gt; SET LOCAL work_mem = '64MB'",
+            insert(1, 5000, "name"),
+            insert(5001, 8000, "early"),
+            insert(8001, 10000, "name"),
+            insert(10001, 10040, "late"),
+        ))
+        .unwrap();
+        let aggs = "count(*), count(t), count(n), sum(v), avg(v), sum(m), avg(m), sum(n), avg(n), sum(f), avg(f), min(t), max(w), min(m), max(m), min(n), max(n), min(f), max(f), min(v), sum(m) FILTER (WHERE k > 3), max(t) FILTER (WHERE v < 0)";
+        for budget in [0, 1, 60_000] {
+            Spi::run(&format!("SET LOCAL bitbm25.test_agg_budget = {budget}")).unwrap();
+            for (keys, tail) in [("t", "GROUP BY t"), ("w", "GROUP BY w"), ("t, k", "GROUP BY t, k"), ("k, w, t", "GROUP BY k, w, t"), ("k", "GROUP BY k")] {
+                for where_ in ["body ==> 'a'", "body ==> 'b' AND v > 0"] {
+                    let (got, want) = both(&format!("{keys}, {aggs}"), "gt", where_, tail);
+                    assert!(got == want, "{tail} where {where_}, {budget} bytes: {:?}", got.iter().zip(&want).find(|(a, b)| a != b));
+                }
+                let wrote = spill(&format!("SELECT {keys}, {aggs} FROM gt WHERE body ==> 'a' {tail}")).is_some();
+                assert!(if budget == 0 { !wrote } else { wrote || !keys.contains('t') }, "{tail}, {budget} bytes: temporary files {wrote}");
+            }
+        }
+        // in memory they come in their keys' order
+        Spi::run("SET LOCAL bitbm25.test_agg_budget = 0").unwrap();
+        let sorted: Option<bool> = Spi::get_one("SELECT array_agg(t) = array_agg(t ORDER BY t) FROM (SELECT t FROM gt WHERE body ==> 'a' GROUP BY t) s").unwrap();
+        assert_eq!(sorted, Some(true));
+    }
+
+    /// A jsonb path that only later rows bring: the segments from before it lack its column, whose rows are
+    /// of NULL's group. Grouped by it, and by the paths that came before and after, in memory and past a
+    /// small `work_mem`, the rows are Postgres's.
+    #[pg_test]
+    fn groups_by_a_later_path_spill() {
+        let insert = |from: i32, to: i32, doc: &str| format!("INSERT INTO jp SELECT g, CASE WHEN g % 3 = 0 THEN 'a b' ELSE 'a' END, g % 5, {doc} FROM generate_series({from}, {to}) g");
+        Spi::run(&format!(
+            "CREATE TABLE jp (id int, body text, k int, doc jsonb); {}; CREATE INDEX jp_idx ON jp USING bitbm25 (body, id, k, doc)",
+            insert(1, 3000, "jsonb_build_object('first', 'f' || g % 700)")
+        ))
+        .unwrap();
+        for (from, to, doc) in [(3001, 9000, "jsonb_build_object('path', 'p' || g * 7919 % 4001, 'first', 'f' || g % 700)"), (9001, 12000, "jsonb_build_object('path', 'p' || g % 4001, 'last', repeat('l', 300) || g % 900)")] {
+            Spi::run(&insert(from, to, doc)).unwrap();
+            flush("jp_idx");
+        }
+        Spi::run(&format!("{}; ANALYZE jp; SET LOCAL work_mem = '64kB'", insert(12001, 12050, "jsonb_build_object('path', 'new' || g % 7)"))).unwrap();
+        // (`==>` in a FILTER is computed in the index whatever its estimate says)
+        let aggs = "count(*), count(*) FILTER (WHERE body ==> 'b'), sum(id), avg(k), count(doc->>'path'), min(id)";
+        for budget in [0, 1, 1 << 24] {
+            Spi::run(&format!("SET LOCAL bitbm25.test_agg_budget = {budget}")).unwrap();
+            for (keys, by) in [("doc->>'path'", "1"), ("doc->>'path', k", "1, 2"), ("k, doc->>'path'", "1, 2"), ("doc->>'last'", "1"), ("doc->>'first', doc->>'path'", "1, 2")] {
+                let direct = format!("SELECT {keys}, {aggs} FROM jp WHERE body ==> 'a' GROUP BY {by}");
+                let plan = plan_of(&direct);
+                assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{direct}: {plan}");
+                let want = format!("SELECT {keys}, {} FROM jp GROUP BY {by}", aggs.replace("body ==> 'b'", "id % 3 = 0"));
+                assert_eq!(digest(&direct), digest(&want), "{keys}, {budget} bytes");
+                assert_eq!(spill(&direct).is_some(), budget < 1 << 24, "{keys}, {budget} bytes");
+            }
+        }
+    }
+
     /// Errors that a row's key or value raises are Postgres's in a spilled aggregate too: a key's while
     /// rows are written, a percentile's cast while its group is made.
     #[pg_test]
