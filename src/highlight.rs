@@ -527,7 +527,7 @@ impl Highlighter {
             };
             // a row that doesn't match marks nothing: its parts are numbered, no token looked up
             let row = Row::of(&read.toks, &names, &read.terms, &self.regexes, matched)?;
-            let mut w = Walk { row: &row, ids: &self.shape.numbered.ids, next: 0, raw: Vec::new(), held: Vec::new(), mark: matched, cut: false, terms: with_tokens, left, charged: 0, then };
+            let mut w = Walk { row: &row, ids: &self.shape.numbered.ids, next: 0, raw: Vec::new(), held: Vec::new(), mark: matched, cut: None, terms: with_tokens, left, charged: 0, then };
             for q in &self.queries {
                 w.query(q)?;
             }
@@ -1193,25 +1193,6 @@ impl<'a> Row<'a> {
         self.terms.get(t).and_then(|&k| self.at.get(k as usize)).map_or(&[], Vec::as_slice)
     }
 
-    /// The bytes of token `i`'s word: its own, or for a later piece of a long word (an empty range at the
-    /// word's end) those of the word's first piece.
-    #[inline]
-    fn word(&self, i: usize) -> Range<usize> {
-        let r = &self.toks[i].range;
-        if r.is_empty() { self.first_piece(i) } else { r.clone() }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn first_piece(&self, i: usize) -> Range<usize> {
-        let end = |t: &Placed| (t.element, t.range.end);
-        let at = end(&self.toks[i]);
-        // (ends ascend, but for tokens stacked inside a word, which come before it)
-        let from = self.toks[..i].partition_point(|t| end(t) < at);
-        let word = self.toks[from..i].iter().take_while(|t| !t.range.is_empty()).filter(|t| end(t) == at).map(|t| t.range.start).min();
-        word.unwrap_or(at.1)..at.1
-    }
-
     /// The tokens a span slot's query matches (a term, a pattern, an OR of them, unscored or
     /// boosted), appended to `out` unsorted.
     fn slot_tokens(&self, q: &Query, out: &mut Vec<u32>) -> io::Result<()> {
@@ -1279,8 +1260,9 @@ struct Walk<'r> {
     /// The tokens of each raw mark, one mark's after another's (kept only for marks' `terms`).
     held: Vec<u32>,
     mark: bool,
-    /// Whether a later piece of a long word marked it.
-    cut: bool,
+    /// The tokens that have later pieces of their word after them, ascending: none until a mark needs one
+    /// (`find_cut`).
+    cut: Option<Vec<u32>>,
     /// Whether marks get their terms (a snippet scores them): else no token is held.
     terms: bool,
     /// What the budget leaves past the bound, what has been charged against it, and the
@@ -1306,17 +1288,47 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Lists the tokens that later pieces of a long word (empty ranges at its end) come after, once a call.
+    /// Few texts have any, so nothing is kept for it as the tokens are read; the list is charged past the
+    /// bound.
+    #[cold]
+    #[inline(never)]
+    fn find_cut(&mut self) -> io::Result<()> {
+        if self.cut.is_none() {
+            let toks = self.row.toks;
+            let cut = || (1..toks.len()).filter(|&i| toks[i].range.is_empty() && !toks[i - 1].range.is_empty()).map(|i| i as u32 - 1);
+            let (n, mut found) = (cut().count(), Vec::new());
+            self.charge((n * std::mem::size_of::<u32>()) as u64)?;
+            reserve_exact(&mut found, n, Reserve::Marks)?;
+            found.extend(cut());
+            self.cut = Some(found);
+        }
+        Ok(())
+    }
+
+    /// The bytes of the word that token `i` is of: its own, or for a later piece (after `find_cut`) those of
+    /// the last token before it that has any. (Its own too where that one ends elsewhere: a character can be
+    /// rewritten to a stopword, which is dropped, and more.)
+    fn word(&self, i: usize) -> Range<usize> {
+        let (t, cut) = (&self.row.toks[i], self.cut.as_deref().unwrap_or(&[]));
+        let word = match cut.partition_point(|&w| (w as usize) < i) {
+            k if k > 0 && t.range.is_empty() => &self.row.toks[cut[k - 1] as usize],
+            _ => t,
+        };
+        if (word.element, word.range.end) == (t.element, t.range.end) { word.range.clone() } else { t.range.clone() }
+    }
+
     /// One mark per token, for a term or pattern part (in the bound: no charge).
     fn tokens(&mut self, part: u32, toks: &[u32]) -> io::Result<()> {
         for &i in toks {
             let t = &self.row.toks[i as usize];
             let mut range = t.range.clone();
             if range.is_empty() {
-                range = self.row.first_piece(i as usize);
+                self.find_cut()?;
+                range = self.word(i as usize);
                 if range.is_empty() {
                     continue;
                 }
-                self.cut = true;
             }
             let from = self.held.len();
             if self.terms {
@@ -1411,7 +1423,7 @@ impl Walk<'_> {
     /// ascending; R28: the smallest start, the largest end); at an element boundary inside it,
     /// of every token at that position. Its tokens are the matched ones inside.
     fn interval_marks(&mut self, matched: &[u32], s: u32, e: u32, part: u32) -> io::Result<()> {
-        let (row, toks) = (self.row, self.row.toks);
+        let toks = self.row.toks;
         let (lo, hi) = (toks.partition_point(|t| t.pos < s), toks.partition_point(|t| t.pos <= e));
         let hit = |i: usize| matched.binary_search(&(i as u32)).is_ok();
         let mut g = lo;
@@ -1423,8 +1435,11 @@ impl Walk<'_> {
             // position); at an interval's end only the matched ones, when there are some
             let first = || (g..end).take_while(|&i| toks[i].pos == p0);
             let last = || (g..end).rev().take_while(|&i| toks[i].pos == p1);
-            let start = if p0 == s { first().filter(|&i| hit(i)).map(|i| row.word(i).start).min() } else { None };
-            let start = start.or_else(|| first().map(|i| row.word(i).start).min()).unwrap_or(0);
+            if first().any(|i| toks[i].range.is_empty()) {
+                self.find_cut()?;
+            }
+            let start = if p0 == s { first().filter(|&i| hit(i)).map(|i| self.word(i).start).min() } else { None };
+            let start = start.or_else(|| first().map(|i| self.word(i).start).min()).unwrap_or(0);
             let stop = if p1 == e { last().filter(|&i| hit(i)).map(|i| toks[i].range.end).max() } else { None };
             let stop = stop.or_else(|| last().map(|i| toks[i].range.end).max()).unwrap_or(0);
             if start < stop {
@@ -1466,7 +1481,7 @@ impl Walk<'_> {
         // in place: the marks of equal element and range are joined, their parts and tokens sorted
         raw.sort_unstable_by_key(|r| (r.element, r.range.start, r.range.end));
         let same = |a: &RawMark, b: &RawMark| a.element == b.element && a.range == b.range;
-        if self.cut && self.terms {
+        if self.cut.is_some() && self.terms {
             raw.chunk_by_mut(same).for_each(|g| self.one_piece(g));
         }
         let mut out = Vec::new();
@@ -1890,6 +1905,49 @@ mod tests {
         assert!(later > 1_000, "only {later} rows matched later pieces alone");
     }
 
+    /// Every token without bytes of its own, a word's later piece or another token of one character or phrase
+    /// that was rewritten, ends where the last one with bytes does, whose word it is: also where dictionary
+    /// words come before the word that holds them, and where several tokens share one range.
+    #[test]
+    fn empty_ranges_follow_their_word() {
+        let (jieba, convert) = (cfg!(feature = "jieba"), cfg!(feature = "chinese-convert"));
+        let forms = [
+            (true, "standard maxtoken=4"),
+            (true, "source_code maxtoken=4"),
+            (true, "standard stem=english stop=english maxtoken=4"),
+            (jieba, "jieba maxtoken=6"),
+            (jieba, "jieba maxtoken=4"),
+            (jieba, "jieba search_mode=off maxtoken=6"),
+            (convert, "chinese_compatible convert=s2twp maxtoken=4"),
+            (jieba && convert, "jieba convert=s2twp maxtoken=6"),
+            (jieba && convert, "jieba convert=t2s maxtoken=4"),
+            (cfg!(feature = "lindera-ja"), "lindera_ja nfkc=on maxtoken=4"),
+            (cfg!(feature = "lindera-ja"), "lindera_ja nfkc=on maxtoken=6"),
+        ];
+        let texts = ["中华人民共和国的软件和互联网程序员", "鼠標裏面的矽二極管 abcdefghij 軟體", "㍿ﾊﾝﾊﾞｰｸﾞ㌔㍍ ㍻時代 abcdefghij ㋿", "getHTTPServerNames the running_internationalization", "ＦＵＬＬＷＩＤＴＨ㍿㍿ ﷺ x"];
+        for form in forms.into_iter().filter(|f| f.0).map(|f| f.1) {
+            let (a, mut empty): (Analyzer, _) = (form.parse().unwrap(), 0);
+            for text in texts {
+                let value = TextValue::One(text);
+                let toks = place(&a, PositionGaps::Collapse, value, Most::UNBOUNDED).unwrap().toks;
+                for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.range.is_empty()) {
+                    let word = toks[..i].iter().rev().find(|t| !t.range.is_empty()).unwrap_or_else(|| panic!("{form}: {text}: token {i} is of no word"));
+                    assert_eq!(word.range.end, t.range.end, "{form}: {text}: token {i}");
+                    empty += 1;
+                }
+            }
+            assert!(empty > 0, "{form}: no token without bytes");
+        }
+        if jieba {
+            let (a, text) = ("jieba maxtoken=6".parse::<Analyzer>().unwrap(), "中华人民共和国");
+            for q in [Query::Term("人民".into()), Query::Term("国".into()), Query::Prefix("共和".into())] {
+                let h = highlights(&a, PositionGaps::Collapse, TextValue::One(text), std::slice::from_ref(&q)).unwrap();
+                let merged = merge_touching(&h.marks, &|| false).unwrap();
+                assert_eq!((merged.iter().map(|m| m.range.clone()).collect::<Vec<_>>(), highlight(&a, &q, text)), (vec![0..21], vec![0..21]), "{q:?}");
+            }
+        }
+    }
+
     /// The same through the marks of the SQL functions. Of what each mark scores by, a word's pieces count
     /// as one term, the first that a part matched, but for a phrase's, which it has all of.
     #[test]
@@ -2004,17 +2062,38 @@ mod tests {
     /// the highlight with that heap (its terms counted each), and a byte less refuses it.
     #[test]
     fn mark_terms_charged_exactly() {
-        let a = Analyzer::whitespace();
-        let text = "a abcdefghijklmnop a b a abcdefghijklmnop ".repeat(50);
-        let q = Query::parse_tin_leaf(&a, PositionGaps::default(), "a OR abcdefghijklmnop OR \"a b\"", &Default::default()).unwrap().0;
-        let hl = Highlighter::new(&[q]).unwrap();
-        let then = Downstream { per_mark: 64, per_term: 40, per_term_byte: 2, ..Downstream::default() };
-        let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::default(), TextValue::One(&text), true, &Budget { bytes, then });
-        let all = within(u64::MAX).unwrap();
-        assert!(all.marks.iter().any(|m| m.terms.len() > 1), "a phrase mark holds two terms");
-        let exact = within(all.heap).map(|h| (h.heap, h.marks == all.marks));
-        assert_eq!(exact.map_err(|e| e.kind()), Ok((all.heap, true)), "admitted at the heap counted without a limit");
-        assert_eq!(within(all.heap - 1).map(|h| h.heap).map_err(|e| e.kind()), Err(io::ErrorKind::QuotaExceeded), "refused a byte under it");
+        for form in ["whitespace", "whitespace maxtoken=4"] {
+            let a: Analyzer = form.parse().unwrap();
+            let text = "a abcdefghijklmnop a b a abcdefghijklmnop ".repeat(50);
+            let q = Query::parse_tin_leaf(&a, PositionGaps::default(), "a OR abcdefghijklmnop OR \"a b\" OR ijkl", &Default::default()).unwrap().0;
+            let hl = Highlighter::new(&[q]).unwrap();
+            let then = Downstream { per_mark: 64, per_term: 40, per_term_byte: 2, ..Downstream::default() };
+            let within = |bytes: u64| hl.highlights_within(&a, PositionGaps::default(), TextValue::One(&text), true, &Budget { bytes, then });
+            let all = within(u64::MAX).unwrap();
+            assert!(all.marks.iter().any(|m| m.terms.len() > 1), "a phrase mark holds two terms");
+            let exact = within(all.heap).map(|h| (h.heap, h.marks == all.marks));
+            assert_eq!(exact.map_err(|e| e.kind()), Ok((all.heap, true)), "admitted at the heap counted without a limit");
+            assert_eq!(within(all.heap - 1).map(|h| h.heap).map_err(|e| e.kind()), Err(io::ErrorKind::QuotaExceeded), "refused a byte under it");
+        }
+    }
+
+    /// Two words of 100,000 pieces, each of which a pattern matches, take what the pieces do as words of
+    /// their own: a piece's word is looked up, not walked back to.
+    #[test]
+    fn words_of_many_pieces_take_linear_time() {
+        let a: Analyzer = "whitespace maxtoken=4".parse().unwrap();
+        let pieces: Vec<String> = (0..100_000u32).map(|i| format!("{:04x}", i % 65_536)).collect();
+        let hl = Highlighter::new(&[Query::Wildcard("*".into())]).unwrap();
+        let time = |text: &str, marks: usize| {
+            let run = || {
+                let t = std::time::Instant::now();
+                assert_eq!(hl.highlights(&a, PositionGaps::Collapse, TextValue::One(text)).unwrap().marks.len(), marks);
+                t.elapsed()
+            };
+            (0..3).map(|_| run()).min().unwrap()
+        };
+        let (long, apart) = (time(&[pieces.concat(), pieces.concat()].join(" "), 2), time(&[pieces.join(" "), pieces.join(" ")].join(" "), 200_000));
+        assert!(long < apart * 3 + std::time::Duration::from_millis(50), "two words of 100,000 pieces in {long:?}, the pieces apart in {apart:?}");
     }
 
     #[test]
@@ -2179,15 +2258,16 @@ mod tests {
     pub(crate) fn brute_marks(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, q: &Query) -> Vec<(u32, Range<usize>)> {
         let read = place(analyzer, gaps, value, most_of(analyzer, value)).unwrap();
         let names = read.names().unwrap();
-        // (a later piece of a long word is placed with an empty range: here with its word's)
-        let mut word = 0..0;
-        let mut whole = |r: &Range<usize>| {
-            if !r.is_empty() {
-                word = r.clone();
+        // (a later piece of a long word is placed with an empty range at its end: here with the word's, the
+        // last range before it that isn't empty)
+        let mut word = (0, 0..0);
+        let mut whole = |t: &Placed| {
+            if !t.range.is_empty() {
+                word = (t.element, t.range.clone());
             }
-            word.clone()
+            if (word.0, word.1.end) == (t.element, t.range.end) { word.1.clone() } else { t.range.clone() }
         };
-        let toks: &[Tok] = &read.toks.iter().map(|t| Tok { term: names[t.term as usize].to_string(), pos: t.pos, element: t.element, range: whole(&t.range) }).collect::<Vec<_>>();
+        let toks: &[Tok] = &read.toks.iter().map(|t| Tok { term: names[t.term as usize].to_string(), pos: t.pos, element: t.element, range: whole(t) }).collect::<Vec<_>>();
         // the matcher analyzes the elements read itself, apart from `place`
         let (elements, _, _) = read_elements(analyzer, value).unwrap();
         if !q.matcher().unwrap().matches_value(analyzer, gaps, TextValue::Many(&elements)).unwrap() {
@@ -2364,16 +2444,25 @@ mod tests {
         let (mut checked, mut skipped, mut marked) = (0, 0, 0);
         let ngram: Analyzer = "ngram ngram=2,3".parse().unwrap();
         let cut: Analyzer = "whitespace maxtoken=4".parse().unwrap();
+        let touching: Analyzer = "regex regex=%5Ba-z%5D%2B%5B0-9%5D maxtoken=4".parse().unwrap(); // [a-z]+[0-9]
         let of = |words: &[&str]| words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        for i in 0..6_300u64 {
+        for i in 0..if cfg!(feature = "jieba") { 10_300 } else { 8_300u64 } {
             let (a, words): (Analyzer, Vec<String>) = match i {
                 0..4_000 => (Analyzer::whitespace(), (0..6).map(|k| format!("t{k}")).collect()),
                 4_000..4_300 => (ngram.clone(), of(&["t1", "t12", "t2t", "1t", "t"])),
-                // long words, in pieces
-                _ => (cut.clone(), of(&["t1", "t2", "longt1", "longt2", "longwordt3", "t1  t4", "longlong", "t1t1t2t2t3"])),
+                // long words, in pieces, then such words that touch
+                4_300..6_300 => (cut.clone(), of(&["t1", "t2", "longt1", "longt2", "longwordt3", "t1  t4", "longlong", "t1t1t2t2t3"])),
+                6_300..8_300 => (touching.clone(), of(&["t1", "t2t3", "longt1", "longt1longt2", "longwordt3t1longt4", "longlong2longt2"])),
+                // words in pieces, whose dictionary words come before them, in pieces too
+                _ => ("jieba maxtoken=6".parse().unwrap(), of(&["中华人民共和国", "人民", "共和国", "中华", "国", "中华人民共和国中华人民共和国", "北京大学生"])),
             };
             let gaps = if i % 2 == 0 { PositionGaps::Collapse } else { PositionGaps::Preserve };
-            let text = random_tinql(i, 1 + (i % 4) as u32);
+            let mut text = random_tinql(i, 1 + (i % 4) as u32);
+            if i >= 8_300 {
+                for (t, word) in [("t0", "国"), ("t1", "人民"), ("t2", "中华"), ("t3", "共和"), ("t4", "大学")] {
+                    text = text.replace(t, word);
+                }
+            }
             let q = match Query::parse_tin_field(&a, gaps, &text, &opts) {
                 Ok(q) if q.check().is_ok() => q,
                 _ => {
