@@ -12,7 +12,7 @@ STABLE, PARALLEL SAFE.
 ## Arguments
 
 - `document`: the text (or an array, each element highlighted, placed as the index places an array).
-- `begin_tag`, `end_tag`: put around each mark. `begin_tag` may hold `$QUERY_PART` (the matched query part, HTML-escaped) and `$QUERY_LABEL` (the same, lower-cased, runs outside `[a-z0-9]` as `-`).
+- `begin_tag`, `end_tag`: put around each mark. `begin_tag` may hold `$QUERY_PART`, the query part that matched as TINQL writes it, HTML-escaped, and `$QUERY_LABEL`, the same as a name for a page's CSS: lower-cased, each run outside `[a-z0-9]` as one `-`, none at either end (`"t1 t2"` gives `t1-t2`), and empty for a part without any `[a-z0-9]`. A mark of several parts has all of them, the parts with `; ` between them and the labels with a space, so each label is a class of its own. Lead fills both with its internal notation of the part instead.
 - `query`: TINQL; NULL binds the statement's `==>` on the same document (see below).
 - Analysis options (`tokenizer, case_folding, accent_folding, long_tokens, max_token_bytes, graphemes, position_gaps, stemmer, regex_pattern, ngram_min, ngram_max, ngram_prefix_only, token_chars, jieba_search_mode, chinese_convert, lindera_nfkc, lindera_reading_form, lindera_keep_whitespace, stopwords, stopword_list, min_token_bytes, alpha_num_only, trim`), all `DEFAULT NULL`: TIN's `tin.tokenize` options first, then the analysis piece's (the README's "Index options" lists each). NULL is TIN's default for a standalone call (`position_gaps` defaults to `preserve`, TIN's), or the field's own for a call on an indexed column, where options that differ raise `highlight-options-conflict`.
 

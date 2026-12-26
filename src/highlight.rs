@@ -682,8 +682,9 @@ fn copy_mark(m: &Mark) -> io::Result<Mark> {
 
 /// `text` (one element) with `begin` and `end` around each of `marks` (merged, ascending, as
 /// `merge_touching` gives them). In `begin`, `$QUERY_PART` becomes the mark's parts' texts
-/// (`parts`), each HTML-escaped (`&`, `<`, `>`, `"`, `'`, as `encode_minimal`), space-separated
-/// in part order, and `$QUERY_LABEL` their labels. The text itself is not escaped (TIN).
+/// (`parts`), each HTML-escaped (`&`, `<`, `>`, `"`, `'`, as `encode_minimal`), in part order with
+/// `; ` between them, and `$QUERY_LABEL` their labels, with spaces. The text itself is not escaped
+/// (TIN).
 pub fn render_tags(text: &str, marks: &[Mark], parts: &[String], begin: &str, end: &str) -> io::Result<String> {
     let _pass = pass();
     let mut out = String::new();
@@ -714,7 +715,7 @@ fn fill(out: &mut String, tag: &str, m: &Mark, parts: &[String]) -> io::Result<(
         if let Some(r) = after.strip_prefix("$QUERY_PART") {
             for (k, t) in texts().enumerate() {
                 if k > 0 {
-                    put(out, " ")?;
+                    put(out, "; ")?;
                 }
                 escape_into(out, t)?;
             }

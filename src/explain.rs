@@ -17,16 +17,20 @@ pub fn render(q: &Query) -> String {
     out
 }
 
-/// `$QUERY_LABEL` of one part's text: lower-cased, each run of characters outside `[a-z0-9]`
-/// one `-`.
+/// `$QUERY_LABEL` of one part's text, for a page's CSS: lower-cased, one `-` for each run of characters
+/// outside `[a-z0-9]` between two inside it, none at the ends. Empty where nothing is inside.
 pub fn label(part: &str) -> String {
     let mut out = String::with_capacity(part.len());
+    let mut apart = false;
     for c in part.chars().flat_map(char::to_lowercase) {
-        match c {
-            'a'..='z' | '0'..='9' => out.push(c),
-            _ if out.ends_with('-') => {}
-            _ => out.push('-'),
+        if !matches!(c, 'a'..='z' | '0'..='9') {
+            apart = true;
+            continue;
         }
+        if std::mem::take(&mut apart) && !out.is_empty() {
+            out.push('-');
+        }
+        out.push(c);
     }
     out
 }

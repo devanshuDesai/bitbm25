@@ -219,18 +219,29 @@ fn query_part_placeholder() {
 #[test]
 fn query_label_placeholder() {
     let got = tagged(&analyzer("standard"), "fuji apple", "apple OR \"fuji apple\"", "<mark class=\"hl-$QUERY_LABEL\">", "</mark>");
-    assert_eq!(got, "<mark class=\"hl-apple -fuji-apple-\">fuji apple</mark>");
+    assert_eq!(got, "<mark class=\"hl-apple fuji-apple\">fuji apple</mark>");
 }
 
 #[test]
 fn query_part_is_escaped() {
     let got = tagged(&analyzer("standard"), "fuji apple", "apple OR \"fuji apple\"", "<b title=\"$QUERY_PART\">", "</b>");
-    assert_eq!(got, "<b title=\"apple &quot;fuji apple&quot;\">fuji apple</b>");
+    assert_eq!(got, "<b title=\"apple; &quot;fuji apple&quot;\">fuji apple</b>");
+}
+
+/// Both placeholders in one tag, of three parts and of one that has no letter or digit for a label.
+#[test]
+fn joined_parts() {
+    let got = tagged(&analyzer("standard"), "fuji apple", "\"fuji apple\" OR app* OR apple~1", "<b class=\"$QUERY_LABEL\" title=\"$QUERY_PART\">", "</b>");
+    assert_eq!(got, "<b class=\"fuji-apple matches-app apple-1\" title=\"&quot;fuji apple&quot;; MATCHES app.*; apple~1\">fuji apple</b>");
+    assert_eq!(tagged(&analyzer("standard"), "東", "東", "<b class=\"$QUERY_LABEL\" title=\"$QUERY_PART\">", "</b>"), "<b class=\"\" title=\"東\">東</b>");
 }
 
 #[test]
 fn label_values() {
-    assert_eq!(label("MATCHES email.*"), "matches-email-");
+    assert_eq!(label("MATCHES email.*"), "matches-email");
+    assert_eq!(label("\"t1 t2\""), "t1-t2");
+    assert_eq!(label("(a) -- [b]"), "a-b");
+    assert_eq!([label(""), label("--"), label("東京")], [""; 3]);
     assert_eq!(label("t~2"), "t-2");
     assert_eq!(label("Apple"), "apple");
 }
