@@ -264,7 +264,7 @@ sub crash_case
 		kill 'KILL', $pid;
 		$node->wait_for_log(qr/all server processes terminated; reinitializing/, $at);
 		eval { $s->quit };
-		ok($node->poll_query_until('postgres', 'SELECT true'), "$label: the postmaster restarted the server after the kill");
+		ok($node->poll_query_until('postgres', undef, ''), "$label: the postmaster restarted the server after the kill");
 	}
 
 	# ---- recovered, before VACUUM: logical ownership against the records ----

@@ -150,7 +150,7 @@ if (wanted('c'))
 	$node->wait_for_log(qr/all server processes terminated; reinitializing/, $at);
 	eval { $a->quit };
 	eval { $b->quit };
-	ok($node->poll_query_until('postgres', 'SELECT true'), '(c) the postmaster restarted the server after the kill');
+	ok($node->poll_query_until('postgres', undef, ''), '(c) the postmaster restarted the server after the kill');
 	my $b2 = session($node, $b_id);
 	is(try($b2, row()), '', "(c) after the crash restart, B writes");
 	quit($node, $b2);

@@ -298,7 +298,7 @@ if (wanted('g'))
 		kill 'KILL', $pid;
 		$node->wait_for_log(qr/all server processes terminated; reinitializing/, $at);
 		eval { $s->quit };
-		ok($node->poll_query_until('postgres', 'SELECT true'), "$what: the server started over after its backend was killed");
+		ok($node->poll_query_until('postgres', undef, ''), "$what: the server started over after its backend was killed");
 		no_file("$what: with no file");
 		no_index("$what: and no index");
 		builds("$what, killed", $workers);
@@ -460,7 +460,7 @@ if (wanted('k'))
 		is(eval { $s->query_safe('SELECT 1') } // 'lost', '1', "$what: the session goes on");
 		unlike(slurp_file($node->logfile, $at), qr/was terminated by signal|all server processes terminated/, "$what: and so does the server");
 		eval { $s->quit };
-		ok($node->poll_query_until('postgres', 'SELECT true'), "$what: which takes connections");
+		ok($node->poll_query_until('postgres', undef, ''), "$what: which takes connections");
 		no_file("$what: its files are gone");
 		no_index("$what: no index is left");
 		builds($what, $workers);
