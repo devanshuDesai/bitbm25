@@ -7,7 +7,7 @@
 
 use std::io;
 
-use bitbm25::{Agg, AggState, BigSum, CmpOp, ColumnKind, GroupKey, IntWidth, SortKey, Sum, TruncUnit, Value};
+use bitbm25::{Agg, AggState, BigSum, CmpOp, ColumnKind, ColumnSpec, GroupKey, IntWidth, SortKey, Sum, TruncUnit, Value};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
@@ -516,7 +516,7 @@ struct Cx<'a> {
     rel: *mut pg_sys::RelOptInfo,
     index: *mut pg_sys::IndexOptInfo,
     desc: &'a Descriptor,
-    columns: Vec<bitbm25::ColumnSpec>,
+    columns: Vec<ColumnSpec>,
     /// The binding keys of the `bitbm25.score` calls bound to the row scan (plan.rs's `bind_scores`).
     scores: Vec<i64>,
 }
@@ -1298,14 +1298,15 @@ struct StateEstimate {
 }
 
 /// The groups `keys` make of `input`'s rows, and the bytes the scan's state takes
-/// by Postgres's own group estimates and column widths, with what the engine keeps beside the
+/// by Postgres's own group estimates and column widths, or as the engine has it for groups that it
+/// holds in words (`bytes_in_words`), with what the engine keeps beside the
 /// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem, unless a FILTER
 /// holds a `==>`. Any other plan tests that on each row, which costs far more than the temporary files
 /// that this one is priced with. A group count
 /// estimated without statistics is a guess (I2): the memory check takes the input rows for it, an
 /// upper bound, while the path's rows keep the guess.
-/// `scanned`: a path of `input` makes the scan (`base`).
-unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, keys: &[*mut pg_sys::Node], scan: &AggScan, agg_args: &[Option<*mut pg_sys::Node>], scanned: bool) -> Result<StateEstimate, NotPushed> {
+/// `scanned`: a path of `input` makes the scan (`base`). `columns`: the index's, for the engine.
+unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, columns: &[ColumnSpec], keys: &[*mut pg_sys::Node], scan: &AggScan, agg_args: &[Option<*mut pg_sys::Node>], scanned: bool) -> Result<StateEstimate, NotPushed> {
     // SAFETY: the planner's structures and expressions of the rel.
     unsafe {
         let rows = (*input).rows.max(1.0);
@@ -1325,8 +1326,10 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
             (g, if info.flags & pg_sys::SELFLAG_USED_DEFAULT != 0 { rows } else { g })
         };
         let (groups, held) = groups_of(keys);
-        let mut bytes = held * (96.0 + keys.iter().map(|&k| width(k)).sum::<f64>());
-        for (plan, arg) in scan.aggs().iter().zip(agg_args) {
+        let aggs: Vec<Agg> = scan.aggs().iter().map(|a| a.agg.clone()).collect();
+        let in_words = bitbm25::bytes_in_words(&aggs, &scan.keys(), columns, held.ceil() as usize);
+        let mut bytes = in_words.map_or_else(|| held * (96.0 + keys.iter().map(|&k| width(k)).sum::<f64>()), |b| b as f64);
+        for (plan, arg) in scan.aggs().iter().zip(agg_args).filter(|_| in_words.is_none()) {
             bytes += match (&plan.fin, arg) {
                 (Fin::CountDistinct | Fin::SumDistinct | Fin::AvgDistinct | Fin::Facet { .. }, Some(arg)) => {
                     let mut by = keys.to_vec();
@@ -1487,7 +1490,7 @@ unsafe fn group_path(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptI
             items.extend(plans.into_iter().map(Item::Agg));
             let scan = AggScan { items };
             // 4. memory: Postgres's own group estimates and column widths
-            let state = state_estimate(root, input, &key_exprs, &scan, &agg_args, scanned)?;
+            let state = state_estimate(root, input, &cx.columns, &key_exprs, &scan, &agg_args, scanned)?;
             let mut tuple = key_exprs;
             tuple.extend(aggrefs.iter().map(|&(a, _)| a.cast::<pg_sys::Node>()));
             Ok(Some((scan, tuple, agg_args, state)))
@@ -1647,7 +1650,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
                 return Err(cx.no(Rule::AggregateUnsupported, aggrefs[i].0.cast()));
             }
             let scan = AggScan { items: plans.into_iter().map(Item::Agg).collect() };
-            let state = state_estimate(root, input, &[], &scan, &agg_args, true)?;
+            let state = state_estimate(root, input, &cx.columns, &[], &scan, &agg_args, true)?;
             Ok((scan, state))
         })();
         let (scan, StateEstimate { groups, spill, alone }) = match planned {

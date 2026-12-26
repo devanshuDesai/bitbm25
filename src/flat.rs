@@ -9,11 +9,12 @@ use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use crate::agg::{self, Acc, Agg, AggOutput, AggState, BigSum, Finished, Group, Sum, MAX_DSCALE};
 use crate::aggregate::Rows;
-use crate::keywords::{head, shared, Memos, Names, LARGEST};
+use crate::keywords::{head, shared, Memos, Name, Names, LARGEST};
 use crate::meter::{buffer_of, held, reserved, Meter};
 use crate::value::pg_cmp;
 use crate::{column, ColumnKind, ColumnSpec, Decimal, GroupKey, Part, Value};
@@ -150,10 +151,10 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// None where a key or an aggregate needs more than words.
+    /// None where a key or an aggregate needs more than words, and without keys.
     #[inline(never)]
     pub(crate) fn of(aggs: &[Agg], keys: &[GroupKey], columns: &[ColumnSpec]) -> Option<Plan> {
-        if keys.len() > MAX_KEYS {
+        if keys.is_empty() || keys.len() > MAX_KEYS {
             return None;
         }
         let word = |c: u16| Some(&columns[c as usize]).filter(|s| one_word(s)).map(|s| s.kind.clone());
@@ -182,6 +183,17 @@ impl Plan {
         });
         let keep = keep.collect::<Option<Vec<_>>>()?;
         Some(Plan { keys, named, held, keep, width })
+    }
+
+    /// The most bytes `n` groups take as they are made: their words and their keywords' names, each in a
+    /// vector that doubles, the old half beside the new while it moves, and the tables that find either.
+    fn bytes(&self, n: usize) -> usize {
+        let doubled = |items: usize, first: usize| items.div_ceil(first).max(1).checked_next_power_of_two().map_or(usize::MAX, |k| k.saturating_mul(first));
+        let named = self.keys.iter().filter(|k| k.1 == ColumnKind::Keyword).count();
+        let words = doubled(n.saturating_mul(self.width), self.width.max(4)).saturating_mul(8);
+        let names = doubled(n, 4).saturating_mul(named * size_of::<Name>());
+        let tables = (named + (self.held > 0) as usize) * 8 * Table::default().short(n).unwrap_or(0);
+        (words.saturating_add(names) / 2).saturating_mul(3).saturating_add(tables)
     }
 
     /// The columns of the keys, and their kinds.
@@ -240,6 +252,13 @@ impl Plan {
         out.append(&mut words);
         out
     }
+}
+
+/// The most bytes that `groups` groups of `aggs` by `keys` take in `Search::aggregate_by` before its
+/// output, where it holds them in words of 8 bytes; None where it doesn't. `columns` are the search's.
+/// (A sum that outgrows its words, as one near the end of numeric's range can, isn't counted.)
+pub fn bytes_in_words(aggs: &[Agg], keys: &[GroupKey], columns: &[ColumnSpec], groups: usize) -> Option<usize> {
+    Plan::of(aggs, keys, columns).map(|plan| plan.bytes(groups))
 }
 
 /// The hash of a key that `Plan::key_into` made.
@@ -557,7 +576,6 @@ impl Flat {
     /// The output, sorted by `cmp_tuple`, as `Groups::finish` gives it.
     #[inline(never)]
     pub(crate) fn finish(mut self, m: &mut Meter) -> io::Result<Finished> {
-        use std::mem::size_of;
         self.table.drop_slots(m);
         self.names.iter_mut().for_each(|x| x.settle(m));
         self.memos.forget(m);

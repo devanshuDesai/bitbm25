@@ -26,7 +26,7 @@ pub(crate) struct Names {
 /// Where a keyword was met first (`ColumnData::keyword_place`), and half of its hash. Its bytes stay
 /// there: they are kept once.
 #[derive(Clone, Copy)]
-struct Name {
+pub(crate) struct Name {
     part: u32, // `NONE` for NULL
     at: u32,
     hash: u32,

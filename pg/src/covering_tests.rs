@@ -1771,6 +1771,25 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// Groups that the engine holds in words are taken for what it says that they need: 10,000 by an
+    /// integer or a text fit a work_mem where the estimate for any aggregate said that they don't, which
+    /// is still the one for those that words don't hold.
+    #[pg_test]
+    fn estimate_knows_groups_in_words() {
+        Spi::run(
+            "CREATE TABLE ew (id int, body text, k int, t text COLLATE \"C\", v int); INSERT INTO ew SELECT g, 'x', g, 'key ' || g, g % 7 FROM generate_series(1, 10000) g;
+             CREATE INDEX ew_idx ON ew USING bitbm25 (body, id, k, t bitbm25_keyword_ops, v); ANALYZE ew",
+        )
+        .unwrap();
+        for (work_mem, key, aggs) in [("1MB", "k", "count(*)"), ("2MB", "t", "count(*), sum(v)")] {
+            Spi::run(&format!("SET LOCAL work_mem = '{work_mem}'")).unwrap();
+            let (got, want) = both(&format!("{key}, {aggs}"), "ew", "body ==> 'x'", &format!("GROUP BY {key}"));
+            assert_eq!(got, want, "{aggs} by {key}");
+            let plan = plan_of(&format!("SELECT {key}, {aggs}, count(DISTINCT v) FROM ew WHERE body ==> 'x' GROUP BY {key}"));
+            assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("bitbm25 count"), "{plan}");
+        }
+    }
+
     /// Without statistics estimate_num_groups guesses (200 groups): the memory check takes the
     /// input rows for the groups instead (I2), so 100,000 distinct ids stay with Postgres (whose
     /// HashAggregate spills) rather than passing the run's budget; a small table never analyzed is

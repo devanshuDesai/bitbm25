@@ -2134,6 +2134,36 @@ mod spill {
         }
     }
 
+    /// What a host is told that groups in words take (`bytes_in_words`) is enough to make them, beside what
+    /// the rows read take, and half of it isn't: around the counts where what holds them doubles.
+    #[test]
+    fn groups_in_words_take_what_a_host_is_told() {
+        let s = schema(&[(K::Int, false), (K::Int, false), (K::Keyword, false), (K::Numeric { scale: 2 }, false), (K::Float, false)]);
+        for n in [1_000, 4_096, 4_097, 10_000, 24_000, 25_000] {
+            let row = |id: u64| {
+                let k = id * 7_919 % n;
+                let name = Value::Keyword(Cow::Owned(format!("order {k:09}").into_bytes()));
+                Row { id, texts: vec![None], values: vec![Value::Int(k as i64), Value::Int(id as i64), name, Value::Numeric(Decimal::Finite { digits: id as i128, scale: 2 }), Value::Float(id as f64)], excluded: false }
+            };
+            let search = Search::new(vec![build_rows(&s, &(0..2 * n).map(row).collect::<Vec<_>>())], Pred::True).unwrap();
+            for keys in [&[0u16][..], &[2], &[2, 0], &[0, 1, 2]] {
+                let groups = if keys.contains(&1) { 2 * n } else { n };
+                let keys: Vec<GroupKey> = keys.iter().map(|&c| GroupKey::Column(c)).collect();
+                for aggs in [vec![], vec![Agg::Count(None)], vec![Agg::Count(None), Agg::Sum(1)], vec![Agg::Sum(3)], vec![Agg::Avg(4), Agg::Max(2)]] {
+                    let told = bitbm25::bytes_in_words(&aggs, &keys, &s.columns, groups as usize).unwrap();
+                    let ran = |budget: usize| spilling(&search, &aggs, &keys, budget, 512, false).unwrap().spilled;
+                    let what = format!("{groups} groups of {aggs:?} by {keys:?}, {told} bytes");
+                    assert!(ran(told + (16 << 10) + n as usize).is_none(), "{what}: not enough");
+                    assert!(ran(told / 2).is_some(), "{what}: half is enough");
+                }
+            }
+        }
+        let count = [Agg::Count(None)];
+        assert_eq!(bitbm25::bytes_in_words(&count, &[], &s.columns, 1), None);
+        assert_eq!(bitbm25::bytes_in_words(&count, &[GroupKey::Column(4)], &s.columns, 1), None);
+        assert_eq!(bitbm25::bytes_in_words(&[Agg::CountDistinct(0)], &[GroupKey::Column(0)], &s.columns, 1), None);
+    }
+
     /// Splitting ends where every value, or every group, is the same: neither a hash nor a range tells
     /// such rows apart.
     #[test]

@@ -89,7 +89,7 @@ impl Search {
         let mut preds: Vec<Pred> = Vec::new();
         let per_agg = aggs.iter().map(|a| agg::filters(a).into_iter().map(|p| preds.iter().position(|q| q == p).unwrap_or_else(|| { preds.push(p.clone()); preds.len() - 1 })).collect()).collect();
         let exact = keys.iter().all(|k| matches!(k, GroupKey::Column(c) if !self.columns[*c as usize].multi && matches!(self.columns[*c as usize].kind, ColumnKind::Int | ColumnKind::Bool | ColumnKind::Uuid | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Keyword)));
-        let words = if keys.is_empty() { None } else { Plan::of(aggs, keys, &self.columns).map(Arc::new) };
+        let words = Plan::of(aggs, keys, &self.columns).map(Arc::new);
         Ok(Asked { aggs: aggs.into(), keys: keys.to_vec(), preds, per_agg, exact, words })
     }
 
