@@ -96,7 +96,7 @@ extension_sql!(
 DO $$ DECLARE f regprocedure; BEGIN
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
            WHERE p.pronamespace = 'bitbm25'::regnamespace
-             AND p.proname IN ('highlight', 'highlight_ansi', 'highlight_info', 'snippet', 'snippets', 'snippet_positions')
+             AND regexp_replace(p.proname, '_bound$', '') IN ('highlight', 'highlight_ansi', 'highlight_info', 'snippet', 'snippets', 'snippet_positions')
   LOOP EXECUTE format('ALTER FUNCTION %s SUPPORT bitbm25_highlight_support', f); END LOOP;
 END $$;",
     name = "bitbm25_privileges",

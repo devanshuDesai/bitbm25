@@ -319,7 +319,7 @@ unsafe fn exists_compares(root: *mut pg_sys::PlannerInfo) -> bool {
 }
 
 /// The language of the function `f`.
-unsafe fn language(f: pg_sys::Oid) -> pg_sys::Oid {
+pub(crate) unsafe fn language(f: pg_sys::Oid) -> pg_sys::Oid {
     // SAFETY: a syscache read, released.
     unsafe {
         let t = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::PROCOID as i32, pg_sys::Datum::from(f));

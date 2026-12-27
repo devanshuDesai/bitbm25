@@ -456,6 +456,7 @@ SKIP:
 		$node->safe_psql('k', "CREATE EXTENSION pg_bitbm25; $rows" . q{
 			UPDATE pg_proc SET prosupport = 0 WHERE prosupport = 'bitbm25.match_support'::regproc;
 			DELETE FROM pg_depend WHERE refobjid = 'bitbm25.match_support'::regproc AND deptype = 'n';
+			UPDATE pg_proc SET prosupport = 0 WHERE prosupport = 'bitbm25_highlight_support'::regproc AND proname LIKE '%\\_bound';
 			DO $$ DECLARE f regprocedure; BEGIN
 				FOREACH f IN ARRAY ARRAY['bitbm25.match_support(internal)', 'bitbm25.match_bound(text, text[], oid, int2)', 'bitbm25.match_bound(text[], text[], oid, int2)',
 					'bitbm25.match_bound_part(text, text[], oid, oid, int2)', 'bitbm25.match_bound_part(text[], text[], oid, oid, int2)', 'bitbm25.backend_merges()', 'bitbm25.segment_count(regclass)']::regprocedure[] LOOP
