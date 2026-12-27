@@ -145,8 +145,9 @@ unsafe fn from_elsewhere(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> b
 /// text says that this is that condition, and not one elsewhere in the query, or in an EXISTS of it, if the
 /// query names it there only once: a subquery that was pulled up leaves copies of one place.
 unsafe fn goes_inside(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> bool {
-    /// Counts the columns of a query's own level that are the one sought, place included.
-    #[pg_guard]
+    /// Counts the columns of a query's own level that are the one sought, place included. (Unguarded, inside
+    /// the guard of the call that starts the walk, as `plan::ctid_calls_in`'s: guards at each node would run
+    /// out of stack on an expression that Postgres's own walks get through.)
     unsafe extern "C-unwind" fn count(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
         // SAFETY: the walker protocol; `cx` is the column sought and the count.
         unsafe {
@@ -158,7 +159,7 @@ unsafe fn goes_inside(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> bool
                 *n += same(sought, &*node.cast::<pg_sys::Var>()) as usize;
                 return false;
             }
-            pg_sys::expression_tree_walker_impl(node, Some(count), cx)
+            crate::scan::plan::unguarded_walker(node, Some(count), cx)
         }
     }
     fn same(a: &pg_sys::Var, b: &pg_sys::Var) -> bool {

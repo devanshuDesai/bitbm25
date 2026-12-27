@@ -56,6 +56,8 @@ for my $depth (200, 1000, 2000, 5000, 20000)
 	like($err, $depth < 1000 ? qr/needs a bitbm25 index/ : qr/needs a bitbm25 index|stack depth limit exceeded|memory exhausted/, "a document $depth deep");
 }
 unlike(slurp_file($node->logfile), qr/terminated by signal/, 'which ends no session');
+my $deep = 'coalesce(' x 200 . 's.body' . ", '')" x 200;
+is($node->safe_psql('postgres', "SELECT count(c) FROM (SELECT $deep AS c FROM (SELECT DISTINCT id, body FROM t) s WHERE s.body ==> 'y2' OFFSET 0) q"), $hits, 'a deep select list beside a search that goes into a subquery');
 
 # a generic plan, kept over changes to its index
 my $s = $node->background_psql('postgres', on_error_stop => 0);
