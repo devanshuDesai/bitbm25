@@ -38,6 +38,9 @@ pub unsafe extern "C-unwind" fn bitbm25_match_support(fcinfo: pg_sys::FunctionCa
         // SAFETY: as below.
         unsafe {
             let &[doc, query] = elements((*call).args) else { return std::ptr::null_mut() };
+            if goes_inside((*root).parse, doc) {
+                return std::ptr::null_mut();
+            }
             bound(root, doc, query, (*call).inputcollid).map_or(std::ptr::null_mut(), |f| f.cast())
         }
     }
@@ -132,6 +135,68 @@ unsafe fn from_elsewhere(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> b
                 None => return false,
             }
         }
+    }
+}
+
+/// Whether Postgres surely pushes the `==>` on `doc` down into the subquery that `doc` is an output of, whose
+/// scan answers it: to bind it here would look the indexes up only for `again` to take it back. It is so of
+/// a condition of WHERE itself, on a column of the only relation in FROM, a subquery that has none of what
+/// `subquery_is_pushdown_safe` and `qual_is_pushdown_safe` refuse. The place in the statement's text says that
+/// this is that condition, and not the same one elsewhere in the query, or in an EXISTS of it.
+unsafe fn goes_inside(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> bool {
+    /// The column that `doc` is, with the relabeling of a varchar taken off.
+    unsafe fn column<'a>(doc: *mut pg_sys::Node) -> Option<&'a pg_sys::Var> {
+        // SAFETY: a planner expression.
+        unsafe {
+            match tag(doc) {
+                pg_sys::NodeTag::T_RelabelType => column((*doc.cast::<pg_sys::RelabelType>()).arg.cast()),
+                pg_sys::NodeTag::T_Var => Some(&*doc.cast::<pg_sys::Var>()),
+                _ => None,
+            }
+        }
+    }
+    // SAFETY: the statement's parse tree, read only.
+    unsafe {
+        let Some(v) = column(doc).filter(|v| v.varlevelsup == 0 && v.varattno > 0 && v.location >= 0) else { return false };
+        let from = (*parse).jointree;
+        let &[only] = elements(if from.is_null() { return false } else { (*from).fromlist }) else { return false };
+        if tag(only) != pg_sys::NodeTag::T_RangeTblRef || (*only.cast::<pg_sys::RangeTblRef>()).rtindex != v.varno {
+            return false;
+        }
+        let Some(&rte) = elements((*parse).rtable).get((v.varno as usize).wrapping_sub(1)) else { return false };
+        let rte = &*rte.cast::<pg_sys::RangeTblEntry>();
+        if rte.rtekind != pg_sys::RTEKind::RTE_SUBQUERY || rte.security_barrier || rte.subquery.is_null() {
+            return false;
+        }
+        let sub = &*rte.subquery;
+        if sub.commandType != pg_sys::CmdType::CMD_SELECT
+            || !sub.limitCount.is_null()
+            || !sub.limitOffset.is_null()
+            || !sub.setOperations.is_null()
+            || !sub.groupingSets.is_null()
+            || sub.hasDistinctOn
+            || sub.hasWindowFuncs
+            || sub.hasTargetSRFs
+        {
+            return false;
+        }
+        let output = elements(sub.targetList).iter().map(|&t| &*t.cast::<pg_sys::TargetEntry>()).find(|t| t.resno == v.varattno);
+        if !output.is_some_and(|t| tag(t.expr.cast()) == pg_sys::NodeTag::T_Var) || v.varcollid != pg_sys::InvalidOid && !pg_sys::get_collation_isdeterministic(v.varcollid) {
+            return false;
+        }
+        let quals = (*from).quals;
+        if quals.is_null() {
+            return false;
+        }
+        let one = [quals];
+        let conditions = if tag(quals) == pg_sys::NodeTag::T_BoolExpr && (*quals.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::AND_EXPR { elements((*quals.cast::<pg_sys::BoolExpr>()).args) } else { &one };
+        let Some(operators) = crate::scan::match_operators() else { return false };
+        conditions.iter().any(|&c| {
+            tag(c) == pg_sys::NodeTag::T_OpExpr
+                && operators.has((*c.cast::<pg_sys::OpExpr>()).opno)
+                && matches!(elements((*c.cast::<pg_sys::OpExpr>()).args), &[d, q] if column(d).is_some_and(|d| d.location == v.location && d.varno == v.varno)
+                    && !pg_sys::contain_var_clause(q) && !pg_sys::contain_subplans(q) && !pg_sys::contain_volatile_functions(q))
+        })
     }
 }
 

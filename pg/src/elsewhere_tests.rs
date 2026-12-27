@@ -397,6 +397,23 @@ mod tests {
             assert!(p.contains("Custom Scan (bitbm25") && !p.contains("match_bound("), "{sql}\n{p}");
             assert_eq!(rows(&sql), rows(&format!("SELECT id FROM ({sub}) s WHERE id IN (SELECT id FROM t WHERE body ==> 'w1') ORDER BY id")), "{sql}");
         }
+        // the same `==>` beside the one that goes inside, in an EXISTS, in a view, and conditions that can't go
+        let hits = rows("SELECT id FROM t WHERE body ==> 'w1' ORDER BY id");
+        let both = "SELECT s.id, s.body ==> 'w1' AS m FROM (SELECT DISTINCT id, body FROM t) s WHERE s.body ==> 'w1' AND s.id > 0";
+        assert_eq!(rows(&format!("SELECT id FROM ({both} OFFSET 0) x WHERE m ORDER BY id")), hits);
+        assert!(verbose(both).contains("Custom Scan (bitbm25") && verbose(both).contains("match_bound("), "{}", verbose(both));
+        Spi::run(&format!("CREATE VIEW inside AS {both}")).unwrap();
+        assert_eq!(rows("SELECT id FROM inside WHERE m ORDER BY id"), hits, "a view");
+        for sql in [
+            "SELECT s.id FROM (SELECT DISTINCT id, body FROM t) s WHERE s.body ==> 'w1' OR s.id < 0 ORDER BY id",
+            "SELECT s.id FROM (SELECT DISTINCT ON (id) id, body FROM t ORDER BY id, body) s WHERE s.body ==> 'w1' ORDER BY id",
+            "SELECT s.id FROM (SELECT DISTINCT id, body FROM t) s JOIN flags ON true WHERE s.body ==> 'w1' ORDER BY s.id",
+            "SELECT s.id FROM (SELECT DISTINCT id, body FROM t) s WHERE s.body ==> (SELECT 'w1' FROM flags) ORDER BY id",
+            "SELECT s.id FROM (SELECT id, body, row_number() OVER (ORDER BY id) FROM t) s WHERE s.body ==> 'w1' ORDER BY id",
+            "SELECT s.id FROM (SELECT DISTINCT id, body FROM t) s WHERE s.id < 0 OR EXISTS (SELECT 1 FROM (SELECT DISTINCT id, body FROM t) x WHERE x.id = s.id AND x.body ==> 'w1') ORDER BY id",
+        ] {
+            assert_eq!(rows(sql), hits, "{sql}\n{}", verbose(sql));
+        }
         let marked = "SELECT s.id, h.marked FROM (SELECT DISTINCT id, body FROM t WHERE id < 200) s, LATERAL (SELECT bitbm25.highlight(s.body) AS marked OFFSET 0) h WHERE s.body ==> 'w1' ORDER BY s.id";
         assert_eq!(rows(marked), rows("SELECT id, bitbm25.highlight(body) FROM t WHERE id < 200 AND body ==> 'w1' ORDER BY id"));
         assert!(rows(marked)[0].contains("<b>") || rows(marked)[0].contains("<mark>"), "{}", rows(marked)[0]);
