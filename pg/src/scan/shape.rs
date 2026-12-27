@@ -171,40 +171,41 @@ unsafe fn overload(document: *mut pg_sys::Node, query: *mut pg_sys::Node) -> usi
     array(document) + 2 * array(query)
 }
 
-/// The overloads of `name`, whose arguments after the query are `rest`, looked up once per backend for each
-/// access method and user, as `scan::cached` does (again while one is missing: an update adds them).
-fn overloads(name: &'static std::ffi::CStr, rest: &[pg_sys::Oid]) -> Option<Overloads> {
+/// The overloads of `match_bound`, or of `match_bound_part`, looked up once per backend for each access
+/// method and user, as `scan::cached` does. `any`: for a `==> ANY`, which looks again if those of an array
+/// are missing, since an update adds them; nothing else pays for that.
+fn overloads(part: bool, any: bool) -> Option<Overloads> {
     use pg_sys::{TEXTARRAYOID, TEXTOID};
     thread_local! {
-        static KEPT: std::cell::RefCell<Vec<(&'static std::ffi::CStr, pg_sys::Oid, pg_sys::Oid, Option<Overloads>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static KEPT: std::cell::RefCell<Vec<(bool, pg_sys::Oid, pg_sys::Oid, Option<Overloads>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     // SAFETY: the current user.
     let (am, user) = (crate::am::bitbm25_am(), unsafe { pg_sys::GetUserId() });
-    if let Some(kept) = KEPT.with(|k| k.borrow().iter().find(|k| (k.0, k.1, k.2) == (name, am, user)).map(|k| k.3)) {
+    let kept = KEPT.with(|k| k.borrow().iter().find(|k| (k.0, k.1, k.2) == (part, am, user)).map(|k| k.3));
+    if let Some(kept) = kept.filter(|k| !any || k.is_none_or(|k| k[2] != pg_sys::InvalidOid)) {
         return kept;
     }
+    let (name, rest): (_, &[pg_sys::Oid]) = if part { (c"match_bound_part", &[pg_sys::OIDOID, pg_sys::OIDOID, pg_sys::INT2OID]) } else { (c"match_bound", &[pg_sys::OIDOID, pg_sys::INT2OID]) };
     let of = |document, query| crate::scan::bitbm25_function(name, &[&[document, query][..], rest].concat(), false);
     let one = of(TEXTOID, TEXTOID).zip(of(TEXTARRAYOID, TEXTOID));
-    let any = of(TEXTOID, TEXTARRAYOID).zip(of(TEXTARRAYOID, TEXTARRAYOID));
-    let found = one.map(|(a, b)| any.map_or([a, b, pg_sys::InvalidOid, pg_sys::InvalidOid], |(c, d)| [a, b, c, d]));
-    if one.is_none() || any.is_some() {
-        KEPT.with(|k| {
-            let mut k = k.borrow_mut();
-            k.retain(|k| k.1 == am);
-            k.push((name, am, user, found));
-        });
-    }
+    let arrays = of(TEXTOID, TEXTARRAYOID).zip(of(TEXTARRAYOID, TEXTARRAYOID));
+    let found = one.map(|(a, b)| arrays.map_or([a, b, pg_sys::InvalidOid, pg_sys::InvalidOid], |(c, d)| [a, b, c, d]));
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        k.retain(|k| k.1 == am && (k.0, k.2) != (part, user));
+        k.push((part, am, user, found));
+    });
     found
 }
 
 /// `bitbm25.match_bound`'s overloads.
 pub(crate) fn match_bound_oids() -> Option<Overloads> {
-    overloads(c"match_bound", &[pg_sys::OIDOID, pg_sys::INT2OID])
+    overloads(false, false)
 }
 
 /// `bitbm25.match_bound_part`'s overloads.
 pub(crate) fn match_bound_part_oids() -> Option<Overloads> {
-    overloads(c"match_bound_part", &[pg_sys::OIDOID, pg_sys::OIDOID, pg_sys::INT2OID])
+    overloads(true, false)
 }
 
 /// What a `match_bound` call asks of its document.
@@ -858,7 +859,8 @@ pub(crate) unsafe fn bind_outside(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
         let rte = *(*root).simple_rte_array.add(relid as usize);
         // (of the tables with `inh`, Postgres lists indexes for the partitioned ones alone)
         let part = (*rte).inh.then_some(relid);
-        let Some(bound) = (if part.is_some() { match_bound_part_oids() } else { match_bound_oids() }) else { return };
+        let any = found.iter().any(|&o| tag(o) == pg_sys::NodeTag::T_ScalarArrayOpExpr);
+        let Some(bound) = overloads(part.is_some(), any) else { return };
         let clauses = std::cell::OnceCell::<*mut pg_sys::List>::new();
         let live = eligible(root, rel, |i| {
             // (predOK isn't set yet)

@@ -423,7 +423,16 @@ SKIP:
 	};
 	my $check = sub {
 		my ($node, $db, $from) = @_;
+		# a session that planned before the update answers by its functions after it
+		my $before = $node->background_psql($db, on_error_stop => 0);
+		my $any = q{SELECT count(*) FILTER (WHERE body ==> ANY (ARRAY['word7', 'word8'])) FROM k};
+		$before->query($any);
+		like($before->{stderr}, qr/ERROR:  ==> has no bitbm25 index to read its left side with/, "(k) from $from: a ==> ANY outside WHERE waits for the update");
+		$before->{stderr} = '';
+		is($before->query(q{SELECT count(*) FILTER (WHERE body ==> 'word7') FROM k}), 10, '(k) and a ==> does not');
 		my ($ret, $out, $err) = $node->psql($db, 'ALTER EXTENSION pg_bitbm25 UPDATE');
+		is($before->query($any), 20, "(k) from $from: the same session after the update");
+		$before->quit;
 		is($ret, 0, "(k) the update from $from") or diag($err);
 		$node->safe_psql('postgres', 'CREATE DATABASE fresh');
 		$node->safe_psql('fresh', 'CREATE EXTENSION pg_bitbm25');
@@ -463,7 +472,7 @@ SKIP:
 	{
 		my $prev = $ENV{BITBM25_PREV_INSTALL};
 		my ($version) = $prev ? slurp_file(`$prev/bin/pg_config --sharedir` =~ s/\n//r . '/extension/pg_bitbm25.control') =~ /default_version = '(.*?)'/ : ();
-		skip 'BITBM25_PREV_INSTALL is not set to an install of 0.1.0', 4 unless ($version // '') eq '0.1.0' && wanted('k');
+		skip 'BITBM25_PREV_INSTALL is not set to an install of 0.1.0', 10 unless ($version // '') eq '0.1.0' && wanted('k');
 		my $old = PostgreSQL::Test::Cluster->new('update_old', install_path => $prev);
 		$old->init(allows_streaming => 1);
 		$old->append_conf('postgresql.conf', 'autovacuum = off');
