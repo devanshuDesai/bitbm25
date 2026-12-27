@@ -777,7 +777,7 @@ pub(crate) mod tests {
         assert!(verbose(own).contains("SubPlan"), "{}", verbose(own));
         assert_eq!(rows(own), rows("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM found f WHERE f.id = t.id AND f.asked = t.k % 3 + 1) ORDER BY id"));
         assert!(!rows(own).is_empty());
-        // one with a query of its own, whose answer is compared, stays the scan's, for its score too
+        // one with a query of its own, whose answer is compared, stays the scan's
         Spi::run("CREATE TABLE flag (f boolean); INSERT INTO flag VALUES (true); ANALYZE flag").unwrap();
         let fixed = "SELECT id FROM t WHERE k = 1 OR (body ==> 'w1') IN (SELECT f FROM flag) ORDER BY id";
         assert!(!verbose(fixed).contains("match_bound("), "{}", verbose(fixed));
@@ -794,7 +794,10 @@ pub(crate) mod tests {
         assert_eq!(rows("SELECT id FROM t WHERE body ==> ALL (SELECT q FROM asked WHERE id = 1) ORDER BY id"), rows("SELECT id FROM t WHERE body ==> 'w1' AND body ==> 'w2 AND w3' ORDER BY id"));
         Spi::run("CREATE TABLE old (id int, body text); CREATE TABLE young () INHERITS (old); INSERT INTO young VALUES (1, 'w1'); CREATE INDEX ON old USING bitbm25 (body); CREATE INDEX ON young USING bitbm25 (body)").unwrap();
         let parent = outcome("SELECT id FROM old WHERE NOT (body ==> ANY (SELECT q FROM asked WHERE id < 3))");
-        assert!(parent.contains("index"), "{parent}");
+        const REFUSED: [&str; 2] = ["has no bitbm25 index to read its left side with", "needs a bitbm25 index on that column"];
+        assert!(REFUSED.iter().any(|m| parent.contains(m)), "{parent}");
+        let arms = outcome("SELECT id FROM (SELECT id, body FROM t UNION ALL SELECT id, body FROM t WHERE id < 0) u WHERE NOT (body ==> ANY (SELECT q FROM asked WHERE id < 3))");
+        assert!(REFUSED.iter().any(|m| arms.contains(m)), "{arms}");
     }
 
     /// The same over partitions, each row by its own partition's index. (Apart: tests that make the same tables
