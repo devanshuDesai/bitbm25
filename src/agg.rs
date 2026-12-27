@@ -2073,17 +2073,6 @@ pub(crate) fn key_into(key: &[Value], b: &mut Vec<u8>) {
     }
 }
 
-/// The heap bytes a value holds beyond its own size.
-pub(crate) fn heap(v: &Value) -> usize {
-    match v {
-        Value::Keyword(k) => k.len(),
-        Value::WideNumeric(w) => w.len(),
-        Value::Range(r) => std::mem::size_of::<crate::RangeValue>() + heap(&r.lower) + heap(&r.upper),
-        Value::Multi(els) => els.iter().map(|e| std::mem::size_of::<Value>() + heap(e)).sum(),
-        _ => 0,
-    }
-}
-
 /// The output order of groups: key by key, each in Postgres's order with NULLs last; arrays
 /// element by element, then by length (a presentation order: SQL promises none).
 #[inline]

@@ -113,6 +113,17 @@ impl Scratch for TempFiles {
     }
 }
 
+/// `TempFiles` for the sections of a run that is being written.
+pub(crate) struct RunFiles(pub(crate) TempFiles);
+
+impl Scratch for RunFiles {
+    fn create(&self) -> io::Result<Box<dyn ScratchFile>> {
+        let file = Box::new(self.0.file());
+        crate::inject::injection_point(c"bitbm25-build-run-file");
+        Ok(file)
+    }
+}
+
 /// An open temporary file, written from its first byte.
 pub(crate) struct TempFile {
     file: pg_sys::File,

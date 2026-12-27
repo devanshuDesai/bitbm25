@@ -1458,7 +1458,7 @@ impl<'o> Output<'o> {
     }
 
     /// `copy`, and the checksum of the bytes: the section's own is made of it.
-    fn copy_summed(&mut self, b: &[u8], stop: &Stop) -> io::Result<crc32fast::Hasher> {
+    pub(super) fn copy_summed(&mut self, b: &[u8], stop: &Stop) -> io::Result<crc32fast::Hasher> {
         self.sum();
         let before = std::mem::take(&mut self.crc);
         self.copy(b, stop)?;
@@ -1481,7 +1481,7 @@ impl<'o> Output<'o> {
     }
 
     /// Closes the open section: it is `kind`, of field or column `index`.
-    fn close(&mut self, kind: u16, index: usize) -> io::Result<()> {
+    pub(super) fn close(&mut self, kind: u16, index: usize) -> io::Result<()> {
         self.crc.update(&self.buf[self.summed..]);
         let (len, crc) = (std::mem::take(&mut self.len), std::mem::take(&mut self.crc));
         self.summed = self.buf.len();
@@ -1585,9 +1585,9 @@ pub(crate) struct FieldPlan {
     /// Its settings, without its analyzers' texts.
     pub(crate) cfg: FieldCfg,
     /// Whether the output has its NULL rows' section, and its extents'.
-    nulls: bool,
+    pub(super) nulls: bool,
     pub(crate) ext: bool,
-    dl_code: u32,
+    pub(super) dl_code: u32,
     n: u64,
     total_len: u64,
     pub(crate) avgdl: f64,
@@ -1628,6 +1628,12 @@ impl FieldPlan {
         }
         p.avgdl = Stats::new(p.n as usize, p.total_len, params).avgdl;
         Ok(p)
+    }
+
+    /// Of rows in memory, `n` of them not NULL, whose lengths are at most `most`.
+    pub(super) fn of(cfg: FieldCfg, nulls: bool, ext: bool, most: u32, n: u64, total_len: u64) -> FieldPlan {
+        let avgdl = Stats::new(n as usize, total_len, cfg.params).avgdl;
+        FieldPlan { cfg, nulls, ext, dl_code: if most > u32::from(u16::MAX) { 2 } else { 1 }, n, total_len, avgdl }
     }
 
     /// How many sections it takes.
@@ -1711,7 +1717,7 @@ pub(crate) fn put_terms(env: &Env, out: &mut Output, post: Option<Spool<u64>>, h
 }
 
 /// The class of a block whose shortest row that isn't NULL is `least` long, if it has one.
-fn class(least: Option<u32>) -> u8 {
+pub(super) fn class(least: Option<u32>) -> u8 {
     match least {
         Some(dl) => len_class(dl),
         None => 255,

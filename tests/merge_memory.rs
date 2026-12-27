@@ -22,6 +22,8 @@ use serde_json::{json, Value as Json};
 
 #[path = "merge_memory/build.rs"]
 mod build;
+#[path = "merge_memory/run.rs"]
+mod run;
 
 // ---- the allocator ----
 
@@ -31,6 +33,9 @@ const SITES: usize = 256;
 
 static NOW: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// The live bytes, and their peak, with what an allocator adds to each block (`oracle::taken`).
+static REAL: AtomicI64 = AtomicI64::new(0);
+static REAL_PEAK: AtomicI64 = AtomicI64::new(0);
 static SITE_LIVE: [AtomicI64; SITES] = [const { AtomicI64::new(0) }; SITES];
 static SITE_PEAK: [AtomicI64; SITES] = [const { AtomicI64::new(0) }; SITES];
 /// Refuse an allocation that would take the live bytes past this (0: never).
@@ -69,6 +74,8 @@ fn charge(site: u8, n: i64) {
     }
     let now = if n >= 0 { NOW.fetch_add(n as usize, Relaxed) + n as usize } else { NOW.fetch_sub((-n) as usize, Relaxed) - (-n) as usize };
     PEAK.fetch_max(now, Relaxed);
+    let real = oracle::taken(n.unsigned_abs() as usize) as i64 * n.signum();
+    REAL_PEAK.fetch_max(REAL.fetch_add(real, Relaxed) + real, Relaxed);
     let s = SITE_LIVE[site as usize].fetch_add(n, Relaxed) + n;
     SITE_PEAK[site as usize].fetch_max(s, Relaxed);
 }
@@ -144,18 +151,26 @@ struct Peaks {
 /// The allocator's figures from now: the base the peaks of `peaks` are measured from.
 struct Base {
     now: usize,
+    real: i64,
     sites: [i64; SITES],
 }
 
 fn base() -> Base {
     let now = NOW.load(Relaxed);
     PEAK.store(now, Relaxed);
+    let real = REAL.load(Relaxed);
+    REAL_PEAK.store(real, Relaxed);
     let sites = std::array::from_fn(|s| {
         let v = SITE_LIVE[s].load(Relaxed);
         SITE_PEAK[s].store(v, Relaxed);
         v
     });
-    Base { now, sites }
+    Base { now, real, sites }
+}
+
+/// The peak since `base`, above `b`, with what an allocator adds.
+fn real_peak(b: &Base) -> usize {
+    (REAL_PEAK.load(Relaxed) - b.real) as usize
 }
 
 /// The peaks since `restart` (or `base`), above `b`.
@@ -258,7 +273,11 @@ fn input(s: Option<&Schema>, ids: std::ops::Range<u64>, seed: u64, mut row: impl
         let texts: Vec<Option<TextValue>> = texts.iter().map(|t| t.as_deref().map(TextValue::One)).collect();
         b.add_row(id, &texts, &values).unwrap();
     }
-    let seg = b.finish().unwrap();
+    // (as a host maps it: a debug build has read all of what `finish` returns, and so has filled the
+    // caches that a merge would otherwise fill)
+    let mut bytes = Vec::new();
+    b.write_to(&mut bytes).unwrap();
+    let seg = Segment::from_bytes(Arc::new(bytes)).unwrap();
     let about = json!({
         "ids": [ids.start, ids.end],
         "seed": seed,
@@ -875,6 +894,29 @@ fn estimate_covers_each_class() {
     for (site, name) in oracle::charge_sites().into_iter().filter(|&(s, _)| s != 13) {
         assert!(all.iter().any(|(_, r)| r.sites[site as usize] > 0), "no case allocates at {name}");
     }
+}
+
+/// The estimate counts the block headers of every array column once, and only where a live row needs
+/// them: what eight more columns add to E7 grows with the rows by those headers alone.
+#[test]
+fn array_headers_are_counted_once() {
+    let _g = serial();
+    let e7 = |columns: usize, rows: u64, null: bool| {
+        let mut s = Schema::new(SchemaId { base: 3040, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Int, true); columns]);
+        s.order_field = Some(0);
+        let value = |id: u64| if null { Value::Null } else { Value::Multi(vec![Value::Int(id as i64 % 50)].into()) };
+        let part = input(Some(&s), 0..rows, 44, |id, _| (vec![Some("a".into())], vec![value(id); columns])).part;
+        let d = scratch("heads");
+        let p = merge_of(&mcase("heads", vec![part], Some(s)), 1).scratch(&d).prepare().unwrap();
+        let e7 = oracle::estimate_charges(&p).into_iter().find(|c| c.1 == "E7 columns").unwrap().2;
+        drop(p);
+        let _ = std::fs::remove_dir_all(&d);
+        e7
+    };
+    let grown = |null: bool| (e7(9, 6_400, null) - e7(1, 6_400, null)) - (e7(9, 640, null) - e7(1, 640, null));
+    // a header of 32 bytes for 64 entries: 100 blocks of elements and 101 of row starts, against 10 and 11
+    assert_eq!(grown(false), 8 * 32 * (201 - 21));
+    assert_eq!(grown(true), 0, "no live row reads a header");
 }
 
 #[test]

@@ -105,8 +105,9 @@ sub finished
 	$s->{stderr} = '';
 	return $err;
 }
-# where a build stands: a run was written, its merge began, a working file of its merge was made
-my @places = map { my $w = $_; map { [ $_, $w ] } ('bitbm25-build-run', 'bitbm25-build-merge', 'bitbm25-build-merge-file') } (0, 2);
+# where a build stands: in the middle of a run, a part of which is in a file of its own; a run was written; its
+# merge began; a working file of its merge was made
+my @places = map { my $w = $_; map { [ $_, $w ] } ('bitbm25-build-run-file', 'bitbm25-build-run', 'bitbm25-build-merge', 'bitbm25-build-merge-file') } (0, 2);
 
 # (a) a cancel
 if (wanted('a'))
@@ -150,7 +151,8 @@ if (wanted('b'))
 }
 
 # (c) Postgres's limit on each process's temporary files, in its own words (17 writes the setting's
-# name without quotes): the runs pass it, or, with room for them, what they are merged into
+# name without quotes): the first run passes it, or all of them, or, with room for them, what they are
+# merged into
 sub limit_error { my ($kb) = @_; return qr/ERROR:  53400: temporary file size exceeds "?temp_file_limit"? \(${kb}kB\)/ }
 my $runs = 0;    # the runs' size, kB
 if (wanted('[cd]'))
@@ -167,7 +169,7 @@ if (wanted('[cd]'))
 if (wanted('c'))
 {
 	# (the last says nothing of where: with workers that start late, the leader's own runs pass that limit)
-	for ([ 0, 0.5, 0 ], [ 0, 1.3, 1 ], [ 2, 0.1, 0 ], [ 2, 0.7 ])
+	for ([ 0, 0.02, 0 ], [ 0, 0.5, 0 ], [ 0, 1.3, 1 ], [ 2, 0.02, 0 ], [ 2, 0.1, 0 ], [ 2, 0.7 ])
 	{
 		my ($workers, $share, $merging) = @$_;
 		my $kb = int($runs * $share);
@@ -188,7 +190,7 @@ if (wanted('c'))
 # (d) an error inside a savepoint: the files go with it, not with the transaction
 if (wanted('d'))
 {
-	for ([ 0, 0.5 ], [ 0, 1.3 ], [ 2, 0.1 ], [ 2, 0.7 ])
+	for ([ 0, 0.02 ], [ 0, 0.5 ], [ 0, 1.3 ], [ 2, 0.1 ], [ 2, 0.7 ])
 	{
 		my ($workers, $share) = @$_;
 		my $kb = int($runs * $share);
@@ -430,8 +432,9 @@ if (wanted('k'))
 {
 	$node->append_conf('postgresql.conf', 'restart_after_crash = on');
 	$node->reload;
+	# (a run's working files are closed as it is written, so the limit is one that its first file passes)
 	my $point = 'bitbm25-build-file-closing';
-	for ([ 0, 'a cancel in the merge' ], [ 2, 'a cancel in the merge' ], [ 0, 'temp_file_limit in the scan' ])
+	for ([ 0, 'a cancel in the merge' ], [ 2, 'a cancel in the merge' ], [ 0, 'temp_file_limit in the first run' ])
 	{
 		my ($workers, $first) = @$_;
 		my $what = "(k) $workers workers, $first, then a cancel";
@@ -440,7 +443,7 @@ if (wanted('k'))
 		my $at = -s $node->logfile;
 		if ($first =~ /limit/)
 		{
-			$s->query_safe('SET temp_file_limit = 1500');
+			$s->query_safe('SET temp_file_limit = 64');
 			park($s, $point, $create);
 		}
 		else
@@ -453,7 +456,7 @@ if (wanted('k'))
 		$q->("SELECT pg_cancel_backend($pid)");
 		eval { $q->("SELECT injection_points_detach('$point'); SELECT injection_points_wakeup('$point')") };
 		my $err = eval { finished($s) } // 'the session was lost';
-		like($err, $first =~ /limit/ ? limit_error(1500) : qr/ERROR:  57014: canceling statement due to user request/, "$what: the build fails by the first");
+		like($err, $first =~ /limit/ ? limit_error(64) : qr/ERROR:  57014: canceling statement due to user request/, "$what: the build fails by the first");
 		is(eval { $s->query_safe('SELECT 1') } // 'lost', '1', "$what: the session goes on");
 		unlike(slurp_file($node->logfile, $at), qr/was terminated by signal|all server processes terminated/, "$what: and so does the server");
 		eval { $s->quit };

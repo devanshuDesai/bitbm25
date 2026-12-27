@@ -102,6 +102,30 @@ fn builder_memory_bytes_tracks_heap() {
     }
 }
 
+/// What a term costs beside its name and postings: a word of 16 bytes that one row has, in 80 bytes at
+/// most, and one more posting of a word that many rows have, in 4. (A build cuts its runs by this.)
+#[test]
+fn builder_holds_terms_densely() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let held = |rows: u64, row: &dyn Fn(u64) -> String| {
+        let before = LIVE.get();
+        let mut b = Builder::new({
+            let mut o = BuildOptions::default();
+            o.analyzer = Analyzer::whitespace();
+            o
+        })
+        .unwrap();
+        for i in 0..rows {
+            b.add(i, &row(i)).unwrap();
+        }
+        (LIVE.get() - before) as f64
+    };
+    let word = |i: u64| format!("{:016x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let once = held(50_000, &|i| (0..4).map(|k| word(4 * i + k)).collect::<Vec<_>>().join(" ")) / 200_000.0;
+    let often = held(50_000, &|i| (0..40).map(|k| word((i * 7 + k * k) % 200)).collect::<Vec<_>>().join(" ")) / 2_000_000.0;
+    assert!(once <= 80.0 && often <= 4.0, "{once:.1} bytes a word, {often:.2} a posting");
+}
+
 /// Covered column values count too: a row of short text and a 200-byte keyword holds mostly the
 /// keyword (a host cutting segments by `memory_bytes` would otherwise overrun its bound).
 #[test]
@@ -371,6 +395,7 @@ mod aggregates {
         let mut want: Vec<u64> = (0..ROWS).collect();
         want.sort_by_key(|id| id * 7_919 % ROWS);
         let budget = 168 << 10;
+        search.aggregate_by(&aggs, &[], usize::MAX, &mut AllVisible).unwrap(); // (the columns' caches filled)
         let mut tapes = MemTapes::apart(BLOCK, apart);
         let (_, peak) = peak_of(|| spilling(&search, &aggs, &[], budget, false, &mut tapes, &mut |g| apart(&mut || assert!(g.states[0].values.iter().zip(&want).all(|(v, id)| *v == Value::Int(*id as i64))))).unwrap());
         // (and the row of the table at hand: its order key read, then copied into its item)

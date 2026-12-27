@@ -387,6 +387,20 @@ impl OwnedRow {
         self.with_texts(|t| b.add_row(id, t, &self.values))
     }
 
+    /// `add_to` a build's builder if the row fits `within` (`Builder::add_row_within`'s room and spare;
+    /// None: it does); whether it did. `refused`: it didn't the last time (`Builder::add_refused`).
+    pub(crate) fn add_within(&self, b: &mut Builder, within: Option<(usize, usize)>, id: u64, refused: bool) -> io::Result<bool> {
+        let added = match within {
+            _ if refused => self.with_texts(|t| b.add_refused(within, id, t, &self.values))?,
+            None => return self.add_to(b, id).map(|_| true),
+            Some((room, spare)) => self.with_texts(|t| b.add_row_within(room, spare, id, t, &self.values))?,
+        };
+        if added {
+            self.impure.iter().for_each(|&c| b.mark_impure(c));
+        }
+        Ok(added)
+    }
+
     // ---- bytes (a pending record's body, write-path spec §4.1) ----
 
     /// The texts half: the non-NULL texts as (field, `many`, items).

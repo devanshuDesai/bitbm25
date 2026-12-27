@@ -160,7 +160,7 @@ struct Term {
 }
 
 /// `term`'s sort key (see `Term`), its bytes shifted in (no copy through a buffer).
-fn key(term: &[u8]) -> (u64, u32) {
+pub(crate) fn key(term: &[u8]) -> (u64, u32) {
     let k = match term.first_chunk::<8>() {
         Some(b) => u64::from_be_bytes(*b),
         None => (be(term) << (8 * (7 - term.len()))) << 8,
@@ -175,7 +175,7 @@ fn be(bytes: &[u8]) -> u64 {
 
 /// Multiply-shift hashing of a term whose key is `key`, under the odd multiplier `m`: the key and
 /// length, then each further 8 bytes. The table's index is the high bits.
-fn hash(term: &[u8], key: u64, m: u64) -> u64 {
+pub(crate) fn hash(term: &[u8], key: u64, m: u64) -> u64 {
     let mut h = (key ^ term.len() as u64).wrapping_mul(m);
     for c in term.get(8..).unwrap_or_default().chunks(8) {
         h = (h.rotate_left(32) ^ be(c)).wrapping_mul(m);
@@ -284,15 +284,25 @@ impl RowScratch {
     fn sort(&mut self) {
         let RowScratch { text, terms, sorted, .. } = self;
         sorted.clear();
-        sorted.extend(terms.iter().enumerate().map(|(at, t)| u128::from(t.key) << 64 | u128::from(t.capped_len) << 32 | at as u128));
-        sorted.sort_unstable();
-        let bytes = |o: &u128| {
-            let t = &terms[*o as u32 as usize];
+        sorted.extend(terms.iter().enumerate().map(|(at, t)| place(t.key, t.capped_len, at as u32)));
+        sort_terms(sorted, |at| {
+            let t = &terms[at as usize];
             &text.as_bytes()[t.start..t.end]
-        };
-        for run in sorted.chunk_by_mut(|a, b| a >> 32 == b >> 32).filter(|r| r.len() > 1) {
-            run.sort_unstable_by(|a, b| bytes(a).cmp(bytes(b)));
-        }
+        });
+    }
+}
+
+/// What `sort_terms` sorts: a term's `key` and the number its caller gives it.
+pub(crate) fn place(key: u64, capped_len: u32, number: u32) -> u128 {
+    u128::from(key) << 64 | u128::from(capped_len) << 32 | u128::from(number)
+}
+
+/// Orders distinct terms, each one's `place`, by their bytes, which `bytes` gives by number.
+#[inline]
+pub(crate) fn sort_terms<'t>(places: &mut [u128], bytes: impl Fn(u32) -> &'t [u8]) {
+    places.sort_unstable();
+    for run in places.chunk_by_mut(|a, b| a >> 32 == b >> 32).filter(|r| r.len() > 1) {
+        run.sort_unstable_by(|a, b| bytes(*a as u32).cmp(bytes(*b as u32)));
     }
 }
 

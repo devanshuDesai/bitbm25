@@ -11,7 +11,10 @@ use std::io::{self, Write};
 use crate::value::pg_cmp;
 use crate::{invalid, Arr, ColumnKind, ColumnSpec, Decimal, Value};
 
+mod build;
 pub(crate) mod stream;
+
+pub(crate) use build::ColumnBuild;
 
 /// Summary flags.
 pub(crate) const HAS_NAN: u8 = 1; // a float or numeric NaN among the values
@@ -727,34 +730,10 @@ pub(crate) fn write_planned_dict<'e>(n: usize, body: usize, index: &[u64], entry
     write_dict(n, entry, Some(w)).map(drop)
 }
 
-/// The bytes of a dictionary of `entries` (strictly ascending).
-pub(crate) fn dict_bytes<E: AsRef<[u8]>>(entries: &[E]) -> Vec<u8> {
-    let entry = |i: usize| Ok(Cow::Borrowed(entries[i].as_ref()));
-    let (body, index) = write_dict(entries.len(), &entry, None).expect("in memory");
-    let mut out = Vec::with_capacity(dict_len(entries.len(), body));
-    write_planned_dict(entries.len(), body, &index, &entry, &mut out).expect("in memory");
-    out
-}
-
 /// What an encoder reads: values by position, borrowed where they can be.
 pub(crate) trait Source {
     fn len(&self) -> usize;
     fn get(&self, i: usize) -> Value<'_>;
-}
-
-/// Values in memory as a source.
-pub(crate) struct Values<'v>(pub(crate) &'v [Value<'static>]);
-
-impl Source for Values<'_> {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-    fn get(&self, i: usize) -> Value<'_> {
-        match &self.0[i] {
-            Value::Keyword(k) => Value::Keyword(Cow::Borrowed(k)), // no copy of the bytes
-            v => v.clone().shorten(),
-        }
-    }
 }
 
 /// How a column is encoded: by the smallest size, or as a given values tag.
@@ -1006,8 +985,8 @@ impl Write for Same<'_> {
     }
 }
 
-/// A keyword column's dictionary from its values (sorted, distinct): its entries and plan.
-pub(crate) fn dict_of(values: &[Value]) -> Vec<Vec<u8>> {
+/// The keywords among these values, sorted, each once.
+pub(crate) fn dict_of<'v>(values: impl Iterator<Item = &'v Value<'static>>) -> Vec<&'v [u8]> {
     let mut set = std::collections::BTreeSet::new();
     for v in values {
         match v {
@@ -1016,22 +995,16 @@ pub(crate) fn dict_of(values: &[Value]) -> Vec<Vec<u8>> {
             _ => {}
         }
     }
-    set.into_iter().map(<[u8]>::to_vec).collect()
+    set.into_iter().collect()
 }
 
 impl ColumnData {
     /// A column of `values`, one per row in row order (each one `fits` checked), in its smallest
     /// encoding.
     pub(crate) fn build(spec: ColumnSpec, impure: bool, values: &[Value<'static>]) -> ColumnData {
-        let mut secs: [Vec<u8>; 4] = Default::default();
-        let entries = if spec.kind == ColumnKind::Keyword { dict_of(values) } else { Vec::new() };
-        let find = |_: usize, _: usize, k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
-        let bytes = dict_bytes(&entries);
-        let write = |w: &mut dyn Write| w.write_all(&bytes);
-        let plan = (spec.kind == ColumnKind::Keyword).then(|| DictPlan { len: bytes.len(), write: &write, code: &find });
-        let [a, b, c, d] = &mut secs;
-        let tags = encode(&spec, &Values(values), plan.as_ref(), Pick::Smallest, [a, b, c, d]).expect("writing to memory");
-        ColumnData::from_sections(spec, impure, tags, secs, values.len()).expect("a column encodes to what it reads")
+        let mut b = ColumnBuild::of(spec, values);
+        b.impure = impure;
+        b.finish(None)
     }
 
     /// A column from its sections in memory.
@@ -1254,6 +1227,24 @@ impl ColumnData {
             }
             (0..seq.blocks()).map(|k| head_of(seq, b, k)).collect()
         })
+    }
+
+    /// The heap of the block headers that a merge's reads leave behind (`heads_of`): an array's elements',
+    /// and its row starts'. (A merge reads a column of one value a row without them: `element_ref`.)
+    pub(crate) fn heads_bytes(&self) -> [u64; 2] {
+        let of = |seq: &Seq| match seq.blocks().saturating_mul(std::mem::size_of::<Head>()) {
+            n if n > CACHE_CAP => 0,
+            n => n as u64,
+        };
+        self.code.as_ref().and_then(|c| Some([of(&c.elems), of(c.starts.as_ref()?)])).unwrap_or_default()
+    }
+
+    /// What a merge leaves of `heads_bytes`, once the widths of the live rows were read: what is kept by
+    /// now (the row starts, unless each of those rows is NULL), and the elements' if a live row has `some`.
+    fn heads_left(&self, some: bool) -> u64 {
+        let [elements, starts] = self.heads_bytes();
+        let kept = |which: usize| self.heads[which].get().is_some();
+        (if some || kept(0) { elements } else { 0 }) + if kept(1) { starts } else { 0 }
     }
 
     /// Block `k`'s header of sequence `seq`: kept, or parsed now.
@@ -2200,12 +2191,14 @@ fn wide_kept(kind: &ColumnKind, vals: usize) -> usize {
 /// merged entries (reserved exactly, sorted in place), the merge's heads and the dictionary's
 /// index; and the widest live row decoded whole, each range element in its own box (G5), with its
 /// rebuilt keywords (at most the largest input's values section, `elements_of`), the summary's two
-/// kept values and the entries rebuilt around them.
-pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData>], live: usize, kept: &dyn Fn(usize, usize) -> bool, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<u64> {
+/// kept values and the entries rebuilt around them. Apart from that, as the second number: what the
+/// inputs keep once they are read (`heads_left`), since every column's stays.
+pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData>], live: usize, kept: &dyn Fn(usize, usize) -> bool, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<(u64, u64)> {
     let keyword = spec.kind == ColumnKind::Keyword;
-    let (mut elements, mut plain, mut widest) = (0usize, 0usize, 0usize);
+    let (mut elements, mut plain, mut widest, mut left) = (0usize, 0usize, 0usize, 0u64);
     for (s, c) in inputs.iter().enumerate() {
         let Some(c) = c else { continue };
+        let before = elements;
         let is_plain = keyword && c.code.as_ref().and_then(|k| k.dict).is_none();
         for r in 0..c.rows {
             if r % COLUMN_TICK == 0 && tick(COLUMN_TICK.min(c.rows - r)) {
@@ -2223,6 +2216,7 @@ pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData
                 plain += w;
             }
         }
+        left += c.heads_left(elements > before);
     }
     let elements = if spec.multi { elements } else { live };
     let widest = if spec.multi { widest } else { 1 };
@@ -2245,7 +2239,7 @@ pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData
             + n * (8 + std::mem::size_of::<Option<Cow<[u8]>>>()) + 8 * entries.div_ceil(16) // the merge's cursors and heads, the index
             + (n + 8) * payload; // the heads' and the dictionary's rebuilt entries
     }
-    Ok(b as u64)
+    Ok((b as u64, left))
 }
 
 /// `merge_column`, in exact mode for a prepared merge (R14 E7): the `PLAIN` inputs' references
@@ -2628,9 +2622,7 @@ mod tests {
 
     /// A column built under `tag` (a scalar number column builders keep PLAIN, packed here).
     fn build_tagged(spec: &ColumnSpec, values: &[Value<'static>], tag: u16) -> super::ColumnData {
-        let mut secs: [Vec<u8>; 4] = Default::default();
-        let [a, b, c, d] = &mut secs;
-        let tags = super::encode(spec, &super::Values(values), None, super::Pick::Tag(tag), [a, b, c, d]).unwrap();
+        let (tags, secs) = super::ColumnBuild::of(spec.clone(), values).sections(None, super::Pick::Tag(tag)).unwrap();
         super::ColumnData::from_sections(spec.clone(), false, tags, secs, values.len()).unwrap()
     }
 
@@ -2984,14 +2976,7 @@ mod tests {
         // no builder picks DICT for it: the row decodes past the coded column's bytes
         assert_eq!(super::ColumnData::build(spec.clone(), false, &values).tags()[1], super::PLAIN);
         // forced (as a crafted segment would be): the row reads as NULL, and check refuses it
-        let entries = super::dict_of(&values);
-        let find = |_: usize, _: usize, k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
-        let dict = super::dict_bytes(&entries);
-        let write = |w: &mut dyn std::io::Write| w.write_all(&dict);
-        let plan = super::DictPlan { len: dict.len(), write: &write, code: &find };
-        let mut secs: [Vec<u8>; 4] = Default::default();
-        let [a, b, c, d] = &mut secs;
-        let tags = super::encode(&spec, &super::Values(&values), Some(&plan), super::Pick::Tag(super::DICT), [a, b, c, d]).unwrap();
+        let (tags, secs) = super::ColumnBuild::of(spec.clone(), &values).sections(None, super::Pick::Tag(super::DICT)).unwrap();
         let vals_len = secs[1].len();
         assert!(vals_len < 200 << 10, "{vals_len}");
         let col = super::ColumnData::from_sections(spec, false, tags, secs, values.len()).unwrap();
@@ -3057,6 +3042,50 @@ mod tests {
 
     /// Security review: a merge refuses an input dictionary out of order or undecodable
     /// (`index-corrupt`) rather than dropping or miscoding its values.
+    /// `merge_column_bound` counts the block headers that the merge leaves in its input: for arrays whose
+    /// live rows need them, and nothing for other columns or past `CACHE_CAP`.
+    #[test]
+    fn a_merge_keeps_the_headers_that_are_counted() {
+        use super::{ColumnBuild, ColumnData, Head};
+        use crate::ColumnKind;
+        let word = |i: usize| Value::Keyword(format!("word {}", i % 9).into_bytes().into());
+        let int = |i: usize| Value::Int(i as i64 % 50);
+        let array = |n: usize, v: &dyn Fn(usize) -> Value<'static>| Value::Multi((0..n).map(v).collect::<Vec<_>>().into());
+        // a column's kind, whether it is an array, its values, the live rows, and which headers stay
+        type Case<'a> = (ColumnKind, bool, &'a dyn Fn(usize) -> Value<'static>, &'a dyn Fn(usize) -> bool, [bool; 2]);
+        let all = |_: usize| true;
+        let cases: [Case; 10] = [
+            (ColumnKind::Keyword, false, &word, &all, [false, false]),
+            (ColumnKind::Float, false, &|i| Value::Float((i % 5) as f64), &all, [false, false]),
+            (ColumnKind::Int, false, &int, &all, [false, false]),
+            (ColumnKind::Keyword, true, &|i| array(i % 3, &word), &all, [true, true]),
+            (ColumnKind::Int, true, &|i| array(i % 3, &int), &all, [true, true]),
+            (ColumnKind::Keyword, true, &|_| Value::Null, &all, [false, false]),
+            (ColumnKind::Int, true, &|_| Value::Null, &all, [false, false]),
+            (ColumnKind::Int, true, &|i| if i % 2 == 0 { Value::Null } else { array(0, &int) }, &all, [false, true]),
+            // the rows with elements are deleted
+            (ColumnKind::Int, true, &|i| if i % 2 == 0 { Value::Null } else { array(2, &int) }, &|i| i % 2 == 0, [false, false]),
+            (ColumnKind::Keyword, true, &|i| array(i % 2 * 2, &word), &|i| i % 2 == 0, [false, true]),
+        ];
+        for (at, (kind, multi, value, live, stay)) in cases.into_iter().enumerate() {
+            for n in [500, 20_000] {
+                let what = format!("case {at}, {kind:?}, multi {multi}, {n} rows");
+                let spec = ColumnSpec::new(kind.clone(), multi);
+                let c = ColumnBuild::of(spec.clone(), &(0..n).map(value).collect::<Vec<_>>()).finish(None);
+                let kept = |c: &ColumnData| [0, 1].map(|w| c.heads[w].get().map_or(0, |h| (h.capacity() * std::mem::size_of::<Head>()) as u64));
+                assert_eq!(kept(&c), [0, 0], "{what}: nothing has read it");
+                assert!(c.code.is_some() || !multi, "{what}: encoded, so it has headers to keep");
+                let rows: Vec<(u32, u32, u32)> = (0..n).filter(|&r| live(r)).map(|r| (0, 0, r as u32)).collect();
+                let (_, counted) = super::merge_column_bound(&spec, &[Some(&c)], rows.len(), &|_, r| live(r), &mut |_| false).unwrap();
+                super::merge_column(&spec, false, &[Some(&c)], &rows, None, "t").unwrap();
+                assert_eq!(kept(&c).iter().sum::<u64>(), counted, "{what}, {:?}", c.tags());
+                if n == 500 {
+                    assert_eq!(kept(&c).map(|k| k > 0), stay, "{what}: elements, row starts");
+                }
+            }
+        }
+    }
+
     #[test]
     fn merge_refuses_corrupt_dictionaries() {
         let spec = ColumnSpec::new(K::Keyword, false);
