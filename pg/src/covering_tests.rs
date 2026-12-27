@@ -2283,4 +2283,35 @@ mod tests {
         assert!(plan_of(sum).contains("fo_idx"), "built again: {}", plan_of(sum));
         assert_eq!(answer(), "5000000.5");
     }
+
+    /// The same of an array's numbers: Postgres keeps the index as `numeric(10,2)[]` becomes `numeric[]`.
+    #[pg_test]
+    fn an_array_without_its_scale_asks_for_a_rebuild() {
+        Spi::run(
+            "CREATE TABLE fa (id int, body text, n numeric(10,2)[]); INSERT INTO fa SELECT g, 'w' || g % 5, ARRAY[g, g + 0.5] FROM generate_series(1, 20000) g;
+             CREATE INDEX fa_idx ON fa USING bitbm25 (body, n); ANALYZE fa; SET LOCAL enable_seqscan = off;
+             CREATE FUNCTION pg_temp.refused(sql text) RETURNS text LANGUAGE plpgsql AS $f$
+             DECLARE d text;
+             BEGIN EXECUTE sql; RETURN 'answered';
+             EXCEPTION WHEN object_not_in_prerequisite_state THEN GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL; RETURN d; END $f$",
+        )
+        .unwrap();
+        let file = || Spi::get_one::<pg_sys::Oid>("SELECT pg_relation_filenode('fa_idx')::oid").unwrap().unwrap();
+        let refused = |sql: &str| Spi::get_one::<String>(&format!("SELECT pg_temp.refused($q${sql}$q$)")).unwrap().unwrap();
+        let (filter, matched) = ("SELECT string_agg(id::text, ',') FROM fa WHERE n @> '{7.5}'", "SELECT count(*) FROM fa WHERE body ==> 'w2' AND n @> '{7.5}'");
+        let ids = || Spi::get_one::<String>(filter).unwrap().unwrap();
+        assert!(plan_of(filter).contains("fa_idx"), "{}", plan_of(filter));
+        assert_eq!((ids().as_str(), refused(matched).as_str()), ("7", "answered"));
+        let was = file();
+        Spi::run("ALTER TABLE fa ALTER n TYPE numeric[]").unwrap();
+        assert_eq!(file(), was, "the index as it was");
+        assert!(!plan_of(filter).contains("fa_idx"), "{}", plan_of(filter));
+        assert_eq!(ids(), "7");
+        assert_eq!(refused(matched), "Index column 2 was built from numeric(10,2)[]; the table's column is numeric[] now.");
+        assert_eq!(refused("INSERT INTO fa VALUES (0, 'w1', '{1.234}')"), "The index holds this column with 2 digits after the point, as the column's type was when it was built.");
+        Spi::run("REINDEX INDEX fa_idx; INSERT INTO fa VALUES (0, 'w2', '{7.5, 1.234}')").unwrap();
+        assert!(plan_of(filter).contains("fa_idx"), "built again: {}", plan_of(filter));
+        assert_eq!(refused(matched), "answered");
+        assert_eq!(Spi::get_one::<i64>(matched).unwrap(), Some(2));
+    }
 }

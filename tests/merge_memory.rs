@@ -896,6 +896,29 @@ fn estimate_covers_each_class() {
     }
 }
 
+/// The estimate counts the block headers of every array column once, and only where a live row needs
+/// them: what eight more columns add to E7 grows with the rows by those headers alone.
+#[test]
+fn array_headers_are_counted_once() {
+    let _g = serial();
+    let e7 = |columns: usize, rows: u64, null: bool| {
+        let mut s = Schema::new(SchemaId { base: 3040, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Int, true); columns]);
+        s.order_field = Some(0);
+        let value = |id: u64| if null { Value::Null } else { Value::Multi(vec![Value::Int(id as i64 % 50)].into()) };
+        let part = input(Some(&s), 0..rows, 44, |id, _| (vec![Some("a".into())], vec![value(id); columns])).part;
+        let d = scratch("heads");
+        let p = merge_of(&mcase("heads", vec![part], Some(s)), 1).scratch(&d).prepare().unwrap();
+        let e7 = oracle::estimate_charges(&p).into_iter().find(|c| c.1 == "E7 columns").unwrap().2;
+        drop(p);
+        let _ = std::fs::remove_dir_all(&d);
+        e7
+    };
+    let grown = |null: bool| (e7(9, 6_400, null) - e7(1, 6_400, null)) - (e7(9, 640, null) - e7(1, 640, null));
+    // a header of 32 bytes for 64 entries: 100 blocks of elements and 101 of row starts, against 10 and 11
+    assert_eq!(grown(false), 8 * 32 * (201 - 21));
+    assert_eq!(grown(true), 0, "no live row reads a header");
+}
+
 #[test]
 fn no_large_growth() {
     let _g = serial();

@@ -251,7 +251,7 @@ of it from `main` called themselves 0.1.0, and
   before, down to a fifth, and do less work.
 - The memory that VACUUM and an inserting statement reserve for a merge now covers the block headers it
   keeps of the segments' array columns: about 5 MB for 10 million rows, and as much again for each
-  element that a row has on average.
+  element that a row has on average. An array column that is NULL in every live row adds nothing.
 - `CREATE INDEX` and `REINDEX` always end with one segment, unless `target_segment_count`,
   `partition_by` or `max_merged_segment_size` asks for more. A build a little larger than
   `maintenance_work_mem` could end with two before.
