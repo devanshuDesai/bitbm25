@@ -2801,7 +2801,7 @@ mod tests {
             (ColumnSpec::new(K::Int, false), many(&|_| Value::Null, 130), super::PACKED), // all NULL
             (ColumnSpec::new(K::Int, false), many(&|i| n((i == 70).then_some(5)), 130), super::PACKED),
             (ColumnSpec::new(K::Int, false), many(&|i| n(Some(i as i64)), 1), super::PLAIN), // one row: the header outweighs it
-            (ColumnSpec::new(K::Int, false), many(&|i| n(Some(7 + 0 * i as i64)), 200), super::PACKED), // width 0
+            (ColumnSpec::new(K::Int, false), many(&|_| n(Some(7)), 200), super::PACKED), // width 0
             (ColumnSpec::new(K::Int, false), many(&|i| n(Some(if i % 2 == 0 { i64::MIN } else { i64::MAX })), 200), super::PACKED), // width 64
             (ColumnSpec::new(K::Int, false), many(&|i| n(if i % 7 == 0 { None } else { Some(i as i64 * 1000 - 50_000) }), 1000), super::PACKED),
             (ColumnSpec::new(K::Timestamp, false), many(&|i| Value::Time(i as i64 * 1_000_000 + 7), 500), super::PACKED),
