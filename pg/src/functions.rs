@@ -1697,6 +1697,11 @@ impl Doc {
         unsafe {
             let whole: *mut pg_sys::Node = pg_sys::copyObjectImpl(expr.cast()).cast();
             pg_sys::ChangeVarNodes(whole, varno, 1, 0);
+            // (an index's expression is compared whole; it reads `old` and `new` alike)
+            #[cfg(feature = "pg18")]
+            for v in PgList::<pg_sys::Var>::from_pg(pg_sys::pull_vars_of_level(whole, 0)).ptrs() {
+                (*v).varreturningtype = pg_sys::VarReturningType::VAR_RETURNING_DEFAULT;
+            }
             let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
             let heap = pg_sys::table_open(relid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let indexes: Vec<pg_sys::Oid> = PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(heap)).iter_oid().collect();

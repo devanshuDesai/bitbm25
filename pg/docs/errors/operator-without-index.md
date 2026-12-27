@@ -16,7 +16,7 @@
 
 Over a partitioned table or an inheritance parent, each partition (or child) is searched through its own bitbm25 index, so every one the query doesn't prune needs one, as Postgres's partitioned indexes give it (`CREATE INDEX ON <parent> USING bitbm25 (..)`). The message names the partition without one: a partition attached after `CREATE INDEX ON ONLY <parent>` that never got its own, or an inheritance child (or the inheritance parent itself, whose own rows are searched through its own index).
 
-In a `WHERE` or `ON` clause a scan of the index answers the `==>` on a column of a table that the same query level reads. Anywhere else, and in a correlated subquery whose document is a column of the outer query's row, the planner binds it to the index of its column as `bitbm25.match_bound`, which tests each row. These call the operator itself, and raise `==> has no bitbm25 index to read its left side with` (0A000) at the first row that reaches it:
+In a `WHERE` or `ON` clause a scan of the index answers the `==>` on a column of a table that the same query level reads. Anywhere else, in a correlated subquery whose document is a column of the outer query's row, and on the row that an `INSERT` writes (`RETURNING`, `ON CONFLICT DO UPDATE`, `excluded`, a policy's or view's check), the planner binds it to the index of its column as `bitbm25.match_bound`, which tests each row. These call the operator itself, and raise `==> has no bitbm25 index to read its left side with` (0A000) at the first row that reaches it:
 
 - a left side that no index of its table holds: a column without one, a constant, a trigger's `WHEN`, a `CHECK` constraint, PL/pgSQL's `NEW.body`;
 - outside `WHERE` and `ON`, a column whose only index is partial, with a predicate that `WHERE` doesn't imply, or retired;
@@ -26,7 +26,7 @@ In a `WHERE` or `ON` clause a scan of the index answers the `==>` on a column of
 - a `==>` in the select list of a subquery on the nullable side of an outer join that only the outer query's `WHERE` reads: `.. LEFT JOIN (SELECT id, coalesce(body ==> 'w1', false) AS m FROM t) s ON .. WHERE s.m IS NOT TRUE`. Name `s.m` in the outer select list too, and it answers;
 - the output of a subquery that Postgres plans on its own (one with `LIMIT`, `DISTINCT` or `GROUP BY`): write the `==>` inside it;
 - in a correlated subquery that Postgres doesn't pull up, a document of the outer query's row that the rules above leave without an index (for a partial one, the outer query's `WHERE` must imply the predicate), and further: with `==> ANY (..)`; of a partitioned table where the outer query groups or aggregates and the subquery is in its select list or `HAVING` (a group's text may be that of rows in several partitions); and one in a subquery that also has an `EXISTS` comparing the result of a `==>` or of an SQL function (`EXISTS (SELECT 1 FROM f WHERE f.flag = (d.body ==> 'w1'))`), of which Postgres makes a second plan where a column's query level can't be told;
-- the row an `INSERT` writes: its `RETURNING`, `ON CONFLICT DO UPDATE` and a policy's `WITH CHECK`;
+- the row an `INSERT` writes, where the table's only index is partial (an `INSERT` has no `WHERE` to imply its predicate) or two indexes read the column differently;
 - a `==>` in or over a `UNION ALL` whose arms Postgres flattens into the outer query, unless it is in an arm's own `WHERE`: `SELECT .. FROM (SELECT id, body FROM t UNION ALL SELECT id, body FROM t) u WHERE u.body ==> ..` (one table can stand in two arms, and their scans couldn't be told apart);
 - over an inheritance parent, a `==>` outside `WHERE` and `ON`, and one whose query text comes from another table, in a join clause the join itself evaluates (a hash or merge join, the parent outside a `LEFT JOIN`, a semi- or anti-join): the children's indexes belong to no index of the parent that could say how to analyze each row. A nested loop that passes the query text into each child's scan answers it, but which join Postgres picks depends on costs. Over a partitioned table the same join answers: the planner binds the clause to `bitbm25.match_bound_part`, which analyzes each row with its own partition's index.
 
@@ -40,7 +40,7 @@ CREATE INDEX ON <table> USING bitbm25 (<column>); or add the partial index's pre
 
 Of two indexes that read the column differently, drop one or take it out of planning: `ALTER INDEX <index> SET (retired = true)`.
 
-Where the planner can't tell the index (an inserted row, an outer query's group), search in a subquery's `WHERE` over the searched table, joined back by its key:
+Where the planner can't tell the index (an outer query's group), search in a subquery's `WHERE` over the searched table, joined back by its key:
 
 ```sql
 SELECT d.id, (SELECT count(*) FROM alerts a WHERE EXISTS (SELECT 1 FROM docs d2 WHERE d2.id = d.id AND d2.body ==> a.query)) AS alerts

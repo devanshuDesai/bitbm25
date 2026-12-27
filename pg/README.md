@@ -85,7 +85,7 @@ the repository root, builds the release set.
   UNION ALL` of the unmatched rows.
 - A `==>` outside `WHERE` and `ON` gives the index's answer too: in a select list, `CASE`, `ORDER
   BY`, `GROUP BY`, `HAVING`, an aggregate's or a window's `FILTER`, `UPDATE .. SET`, `RETURNING`, a
-  `MERGE` condition, a policy's `WITH CHECK` on `UPDATE`. **`WHERE` is the fast place.** There the
+  `MERGE` condition, `ON CONFLICT DO UPDATE`, a policy's `WITH CHECK`. **`WHERE` is the fast place.** There the
   index finds the matching rows; elsewhere each row that reaches the expression is analyzed and
   tested (`bitbm25.match_bound` in `EXPLAIN`), several microseconds a row and more for long texts,
   except in a `FILTER` whose aggregate the index computes (see the aggregates below). It adds
@@ -93,7 +93,7 @@ the repository root, builds the release set.
   partial index counts only if `WHERE` implies its predicate. Where several indexes hold the column,
   they must have the same analyzers and `position_gaps`; the oldest of those with `positions = true`
   answers, or the oldest if none has it. [operator-without-index](docs/errors/operator-without-index.md) lists
-  what stays an error, such as a `==>` on an inserted row or over a `UNION ALL`.
+  what stays an error, such as a `==>` on the output of a subquery with `LIMIT` or over a `UNION ALL`.
 - In a correlated subquery that Postgres plans on its own, a `==>` on the outer query's row is tested in the
   same way, by the index of the outer table. So stored queries find the documents they match:
   `SELECT d.id, (SELECT count(*) FROM alerts a WHERE d.body ==> a.query) FROM docs d`.

@@ -40,6 +40,8 @@ for my $case (
 	# (planned before the table whose index reads it is looked at)
 	["SELECT count(*) FROM t WHERE (SELECT t.body ==> 'y2')", $hits],
 	["SELECT count(*) FROM p WHERE (SELECT count(*) FROM plain WHERE p.body ==> 'y2') = 2", $hits],
+	["INSERT INTO t VALUES (-1, 'x y2') RETURNING body ==> 'y2'", 't'],
+	["DELETE FROM t WHERE id = -1 RETURNING id", '-1'],
 	["SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET min_parallel_table_scan_size = 0; SELECT count(*) FILTER (WHERE body ==> 'y2') FROM t", $hits])
 {
 	is($node->safe_psql('postgres', $case->[0]), $case->[1], "a session's first statement: $case->[0]");

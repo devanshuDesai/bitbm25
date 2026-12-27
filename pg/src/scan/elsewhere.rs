@@ -1,6 +1,6 @@
 //! A `==>` whose document no scan of its query level returns: a row of a query around it, which the
-//! level gets as a parameter. No table there has an index that holds it, so neither a scan nor
-//! `shape::bind_outside` can answer it. While Postgres simplifies the level's expressions the document
+//! level gets as a parameter, or the row that an INSERT writes. No table that the level scans has an index
+//! that holds it, so neither a scan nor `shape::bind_outside` can answer it. While Postgres simplifies the level's expressions the document
 //! still names its table; that is when Postgres asks `bitbm25.match_support`, the planner support function
 //! of `==>`, which writes `bitbm25.match_bound` on the index that reads the document.
 
@@ -45,7 +45,7 @@ pub unsafe extern "C-unwind" fn bitbm25_match_support(fcinfo: pg_sys::FunctionCa
         if (*req).type_ != pg_sys::NodeTag::T_SupportRequestSimplify || (*req).root.is_null() || (*(*req).root).parse.is_null() {
             return pg_sys::Datum::from(0);
         }
-        if !elements((*(*req).fcall).args).first().is_some_and(|&doc| from_elsewhere(doc)) {
+        if !elements((*(*req).fcall).args).first().is_some_and(|&doc| from_elsewhere((*(*req).root).parse, doc)) {
             return pg_sys::Datum::from(0);
         }
         pg_sys::Datum::from(bind((*req).root, (*req).fcall))
@@ -63,20 +63,30 @@ unsafe fn elements<'a>(list: *mut pg_sys::List) -> &'a [*mut pg_sys::Node] {
     unsafe { if list.is_null() { &[] } else { std::slice::from_raw_parts((*list).elements.cast(), (*list).length as usize) } }
 }
 
-/// Whether `doc` may come from elsewhere: it reads a column that no scan of its level returns, or it is
-/// an expression that these plain reads don't follow.
-unsafe fn from_elsewhere(doc: *mut pg_sys::Node) -> bool {
+/// Whether relation `varno` of `parse` is the row that it inserts, or the one that ON CONFLICT kept it from
+/// inserting (`excluded`): no FROM holds either.
+unsafe fn inserted(parse: *mut pg_sys::Query, varno: i32) -> bool {
+    // SAFETY: a query's own nodes.
+    unsafe {
+        let conflict = (*parse).onConflict;
+        (*parse).commandType == pg_sys::CmdType::CMD_INSERT && (varno == (*parse).resultRelation || !conflict.is_null() && varno == (*conflict).exclRelIndex)
+    }
+}
+
+/// Whether `doc`, of an expression of `parse`, may come from elsewhere: it reads a column that no scan of
+/// `parse`'s own returns, or it is an expression that these plain reads don't follow.
+unsafe fn from_elsewhere(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> bool {
     // SAFETY: a planner expression, read by its tags. (No deeper than Postgres's own walks of it.)
     unsafe {
         if doc.is_null() {
             return false;
         }
         match tag(doc) {
-            pg_sys::NodeTag::T_Var => (*doc.cast::<pg_sys::Var>()).varlevelsup > 0,
+            pg_sys::NodeTag::T_Var => (*doc.cast::<pg_sys::Var>()).varlevelsup > 0 || inserted(parse, (*doc.cast::<pg_sys::Var>()).varno),
             pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => false,
-            pg_sys::NodeTag::T_RelabelType => from_elsewhere((*doc.cast::<pg_sys::RelabelType>()).arg.cast()),
-            pg_sys::NodeTag::T_OpExpr => elements((*doc.cast::<pg_sys::OpExpr>()).args).iter().any(|&a| from_elsewhere(a)),
-            pg_sys::NodeTag::T_FuncExpr => elements((*doc.cast::<pg_sys::FuncExpr>()).args).iter().any(|&a| from_elsewhere(a)),
+            pg_sys::NodeTag::T_RelabelType => from_elsewhere(parse, (*doc.cast::<pg_sys::RelabelType>()).arg.cast()),
+            pg_sys::NodeTag::T_OpExpr => elements((*doc.cast::<pg_sys::OpExpr>()).args).iter().any(|&a| from_elsewhere(parse, a)),
+            pg_sys::NodeTag::T_FuncExpr => elements((*doc.cast::<pg_sys::FuncExpr>()).args).iter().any(|&a| from_elsewhere(parse, a)),
             _ => true,
         }
     }
@@ -90,7 +100,7 @@ unsafe fn bound(root: *mut pg_sys::PlannerInfo, doc: *mut pg_sys::Node, query: *
     unsafe {
         let d = Doc::of(root, doc)?;
         let (q, varno, table, _) = d.base?;
-        if d.up == 0 || d.through_queries() || exists_compares(root) {
+        if d.up == 0 && !inserted(q, varno) || d.through_queries() || d.up > 0 && exists_compares(root) {
             return None;
         }
         let rte = pg_sys::list_nth((*q).rtable, varno - 1).cast::<pg_sys::RangeTblEntry>();
@@ -113,7 +123,9 @@ unsafe fn bound(root: *mut pg_sys::PlannerInfo, doc: *mut pg_sys::Node, query: *
         let tableoid = partitioned.then(|| {
             let own: *mut pg_sys::Node = pg_sys::copyObjectImpl(doc.cast()).cast();
             pg_sys::IncrementVarSublevelsUp(own, -(d.up as i32), 0);
-            let t = tableoid_of(own, varno as pg_sys::Index);
+            // (`excluded` has none; its partition is that of the row it met)
+            let row = if inserted(q, varno) { (*q).resultRelation } else { varno };
+            let t = tableoid_of(own, row as pg_sys::Index);
             (*t).varlevelsup = d.up as pg_sys::Index;
             // (a subquery in FROM is planned once the relations beside it have their targets, made from the
             // columns that it read as it was written)

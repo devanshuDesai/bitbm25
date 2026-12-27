@@ -4,7 +4,7 @@
 
 #[pgrx::pg_schema]
 mod tests {
-    use crate::outside_tests::tests::{equal_the_reference, outcome, p_table, plan, rows, t_table, verbose};
+    use crate::outside_tests::tests::{both, changed, equal_the_reference, outcome, p_table, plan, rows, t_table, verbose};
     use pgrx::prelude::*;
 
     const NONE: &str = "0A000 ==> has no bitbm25 index to read its left side with";
@@ -196,5 +196,113 @@ mod tests {
         let stays = "SELECT raw.id, (SELECT (SELECT count(*) FROM f x WHERE EXISTS (SELECT 1 FROM f WHERE f.id = x.id AND d.body ==> 'alpha') OR x.id < 0) FROM d WHERE d.id = 1) FROM raw";
         hashed(stays);
         assert_eq!(rows(stays), ["(1,3000)"]);
+    }
+
+    /// The row that an INSERT writes, in RETURNING and ON CONFLICT DO UPDATE: on u1 as `==>`, on u2 as the
+    /// reference; both end alike.
+    #[pg_test]
+    fn inserted_rows_equal_the_index() {
+        t_table();
+        Spi::run("CREATE TABLE u1 (LIKE t INCLUDING ALL); CREATE TABLE u2 (LIKE t INCLUDING ALL)").unwrap();
+        for sql in [
+            "INSERT INTO {t} SELECT * FROM t WHERE id <= 400 RETURNING id, {m}, NOT {m}, CASE WHEN {m} THEN k END",
+            "INSERT INTO {t} (body, id) SELECT body, id FROM t WHERE id BETWEEN 401 AND 500 RETURNING (SELECT {t.m} FROM flags), (SELECT count(*) FROM o WHERE o.id < 10 AND {t.m}), id",
+            "INSERT INTO {t} SELECT id, k + 1, body FROM t WHERE id BETWEEN 300 AND 700 ON CONFLICT (id) DO UPDATE SET k = excluded.k, flag = {excluded.m} WHERE {t.m} RETURNING id, k, flag, {m}",
+            "INSERT INTO {t} SELECT id, -1, body FROM t WHERE id < 300 ON CONFLICT (id) DO UPDATE SET k = (SELECT count(*) FROM o WHERE o.id < 10 AND {excluded.m}) WHERE NOT {excluded.m} OR {t.m} RETURNING id, k, {m}",
+        ] {
+            let run = |t: &str| {
+                let (got, want) = both(&sql.replace("{t.m}", &format!("{{{t}.m}}")).replace("{t}", t));
+                changed(if t == "u1" { &got } else { &want })
+            };
+            let got = run("u1");
+            assert_eq!(got, run("u2"), "{sql}");
+            assert!(!got.is_empty(), "{sql}");
+            assert_eq!(rows("SELECT * FROM u1 ORDER BY id"), rows("SELECT * FROM u2 ORDER BY id"), "{sql}");
+        }
+        // each version's own text
+        Spi::run("CREATE TABLE v (id int PRIMARY KEY, body text, was boolean, now boolean); CREATE INDEX ON v USING bitbm25 (body, (lower(body || '!'))); INSERT INTO v VALUES (1, 'old one')").unwrap();
+        let meet = "INSERT INTO v VALUES (1, 'new two') ON CONFLICT (id) DO UPDATE SET body = excluded.body, was = v.body ==> 'one', now = excluded.body ==> 'one'";
+        assert_eq!(changed(&format!("{meet} RETURNING was, now, body ==> 'two', lower(body || '!') ==> 'two'")), ["(t,f,t,t)"]);
+        #[cfg(feature = "pg18")]
+        assert_eq!(changed("INSERT INTO v VALUES (1, 'third'), (2, 'other') ON CONFLICT (id) DO UPDATE SET body = excluded.body RETURNING id, old.body ==> 'two', new.body ==> 'third', lower(old.body || '!') ==> 'two', (SELECT old.body ==> 'two')"), ["(1,t,t,t,t)", "(2,,f,,)"]);
+        // a query's own rows beside it
+        assert_eq!(changed("INSERT INTO v SELECT 10 + x.id, x.body FROM (SELECT id, body FROM t WHERE body ==> 'w1' ORDER BY id LIMIT 2) x RETURNING id, body ==> 'w1'"), ["(11,t)", "(21,t)"]);
+    }
+
+    /// A policy's and a view's checks of the row that an INSERT makes, and of the one it meets.
+    #[pg_test]
+    fn checks_of_inserted_rows() {
+        Spi::run(
+            "CREATE TABLE sec (id int PRIMARY KEY, body text); INSERT INTO sec VALUES (1, 'open one'), (2, 'shut two'); CREATE INDEX ON sec USING bitbm25 (body);
+             CREATE VIEW open_sec AS SELECT * FROM sec WHERE body ==> 'open' WITH CHECK OPTION;
+             ALTER TABLE sec ENABLE ROW LEVEL SECURITY; CREATE POLICY see ON sec FOR SELECT USING (true);
+             CREATE POLICY add ON sec FOR INSERT WITH CHECK (body ==> 'open'); CREATE POLICY keep ON sec FOR UPDATE USING (body ==> 'open OR ajar') WITH CHECK (body ==> 'open');
+             CREATE ROLE clerk; GRANT SELECT, INSERT, UPDATE ON sec TO clerk; SET ROLE clerk",
+        )
+        .unwrap();
+        let results = [
+            "INSERT INTO sec VALUES (3, 'open three') RETURNING id",
+            "INSERT INTO sec VALUES (4, 'closed four') RETURNING id",
+            "INSERT INTO sec VALUES (1, 'open again') ON CONFLICT (id) DO UPDATE SET body = excluded.body RETURNING body",
+            "INSERT INTO sec VALUES (1, 'open again') ON CONFLICT (id) DO UPDATE SET body = 'closed' RETURNING body",
+            "INSERT INTO sec VALUES (2, 'open again') ON CONFLICT (id) DO UPDATE SET body = excluded.body RETURNING body",
+        ]
+        .map(outcome);
+        Spi::run("RESET ROLE").unwrap();
+        const REFUSED: &str = "42501 new row violates row-level security policy";
+        assert_eq!((results[0].as_str(), results[2].as_str()), ("gives 3", "gives open again"));
+        assert!(results[1].starts_with(REFUSED) && results[3].starts_with(REFUSED) && results[4].starts_with("42501"), "{results:?}");
+        assert_eq!(rows("SELECT * FROM sec ORDER BY id"), ["(1,\"open again\")", "(2,\"shut two\")", "(3,\"open three\")"]);
+        assert_eq!(outcome("INSERT INTO open_sec VALUES (5, 'open five') RETURNING id"), "gives 5");
+        assert!(outcome("INSERT INTO open_sec VALUES (6, 'closed') RETURNING id").starts_with("44000"));
+    }
+
+    /// A row inserted into a partitioned table is read by the index of the partition it goes to, and
+    /// `excluded` by that of the row it met.
+    #[pg_test]
+    fn inserted_rows_of_partitions() {
+        p_table();
+        Spi::run("CREATE UNIQUE INDEX ON p (id); CREATE TABLE copy AS SELECT * FROM p; TRUNCATE p").unwrap();
+        for sql in [
+            "INSERT INTO p SELECT * FROM copy RETURNING id, {m}, (SELECT {p.m} FROM hits LIMIT 1)",
+            "INSERT INTO p SELECT * FROM copy ON CONFLICT (id) DO UPDATE SET flag = {excluded.m} WHERE NOT {p.m} OR {excluded.m} RETURNING id, flag, {m}",
+        ] {
+            let (got, want) = both(sql);
+            Spi::run("CREATE TABLE before AS SELECT * FROM p").unwrap();
+            let got = changed(&got);
+            Spi::run("TRUNCATE p; INSERT INTO p SELECT * FROM before; DROP TABLE before").unwrap();
+            assert_eq!(got, changed(&want), "{sql}");
+            assert!(got.len() > 1000, "{sql}");
+        }
+        // one text, read by two partitions' indexes
+        assert_eq!(changed("INSERT INTO p (id, body) VALUES (-1, 'W1, x'), (1999000, 'W1, x') RETURNING id, body ==> 'w1'"), ["(-1,t)", "(1999000,t)"]);
+        Spi::run("DELETE FROM p WHERE id = 1500").unwrap();
+        assert_eq!(changed("INSERT INTO p (id, body) VALUES (1500, 'W1, x') RETURNING body ==> 'w1', body ==> 'W1,'"), ["(f,t)"]);
+    }
+
+    /// Which index reads an inserted row: no WHERE implies a partial one's predicate; of two that read
+    /// it differently, none.
+    #[pg_test]
+    fn the_index_that_reads_an_inserted_row() {
+        Spi::run("CREATE TABLE c (id int, body text); CREATE INDEX c_some ON c USING bitbm25 (body) WHERE id > 0").unwrap();
+        let sql = "INSERT INTO c VALUES (1, 'Alpha,beta') RETURNING body ==> 'beta'";
+        assert_eq!(outcome(sql), NONE);
+        Spi::run(&format!("SET plan_cache_mode = force_generic_plan; PREPARE kept AS {sql}; CREATE INDEX c_all ON c USING bitbm25 (body)")).unwrap();
+        let both = || (outcome(sql), outcome("EXECUTE kept"));
+        let twice = |s: &str| (s.to_string(), s.to_string());
+        assert_eq!(both(), twice("gives true"));
+        Spi::run("CREATE INDEX c_ws ON c USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        assert_eq!(both(), twice(NONE));
+        Spi::run("ALTER INDEX c_all SET (retired = true)").unwrap();
+        assert_eq!(both(), twice("gives false"));
+        Spi::run("DROP INDEX c_ws").unwrap();
+        assert_eq!(both(), twice(NONE));
+        assert_eq!(rows("SELECT count(*) FROM c"), ["(4)"], "a row whose match can't be told isn't written");
+        // (its own table's `==>` in an EXISTS that Postgres plans a second time)
+        Spi::run("DROP INDEX c_all; CREATE INDEX ON c USING bitbm25 (body) WITH (tokenizer = 'whitespace'); CREATE TABLE d (id int, body text); INSERT INTO d SELECT g, 'Alpha,beta' FROM generate_series(1, 3000) g; CREATE INDEX ON d USING bitbm25 (body); ANALYZE d").unwrap();
+        let sql = "INSERT INTO c SELECT g, 'x' FROM generate_series(1, 3000) g RETURNING EXISTS (SELECT 1 FROM d WHERE d.id = c.id AND d.body ==> 'beta') AS found";
+        assert!(verbose(sql).contains("hashed SubPlan"), "{}", verbose(sql));
+        Spi::run(&format!("CREATE TEMP TABLE seen (found boolean); WITH w AS ({sql}) INSERT INTO seen SELECT * FROM w")).unwrap();
+        assert_eq!(rows("SELECT found, count(*) FROM seen GROUP BY 1"), ["(t,3000)"]);
     }
 }
