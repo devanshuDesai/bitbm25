@@ -1193,6 +1193,9 @@ mod tests {
         assert_eq!(runs(&own), marked);
         Spi::run(&format!("CREATE VIEW ex_own AS {own}")).unwrap();
         assert_eq!(runs("SELECT h FROM ex_own"), marked);
+        // the same after a subquery was planned, beside an EXISTS that searches and highlights nothing
+        Spi::run("CREATE VIEW ex_late AS WITH c AS MATERIALIZED (SELECT 7 AS id) SELECT bitbm25.highlight(o.body) AS h FROM ex_b o, c, ex_q q WHERE o.id = c.id AND o.body ==> q.q AND (o.id = 7 OR EXISTS (SELECT 1 FROM ex_o b WHERE b.id = o.id AND b.body ==> 'running'))").unwrap();
+        assert_eq!(runs("SELECT h FROM ex_late"), marked);
         // an EXISTS with no highlight, over a join column that has no plain form
         assert_eq!(count("SELECT count(h) FROM (SELECT bitbm25.highlight(o.body, query => 'run') AS h, EXISTS (SELECT 1 FROM ex_a x WHERE x.id = j.id) FROM ex_b o LEFT JOIN ((SELECT id + 1 AS id FROM ex_a) s LEFT JOIN (SELECT 1::bigint AS id) b USING (id)) j ON j.id = o.id OFFSET 0) x WHERE h LIKE '%<b>%'"), 50);
         // the outer table's, outside: with its query, with the `==>` around it, and a level down

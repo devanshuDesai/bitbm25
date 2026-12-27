@@ -1371,7 +1371,7 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
         let explicit = !(tag(query) == T::T_Const && (*query.cast::<pg_sys::Const>()).constisnull);
         let columns = columns_of(args[0]);
         // the stand-in root for a function in a subquery that is pulled up is one level off, and has no join
-        // domains; the function is simplified again in the query that it goes to
+        // domains; a LATERAL function is simplified again in the query that it goes to
         if (*root).join_domains.is_null() && columns.iter().any(|c| c.2 > 0) {
             return None;
         }
@@ -1619,8 +1619,23 @@ unsafe fn columns_of(n: *mut pg_sys::Node) -> Vec<Column> {
     out
 }
 
-/// The columns of each call of `funcid`, or of a function or operator that may be an SQL one around it (any
-/// that isn't built in), in a query's own level and in the WHERE of its EXISTS.
+/// Whether Postgres may put the body of the function `f` in the place of a call: one in SQL.
+unsafe fn in_sql(f: pg_sys::Oid) -> bool {
+    // SAFETY: a syscache read, released.
+    unsafe {
+        let t = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::PROCOID as i32, pg_sys::Datum::from(f));
+        if t.is_null() {
+            return false;
+        }
+        let row = (*t).t_data;
+        let language = (*row.cast::<u8>().add((*row).t_hoff as usize).cast::<pg_sys::FormData_pg_proc>()).prolang;
+        pg_sys::ReleaseSysCache(t);
+        language == pg_sys::Oid::from(pg_sys::SQLlanguageId)
+    }
+}
+
+/// The columns of each call of `funcid`, or of a function or operator in SQL that may hold one, in a
+/// query's own level and in the WHERE of its EXISTS.
 struct Calls {
     funcid: pg_sys::Oid,
     own: Vec<Vec<Column>>,
@@ -1636,11 +1651,10 @@ unsafe extern "C-unwind" fn collect_calls(node: *mut pg_sys::Node, cx: *mut std:
     // SAFETY: `cx` is a `Calls`, not borrowed across a walk; nodes read by tag.
     unsafe {
         let c = cx.cast::<Calls>();
-        let other = |f: pg_sys::Oid| f.to_u32() >= pg_sys::FirstNormalObjectId;
         let call = match tag(node) {
             T::T_Query => return false,
-            T::T_FuncExpr => (*node.cast::<pg_sys::FuncExpr>()).funcid == (*c).funcid || other((*node.cast::<pg_sys::FuncExpr>()).funcid),
-            T::T_OpExpr => other((*node.cast::<pg_sys::OpExpr>()).opno),
+            T::T_FuncExpr => (*node.cast::<pg_sys::FuncExpr>()).funcid == (*c).funcid || in_sql((*node.cast::<pg_sys::FuncExpr>()).funcid),
+            T::T_OpExpr => in_sql(pg_sys::get_opcode((*node.cast::<pg_sys::OpExpr>()).opno)),
             T::T_SubLink if !(*c).inside && (*node.cast::<pg_sys::SubLink>()).subLinkType == pg_sys::SubLinkType::EXISTS_SUBLINK => {
                 let sub = (*node.cast::<pg_sys::SubLink>()).subselect.cast::<pg_sys::Query>();
                 if !(*sub).jointree.is_null() {
