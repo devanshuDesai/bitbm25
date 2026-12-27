@@ -23,7 +23,8 @@ of it from `main` called themselves 0.1.0, and
   index on the column, the query is an error, never a guessed analyzer. In `WHERE` and `ON` the
   index finds the rows. In a select list, `CASE`, `ORDER BY`, `GROUP BY`, `HAVING`, an aggregate's or
   a window's `FILTER`, `UPDATE .. SET`, `RETURNING`, a `MERGE` condition and a policy's `WITH CHECK` on
-  `UPDATE`, the same `==>` gives the index's answer by testing each row.
+  `UPDATE`, the same `==>` gives the index's answer by testing each row. So it does in a correlated
+  subquery on a row of the outer query: `(SELECT count(*) FROM alerts a WHERE d.body ==> a.query)`.
 - `bitbm25.score(ctid)`, the row's exact BM25 score for the `==>` on its table, readable above that
   table's scan. A join can score each table separately. A call evaluated where no scan in the
   query searches raises `score-without-search`, and one that the planner can't bind to its table's

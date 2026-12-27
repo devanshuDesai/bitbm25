@@ -30,6 +30,16 @@ fn bitbm25_match_array(_document: pgrx::Array<&str>, _query: &str) -> bool {
     no_index()
 }
 
+// What the planner asks about a `==>` whose document no scan of its query level returns: the one of
+// Postgres's hooks for it that every such `==>` passes (`scan::elsewhere`).
+extension_sql!(
+    "CREATE FUNCTION bitbm25.match_support(internal) RETURNS internal IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'bitbm25_match_support';
+ALTER FUNCTION bitbm25_match(text, text) SUPPORT bitbm25.match_support;
+ALTER FUNCTION bitbm25_match_array(text[], text) SUPPORT bitbm25.match_support;",
+    name = "match_support",
+    requires = [bitbm25_match, bitbm25_match_array]
+);
+
 /// The opclass parameters of a text field (opclass support function 1).
 #[pg_extern(immutable, parallel_safe)]
 fn bitbm25_text_options(relopts: pgrx::Internal) {

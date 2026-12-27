@@ -3,34 +3,34 @@
 //! ==> q` returns, and NULL for a row whose document is NULL.
 
 #[pgrx::pg_schema]
-mod tests {
+pub(crate) mod tests {
     use pgrx::prelude::*;
 
     /// The query of the shapes below.
-    const Q: &str = "w1 OR w12";
+    pub(crate) const Q: &str = "w1 OR w12";
 
     /// `sql`'s rows as text, in its order.
-    fn rows(sql: &str) -> Vec<String> {
+    pub(crate) fn rows(sql: &str) -> Vec<String> {
         Spi::connect(|c| c.select(&format!("SELECT x::text FROM ({sql}) x"), None, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).map(|r| r.get::<String>(1).unwrap().unwrap()).collect())
     }
 
     /// The rows of a data-modifying statement, as `rows` gives them, by their first column.
-    fn changed(sql: &str) -> Vec<String> {
+    pub(crate) fn changed(sql: &str) -> Vec<String> {
         let mut v: Vec<String> = Spi::connect_mut(|c| c.update(&format!("WITH x AS ({sql}) SELECT x::text FROM x"), None, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
         v.sort();
         v
     }
 
-    fn plan(options: &str, sql: &str) -> String {
+    pub(crate) fn plan(options: &str, sql: &str) -> String {
         Spi::connect(|c| c.select(&format!("EXPLAIN ({options}) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
     }
 
-    fn verbose(sql: &str) -> String {
+    pub(crate) fn verbose(sql: &str) -> String {
         plan("VERBOSE, COSTS OFF", sql)
     }
 
     /// The first column of `sql`'s one row, or the SQLSTATE and message of the error it raises.
-    fn outcome(sql: &str) -> String {
+    pub(crate) fn outcome(sql: &str) -> String {
         if Spi::get_one::<bool>("SELECT to_regprocedure('pg_temp.outcome(text)') IS NULL").unwrap().unwrap() {
             Spi::run(
                 "CREATE FUNCTION pg_temp.outcome(sql text) RETURNS text LANGUAGE plpgsql AS $f$
@@ -59,9 +59,9 @@ mod tests {
 
     /// `{a.m}` of `sql` for each relation `a` (`{m}`: unqualified) as `a.body ==> Q`, and as what
     /// the index answered: whether `a`'s id is in `hits`, NULL where its body is.
-    fn both(sql: &str) -> (String, String) {
+    pub(crate) fn both(sql: &str) -> (String, String) {
         let (mut got, mut want) = (sql.to_string(), sql.to_string());
-        for a in ["", "t.", "p.", "x.", "u1.", "u2."] {
+        for a in ["", "t.", "p.", "x.", "s.", "u1.", "u2.", "excluded."] {
             let hole = format!("{{{a}m}}");
             got = got.replace(&hole, &format!("({a}body ==> '{Q}')"));
             want = want.replace(&hole, &format!("(CASE WHEN {a}body IS NOT NULL THEN {a}id IN (SELECT id FROM hits) END)"));
@@ -72,7 +72,7 @@ mod tests {
     /// Each statement of `sqls` gives the reference's rows, planned with and without workers, and
     /// its `==>` is `f` in the plan (a Values Scan prints no expression: there the rows alone show
     /// it, since a `==>` left as it is raises).
-    fn equal_the_reference(f: &str, sqls: &[&str]) {
+    pub(crate) fn equal_the_reference(f: &str, sqls: &[&str]) {
         for w in [0, 2] {
             workers(w);
             for sql in sqls {
@@ -86,7 +86,7 @@ mod tests {
     }
 
     /// `n` rows of name(id, k, body, flag), every 50th body NULL and every 70th empty.
-    fn fill(name: &str, n: i32) {
+    pub(crate) fn fill(name: &str, n: i32) {
         Spi::run(&format!(
             "INSERT INTO {name} SELECT g, g % 7, CASE WHEN g % 50 = 0 THEN NULL WHEN g % 70 = 0 THEN '' ELSE 'w' || g % 10 || ' w' || g % 13 || ' W' || g % 29 END FROM generate_series(1, {n}) g"
         ))
@@ -95,7 +95,7 @@ mod tests {
 
     /// t(id, k, body, flag) of 3,000 rows with a text-only index, `hits` (the ids whose body the
     /// index finds for `Q`), and o(id, q), a table without one.
-    fn t_table() {
+    pub(crate) fn t_table() {
         Spi::run("CREATE TABLE t (id int PRIMARY KEY, k int, body text, flag boolean)").unwrap();
         fill("t", 3000);
         Spi::run(&format!(
@@ -310,7 +310,7 @@ mod tests {
 
     /// p(id, k, body, flag), three partitions by id whose own indexes analyze differently (the
     /// second by whitespace alone, case kept), and `hits`.
-    fn p_table() {
+    pub(crate) fn p_table() {
         Spi::run(
             "CREATE TABLE p (id int, k int, body text, flag boolean) PARTITION BY RANGE (id);
              CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (MINVALUE) TO (1000);

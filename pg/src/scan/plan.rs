@@ -574,7 +574,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
                     // its Append evaluates, bound through this partition (every member's target
                     // then carries tableoid, which picks each row's partition's index)
                     if crate::scan::shape::bind_parent_matches(root, rel, top, op) > 0 {
-                        carry_tableoid(root, &family_of(root, top));
+                        carry_partitions_tableoid(root, top);
                     }
                 }
                 _ => return,
@@ -2268,6 +2268,12 @@ unsafe fn family_of(root: *mut pg_sys::PlannerInfo, top: pg_sys::Index) -> Vec<p
         i += 1;
     }
     family
+}
+
+/// `carry_tableoid` for the partitioned table `top` and its partitions.
+pub(crate) unsafe fn carry_partitions_tableoid(root: *mut pg_sys::PlannerInfo, top: pg_sys::Index) {
+    // SAFETY: the planner's relations.
+    unsafe { carry_tableoid(root, &family_of(root, top)) }
 }
 
 /// The `tableoid` Var in the target of every relation of a family (the top parent, `family[0]`,

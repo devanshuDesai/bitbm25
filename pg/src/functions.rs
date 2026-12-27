@@ -1523,35 +1523,78 @@ impl Loc {
 /// The document of a call (step 1): its expression relative to the query level where its
 /// relation is (`home`), and the chain of subqueries and CTEs its column is translated through
 /// down to a base table (`base`).
-struct Doc {
+pub(crate) struct Doc {
     /// The call's root, then each parent to the top.
     roots: Vec<*mut pg_sys::PlannerInfo>,
     /// How many levels above the call the document's home is.
-    up: usize,
+    pub(crate) up: usize,
     /// The document at its home level, Vars at level 0.
     home: *mut pg_sys::Node,
     /// Each (query's place, document in its terms) the search enters through the document's own
     /// range-table entry, ending at the base table's query.
     chain: Vec<(Loc, *mut pg_sys::Node)>,
     /// The base table: its query, its varno and oid, and the document over it.
-    base: Option<(*mut pg_sys::Query, i32, pg_sys::Oid, *mut pg_sys::Node)>,
+    pub(crate) base: Option<(*mut pg_sys::Query, i32, pg_sys::Oid, *mut pg_sys::Node)>,
+}
+
+/// A bitbm25 index that holds a document: its oid, the key column (1-based) that does, the path of a
+/// jsonb key, and the options it reads the document with.
+pub(crate) struct Held {
+    pub(crate) index: pg_sys::Oid,
+    pub(crate) column: i16,
+    path: Option<Vec<String>>,
+    options: crate::options::FieldOptions,
+}
+
+impl Held {
+    /// The attribute whose options these are: the key's, or 0, the index's own, for a jsonb path.
+    pub(crate) fn attribute(&self) -> i16 {
+        if self.path.is_some() { 0 } else { self.column }
+    }
+}
+
+/// Whether each Var of `document` names a relation of its level's query in `roots`. Not so where
+/// Postgres simplifies an EXISTS's WHERE as if it stood in the query around it
+/// (`convert_EXISTS_to_ANY`): its own Vars name relations which that query needn't have. A
+/// document with a query in it is none of ours (`Vars::unmovable`).
+unsafe fn names_relations(document: *mut pg_sys::Node, roots: &[*mut pg_sys::PlannerInfo]) -> bool {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn stray(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is the roots.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            match tag(node) {
+                T::T_Var => {
+                    let (v, roots) = (&*node.cast::<pg_sys::Var>(), &*cx.cast::<&[*mut pg_sys::PlannerInfo]>());
+                    roots.get(v.varlevelsup as usize).is_none_or(|&r| (*r).parse.is_null() || v.varno < 1 || v.varno > pg_sys::list_length((*(*r).parse).rtable))
+                }
+                T::T_SubLink | T::T_Query => true,
+                _ => pg_sys::expression_tree_walker(node, Some(stray), cx),
+            }
+        }
+    }
+    let mut roots = roots;
+    // SAFETY: a planner expression.
+    unsafe { !stray(document, (&raw mut roots).cast()) }
 }
 
 impl Doc {
-    unsafe fn of(root: *mut pg_sys::PlannerInfo, document: *mut pg_sys::Node) -> Option<Doc> {
+    pub(crate) unsafe fn of(root: *mut pg_sys::PlannerInfo, document: *mut pg_sys::Node) -> Option<Doc> {
         // SAFETY: the planner's root chain and parse trees.
         unsafe {
-            let mut doc = normalize((*root).parse, document);
-            let v = vars_of(doc);
-            let up = v.vars.first()?.2 as usize;
-            if v.unmovable || v.vars.iter().any(|x| x.2 as usize != up) {
-                return None;
-            }
             let mut roots = vec![root];
             while !(*roots[roots.len() - 1]).parent_root.is_null() {
                 roots.push((*roots[roots.len() - 1]).parent_root);
             }
-            if up >= roots.len() {
+            if !names_relations(document, &roots) {
+                return None;
+            }
+            let mut doc = normalize((*root).parse, document);
+            let v = vars_of(doc);
+            let up = v.vars.first()?.2 as usize;
+            if v.unmovable || v.vars.iter().any(|x| x.2 as usize != up) {
                 return None;
             }
             if up > 0 {
@@ -1633,13 +1676,23 @@ impl Doc {
         unique
     }
 
-    /// Step 4: the bitbm25 index of the document's base table holding it (as Lead's
-    /// `find_matching_tin_index`): a plain column by attribute number, an expression by
-    /// `equal()` at varno 1, a jsonb sub-field by its column or as an expression of its own (a
-    /// text field); retired indexes skipped; a partial index only when the quals imply its
-    /// predicate; two candidates with different settings raise `index-settings-conflict`.
-    unsafe fn find_index(&self) -> Option<(pg_sys::Oid, i16, Option<Vec<String>>)> {
-        let (bq, varno, relid, expr) = self.base?;
+    /// The planner's root of the document's home.
+    pub(crate) fn home_root(&self) -> *mut pg_sys::PlannerInfo {
+        self.roots[self.up]
+    }
+
+    /// Whether the document is a column of a subquery or CTE, not of its level's own table.
+    pub(crate) fn through_queries(&self) -> bool {
+        !self.chain.is_empty()
+    }
+
+    /// The bitbm25 indexes of the document's base table that hold it: a plain column by attribute
+    /// number, an expression by `equal()` at varno 1, a jsonb sub-field by its column or as an
+    /// expression of its own (a text field); retired indexes skipped; a partial index only when the
+    /// quals imply its predicate. `kind`: a table's indexes, or a partitioned table's, which hold no
+    /// rows of their own (its partitions' do). `each` is told of every bitbm25 index of the table.
+    pub(crate) unsafe fn held(&self, kind: u8, mut each: impl FnMut(pg_sys::Oid)) -> Vec<Held> {
+        let Some((bq, varno, relid, expr)) = self.base else { return Vec::new() };
         // SAFETY: catalog reads of a table and its indexes, locked as the planner holds them.
         unsafe {
             let whole: *mut pg_sys::Node = pg_sys::copyObjectImpl(expr.cast()).cast();
@@ -1649,13 +1702,16 @@ impl Doc {
             let indexes: Vec<pg_sys::Oid> = PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(heap)).iter_oid().collect();
             pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let mut clauses = None;
-            let mut found: Vec<(pg_sys::Oid, i16, Option<Vec<String>>, (String, String, u64, u64, bool, bitbm25::PositionGaps))> = Vec::new();
+            let mut found = Vec::new();
             for oid in indexes {
                 let rel = PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 let r = rel.as_ptr();
+                if (*(*r).rd_rel).relam != am {
+                    continue;
+                }
+                each(oid);
                 let ix = &*(*r).rd_index;
-                // a partitioned table's index holds no rows of its own (its partitions' do)
-                if (*(*r).rd_rel).relam != am || (*(*r).rd_rel).relkind != pg_sys::RELKIND_INDEX as std::ffi::c_char || !ix.indisvalid || !ix.indisready || crate::options::is_retired(&rel) {
+                if (*(*r).rd_rel).relkind != kind as std::ffi::c_char || !ix.indisvalid || !ix.indisready || crate::options::is_retired(&rel) {
                     continue;
                 }
                 let keys = std::slice::from_raw_parts(ix.indkey.values.as_ptr(), ix.indnkeyatts as usize);
@@ -1673,7 +1729,7 @@ impl Doc {
                     Some(crate::scan::pred::KeyBind::Path(k, p)) => (k, Some(p)),
                     None => continue,
                 };
-                let attno = k as i16 + 1;
+                let column = k as i16 + 1;
                 let pred = pg_sys::RelationGetIndexPredicate(r);
                 if !pred.is_null() {
                     pg_sys::ChangeVarNodes(pred.cast(), 1, varno, 0);
@@ -1682,19 +1738,32 @@ impl Doc {
                         continue;
                     }
                 }
-                let f = crate::options::field_options(&rel, if path.is_some() { 0 } else { attno });
-                found.push((oid, attno, path, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions, f.gaps)));
+                let options = crate::options::field_options(&rel, if path.is_some() { 0 } else { column });
+                found.push(Held { index: oid, column, path, options });
             }
-            let (first, attno, path, settings) = found.first().cloned()?;
-            if let Some(other) = found.iter().find(|f| f.3 != settings) {
-                let mut names = [rel_name(first), rel_name(other.0)];
-                names.sort();
-                Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(relid)))
-                    .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
-                    .raise()
-            }
-            Some((first, attno, path))
+            found
         }
+    }
+
+    /// Step 4: the bitbm25 index of the document's base table holding it (as Lead's
+    /// `find_matching_tin_index`), of `held`; two candidates with different settings raise
+    /// `index-settings-conflict`.
+    unsafe fn find_index(&self) -> Option<(pg_sys::Oid, i16, Option<Vec<String>>)> {
+        // SAFETY: as `held`.
+        let found = unsafe { self.held(pg_sys::RELKIND_INDEX, |_| ()) };
+        let settings = |h: &Held| {
+            let f = &h.options;
+            (f.analyzer.to_string(), f.search_analyzer.as_ref().map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions, f.gaps)
+        };
+        let first = found.first()?;
+        if let Some(other) = found.iter().find(|h| settings(h) != settings(first)) {
+            let mut names = [rel_name(first.index), rel_name(other.index)];
+            names.sort();
+            Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(self.base?.2)))
+                .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
+                .raise()
+        }
+        Some((first.index, first.column, first.path.clone()))
     }
 }
 

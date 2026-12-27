@@ -1,0 +1,280 @@
+//! A `==>` whose document no scan of its query level returns: a row of a query around it, which the
+//! level gets as a parameter. No table there has an index that holds it, so neither a scan nor
+//! `shape::bind_outside` can answer it. While Postgres simplifies the level's expressions the document
+//! still names its table; that is when Postgres asks `bitbm25.match_support`, the planner support function
+//! of `==>`, which writes `bitbm25.match_bound` on the index that reads the document.
+
+use std::ffi::c_void;
+
+use pgrx::prelude::*;
+
+use crate::functions::Doc;
+use crate::scan::shape::{agreed, bound_call, match_bound_oids, match_bound_part_oids, tableoid_of};
+use crate::scan::MatchOps;
+
+/// The location of the index argument in a call written here, by which `again` knows it: no parsed
+/// constant has it, and Postgres copies a location with its node but neither compares nor prints it.
+const WRITTEN_HERE: i32 = -2;
+
+#[no_mangle]
+#[doc(hidden)]
+pub extern "C" fn pg_finfo_bitbm25_match_support() -> &'static pg_sys::Pg_finfo_record {
+    const V1: pg_sys::Pg_finfo_record = pg_sys::Pg_finfo_record { api_version: 1 };
+    &V1
+}
+
+/// The planner support function of both `==>` operators: a `SupportRequestSimplify` whose document comes
+/// from elsewhere gets the call it is bound to, every other request a NULL pointer.
+///
+/// Postgres asks for each `==>` of each statement, so what a scan answers is told by plain reads, which
+/// can't fail, without pgrx's guard. (Asking loads the library, too: its hooks see a session's first
+/// `==>` statement whole.)
+#[no_mangle]
+pub unsafe extern "C-unwind" fn bitbm25_match_support(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn bind(root: *mut pg_sys::PlannerInfo, call: *mut pg_sys::FuncExpr) -> *mut pg_sys::Node {
+        // SAFETY: as below.
+        unsafe {
+            let &[doc, query] = elements((*call).args) else { return std::ptr::null_mut() };
+            bound(root, doc, query, (*call).inputcollid).map_or(std::ptr::null_mut(), |f| f.cast())
+        }
+    }
+    // SAFETY: the planner calls a support function with one argument, its request node.
+    unsafe {
+        let req = (*(*fcinfo).args.as_ptr()).value.cast_mut_ptr::<pg_sys::SupportRequestSimplify>();
+        if (*req).type_ != pg_sys::NodeTag::T_SupportRequestSimplify || (*req).root.is_null() || (*(*req).root).parse.is_null() {
+            return pg_sys::Datum::from(0);
+        }
+        if !elements((*(*req).fcall).args).first().is_some_and(|&doc| from_elsewhere(doc)) {
+            return pg_sys::Datum::from(0);
+        }
+        pg_sys::Datum::from(bind((*req).root, (*req).fcall))
+    }
+}
+
+unsafe fn tag(n: *const pg_sys::Node) -> pg_sys::NodeTag {
+    // SAFETY: a node.
+    unsafe { (*n).type_ }
+}
+
+/// The nodes of `list`.
+unsafe fn elements<'a>(list: *mut pg_sys::List) -> &'a [*mut pg_sys::Node] {
+    // SAFETY: a List of nodes, or NIL.
+    unsafe { if list.is_null() { &[] } else { std::slice::from_raw_parts((*list).elements.cast(), (*list).length as usize) } }
+}
+
+/// Whether `doc` may come from elsewhere: it reads a column that no scan of its level returns, or it is
+/// an expression that these plain reads don't follow.
+unsafe fn from_elsewhere(doc: *mut pg_sys::Node) -> bool {
+    // SAFETY: a planner expression, read by its tags. (No deeper than Postgres's own walks of it.)
+    unsafe {
+        if doc.is_null() {
+            return false;
+        }
+        match tag(doc) {
+            pg_sys::NodeTag::T_Var => (*doc.cast::<pg_sys::Var>()).varlevelsup > 0,
+            pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => false,
+            pg_sys::NodeTag::T_RelabelType => from_elsewhere((*doc.cast::<pg_sys::RelabelType>()).arg.cast()),
+            pg_sys::NodeTag::T_OpExpr => elements((*doc.cast::<pg_sys::OpExpr>()).args).iter().any(|&a| from_elsewhere(a)),
+            pg_sys::NodeTag::T_FuncExpr => elements((*doc.cast::<pg_sys::FuncExpr>()).args).iter().any(|&a| from_elsewhere(a)),
+            _ => true,
+        }
+    }
+}
+
+/// `doc ==> query` in an expression of `root`'s level as a call on the index that reads `doc`, a
+/// document from elsewhere; None if the range tables don't say surely which index does. Every
+/// bitbm25 index of its table joins the plan's dependencies.
+unsafe fn bound(root: *mut pg_sys::PlannerInfo, doc: *mut pg_sys::Node, query: *mut pg_sys::Node, collation: pg_sys::Oid) -> Option<*mut pg_sys::FuncExpr> {
+    // SAFETY: the planner's roots, their parse trees and an expression of this level.
+    unsafe {
+        let d = Doc::of(root, doc)?;
+        let (q, varno, table, _) = d.base?;
+        if d.up == 0 || d.through_queries() || exists_compares(root) {
+            return None;
+        }
+        let rte = pg_sys::list_nth((*q).rtable, varno - 1).cast::<pg_sys::RangeTblEntry>();
+        let partitioned = pg_sys::get_rel_relkind(table) == pg_sys::RELKIND_PARTITIONED_TABLE as std::ffi::c_char;
+        // no index of an inheritance parent ties its children's together
+        if (*rte).inh && !partitioned && pg_sys::has_subclass(table) {
+            return None;
+        }
+        // a group of a partitioned table's rows is of no one partition
+        if partitioned && reads_groups(q) {
+            return None;
+        }
+        let (functions, kind) = if partitioned { (match_bound_part_oids()?, pg_sys::RELKIND_PARTITIONED_INDEX) } else { (match_bound_oids()?, pg_sys::RELKIND_INDEX) };
+        let held = d.held(kind, |index| (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, index));
+        for h in &held {
+            // (for the plan and its execution, as the planner locks a scanned table's)
+            pg_sys::LockRelationOid(h.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        }
+        let target = agreed(&held.iter().map(|h| (h.index, h.column, h.attribute())).collect::<Vec<_>>())?;
+        let tableoid = partitioned.then(|| {
+            let own: *mut pg_sys::Node = pg_sys::copyObjectImpl(doc.cast()).cast();
+            pg_sys::IncrementVarSublevelsUp(own, -(d.up as i32), 0);
+            let t = tableoid_of(own, varno as pg_sys::Index);
+            (*t).varlevelsup = d.up as pg_sys::Index;
+            // (a subquery in FROM is planned once the relations beside it have their targets, made from the
+            // columns that it read as it was written)
+            let home = d.home_root();
+            if d.up > 0 && !(*home).simple_rel_array.is_null() {
+                crate::scan::plan::carry_partitions_tableoid(home, varno as pg_sys::Index);
+            }
+            t
+        });
+        let call = bound_call((doc, query), functions, target, tableoid, collation, -1);
+        let index = index_argument(call).expect("a call's index");
+        (*index).location = WRITTEN_HERE;
+        Some(call)
+    }
+}
+
+/// Whether `q` groups its rows and has a correlated subquery that may be of a group: in the select list or
+/// HAVING, and in no aggregate, whose arguments are of the rows. (One that is planned already is no
+/// SubLink any more.)
+unsafe fn reads_groups(q: *mut pg_sys::Query) -> bool {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol.
+        unsafe {
+            if node.is_null() || tag(node) == pg_sys::NodeTag::T_Aggref || tag(node) == pg_sys::NodeTag::T_Query {
+                return false;
+            }
+            if tag(node) == pg_sys::NodeTag::T_SubLink && pg_sys::contain_vars_of_level((*node.cast::<pg_sys::SubLink>()).subselect, 1) {
+                return true;
+            }
+            pg_sys::expression_tree_walker_impl(node, Some(walk), cx)
+        }
+    }
+    // SAFETY: the query's own nodes, read only.
+    unsafe {
+        let groups = !(*q).groupClause.is_null() || !(*q).groupingSets.is_null() || (*q).hasAggs || !(*q).havingQual.is_null();
+        groups && (walk((*q).targetList.cast(), std::ptr::null_mut()) || walk((*q).havingQual, std::ptr::null_mut()))
+    }
+}
+
+/// The constant that names the index of a `bitbm25.match_bound` or `match_bound_part` call.
+unsafe fn index_argument(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Const> {
+    // SAFETY: a call's arguments.
+    unsafe {
+        let args = elements((*call).args);
+        let index = *args.get(args.len().checked_sub(2)?)?;
+        (tag(index) == pg_sys::NodeTag::T_Const).then_some(index.cast())
+    }
+}
+
+/// `match_bound`'s own `SupportRequestSimplify`: a call that `bitbm25.match_support` wrote is bound again
+/// by the query that it is planned in, or is a `==>` again where that query's scan returns the document.
+/// Postgres simplifies a clause under another query than its own (an EXISTS's WHERE, by
+/// `convert_EXISTS_to_ANY`) before it plans it. A call whose document is a parameter by now stays, and
+/// one that someone wrote names the index it wants.
+pub(crate) unsafe fn again(root: *mut pg_sys::PlannerInfo, call: *mut pg_sys::FuncExpr) -> *mut pg_sys::Node {
+    // SAFETY: the planner's request: its root (none outside a query) and the call.
+    unsafe {
+        if root.is_null() || (*root).parse.is_null() || !index_argument(call).is_some_and(|i| (*i).location == WRITTEN_HERE) {
+            return std::ptr::null_mut();
+        }
+        let args = elements((*call).args);
+        let (doc, query) = (args[0], args[1]);
+        let (mut level, mut at, mut column) = (0, root, false);
+        while !at.is_null() && !column {
+            column = pg_sys::contain_vars_of_level(doc, level);
+            (level, at) = (level + 1, (*at).parent_root);
+        }
+        if !column {
+            return std::ptr::null_mut();
+        }
+        match bound(root, doc, query, (*call).inputcollid) {
+            Some(new) if pg_sys::equal((*new).args.cast(), (*call).args.cast()) => std::ptr::null_mut(),
+            Some(new) => new.cast(),
+            None => {
+                let Some(MatchOps([text, array])) = crate::scan::match_operators() else { return std::ptr::null_mut() };
+                let op = if pg_sys::exprType(doc) == pg_sys::TEXTARRAYOID { array } else { text };
+                let o = pg_sys::make_opclause(op, pg_sys::BOOLOID, false, doc.cast(), query.cast(), pg_sys::InvalidOid, (*call).inputcollid);
+                pg_sys::set_opfuncid(o.cast());
+                o.cast()
+            }
+        }
+    }
+}
+
+/// Whether an EXISTS of `root`'s statement compares something that holds a `==>`, or calls an SQL function
+/// in it, which may be inlined to one: `EXISTS (SELECT 1 FROM f WHERE f.flag = (d.body ==> 'x'))`.
+/// `convert_EXISTS_to_ANY` moves such an operand into `root`'s own expressions after it simplified it
+/// under `root`, one level too high for its Vars, and nothing simplifies it again: what its document
+/// names then can't be told from here. (Its other clauses `again` puts right.)
+unsafe fn exists_compares(root: *mut pg_sys::PlannerInfo) -> bool {
+    /// A `==>` or a call of an SQL function.
+    #[pg_guard]
+    unsafe extern "C-unwind" fn holds_match(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is the MatchOps.
+        unsafe {
+            if node.is_null() || tag(node) == pg_sys::NodeTag::T_Query {
+                return false;
+            }
+            match tag(node) {
+                pg_sys::NodeTag::T_OpExpr if (*cx.cast::<MatchOps>()).has((*node.cast::<pg_sys::OpExpr>()).opno) => return true,
+                pg_sys::NodeTag::T_FuncExpr if language((*node.cast::<pg_sys::FuncExpr>()).funcid) == pg_sys::Oid::from(pg_sys::SQLlanguageId) => return true,
+                _ => {}
+            }
+            pg_sys::expression_tree_walker_impl(node, Some(holds_match), cx)
+        }
+    }
+    /// A comparison of such.
+    #[pg_guard]
+    unsafe extern "C-unwind" fn compares(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: as above.
+        unsafe {
+            if node.is_null() || tag(node) == pg_sys::NodeTag::T_Query {
+                return false;
+            }
+            if tag(node) == pg_sys::NodeTag::T_OpExpr && elements((*node.cast::<pg_sys::OpExpr>()).args).iter().any(|&a| holds_match(a, cx)) {
+                return true;
+            }
+            pg_sys::expression_tree_walker_impl(node, Some(compares), cx)
+        }
+    }
+    /// An EXISTS of this level with one in its WHERE.
+    #[pg_guard]
+    unsafe extern "C-unwind" fn exists(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: as above; a SubLink's query is as the parser left it.
+        unsafe {
+            if node.is_null() || tag(node) == pg_sys::NodeTag::T_Query {
+                return false;
+            }
+            if tag(node) == pg_sys::NodeTag::T_SubLink && (*node.cast::<pg_sys::SubLink>()).subLinkType == pg_sys::SubLinkType::EXISTS_SUBLINK {
+                let sub = (*node.cast::<pg_sys::SubLink>()).subselect.cast::<pg_sys::Query>();
+                if !(*sub).jointree.is_null() && compares((*(*sub).jointree).quals, cx) {
+                    return true;
+                }
+            }
+            pg_sys::expression_tree_walker_impl(node, Some(exists), cx)
+        }
+    }
+    // SAFETY: the statement's expressions, read only.
+    unsafe {
+        let parse = (*root).parse;
+        if !(*parse).hasSubLinks {
+            return false;
+        }
+        let Some(mut op) = crate::scan::match_operators() else { return true };
+        let cx = (&raw mut op).cast::<c_void>();
+        pg_sys::query_tree_walker_impl(parse, Some(exists), cx, pg_sys::QTW_IGNORE_RC_SUBQUERIES as i32) || exists((*root).append_rel_list.cast(), cx)
+    }
+}
+
+/// The language of the function `f`.
+unsafe fn language(f: pg_sys::Oid) -> pg_sys::Oid {
+    // SAFETY: a syscache read, released.
+    unsafe {
+        let t = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::PROCOID as i32, pg_sys::Datum::from(f));
+        if t.is_null() {
+            return pg_sys::InvalidOid;
+        }
+        let h = (*t).t_data;
+        let language = (*h.cast::<u8>().add((*h).t_hoff as usize).cast::<pg_sys::FormData_pg_proc>()).prolang;
+        pg_sys::ReleaseSysCache(t);
+        language
+    }
+}

@@ -1,6 +1,6 @@
 -- pg_bitbm25 0.1.0 -> 0.1.1: the inserter's merge (the merge_on_insert index option).
 -- The option itself, and the index method's aminsertcleanup, come with the library; these are
--- the version's two new functions, as CREATE EXTENSION at 0.1.1 defines them.
+-- the version's new functions, as CREATE EXTENSION at 0.1.1 defines them (t/059 compares the two).
 
 \echo Use "ALTER EXTENSION pg_bitbm25 UPDATE TO '0.1.1'" to load this file. \quit
 
@@ -48,6 +48,11 @@ CREATE FUNCTION bitbm25."segment_count"(
 STRICT STABLE PARALLEL SAFE
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'segment_count_wrapper';
+
+-- `==>` on a document that no scan of its query level returns: the planner asks its support function.
+CREATE FUNCTION bitbm25.match_support(internal) RETURNS internal IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'bitbm25_match_support';
+ALTER FUNCTION bitbm25_match(text, text) SUPPORT bitbm25.match_support;
+ALTER FUNCTION bitbm25_match_array(text[], text) SUPPORT bitbm25.match_support;
 
 -- The rule docs/upgrading.md gives, where the operator runs the update (review M5, item D): 0.1.0
 -- has no build check, so 0.1.1 can't refuse a write while a session that started before the install
