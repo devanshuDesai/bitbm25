@@ -432,6 +432,7 @@ SKIP:
 		is($updated, $fresh, "(k) which leaves the catalog of a new installation, from $from");
 		is($node->safe_psql($db, $_->[0]), $_->[1], "(k) from $from: $_->[0]") for (
 			[q{SELECT count(*) FROM k WHERE (SELECT k.body ==> 'word7')}, 10],
+			[q{SELECT count(*) FROM (SELECT body FROM k OFFSET 0) x WHERE body ==> 'word7'}, 10],
 			[q{INSERT INTO k VALUES (0, 'word7') RETURNING body ==> 'word7'}, 't'],
 			[q{SELECT count(*) FROM (SELECT body ==> ANY (ARRAY['word7', 'word8']) AS m FROM k OFFSET 0) x WHERE m}, 21],
 		);

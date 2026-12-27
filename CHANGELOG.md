@@ -24,7 +24,9 @@ of it from `main` called themselves 0.1.0, and
   index finds the rows. In a select list, `CASE`, `ORDER BY`, `GROUP BY`, `HAVING`, an aggregate's or
   a window's `FILTER`, `UPDATE .. SET`, `RETURNING`, a `MERGE` condition, `ON CONFLICT DO UPDATE` and a
   policy's `WITH CHECK`, the same `==>` gives the index's answer by testing each row. So it does in a correlated
-  subquery on a row of the outer query: `(SELECT count(*) FROM alerts a WHERE d.body ==> a.query)`.
+  subquery on a row of the outer query: `(SELECT count(*) FROM alerts a WHERE d.body ==> a.query)`, and on
+  the output of a subquery with `LIMIT`, `DISTINCT` or `GROUP BY`, in `WHERE` too, if the output column
+  is plainly a table's column.
 - `bitbm25.score(ctid)`, the row's exact BM25 score for the `==>` on its table, readable above that
   table's scan. A join can score each table separately. A call evaluated where no scan in the
   query searches raises `score-without-search`, and one that the planner can't bind to its table's

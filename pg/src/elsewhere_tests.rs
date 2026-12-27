@@ -305,4 +305,112 @@ mod tests {
         Spi::run(&format!("CREATE TEMP TABLE seen (found boolean); WITH w AS ({sql}) INSERT INTO seen SELECT * FROM w")).unwrap();
         assert_eq!(rows("SELECT found, count(*) FROM seen GROUP BY 1"), ["(t,3000)"]);
     }
+
+    /// The output of a subquery or CTE that Postgres plans on its own, whose column is plainly a table's:
+    /// in WHERE, where each row is tested, and outside.
+    #[pg_test]
+    fn outputs_of_subqueries_equal_the_index() {
+        t_table();
+        let s = "(SELECT id, k, body FROM t ORDER BY id LIMIT 800) s";
+        equal_the_reference(
+            "match_bound(",
+            &[
+                &format!("SELECT s.id, {{s.m}} FROM {s} ORDER BY id"),
+                &format!("SELECT s.id FROM {s} WHERE {{s.m}} ORDER BY id"),
+                &format!("SELECT s.id FROM {s} WHERE NOT {{s.m}} AND s.k = 2 OR {{s.m}} IS NULL ORDER BY id"),
+                &format!("SELECT s.id FROM {s} ORDER BY {{s.m}} DESC NULLS LAST, id LIMIT 300"),
+                &format!("SELECT {{s.m}}, count(*) FROM {s} GROUP BY {{s.m}} ORDER BY 1"),
+                &format!("SELECT DISTINCT {{s.m}}, k FROM {s} ORDER BY 1, 2"),
+                &format!("SELECT k, count(*) FILTER (WHERE {{s.m}}) FROM {s} GROUP BY k HAVING bool_or({{s.m}}) ORDER BY k"),
+                &format!("SELECT s.id, (SELECT {{s.m}} FROM flags) FROM {s} ORDER BY id"),
+                &format!("SELECT o.id, {{s.m}} FROM o LEFT JOIN {s} ON s.id = o.id ORDER BY o.id"),
+                &format!("SELECT o.id, s.id FROM o JOIN {s} ON s.id = o.id AND ({{s.m}} OR o.q = 'w3') ORDER BY o.id"),
+                "SELECT s.id, {s.m} FROM (SELECT min(id) AS id, body FROM t GROUP BY body) s ORDER BY id",
+                "SELECT s.id, {s.m} FROM (SELECT DISTINCT id, body FROM t) s ORDER BY id",
+                "SELECT s.id FROM (SELECT DISTINCT ON (k) id, body FROM t ORDER BY k, id DESC) s WHERE {s.m} ORDER BY id",
+                "SELECT s.id FROM (SELECT id, body, row_number() OVER (ORDER BY id) AS n FROM t) s WHERE {s.m} AND n < 300 ORDER BY id",
+                "SELECT s.id, {s.m} FROM (SELECT t.id, t.body, o.q FROM o JOIN t USING (id) ORDER BY 1 LIMIT 50) s ORDER BY id",
+                "SELECT s.id, {s.m} FROM (SELECT o.id, t.body FROM o LEFT JOIN t USING (id) WHERE t.id IS NOT NULL ORDER BY 1 LIMIT 50) s ORDER BY id",
+                // one in another, and through a view that isn't flattened
+                "SELECT s.id FROM (SELECT * FROM (SELECT id, body AS body, k FROM t ORDER BY id DESC LIMIT 400) x ORDER BY k, id LIMIT 200) s WHERE {s.m} ORDER BY id",
+                "WITH s AS MATERIALIZED (SELECT id, body FROM t) SELECT s.id, {s.m} FROM s ORDER BY id",
+                "WITH s AS MATERIALIZED (SELECT id, body FROM t) SELECT s.id FROM s WHERE {s.m} ORDER BY id",
+                "WITH s AS (SELECT id, body FROM t WHERE k < 4), s2 AS (SELECT * FROM s OFFSET 0) SELECT s.id FROM s2 s, s y WHERE y.id = s.id AND {s.m} ORDER BY id",
+                "SELECT o.id, (WITH s AS MATERIALIZED (SELECT id, body FROM t WHERE t.id = o.id) SELECT {s.m} FROM s) FROM o ORDER BY id",
+                "SELECT o.id, x.m FROM o, LATERAL (SELECT {s.m} AS m FROM (SELECT id, body FROM t WHERE t.id = o.id LIMIT 1) s) x ORDER BY o.id",
+            ],
+        );
+        Spi::run("CREATE VIEW fenced WITH (security_barrier) AS SELECT id, body FROM t WHERE k < 5").unwrap();
+        equal_the_reference("match_bound(", &["SELECT s.id, {s.m} FROM fenced s ORDER BY id", "SELECT s.id FROM fenced s WHERE {s.m} ORDER BY id"]);
+        // rows that a statement writes from one
+        let want = rows("SELECT id FROM t WHERE body ==> 'w1' AND id <= 100 ORDER BY id");
+        Spi::run("CREATE TABLE written AS SELECT id, body ==> 'w1' AS m FROM (SELECT id, body FROM t ORDER BY id LIMIT 100) s").unwrap();
+        assert_eq!(rows("SELECT id FROM written WHERE m ORDER BY id"), want);
+        // of a query and of a parameter
+        Spi::run("PREPARE s(text) AS SELECT count(*) FROM (SELECT body FROM t ORDER BY id LIMIT 100) s WHERE body ==> $1").unwrap();
+        for mode in ["force_custom_plan", "force_generic_plan"] {
+            Spi::run(&format!("SET plan_cache_mode = {mode}")).unwrap();
+            assert_eq!(Spi::get_one::<i64>("EXECUTE s('w1')").unwrap().unwrap(), want.len() as i64, "{mode}");
+        }
+        assert_eq!(rows("SELECT count(*) FROM (SELECT id, body FROM t ORDER BY id LIMIT 200) s JOIN o ON s.body ==> o.q AND o.id = 1"), rows("SELECT count(*) FROM t WHERE id <= 200 AND body ==> (SELECT q FROM o WHERE id = 1)"));
+    }
+
+    /// A clause that Postgres pushes down into the subquery is still answered by the index's scan there,
+    /// and a highlight still finds the query in it.
+    #[pg_test]
+    fn clauses_pushed_down_stay_searches() {
+        t_table();
+        for sub in ["SELECT DISTINCT id, body FROM t", "SELECT body, min(id) AS id FROM t GROUP BY body", "SELECT id, body FROM t UNION SELECT id, body FROM t WHERE k = 1", "SELECT id, body FROM (SELECT DISTINCT id, body FROM t) x GROUP BY id, body"] {
+            let sql = format!("SELECT s.id FROM ({sub}) s WHERE s.body ==> 'w1' ORDER BY id");
+            let p = verbose(&sql);
+            assert!(p.contains("Custom Scan (bitbm25") && !p.contains("match_bound("), "{sql}\n{p}");
+            assert_eq!(rows(&sql), rows(&format!("SELECT id FROM ({sub}) s WHERE id IN (SELECT id FROM t WHERE body ==> 'w1') ORDER BY id")), "{sql}");
+        }
+        let marked = "SELECT s.id, h.marked FROM (SELECT DISTINCT id, body FROM t WHERE id < 200) s, LATERAL (SELECT bitbm25.highlight(s.body) AS marked OFFSET 0) h WHERE s.body ==> 'w1' ORDER BY s.id";
+        assert_eq!(rows(marked), rows("SELECT id, bitbm25.highlight(body) FROM t WHERE id < 200 AND body ==> 'w1' ORDER BY id"));
+        assert!(rows(marked)[0].contains("<b>") || rows(marked)[0].contains("<mark>"), "{}", rows(marked)[0]);
+    }
+
+    /// An output that isn't plainly one table's column, or whose table has no one index that reads it.
+    #[pg_test]
+    fn outputs_that_stay_refused() {
+        t_table();
+        Spi::run("CREATE TABLE e (id int, live boolean, body text); INSERT INTO e VALUES (1, true, 'Alpha,beta'); CREATE INDEX e_live ON e USING bitbm25 (body) WHERE live; CREATE TABLE bare AS SELECT * FROM t LIMIT 3").unwrap();
+        for sub in [
+            "SELECT max(body) AS body FROM t",
+            "SELECT body || '' AS body FROM t LIMIT 1",
+            "SELECT coalesce(t.body, bare.body) AS body FROM t FULL JOIN bare USING (id) LIMIT 1",
+            "SELECT body FROM bare LIMIT 1",
+            "(SELECT body FROM t LIMIT 1) UNION ALL (SELECT body FROM bare LIMIT 1)",
+            "(SELECT body FROM t LIMIT 1) UNION ALL (SELECT body FROM t LIMIT 1)",
+            "SELECT body FROM t UNION SELECT body FROM bare",
+            "SELECT body FROM e LIMIT 1",
+        ] {
+            assert_eq!(outcome(&format!("SELECT s.body ==> 'w1' FROM ({sub}) s")), NONE, "{sub}");
+        }
+        assert_eq!(outcome("SELECT count(*) FROM ((SELECT body FROM t LIMIT 1) UNION ALL (SELECT body FROM t LIMIT 1)) s WHERE s.body ==> 'w1'"), NONE, "a UNION ALL's arms");
+        assert_eq!(outcome("WITH s AS (UPDATE t SET k = k WHERE id < 9 RETURNING body) SELECT count(*) FILTER (WHERE body ==> 'w1') FROM s"), NONE, "what a statement returns");
+        assert_eq!(outcome("SELECT s.body ==> 'beta' FROM (SELECT body FROM e WHERE live LIMIT 1) s"), "gives true", "a partial index that the subquery's WHERE implies");
+        Spi::run("CREATE INDEX t_ws ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve')").unwrap();
+        assert_eq!(outcome("SELECT s.body ==> 'w1' FROM (SELECT body FROM t ORDER BY id LIMIT 1) s"), NONE, "two that read it differently");
+        Spi::run("ALTER INDEX t_idx SET (retired = true)").unwrap();
+        assert_eq!(outcome("SELECT s.body ==> 'W1' FROM (SELECT body FROM t ORDER BY id LIMIT 1) s"), "gives true");
+        Spi::run("CREATE TABLE parted (id int, body text) PARTITION BY RANGE (id); CREATE TABLE parted1 PARTITION OF parted DEFAULT; INSERT INTO parted VALUES (1, 'w1'); CREATE INDEX ON parted USING bitbm25 (body)").unwrap();
+        assert_eq!(outcome("SELECT body ==> 'w1' FROM parted"), "gives true");
+        assert_eq!(outcome("SELECT s.body ==> 'w1' FROM (SELECT body FROM parted LIMIT 1) s"), NONE, "a partitioned table's");
+    }
+
+    /// An EXISTS over a subquery's output names its own table by the same number and column.
+    #[pg_test]
+    fn an_exists_beside_a_subquery() {
+        Spi::run(
+            "CREATE TABLE raw (id int, body text); INSERT INTO raw SELECT g, 'x' FROM generate_series(1, 3000) g; CREATE INDEX ON raw USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
+             CREATE TABLE d (id int, body text); INSERT INTO d SELECT g, CASE WHEN g % 2 = 1 THEN 'Alpha,beta' ELSE 'gamma' END FROM generate_series(1, 3000) g; CREATE INDEX ON d USING bitbm25 (body); ANALYZE raw, d",
+        )
+        .unwrap();
+        let sql = "SELECT count(*) FROM (SELECT EXISTS (SELECT 1 FROM d WHERE d.id = s.id AND d.body ==> 'alpha') AS found FROM (SELECT id, body FROM raw LIMIT 5000) s OFFSET 0) x WHERE found";
+        let p = verbose(sql);
+        assert!(p.contains("hashed SubPlan") && p.contains("Custom Scan (bitbm25"), "{p}");
+        assert_eq!(rows(sql), ["(1500)"]);
+    }
 }

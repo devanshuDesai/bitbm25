@@ -554,7 +554,7 @@ pub(crate) mod tests {
             "SELECT upper(body) ==> 'x' FROM t",
             "SELECT max(body) ==> 'x' FROM t",
             "SELECT body ==> 'x' FROM old",
-            "SELECT s.body ==> 'x' FROM (SELECT body FROM t LIMIT 1) s",
+            "SELECT s.body ==> 'x' FROM (SELECT max(body) AS body FROM t) s",
             "SELECT body ==> 'x' FROM (SELECT body FROM t UNION ALL SELECT body FROM t) u",
         ] {
             assert_eq!(outcome(sql), NONE, "{sql}");

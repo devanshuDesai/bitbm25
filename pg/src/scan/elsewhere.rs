@@ -1,8 +1,10 @@
-//! A `==>` whose document no scan of its query level returns: a row of a query around it, which the
-//! level gets as a parameter, or the row that an INSERT writes. No table that the level scans has an index
-//! that holds it, so neither a scan nor `shape::bind_outside` can answer it. While Postgres simplifies the level's expressions the document
-//! still names its table; that is when Postgres asks `bitbm25.match_support`, the planner support function
-//! of `==>`, which writes `bitbm25.match_bound` on the index that reads the document.
+//! A `==>` whose document no scan of its query level returns: a row of a query around it, which the level
+//! gets as a parameter, the row that an INSERT writes, or a row of a subquery or CTE that Postgres plans
+//! on its own (LIMIT, DISTINCT, GROUP BY). No table that the level scans has an index that holds it, so
+//! neither a scan nor `shape::bind_outside` can answer it. While Postgres simplifies the level's
+//! expressions the document still names its table, or the subquery's target list does. That is when
+//! Postgres asks `bitbm25.match_support`, the planner support function of `==>`, which writes
+//! `bitbm25.match_bound` on the index that reads the document.
 
 use std::ffi::c_void;
 
@@ -82,7 +84,19 @@ unsafe fn from_elsewhere(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> b
             return false;
         }
         match tag(doc) {
-            pg_sys::NodeTag::T_Var => (*doc.cast::<pg_sys::Var>()).varlevelsup > 0 || inserted(parse, (*doc.cast::<pg_sys::Var>()).varno),
+            pg_sys::NodeTag::T_Var => {
+                let v = &*doc.cast::<pg_sys::Var>();
+                let relation = || elements((*parse).rtable).get((v.varno as usize).wrapping_sub(1)).map(|&r| &*r.cast::<pg_sys::RangeTblEntry>());
+                v.varlevelsup > 0
+                    || inserted(parse, v.varno)
+                    || relation().is_some_and(|r| match r.rtekind {
+                        pg_sys::RTEKind::RTE_SUBQUERY | pg_sys::RTEKind::RTE_CTE => true,
+                        // (a column that the query groups by, until Postgres puts its expression in)
+                        #[cfg(feature = "pg18")]
+                        pg_sys::RTEKind::RTE_GROUP => elements(r.groupexprs).get((v.varattno as usize).wrapping_sub(1)).is_some_and(|&e| from_elsewhere(parse, e)),
+                        _ => false,
+                    })
+            }
             pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => false,
             pg_sys::NodeTag::T_RelabelType => from_elsewhere(parse, (*doc.cast::<pg_sys::RelabelType>()).arg.cast()),
             pg_sys::NodeTag::T_OpExpr => elements((*doc.cast::<pg_sys::OpExpr>()).args).iter().any(|&a| from_elsewhere(parse, a)),
@@ -99,12 +113,18 @@ unsafe fn bound(root: *mut pg_sys::PlannerInfo, doc: *mut pg_sys::Node, query: *
     // SAFETY: the planner's roots, their parse trees and an expression of this level.
     unsafe {
         let d = Doc::of(root, doc)?;
-        let (q, varno, table, _) = d.base?;
-        if d.up == 0 && !inserted(q, varno) || d.through_queries() || d.up > 0 && exists_compares(root) {
+        let (q, varno, table, column) = d.base?;
+        let partitioned = pg_sys::get_rel_relkind(table) == pg_sys::RELKIND_PARTITIONED_TABLE as std::ffi::c_char;
+        let ours = if d.through_queries() {
+            // plainly a table's column (its partition isn't in the output), and not of one arm of a UNION ALL
+            tag(column) == pg_sys::NodeTag::T_Var && !partitioned && !of_an_arm(root, doc)
+        } else {
+            d.up > 0 || inserted(q, varno)
+        };
+        if !ours || d.up > 0 && exists_compares(root) {
             return None;
         }
         let rte = pg_sys::list_nth((*q).rtable, varno - 1).cast::<pg_sys::RangeTblEntry>();
-        let partitioned = pg_sys::get_rel_relkind(table) == pg_sys::RELKIND_PARTITIONED_TABLE as std::ffi::c_char;
         // no index of an inheritance parent ties its children's together
         if (*rte).inh && !partitioned && pg_sys::has_subclass(table) {
             return None;
@@ -139,6 +159,28 @@ unsafe fn bound(root: *mut pg_sys::PlannerInfo, doc: *mut pg_sys::Node, query: *
         let index = index_argument(call).expect("a call's index");
         (*index).location = WRITTEN_HERE;
         Some(call)
+    }
+}
+
+/// Whether `doc` is of a relation of `root` that is an arm of a flattened UNION ALL: Postgres gives each arm
+/// the clauses over the whole, and the other arms' tables have no index that answers theirs.
+unsafe fn of_an_arm(root: *mut pg_sys::PlannerInfo, doc: *mut pg_sys::Node) -> bool {
+    // SAFETY: the planner's list of parents and children, and an expression of `root`'s level.
+    unsafe {
+        let arms = elements((*root).append_rel_list);
+        !arms.is_empty() && {
+            let relations = pg_sys::pull_varnos(root, doc);
+            arms.iter().any(|&a| pg_sys::bms_is_member((*a.cast::<pg_sys::AppendRelInfo>()).child_relid as i32, relations))
+        }
+    }
+}
+
+/// The document and query of a call that was written here: what a `==>` of the statement became.
+pub(crate) unsafe fn written(call: *mut pg_sys::FuncExpr) -> Option<(*mut pg_sys::Node, *mut pg_sys::Node)> {
+    // SAFETY: a call's arguments.
+    unsafe {
+        let args = elements((*call).args);
+        index_argument(call).filter(|&i| (*i).location == WRITTEN_HERE).map(|_| (args[0], args[1]))
     }
 }
 
@@ -178,17 +220,17 @@ unsafe fn index_argument(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Con
 
 /// `match_bound`'s own `SupportRequestSimplify`: a call that `bitbm25.match_support` wrote is bound again
 /// by the query that it is planned in, or is a `==>` again where that query's scan returns the document.
-/// Postgres simplifies a clause under another query than its own (an EXISTS's WHERE, by
+/// Postgres pushes a clause on a subquery's output down into it where that is safe, so its index finds
+/// the rows; and it simplifies a clause under another query than its own (an EXISTS's WHERE, by
 /// `convert_EXISTS_to_ANY`) before it plans it. A call whose document is a parameter by now stays, and
 /// one that someone wrote names the index it wants.
 pub(crate) unsafe fn again(root: *mut pg_sys::PlannerInfo, call: *mut pg_sys::FuncExpr) -> *mut pg_sys::Node {
     // SAFETY: the planner's request: its root (none outside a query) and the call.
     unsafe {
-        if root.is_null() || (*root).parse.is_null() || !index_argument(call).is_some_and(|i| (*i).location == WRITTEN_HERE) {
+        if root.is_null() || (*root).parse.is_null() {
             return std::ptr::null_mut();
         }
-        let args = elements((*call).args);
-        let (doc, query) = (args[0], args[1]);
+        let Some((doc, query)) = written(call) else { return std::ptr::null_mut() };
         let (mut level, mut at, mut column) = (0, root, false);
         while !at.is_null() && !column {
             column = pg_sys::contain_vars_of_level(doc, level);

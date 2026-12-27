@@ -93,10 +93,14 @@ the repository root, builds the release set.
   partial index counts only if `WHERE` implies its predicate. Where several indexes hold the column,
   they must have the same analyzers and `position_gaps`; the oldest of those with `positions = true`
   answers, or the oldest if none has it. [operator-without-index](docs/errors/operator-without-index.md) lists
-  what stays an error, such as a `==>` on the output of a subquery with `LIMIT` or over a `UNION ALL`.
+  what stays an error, such as a `==>` on a subquery's aggregate or over a `UNION ALL`.
 - In a correlated subquery that Postgres plans on its own, a `==>` on the outer query's row is tested in the
   same way, by the index of the outer table. So stored queries find the documents they match:
   `SELECT d.id, (SELECT count(*) FROM alerts a WHERE d.body ==> a.query) FROM docs d`.
+- A `==>` on the output of a subquery or CTE that Postgres plans on its own (`LIMIT`, `DISTINCT`, `GROUP BY`,
+  `MATERIALIZED`) is tested on each output row, in `WHERE` too, if the output column is plainly a column of
+  one table that isn't partitioned. Where Postgres can push the `WHERE` clause down into the subquery, the
+  index still finds the rows. A search belongs inside the subquery where that means the same.
 - `col ==> ANY (ARRAY[q1, q2, ..])`: one leaf whose query is the `OR` of the elements (each
   parsed alone), with SQL's `= ANY` three values: a NULL array is UNKNOWN; an empty one FALSE; a
   NULL element makes a non-match UNKNOWN. The array is fixed for the execution (`ANY ($1)` plans

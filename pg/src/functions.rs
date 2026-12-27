@@ -2000,6 +2000,13 @@ impl Search<'_> {
                     }
                 }
                 T::T_FuncExpr => {
+                    // (a `==>` on a subquery's output, once the planner has simplified the clause)
+                    if let Some((doc, query)) = crate::scan::elsewhere::written(node.cast()) {
+                        if positive && self.same_doc(doc) {
+                            self.take(query);
+                        }
+                        return;
+                    }
                     // Query shape's `bitbm25.disjunction_max(boolean[], real)`: its alternatives
                     let f = node.cast::<pg_sys::FuncExpr>();
                     let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*f).funcid));

@@ -41,6 +41,7 @@ for my $case (
 	["SELECT count(*) FROM t WHERE (SELECT t.body ==> 'y2')", $hits],
 	["SELECT count(*) FROM p WHERE (SELECT count(*) FROM plain WHERE p.body ==> 'y2') = 2", $hits],
 	["SELECT count(*) FILTER (WHERE body ==> ANY (ARRAY['y2', 'nosuch'])), count(*) FILTER (WHERE body ==> ANY (ARRAY[]::text[])) FROM t", "$hits|0"],
+	["SELECT count(*) FROM (SELECT body FROM t OFFSET 0) s WHERE body ==> 'y2'", $hits],
 	["INSERT INTO t VALUES (-1, 'x y2') RETURNING body ==> 'y2'", 't'],
 	["DELETE FROM t WHERE id = -1 RETURNING id", '-1'],
 	["SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET min_parallel_table_scan_size = 0; SELECT count(*) FILTER (WHERE body ==> 'y2') FROM t", $hits])
@@ -60,12 +61,13 @@ $s->query_safe(q{SET plan_cache_mode = force_generic_plan;
 	PREPARE q(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM t;
 	PREPARE r(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM t HAVING count(*) > 0;
 	PREPARE any_of(text) AS SELECT count(*) FILTER (WHERE body ==> ANY (ARRAY[$1, 'nosuch'])), count(*) FILTER (WHERE body ==> ANY (ARRAY['X1'])) FROM t HAVING count(*) > 0;
+	PREPARE output(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM (SELECT body FROM t OFFSET 0) s;
 	PREPARE outer_row(text) AS SELECT count(*) FILTER (WHERE (SELECT t.body ==> $1)), count(*) FILTER (WHERE (SELECT t.body ==> 'X1')) FROM t});
 like($s->query_safe("EXPLAIN EXECUTE q('y2')"), qr/bitbm25 count/, 'one from the index');
 unlike($s->query_safe("EXPLAIN EXECUTE r('y2')"), qr/bitbm25/, "one on each row (the index lacks the rows without a text, which count(*) counts)");
 # what each answers
 sub run_each {
-	my %by = map { $_ => run_plan("EXECUTE $_('y2')") } qw(q r any_of outer_row);
+	my %by = map { $_ => run_plan("EXECUTE $_('y2')") } qw(q r any_of outer_row output);
 	my %answers = map { $_ => 1 } values %by;
 	return keys %answers == 1 ? $by{q} : join(', ', map { "$by{$_} by $_" } sort keys %by);
 }
