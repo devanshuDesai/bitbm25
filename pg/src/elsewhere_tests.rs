@@ -181,21 +181,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows("SELECT count(*) FROM raw WHERE body ==> 'alpha'"), ["(0)"]);
+        // (each run as it stands: a query around it would give its tables other numbers)
         let hashed = |sql: &str| assert!(verbose(sql).contains("hashed SubPlan"), "{}", verbose(sql));
         // an operand of the comparison that is hashed: moved out of the EXISTS
-        let moved = "SELECT raw.id, (SELECT count(*) FROM d WHERE id > 0 AND (d.id < 0 OR EXISTS (SELECT 1 FROM f WHERE f.word = CASE WHEN d.body ==> 'alpha' THEN 'yes' END))) FROM raw";
+        let moved = "SELECT (SELECT count(*) FROM d WHERE id > 0 AND (d.id < 0 OR EXISTS (SELECT 1 FROM f WHERE f.word = CASE WHEN d.body ==> 'alpha' THEN 'yes' END))) FROM raw";
         hashed(moved);
-        assert_eq!(rows(moved), ["(1,1500)"]);
-        let selected = "SELECT raw.id, (SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM f WHERE f.word = CASE WHEN d.body ==> 'alpha' THEN 'yes' END)) FROM d) FROM raw";
+        assert_eq!(outcome(moved), "gives 1500");
+        let selected = "SELECT (SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM f WHERE f.word = CASE WHEN d.body ==> 'alpha' THEN 'yes' END)) FROM d) FROM raw";
         hashed(selected);
-        assert_eq!(rows(selected), ["(1,1500)"]);
+        assert_eq!(outcome(selected), "gives 1500");
         // (the same, once an SQL function is inlined)
         Spi::run("CREATE FUNCTION alpha(body text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT $1 ==> 'alpha' $$").unwrap();
-        assert_eq!(rows(&selected.replace("d.body ==> 'alpha'", "alpha(d.body)")), ["(1,1500)"]);
+        assert_eq!(outcome(&selected.replace("d.body ==> 'alpha'", "alpha(d.body)")), "gives 1500");
         // a clause that stays in it, on a row two levels up
-        let stays = "SELECT raw.id, (SELECT (SELECT count(*) FROM f x WHERE EXISTS (SELECT 1 FROM f WHERE f.id = x.id AND d.body ==> 'alpha') OR x.id < 0) FROM d WHERE d.id = 1) FROM raw";
+        let stays = "SELECT (SELECT (SELECT count(*) FROM f x WHERE EXISTS (SELECT 1 FROM f WHERE f.id = x.id AND d.body ==> 'alpha') OR x.id < 0) FROM d WHERE d.id = 1) FROM raw";
         hashed(stays);
-        assert_eq!(rows(stays), ["(1,3000)"]);
+        assert_eq!(outcome(stays), "gives 3000");
     }
 
     /// The row that an INSERT writes, in RETURNING and ON CONFLICT DO UPDATE: on u1 as `==>`, on u2 as the
@@ -375,15 +376,15 @@ mod tests {
     #[pg_test]
     fn outputs_that_stay_refused() {
         t_table();
-        Spi::run("CREATE TABLE e (id int, live boolean, body text); INSERT INTO e VALUES (1, true, 'Alpha,beta'); CREATE INDEX e_live ON e USING bitbm25 (body) WHERE live; CREATE TABLE bare AS SELECT * FROM t LIMIT 3").unwrap();
+        Spi::run("CREATE TABLE e (id int, live boolean, body text); INSERT INTO e VALUES (1, true, 'Alpha,beta'); CREATE INDEX e_live ON e USING bitbm25 (body) WHERE live; CREATE TABLE unread AS SELECT * FROM t LIMIT 3").unwrap();
         for sub in [
             "SELECT max(body) AS body FROM t",
             "SELECT body || '' AS body FROM t LIMIT 1",
-            "SELECT coalesce(t.body, bare.body) AS body FROM t FULL JOIN bare USING (id) LIMIT 1",
-            "SELECT body FROM bare LIMIT 1",
-            "(SELECT body FROM t LIMIT 1) UNION ALL (SELECT body FROM bare LIMIT 1)",
+            "SELECT coalesce(t.body, unread.body) AS body FROM t FULL JOIN unread USING (id) LIMIT 1",
+            "SELECT body FROM unread LIMIT 1",
+            "(SELECT body FROM t LIMIT 1) UNION ALL (SELECT body FROM unread LIMIT 1)",
             "(SELECT body FROM t LIMIT 1) UNION ALL (SELECT body FROM t LIMIT 1)",
-            "SELECT body FROM t UNION SELECT body FROM bare",
+            "SELECT body FROM t UNION SELECT body FROM unread",
             "SELECT body FROM e LIMIT 1",
         ] {
             assert_eq!(outcome(&format!("SELECT s.body ==> 'w1' FROM ({sub}) s")), NONE, "{sub}");
