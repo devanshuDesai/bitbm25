@@ -3193,6 +3193,23 @@ mod tests {
         }
     }
 
+    /// The same of several inputs: each counts by its own rows, and all of them add up.
+    #[test]
+    fn a_merge_counts_the_headers_of_each_input() {
+        use super::{ColumnBuild, Head};
+        let spec = ColumnSpec::new(K::Int, true);
+        let of = |n: usize| ColumnBuild::of(spec.clone(), &vec![Value::Multi((0..n as i64).map(Value::Int).collect::<Vec<_>>().into()); 500]).finish(None);
+        let columns = [of(2), of(0), of(1)];
+        let inputs: Vec<_> = columns.iter().map(Some).collect();
+        let rows: Vec<(u32, u32, u32)> = (0..3).flat_map(|s| (0..500).map(move |r| (0, s, r))).collect();
+        let (_, counted) = super::merge_column_bound(&spec, &inputs, rows.len(), &|_, _| true, &mut |_| false).unwrap();
+        super::merge_column(&spec, false, &inputs, &rows, None, "t").unwrap();
+        let kept = |which: usize| columns.each_ref().map(|c| c.heads[which].get().map_or(0, |h| h.capacity() * std::mem::size_of::<Head>()));
+        // 1,000, 0 and 500 elements, and 501 row starts each, in blocks of 64
+        assert_eq!((kept(0), kept(1)), ([16 * 32, 0, 8 * 32], [8 * 32; 3]));
+        assert_eq!(counted, (16 + 8 + 3 * 8) * 32);
+    }
+
     #[test]
     fn merge_refuses_corrupt_dictionaries() {
         let spec = ColumnSpec::new(K::Keyword, false);
