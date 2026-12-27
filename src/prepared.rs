@@ -355,7 +355,7 @@ fn position_fields(segs: &[SegView], schema: Option<&Schema>) -> usize {
 /// R14 E13 from metadata alone (C19): per input an iterator with its key at its longest bound
 /// and its head; the name; the cut table at the longest output key; the per-batch records and
 /// their per-field positions; the bounds; the per-field and per-input tables; and what reading the
-/// widths of arrays keeps of the inputs (`heads_bytes`).
+/// widths of arrays keeps of the inputs at most (`heads_bytes`).
 pub(crate) fn sizing_bound(segs: &[SegView], schema: Option<&Schema>, threads: usize) -> Option<u64> {
     let n = segs.len() as u64;
     let nf = schema.map_or_else(|| segs.first().map_or(0, |s| s.0.fields.len()), |s| s.fields.len()) as u64;
@@ -442,7 +442,6 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
     let (mut columns, mut heads) = (0u64, 0u64);
     for c in 0..shape.nc {
         let inputs: Vec<Option<&column::ColumnData>> = segs.iter().map(|s| s.0.columns.get(c)).collect();
-        heads += inputs.iter().flatten().flat_map(|c| c.heads_bytes()).sum::<u64>();
         let kept = |s: usize, r: usize| is_live(segs[s].1, r);
         let mut tick = |k: usize| {
             #[cfg(feature = "oracle")]
@@ -450,7 +449,9 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
             let _ = k;
             t.call()
         };
-        columns = columns.max(column::merge_column_bound(&shape.specs[c], &inputs, live, &kept, &mut tick)?);
+        let (column, left) = column::merge_column_bound(&shape.specs[c], &inputs, live, &kept, &mut tick)?;
+        columns = columns.max(column);
+        heads += left;
     }
     columns += heads;
     // the cut table, as output keys: W0's, at the largest lexicon's group heads
