@@ -414,6 +414,19 @@ mod tests {
         ] {
             assert_eq!(rows(sql), hits, "{sql}\n{}", verbose(sql));
         }
+        // a column that a subquery hands on, which Postgres copies with its one place in the text
+        Spi::run("CREATE FUNCTION is_w1(text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT $1 ==> 'w1' $$; CREATE TABLE two AS SELECT id, body, 'w2'::text AS title FROM t; CREATE INDEX ON two USING bitbm25 (body, title); ANALYZE two").unwrap();
+        for sql in [
+            "SELECT x.id, x.b ==> 'w1' AS m FROM (SELECT s.id, s.body AS b FROM (SELECT DISTINCT id, body FROM t) s) x WHERE x.b ==> 'w0 OR w1 OR w2'",
+            "WITH s AS (SELECT DISTINCT id, body FROM t), x AS (SELECT id, body AS b FROM s) SELECT x.id, x.b ==> 'w1' AS m FROM x WHERE x.b ==> 'w0 OR w1 OR w2'",
+            "SELECT x.id, is_w1(x.b) AS m FROM (SELECT s.id, s.body AS b FROM (SELECT DISTINCT id, body FROM t) s) x WHERE x.b ==> 'w0 OR w1 OR w2'",
+            "SELECT x.id, x.body ==> 'w1' AS m FROM (SELECT * FROM (SELECT DISTINCT id, body, title FROM two) s) x WHERE x.title ==> 'w2'",
+            "SELECT id, m FROM (SELECT id, body ==> 'w1' AS m FROM (SELECT DISTINCT id, body FROM t) s) x WHERE m",
+            "SELECT x.id, true AS m FROM (SELECT s.id, s.body AS b FROM (SELECT DISTINCT id, body FROM t) s) x WHERE x.b ==> 'w0 OR w1 OR w2' AND (x.b ==> 'w1' OR x.id < 0)",
+        ] {
+            let want = rows("SELECT id FROM t WHERE body ==> 'w1' AND body ==> 'w0 OR w1 OR w2' ORDER BY id");
+            assert_eq!(rows(&format!("SELECT id FROM ({sql} OFFSET 0) y WHERE m ORDER BY id")), want, "{sql}\n{}", verbose(sql));
+        }
         let marked = "SELECT s.id, h.marked FROM (SELECT DISTINCT id, body FROM t WHERE id < 200) s, LATERAL (SELECT bitbm25.highlight(s.body) AS marked OFFSET 0) h WHERE s.body ==> 'w1' ORDER BY s.id";
         assert_eq!(rows(marked), rows("SELECT id, bitbm25.highlight(body) FROM t WHERE id < 200 AND body ==> 'w1' ORDER BY id"));
         assert!(rows(marked)[0].contains("<b>") || rows(marked)[0].contains("<mark>"), "{}", rows(marked)[0]);

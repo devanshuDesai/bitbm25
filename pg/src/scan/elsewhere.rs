@@ -141,9 +141,29 @@ unsafe fn from_elsewhere(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> b
 /// Whether Postgres surely pushes the `==>` on `doc` down into the subquery that `doc` is an output of, whose
 /// scan answers it: to bind it here would look the indexes up only for `again` to take it back. It is so of
 /// a condition of WHERE itself, on a column of the only relation in FROM, a subquery that has none of what
-/// `subquery_is_pushdown_safe` and `qual_is_pushdown_safe` refuse. The place in the statement's text says that
-/// this is that condition, and not the same one elsewhere in the query, or in an EXISTS of it.
+/// `subquery_is_pushdown_safe` and `qual_is_pushdown_safe` refuse. The place of the column in the statement's
+/// text says that this is that condition, and not one elsewhere in the query, or in an EXISTS of it, if the
+/// query names it there only once: a subquery that was pulled up leaves copies of one place.
 unsafe fn goes_inside(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> bool {
+    /// Counts the columns of a query's own level that are the one sought, place included.
+    #[pg_guard]
+    unsafe extern "C-unwind" fn count(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is the column sought and the count.
+        unsafe {
+            if node.is_null() || tag(node) == pg_sys::NodeTag::T_Query {
+                return false;
+            }
+            if tag(node) == pg_sys::NodeTag::T_Var {
+                let (sought, n) = &mut *cx.cast::<(&pg_sys::Var, usize)>();
+                *n += same(sought, &*node.cast::<pg_sys::Var>()) as usize;
+                return false;
+            }
+            pg_sys::expression_tree_walker_impl(node, Some(count), cx)
+        }
+    }
+    fn same(a: &pg_sys::Var, b: &pg_sys::Var) -> bool {
+        (a.varno, a.varattno, a.varlevelsup, a.location) == (b.varno, b.varattno, b.varlevelsup, b.location)
+    }
     /// The column that `doc` is, with the relabeling of a varchar taken off.
     unsafe fn column<'a>(doc: *mut pg_sys::Node) -> Option<&'a pg_sys::Var> {
         // SAFETY: a planner expression.
@@ -191,12 +211,18 @@ unsafe fn goes_inside(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> bool
         let one = [quals];
         let conditions = if tag(quals) == pg_sys::NodeTag::T_BoolExpr && (*quals.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::AND_EXPR { elements((*quals.cast::<pg_sys::BoolExpr>()).args) } else { &one };
         let Some(operators) = crate::scan::match_operators() else { return false };
-        conditions.iter().any(|&c| {
+        let condition = conditions.iter().any(|&c| {
             tag(c) == pg_sys::NodeTag::T_OpExpr
                 && operators.has((*c.cast::<pg_sys::OpExpr>()).opno)
-                && matches!(elements((*c.cast::<pg_sys::OpExpr>()).args), &[d, q] if column(d).is_some_and(|d| d.location == v.location && d.varno == v.varno)
+                && matches!(elements((*c.cast::<pg_sys::OpExpr>()).args), &[d, q] if column(d).is_some_and(|d| same(d, v))
                     && !pg_sys::contain_var_clause(q) && !pg_sys::contain_subplans(q) && !pg_sys::contain_volatile_functions(q))
-        })
+        });
+        if !condition {
+            return false;
+        }
+        let mut found = (v, 0usize);
+        pg_sys::query_tree_walker_impl(parse, Some(count), (&raw mut found).cast(), pg_sys::QTW_IGNORE_RC_SUBQUERIES as i32);
+        found.1 == 1
     }
 }
 
