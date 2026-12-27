@@ -50,6 +50,12 @@ STRICT STABLE PARALLEL SAFE
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'segment_count_wrapper';
 
+-- (Some builds that called themselves 0.1.0 had this one already.)
+CREATE OR REPLACE FUNCTION bitbm25."backend_flushes"() RETURNS bigint /* i64 */
+STRICT VOLATILE PARALLEL RESTRICTED
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'backend_flushes_wrapper';
+
 -- `==>` on a document that no scan of its query level returns: the planner asks its support function.
 CREATE FUNCTION bitbm25.match_support(internal) RETURNS internal IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'bitbm25_match_support';
 ALTER FUNCTION bitbm25_match(text, text) SUPPORT bitbm25.match_support;

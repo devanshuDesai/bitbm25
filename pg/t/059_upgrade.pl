@@ -462,7 +462,7 @@ SKIP:
 			UPDATE pg_proc SET prosupport = 0 WHERE prosupport = 'bitbm25_highlight_support'::regproc AND proname LIKE '%\\_bound';
 			DO $$ DECLARE f regprocedure; BEGIN
 				FOREACH f IN ARRAY ARRAY['bitbm25.match_support(internal)', 'bitbm25.match_bound(text, text[], oid, int2)', 'bitbm25.match_bound(text[], text[], oid, int2)',
-					'bitbm25.match_bound_part(text, text[], oid, oid, int2)', 'bitbm25.match_bound_part(text[], text[], oid, oid, int2)', 'bitbm25.backend_merges()', 'bitbm25.segment_count(regclass)']::regprocedure[] LOOP
+					'bitbm25.match_bound_part(text, text[], oid, oid, int2)', 'bitbm25.match_bound_part(text[], text[], oid, oid, int2)', 'bitbm25.backend_merges()', 'bitbm25.backend_flushes()', 'bitbm25.segment_count(regclass)']::regprocedure[] LOOP
 					EXECUTE format('ALTER EXTENSION pg_bitbm25 DROP FUNCTION %s', f);
 					EXECUTE format('DROP FUNCTION %s', f);
 				END LOOP;
