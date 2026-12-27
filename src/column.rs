@@ -1290,6 +1290,14 @@ impl ColumnData {
         self.code.as_ref().and_then(|c| Some([of(&c.elems), of(c.starts.as_ref()?)])).unwrap_or_default()
     }
 
+    /// What a merge leaves of `heads_bytes`, once the widths of the live rows were read: what is kept by
+    /// now (the row starts, unless each of those rows is NULL), and the elements' if a live row has `some`.
+    fn heads_left(&self, some: bool) -> u64 {
+        let [elements, starts] = self.heads_bytes();
+        let kept = |which: usize| self.heads[which].get().is_some();
+        (if some || kept(0) { elements } else { 0 }) + if kept(1) { starts } else { 0 }
+    }
+
     /// Block `k`'s header of sequence `seq`: kept, or parsed now.
     #[inline]
     fn head(&self, seq: &Seq, b: &[u8], which: usize, k: usize) -> Option<Head> {
@@ -2263,13 +2271,14 @@ fn wide_kept(kind: &ColumnKind, vals: usize) -> usize {
 /// merged entries (reserved exactly, sorted in place), the merge's heads and the dictionary's
 /// index; and the widest live row decoded whole, each range element in its own box (G5), with its
 /// rebuilt keywords (at most the largest input's values section, `elements_of`), the summary's two
-/// kept values and the entries rebuilt around them. What the inputs keep once they are read
-/// (`heads_bytes`) is apart: every column's stays.
-pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData>], live: usize, kept: &dyn Fn(usize, usize) -> bool, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<u64> {
+/// kept values and the entries rebuilt around them. Apart from that, as the second number: what the
+/// inputs keep once they are read (`heads_left`), since every column's stays.
+pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData>], live: usize, kept: &dyn Fn(usize, usize) -> bool, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<(u64, u64)> {
     let keyword = spec.kind == ColumnKind::Keyword;
-    let (mut elements, mut plain, mut widest) = (0usize, 0usize, 0usize);
+    let (mut elements, mut plain, mut widest, mut left) = (0usize, 0usize, 0usize, 0u64);
     for (s, c) in inputs.iter().enumerate() {
         let Some(c) = c else { continue };
+        let before = elements;
         let is_plain = keyword && c.code.as_ref().and_then(|k| k.dict).is_none();
         for r in 0..c.rows {
             if r % COLUMN_TICK == 0 && tick(COLUMN_TICK.min(c.rows - r)) {
@@ -2287,6 +2296,7 @@ pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData
                 plain += w;
             }
         }
+        left += c.heads_left(elements > before);
     }
     let elements = if spec.multi { elements } else { live };
     let widest = if spec.multi { widest } else { 1 };
@@ -2309,7 +2319,7 @@ pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData
             + n * (8 + std::mem::size_of::<Option<Cow<[u8]>>>()) + 8 * entries.div_ceil(16) // the merge's cursors and heads, the index
             + (n + 8) * payload; // the heads' and the dictionary's rebuilt entries
     }
-    Ok(b as u64)
+    Ok((b as u64, left))
 }
 
 /// `merge_column`, in exact mode for a prepared merge (R14 E7): the `PLAIN` inputs' references
@@ -3139,31 +3149,46 @@ mod tests {
 
     /// Security review: a merge refuses an input dictionary out of order or undecodable
     /// (`index-corrupt`) rather than dropping or miscoding its values.
-    /// `heads_bytes` is what a merge leaves in its input: for arrays, and nothing for other columns or
-    /// past `CACHE_CAP`.
+    /// `merge_column_bound` counts the block headers that the merge leaves in its input: for arrays whose
+    /// live rows need them, and nothing for other columns or past `CACHE_CAP`.
     #[test]
     fn a_merge_keeps_the_headers_that_are_counted() {
         use super::{ColumnBuild, ColumnData, Head};
         use crate::ColumnKind;
         let word = |i: usize| Value::Keyword(format!("word {}", i % 9).into_bytes().into());
         let int = |i: usize| Value::Int(i as i64 % 50);
-        let cases: [(ColumnKind, bool, &dyn Fn(usize) -> Value<'static>); 5] = [
-            (ColumnKind::Keyword, false, &word),
-            (ColumnKind::Float, false, &|i| Value::Float((i % 5) as f64)),
-            (ColumnKind::Int, false, &int),
-            (ColumnKind::Keyword, true, &|i| Value::Multi((0..i % 3).map(word).collect::<Vec<_>>().into())),
-            (ColumnKind::Int, true, &|i| Value::Multi((0..i % 3).map(int).collect::<Vec<_>>().into())),
+        let array = |n: usize, v: &dyn Fn(usize) -> Value<'static>| Value::Multi((0..n).map(v).collect::<Vec<_>>().into());
+        // a column's kind, whether it is an array, its values, the live rows, and which headers stay
+        type Case<'a> = (ColumnKind, bool, &'a dyn Fn(usize) -> Value<'static>, &'a dyn Fn(usize) -> bool, [bool; 2]);
+        let all = |_: usize| true;
+        let cases: [Case; 10] = [
+            (ColumnKind::Keyword, false, &word, &all, [false, false]),
+            (ColumnKind::Float, false, &|i| Value::Float((i % 5) as f64), &all, [false, false]),
+            (ColumnKind::Int, false, &int, &all, [false, false]),
+            (ColumnKind::Keyword, true, &|i| array(i % 3, &word), &all, [true, true]),
+            (ColumnKind::Int, true, &|i| array(i % 3, &int), &all, [true, true]),
+            (ColumnKind::Keyword, true, &|_| Value::Null, &all, [false, false]),
+            (ColumnKind::Int, true, &|_| Value::Null, &all, [false, false]),
+            (ColumnKind::Int, true, &|i| if i % 2 == 0 { Value::Null } else { array(0, &int) }, &all, [false, true]),
+            // the rows with elements are deleted
+            (ColumnKind::Int, true, &|i| if i % 2 == 0 { Value::Null } else { array(2, &int) }, &|i| i % 2 == 0, [false, false]),
+            (ColumnKind::Keyword, true, &|i| array(i % 2 * 2, &word), &|i| i % 2 == 0, [false, true]),
         ];
-        for (kind, multi, value) in cases {
+        for (at, (kind, multi, value, live, stay)) in cases.into_iter().enumerate() {
             for n in [500, 20_000] {
+                let what = format!("case {at}, {kind:?}, multi {multi}, {n} rows");
                 let spec = ColumnSpec::new(kind.clone(), multi);
                 let c = ColumnBuild::of(spec.clone(), &(0..n).map(value).collect::<Vec<_>>()).finish(None);
-                let kept = |c: &ColumnData| c.heads.iter().filter_map(|h| h.get()).map(|h| (h.capacity() * std::mem::size_of::<Head>()) as u64).sum::<u64>();
-                assert_eq!(kept(&c), 0, "{kind:?}: nothing has read it");
-                let rows: Vec<(u32, u32, u32)> = (0..n as u32).map(|r| (0, 0, r)).collect();
+                let kept = |c: &ColumnData| [0, 1].map(|w| c.heads[w].get().map_or(0, |h| (h.capacity() * std::mem::size_of::<Head>()) as u64));
+                assert_eq!(kept(&c), [0, 0], "{what}: nothing has read it");
+                assert!(c.code.is_some() || !multi, "{what}: encoded, so it has headers to keep");
+                let rows: Vec<(u32, u32, u32)> = (0..n).filter(|&r| live(r)).map(|r| (0, 0, r as u32)).collect();
+                let (_, counted) = super::merge_column_bound(&spec, &[Some(&c)], rows.len(), &|_, r| live(r), &mut |_| false).unwrap();
                 super::merge_column(&spec, false, &[Some(&c)], &rows, None, "t").unwrap();
-                assert_eq!(kept(&c), c.heads_bytes().iter().sum::<u64>(), "{kind:?}, multi {multi}, {n} rows, {:?}", c.tags());
-                assert!(kept(&c) > 0 || !multi || n > 500, "{kind:?}: an array's are kept");
+                assert_eq!(kept(&c).iter().sum::<u64>(), counted, "{what}, {:?}", c.tags());
+                if n == 500 {
+                    assert_eq!(kept(&c).map(|k| k > 0), stay, "{what}: elements, row starts");
+                }
             }
         }
     }
