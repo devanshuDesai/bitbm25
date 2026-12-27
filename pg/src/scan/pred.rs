@@ -511,12 +511,14 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// A FILTER's `bitbm25.match_bound(document, query, index, column)`: the `==>` it was, if this
+    /// A FILTER's `bitbm25.match_bound(document, query, index, column)`: the `==>` or `==> ANY` it was, if this
     /// index reads the document as the call's index does; else a residual Postgres evaluates.
     unsafe fn filter_leaf(&mut self, n: *mut pg_sys::Node) -> PlanPred {
         // SAFETY: as above.
         unsafe {
             match crate::scan::shape::unbound(self.rel, self.index, n.cast()) {
+                // (one leaf for an array fixed for the execution; Postgres tests one of the row's own columns)
+                Some((doc, queries)) if pg_sys::exprType(queries) == pg_sys::TEXTARRAYOID => if pg_sys::pull_varnos(self.root, queries).is_null() { self.any_on(n, doc, queries) } else { self.unrecognized(n) },
                 Some((doc, query)) => self.leaf_on(n, doc, query),
                 None => self.unrecognized(n),
             }
@@ -568,7 +570,8 @@ impl<'a> Ctx<'a> {
             let (Some(doc), Some(query), Some(ix)) = (args.at(0), args.at(1), args.at(2)) else { return self.unrecognized(n) };
             let ix = strip(ix);
             let ours = tag(ix) == pg_sys::NodeTag::T_Const && pg_sys::Oid::from((*ix.cast::<pg_sys::Const>()).constvalue.value() as u32) == (*self.index).indexoid;
-            let Some(target) = self.leaf_target(doc).filter(|_| ours) else { return self.unrecognized(n) };
+            // (nor one someone wrote of an array of queries, which the planner binds outside WHERE alone)
+            let Some(target) = self.leaf_target(doc).filter(|_| ours && pg_sys::exprType(query) == pg_sys::TEXTOID) else { return self.unrecognized(n) };
             if pg_sys::contain_volatile_functions(query) || pg_sys::contain_subplans(query) {
                 return self.unrecognized(n);
             }
@@ -678,6 +681,14 @@ impl<'a> Ctx<'a> {
                 array_form_unsupported("==> ALL (..) isn't a TIN form");
             }
             let Some((left, right)) = match_args(n) else { return self.residual(n, Rule::Unrecognized) };
+            self.any_on(n, left, right)
+        }
+    }
+
+    /// The match `n` of `left` with any query of the array `right` on this scan's indexes.
+    unsafe fn any_on(&mut self, n: *mut pg_sys::Node, left: *mut pg_sys::Node, right: *mut pg_sys::Node) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
             if !pg_sys::pull_varnos(self.root, right).is_null() {
                 array_form_unsupported("==> ANY (..) whose array references a column");
             }
@@ -691,6 +702,12 @@ impl<'a> Ctx<'a> {
                 return PlanPred::False;
             }
             let Some((source, target)) = self.target_of(left) else { return self.residual(n, Rule::OtherIndex) };
+            if let LeafTarget::Path(col, path) = &target {
+                // (as in `leaf_on`: a FILTER's match can be tested on each row)
+                if self.filter && tag(n) == pg_sys::NodeTag::T_FuncExpr && past_limits(self.source_desc(source), *col, path) {
+                    return self.residual(n, Rule::JsonPathNotIndexed);
+                }
+            }
             let (query, key) = (self.expr(right), self.expr(left));
             self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: Vec::new(), array: true, nonempty_const: constant.is_some_and(|k| k > 0), source });
             self.out.leaf_exprs.push(n);

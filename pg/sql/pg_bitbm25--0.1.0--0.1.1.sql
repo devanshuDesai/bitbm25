@@ -54,6 +54,54 @@ CREATE FUNCTION bitbm25.match_support(internal) RETURNS internal IMMUTABLE STRIC
 ALTER FUNCTION bitbm25_match(text, text) SUPPORT bitbm25.match_support;
 ALTER FUNCTION bitbm25_match_array(text[], text) SUPPORT bitbm25.match_support;
 
+-- `==> ANY (array)` on each row, outside WHERE and ON.
+CREATE FUNCTION bitbm25."match_bound"(
+	"document" TEXT, /* Option < & str > */
+	"queries" TEXT[], /* Option < pgrx :: Array < & str > > */
+	"index" oid, /* Option < pg_sys :: Oid > */
+	"column" smallint /* Option < i16 > */
+) RETURNS bool /* Option < bool > */
+STABLE PARALLEL SAFE
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'match_bound_any_wrapper';
+
+CREATE FUNCTION bitbm25."match_bound"(
+	"document" TEXT[], /* Option < pgrx :: Array < & str > > */
+	"queries" TEXT[], /* Option < pgrx :: Array < & str > > */
+	"index" oid, /* Option < pg_sys :: Oid > */
+	"column" smallint /* Option < i16 > */
+) RETURNS bool /* Option < bool > */
+STABLE PARALLEL SAFE
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'match_bound_array_any_wrapper';
+
+CREATE FUNCTION bitbm25."match_bound_part"(
+	"document" TEXT, /* Option < & str > */
+	"queries" TEXT[], /* Option < pgrx :: Array < & str > > */
+	"tableoid" oid, /* Option < pg_sys :: Oid > */
+	"index" oid, /* Option < pg_sys :: Oid > */
+	"column" smallint /* Option < i16 > */
+) RETURNS bool /* Option < bool > */
+STABLE PARALLEL SAFE
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'match_bound_part_any_wrapper';
+
+CREATE FUNCTION bitbm25."match_bound_part"(
+	"document" TEXT[], /* Option < pgrx :: Array < & str > > */
+	"queries" TEXT[], /* Option < pgrx :: Array < & str > > */
+	"tableoid" oid, /* Option < pg_sys :: Oid > */
+	"index" oid, /* Option < pg_sys :: Oid > */
+	"column" smallint /* Option < i16 > */
+) RETURNS bool /* Option < bool > */
+STABLE PARALLEL SAFE
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'match_bound_part_array_any_wrapper';
+
+ALTER FUNCTION bitbm25.match_bound(text, text[], oid, int2) SUPPORT bitbm25.match_bound_support;
+ALTER FUNCTION bitbm25.match_bound(text[], text[], oid, int2) SUPPORT bitbm25.match_bound_support;
+ALTER FUNCTION bitbm25.match_bound_part(text, text[], oid, oid, int2) SUPPORT bitbm25.match_bound_support;
+ALTER FUNCTION bitbm25.match_bound_part(text[], text[], oid, oid, int2) SUPPORT bitbm25.match_bound_support;
+
 -- The rule docs/upgrading.md gives, where the operator runs the update (review M5, item D): 0.1.0
 -- has no build check, so 0.1.1 can't refuse a write while a session that started before the install
 -- still runs 0.1.0, and only a restart ends those sessions. A WARNING, since an extension script

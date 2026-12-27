@@ -410,7 +410,7 @@ SKIP:
 {
 	my $catalog = q{
 		SELECT string_agg(line, E'\n' ORDER BY line) FROM (
-			SELECT concat_ws(' ', p.oid::regprocedure, pg_get_function_result(p.oid), p.provolatile, p.proisstrict, p.proparallel, p.procost, p.prosrc, p.prosupport::regproc, p.proacl) AS line
+			SELECT concat_ws(' ', p.oid::regprocedure, pg_get_function_arguments(p.oid), pg_get_function_result(p.oid), p.provolatile, p.proisstrict, p.proparallel, p.procost, p.prosrc, p.prosupport::regproc, p.proacl) AS line
 			FROM pg_proc p JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e' JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'pg_bitbm25'
 			WHERE p.proname !~ '^(test|measure)_'
 			UNION ALL
@@ -433,6 +433,7 @@ SKIP:
 		is($node->safe_psql($db, $_->[0]), $_->[1], "(k) from $from: $_->[0]") for (
 			[q{SELECT count(*) FROM k WHERE (SELECT k.body ==> 'word7')}, 10],
 			[q{INSERT INTO k VALUES (0, 'word7') RETURNING body ==> 'word7'}, 't'],
+			[q{SELECT count(*) FROM (SELECT body ==> ANY (ARRAY['word7', 'word8']) AS m FROM k OFFSET 0) x WHERE m}, 21],
 		);
 	};
 	if (wanted('k'))
@@ -446,7 +447,8 @@ SKIP:
 			UPDATE pg_proc SET prosupport = 0 WHERE prosupport = 'bitbm25.match_support'::regproc;
 			DELETE FROM pg_depend WHERE refobjid = 'bitbm25.match_support'::regproc AND deptype = 'n';
 			DO $$ DECLARE f regprocedure; BEGIN
-				FOREACH f IN ARRAY ARRAY['bitbm25.match_support(internal)', 'bitbm25.backend_merges()', 'bitbm25.segment_count(regclass)']::regprocedure[] LOOP
+				FOREACH f IN ARRAY ARRAY['bitbm25.match_support(internal)', 'bitbm25.match_bound(text, text[], oid, int2)', 'bitbm25.match_bound(text[], text[], oid, int2)',
+					'bitbm25.match_bound_part(text, text[], oid, oid, int2)', 'bitbm25.match_bound_part(text[], text[], oid, oid, int2)', 'bitbm25.backend_merges()', 'bitbm25.segment_count(regclass)']::regprocedure[] LOOP
 					EXECUTE format('ALTER EXTENSION pg_bitbm25 DROP FUNCTION %s', f);
 					EXECUTE format('DROP FUNCTION %s', f);
 				END LOOP;

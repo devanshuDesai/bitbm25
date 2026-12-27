@@ -100,7 +100,8 @@ the repository root, builds the release set.
 - `col ==> ANY (ARRAY[q1, q2, ..])`: one leaf whose query is the `OR` of the elements (each
   parsed alone), with SQL's `= ANY` three values: a NULL array is UNKNOWN; an empty one FALSE; a
   NULL element makes a non-match UNKNOWN. The array is fixed for the execution (`ANY ($1)` plans
-  once for every array); `ALL`, or an array built from the row's own columns, is refused
+  once for every array). Outside `WHERE` and `ON` each row is tested, as a `==>` is, and the array may
+  read the row's own columns. `ALL`, or in `WHERE` an array built from the row's own columns, is refused
   (`query-array-form-unsupported`).
 - `bitbm25.disjunction_max(ARRAY[p1, p2, ..], tie_breaker)`: true where any element is; a row
   scores its best element's score plus `tie_breaker` times the others' (ParadeDB's

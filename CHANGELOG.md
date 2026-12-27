@@ -178,7 +178,8 @@ of it from `main` called themselves 0.1.0, and
 ### Query shape
 
 - Boosts `^N`, negative ones included, constant scores `(q)^=c`, and `AT LEAST n OF [...]`.
-- `col ==> ANY (ARRAY[...])` as one leaf, with SQL's three-valued `= ANY`.
+- `col ==> ANY (ARRAY[...])` as one leaf, with SQL's three-valued `= ANY`. Outside `WHERE` and `ON` it
+  tests each row, as `==>` does there.
 - `bitbm25.disjunction_max(ARRAY[...], tie_breaker)`.
 - Joins. A `LATERAL` subquery searches once per outer row and scores each search. A join clause
   such as `p.body ==> a.topics` plans a parameterized scan inside a nested loop, and

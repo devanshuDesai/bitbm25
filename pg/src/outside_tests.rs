@@ -240,6 +240,78 @@ pub(crate) mod tests {
         assert_eq!(Spi::get_one::<i64>("EXECUTE p(NULL)").unwrap().unwrap(), 0);
     }
 
+    /// `==> ANY (array)`: SQL's `= ANY` over what the index finds for the array in a WHERE.
+    #[pg_test]
+    fn any_of_several_queries_equals_the_index() {
+        t_table();
+        Spi::run("DROP INDEX t_idx; CREATE INDEX t_more ON t USING bitbm25 (body, k, id)").unwrap();
+        for (array, null_element) in [("ARRAY['w1', 'w12']", false), ("ARRAY['w1', NULL, 'w12']", true), ("ARRAY['nosuch']", false), ("ARRAY[NULL]::text[]", true), ("ARRAY['w1 w2', 'w5 AND NOT w12', 'W0*']", false)] {
+            Spi::run(&format!("CREATE TABLE any_hits AS SELECT id FROM t WHERE body ==> ANY ({array})")).unwrap();
+            for w in [0, 2] {
+                workers(w);
+                for sql in [
+                    "SELECT id, {any}, NOT {any} FROM t ORDER BY id",
+                    "SELECT id FROM t ORDER BY {any} DESC NULLS LAST, id LIMIT 500",
+                    "SELECT {any}, count(*) FROM t GROUP BY {any} ORDER BY 1",
+                    "SELECT count(*), count(*) FILTER (WHERE {any}), count(*) FILTER (WHERE NOT {any}) FROM t WHERE id > 0",
+                    "SELECT k, bool_or({any}) FROM t GROUP BY k HAVING bool_or({any}) IS NOT NULL ORDER BY k",
+                    "SELECT id, count(*) FILTER (WHERE {any}) OVER (PARTITION BY k ORDER BY id) FROM t ORDER BY id",
+                ] {
+                    let got = sql.replace("{any}", &format!("(body ==> ANY ({array}))"));
+                    let want = sql.replace("{any}", &format!("(CASE WHEN id IN (SELECT id FROM any_hits) THEN true WHEN body IS NOT NULL AND NOT {null_element} THEN false END)"));
+                    let p = verbose(&got);
+                    assert!((p.contains("match_bound(") || p.contains("bitbm25 count")) && !p.contains("==>"), "{got}\n{p}");
+                    assert_eq!(rows(&got), rows(&want), "{w} workers: {got}\n{p}");
+                }
+            }
+            workers(0);
+            Spi::run("DROP TABLE any_hits").unwrap();
+        }
+        assert_eq!(rows("SELECT DISTINCT body ==> ANY (ARRAY[]::text[]) FROM t"), ["(f)"], "of none, for a NULL document too");
+        assert_eq!(rows("SELECT DISTINCT body ==> ANY (NULL::text[]) FROM t"), ["()"]);
+        // the index computes a FILTER with one as it did beside a WHERE, and without a WHERE by its cost
+        for w in [" WHERE body ==> 'w2'", ""] {
+            let sql = format!("SELECT k, count(*), count(*) FILTER (WHERE body ==> ANY (ARRAY['w1', 'w5'])) FROM t{w} GROUP BY k ORDER BY k");
+            assert!(plan("COSTS OFF", &sql).contains("bitbm25 count"), "{}", plan("COSTS OFF", &sql));
+            let by_index = rows(&sql);
+            Spi::run("SET bitbm25.enable_aggregate_scan = off").unwrap();
+            assert!(verbose(&sql).contains("match_bound("), "{}", verbose(&sql));
+            assert_eq!(by_index, rows(&sql), "{sql}");
+            Spi::run("RESET bitbm25.enable_aggregate_scan").unwrap();
+        }
+        // the array of a parameter, and of the row's own columns
+        Spi::run("PREPARE a(text[]) AS SELECT count(*) FILTER (WHERE body ==> ANY ($1)) FROM t HAVING count(*) > 0").unwrap();
+        let want: i64 = Spi::get_one("SELECT count(*) FROM t WHERE body ==> 'w1 OR w5'").unwrap().unwrap();
+        for mode in ["force_custom_plan", "force_generic_plan"] {
+            Spi::run(&format!("SET plan_cache_mode = {mode}")).unwrap();
+            assert_eq!(Spi::get_one::<i64>("EXECUTE a(ARRAY['w1', 'w5', NULL])").unwrap().unwrap(), want, "{mode}");
+            assert_eq!(Spi::get_one::<i64>("EXECUTE a(NULL)").unwrap().unwrap(), 0, "{mode}");
+        }
+        Spi::run("CREATE TABLE own AS SELECT id, k, body, 'w' || id % 7 AS q FROM t; CREATE INDEX ON own USING bitbm25 (body, k, id)").unwrap();
+        assert_eq!(rows("SELECT count(*), count(*) FILTER (WHERE a IS NOT DISTINCT FROM b), count(*) FILTER (WHERE a) > 100 FROM (SELECT body ==> ANY (ARRAY[q, 'w12']) AS a, body ==> q OR body ==> 'w12' AS b FROM own OFFSET 0) s"), ["(3000,3000,t)"]);
+        for w in ["", " WHERE body ==> 'w1'"] {
+            let sql = |m: &str| rows(&format!("SELECT count(*), count(*) FILTER (WHERE {m}) FROM own{w}"));
+            assert_eq!(sql("body ==> ANY (ARRAY[q])"), sql("body ==> q"));
+        }
+        // arrays of texts; what is refused is refused in either place
+        Spi::run("CREATE TABLE lists AS SELECT id, ARRAY['red' || id % 5, NULL, 'x y'] AS tags FROM t; CREATE INDEX ON lists USING bitbm25 (tags)").unwrap();
+        let hits = rows("SELECT id FROM lists WHERE tags ==> ANY (ARRAY['red1', 'red4 AND y']) ORDER BY id");
+        assert_eq!(hits.len(), 1200);
+        assert_eq!(rows("SELECT id FROM (SELECT id, tags ==> ANY (ARRAY['red1', 'red4 AND y']) AS m FROM lists OFFSET 0) s WHERE m ORDER BY id"), hits);
+        assert_eq!(outcome("SELECT body ==> ANY (ARRAY['w1', '(']) FROM t"), outcome("SELECT 1 FROM t WHERE body ==> ANY (ARRAY['w1', '('])"));
+        assert_eq!(outcome("SELECT body ==> ALL (ARRAY['w1', 'w2']) FROM t"), "0A000 ==> has no bitbm25 index to read its left side with");
+    }
+
+    /// `==> ANY (array)` over a partitioned table, by each row's own partition's index.
+    #[pg_test]
+    fn any_of_several_queries_over_partitions() {
+        p_table();
+        let hits = rows("SELECT id FROM p WHERE body ==> ANY (ARRAY['w1', 'w12 w3']) ORDER BY id");
+        assert!(verbose("SELECT body ==> ANY (ARRAY['w1']) FROM p").contains("match_bound_part("));
+        assert_eq!(rows("SELECT id FROM (SELECT id, body ==> ANY (ARRAY['w1', 'w12 w3']) AS m FROM p OFFSET 0) s WHERE m ORDER BY id"), hits);
+        assert!(!hits.is_empty());
+    }
+
     /// Views and SQL functions, whose `==>` Postgres flattens into the statement or plans on its own.
     #[pg_test]
     fn views_and_functions_equal_the_index() {
