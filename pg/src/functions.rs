@@ -1263,12 +1263,73 @@ pub(crate) fn highlight_support(request: pgrx::Internal) -> pgrx::Internal {
             return unchanged();
         }
         let req = &*node.cast::<pg_sys::SupportRequestSimplify>();
-        if req.root.is_null() || req.fcall.is_null() {
+        // (an expression planned by itself, as a cast in PL/pgSQL is, has a root without a query)
+        if req.root.is_null() || req.fcall.is_null() || (*req.root).parse.is_null() {
             return unchanged();
         }
-        match bind(req.root, req.fcall) {
+        match bind(req.root, req.fcall).or_else(|| bind_again(req.root, req.fcall)) {
             Some(n) => pgrx::Internal::from(Some(pg_sys::Datum::from(n))),
             None => unchanged(),
+        }
+    }
+}
+
+/// Where the index's constant in a twin's arguments says it stands: the call was written here, for a
+/// `query` that was given, or for `==>`s that were found. (No constant that Postgres makes has these.)
+const GIVEN: i32 = -21;
+const FOUND: i32 = -22;
+
+/// A `_bound` twin that `bind` wrote under another query than its own, bound by its own. To try an
+/// EXISTS as a hashed `= ANY`, Postgres simplifies its WHERE under the root of the query around it
+/// (`convert_EXISTS_to_ANY`, which calls that technically wrong): the columns are numbered for the
+/// EXISTS, so `bind` finds other tables by them, or none. Then it plans the EXISTS, which simplifies the
+/// clause under its own root, and that is what counts: the twin of that index, or the call as it was. Only
+/// a subquery planned while the query around it is still simplified is an expression's. One in FROM is
+/// planned later, and a clause pushed down into it keeps what the query around it found.
+unsafe fn bind_again(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
+    // SAFETY: the planner's roots and call; every node read by its tag.
+    unsafe {
+        let parent = (*root).parent_root;
+        if parent.is_null() || !(*parent).simple_rel_array.is_null() || !(*root).simple_rel_array.is_null() {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*fcall).funcid)).to_str().ok()?.strip_suffix("_bound")?;
+        let &(_, qpos) = BINDABLE.iter().find(|(n, _)| *n == name)?;
+        let mut args = nodes((*fcall).args);
+        let index = *args.get(qpos + 1)?;
+        let found = match (tag(index) == T::T_Const).then(|| (*index.cast::<pg_sys::Const>()).location) {
+            Some(GIVEN) => false,
+            Some(FOUND) => true,
+            _ => return None, // someone's own call
+        };
+        let query = if found { pg_sys::makeNullConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID).cast() } else { only_query(args[qpos])? };
+        args.splice(qpos..qpos + 4, [query]);
+        let types: Vec<pg_sys::Oid> = args.iter().map(|&a| pg_sys::exprType(a)).collect();
+        let mut list = PgList::<pg_sys::Node>::new();
+        for &a in &args {
+            list.push(a);
+        }
+        let call = pg_sys::makeFuncExpr(own_function(name, &types)?, (*fcall).funcresulttype, list.into_pg(), (*fcall).funccollid, (*fcall).inputcollid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL);
+        (*call).location = (*fcall).location;
+        Some(bind(root, call).unwrap_or(call.cast()))
+    }
+}
+
+/// The one element of a twin's `queries` (`text_array`), which may be a constant by now.
+unsafe fn only_query(queries: *mut pg_sys::Node) -> Option<*mut pg_sys::Node> {
+    // SAFETY: a text[] expression that `text_array` made.
+    unsafe {
+        match tag(queries) {
+            T::T_ArrayExpr => nodes((*queries.cast::<pg_sys::ArrayExpr>()).elements).first().copied(),
+            T::T_Const => {
+                let c = &*queries.cast::<pg_sys::Const>();
+                let q = Vec::<Option<String>>::from_datum(c.constvalue, c.constisnull)?.into_iter().next()?;
+                Some(match q {
+                    Some(q) => pg_sys::makeConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID, -1, q.into_datum()?, false, false).cast(),
+                    None => pg_sys::makeNullConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID).cast(),
+                })
+            }
+            _ => None,
         }
     }
 }
@@ -1298,23 +1359,23 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
         }
         let query = args[qpos];
         let explicit = !(tag(query) == T::T_Const && (*query.cast::<pg_sys::Const>()).constisnull);
+        // one of a table around the EXISTS that it stands in is computed outside of it, a level up
+        let outside = of_an_exists(root, (*fcall).funcid, args[0]);
         let mut document = args[0];
-        if of_an_exists(root, (*fcall).funcid, document) {
-            let levels = columns_of(document);
-            if levels.iter().any(|c| c.2 == 0) {
-                return None; // it stays in the EXISTS, whose own planning binds it
-            }
-            if explicit {
-                // the EXISTS is a level below `root`, so `root`'s columns are a level up
-                document = pg_sys::copyObjectImpl(document.cast()).cast();
-                pg_sys::IncrementVarSublevelsUp(document, -1, 1);
-            }
+        if outside {
+            document = pg_sys::copyObjectImpl(document.cast()).cast();
+            pg_sys::IncrementVarSublevelsUp(document, -1, 1);
         }
         let Some(doc) = Doc::of(root, document) else {
             record(|| serde_json::json!("unbound"));
             return None;
         };
         let queries: Vec<*mut pg_sys::Node> = if explicit { vec![pg_sys::copyObjectImpl(query.cast()).cast()] } else { doc.collect_queries(root) };
+        if outside && !explicit {
+            for &q in &queries {
+                pg_sys::IncrementVarSublevelsUp(q, 1, 0);
+            }
+        }
         if queries.is_empty() {
             record(|| serde_json::json!("unbound"));
             return None;
@@ -1331,7 +1392,9 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
         for (i, &a) in args.iter().enumerate() {
             if i == qpos {
                 twin_args.push(text_array(&queries));
-                twin_args.push(pg_sys::makeConst(pg_sys::OIDOID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(index), false, true).cast());
+                let index = pg_sys::makeConst(pg_sys::OIDOID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(index), false, true);
+                (*index).location = if explicit { GIVEN } else { FOUND };
+                twin_args.push(index.cast());
                 twin_args.push(pg_sys::makeConst(pg_sys::INT2OID, -1, pg_sys::InvalidOid, 2, pg_sys::Datum::from(attno), false, true).cast());
                 twin_args.push(match &path {
                     Some(p) => pg_sys::makeConst(pg_sys::TEXTARRAYOID, -1, pg_sys::DEFAULT_COLLATION_OID, -1, p.clone().into_datum().unwrap(), false, false).cast(),
@@ -1343,7 +1406,7 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
                 types.push(pg_sys::exprType(a));
             }
         }
-        let twin = twin_function(&format!("{name}_bound"), &types)?;
+        let twin = own_function(&format!("{name}_bound"), &types)?;
         let f = pg_sys::makeFuncExpr(twin, (*fcall).funcresulttype, twin_args.into_pg(), (*fcall).funccollid, (*fcall).inputcollid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL);
         (*f).location = (*fcall).location;
         Some(f.cast())
@@ -1351,7 +1414,7 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
 }
 
 /// `bitbm25.<name>(types)`, if it exists.
-unsafe fn twin_function(name: &str, types: &[pg_sys::Oid]) -> Option<pg_sys::Oid> {
+unsafe fn own_function(name: &str, types: &[pg_sys::Oid]) -> Option<pg_sys::Oid> {
     // SAFETY: catalog lookup; the name strings are copied into the current context.
     unsafe {
         let mut names = PgList::<pg_sys::Node>::new();
@@ -1504,7 +1567,9 @@ unsafe fn vars_of(n: *mut pg_sys::Node) -> Vars {
 
 /// Every column that `n` names outside of its subqueries: varno, varattno, levelsup, and where the
 /// statement's text names it (-1: not known, as in a view).
-unsafe fn columns_of(n: *mut pg_sys::Node) -> Vec<(i32, i16, u32, i32)> {
+type Column = (i32, i16, u32, i32);
+
+unsafe fn columns_of(n: *mut pg_sys::Node) -> Vec<Column> {
     #[pg_guard]
     unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
         if node.is_null() {
@@ -1515,7 +1580,7 @@ unsafe fn columns_of(n: *mut pg_sys::Node) -> Vec<(i32, i16, u32, i32)> {
             match tag(node) {
                 T::T_Var => {
                     let var = &*node.cast::<pg_sys::Var>();
-                    (*cx.cast::<Vec<_>>()).push((var.varno, var.varattno, var.varlevelsup, var.location));
+                    (*cx.cast::<Vec<Column>>()).push((var.varno, var.varattno, var.varlevelsup, var.location));
                     false
                 }
                 T::T_Query => false,
@@ -1523,109 +1588,97 @@ unsafe fn columns_of(n: *mut pg_sys::Node) -> Vec<(i32, i16, u32, i32)> {
             }
         }
     }
-    let mut out: Vec<(i32, i16, u32, i32)> = Vec::new();
+    let mut out: Vec<Column> = Vec::new();
     // SAFETY: a walk over an expression.
     unsafe { walk(n, (&raw mut out).cast()) };
     out
 }
 
-/// What a query's own level holds, subqueries left out: its calls of `funcid` and of functions that
-/// may be SQL ones around it (any that isn't built in), and its EXISTS.
-struct Level {
+/// The columns of each call of `funcid`, or of a function or operator that may be an SQL one around it (any
+/// that isn't built in), in a query's own level and in the WHERE of its EXISTS.
+struct Calls {
     funcid: pg_sys::Oid,
-    calls: Vec<*mut pg_sys::Node>,
-    exists: Vec<*mut pg_sys::Node>,
+    own: Vec<Vec<Column>>,
+    exists: Vec<Vec<Column>>,
+    inside: bool,
 }
 
-impl Level {
-    unsafe fn of(q: *mut pg_sys::Query, funcid: pg_sys::Oid) -> Level {
-        #[pg_guard]
-        unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
-            if node.is_null() {
+#[pg_guard]
+unsafe extern "C-unwind" fn collect_calls(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+    if node.is_null() {
+        return false;
+    }
+    // SAFETY: `cx` is a `Calls`, not borrowed across a walk; nodes read by tag.
+    unsafe {
+        let c = cx.cast::<Calls>();
+        let other = |f: pg_sys::Oid| f.to_u32() >= pg_sys::FirstNormalObjectId;
+        let call = match tag(node) {
+            T::T_Query => return false,
+            T::T_FuncExpr => (*node.cast::<pg_sys::FuncExpr>()).funcid == (*c).funcid || other((*node.cast::<pg_sys::FuncExpr>()).funcid),
+            T::T_OpExpr => other((*node.cast::<pg_sys::OpExpr>()).opno),
+            T::T_SubLink if !(*c).inside && (*node.cast::<pg_sys::SubLink>()).subLinkType == pg_sys::SubLinkType::EXISTS_SUBLINK => {
+                let sub = (*node.cast::<pg_sys::SubLink>()).subselect.cast::<pg_sys::Query>();
+                if !(*sub).jointree.is_null() {
+                    (*c).inside = true;
+                    collect_calls((*(*sub).jointree).quals, cx);
+                    (*c).inside = false;
+                }
                 return false;
             }
-            // SAFETY: `cx` is a `Level`; nodes read by tag.
-            unsafe {
-                let l = &mut *cx.cast::<Level>();
-                match tag(node) {
-                    T::T_Query => return false,
-                    T::T_FuncExpr => {
-                        let f = (*node.cast::<pg_sys::FuncExpr>()).funcid;
-                        if f == l.funcid || f.to_u32() >= pg_sys::FirstNormalObjectId {
-                            l.calls.push(node);
-                        }
-                    }
-                    T::T_SubLink if (*node.cast::<pg_sys::SubLink>()).subLinkType == pg_sys::SubLinkType::EXISTS_SUBLINK => l.exists.push(node),
-                    _ => {}
-                }
-                pg_sys::expression_tree_walker(node, Some(walk), cx)
-            }
-        }
-        let mut l = Level { funcid, calls: Vec::new(), exists: Vec::new() };
-        // SAFETY: a walk over a query.
-        unsafe { pg_sys::query_tree_walker(q, Some(walk), (&raw mut l).cast(), 0) };
-        l
-    }
-}
-
-/// Whether a call of `funcid` on `document`, simplified for `root`, is really in the WHERE of an
-/// EXISTS of `root`'s query. To try the EXISTS as a hashed `= ANY`, Postgres simplifies its WHERE under the
-/// root of the query around it (`convert_EXISTS_to_ANY`, which calls that technically wrong): the
-/// columns are numbered for the EXISTS, and `root`'s tables with those numbers are others, or none.
-/// The EXISTS is still in `root`'s query then, so the call is looked for in both. Where the numbers
-/// are in both, the place in the statement's text says which. Without one (a view), it is the
-/// EXISTS's if one of `root`'s subqueries was planned already: that happens before.
-unsafe fn of_an_exists(root: *mut pg_sys::PlannerInfo, funcid: pg_sys::Oid, document: *mut pg_sys::Node) -> bool {
-    // SAFETY: the planner's root and parse tree; copies of its expressions.
-    unsafe {
-        let q = (*root).parse;
-        if !(*q).hasSubLinks {
-            return false;
-        }
-        let level = Level::of(q, funcid);
-        if level.exists.is_empty() {
-            return false;
-        }
-        let holds = |calls: &[Vec<(i32, i16, u32, i32)>], columns: &[(i32, i16, u32, i32)], placed: bool| {
-            calls.iter().any(|c| columns.iter().all(|a| (!placed || a.3 >= 0) && c.iter().any(|b| (a.0, a.1, a.2) == (b.0, b.1, b.2) && (!placed || a.3 == b.3))))
+            _ => false,
         };
-        let columns = columns_of(document);
-        let inside: Vec<_> = level.exists.iter().flat_map(|&e| {
-            // (Postgres has expanded the join columns of `q` in it by then)
-            let e = pg_sys::flatten_join_alias_vars(std::ptr::null_mut(), q, pg_sys::copyObjectImpl(e.cast()).cast());
-            Level::of((*e.cast::<pg_sys::SubLink>()).subselect.cast(), funcid).calls
-        }).map(|c| columns_of(c)).collect();
-        if !holds(&inside, &columns, false) {
-            return false;
+        if call {
+            let columns = columns_of(node);
+            let list = if (*c).inside { &mut (*c).exists } else { &mut (*c).own };
+            list.push(columns);
         }
-        if !in_range(document, &[q]) {
-            return true;
-        }
-        let own: Vec<_> = level.calls.iter().map(|&c| columns_of(normalize(q, c))).collect();
-        let normal = columns_of(normalize(q, document));
-        if !holds(&own, &normal, false) {
-            return true;
-        }
-        match (holds(&inside, &columns, true), holds(&own, &normal, true)) {
-            (inside, own) if inside != own => inside,
-            _ => nodes((*(*root).glob).subroots).into_iter().any(|r| (*r.cast::<pg_sys::PlannerInfo>()).parent_root == root),
-        }
+        pg_sys::expression_tree_walker(node, Some(collect_calls), cx)
     }
 }
 
-/// Whether each column that `n` names is one of its level's query in `queries` (the innermost
-/// first), as far as `normalize` looks it up; a level past them isn't looked up.
+/// Whether a call of `funcid` on `document`, a column of a query around `root`'s by its level, is really in
+/// the WHERE of an EXISTS of `root`'s query (`bind_again`), and so of `root`'s own or one around that, a level
+/// less. Postgres takes `outer = inner` out of the EXISTS and doesn't simplify it again, so this is looked
+/// for: the EXISTS is still in `root`'s query. Where the same numbers are in the query's own calls too, the
+/// place in the statement's text says which; without one (a view), it is taken for the query's own.
+unsafe fn of_an_exists(root: *mut pg_sys::PlannerInfo, funcid: pg_sys::Oid, document: *mut pg_sys::Node) -> bool {
+    // SAFETY: the planner's root, its parse tree and list of parents and children, read only.
+    unsafe {
+        let columns = columns_of(document);
+        if !(*(*root).parse).hasSubLinks || columns.is_empty() || columns.iter().any(|c| c.2 == 0) {
+            return false;
+        }
+        let mut calls = Calls { funcid, own: Vec::new(), exists: Vec::new(), inside: false };
+        let cx = (&raw mut calls).cast::<std::ffi::c_void>();
+        pg_sys::query_tree_walker((*root).parse, Some(collect_calls), cx, 0);
+        collect_calls((*root).append_rel_list.cast(), cx);
+        let placed = |a: &Column, b: &Column| a.3 >= 0 && a.3 == b.3;
+        // (a whole row's column is taken from it as an SQL function is inlined)
+        let same = |a: &Column, b: &Column| (a.0, a.2) == (b.0, b.2) && (a.1 == b.1 || b.1 == 0);
+        let holds = |calls: &[Vec<Column>], is: &dyn Fn(&Column, &Column) -> bool| calls.iter().any(|c| columns.iter().all(|a| c.iter().any(|b| is(a, b))));
+        let either = |a: &Column, b: &Column| placed(a, b) || same(a, b);
+        holds(&calls.exists, &either) && (!holds(&calls.own, &either) || holds(&calls.exists, &placed) && !holds(&calls.own, &placed))
+    }
+}
+
+/// Whether `normalize` can look up each column that `n` names in its level's query in `queries` (the
+/// innermost first; a level past them isn't looked up). One simplified under another query than its own
+/// (`bind_again`) may name a relation that query lacks, or a column that a join there lacks or has lost (a
+/// view's join has a NULL for a dropped column). A subquery in `n` is no document's, and isn't looked into.
 unsafe fn in_range(n: *mut pg_sys::Node, queries: &[*mut pg_sys::Query]) -> bool {
     // SAFETY: parse trees; each list read within its length.
     unsafe {
-        columns_of(n).into_iter().all(|(varno, attno, up, _)| {
+        !pg_sys::contain_subplans(n) && columns_of(n).into_iter().all(|(varno, attno, up, _)| {
             let Some(&q) = queries.get(up as usize) else { return true };
             if varno < 1 || varno > pg_sys::list_length((*q).rtable) {
                 return false;
             }
             let rte = pg_sys::list_nth((*q).rtable, varno - 1).cast::<pg_sys::RangeTblEntry>();
             match (*rte).rtekind {
-                pg_sys::RTEKind::RTE_JOIN => (0..=pg_sys::list_length((*rte).joinaliasvars)).contains(&(attno as i32)),
+                pg_sys::RTEKind::RTE_JOIN => {
+                    let n = attno as i32;
+                    n == 0 || (1..=pg_sys::list_length((*rte).joinaliasvars)).contains(&n) && !pg_sys::list_nth((*rte).joinaliasvars, n - 1).is_null()
+                }
                 #[cfg(feature = "pg18")]
                 pg_sys::RTEKind::RTE_GROUP => (1..=pg_sys::list_length((*rte).groupexprs)).contains(&(attno as i32)),
                 _ => true,

@@ -370,7 +370,8 @@ of it from `main` called themselves 0.1.0, and
 - A highlight or snippet of a table inside an `EXISTS`, where Postgres can answer the `EXISTS` with a
   hashed subplan (as in `a OR EXISTS (...)`), is read with that table's index. The planner looked the
   table up among those of the query around it. With fewer tables there, it crashed the server, and
-  otherwise the text could be read with another table's index, which could give a wrong result.
+  otherwise the text could be read with another table's index, which could give a wrong result. A highlight
+  in a function that PL/pgSQL uses as a cast no longer crashes the server either.
 - An aggregate computed in the index that meets a heap page it can't read raises that page's error. It
   raised `buffer ... is not owned by resource owner`, and the session's later index builds failed.
 

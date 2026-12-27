@@ -1074,50 +1074,99 @@ mod tests {
         assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM src s LEFT JOIN (docs d JOIN authors a ON d.body ==> a.bio) ON s.id = d.id"), "unbound", "R17 (b)");
     }
 
-    /// A highlight in an EXISTS that Postgres tries as a hashed `= ANY`: it simplifies the EXISTS's WHERE
-    /// as if it stood in the query around it. The call's columns were looked up among that query's
-    /// tables, which ended the server where it had fewer, and else read the text with another index.
-    #[pg_test]
-    fn a_highlight_in_an_exists_reads_its_own_table() {
+    /// `ex_o`, whose index doesn't stem, `ex_b`, whose does (with an array), and the plain `ex_a` and `ex_m`,
+    /// for highlights in an EXISTS that Postgres tries as a hashed `= ANY`: it simplifies the EXISTS's WHERE
+    /// as if it stood in the query around it, by whose tables a call there was bound.
+    fn exists_tables() {
         Spi::run(
-            "CREATE TABLE ex_o (id int, body text); CREATE TABLE ex_a (id int); CREATE TABLE ex_b (id int, body text);
+            "CREATE TABLE ex_o (id int, body text); CREATE TABLE ex_a (id int); CREATE TABLE ex_b (id int, body text, tags text[]); CREATE TABLE ex_m (m text);
              INSERT INTO ex_o SELECT g, 'Running' FROM generate_series(1, 50) g; INSERT INTO ex_a SELECT generate_series(1, 50);
-             INSERT INTO ex_b SELECT g, 'Running fast' FROM generate_series(1, 50) g;
-             CREATE INDEX ex_o_idx ON ex_o USING bitbm25 (body); CREATE INDEX ex_b_idx ON ex_b USING bitbm25 (body) WITH (stemmer = 'en');
-             CREATE FUNCTION pg_temp.marked(t text) RETURNS text LANGUAGE sql STABLE RETURN bitbm25.highlight(t, query => 'run');
-             ANALYZE ex_o, ex_a, ex_b",
+             INSERT INTO ex_b SELECT g, 'Running fast', '{Running}' FROM generate_series(1, 50) g; INSERT INTO ex_m VALUES ('<b>Running</b> fast');
+             CREATE INDEX ex_o_idx ON ex_o USING bitbm25 (body); CREATE INDEX ex_b_idx ON ex_b USING bitbm25 (body, tags) WITH (stemmer = 'en');
+             CREATE FUNCTION ex_marked(t text) RETURNS text LANGUAGE sql STABLE RETURN bitbm25.highlight(t, query => 'run');
+             CREATE FUNCTION ex_row(d ex_b) RETURNS text LANGUAGE sql STABLE RETURN bitbm25.highlight(d.body, query => 'run');
+             CREATE FUNCTION ex_hit(t text, q text) RETURNS text LANGUAGE sql STABLE RETURN bitbm25.highlight(t, query => q);
+             CREATE OPERATOR ~> (LEFTARG = text, RIGHTARG = text, FUNCTION = ex_hit);
+             ANALYZE ex_o, ex_a, ex_b, ex_m",
         )
         .unwrap();
-        let count = |sql: &str| Spi::get_one::<i64>(sql).unwrap().unwrap();
-        let run = |c: &str| format!("bitbm25.highlight({c}, query => 'run') LIKE '%<b>%'");
-        // what the EXISTS reads and tests, and the outer query's tables; `OFFSET 0` keeps it as it is
-        let b = run("b.body");
-        let cases = [
-            // the same number as the outer table, whose index doesn't stem
-            ("ex_o o", "ex_b b WHERE b.id = o.id AND ".to_string() + &b),
-            ("ex_o o", "ex_b b WHERE b.id = o.id AND pg_temp.marked(b.body) LIKE '%<b>%'".to_string()),
-            // a number past the outer query's tables
-            ("ex_o o", "ex_a a, ex_b b WHERE a.id = b.id AND a.id = o.id AND ".to_string() + &b),
-            ("ex_o o", "ex_a a, ex_a a2, ex_a a3, ex_a a4, ex_a a5, ex_a a6, ex_b b WHERE a.id = b.id AND a2.id = a.id AND a3.id = a.id AND a4.id = a.id AND a5.id = a.id AND a6.id = a.id AND a.id = o.id AND ".to_string() + &b),
-            // the number of an outer join, which has fewer columns
-            ("(ex_a o JOIN ex_a o2 USING (id))", "ex_a a, ex_a a2, (SELECT 1 AS x, 2 AS y, 3 AS z, id, body FROM ex_b OFFSET 0) b WHERE a.id = b.id AND a2.id = a.id AND a.id = o.id AND ".to_string() + &b),
-        ];
-        for (outer, exists) in cases {
-            let of = |end: &str| format!("SELECT count(*) FROM {outer} WHERE o.id < 0 OR EXISTS (SELECT 1 FROM {exists}{end})");
-            assert_eq!(count(&of("")), count(&of(" OFFSET 0")), "{exists}");
-            assert!(plan_of(&of("")).contains("hashed SubPlan"), "{}", plan_of(&of("")));
+    }
+
+    fn count(sql: &str) -> i64 {
+        Spi::get_one::<i64>(sql).unwrap().unwrap()
+    }
+
+    /// The rows of `outer` (its first table `o`) with an EXISTS of `exists`, by the hashed plan, which must
+    /// be the plan's; and by the EXISTS as it is (`OFFSET 0`), which must agree.
+    fn hashed(outer: &str, exists: &str) -> i64 {
+        let of = |end: &str| format!("SELECT count(*) FROM {outer} WHERE o.id < 0 OR EXISTS (SELECT 1 FROM {exists}{end})");
+        assert!(plan_of(&of("")).contains("hashed SubPlan"), "{}", plan_of(&of("")));
+        let n = count(&of(""));
+        assert_eq!(n, count(&of(" OFFSET 0")), "{exists}");
+        n
+    }
+
+    #[pg_test]
+    fn a_highlight_in_an_exists_reads_its_own_table() {
+        exists_tables();
+        // every function that is bound, over a table with the same number as the outer one
+        for test in [
+            "bitbm25.highlight(b.body, query => 'run') LIKE '%<b>%'",
+            "array_to_string(bitbm25.highlight(b.tags, query => 'run'), ' ') LIKE '%<b>%'",
+            "length(bitbm25.highlight_ansi(b.body, query => 'run')) > length(b.body)",
+            "bitbm25.highlight_info(b.body, query => 'run') <> bitbm25.highlight_info(b.body, query => 'other')",
+            "bitbm25.snippet(b.body, query => 'run') LIKE '%<b>%'",
+            "(bitbm25.snippets(b.body, query => 'run'))[1] LIKE '%<b>%'",
+            "bitbm25.snippet_positions(b.body, query => 'run') <> '{}'",
+            "b.body ==> 'run' AND bitbm25.highlight(b.body) LIKE '%<b>%'",
+            "ex_marked(b.body) LIKE '%<b>%'",
+            "ex_row(b) LIKE '%<b>%'",
+            "(b.body ~> 'run') LIKE '%<b>%'",
+        ] {
+            assert_eq!(hashed("ex_o o", &format!("ex_b b WHERE b.id = o.id AND {test}")), 50, "{test}");
         }
-        assert_eq!(count(&format!("SELECT count(*) FROM ex_o o WHERE o.id < 0 OR EXISTS (SELECT 1 FROM ex_b b WHERE b.id = o.id AND {b})")), 50, "stemmed");
-        // the outer query's own call, with the same number and column, keeps its own index
-        let both = format!("SELECT bitbm25.highlight(o.body, query => 'run') || ' ' || EXISTS (SELECT 1 FROM ex_b b WHERE b.id = o.id AND {b}) FROM ex_o o WHERE o.id = 7 OR EXISTS (SELECT 1 FROM ex_b b WHERE b.id = -o.id AND {b})");
-        assert_eq!(runs(&both), "Running true");
-        Spi::run(&format!("CREATE VIEW ex_v AS {both}")).unwrap();
-        assert_eq!(runs("SELECT * FROM ex_v"), "Running true", "a view, whose columns have no place in a text");
-        // the outer table's highlight inside the EXISTS, computed outside of it by the hashed plan
-        Spi::run("CREATE TABLE ex_m (m text); INSERT INTO ex_m VALUES ('<b>Running</b> fast'); ANALYZE ex_m").unwrap();
-        let outside = "SELECT count(*) FROM ex_b o WHERE o.id < 0 OR EXISTS (SELECT 1 FROM ex_m m WHERE m.m = bitbm25.highlight(o.body, query => 'run'))";
-        assert!(plan_of(outside).contains("hashed SubPlan"), "{}", plan_of(outside));
-        assert_eq!(count(outside), 50);
+        // one that has no index, though the outer table of its number does: read as text is without one
+        assert_eq!(hashed("ex_b o", "(SELECT id, body || '' AS body FROM ex_b OFFSET 0) b WHERE b.id = o.id AND bitbm25.highlight(b.body, query => 'run') LIKE '%<b>%'"), 0);
+        // numbers that the outer query lacks: past its tables, and past the columns of its join
+        let mark = "bitbm25.highlight(b.body, query => 'run') LIKE '%<b>%'";
+        assert_eq!(hashed("ex_o o", &format!("ex_a a, ex_b b WHERE a.id = b.id AND a.id = o.id AND {mark}")), 50);
+        assert_eq!(hashed("ex_o o", &format!("ex_a a, ex_a a2, ex_a a3, ex_a a4, ex_a a5, ex_a a6, ex_b b WHERE a.id = b.id AND a2.id = a.id AND a3.id = a.id AND a4.id = a.id AND a5.id = a.id AND a6.id = a.id AND a.id = o.id AND {mark}")), 50);
+        assert_eq!(hashed("(ex_a o JOIN ex_a o2 USING (id))", &format!("ex_a a, ex_a a2, ex_b b WHERE a.id = b.id AND a2.id = a.id AND a.id = o.id AND {mark}")), 50);
+        // the same in a subquery of the text, which no index is asked for
+        assert_eq!(hashed("ex_o o", "ex_a a, ex_b b WHERE a.id = b.id AND a.id = o.id AND bitbm25.highlight((SELECT b.body), query => 'fast') LIKE '%<b>%'"), 50);
+        // a column of a view's join that was dropped since
+        Spi::run(&format!("CREATE TABLE ex_j (id int, extra text); INSERT INTO ex_j SELECT generate_series(1, 50); CREATE VIEW ex_n AS SELECT count(*) FROM ex_j j JOIN ex_a k ON k.id = j.id WHERE j.id < 0 OR EXISTS (SELECT 1 FROM ex_a a, ex_a a2, ex_b b WHERE a.id = b.id AND a2.id = a.id AND a.id = j.id AND {mark}); ALTER TABLE ex_j DROP COLUMN extra")).unwrap();
+        assert_eq!(count("SELECT * FROM ex_n"), 50);
+        // in an arm of a UNION ALL
+        assert_eq!(count(&format!("SELECT count(*) FROM (SELECT EXISTS (SELECT 1 FROM ex_b b WHERE b.id = o.id AND {mark}) AS e, o.body FROM ex_o o UNION ALL SELECT false, '') x WHERE e")), 50);
+        // planned by itself, with no query around it
+        Spi::run("CREATE TYPE ex_pair AS (id int, body text); CREATE FUNCTION ex_text(ex_pair) RETURNS text LANGUAGE sql STABLE AS 'SELECT bitbm25.highlight(($1).body, query => ''running'')'; CREATE CAST (ex_pair AS text) WITH FUNCTION ex_text(ex_pair) AS ASSIGNMENT; CREATE TABLE ex_cast (t text); DO $$ DECLARE p ex_pair := (1, 'Running'); t text; BEGIN t := p; INSERT INTO ex_cast VALUES (t); END $$").unwrap();
+        assert_eq!(runs("SELECT t FROM ex_cast"), "<b>Running</b>");
+    }
+
+    /// The outer query's own highlights keep their table's index beside such an EXISTS, whose table has
+    /// the same number and column; and the outer table's in the EXISTS, computed outside it, get theirs.
+    #[pg_test]
+    fn a_highlight_beside_an_exists_reads_its_own_table() {
+        exists_tables();
+        let exists = "EXISTS (SELECT 1 FROM ex_o b WHERE b.id = o.id AND bitbm25.highlight(b.body, query => 'run') LIKE '%<b>%')";
+        let marked = "<b>Running</b> fast";
+        for own in ["bitbm25.highlight(o.body, query => 'run')", "ex_row(o)", "ex_marked(o.body)", "(o.body ~> 'run')"] {
+            let cte = format!("WITH c AS MATERIALIZED (SELECT 7 AS id) SELECT {own} AS h FROM ex_b o, c WHERE o.id = c.id AND (o.id = 7 OR {exists})");
+            let listed = format!("SELECT {exists}::text || {own} AS h FROM ex_b o WHERE o.id = 7 AND ({own} LIKE '%<b>%' OR {exists})");
+            assert_eq!(runs(&cte), marked, "{own}");
+            assert_eq!(runs(&listed), format!("false{marked}"), "{own}");
+            Spi::run(&format!("CREATE OR REPLACE VIEW ex_c AS {cte}; CREATE OR REPLACE VIEW ex_l AS {listed}")).unwrap();
+            assert_eq!((runs("SELECT * FROM ex_c"), runs("SELECT * FROM ex_l")), (marked.to_string(), format!("false{marked}")), "{own}, in a view");
+        }
+        // an EXISTS with no highlight, over a join column that has no plain form
+        assert_eq!(count("SELECT count(h) FROM (SELECT bitbm25.highlight(o.body, query => 'run') AS h, EXISTS (SELECT 1 FROM ex_a x WHERE x.id = j.id) FROM ex_b o LEFT JOIN ((SELECT id + 1 AS id FROM ex_a) s LEFT JOIN (SELECT 1::bigint AS id) b USING (id)) j ON j.id = o.id OFFSET 0) x WHERE h LIKE '%<b>%'"), 50);
+        // the outer table's, outside: with its query, with the `==>` around it, and a level down
+        assert_eq!(hashed("ex_b o", "ex_m m WHERE m.m = bitbm25.highlight(o.body, query => 'run')"), 50);
+        let around = "SELECT count(*) FROM ex_b o WHERE o.body ==> 'run' AND (o.id < 0 OR EXISTS (SELECT 1 FROM ex_m m WHERE m.m = bitbm25.highlight(o.body)))";
+        assert!(plan_of(around).contains("hashed SubPlan"), "{}", plan_of(around));
+        assert_eq!(count(around), 50);
+        assert_eq!(count(&format!("SELECT ({around}) FROM ex_o p WHERE p.body ==> 'running' LIMIT 1")), 50);
     }
 
     /// F1: R17 was checked only for Vars of the `==>`'s own level, so a SubLink's right side
