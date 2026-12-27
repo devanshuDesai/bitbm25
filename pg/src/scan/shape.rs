@@ -782,7 +782,8 @@ pub(crate) unsafe fn bind_matches(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
 const _: () = assert!(std::mem::size_of::<pg_sys::FuncExpr>() <= std::mem::size_of::<pg_sys::OpExpr>() && std::mem::size_of::<pg_sys::FuncExpr>() <= std::mem::size_of::<pg_sys::ScalarArrayOpExpr>());
 
 /// Whether `root`'s statement may hold a `==>` outside WHERE and ON for `rel`'s indexes to read. Not if
-/// `rel` has no bitbm25 index, or if the statement has nothing beside its targets and they are columns,
+/// `rel` has no bitbm25 index, or if the statement has nothing beside its targets, no subquery in an
+/// expression, and they are columns,
 /// constants, and operators, functions and aggregates of such: what most are.
 ///
 /// Plain reads, which can't fail: the hook calls this for each table of every statement, and pgrx's guard
@@ -827,7 +828,7 @@ pub(crate) unsafe fn may_hold(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
         }
         let Some(op) = crate::scan::known_operators(am) else { return true };
         let parse = (*root).parse;
-        let more = !(*parse).havingQual.is_null() || !(*parse).returningList.is_null() || !(*parse).mergeActionList.is_null() || !(*parse).withCheckOptions.is_null() || (*root).hasLateralRTEs;
+        let more = !(*parse).havingQual.is_null() || !(*parse).returningList.is_null() || !(*parse).mergeActionList.is_null() || !(*parse).withCheckOptions.is_null() || (*root).hasLateralRTEs || (*parse).hasSubLinks;
         more || any((*root).processed_tlist, op)
     }
 }
@@ -915,7 +916,9 @@ pub(crate) unsafe fn bind_outside(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
 /// MERGE's actions and join condition, WITH CHECK OPTIONs, and the functions and VALUES of its
 /// LATERAL items. A `min(x)` or `max(x)` is planned a second time as `SELECT x .. WHERE x IS NOT
 /// NULL ORDER BY x LIMIT 1`, whose WHERE holds a copy of the target: its `==>`s are no search
-/// either. One unguarded walk inside one guard, as `plan::ctid_calls_in`'s, for the statements that
+/// either. And in WHERE and ON, a `==>` that compares with the rows of a subquery Postgres runs beside
+/// the scan, as in `NOT (body ==> ANY (SELECT q ..))`: its query is another for each of them, which no
+/// scan can start with. One unguarded walk inside one guard, as `plan::ctid_calls_in`'s, for the statements that
 /// `may_hold` doesn't clear.
 unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*mut pg_sys::Node> {
     use crate::scan::plan::unguarded_walker;
@@ -941,6 +944,19 @@ unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*
             unguarded_walker(node, Some(find), cx)
         }
     }
+    /// The tests of subplans.
+    unsafe extern "C-unwind" fn tests(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: as above.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            if tag(node) == pg_sys::NodeTag::T_SubPlan {
+                find((*node.cast::<pg_sys::SubPlan>()).testexpr, cx);
+            }
+            unguarded_walker(node, Some(tests), cx)
+        }
+    }
     let mut found = Found { op, out: Vec::new() };
     let cx = (&raw mut found).cast::<c_void>();
     // SAFETY: the statement's expressions and range table, read only.
@@ -949,6 +965,9 @@ unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*
         pg_sys::ffi::pg_guard_ffi_boundary(|| {
             for n in [(*root).processed_tlist.cast(), (*parse).havingQual, (*parse).returningList.cast(), (*parse).mergeActionList.cast(), (*parse).mergeJoinCondition, (*parse).withCheckOptions.cast()] {
                 find(n, cx);
+            }
+            if (*parse).hasSubLinks {
+                tests((*parse).jointree.cast(), cx);
             }
             if (*root).hasLateralRTEs {
                 for i in 1..(*root).simple_rel_array_size as usize {

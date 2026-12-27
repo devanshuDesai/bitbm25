@@ -749,6 +749,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// `==> ANY (SELECT ..)` where Postgres keeps the subquery beside the scan, and tests each of its rows:
+    /// under NOT, in an OR, in ON, correlated, and over partitions. The reference asks for an array of them.
+    #[pg_test]
+    fn any_of_a_subquery_beside_the_scan() {
+        t_table();
+        Spi::run("CREATE TABLE asked (id int, q text); INSERT INTO asked VALUES (1, 'w1'), (1, 'w2 AND w3'), (2, 'nosuch'), (3, NULL), (3, 'w5'); ANALYZE asked").unwrap();
+        for sql in [
+            "SELECT id FROM t WHERE NOT ({t.body} ==> {SELECT q FROM asked WHERE id < 3}) ORDER BY id",
+            "SELECT id FROM t WHERE NOT ({t.body} ==> {SELECT q FROM asked}) ORDER BY id",
+            "SELECT id FROM t WHERE NOT ({t.body} ==> {SELECT q FROM asked WHERE id > 9}) ORDER BY id",
+            "SELECT id FROM t WHERE k = 1 OR {t.body} ==> {SELECT q FROM asked} ORDER BY id",
+            "SELECT id FROM t WHERE body ==> 'w0 OR w1' AND NOT ({t.body} ==> {SELECT q FROM asked WHERE id < 3}) ORDER BY id",
+            "SELECT count(*) FROM t WHERE NOT ({t.body} ==> {SELECT q FROM asked WHERE id < 3})",
+            "SELECT o.id, t.id FROM o LEFT JOIN t ON t.id = o.id AND NOT ({t.body} ==> {SELECT q FROM asked WHERE id < 3}) ORDER BY 1, 2",
+        ] {
+            let of = |any: &str, end: &str| sql.replace("{t.body}", "t.body").replace("==> {", any).replace('}', end);
+            let (got, want) = (of("==> ANY (", ")"), of("==> ANY (ARRAY(", "))"));
+            assert!(verbose(&got).contains("SubPlan"), "{}", verbose(&got));
+            assert_eq!(rows(&got), rows(&want), "{got}\n{}", verbose(&got));
+            // (a NULL query leaves NOT nothing that is true)
+            assert_eq!(rows(&got).is_empty(), sql.contains("WHERE NOT ({t.body} ==> {SELECT q FROM asked})"), "{got}");
+        }
+        // (an array can't be of the row's own)
+        Spi::run("CREATE TABLE found AS SELECT a.id AS asked, x.id FROM asked a, LATERAL (SELECT id FROM t WHERE body ==> a.q OFFSET 0) x").unwrap();
+        let own = "SELECT id FROM t WHERE k < 0 OR body ==> ANY (SELECT q FROM asked a WHERE a.id = t.k % 3 + 1) ORDER BY id";
+        assert!(verbose(own).contains("SubPlan"), "{}", verbose(own));
+        assert_eq!(rows(own), rows("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM found f WHERE f.id = t.id AND f.asked = t.k % 3 + 1) ORDER BY id"));
+        assert!(!rows(own).is_empty());
+        Spi::run("DROP TABLE hits, o").unwrap();
+        p_table();
+        let of = |any: &str| format!("SELECT id FROM p WHERE NOT (body ==> ANY ({any})) ORDER BY id");
+        assert_eq!(rows(&of("SELECT q FROM asked WHERE id < 3")), rows(&of("ARRAY(SELECT q FROM asked WHERE id < 3)")));
+    }
+
     /// An index whose options changed since it was built is refused outside WHERE as in it.
     #[pg_test]
     fn an_index_to_rebuild_is_refused_outside_where_too() {
