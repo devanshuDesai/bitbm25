@@ -367,6 +367,10 @@ of it from `main` called themselves 0.1.0, and
   everywhere: by sessions that had used the index before it, which went on with the old scale; by
   queries that filter without `==>`, which now use another plan until then; and by a write of a number
   with more digits, which failed with an error that called itself a bug.
+- A highlight or snippet of a table inside an `EXISTS`, where Postgres can answer the `EXISTS` with a
+  hashed subplan (as in `a OR EXISTS (...)`), is read with that table's index. The planner looked the
+  table up among those of the query around it. With fewer tables there, it crashed the server, and
+  otherwise the text could be read with another table's index, which could give a wrong result.
 - An aggregate computed in the index that meets a heap page it can't read raises that page's error. It
   raised `buffer ... is not owned by resource owner`, and the session's later index builds failed.
 

@@ -1298,7 +1298,19 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
         }
         let query = args[qpos];
         let explicit = !(tag(query) == T::T_Const && (*query.cast::<pg_sys::Const>()).constisnull);
-        let Some(doc) = Doc::of(root, args[0]) else {
+        let mut document = args[0];
+        if of_an_exists(root, (*fcall).funcid, document) {
+            let levels = columns_of(document);
+            if levels.iter().any(|c| c.2 == 0) {
+                return None; // it stays in the EXISTS, whose own planning binds it
+            }
+            if explicit {
+                // the EXISTS is a level below `root`, so `root`'s columns are a level up
+                document = pg_sys::copyObjectImpl(document.cast()).cast();
+                pg_sys::IncrementVarSublevelsUp(document, -1, 1);
+            }
+        }
+        let Some(doc) = Doc::of(root, document) else {
             record(|| serde_json::json!("unbound"));
             return None;
         };
@@ -1490,6 +1502,138 @@ unsafe fn vars_of(n: *mut pg_sys::Node) -> Vars {
     v
 }
 
+/// Every column that `n` names outside of its subqueries: varno, varattno, levelsup, and where the
+/// statement's text names it (-1: not known, as in a view).
+unsafe fn columns_of(n: *mut pg_sys::Node) -> Vec<(i32, i16, u32, i32)> {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+        if node.is_null() {
+            return false;
+        }
+        // SAFETY: `cx` is the list; nodes read by tag.
+        unsafe {
+            match tag(node) {
+                T::T_Var => {
+                    let var = &*node.cast::<pg_sys::Var>();
+                    (*cx.cast::<Vec<_>>()).push((var.varno, var.varattno, var.varlevelsup, var.location));
+                    false
+                }
+                T::T_Query => false,
+                _ => pg_sys::expression_tree_walker(node, Some(walk), cx),
+            }
+        }
+    }
+    let mut out: Vec<(i32, i16, u32, i32)> = Vec::new();
+    // SAFETY: a walk over an expression.
+    unsafe { walk(n, (&raw mut out).cast()) };
+    out
+}
+
+/// What a query's own level holds, subqueries left out: its calls of `funcid` and of functions that
+/// may be SQL ones around it (any that isn't built in), and its EXISTS.
+struct Level {
+    funcid: pg_sys::Oid,
+    calls: Vec<*mut pg_sys::Node>,
+    exists: Vec<*mut pg_sys::Node>,
+}
+
+impl Level {
+    unsafe fn of(q: *mut pg_sys::Query, funcid: pg_sys::Oid) -> Level {
+        #[pg_guard]
+        unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+            if node.is_null() {
+                return false;
+            }
+            // SAFETY: `cx` is a `Level`; nodes read by tag.
+            unsafe {
+                let l = &mut *cx.cast::<Level>();
+                match tag(node) {
+                    T::T_Query => return false,
+                    T::T_FuncExpr => {
+                        let f = (*node.cast::<pg_sys::FuncExpr>()).funcid;
+                        if f == l.funcid || f.to_u32() >= pg_sys::FirstNormalObjectId {
+                            l.calls.push(node);
+                        }
+                    }
+                    T::T_SubLink if (*node.cast::<pg_sys::SubLink>()).subLinkType == pg_sys::SubLinkType::EXISTS_SUBLINK => l.exists.push(node),
+                    _ => {}
+                }
+                pg_sys::expression_tree_walker(node, Some(walk), cx)
+            }
+        }
+        let mut l = Level { funcid, calls: Vec::new(), exists: Vec::new() };
+        // SAFETY: a walk over a query.
+        unsafe { pg_sys::query_tree_walker(q, Some(walk), (&raw mut l).cast(), 0) };
+        l
+    }
+}
+
+/// Whether a call of `funcid` on `document`, simplified for `root`, is really in the WHERE of an
+/// EXISTS of `root`'s query. To try the EXISTS as a hashed `= ANY`, Postgres simplifies its WHERE under the
+/// root of the query around it (`convert_EXISTS_to_ANY`, which calls that technically wrong): the
+/// columns are numbered for the EXISTS, and `root`'s tables with those numbers are others, or none.
+/// The EXISTS is still in `root`'s query then, so the call is looked for in both. Where the numbers
+/// are in both, the place in the statement's text says which. Without one (a view), it is the
+/// EXISTS's if one of `root`'s subqueries was planned already: that happens before.
+unsafe fn of_an_exists(root: *mut pg_sys::PlannerInfo, funcid: pg_sys::Oid, document: *mut pg_sys::Node) -> bool {
+    // SAFETY: the planner's root and parse tree; copies of its expressions.
+    unsafe {
+        let q = (*root).parse;
+        if !(*q).hasSubLinks {
+            return false;
+        }
+        let level = Level::of(q, funcid);
+        if level.exists.is_empty() {
+            return false;
+        }
+        let holds = |calls: &[Vec<(i32, i16, u32, i32)>], columns: &[(i32, i16, u32, i32)], placed: bool| {
+            calls.iter().any(|c| columns.iter().all(|a| (!placed || a.3 >= 0) && c.iter().any(|b| (a.0, a.1, a.2) == (b.0, b.1, b.2) && (!placed || a.3 == b.3))))
+        };
+        let columns = columns_of(document);
+        let inside: Vec<_> = level.exists.iter().flat_map(|&e| {
+            // (Postgres has expanded the join columns of `q` in it by then)
+            let e = pg_sys::flatten_join_alias_vars(std::ptr::null_mut(), q, pg_sys::copyObjectImpl(e.cast()).cast());
+            Level::of((*e.cast::<pg_sys::SubLink>()).subselect.cast(), funcid).calls
+        }).map(|c| columns_of(c)).collect();
+        if !holds(&inside, &columns, false) {
+            return false;
+        }
+        if !in_range(document, &[q]) {
+            return true;
+        }
+        let own: Vec<_> = level.calls.iter().map(|&c| columns_of(normalize(q, c))).collect();
+        let normal = columns_of(normalize(q, document));
+        if !holds(&own, &normal, false) {
+            return true;
+        }
+        match (holds(&inside, &columns, true), holds(&own, &normal, true)) {
+            (inside, own) if inside != own => inside,
+            _ => nodes((*(*root).glob).subroots).into_iter().any(|r| (*r.cast::<pg_sys::PlannerInfo>()).parent_root == root),
+        }
+    }
+}
+
+/// Whether each column that `n` names is one of its level's query in `queries` (the innermost
+/// first), as far as `normalize` looks it up; a level past them isn't looked up.
+unsafe fn in_range(n: *mut pg_sys::Node, queries: &[*mut pg_sys::Query]) -> bool {
+    // SAFETY: parse trees; each list read within its length.
+    unsafe {
+        columns_of(n).into_iter().all(|(varno, attno, up, _)| {
+            let Some(&q) = queries.get(up as usize) else { return true };
+            if varno < 1 || varno > pg_sys::list_length((*q).rtable) {
+                return false;
+            }
+            let rte = pg_sys::list_nth((*q).rtable, varno - 1).cast::<pg_sys::RangeTblEntry>();
+            match (*rte).rtekind {
+                pg_sys::RTEKind::RTE_JOIN => (0..=pg_sys::list_length((*rte).joinaliasvars)).contains(&(attno as i32)),
+                #[cfg(feature = "pg18")]
+                pg_sys::RTEKind::RTE_GROUP => (1..=pg_sys::list_length((*rte).groupexprs)).contains(&(attno as i32)),
+                _ => true,
+            }
+        })
+    }
+}
+
 /// Where a query sits relative to the call: `anc[0]` is the query, `anc[v]` the one `v` levels
 /// above it (its parent through a subquery, CTE or SubLink); `lift[v]` is that query's level above
 /// the call when it is the call's own query or an ancestor of it (so its Vars can be evaluated at
@@ -1541,15 +1685,18 @@ impl Doc {
     unsafe fn of(root: *mut pg_sys::PlannerInfo, document: *mut pg_sys::Node) -> Option<Doc> {
         // SAFETY: the planner's root chain and parse trees.
         unsafe {
+            let mut roots = vec![root];
+            while !(*roots[roots.len() - 1]).parent_root.is_null() {
+                roots.push((*roots[roots.len() - 1]).parent_root);
+            }
+            if !in_range(document, &roots.iter().map(|&r| (*r).parse).collect::<Vec<_>>()) {
+                return None;
+            }
             let mut doc = normalize((*root).parse, document);
             let v = vars_of(doc);
             let up = v.vars.first()?.2 as usize;
             if v.unmovable || v.vars.iter().any(|x| x.2 as usize != up) {
                 return None;
-            }
-            let mut roots = vec![root];
-            while !(*roots[roots.len() - 1]).parent_root.is_null() {
-                roots.push((*roots[roots.len() - 1]).parent_root);
             }
             if up >= roots.len() {
                 return None;

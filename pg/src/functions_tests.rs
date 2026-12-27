@@ -1074,6 +1074,52 @@ mod tests {
         assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM src s LEFT JOIN (docs d JOIN authors a ON d.body ==> a.bio) ON s.id = d.id"), "unbound", "R17 (b)");
     }
 
+    /// A highlight in an EXISTS that Postgres tries as a hashed `= ANY`: it simplifies the EXISTS's WHERE
+    /// as if it stood in the query around it. The call's columns were looked up among that query's
+    /// tables, which ended the server where it had fewer, and else read the text with another index.
+    #[pg_test]
+    fn a_highlight_in_an_exists_reads_its_own_table() {
+        Spi::run(
+            "CREATE TABLE ex_o (id int, body text); CREATE TABLE ex_a (id int); CREATE TABLE ex_b (id int, body text);
+             INSERT INTO ex_o SELECT g, 'Running' FROM generate_series(1, 50) g; INSERT INTO ex_a SELECT generate_series(1, 50);
+             INSERT INTO ex_b SELECT g, 'Running fast' FROM generate_series(1, 50) g;
+             CREATE INDEX ex_o_idx ON ex_o USING bitbm25 (body); CREATE INDEX ex_b_idx ON ex_b USING bitbm25 (body) WITH (stemmer = 'en');
+             CREATE FUNCTION pg_temp.marked(t text) RETURNS text LANGUAGE sql STABLE RETURN bitbm25.highlight(t, query => 'run');
+             ANALYZE ex_o, ex_a, ex_b",
+        )
+        .unwrap();
+        let count = |sql: &str| Spi::get_one::<i64>(sql).unwrap().unwrap();
+        let run = |c: &str| format!("bitbm25.highlight({c}, query => 'run') LIKE '%<b>%'");
+        // what the EXISTS reads and tests, and the outer query's tables; `OFFSET 0` keeps it as it is
+        let b = run("b.body");
+        let cases = [
+            // the same number as the outer table, whose index doesn't stem
+            ("ex_o o", "ex_b b WHERE b.id = o.id AND ".to_string() + &b),
+            ("ex_o o", "ex_b b WHERE b.id = o.id AND pg_temp.marked(b.body) LIKE '%<b>%'".to_string()),
+            // a number past the outer query's tables
+            ("ex_o o", "ex_a a, ex_b b WHERE a.id = b.id AND a.id = o.id AND ".to_string() + &b),
+            ("ex_o o", "ex_a a, ex_a a2, ex_a a3, ex_a a4, ex_a a5, ex_a a6, ex_b b WHERE a.id = b.id AND a2.id = a.id AND a3.id = a.id AND a4.id = a.id AND a5.id = a.id AND a6.id = a.id AND a.id = o.id AND ".to_string() + &b),
+            // the number of an outer join, which has fewer columns
+            ("(ex_a o JOIN ex_a o2 USING (id))", "ex_a a, ex_a a2, (SELECT 1 AS x, 2 AS y, 3 AS z, id, body FROM ex_b OFFSET 0) b WHERE a.id = b.id AND a2.id = a.id AND a.id = o.id AND ".to_string() + &b),
+        ];
+        for (outer, exists) in cases {
+            let of = |end: &str| format!("SELECT count(*) FROM {outer} WHERE o.id < 0 OR EXISTS (SELECT 1 FROM {exists}{end})");
+            assert_eq!(count(&of("")), count(&of(" OFFSET 0")), "{exists}");
+            assert!(plan_of(&of("")).contains("hashed SubPlan"), "{}", plan_of(&of("")));
+        }
+        assert_eq!(count(&format!("SELECT count(*) FROM ex_o o WHERE o.id < 0 OR EXISTS (SELECT 1 FROM ex_b b WHERE b.id = o.id AND {b})")), 50, "stemmed");
+        // the outer query's own call, with the same number and column, keeps its own index
+        let both = format!("SELECT bitbm25.highlight(o.body, query => 'run') || ' ' || EXISTS (SELECT 1 FROM ex_b b WHERE b.id = o.id AND {b}) FROM ex_o o WHERE o.id = 7 OR EXISTS (SELECT 1 FROM ex_b b WHERE b.id = -o.id AND {b})");
+        assert_eq!(runs(&both), "Running true");
+        Spi::run(&format!("CREATE VIEW ex_v AS {both}")).unwrap();
+        assert_eq!(runs("SELECT * FROM ex_v"), "Running true", "a view, whose columns have no place in a text");
+        // the outer table's highlight inside the EXISTS, computed outside of it by the hashed plan
+        Spi::run("CREATE TABLE ex_m (m text); INSERT INTO ex_m VALUES ('<b>Running</b> fast'); ANALYZE ex_m").unwrap();
+        let outside = "SELECT count(*) FROM ex_b o WHERE o.id < 0 OR EXISTS (SELECT 1 FROM ex_m m WHERE m.m = bitbm25.highlight(o.body, query => 'run'))";
+        assert!(plan_of(outside).contains("hashed SubPlan"), "{}", plan_of(outside));
+        assert_eq!(count(outside), 50);
+    }
+
     /// F1: R17 was checked only for Vars of the `==>`'s own level, so a SubLink's right side
     /// naming an outer level's column was lifted to the call where that column isn't available
     /// (an outer join's nullable side, a column the level doesn't group by) and bound. Each is
