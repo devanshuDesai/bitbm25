@@ -193,6 +193,22 @@ mod tests {
         // (the same, once an SQL function is inlined)
         Spi::run("CREATE FUNCTION alpha(body text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT $1 ==> 'alpha' $$").unwrap();
         assert_eq!(outcome(&selected.replace("d.body ==> 'alpha'", "alpha(d.body)")), "gives 1500");
+        // (and where the comparison itself is in an SQL function, or the `==>` in an SQL operator)
+        Spi::run(
+            "CREATE FUNCTION yes_if(word text, body text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT $1 = CASE WHEN $2 ==> 'alpha' THEN 'yes' END $$;
+             CREATE FUNCTION finds(body text, word text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT $1 ==> 'alpha' $$; CREATE OPERATOR ~>> (LEFTARG = text, RIGHTARG = text, FUNCTION = finds)",
+        )
+        .unwrap();
+        for (from, to) in [("f.word = CASE WHEN d.body ==> 'alpha' THEN 'yes' END", "yes_if(f.word, d.body)"), ("d.body ==> 'alpha'", "d.body ~>> 'alpha'")] {
+            for sql in [moved, selected] {
+                let sql = sql.replace(from, to);
+                hashed(&sql);
+                assert_eq!(outcome(&sql), "gives 1500", "{sql}");
+            }
+        }
+        // a function in FROM of a subquery that is pulled up is simplified a level off: right, or an error
+        let pulled = outcome("SELECT (SELECT (SELECT count(*) FROM (SELECT u FROM unnest(ARRAY[d.body ==> 'alpha']) u) s WHERE u) FROM d WHERE d.id = 1) FROM raw");
+        assert!(pulled == "gives 1" || pulled.contains("no bitbm25 index"), "{pulled}");
         // a clause that stays in it, on a row two levels up
         let stays = "SELECT (SELECT (SELECT count(*) FROM f x WHERE EXISTS (SELECT 1 FROM f WHERE f.id = x.id AND d.body ==> 'alpha') OR x.id < 0) FROM d WHERE d.id = 1) FROM raw";
         hashed(stays);

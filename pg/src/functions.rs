@@ -1675,6 +1675,13 @@ enum Place {
     Unsure,
 }
 
+/// Whether a subquery of `root`'s query was planned already. An EXISTS is, before `convert_EXISTS_to_ANY`
+/// simplifies its WHERE under `root`.
+pub(crate) unsafe fn planned_a_subquery(root: *mut pg_sys::PlannerInfo) -> bool {
+    // SAFETY: the planner's root and its list of the subqueries' roots.
+    unsafe { nodes((*(*root).glob).subroots).into_iter().any(|r| (*r.cast::<pg_sys::PlannerInfo>()).parent_root == root) }
+}
+
 /// The place of a call of `funcid` whose document names `columns`. An EXISTS is still in `root`'s query then,
 /// and was planned already as a subquery of it: before that, a call is the query's own. After it, the place in
 /// the statement's text says which. Without one (a view), the numbers do where only the EXISTS's calls have
@@ -1683,8 +1690,7 @@ enum Place {
 unsafe fn place_of(root: *mut pg_sys::PlannerInfo, funcid: pg_sys::Oid, columns: &[Column]) -> Place {
     // SAFETY: the planner's roots, the parse tree and the list of parents and children, read only.
     unsafe {
-        let planned = || nodes((*(*root).glob).subroots).into_iter().any(|r| (*r.cast::<pg_sys::PlannerInfo>()).parent_root == root);
-        if !(*(*root).parse).hasSubLinks || columns.is_empty() || !planned() {
+        if !(*(*root).parse).hasSubLinks || columns.is_empty() || !planned_a_subquery(root) {
             return Place::Own;
         }
         let mut calls = Calls { funcid, own: Vec::new(), exists: Vec::new(), inside: false };

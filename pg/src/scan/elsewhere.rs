@@ -76,8 +76,13 @@ unsafe fn inserted(parse: *mut pg_sys::Query, varno: i32) -> bool {
 }
 
 /// Whether `doc`, of an expression of `parse`, may come from elsewhere: it reads a column that no scan of
-/// `parse`'s own returns, or it is an expression that these plain reads don't follow.
+/// `parse`'s own returns, or holds a subquery.
 unsafe fn from_elsewhere(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> bool {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is the query.
+        unsafe { from_elsewhere(cx.cast(), node) }
+    }
     // SAFETY: a planner expression, read by its tags. (No deeper than Postgres's own walks of it.)
     unsafe {
         if doc.is_null() {
@@ -101,7 +106,8 @@ unsafe fn from_elsewhere(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> b
             pg_sys::NodeTag::T_RelabelType => from_elsewhere(parse, (*doc.cast::<pg_sys::RelabelType>()).arg.cast()),
             pg_sys::NodeTag::T_OpExpr => elements((*doc.cast::<pg_sys::OpExpr>()).args).iter().any(|&a| from_elsewhere(parse, a)),
             pg_sys::NodeTag::T_FuncExpr => elements((*doc.cast::<pg_sys::FuncExpr>()).args).iter().any(|&a| from_elsewhere(parse, a)),
-            _ => true,
+            pg_sys::NodeTag::T_Query | pg_sys::NodeTag::T_SubPlan | pg_sys::NodeTag::T_AlternativeSubPlan => true,
+            _ => pg_sys::expression_tree_walker_impl(doc, Some(walk), parse.cast()),
         }
     }
 }
@@ -121,7 +127,9 @@ unsafe fn bound(root: *mut pg_sys::PlannerInfo, doc: *mut pg_sys::Node, query: *
         } else {
             d.up > 0 || inserted(q, varno)
         };
-        if !ours || d.up > 0 && exists_compares(root) {
+        // (a stand-in root, for a function in FROM of a subquery that is pulled up, is a level off and has no
+        // join domains: a column from further out would be read as another query's)
+        if !ours || d.up > 0 && ((*root).join_domains.is_null() || exists_compares(root)) {
             return None;
         }
         let rte = pg_sys::list_nth((*q).rtable, varno - 1).cast::<pg_sys::RangeTblEntry>();
@@ -254,10 +262,12 @@ pub(crate) unsafe fn again(root: *mut pg_sys::PlannerInfo, call: *mut pg_sys::Fu
 }
 
 /// Whether an EXISTS of `root`'s statement compares something that holds a `==>`, or calls an SQL function
-/// in it, which may be inlined to one: `EXISTS (SELECT 1 FROM f WHERE f.flag = (d.body ==> 'x'))`.
+/// or operator, which may be inlined to one or to such a comparison:
+/// `EXISTS (SELECT 1 FROM f WHERE f.flag = (d.body ==> 'x'))`.
 /// `convert_EXISTS_to_ANY` moves such an operand into `root`'s own expressions after it simplified it
 /// under `root`, one level too high for its Vars, and nothing simplifies it again: what its document
-/// names then can't be told from here. (Its other clauses `again` puts right.)
+/// names then can't be told from here. (Its other clauses `again` puts right. And Postgres plans the EXISTS
+/// first, so what `root` simplifies before it has planned any subquery is its own.)
 unsafe fn exists_compares(root: *mut pg_sys::PlannerInfo) -> bool {
     /// A `==>` or a call of an SQL function.
     #[pg_guard]
@@ -273,6 +283,22 @@ unsafe fn exists_compares(root: *mut pg_sys::PlannerInfo) -> bool {
                 _ => {}
             }
             pg_sys::expression_tree_walker_impl(node, Some(holds_match), cx)
+        }
+    }
+    /// A call of an SQL function or operator.
+    #[pg_guard]
+    unsafe extern "C-unwind" fn holds_sql(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol.
+        unsafe {
+            if node.is_null() || tag(node) == pg_sys::NodeTag::T_Query {
+                return false;
+            }
+            let function = match tag(node) {
+                pg_sys::NodeTag::T_OpExpr => pg_sys::get_opcode((*node.cast::<pg_sys::OpExpr>()).opno),
+                pg_sys::NodeTag::T_FuncExpr => (*node.cast::<pg_sys::FuncExpr>()).funcid,
+                _ => pg_sys::InvalidOid,
+            };
+            function != pg_sys::InvalidOid && language(function) == pg_sys::Oid::from(pg_sys::SQLlanguageId) || pg_sys::expression_tree_walker_impl(node, Some(holds_sql), cx)
         }
     }
     /// A comparison of such.
@@ -299,7 +325,7 @@ unsafe fn exists_compares(root: *mut pg_sys::PlannerInfo) -> bool {
             }
             if tag(node) == pg_sys::NodeTag::T_SubLink && (*node.cast::<pg_sys::SubLink>()).subLinkType == pg_sys::SubLinkType::EXISTS_SUBLINK {
                 let sub = (*node.cast::<pg_sys::SubLink>()).subselect.cast::<pg_sys::Query>();
-                if !(*sub).jointree.is_null() && compares((*(*sub).jointree).quals, cx) {
+                if !(*sub).jointree.is_null() && (compares((*(*sub).jointree).quals, cx) || holds_sql((*(*sub).jointree).quals, cx)) {
                     return true;
                 }
             }
@@ -309,7 +335,7 @@ unsafe fn exists_compares(root: *mut pg_sys::PlannerInfo) -> bool {
     // SAFETY: the statement's expressions, read only.
     unsafe {
         let parse = (*root).parse;
-        if !(*parse).hasSubLinks {
+        if !(*parse).hasSubLinks || !crate::functions::planned_a_subquery(root) {
             return false;
         }
         let Some(mut op) = crate::scan::match_operators() else { return true };
