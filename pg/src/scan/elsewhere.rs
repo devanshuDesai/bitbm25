@@ -76,38 +76,59 @@ unsafe fn inserted(parse: *mut pg_sys::Query, varno: i32) -> bool {
 }
 
 /// Whether `doc`, of an expression of `parse`, may come from elsewhere: it reads a column that no scan of
-/// `parse`'s own returns, or holds a subquery.
+/// `parse`'s own returns, or it is an expression that these plain reads don't follow. (Called without pgrx's
+/// guard, so it calls nothing of Postgres; and a loop, so that no document is too deep for it.)
 unsafe fn from_elsewhere(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> bool {
-    #[pg_guard]
-    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
-        // SAFETY: the walker protocol; `cx` is the query.
-        unsafe { from_elsewhere(cx.cast(), node) }
-    }
-    // SAFETY: a planner expression, read by its tags. (No deeper than Postgres's own walks of it.)
+    use pg_sys::NodeTag as T;
+    let (mut node, mut rest) = (doc, Vec::new());
+    // SAFETY: a planner expression, read by its tags.
     unsafe {
-        if doc.is_null() {
-            return false;
-        }
-        match tag(doc) {
-            pg_sys::NodeTag::T_Var => {
-                let v = &*doc.cast::<pg_sys::Var>();
-                let relation = || elements((*parse).rtable).get((v.varno as usize).wrapping_sub(1)).map(|&r| &*r.cast::<pg_sys::RangeTblEntry>());
-                v.varlevelsup > 0
-                    || inserted(parse, v.varno)
-                    || relation().is_some_and(|r| match r.rtekind {
-                        pg_sys::RTEKind::RTE_SUBQUERY | pg_sys::RTEKind::RTE_CTE => true,
-                        // (a column that the query groups by, until Postgres puts its expression in)
-                        #[cfg(feature = "pg18")]
-                        pg_sys::RTEKind::RTE_GROUP => elements(r.groupexprs).get((v.varattno as usize).wrapping_sub(1)).is_some_and(|&e| from_elsewhere(parse, e)),
-                        _ => false,
-                    })
+        loop {
+            if !node.is_null() {
+                match tag(node) {
+                    T::T_Var => {
+                        let v = &*node.cast::<pg_sys::Var>();
+                        if v.varlevelsup > 0 || inserted(parse, v.varno) {
+                            return true;
+                        }
+                        if let Some(&r) = elements((*parse).rtable).get((v.varno as usize).wrapping_sub(1)) {
+                            let r = &*r.cast::<pg_sys::RangeTblEntry>();
+                            match r.rtekind {
+                                pg_sys::RTEKind::RTE_SUBQUERY | pg_sys::RTEKind::RTE_CTE => return true,
+                                // (a column that the query groups by, until Postgres puts its expression in)
+                                #[cfg(feature = "pg18")]
+                                pg_sys::RTEKind::RTE_GROUP => rest.extend(elements(r.groupexprs).get((v.varattno as usize).wrapping_sub(1))),
+                                _ => {}
+                            }
+                        }
+                    }
+                    T::T_Const | T::T_Param | T::T_CaseTestExpr => {}
+                    T::T_RelabelType => rest.push((*node.cast::<pg_sys::RelabelType>()).arg.cast()),
+                    T::T_CoerceViaIO => rest.push((*node.cast::<pg_sys::CoerceViaIO>()).arg.cast()),
+                    T::T_CollateExpr => rest.push((*node.cast::<pg_sys::CollateExpr>()).arg.cast()),
+                    T::T_OpExpr | T::T_DistinctExpr | T::T_NullIfExpr => rest.extend(elements((*node.cast::<pg_sys::OpExpr>()).args)),
+                    T::T_FuncExpr => rest.extend(elements((*node.cast::<pg_sys::FuncExpr>()).args)),
+                    T::T_BoolExpr => rest.extend(elements((*node.cast::<pg_sys::BoolExpr>()).args)),
+                    T::T_CoalesceExpr => rest.extend(elements((*node.cast::<pg_sys::CoalesceExpr>()).args)),
+                    T::T_MinMaxExpr => rest.extend(elements((*node.cast::<pg_sys::MinMaxExpr>()).args)),
+                    T::T_ArrayExpr => rest.extend(elements((*node.cast::<pg_sys::ArrayExpr>()).elements)),
+                    T::T_NullTest => rest.push((*node.cast::<pg_sys::NullTest>()).arg.cast()),
+                    T::T_CaseExpr => {
+                        let c = &*node.cast::<pg_sys::CaseExpr>();
+                        rest.extend([c.arg.cast(), c.defresult.cast()]);
+                        rest.extend(elements(c.args));
+                    }
+                    T::T_CaseWhen => {
+                        let w = &*node.cast::<pg_sys::CaseWhen>();
+                        rest.extend([w.expr.cast(), w.result.cast()]);
+                    }
+                    _ => return true,
+                }
             }
-            pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => false,
-            pg_sys::NodeTag::T_RelabelType => from_elsewhere(parse, (*doc.cast::<pg_sys::RelabelType>()).arg.cast()),
-            pg_sys::NodeTag::T_OpExpr => elements((*doc.cast::<pg_sys::OpExpr>()).args).iter().any(|&a| from_elsewhere(parse, a)),
-            pg_sys::NodeTag::T_FuncExpr => elements((*doc.cast::<pg_sys::FuncExpr>()).args).iter().any(|&a| from_elsewhere(parse, a)),
-            pg_sys::NodeTag::T_Query | pg_sys::NodeTag::T_SubPlan | pg_sys::NodeTag::T_AlternativeSubPlan => true,
-            _ => pg_sys::expression_tree_walker_impl(doc, Some(walk), parse.cast()),
+            match rest.pop() {
+                Some(next) => node = next,
+                None => return false,
+            }
         }
     }
 }

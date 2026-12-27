@@ -49,6 +49,14 @@ for my $case (
 	is($node->safe_psql('postgres', $case->[0]), $case->[1], "a session's first statement: $case->[0]");
 }
 
+# a document nested deeper than Postgres's parser or stack allows is an error, and the server stays up
+for my $depth (200, 1000, 2000, 5000, 20000)
+{
+	my ($ret, $out, $err) = $node->psql('postgres', 'SELECT count(*) FROM t WHERE ' . 'coalesce(' x $depth . 'body' . ", '')" x $depth . " ==> 'y2'");
+	like($err, $depth < 1000 ? qr/needs a bitbm25 index/ : qr/needs a bitbm25 index|stack depth limit exceeded|memory exhausted/, "a document $depth deep");
+}
+unlike(slurp_file($node->logfile), qr/terminated by signal/, 'which ends no session');
+
 # a generic plan, kept over changes to its index
 my $s = $node->background_psql('postgres', on_error_stop => 0);
 $s->query_safe(q{

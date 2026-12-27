@@ -49,6 +49,8 @@ mod tests {
         let hits = rows("SELECT id FROM t WHERE body ==> 'w1' AND id < 200 ORDER BY id");
         Spi::run("UPDATE t SET flag = (SELECT t.body ==> 'w1' FROM flags) WHERE id < 200").unwrap();
         assert_eq!(rows("SELECT id FROM t WHERE flag ORDER BY id"), hits);
+        Spi::run("UPDATE t SET flag = NULL; MERGE INTO t USING flags ON t.id < 200 WHEN MATCHED AND (SELECT t.body ==> 'w1' FROM flags) THEN UPDATE SET flag = (SELECT t.body ==> 'w1' FROM flags x)").unwrap();
+        assert_eq!(rows("SELECT id FROM t WHERE flag ORDER BY id"), hits, "MERGE");
     }
 
     /// Queries that are stored in a table, for each row of the documents': the pairs that a scan of the
@@ -157,6 +159,9 @@ mod tests {
                 "SELECT o.id, (SELECT {p.m} FROM hits LIMIT 1) FROM o LEFT JOIN p ON p.id = o.id ORDER BY o.id",
                 "SELECT p.id, s.n FROM p, LATERAL (SELECT count(*) AS n FROM o WHERE o.id < 10 AND {p.m}) s WHERE p.id > 900 ORDER BY p.id",
                 "SELECT p.id, (SELECT (SELECT {p.m} FROM hits LIMIT 1) FROM hits LIMIT 1) FROM p ORDER BY id",
+                // (a LATERAL subquery that is itself in one that Postgres pulls up, and on a side that can be NULL)
+                "SELECT x.id, x.n FROM (SELECT p.id, s.n FROM p, LATERAL (SELECT count(*) AS n FROM o WHERE o.id < 10 AND {p.m}) s) x ORDER BY x.id",
+                "SELECT o.id, x.n FROM o LEFT JOIN (SELECT p.id, s.n FROM p, LATERAL (SELECT {p.m} AS n FROM hits LIMIT 1) s) x ON x.id = o.id ORDER BY o.id",
                 // the rows of a query that groups them, not its groups
                 "SELECT k, count(*) FROM p WHERE (SELECT {p.m} FROM hits LIMIT 1) GROUP BY k ORDER BY k",
                 "SELECT k, count(*) FILTER (WHERE (SELECT {p.m} FROM hits LIMIT 1)) FROM p GROUP BY k HAVING count(*) > 0 ORDER BY k",
@@ -254,7 +259,11 @@ mod tests {
              CREATE VIEW open_sec AS SELECT * FROM sec WHERE body ==> 'open' WITH CHECK OPTION;
              ALTER TABLE sec ENABLE ROW LEVEL SECURITY; CREATE POLICY see ON sec FOR SELECT USING (true);
              CREATE POLICY add ON sec FOR INSERT WITH CHECK (body ==> 'open'); CREATE POLICY keep ON sec FOR UPDATE USING (body ==> 'open OR ajar') WITH CHECK (body ==> 'open');
-             CREATE ROLE clerk; GRANT SELECT, INSERT, UPDATE ON sec TO clerk; SET ROLE clerk",
+             CREATE TABLE secp (id int, body text) PARTITION BY RANGE (id); CREATE TABLE secp1 PARTITION OF secp FOR VALUES FROM (0) TO (10); CREATE TABLE secp2 PARTITION OF secp FOR VALUES FROM (10) TO (20);
+             CREATE INDEX secp_idx ON ONLY secp USING bitbm25 (body); CREATE INDEX secp1_i ON secp1 USING bitbm25 (body); CREATE INDEX secp2_i ON secp2 USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
+             ALTER INDEX secp_idx ATTACH PARTITION secp1_i; ALTER INDEX secp_idx ATTACH PARTITION secp2_i;
+             ALTER TABLE secp ENABLE ROW LEVEL SECURITY; CREATE POLICY see ON secp FOR SELECT USING (true); CREATE POLICY add ON secp FOR INSERT WITH CHECK (body ==> 'open');
+             CREATE ROLE clerk; GRANT SELECT, INSERT, UPDATE ON sec, secp TO clerk; SET ROLE clerk",
         )
         .unwrap();
         let results = [
@@ -263,12 +272,17 @@ mod tests {
             "INSERT INTO sec VALUES (1, 'open again') ON CONFLICT (id) DO UPDATE SET body = excluded.body RETURNING body",
             "INSERT INTO sec VALUES (1, 'open again') ON CONFLICT (id) DO UPDATE SET body = 'closed' RETURNING body",
             "INSERT INTO sec VALUES (2, 'open again') ON CONFLICT (id) DO UPDATE SET body = excluded.body RETURNING body",
+            // (one text, which the row's own partition's index reads)
+            "INSERT INTO secp VALUES (1, 'Open,one') RETURNING id",
+            "INSERT INTO secp VALUES (11, 'Open,one') RETURNING id",
+            "INSERT INTO secp VALUES (11, 'open one') RETURNING id",
         ]
         .map(outcome);
         Spi::run("RESET ROLE").unwrap();
         const REFUSED: &str = "42501 new row violates row-level security policy";
         assert_eq!((results[0].as_str(), results[2].as_str()), ("gives 3", "gives open again"));
         assert!(results[1].starts_with(REFUSED) && results[3].starts_with(REFUSED) && results[4].starts_with("42501"), "{results:?}");
+        assert!(results[5] == "gives 1" && results[6].starts_with(REFUSED) && results[7] == "gives 11", "{results:?}");
         assert_eq!(rows("SELECT * FROM sec ORDER BY id"), ["(1,\"open again\")", "(2,\"shut two\")", "(3,\"open three\")"]);
         assert_eq!(outcome("INSERT INTO open_sec VALUES (5, 'open five') RETURNING id"), "gives 5");
         assert!(outcome("INSERT INTO open_sec VALUES (6, 'closed') RETURNING id").starts_with("44000"));
