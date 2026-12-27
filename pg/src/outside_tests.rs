@@ -3,34 +3,34 @@
 //! ==> q` returns, and NULL for a row whose document is NULL.
 
 #[pgrx::pg_schema]
-mod tests {
+pub(crate) mod tests {
     use pgrx::prelude::*;
 
     /// The query of the shapes below.
-    const Q: &str = "w1 OR w12";
+    pub(crate) const Q: &str = "w1 OR w12";
 
     /// `sql`'s rows as text, in its order.
-    fn rows(sql: &str) -> Vec<String> {
+    pub(crate) fn rows(sql: &str) -> Vec<String> {
         Spi::connect(|c| c.select(&format!("SELECT x::text FROM ({sql}) x"), None, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).map(|r| r.get::<String>(1).unwrap().unwrap()).collect())
     }
 
     /// The rows of a data-modifying statement, as `rows` gives them, by their first column.
-    fn changed(sql: &str) -> Vec<String> {
+    pub(crate) fn changed(sql: &str) -> Vec<String> {
         let mut v: Vec<String> = Spi::connect_mut(|c| c.update(&format!("WITH x AS ({sql}) SELECT x::text FROM x"), None, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
         v.sort();
         v
     }
 
-    fn plan(options: &str, sql: &str) -> String {
+    pub(crate) fn plan(options: &str, sql: &str) -> String {
         Spi::connect(|c| c.select(&format!("EXPLAIN ({options}) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
     }
 
-    fn verbose(sql: &str) -> String {
+    pub(crate) fn verbose(sql: &str) -> String {
         plan("VERBOSE, COSTS OFF", sql)
     }
 
     /// The first column of `sql`'s one row, or the SQLSTATE and message of the error it raises.
-    fn outcome(sql: &str) -> String {
+    pub(crate) fn outcome(sql: &str) -> String {
         if Spi::get_one::<bool>("SELECT to_regprocedure('pg_temp.outcome(text)') IS NULL").unwrap().unwrap() {
             Spi::run(
                 "CREATE FUNCTION pg_temp.outcome(sql text) RETURNS text LANGUAGE plpgsql AS $f$
@@ -59,9 +59,9 @@ mod tests {
 
     /// `{a.m}` of `sql` for each relation `a` (`{m}`: unqualified) as `a.body ==> Q`, and as what
     /// the index answered: whether `a`'s id is in `hits`, NULL where its body is.
-    fn both(sql: &str) -> (String, String) {
+    pub(crate) fn both(sql: &str) -> (String, String) {
         let (mut got, mut want) = (sql.to_string(), sql.to_string());
-        for a in ["", "t.", "p.", "x.", "u1.", "u2."] {
+        for a in ["", "t.", "p.", "x.", "s.", "u1.", "u2.", "excluded."] {
             let hole = format!("{{{a}m}}");
             got = got.replace(&hole, &format!("({a}body ==> '{Q}')"));
             want = want.replace(&hole, &format!("(CASE WHEN {a}body IS NOT NULL THEN {a}id IN (SELECT id FROM hits) END)"));
@@ -72,7 +72,7 @@ mod tests {
     /// Each statement of `sqls` gives the reference's rows, planned with and without workers, and
     /// its `==>` is `f` in the plan (a Values Scan prints no expression: there the rows alone show
     /// it, since a `==>` left as it is raises).
-    fn equal_the_reference(f: &str, sqls: &[&str]) {
+    pub(crate) fn equal_the_reference(f: &str, sqls: &[&str]) {
         for w in [0, 2] {
             workers(w);
             for sql in sqls {
@@ -86,7 +86,7 @@ mod tests {
     }
 
     /// `n` rows of name(id, k, body, flag), every 50th body NULL and every 70th empty.
-    fn fill(name: &str, n: i32) {
+    pub(crate) fn fill(name: &str, n: i32) {
         Spi::run(&format!(
             "INSERT INTO {name} SELECT g, g % 7, CASE WHEN g % 50 = 0 THEN NULL WHEN g % 70 = 0 THEN '' ELSE 'w' || g % 10 || ' w' || g % 13 || ' W' || g % 29 END FROM generate_series(1, {n}) g"
         ))
@@ -95,7 +95,7 @@ mod tests {
 
     /// t(id, k, body, flag) of 3,000 rows with a text-only index, `hits` (the ids whose body the
     /// index finds for `Q`), and o(id, q), a table without one.
-    fn t_table() {
+    pub(crate) fn t_table() {
         Spi::run("CREATE TABLE t (id int PRIMARY KEY, k int, body text, flag boolean)").unwrap();
         fill("t", 3000);
         Spi::run(&format!(
@@ -240,6 +240,78 @@ mod tests {
         assert_eq!(Spi::get_one::<i64>("EXECUTE p(NULL)").unwrap().unwrap(), 0);
     }
 
+    /// `==> ANY (array)`: SQL's `= ANY` over what the index finds for the array in a WHERE.
+    #[pg_test]
+    fn any_of_several_queries_equals_the_index() {
+        t_table();
+        Spi::run("DROP INDEX t_idx; CREATE INDEX t_more ON t USING bitbm25 (body, k, id)").unwrap();
+        for (array, null_element) in [("ARRAY['w1', 'w12']", false), ("ARRAY['w1', NULL, 'w12']", true), ("ARRAY['nosuch']", false), ("ARRAY[NULL]::text[]", true), ("ARRAY['w1 w2', 'w5 AND NOT w12', 'W0*']", false)] {
+            Spi::run(&format!("CREATE TABLE any_hits AS SELECT id FROM t WHERE body ==> ANY ({array})")).unwrap();
+            for w in [0, 2] {
+                workers(w);
+                for sql in [
+                    "SELECT id, {any}, NOT {any} FROM t ORDER BY id",
+                    "SELECT id FROM t ORDER BY {any} DESC NULLS LAST, id LIMIT 500",
+                    "SELECT {any}, count(*) FROM t GROUP BY {any} ORDER BY 1",
+                    "SELECT count(*), count(*) FILTER (WHERE {any}), count(*) FILTER (WHERE NOT {any}) FROM t WHERE id > 0",
+                    "SELECT k, bool_or({any}) FROM t GROUP BY k HAVING bool_or({any}) IS NOT NULL ORDER BY k",
+                    "SELECT id, count(*) FILTER (WHERE {any}) OVER (PARTITION BY k ORDER BY id) FROM t ORDER BY id",
+                ] {
+                    let got = sql.replace("{any}", &format!("(body ==> ANY ({array}))"));
+                    let want = sql.replace("{any}", &format!("(CASE WHEN id IN (SELECT id FROM any_hits) THEN true WHEN body IS NOT NULL AND NOT {null_element} THEN false END)"));
+                    let p = verbose(&got);
+                    assert!((p.contains("match_bound(") || p.contains("bitbm25 count")) && !p.contains("==>"), "{got}\n{p}");
+                    assert_eq!(rows(&got), rows(&want), "{w} workers: {got}\n{p}");
+                }
+            }
+            workers(0);
+            Spi::run("DROP TABLE any_hits").unwrap();
+        }
+        assert_eq!(rows("SELECT DISTINCT body ==> ANY (ARRAY[]::text[]) FROM t"), ["(f)"], "of none, for a NULL document too");
+        assert_eq!(rows("SELECT DISTINCT body ==> ANY (NULL::text[]) FROM t"), ["()"]);
+        // the index computes a FILTER with one as it did beside a WHERE, and without a WHERE by its cost
+        for w in [" WHERE body ==> 'w2'", ""] {
+            let sql = format!("SELECT k, count(*), count(*) FILTER (WHERE body ==> ANY (ARRAY['w1', 'w5'])) FROM t{w} GROUP BY k ORDER BY k");
+            assert!(plan("COSTS OFF", &sql).contains("bitbm25 count"), "{}", plan("COSTS OFF", &sql));
+            let by_index = rows(&sql);
+            Spi::run("SET bitbm25.enable_aggregate_scan = off").unwrap();
+            assert!(verbose(&sql).contains("match_bound("), "{}", verbose(&sql));
+            assert_eq!(by_index, rows(&sql), "{sql}");
+            Spi::run("RESET bitbm25.enable_aggregate_scan").unwrap();
+        }
+        // the array of a parameter, and of the row's own columns
+        Spi::run("PREPARE a(text[]) AS SELECT count(*) FILTER (WHERE body ==> ANY ($1)) FROM t HAVING count(*) > 0").unwrap();
+        let want: i64 = Spi::get_one("SELECT count(*) FROM t WHERE body ==> 'w1 OR w5'").unwrap().unwrap();
+        for mode in ["force_custom_plan", "force_generic_plan"] {
+            Spi::run(&format!("SET plan_cache_mode = {mode}")).unwrap();
+            assert_eq!(Spi::get_one::<i64>("EXECUTE a(ARRAY['w1', 'w5', NULL])").unwrap().unwrap(), want, "{mode}");
+            assert_eq!(Spi::get_one::<i64>("EXECUTE a(NULL)").unwrap().unwrap(), 0, "{mode}");
+        }
+        Spi::run("CREATE TABLE own AS SELECT id, k, body, 'w' || id % 7 AS q FROM t; CREATE INDEX ON own USING bitbm25 (body, k, id)").unwrap();
+        assert_eq!(rows("SELECT count(*), count(*) FILTER (WHERE a IS NOT DISTINCT FROM b), count(*) FILTER (WHERE a) > 100 FROM (SELECT body ==> ANY (ARRAY[q, 'w12']) AS a, body ==> q OR body ==> 'w12' AS b FROM own OFFSET 0) s"), ["(3000,3000,t)"]);
+        for w in ["", " WHERE body ==> 'w1'"] {
+            let sql = |m: &str| rows(&format!("SELECT count(*), count(*) FILTER (WHERE {m}) FROM own{w}"));
+            assert_eq!(sql("body ==> ANY (ARRAY[q])"), sql("body ==> q"));
+        }
+        // arrays of texts; what is refused is refused in either place
+        Spi::run("CREATE TABLE lists AS SELECT id, ARRAY['red' || id % 5, NULL, 'x y'] AS tags FROM t; CREATE INDEX ON lists USING bitbm25 (tags)").unwrap();
+        let hits = rows("SELECT id FROM lists WHERE tags ==> ANY (ARRAY['red1', 'red4 AND y']) ORDER BY id");
+        assert_eq!(hits.len(), 1200);
+        assert_eq!(rows("SELECT id FROM (SELECT id, tags ==> ANY (ARRAY['red1', 'red4 AND y']) AS m FROM lists OFFSET 0) s WHERE m ORDER BY id"), hits);
+        assert_eq!(outcome("SELECT body ==> ANY (ARRAY['w1', '(']) FROM t"), outcome("SELECT 1 FROM t WHERE body ==> ANY (ARRAY['w1', '('])"));
+        assert_eq!(outcome("SELECT body ==> ALL (ARRAY['w1', 'w2']) FROM t"), "0A000 ==> has no bitbm25 index to read its left side with");
+    }
+
+    /// `==> ANY (array)` over a partitioned table, by each row's own partition's index.
+    #[pg_test]
+    fn any_of_several_queries_over_partitions() {
+        p_table();
+        let hits = rows("SELECT id FROM p WHERE body ==> ANY (ARRAY['w1', 'w12 w3']) ORDER BY id");
+        assert!(verbose("SELECT body ==> ANY (ARRAY['w1']) FROM p").contains("match_bound_part("));
+        assert_eq!(rows("SELECT id FROM (SELECT id, body ==> ANY (ARRAY['w1', 'w12 w3']) AS m FROM p OFFSET 0) s WHERE m ORDER BY id"), hits);
+        assert!(!hits.is_empty());
+    }
+
     /// Views and SQL functions, whose `==>` Postgres flattens into the statement or plans on its own.
     #[pg_test]
     fn views_and_functions_equal_the_index() {
@@ -310,7 +382,7 @@ mod tests {
 
     /// p(id, k, body, flag), three partitions by id whose own indexes analyze differently (the
     /// second by whitespace alone, case kept), and `hits`.
-    fn p_table() {
+    pub(crate) fn p_table() {
         Spi::run(
             "CREATE TABLE p (id int, k int, body text, flag boolean) PARTITION BY RANGE (id);
              CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (MINVALUE) TO (1000);
@@ -482,7 +554,7 @@ mod tests {
             "SELECT upper(body) ==> 'x' FROM t",
             "SELECT max(body) ==> 'x' FROM t",
             "SELECT body ==> 'x' FROM old",
-            "SELECT s.body ==> 'x' FROM (SELECT body FROM t LIMIT 1) s",
+            "SELECT s.body ==> 'x' FROM (SELECT max(body) AS body FROM t) s",
             "SELECT body ==> 'x' FROM (SELECT body FROM t UNION ALL SELECT body FROM t) u",
         ] {
             assert_eq!(outcome(sql), NONE, "{sql}");
@@ -675,6 +747,68 @@ mod tests {
             assert!(!plan("COSTS OFF", &far).contains("bitbm25 count"), "{}", plan("COSTS OFF", &far));
             assert_eq!(rows(&far), ["(400,100)"], "{w}");
         }
+    }
+
+    /// `==> ANY (SELECT ..)` where Postgres keeps the subquery beside the scan, and tests each of its rows:
+    /// under NOT, in an OR, in ON, correlated, and over partitions. The reference asks for an array of them.
+    #[pg_test]
+    fn any_of_a_subquery_beside_the_scan() {
+        t_table();
+        Spi::run("CREATE TABLE asked (id int, q text); INSERT INTO asked VALUES (1, 'w1'), (1, 'w2 AND w3'), (2, 'nosuch'), (3, NULL), (3, 'w5'); ANALYZE asked").unwrap();
+        for sql in [
+            "SELECT id FROM t WHERE NOT ({t.body} ==> {SELECT q FROM asked WHERE id < 3}) ORDER BY id",
+            "SELECT id FROM t WHERE NOT ({t.body} ==> {SELECT q FROM asked}) ORDER BY id",
+            "SELECT id FROM t WHERE NOT ({t.body} ==> {SELECT q FROM asked WHERE id > 9}) ORDER BY id",
+            "SELECT id FROM t WHERE k = 1 OR {t.body} ==> {SELECT q FROM asked} ORDER BY id",
+            "SELECT id FROM t WHERE body ==> 'w0 OR w1' AND NOT ({t.body} ==> {SELECT q FROM asked WHERE id < 3}) ORDER BY id",
+            "SELECT count(*) FROM t WHERE NOT ({t.body} ==> {SELECT q FROM asked WHERE id < 3})",
+            "SELECT o.id, t.id FROM o LEFT JOIN t ON t.id = o.id AND NOT ({t.body} ==> {SELECT q FROM asked WHERE id < 3}) ORDER BY 1, 2",
+        ] {
+            let of = |any: &str, end: &str| sql.replace("{t.body}", "t.body").replace("==> {", any).replace('}', end);
+            let (got, want) = (of("==> ANY (", ")"), of("==> ANY (ARRAY(", "))"));
+            assert!(verbose(&got).contains("SubPlan"), "{}", verbose(&got));
+            assert_eq!(rows(&got), rows(&want), "{got}\n{}", verbose(&got));
+            // (a NULL query leaves NOT nothing that is true)
+            assert_eq!(rows(&got).is_empty(), sql.contains("WHERE NOT ({t.body} ==> {SELECT q FROM asked})"), "{got}");
+        }
+        // (an array can't be of the row's own)
+        Spi::run("CREATE TABLE found AS SELECT a.id AS asked, x.id FROM asked a, LATERAL (SELECT id FROM t WHERE body ==> a.q OFFSET 0) x").unwrap();
+        let own = "SELECT id FROM t WHERE k < 0 OR body ==> ANY (SELECT q FROM asked a WHERE a.id = t.k % 3 + 1) ORDER BY id";
+        assert!(verbose(own).contains("SubPlan"), "{}", verbose(own));
+        assert_eq!(rows(own), rows("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM found f WHERE f.id = t.id AND f.asked = t.k % 3 + 1) ORDER BY id"));
+        assert!(!rows(own).is_empty());
+        // one with a query of its own, whose answer is compared, stays the scan's
+        Spi::run("CREATE TABLE flag (f boolean); INSERT INTO flag VALUES (true); ANALYZE flag").unwrap();
+        let fixed = "SELECT id FROM t WHERE k = 1 OR (body ==> 'w1') IN (SELECT f FROM flag) ORDER BY id";
+        assert!(!verbose(fixed).contains("match_bound("), "{}", verbose(fixed));
+        assert_eq!(rows(fixed), rows("SELECT id FROM t WHERE k = 1 OR body ==> 'w1' ORDER BY id"));
+        // a policy's
+        let kept = rows("SELECT id FROM t WHERE NOT (body ==> ANY (ARRAY(SELECT q FROM asked WHERE id < 3))) ORDER BY id");
+        Spi::run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY unasked ON t USING (NOT (body ==> ANY (SELECT q FROM asked WHERE id < 3))); CREATE ROLE reader; GRANT SELECT ON t, asked TO reader; SET ROLE reader").unwrap();
+        let (seen, searched) = (rows("SELECT id FROM t ORDER BY id"), rows("SELECT id FROM t WHERE body ==> 'w0' ORDER BY id"));
+        Spi::run("RESET ROLE; DROP POLICY unasked ON t; ALTER TABLE t DISABLE ROW LEVEL SECURITY").unwrap();
+        assert_eq!(seen, kept);
+        assert_eq!(searched, rows("SELECT id FROM t WHERE body ==> 'w0' AND NOT (body ==> ANY (ARRAY(SELECT q FROM asked WHERE id < 3))) ORDER BY id"));
+        // SQL's ALL over a subquery's rows (of an array it is refused), and a parent, whose children's indexes
+        // aren't its own
+        assert_eq!(rows("SELECT id FROM t WHERE body ==> ALL (SELECT q FROM asked WHERE id = 1) ORDER BY id"), rows("SELECT id FROM t WHERE body ==> 'w1' AND body ==> 'w2 AND w3' ORDER BY id"));
+        Spi::run("CREATE TABLE old (id int, body text); CREATE TABLE young () INHERITS (old); INSERT INTO young VALUES (1, 'w1'); CREATE INDEX ON old USING bitbm25 (body); CREATE INDEX ON young USING bitbm25 (body)").unwrap();
+        let parent = outcome("SELECT id FROM old WHERE NOT (body ==> ANY (SELECT q FROM asked WHERE id < 3))");
+        const REFUSED: [&str; 2] = ["has no bitbm25 index to read its left side with", "needs a bitbm25 index on that column"];
+        assert!(REFUSED.iter().any(|m| parent.contains(m)), "{parent}");
+        let arms = outcome("SELECT id FROM (SELECT id, body FROM t UNION ALL SELECT id, body FROM t WHERE id < 0) u WHERE NOT (body ==> ANY (SELECT q FROM asked WHERE id < 3))");
+        assert!(REFUSED.iter().any(|m| arms.contains(m)), "{arms}");
+    }
+
+    /// The same over partitions, each row by its own partition's index. (Apart: tests that make the same tables
+    /// in another order can wait for each other.)
+    #[pg_test]
+    fn any_of_a_subquery_beside_a_scan_of_partitions() {
+        p_table();
+        let of = |any: &str| format!("SELECT id FROM p WHERE NOT (body ==> ANY ({any})) ORDER BY id");
+        let queries = "SELECT q FROM (VALUES ('w1'), ('w2 AND w3')) a (q)";
+        assert!(verbose(&of(queries)).contains("SubPlan"), "{}", verbose(&of(queries)));
+        assert_eq!(rows(&of(queries)), rows(&of(&format!("ARRAY({queries})"))));
     }
 
     /// An index whose options changed since it was built is refused outside WHERE as in it.

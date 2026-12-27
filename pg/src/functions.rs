@@ -1263,12 +1263,83 @@ pub(crate) fn highlight_support(request: pgrx::Internal) -> pgrx::Internal {
             return unchanged();
         }
         let req = &*node.cast::<pg_sys::SupportRequestSimplify>();
-        if req.root.is_null() || req.fcall.is_null() {
+        // (an expression planned by itself, as a cast in PL/pgSQL is, has a root without a query)
+        if req.root.is_null() || req.fcall.is_null() || (*req.root).parse.is_null() {
             return unchanged();
         }
-        match bind(req.root, req.fcall) {
+        match bind(req.root, req.fcall).or_else(|| bind_again(req.root, req.fcall)) {
             Some(n) => pgrx::Internal::from(Some(pg_sys::Datum::from(n))),
             None => unchanged(),
+        }
+    }
+}
+
+/// Where the index's constant in a twin that `bind` wrote says it stands: the level of the query that it was
+/// bound for, and whether its queries are `==>`s that were found. (No constant that Postgres makes is there.)
+fn mark(level: pg_sys::Index, found: bool) -> i32 {
+    -(100 + 2 * level as i32 + found as i32)
+}
+
+/// What `mark` says; None for a call that someone else wrote.
+fn marked(location: i32) -> Option<(pg_sys::Index, bool)> {
+    let n = -location - 100;
+    (n >= 0).then_some(((n / 2) as pg_sys::Index, n % 2 == 1))
+}
+
+/// A `_bound` twin that `bind` wrote under another query than its own, bound by its own. To try an
+/// EXISTS as a hashed `= ANY`, Postgres simplifies its WHERE under the root of the query around it
+/// (`convert_EXISTS_to_ANY`, which calls that technically wrong): the columns are numbered for the
+/// EXISTS, so `bind` finds other tables by them, or none. Then it plans the EXISTS, which simplifies the
+/// clause under its own root, and that is what counts: the twin of that index, or the call as it was. Only
+/// a subquery planned while the query around it is still simplified is an expression's. One in FROM is
+/// planned later, and a clause pushed down into it keeps what the query around it found. So does one that
+/// its own query simplifies twice, by when an outer column is a parameter: its twin is of this level.
+unsafe fn bind_again(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
+    // SAFETY: the planner's roots and call; every node read by its tag.
+    unsafe {
+        let parent = (*root).parent_root;
+        if parent.is_null() || !(*parent).simple_rel_array.is_null() || !(*root).simple_rel_array.is_null() {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*fcall).funcid)).to_str().ok()?.strip_suffix("_bound")?;
+        let &(_, qpos) = BINDABLE.iter().find(|(n, _)| *n == name)?;
+        let mut args = nodes((*fcall).args);
+        let index = *args.get(qpos + 1)?;
+        if tag(index) != T::T_Const {
+            return None;
+        }
+        let (level, found) = marked((*index.cast::<pg_sys::Const>()).location)?;
+        if level >= (*root).query_level {
+            return None;
+        }
+        let query = if found { pg_sys::makeNullConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID).cast() } else { only_query(args[qpos])? };
+        args.splice(qpos..qpos + 4, [query]);
+        let types: Vec<pg_sys::Oid> = args.iter().map(|&a| pg_sys::exprType(a)).collect();
+        let mut list = PgList::<pg_sys::Node>::new();
+        for &a in &args {
+            list.push(a);
+        }
+        let call = pg_sys::makeFuncExpr(own_function(name, &types)?, (*fcall).funcresulttype, list.into_pg(), (*fcall).funccollid, (*fcall).inputcollid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL);
+        (*call).location = (*fcall).location;
+        Some(bind(root, call).unwrap_or(call.cast()))
+    }
+}
+
+/// The one element of a twin's `queries` (`text_array`), which may be a constant by now.
+unsafe fn only_query(queries: *mut pg_sys::Node) -> Option<*mut pg_sys::Node> {
+    // SAFETY: a text[] expression that `text_array` made.
+    unsafe {
+        match tag(queries) {
+            T::T_ArrayExpr => nodes((*queries.cast::<pg_sys::ArrayExpr>()).elements).first().copied(),
+            T::T_Const => {
+                let c = &*queries.cast::<pg_sys::Const>();
+                let q = Vec::<Option<String>>::from_datum(c.constvalue, c.constisnull)?.into_iter().next()?;
+                Some(match q {
+                    Some(q) => pg_sys::makeConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID, -1, q.into_datum()?, false, false).cast(),
+                    None => pg_sys::makeNullConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID).cast(),
+                })
+            }
+            _ => None,
         }
     }
 }
@@ -1298,11 +1369,38 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
         }
         let query = args[qpos];
         let explicit = !(tag(query) == T::T_Const && (*query.cast::<pg_sys::Const>()).constisnull);
-        let Some(doc) = Doc::of(root, args[0]) else {
+        let columns = columns_of(args[0]);
+        // the stand-in root for a function in a subquery that is pulled up is one level off, and has no join
+        // domains; a LATERAL function is simplified again in the query that it goes to
+        if (*root).join_domains.is_null() && columns.iter().any(|c| c.2 > 0) {
+            return None;
+        }
+        let place = place_of(root, (*fcall).funcid, &columns);
+        if place == Place::Exists && columns.iter().any(|c| c.2 == 0) {
+            return None; // it stays in the EXISTS, whose own planning binds it
+        }
+        // one of a table around the EXISTS that it stands in is computed outside of it, a level up
+        let outside = place == Place::Exists;
+        let mut document = args[0];
+        if outside {
+            document = pg_sys::copyObjectImpl(document.cast()).cast();
+            pg_sys::IncrementVarSublevelsUp(document, -1, 1);
+        }
+        let Some(doc) = Doc::of(root, document) else {
             record(|| serde_json::json!("unbound"));
             return None;
         };
         let queries: Vec<*mut pg_sys::Node> = if explicit { vec![pg_sys::copyObjectImpl(query.cast()).cast()] } else { doc.collect_queries(root) };
+        if outside && !explicit {
+            for &q in &queries {
+                pg_sys::IncrementVarSublevelsUp(q, 1, 0);
+            }
+        }
+        // a column of `root`'s query is none of an EXISTS's: Postgres would look it up there, before
+        // `bind_again`, or read another in its place
+        if place == Place::Unsure && !explicit && queries.iter().any(|&q| !columns_of(q).is_empty() || pg_sys::contain_subplans(q)) {
+            return None;
+        }
         if queries.is_empty() {
             record(|| serde_json::json!("unbound"));
             return None;
@@ -1319,7 +1417,9 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
         for (i, &a) in args.iter().enumerate() {
             if i == qpos {
                 twin_args.push(text_array(&queries));
-                twin_args.push(pg_sys::makeConst(pg_sys::OIDOID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(index), false, true).cast());
+                let index = pg_sys::makeConst(pg_sys::OIDOID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(index), false, true);
+                (*index).location = mark((*root).query_level, !explicit);
+                twin_args.push(index.cast());
                 twin_args.push(pg_sys::makeConst(pg_sys::INT2OID, -1, pg_sys::InvalidOid, 2, pg_sys::Datum::from(attno), false, true).cast());
                 twin_args.push(match &path {
                     Some(p) => pg_sys::makeConst(pg_sys::TEXTARRAYOID, -1, pg_sys::DEFAULT_COLLATION_OID, -1, p.clone().into_datum().unwrap(), false, false).cast(),
@@ -1331,7 +1431,7 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
                 types.push(pg_sys::exprType(a));
             }
         }
-        let twin = twin_function(&format!("{name}_bound"), &types)?;
+        let twin = own_function(&format!("{name}_bound"), &types)?;
         let f = pg_sys::makeFuncExpr(twin, (*fcall).funcresulttype, twin_args.into_pg(), (*fcall).funccollid, (*fcall).inputcollid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL);
         (*f).location = (*fcall).location;
         Some(f.cast())
@@ -1339,7 +1439,7 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
 }
 
 /// `bitbm25.<name>(types)`, if it exists.
-unsafe fn twin_function(name: &str, types: &[pg_sys::Oid]) -> Option<pg_sys::Oid> {
+unsafe fn own_function(name: &str, types: &[pg_sys::Oid]) -> Option<pg_sys::Oid> {
     // SAFETY: catalog lookup; the name strings are copied into the current context.
     unsafe {
         let mut names = PgList::<pg_sys::Node>::new();
@@ -1490,6 +1590,156 @@ unsafe fn vars_of(n: *mut pg_sys::Node) -> Vars {
     v
 }
 
+/// Every column that `n` names outside of its subqueries: varno, varattno, levelsup, and where the
+/// statement's text names it (-1: not known, as in a view).
+type Column = (i32, i16, u32, i32);
+
+unsafe fn columns_of(n: *mut pg_sys::Node) -> Vec<Column> {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+        if node.is_null() {
+            return false;
+        }
+        // SAFETY: `cx` is the list; nodes read by tag.
+        unsafe {
+            match tag(node) {
+                T::T_Var => {
+                    let var = &*node.cast::<pg_sys::Var>();
+                    (*cx.cast::<Vec<Column>>()).push((var.varno, var.varattno, var.varlevelsup, var.location));
+                    false
+                }
+                T::T_Query => false,
+                _ => pg_sys::expression_tree_walker(node, Some(walk), cx),
+            }
+        }
+    }
+    let mut out: Vec<Column> = Vec::new();
+    // SAFETY: a walk over an expression.
+    unsafe { walk(n, (&raw mut out).cast()) };
+    out
+}
+
+/// Whether Postgres may put the body of the function `f` in the place of a call: one in SQL.
+unsafe fn in_sql(f: pg_sys::Oid) -> bool {
+    // SAFETY: a catalog lookup.
+    unsafe { crate::scan::elsewhere::language(f) == pg_sys::Oid::from(pg_sys::SQLlanguageId) }
+}
+
+/// The columns of each call of `funcid`, or of a function or operator in SQL that may hold one, in a
+/// query's own level and in the WHERE of its EXISTS.
+struct Calls {
+    funcid: pg_sys::Oid,
+    own: Vec<Vec<Column>>,
+    exists: Vec<Vec<Column>>,
+    inside: bool,
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn collect_calls(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+    if node.is_null() {
+        return false;
+    }
+    // SAFETY: `cx` is a `Calls`, not borrowed across a walk; nodes read by tag.
+    unsafe {
+        let c = cx.cast::<Calls>();
+        let call = match tag(node) {
+            T::T_Query => return false,
+            T::T_FuncExpr => (*node.cast::<pg_sys::FuncExpr>()).funcid == (*c).funcid || in_sql((*node.cast::<pg_sys::FuncExpr>()).funcid),
+            T::T_OpExpr => in_sql(pg_sys::get_opcode((*node.cast::<pg_sys::OpExpr>()).opno)),
+            T::T_SubLink if !(*c).inside && (*node.cast::<pg_sys::SubLink>()).subLinkType == pg_sys::SubLinkType::EXISTS_SUBLINK => {
+                let sub = (*node.cast::<pg_sys::SubLink>()).subselect.cast::<pg_sys::Query>();
+                if !(*sub).jointree.is_null() {
+                    (*c).inside = true;
+                    collect_calls((*(*sub).jointree).quals, cx);
+                    (*c).inside = false;
+                }
+                return false;
+            }
+            _ => false,
+        };
+        if call {
+            let columns = columns_of(node);
+            let list = if (*c).inside { &mut (*c).exists } else { &mut (*c).own };
+            list.push(columns);
+        }
+        pg_sys::expression_tree_walker(node, Some(collect_calls), cx)
+    }
+}
+
+/// Which query a call simplified under a root is in: that root's own, or an EXISTS of it (`bind_again`).
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Own,
+    Exists,
+    /// It can't be told, or, for a call that stays in the EXISTS, need not be: it is bound again there.
+    Unsure,
+}
+
+/// Whether a subquery of `root`'s query was planned already. An EXISTS is, before `convert_EXISTS_to_ANY`
+/// simplifies its WHERE under `root`.
+pub(crate) unsafe fn planned_a_subquery(root: *mut pg_sys::PlannerInfo) -> bool {
+    // SAFETY: the planner's root and its list of the subqueries' roots.
+    unsafe { nodes((*(*root).glob).subroots).into_iter().any(|r| (*r.cast::<pg_sys::PlannerInfo>()).parent_root == root) }
+}
+
+/// The place of a call of `funcid` whose document names `columns`. An EXISTS is still in `root`'s query then,
+/// and was planned already as a subquery of it: before that, a call is the query's own. After it, the place in
+/// the statement's text says which. Without one (a view), the numbers do where only the EXISTS's calls have
+/// them: that decides for an outer table's call, which Postgres takes out of the EXISTS (`outer = inner`)
+/// and doesn't simplify again.
+unsafe fn place_of(root: *mut pg_sys::PlannerInfo, funcid: pg_sys::Oid, columns: &[Column]) -> Place {
+    // SAFETY: the planner's roots, the parse tree and the list of parents and children, read only.
+    unsafe {
+        if !(*(*root).parse).hasSubLinks || columns.is_empty() || !planned_a_subquery(root) {
+            return Place::Own;
+        }
+        let mut calls = Calls { funcid, own: Vec::new(), exists: Vec::new(), inside: false };
+        let cx = (&raw mut calls).cast::<std::ffi::c_void>();
+        pg_sys::query_tree_walker((*root).parse, Some(collect_calls), cx, 0);
+        collect_calls((*root).append_rel_list.cast(), cx);
+        let placed = |a: &Column, b: &Column| a.3 >= 0 && a.3 == b.3;
+        // (a whole row's column is taken from it as an SQL function is inlined)
+        let same = |a: &Column, b: &Column| (a.0, a.2) == (b.0, b.2) && (a.1 == b.1 || b.1 == 0);
+        let either = |a: &Column, b: &Column| placed(a, b) || same(a, b);
+        let holds = |calls: &[Vec<Column>], is: &dyn Fn(&Column, &Column) -> bool| calls.iter().any(|c| columns.iter().all(|a| c.iter().any(|b| is(a, b))));
+        if !holds(&calls.exists, &either) {
+            return Place::Own;
+        }
+        match (holds(&calls.exists, &placed), holds(&calls.own, &placed)) {
+            (true, false) => Place::Exists,
+            (false, true) => Place::Own,
+            _ if !holds(&calls.own, &either) && columns.iter().all(|c| c.2 > 0) => Place::Exists,
+            _ => Place::Unsure,
+        }
+    }
+}
+
+/// Whether `normalize` can look up each column that `n` names in its level's query in `queries` (the
+/// innermost first; a level past them isn't looked up). One simplified under another query than its own
+/// (`bind_again`) may name a relation that query lacks, or a column that a join there lacks or has lost (a
+/// view's join has a NULL for a dropped column). A subquery in `n` is no document's, and isn't looked into.
+unsafe fn in_range(n: *mut pg_sys::Node, queries: &[*mut pg_sys::Query]) -> bool {
+    // SAFETY: parse trees; each list read within its length.
+    unsafe {
+        !pg_sys::contain_subplans(n) && columns_of(n).into_iter().all(|(varno, attno, up, _)| {
+            let Some(&q) = queries.get(up as usize) else { return true };
+            if varno < 1 || varno > pg_sys::list_length((*q).rtable) {
+                return false;
+            }
+            let rte = pg_sys::list_nth((*q).rtable, varno - 1).cast::<pg_sys::RangeTblEntry>();
+            match (*rte).rtekind {
+                pg_sys::RTEKind::RTE_JOIN => {
+                    let n = attno as i32;
+                    n == 0 || (1..=pg_sys::list_length((*rte).joinaliasvars)).contains(&n) && !pg_sys::list_nth((*rte).joinaliasvars, n - 1).is_null()
+                }
+                #[cfg(feature = "pg18")]
+                pg_sys::RTEKind::RTE_GROUP => (1..=pg_sys::list_length((*rte).groupexprs)).contains(&(attno as i32)),
+                _ => true,
+            }
+        })
+    }
+}
+
 /// Where a query sits relative to the call: `anc[0]` is the query, `anc[v]` the one `v` levels
 /// above it (its parent through a subquery, CTE or SubLink); `lift[v]` is that query's level above
 /// the call when it is the call's own query or an ancestor of it (so its Vars can be evaluated at
@@ -1523,33 +1773,52 @@ impl Loc {
 /// The document of a call (step 1): its expression relative to the query level where its
 /// relation is (`home`), and the chain of subqueries and CTEs its column is translated through
 /// down to a base table (`base`).
-struct Doc {
+pub(crate) struct Doc {
     /// The call's root, then each parent to the top.
     roots: Vec<*mut pg_sys::PlannerInfo>,
     /// How many levels above the call the document's home is.
-    up: usize,
+    pub(crate) up: usize,
     /// The document at its home level, Vars at level 0.
     home: *mut pg_sys::Node,
     /// Each (query's place, document in its terms) the search enters through the document's own
     /// range-table entry, ending at the base table's query.
     chain: Vec<(Loc, *mut pg_sys::Node)>,
     /// The base table: its query, its varno and oid, and the document over it.
-    base: Option<(*mut pg_sys::Query, i32, pg_sys::Oid, *mut pg_sys::Node)>,
+    pub(crate) base: Option<(*mut pg_sys::Query, i32, pg_sys::Oid, *mut pg_sys::Node)>,
+}
+
+/// A bitbm25 index that holds a document: its oid, the key column (1-based) that does, the path of a
+/// jsonb key, and the options it reads the document with.
+pub(crate) struct Held {
+    pub(crate) index: pg_sys::Oid,
+    pub(crate) column: i16,
+    path: Option<Vec<String>>,
+    options: crate::options::FieldOptions,
+}
+
+impl Held {
+    /// The attribute whose options these are: the key's, or 0, the index's own, for a jsonb path.
+    pub(crate) fn attribute(&self) -> i16 {
+        if self.path.is_some() { 0 } else { self.column }
+    }
 }
 
 impl Doc {
-    unsafe fn of(root: *mut pg_sys::PlannerInfo, document: *mut pg_sys::Node) -> Option<Doc> {
+    pub(crate) unsafe fn of(root: *mut pg_sys::PlannerInfo, document: *mut pg_sys::Node) -> Option<Doc> {
         // SAFETY: the planner's root chain and parse trees.
         unsafe {
+            let mut roots = vec![root];
+            while !(*roots[roots.len() - 1]).parent_root.is_null() {
+                roots.push((*roots[roots.len() - 1]).parent_root);
+            }
+            if !in_range(document, &roots.iter().map(|&r| (*r).parse).collect::<Vec<_>>()) {
+                return None;
+            }
             let mut doc = normalize((*root).parse, document);
             let v = vars_of(doc);
             let up = v.vars.first()?.2 as usize;
             if v.unmovable || v.vars.iter().any(|x| x.2 as usize != up) {
                 return None;
-            }
-            let mut roots = vec![root];
-            while !(*roots[roots.len() - 1]).parent_root.is_null() {
-                roots.push((*roots[roots.len() - 1]).parent_root);
             }
             if up >= roots.len() {
                 return None;
@@ -1633,29 +1902,47 @@ impl Doc {
         unique
     }
 
-    /// Step 4: the bitbm25 index of the document's base table holding it (as Lead's
-    /// `find_matching_tin_index`): a plain column by attribute number, an expression by
-    /// `equal()` at varno 1, a jsonb sub-field by its column or as an expression of its own (a
-    /// text field); retired indexes skipped; a partial index only when the quals imply its
-    /// predicate; two candidates with different settings raise `index-settings-conflict`.
-    unsafe fn find_index(&self) -> Option<(pg_sys::Oid, i16, Option<Vec<String>>)> {
-        let (bq, varno, relid, expr) = self.base?;
+    /// The planner's root of the document's home.
+    pub(crate) fn home_root(&self) -> *mut pg_sys::PlannerInfo {
+        self.roots[self.up]
+    }
+
+    /// Whether the document is a column of a subquery or CTE, not of its level's own table.
+    pub(crate) fn through_queries(&self) -> bool {
+        !self.chain.is_empty()
+    }
+
+    /// The bitbm25 indexes of the document's base table that hold it: a plain column by attribute
+    /// number, an expression by `equal()` at varno 1, a jsonb sub-field by its column or as an
+    /// expression of its own (a text field); retired indexes skipped; a partial index only when the
+    /// quals imply its predicate. `kind`: a table's indexes, or a partitioned table's, which hold no
+    /// rows of their own (its partitions' do). `each` is told of every bitbm25 index of the table.
+    pub(crate) unsafe fn held(&self, kind: u8, mut each: impl FnMut(pg_sys::Oid)) -> Vec<Held> {
+        let Some((bq, varno, relid, expr)) = self.base else { return Vec::new() };
         // SAFETY: catalog reads of a table and its indexes, locked as the planner holds them.
         unsafe {
             let whole: *mut pg_sys::Node = pg_sys::copyObjectImpl(expr.cast()).cast();
             pg_sys::ChangeVarNodes(whole, varno, 1, 0);
+            // (an index's expression is compared whole; it reads `old` and `new` alike)
+            #[cfg(feature = "pg18")]
+            for v in PgList::<pg_sys::Var>::from_pg(pg_sys::pull_vars_of_level(whole, 0)).ptrs() {
+                (*v).varreturningtype = pg_sys::VarReturningType::VAR_RETURNING_DEFAULT;
+            }
             let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
             let heap = pg_sys::table_open(relid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let indexes: Vec<pg_sys::Oid> = PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(heap)).iter_oid().collect();
             pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let mut clauses = None;
-            let mut found: Vec<(pg_sys::Oid, i16, Option<Vec<String>>, (String, String, u64, u64, bool, bitbm25::PositionGaps))> = Vec::new();
+            let mut found = Vec::new();
             for oid in indexes {
                 let rel = PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 let r = rel.as_ptr();
+                if (*(*r).rd_rel).relam != am {
+                    continue;
+                }
+                each(oid);
                 let ix = &*(*r).rd_index;
-                // a partitioned table's index holds no rows of its own (its partitions' do)
-                if (*(*r).rd_rel).relam != am || (*(*r).rd_rel).relkind != pg_sys::RELKIND_INDEX as std::ffi::c_char || !ix.indisvalid || !ix.indisready || crate::options::is_retired(&rel) {
+                if (*(*r).rd_rel).relkind != kind as std::ffi::c_char || !ix.indisvalid || !ix.indisready || crate::options::is_retired(&rel) {
                     continue;
                 }
                 let keys = std::slice::from_raw_parts(ix.indkey.values.as_ptr(), ix.indnkeyatts as usize);
@@ -1673,7 +1960,7 @@ impl Doc {
                     Some(crate::scan::pred::KeyBind::Path(k, p)) => (k, Some(p)),
                     None => continue,
                 };
-                let attno = k as i16 + 1;
+                let column = k as i16 + 1;
                 let pred = pg_sys::RelationGetIndexPredicate(r);
                 if !pred.is_null() {
                     pg_sys::ChangeVarNodes(pred.cast(), 1, varno, 0);
@@ -1682,19 +1969,32 @@ impl Doc {
                         continue;
                     }
                 }
-                let f = crate::options::field_options(&rel, if path.is_some() { 0 } else { attno });
-                found.push((oid, attno, path, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions, f.gaps)));
+                let options = crate::options::field_options(&rel, if path.is_some() { 0 } else { column });
+                found.push(Held { index: oid, column, path, options });
             }
-            let (first, attno, path, settings) = found.first().cloned()?;
-            if let Some(other) = found.iter().find(|f| f.3 != settings) {
-                let mut names = [rel_name(first), rel_name(other.0)];
-                names.sort();
-                Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(relid)))
-                    .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
-                    .raise()
-            }
-            Some((first, attno, path))
+            found
         }
+    }
+
+    /// Step 4: the bitbm25 index of the document's base table holding it (as Lead's
+    /// `find_matching_tin_index`), of `held`; two candidates with different settings raise
+    /// `index-settings-conflict`.
+    unsafe fn find_index(&self) -> Option<(pg_sys::Oid, i16, Option<Vec<String>>)> {
+        // SAFETY: as `held`.
+        let found = unsafe { self.held(pg_sys::RELKIND_INDEX, |_| ()) };
+        let settings = |h: &Held| {
+            let f = &h.options;
+            (f.analyzer.to_string(), f.search_analyzer.as_ref().map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions, f.gaps)
+        };
+        let first = found.first()?;
+        if let Some(other) = found.iter().find(|h| settings(h) != settings(first)) {
+            let mut names = [rel_name(first.index), rel_name(other.index)];
+            names.sort();
+            Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(self.base?.2)))
+                .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
+                .raise()
+        }
+        Some((first.index, first.column, first.path.clone()))
     }
 }
 
@@ -1926,6 +2226,13 @@ impl Search<'_> {
                     }
                 }
                 T::T_FuncExpr => {
+                    // (a `==>` on a subquery's output, once the planner has simplified the clause)
+                    if let Some((doc, query)) = crate::scan::elsewhere::written(node.cast()) {
+                        if positive && self.same_doc(doc) {
+                            self.take(query);
+                        }
+                        return;
+                    }
                     // Query shape's `bitbm25.disjunction_max(boolean[], real)`: its alternatives
                     let f = node.cast::<pg_sys::FuncExpr>();
                     let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*f).funcid));

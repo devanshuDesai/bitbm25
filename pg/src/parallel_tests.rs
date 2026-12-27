@@ -96,9 +96,10 @@ mod tests {
         for (name, all, safe) in &found {
             assert_eq!(all, safe, "{name}: {safe} of {all} forms are PARALLEL SAFE");
         }
-        // both forms of score (one argument and the six of the options), of match_bound and of highlight_bound
-        for twice in ["score", "match_bound", "highlight_bound"] {
-            assert_eq!(found.iter().find(|f| f.0 == twice).unwrap().1, 2, "{twice}");
+        // both forms of score (one argument and the six of the options) and of highlight_bound; match_bound's
+        // of a text and an array of texts, each for a query and an array of them
+        for (name, forms) in [("score", 2), ("match_bound", 4), ("highlight_bound", 2)] {
+            assert_eq!(found.iter().find(|f| f.0 == name).unwrap().1, forms, "{name}");
         }
     }
 

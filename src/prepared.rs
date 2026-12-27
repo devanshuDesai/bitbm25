@@ -355,7 +355,7 @@ fn position_fields(segs: &[SegView], schema: Option<&Schema>) -> usize {
 /// R14 E13 from metadata alone (C19): per input an iterator with its key at its longest bound
 /// and its head; the name; the cut table at the longest output key; the per-batch records and
 /// their per-field positions; the bounds; the per-field and per-input tables; and what reading the
-/// widths of arrays keeps of the inputs (`heads_bytes`).
+/// widths of arrays keeps of the inputs at most (`heads_bytes`).
 pub(crate) fn sizing_bound(segs: &[SegView], schema: Option<&Schema>, threads: usize) -> Option<u64> {
     let n = segs.len() as u64;
     let nf = schema.map_or_else(|| segs.first().map_or(0, |s| s.0.fields.len()), |s| s.fields.len()) as u64;
@@ -442,7 +442,6 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
     let (mut columns, mut heads) = (0u64, 0u64);
     for c in 0..shape.nc {
         let inputs: Vec<Option<&column::ColumnData>> = segs.iter().map(|s| s.0.columns.get(c)).collect();
-        heads += inputs.iter().flatten().flat_map(|c| c.heads_bytes()).sum::<u64>();
         let kept = |s: usize, r: usize| is_live(segs[s].1, r);
         let mut tick = |k: usize| {
             #[cfg(feature = "oracle")]
@@ -450,7 +449,9 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, limit: Option
             let _ = k;
             t.call()
         };
-        columns = columns.max(column::merge_column_bound(&shape.specs[c], &inputs, live, &kept, &mut tick)?);
+        let (column, left) = column::merge_column_bound(&shape.specs[c], &inputs, live, &kept, &mut tick)?;
+        columns = columns.max(column);
+        heads += left;
     }
     columns += heads;
     // the cut table, as output keys: W0's, at the largest lexicon's group heads
@@ -1791,13 +1792,16 @@ fn acquire(queue: &Queue, b: usize, bound: u64, quota: u64) -> Option<Reserved<'
 
 impl Segment {
     /// I12: column `column`'s bounds (as `column_bounds` gives them) with `stop` called every
-    /// 4,096 block summaries: `Interrupted` as soon as it returns true.
-    pub fn column_bounds_with(&self, column: u16, stop: &dyn Fn() -> bool) -> io::Result<crate::ColumnBounds> {
+    /// 4,096 block summaries: `Interrupted` as soon as it returns true. They are kept with the
+    /// segment, for the next call, where their heap is at most 1 KiB and within `keep`, which it is
+    /// taken from: `keep` is all that a host's calls can add to its heap. Longer ones are borrowed
+    /// from the segment's bytes, and read again at each call.
+    pub fn column_bounds_with(&self, column: u16, keep: &mut usize, stop: &dyn Fn() -> bool) -> io::Result<crate::ColumnBoundsRef<'_>> {
         match self.index().columns.get(column as usize) {
-            None => Ok(crate::ColumnBounds { min_max: None, nulls: true }),
+            None => Ok(crate::ColumnBoundsRef { min_max: None, nulls: true }),
             Some(c) => {
-                let b = c.column_bounds_with(stop)?;
-                Ok(crate::ColumnBounds { min_max: b.min_max.clone(), nulls: b.nulls != 0 })
+                let b = c.column_bounds_with(keep, stop)?;
+                Ok(crate::ColumnBoundsRef { min_max: b.min_max, nulls: b.nulls != 0 })
             }
         }
     }

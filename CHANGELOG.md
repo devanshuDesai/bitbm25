@@ -22,8 +22,11 @@ of it from `main` called themselves 0.1.0, and
 - The `==>` operator on `text` and `text[]`. A bitbm25 index says how both sides are read. With no
   index on the column, the query is an error, never a guessed analyzer. In `WHERE` and `ON` the
   index finds the rows. In a select list, `CASE`, `ORDER BY`, `GROUP BY`, `HAVING`, an aggregate's or
-  a window's `FILTER`, `UPDATE .. SET`, `RETURNING`, a `MERGE` condition and a policy's `WITH CHECK` on
-  `UPDATE`, the same `==>` gives the index's answer by testing each row.
+  a window's `FILTER`, `UPDATE .. SET`, `RETURNING`, a `MERGE` condition, `ON CONFLICT DO UPDATE` and a
+  policy's `WITH CHECK`, the same `==>` gives the index's answer by testing each row. So it does in a correlated
+  subquery on a row of the outer query: `(SELECT count(*) FROM alerts a WHERE d.body ==> a.query)`, and on
+  the output of a subquery with `LIMIT`, `DISTINCT` or `GROUP BY`, in `WHERE` too, if the output column
+  is plainly a table's column.
 - `bitbm25.score(ctid)`, the row's exact BM25 score for the `==>` on its table, readable above that
   table's scan. A join can score each table separately. A call evaluated where no scan in the
   query searches raises `score-without-search`, and one that the planner can't bind to its table's
@@ -83,7 +86,8 @@ of it from `main` called themselves 0.1.0, and
   and every query answers as before. Dumps, and databases copied from a template or moved to another
   tablespace, are tested too. [docs/versioning.md](docs/versioning.md#major-upgrades-of-postgres) gives
   the steps.
-- An hourly sweep removes the cache files of databases that were dropped or moved out of a tablespace.
+- An hourly sweep removes the cache files of databases that were dropped or moved out of a tablespace,
+  and those of dropped or moved indexes that no other index's queries would sweep.
 - `bitbm25.verify(index, deep)` checks the segments of an index's current manifest, their
   exclusions, the pending list and those segments' cache files on the server where it runs. It
   reports the first problem and repairs nothing.
@@ -176,7 +180,8 @@ of it from `main` called themselves 0.1.0, and
 ### Query shape
 
 - Boosts `^N`, negative ones included, constant scores `(q)^=c`, and `AT LEAST n OF [...]`.
-- `col ==> ANY (ARRAY[...])` as one leaf, with SQL's three-valued `= ANY`.
+- `col ==> ANY (ARRAY[...])` as one leaf, with SQL's three-valued `= ANY`. Outside `WHERE` and `ON` it
+  tests each row, as `==>` does there.
 - `bitbm25.disjunction_max(ARRAY[...], tie_breaker)`.
 - Joins. A `LATERAL` subquery searches once per outer row and scores each search. A join clause
   such as `p.body ==> a.topics` plans a parameterized scan inside a nested loop, and
@@ -246,7 +251,7 @@ of it from `main` called themselves 0.1.0, and
   before, down to a fifth, and do less work.
 - The memory that VACUUM and an inserting statement reserve for a merge now covers the block headers it
   keeps of the segments' array columns: about 5 MB for 10 million rows, and as much again for each
-  element that a row has on average.
+  element that a row has on average. An array column that is NULL in every live row adds nothing.
 - `CREATE INDEX` and `REINDEX` always end with one segment, unless `target_segment_count`,
   `partition_by` or `max_merged_segment_size` asks for more. A build a little larger than
   `maintenance_work_mem` could end with two before.
@@ -328,7 +333,8 @@ of it from `main` called themselves 0.1.0, and
   analyzing the text again. `PreparedMerge` sizes a merge before it runs, so that a host can admit it
   against a memory budget. `Merge::finish` returns the merged segment instead of writing it.
   `Builder::as_one_build` and `Merge::as_one_build` give a build's rows one order, however its files
-  split them.
+  split them. `BuildMerge` makes that merge's segment inside a memory budget, and `BuildMerge::tuning`
+  takes the tuning that the build gave its builders.
 - In Python, `bitbm25.build` writes an index file from batches of rows, several at once on its
   threads, through temporary segments. Its final merge holds arrays that grow with the number of
   rows. `bitbm25.highlight` and
@@ -377,6 +383,13 @@ of it from `main` called themselves 0.1.0, and
   everywhere: by sessions that had used the index before it, which went on with the old scale; by
   queries that filter without `==>`, which now use another plan until then; and by a write of a number
   with more digits, which failed with an error that called itself a bug.
+- A highlight or snippet of a table inside an `EXISTS`, where Postgres can answer the `EXISTS` with a
+  hashed subplan (as in `a OR EXISTS (...)`), is read with that table's index. The planner looked the
+  table up among those of the query around it. With fewer tables there, it crashed the server, and
+  otherwise the text could be read with another table's index, which could give a wrong result. A highlight
+  in a function that PL/pgSQL uses as a cast no longer crashes the server either.
+- `NOT (body ==> ANY (SELECT ..))`, and the same in an `OR`, answers. It failed with
+  `plan should not reference subplan's variable`.
 - An aggregate computed in the index that meets a heap page it can't read raises that page's error. It
   raised `buffer ... is not owned by resource owner`, and the session's later index builds failed.
 - A `sum` or `avg` of `float8` whose sum is between about 4.5e-308 and 5e-293 in size, computed in the

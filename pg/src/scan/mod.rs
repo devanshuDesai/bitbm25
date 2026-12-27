@@ -3,6 +3,7 @@
 pub(crate) mod agg;
 pub(crate) mod cost;
 pub(crate) mod count;
+pub(crate) mod elsewhere;
 pub(crate) mod exec;
 pub(crate) mod matcher;
 pub(crate) mod multi;

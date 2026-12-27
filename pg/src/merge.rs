@@ -268,6 +268,13 @@ pub(crate) fn candidates(entries: &[SegmentEntry], groups: &Groups, cap: Option<
 /// the engine's small structs (`bitbm25::MERGE_FIXED`, 1 MiB of it); itemized in Task 10.
 pub(crate) const FIXED_BYTES: u64 = 4 << 20;
 
+/// The heap that one attempt's grouping may add in key columns' bounds kept with their segments
+/// (`Examiner::groups`, `Segment::column_bounds_with`), however many segments and key columns it
+/// examines: an item of FIXED_BYTES. A column's bounds are kept only up to 1 KiB. What doesn't fit
+/// is read in place, and may be kept by a later attempt; what an earlier one kept is in this
+/// attempt's base, as the mapping it is kept with is.
+pub(crate) const KEPT_BOUNDS_BYTES: usize = 256 << 10;
+
 /// R14 class A7, itemized (`fixed_bytes_itemized`): what each fixed allocation of an attempt can
 /// hold at once, from the constant or `size_of` its code uses, so that growing one of them past
 /// `FIXED_BYTES` fails a test. Each is an upper bound read off the code:
@@ -286,6 +293,7 @@ pub(crate) const FIXED_BYTES: u64 = 4 << 20;
 ///   16-byte header;
 /// - the engine's small structs (`bitbm25::MERGE_FIXED`);
 /// - a pruning pass's batch of doomed keys (`view::PRUNE_BATCH_BYTES`, Codex M1);
+/// - the key columns' bounds that grouping keeps (`KEPT_BOUNDS_BYTES`);
 /// - the continuation's list of the indexes it remembers (`Rejections::planned`: at most nine,
 ///   so a capacity of at most 16, grown from 8 with both held) and planning's copy of it.
 #[cfg(any(test, feature = "pg_test"))]
@@ -313,6 +321,7 @@ pub(crate) fn fixed_items() -> Vec<(&'static str, u64)> {
         ("allocator overhead", FIXED_ALLOCATIONS * ALLOCATION_SLACK),
         ("the engine's small structs (MERGE_FIXED)", bitbm25::MERGE_FIXED),
         ("a pruning pass's batch", crate::view::PRUNE_BATCH_BYTES),
+        ("the key columns' bounds kept", KEPT_BOUNDS_BYTES as u64),
         ("the remembered indexes", ((16 + 8 + REMEMBERED_INDEXES + 1) * size_of::<pg_sys::Oid>()) as u64),
     ]
 }
@@ -1201,6 +1210,7 @@ impl<'a> Examiner<'a> {
         // each examined entry with its group (None: its bounds tell none, so it stands alone)
         let mut placed: Vec<(Option<crate::descriptor::Group>, usize)> = Vec::with_capacity(n);
         let mut limit = None;
+        let mut keep = KEPT_BOUNDS_BYTES;
         for i in (0..n).rev() {
             work();
             if self.tick() {
@@ -1220,13 +1230,13 @@ impl<'a> Examiner<'a> {
                 Ok(Examined::Ready(h)) => {
                     let mut bounds = Vec::with_capacity(cols.len());
                     for &c in &cols {
-                        match h.seg.column_bounds_with(c as u16, &self.stop) {
+                        match h.seg.column_bounds_with(c as u16, &mut keep, &self.stop) {
                             Ok(b) => bounds.push(b),
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(Halt::Stopped),
                             Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
                         }
                     }
-                    placed.push((ranges.group(&bounds), i));
+                    placed.push((ranges.group_in_place(&bounds), i));
                 }
                 Ok(Examined::Missing | Examined::Damaged) => {
                     self.remember(Remember::Miss { index: oid, incarnation, chain_id: entries[i].chain.chain_id }).map_err(Halt::Deferred)?;

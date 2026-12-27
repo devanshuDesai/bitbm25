@@ -122,8 +122,9 @@ upgrade has two parts, the shared library and the SQL objects.
 4. Rebuild the indexes that the release notes name, if any, as
    [Rebuild without downtime](operations.md#rebuild-without-downtime) describes.
 
-One update script exists, `pg/sql/pg_bitbm25--0.1.0--0.1.1.sql`. It adds `bitbm25.backend_merges()`
-and `bitbm25.segment_count(index)` and changes no index. No script goes back to an earlier version.
+One update script exists, `pg/sql/pg_bitbm25--0.1.0--0.1.1.sql`. It adds `bitbm25.backend_merges()`,
+`bitbm25.backend_flushes()` and `bitbm25.segment_count(index)`, gives `==>` and the bound highlight and snippet functions their
+planner support, and changes no index. No script goes back to an earlier version.
 [Going back to 0.1.0](../pg/docs/upgrading.md#going-back-to-010) says what to do instead. The
 extension's version follows the crate's, so every release changes it. Each release ships an update
 script from the versions it supports upgrading from, even when no SQL object changes. Postgres's
@@ -138,7 +139,7 @@ documentation describes update scripts.
 | A release whose reader can't read a format that an index uses | Yes, that index | Queries on it fail with `reindex-required` until the rebuild. |
 | `ALTER INDEX ... SET` of an option the build records: a text field's analysis options, `k1`, `b`, `positions` or `position_gaps`, or the index's `engine_tuning`, `order_field` or `partition_by` | Yes, that index | Queries fail with `reindex-required` from the `ALTER` until the rebuild. Inserts and VACUUM go on with the options the index was built with. To make the change without failing queries, build a new index and use the `retired` switchover. A change that leaves the effective value the same, such as an index-level option that a column's own option overrides, needs no rebuild. |
 | The indexed columns | A new index | Build it and use the `retired` switchover. |
-| `ALTER TABLE ... ALTER COLUMN ... TYPE` from `numeric(p,s)` to `numeric`, on a covered column | Yes, that index | Postgres keeps the index, which holds `s` digits after the point. Until the rebuild, queries with `==>` fail with `reindex-required`, queries that only filter use other plans, and a write of a number with more digits fails. |
+| `ALTER TABLE ... ALTER COLUMN ... TYPE` from `numeric(p,s)` to `numeric`, or from `numeric(p,s)[]` to `numeric[]`, on a covered column | Yes, that index | Postgres keeps the index, which holds `s` digits after the point. Until the rebuild, queries with `==>` fail with `reindex-required`, queries that only filter use other plans, and a write of a number with more digits fails. |
 | Another change of a column's type | No | Postgres builds the index again itself, or keeps it where the values stay as they are: a longer `varchar`, more digits before a `numeric`'s point, a finer timestamp. |
 | `target_segment_count` | No | Without `partition_by`, it takes effect at the next build and merge. With `partition_by`, it sets how many key ranges the next build asks for, and merges don't use it. |
 | `max_merged_segment_size` | No | Takes effect at the next build and merge. |

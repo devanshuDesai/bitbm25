@@ -5,7 +5,9 @@
 # other's writes, a VACUUM holding the locks of the one's index blocks nothing in the other, and DROP
 # DATABASE leaves the source whole. (c) ALTER DATABASE ... SET TABLESPACE. (d) The cache files of a
 # database that was dropped, or moved out of a tablespace, go with the next sweep, whichever database
-# runs it. (e) A crash right after a copy written to WAL.
+# runs it. (e) A crash right after a copy written to WAL. (f) The cache directories of a database's only
+# index, on a primary and its standby: they go with an hourly look once the index was dropped or moved to
+# another tablespace, and those of a live index stay, after a rollback and a crash too.
 use strict;
 use warnings FATAL => 'all';
 use FindBin;
@@ -151,4 +153,79 @@ is($cached->($app), '', '(d) and its queries sweep the cache files of app from e
 	rmdir($noted) or die "$noted: $!";
 }
 $node->stop;
+
+# ---- (f) an index dropped or moved, with no other in its database to sweep for it ----
+my $lead = PostgreSQL::Test::Cluster->new('lead');
+$lead->init(allows_streaming => 1);
+$lead->append_conf('postgresql.conf', "fsync = on\nautovacuum = off\nallow_in_place_tablespaces = on\nwal_keep_size = 1GB");
+$lead->start;
+$lead->safe_psql('postgres', $_) for "CREATE TABLESPACE there LOCATION ''", 'CREATE DATABASE one';
+for my $db (qw(postgres one))
+{
+	$lead->safe_psql($db, q{
+		CREATE EXTENSION pg_bitbm25;
+		CREATE TABLE t AS SELECT 'w' || g % 7 AS body FROM generate_series(1, 700) g;
+		CREATE INDEX t_idx ON t USING bitbm25 (body)});
+}
+$lead->backup('base');
+my $follow = PostgreSQL::Test::Cluster->new('follow');
+$follow->init_from_backup($lead, 'base', has_streaming => 1);
+$follow->start;
+my $one = $lead->safe_psql('postgres', q{SELECT oid FROM pg_database WHERE datname = 'one'});
+my $search = q{SELECT count(*) FROM t WHERE body ==> 'w1'};
+# where t_idx is, as <tablespace>/<relfilenumber>
+my $at = sub { $lead->safe_psql('one', q{SELECT coalesce(nullif(c.reltablespace, 0), d.dattablespace) || '/' || c.relfilenode FROM pg_class c, pg_database d WHERE c.relname = 't_idx' AND d.datname = current_database()}) };
+# the cache directories of database one on `$n`, as $at names them; its own are listed as <tablespace>/
+my $held = sub { my ($n) = @_; return join ' ', sort map { m{/bitbm25_cache/(\d+)/$one(?:/(\d+)-[^/]+)?$} ? "$1/" . ($2 // '') : () } map { glob($n->data_dir . "/bitbm25_cache/*/$_") } $one, "$one/*" };
+my $both = sub { my ($dir) = @_; return $dir =~ s{\d+$}{}r . " $dir" };
+# an hourly look by another database's backend, after a checkpoint (which unlinks a dropped index's file)
+my $look = sub {
+	$lead->safe_psql('postgres', 'CHECKPOINT');
+	$lead->wait_for_catchup($follow, 'replay', $lead->lsn('insert'));
+	for my $n ($lead, $follow)
+	{
+		unlink($n->data_dir . '/bitbm25_cache/SWEPT');
+		is($n->safe_psql('postgres', $search), '100', '(f) ' . $n->name . ': the other database answers');
+	}
+};
+my $answers = sub {
+	my ($what) = @_;
+	$lead->wait_for_catchup($follow, 'replay', $lead->lsn('insert'));
+	is($_->safe_psql('one', $search), '100', '(f) ' . $_->name . ": $what") for $lead, $follow;
+};
+
+$answers->('the index answers');
+my $first = $at->();
+my %reader = map { ($_->name => $_->background_psql('one')) } $lead, $follow;
+is($reader{$_->name}->query_safe($search), '100', '(f) ' . $_->name . ': a session reads it') for $lead, $follow;
+$lead->safe_psql('one', "BEGIN; ALTER INDEX t_idx SET TABLESPACE there; $search; ROLLBACK");
+$lead->safe_psql('one', 'BEGIN; DROP INDEX t_idx; ROLLBACK');
+$look->();
+is($held->($_), $both->($first), '(f) ' . $_->name . ': a move and a drop rolled back: its directory stays, and no other') for $lead, $follow;
+is($reader{$_->name}->query_safe($search), '100', '(f) ' . $_->name . ': and its reader reads on') for $lead, $follow;
+$reader{$_->name}->quit for $lead, $follow;
+
+# a temporary index's file has a name of its own
+my $session = $lead->background_psql('one');
+$session->query_safe(q{CREATE TEMP TABLE mine AS SELECT 'w1' AS body; CREATE INDEX mine_idx ON mine USING bitbm25 (body)});
+is($session->query_safe(q{SELECT count(*) FROM mine WHERE body ==> 'w1'}), '1', '(f) a temporary index answers');
+my $temporary = $first =~ s{\d+$}{}r . $session->query_safe(q{SELECT relfilenode FROM pg_class WHERE relname = 'mine_idx'});
+$look->();
+is($held->($lead), join(' ', $first =~ s{\d+$}{}r, sort $first, $temporary), "(f) a temporary index's directory stays");
+$session->quit;
+
+$lead->safe_psql('one', 'ALTER INDEX t_idx SET TABLESPACE there');
+my $second = $at->();
+isnt($second, $first, '(f) the index moved');
+$lead->stop('immediate');
+$lead->start;
+$answers->('the index answers where it is now, after a crash');
+$look->();
+is($held->($_), $both->($second), '(f) ' . $_->name . ': only its directory there is left') for $lead, $follow;
+
+$lead->safe_psql('one', 'DROP INDEX t_idx');
+$look->();
+is($held->($_), '', '(f) ' . $_->name . ': the last index dropped, nothing of the database is left') for $lead, $follow;
+$follow->stop;
+$lead->stop;
 done_testing();

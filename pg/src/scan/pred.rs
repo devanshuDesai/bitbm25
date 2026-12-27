@@ -197,6 +197,8 @@ struct Ctx<'a> {
     tie_depth: u32,
     /// The security level of the restriction walked now.
     level: u32,
+    /// The outputs (`paramIds`) of the subplans whose tests are walked now.
+    outputs: Vec<*mut pg_sys::List>,
 }
 
 /// A covered column an expression is: its engine column, its kind (an array's element kind; a
@@ -511,12 +513,14 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// A FILTER's `bitbm25.match_bound(document, query, index, column)`: the `==>` it was, if this
+    /// A FILTER's `bitbm25.match_bound(document, query, index, column)`: the `==>` or `==> ANY` it was, if this
     /// index reads the document as the call's index does; else a residual Postgres evaluates.
     unsafe fn filter_leaf(&mut self, n: *mut pg_sys::Node) -> PlanPred {
         // SAFETY: as above.
         unsafe {
             match crate::scan::shape::unbound(self.rel, self.index, n.cast()) {
+                // (one leaf for an array fixed for the execution; Postgres tests one of the row's own columns)
+                Some((doc, queries)) if pg_sys::exprType(queries) == pg_sys::TEXTARRAYOID => if pg_sys::pull_varnos(self.root, queries).is_null() { self.any_on(n, doc, queries) } else { self.unrecognized(n) },
                 Some((doc, query)) => self.leaf_on(n, doc, query),
                 None => self.unrecognized(n),
             }
@@ -568,7 +572,8 @@ impl<'a> Ctx<'a> {
             let (Some(doc), Some(query), Some(ix)) = (args.at(0), args.at(1), args.at(2)) else { return self.unrecognized(n) };
             let ix = strip(ix);
             let ours = tag(ix) == pg_sys::NodeTag::T_Const && pg_sys::Oid::from((*ix.cast::<pg_sys::Const>()).constvalue.value() as u32) == (*self.index).indexoid;
-            let Some(target) = self.leaf_target(doc).filter(|_| ours) else { return self.unrecognized(n) };
+            // (nor one someone wrote of an array of queries, which the planner binds outside WHERE alone)
+            let Some(target) = self.leaf_target(doc).filter(|_| ours && pg_sys::exprType(query) == pg_sys::TEXTOID) else { return self.unrecognized(n) };
             if pg_sys::contain_volatile_functions(query) || pg_sys::contain_subplans(query) {
                 return self.unrecognized(n);
             }
@@ -678,6 +683,14 @@ impl<'a> Ctx<'a> {
                 array_form_unsupported("==> ALL (..) isn't a TIN form");
             }
             let Some((left, right)) = match_args(n) else { return self.residual(n, Rule::Unrecognized) };
+            self.any_on(n, left, right)
+        }
+    }
+
+    /// The match `n` of `left` with any query of the array `right` on this scan's indexes.
+    unsafe fn any_on(&mut self, n: *mut pg_sys::Node, left: *mut pg_sys::Node, right: *mut pg_sys::Node) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
             if !pg_sys::pull_varnos(self.root, right).is_null() {
                 array_form_unsupported("==> ANY (..) whose array references a column");
             }
@@ -691,6 +704,12 @@ impl<'a> Ctx<'a> {
                 return PlanPred::False;
             }
             let Some((source, target)) = self.target_of(left) else { return self.residual(n, Rule::OtherIndex) };
+            if let LeafTarget::Path(col, path) = &target {
+                // (as in `leaf_on`: a FILTER's match can be tested on each row)
+                if self.filter && tag(n) == pg_sys::NodeTag::T_FuncExpr && past_limits(self.source_desc(source), *col, path) {
+                    return self.residual(n, Rule::JsonPathNotIndexed);
+                }
+            }
             let (query, key) = (self.expr(right), self.expr(left));
             self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: Vec::new(), array: true, nonempty_const: constant.is_some_and(|k| k > 0), source });
             self.out.leaf_exprs.push(n);
@@ -699,7 +718,8 @@ impl<'a> Ctx<'a> {
     }
 
     /// `==>`s inside a residual atom: registered with no place in the tree, so the qual rewrite
-    /// can give them a per-row value (from the Matcher), and add no score.
+    /// can give them a per-row value (from the Matcher), and add no score. Not one whose query is a row
+    /// of a subplan, which the scan can't read at its start: `shape::bind_outside` binds it, or it raises.
     unsafe fn register_nested_leaves(&mut self, n: *mut pg_sys::Node) {
         #[pgrx::pg_guard]
         unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
@@ -714,9 +734,15 @@ impl<'a> Ctx<'a> {
                 if array && !(*node.cast::<pg_sys::ScalarArrayOpExpr>()).useOr {
                     array_form_unsupported("==> ALL (..) isn't a TIN form");
                 }
+                if tag(node) == pg_sys::NodeTag::T_SubPlan {
+                    cx.outputs.push((*node.cast::<pg_sys::SubPlan>()).paramIds);
+                    let stop = pg_sys::expression_tree_walker_impl(node, Some(walk), raw);
+                    (*raw.cast::<Ctx>()).outputs.pop();
+                    return stop;
+                }
                 let known = cx.out.leaf_exprs.iter().any(|&e| std::ptr::eq(e, node));
                 if !known && ((tag(node) == pg_sys::NodeTag::T_OpExpr && cx.ops.has((*node.cast::<pg_sys::OpExpr>()).opno)) || array) {
-                    if let Some((left, right)) = match_args(node) {
+                    if let Some((left, right)) = match_args(node).filter(|&(_, right)| !cx.outputs.iter().any(|&o| crate::scan::shape::given_by(right, o))) {
                         if let Some((source, target)) = cx.target_of(left) {
                             if let LeafTarget::Path(col, path) = &target {
                                 if past_limits(cx.source_desc(source), *col, path) {
@@ -1361,7 +1387,7 @@ pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut p
 /// scan's keys and arguments (plan revision A2, B7).
 pub(crate) unsafe fn covered_column(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, n: *mut pg_sys::Node) -> Result<Col, Rule> {
     let out = Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new(), residual_nodes: Vec::new() };
-    let cx = Ctx { root, rel, index, desc, others: &[], ops: MatchOps([pg_sys::InvalidOid; 2]), out, filter: false, tie_depth: 0, level: 0 };
+    let cx = Ctx { root, rel, index, desc, others: &[], ops: MatchOps([pg_sys::InvalidOid; 2]), out, filter: false, tie_depth: 0, level: 0, outputs: Vec::new() };
     // SAFETY: the planner's structures and an expression of `rel`.
     unsafe { cx.covered(n) }
 }
@@ -1377,7 +1403,7 @@ pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Rel
 /// `build` over a cover of indexes (leaves on several indexes, Tasks 16-17): each `==>` is a leaf
 /// of the first of `index`, `others` that holds its column.
 pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, others: &[(*mut pg_sys::IndexOptInfo, &Descriptor)], ops: MatchOps, extra: &[*mut pg_sys::RestrictInfo]) -> Built {
-    let mut cx = Ctx { root, rel, index, desc, others, ops, filter: false, tie_depth: 0, level: 0, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new(), residual_nodes: Vec::new() } };
+    let mut cx = Ctx { root, rel, index, desc, others, ops, filter: false, tie_depth: 0, level: 0, outputs: Vec::new(), out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new(), residual_nodes: Vec::new() } };
     // SAFETY: the planner's restrictions for this relation.
     unsafe {
         let security = (*root).qual_security_level;
@@ -1421,7 +1447,7 @@ pub(crate) unsafe fn build_filter(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
     // (by leaf number, and `tree` has leaves already)
     let leaf_exprs = vec![std::ptr::null_mut(); tree.leaves.len()];
     let out = Built { tree: std::mem::replace(tree, empty), exprs: std::mem::take(exprs), leaf_exprs, residual_nodes: Vec::new() };
-    let mut cx = Ctx { root, rel, index, desc, others: &[], ops, out, filter: true, tie_depth: 0, level: 0 };
+    let mut cx = Ctx { root, rel, index, desc, others: &[], ops, out, filter: true, tie_depth: 0, level: 0, outputs: Vec::new() };
     // SAFETY: a planner expression of `rel`.
     let p = unsafe { cx.walk(clause) };
     (*tree, *exprs) = (cx.out.tree, cx.out.exprs);

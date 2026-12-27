@@ -1887,6 +1887,34 @@ pub(crate) mod tests {
         assert!(peak <= 8 << 20, "VACUUM's measured peak {peak} within 8 MiB");
     }
 
+    /// An inserter's plan keeps no long key: what it leaves on the heap for five segments whose one
+    /// key is 1 MiB is what it leaves for short ones (RED: each one's least and greatest value,
+    /// 10 MiB).
+    #[pg_test]
+    fn planning_keeps_no_long_key() {
+        let kept = |t: &str, key: &str| {
+            let row = format!("INSERT INTO {t} VALUES ('one', {key})");
+            Spi::run(&format!(
+                "CREATE TABLE {t} (body text, k text COLLATE \"C\"); {row};
+                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, k bitbm25_keyword_ops)
+                 WITH (partition_by = 'k', target_segment_count = 1, max_mutable_segment_size = 67108864)"
+            ))
+            .unwrap();
+            let index = format!("{t}_idx");
+            for _ in 0..4 {
+                Spi::run(&row).unwrap();
+                flush_all(&index);
+            }
+            crate::view::forget(&open_named(&index));
+            let before = crate::measure::live_heap();
+            let maps = plan_stats_of(&index, u64::MAX / 4).2.maps;
+            assert_eq!(maps, 5, "{t}: every segment examined");
+            crate::measure::live_heap().saturating_sub(before)
+        };
+        let (short, long) = (kept("ks", "'k'"), kept("kl", "repeat('k', 1048576)"));
+        assert!(long < short + (64 << 10), "{long} bytes kept with long keys, {short} with short ones");
+    }
+
     /// Task 10 fix 8, round 2 (6): an error of the operating system's as VACUUM maps a cache file is
     /// raised, and the file, which is good, stays; the next VACUUM merges from it.
     #[pg_test]

@@ -8,7 +8,8 @@
 # loaded another build than its leader (bitbm25.test_worker_build_id), (i) the way back to 0.1.0 that
 # docs/upgrading.md gives (skipped unless BITBM25_PREV_INSTALL is an install of 0.1.0), (j) an earlier
 # build writing this build's index in between (BITBM25_PREV_INSTALL's: 0.1.0, or any later one, so run it
-# with each that matters). (d) swaps two real
+# with each that matters), (k) ALTER EXTENSION UPDATE, which leaves the catalog as CREATE EXTENSION
+# makes it (from 0.1.0's own files too, with BITBM25_PREV_INSTALL an install of them). (d) swaps two real
 # libraries that differ only in their build ID in a private install; it is skipped without
 # BITBM25_TWO_BUILDS, a directory holding that install (install/, a copy of pgrx's PG 18 install with
 # this tree installed into it) and the two libraries (a.<dylib|so>, b.<dylib|so>: install twice,
@@ -377,6 +378,9 @@ SKIP:
 
 	my $two = $move->($one, 'there_old', $prev);
 	my $o = sub { $two->safe_psql('postgres', $_[0]) };
+	# (0.1.0's library lacks the support function that this build's catalog gives ==>, and says so, t/050; without
+	# it, as in a database that wasn't updated, it reads and writes the index)
+	$o->(q{UPDATE pg_proc SET prosupport = 0 WHERE prosupport = 'bitbm25.match_support'::regproc});
 	$sound->($two, "the earlier build, as it finds the index");
 	$o->(q{INSERT INTO v VALUES (4017, 'x4017 pending')});
 	is($o->(q{SELECT id FROM v WHERE body ==> 'pending'}), '4017', '(j) the earlier build inserts a row and finds it');
@@ -402,5 +406,89 @@ SKIP:
 	$sound->($three, 'this build again, after a flush and a VACUUM');
 	is($lost->($three), '0', '(j) with every page accounted for');
 	$three->stop;
+}
+
+# (k) ALTER EXTENSION UPDATE leaves every function and operator as CREATE EXTENSION makes it, and a
+# session's first statement answers what only they make answerable
+{
+	my $catalog = q{
+		SELECT string_agg(line, E'\n' ORDER BY line) FROM (
+			SELECT concat_ws(' ', p.oid::regprocedure, pg_get_function_arguments(p.oid), pg_get_function_result(p.oid), p.provolatile, p.proisstrict, p.proparallel, p.procost, p.prosrc, p.prosupport::regproc, p.proacl) AS line
+			FROM pg_proc p JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e' JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'pg_bitbm25'
+			WHERE p.proname !~ '^(test|measure)_'
+			UNION ALL
+			SELECT concat_ws(' ', o.oid::regoperator, o.oprcode, o.oprrest, o.oprjoin) FROM pg_operator o JOIN pg_depend d ON d.classid = 'pg_operator'::regclass AND d.objid = o.oid AND d.deptype = 'e'
+		) x};
+	my $rows = q{
+		CREATE TABLE k (id int, body text);
+		INSERT INTO k SELECT g, 'word' || g % 10 FROM generate_series(1, 100) g;
+		CREATE INDEX k_idx ON k USING bitbm25 (body);
+	};
+	my $check = sub {
+		my ($node, $db, $from) = @_;
+		# a session that planned before the update answers by its functions after it
+		my $before = $node->background_psql($db, on_error_stop => 0);
+		my $any = q{SELECT count(*) FILTER (WHERE body ==> ANY (ARRAY['word7', 'word8'])) FROM k};
+		$before->query($any);
+		like($before->{stderr}, qr/ERROR:  ==> has no bitbm25 index to read its left side with/, "(k) from $from: a ==> ANY outside WHERE waits for the update");
+		$before->{stderr} = '';
+		is($before->query(q{SELECT count(*) FILTER (WHERE body ==> 'word7') FROM k}), 10, '(k) and a ==> does not');
+		my ($ret, $out, $err) = $node->psql($db, 'ALTER EXTENSION pg_bitbm25 UPDATE');
+		is($before->query($any), 20, "(k) from $from: the same session after the update");
+		$before->quit;
+		is($ret, 0, "(k) the update from $from") or diag($err);
+		$node->safe_psql('postgres', 'CREATE DATABASE fresh');
+		$node->safe_psql('fresh', 'CREATE EXTENSION pg_bitbm25');
+		my ($updated, $fresh) = map { $node->safe_psql($_, $catalog) } $db, 'fresh';
+		cmp_ok(scalar(split /\n/, $fresh), '>', 50, '(k) the catalog lists the functions');
+		is($updated, $fresh, "(k) which leaves the catalog of a new installation, from $from");
+		is($node->safe_psql($db, $_->[0]), $_->[1], "(k) from $from: $_->[0]") for (
+			[q{SELECT count(*) FROM k WHERE (SELECT k.body ==> 'word7')}, 10],
+			[q{SELECT count(*) FROM (SELECT body FROM k OFFSET 0) x WHERE body ==> 'word7'}, 10],
+			[q{INSERT INTO k VALUES (0, 'word7') RETURNING body ==> 'word7'}, 't'],
+			[q{SELECT count(*) FROM (SELECT body ==> ANY (ARRAY['word7', 'word8']) AS m FROM k OFFSET 0) x WHERE m}, 21],
+		);
+	};
+	if (wanted('k'))
+	{
+		my $node = PostgreSQL::Test::Cluster->new('updated');
+		$node->init;
+		$node->start;
+		# 0.1.0's catalog: this one without what the script adds
+		$node->safe_psql('postgres', 'CREATE DATABASE k');
+		$node->safe_psql('k', "CREATE EXTENSION pg_bitbm25; $rows" . q{
+			UPDATE pg_proc SET prosupport = 0 WHERE prosupport = 'bitbm25.match_support'::regproc;
+			DELETE FROM pg_depend WHERE refobjid = 'bitbm25.match_support'::regproc AND deptype = 'n';
+			UPDATE pg_proc SET prosupport = 0 WHERE prosupport = 'bitbm25_highlight_support'::regproc AND proname LIKE '%\\_bound';
+			DO $$ DECLARE f regprocedure; BEGIN
+				FOREACH f IN ARRAY ARRAY['bitbm25.match_support(internal)', 'bitbm25.match_bound(text, text[], oid, int2)', 'bitbm25.match_bound(text[], text[], oid, int2)',
+					'bitbm25.match_bound_part(text, text[], oid, oid, int2)', 'bitbm25.match_bound_part(text[], text[], oid, oid, int2)', 'bitbm25.backend_merges()', 'bitbm25.backend_flushes()', 'bitbm25.segment_count(regclass)']::regprocedure[] LOOP
+					EXECUTE format('ALTER EXTENSION pg_bitbm25 DROP FUNCTION %s', f);
+					EXECUTE format('DROP FUNCTION %s', f);
+				END LOOP;
+			END $$;
+			UPDATE pg_extension SET extversion = '0.1.0' WHERE extname = 'pg_bitbm25';
+		});
+		$check->($node, 'k', "this version's functions less the script's");
+		$node->stop;
+	}
+	SKIP:
+	{
+		my $prev = $ENV{BITBM25_PREV_INSTALL};
+		my ($version) = $prev ? slurp_file(`$prev/bin/pg_config --sharedir` =~ s/\n//r . '/extension/pg_bitbm25.control') =~ /default_version = '(.*?)'/ : ();
+		skip 'BITBM25_PREV_INSTALL is not set to an install of 0.1.0', 10 unless ($version // '') eq '0.1.0' && wanted('k');
+		my $old = PostgreSQL::Test::Cluster->new('update_old', install_path => $prev);
+		$old->init(allows_streaming => 1);
+		$old->append_conf('postgresql.conf', 'autovacuum = off');
+		$old->start;
+		$old->safe_psql('postgres', "CREATE EXTENSION pg_bitbm25; $rows");
+		$old->backup('update');
+		$old->stop;
+		my $new = PostgreSQL::Test::Cluster->new('update_new');
+		$new->init_from_backup($old, 'update');
+		$new->start;
+		$check->($new, 'postgres', "0.1.0's own files");
+		$new->stop;
+	}
 }
 done_testing();

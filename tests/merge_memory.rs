@@ -896,6 +896,29 @@ fn estimate_covers_each_class() {
     }
 }
 
+/// The estimate counts the block headers of every array column once, and only where a live row needs
+/// them: what eight more columns add to E7 grows with the rows by those headers alone.
+#[test]
+fn array_headers_are_counted_once() {
+    let _g = serial();
+    let e7 = |columns: usize, rows: u64, null: bool| {
+        let mut s = Schema::new(SchemaId { base: 3040, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Int, true); columns]);
+        s.order_field = Some(0);
+        let value = |id: u64| if null { Value::Null } else { Value::Multi(vec![Value::Int(id as i64 % 50)].into()) };
+        let part = input(Some(&s), 0..rows, 44, |id, _| (vec![Some("a".into())], vec![value(id); columns])).part;
+        let d = scratch("heads");
+        let p = merge_of(&mcase("heads", vec![part], Some(s)), 1).scratch(&d).prepare().unwrap();
+        let e7 = oracle::estimate_charges(&p).into_iter().find(|c| c.1 == "E7 columns").unwrap().2;
+        drop(p);
+        let _ = std::fs::remove_dir_all(&d);
+        e7
+    };
+    let grown = |null: bool| (e7(9, 6_400, null) - e7(1, 6_400, null)) - (e7(9, 640, null) - e7(1, 640, null));
+    // a header of 32 bytes for 64 entries: 100 blocks of elements and 101 of row starts, against 10 and 11
+    assert_eq!(grown(false), 8 * 32 * (201 - 21));
+    assert_eq!(grown(true), 0, "no live row reads a header");
+}
+
 #[test]
 fn no_large_growth() {
     let _g = serial();
@@ -1875,11 +1898,43 @@ fn column_bounds_polls() {
     let seg = input(Some(&s), 0..(1 << 20), 48, row).part.segment;
     let calls = AtomicUsize::new(0);
     let w0 = oracle::WORK.load(Relaxed);
-    let e = seg.column_bounds_with(0, &|| calls.fetch_add(1, Relaxed) >= 1).err().expect("stopped");
+    let mut keep = 2048;
+    let e = seg.column_bounds_with(0, &mut keep, &|| calls.fetch_add(1, Relaxed) >= 1).err().expect("stopped");
     assert_eq!(e.kind(), io::ErrorKind::Interrupted);
     assert!(oracle::WORK.load(Relaxed) - w0 <= 4_096, "walked {} summaries", oracle::WORK.load(Relaxed) - w0);
-    let b = seg.column_bounds_with(0, &|| false).unwrap();
-    assert_eq!(b, seg.column_bounds(0));
+    let b = seg.column_bounds_with(0, &mut keep, &|| false).unwrap();
+    let min_max = b.min_max.map(|(lo, hi)| (lo.into_owned(), hi.into_owned()));
+    assert_eq!(bitbm25::ColumnBounds { min_max, nulls: b.nulls }, seg.column_bounds(0));
+    assert_eq!(keep, 2048, "an int's bounds take no heap");
+}
+
+/// `Segment::column_bounds_with` keeps short values, so a second call reads no block summary, and
+/// reads long ones, and those past the host's `keep`, in place at each call.
+#[test]
+fn column_bounds_kept_if_short() {
+    let _g = serial();
+    // the summaries read by each of two calls, and what is left of `keep`
+    let reads = |key: usize, mut keep: usize| {
+        let s = Schema::new(SchemaId { base: 3007, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Keyword, false)]);
+        let row = |id: u64, _: &mut Rng| (vec![Some("c".into())], vec![Value::Keyword(format!("{id:0key$}").into_bytes().into())]);
+        let seg = input(Some(&s), 0..1000, 48, row).part.segment;
+        let mut read = || {
+            let w0 = oracle::WORK.load(Relaxed);
+            let b = seg.column_bounds_with(0, &mut keep, &|| false).unwrap();
+            let (lo, hi) = (format!("{:0key$}", 0), format!("{:0key$}", 999));
+            assert_eq!(b.min_max, Some((Value::Keyword(lo.into_bytes().into()), Value::Keyword(hi.into_bytes().into()))));
+            oracle::WORK.load(Relaxed) - w0
+        };
+        let (first, second) = (read(), read());
+        assert!(first > 1, "{first} summaries");
+        (second == first, second, keep)
+    };
+    // (as an allocator takes them: a value of one byte 32)
+    assert_eq!(reads(100, 4096), (false, 0, 4096 - 2 * oracle::taken(100)), "kept");
+    assert_eq!(reads(1, 4096), (false, 0, 4096 - 64), "the least that a value takes");
+    let (again, _, left) = reads(100, 200);
+    assert!(again && left == 200, "past what the host allows");
+    assert!(reads(1000, 4096).0, "past 1 KiB in all");
 }
 
 /// G7 (Codex I10): column sizing calls the host's stop every `COLUMN_TICK` (65,536) rows, as the

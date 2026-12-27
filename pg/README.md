@@ -85,7 +85,7 @@ the repository root, builds the release set.
   UNION ALL` of the unmatched rows.
 - A `==>` outside `WHERE` and `ON` gives the index's answer too: in a select list, `CASE`, `ORDER
   BY`, `GROUP BY`, `HAVING`, an aggregate's or a window's `FILTER`, `UPDATE .. SET`, `RETURNING`, a
-  `MERGE` condition, a policy's `WITH CHECK` on `UPDATE`. **`WHERE` is the fast place.** There the
+  `MERGE` condition, `ON CONFLICT DO UPDATE`, a policy's `WITH CHECK`. **`WHERE` is the fast place.** There the
   index finds the matching rows; elsewhere each row that reaches the expression is analyzed and
   tested (`bitbm25.match_bound` in `EXPLAIN`), several microseconds a row and more for long texts,
   except in a `FILTER` whose aggregate the index computes (see the aggregates below). It adds
@@ -93,11 +93,19 @@ the repository root, builds the release set.
   partial index counts only if `WHERE` implies its predicate. Where several indexes hold the column,
   they must have the same analyzers and `position_gaps`; the oldest of those with `positions = true`
   answers, or the oldest if none has it. [operator-without-index](docs/errors/operator-without-index.md) lists
-  what stays an error, such as a `==>` on another query level's row or over a `UNION ALL`.
+  what stays an error, such as a `==>` on a subquery's aggregate or over a `UNION ALL`.
+- In a correlated subquery that Postgres plans on its own, a `==>` on the outer query's row is tested in the
+  same way, by the index of the outer table. So stored queries find the documents they match:
+  `SELECT d.id, (SELECT count(*) FROM alerts a WHERE d.body ==> a.query) FROM docs d`.
+- A `==>` on the output of a subquery or CTE that Postgres plans on its own (`LIMIT`, `DISTINCT`, `GROUP BY`,
+  `MATERIALIZED`) is tested on each output row, in `WHERE` too, if the output column is plainly a column of
+  one table that isn't partitioned. Where Postgres can push the `WHERE` clause down into the subquery, the
+  index still finds the rows. A search belongs inside the subquery where that means the same.
 - `col ==> ANY (ARRAY[q1, q2, ..])`: one leaf whose query is the `OR` of the elements (each
   parsed alone), with SQL's `= ANY` three values: a NULL array is UNKNOWN; an empty one FALSE; a
   NULL element makes a non-match UNKNOWN. The array is fixed for the execution (`ANY ($1)` plans
-  once for every array); `ALL`, or an array built from the row's own columns, is refused
+  once for every array). Outside `WHERE` and `ON` each row is tested, as a `==>` is, and the array may
+  read the row's own columns. `ALL`, or in `WHERE` an array built from the row's own columns, is refused
   (`query-array-form-unsupported`).
 - `bitbm25.disjunction_max(ARRAY[p1, p2, ..], tie_breaker)`: true where any element is; a row
   scores its best element's score plus `tie_breaker` times the others' (ParadeDB's

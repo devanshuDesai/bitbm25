@@ -429,7 +429,10 @@ build the missing files, run `bitbm25.prewarm`.
 
 VACUUM tries to delete the cache files of segments whose pages it recycles. On any server, a backend
 that opens the index also runs a sweep, at most once a minute, that removes stale files. Once an hour
-one of them removes the files of databases that were dropped or moved out of a tablespace.
+one of them removes the files of databases that were dropped or moved out of a tablespace. The same
+sweep removes the files of an index that was dropped or moved to another tablespace, where its database
+has no other bitbm25 index in the old tablespace whose queries would remove them. On a primary, it
+finds such an index only after the next checkpoint, which deletes the index's own file.
 
 A backend lets go of the cache files of merged-away segments when it next opens the index. Until
 then, an idle pooled connection can hold the disk space of deleted files, which a directory listing
@@ -592,7 +595,8 @@ Memory under load is not measured yet. These are the consumers:
 - Not counted are the row being read and its words, also while it is copied and split, and Postgres's own
   scan. One row of 50 MB of text takes about 350 MB, whatever the setting is. Nor is what the system's
   allocator keeps of the memory given back to it: a process can show a few megabytes more than the
-  setting while it scans, and two or three times the setting while it merges.
+  setting while it scans, and two or three times the setting while it merges. macOS can also give a
+  freed block of more than 32 kB, whole, to a request for half its size.
 - A VACUUM merge runs only when its estimated memory fits in `maintenance_work_mem`, or in
   `autovacuum_work_mem` in an autovacuum worker when that is set. VACUUM merges a run of segments that
   doesn't fit in parts that do. It limits the work it spends on merges that turn out not to fit, so it
@@ -664,11 +668,12 @@ and VACUUM in one database neither change nor block the other's index.
 `ALTER DATABASE ... SET TABLESPACE` moves the pages. Cache files are kept by tablespace, so the next
 queries build them again. Run the prewarm script after the move.
 
-`DROP DATABASE` leaves the database's cache files, and `SET TABLESPACE` those of the old place. A
-[sweep](#cache-size) in any database of the server removes them within an hour of queries. To have the
-space at once, delete `$PGDATA/bitbm25_cache/SWEPT` and, in a new session, run a query that uses a
-bitbm25 index. If no
-database has such an index left, no backend runs a sweep, and you can delete `$PGDATA/bitbm25_cache`.
+`DROP DATABASE` and `DROP INDEX` leave the cache files, and `SET TABLESPACE` those of the old place.
+A [sweep](#cache-size) in any database of the server removes them within an hour of queries, for an
+index counted from the next checkpoint. To have the space at once, run `CHECKPOINT`, delete
+`$PGDATA/bitbm25_cache/SWEPT` and, in a new session, run a query that uses a bitbm25 index. If no
+database has such an index left, no backend runs a sweep, and you can delete
+`$PGDATA/bitbm25_cache`.
 
 `pg/t/066_copies.pl` tests all of this.
 

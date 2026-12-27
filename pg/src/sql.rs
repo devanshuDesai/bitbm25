@@ -9,7 +9,7 @@ use crate::am::bitbm25_handler;
 /// analyze its left side (one that did is a scan's leaf or a `bitbm25.match_bound` call by then).
 fn no_index() -> ! {
     crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> has no bitbm25 index to read its left side with")
-        .hint("The left side must be a column or expression that a bitbm25 index of its own table holds: CREATE INDEX ON <table> USING bitbm25 (<column>). A partial index counts only if WHERE implies its predicate, and two indexes that read the column differently count only once one is dropped or retired. Over the output of a subquery, write the ==> inside it; in a UNION ALL, in each arm's WHERE.")
+        .hint("The left side must be a column or expression that a bitbm25 index of its own table holds: CREATE INDEX ON <table> USING bitbm25 (<column>). A partial index counts only if WHERE implies its predicate, and two indexes that read the column differently count only once one is dropped or retired. Over what a subquery computes, write the ==> inside it; in a UNION ALL, in each arm's WHERE.")
         .raise()
 }
 
@@ -29,6 +29,16 @@ fn bitbm25_match(_document: &str, _query: &str) -> bool {
 fn bitbm25_match_array(_document: pgrx::Array<&str>, _query: &str) -> bool {
     no_index()
 }
+
+// What the planner asks about a `==>` whose document no scan of its query level returns: the one of
+// Postgres's hooks for it that every such `==>` passes (`scan::elsewhere`).
+extension_sql!(
+    "CREATE FUNCTION bitbm25.match_support(internal) RETURNS internal IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'bitbm25_match_support';
+ALTER FUNCTION bitbm25_match(text, text) SUPPORT bitbm25.match_support;
+ALTER FUNCTION bitbm25_match_array(text[], text) SUPPORT bitbm25.match_support;",
+    name = "match_support",
+    requires = [bitbm25_match, bitbm25_match_array]
+);
 
 /// The opclass parameters of a text field (opclass support function 1).
 #[pg_extern(immutable, parallel_safe)]
@@ -86,7 +96,7 @@ extension_sql!(
 DO $$ DECLARE f regprocedure; BEGIN
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
            WHERE p.pronamespace = 'bitbm25'::regnamespace
-             AND p.proname IN ('highlight', 'highlight_ansi', 'highlight_info', 'snippet', 'snippets', 'snippet_positions')
+             AND regexp_replace(p.proname, '_bound$', '') IN ('highlight', 'highlight_ansi', 'highlight_info', 'snippet', 'snippets', 'snippet_positions')
   LOOP EXECUTE format('ALTER FUNCTION %s SUPPORT bitbm25_highlight_support', f); END LOOP;
 END $$;",
     name = "bitbm25_privileges",

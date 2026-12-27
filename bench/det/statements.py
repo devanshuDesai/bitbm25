@@ -101,6 +101,11 @@ SELECT author_id FROM @ WHERE body ==> 't1' GROUP BY author_id HAVING count(*) F
 SELECT body, count(*) FROM @ GROUP BY body HAVING body ==> 't1'
 SELECT id FROM @ WHERE body ==> 't1' UNION ALL SELECT id FROM @ WHERE body ==> 't2'
 WITH c AS (SELECT id FROM @ WHERE body ==> 't1') SELECT count(*) FROM c
+SELECT id FROM (SELECT DISTINCT id, body FROM @) s WHERE s.body ==> 't1'
+SELECT id FROM (SELECT DISTINCT ON (body) id, body FROM @ ORDER BY body, id) s WHERE s.body ==> 't1' AND s.id < 900
+SELECT s.body, n FROM (SELECT body, count(*) AS n FROM @ GROUP BY body) s JOIN authors a ON a.id = s.n WHERE s.body ==> 't1'
+SELECT id FROM (SELECT id, body FROM @ UNION SELECT id, title FROM @) s WHERE s.body ==> 't1'
+SELECT id FROM (SELECT id, body FROM @ UNION ALL (SELECT DISTINCT id, title FROM @)) s WHERE id < 0 AND s.body ==> 't1'
 SELECT id FROM @ WHERE bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 't1'], 0.3) ORDER BY bitbm25.score(ctid) DESC LIMIT 10
 """.strip().split("\n")
 

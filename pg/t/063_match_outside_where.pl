@@ -37,10 +37,27 @@ for my $case (
 	["SELECT id, body ==> 'y2' FROM t WHERE id IN (2, 3, 10) ORDER BY id", "2|t\n3|f\n10|"],
 	["SELECT t.id FROM plain JOIN t USING (id) ORDER BY t.body ==> 'y2' DESC, id", "2\n1"],
 	["UPDATE t SET id = id WHERE id = 2 RETURNING body ==> 'y2'", 't'],
+	# (planned before the table whose index reads it is looked at)
+	["SELECT count(*) FROM t WHERE (SELECT t.body ==> 'y2')", $hits],
+	["SELECT count(*) FROM p WHERE (SELECT count(*) FROM plain WHERE p.body ==> 'y2') = 2", $hits],
+	["SELECT count(*) FILTER (WHERE body ==> ANY (ARRAY['y2', 'nosuch'])), count(*) FILTER (WHERE body ==> ANY (ARRAY[]::text[])) FROM t", "$hits|0"],
+	["SELECT count(*) FROM (SELECT body FROM t OFFSET 0) s WHERE body ==> 'y2'", $hits],
+	["INSERT INTO t VALUES (-1, 'x y2') RETURNING body ==> 'y2'", 't'],
+	["DELETE FROM t WHERE id = -1 RETURNING id", '-1'],
 	["SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET min_parallel_table_scan_size = 0; SELECT count(*) FILTER (WHERE body ==> 'y2') FROM t", $hits])
 {
 	is($node->safe_psql('postgres', $case->[0]), $case->[1], "a session's first statement: $case->[0]");
 }
+
+# a document nested deeper than Postgres's parser or stack allows is an error, and the server stays up
+for my $depth (200, 1000, 2000, 5000, 20000)
+{
+	my ($ret, $out, $err) = $node->psql('postgres', 'SELECT count(*) FROM t WHERE ' . 'coalesce(' x $depth . 'body' . ", '')" x $depth . " ==> 'y2'");
+	like($err, $depth < 1000 ? qr/needs a bitbm25 index/ : qr/needs a bitbm25 index|stack depth limit exceeded|memory exhausted/, "a document $depth deep");
+}
+unlike(slurp_file($node->logfile), qr/terminated by signal/, 'which ends no session');
+my $deep = 'coalesce(' x 200 . 's.body' . ", '')" x 200;
+is($node->safe_psql('postgres', "SELECT count(c) FROM (SELECT $deep AS c FROM (SELECT DISTINCT id, body FROM t) s WHERE s.body ==> 'y2' OFFSET 0) q"), $hits, 'a deep select list beside a search that goes into a subquery');
 
 # a generic plan, kept over changes to its index
 my $s = $node->background_psql('postgres', on_error_stop => 0);
@@ -52,13 +69,17 @@ my $rule = $s->query_safe("SELECT pg_get_viewdef('v')");
 like($rule, qr/body ==> 'y2'/, "the view's rule");
 $s->query_safe(q{SET plan_cache_mode = force_generic_plan; 
 	PREPARE q(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM t;
-	PREPARE r(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM t HAVING count(*) > 0});
+	PREPARE r(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM t HAVING count(*) > 0;
+	PREPARE any_of(text) AS SELECT count(*) FILTER (WHERE body ==> ANY (ARRAY[$1, 'nosuch'])), count(*) FILTER (WHERE body ==> ANY (ARRAY['X1'])) FROM t HAVING count(*) > 0;
+	PREPARE output(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM (SELECT body FROM t OFFSET 0) s;
+	PREPARE outer_row(text) AS SELECT count(*) FILTER (WHERE (SELECT t.body ==> $1)), count(*) FILTER (WHERE (SELECT t.body ==> 'X1')) FROM t});
 like($s->query_safe("EXPLAIN EXECUTE q('y2')"), qr/bitbm25 count/, 'one from the index');
 unlike($s->query_safe("EXPLAIN EXECUTE r('y2')"), qr/bitbm25/, "one on each row (the index lacks the rows without a text, which count(*) counts)");
-# what both answer
-sub run_both {
-	my ($q, $r) = (run_plan("EXECUTE q('y2')"), run_plan("EXECUTE r('y2')"));
-	return $q eq $r ? $q : "$q by the index, $r by row";
+# what each answers
+sub run_each {
+	my %by = map { $_ => run_plan("EXECUTE $_('y2')") } qw(q r any_of outer_row output);
+	my %answers = map { $_ => 1 } values %by;
+	return keys %answers == 1 ? $by{q} : join(', ', map { "$by{$_} by $_" } sort keys %by);
 }
 sub run_plan {
 	my ($sql) = @_;
@@ -77,28 +98,28 @@ sub kept {
 }
 my $folded = $node->safe_psql('postgres', "SELECT count(*) FROM t WHERE body ==> 'x1'");
 my $none = 'error: ==> has no bitbm25 index to read its left side with';
-is(run_both(), "$hits|$folded", 'a generic plan');
-is(run_both(), "$hits|$folded", 'and again');
+is(run_each(), "$hits|$folded", 'a generic plan');
+is(run_each(), "$hits|$folded", 'and again');
 kept($hits, 'before a change');
 kept($hits, 'and again');
 $node->safe_psql('postgres', 'REINDEX INDEX CONCURRENTLY t_idx');
-is(run_both(), "$hits|$folded", 'after REINDEX CONCURRENTLY, whose index has another oid');
+is(run_each(), "$hits|$folded", 'after REINDEX CONCURRENTLY, whose index has another oid');
 kept($hits, 'after REINDEX CONCURRENTLY');
 $node->safe_psql('postgres', 'REINDEX INDEX t_idx');
-is(run_both(), "$hits|$folded", 'after REINDEX');
+is(run_each(), "$hits|$folded", 'after REINDEX');
 $node->safe_psql('postgres', 'ALTER INDEX t_idx SET (retired = true)');
-is(run_both(), $none, 'once the index is retired');
+is(run_each(), $none, 'once the index is retired');
 $node->safe_psql('postgres', 'ALTER INDEX t_idx RESET (retired)');
-is(run_both(), "$hits|$folded", 'and back');
+is(run_each(), "$hits|$folded", 'and back');
 $node->safe_psql('postgres', 'DROP INDEX t_idx');
-is(run_both(), $none, 'once it is dropped');
+is(run_each(), $none, 'once it is dropped');
 kept($none, 'once it is dropped');
 $node->safe_psql('postgres', 'CREATE INDEX t_again ON t USING bitbm25 (body)');
-is(run_both(), "$hits|$folded", 'by an index of another name');
+is(run_each(), "$hits|$folded", 'by an index of another name');
 kept($hits, 'by an index of another name');
 $node->safe_psql('postgres', 'DROP INDEX t_again');
 $node->safe_psql('postgres', "CREATE INDEX t_ws ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve')");
-is(run_both(), "$hits|0", 'and read as the next index reads it');
+is(run_each(), "$hits|0", 'and read as the next index reads it');
 $s->quit;
 
 # The aggregate from the whole index under every state of the visibility map and of the index: each
