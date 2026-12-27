@@ -80,7 +80,7 @@ unsafe fn inserted(parse: *mut pg_sys::Query, varno: i32) -> bool {
 /// guard, so it calls nothing of Postgres; and a loop, so that no document is too deep for it.)
 unsafe fn from_elsewhere(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> bool {
     use pg_sys::NodeTag as T;
-    let (mut node, mut rest) = (doc, Vec::new());
+    let (mut node, mut rest) = (doc, Vec::<*mut pg_sys::Node>::new());
     // SAFETY: a planner expression, read by its tags.
     unsafe {
         loop {
@@ -115,12 +115,14 @@ unsafe fn from_elsewhere(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> b
                     T::T_NullTest => rest.push((*node.cast::<pg_sys::NullTest>()).arg.cast()),
                     T::T_CaseExpr => {
                         let c = &*node.cast::<pg_sys::CaseExpr>();
-                        rest.extend([c.arg.cast(), c.defresult.cast()]);
+                        rest.push(c.arg.cast());
+                        rest.push(c.defresult.cast());
                         rest.extend(elements(c.args));
                     }
                     T::T_CaseWhen => {
                         let w = &*node.cast::<pg_sys::CaseWhen>();
-                        rest.extend([w.expr.cast(), w.result.cast()]);
+                        rest.push(w.expr.cast());
+                        rest.push(w.result.cast());
                     }
                     _ => return true,
                 }
