@@ -122,8 +122,8 @@ upgrade has two parts, the shared library and the SQL objects.
 4. Rebuild the indexes that the release notes name, if any, as
    [Rebuild without downtime](operations.md#rebuild-without-downtime) describes.
 
-One update script exists, `pg/sql/pg_bitbm25--0.1.0--0.1.1.sql`. It adds `bitbm25.backend_merges()`
-and `bitbm25.segment_count(index)`, gives `==>` and the bound highlight and snippet functions their
+One update script exists, `pg/sql/pg_bitbm25--0.1.0--0.1.1.sql`. It adds `bitbm25.backend_merges()`,
+`bitbm25.backend_flushes()` and `bitbm25.segment_count(index)`, gives `==>` and the bound highlight and snippet functions their
 planner support, and changes no index. No script goes back to an earlier version.
 [Going back to 0.1.0](../pg/docs/upgrading.md#going-back-to-010) says what to do instead. The
 extension's version follows the crate's, so every release changes it. Each release ships an update
