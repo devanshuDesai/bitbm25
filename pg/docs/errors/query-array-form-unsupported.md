@@ -14,7 +14,7 @@
 
 `col ==> ANY (array)` is one leaf whose query is the OR of the array's elements, evaluated once per execution (a constant, a parameter, a stable expression). Refused at planning:
 
-- `==> ALL (..)`, which TIN doesn't have;
+- `==> ALL (<array>)`, which TIN doesn't have (`==> ALL (SELECT ..)` answers, each row of the subquery a query);
 - an array that references a column (this row's, or another table's in a join): it can't be a scan-level leaf;
 - `==> ANY (..)` in an outer join's `ON` clause or a `NOT EXISTS` subquery, which a join node would evaluate.
 

@@ -816,6 +816,33 @@ pub(crate) unsafe fn may_hold(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
             false
         }
     }
+    /// Whether a condition may hold a subplan. (Postgres turns most subqueries of WHERE into joins; as deep as
+    /// `any`.)
+    unsafe fn subplan(n: *mut pg_sys::Node) -> bool {
+        // SAFETY: the statement's join tree and conditions, read by their tags.
+        unsafe {
+            if n.is_null() {
+                return false;
+            }
+            let args = match tag(n) {
+                pg_sys::NodeTag::T_RangeTblRef | pg_sys::NodeTag::T_Var | pg_sys::NodeTag::T_Const | pg_sys::NodeTag::T_Param => return false,
+                pg_sys::NodeTag::T_FromExpr => return subplan((*n.cast::<pg_sys::FromExpr>()).fromlist.cast()) || subplan((*n.cast::<pg_sys::FromExpr>()).quals),
+                pg_sys::NodeTag::T_JoinExpr => {
+                    let j = &*n.cast::<pg_sys::JoinExpr>();
+                    return subplan(j.larg) || subplan(j.rarg) || subplan(j.quals);
+                }
+                pg_sys::NodeTag::T_RelabelType => return subplan((*n.cast::<pg_sys::RelabelType>()).arg.cast()),
+                pg_sys::NodeTag::T_NullTest => return subplan((*n.cast::<pg_sys::NullTest>()).arg.cast()),
+                pg_sys::NodeTag::T_List => n.cast(),
+                pg_sys::NodeTag::T_OpExpr => (*n.cast::<pg_sys::OpExpr>()).args,
+                pg_sys::NodeTag::T_FuncExpr => (*n.cast::<pg_sys::FuncExpr>()).args,
+                pg_sys::NodeTag::T_BoolExpr => (*n.cast::<pg_sys::BoolExpr>()).args,
+                pg_sys::NodeTag::T_ScalarArrayOpExpr => (*n.cast::<pg_sys::ScalarArrayOpExpr>()).args,
+                _ => return true,
+            };
+            elements::<pg_sys::Node>(args).iter().any(|&a| subplan(a))
+        }
+    }
     // SAFETY: the planner's structures for this relation.
     unsafe {
         // (a child's expressions are made from its parent's)
@@ -828,7 +855,7 @@ pub(crate) unsafe fn may_hold(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
         }
         let Some(op) = crate::scan::known_operators(am) else { return true };
         let parse = (*root).parse;
-        let more = !(*parse).havingQual.is_null() || !(*parse).returningList.is_null() || !(*parse).mergeActionList.is_null() || !(*parse).withCheckOptions.is_null() || (*root).hasLateralRTEs || (*parse).hasSubLinks;
+        let more = !(*parse).havingQual.is_null() || !(*parse).returningList.is_null() || !(*parse).mergeActionList.is_null() || !(*parse).withCheckOptions.is_null() || (*root).hasLateralRTEs || (*parse).hasSubLinks && (subplan((*parse).jointree.cast()) || !(**(*root).simple_rte_array.add((*rel).relid as usize)).securityQuals.is_null());
         more || any((*root).processed_tlist, op)
     }
 }
@@ -916,9 +943,9 @@ pub(crate) unsafe fn bind_outside(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
 /// MERGE's actions and join condition, WITH CHECK OPTIONs, and the functions and VALUES of its
 /// LATERAL items. A `min(x)` or `max(x)` is planned a second time as `SELECT x .. WHERE x IS NOT
 /// NULL ORDER BY x LIMIT 1`, whose WHERE holds a copy of the target: its `==>`s are no search
-/// either. And in WHERE and ON, a `==>` that compares with the rows of a subquery Postgres runs beside
-/// the scan, as in `NOT (body ==> ANY (SELECT q ..))`: its query is another for each of them, which no
-/// scan can start with. One unguarded walk inside one guard, as `plan::ctid_calls_in`'s, for the statements that
+/// either. And in WHERE, ON and policies, a `==>` whose query is a row of a subquery that Postgres runs
+/// beside the scan, as in `NOT (body ==> ANY (SELECT q ..))`: it is another for each row, which no scan
+/// can start with. One unguarded walk inside one guard, as `plan::ctid_calls_in`'s, for the statements that
 /// `may_hold` doesn't clear.
 unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*mut pg_sys::Node> {
     use crate::scan::plan::unguarded_walker;
@@ -944,7 +971,7 @@ unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*
             unguarded_walker(node, Some(find), cx)
         }
     }
-    /// The tests of subplans.
+    /// The matches in the tests of subplans whose query is what the subplan gives.
     unsafe extern "C-unwind" fn tests(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
         // SAFETY: as above.
         unsafe {
@@ -952,7 +979,15 @@ unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*
                 return false;
             }
             if tag(node) == pg_sys::NodeTag::T_SubPlan {
-                find((*node.cast::<pg_sys::SubPlan>()).testexpr, cx);
+                let s = node.cast::<pg_sys::SubPlan>();
+                let f = cx.cast::<Found>();
+                let before = (*f).out.len();
+                find((*s).testexpr, cx);
+                let mut k = 0;
+                (*f).out.retain(|&o| {
+                    k += 1;
+                    k <= before || crate::scan::pred::match_args(o).is_some_and(|(_, query)| given_by(query, (*s).paramIds))
+                });
             }
             unguarded_walker(node, Some(tests), cx)
         }
@@ -968,6 +1003,12 @@ unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*
             }
             if (*parse).hasSubLinks {
                 tests((*parse).jointree.cast(), cx);
+                for i in 1..(*root).simple_rel_array_size as usize {
+                    let rte = *(*root).simple_rte_array.add(i);
+                    if !rte.is_null() && !(*rte).securityQuals.is_null() {
+                        tests((*rte).securityQuals.cast(), cx);
+                    }
+                }
             }
             if (*root).hasLateralRTEs {
                 for i in 1..(*root).simple_rel_array_size as usize {
@@ -992,6 +1033,27 @@ unsafe fn matches_outside(root: *mut pg_sys::PlannerInfo, op: MatchOps) -> Vec<*
         }
     }
     found.out
+}
+
+/// Whether `query` holds an output of a subplan, one of `params` (its `paramIds`). (An unguarded walk: it
+/// is part of one inside a guard.)
+pub(crate) unsafe fn given_by(query: *mut pg_sys::Node, params: *mut pg_sys::List) -> bool {
+    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is a list of integers.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            if tag(node) == pg_sys::NodeTag::T_Param {
+                let p = &*node.cast::<pg_sys::Param>();
+                let ids = cx.cast::<pg_sys::List>();
+                return p.paramkind == pg_sys::ParamKind::PARAM_EXEC && (0..(*ids).length as usize).any(|i| (*(*ids).elements.add(i)).int_value == p.paramid);
+            }
+            crate::scan::plan::unguarded_walker(node, Some(find), cx)
+        }
+    }
+    // SAFETY: a planner expression.
+    !params.is_null() && unsafe { find(query, params.cast()) }
 }
 
 /// The attribute of `index`, which holds `doc`, whose options read it: its text key's, or 0, the

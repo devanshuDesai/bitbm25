@@ -777,10 +777,35 @@ pub(crate) mod tests {
         assert!(verbose(own).contains("SubPlan"), "{}", verbose(own));
         assert_eq!(rows(own), rows("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM found f WHERE f.id = t.id AND f.asked = t.k % 3 + 1) ORDER BY id"));
         assert!(!rows(own).is_empty());
-        Spi::run("DROP TABLE hits, o").unwrap();
+        // one with a query of its own, whose answer is compared, stays the scan's, for its score too
+        Spi::run("CREATE TABLE flag (f boolean); INSERT INTO flag VALUES (true); ANALYZE flag").unwrap();
+        let fixed = "SELECT id FROM t WHERE k = 1 OR (body ==> 'w1') IN (SELECT f FROM flag) ORDER BY id";
+        assert!(!verbose(fixed).contains("match_bound("), "{}", verbose(fixed));
+        assert_eq!(rows(fixed), rows("SELECT id FROM t WHERE k = 1 OR body ==> 'w1' ORDER BY id"));
+        // a policy's
+        let kept = rows("SELECT id FROM t WHERE NOT (body ==> ANY (ARRAY(SELECT q FROM asked WHERE id < 3))) ORDER BY id");
+        Spi::run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY unasked ON t USING (NOT (body ==> ANY (SELECT q FROM asked WHERE id < 3))); CREATE ROLE reader; GRANT SELECT ON t, asked TO reader; SET ROLE reader").unwrap();
+        let (seen, searched) = (rows("SELECT id FROM t ORDER BY id"), rows("SELECT id FROM t WHERE body ==> 'w0' ORDER BY id"));
+        Spi::run("RESET ROLE; DROP POLICY unasked ON t; ALTER TABLE t DISABLE ROW LEVEL SECURITY").unwrap();
+        assert_eq!(seen, kept);
+        assert_eq!(searched, rows("SELECT id FROM t WHERE body ==> 'w0' AND NOT (body ==> ANY (ARRAY(SELECT q FROM asked WHERE id < 3))) ORDER BY id"));
+        // SQL's ALL over a subquery's rows (of an array it is refused), and a parent, whose children's indexes
+        // aren't its own
+        assert_eq!(rows("SELECT id FROM t WHERE body ==> ALL (SELECT q FROM asked WHERE id = 1) ORDER BY id"), rows("SELECT id FROM t WHERE body ==> 'w1' AND body ==> 'w2 AND w3' ORDER BY id"));
+        Spi::run("CREATE TABLE old (id int, body text); CREATE TABLE young () INHERITS (old); INSERT INTO young VALUES (1, 'w1'); CREATE INDEX ON old USING bitbm25 (body); CREATE INDEX ON young USING bitbm25 (body)").unwrap();
+        let parent = outcome("SELECT id FROM old WHERE NOT (body ==> ANY (SELECT q FROM asked WHERE id < 3))");
+        assert!(parent.contains("index"), "{parent}");
+    }
+
+    /// The same over partitions, each row by its own partition's index. (Apart: tests that make the same tables
+    /// in another order can wait for each other.)
+    #[pg_test]
+    fn any_of_a_subquery_beside_a_scan_of_partitions() {
         p_table();
         let of = |any: &str| format!("SELECT id FROM p WHERE NOT (body ==> ANY ({any})) ORDER BY id");
-        assert_eq!(rows(&of("SELECT q FROM asked WHERE id < 3")), rows(&of("ARRAY(SELECT q FROM asked WHERE id < 3)")));
+        let queries = "SELECT q FROM (VALUES ('w1'), ('w2 AND w3')) a (q)";
+        assert!(verbose(&of(queries)).contains("SubPlan"), "{}", verbose(&of(queries)));
+        assert_eq!(rows(&of(queries)), rows(&of(&format!("ARRAY({queries})"))));
     }
 
     /// An index whose options changed since it was built is refused outside WHERE as in it.
