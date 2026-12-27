@@ -11,6 +11,10 @@ const PAGE: usize = if cfg!(all(target_os = "linux", not(any(target_arch = "x86_
 /// it and rounds up to 16, to 32 at least, or maps it in pages from 128 KiB on. macOS rounds up to a
 /// quarter of a power of two, to at least 512 bytes past 1,008 bytes, and past 32 KiB to 16 KiB and a
 /// little more. Every block that a build's memory is made of is counted by this rule.
+///
+/// The rule is of new blocks. macOS keeps freed blocks past 32 KiB, and gives one again, whole, to a
+/// request for as little as half its size, which nobody can know beforehand. To count each such block
+/// double would halve what a build holds there. glibc splits a freed block.
 pub(crate) const fn taken(n: usize) -> usize {
     if n == 0 {
         return 0;
@@ -297,7 +301,9 @@ mod tests {
             let v: Vec<u8> = Vec::with_capacity(n);
             // SAFETY: a live block of the system's allocator.
             let got = unsafe { usable(v.as_ptr().cast()) } + if cfg!(target_os = "linux") { 8 } else { 0 };
-            assert!(got <= taken(n), "{n} bytes take {got}, the rule says {}", taken(n));
+            // (what the other tests of this process freed is given again)
+            let again = if cfg!(target_os = "macos") && n > 32 << 10 { 2 } else { 1 };
+            assert!(got <= again * taken(n), "{n} bytes take {got}, the rule says {}", taken(n));
             n += 1 + if n > 40_000 { n / 97 } else { 0 };
         }
         assert_eq!([taken(0), taken(8), taken(32 << 10)], [0, 32, (32 << 10) + 16]);

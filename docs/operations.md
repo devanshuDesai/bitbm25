@@ -592,7 +592,8 @@ Memory under load is not measured yet. These are the consumers:
 - Not counted are the row being read and its words, also while it is copied and split, and Postgres's own
   scan. One row of 50 MB of text takes about 350 MB, whatever the setting is. Nor is what the system's
   allocator keeps of the memory given back to it: a process can show a few megabytes more than the
-  setting while it scans, and two or three times the setting while it merges.
+  setting while it scans, and two or three times the setting while it merges. macOS can also give a
+  freed block of more than 32 kB, whole, to a request for half its size.
 - A VACUUM merge runs only when its estimated memory fits in `maintenance_work_mem`, or in
   `autovacuum_work_mem` in an autovacuum worker when that is set. VACUUM merges a run of segments that
   doesn't fit in parts that do. It limits the work it spends on merges that turn out not to fit, so it
