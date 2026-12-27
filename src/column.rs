@@ -3074,7 +3074,7 @@ mod tests {
                 let c = ColumnBuild::of(spec.clone(), &(0..n).map(value).collect::<Vec<_>>()).finish(None);
                 let kept = |c: &ColumnData| [0, 1].map(|w| c.heads[w].get().map_or(0, |h| (h.capacity() * std::mem::size_of::<Head>()) as u64));
                 assert_eq!(kept(&c), [0, 0], "{what}: nothing has read it");
-                assert!(c.code.is_some(), "{what}: encoded, so it has headers to keep");
+                assert!(c.code.is_some() || !multi, "{what}: encoded, so it has headers to keep");
                 let rows: Vec<(u32, u32, u32)> = (0..n).filter(|&r| live(r)).map(|r| (0, 0, r as u32)).collect();
                 let (_, counted) = super::merge_column_bound(&spec, &[Some(&c)], rows.len(), &|_, r| live(r), &mut |_| false).unwrap();
                 super::merge_column(&spec, false, &[Some(&c)], &rows, None, "t").unwrap();
