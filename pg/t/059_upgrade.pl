@@ -378,6 +378,9 @@ SKIP:
 
 	my $two = $move->($one, 'there_old', $prev);
 	my $o = sub { $two->safe_psql('postgres', $_[0]) };
+	# (0.1.0's library lacks the support function that this build's catalog gives ==>, and says so, t/050; without
+	# it, as in a database that wasn't updated, it reads and writes the index)
+	$o->(q{UPDATE pg_proc SET prosupport = 0 WHERE prosupport = 'bitbm25.match_support'::regproc});
 	$sound->($two, "the earlier build, as it finds the index");
 	$o->(q{INSERT INTO v VALUES (4017, 'x4017 pending')});
 	is($o->(q{SELECT id FROM v WHERE body ==> 'pending'}), '4017', '(j) the earlier build inserts a row and finds it');

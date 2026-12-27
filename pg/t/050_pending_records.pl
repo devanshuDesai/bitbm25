@@ -287,6 +287,11 @@ SKIP: {
 	$old->init_from_backup($new, 'newer');
 	$old->start;
 	my $started = $old->safe_psql('postgres', 'SELECT pg_postmaster_start_time()');
+	# the newer catalog gives ==> a support function that W0's library lacks: it says so. (What W0 does with the
+	# index is asked without it, as in a database that wasn't updated.)
+	my (undef, undef, $lacks) = $old->psql('postgres', q{SELECT count(*) FROM d3 WHERE body ==> 'w1'});
+	like($lacks, qr/could not find function "bitbm25_match_support"/, "W0 refuses a ==> of the newer catalog");
+	$old->safe_psql('postgres', q{UPDATE pg_proc SET prosupport = 0 WHERE prosupport = 'bitbm25.match_support'::regproc});
 	for my $t ('d1', 'd2') {
 		my ($ret, $out, $e) = $old->psql('postgres', "\\set VERBOSITY verbose\nSELECT count(*) FROM $t WHERE body ==> 'inline'");
 		like($e, qr/index-corrupted/, "W0 reads $t\'s record as index-corrupted");

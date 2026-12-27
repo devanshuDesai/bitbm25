@@ -22,7 +22,7 @@ A backend refuses to write a bitbm25 index while a live backend of another build
 SELECT pid, backend_start, application_name FROM pg_stat_activity WHERE backend_start < '<time of the install>';
 ```
 
-Queries go on, except parallel bitbm25 scans in an older session. A parallel worker loads the installed library when it starts, so an older session's workers run the new build. They refuse that session's parallel bitbm25 scans and parallel bitbm25 index builds with the same error. Its other parallel queries go on. Reconnect the session, or restart Postgres. If pg_bitbm25 is in `shared_preload_libraries`, workers run the build that the postmaster loaded, as their session does, and refuse nothing.
+Queries go on, except parallel bitbm25 scans in an older session. (Once `ALTER EXTENSION pg_bitbm25 UPDATE` has run, a session that still runs 0.1.0 can't plan a `==>` either: `could not find function "bitbm25_match_support"`.) A parallel worker loads the installed library when it starts, so an older session's workers run the new build. They refuse that session's parallel bitbm25 scans and parallel bitbm25 index builds with the same error. Its other parallel queries go on. Reconnect the session, or restart Postgres. If pg_bitbm25 is in `shared_preload_libraries`, workers run the build that the postmaster loaded, as their session does, and refuse nothing.
 
 A backend becomes a writer at its first index write that no other build blocks, and stays one until it exits. A backend that only reads blocks no one. Until a backend becomes a writer, it checks again at each write, so writes resume once the other build's writers end. A restart ends them all.
 
@@ -46,7 +46,7 @@ Builds made before this check, such as 0.1.0, record nothing. The new build can'
 
 ## Going back to 0.1.0
 
-pg_bitbm25 has no update script from 0.1.1 to 0.1.0, so you drop the extension and build its indexes again. Tables keep their rows. Queries that use `==>` fail until the last step.
+pg_bitbm25 has no update script from 0.1.1 to 0.1.0, so you drop the extension and build its indexes again. Tables keep their rows. Queries that use `==>` fail until the last step. Don't only put the 0.1.0 files back: with the updated extension, every `==>` then fails with `could not find function "bitbm25_match_support"`, until the newer files are back.
 
 1. In each database, save the definitions of the bitbm25 indexes:
 
