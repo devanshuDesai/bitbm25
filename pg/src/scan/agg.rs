@@ -1343,13 +1343,6 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
                 _ => held * 64.0,
             };
         }
-        // Many names or float sums take more in words than that. The lesser is safe though it may be too
-        // low: it only decides whether the scan is planned and what files it is charged for. A run is held
-        // to its own budget (`budget`, four times work_mem) whatever was planned, and past it writes files.
-        let aggs: Vec<Agg> = scan.aggs().iter().map(|a| a.agg.clone()).collect();
-        if let Some(in_words) = bitbm25::bytes_in_words(&aggs, &scan.keys(), columns, held.ceil() as usize) {
-            bytes = bytes.min(in_words as f64);
-        }
         // beside the groups: each distinct FILTER's bitmap, a bit per row of the index; for a
         // collect ordered by score, 32 bytes a match; the rows' visibility, 24 bytes a match on
         // pages not all-visible and 16 to 24 a block of 64 rows with matches
@@ -1360,15 +1353,27 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
                 filters.push(f);
             }
         }
-        bytes += filters.len() as f64 * tuples / 8.0;
+        let mut beside = filters.len() as f64 * tuples / 8.0;
         let scored = scan.aggs().iter().any(|a| matches!(&a.agg, Agg::Collect { order, .. } if order.contains(&SortKey::Score)));
         if scored {
-            bytes += rows * 32.0;
+            beside += rows * 32.0;
         }
         let hidden = 1.0 - (*input).allvisfrac;
-        bytes += rows * hidden * 24.0 + rows.min((tuples / 64.0).ceil()) * (16.0 + 8.0 * hidden);
+        beside += rows * hidden * 24.0 + rows.min((tuples / 64.0).ceil()) * (16.0 + 8.0 * hidden);
+        let work_mem = pg_sys::work_mem as f64 * 1024.0;
+        // Many names or float sums take more in words than that. The lesser is safe though it may be too
+        // low: it only decides whether the scan is planned and what files it is charged for. A run is held
+        // to its own budget (`budget`, four times work_mem) whatever was planned, and past it writes files.
+        // (Within work_mem the scan is planned and has no files, whatever the lesser is: it isn't asked for.)
+        if bytes + beside > work_mem {
+            let aggs: Vec<Agg> = scan.aggs().iter().map(|a| a.agg.clone()).collect();
+            if let Some(in_words) = bitbm25::bytes_in_words(&aggs, &scan.keys(), columns, held.ceil() as usize) {
+                bytes = bytes.min(in_words as f64);
+            }
+        }
+        bytes += beside;
         let matches = filters.iter().any(|f| f.has_leaf());
-        if bytes > pg_sys::work_mem as f64 * 1024.0 && !matches {
+        if bytes > work_mem && !matches {
             return Err(NotPushed { rule: Rule::AggregateUnsupported, what: format!("estimated state of {} bytes exceeds work_mem", bytes as u64) });
         }
         // (a row on file: where it stands, its FILTERs' results, its score)
