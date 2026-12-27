@@ -1162,7 +1162,7 @@ mod tests {
     fn a_highlight_simplified_twice_stays_bound() {
         exists_tables();
         assert_eq!(count("SELECT count(*) FROM ex_b o WHERE (SELECT a.id FROM ex_a a WHERE a.id = o.id GROUP BY a.id HAVING bitbm25.highlight(o.body, query => 'run') LIKE '%<b>%') IS NOT NULL"), 50, "HAVING that moves to WHERE");
-        assert_eq!(count("SELECT count(*) FROM (SELECT (SELECT string_agg(x, '') FROM ex_a a, LATERAL unnest(bitbm25.snippets(o.body)) x WHERE a.id = o.id AND o.body ==> 'run') AS s FROM ex_b o OFFSET 0) t WHERE s LIKE '%<b>%'"), 50, "a function in FROM");
+        assert_eq!(count("SELECT count(*) FROM (SELECT (SELECT string_agg(x, '') FROM ex_a a, LATERAL unnest(bitbm25.snippets(o.body)) x WHERE a.id = o.id) AS s FROM ex_b o WHERE o.body ==> 'run' OFFSET 0) t WHERE s LIKE '%<b>%'"), 50, "a function in FROM");
         assert_eq!(count("SELECT count(*) FROM ex_o p, LATERAL (SELECT s.x FROM ex_b d, LATERAL (SELECT x FROM unnest(ARRAY[bitbm25.highlight(d.body, query => 'run')]) x) s OFFSET 0) q WHERE q.x LIKE '%<b>%'"), 2500, "one in a subquery that is pulled up");
         // subqueries of an expression, and a clause pushed down into a subquery in FROM
         assert_eq!(count("WITH c AS MATERIALIZED (SELECT bitbm25.highlight(body) AS h FROM ex_b WHERE body ==> 'run') SELECT count(*) FROM c WHERE h LIKE '%<b>%'"), 50);
