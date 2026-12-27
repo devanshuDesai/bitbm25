@@ -1274,10 +1274,17 @@ pub(crate) fn highlight_support(request: pgrx::Internal) -> pgrx::Internal {
     }
 }
 
-/// Where the index's constant in a twin's arguments says it stands: the call was written here, for a
-/// `query` that was given, or for `==>`s that were found. (No constant that Postgres makes has these.)
-const GIVEN: i32 = -21;
-const FOUND: i32 = -22;
+/// Where the index's constant in a twin that `bind` wrote says it stands: the level of the query that it was
+/// bound for, and whether its queries are `==>`s that were found. (No constant that Postgres makes is there.)
+fn mark(level: pg_sys::Index, found: bool) -> i32 {
+    -(100 + 2 * level as i32 + found as i32)
+}
+
+/// What `mark` says; None for a call that someone else wrote.
+fn marked(location: i32) -> Option<(pg_sys::Index, bool)> {
+    let n = -location - 100;
+    (n >= 0).then_some(((n / 2) as pg_sys::Index, n % 2 == 1))
+}
 
 /// A `_bound` twin that `bind` wrote under another query than its own, bound by its own. To try an
 /// EXISTS as a hashed `= ANY`, Postgres simplifies its WHERE under the root of the query around it
@@ -1285,7 +1292,8 @@ const FOUND: i32 = -22;
 /// EXISTS, so `bind` finds other tables by them, or none. Then it plans the EXISTS, which simplifies the
 /// clause under its own root, and that is what counts: the twin of that index, or the call as it was. Only
 /// a subquery planned while the query around it is still simplified is an expression's. One in FROM is
-/// planned later, and a clause pushed down into it keeps what the query around it found.
+/// planned later, and a clause pushed down into it keeps what the query around it found. So does one that
+/// its own query simplifies twice, by when an outer column is a parameter: its twin is of this level.
 unsafe fn bind_again(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
     // SAFETY: the planner's roots and call; every node read by its tag.
     unsafe {
@@ -1297,11 +1305,13 @@ unsafe fn bind_again(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExp
         let &(_, qpos) = BINDABLE.iter().find(|(n, _)| *n == name)?;
         let mut args = nodes((*fcall).args);
         let index = *args.get(qpos + 1)?;
-        let found = match (tag(index) == T::T_Const).then(|| (*index.cast::<pg_sys::Const>()).location) {
-            Some(GIVEN) => false,
-            Some(FOUND) => true,
-            _ => return None, // someone's own call
-        };
+        if tag(index) != T::T_Const {
+            return None;
+        }
+        let (level, found) = marked((*index.cast::<pg_sys::Const>()).location)?;
+        if level >= (*root).query_level {
+            return None;
+        }
         let query = if found { pg_sys::makeNullConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID).cast() } else { only_query(args[qpos])? };
         args.splice(qpos..qpos + 4, [query]);
         let types: Vec<pg_sys::Oid> = args.iter().map(|&a| pg_sys::exprType(a)).collect();
@@ -1359,8 +1369,18 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
         }
         let query = args[qpos];
         let explicit = !(tag(query) == T::T_Const && (*query.cast::<pg_sys::Const>()).constisnull);
+        let columns = columns_of(args[0]);
+        // the stand-in root for a function in a subquery that is pulled up is one level off, and has no join
+        // domains; the function is simplified again in the query that it goes to
+        if (*root).join_domains.is_null() && columns.iter().any(|c| c.2 > 0) {
+            return None;
+        }
+        let place = place_of(root, (*fcall).funcid, &columns);
+        if place == Place::Exists && columns.iter().any(|c| c.2 == 0) {
+            return None; // it stays in the EXISTS, whose own planning binds it
+        }
         // one of a table around the EXISTS that it stands in is computed outside of it, a level up
-        let outside = of_an_exists(root, (*fcall).funcid, args[0]);
+        let outside = place == Place::Exists;
         let mut document = args[0];
         if outside {
             document = pg_sys::copyObjectImpl(document.cast()).cast();
@@ -1375,6 +1395,11 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
             for &q in &queries {
                 pg_sys::IncrementVarSublevelsUp(q, 1, 0);
             }
+        }
+        // a column of `root`'s query is none of an EXISTS's: Postgres would look it up there, before
+        // `bind_again`, or read another in its place
+        if place == Place::Unsure && !explicit && queries.iter().any(|&q| !columns_of(q).is_empty() || pg_sys::contain_subplans(q)) {
+            return None;
         }
         if queries.is_empty() {
             record(|| serde_json::json!("unbound"));
@@ -1393,7 +1418,7 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
             if i == qpos {
                 twin_args.push(text_array(&queries));
                 let index = pg_sys::makeConst(pg_sys::OIDOID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(index), false, true);
-                (*index).location = if explicit { GIVEN } else { FOUND };
+                (*index).location = mark((*root).query_level, !explicit);
                 twin_args.push(index.cast());
                 twin_args.push(pg_sys::makeConst(pg_sys::INT2OID, -1, pg_sys::InvalidOid, 2, pg_sys::Datum::from(attno), false, true).cast());
                 twin_args.push(match &path {
@@ -1636,17 +1661,26 @@ unsafe extern "C-unwind" fn collect_calls(node: *mut pg_sys::Node, cx: *mut std:
     }
 }
 
-/// Whether a call of `funcid` on `document`, a column of a query around `root`'s by its level, is really in
-/// the WHERE of an EXISTS of `root`'s query (`bind_again`), and so of `root`'s own or one around that, a level
-/// less. Postgres takes `outer = inner` out of the EXISTS and doesn't simplify it again, so this is looked
-/// for: the EXISTS is still in `root`'s query. Where the same numbers are in the query's own calls too, the
-/// place in the statement's text says which; without one (a view), it is taken for the query's own.
-unsafe fn of_an_exists(root: *mut pg_sys::PlannerInfo, funcid: pg_sys::Oid, document: *mut pg_sys::Node) -> bool {
-    // SAFETY: the planner's root, its parse tree and list of parents and children, read only.
+/// Which query a call simplified under a root is in: that root's own, or an EXISTS of it (`bind_again`).
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Own,
+    Exists,
+    /// It can't be told, or, for a call that stays in the EXISTS, need not be: it is bound again there.
+    Unsure,
+}
+
+/// The place of a call of `funcid` whose document names `columns`. An EXISTS is still in `root`'s query then,
+/// and was planned already as a subquery of it: before that, a call is the query's own. After it, the place in
+/// the statement's text says which. Without one (a view), the numbers do where only the EXISTS's calls have
+/// them: that decides for an outer table's call, which Postgres takes out of the EXISTS (`outer = inner`)
+/// and doesn't simplify again.
+unsafe fn place_of(root: *mut pg_sys::PlannerInfo, funcid: pg_sys::Oid, columns: &[Column]) -> Place {
+    // SAFETY: the planner's roots, the parse tree and the list of parents and children, read only.
     unsafe {
-        let columns = columns_of(document);
-        if !(*(*root).parse).hasSubLinks || columns.is_empty() || columns.iter().any(|c| c.2 == 0) {
-            return false;
+        let planned = || nodes((*(*root).glob).subroots).into_iter().any(|r| (*r.cast::<pg_sys::PlannerInfo>()).parent_root == root);
+        if !(*(*root).parse).hasSubLinks || columns.is_empty() || !planned() {
+            return Place::Own;
         }
         let mut calls = Calls { funcid, own: Vec::new(), exists: Vec::new(), inside: false };
         let cx = (&raw mut calls).cast::<std::ffi::c_void>();
@@ -1655,9 +1689,17 @@ unsafe fn of_an_exists(root: *mut pg_sys::PlannerInfo, funcid: pg_sys::Oid, docu
         let placed = |a: &Column, b: &Column| a.3 >= 0 && a.3 == b.3;
         // (a whole row's column is taken from it as an SQL function is inlined)
         let same = |a: &Column, b: &Column| (a.0, a.2) == (b.0, b.2) && (a.1 == b.1 || b.1 == 0);
-        let holds = |calls: &[Vec<Column>], is: &dyn Fn(&Column, &Column) -> bool| calls.iter().any(|c| columns.iter().all(|a| c.iter().any(|b| is(a, b))));
         let either = |a: &Column, b: &Column| placed(a, b) || same(a, b);
-        holds(&calls.exists, &either) && (!holds(&calls.own, &either) || holds(&calls.exists, &placed) && !holds(&calls.own, &placed))
+        let holds = |calls: &[Vec<Column>], is: &dyn Fn(&Column, &Column) -> bool| calls.iter().any(|c| columns.iter().all(|a| c.iter().any(|b| is(a, b))));
+        if !holds(&calls.exists, &either) {
+            return Place::Own;
+        }
+        match (holds(&calls.exists, &placed), holds(&calls.own, &placed)) {
+            (true, false) => Place::Exists,
+            (false, true) => Place::Own,
+            _ if !holds(&calls.own, &either) && columns.iter().all(|c| c.2 > 0) => Place::Exists,
+            _ => Place::Unsure,
+        }
     }
 }
 
