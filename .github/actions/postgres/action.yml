@@ -52,6 +52,9 @@ runs:
         for d in src/test/modules/injection_points src/test/isolation src/test/perl; do
           make -C "$d" install
         done
+        # init adds to a config.toml that is there. The cache must name this version alone: pgrx fails
+        # on one that names an install the job restoring it doesn't have.
+        rm -f ~/.pgrx/config.toml
         cargo pgrx init --pg"$major"="$PG_PREFIX/bin/pg_config"
     - name: Save Postgres
       if: steps.postgres.outputs.cache-hit != 'true'
