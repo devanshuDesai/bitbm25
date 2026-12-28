@@ -189,8 +189,8 @@ These steps leave out four groups of tests:
 
 - The upgrade from an older Postgres in `pg/t/065_pg_upgrade.pl`. Without a setting, the test upgrades
   only within one version. Set `BITBM25_OLD_INSTALL` to an installation of Postgres 17 to test the
-  upgrade to 18. Install pg_bitbm25 into both with the same features, because `pg_upgrade` needs every
-  C function of the old one in the new one.
+  upgrade to 18, as a job in CI does. Install pg_bitbm25 into both with the same features, because
+  `pg_upgrade` needs every C function of the old one in the new one.
 
 To run some TAP tests alone, name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the
 isolation specs. The block first installs the test build with injection points, because
