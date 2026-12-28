@@ -1034,5 +1034,5 @@ the slowdown.
 After updates, pg_bitbm25's top 10 can differ slightly from a reference computed on live rows only:
 replaced row versions count in BM25 statistics until VACUUM rewrites their segments.
 
-These numbers predate phrases and the current scan and planning code. They are historical
+The numbers in the table predate phrases and the current scan and planning code. They are historical
 measurements, and this repository doesn't hold the harness or the setup that produced them.
