@@ -17,6 +17,7 @@ the lower id.
   maintenance.
 - [docs/versioning.md](docs/versioning.md): version numbers, breaking changes, upgrades and
   supported Postgres versions.
+- [docs/roadmap.md](docs/roadmap.md): what comes next, and the rules that keep existing indexes working.
 - [CHANGELOG.md](CHANGELOG.md): what each version changed.
 - [SECURITY.md](SECURITY.md): how to report a vulnerability.
 - [CONTRIBUTING.md](CONTRIBUTING.md): building, testing and the rules for changes.
