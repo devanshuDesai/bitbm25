@@ -1929,9 +1929,9 @@ fn column_bounds_kept_if_short() {
         assert!(first > 1, "{first} summaries");
         (second == first, second, keep)
     };
-    // (as an allocator takes them: a value of one byte 32)
+    // (as an allocator takes them: a value of one byte 48, in a freed block that glibc cannot split)
     assert_eq!(reads(100, 4096), (false, 0, 4096 - 2 * oracle::taken(100)), "kept");
-    assert_eq!(reads(1, 4096), (false, 0, 4096 - 64), "the least that a value takes");
+    assert_eq!(reads(1, 4096), (false, 0, 4096 - 96), "the least that a value takes");
     let (again, _, left) = reads(100, 200);
     assert!(again && left == 200, "past what the host allows");
     assert!(reads(1000, 4096).0, "past 1 KiB in all");
