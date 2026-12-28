@@ -318,9 +318,15 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     fn a_freed_block_takes_no_more() {
-        for n in (200..8_000).step_by(160) {
-            // blocks in use between them, so that the freed ones do not become one
-            let (freed, _used): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (0..64).map(|_| (Vec::with_capacity(n + 16), Vec::with_capacity(24))).unzip();
+        // blocks in use between the freed ones, so that those do not become one
+        let mut used = Vec::new();
+        // (where macOS rounds up by nothing, so that its part of the rule does not hide the 16 bytes)
+        for n in [256, 512, 1_024, 2_048, 4_096, 8_192] {
+            let mut freed: Vec<Vec<u8>> = Vec::with_capacity(64);
+            for _ in 0..64 {
+                freed.push(Vec::with_capacity(n + 16));
+                used.push(Vec::<u8>::with_capacity(24));
+            }
             drop(std::hint::black_box(freed));
             let again: Vec<Vec<u8>> = (0..64).map(|_| Vec::with_capacity(n)).collect();
             let got = again.iter().map(took).max().unwrap();
