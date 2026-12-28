@@ -2,7 +2,7 @@
 # them again in a release build and with the tokenizers' data), then
 # for Postgres 17 and 18 the pgrx in-backend tests, the isolation specs and the TAP tests
 # (pg/check.sh, which fails when a suite runs nothing). Tests that need a Lead server skip without
-# LEAD_PORT, as they do locally.
+# LEAD_PORT, as they do locally. Last, pg_upgrade from 17 to 18, which needs both.
 name: ci
 
 on:
@@ -86,6 +86,8 @@ jobs:
           restore-keys: engine-more-${{ env.RUST_TOOLCHAIN }}-
       - name: Memory in a release build
         run: cargo test --release --features oracle,fail_reservation,negative_control --test memory --test merge_memory --test covering -- --test-threads=1
+      - name: Peak memory of a merge with large values
+        run: cargo test --release --test covering_memory
       - name: Tokenizers with large data
         run: cargo test --features oracle,icu,jieba,chinese-convert,lindera-ja,lindera-ko,lindera-zh --lib --test analysis --test memory --test one_time --test write_path
 
@@ -104,9 +106,6 @@ jobs:
           - pg: 18
             version: "18.7"
             sha256: 441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd
-    env:
-      # pgrx's own layout, which pg/check.sh looks in.
-      PG_PREFIX: /home/runner/.pgrx/${{ matrix.version }}/pgrx-install
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -133,49 +132,11 @@ jobs:
           restore-keys: pg${{ matrix.pg }}-${{ env.RUST_TOOLCHAIN }}-${{ env.PGRX_VERSION }}-
       - name: cargo-pgrx
         run: command -v cargo-pgrx || cargo install cargo-pgrx --version "$PGRX_VERSION" --locked
-      # The cache holds the Postgres install and pgrx's config only. It is saved before any test
-      # runs, so no data directory, PID file, log or installed pg_bitbm25 goes in.
-      - name: Restore Postgres ${{ matrix.version }}
-        id: postgres
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Postgres ${{ matrix.version }}
+        uses: ./.github/actions/postgres
         with:
-          path: |
-            ${{ env.PG_PREFIX }}
-            ~/.pgrx/config.toml
-          key: postgres-${{ matrix.version }}-pgrx-${{ env.PGRX_VERSION }}-injection-tap-v2
-      - name: Build Postgres ${{ matrix.version }} with injection points and TAP tests
-        if: steps.postgres.outputs.cache-hit != 'true'
-        working-directory: ${{ runner.temp }}
-        env:
-          VERSION: ${{ matrix.version }}
-          SHA256: ${{ matrix.sha256 }}
-        run: |
-          f=postgresql-$VERSION.tar.bz2
-          curl -fsSLO "https://ftp.postgresql.org/pub/source/v$VERSION/$f"
-          curl -fsSLO "https://ftp.postgresql.org/pub/source/v$VERSION/$f.sha256"
-          [ "$(cut -d' ' -f1 "$f.sha256")" = "$SHA256" ] || { echo "published SHA-256 is not the pinned one"; exit 1; }
-          echo "$SHA256  $f" | sha256sum -c -
-          tar xjf "$f"
-          cd "postgresql-$VERSION"
-          # cargo-pgrx 0.20.1's configure for a downloaded Postgres, plus the two test flags.
-          ./configure --prefix="$PG_PREFIX" --with-pgport=288${{ matrix.pg }} --enable-debug --enable-cassert \
-            --enable-injection-points --enable-tap-tests \
-            CPPFLAGS="-DUSE_ASSERT_CHECKING=1 -DRANDOMIZE_ALLOCATED_MEMORY=1"
-          make -j"$(nproc)" world-bin
-          make install-world-bin
-          # The specs and TAP tests also need these, which install-world-bin leaves out.
-          for d in src/test/modules/injection_points src/test/isolation src/test/perl; do
-            make -C "$d" install
-          done
-          cargo pgrx init --pg${{ matrix.pg }}="$PG_PREFIX/bin/pg_config"
-      - name: Save Postgres ${{ matrix.version }}
-        if: steps.postgres.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ env.PG_PREFIX }}
-            ~/.pgrx/config.toml
-          key: ${{ steps.postgres.outputs.cache-primary-key }}
+          version: ${{ matrix.version }}
+          sha256: ${{ matrix.sha256 }}
       - name: pg/check.sh ${{ matrix.pg }}
         timeout-minutes: 90 # (35 to 40 as a rule, over 60 on the slowest runners)
         working-directory: pg
@@ -194,4 +155,78 @@ jobs:
         with:
           name: pg${{ matrix.pg }}-logs
           path: ci-logs
+          if-no-files-found: warn
+
+  # t/065 in the jobs above upgrades within one version, since each has one Postgres. Here the old
+  # cluster is a 17, with an index in a tablespace, and its dump is restored on 18 too.
+  pg-upgrade:
+    name: pg_upgrade from 17 to 18
+    runs-on: ubuntu-24.04
+    env:
+      OLD: /home/runner/.pgrx/17.12/pgrx-install
+      NEW: /home/runner/.pgrx/18.7/pgrx-install
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bison flex pkg-config \
+            clang libclang-dev libreadline-dev zlib1g-dev libssl-dev libicu-dev libipc-run-perl
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Cache cargo, cargo-pgrx and the build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-pgrx
+            pg/target
+          key: pg-upgrade-${{ env.RUST_TOOLCHAIN }}-${{ env.PGRX_VERSION }}-${{ hashFiles('Cargo.lock', 'pg/Cargo.lock') }}
+          restore-keys: pg-upgrade-${{ env.RUST_TOOLCHAIN }}-${{ env.PGRX_VERSION }}-
+      - name: cargo-pgrx
+        run: command -v cargo-pgrx || cargo install cargo-pgrx --version "$PGRX_VERSION" --locked
+      - name: Postgres 17.12
+        uses: ./.github/actions/postgres
+        with:
+          version: "17.12"
+          sha256: 9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55
+      - name: Postgres 18.7
+        uses: ./.github/actions/postgres
+        with:
+          version: "18.7"
+          sha256: 441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd
+      # The two share pgrx's config.toml, and each wrote or restored one that names itself alone.
+      - name: pg_bitbm25 in both, with the same features
+        working-directory: pg
+        run: |
+          cargo pgrx init --pg17="$OLD/bin/pg_config" --pg18="$NEW/bin/pg_config"
+          cargo pgrx install --features "pg17 injection_points" --no-default-features --pg-config "$OLD/bin/pg_config"
+          cargo pgrx install --features "pg18 injection_points" --no-default-features --pg-config "$NEW/bin/pg_config"
+      # The test skips the upgrade from 17 without its setting and still passes, so its results are
+      # read for each way pg_upgrade moves the files.
+      - name: t/065_pg_upgrade.pl
+        timeout-minutes: 30
+        working-directory: pg
+        env:
+          BITBM25_OLD_INSTALL: ${{ env.OLD }}
+        run: |
+          set -o pipefail
+          make installcheck PG_CONFIG="$NEW/bin/pg_config" ISOLATION= PROVE_FLAGS=-v \
+            PROVE_TESTS=t/065_pg_upgrade.pl 2>&1 | tee "$RUNNER_TEMP/upgrade.log"
+          for mode in --copy --link --swap; do
+            n=$(grep -cE "^ok [0-9]+ - from 17\.[0-9]+ by $mode" "$RUNNER_TEMP/upgrade.log" || true)
+            echo "from 17 by $mode: $n checks passed"
+            [ "$n" -gt 0 ] || { echo "the upgrade from 17 by $mode did not run"; exit 1; }
+          done
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pg-upgrade-logs
+          path: pg/tmp_check/log
           if-no-files-found: warn

@@ -1,0 +1,66 @@
+# A Postgres for the tests, where pgrx and pg/check.sh look for it: ~/.pgrx/<version>/pgrx-install,
+# with injection points and TAP tests. Needs the build dependencies and cargo-pgrx, and PGRX_VERSION in
+# the environment.
+name: Postgres for the tests
+description: Builds or restores a Postgres with injection points and TAP tests
+
+inputs:
+  version:
+    description: The release, such as 18.7
+    required: true
+  sha256:
+    description: The SHA-256 of its .tar.bz2, which ftp.postgresql.org publishes
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The cache holds the Postgres install and pgrx's config only. It is saved before any test
+    # runs, so no data directory, PID file, log or installed pg_bitbm25 goes in.
+    - name: Restore Postgres
+      id: postgres
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          /home/runner/.pgrx/${{ inputs.version }}/pgrx-install
+          ~/.pgrx/config.toml
+        key: postgres-${{ inputs.version }}-pgrx-${{ env.PGRX_VERSION }}-injection-tap-v2
+    - name: Build Postgres with injection points and TAP tests
+      if: steps.postgres.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        VERSION: ${{ inputs.version }}
+        SHA256: ${{ inputs.sha256 }}
+        PG_PREFIX: /home/runner/.pgrx/${{ inputs.version }}/pgrx-install
+      run: |
+        major=${VERSION%%.*}
+        f=postgresql-$VERSION.tar.bz2
+        curl -fsSLO "https://ftp.postgresql.org/pub/source/v$VERSION/$f"
+        curl -fsSLO "https://ftp.postgresql.org/pub/source/v$VERSION/$f.sha256"
+        [ "$(cut -d' ' -f1 "$f.sha256")" = "$SHA256" ] || { echo "published SHA-256 is not the pinned one"; exit 1; }
+        echo "$SHA256  $f" | sha256sum -c -
+        tar xjf "$f"
+        cd "postgresql-$VERSION"
+        # cargo-pgrx 0.20.1's configure for a downloaded Postgres, plus the two test flags.
+        ./configure --prefix="$PG_PREFIX" --with-pgport="288$major" --enable-debug --enable-cassert \
+          --enable-injection-points --enable-tap-tests \
+          CPPFLAGS="-DUSE_ASSERT_CHECKING=1 -DRANDOMIZE_ALLOCATED_MEMORY=1"
+        make -j"$(nproc)" world-bin
+        make install-world-bin
+        # The specs and TAP tests also need these, which install-world-bin leaves out.
+        for d in src/test/modules/injection_points src/test/isolation src/test/perl; do
+          make -C "$d" install
+        done
+        # init adds to a config.toml that is there. The cache must name this version alone: pgrx fails
+        # on one that names an install the job restoring it doesn't have.
+        rm -f ~/.pgrx/config.toml
+        cargo pgrx init --pg"$major"="$PG_PREFIX/bin/pg_config"
+    - name: Save Postgres
+      if: steps.postgres.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          /home/runner/.pgrx/${{ inputs.version }}/pgrx-install
+          ~/.pgrx/config.toml
+        key: ${{ steps.postgres.outputs.cache-primary-key }}

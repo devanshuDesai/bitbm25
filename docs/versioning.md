@@ -185,9 +185,8 @@ scores can change where the old index still counted deleted rows.
 
 #### Upgrade with `pg_upgrade`
 
-`pg/t/065_pg_upgrade.pl` runs the commands of these steps as they are written here. In CI it upgrades
-to the version that the old server has already. Given an installation of an older Postgres, it
-upgrades from that one too.
+`pg/t/065_pg_upgrade.pl` runs the commands of these steps as they are written here. CI runs
+it within Postgres 17, within 18, and from 17 to 18.
 
 1. Install pg_bitbm25 for the new Postgres version, at the version that the old server has.
 

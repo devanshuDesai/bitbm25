@@ -66,15 +66,12 @@ uv pip install .                          # Python module `bitbm25`
 
 ## Tests
 
-CI (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, in three
-parallel jobs. One runs the engine's cargo tests. The other two run `pg/check.sh` on Postgres 17
-and 18: the pgrx tests, the isolation specs and the TAP tests. `check.sh` fails when a suite runs
-nothing, and prints how many tests each suite ran. Two things CI doesn't run:
-
-- the Lead comparisons in `pg/t/030` to `033`, which skip unless `LEAD_PORT` names a running Lead
-  server;
-- `merge_peak_is_bounded` in `tests/covering_memory.rs`, which only runs in a release build:
-  `cargo test --release --test covering_memory`.
+CI (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, in five
+parallel jobs. Two run the engine's cargo tests, one of them in a release build and with the
+tokenizers' data. Two run `pg/check.sh` on Postgres 17 and 18: the pgrx tests, the isolation specs
+and the TAP tests. `check.sh` fails when a suite runs nothing, and prints how many tests each suite
+ran. The last runs `pg_upgrade` from 17 to 18. CI doesn't run the Lead comparisons in `pg/t/030` to
+`033`, which skip unless `LEAD_PORT` names a running Lead server.
 
 [CONTRIBUTING.md](CONTRIBUTING.md#run-the-extensions-tests) gives the setup for running the
 Postgres suites locally.
