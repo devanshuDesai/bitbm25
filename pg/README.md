@@ -1020,6 +1020,12 @@ Clean heap, historical measurements that predate the current code:
 | count, OR | 8 | 1,967 | 8,481 | 4.3x | 1.000 / 1.000 |
 | count, AND | 8 | 4,383 | 8,308 | 1.9x | 1.000 / 1.000 |
 
+Don't rely on the ratios of the two "top 10, OR" rows. pg_search ran with its image's parallel query settings.
+In a later run on another machine, with pg_search 0.28.4, 8 clients and 10% of the rows updated, it answered
+461 of these queries a second with up to 6 parallel workers a query, and 2,832 with none
+(`max_parallel_workers_per_gather = 0`). pg_bitbm25 answered 12,188 there. So the ratio was 26x with the
+workers and 4.3x without. The other top 10 queries were not measured without workers.
+
 Build: pg_search 433 s and 4,981 MB; pg_bitbm25 838 s and 2,450 MB (index pages plus cache
 files). The machine was swapping hard through this run; the same benchmark on the code before
 the review fixes, with less memory pressure, built pg_bitbm25 in 478 s and measured 2.4x on
