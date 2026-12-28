@@ -1025,23 +1025,14 @@ files). The machine was swapping hard through this run; the same benchmark on th
 the review fixes, with less memory pressure, built pg_bitbm25 in 478 s and measured 2.4x on
 count/AND at 8 clients, so treat the narrowest ratios as noisy.
 
-After 10% of rows are updated in place and the table is vacuumed, historical measurements from a
-revision earlier than the clean-heap table's:
+An earlier version of this section also compared the two after 10% of the rows were updated. Those
+numbers are withdrawn, because they were probably unfair to pg_search. The benchmark ran one `VACUUM`
+after the update. When the same steps ran later with pg_search 0.28.4, that `VACUUM` left no page of
+pg_search's table marked all-visible, so a count checked every matching row. One more `VACUUM` cured
+the slowdown.
 
-| workload | clients | pg_search qps | pg_bitbm25 qps | correct (pg_search / pg_bitbm25) |
-|---|---|---|---|---|
-| top 10, OR | 1 | 25.6 | 1,042 | 0.968 / 0.994 |
-| top 10, AND | 1 | 35.8 | 1,052 | 0.968 / 0.996 |
-| count, OR | 1 | 2.9 | 1,159 | 1.000 / 1.000 |
-| count, AND | 1 | 19.0 | 1,135 | 1.000 / 1.000 |
-| top 10, OR | 8 | 60.8 | 4,781 | 0.968 / 0.994 |
-| top 10, AND | 8 | 177.7 | 4,938 | 0.968 / 0.996 |
-| count, OR | 8 | 5.7 | 6,502 | 1.000 / 1.000 |
-| count, AND | 8 | 67.4 | 6,326 | 1.000 / 1.000 |
+After updates, pg_bitbm25's top 10 can differ slightly from a reference computed on live rows only:
+replaced row versions count in BM25 statistics until VACUUM rewrites their segments.
 
-The churn took 168 s on pg_search and 245 s on pg_bitbm25. Below 1.000 top-10 correctness after
-churn is the statistics rule above: replaced row versions count in BM25 statistics until VACUUM
-rewrites their segments, so scores drift slightly from a reference computed on live rows only.
-
-These numbers predate phrases and the current scan and planning code. They are historical
+The numbers in the table predate phrases and the current scan and planning code. They are historical
 measurements, and this repository doesn't hold the harness or the setup that produced them.
