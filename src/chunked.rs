@@ -8,13 +8,14 @@ use std::ops::Index;
 const PAGE: usize = if cfg!(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "x86")))) { 64 << 10 } else { 16 << 10 };
 
 /// The most the system's allocator takes for a block of `n` bytes. glibc puts a header of 8 bytes before
-/// it and rounds up to 16, to 32 at least, or maps it in pages from 128 KiB on. macOS rounds up to a
-/// quarter of a power of two, to at least 512 bytes past 1,008 bytes, and past 32 KiB to 16 KiB and a
-/// little more. Every block that a build's memory is made of is counted by this rule.
+/// it and rounds up to 16, to 32 at least, or maps it in pages from 128 KiB on. It splits a freed block
+/// that is too large, but for a rest of 16 bytes, which is no block and stays with this one. macOS rounds
+/// up to a quarter of a power of two, to at least 512 bytes past 1,008 bytes, and past 32 KiB to 16 KiB
+/// and a little more. Every block that a build's memory is made of is counted by this rule.
 ///
-/// The rule is of new blocks. macOS keeps freed blocks past 32 KiB, and gives one again, whole, to a
-/// request for as little as half its size, which nobody can know beforehand. To count each such block
-/// double would halve what a build holds there. glibc splits a freed block.
+/// The rule is of new blocks on macOS, which keeps freed blocks past 32 KiB, and gives one again, whole,
+/// to a request for as little as half its size, which nobody can know beforehand. To count each such
+/// block double would halve what a build holds there.
 pub(crate) const fn taken(n: usize) -> usize {
     if n == 0 {
         return 0;
@@ -24,9 +25,9 @@ pub(crate) const fn taken(n: usize) -> usize {
     }
     let quarter = if n > 64 { 1 << ((n - 1).ilog2() - 2) } else { 16 };
     let step = if n > 1_008 && quarter < 512 { 512 } else { quarter };
-    let (mac, glibc) = (n.next_multiple_of(step), (n + 8).next_multiple_of(16));
-    let most = if mac > glibc { mac } else { glibc };
-    if most > 32 { most } else { 32 }
+    let (mac, new) = (n.next_multiple_of(step), (n + 8).next_multiple_of(16));
+    let glibc = if new > 32 { new } else { 32 } + 16;
+    if mac > glibc { mac } else { glibc }
 }
 
 /// The heap of the block that a vector of `capacity` items grows into to hold `len`; 0 if it holds them.
@@ -273,7 +274,7 @@ mod tests {
         let mut few: Chunked<u64, 10> = Chunked::default();
         assert_eq!(few.bytes(), 0);
         few.push(1);
-        assert!(few.bytes() < 64, "one item takes {} bytes", few.bytes());
+        assert!(few.bytes() <= 64, "one item takes {} bytes", few.bytes());
         // bytes that stay together, the ones skipped for that unused
         let mut runs: Chunked<u8, 6> = Chunked::default();
         let mut at = Vec::new();
@@ -311,7 +312,7 @@ mod tests {
             assert!(got <= again * taken(n), "{n} bytes take {got}, the rule says {}", taken(n));
             n += 1 + if n > 40_000 { n / 97 } else { 0 };
         }
-        assert_eq!([taken(0), taken(8), taken(32 << 10)], [0, 32, (32 << 10) + 16]);
+        assert_eq!([taken(0), taken(8), taken(32 << 10)], [0, 48, (32 << 10) + 32]);
     }
 
     /// The rule holds for a freed block that is 16 bytes too large, which glibc cannot split.
