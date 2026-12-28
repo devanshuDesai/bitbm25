@@ -1,4 +1,5 @@
-# Every test suite, on every pull request and every push to main: the engine's cargo tests, then
+# Every test suite, on every pull request and every push to main: the engine's cargo tests (some of
+# them again in a release build and with the tokenizers' data), then
 # for Postgres 17 and 18 the pgrx in-backend tests, the isolation specs and the TAP tests
 # (pg/check.sh, which fails when a suite runs nothing). Tests that need a Lead server skip without
 # LEAD_PORT, as they do locally.
@@ -61,6 +62,32 @@ jobs:
             cargo check --features "$f"
             echo "::endgroup::"
           done
+
+  # What the job above leaves out: users run release builds, in which a debug build's checks haven't
+  # filled the caches that a memory test counts; and the tests that need a tokenizer's data.
+  engine-more:
+    name: engine, release and language data
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: engine-more-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: engine-more-${{ env.RUST_TOOLCHAIN }}-
+      - name: Memory in a release build
+        run: cargo test --release --features oracle,fail_reservation,negative_control --test memory --test merge_memory --test covering -- --test-threads=1
+      - name: Tokenizers with large data
+        run: cargo test --features oracle,icu,jieba,chinese-convert,lindera-ja,lindera-ko,lindera-zh --lib --test analysis --test memory --test one_time --test write_path
 
   pg:
     name: pg${{ matrix.pg }}
