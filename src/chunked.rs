@@ -287,25 +287,44 @@ mod tests {
         assert!((runs.block_from(5)[39], runs.block_from(64)[29], runs.block_from(193)[62]) == (2, 3, 6) && runs[45] == 0);
     }
 
-    /// The rule holds for the allocator under the tests.
-    #[test]
+    /// What the system's allocator took for a block.
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-    fn the_allocator_takes_no_more() {
+    fn took(v: &Vec<u8>) -> usize {
         extern "C" {
             #[cfg_attr(target_os = "macos", link_name = "malloc_size")]
             #[cfg_attr(target_os = "linux", link_name = "malloc_usable_size")]
             fn usable(p: *const std::ffi::c_void) -> usize;
         }
+        // SAFETY: a live block of the system's allocator.
+        (unsafe { usable(v.as_ptr().cast()) }) + if cfg!(target_os = "linux") { 8 } else { 0 }
+    }
+
+    /// The rule holds for the allocator under the tests.
+    #[test]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    fn the_allocator_takes_no_more() {
         let mut n = 1;
         while n < 100 << 20 {
-            let v: Vec<u8> = Vec::with_capacity(n);
-            // SAFETY: a live block of the system's allocator.
-            let got = unsafe { usable(v.as_ptr().cast()) } + if cfg!(target_os = "linux") { 8 } else { 0 };
+            let got = took(&Vec::with_capacity(n));
             // (what the other tests of this process freed is given again)
             let again = if cfg!(target_os = "macos") && n > 32 << 10 { 2 } else { 1 };
             assert!(got <= again * taken(n), "{n} bytes take {got}, the rule says {}", taken(n));
             n += 1 + if n > 40_000 { n / 97 } else { 0 };
         }
         assert_eq!([taken(0), taken(8), taken(32 << 10)], [0, 32, (32 << 10) + 16]);
+    }
+
+    /// The rule holds for a freed block that is 16 bytes too large, which glibc cannot split.
+    #[test]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    fn a_freed_block_takes_no_more() {
+        for n in (200..8_000).step_by(160) {
+            // blocks in use between them, so that the freed ones do not become one
+            let (freed, _used): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (0..64).map(|_| (Vec::with_capacity(n + 16), Vec::with_capacity(24))).unzip();
+            drop(std::hint::black_box(freed));
+            let again: Vec<Vec<u8>> = (0..64).map(|_| Vec::with_capacity(n)).collect();
+            let got = again.iter().map(took).max().unwrap();
+            assert!(got <= taken(n), "{n} bytes take {got}, the rule says {}", taken(n));
+        }
     }
 }
