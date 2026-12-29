@@ -17,7 +17,7 @@ use crate::diag::Diag;
 pub(crate) static ENABLE_READ_STREAM: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 pub(crate) static ENABLE_INDEX_ONLY: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 pub(crate) static ENABLE_JOIN_LIMIT_HINT: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
-pub(crate) static ENABLE_PENDING_REUSE: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+pub(crate) static ENABLE_PENDING_REUSE: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
 /// Decision 25 (option C): a generic plan's `==> $n` takes the pushed order (`plan::set_rel_pathlist`).
 pub(crate) static ENABLE_GENERIC_ORDER_PUSHDOWN: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 
