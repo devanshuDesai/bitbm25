@@ -980,9 +980,9 @@ indexes of every database on a server and stops at the first error.
 - A logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`), and so is
   an index on a temporary table: inserts past a flush, `DELETE`, `VACUUM`, queries, `verify` and
   errors under a locked page (`t/058_error_under_buffer.pl`).
-- Not yet measured: write throughput under load, memory.
+- Not yet measured: the highest write rate the index sustains, and the memory of a whole server under load.
 
-The order planned for the rest: operations and release (write throughput under load, packaging).
+The order planned for the rest: operations and release (packaging).
 
 ## Tests
 
@@ -1003,8 +1003,11 @@ faster of two settings of pg_search. Phrase queries need `positions = true`, whi
 the size of pg_search's. The OR and AND figures are from a smaller index without positions, and weren't
 measured with them.
 
-This is one run on one desktop PC, over one data set that fits in memory. It doesn't measure searches during
-writes, larger tables or other languages.
+While rows were added, it answered 9 times as many as pg_search with two settings on. With both off, as they were by
+default then, it answered about half as many as pg_search. One of the two is on by default now. See
+[Searches during writes](#searches-during-writes).
+
+These are runs on one desktop PC, over data sets that fit in memory. They don't measure larger tables or other languages.
 
 ### Queries a second
 
@@ -1082,6 +1085,49 @@ pg_search's index answers phrases, so the last column is the one to compare for 
 pages plus its cache files. pg_search's index has `pnorms=true`, which is off by default. It speeds up top 10 queries, and makes
 the index larger and slower to build. On a laptop that was short of memory, an earlier version of pg_bitbm25 built more
 slowly than pg_search 0.26.6: 838 s against 433 s.
+
+### Searches during writes
+
+Eight clients searched while eight writers added 1,600 rows a second between them, for 10 minutes. Each figure is the
+median of three rounds:
+
+| | pg_search, up to 6 workers | pg_search, no workers | pg_bitbm25, both settings on | pg_bitbm25, both settings off |
+|---|---|---|---|---|
+| Searches a second, no writers | 4,414 | 4,428 | 31,007 | 30,974 |
+| Searches a second, with writers | 2,061 | 2,176 | 19,658 | **1,166** |
+| p50, with writers | 3.53 ms | 3.43 ms | 0.35 ms | 0.36 ms |
+| p99, with writers | 10.0 ms | 7.9 ms | 1.4 ms | **131 ms** |
+| Insert transaction, p50 | 9.1 ms | 7.0 ms | 6.7 ms | 7.8 ms |
+| Insert transaction, p99 | 17.0 ms | 13.5 ms | 12.8 ms | 14.7 ms |
+| Slowest insert transaction | 1,451 ms | 1,402 ms | 241 ms | 234 ms |
+| Index size at the end | 396 MB | 438 MB | **976 MB** | **924 MB** |
+
+Bold marks where pg_bitbm25 lost. The two settings are `bitbm25.enable_pending_reuse` and the index option
+`pending_analyzed`. With reuse off, each connection built all the pending rows again after any insert, and that rebuild
+is what limited it. Insert p50 and p99 showed no measurable difference between pg_search without workers and
+pg_bitbm25, with the settings on or off. pg_bitbm25's index was 1.7 to 2.5 times the size of pg_search's.
+
+A second test ran pg_bitbm25 alone, for 5 minutes a phase, to find which setting brings the gain:
+
+| | Both off | `enable_pending_reuse` only | `pending_analyzed` only | Both on |
+|---|---|---|---|---|
+| Searches a second, with writers | 1,289 | 21,167 | 2,193 | 21,209 |
+| p99, with writers | 127 ms | 1.4 ms | 85 ms | 1.4 ms |
+| Bulk load, `whitespace` | 59,287 rows/s | 60,606 rows/s | 55,538 rows/s | 54,896 rows/s |
+| Bulk load, `unicode` with the English stemmer | 45,993 rows/s | 46,455 rows/s | 40,954 rows/s | 40,874 rows/s |
+
+So `enable_pending_reuse` is on by default, and `pending_analyzed`, which slows bulk loads, is off. That default hasn't
+been run beside pg_search.
+
+In both tests every side kept up with the writers, no statement failed, and after each phase 200 counts matched a
+sequential scan. The versions, machine and server settings, and pg_search's index options, are those listed below. These
+differ:
+
+- **Data:** 500,000 made-up documents, about 80 words each on average, drawn from 50,000 words with a few very common, and 200
+  queries, each the top 10 for one word OR another. pg_bitbm25's index had `positions = true`.
+- **Writers:** a transaction added 10 rows, then deleted one row and rewrote another. `fsync` and
+  `synchronous_commit` were on, and autovacuum ran.
+- **Clients:** Python processes on the same PC, whose own time is included for both extensions.
 
 ### How it was measured
 
