@@ -118,6 +118,31 @@ text, made by the same model that made the stored embeddings.
   the bitbm25 index. Add the same filter to the inner query of `semantic_ranked` so that both lists
   rank the same rows.
 
+### An exact vector index: pg_calipers
+
+[pg_calipers](https://github.com/devanshuDesai/pg_calipers), from the author of pg_bitbm25, is another index for
+pgvector's columns. With its default settings it is meant to return the exact nearest rows, and its README reports
+that it did on every query tested. Both lists of the recipe are then exact, though the fused order still depends
+on the 50 rows taken from each. pg_calipers needs pgvector for its types and operators. It is a separate
+extension with its own releases, for Postgres 17 and 18, and pg_bitbm25 doesn't depend on it.
+
+Install one of its [packages](https://github.com/devanshuDesai/pg_calipers/releases), then create this index in
+place of the HNSW one, as a superuser. The hybrid query above stays the same:
+
+```sql
+CREATE EXTENSION pg_calipers;
+DROP INDEX products_embedding_idx;
+CREATE INDEX products_embedding_idx ON products USING calipers (embedding vector_cosine_ops);
+```
+
+- For a faster, approximate vector list, set a target share of the true nearest rows, for example
+  `SET calipers.recall = 0.95`. It's a target, not a guarantee.
+- To filter the vector list inside its index, add the filter's columns to the index after `embedding`,
+  if pg_calipers supports their types.
+- pg_bitbm25's tests don't cover this pair. pg_calipers's own tests run a similar query over both indexes. Its
+  [hybrid search guide](https://github.com/devanshuDesai/pg_calipers/blob/main/docs/hybrid.md) covers backups,
+  standbys and updates of the two together, and its README lists its limits and where it's slower.
+
 ## Search-as-you-type
 
 The `prefix` field of the example index uses the `edge_ngram` tokenizer. It splits text into runs
