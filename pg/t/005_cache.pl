@@ -11,14 +11,14 @@ my $node = PostgreSQL::Test::Cluster->new('cache');
 $node->init;
 $node->start;
 $node->safe_psql('postgres', q{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE t (id int, body text);
 	INSERT INTO t SELECT g, 'word' || (g % 50) || ' other' || (g % 7) FROM generate_series(1, 20000) g;
-	CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace');
 });
-my $q = q{SELECT bitbm25.test_search('t_idx'::regclass, 'word3 other2', 20)};
+my $q = q{SELECT winnow.test_search('t_idx'::regclass, 'word3 other2', 20)};
 my $want = $node->safe_psql('postgres', $q);
-my $cache = $node->data_dir . '/bitbm25_cache';
+my $cache = $node->data_dir . '/winnow_cache';
 ok(-d $cache, 'a search built the cache');
 
 rmtree($cache);
@@ -28,7 +28,7 @@ my @files = glob("$cache/*/*/*/*.seg");
 ok(@files > 0, 'the cache was rebuilt');
 open(my $fh, '+<', $files[0]) or die;
 seek($fh, 5000, 0); print $fh "XXXXXXXX"; close($fh);
-my ($ret, $out, $err) = $node->psql('postgres', q{SELECT bitbm25.verify('t_idx'::regclass)});
+my ($ret, $out, $err) = $node->psql('postgres', q{SELECT winnow.verify('t_idx'::regclass)});
 isnt($ret, 0, 'verify fails on a corrupt cache file');
 like($err, qr/cache file/, 'naming the cache file');
 unlink($files[0]);
@@ -47,7 +47,7 @@ rmtree($cache);
 my @readers = map { $node->background_psql('postgres') } 1 .. 8;
 my $sweeper = $node->background_psql('postgres');
 for my $round (1 .. 5) {
-	$sweeper->query_until(qr/swept/, q{SELECT bitbm25.test_sweep('t_idx'::regclass); \echo swept
+	$sweeper->query_until(qr/swept/, q{SELECT winnow.test_sweep('t_idx'::regclass); \echo swept
 });
 	for my $r (@readers) {
 		is($r->query_safe($q), $want, "round $round: a reader's search matches") or last;
@@ -60,13 +60,13 @@ $_->quit for @readers, $sweeper;
 # lose the race eight times: "it kept disappearing"); once the creator aborts, a sweep removes it
 my $creator = $node->background_psql('postgres');
 $sweeper = $node->background_psql('postgres');
-my $sweep = q{SELECT bitbm25.test_sweep('t_idx'::regclass)};
-my $uq = q{SELECT bitbm25.test_search('u_idx'::regclass, 'word3 other2', 20)};
+my $sweep = q{SELECT winnow.test_sweep('t_idx'::regclass)};
+my $uq = q{SELECT winnow.test_search('u_idx'::regclass, 'word3 other2', 20)};
 $creator->query_safe(q{
 	BEGIN;
 	CREATE TABLE u (id int, body text);
 	INSERT INTO u SELECT id, body FROM t;
-	CREATE INDEX u_idx ON u USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX u_idx ON u USING winnow (body) WITH (tokenizer = 'whitespace');
 });
 my $unode = $creator->query_safe(q{SELECT pg_relation_filenode('u_idx')});
 my $ugot = $creator->query_safe($uq);
@@ -80,9 +80,9 @@ $creator->query_safe('ROLLBACK');
 $sweeper->query_safe($sweep);
 ok(!-e $udirs[0], 'once the creator aborted, a sweep removes it');
 # a committed index's directory stays, until the index is dropped
-$creator->query_safe(q{CREATE TABLE v AS SELECT * FROM t; CREATE INDEX v_idx ON v USING bitbm25 (body) WITH (tokenizer = 'whitespace')});
+$creator->query_safe(q{CREATE TABLE v AS SELECT * FROM t; CREATE INDEX v_idx ON v USING winnow (body) WITH (tokenizer = 'whitespace')});
 my $vnode = $creator->query_safe(q{SELECT pg_relation_filenode('v_idx')});
-$creator->query_safe(q{SELECT bitbm25.test_search('v_idx'::regclass, 'word3 other2', 20)});
+$creator->query_safe(q{SELECT winnow.test_search('v_idx'::regclass, 'word3 other2', 20)});
 my @vdirs = glob("$cache/*/*/$vnode-*");
 is(scalar(@vdirs), 1, 'a committed index has its cache directory');
 $sweeper->query_safe($sweep);
@@ -105,7 +105,7 @@ END { chmod(0700, $tdir) if defined $tdir && -d $tdir }
 ($ret, $out, $err) = $node->psql('postgres', $q);
 chmod(0700, $tdir) or die "chmod: $!";
 isnt($ret, 0, 'an unreadable cache directory fails the query');
-like($err, qr/could not open bitbm25 cache file/, 'naming the open');
+like($err, qr/could not open winnow cache file/, 'naming the open');
 like($err, qr/DETAIL:\s+open: Permission denied \(os error 13\)/, "with the file system's error");
 unlike($err, qr/kept disappearing|attempts failed/, 'not as a vanishing file');
 ok(-e $tsegs[0], 'and the file is left alone');
@@ -114,7 +114,7 @@ is($node->safe_psql('postgres', $q), $want, 'readable again, it answers');
 # a cache file whose bytes are damaged is a copy of the pages: rebuilt from them and replaced
 open($fh, '+<', $tsegs[0]) or die; print $fh "XXXXXXXX"; close($fh);
 is($node->safe_psql('postgres', $q), $want, 'a damaged cache file is rebuilt from the pages');
-($ret, $out, $err) = $node->psql('postgres', q{SELECT bitbm25.verify('t_idx'::regclass)});
+($ret, $out, $err) = $node->psql('postgres', q{SELECT winnow.verify('t_idx'::regclass)});
 is($ret, 0, 'and verifies');
 
 # a backend that keeps the segment list it read (`view::SegmentList`) sees what other backends do to
@@ -122,12 +122,12 @@ is($ret, 0, 'and verifies');
 $node->safe_psql('postgres', q{
 	CREATE TABLE k (id int, body text);
 	INSERT INTO k SELECT g, 'kept a' || (g % 5) FROM generate_series(1, 1000) g;
-	CREATE INDEX k_idx ON k USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
+	CREATE INDEX k_idx ON k USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
 });
 my $keeper = $node->background_psql('postgres');
 $keeper->query_safe('SET enable_seqscan = off');
 my $kept = sub { $keeper->query_safe(q{SELECT count(*) FROM k WHERE body ==> 'kept'}) };
-my $info = sub { $node->safe_psql('postgres', q{SELECT bitbm25.segment_count('k_idx'::regclass)}) };
+my $info = sub { $node->safe_psql('postgres', q{SELECT winnow.segment_count('k_idx'::regclass)}) };
 is($kept->(), '1000', 'a backend counts');
 is($kept->(), '1000', 'and counts again');
 for my $i (1 .. 3)
@@ -143,7 +143,7 @@ $node->safe_psql('postgres', 'REINDEX INDEX k_idx');
 is($kept->(), '503', 'after another backend rebuilt the index');
 $node->safe_psql('postgres', q{TRUNCATE k; INSERT INTO k VALUES (1, 'kept one')});
 is($kept->(), '1', 'after it truncated the table');
-$node->safe_psql('postgres', q{DROP INDEX k_idx; CREATE INDEX k_idx ON k USING bitbm25 (body) WITH (tokenizer = 'whitespace')});
+$node->safe_psql('postgres', q{DROP INDEX k_idx; CREATE INDEX k_idx ON k USING winnow (body) WITH (tokenizer = 'whitespace')});
 is($kept->(), '1', 'and after it dropped the index and made another of its name');
 $keeper->quit;
 $node->stop;

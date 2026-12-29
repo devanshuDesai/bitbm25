@@ -1,9 +1,9 @@
-# bitbm25.expand_synonyms
+# winnow.expand_synonyms
 
 ## Signature
 
 ```sql
-bitbm25.expand_synonyms(index regclass, field text, words text, rules text[], mode text DEFAULT 'all', max_alternatives int DEFAULT 32) RETURNS text
+winnow.expand_synonyms(index regclass, field text, words text, rules text[], mode text DEFAULT 'all', max_alternatives int DEFAULT 32) RETURNS text
 ```
 
 STABLE, PARALLEL SAFE.
@@ -23,7 +23,7 @@ TINQL for `words` with each matched run replaced by `[alternative ...]`, for `fi
 ## Example
 
 ```sql
-SELECT * FROM posts WHERE body ==> bitbm25.expand_synonyms('posts_body_idx', NULL, 'tv stand', ARRAY['tv, television']);
+SELECT * FROM posts WHERE body ==> winnow.expand_synonyms('posts_body_idx', NULL, 'tv stand', ARRAY['tv, television']);
 ```
 
 ## Errors

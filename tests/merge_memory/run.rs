@@ -3,8 +3,8 @@
 
 use std::io::Cursor;
 
-use bitbm25::oracle::{random_rows, Row, Site, IGNORED};
-use bitbm25::{PositionGaps, Scratch};
+use winnow::oracle::{random_rows, Row, Site, IGNORED};
+use winnow::{PositionGaps, Scratch};
 
 use super::build::{assert_same, everything, filled, forms, plain_tags, Files};
 use super::*;

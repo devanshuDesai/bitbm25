@@ -2,7 +2,7 @@
 
 ## Message
 
-bitbm25 can't cover column "c" of type T
+winnow can't cover column "c" of type T
 
 ## SQLSTATE
 
@@ -10,7 +10,7 @@ bitbm25 can't cover column "c" of type T
 
 ## Causes
 
-A covered column's type is none of the kinds the index stores: integers, floats, numeric, bool, uuid, date, timestamp, timestamptz, their ranges and arrays, text, and jsonb; or bitbm25_keyword_ops was given a type other than text, varchar or text[].
+A covered column's type is none of the kinds the index stores: integers, floats, numeric, bool, uuid, date, timestamp, timestamptz, their ranges and arrays, text, and jsonb; or winnow_keyword_ops was given a type other than text, varchar or text[].
 
 ## Diagnose
 
@@ -23,6 +23,6 @@ Index an expression of a supported type, or leave the column out of the index.
 ## Example
 
 ```
-ERROR:  bitbm25 can't cover column "c" of type point
-HINT:  The supported kinds are integers, floats, numeric, bool, uuid, date, timestamp, timestamptz, their ranges and arrays, text, and jsonb.  See bitbm25 error column-type-unsupported.
+ERROR:  winnow can't cover column "c" of type point
+HINT:  The supported kinds are integers, floats, numeric, bool, uuid, date, timestamp, timestamptz, their ranges and arrays, text, and jsonb.  See winnow error column-type-unsupported.
 ```

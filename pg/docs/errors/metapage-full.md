@@ -2,7 +2,7 @@
 
 ## Message
 
-bitbm25 metapage is full
+winnow metapage is full
 
 ## SQLSTATE
 
@@ -23,7 +23,7 @@ Look for long-running writers, which hold their claims until they finish. VACUUM
 ## Example
 
 ```
-ERROR:  bitbm25 metapage is full
+ERROR:  winnow metapage is full
 DETAIL:  812 pages are claimed by writers in flight.
-HINT:  Run VACUUM on the table: it frees the claims of writers that died.  See bitbm25 error metapage-full.
+HINT:  Run VACUUM on the table: it frees the claims of writers that died.  See winnow error metapage-full.
 ```

@@ -1,14 +1,14 @@
 # Contributing
 
-This guide covers how to build bitbm25 and pg_bitbm25, how to run the test suites, and the two
+This guide covers how to build winnow and pg_winnow, how to run the test suites, and the two
 rules every change follows: tests come first, and hot paths don't get slower.
 
 ## Repository layout
 
 | Path | What it holds |
 |---|---|
-| `src/`, `tests/`, `examples/` | The engine crate `bitbm25`, its conformance tests, and its benchmark programs |
-| `pg/` | The Postgres extension `pg_bitbm25`: `src/` with its in-backend tests (`*_tests.rs`), `specs/` and `expected/` for isolation tests, `t/` for TAP tests, `docs/errors/` and `docs/functions/` |
+| `src/`, `tests/`, `examples/` | The engine crate `winnow`, its conformance tests, and its benchmark programs |
+| `pg/` | The Postgres extension `pg_winnow`: `src/` with its in-backend tests (`*_tests.rs`), `specs/` and `expected/` for isolation tests, `t/` for TAP tests, `docs/errors/` and `docs/functions/` |
 | `packaging/` | Release package definitions, `build.sh` and `smoke.sh` |
 | `scripts/` | Fixture generators and instruction-count gates |
 | `bench/det/` | Deterministic instruction counts for A/B comparisons |
@@ -40,7 +40,7 @@ cargo build
 cargo test
 ```
 
-`cargo test` checks results against the brute-force BM25 reference in `bitbm25::oracle`. Tests of
+`cargo test` checks results against the brute-force BM25 reference in `winnow::oracle`. Tests of
 the large-data tokenizers run only with their cargo features:
 
 ```sh
@@ -84,7 +84,7 @@ into other Postgres installations, because `cargo pgrx init` rewrites the instal
 below, and stop if `cargo pgrx info pg-config 17` or `18` names anything outside it.
 
 ```sh
-export PGRX_HOME="$HOME/.pgrx-bitbm25-tests"
+export PGRX_HOME="$HOME/.pgrx-winnow-tests"
 cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg17 download --pg18 download \
 	--configure-flag=--enable-injection-points \
@@ -184,12 +184,12 @@ These steps leave out four groups of tests:
 - The comparisons with Lead, which skip themselves without `LEAD_PORT`. The next section runs them.
 
 - The cases of `pg/t/050_pending_records.pl` and `pg/t/059_upgrade.pl` that need another build. They
-  skip themselves unless `BITBM25_PREV_INSTALL` names a copy of the Postgres installation with an
-  earlier build installed into it, or `BITBM25_TWO_BUILDS` a directory with two builds of the library.
+  skip themselves unless `WINNOW_PREV_INSTALL` names a copy of the Postgres installation with an
+  earlier build installed into it, or `WINNOW_TWO_BUILDS` a directory with two builds of the library.
 
 - The upgrade from an older Postgres in `pg/t/065_pg_upgrade.pl`. Without a setting, the test upgrades
-  only within one version. Set `BITBM25_OLD_INSTALL` to an installation of Postgres 17 to test the
-  upgrade to 18, as a job in CI does. Install pg_bitbm25 into both with the same features, because
+  only within one version. Set `WINNOW_OLD_INSTALL` to an installation of Postgres 17 to test the
+  upgrade to 18, as a job in CI does. Install pg_winnow into both with the same features, because
   `pg_upgrade` needs every C function of the old one in the new one.
 
 To run some TAP tests alone, name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the
@@ -220,9 +220,9 @@ Run the suite on both Postgres 17 and 18 before you ask for review.
 ## Run the tests that compare with Lead
 
 `pg/t/030_lead_compat.pl`, `031_lead_analysis.pl`, `032_lead_shapes.pl` and
-`033_lead_functions.pl` compare pg_bitbm25 with a running Lead server, PlanetScale's
+`033_lead_functions.pl` compare pg_winnow with a running Lead server, PlanetScale's
 TIN-compatible extension. Without `LEAD_PORT`, the comparisons are skipped. Each test connects as
-`postgres` to `127.0.0.1` on `LEAD_PORT`, creates a database named `bitbm25_lead_<pid>_<epoch>`,
+`postgres` to `127.0.0.1` on `LEAD_PORT`, creates a database named `winnow_lead_<pid>_<epoch>`,
 works only in it, and drops it when the test exits. A test killed by a signal leaves its database
 behind. Run them against a Lead container that you start for them and remove afterwards.
 
@@ -276,7 +276,7 @@ Every change to behaviour starts with a test that fails on the base revision and
 change. A bug fix starts with a test that reproduces the bug. Put the test where the behaviour is
 observed:
 
-- Engine results go in `tests/`, checked against `bitbm25::oracle`.
+- Engine results go in `tests/`, checked against `winnow::oracle`.
 - SQL behaviour goes in `pg/src/*_tests.rs` as a `#[pg_test]`.
 - Concurrency goes in an isolation spec in `pg/specs/`, with its output in `pg/expected/`.
 - Crashes, replicas, restarts and anything that needs its own cluster go in a TAP test in `pg/t/`.

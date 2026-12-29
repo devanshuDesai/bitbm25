@@ -11,17 +11,17 @@ setup
 	-- id 1 scores best, id 60 worst (fewer w1 the higher the id); the rest don't match; about 15
 	-- rows a page (the padding), so R (id 50) is pages away from the first matches
 	INSERT INTO io SELECT g, g % 7, CASE WHEN g <= 60 THEN repeat('w1 ', 61 - g) ELSE 'x y z' END, repeat('p', 400) FROM generate_series(1, 400) g;
-	CREATE INDEX io_idx ON io USING bitbm25 (body, id, i2) WITH (tokenizer = 'whitespace');
+	CREATE INDEX io_idx ON io USING winnow (body, id, i2) WITH (tokenizer = 'whitespace');
 }
 setup		{ VACUUM (ANALYZE) io; }
 teardown	{ DROP TABLE io; }
 
 session s1
-setup		{ SET bitbm25.enable_index_only = on; }
+setup		{ SET winnow.enable_index_only = on; }
 step s1_pages	{ SELECT (ctid::text::point)[0] AS page_of_r, (SELECT max((ctid::text::point)[0]) FROM io WHERE id <= 10) AS last_page_of_top10 FROM io WHERE id = 50; }
 step s1_plan	{ EXPLAIN (COSTS OFF) SELECT id, i2 FROM io WHERE body ==> 'w1'; }
 step s1_begin	{ BEGIN; }
-step s1_open	{ DECLARE cur CURSOR FOR SELECT id, i2 FROM io WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC; }
+step s1_open	{ DECLARE cur CURSOR FOR SELECT id, i2 FROM io WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC; }
 step s1_fetch1	{ FETCH 1 FROM cur; }
 step s1_rest	{ FETCH ALL FROM cur; }
 step s1_commit	{ COMMIT; }

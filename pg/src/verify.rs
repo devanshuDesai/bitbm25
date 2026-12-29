@@ -1,4 +1,4 @@
-//! `bitbm25.verify(index)`: reads every chain and the pending list from pages and checks them
+//! `winnow.verify(index)`: reads every chain and the pending list from pages and checks them
 //! (spec "Cache files").
 
 use pgrx::prelude::*;
@@ -9,7 +9,7 @@ use crate::page::manifest::read_manifest;
 use crate::page::stamp::Kind;
 
 pub(crate) fn corrupt(index: &PgRelation, what: &str, chain: &ChainRef, detail: String) -> ! {
-    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: {what} chain {} is corrupt", index.name(), chain.chain_id))
+    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("winnow index {}: {what} chain {} is corrupt", index.name(), chain.chain_id))
         .detail(detail)
         .hint("Run REINDEX INDEX on the index.")
         .raise()
@@ -44,7 +44,7 @@ impl std::io::Write for Crc {
 /// would read the whole index, and only the caller can tell reuse from a damaged page, by whether the
 /// index changes between two runs.
 pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
-    let index = crate::am::open_bitbm25_index(oid);
+    let index = crate::am::open_winnow_index(oid);
     verify_captured(&index, crate::page::meta::read_meta(&index), deep)
 }
 
@@ -79,7 +79,7 @@ pub(crate) fn verify_captured(index: &PgRelation, meta: crate::page::meta::Meta,
         let path = crate::cache::segment_path(index, meta.incarnation, e);
         match crate::cache::file_crc(&path) {
             Some(Ok(crc)) if crc != e.header_crc => {
-                crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: a cache file is corrupt", index.name())).detail_log(path.display().to_string()).hint("Run REINDEX INDEX on the index; the server log names the file.").raise();
+                crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("winnow index {}: a cache file is corrupt", index.name())).detail_log(path.display().to_string()).hint("Run REINDEX INDEX on the index; the server log names the file.").raise();
             }
             Some(Err(err)) => crate::diag::raise_io(&format!("read {}", path.display()), err),
             _ => {}
@@ -93,8 +93,8 @@ pub(crate) fn verify_captured(index: &PgRelation, meta: crate::page::meta::Meta,
                 corrupt(index, "exclusion", &c, "its bytes differ from what was written (CRC)".into());
             }
             // another exclusion format is old too, as the query's view raises it
-            seg.exclusion_from_bytes(b.as_ref()).unwrap_or_else(|err| match bitbm25::diagnostic(&err) {
-                Some(bitbm25::Diagnostic::Incompatible(_)) => crate::diag::raise_engine(err, crate::diag::EngineAt::Other),
+            seg.exclusion_from_bytes(b.as_ref()).unwrap_or_else(|err| match winnow::diagnostic(&err) {
+                Some(winnow::Diagnostic::Incompatible(_)) => crate::diag::raise_engine(err, crate::diag::EngineAt::Other),
                 _ => corrupt(index, "exclusion", &c, err.to_string()),
             });
         }

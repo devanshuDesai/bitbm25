@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use bitbm25::{Analyzer, BuildOptions, Builder, FieldSpec, Part, Pred, Query, Schema, Search, Segment, Weighting};
+use winnow::{Analyzer, BuildOptions, Builder, FieldSpec, Part, Pred, Query, Schema, Search, Segment, Weighting};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();

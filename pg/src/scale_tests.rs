@@ -12,17 +12,17 @@ mod tests {
     use crate::test_helpers::{cleanup, rows};
     use crate::testing::{manifest_of, meta_of, open_named};
 
-    /// t(id, body): 2,000 rows of words w0–w99, a bitbm25 index on body.
+    /// t(id, body): 2,000 rows of words w0–w99, a winnow index on body.
     fn t_table() {
         Spi::run(
             "CREATE TABLE t (id int, body text);
              INSERT INTO t SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100 FROM generate_series(1, 2000) g;
-             CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace'); ANALYZE t",
+             CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace'); ANALYZE t",
         )
         .unwrap();
     }
 
-    const TOP: &str = "SELECT id FROM t WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+    const TOP: &str = "SELECT id FROM t WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC LIMIT 10";
 
     /// EXPLAIN's output as text (FORMAT XML's `xml` through PL/pgSQL, which takes it as text).
     fn explain(options: &str, sql: &str) -> String {
@@ -40,16 +40,16 @@ mod tests {
         explain("ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF", sql)
     }
 
-    /// The first bitbm25 node of `EXPLAIN (ANALYZE, FORMAT JSON)`'s plan.
+    /// The first winnow node of `EXPLAIN (ANALYZE, FORMAT JSON)`'s plan.
     fn scan_node(sql: &str) -> serde_json::Value {
         fn find(n: &serde_json::Value) -> Option<serde_json::Value> {
-            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("bitbm25")) {
+            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("winnow")) {
                 return Some(n.clone());
             }
             n.get("Plans")?.as_array()?.iter().find_map(find)
         }
         let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0;
-        find(&plan[0]["Plan"]).unwrap_or_else(|| panic!("no bitbm25 node: {plan}"))
+        find(&plan[0]["Plan"]).unwrap_or_else(|| panic!("no winnow node: {plan}"))
     }
 
     /// The value of `label` in EXPLAIN's text output (`label: n`), if it is there.
@@ -113,7 +113,7 @@ mod tests {
     fn top_rows_unpinned() {
         t_table();
         let scores: std::collections::HashMap<i32, f32> = Spi::connect(|c| {
-            c.select("SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1'", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap())).collect()
+            c.select("SELECT id, winnow.score(ctid) FROM t WHERE body ==> 'w1'", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap())).collect()
         });
         let got: Vec<i32> = Spi::connect(|c| c.select(TOP, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
         assert_eq!(got.len(), 10, "{got:?}");
@@ -145,13 +145,13 @@ mod tests {
     fn count_and_aggregate_counters() {
         t_table();
         let text = analyze("SELECT count(*) FROM t WHERE body ==> 'w1'");
-        assert!(text.contains("Custom Scan (bitbm25 count)"), "{text}");
+        assert!(text.contains("Custom Scan (winnow count)"), "{text}");
         assert!(property(&text, "Segments").unwrap() > 0 && property(&text, "Rows Scored").unwrap() > 0, "{text}");
         assert_eq!(property(&text, "Searches"), Some(1), "{text}");
-        Spi::run("CREATE INDEX t_idx2 ON t USING bitbm25 (body, id) WITH (tokenizer = 'whitespace'); DROP INDEX t_idx").unwrap();
+        Spi::run("CREATE INDEX t_idx2 ON t USING winnow (body, id) WITH (tokenizer = 'whitespace'); DROP INDEX t_idx").unwrap();
         let q = "SELECT sum(id), max(id) FROM t WHERE body ==> 'w1'";
         let text = analyze(q);
-        assert!(text.contains("Custom Scan (bitbm25 count)"), "{text}");
+        assert!(text.contains("Custom Scan (winnow count)"), "{text}");
         assert!(property(&text, "Segments").unwrap() > 0 && property(&text, "Rows Scored").unwrap() > 0, "{text}");
         let sum: i64 = Spi::get_one(q).unwrap().unwrap();
         let want: i64 = Spi::get_one("SELECT sum(id) FROM t WHERE body ~ '(^| )w1( |$)'").unwrap().unwrap();
@@ -204,22 +204,22 @@ mod tests {
         t_table();
         Spi::run(
             "ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON t USING (id % 2 = 0);
-             CREATE ROLE bitbm25_policy; GRANT SELECT ON t TO bitbm25_policy; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_policy;
-             CREATE ROLE bitbm25_ids; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_ids;
-             CREATE VIEW v AS SELECT id FROM t WHERE body ==> 'w1'; GRANT SELECT ON v TO bitbm25_ids; ALTER TABLE t DISABLE ROW LEVEL SECURITY",
+             CREATE ROLE winnow_policy; GRANT SELECT ON t TO winnow_policy; GRANT USAGE ON SCHEMA winnow TO winnow_policy;
+             CREATE ROLE winnow_ids; GRANT USAGE ON SCHEMA winnow TO winnow_ids;
+             CREATE VIEW v AS SELECT id FROM t WHERE body ==> 'w1'; GRANT SELECT ON v TO winnow_ids; ALTER TABLE t DISABLE ROW LEVEL SECURITY",
         )
         .unwrap();
         let q = "SELECT id FROM t WHERE body ==> 'w1' LIMIT 5";
         let text = analyze(q);
         assert!(property(&text, "Rows Scored").is_some() && !text.contains("Engine Counters"), "{text}");
-        Spi::run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; SET ROLE bitbm25_policy").unwrap();
+        Spi::run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; SET ROLE winnow_policy").unwrap();
         let text = analyze(q);
-        assert!(text.contains("Custom Scan (bitbm25)"), "{text}");
+        assert!(text.contains("Custom Scan (winnow)"), "{text}");
         assert!(text.contains("Engine Counters: hidden (row-level security)") && property(&text, "Rows Scored").is_none() && property(&text, "Pending Rows Searched").is_none(), "{text}");
         assert!(property(&text, "Heap Fetches").is_some_and(|n| n > 0), "{text}");
-        Spi::run("RESET ROLE; ALTER TABLE t DISABLE ROW LEVEL SECURITY; GRANT SELECT (id) ON t TO bitbm25_ids; SET ROLE bitbm25_ids").unwrap();
+        Spi::run("RESET ROLE; ALTER TABLE t DISABLE ROW LEVEL SECURITY; GRANT SELECT (id) ON t TO winnow_ids; SET ROLE winnow_ids").unwrap();
         let text = analyze("SELECT id FROM v LIMIT 5");
-        assert!(text.contains("Custom Scan (bitbm25)"), "{text}");
+        assert!(text.contains("Custom Scan (winnow)"), "{text}");
         assert!(text.contains("Engine Counters: hidden (row-level security)") && property(&text, "Rows Scored").is_none(), "{text}");
         assert!(property(&text, "Heap Fetches").is_some(), "{text}");
     }
@@ -230,28 +230,28 @@ mod tests {
         Spi::run(
             "CREATE TABLE c (id int, title text, body text);
              INSERT INTO c SELECT g, 'x' || g % 3, 'y' || g % 5 FROM generate_series(1, 100) g;
-             CREATE INDEX ix_t ON c USING bitbm25 (title); CREATE INDEX ix_b ON c USING bitbm25 (body); ANALYZE c",
+             CREATE INDEX ix_t ON c USING winnow (title); CREATE INDEX ix_b ON c USING winnow (body); ANALYZE c",
         )
         .unwrap();
-        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        Spi::run("SET winnow.debug_multi_index = 'intersect'").unwrap();
         crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = Some(vec!["ix_t".into()]));
         let text = analyze("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1'");
         crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = None);
-        Spi::run("RESET bitbm25.debug_multi_index").unwrap();
-        assert!(text.contains("Custom Scan (bitbm25 multi)") && text.contains("Combine: intersect"), "{text}");
+        Spi::run("RESET winnow.debug_multi_index").unwrap();
+        assert!(text.contains("Custom Scan (winnow multi)") && text.contains("Combine: intersect"), "{text}");
         assert!(text.contains("Rows Read: ix_t 34") && property(&text, "Probes").is_some(), "{text}");
         // 7 rows match both: each one returned or filtered out was fetched
         let removed = property(&text, "Rows Removed by Filter").unwrap_or(0);
         assert!(property(&text, "Segments").is_some_and(|n| n > 0) && property(&text, "Heap Fetches") == Some(7 + removed), "{text}");
     }
 
-    /// s(id, body, n, x): 2,000 rows (fillfactor 50), a bitbm25 index on (body, n); 500 rows
+    /// s(id, body, n, x): 2,000 rows (fillfactor 50), a winnow index on (body, n); 500 rows
     /// HOT-updated on x (not indexed), 100 deleted, none vacuumed.
     fn s_table() {
         Spi::run(
             "CREATE TABLE s (id int, body text, n int, x int) WITH (fillfactor = 50);
              INSERT INTO s SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100, g % 37, 0 FROM generate_series(1, 2000) g;
-             CREATE INDEX s_idx ON s USING bitbm25 (body, n) WITH (tokenizer = 'whitespace'); ANALYZE s;
+             CREATE INDEX s_idx ON s USING winnow (body, n) WITH (tokenizer = 'whitespace'); ANALYZE s;
              UPDATE s SET x = 1 WHERE id % 4 = 0; DELETE FROM s WHERE id % 20 = 1",
         )
         .unwrap();
@@ -261,11 +261,11 @@ mod tests {
 
     /// The same rows, scores and order with the read stream on as off.
     fn stream_equals_fetch(sql: &str) -> usize {
-        Spi::run("SET bitbm25.enable_read_stream = off").unwrap();
+        Spi::run("SET winnow.enable_read_stream = off").unwrap();
         let off = rows(sql);
-        Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
+        Spi::run("SET winnow.enable_read_stream = on").unwrap();
         let on = rows(sql);
-        Spi::run("RESET bitbm25.enable_read_stream").unwrap();
+        Spi::run("RESET winnow.enable_read_stream").unwrap();
         assert_eq!(on, off, "{sql}");
         on.len()
     }
@@ -279,15 +279,15 @@ mod tests {
         for k in 0..20 {
             let q = format!("body ==> 'w{k}'");
             n += stream_equals_fetch(&format!("SELECT id FROM s WHERE {q}"));
-            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE {q}"));
-            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
-            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE {q} ORDER BY bitbm25.score(ctid) DESC"));
+            stream_equals_fetch(&format!("SELECT id, winnow.score(ctid) FROM s WHERE {q}"));
+            stream_equals_fetch(&format!("SELECT id, winnow.score(ctid) FROM s WHERE {q} ORDER BY winnow.score(ctid) DESC LIMIT 10"));
+            stream_equals_fetch(&format!("SELECT id, winnow.score(ctid) FROM s WHERE {q} ORDER BY winnow.score(ctid) DESC"));
             stream_equals_fetch(&format!("SELECT id FROM s WHERE {q} ORDER BY n, id"));
             stream_equals_fetch(&format!("SELECT id FROM s WHERE body ==> 'w{k}' OR body ==> 'w{}' AND id > 5", k + 1));
         }
         assert!(n > 500, "{n}");
         // many batches (each at most effective_io_concurrency rows), the stream reset at each
-        let many = stream_equals_fetch("SELECT id, bitbm25.score(ctid) FROM s WHERE body ==> 'w1 OR w2 OR w3 OR w4 OR w5 OR w6 OR w7 OR w8' ORDER BY bitbm25.score(ctid) DESC");
+        let many = stream_equals_fetch("SELECT id, winnow.score(ctid) FROM s WHERE body ==> 'w1 OR w2 OR w3 OR w4 OR w5 OR w6 OR w7 OR w8' ORDER BY winnow.score(ctid) DESC");
         assert!(many >= 400, "{many}");
     }
 
@@ -295,9 +295,9 @@ mod tests {
     #[pg_test]
     fn read_stream_heap_pages() {
         t_table();
-        Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
+        Spi::run("SET winnow.enable_read_stream = on").unwrap();
         let text = analyze("SELECT id FROM t WHERE body ==> 'w1'");
-        Spi::run("RESET bitbm25.enable_read_stream").unwrap();
+        Spi::run("RESET winnow.enable_read_stream").unwrap();
         let pages: i64 = Spi::get_one("SELECT count(DISTINCT (ctid::text::point)[0]) FROM t WHERE body ==> 'w1'").unwrap().unwrap();
         assert_eq!(property(&text, "Heap Pages"), Some(pages), "{text}");
     }
@@ -308,7 +308,7 @@ mod tests {
         t_table();
         // the ordered scan's read-ahead is what's checked (pinned as explain_counters_every_format)
         Spi::run("SET LOCAL enable_sort = off").unwrap();
-        Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
+        Spi::run("SET winnow.enable_read_stream = on").unwrap();
         let text = analyze(TOP);
         assert_eq!(property(&text, "Searches"), Some(1), "{text}");
         assert_eq!(property(&text, "Heap Fetches"), Some(10), "{text}");
@@ -320,7 +320,7 @@ mod tests {
         s_table();
         Spi::run("SET effective_io_concurrency = 0").unwrap();
         for k in 0..5 {
-            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE body ==> 'w{k}' ORDER BY bitbm25.score(ctid) DESC"));
+            stream_equals_fetch(&format!("SELECT id, winnow.score(ctid) FROM s WHERE body ==> 'w{k}' ORDER BY winnow.score(ctid) DESC"));
             stream_equals_fetch(&format!("SELECT id FROM s WHERE body ==> 'w{k}'"));
         }
     }
@@ -342,7 +342,7 @@ mod tests {
                  CASE WHEN g % 13 = 0 THEN NULL WHEN g % 23 = 0 THEN 'empty'::int4range ELSE int4range(g, g + 10) END, ARRAY[g, NULL], g,
                  'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100
                FROM generate_series(1, 2000) g;
-             CREATE INDEX u_idx ON u USING bitbm25 (body, id, i2, i8, f4, f8, n, na, b, d, ts, tz, uu, k bitbm25_keyword_ops, v bitbm25_keyword_ops, r, ia)
+             CREATE INDEX u_idx ON u USING winnow (body, id, i2, i8, f4, f8, n, na, b, d, ts, tz, uu, k winnow_keyword_ops, v winnow_keyword_ops, r, ia)
                WITH (tokenizer = 'whitespace');
              ANALYZE u"#,
         )
@@ -359,13 +359,13 @@ mod tests {
 
     /// `sql`'s rows with index-only output on (planned: checked) and off: equal.
     fn index_only_equals_heap(sql: &str) -> usize {
-        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        Spi::run("SET winnow.enable_index_only = on").unwrap();
         let plan = explain("COSTS OFF", sql);
         assert!(plan.contains("Output From Index:"), "{sql}\n{plan}");
         let on = texts(sql);
-        Spi::run("SET bitbm25.enable_index_only = off").unwrap();
+        Spi::run("SET winnow.enable_index_only = off").unwrap();
         let off = texts(sql);
-        Spi::run("RESET bitbm25.enable_index_only").unwrap();
+        Spi::run("RESET winnow.enable_index_only").unwrap();
         assert_eq!(on, off, "{sql}");
         on.len()
     }
@@ -380,15 +380,15 @@ mod tests {
         for w in ["w1", "w7", "w13 OR w2", "w0"] {
             let q = format!("body ==> '{w}'");
             n += index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE {q}"));
-            index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 50"));
-            index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE {q} ORDER BY bitbm25.score(ctid) DESC"));
+            index_only_equals_heap(&format!("SELECT {U_COLS}, winnow.score(ctid) FROM u WHERE {q} ORDER BY winnow.score(ctid) DESC LIMIT 50"));
+            index_only_equals_heap(&format!("SELECT {U_COLS}, winnow.score(ctid) FROM u WHERE {q} ORDER BY winnow.score(ctid) DESC"));
             index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE {q} ORDER BY i8 DESC, id LIMIT 30"));
             index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE {q} AND i2 > 20 AND k IS NOT NULL"));
         }
         assert!(n > 100, "{n}");
         // no heap fetch: every page reads all-visible
-        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
-        let text = analyze(&format!("SELECT {U_COLS} FROM u WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 50"));
+        Spi::run("SET winnow.enable_index_only = on").unwrap();
+        let text = analyze(&format!("SELECT {U_COLS} FROM u WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC LIMIT 50"));
         assert_eq!(property(&text, "Heap Fetches"), Some(0), "{text}");
         // half the pages all-visible: the rest fetched, the values the same
         crate::scale::TEST_ALL_VISIBLE.store(2, Relaxed);
@@ -396,7 +396,7 @@ mod tests {
         assert!(property(&text, "Heap Fetches").is_some_and(|f| f > 0), "{text}");
         for w in ["w1", "w13 OR w2"] {
             index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE body ==> '{w}'"));
-            index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE body ==> '{w}' ORDER BY bitbm25.score(ctid) DESC"));
+            index_only_equals_heap(&format!("SELECT {U_COLS}, winnow.score(ctid) FROM u WHERE body ==> '{w}' ORDER BY winnow.score(ctid) DESC"));
         }
         crate::scale::TEST_ALL_VISIBLE.store(0, Relaxed);
     }
@@ -409,8 +409,8 @@ mod tests {
         crate::scale::TEST_ALL_VISIBLE.store(1, Relaxed);
         index_only_equals_heap("SELECT id, i8 FROM u WHERE body ==> 'w1' OR body ==> 'w2'");
         index_only_equals_heap("SELECT id, i8 FROM u WHERE body ==> 'w1' OR body ==> 'w2' AND id > 5");
-        index_only_equals_heap("SELECT id, bitbm25.score(ctid) FROM u WHERE (body ==> 'w1' OR body ==> 'w2') AND i2 < 50 ORDER BY bitbm25.score(ctid) DESC LIMIT 20");
-        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        index_only_equals_heap("SELECT id, winnow.score(ctid) FROM u WHERE (body ==> 'w1' OR body ==> 'w2') AND i2 < 50 ORDER BY winnow.score(ctid) DESC LIMIT 20");
+        Spi::run("SET winnow.enable_index_only = on").unwrap();
         let plan = explain("COSTS OFF", "SELECT id FROM u WHERE body ==> k");
         assert!(!plan.contains("Output From Index"), "{plan}");
         crate::scale::TEST_ALL_VISIBLE.store(0, Relaxed);
@@ -422,10 +422,10 @@ mod tests {
     #[pg_test]
     fn index_only_read_ahead() {
         u_table();
-        Spi::run("SET bitbm25.enable_read_stream = on; SET effective_io_concurrency = 16").unwrap();
+        Spi::run("SET winnow.enable_read_stream = on; SET effective_io_concurrency = 16").unwrap();
         for mode in [1, 2] {
             crate::scale::TEST_ALL_VISIBLE.store(mode, Relaxed);
-            let n = index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE body ==> 'w1 OR w2 OR w3 OR w4 OR w5' ORDER BY bitbm25.score(ctid) DESC LIMIT 200"));
+            let n = index_only_equals_heap(&format!("SELECT {U_COLS}, winnow.score(ctid) FROM u WHERE body ==> 'w1 OR w2 OR w3 OR w4 OR w5' ORDER BY winnow.score(ctid) DESC LIMIT 200"));
             assert_eq!(n, 200);
         }
         crate::scale::TEST_ALL_VISIBLE.store(0, Relaxed);
@@ -435,7 +435,7 @@ mod tests {
     #[pg_test]
     fn index_only_not_planned() {
         u_table();
-        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        Spi::run("SET winnow.enable_index_only = on").unwrap();
         let not = |sql: &str| {
             let plan = explain("COSTS OFF", sql);
             assert!(!plan.contains("Output From Index"), "{sql}\n{plan}");
@@ -451,26 +451,26 @@ mod tests {
         not(&format!("SELECT na FROM u {w}"));
         not(&format!("SELECT x FROM u {w}"));
         not(&format!("SELECT u FROM u {w}"));
-        not(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM u {w}"));
-        not(&format!("SELECT id, bitbm25.max_score(ctid) FROM u {w}"));
+        not(&format!("SELECT id, winnow.score(ctid, dense_ratio => NULL, k1 => 2) FROM u {w}"));
+        not(&format!("SELECT id, winnow.max_score(ctid) FROM u {w}"));
         // no column of the row at all: the heap path, its plan as with the switch off
         let none = format!("SELECT 1 FROM u {w}");
         not(&none);
         let on = texts(&none);
-        Spi::run("SET bitbm25.enable_index_only = off").unwrap();
+        Spi::run("SET winnow.enable_index_only = off").unwrap();
         assert_eq!(on, texts(&none));
         not(&format!("SELECT id FROM u {w}"));
-        Spi::run("SET bitbm25.enable_index_only = on; SET enable_indexonlyscan = off").unwrap();
+        Spi::run("SET winnow.enable_index_only = on; SET enable_indexonlyscan = off").unwrap();
         not(&format!("SELECT id FROM u {w}"));
     }
 
     /// authors(id pk, name) 200 rows; `posts`-like table `name` (author_id declared `fk`) 5,000
-    /// rows, a bitbm25 index on (body, id, author_id).
+    /// rows, a winnow index on (body, id, author_id).
     fn posts_table(name: &str, fk: &str) {
         Spi::run(&format!(
             "CREATE TABLE {name} (id int, author_id int {fk}, body text);
              INSERT INTO {name} SELECT g, 1 + g % 200, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 5000) g;
-             CREATE INDEX {name}_idx ON {name} USING bitbm25 (body, id, author_id) WITH (tokenizer = 'whitespace');
+             CREATE INDEX {name}_idx ON {name} USING winnow (body, id, author_id) WITH (tokenizer = 'whitespace');
              ANALYZE {name}"
         ))
         .unwrap();
@@ -479,17 +479,17 @@ mod tests {
     fn fk_tables() {
         Spi::run("CREATE TABLE authors (id int PRIMARY KEY, name text); INSERT INTO authors SELECT g, 'a' || g FROM generate_series(1, 200) g; ANALYZE authors").unwrap();
         posts_table("posts", "NOT NULL REFERENCES authors");
-        Spi::run("SET bitbm25.enable_join_limit_hint = on").unwrap();
+        Spi::run("SET winnow.enable_join_limit_hint = on").unwrap();
     }
 
-    const JOIN: &str = "SELECT p.id, a.name FROM posts p JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1' ORDER BY bitbm25.score(p.ctid) DESC LIMIT 10";
+    const JOIN: &str = "SELECT p.id, a.name FROM posts p JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1' ORDER BY winnow.score(p.ctid) DESC LIMIT 10";
 
     /// `sql`'s rows (as text) with the hint on and off: equal.
     fn hint_equals_off(sql: &str) {
         let on = texts(sql);
-        Spi::run("SET bitbm25.enable_join_limit_hint = off").unwrap();
+        Spi::run("SET winnow.enable_join_limit_hint = off").unwrap();
         let off = texts(sql);
-        Spi::run("SET bitbm25.enable_join_limit_hint = on").unwrap();
+        Spi::run("SET winnow.enable_join_limit_hint = on").unwrap();
         assert_eq!(on, off, "{sql}");
         assert!(!on.is_empty(), "{sql}");
     }
@@ -500,7 +500,7 @@ mod tests {
         let plan = explain("COSTS OFF", JOIN);
         assert!(plan.contains("Join Limit Hint: 10"), "{plan}");
         hint_equals_off(JOIN);
-        Spi::run("SET bitbm25.enable_join_limit_hint = off").unwrap();
+        Spi::run("SET winnow.enable_join_limit_hint = off").unwrap();
         let plan = explain("COSTS OFF", JOIN);
         assert!(!plan.contains("Join Limit Hint"), "{plan}");
     }
@@ -517,7 +517,7 @@ mod tests {
             assert!(!plan.contains("Join Limit Hint"), "{sql}\n{plan}");
         };
         let from = "FROM posts p JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1'";
-        let top = "ORDER BY bitbm25.score(p.ctid) DESC";
+        let top = "ORDER BY winnow.score(p.ctid) DESC";
         refused(&format!("SELECT p.id, a.name FROM posts p LEFT JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1' {top} LIMIT 10"));
         for t in ["posts_null", "posts_nv", "posts_def"] {
             refused(&format!("SELECT p.id, a.name FROM {t} p JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1' {top} LIMIT 10"));
@@ -525,19 +525,19 @@ mod tests {
         refused(&format!("SELECT p.id, a.name {from} AND a.name <> 'x' {top} LIMIT 10"));
         refused(&format!("SELECT p.id, a.name {from} {top} FETCH FIRST 10 ROWS WITH TIES"));
         refused(&format!("SELECT p.id, a.name {from} {top} LIMIT 10 FOR UPDATE"));
-        refused(&format!("SELECT DISTINCT p.id, a.name, bitbm25.score(p.ctid) {from} {top} LIMIT 10"));
-        refused(&format!("SELECT a.name, count(*) {from} GROUP BY a.name, bitbm25.score(p.ctid) {top} LIMIT 10"));
+        refused(&format!("SELECT DISTINCT p.id, a.name, winnow.score(p.ctid) {from} {top} LIMIT 10"));
+        refused(&format!("SELECT a.name, count(*) {from} GROUP BY a.name, winnow.score(p.ctid) {top} LIMIT 10"));
         refused(&format!("SELECT p.id, row_number() OVER () {from} {top} LIMIT 10"));
         refused(&format!("SELECT p.id, generate_series(1, 2) {from} {top} LIMIT 10"));
         refused(&format!("SELECT p.id, a.name FROM posts p JOIN authors a ON p.author_id = a.id + 0 WHERE p.body ==> 'w1' {top} LIMIT 10"));
-        Spi::run("CREATE INDEX authors_idx ON authors USING bitbm25 (name) WITH (tokenizer = 'whitespace')").unwrap();
-        refused(&format!("SELECT p.id, a.name {from} AND a.name ==> 'a1' ORDER BY bitbm25.score(p.ctid) + bitbm25.score(a.ctid) DESC LIMIT 10"));
+        Spi::run("CREATE INDEX authors_idx ON authors USING winnow (name) WITH (tokenizer = 'whitespace')").unwrap();
+        refused(&format!("SELECT p.id, a.name {from} AND a.name ==> 'a1' ORDER BY winnow.score(p.ctid) + winnow.score(a.ctid) DESC LIMIT 10"));
         Spi::run("DROP INDEX authors_idx").unwrap();
         // row-level security on authors, for a role it applies to
         Spi::run(
-            "CREATE ROLE bitbm25_hint_reader; GRANT SELECT ON authors, posts TO bitbm25_hint_reader; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_hint_reader;
+            "CREATE ROLE winnow_hint_reader; GRANT SELECT ON authors, posts TO winnow_hint_reader; GRANT USAGE ON SCHEMA winnow TO winnow_hint_reader;
              ALTER TABLE authors ENABLE ROW LEVEL SECURITY; CREATE POLICY everyone ON authors USING (true);
-             SET ROLE bitbm25_hint_reader",
+             SET ROLE winnow_hint_reader",
         )
         .unwrap();
         refused(JOIN);
@@ -560,10 +560,10 @@ mod tests {
     fn join_hint_prices_the_k_rows() {
         fk_tables();
         Spi::run("SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_sort = off").unwrap();
-        let alone = |tail: &str| node_costs(&format!("SELECT p.id FROM posts p WHERE p.body ==> 'w1' ORDER BY bitbm25.score(p.ctid) DESC{tail}"), "Custom Scan");
+        let alone = |tail: &str| node_costs(&format!("SELECT p.id FROM posts p WHERE p.body ==> 'w1' ORDER BY winnow.score(p.ctid) DESC{tail}"), "Custom Scan");
         assert!(explain("COSTS OFF", JOIN).contains("Join Limit Hint: 10"));
         assert_eq!(node_costs(JOIN, "Custom Scan"), alone(" LIMIT 10"), "the hinted scan");
-        Spi::run("SET LOCAL bitbm25.enable_join_limit_hint = off").unwrap();
+        Spi::run("SET LOCAL winnow.enable_join_limit_hint = off").unwrap();
         assert_eq!(node_costs(JOIN, "Custom Scan"), alone(""), "the scan without the hint");
     }
 
@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(property(&text, "Searches"), Some(1), "{text}");
     }
 
-    /// `sql`'s error as the current role: (SQLSTATE, bitbm25 error id from its HINT, if any).
+    /// `sql`'s error as the current role: (SQLSTATE, winnow error id from its HINT, if any).
     fn refusal(tag: &str, sql: &str) -> (String, String) {
         Spi::run(&format!(
             "CREATE OR REPLACE FUNCTION pg_temp.refusal_{tag}() RETURNS text[] LANGUAGE plpgsql AS $f$
@@ -611,7 +611,7 @@ mod tests {
         ))
         .unwrap();
         let f: Vec<String> = Spi::get_one::<Vec<Option<String>>>(&format!("SELECT pg_temp.refusal_{tag}()")).unwrap().expect("no error").into_iter().map(|x| x.unwrap_or_default()).collect();
-        let id = f[1].rsplit("See bitbm25 error ").next().unwrap_or("").trim_end_matches('.').to_string();
+        let id = f[1].rsplit("See winnow error ").next().unwrap_or("").trim_end_matches('.').to_string();
         (f[0].clone(), id)
     }
 
@@ -626,28 +626,28 @@ mod tests {
         t_table();
         Spi::run("INSERT INTO t SELECT g, 'w' || g % 100 FROM generate_series(2001, 2200) g").unwrap();
         cleanup("t_idx");
-        let cache = one("SELECT bitbm25.cache_bytes('t_idx')");
+        let cache = one("SELECT winnow.cache_bytes('t_idx')");
         assert!(cache > 0);
-        assert_eq!(one("SELECT bitbm25.prewarm('t_idx')"), cache);
-        assert_eq!(one("SELECT bitbm25.prewarm('t_idx', 'all')"), cache + one("SELECT pg_relation_size('t_idx')"));
+        assert_eq!(one("SELECT winnow.prewarm('t_idx')"), cache);
+        assert_eq!(one("SELECT winnow.prewarm('t_idx', 'all')"), cache + one("SELECT pg_relation_size('t_idx')"));
         let rel = open_named("t_idx");
         let meta = meta_of("t_idx");
         let path = crate::cache::segment_path(&rel, meta.incarnation, &manifest_of("t_idx").segments[0]);
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(one("SELECT bitbm25.prewarm('t_idx')"), cache);
+        assert_eq!(one("SELECT winnow.prewarm('t_idx')"), cache);
         assert!(path.exists());
     }
 
     #[pg_test]
     fn prewarm_refusals() {
         t_table();
-        assert_eq!(refusal("mode", "SELECT bitbm25.prewarm('t_idx', 'x')"), ("22023".into(), "invalid-input".into()));
+        assert_eq!(refusal("mode", "SELECT winnow.prewarm('t_idx', 'x')"), ("22023".into(), "invalid-input".into()));
         Spi::run("CREATE INDEX t_btree ON t (id)").unwrap();
-        assert_eq!(refusal("btree", "SELECT bitbm25.prewarm('t_btree')").1, "not-a-bitbm25-index");
-        Spi::run("CREATE ROLE bitbm25_pw; SET ROLE bitbm25_pw").unwrap();
-        assert_eq!(refusal("noexec", "SELECT bitbm25.prewarm('t_idx')").0, "42501");
-        Spi::run("RESET ROLE; GRANT EXECUTE ON FUNCTION bitbm25.prewarm(regclass, text) TO bitbm25_pw; SET ROLE bitbm25_pw").unwrap();
-        assert_eq!(refusal("nosel", "SELECT bitbm25.prewarm('t_idx')").1, "permission-denied");
+        assert_eq!(refusal("btree", "SELECT winnow.prewarm('t_btree')").1, "not-a-winnow-index");
+        Spi::run("CREATE ROLE winnow_pw; SET ROLE winnow_pw").unwrap();
+        assert_eq!(refusal("noexec", "SELECT winnow.prewarm('t_idx')").0, "42501");
+        Spi::run("RESET ROLE; GRANT EXECUTE ON FUNCTION winnow.prewarm(regclass, text) TO winnow_pw; SET ROLE winnow_pw").unwrap();
+        assert_eq!(refusal("nosel", "SELECT winnow.prewarm('t_idx')").1, "permission-denied");
         Spi::run("RESET ROLE").unwrap();
     }
 }

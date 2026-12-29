@@ -1,6 +1,6 @@
 //! Planning the custom scan (spec "The predicate plan", "Index choice"; plan Task 7). For a plain
-//! table with `==>` anywhere in its restrictions, the hook chooses the one bitbm25 index that
-//! covers every leaf, builds the restriction tree for it, binds the table's `bitbm25.score` calls
+//! table with `==>` anywhere in its restrictions, the hook chooses the one winnow index that
+//! covers every leaf, builds the restriction tree for it, binds the table's `winnow.score` calls
 //! to its scan, and replaces the table's paths with the scan's: unordered, ordered by the query's
 //! sort keys the scan supplies, or the matcher scan when the index can't narrow the tree. A table
 //! with no `==>` but filters on a covering index gets filter-only paths beside its others.
@@ -8,7 +8,7 @@
 use std::ffi::{c_void, CStr, CString};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
-use bitbm25::SortKey;
+use winnow::SortKey;
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
@@ -17,16 +17,16 @@ use super::{match_operators, MatchOps};
 use crate::scan::Elements;
 
 pub(crate) static mut PATH_METHODS: pg_sys::CustomPathMethods =
-    pg_sys::CustomPathMethods { CustomName: c"bitbm25".as_ptr(), PlanCustomPath: Some(plan_custom_path), ReparameterizeCustomPathByChild: None };
+    pg_sys::CustomPathMethods { CustomName: c"winnow".as_ptr(), PlanCustomPath: Some(plan_custom_path), ReparameterizeCustomPathByChild: None };
 
-pub(crate) static mut SCAN_METHODS: pg_sys::CustomScanMethods = pg_sys::CustomScanMethods { CustomName: c"bitbm25".as_ptr(), CreateCustomScanState: Some(create_state) };
+pub(crate) static mut SCAN_METHODS: pg_sys::CustomScanMethods = pg_sys::CustomScanMethods { CustomName: c"winnow".as_ptr(), CreateCustomScanState: Some(create_state) };
 
 /// A scan over several sources (spec "Counts and aggregates": its own methods, so the count and
 /// aggregate hooks, which take 0b's row paths, never read one as a single-index plan).
 pub(crate) static mut MULTI_PATH_METHODS: pg_sys::CustomPathMethods =
-    pg_sys::CustomPathMethods { CustomName: c"bitbm25 multi".as_ptr(), PlanCustomPath: Some(plan_custom_path), ReparameterizeCustomPathByChild: None };
+    pg_sys::CustomPathMethods { CustomName: c"winnow multi".as_ptr(), PlanCustomPath: Some(plan_custom_path), ReparameterizeCustomPathByChild: None };
 
-pub(crate) static mut MULTI_SCAN_METHODS: pg_sys::CustomScanMethods = pg_sys::CustomScanMethods { CustomName: c"bitbm25 multi".as_ptr(), CreateCustomScanState: Some(create_state) };
+pub(crate) static mut MULTI_SCAN_METHODS: pg_sys::CustomScanMethods = pg_sys::CustomScanMethods { CustomName: c"winnow multi".as_ptr(), CreateCustomScanState: Some(create_state) };
 
 /// Registers the scans' methods by name (plans are copied and read back by it), in `_PG_init`.
 pub(crate) fn register() {
@@ -47,32 +47,32 @@ pub(crate) static ENABLE_INDEX_PROBE: pgrx::GucSetting<bool> = pgrx::GucSetting:
 /// Registers the planner's settings, in `_PG_init`.
 pub(crate) fn register_gucs() {
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.enable_matcher_scan",
-        c"Lets a query whose bitbm25 index can't narrow it run as a matcher scan (a heap scan that tests each row).",
+        c"winnow.enable_matcher_scan",
+        c"Lets a query whose winnow index can't narrow it run as a matcher scan (a heap scan that tests each row).",
         c"Off: such queries raise an error instead.",
         &ENABLE_MATCHER_SCAN,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.enable_index_probe",
-        c"Lets a bitbm25 scan read another Postgres index's bitmap for a restriction its bitbm25 indexes don't cover.",
+        c"winnow.enable_index_probe",
+        c"Lets a winnow scan read another Postgres index's bitmap for a restriction its winnow indexes don't cover.",
         c"Off: such a restriction is a filter on the scan's rows.",
         &ENABLE_INDEX_PROBE,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.debug_timing",
-        c"Emits a NOTICE with each bitbm25 scan's start stages, in microseconds (for profiling).",
+        c"winnow.debug_timing",
+        c"Emits a NOTICE with each winnow scan's start stages, in microseconds (for profiling).",
         c"",
         &DEBUG_TIMING,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.planner_warnings",
-        c"Emits a NOTICE whenever the planner takes a slower bitbm25 path, and why.",
+        c"winnow.planner_warnings",
+        c"Emits a NOTICE whenever the planner takes a slower winnow path, and why.",
         c"A restriction not pushed down, a matcher scan, a LIMIT not used to stop the scan.",
         &PLANNER_WARNINGS,
         pgrx::GucContext::Userset,
@@ -102,15 +102,15 @@ pub(crate) struct Private {
     /// An ordered scan's first cursor refill under a LIMIT: the matches it expects to read for k
     /// rows to pass its quals (`cost::first_refill`), else -1.
     pub(crate) first: i64,
-    /// The `bitbm25.score` calls bound to this scan: their binding key, policy and variants.
+    /// The `winnow.score` calls bound to this scan: their binding key, policy and variants.
     pub(crate) scores: super::variants::Scores,
-    /// This scan's key, for `bitbm25.leaf(S, i)` in its quals.
+    /// This scan's key, for `winnow.leaf(S, i)` in its quals.
     pub(crate) scan_key: i64,
     /// Why the statement's aggregates over this scan stay with Postgres (empty: they don't, or
     /// there are none), for EXPLAIN.
     pub(crate) agg_note: String,
     pub(crate) tree: Tree,
-    /// Leaves on several indexes (Tasks 16-17): the other bitbm25 indexes, source 1 onward
+    /// Leaves on several indexes (Tasks 16-17): the other winnow indexes, source 1 onward
     /// (`index` is source 0); empty for one index.
     pub(crate) sources: Vec<pg_sys::Oid>,
     /// A streamed multi-source plan (`Mode::Multi`).
@@ -156,7 +156,7 @@ impl Private {
     }
 
     /// Whether an ordered scan's engine cursor grows eightfold from refill to refill (a column
-    /// order with no LIMIT to go by: `bitbm25::Cursor`); otherwise it doubles.
+    /// order with no LIMIT to go by: `winnow::Cursor`); otherwise it doubles.
     pub(crate) fn eightfold(&self) -> bool {
         self.k <= 0 && self.keys.iter().any(|k| matches!(k, SortKey::Column { .. }))
     }
@@ -226,7 +226,7 @@ impl Private {
             0 => Mode::Row,
             1 => Mode::Matcher,
             2 => Mode::Multi,
-            b => panic!("a bitbm25 plan's mode byte {b}"),
+            b => panic!("a winnow plan's mode byte {b}"),
         };
         let n = u16::from_le_bytes(take(2).try_into().unwrap());
         let (mut keys, mut key_names) = (Vec::new(), Vec::new());
@@ -358,7 +358,7 @@ pub(crate) fn warn(what: impl FnOnce() -> String) {
     if PLANNER_WARNINGS.get() {
         let what = what();
         NOTICES.fetch_add(1, Relaxed);
-        pgrx::notice!("bitbm25: {what}");
+        pgrx::notice!("winnow: {what}");
         #[cfg(any(test, feature = "pg_test"))]
         WARNINGS.with(|w| w.borrow_mut().push(what));
     }
@@ -391,7 +391,7 @@ pub(crate) unsafe fn check_same_settings(indexes: &[*mut pg_sys::IndexOptInfo], 
         if let Some(&other) = indexes.iter().find(|&&i| field_settings(i, left) != s) {
             let mut names = [name_of((*first).indexoid), name_of((*other).indexoid)];
             names.sort();
-            crate::diag::Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} hold the searched column with different settings; drop one", names[0], names[1]))
+            crate::diag::Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("winnow indexes {} and {} hold the searched column with different settings; drop one", names[0], names[1]))
                 .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
                 .raise();
         }
@@ -404,13 +404,13 @@ pub(crate) unsafe fn check_same_settings(indexes: &[*mut pg_sys::IndexOptInfo], 
 /// lowest oid.
 /// No index covering every leaf: a cover (leaves on several indexes, Tasks 16-17), greedy — the
 /// index holding the most leaves not yet held, ties by fewest pages, then lowest oid.
-/// Returns the cover and every live bitbm25 index of the relation (filter sources come from them).
+/// Returns the cover and every live winnow index of the relation (filter sources come from them).
 unsafe fn choose_index(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps, lefts: &[*mut pg_sys::Node]) -> (Vec<*mut pg_sys::IndexOptInfo>, Vec<*mut pg_sys::IndexOptInfo>) {
     // SAFETY: the planner's structures for this relation.
     unsafe {
-        let am = crate::am::bitbm25_am();
+        let am = crate::am::winnow_am();
         let all: Vec<*mut pg_sys::IndexOptInfo> = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).ptrs().filter(|&i| (*i).relam == am).collect();
-        // every bitbm25 index considered goes into the plan's dependencies: ALTER INDEX ... SET
+        // every winnow index considered goes into the plan's dependencies: ALTER INDEX ... SET
         // (retired) on any of them replans cached statements
         for &i in &all {
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
@@ -427,20 +427,20 @@ unsafe fn choose_index(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptI
                 "(expression)".into()
             };
             if eligible.is_empty() {
-                let d = crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, format!("==> on {}.{column} needs a bitbm25 index on that column", name_of(relid)));
+                let d = crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, format!("==> on {}.{column} needs a winnow index on that column", name_of(relid)));
                 match candidates.first() {
                     Some(&p) => d
                         .detail(format!("the partial index {} does not cover this query", name_of((*p).indexoid)))
-                        .hint("Add the partial index's predicate to the query, or create a bitbm25 index without one.")
+                        .hint("Add the partial index's predicate to the query, or create a winnow index without one.")
                         .raise(),
-                    None => d.hint(format!("CREATE INDEX ON {} USING bitbm25 ({column})", name_of(relid))).raise(),
+                    None => d.hint(format!("CREATE INDEX ON {} USING winnow ({column})", name_of(relid))).raise(),
                 }
             }
             let first = field_settings(eligible[0], left);
             if let Some(&other) = eligible.iter().find(|&&i| field_settings(i, left) != first) {
                 let mut names = [name_of((*eligible[0]).indexoid), name_of((*other).indexoid)];
                 names.sort();
-                crate::diag::Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {}.{column} have different settings; drop one", names[0], names[1], name_of(relid)))
+                crate::diag::Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("winnow indexes {} and {} on {}.{column} have different settings; drop one", names[0], names[1], name_of(relid)))
                     .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
                     .raise();
             }
@@ -689,7 +689,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             if !ENABLE_MATCHER_SCAN.get() {
                 crate::diag::Diag::new("matcher-scan-disabled", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "the matcher scan is turned off, and the index can't narrow this query")
                     .detail("Every row may match: a restriction the index doesn't evaluate sits beside a ==> under OR (or the only ==> is inside such a restriction).")
-                    .hint("SET bitbm25.enable_matcher_scan = on (a heap scan that tests each row), or rewrite the OR so each branch has a ==> or a covered column.")
+                    .hint("SET winnow.enable_matcher_scan = on (a heap scan that tests each row), or rewrite the OR so each branch has a ==> or a covered column.")
                     .raise();
             }
             // the matcher builds each heap row's index values before any qual runs: an index
@@ -715,7 +715,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         // a relation with lateral references: every path parameterized by at least them
         let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
         let ordered = supported_pathkeys(root, rel, index, &desc);
-        // decision 25 (option C): with bitbm25.enable_generic_order_pushdown, no unordered scan for
+        // decision 25 (option C): with winnow.enable_generic_order_pushdown, no unordered scan for
         // a generic plan's `==> $n` when the ordered one gives the whole order (the setting first:
         // off, planning does no more than before)
         let unordered = !(crate::scale::ENABLE_GENERIC_ORDER_PUSHDOWN.get() && lateral.is_null() && generic_order_given(root, rel, op, ordered.as_ref()));
@@ -723,7 +723,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), lateral);
         }
         // the partial paths' copy of the order, made only when a worker can be planned (planning
-        // pays nothing for them at bitbm25.max_parallel_workers = 0)
+        // pays nothing for them at winnow.max_parallel_workers = 0)
         let partial = lateral.is_null() && workers_possible(rel);
         let partial_order = if partial { ordered.clone() } else { None };
         if let Some((keys, names, pathkeys)) = ordered {
@@ -754,7 +754,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         multi_paths(root, rel, rte, op, &cover, &live, &built, true, unordered, base.scores.clone());
         mark("multi");
         if t0.is_some() {
-            pgrx::notice!("bitbm25 planning (us, instructions since the first): {}", marks.iter().map(|(n, t, i)| format!("{n} {t} {i}")).collect::<Vec<_>>().join(", "));
+            pgrx::notice!("winnow planning (us, instructions since the first): {}", marks.iter().map(|(n, t, i)| format!("{n} {t} {i}")).collect::<Vec<_>>().join(", "));
         }
     }
 }
@@ -777,7 +777,7 @@ fn instructions() -> u64 {
 
 /// Multi-source paths (spec "Several indexes and other Postgres indexes in one scan") over the
 /// cover's tree `cover_built`. `single`: one index covers every leaf (0b's paths are already
-/// offered): then multi paths come only with a filter source (another bitbm25 index covering a
+/// offered): then multi paths come only with a filter source (another winnow index covering a
 /// filter that index doesn't) and compete beside 0b's. Otherwise the cover's: intersect per
 /// driving set and union, each where it applies; the matcher over every source only where
 /// neither does. Part B's scoring (a policy, a variant, `max_score`, `explain_score`) runs on
@@ -795,7 +795,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
     }
     // SAFETY: the planner's structures for this relation.
     unsafe {
-        // filter sources: live bitbm25 indexes outside the cover, when a restriction stays a
+        // filter sources: live winnow indexes outside the cover, when a restriction stays a
         // residual for want of a covered column (only then is there work); a plan's sources
         // number at most 256, the cover's first
         fn uncovered(p: &PlanPred) -> bool {
@@ -823,11 +823,11 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         if single && candidates.is_empty() && crate::scan::shape::DEBUG_MULTI_INDEX.get() == MultiForm::Auto && bitmaps_cannot_win(root, rel, cover_built) {
             return false;
         }
-        // (bitbm25.debug_timing: each stage's instructions since here)
+        // (winnow.debug_timing: each stage's instructions since here)
         let i0 = DEBUG_TIMING.get().then(instructions);
         let note = |n: &str| {
             if let Some(i) = i0 {
-                pgrx::notice!("bitbm25 multi planning (instructions): {n} {}", instructions().saturating_sub(i));
+                pgrx::notice!("winnow multi planning (instructions): {n} {}", instructions().saturating_sub(i));
             }
         };
         let read = |i: *mut pg_sys::IndexOptInfo| {
@@ -907,7 +907,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             MultiForm::Matcher | MultiForm::Auto => true,
         };
         if !applies {
-            pgrx::notice!("bitbm25.debug_multi_index = {} does not apply to this query; planning as auto", if forced == MultiForm::Intersect { "intersect" } else { "union" });
+            pgrx::notice!("winnow.debug_multi_index = {} does not apply to this query; planning as auto", if forced == MultiForm::Intersect { "intersect" } else { "union" });
         }
         let forced = if applies { forced } else { MultiForm::Auto };
         let (intersect, union) = match forced {
@@ -1056,16 +1056,16 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         }
         // neither form: the matcher with one batch search per source (the exact form for every tree)
         if !ENABLE_MATCHER_SCAN.get() {
-            crate::diag::Diag::new("matcher-scan-disabled", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "the matcher scan is turned off, and this query's ==> predicates need several bitbm25 indexes")
+            crate::diag::Diag::new("matcher-scan-disabled", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "the matcher scan is turned off, and this query's ==> predicates need several winnow indexes")
                 .detail(format!("The ==> predicates on table {} are answered by {}; a query over several indexes that neither intersects nor unites them runs as a matcher scan.", name_of((*rte).relid), names.join(", ")))
-                .hint("SET bitbm25.enable_matcher_scan = on, or create one bitbm25 index over every column the query searches: CREATE INDEX ON <table> USING bitbm25 (<col1>, <col2>, ...).")
+                .hint("SET winnow.enable_matcher_scan = on, or create one winnow index over every column the query searches: CREATE INDEX ON <table> USING winnow (<col1>, <col2>, ...).")
                 .raise();
         }
         // as the one-index matcher: index expressions would run on rows row-level security hides
         if secured(root, rel) && indexes.iter().any(|&i| !(*i).indexprs.is_null() || !(*i).indpred.is_null()) {
             unsupported("a matcher scan over an expression or partial index under row-level security");
         }
-        warn(|| format!("the ==> predicates need several bitbm25 indexes ({}): a matcher scan tests every row", names.join(", ")));
+        warn(|| format!("the ==> predicates need several winnow indexes ({}): a matcher scan tests every row", names.join(", ")));
         let mut tree = tree.clone();
         tree.implied.clear();
         let all = (*rel).tuples.max(1.0);
@@ -1131,9 +1131,9 @@ unsafe fn bitmaps_cannot_win(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
     }
 }
 
-/// The `bitbm25.match_bound` join clauses of `rel` bound to `index`, grouped by the outer
+/// The `winnow.match_bound` join clauses of `rel` bound to `index`, grouped by the outer
 /// relations each references (united with `rel`'s lateral references).
-/// The indexes `rel`'s `bitbm25.match_bound` join clauses are bound to.
+/// The indexes `rel`'s `winnow.match_bound` join clauses are bound to.
 unsafe fn join_bound_indexes(rel: *mut pg_sys::RelOptInfo) -> Vec<pg_sys::Oid> {
     // (no join clauses, nothing to look up: the oid lookups cost every plan, Task 22's gate)
     // SAFETY: the planner's relation.
@@ -1212,7 +1212,7 @@ unsafe fn param_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
     }
 }
 
-/// A relation with no `==>` of its own but `match_bound` join clauses on one of its bitbm25
+/// A relation with no `==>` of its own but `match_bound` join clauses on one of its winnow
 /// indexes: parameterized scans beside Postgres's paths (the lowest-oid live index the calls
 /// name).
 unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps) {
@@ -1221,7 +1221,7 @@ unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
         if (*rte).inh || !(*rte).tablesample.is_null() || (*rel).joininfo.is_null() {
             return;
         }
-        let am = crate::am::bitbm25_am();
+        let am = crate::am::winnow_am();
         let mut live: Vec<*mut pg_sys::IndexOptInfo> = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist)
             .ptrs()
             .filter(|&i| (*i).relam == am && ((*i).indpred.is_null() || (*i).predOK) && !crate::options::is_retired(&PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE)))
@@ -1242,14 +1242,14 @@ unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
 }
 
 /// Filter-only paths: a table with no `==>` whose restrictions push filters into a covering
-/// bitbm25 index gets bitbm25 scans beside its other paths, competing on cost.
+/// winnow index gets winnow scans beside its other paths, competing on cost.
 unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps) {
     // SAFETY: the planner's structures for this relation.
     unsafe {
         if (*rte).inh || (*rel).baserestrictinfo.is_null() || !(*rte).tablesample.is_null() || !(*rel).lateral_relids.is_null() {
             return;
         }
-        let am = crate::am::bitbm25_am();
+        let am = crate::am::winnow_am();
         for i in PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).ptrs() {
             if (*i).relam != am || !((*i).indpred.is_null() || (*i).predOK) {
                 continue;
@@ -1357,9 +1357,9 @@ unsafe fn make_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crat
     }
 }
 
-/// Whether a bitbm25 scan of `rel` could plan a worker: Postgres considers the relation for
+/// Whether a winnow scan of `rel` could plan a worker: Postgres considers the relation for
 /// parallel query and `worker_cap()` allows one. False at the registered default
-/// (`bitbm25.max_parallel_workers = 0`), where the partial paths' preparation is skipped.
+/// (`winnow.max_parallel_workers = 0`), where the partial paths' preparation is skipped.
 unsafe fn workers_possible(rel: *mut pg_sys::RelOptInfo) -> bool {
     // SAFETY: the planner's relation.
     unsafe { (*rel).consider_parallel && crate::scale::worker_cap() > 0 }
@@ -1382,8 +1382,8 @@ unsafe fn index_parallel_safe(index: *mut pg_sys::IndexOptInfo) -> bool {
 }
 
 /// Whether `rel` may have partial paths (spec §3 "Paths", R6, R14): Postgres considers it for
-/// parallel query, bitbm25 scans may have workers, the scan is expected to read at least
-/// `bitbm25.parallel_min_matches` matches (`matches`), no `max_score` is bound to it (a
+/// parallel query, winnow scans may have workers, the scan is expected to read at least
+/// `winnow.parallel_min_matches` matches (`matches`), no `max_score` is bound to it (a
 /// whole-relation computation each participant would repeat), and its bound calls, if any, are
 /// evaluated in the participants' scans: the relation is the query's only one and no upper node
 /// flattens them (`bound_call_flattened`). A partition or inheritance child carrying scores gets
@@ -1612,7 +1612,7 @@ unsafe fn push_ec_exprs(root: *mut pg_sys::PlannerInfo, v: &mut Vec<*mut pg_sys:
     }
 }
 
-/// Whether `e` is `bitbm25.score(<rel>.ctid)` or its bound form (over partitions too).
+/// Whether `e` is `winnow.score(<rel>.ctid)` or its bound form (over partitions too).
 pub(crate) unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptInfo) -> bool {
     // SAFETY: planner nodes.
     unsafe {
@@ -1657,10 +1657,10 @@ unsafe fn scoring_read(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo
         return None; // (no oid lookups for a sort key with no call on the ctid)
     }
     let named = [
-        (super::score_function(), "bitbm25.score"),
-        (super::score_options_function(), "bitbm25.score"),
-        (super::max_score_function(), "bitbm25.max_score"),
-        (super::explain_score_function(), "bitbm25.explain_score"),
+        (super::score_function(), "winnow.score"),
+        (super::score_options_function(), "winnow.score"),
+        (super::max_score_function(), "winnow.max_score"),
+        (super::explain_score_function(), "winnow.explain_score"),
     ];
     // SAFETY: planner nodes; ctid_calls returns FuncExprs.
     unsafe { calls.into_iter().find_map(|f| named.iter().find(|(o, _)| *o == Some((*f).funcid)).map(|(_, n)| *n).or_else(|| scoring_read(&[f.cast()], rel, true))) }
@@ -1706,12 +1706,12 @@ unsafe fn supported_pathkeys(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
                 if d.multi {
                     continue;
                 }
-                let ty = if d.kind == bitbm25::ColumnKind::Keyword { pg_sys::TEXTOID } else { d.pg_type };
+                let ty = if d.kind == winnow::ColumnKind::Keyword { pg_sys::TEXTOID } else { d.pg_type };
                 let class = pg_sys::GetDefaultOpClass(ty, pg_sys::BTREE_AM_OID);
                 if class == pg_sys::InvalidOid || pg_sys::get_opclass_family(class) != (*pk).pk_opfamily {
                     continue;
                 }
-                if d.kind == bitbm25::ColumnKind::Keyword && !((*ec).ec_collation == pg_sys::C_COLLATION_OID || (*ec).ec_collation == pg_sys::Oid::from(951)) {
+                if d.kind == winnow::ColumnKind::Keyword && !((*ec).ec_collation == pg_sys::C_COLLATION_OID || (*ec).ec_collation == pg_sys::Oid::from(951)) {
                     continue;
                 }
                 let name = pg_sys::get_attname((*index).indexoid, c as i16 + 1, true);
@@ -1729,7 +1729,7 @@ unsafe fn supported_pathkeys(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
     }
 }
 
-/// Decision 25 (option C, `bitbm25.enable_generic_order_pushdown`): whether the scan's ordered path
+/// Decision 25 (option C, `winnow.enable_generic_order_pushdown`): whether the scan's ordered path
 /// (`ordered`, from `supported_pathkeys`) is a top k a generic plan's parameter prices: it gives
 /// the query's whole order under a constant LIMIT + OFFSET it may stop by (`limit_hint`: no WITH
 /// TIES or row locks, no GROUP BY, DISTINCT, aggregate, window or set-returning function between
@@ -1825,7 +1825,7 @@ unsafe fn limit_hint(root: *mut pg_sys::PlannerInfo, pathkeys: &*mut pg_sys::Lis
 }
 
 /// LIMIT + OFFSET for an ordered scan below inner joins on foreign keys (A7, spec §7), with
-/// `bitbm25.enable_join_limit_hint`: every `limit_hint` condition but the single relation holds,
+/// `winnow.enable_join_limit_hint`: every `limit_hint` condition but the single relation holds,
 /// no outer, semi or anti join, and every other base relation is a plain table joined to `rel` by
 /// a validated, non-deferrable (enforced) foreign key from NOT NULL columns of `rel` to its key,
 /// fully matched by the join's quals (each column pair an equivalence class of the two alone), with
@@ -1926,7 +1926,7 @@ unsafe fn trusted_fkey(heap: pg_sys::Oid, refd: pg_sys::Oid, fk: *mut pg_sys::Fo
 /// Binds `rel`'s scoring calls to this scan in place, one K per relation, in every list the
 /// planner holds them in (target lists, quals, equivalence classes, PlaceHolderVars, append-rel
 /// translations), so the planner's copies stay `equal()`:
-/// - `bitbm25.score(ctid)` becomes `bitbm25.score_bound(ctid, K)` when its options are all NULL,
+/// - `winnow.score(ctid)` becomes `winnow.score_bound(ctid, K)` when its options are all NULL,
 ///   or when the relation's policy drives the scan (`dense_ratio`, no term edits) and it scores
 ///   with the fields' own `k1` and `b`; any other becomes `score_variant_bound(ctid, K, V)`, its
 ///   options variant V of the scan (spec "Scoring controls"). A constant `k1` (or `b`) equal to
@@ -2034,7 +2034,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             })
         }
         /// The bound form for this binding: `base`'s, or over a family `part`'s (R7: refused
-        /// when this database's pg_bitbm25 objects lack it).
+        /// when this database's pg_winnow objects lack it).
         fn form(&mut self, base: Option<pg_sys::Oid>, part: fn(&Others) -> (Option<pg_sys::Oid>, &'static str)) -> pg_sys::Oid {
             if !self.part {
                 return base.expect("the bound forms exist with the extension");
@@ -2155,7 +2155,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 }
             } else if let Some(o) = o.filter(|o| is(o.max)) {
                 if c.part {
-                    unsupported("bitbm25.max_score over a partitioned table or an inheritance parent");
+                    unsupported("winnow.max_score over a partitioned table or an inheritance parent");
                 }
                 c.scores.max = true;
                 c.rebind(f, o.max_bound.expect("max_score_bound exists with the extension"), None);
@@ -2234,7 +2234,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         }
         // leaves on several indexes score through the matcher's sources: no policy there yet
         if tree.leaves.iter().any(|l| l.source != 0) && (policy != Variant::default() || !scores.variants.is_empty() || !cx.explains.is_empty()) {
-            unsupported("bitbm25.score's options, and explain_score, on a scan whose leaves are on several indexes");
+            unsupported("winnow.score's options, and explain_score, on a scan whose leaves are on several indexes");
         }
         if !cx.explains.is_empty() && policy != Variant::default() {
             let v = scores.variant(policy);
@@ -2316,11 +2316,11 @@ unsafe fn carry_tableoid(root: *mut pg_sys::PlannerInfo, family: &[pg_sys::Index
     }
 }
 
-/// R7: a bound form over partitions this database's pg_bitbm25 objects lack (created by an older
+/// R7: a bound form over partitions this database's pg_winnow objects lack (created by an older
 /// extension script, or dropped).
 fn part_function_missing(name: &str) -> ! {
-    crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("a score over a partitioned table or an inheritance parent needs bitbm25.{name}, which this database's pg_bitbm25 objects lack"))
-        .hint("Recreate the extension so its SQL objects match the installed library: DROP EXTENSION pg_bitbm25 CASCADE (which drops its indexes too), CREATE EXTENSION pg_bitbm25, then create the indexes again.")
+    crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("a score over a partitioned table or an inheritance parent needs winnow.{name}, which this database's pg_winnow objects lack"))
+        .hint("Recreate the extension so its SQL objects match the installed library: DROP EXTENSION pg_winnow CASCADE (which drops its indexes too), CREATE EXTENSION pg_winnow, then create the indexes again.")
         .raise()
 }
 
@@ -2478,7 +2478,7 @@ pub(crate) fn check_built_with(index: pg_sys::Oid) {
 }
 
 /// Whether `node` holds a node `rewrite_leaves` could replace: a `==>` (or `==> ANY`), or a
-/// `bitbm25.match_bound` call.
+/// `winnow.match_bound` call.
 unsafe fn holds_leaf_kind(node: *mut pg_sys::Node, op: MatchOps) -> bool {
     #[pg_guard]
     unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
@@ -2500,7 +2500,7 @@ unsafe fn holds_leaf_kind(node: *mut pg_sys::Node, op: MatchOps) -> bool {
     unsafe { walk(node, (&raw mut op).cast()) }
 }
 
-/// Replaces each `==>` of `node` that is one of the scan's leaves by `bitbm25.leaf(S, i)`, each
+/// Replaces each `==>` of `node` that is one of the scan's leaves by `winnow.leaf(S, i)`, each
 /// occurrence by its own ordinal (`used`: the ordinals taken, the implied ones first): two equal
 /// per-row `==>`s are two evaluations, as a volatile query needs.
 unsafe fn rewrite_leaves(node: *mut pg_sys::Node, leaves: &[*mut pg_sys::Node], used: Vec<bool>, scan_key: i64, leaf_fn: pg_sys::Oid) -> *mut pg_sys::Node {
@@ -2551,8 +2551,8 @@ fn exact_from_index(c: &crate::descriptor::ColumnDesc) -> bool {
     !c.multi
         && match c.pg_type {
             INT2OID | INT4OID | INT8OID | FLOAT4OID | FLOAT8OID | BOOLOID | UUIDOID | DATEOID | TIMESTAMPOID | TIMESTAMPTZOID => true,
-            NUMERICOID => matches!(c.kind, bitbm25::ColumnKind::Numeric { .. }),
-            TEXTOID | VARCHAROID => matches!(c.kind, bitbm25::ColumnKind::Keyword),
+            NUMERICOID => matches!(c.kind, winnow::ColumnKind::Numeric { .. }),
+            TEXTOID | VARCHAROID => matches!(c.kind, winnow::ColumnKind::Keyword),
             INT4RANGEOID | INT8RANGEOID | DATERANGEOID | TSRANGEOID | TSTZRANGEOID => true,
             _ => false,
         }
@@ -2564,7 +2564,7 @@ fn exact_from_index(c: &crate::descriptor::ColumnDesc) -> bool {
 /// `custom_scan_tlist` (setrefs points the plan's Vars at it) and `exprs` with each leaf's indexed
 /// expression a NULL constant (nothing reads it: every leaf is the engine's, read from its stored
 /// truth). None (the heap's tuple, as 0b) unless `enable_indexonlyscan` and
-/// `bitbm25.enable_index_only` are on, the plan locks no rows and doesn't write the relation
+/// `winnow.enable_index_only` are on, the plan locks no rows and doesn't write the relation
 /// (EvalPlanQual's test tuple has the relation's row type), and the scan searches one index.
 unsafe fn index_only_output(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, p: &Private, tlist: *mut pg_sys::List, quals: *mut pg_sys::Node, exprs: *mut pg_sys::List) -> Option<(Vec<IndexOut>, *mut pg_sys::List, *mut pg_sys::List)> {
     use crate::scan::pred::{LeafTarget, PlanPred};
@@ -2754,7 +2754,7 @@ unsafe extern "C-unwind" fn plan_custom_path(
         // (quals with nothing a leaf can be — none left, or only clauses like `id > 3` — have
         // nothing to rewrite: no copy, no function lookup; Task 22's residual planning)
         if !leaves.is_empty() && holds_leaf_kind(quals, op) {
-            let leaf_fn = super::leaf_function().expect("bitbm25.leaf exists with the extension");
+            let leaf_fn = super::leaf_function().expect("winnow.leaf exists with the extension");
             let mut used = vec![false; leaves.len()];
             for &i in &private.tree.implied {
                 used[i as usize] = true;
@@ -2987,7 +2987,7 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
 }
 
 thread_local! {
-    /// The last tree the planner built in this backend (tests: `bitbm25.test_tree`).
+    /// The last tree the planner built in this backend (tests: `winnow.test_tree`).
     pub(crate) static LAST_TREE: std::cell::RefCell<Option<Tree>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -3013,5 +3013,5 @@ fn path_text(p: &Private, ordered: bool) -> String {
         },
         None => String::new(),
     };
-    format!("{} {:?}{}{form}", if several { "bitbm25 multi" } else { "bitbm25" }, p.mode, if ordered { " ordered" } else { "" })
+    format!("{} {:?}{}{form}", if several { "winnow multi" } else { "winnow" }, p.mode, if ordered { " ordered" } else { "" })
 }

@@ -57,7 +57,7 @@ pub(crate) fn engine_schemas() -> u64 {
     ENGINE_SCHEMAS.load(Relaxed)
 }
 
-/// How often, in this backend, the planner hook saw a relation with a bitbm25 index.
+/// How often, in this backend, the planner hook saw a relation with a winnow index.
 static PLANNED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn planned() {
@@ -116,7 +116,7 @@ pub(crate) fn segment_bytes(rel: &PgRelation) -> Vec<Vec<u8>> {
 }
 
 /// The index's segments and exclusions, read straight from its pages.
-pub(crate) fn parts_of(index: &str) -> Vec<::bitbm25::Part> {
+pub(crate) fn parts_of(index: &str) -> Vec<::winnow::Part> {
     let rel = open_named(index);
     let m = crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel));
     m.segments
@@ -124,12 +124,12 @@ pub(crate) fn parts_of(index: &str) -> Vec<::bitbm25::Part> {
         .map(|e| {
             let blocks = crate::page::meta::read_meta(&rel).blocks;
             let bytes = crate::page::chain::read_chain(&rel, &e.chain, crate::page::stamp::Kind::Segment, blocks).unwrap_or_else(|e| panic!("{e:?}"));
-            let seg = ::bitbm25::Segment::from_bytes(std::sync::Arc::new(bytes)).unwrap();
+            let seg = ::winnow::Segment::from_bytes(std::sync::Arc::new(bytes)).unwrap();
             let ex = e.exclusion.map(|c| {
                 let b = crate::page::chain::read_chain(&rel, &c, crate::page::stamp::Kind::Exclusion, blocks).unwrap_or_else(|e| panic!("{e:?}"));
                 seg.exclusion_from_bytes(b.as_ref()).unwrap()
             });
-            ::bitbm25::Part::new(seg, ex)
+            ::winnow::Part::new(seg, ex)
         })
         .collect()
 }
@@ -137,7 +137,7 @@ pub(crate) fn parts_of(index: &str) -> Vec<::bitbm25::Part> {
 #[cfg(any(test, feature = "pg_test"))]
 /// A Search over the index's pages answers `q` as brute-force BM25 over the table's rows does
 /// (statistics over the rows the index holds: here, every non-NULL row of the table).
-pub(crate) fn assert_matches_oracle(table: &str, column: &str, index: &str, q: &::bitbm25::Query, k: usize) {
+pub(crate) fn assert_matches_oracle(table: &str, column: &str, index: &str, q: &::winnow::Query, k: usize) {
     let o = crate::options::from_relation(&open_named(index));
     let rows: Vec<(u64, String)> = Spi::connect(|c| {
         c.select(&format!("SELECT (ctid::text::point)[0]::bigint, (ctid::text::point)[1]::bigint, {column} FROM {table} WHERE {column} IS NOT NULL"), None, &[])
@@ -149,14 +149,14 @@ pub(crate) fn assert_matches_oracle(table: &str, column: &str, index: &str, q: &
             .collect()
     });
     let refs: Vec<(u64, &str, bool)> = rows.iter().map(|(id, t)| (*id, t.as_str(), false)).collect();
-    let want = ::bitbm25::oracle::score(&refs, q, o.params, &crate::options::field_options(&open_named(index), 0).analyzer);
-    let s = ::bitbm25::Search::new(parts_of(index), q.clone()).unwrap();
-    ::bitbm25::oracle::check_ranking(&s.top_k(k).unwrap(), &want, k).unwrap_or_else(|e| panic!("{q:?}: {e}"));
-    assert_eq!(s.count(&mut ::bitbm25::AllVisible).unwrap(), want.len() as u64, "count {q:?}");
+    let want = ::winnow::oracle::score(&refs, q, o.params, &crate::options::field_options(&open_named(index), 0).analyzer);
+    let s = ::winnow::Search::new(parts_of(index), q.clone()).unwrap();
+    ::winnow::oracle::check_ranking(&s.top_k(k).unwrap(), &want, k).unwrap_or_else(|e| panic!("{q:?}: {e}"));
+    assert_eq!(s.count(&mut ::winnow::AllVisible).unwrap(), want.len() as u64, "count {q:?}");
 }
 
 #[pg_schema]
-mod bitbm25 {
+mod winnow {
     use super::*;
 
     #[pg_extern]
@@ -258,7 +258,7 @@ mod bitbm25 {
     /// The oracle's corpus (terms t0 to t299), a row a text: test data both for us and for Lead.
     #[pg_extern]
     fn test_corpus(n: i32, seed: i64, max_len: i32) -> SetOfIterator<'static, String> {
-        SetOfIterator::new(::bitbm25::oracle::corpus(n as usize, seed as u64, max_len as u64))
+        SetOfIterator::new(::winnow::oracle::corpus(n as usize, seed as u64, max_len as u64))
     }
 
     /// How many blocks the index's metapage has handed out or recorded.
@@ -307,7 +307,7 @@ mod bitbm25 {
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
         let m = crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel));
         let stats: Vec<_> = m.segments.iter().map(|s| s.stats()).collect();
-        ::bitbm25::merge_plan(&stats, crate::options::from_relation(&rel).dead_percent_threshold).len() as i64
+        ::winnow::merge_plan(&stats, crate::options::from_relation(&rel).dead_percent_threshold).len() as i64
     }
 
     /// Checks the index's answers for TIN text against its table, as this snapshot sees it:
@@ -327,9 +327,9 @@ mod bitbm25 {
             Spi::connect(|c| c.select(&format!("SELECT ctid, {column} FROM {table} WHERE {column} IS NOT NULL"), None, &[]).unwrap().map(|r| (id(&r), r.get::<String>(2).unwrap().unwrap())).collect());
         let o = crate::options::from_relation(&rel);
         let a = crate::options::field_options(&rel, 0).analyzer;
-        let q = ::bitbm25::Query::parse_tin(&a, query).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
+        let q = ::winnow::Query::parse_tin(&a, query).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
         let refs: Vec<(u64, &str, bool)> = rows.iter().map(|(i, t)| (*i, t.as_str(), false)).collect();
-        let mut want: Vec<u64> = ::bitbm25::oracle::score(&refs, &q, o.params, &a).into_iter().map(|w| w.0).collect();
+        let mut want: Vec<u64> = ::winnow::oracle::score(&refs, &q, o.params, &a).into_iter().map(|w| w.0).collect();
         want.sort_unstable();
 
         let text = query.replace('\'', "''");
@@ -352,7 +352,7 @@ mod bitbm25 {
             level
         };
         let top: Vec<(u64, f32)> = Spi::connect(|c| {
-            c.select(&format!("SELECT ctid, bitbm25.score(ctid) FROM {table} WHERE {column} ==> '{text}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"), None, &[])
+            c.select(&format!("SELECT ctid, winnow.score(ctid) FROM {table} WHERE {column} ==> '{text}' ORDER BY winnow.score(ctid) DESC LIMIT 10"), None, &[])
                 .unwrap()
                 .map(|r| (id(&r), r.get::<f32>(2).unwrap().unwrap_or(f32::NAN)))
                 .collect()
@@ -360,9 +360,9 @@ mod bitbm25 {
         // SAFETY: the level opened above.
         unsafe { pg_sys::AtEOXact_GUC(true, level) };
         let view = crate::view::open_view(&rel);
-        let search = ::bitbm25::Search::new(view.all_parts(), q).unwrap();
-        let ranked: Vec<(u64, f64)> = ::bitbm25::oracle::top_k_exhaustive(&search, usize::MAX >> 1).unwrap().into_iter().filter(|h| want.binary_search(&h.0).is_ok()).map(|h| (h.0, h.1 as f64)).collect();
-        match ::bitbm25::oracle::check_ranking(&top, &ranked, 10) {
+        let search = ::winnow::Search::new(view.all_parts(), q).unwrap();
+        let ranked: Vec<(u64, f64)> = ::winnow::oracle::top_k_exhaustive(&search, usize::MAX >> 1).unwrap().into_iter().filter(|h| want.binary_search(&h.0).is_ok()).map(|h| (h.0, h.1 as f64)).collect();
+        match ::winnow::oracle::check_ranking(&top, &ranked, 10) {
             Ok(()) => "ok".into(),
             Err(e) => format!("'{query}': {e}"),
         }
@@ -396,10 +396,10 @@ mod bitbm25 {
         seg
     }
 
-    /// The merge lock for a test merge (none with `bitbm25.test_skip_merge_lock`).
+    /// The merge lock for a test merge (none with `winnow.test_skip_merge_lock`).
     fn test_merge_guard(rel: &pgrx::PgRelation) -> crate::merge::MergeGuard<'_> {
         if crate::mutations::TEST_SKIP_MERGE_LOCK.get() {
-            crate::mutations::mark("bitbm25-mutation:test_skip_merge_lock");
+            crate::mutations::mark("winnow-mutation:test_skip_merge_lock");
             crate::merge::MergeGuard::bypassed(rel)
         } else {
             crate::merge::merge_lock(rel, true).expect("waited for")
@@ -409,7 +409,7 @@ mod bitbm25 {
     /// The inserter's prepared merge of the segments of chains `inputs` (M12, F2), from verified
     /// mappings, admitted under `budget` with `output_limit` as its cap, then the inserter's
     /// `merge_run` (through `merge_run_taken`), under the merge lock (none with
-    /// `bitbm25.test_skip_merge_lock`).
+    /// `winnow.test_skip_merge_lock`).
     /// With `stale_exclusions` the inputs name exclusions that aren't theirs, so the swap refuses
     /// it (R8). Returns the outcome (`merged`, `no_run` when the admission refused it,
     /// `deferred_planning`, `output_over_cap`, `refused`), the chain ids and claimed pages it took,
@@ -425,7 +425,7 @@ mod bitbm25 {
         output_limit: i64,
     ) -> TableIterator<'static, (name!(outcome, String), name!(chain_ids_taken, i64), name!(claims, i64), name!(estimate, i64), name!(heap_peak, i64))> {
         crate::mutations::require_superuser("test_merge_run");
-        crate::mutations::mark("bitbm25-mutation:test_merge_run");
+        crate::mutations::mark("winnow-mutation:test_merge_run");
         let rel = open(index);
         let guard = test_merge_guard(&rel);
         let ids: Vec<u64> = inputs.iter().map(|&i| i as u64).collect();
@@ -544,10 +544,10 @@ mod bitbm25 {
         let m = crate::page::manifest::read_manifest(&rel, &meta);
         let e = m.segments.iter().find(|s| s.chain.chain_id as i64 == chain_id).unwrap_or_else(|| pgrx::error!("test_segment_metadata: no segment has chain id {chain_id}"));
         let n = match std::fs::read(crate::cache::segment_path(&rel, meta.incarnation, e)) {
-            Ok(bytes) => ::bitbm25::Segment::metadata_bytes(&bytes),
+            Ok(bytes) => ::winnow::Segment::metadata_bytes(&bytes),
             Err(_) => {
                 let bytes = crate::page::chain::read_chain(&rel, &e.chain, crate::page::stamp::Kind::Segment, meta.blocks).unwrap_or_else(|e| pgrx::error!("test_segment_metadata: {e:?}"));
-                ::bitbm25::Segment::metadata_bytes(bytes.as_ref())
+                ::winnow::Segment::metadata_bytes(bytes.as_ref())
             }
         };
         i64::try_from(n.unwrap_or_else(|e| pgrx::error!("test_segment_metadata: {e:?}"))).unwrap_or(i64::MAX)
@@ -578,12 +578,12 @@ mod bitbm25 {
     #[pg_extern]
     fn test_insert_merge(index: pg_sys::Oid) {
         crate::mutations::require_superuser("test_insert_merge");
-        crate::mutations::mark("bitbm25-mutation:test_insert_merge");
+        crate::mutations::mark("winnow-mutation:test_insert_merge");
         crate::insert_merge::attempt(&open(index));
     }
 
     /// I11: this backend's claim holds since the last call, one row per hold, while
-    /// `bitbm25.test_claim_trace` was on: the claim's number in this backend, its kind (merge,
+    /// `winnow.test_claim_trace` was on: the claim's number in this backend, its kind (merge,
     /// manifest, private, or claim for any other), the hold's number, the pages it recorded
     /// (comma-separated), its free scans, the blocks it extended, the blocks extended outside any
     /// hold before it, and each of those extension calls' size. The trace is an interval of
@@ -591,7 +591,7 @@ mod bitbm25 {
     #[pg_extern]
     #[allow(clippy::type_complexity)]
     fn test_claim_holds() -> TableIterator<'static, (name!(claim, i64), name!(kind, String), name!(hold, i32), name!(recorded, String), name!(free_scans, i32), name!(hold_extended, i32), name!(pre_extended, i32), name!(extend_calls, String))> {
-        crate::mutations::mark("bitbm25-mutation:test_claim_trace");
+        crate::mutations::mark("winnow-mutation:test_claim_trace");
         let rows = crate::page::alloc::trace::drain().unwrap_or_else(|e| pgrx::error!("test_claim_holds: {e}"));
         TableIterator::new(
             rows.into_iter()
@@ -602,12 +602,12 @@ mod bitbm25 {
 
     /// A claim of `pages` pages under the current (sub)transaction, never linked to anything: its
     /// pages stay in flight under this transaction's record, as a writer's would that died before
-    /// it published. The pages, comma-separated. With `bitbm25.trace_swaps` on it logs its
-    /// `bitbm25 claim:` line (the owner's transaction id, the pages and the record's LSN, I15).
+    /// it published. The pages, comma-separated. With `winnow.trace_swaps` on it logs its
+    /// `winnow claim:` line (the owner's transaction id, the pages and the record's LSN, I15).
     #[pg_extern]
     fn test_claim_private(index: pg_sys::Oid, pages: i32) -> String {
         crate::mutations::require_superuser("test_claim_private");
-        crate::mutations::mark("bitbm25-mutation:test_claim_private");
+        crate::mutations::mark("winnow-mutation:test_claim_private");
         let rel = open(index);
         let n = u32::try_from(pages).ok().filter(|&n| n > 0).unwrap_or_else(|| pgrx::error!("test_claim_private: {pages} pages"));
         let c = crate::page::alloc::trace::kind("private", || crate::page::alloc::claim_full(&rel, n));
@@ -631,7 +631,7 @@ mod bitbm25 {
         use crate::page::chain::{read_chain, ChainWriter};
         use crate::page::stamp::Kind;
         crate::mutations::require_superuser("test_write_claimed");
-        crate::mutations::mark("bitbm25-mutation:test_write_claimed");
+        crate::mutations::mark("winnow-mutation:test_write_claimed");
         let rel = open(index);
         let len = u64::try_from(len).ok().filter(|&n| n > 0).unwrap_or_else(|| pgrx::error!("test_write_claimed: {len} bytes (1 or more)"));
         let n = crate::insert_merge::claim_pages(len);
@@ -682,7 +682,7 @@ mod bitbm25 {
         use crate::page::alloc::{extend, owner, record, Claim, Runs};
         use crate::page::manifest::{structure_lock, swap, Delta};
         crate::mutations::require_superuser("test_pad_manifest");
-        crate::mutations::mark("bitbm25-mutation:test_pad_manifest");
+        crate::mutations::mark("winnow-mutation:test_pad_manifest");
         let rel = open(index);
         let n = u32::try_from(entries).ok().filter(|n| (1..=40_000).contains(n)).unwrap_or_else(|| pgrx::error!("test_pad_manifest: {entries} entries (1 to 40000)"));
         let me = owner();
@@ -707,7 +707,7 @@ mod bitbm25 {
     fn test_fragment_free(index: pg_sys::Oid, runs: i32) -> String {
         use crate::page::manifest::{structure_lock, swap, Delta};
         crate::mutations::require_superuser("test_fragment_free");
-        crate::mutations::mark("bitbm25-mutation:test_fragment_free");
+        crate::mutations::mark("winnow-mutation:test_fragment_free");
         let rel = open(index);
         // one claim's runs must fit the metapage with the dead record beside them
         let n = u32::try_from(runs).ok().filter(|&n| (1..=800).contains(&n)).unwrap_or_else(|| pgrx::error!("test_fragment_free: {runs} runs (1 to 800)"));
@@ -746,7 +746,7 @@ mod bitbm25 {
         use crate::page::manifest::{structure_lock, swap, Delta};
         use crate::page::meta::{encoded_len, read_meta, update_meta};
         crate::mutations::require_superuser("test_fill_in_flight");
-        crate::mutations::mark("bitbm25-mutation:test_fill_in_flight");
+        crate::mutations::mark("winnow-mutation:test_fill_in_flight");
         let rel = open(index);
         // the dead record and the swap's own manifest claim (16 bytes) are in the metapage together
         let leave = usize::try_from(leave_bytes).ok().filter(|&n| n >= 16).unwrap_or_else(|| pgrx::error!("test_fill_in_flight: {leave_bytes} bytes (16 or more)"));
@@ -777,7 +777,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_reclaim_in_flight(index: pg_sys::Oid) -> i64 {
         crate::mutations::require_superuser("test_reclaim_in_flight");
-        crate::mutations::mark("bitbm25-mutation:test_reclaim_in_flight");
+        crate::mutations::mark("winnow-mutation:test_reclaim_in_flight");
         let rel = open(index);
         let _lock = crate::page::manifest::structure_lock(&rel, true);
         crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReclaimInFlight);
@@ -824,7 +824,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_put_cache_file(index: pg_sys::Oid, chain_id: i64, valid: bool) {
         crate::mutations::require_superuser("test_put_cache_file");
-        crate::mutations::mark("bitbm25-mutation:test_put_cache_file");
+        crate::mutations::mark("winnow-mutation:test_put_cache_file");
         let rel = open(index);
         let meta = crate::page::meta::read_meta(&rel);
         let m = crate::page::manifest::read_manifest(&rel, &meta);
@@ -883,7 +883,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_widen_paths(index: pg_sys::Oid, n: i32) {
         crate::mutations::require_superuser("test_widen_paths");
-        crate::mutations::mark("bitbm25-mutation:test_widen_paths");
+        crate::mutations::mark("winnow-mutation:test_widen_paths");
         let rel = open(index);
         let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
         let column = *desc.base.json_columns.first().expect("a jsonb column");
@@ -907,7 +907,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_replace_cache_file(index: pg_sys::Oid, chain_id: i64, offset: i64, id_of_row: Option<i64>, new_id: Option<i64>) {
         crate::mutations::require_superuser("test_replace_cache_file");
-        crate::mutations::mark("bitbm25-mutation:test_replace_cache_file");
+        crate::mutations::mark("winnow-mutation:test_replace_cache_file");
         let rel = open(index);
         let meta = crate::page::meta::read_meta(&rel);
         let m = crate::page::manifest::read_manifest(&rel, &meta);
@@ -916,8 +916,8 @@ mod bitbm25 {
         let mut bytes = std::fs::read(&path).expect("the cache file reads");
         match (id_of_row, new_id) {
             (Some(row), Some(new)) => {
-                let seg = ::bitbm25::Segment::open(&path).expect("the cache file opens");
-                let (at, width) = ::bitbm25::oracle::stored_id_at(&seg, row as u64).unwrap_or_else(|| panic!("no row stores id {row}"));
+                let seg = ::winnow::Segment::open(&path).expect("the cache file opens");
+                let (at, width) = ::winnow::oracle::stored_id_at(&seg, row as u64).unwrap_or_else(|| panic!("no row stores id {row}"));
                 drop(seg);
                 let new = (new as u64).to_le_bytes();
                 bytes[at as usize..at as usize + width].copy_from_slice(&new[..width]);
@@ -955,8 +955,8 @@ mod bitbm25 {
     fn test_retire_chain(index: pg_sys::Oid) -> i64 {
         let rel = open(index);
         let _lock = crate::page::manifest::structure_lock(&rel, true);
-        let old = publish(&rel, &[7; 20_000], *::bitbm25::SEGMENT_FORMATS.end(), None);
-        publish(&rel, &[7; 100], *::bitbm25::SEGMENT_FORMATS.end(), Some(old.chain.chain_id));
+        let old = publish(&rel, &[7; 20_000], *::winnow::SEGMENT_FORMATS.end(), None);
+        publish(&rel, &[7; 100], *::winnow::SEGMENT_FORMATS.end(), Some(old.chain.chain_id));
         old.chain.first as i64
     }
 
@@ -967,7 +967,7 @@ mod bitbm25 {
         let rel = open(index);
         let _lock = crate::page::manifest::structure_lock(&rel, true);
         let first = crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).segments[0].chain.chain_id;
-        publish(&rel, bytes, *::bitbm25::SEGMENT_FORMATS.end(), Some(first));
+        publish(&rel, bytes, *::winnow::SEGMENT_FORMATS.end(), Some(first));
     }
 
     /// Replaces the index's first segment with one recorded as of segment format `format` (an
@@ -1039,9 +1039,9 @@ mod bitbm25 {
             let id = row.tid;
             let vals: Vec<String> = (0..desc.paths.len())
                 .filter_map(|i| {
-                    let c = desc.path_column(i, &::bitbm25::ColumnKind::Keyword)? as usize;
+                    let c = desc.path_column(i, &::winnow::ColumnKind::Keyword)? as usize;
                     match &row.values()[c] {
-                        ::bitbm25::Value::Keyword(k) => Some(format!("{}={}", desc.paths[i].path.join("."), String::from_utf8_lossy(k))),
+                        ::winnow::Value::Keyword(k) => Some(format!("{}={}", desc.paths[i].path.join("."), String::from_utf8_lossy(k))),
                         _ => None,
                     }
                 })
@@ -1051,11 +1051,11 @@ mod bitbm25 {
         out
     }
 
-    /// Plans `sql` (EXPLAIN) and returns the tree its bitbm25 scan was planned from.
+    /// Plans `sql` (EXPLAIN) and returns the tree its winnow scan was planned from.
     fn planned_tree(sql: &str) -> crate::scan::pred::Tree {
         crate::scan::plan::LAST_TREE.with(|t| *t.borrow_mut() = None);
         Spi::run(&format!("EXPLAIN (COSTS OFF) {sql}")).unwrap();
-        crate::scan::plan::LAST_TREE.with(|t| t.borrow().clone()).expect("no bitbm25 tree was planned")
+        crate::scan::plan::LAST_TREE.with(|t| t.borrow().clone()).expect("no winnow tree was planned")
     }
 
     /// Plans `sql` and returns how many planner NOTICEs it emitted.
@@ -1174,8 +1174,8 @@ mod bitbm25 {
     fn test_search(index: pg_sys::Oid, query: &str, k: i32) -> String {
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
         let v = crate::view::open_view(&rel);
-        let q = ::bitbm25::Query::parse_tin(&crate::options::field_options(&rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
-        let s = ::bitbm25::Search::new(v.all_parts(), q).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
+        let q = ::winnow::Query::parse_tin(&crate::options::field_options(&rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
+        let s = ::winnow::Search::new(v.all_parts(), q).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
         let hits = s.top_k(k as usize).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         hits.iter().map(|h| h.0.to_string()).collect::<Vec<_>>().join(",")
     }
@@ -1210,7 +1210,7 @@ mod bitbm25 {
     fn test_fill_wait_events() -> i32 {
         let mut n = 0;
         loop {
-            let name = std::ffi::CString::new(format!("Bitbm25TestFill{n}")).unwrap();
+            let name = std::ffi::CString::new(format!("WinnowTestFill{n}")).unwrap();
             // SAFETY: a NUL-terminated name shorter than NAMEDATALEN.
             match crate::diag::catching(|| unsafe { pg_sys::WaitEventExtensionNew(name.as_ptr()) }) {
                 Ok(_) => n += 1,
@@ -1225,10 +1225,10 @@ mod bitbm25 {
         crate::scan::count::HEAP_FETCHES.swap(0, std::sync::atomic::Ordering::Relaxed) as i64
     }
 
-    /// Runs the injection point `bitbm25-test-pause`, for the isolation smoke test.
+    /// Runs the injection point `winnow-test-pause`, for the isolation smoke test.
     #[pg_extern]
     fn test_pause() {
-        crate::inject::injection_point(c"bitbm25-test-pause");
+        crate::inject::injection_point(c"winnow-test-pause");
     }
 
     // ---- write path (Task 2): pending records and checked block access ----
@@ -1253,7 +1253,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_rewrite_pending_body(index: pg_sys::Oid, n: i32, body: &[u8]) {
         crate::mutations::require_superuser("test_rewrite_pending_body");
-        crate::mutations::mark("bitbm25-mutation:test_rewrite_pending_body");
+        crate::mutations::mark("winnow-mutation:test_rewrite_pending_body");
         crate::pending::rewrite_body(&open(index), n as usize, body);
     }
 
@@ -1262,7 +1262,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_append_head(index: pg_sys::Oid, len_field: i64, paths_field: i64, chain_bytes: &[u8], chain_pages: i32) {
         crate::mutations::require_superuser("test_append_head");
-        crate::mutations::mark("bitbm25-mutation:test_append_head");
+        crate::mutations::mark("winnow-mutation:test_append_head");
         crate::pending::append_head(&open(index), len_field as u32, paths_field as u32, chain_bytes, chain_pages as u32);
     }
 
@@ -1270,7 +1270,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_set_pending_rows(index: pg_sys::Oid, rows: i64, bytes: default!(Option<i64>, "NULL")) {
         crate::mutations::require_superuser("test_set_pending_rows");
-        crate::mutations::mark("bitbm25-mutation:test_set_pending_rows");
+        crate::mutations::mark("winnow-mutation:test_set_pending_rows");
         let rel = open(index);
         crate::page::meta::update_meta(&rel, |m| {
             m.pending.rows = rows as u64;
@@ -1288,8 +1288,8 @@ mod bitbm25 {
         let view = crate::view::open_view(&rel);
         let schema = crate::descriptor::engine_schema_of(&view.desc);
         let field = field as u16;
-        let leaf = ::bitbm25::Pred::Leaf { field, query: ::bitbm25::Query::Term("x".into()), weight: ::bitbm25::Weighting::Bm25 };
-        let st = ::bitbm25::Search::in_schema(schema, view.all_parts(), leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let leaf = ::winnow::Pred::Leaf { field, query: ::winnow::Query::Term("x".into()), weight: ::winnow::Weighting::Bm25 };
+        let st = ::winnow::Search::in_schema(schema, view.all_parts(), leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         let f = st.fields.get(&field).cloned().unwrap_or_default();
         TableIterator::once((f.rows as i64, f.total_len as i64))
     }
@@ -1327,7 +1327,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_corrupt_chain_link(index: pg_sys::Oid, chain_id: i64, ordinal: i32, next: i64) -> i64 {
         crate::mutations::require_superuser("test_corrupt_chain_link");
-        crate::mutations::mark("bitbm25-mutation:test_corrupt_chain_link");
+        crate::mutations::mark("winnow-mutation:test_corrupt_chain_link");
         let rel = open(index);
         let nblocks = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) };
         let found: Vec<u32> = (1..nblocks).filter(|&b| crate::page::stamp::read_stamp(&rel, b).is_some_and(|s| s.chain_id == chain_id as u64 && s.ordinal == ordinal as u32 && s.kind != crate::page::stamp::Kind::Pending as u8)).collect();
@@ -1354,7 +1354,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_set_meta_endpoint(index: pg_sys::Oid, which: &str, block: i64) {
         crate::mutations::require_superuser("test_set_meta_endpoint");
-        crate::mutations::mark("bitbm25-mutation:test_set_meta_endpoint");
+        crate::mutations::mark("winnow-mutation:test_set_meta_endpoint");
         let rel = open(index);
         crate::page::meta::update_meta(&rel, |m| match which {
             "pending_head" => m.pending.head.block = block as u32,
@@ -1397,9 +1397,9 @@ mod bitbm25 {
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
         let view = crate::view::open_view(&rel);
         let at = || crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None };
-        let q = ::bitbm25::Query::parse_tin(&crate::options::field_options(&rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
-        let leaf = ::bitbm25::Pred::Leaf { field: 0, query: q, weight: ::bitbm25::Weighting::Bm25 };
-        let s = ::bitbm25::Search::in_schema(crate::descriptor::engine_schema_of(&view.desc), view.all_parts(), leaf).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+        let q = ::winnow::Query::parse_tin(&crate::options::field_options(&rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+        let leaf = ::winnow::Pred::Leaf { field: 0, query: q, weight: ::winnow::Weighting::Bm25 };
+        let s = ::winnow::Search::in_schema(crate::descriptor::engine_schema_of(&view.desc), view.all_parts(), leaf).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
         let hits = s.top_k(k as usize).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         hits.iter().map(|h| format!("{}:{:08x}", h.0, h.1.to_bits())).collect::<Vec<_>>().join(",")
     }
@@ -1408,24 +1408,24 @@ mod bitbm25 {
     /// field over one view, and over that view's own segments with its pending rows read again and
     /// built from scratch as one segment, under the descriptor and metapage the view captured.
     /// 'ok ' and the view's answer ("id:score bits,...", as `test_search_bits`) when they agree;
-    /// else the first difference. One view, no retry. With `bitbm25.test_reference_leave_one_out`
+    /// else the first difference. One view, no retry. With `winnow.test_reference_leave_one_out`
     /// the reference leaves the list's first row out (its positive control).
     #[pg_extern]
     fn test_reference_check(index: pg_sys::Oid, query: &str) -> String {
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
         let view = crate::view::open_view(&rel);
-        let answer = |parts: Vec<::bitbm25::Part>| -> Vec<(u64, u32)> {
+        let answer = |parts: Vec<::winnow::Part>| -> Vec<(u64, u32)> {
             let at = || crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None };
-            let q = ::bitbm25::Query::parse_tin(&crate::options::field_options(&rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
-            let leaf = ::bitbm25::Pred::Leaf { field: 0, query: q, weight: ::bitbm25::Weighting::Bm25 };
-            let s = ::bitbm25::Search::in_schema(crate::descriptor::engine_schema_of(&view.desc), parts, leaf).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+            let q = ::winnow::Query::parse_tin(&crate::options::field_options(&rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+            let leaf = ::winnow::Pred::Leaf { field: 0, query: q, weight: ::winnow::Weighting::Bm25 };
+            let s = ::winnow::Search::in_schema(crate::descriptor::engine_schema_of(&view.desc), parts, leaf).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
             s.top_k(1000).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other)).iter().map(|h| (h.0, h.1.to_bits())).collect()
         };
         let got = answer(view.all_parts());
         let (head, tail) = view.pending_at;
         let mut rows = crate::pending::read_pending_under(&rel, &crate::page::meta::PendingRef { head, tail, rows: 0, bytes: 0 }, &view.desc, view.capture).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(*e));
         if crate::mutations::TEST_REFERENCE_LEAVE_ONE_OUT.get() && !rows.is_empty() {
-            crate::mutations::mark("bitbm25-mutation:test_reference_leave_one_out");
+            crate::mutations::mark("winnow-mutation:test_reference_leave_one_out");
             rows.remove(0);
         }
         let mut parts = view.parts.clone();
@@ -1434,7 +1434,7 @@ mod bitbm25 {
             for r in &rows {
                 crate::pending::add_pending(&rel, &view.desc, &mut b, r);
             }
-            parts.push(::bitbm25::Part::new(b.finish().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other)), None));
+            parts.push(::winnow::Part::new(b.finish().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other)), None));
         }
         let want = answer(parts);
         if got == want {
@@ -1450,7 +1450,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_set_pending_ordinal(index: pg_sys::Oid, ordinal: i64) {
         crate::mutations::require_superuser("test_set_pending_ordinal");
-        crate::mutations::mark("bitbm25-mutation:test_set_pending_ordinal");
+        crate::mutations::mark("winnow-mutation:test_set_pending_ordinal");
         let rel = open(index);
         let ordinal = u32::try_from(ordinal).unwrap_or_else(|_| panic!("an ordinal is below 2^32: {ordinal}"));
         let _lock = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
@@ -1480,7 +1480,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_advance_generation(index: pg_sys::Oid, n: i64) {
         crate::mutations::require_superuser("test_advance_generation");
-        crate::mutations::mark("bitbm25-mutation:test_advance_generation");
+        crate::mutations::mark("winnow-mutation:test_advance_generation");
         let rel = open(index);
         let n = u64::try_from(n).unwrap_or_else(|_| panic!("a generation moves forward: {n}"));
         crate::page::meta::update_meta(&rel, |m| m.generation += n);
@@ -1492,7 +1492,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_exclusion_swap(index: pg_sys::Oid, chain_id: i64, ids: Vec<i64>) {
         crate::mutations::require_superuser("test_exclusion_swap");
-        crate::mutations::mark("bitbm25-mutation:test_exclusion_swap");
+        crate::mutations::mark("winnow-mutation:test_exclusion_swap");
         let rel = open(index);
         let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
         let meta = crate::page::meta::read_meta(&rel);
@@ -1541,7 +1541,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_hold_worker_report(hold: bool) {
         crate::mutations::require_superuser("test_hold_worker_report");
-        crate::mutations::mark("bitbm25-mutation:test_hold_worker_report");
+        crate::mutations::mark("winnow-mutation:test_hold_worker_report");
         crate::scan::exec::parallel::TEST_HOLD_REPORT.store(hold, Relaxed);
     }
 
@@ -1573,8 +1573,8 @@ mod bitbm25 {
         crate::pending::last_tids()
     }
 
-    /// Sets parallel worker `n`'s release flag (I6): a worker paused by `bitbm25.test_pause_worker`
-    /// at `bitbm25.test_pending_target_block` goes on once its point is woken and this is set.
+    /// Sets parallel worker `n`'s release flag (I6): a worker paused by `winnow.test_pause_worker`
+    /// at `winnow.test_pending_target_block` goes on once its point is woken and this is set.
     #[pg_extern]
     fn test_release_worker(n: i32) {
         crate::mutations::require_superuser("test_release_worker");
@@ -1617,11 +1617,11 @@ mod bitbm25 {
             let (field, query) = (0u16, text.as_str());
             let at = || crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None };
             let run = |rel: &PgRelation, view: &crate::view::View| {
-                let q = ::bitbm25::Query::parse_tin(&crate::options::field_options(rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
-                let leaf = ::bitbm25::Pred::Leaf { field, query: q, weight: ::bitbm25::Weighting::Bm25 };
-                let s = ::bitbm25::Search::in_schema(crate::descriptor::engine_schema_of(&view.desc), view.all_parts(), leaf).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+                let q = ::winnow::Query::parse_tin(&crate::options::field_options(rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+                let leaf = ::winnow::Pred::Leaf { field, query: q, weight: ::winnow::Weighting::Bm25 };
+                let s = ::winnow::Search::in_schema(crate::descriptor::engine_schema_of(&view.desc), view.all_parts(), leaf).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
                 let stats = s.stats().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-                let all = s.count(&mut ::bitbm25::AllVisible).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+                let all = s.count(&mut ::winnow::AllVisible).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
                 let hits = s.top_k(all as usize).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
                 (stats, hits)
             };

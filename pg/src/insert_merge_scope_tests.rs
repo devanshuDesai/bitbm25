@@ -14,19 +14,19 @@ pub(crate) mod tests {
 
     /// `rows` rows from seed `from` of `bytes` bytes after the words `common` and `w<k>`.
     fn common(t: &str, from: i64, rows: i64, bytes: i64) {
-        Spi::run(&format!("INSERT INTO {t} (body) SELECT 'common w' || (i % 7) || ' ' || bitbm25.test_entropy_text(i, {bytes}) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
+        Spi::run(&format!("INSERT INTO {t} (body) SELECT 'common w' || (i % 7) || ' ' || winnow.test_entropy_text(i, {bytes}) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
     }
 
     const Q: [&str; 3] = ["common", "common AND w3", "w1 OR w5"];
 
     fn segment_count(index: &str) -> i64 {
-        Spi::get_one::<i64>(&format!("SELECT bitbm25.segment_count('{index}'::regclass)")).unwrap().unwrap()
+        Spi::get_one::<i64>(&format!("SELECT winnow.segment_count('{index}'::regclass)")).unwrap().unwrap()
     }
 
     /// `test_twin_rows` with scores: 'ok' or the first difference.
     fn twin_rows(a: &str, b: &str, queries: &[&str]) -> String {
         let list = queries.iter().map(|q| pgrx::spi::quote_literal(q)).collect::<Vec<_>>().join(",");
-        Spi::get_one::<String>(&format!("SELECT bitbm25.test_twin_rows('{a}'::regclass, '{b}'::regclass, ARRAY[{list}]::text[], true)")).unwrap().unwrap()
+        Spi::get_one::<String>(&format!("SELECT winnow.test_twin_rows('{a}'::regclass, '{b}'::regclass, ARRAY[{list}]::text[], true)")).unwrap().unwrap()
     }
 
     // ---- caught errors, nested statements ----
@@ -41,7 +41,7 @@ pub(crate) mod tests {
     fn caught_error_no_merge() {
         table("ce", &format!("{SMALL}, merge_on_insert = true"));
         let (m0, f0) = (merges(), flushes());
-        Spi::run("DO $$ BEGIN INSERT INTO ce (body) SELECT CASE WHEN i = 2000 THEN (1 / (i - 2000))::text ELSE bitbm25.test_entropy_text(i, 200) END FROM generate_series(1, 2000) i; EXCEPTION WHEN division_by_zero THEN NULL; END $$").unwrap();
+        Spi::run("DO $$ BEGIN INSERT INTO ce (body) SELECT CASE WHEN i = 2000 THEN (1 / (i - 2000))::text ELSE winnow.test_entropy_text(i, 200) END FROM generate_series(1, 2000) i; EXCEPTION WHEN division_by_zero THEN NULL; END $$").unwrap();
         assert!(flushes() - f0 >= 2, "the failed statement flushed before it failed: {}", flushes() - f0);
         assert_eq!(merges(), m0, "no attempt for a statement that errored");
         assert!(segment_count("ce_idx") >= 2, "its flushes' segments are in the index, unmerged: {}", segment_count("ce_idx"));
@@ -77,13 +77,13 @@ pub(crate) mod tests {
              DECLARE what text := current_setting('t10.nested'); a0 bigint; a1 bigint;
              BEGIN
                IF pg_trigger_depth() > 1 OR what = '' THEN RETURN NULL; END IF;
-               SELECT attempts INTO a0 FROM bitbm25.backend_merges();
+               SELECT attempts INTO a0 FROM winnow.backend_merges();
                IF what = 'small' THEN
                  INSERT INTO ns (body) VALUES ('a small row');
                ELSE
-                 INSERT INTO ns (body) SELECT bitbm25.test_entropy_text(i + 1000000, 50000) FROM generate_series(1, 3) i;
+                 INSERT INTO ns (body) SELECT winnow.test_entropy_text(i + 1000000, 50000) FROM generate_series(1, 3) i;
                END IF;
-               SELECT attempts INTO a1 FROM bitbm25.backend_merges();
+               SELECT attempts INTO a1 FROM winnow.backend_merges();
                PERFORM set_config('t10.seen', (a1 - a0)::text, false);
                RETURN NULL;
              END $f$;
@@ -127,7 +127,7 @@ pub(crate) mod tests {
             "CREATE TABLE rt_src (n int);
              CREATE FUNCTION rt_each() RETURNS trigger LANGUAGE plpgsql AS $f$
              BEGIN
-               INSERT INTO rt (body) SELECT bitbm25.test_entropy_text(NEW.n * 10 + i, 50000) FROM generate_series(1, 3) i;
+               INSERT INTO rt (body) SELECT winnow.test_entropy_text(NEW.n * 10 + i, 50000) FROM generate_series(1, 3) i;
                RETURN NULL;
              END $f$;
              CREATE TRIGGER rt_t AFTER INSERT ON rt_src FOR EACH ROW EXECUTE FUNCTION rt_each()",
@@ -147,7 +147,7 @@ pub(crate) mod tests {
         table("up", &format!("{SMALL}, merge_on_insert = true"));
         insert("up", 0, 40, 200);
         let (was, f) = (merges(), flushes());
-        Spi::run("UPDATE up SET body = bitbm25.test_entropy_text(id + 100000, 5000)").unwrap();
+        Spi::run("UPDATE up SET body = winnow.test_entropy_text(id + 100000, 5000)").unwrap();
         let (now, r) = (merges(), crate::insert_merge::last());
         assert!(flushes() > f, "the UPDATE flushed");
         assert_eq!(now.attempts - was.attempts, 1, "one attempt at its end: {r:?}");
@@ -163,9 +163,9 @@ pub(crate) mod tests {
     fn two_indexes_one_statement() {
         Spi::run(&format!(
             "CREATE TABLE ti (id serial, body text);
-             CREATE INDEX ti_a ON ti USING bitbm25 (body) WITH ({SMALL}, merge_on_insert = true);
-             CREATE INDEX ti_b ON ti USING bitbm25 (body) WITH ({SMALL}, merge_on_insert = true);
-             CREATE INDEX ti_c ON ti USING bitbm25 (body) WITH ({SMALL})"
+             CREATE INDEX ti_a ON ti USING winnow (body) WITH ({SMALL}, merge_on_insert = true);
+             CREATE INDEX ti_b ON ti USING winnow (body) WITH ({SMALL}, merge_on_insert = true);
+             CREATE INDEX ti_c ON ti USING winnow (body) WITH ({SMALL})"
         ))
         .unwrap();
         let (before, f) = (merges(), flushes());
@@ -201,12 +201,12 @@ pub(crate) mod tests {
             "CREATE TABLE rp (id int, k int, body text) PARTITION BY LIST (k);
              CREATE TABLE rp1 PARTITION OF rp FOR VALUES IN (1);
              CREATE TABLE rp2 PARTITION OF rp FOR VALUES IN (2);
-             CREATE INDEX rp_on ON rp USING bitbm25 (body) WITH ({SMALL}, merge_on_insert = true);
-             CREATE INDEX rp_off ON rp USING bitbm25 (body) WITH ({SMALL})"
+             CREATE INDEX rp_on ON rp USING winnow (body) WITH ({SMALL}, merge_on_insert = true);
+             CREATE INDEX rp_off ON rp USING winnow (body) WITH ({SMALL})"
         ))
         .unwrap();
         let (before, f) = (merges(), flushes());
-        Spi::run("INSERT INTO rp (id, k, body) SELECT i, 1 + i % 2, 'common w' || (i % 7) || ' ' || bitbm25.test_entropy_text(i, 200) FROM generate_series(1, 6000) i").unwrap();
+        Spi::run("INSERT INTO rp (id, k, body) SELECT i, 1 + i % 2, 'common w' || (i % 7) || ' ' || winnow.test_entropy_text(i, 200) FROM generate_series(1, 6000) i").unwrap();
         assert!(flushes() - f >= 8, "four indexes flushed at least twice: {}", flushes() - f);
         let (after, r) = (merges(), crate::insert_merge::last());
         assert_eq!((after.attempts - before.attempts, after.merges - before.merges), (2, 2), "one attempt and one merge a partition: {after:?} {r:?}");
@@ -230,16 +230,16 @@ pub(crate) mod tests {
     fn later_failure_keeps_merge() {
         Spi::run(&format!(
             "CREATE TABLE lf (id serial, body text);
-             CREATE INDEX lf_a ON lf USING bitbm25 (body) WITH ({SMALL}, merge_on_insert = true);
-             CREATE INDEX lf_b ON lf USING bitbm25 (body) WITH ({SMALL}, merge_on_insert = true);
-             CREATE INDEX lf_c ON lf USING bitbm25 (body) WITH ({SMALL});
+             CREATE INDEX lf_a ON lf USING winnow (body) WITH ({SMALL}, merge_on_insert = true);
+             CREATE INDEX lf_b ON lf USING winnow (body) WITH ({SMALL}, merge_on_insert = true);
+             CREATE INDEX lf_c ON lf USING winnow (body) WITH ({SMALL});
              SELECT set_config('t10.err', '', false)"
         ))
         .unwrap();
         let (before, c0) = (merges(), crate::insert_merge::counters());
-        Spi::run("SET bitbm25.test_error_in_cleanup = 'lf_b'").unwrap();
-        Spi::run("DO $$ BEGIN INSERT INTO lf (body) SELECT 'common w' || (i % 7) || ' ' || bitbm25.test_entropy_text(i, 200) FROM generate_series(1, 4000) i; EXCEPTION WHEN OTHERS THEN PERFORM set_config('t10.err', SQLERRM, false); END $$").unwrap();
-        Spi::run("RESET bitbm25.test_error_in_cleanup").unwrap();
+        Spi::run("SET winnow.test_error_in_cleanup = 'lf_b'").unwrap();
+        Spi::run("DO $$ BEGIN INSERT INTO lf (body) SELECT 'common w' || (i % 7) || ' ' || winnow.test_entropy_text(i, 200) FROM generate_series(1, 4000) i; EXCEPTION WHEN OTHERS THEN PERFORM set_config('t10.err', SQLERRM, false); END $$").unwrap();
+        Spi::run("RESET winnow.test_error_in_cleanup").unwrap();
         let err = Spi::get_one::<String>("SELECT current_setting('t10.err')").unwrap().unwrap();
         assert!(err.contains("lf_b"), "the statement failed in the second index's cleanup: {err:?}");
         let (after, c1) = (merges(), crate::insert_merge::counters());
@@ -253,9 +253,9 @@ pub(crate) mod tests {
             assert_eq!(twin_bits(index, "lf_c", &Q), "ok", "{index} after the failure");
         }
         // what a dead owner left in flight is freed by the next reclaim: none of it is the merge's
-        Spi::run("SELECT bitbm25.test_reclaim_in_flight('lf_a'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_reclaim_in_flight('lf_a'::regclass)").unwrap();
         for index in ["lf_a", "lf_b", "lf_c"] {
-            Spi::run(&format!("SELECT bitbm25.verify('{index}'::regclass)")).unwrap();
+            Spi::run(&format!("SELECT winnow.verify('{index}'::regclass)")).unwrap();
         }
         let was = merges();
         common("lf", 100_000, 4_000, 200);

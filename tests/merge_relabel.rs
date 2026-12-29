@@ -3,7 +3,7 @@
 //! under `to`, at the place the output's ids are made and nowhere else. It is the negative control
 //! of the twin oracles: a row renamed, the statistics unchanged.
 
-use bitbm25::{oracle, Analyzer, BuildOptions, Builder, FieldSpec, Merge, Part, Pred, Query, Schema, SchemaId, Search, Segment, TextValue, Weighting};
+use winnow::{oracle, Analyzer, BuildOptions, Builder, FieldSpec, Merge, Part, Pred, Query, Schema, SchemaId, Search, Segment, TextValue, Weighting};
 
 const ROWS: u64 = 40;
 
@@ -49,7 +49,7 @@ fn hits(seg: &Segment, token: &str) -> Vec<u64> {
 
 #[test]
 fn relabel_renames_one_id_where_the_output_is_built() {
-    let dir = std::env::temp_dir().join(format!("bitbm25-merge-relabel-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("winnow-merge-relabel-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (from, to) = (1000 + 2 * 7, 1000 + 2 * 7 + 1);
     let all: Vec<u64> = (0..2u64).flat_map(|p| (0..ROWS).map(move |i| p * 1000 + 2 * i)).collect();

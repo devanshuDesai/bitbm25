@@ -1,7 +1,7 @@
-//! pg_bitbm25: an exact-BM25 index access method for Postgres, on the bitbm25 engine contract
+//! pg_winnow: an exact-BM25 index access method for Postgres, on the winnow engine contract
 //! (`docs/superpowers/specs/2026-11-20-postgres-extension-design.md`).
 //!
-//! The library loads when a backend first opens a bitbm25 index, which planning does before it
+//! The library loads when a backend first opens a winnow index, which planning does before it
 //! builds paths, so `_PG_init` installs the planner hooks in time for that same planning (spec
 //! "Loading"). Each hook calls the one installed before it first, as pg_search's do.
 
@@ -231,9 +231,9 @@ pub extern "C-unwind" fn _PG_init() {
     mutations::register_gucs();
     #[cfg(feature = "measure")]
     measure::register_gucs();
-    // every bitbm25 setting is defined above: a misspelt one is an error, not a silent no-op
+    // every winnow setting is defined above: a misspelt one is an error, not a silent no-op
     // SAFETY: a static NUL-terminated prefix, in _PG_init after the definitions.
-    unsafe { pg_sys::MarkGUCPrefixReserved(c"bitbm25".as_ptr()) };
+    unsafe { pg_sys::MarkGUCPrefixReserved(c"winnow".as_ptr()) };
     // SAFETY: _PG_init runs once per backend, before any planning that could call the hooks.
     unsafe {
         PREV_GET_RELATION_INFO = pg_sys::get_relation_info_hook;
@@ -269,7 +269,7 @@ unsafe extern "C-unwind" fn get_relation_info(root: *mut pg_sys::PlannerInfo, ta
     }
 }
 
-/// The planner's hook for a base relation's paths. For now it only notes relations with a bitbm25
+/// The planner's hook for a base relation's paths. For now it only notes relations with a winnow
 /// index (the scan's paths come in Task 17).
 #[pg_guard]
 unsafe extern "C-unwind" fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rti: pg_sys::Index, rte: *mut pg_sys::RangeTblEntry) {
@@ -279,7 +279,7 @@ unsafe extern "C-unwind" fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel
             prev(root, rel, rti, rte);
         }
         scan::plan::set_rel_pathlist(root, rel, rte);
-        if am::has_bitbm25_index(rel) {
+        if am::has_winnow_index(rel) {
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             testing::planned();
         }
@@ -324,7 +324,7 @@ mod tests {
     /// Another extension's hook, installed before ours, still runs (spec "Hooks chain").
     #[pg_test]
     fn previous_hooks_still_called() {
-        Spi::run("CREATE TABLE t (body text); CREATE INDEX ON t USING bitbm25 (body);").unwrap();
+        Spi::run("CREATE TABLE t (body text); CREATE INDEX ON t USING winnow (body);").unwrap();
         // SAFETY: test-only: our hook's saved predecessor is swapped for the recorder, then restored.
         let saved = unsafe { std::mem::replace(&mut *std::ptr::addr_of_mut!(super::PREV_SET_REL_PATHLIST), Some(recorder)) };
         CALLED.store(false, Relaxed);

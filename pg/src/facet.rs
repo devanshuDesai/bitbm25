@@ -1,7 +1,7 @@
-//! `bitbm25.facet` (spec "bitbm25.facet"; plan Task 14): an ordinary aggregate counting values into
+//! `winnow.facet` (spec "winnow.facet"; plan Task 14): an ordinary aggregate counting values into
 //! jsonb buckets, which runs without the index too; the aggregate scan computes the same buckets in
 //! the index (`scan::agg`) and renders them with `render`, so the two agree. And the setting
-//! `bitbm25.enable_aggregate_scan`.
+//! `winnow.enable_aggregate_scan`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
@@ -10,14 +10,14 @@ use pgrx::prelude::*;
 
 use crate::diag::Diag;
 
-/// `bitbm25.enable_aggregate_scan` (spec "Feature class and switches"): off, every aggregate and
+/// `winnow.enable_aggregate_scan` (spec "Feature class and switches"): off, every aggregate and
 /// facet runs in Postgres.
 pub(crate) static ENABLE_AGGREGATE_SCAN: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
 
 pub(crate) fn register_guc() {
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.enable_aggregate_scan",
-        c"Lets the planner compute aggregates, GROUP BY keys and facets in a bitbm25 index.",
+        c"winnow.enable_aggregate_scan",
+        c"Lets the planner compute aggregates, GROUP BY keys and facets in a winnow index.",
         c"Off: every aggregate and facet runs in Postgres.",
         &ENABLE_AGGREGATE_SCAN,
         pgrx::GucContext::Userset,
@@ -38,8 +38,8 @@ pub(crate) enum FacetKey {
 
 impl FacetKey {
     /// An engine bucket's key; None for the NULL rows' bucket.
-    pub(crate) fn of_value(v: &::bitbm25::Value) -> Option<FacetKey> {
-        use ::bitbm25::Value;
+    pub(crate) fn of_value(v: &::winnow::Value) -> Option<FacetKey> {
+        use ::winnow::Value;
         Some(match v {
             Value::Null => return None,
             Value::Int(i) => FacetKey::Int(*i),
@@ -53,7 +53,7 @@ impl FacetKey {
     }
 }
 
-/// The type whose values `bitbm25.facet` counts for input type `ty` (an array's element type, its
+/// The type whose values `winnow.facet` counts for input type `ty` (an array's element type, its
 /// domains' base types), and whether `ty` is an array; None for a type it doesn't count.
 pub(crate) unsafe fn input_kind(ty: pg_sys::Oid) -> Option<(pg_sys::Oid, bool)> {
     use pg_sys::*;
@@ -132,7 +132,7 @@ pub(crate) unsafe fn render(mut buckets: Vec<(FacetKey, u64)>, others: u64, null
 
 /// `facet-top-invalid` for a negative `top`.
 pub(crate) fn negative_top(top: i32) -> ! {
-    Diag::new("facet-top-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.facet's top must be 0 or more, not {top}"))
+    Diag::new("facet-top-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("winnow.facet's top must be 0 or more, not {top}"))
         .hint("Pass a top of 0 or more (the same for every row), or NULL for every bucket.")
         .raise()
 }
@@ -153,14 +153,14 @@ unsafe extern "C-unwind" fn drop_state(arg: *mut std::ffi::c_void) {
     unsafe { drop(Box::from_raw(arg.cast::<State>())) }
 }
 
-/// `bitbm25.facet_transfn(internal, anyelement[, int])`, not strict: the state made on the first
+/// `winnow.facet_transfn(internal, anyelement[, int])`, not strict: the state made on the first
 /// row (in the aggregate's context, which drops it when reset), then each row counted.
 unsafe fn transfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
     // SAFETY: the aggregate's call: its arguments, its context.
     unsafe {
         let mut cx: pg_sys::MemoryContext = std::ptr::null_mut();
         if pg_sys::AggCheckCallContext(fcinfo, &mut cx) == 0 {
-            Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "bitbm25.facet_transfn called outside an aggregate").raise()
+            Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "winnow.facet_transfn called outside an aggregate").raise()
         }
         let args = (*fcinfo).args.as_slice((*fcinfo).nargs as usize);
         let top = args.get(2).filter(|a| !a.isnull).map(|a| a.value.value() as i32);
@@ -168,8 +168,8 @@ unsafe fn transfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
             let ty = pg_sys::get_fn_expr_argtype((*fcinfo).flinfo, 1);
             let Some((elem, array)) = input_kind(ty) else {
                 let name = CStr::from_ptr(pg_sys::format_type_be(ty)).to_string_lossy().into_owned();
-                Diag::new("facet-type-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("bitbm25.facet does not count values of type {name}"))
-                    .hint("bitbm25.facet counts keyword, integer, bool, date, timestamp, timestamptz and uuid values and arrays of them.")
+                Diag::new("facet-type-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("winnow.facet does not count values of type {name}"))
+                    .hint("winnow.facet counts keyword, integer, bool, date, timestamp, timestamptz and uuid values and arrays of them.")
                     .raise()
             };
             if let Some(t) = top.filter(|&t| t < 0) {
@@ -189,7 +189,7 @@ unsafe fn transfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
         let st = &mut *state;
         if st.top != top {
             let show = |t: Option<i32>| t.map_or("NULL".to_string(), |t| t.to_string());
-            Diag::new("facet-top-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.facet's top must be the same for every row, not {} and then {}", show(st.top), show(top)))
+            Diag::new("facet-top-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("winnow.facet's top must be the same for every row, not {} and then {}", show(st.top), show(top)))
                 .hint("Pass a top of 0 or more (the same for every row), or NULL for every bucket.")
                 .raise()
         }
@@ -214,7 +214,7 @@ unsafe fn transfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
     }
 }
 
-/// `bitbm25.facet_finalfn(internal)`, not strict: no row is no bucket (M11).
+/// `winnow.facet_finalfn(internal)`, not strict: no row is no bucket (M11).
 unsafe fn finalfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
     // SAFETY: the aggregate's call; its state, as `transfn` made it, read only.
     unsafe {
@@ -229,33 +229,33 @@ unsafe fn finalfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
 }
 
 #[pg_schema]
-mod bitbm25 {
+mod winnow {
     use pgrx::prelude::*;
 
     #[no_mangle]
     #[doc(hidden)]
-    pub extern "C" fn pg_finfo_bitbm25_facet_transfn() -> &'static pg_sys::Pg_finfo_record {
+    pub extern "C" fn pg_finfo_winnow_facet_transfn() -> &'static pg_sys::Pg_finfo_record {
         const V1: pg_sys::Pg_finfo_record = pg_sys::Pg_finfo_record { api_version: 1 };
         &V1
     }
 
     #[no_mangle]
     #[pg_guard]
-    pub unsafe extern "C-unwind" fn bitbm25_facet_transfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
+    pub unsafe extern "C-unwind" fn winnow_facet_transfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
         // SAFETY: Postgres's call of the aggregate's transition function.
         unsafe { super::transfn(fcinfo) }
     }
 
     #[no_mangle]
     #[doc(hidden)]
-    pub extern "C" fn pg_finfo_bitbm25_facet_finalfn() -> &'static pg_sys::Pg_finfo_record {
+    pub extern "C" fn pg_finfo_winnow_facet_finalfn() -> &'static pg_sys::Pg_finfo_record {
         const V1: pg_sys::Pg_finfo_record = pg_sys::Pg_finfo_record { api_version: 1 };
         &V1
     }
 
     #[no_mangle]
     #[pg_guard]
-    pub unsafe extern "C-unwind" fn bitbm25_facet_finalfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
+    pub unsafe extern "C-unwind" fn winnow_facet_finalfn(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
         // SAFETY: Postgres's call of the aggregate's final function.
         unsafe { super::finalfn(fcinfo) }
     }
@@ -263,14 +263,14 @@ mod bitbm25 {
     // (the final function is STABLE: keys are rendered by output functions that read DateStyle
     // and TimeZone)
     extension_sql!(
-        "CREATE FUNCTION bitbm25.facet_transfn(internal, anyelement) RETURNS internal
-             LANGUAGE c CALLED ON NULL INPUT IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'bitbm25_facet_transfn';
-         CREATE FUNCTION bitbm25.facet_transfn(internal, anyelement, int) RETURNS internal
-             LANGUAGE c CALLED ON NULL INPUT IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'bitbm25_facet_transfn';
-         CREATE FUNCTION bitbm25.facet_finalfn(internal) RETURNS jsonb
-             LANGUAGE c CALLED ON NULL INPUT STABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'bitbm25_facet_finalfn';
-         CREATE AGGREGATE bitbm25.facet(anyelement) (SFUNC = bitbm25.facet_transfn, STYPE = internal, FINALFUNC = bitbm25.facet_finalfn);
-         CREATE AGGREGATE bitbm25.facet(anyelement, int) (SFUNC = bitbm25.facet_transfn, STYPE = internal, FINALFUNC = bitbm25.facet_finalfn);",
-        name = "bitbm25_facet"
+        "CREATE FUNCTION winnow.facet_transfn(internal, anyelement) RETURNS internal
+             LANGUAGE c CALLED ON NULL INPUT IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'winnow_facet_transfn';
+         CREATE FUNCTION winnow.facet_transfn(internal, anyelement, int) RETURNS internal
+             LANGUAGE c CALLED ON NULL INPUT IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'winnow_facet_transfn';
+         CREATE FUNCTION winnow.facet_finalfn(internal) RETURNS jsonb
+             LANGUAGE c CALLED ON NULL INPUT STABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'winnow_facet_finalfn';
+         CREATE AGGREGATE winnow.facet(anyelement) (SFUNC = winnow.facet_transfn, STYPE = internal, FINALFUNC = winnow.facet_finalfn);
+         CREATE AGGREGATE winnow.facet(anyelement, int) (SFUNC = winnow.facet_transfn, STYPE = internal, FINALFUNC = winnow.facet_finalfn);",
+        name = "winnow_facet"
     );
 }

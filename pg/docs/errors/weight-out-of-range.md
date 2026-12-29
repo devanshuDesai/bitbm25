@@ -24,5 +24,5 @@ Use a finite weight within range.
 
 ```
 ERROR:  ...
-HINT:  Use a finite weight within the range the detail gives.  See bitbm25 error weight-out-of-range.
+HINT:  Use a finite weight within the range the detail gives.  See winnow error weight-out-of-range.
 ```

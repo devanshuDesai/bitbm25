@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use bitbm25::{merge_plan, oracle, Incompatible, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats, Visibility};
+use winnow::{merge_plan, oracle, Incompatible, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats, Visibility};
 
 /// Every build knob the engine has, and the default: the suite runs once with each.
 const TUNINGS: [&str; 3] = ["", "order=length", "order=added"];
@@ -103,7 +103,7 @@ mod text {
             assert_eq!(bad.parse::<Analyzer>().unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{bad}");
         }
         // 2: TIN's case folding, NFC before stemming, grapheme long tokens (analysis spec, "TIN's options")
-        assert_eq!(bitbm25::ANALYSIS_VERSION, 2);
+        assert_eq!(winnow::ANALYSIS_VERSION, 2);
     }
 
     #[test]
@@ -257,7 +257,7 @@ mod exclusions {
         let (d1, d2) = (dead_set(&ids, 1), dead_set(&ids, 2));
         let e1 = seg.exclude(None, |id| d1.contains(&id)).unwrap();
         let again = seg.exclude(Some(&e1), |id| d1.contains(&id)).unwrap();
-        let bytes = |e: &bitbm25::Exclusion| {
+        let bytes = |e: &winnow::Exclusion| {
             let mut b = Vec::new();
             e.write_to(&mut b).unwrap();
             b
@@ -757,9 +757,9 @@ mod types {
         both::<Segment>();
         both::<Exclusion>();
         both::<Search>();
-        both::<bitbm25::Matcher>();
+        both::<winnow::Matcher>();
         both::<Part>();
-        send::<bitbm25::Cursor>();
+        send::<winnow::Cursor>();
     }
 }
 
@@ -767,7 +767,7 @@ mod types {
 struct Scratch(std::path::PathBuf);
 impl Scratch {
     fn new(name: &str) -> Scratch {
-        let p = std::env::temp_dir().join(format!("bitbm25-contract-{}-{name}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("winnow-contract-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p)
@@ -1014,7 +1014,7 @@ mod bytes {
     use super::*;
 
     fn incompatible(e: &io::Error) -> &Incompatible {
-        match bitbm25::diagnostic(&e) { Some(bitbm25::Diagnostic::Incompatible(i)) => i, _ => panic!("not Incompatible: {e}") }
+        match winnow::diagnostic(&e) { Some(winnow::Diagnostic::Incompatible(i)) => i, _ => panic!("not Incompatible: {e}") }
     }
 
     #[test]
@@ -1025,7 +1025,7 @@ mod bytes {
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         let i = incompatible(&e);
         assert_eq!((i.what, i.found), ("segment", 99));
-        assert_eq!(i.supported, bitbm25::SEGMENT_FORMATS);
+        assert_eq!(i.supported, winnow::SEGMENT_FORMATS);
         let (bytes, _) = small_bytes(200);
         let seg = reopen(&bytes).unwrap();
         let mut ex = Vec::new();
@@ -1034,7 +1034,7 @@ mod bytes {
         let e = seg.exclusion_from_bytes(&ex).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         assert_eq!((incompatible(&e).what, incompatible(&e).found), ("exclusion", 7));
-        assert!(bitbm25::EXCLUSION_FORMATS.contains(&1));
+        assert!(winnow::EXCLUSION_FORMATS.contains(&1));
     }
 
     #[test]

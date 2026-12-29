@@ -1098,13 +1098,13 @@ impl Refused {
 }
 
 /// An analyzer that yielded more than its most (`Most`) of `what`, refused before anything past
-/// the bound is stored: a bitbm25 bug where `Analyzer::most` proved it (`proven`), past the budget
+/// the bound is stored: a winnow bug where `Analyzer::most` proved it (`proven`), past the budget
 /// where the budget set it.
 fn past_bound(what: &str, proven: bool, most: Most) -> io::Error {
     if !proven {
         return crate::analyzed::over_budget();
     }
-    crate::refused(io::ErrorKind::Other, "highlight-analysis-past-bound", format!("the analyzer yielded more than the highlight's heap bound allows for {what}, {} tokens and {} bytes of distinct terms (a bitbm25 bug)", most.tokens, most.term_bytes), None)
+    crate::refused(io::ErrorKind::Other, "highlight-analysis-past-bound", format!("the analyzer yielded more than the highlight's heap bound allows for {what}, {} tokens and {} bytes of distinct terms (a winnow bug)", most.tokens, most.term_bytes), None)
 }
 
 /// Each element of `value` as highlights read it: whole, unless the analyzer stacks tokens, when

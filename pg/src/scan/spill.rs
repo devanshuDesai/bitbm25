@@ -1,4 +1,4 @@
-//! The engine's temporary files (`bitbm25::Tapes`) over logtape.c, as HashAggregate has them. They are
+//! The engine's temporary files (`winnow::Tapes`) over logtape.c, as HashAggregate has them. They are
 //! Postgres's own temporary files, so `temp_tablespaces`, `temp_file_limit`, `log_temp_files` and
 //! `pg_stat_database` hold for them.
 //!
@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::io;
 
-use bitbm25::{TapeId, Tapes};
+use winnow::{TapeId, Tapes};
 use pgrx::prelude::*;
 
 const BLOCK: usize = pg_sys::BLCKSZ as usize;
@@ -33,7 +33,7 @@ const OPEN: usize = BLOCK + 2560;
 /// first blocks, and the rest of the last block its tapes' small allocations are in.
 const SET: usize = BLOCK + 6144;
 
-/// Calls on the tapes of the last run in this backend (`bitbm25.test_agg_tape_calls`).
+/// Calls on the tapes of the last run in this backend (`winnow.test_agg_tape_calls`).
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -132,7 +132,7 @@ impl LogTapes {
             if self.owner.is_null() {
                 self.owner = pg_sys::CurrentResourceOwner;
             }
-            let cx = pg_sys::AllocSetContextCreateExtended(self.run, c"bitbm25 aggregate tapes".as_ptr(), 0, 2048, 2048);
+            let cx = pg_sys::AllocSetContextCreateExtended(self.run, c"winnow aggregate tapes".as_ptr(), 0, 2048, 2048);
             let old = pg_sys::MemoryContextSwitchTo(cx);
             let owner = std::mem::replace(&mut *(&raw mut pg_sys::CurrentResourceOwner), self.owner);
             let set = pg_sys::LogicalTapeSetCreate(true, std::ptr::null_mut(), -1);
@@ -142,7 +142,7 @@ impl LogTapes {
             pg_sys::LogicalTapeSetForgetFreeSpace(set);
             Set { set, cx, tapes: 0 }
         };
-        crate::inject::injection_point(c"bitbm25-agg-spill-pass");
+        crate::inject::injection_point(c"winnow-agg-spill-pass");
         match self.sets.iter().position(|s| s.set.is_null()) {
             Some(i) => {
                 self.sets[i] = set;
@@ -245,7 +245,7 @@ impl Tapes for LogTapes {
     }
 
     fn read(&mut self, t: TapeId, buf: &mut [u8]) -> io::Result<usize> {
-        crate::inject::injection_point(c"bitbm25-agg-spill-batch");
+        crate::inject::injection_point(c"winnow-agg-spill-batch");
         called();
         self.reading = self.tapes[t.0 as usize].set;
         // SAFETY: a tape that was rewound.

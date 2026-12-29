@@ -24,5 +24,5 @@ Use a valid value; for engine_tuning the valid knobs are in the message.
 
 ```
 ERROR:  unknown tuning "nope=1": the knobs are order=length and order=added
-HINT:  Check the value the message names.  See bitbm25 error invalid-input.
+HINT:  Check the value the message names.  See winnow error invalid-input.
 ```

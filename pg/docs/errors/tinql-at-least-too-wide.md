@@ -25,5 +25,5 @@ Move the `AT LEAST` outside the span, as its own boolean condition (`(AT LEAST 4
 ```
 ERROR:  AT LEAST 4 OF 9 items needs 126 span combinations here, at most 64
 DETAIL:  combinations = 126
-HINT:  Move the AT LEAST outside the span, or shorten the list.  See bitbm25 error tinql-at-least-too-wide.
+HINT:  Move the AT LEAST outside the span, or shorten the list.  See winnow error tinql-at-least-too-wide.
 ```

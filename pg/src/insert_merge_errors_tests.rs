@@ -1,5 +1,5 @@
 //! Tests of write-path Task 10's ERRORs (findings 7 and 9 of the revision 13 re-check): each
-//! boundary one can fall on, and each phase of an attempt. Each drives `bitbm25.test_insert_merge`
+//! boundary one can fall on, and each phase of an attempt. Each drives `winnow.test_insert_merge`
 //! (`insert_merge::attempt`) on a fixture it has just read, in a `DO` block with an `EXCEPTION`
 //! clause, so the ERROR unwinds as a statement's does: through `errfinish`, which resets the
 //! hold-off count the attempt raised (a catch in Rust would leave it raised).
@@ -40,16 +40,16 @@ pub(crate) mod tests {
     /// caught in Rust would skip `errfinish`, which resets the attempt's hold-off count).
     fn caught(index: &str) -> Option<String> {
         Spi::run("SELECT set_config('t10.err', '', false)").unwrap();
-        Spi::run(&format!("DO $$ BEGIN PERFORM bitbm25.test_insert_merge('{index}'::regclass); EXCEPTION WHEN OTHERS THEN PERFORM set_config('t10.err', SQLERRM, false); END $$")).unwrap();
+        Spi::run(&format!("DO $$ BEGIN PERFORM winnow.test_insert_merge('{index}'::regclass); EXCEPTION WHEN OTHERS THEN PERFORM set_config('t10.err', SQLERRM, false); END $$")).unwrap();
         Spi::get_one::<String>("SELECT current_setting('t10.err')").unwrap().filter(|e| !e.is_empty())
     }
 
     /// An attempt on `index` with `test_error_at = point`, caught.
     fn failing(index: &str, point: &str) -> Left {
         let (files, owners, ids, was, g0) = (seg_files(index), all_in_flight(index), chain_ids(index), crate::insert_merge::counters(), meta_of(index).generation);
-        Spi::run(&format!("SET bitbm25.test_error_at = '{point}'")).unwrap();
+        Spi::run(&format!("SET winnow.test_error_at = '{point}'")).unwrap();
         let err = caught(index);
-        Spi::run("RESET bitbm25.test_error_at").unwrap();
+        Spi::run("RESET winnow.test_error_at").unwrap();
         let now = crate::insert_merge::counters();
         let m = merges();
         assert_eq!(m.attempts, m.merges + m.no_run + m.deferred_planning + m.skipped_busy + m.output_over_cap + m.interrupted + m.publish_busy + m.refused + m.errored, "attempts are the sum of the nine outcomes: {m:?}");
@@ -131,9 +131,9 @@ pub(crate) mod tests {
         let index = "eb_rf_idx";
         let (ids, g0, files, segs) = (chain_ids(index), meta_of(index).generation, seg_files(index), manifest_of(index).segments.iter().map(|e| e.chain.chain_id).collect::<Vec<u64>>());
         let was = crate::insert_merge::counters();
-        Spi::run("SET bitbm25.test_error_at = 'refusal'; SELECT set_config('t10.err', '', false)").unwrap();
-        Spi::run(&format!("DO $$ BEGIN PERFORM * FROM bitbm25.test_merge_run('{index}'::regclass, {ids}, true, 1::int8 << 40, 1::int8 << 30); EXCEPTION WHEN OTHERS THEN PERFORM set_config('t10.err', SQLERRM, false); END $$")).unwrap();
-        Spi::run("RESET bitbm25.test_error_at").unwrap();
+        Spi::run("SET winnow.test_error_at = 'refusal'; SELECT set_config('t10.err', '', false)").unwrap();
+        Spi::run(&format!("DO $$ BEGIN PERFORM * FROM winnow.test_merge_run('{index}'::regclass, {ids}, true, 1::int8 << 40, 1::int8 << 30); EXCEPTION WHEN OTHERS THEN PERFORM set_config('t10.err', SQLERRM, false); END $$")).unwrap();
+        Spi::run("RESET winnow.test_error_at").unwrap();
         assert!(Spi::get_one::<String>("SELECT current_setting('t10.err')").unwrap().unwrap().contains("refusal"), "the ERROR was the refusal point's");
         let now = crate::insert_merge::counters();
         let (r, m) = (crate::insert_merge::last(), merges());
@@ -144,7 +144,7 @@ pub(crate) mod tests {
         assert_eq!(manifest_of(index).segments.iter().map(|e| e.chain.chain_id).collect::<Vec<u64>>(), segs, "the segments are the same");
         assert_eq!(seg_files(index), files, "no output cache file");
         assert!(!r.claimed_pages.is_empty());
-        let free = pages_of(&Spi::get_one::<String>(&format!("SELECT bitbm25.test_free_pages('{index}'::regclass)")).unwrap().unwrap());
+        let free = pages_of(&Spi::get_one::<String>(&format!("SELECT winnow.test_free_pages('{index}'::regclass)")).unwrap().unwrap());
         assert!(pages_of(&r.claimed_pages).iter().all(|p| free.contains(p)), "the claims' pages are free");
         assert_eq!(all_in_flight(index).iter().map(|(_, p)| p.clone()).collect::<String>(), "", "none in flight");
     }
@@ -153,7 +153,7 @@ pub(crate) mod tests {
 
     /// A statement that flushes `table`'s indexes, as a `DO` block with `EXCEPTION` runs it.
     fn failing_statement(table: &str) {
-        Spi::run(&format!("DO $$ BEGIN INSERT INTO {table} (body) SELECT bitbm25.test_entropy_text(i, 200) FROM generate_series(1, 2000) i; EXCEPTION WHEN OTHERS THEN NULL; END $$")).unwrap();
+        Spi::run(&format!("DO $$ BEGIN INSERT INTO {table} (body) SELECT winnow.test_entropy_text(i, 200) FROM generate_series(1, 2000) i; EXCEPTION WHEN OTHERS THEN NULL; END $$")).unwrap();
     }
 
     /// RC-I8, I6, finding 9: an ERROR in each phase of an attempt, counted as it is.
@@ -170,20 +170,20 @@ pub(crate) mod tests {
         // cleanup's entry
         table("ae", &format!("{SMALL}, merge_on_insert = true"));
         let (rows, f, was) = (Spi::get_one::<i64>("SELECT count(*) FROM ae").unwrap().unwrap(), flushes(), crate::insert_merge::counters());
-        Spi::run("SET bitbm25.test_error_in_cleanup = 'ae_idx'").unwrap();
+        Spi::run("SET winnow.test_error_in_cleanup = 'ae_idx'").unwrap();
         failing_statement("ae");
-        Spi::run("RESET bitbm25.test_error_in_cleanup").unwrap();
+        Spi::run("RESET winnow.test_error_in_cleanup").unwrap();
         assert!(flushes() > f, "the statement flushed before its cleanup");
         assert_eq!(counter_delta(&was, &crate::insert_merge::counters()), [1, 0, 1, 0]);
         assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM ae").unwrap().unwrap(), rows, "the statement's rows rolled back");
         assert_eq!(crate::insert_merge::last().outcome, "errored");
 
         // after an earlier index's merge
-        Spi::run(&format!("CREATE TABLE ae2 (id serial, body text); CREATE INDEX ae2_a ON ae2 USING bitbm25 (body) WITH ({SMALL}, merge_on_insert = true); CREATE INDEX ae2_b ON ae2 USING bitbm25 (body) WITH ({SMALL}, merge_on_insert = true)")).unwrap();
+        Spi::run(&format!("CREATE TABLE ae2 (id serial, body text); CREATE INDEX ae2_a ON ae2 USING winnow (body) WITH ({SMALL}, merge_on_insert = true); CREATE INDEX ae2_b ON ae2 USING winnow (body) WITH ({SMALL}, merge_on_insert = true)")).unwrap();
         let was = crate::insert_merge::counters();
-        Spi::run("SET bitbm25.test_error_in_cleanup = 'ae2_b'").unwrap();
+        Spi::run("SET winnow.test_error_in_cleanup = 'ae2_b'").unwrap();
         failing_statement("ae2");
-        Spi::run("RESET bitbm25.test_error_in_cleanup").unwrap();
+        Spi::run("RESET winnow.test_error_in_cleanup").unwrap();
         assert_eq!(counter_delta(&was, &crate::insert_merge::counters()), [2, 1, 1, 0], "the first index merged, the second errored");
 
         // between holds
@@ -192,10 +192,10 @@ pub(crate) mod tests {
             insert("ab", s * 6_000, 6_000, 64);
             flush_all("ab_idx");
         }
-        let seeded = Spi::get_one::<String>("SELECT bitbm25.test_fragment_free('ab_idx'::regclass, 10)").unwrap().unwrap();
+        let seeded = Spi::get_one::<String>("SELECT winnow.test_fragment_free('ab_idx'::regclass, 10)").unwrap().unwrap();
         assert_eq!(effective_free("ab_idx"), pages_of(&seeded), "ten free one-page runs");
         let was = crate::insert_merge::counters();
-        Spi::run("SET bitbm25.test_error_at = 'between-holds'").unwrap();
+        Spi::run("SET winnow.test_error_at = 'between-holds'").unwrap();
         let (err, h) = traced(|| caught("ab_idx"));
         let r = crate::insert_merge::last();
         assert!(err.is_some_and(|e| e.contains("between-holds")));
@@ -208,7 +208,7 @@ pub(crate) mod tests {
         let was = crate::insert_merge::counters();
         let (err, h) = traced(|| caught("ab_idx"));
         let r = crate::insert_merge::last();
-        Spi::run("RESET bitbm25.test_error_at").unwrap();
+        Spi::run("RESET winnow.test_error_at").unwrap();
         assert!(err.is_some_and(|e| e.contains("between-holds")));
         assert_eq!(counter_delta(&was, &crate::insert_merge::counters()), [1, 0, 1, 0], "errored, nothing recorded so nothing outstanding: {r:?}");
         assert_eq!(r.chain_ids_taken, 1, "the admitted hold took the chain id though it recorded no page");
@@ -218,9 +218,9 @@ pub(crate) mod tests {
         // after the swap
         crate::insert_merge_tests::tests::segments("aa", 4);
         let was = crate::insert_merge::counters();
-        Spi::run("SET bitbm25.test_error_at = 'after-meta'").unwrap();
+        Spi::run("SET winnow.test_error_at = 'after-meta'").unwrap();
         let err = caught("aa_idx");
-        Spi::run("RESET bitbm25.test_error_at").unwrap();
+        Spi::run("RESET winnow.test_error_at").unwrap();
         let (now, r) = (crate::insert_merge::counters(), crate::insert_merge::last());
         assert!(err.is_some_and(|e| e.contains("after-meta")));
         assert_eq!(counter_delta(&was, &now), [1, 1, 0, 0], "merged, not errored: {r:?}");
@@ -231,7 +231,7 @@ pub(crate) mod tests {
     // ---- the hold-off and the engine's refusals ----
 
     fn holdoff() -> i32 {
-        Spi::get_one::<i32>("SELECT bitbm25.test_holdoff_count()").unwrap().unwrap()
+        Spi::get_one::<i32>("SELECT winnow.test_holdoff_count()").unwrap().unwrap()
     }
 
     /// I3: the interrupts an attempt holds off are balanced on every ending, so the count between
@@ -255,9 +255,9 @@ pub(crate) mod tests {
         // the stop after the first probe, from cold slots
         let rel = segments("hb_i", 4);
         crate::view::forget(&rel);
-        Spi::run("SET bitbm25.test_stop_after = 'probe:1'").unwrap();
+        Spi::run("SET winnow.test_stop_after = 'probe:1'").unwrap();
         crate::insert_merge::attempt(&rel);
-        Spi::run("RESET bitbm25.test_stop_after").unwrap();
+        Spi::run("RESET winnow.test_stop_after").unwrap();
         end("interrupted", "interrupted");
         // a budget under planning's floor
         let rel = segments("hb_d", 3);
@@ -271,7 +271,7 @@ pub(crate) mod tests {
         // a refusal, returned: stale exclusions through the adapter
         segments("hb_r", 3);
         let ids = chain_ids("hb_r_idx");
-        Spi::run(&format!("SELECT outcome FROM bitbm25.test_merge_run('hb_r_idx'::regclass, {ids}, true, 1::int8 << 40, 1::int8 << 30)")).unwrap();
+        Spi::run(&format!("SELECT outcome FROM winnow.test_merge_run('hb_r_idx'::regclass, {ids}, true, 1::int8 << 40, 1::int8 << 30)")).unwrap();
         end("refused", "refused");
         // an ERROR in the attempt, caught by a block's EXCEPTION clause
         segments("hb_e", 3);
@@ -287,9 +287,9 @@ pub(crate) mod tests {
         // a refusal, then an ERROR after on_commit
         segments("hb_x", 3);
         let ids = chain_ids("hb_x_idx");
-        Spi::run("SET bitbm25.test_error_at = 'refusal'").unwrap();
-        Spi::run(&format!("DO $$ BEGIN PERFORM * FROM bitbm25.test_merge_run('hb_x_idx'::regclass, {ids}, true, 1::int8 << 40, 1::int8 << 30); EXCEPTION WHEN OTHERS THEN NULL; END $$")).unwrap();
-        Spi::run("RESET bitbm25.test_error_at").unwrap();
+        Spi::run("SET winnow.test_error_at = 'refusal'").unwrap();
+        Spi::run(&format!("DO $$ BEGIN PERFORM * FROM winnow.test_merge_run('hb_x_idx'::regclass, {ids}, true, 1::int8 << 40, 1::int8 << 30); EXCEPTION WHEN OTHERS THEN NULL; END $$")).unwrap();
+        Spi::run("RESET winnow.test_error_at").unwrap();
         end("refused, then raised", "refused");
     }
 
@@ -315,9 +315,9 @@ pub(crate) mod tests {
         }
         let (was, counters) = (merges(), crate::insert_merge::counters());
         Spi::run("SELECT set_config('t10.state', '', false)").unwrap();
-        bitbm25::oracle::set_overrun_batch(Some(0));
-        Spi::run("DO $$ BEGIN PERFORM bitbm25.test_insert_merge('bb_idx'::regclass); EXCEPTION WHEN OTHERS THEN PERFORM set_config('t10.state', SQLSTATE, false); END $$").unwrap();
-        bitbm25::oracle::set_overrun_batch(None);
+        winnow::oracle::set_overrun_batch(Some(0));
+        Spi::run("DO $$ BEGIN PERFORM winnow.test_insert_merge('bb_idx'::regclass); EXCEPTION WHEN OTHERS THEN PERFORM set_config('t10.state', SQLSTATE, false); END $$").unwrap();
+        winnow::oracle::set_overrun_batch(None);
         assert_eq!(Spi::get_one::<String>("SELECT current_setting('t10.state')").unwrap().unwrap(), "XX000", "raised as an internal error: {:?}", crate::insert_merge::last());
         let now = merges();
         let r = crate::insert_merge::last();

@@ -21,7 +21,7 @@
 //! positions), `keywords` (a text field and keyword columns of 8, 20,000 and all but unique values,
 //! and an array of tags) and `one` (a text field, as a schema's).
 //! Each line printed: <phase>_seconds, the seconds, more fields, phase_instructions, the instructions.
-use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, Query, Schema, SchemaId, Search, TextValue, Value, Visibility};
+use winnow::{AllVisible, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, Query, Schema, SchemaId, Search, TextValue, Value, Visibility};
 use std::ops::RangeInclusive;
 use std::time::Instant;
 
@@ -96,7 +96,7 @@ fn positions() -> FieldSpec {
 /// Returns its length, the bytes written to working files, and the most they held at once.
 #[cfg(feature = "build_merge")]
 fn end_build(runs: &[std::path::PathBuf], what: &str, memory: usize, dir: &std::path::Path, to: &std::path::Path) -> (u64, u64, u64) {
-    use bitbm25::{Scratch, ScratchFile, Segment};
+    use winnow::{Scratch, ScratchFile, Segment};
     use std::io::{self, Seek, SeekFrom, Write};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::Arc;
@@ -158,7 +158,7 @@ fn end_build(runs: &[std::path::PathBuf], what: &str, memory: usize, dir: &std::
     let bytes = Arc::new(Bytes::default());
     let runs = runs.iter().map(|p| Segment::map_file(&std::fs::File::open(p).unwrap()).unwrap()).collect();
     let mut out = std::fs::File::create(to).unwrap();
-    let merge = bitbm25::BuildMerge::new(schema(what).map(Arc::new), runs);
+    let merge = winnow::BuildMerge::new(schema(what).map(Arc::new), runs);
     let merge = if memory > 0 { merge.memory(memory) } else { merge };
     let info = merge.write_to(&Files(dir, bytes.clone()), &mut out).unwrap();
     (info.bytes, bytes.written.load(Relaxed), bytes.most.load(Relaxed))
@@ -166,18 +166,18 @@ fn end_build(runs: &[std::path::PathBuf], what: &str, memory: usize, dir: &std::
 
 #[cfg(not(feature = "build_merge"))]
 fn end_build(runs: &[std::path::PathBuf], what: &str, _: usize, dir: &std::path::Path, to: &std::path::Path) -> (u64, u64, u64) {
-    let parts = runs.iter().map(|p| Part::new(bitbm25::Segment::open(p).unwrap(), None)).collect();
+    let parts = runs.iter().map(|p| Part::new(winnow::Segment::open(p).unwrap(), None)).collect();
     let mut out = std::io::BufWriter::new(std::fs::File::create(to).unwrap());
     let bytes = merge(parts, what).as_one_build().scratch(dir).write_to(&mut out).unwrap().bytes;
     std::io::Write::flush(&mut out).unwrap();
     (bytes, bytes, bytes) // at least: it assembles the segment in a working file
 }
 
-fn segment(docs: &[String], ids: impl Iterator<Item = u64>, what: &str, flush: bool) -> bitbm25::Segment {
+fn segment(docs: &[String], ids: impl Iterator<Item = u64>, what: &str, flush: bool) -> winnow::Segment {
     let mut o = BuildOptions::default();
     o.schema = schema(what);
     if flush && what == "columns" {
-        o.tuning = "order=added".into(); // as pg_bitbm25 flushes rows without text
+        o.tuning = "order=added".into(); // as pg_winnow flushes rows without text
     }
     let mut b = Builder::new(o).unwrap();
     if !flush {

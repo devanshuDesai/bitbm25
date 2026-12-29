@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the pg_bitbm25 release package for one Postgres major version and this machine's
+# Builds the pg_winnow release package for one Postgres major version and this machine's
 # architecture:
 #
 #   sh packaging/build.sh <17|18> [pg_config]
@@ -45,7 +45,7 @@ rm -rf "$out"
 cargo pgrx package --pg-config "$pg_config" --no-default-features --features "$features" --out-dir "$out"
 
 # Licences and notices, where PGXS puts an extension's DOCS.
-doc=$out$("$pg_config" --docdir)/extension/pg_bitbm25
+doc=$out$("$pg_config" --docdir)/extension/pg_winnow
 mkdir -p "$doc"
 cp "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/packaging/NOTICE" "$doc/"
 for f in icu4x-Unicode-3.0.txt jieba-MIT.txt opencc-dictionaries-Apache-2.0.txt opencc-jieba-rs-MIT.txt \
@@ -56,8 +56,8 @@ done
 cp "$root/vendor/rust-stemmers/LICENSE" "$doc/rust-stemmers-MIT.txt"
 
 # The package itself: no test-only SQL, the release dictionaries in, CC-CEDICT out.
-sql=$(find "$out" -name 'pg_bitbm25--*.sql')
-lib=$(find "$out" -name 'pg_bitbm25.so' -o -name 'pg_bitbm25.dylib')
+sql=$(find "$out" -name 'pg_winnow--*.sql')
+lib=$(find "$out" -name 'pg_winnow.so' -o -name 'pg_winnow.dylib')
 if [ -z "$sql" ] || [ -z "$lib" ]; then
   echo "build.sh: no SQL script or library in $out" >&2
   exit 1

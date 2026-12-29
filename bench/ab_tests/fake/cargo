@@ -3,7 +3,7 @@
 # moment and reports which sources it was built from.
 # - `cargo build --release ...` in a bench crate: target/release/<its package>, a script whose
 #   phase_instructions are the first seven hex digits, as a number, of the git blob id of its
-#   bitbm25 tree's src/lib.rs (so every harness's log names the build each run measured). Its
+#   winnow tree's src/lib.rs (so every harness's log names the build each run measured). Its
 #   result is `same`; the blob id under FAKE_CARGO_RESULT=source at the build; r0 and r1 in turn,
 #   counted in the file FAKE_RESULT_COUNTER names, when that is set as it runs; p0 and p1 by the
 #   round's parity, counted in the file FAKE_ROUND_COUNTER names, when that is set as it runs (a
@@ -18,7 +18,7 @@
 # FAKE_CARGO_SLEEP seconds pass before the build reads its sources.
 # Every build prints the line `fake cargo build log marker` into its build.log (so a test can tell
 # a copy of the log from the harness's own message). FAKE_CARGO_FAIL=1 makes a build fail after it;
-# FAKE_CARGO_NO_COMPILE=1 leaves out its `Compiling bitbm25` (`pg_bitbm25`) line, as a build that
+# FAKE_CARGO_NO_COMPILE=1 leaves out its `Compiling winnow` (`pg_winnow`) line, as a build that
 # kept an old binary does.
 # FAKE_BENCH_FAIL=1, as a bench binary runs: it prints `fake bench failure marker` to standard
 # error and exits with status 3, printing no timing.
@@ -49,7 +49,7 @@ case "$1 ${2:-}" in
 	lockstate "$2"
 	;;
 "build --release")
-	tree=$(sed -n 's/^bitbm25 = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
+	tree=$(sed -n 's/^winnow = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
 	bin=$(sed -n 's/^name = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
 	stemmers=$(sed -n 's/^rust-stemmers = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
 	lockstate build
@@ -95,7 +95,7 @@ fi
 printf '%s_seconds\t0.0001\tresult\t%s\tphase_instructions\t%s\n' "\$1" "\$r" $ins
 EOF
 	chmod +x "target/release/$bin"
-	[ "${FAKE_CARGO_NO_COMPILE:-}" = 1 ] || echo "   Compiling bitbm25 v0.1.0 ($tree)"
+	[ "${FAKE_CARGO_NO_COMPILE:-}" = 1 ] || echo "   Compiling winnow v0.1.0 ($tree)"
 	echo "    Finished release profile [optimized] target(s) in 0.01s"
 	;;
 "pgrx package")
@@ -108,10 +108,10 @@ EOF
 	fail_or_note
 	sleep "${FAKE_CARGO_SLEEP:-0}"
 	mkdir -p "$out/lib/postgresql" "$out/share/postgresql/extension"
-	: >"$out/lib/postgresql/pg_bitbm25.dylib"
-	printf "default_version = '0.1.0'\nmodule_pathname = '\$libdir/pg_bitbm25'\nrelocatable = false\n" >"$out/share/postgresql/extension/pg_bitbm25.control"
-	printf -- "-- a stand-in: nothing loads the library\nCREATE FUNCTION ab_build() RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''%s''';\n" "$(git hash-object ../src/lib.rs)" >"$out/share/postgresql/extension/pg_bitbm25--0.1.0.sql"
-	[ "${FAKE_CARGO_NO_COMPILE:-}" = 1 ] || echo "   Compiling pg_bitbm25 v0.1.0 ($PWD)"
+	: >"$out/lib/postgresql/pg_winnow.dylib"
+	printf "default_version = '0.1.0'\nmodule_pathname = '\$libdir/pg_winnow'\nrelocatable = false\n" >"$out/share/postgresql/extension/pg_winnow.control"
+	printf -- "-- a stand-in: nothing loads the library\nCREATE FUNCTION ab_build() RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''%s''';\n" "$(git hash-object ../src/lib.rs)" >"$out/share/postgresql/extension/pg_winnow--0.1.0.sql"
+	[ "${FAKE_CARGO_NO_COMPILE:-}" = 1 ] || echo "   Compiling pg_winnow v0.1.0 ($PWD)"
 	echo "    Finished release profile [optimized] target(s) in 0.01s"
 	;;
 *)

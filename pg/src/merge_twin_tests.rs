@@ -14,7 +14,7 @@ pub(crate) mod tests {
     use crate::test_helpers::{flush_all, row_ids, twin_bits, twin_tables};
     use crate::testing::{manifest_of, open_named};
 
-    /// A table and its bitbm25 index by name, from the first statement's pattern.
+    /// A table and its winnow index by name, from the first statement's pattern.
     fn oid(index: &str) -> pg_sys::Oid {
         open_named(index).oid()
     }
@@ -22,13 +22,13 @@ pub(crate) mod tests {
     /// `test_twin_rows(a, b, queries, scores)`: 'ok', or the first difference.
     fn twin_rows(a: &str, b: &str, queries: &[&str], scores: bool) -> String {
         let list = queries.iter().map(|q| pgrx::spi::quote_literal(q)).collect::<Vec<_>>().join(",");
-        Spi::get_one::<String>(&format!("SELECT bitbm25.test_twin_rows({}, {}, ARRAY[{list}]::text[], {scores})", oid(a).to_u32(), oid(b).to_u32())).unwrap().unwrap()
+        Spi::get_one::<String>(&format!("SELECT winnow.test_twin_rows({}, {}, ARRAY[{list}]::text[], {scores})", oid(a).to_u32(), oid(b).to_u32())).unwrap().unwrap()
     }
 
     // ---- twin_tables checks what it compares ----
 
     /// `twin_tables` asserts each statement's plan before comparing it: one that scans the table
-    /// must use the table's bitbm25 index and scan node; a statement with no scan of the table is
+    /// must use the table's winnow index and scan node; a statement with no scan of the table is
     /// compared as metadata.
     #[pg_test]
     fn twin_tables_checks_each_plan() {
@@ -36,15 +36,15 @@ pub(crate) mod tests {
             Spi::run(&format!(
                 "CREATE TABLE {t} (id int, body text);
                  INSERT INTO {t} SELECT g, 'w' || g % 10 FROM generate_series(1, 200) g;
-                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace')"
+                 CREATE INDEX {t}_idx ON {t} USING winnow (body) WITH (tokenizer = 'whitespace')"
             ))
             .unwrap();
         }
-        let ok = ["SELECT id FROM {t} WHERE body ==> 'w3' ORDER BY id", "SELECT bitbm25.index_info('{t}_idx')->'partition_by'"];
-        assert_eq!(twin_tables("tp_a", "tp_b", &ok), Ok(()), "a bitbm25 scan, and metadata");
+        let ok = ["SELECT id FROM {t} WHERE body ==> 'w3' ORDER BY id", "SELECT winnow.index_info('{t}_idx')->'partition_by'"];
+        assert_eq!(twin_tables("tp_a", "tp_b", &ok), Ok(()), "a winnow scan, and metadata");
         // the same rows through a heap scan: equal, and refused for not using the index
         let e = twin_tables("tp_a", "tp_b", &["SELECT id FROM {t} WHERE id % 10 = 3 ORDER BY id"]).unwrap_err();
-        assert!(e.contains("not with its bitbm25 index tp_a_idx"), "{e}");
+        assert!(e.contains("not with its winnow index tp_a_idx"), "{e}");
         // a difference is named by its first row
         Spi::run("DELETE FROM tp_b WHERE id = 13").unwrap();
         let e = twin_tables("tp_a", "tp_b", &["SELECT id FROM {t} WHERE body ==> 'w3' ORDER BY id"]).unwrap_err();
@@ -57,7 +57,7 @@ pub(crate) mod tests {
     fn table(t: &str, on: bool) {
         Spi::run(&format!(
             "CREATE TABLE {t} (id int, grp int, doc jsonb, body text);
-             CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc, grp) WITH (positions = true, partition_by = 'grp', target_segment_count = 4, max_mutable_segment_size = 131072, merge_on_insert = {on})"
+             CREATE INDEX {t}_idx ON {t} USING winnow (body, doc, grp) WITH (positions = true, partition_by = 'grp', target_segment_count = 4, max_mutable_segment_size = 131072, merge_on_insert = {on})"
         ))
         .unwrap();
     }
@@ -83,7 +83,7 @@ pub(crate) mod tests {
         "SELECT id, doc->'b' FROM {t} WHERE doc->>'b' ==> 'x3' ORDER BY id",
         "SELECT id, doc->'a', doc->'b' FROM {t} WHERE body ==> '\"w1 w7\"' ORDER BY id",
         "SELECT count(*) FROM {t} WHERE body ==> 'w4 AND NOT w28'",
-        "SELECT bitbm25.index_info('{t}_idx')->'partition_by'",
+        "SELECT winnow.index_info('{t}_idx')->'partition_by'",
     ];
 
     /// After a statement that flushed: both indexes give every query the same rows and score bits
@@ -130,7 +130,7 @@ pub(crate) mod tests {
         // across the ordinal wrap: the pending lists, empty and used, renumbered to 2^32 - 3
         for t in ["tw_on_idx", "tw_off_idx"] {
             flush_all(t);
-            Spi::run(&format!("SELECT bitbm25.test_set_pending_ordinal('{t}'::regclass, {})", u32::MAX - 2)).unwrap();
+            Spi::run(&format!("SELECT winnow.test_set_pending_ordinal('{t}'::regclass, {})", u32::MAX - 2)).unwrap();
         }
         let (mut last, mut wrapped) = (u32::MAX - 2, false);
         let m1 = merges();
@@ -148,7 +148,7 @@ pub(crate) mod tests {
 
     // ---- the negative control ----
 
-    /// The twin oracles can see a bad merge: with `bitbm25.test_merge_relabel_tid = '<from>=<to>'` the
+    /// The twin oracles can see a bad merge: with `winnow.test_merge_relabel_tid = '<from>=<to>'` the
     /// next merge writes live row `<from>` under `<to>`, a TID no row holds, the statistics unchanged.
     /// `<from>` is the lowest-ranked of more than 10,000 rows a query matches: past the 10,000 hits
     /// `test_twin_bits` compares, so it is blind to it, and `test_twin_rows` (scores or not) and
@@ -157,7 +157,7 @@ pub(crate) mod tests {
     #[pg_test]
     fn merge_twins_detect_relabelled_row() {
         for t in ["rl_on", "rl_off"] {
-            Spi::run(&format!("CREATE TABLE {t} (id int, body text); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)")).unwrap();
+            Spi::run(&format!("CREATE TABLE {t} (id int, body text); CREATE INDEX {t}_idx ON {t} USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)")).unwrap();
         }
         // four segments of 3,000 'common' rows, then one row last: the longest document, so the
         // lowest score for 'common' and the highest ctid
@@ -182,7 +182,7 @@ pub(crate) mod tests {
         // before: more than 10,000 matches, `from` ranked past the 10,000th in the full ordering
         // of the uncorrupted twin (no cap), and the twins alike by every oracle
         let ranked = Spi::get_one::<i64>(&format!(
-            "WITH s AS MATERIALIZED (SELECT ctid, bitbm25.score(ctid) AS sc FROM rl_off WHERE body ==> 'common')
+            "WITH s AS MATERIALIZED (SELECT ctid, winnow.score(ctid) AS sc FROM rl_off WHERE body ==> 'common')
              SELECT (SELECT count(*) FROM s WHERE sc > (SELECT sc FROM s WHERE ctid = '{}'::tid)) + 1",
             tid(from)
         ))
@@ -199,9 +199,9 @@ pub(crate) mod tests {
         let chains_before: Vec<u64> = manifest_of("rl_on_idx").segments.iter().map(|e| e.chain.chain_id).collect();
         let holder = *chains_before.iter().max().expect("segments");
         Spi::run("ALTER INDEX rl_on_idx SET (merge_on_insert = true)").unwrap();
-        Spi::run(&format!("SET bitbm25.test_merge_relabel_tid = '{from}={to}'")).unwrap();
+        Spi::run(&format!("SET winnow.test_merge_relabel_tid = '{from}={to}'")).unwrap();
         crate::insert_merge::attempt(&open_named("rl_on_idx"));
-        Spi::run("RESET bitbm25.test_merge_relabel_tid").unwrap();
+        Spi::run("RESET winnow.test_merge_relabel_tid").unwrap();
         let r = crate::insert_merge::last();
         assert_eq!(r.outcome, "merged", "{r:?}");
         let inputs: Vec<u64> = r.inputs.split(',').map(|c| c.parse().unwrap()).collect();

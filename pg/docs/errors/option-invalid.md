@@ -40,5 +40,5 @@ parameters.
 ```
 ERROR:  index option "graphemes" doesn't apply to tokenizer "whitespace"
 DETAIL:  graphemes applies to tokenizer unicode.
-HINT:  Drop graphemes, or name a tokenizer that takes it: body bitbm25_text_ops (tokenizer = 'unicode', graphemes = 'retain').  See bitbm25 error option-invalid.
+HINT:  Drop graphemes, or name a tokenizer that takes it: body winnow_text_ops (tokenizer = 'unicode', graphemes = 'retain').  See winnow error option-invalid.
 ```

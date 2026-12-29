@@ -13,5 +13,5 @@ fn main() {
     // a RandomState's keys are fresh OS randomness in each process: two hashes under them are 128
     // bits no other run repeats
     let keys = RandomState::new();
-    println!("cargo:rustc-env=BITBM25_BUILD_ID={:016x}{:016x}", keys.hash_one(0u8), keys.hash_one(1u8));
+    println!("cargo:rustc-env=WINNOW_BUILD_ID={:016x}{:016x}", keys.hash_one(0u8), keys.hash_one(1u8));
 }

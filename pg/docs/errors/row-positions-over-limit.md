@@ -20,7 +20,7 @@ fields pass 2^32 - 1, can't be indexed exactly, so it is refused rather than sto
 positions. Positions count dropped tokens under `position_gaps = 'preserve'`, and 100 more between
 array elements, so a large array can reach the limit with fewer terms.
 
-An index built by an earlier pg_bitbm25, which narrowed such positions silently, may still hold
+An index built by an earlier pg_winnow, which narrowed such positions silently, may still hold
 a row past the limit: reading it (a recheck, a highlight, a phrase) raises this error instead of
 matching on wrong positions.
 
@@ -39,5 +39,5 @@ is still in the table).
 
 ```
 ERROR:  a field's positions reach at most 2^32 - 2
-HINT:  Shorten or split the row; a row an earlier version indexed past the limit needs deleting or shortening, then REINDEX INDEX on the index.  See bitbm25 error row-positions-over-limit.
+HINT:  Shorten or split the row; a row an earlier version indexed past the limit needs deleting or shortening, then REINDEX INDEX on the index.  See winnow error row-positions-over-limit.
 ```

@@ -8,14 +8,14 @@ setup
 	CREATE TABLE v (id int, body text, pad text DEFAULT repeat('x', 700)) WITH (vacuum_truncate = off);
 	ALTER TABLE v ALTER COLUMN pad SET STORAGE PLAIN;
 	INSERT INTO v SELECT g, 'apple ' || g FROM generate_series(1, 40) g;
-	CREATE INDEX v_idx ON v USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX v_idx ON v USING winnow (body) WITH (tokenizer = 'whitespace');
 	CREATE TABLE c (id int, body text);
 	INSERT INTO c SELECT g, 'apple ' || g FROM generate_series(1, 40) g;
 	CREATE TABLE dead (tid tid);
 	-- two segments after VACUUM's flush, the second no smaller: merge_plan merges them
 	CREATE TABLE m (id int, body text);
 	INSERT INTO m SELECT g, 'apple ' || g FROM generate_series(1, 40) g;
-	CREATE INDEX m_idx ON m USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
+	CREATE INDEX m_idx ON m USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
 	INSERT INTO m SELECT g, 'apple ' || g FROM generate_series(41, 90) g;
 }
 teardown	{ DROP TABLE v, c, dead, m; }
@@ -24,19 +24,19 @@ session s1
 setup
 {
 	SELECT injection_points_set_local();
-	SELECT injection_points_attach('bitbm25-bulkdelete-after-flush', 'wait');
+	SELECT injection_points_attach('winnow-bulkdelete-after-flush', 'wait');
 }
 step s1_delete	{ DELETE FROM v WHERE id <= 10; }
 step s1_vacuum	{ VACUUM v; }
-step s1_cic	{ CREATE INDEX CONCURRENTLY c_idx ON c USING bitbm25 (body) WITH (tokenizer = 'whitespace'); }
-teardown	{ SELECT injection_points_detach('bitbm25-bulkdelete-after-flush'); }
+step s1_cic	{ CREATE INDEX CONCURRENTLY c_idx ON c USING winnow (body) WITH (tokenizer = 'whitespace'); }
+teardown	{ SELECT injection_points_detach('winnow-bulkdelete-after-flush'); }
 
 session s2
 step s2_insert_v	{ INSERT INTO v (id, body) VALUES (100, 'apple during vacuum'); }
 step s2_count_v	{ SELECT count(*), count(DISTINCT id), bool_or(id = 100) AS new_row, bool_or(id <= 10) AS dead_row FROM (SELECT id FROM v WHERE body ==> 'apple' OFFSET 0) x; }
 step s2_insert_c	{ INSERT INTO c VALUES (100, 'apple during validation'); }
 step s2_count_c	{ SELECT count(*), count(DISTINCT id), bool_or(id = 100) AS new_row FROM (SELECT id FROM c WHERE body ==> 'apple' OFFSET 0) x; }
-step s2_verify_c	{ SELECT bitbm25.verify('c_idx'::regclass); }
+step s2_verify_c	{ SELECT winnow.verify('c_idx'::regclass); }
 # rows 21 to 40 die before the cursor opens, and are still in the index when it does
 step s2_delete	{ INSERT INTO dead SELECT ctid FROM v WHERE id > 20; DELETE FROM v WHERE id > 20; }
 step s2_vacuum	{ VACUUM v; }
@@ -45,11 +45,11 @@ step s2_reused	{ SELECT count(*) AS reused FROM v JOIN dead ON v.ctid = dead.tid
 
 # 140 kB: over m_idx's limit, so this insert flushes while the merge is paused
 step s2_insert_m	{ INSERT INTO m VALUES (100, 'apple ' || repeat('a ', 70000)); }
-step s2_count_m	{ SELECT count(*), count(DISTINCT id), bool_or(id = 100) AS new_row, bitbm25.test_segments('m_idx'::regclass) AS segments FROM (SELECT id FROM m WHERE body ==> 'apple' OFFSET 0) x; }
+step s2_count_m	{ SELECT count(*), count(DISTINCT id), bool_or(id = 100) AS new_row, winnow.test_segments('m_idx'::regclass) AS segments FROM (SELECT id FROM m WHERE body ==> 'apple' OFFSET 0) x; }
 
 session s3
-step s3_wake_merge	{ SELECT injection_points_wakeup('bitbm25-merge-before-swap'); }
-step s3_wake	{ SELECT injection_points_wakeup('bitbm25-bulkdelete-after-flush'); }
+step s3_wake_merge	{ SELECT injection_points_wakeup('winnow-merge-before-swap'); }
+step s3_wake	{ SELECT injection_points_wakeup('winnow-bulkdelete-after-flush'); }
 step s3_begin	{ BEGIN; DECLARE cur CURSOR FOR SELECT id, body FROM v WHERE body ==> 'apple'; }
 step s3_fetch5	{ FETCH 5 FROM cur; }
 step s3_fetch_rest	{ FETCH ALL FROM cur; }
@@ -59,10 +59,10 @@ session s4
 setup
 {
 	SELECT injection_points_set_local();
-	SELECT injection_points_attach('bitbm25-merge-before-swap', 'wait');
+	SELECT injection_points_attach('winnow-merge-before-swap', 'wait');
 }
 step s4_vacuum_m	{ VACUUM m; }
-teardown	{ SELECT injection_points_detach('bitbm25-merge-before-swap'); }
+teardown	{ SELECT injection_points_detach('winnow-merge-before-swap'); }
 
 # insert_during_bulkdelete
 permutation s1_delete s1_vacuum s2_insert_v s3_wake s2_count_v

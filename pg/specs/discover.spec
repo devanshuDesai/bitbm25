@@ -5,9 +5,9 @@
 
 setup
 {
-	SELECT bitbm25.test_allow_any_shape(true);
+	SELECT winnow.test_allow_any_shape(true);
 	CREATE TABLE j (id int, meta jsonb);
-	CREATE INDEX j_idx ON j USING bitbm25 (meta);
+	CREATE INDEX j_idx ON j USING winnow (meta);
 }
 teardown	{ DROP TABLE j; }
 
@@ -15,18 +15,18 @@ session s1
 setup
 {
 	SELECT injection_points_set_local();
-	SELECT injection_points_attach('bitbm25-discover-before-lock', 'wait');
+	SELECT injection_points_attach('winnow-discover-before-lock', 'wait');
 }
 step s1_p	{ INSERT INTO j VALUES (1, jsonb_build_object('p', 'one')); }
-step s1_show	{ SELECT bitbm25.test_pending_json('j_idx'::regclass); }
-teardown	{ SELECT injection_points_detach('bitbm25-discover-before-lock'); }
+step s1_show	{ SELECT winnow.test_pending_json('j_idx'::regclass); }
+teardown	{ SELECT injection_points_detach('winnow-discover-before-lock'); }
 
 session s2
 step s2_q	{ INSERT INTO j VALUES (2, jsonb_build_object('q', 'two')); }
 step s2_same	{ INSERT INTO j VALUES (3, jsonb_build_object('p', 'three')); }
 
 session s3
-step s3_wake	{ SELECT injection_points_wakeup('bitbm25-discover-before-lock'); }
+step s3_wake	{ SELECT injection_points_wakeup('winnow-discover-before-lock'); }
 
 # different new keys: s1 converted under no path, s2 publishes q first, then s1 publishes p
 permutation s1_p s2_q s3_wake s1_show

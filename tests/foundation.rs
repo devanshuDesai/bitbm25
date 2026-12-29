@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use std::borrow::Cow;
 
-use bitbm25::{oracle, Agg, AllVisible, Analyzer, BuildOptions, Builder, CollectionStats, Decimal, FieldSpec, FieldStats, Part, Pred, RangeFlags, RangeValue, Schema, SchemaId, Search, Segment, SharedThreshold, SortKey, SortTuple, SortValue, Truth, Value, Visibility, Weighting};
+use winnow::{oracle, Agg, AllVisible, Analyzer, BuildOptions, Builder, CollectionStats, Decimal, FieldSpec, FieldStats, Part, Pred, RangeFlags, RangeValue, Schema, SchemaId, Search, Segment, SharedThreshold, SortKey, SortTuple, SortValue, Truth, Value, Visibility, Weighting};
 
 fn segment(docs: &[String]) -> Segment {
     let mut o = BuildOptions::default();
@@ -98,7 +98,7 @@ mod stubs {
 
 mod oracle_ref {
     use super::*;
-    use bitbm25::{oracle::Row, ColumnKind, ColumnSpec, Filter, Query, Sum};
+    use winnow::{oracle::Row, ColumnKind, ColumnSpec, Filter, Query, Sum};
 
     fn schema() -> Schema {
         let f = || FieldSpec::new(Analyzer::whitespace());
@@ -167,17 +167,17 @@ mod oracle_ref {
 
 /// A segment of `rows` under `s` (every row given, exclusions apart), and its part with the
 /// rows marked excluded left out.
-fn build_rows(s: &Schema, rows: &[bitbm25::oracle::Row]) -> Part {
+fn build_rows(s: &Schema, rows: &[winnow::oracle::Row]) -> Part {
     build_rows_with(s, rows, |b| b)
 }
 
-fn build_rows_with(s: &Schema, rows: &[bitbm25::oracle::Row], set: impl FnOnce(Builder) -> Builder) -> Part {
+fn build_rows_with(s: &Schema, rows: &[winnow::oracle::Row], set: impl FnOnce(Builder) -> Builder) -> Part {
     let mut o = BuildOptions::default();
     o.schema = Some(s.clone());
     let mut b = set(Builder::new(o).unwrap());
     for r in rows {
         let els: Vec<Vec<&str>> = r.texts.iter().take(s.fields.len()).map(|t| t.as_ref().map_or_else(Vec::new, |t| t.iter().map(String::as_str).collect())).collect();
-        let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
+        let texts: Vec<Option<winnow::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| winnow::TextValue::Many(e))).collect();
         b.add_row(r.id, &texts, &r.values[..s.columns.len().min(r.values.len())]).unwrap();
     }
     let seg = b.finish().unwrap();
@@ -187,7 +187,7 @@ fn build_rows_with(s: &Schema, rows: &[bitbm25::oracle::Row], set: impl FnOnce(B
 
 mod fields {
     use super::*;
-    use bitbm25::{oracle::Row, Merge, Query};
+    use winnow::{oracle::Row, Merge, Query};
 
     fn schema(n: usize) -> Schema {
         let mut f = FieldSpec::new(Analyzer::whitespace());
@@ -233,7 +233,7 @@ mod fields {
     #[test]
     fn per_field_params() {
         let mut s = schema(2);
-        s.fields[0].params = bitbm25::Params { k1: 2.0, b: 0.3 };
+        s.fields[0].params = winnow::Params { k1: 2.0, b: 0.3 };
         let rows = oracle::random_rows(6, &s, 2_000);
         let parts = vec![build_rows(&s, &rows)];
         check(&parts, &s, &rows, &|p| Search::new(parts.clone(), p));
@@ -303,7 +303,7 @@ mod fields {
 
 mod pred {
     use super::*;
-    use bitbm25::{oracle::Row, ColumnKind, ColumnSpec, Filter, Query};
+    use winnow::{oracle::Row, ColumnKind, ColumnSpec, Filter, Query};
     use std::collections::BTreeSet;
 
     fn schema(fields: usize, kinds: &[(ColumnKind, bool)]) -> Schema {
@@ -394,9 +394,9 @@ mod pred {
         assert_eq!(Search::new(parts.clone(), Pred::True).unwrap().count(&mut AllVisible).unwrap(), rows.iter().filter(|r| !r.excluded).count() as u64);
         for p in [
             Pred::Filter(Filter::IsNull(0)),
-            Pred::Filter(Filter::Cmp { col: 0, op: bitbm25::CmpOp::Gt, value: Value::Int(1) }),
-            Pred::Not(Box::new(Pred::Filter(Filter::Cmp { col: 1, op: bitbm25::CmpOp::Le, value: Value::Float(0.5) }))),
-            Pred::And(vec![Pred::Filter(Filter::Cmp { col: 3, op: bitbm25::CmpOp::Ne, value: Value::Keyword(b"red".as_slice().into()) }), Pred::Not(Box::new(Pred::Filter(Filter::IsNull(4))))]),
+            Pred::Filter(Filter::Cmp { col: 0, op: winnow::CmpOp::Gt, value: Value::Int(1) }),
+            Pred::Not(Box::new(Pred::Filter(Filter::Cmp { col: 1, op: winnow::CmpOp::Le, value: Value::Float(0.5) }))),
+            Pred::And(vec![Pred::Filter(Filter::Cmp { col: 3, op: winnow::CmpOp::Ne, value: Value::Keyword(b"red".as_slice().into()) }), Pred::Not(Box::new(Pred::Filter(Filter::IsNull(4))))]),
         ] {
             assert!(agree(&parts, &s, &rows, &p), "{p:?} matched nothing");
         }
@@ -420,7 +420,7 @@ mod pred {
 
 mod columns {
     use super::*;
-    use bitbm25::{ColumnKind, ColumnSpec, Filter};
+    use winnow::{ColumnKind, ColumnSpec, Filter};
 
     #[test]
     fn impure_merges() {
@@ -429,7 +429,7 @@ mod columns {
             let mut o = BuildOptions::default();
             o.schema = Some(s.clone());
             let mut b = Builder::new(o).unwrap();
-            b.add_row(1, &[Some(bitbm25::TextValue::One("a"))], &[Value::Int(1), Value::Null, Value::Int(3)]).unwrap();
+            b.add_row(1, &[Some(winnow::TextValue::One("a"))], &[Value::Int(1), Value::Null, Value::Int(3)]).unwrap();
             if impure {
                 b.mark_impure(2);
             }
@@ -439,7 +439,7 @@ mod columns {
         assert_eq!(dirty.info().impure, [2]);
         assert!(clean.info().impure.is_empty());
         let mut bytes = Vec::new();
-        bitbm25::Merge::new(vec![Part::new(dirty, None), Part::new(clean, None)]).unwrap().write_to(&mut bytes).unwrap();
+        winnow::Merge::new(vec![Part::new(dirty, None), Part::new(clean, None)]).unwrap().write_to(&mut bytes).unwrap();
         let words: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
         struct W(Vec<u64>);
         impl AsRef<[u8]> for W {
@@ -478,7 +478,7 @@ mod columns {
 
 mod filter {
     use super::*;
-    use bitbm25::{oracle::Row, CmpOp, ColumnKind as K, ColumnSpec, Filter, RangeFlags, RangeOp, RangeValue};
+    use winnow::{oracle::Row, CmpOp, ColumnKind as K, ColumnSpec, Filter, RangeFlags, RangeOp, RangeValue};
     use std::borrow::Cow;
 
     fn schema(cols: Vec<ColumnSpec>) -> Schema {
@@ -598,7 +598,7 @@ mod filter {
         o.tuning = "order=added".into();
         let mut b = Builder::new(o).unwrap();
         for r in &rows {
-            b.add_row(r.id, &[Some(bitbm25::TextValue::One("w"))], &r.values).unwrap();
+            b.add_row(r.id, &[Some(winnow::TextValue::One("w"))], &r.values).unwrap();
         }
         let parts = vec![Part::new(b.finish().unwrap(), None)];
         for c in [Value::Int(5), Value::Int(3), Value::Int(4), Value::Int(9), Value::Int(1000), Value::Null] {
@@ -637,7 +637,7 @@ mod filter {
 
 mod scoring {
     use super::*;
-    use bitbm25::{oracle::Row, CmpOp, ColumnKind as K, ColumnSpec, Filter, Query};
+    use winnow::{oracle::Row, CmpOp, ColumnKind as K, ColumnSpec, Filter, Query};
 
     fn schema() -> Schema {
         let mut f = FieldSpec::new(Analyzer::whitespace());
@@ -856,7 +856,7 @@ mod scoring {
 
 mod order {
     use super::*;
-    use bitbm25::{oracle::Row, ColumnKind as K, ColumnSpec, Query, SortValue};
+    use winnow::{oracle::Row, ColumnKind as K, ColumnSpec, Query, SortValue};
     use std::sync::Mutex;
 
     fn schema() -> Schema {
@@ -881,7 +881,7 @@ mod order {
         let score_at = keys.iter().position(|k| *k == SortKey::Score);
         let row = |id: u64| rows.iter().find(|r| r.id == id).unwrap();
         let prefix = |id: u64| -> Vec<Vec<u8>> {
-            keys[..score_at.unwrap_or(keys.len())].iter().filter_map(|k| if let SortKey::Column { col, .. } = k { let mut b = Vec::new(); bitbm25::oracle::encode_value(&row(id).values[*col as usize], &mut b); Some(b) } else { None }).collect()
+            keys[..score_at.unwrap_or(keys.len())].iter().filter_map(|k| if let SortKey::Column { col, .. } = k { let mut b = Vec::new(); winnow::oracle::encode_value(&row(id).values[*col as usize], &mut b); Some(b) } else { None }).collect()
         };
         let tol = |s: f64| 1e-5 * s.abs().max(1.0);
         let by_id: std::collections::HashMap<u64, f64> = want.iter().copied().collect();
@@ -1021,7 +1021,7 @@ mod order {
         o.tuning = "order=added".into();
         let mut b = Builder::new(o).unwrap();
         for r in &rows {
-            b.add_row(r.id, &[Some(bitbm25::TextValue::One("w"))], &r.values).unwrap();
+            b.add_row(r.id, &[Some(winnow::TextValue::One("w"))], &r.values).unwrap();
         }
         let parts = vec![Part::new(b.finish().unwrap(), None)];
         for keys in [vec![col(1, false, false)], vec![col(1, true, true)], vec![col(2, false, true), col(1, false, false)], vec![col(0, false, false)], vec![col(0, true, true)]] {
@@ -1041,7 +1041,7 @@ mod order {
 
 mod score_range {
     use super::*;
-    use bitbm25::{FieldStats, Query};
+    use winnow::{FieldStats, Query};
 
     fn parts() -> Vec<Part> {
         let mut b = Builder::new(BuildOptions::default()).unwrap();
@@ -1097,7 +1097,7 @@ mod score_range {
 
 mod limit_zero {
     use super::*;
-    use bitbm25::{ColumnKind, ColumnSpec, Query};
+    use winnow::{ColumnKind, ColumnSpec, Query};
 
     struct At(Option<SortTuple>);
     impl SharedThreshold for At {
@@ -1113,7 +1113,7 @@ mod limit_zero {
         o.schema = Some(s);
         let mut b = Builder::new(o).unwrap();
         for i in 0..300u64 {
-            b.add_row(i, &[Some(bitbm25::TextValue::One("a b"))], &[Value::Int(i as i64 % 7)]).unwrap();
+            b.add_row(i, &[Some(winnow::TextValue::One("a b"))], &[Value::Int(i as i64 % 7)]).unwrap();
         }
         let parts = vec![Part::new(b.finish().unwrap(), None)];
         let leaf = || Search::new(parts.clone(), Query::Term("a".into())).unwrap();
@@ -1130,7 +1130,7 @@ mod limit_zero {
 
 mod agg {
     use super::*;
-    use bitbm25::{oracle::Row, AggOutput, ColumnKind as K, ColumnSpec, Decimal, Filter, Query, Sum};
+    use winnow::{oracle::Row, AggOutput, ColumnKind as K, ColumnSpec, Decimal, Filter, Query, Sum};
     use std::collections::BTreeSet;
 
     fn schema() -> Schema {
@@ -1241,7 +1241,7 @@ mod agg {
         let parts: Vec<Part> = rows.chunks(1_000).map(|c| build_rows(&s, c)).collect();
         let yes: BTreeSet<u64> = rows.iter().map(|r| r.id).filter(|id| id % 5 != 0).collect();
         let visible: Vec<Row> = rows.iter().filter(|r| yes.contains(&r.id)).cloned().collect();
-        let p = Pred::Filter(Filter::Cmp { col: 0, op: bitbm25::CmpOp::Ge, value: Value::Int(0) });
+        let p = Pred::Filter(Filter::Cmp { col: 0, op: winnow::CmpOp::Ge, value: Value::Int(0) });
         let aggs = [Agg::Count(None), Agg::Sum(2), Agg::Max(1)];
         let mut host = Host { yes, approved: vec![], asked: vec![], flip: false };
         let got = Search::new(parts, p.clone()).unwrap().aggregate(&aggs, &[3], &mut host).unwrap();
@@ -1374,7 +1374,7 @@ mod agg {
         let rows = oracle::random_rows(83, &s, 2_000);
         let parts = vec![build_rows(&s, &rows)];
         let all = Pred::True;
-        let some = Pred::Filter(Filter::Cmp { col: 0, op: bitbm25::CmpOp::Lt, value: Value::Int(2) });
+        let some = Pred::Filter(Filter::Cmp { col: 0, op: winnow::CmpOp::Lt, value: Value::Int(2) });
         let rest = Pred::Not(Box::new(some.clone()));
         let aggs = [Agg::Count(None), Agg::Sum(0), Agg::Sum(2), Agg::Count(Some(4))];
         for gb in [vec![], vec![5u16]] {
@@ -1396,7 +1396,7 @@ mod agg {
 
 mod errors {
     use super::*;
-    use bitbm25::{diagnostic, ColumnKind, ColumnSpec, Diagnostic, Filter, Merge, Query};
+    use winnow::{diagnostic, ColumnKind, ColumnSpec, Diagnostic, Filter, Merge, Query};
 
     /// Codex r3 #9: TINQL syntax errors point at the token (or the text's end); refusals of later
     /// pieces' constructs, corrupt bytes and bad analyzer configs carry ids too.
@@ -1444,7 +1444,7 @@ mod errors {
         o.schema = Some(s.clone());
         let mut b = Builder::new(o).unwrap();
         for i in 0..50u64 {
-            b.add_row(i, &[Some(bitbm25::TextValue::One("a b"))], &[Value::Int(i as i64), Value::Null]).unwrap();
+            b.add_row(i, &[Some(winnow::TextValue::One("a b"))], &[Value::Int(i as i64), Value::Null]).unwrap();
         }
         let seg = b.finish().unwrap();
         let parts = vec![Part::new(seg.clone(), None)];
@@ -1454,7 +1454,7 @@ mod errors {
             ("tinql-boost-out-of-range", Query::parse_tin(&Analyzer::whitespace(), "a^10001").unwrap_err()),
             ("query-too-many-patterns", new(Query::Or((0..70).map(|i| Query::Prefix(format!("p{i}"))).collect()).into())),
             ("query-too-deep", new((0..200).fold(a(), |q, _| Query::And(vec![q])).into())),
-            ("filter-type-mismatch", new(Pred::Filter(Filter::Cmp { col: 0, op: bitbm25::CmpOp::Eq, value: Value::Float(1.0) }))),
+            ("filter-type-mismatch", new(Pred::Filter(Filter::Cmp { col: 0, op: winnow::CmpOp::Eq, value: Value::Float(1.0) }))),
             ("order-too-many-keys", Search::new(parts.clone(), a()).unwrap().order(vec![SortKey::Score; 4]).err().unwrap()),
             ("order-unsupported-column", Search::new(parts.clone(), a()).unwrap().order(vec![SortKey::Column { col: 1, desc: false, nulls_first: false }]).err().unwrap()),
             ("schema-mismatch", Search::in_schema(Arc::new(Schema::new(SchemaId { base: 2, paths: 0 }, vec![FieldSpec::new(Analyzer::whitespace())], vec![])), parts.clone(), a()).err().unwrap()),
@@ -1471,7 +1471,7 @@ mod errors {
         let foreign = Part::new(seg.clone(), Some(other.exclude(None, |_| false).unwrap()));
         assert_eq!(id_of(&Search::new(vec![foreign.clone()], a()).err().unwrap()), "exclusion-foreign");
         assert_eq!(id_of(&Merge::new(vec![foreign]).err().unwrap()), "exclusion-foreign");
-        let k1 = { let mut o = BuildOptions::default(); o.params = bitbm25::Params { k1: 2.0, b: 0.5 }; let mut b = Builder::new(o).unwrap(); b.add(2, "a").unwrap(); b.finish().unwrap() };
+        let k1 = { let mut o = BuildOptions::default(); o.params = winnow::Params { k1: 2.0, b: 0.5 }; let mut b = Builder::new(o).unwrap(); b.add(2, "a").unwrap(); b.finish().unwrap() };
         assert_eq!(id_of(&Search::new(vec![Part::new(other, None), Part::new(k1, None)], a()).err().unwrap()), "params-mismatch");
         // a query error names where it is
         let e = Query::parse_tin(&Analyzer::whitespace(), "red AND blu^10001 fish").unwrap_err();
@@ -1497,9 +1497,9 @@ mod errors {
 
 mod fused {
     use super::*;
-    use bitbm25::{CmpOp, ColumnKind as K, ColumnSpec, Filter, Query};
+    use winnow::{CmpOp, ColumnKind as K, ColumnSpec, Filter, Query};
 
-    fn setup() -> (Schema, Vec<bitbm25::oracle::Row>, Vec<Part>) {
+    fn setup() -> (Schema, Vec<winnow::oracle::Row>, Vec<Part>) {
         let mut f = FieldSpec::new(Analyzer::whitespace());
         f.positions = true;
         let s = Schema::new(SchemaId::default(), vec![f; 2], [K::Int, K::Keyword].into_iter().map(|k| ColumnSpec::new(k, false)).collect());
@@ -1518,7 +1518,7 @@ mod fused {
 
     /// The fused search agrees with the oracle: top-k, pruned = exhaustive, count, the cursor and
     /// its leaf results.
-    fn agree(s: &Schema, rows: &[bitbm25::oracle::Row], parts: &[Part], p: &Pred, kind: &str, leaves: usize) {
+    fn agree(s: &Schema, rows: &[winnow::oracle::Row], parts: &[Part], p: &Pred, kind: &str, leaves: usize) {
         let search = Search::new(parts.to_vec(), p.clone()).unwrap();
         assert_eq!(search.plan_kind(), kind, "{p:?}");
         let want = oracle::search(rows, s, p, &[]);
@@ -1620,7 +1620,7 @@ mod fused {
     fn wide_and_fold_numbers_every_leaf() {
         let (s, _, _) = setup();
         let words: Vec<String> = (0..70).map(|i| format!("w{i}")).collect();
-        let row = bitbm25::oracle::Row { id: 7, texts: vec![Some(words.clone()), None], values: vec![Value::Null, Value::Null], excluded: false };
+        let row = winnow::oracle::Row { id: 7, texts: vec![Some(words.clone()), None], values: vec![Value::Null, Value::Null], excluded: false };
         let part = build_rows(&s, std::slice::from_ref(&row));
         let p = Pred::And(words.iter().map(|w| leaf(0, t(w))).collect());
         let search = Search::new(vec![part], p).unwrap();
@@ -1651,7 +1651,7 @@ mod fused {
     #[test]
     fn written_segments_verify() {
         let mut f = FieldSpec::new("standard stop=english".parse::<Analyzer>().unwrap());
-        (f.positions, f.gaps) = (true, bitbm25::PositionGaps::Preserve);
+        (f.positions, f.gaps) = (true, winnow::PositionGaps::Preserve);
         let s = Schema::new(SchemaId::default(), vec![f.clone(), FieldSpec::new(Analyzer::whitespace())], [K::Int, K::Keyword].into_iter().map(|k| ColumnSpec::new(k, false)).collect());
         let mut rows = oracle::random_rows(92, &s, 3_000);
         for (i, r) in rows.iter_mut().enumerate().filter(|(i, _)| i % 5 == 0) {
@@ -1671,14 +1671,14 @@ mod fused {
             Segment::from_bytes(Arc::new(W(words, n))).unwrap()
         };
         let mut bytes = Vec::new();
-        bitbm25::Merge::new(parts.clone()).unwrap().write_to(&mut bytes).unwrap();
+        winnow::Merge::new(parts.clone()).unwrap().write_to(&mut bytes).unwrap();
         reopen(bytes).verify_deep().unwrap();
         let mut o = BuildOptions::default();
         o.schema = Some(s.clone());
         let mut b = Builder::new(o).unwrap();
         for r in &rows[..500] {
             let els: Vec<Vec<&str>> = r.texts.iter().map(|t| t.as_ref().map_or_else(Vec::new, |t| t.iter().map(String::as_str).collect())).collect();
-            let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
+            let texts: Vec<Option<winnow::TextValue>> = r.texts.iter().zip(&els).map(|(t, e)| t.as_ref().map(|_| winnow::TextValue::Many(e))).collect();
             b.add_row(r.id, &texts, &r.values).unwrap();
         }
         let mut bytes = Vec::new();
@@ -1693,7 +1693,7 @@ mod fused {
     #[test]
     fn cross_field_or() {
         let mut f1 = FieldSpec::new(Analyzer::whitespace());
-        f1.params = bitbm25::Params { k1: 0.6, b: 0.3 };
+        f1.params = winnow::Params { k1: 0.6, b: 0.3 };
         let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace()), f1], vec![]);
         let rows = oracle::random_rows(93, &s, 6_000);
         let parts: Vec<Part> = [&rows[..1_000], &rows[1_000..]].iter().map(|c| build_rows(&s, c)).collect();
@@ -1739,9 +1739,9 @@ mod fused {
     #[test]
     fn oracle_accumulates_per_term() {
         let mut f = FieldSpec::new(Analyzer::whitespace());
-        f.params = bitbm25::Params { k1: 0.0, b: 0.75 };
+        f.params = winnow::Params { k1: 0.0, b: 0.75 };
         let s = Schema::new(SchemaId::default(), vec![f], vec![]);
-        let row = |id: u64, text: &str| bitbm25::oracle::Row { id, texts: vec![Some(text.split(' ').map(String::from).collect())], values: vec![], excluded: false };
+        let row = |id: u64, text: &str| winnow::oracle::Row { id, texts: vec![Some(text.split(' ').map(String::from).collect())], values: vec![], excluded: false };
         let rows = vec![row(1, "a b c"), row(2, "a"), row(3, "b")];
         let parts = vec![build_rows(&s, &rows)];
         let a = 2f32.powi(100);
@@ -1763,7 +1763,7 @@ mod fused {
     fn empty_merge_keeps_its_schema() {
         let s = Arc::new(Schema::new(SchemaId { base: 42, paths: 0 }, vec![], vec![ColumnSpec::new(K::Int, false)]));
         let mut bytes = Vec::new();
-        bitbm25::Merge::in_schema(s.clone(), vec![]).unwrap().write_to(&mut bytes).unwrap();
+        winnow::Merge::in_schema(s.clone(), vec![]).unwrap().write_to(&mut bytes).unwrap();
         let words: Vec<u64> = bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect();
         struct W(Vec<u64>, usize);
         impl AsRef<[u8]> for W {
@@ -1820,7 +1820,7 @@ mod fused {
     #[test]
     fn cancellation_within_the_contributions_bound() {
         let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![]);
-        let row = |id: u64, text: &str| bitbm25::oracle::Row { id, texts: vec![Some(text.split(' ').map(String::from).collect())], values: vec![], excluded: false };
+        let row = |id: u64, text: &str| winnow::oracle::Row { id, texts: vec![Some(text.split(' ').map(String::from).collect())], values: vec![], excluded: false };
         let rows = vec![row(1, "a"), row(2, "b c d")];
         let parts = vec![build_rows(&s, &rows)];
         let p = Pred::And(vec![leaf(0, Query::Boost(Box::new(t("a")), 1_048_576.0)), Pred::Leaf { field: 0, query: Query::All, weight: Weighting::Constant(-913_713.44) }]);
@@ -1890,7 +1890,7 @@ mod fused {
 /// leaves them part after part.
 mod one_order {
     use super::*;
-    use bitbm25::{oracle::Row, ColumnKind, ColumnSpec, Merge};
+    use winnow::{oracle::Row, ColumnKind, ColumnSpec, Merge};
 
     fn schema() -> Schema {
         let field = || {
@@ -1913,7 +1913,7 @@ mod one_order {
     fn scratch() -> std::path::PathBuf {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // the tests run at once
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("bitbm25-one-order-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("winnow-one-order-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

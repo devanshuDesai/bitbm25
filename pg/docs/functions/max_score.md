@@ -1,9 +1,9 @@
-# bitbm25.max_score
+# winnow.max_score
 
 ## Signature
 
 ```sql
-bitbm25.max_score(tid) RETURNS real
+winnow.max_score(tid) RETURNS real
 ```
 
 STABLE, PARALLEL SAFE. The planner runs the scan that supplies `max_score` in one process.
@@ -20,15 +20,15 @@ This differs from TIN, whose `tin.max_score` reads every row the `==>` matches: 
 
 Computed once per execution, on the first call: best-first from the index when the scan computes the policy's score (the default policy, or `dense_ratio` alone), the first row that qualifies; else by scoring every row that qualifies.
 
-It keeps its table's scan off the plans that combine indexes (intersect, union, bitmap sources): beside one bitbm25 index the index's own plan runs; with `==>` on several, a matcher scan over them, which scores every candidate.
+It keeps its table's scan off the plans that combine indexes (intersect, union, bitmap sources): beside one winnow index the index's own plan runs; with `==>` on several, a matcher scan over them, which scores every candidate.
 
 ## Example
 
 ```sql
-SELECT id, bitbm25.score(ctid) / bitbm25.max_score(ctid) AS relative
-FROM posts WHERE body ==> 'apple pie' ORDER BY bitbm25.score(ctid) DESC LIMIT 10;
+SELECT id, winnow.score(ctid) / winnow.max_score(ctid) AS relative
+FROM posts WHERE body ==> 'apple pie' ORDER BY winnow.score(ctid) DESC LIMIT 10;
 ```
 
 ## Errors
 
-`score-without-search` in a query with no `==>`, whatever plan scans the table (a bitbm25 scan that only filters doesn't count); `score-unbound` in an `ORDER BY` on a table with no `==>` (refused at planning, anywhere in the sort expression), where only other tables have a `==>`, and wherever the planner can't bind the call to its table's scan (a correlated subquery); `query-unsupported` when its table's `==>` are on several bitbm25 indexes and a filter sits beside them.
+`score-without-search` in a query with no `==>`, whatever plan scans the table (a winnow scan that only filters doesn't count); `score-unbound` in an `ORDER BY` on a table with no `==>` (refused at planning, anywhere in the sort expression), where only other tables have a `==>`, and wherever the planner can't bind the call to its table's scan (a correlated subquery); `query-unsupported` when its table's `==>` are on several winnow indexes and a filter sits beside them.

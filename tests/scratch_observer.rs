@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Barrier};
 
-use bitbm25::{oracle, set_scratch_observer, take_scratch_peak, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, Schema, SchemaId, TextValue, Value};
+use winnow::{oracle, set_scratch_observer, take_scratch_peak, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, Schema, SchemaId, TextValue, Value};
 
 static SUM: AtomicI64 = AtomicI64::new(0);
 
@@ -44,7 +44,7 @@ fn merge(seed: u64, dir: &std::path::Path, stop: impl Fn() -> bool + Send + 'sta
 
 #[test]
 fn scratch_observer_counts_threads() {
-    let dir = std::env::temp_dir().join(format!("bitbm25-scratch-observer-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("winnow-scratch-observer-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     // a solo merge, to find the stop's first call that comes after scratch was written: the

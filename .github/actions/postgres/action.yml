@@ -16,7 +16,7 @@ runs:
   using: composite
   steps:
     # The cache holds the Postgres install and pgrx's config only. It is saved before any test
-    # runs, so no data directory, PID file, log or installed pg_bitbm25 goes in.
+    # runs, so no data directory, PID file, log or installed pg_winnow goes in.
     - name: Restore Postgres
       id: postgres
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

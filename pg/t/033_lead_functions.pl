@@ -45,16 +45,16 @@ for my $i (0 .. $#lines) {
 close($csv);
 my $rest = 20000 - @lines;
 $node->safe_psql('postgres', qq{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE docs (id int, body text);
 	\\copy docs FROM '$dir/fixture.csv' (FORMAT csv)
-	INSERT INTO docs SELECT 1000 + n, t FROM bitbm25.test_corpus($rest, 41, 40) WITH ORDINALITY AS c(t, n);
+	INSERT INTO docs SELECT 1000 + n, t FROM winnow.test_corpus($rest, 41, 40) WITH ORDINALITY AS c(t, n);
 	\\copy (SELECT id, body FROM docs ORDER BY id) TO '$dir/docs.csv' (FORMAT csv, FORCE_QUOTE *)
 	CREATE TABLE docs_ws AS SELECT * FROM docs;
 	CREATE TABLE docs_en AS SELECT * FROM docs;
-	CREATE INDEX docs_idx ON docs USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve');
-	CREATE INDEX docs_ws_idx ON docs_ws USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true, position_gaps = 'preserve');
-	CREATE INDEX docs_en_idx ON docs_en USING bitbm25 (body) WITH (stemmer = 'en', positions = true, position_gaps = 'preserve');
+	CREATE INDEX docs_idx ON docs USING winnow (body) WITH (positions = true, position_gaps = 'preserve');
+	CREATE INDEX docs_ws_idx ON docs_ws USING winnow (body) WITH (tokenizer = 'whitespace', positions = true, position_gaps = 'preserve');
+	CREATE INDEX docs_en_idx ON docs_en USING winnow (body) WITH (stemmer = 'en', positions = true, position_gaps = 'preserve');
 });
 my ($out, $err) = lead(qq{
 	CREATE EXTENSION IF NOT EXISTS tin;
@@ -85,12 +85,12 @@ unshift @queries, 'a BEFORE b', 'email*', '*tion', 't?1', 'apple~1', '"apple pie
 @queries = @queries[0 .. ($#queries < 199 ? $#queries : 199)];
 my $n = 0;
 for my $q (@queries) {
-	my $set = $q =~ /[^"\s]~\d/ ? "SET bitbm25.fuzzy_transposition_cost = 2;\n" : '';
+	my $set = $q =~ /[^"\s]~\d/ ? "SET winnow.fuzzy_transposition_cost = 2;\n" : '';
 	for my $table ('docs', 'docs_ws', 'docs_en') {
 		# each matching row's highlight, of the first 200 matches (named by id: the ==> that highlight
 		# reads must be on the table, not on the output of a subquery with a LIMIT)
 		my $sql = "SELECT coalesce(md5(string_agg(id || ':' || %s(body), E'\\n' ORDER BY id)), '') FROM $table WHERE body ==> :'q' AND id IN (SELECT id FROM $table WHERE body ==> :'q' ORDER BY id LIMIT 200)";
-		my ($ret, $ours, $our_err) = $node->psql('postgres', $set . sprintf($sql, 'bitbm25.highlight'), extra_params => ['-v', "q=$q"]);
+		my ($ret, $ours, $our_err) = $node->psql('postgres', $set . sprintf($sql, 'winnow.highlight'), extra_params => ['-v', "q=$q"]);
 		my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n" . sprintf($sql, 'tin.highlight') . ';', q => $q);
 		is($ret == 0 ? $ours : "error: $our_err", $their_err eq '' ? $theirs : "error: $their_err", "highlight $table: $q");
 		$n++;
@@ -111,7 +111,7 @@ $node->safe_psql('postgres', "CREATE TABLE tt (t text); INSERT INTO tt VALUES $t
 lead("DROP TABLE IF EXISTS tt; CREATE TABLE tt (t text); INSERT INTO tt VALUES $texts;");
 for my $o (@opts) {
 	my $args = $o eq '' ? '' : ", $o";
-	my $ours = $node->safe_psql('postgres', "SELECT md5(string_agg((SELECT coalesce(string_agg(token, ' '), '') FROM bitbm25.tokenize(t$args)), E'\\n' ORDER BY t COLLATE \"C\")) FROM tt");
+	my $ours = $node->safe_psql('postgres', "SELECT md5(string_agg((SELECT coalesce(string_agg(token, ' '), '') FROM winnow.tokenize(t$args)), E'\\n' ORDER BY t COLLATE \"C\")) FROM tt");
 	my ($theirs, $their_err) = lead("SELECT md5(string_agg((SELECT coalesce(string_agg(x, ' '), '') FROM tin.tokenize(t$args) x), E'\\n' ORDER BY t COLLATE \"C\")) FROM tt;");
 	is($ours, $their_err eq '' ? $theirs : "error: $their_err", "tokenize($o) over 500 texts");
 }
@@ -120,14 +120,14 @@ for my $o (@opts) {
 my @words = (qw(apple AND OR NOT and near NEAR THEN WITHIN BEFORE AFTER ENCLOSES MATCHES TO ALL OF IN FIRST LAST WORDS), '*', 'a*', '*a', 'a?b', 't~2', 'a~0:1', 'say "hi"', 'a b', 'x_y', '[x]', 'wi-fi', '47,000', 'a\\b', 'é', 'Ünïcödé', 'a^2', '(a)', 'a)', 'a:b', 'TO', '-a', '+a', '"', '_');
 push @words, map { "w$_" . ('*', '', '~1', ' x', '"', '_')[$_ % 6] } 0 .. 200 - @words;
 my $wv = join(",\n", map { (my $w = $_) =~ s/'/''/g; "('$w')" } @words);
-my $ours = $node->safe_psql('postgres', "SELECT string_agg(bitbm25.maybe_quote(w), E'\\n' ORDER BY w COLLATE \"C\") FROM (VALUES $wv) v(w)");
+my $ours = $node->safe_psql('postgres', "SELECT string_agg(winnow.maybe_quote(w), E'\\n' ORDER BY w COLLATE \"C\") FROM (VALUES $wv) v(w)");
 my ($theirs) = lead("SELECT string_agg(tin.maybe_quote(w), E'\\n' ORDER BY w COLLATE \"C\") FROM (VALUES $wv) v(w);");
 is($ours, $theirs, scalar(@words) . " words quoted alike");
 
 # ---- lead_scores_equal (part B): the scoring functions within what Lead rounds ----
 # the score_stop_words both sides apply under TIN's default elision (dense_ratio 0.1)
 my $sc = q{CREATE TABLE docs_sc AS SELECT * FROM docs; CREATE INDEX docs_sc_idx ON docs_sc USING %s (body) WITH (score_stop_words = 'the,and,of'%s);};
-$node->safe_psql('postgres', sprintf($sc, 'bitbm25', ', positions = true')); # (Lead's always has them)
+$node->safe_psql('postgres', sprintf($sc, 'winnow', ', positions = true')); # (Lead's always has them)
 lead('DROP TABLE IF EXISTS docs_sc; ' . sprintf($sc, 'tin', ''));
 
 # Rows `key|v1|v2..` of both sides: the same keys in order, each value within relative $most.
@@ -148,7 +148,7 @@ for my $q (@queries[0 .. ($#queries < 59 ? $#queries : 59)]) {
 	# the first 50 matching rows by id
 	my $sql = "SELECT id, %s FROM docs_sc WHERE body ==> :'q' ORDER BY id LIMIT 50";
 	{
-		my ($ret, $ours, $our_err) = $node->psql('postgres', sprintf($sql, 'bitbm25.score(ctid, dense_ratio => 0.1), bitbm25.max_score(ctid)'), extra_params => ['-v', "q=$q"]);
+		my ($ret, $ours, $our_err) = $node->psql('postgres', sprintf($sql, 'winnow.score(ctid, dense_ratio => 0.1), winnow.max_score(ctid)'), extra_params => ['-v', "q=$q"]);
 		my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n" . sprintf($sql, 'tin.score(ctid), tin.max_score(ctid)') . ';', q => $q);
 		if ($ret != 0 || $their_err ne '') {
 			is($ret == 0 ? '' : "error: $our_err", $their_err eq '' ? '' : "error: $their_err", "score and max_score: $q");
@@ -159,7 +159,7 @@ for my $q (@queries[0 .. ($#queries < 59 ? $#queries : 59)]) {
 	}
 	# score_inspect at TIN's default dense_ratio (ours defaults to NULL: spec call 4)
 	my $ins = "SELECT term, weight FROM %s ORDER BY term COLLATE \"C\"";
-	my ($ret, $ours, $our_err) = $node->psql('postgres', sprintf($ins, "bitbm25.score_inspect('docs_sc_idx', :'q', dense_ratio => 0.1)"), extra_params => ['-v', "q=$q"]);
+	my ($ret, $ours, $our_err) = $node->psql('postgres', sprintf($ins, "winnow.score_inspect('docs_sc_idx', :'q', dense_ratio => 0.1)"), extra_params => ['-v', "q=$q"]);
 	my ($theirs, $their_err) = lead(sprintf($ins, "tin.score_inspect('docs_sc_idx', :'q')") . ';', q => $q);
 	if ($ret != 0 || $their_err ne '') {
 		is($ret == 0 ? '' : "error: $our_err", $their_err eq '' ? '' : "error: $their_err", "score_inspect: $q");

@@ -68,11 +68,11 @@ jobs:
           mv ../*.deb dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: pg_bitbm25-pg${{ matrix.pg }}-linux-${{ matrix.arch }}
+          name: pg_winnow-pg${{ matrix.pg }}-linux-${{ matrix.arch }}
           path: packaging/out/${{ matrix.pg }}-${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
-          name: pg_bitbm25-pg${{ matrix.pg }}-deb-${{ matrix.arch }}
+          name: pg_winnow-pg${{ matrix.pg }}-deb-${{ matrix.arch }}
           path: dist/*.deb
 
   docker:
@@ -93,15 +93,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: pg_bitbm25-pg${{ matrix.pg }}-linux-${{ matrix.arch }}
+          name: pg_winnow-pg${{ matrix.pg }}-linux-${{ matrix.arch }}
           path: packaging/out/${{ matrix.pg }}-${{ matrix.arch }}
       - name: Build the image
         run: |
           docker buildx build --platform linux/${{ matrix.arch }} --build-arg PG=${{ matrix.pg }} \
-            -f packaging/docker/Dockerfile -t pg_bitbm25:${{ matrix.pg }} --load .
+            -f packaging/docker/Dockerfile -t pg_winnow:${{ matrix.pg }} --load .
       - name: Smoke
         run: |
-          docker run --rm -u postgres -v "$PWD/packaging:/packaging:ro" pg_bitbm25:${{ matrix.pg }} \
+          docker run --rm -u postgres -v "$PWD/packaging:/packaging:ro" pg_winnow:${{ matrix.pg }} \
             sh /packaging/smoke.sh /usr/lib/postgresql/${{ matrix.pg }}/bin
 
   lint:
@@ -109,8 +109,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm ruby
-      - run: rpmspec -P --define 'pgmajorversion 18' packaging/rpm/pg_bitbm25.spec > /dev/null
-      - run: ruby -c packaging/homebrew/pg_bitbm25.rb
+      - run: rpmspec -P --define 'pgmajorversion 18' packaging/rpm/pg_winnow.spec > /dev/null
+      - run: ruby -c packaging/homebrew/pg_winnow.rb
       - run: python3 -m json.tool META.json > /dev/null
       - run: for f in packaging/*.sh; do sh -n "$f"; done
       - run: sh packaging/test-no-cc-cedict.sh

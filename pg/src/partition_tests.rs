@@ -9,7 +9,7 @@ mod tests {
     use crate::diag_tests::tests::fields;
 
     /// docs_p(id, tenant, body), range-partitioned by id: four partitions of 2,500 rows (the first
-    /// from MINVALUE) and a default one holding 500 more, words w0–w99, one bitbm25 index on body.
+    /// from MINVALUE) and a default one holding 500 more, words w0–w99, one winnow index on body.
     fn docs_p() {
         Spi::run(
             "CREATE TABLE docs_p (id int, tenant int, body text) PARTITION BY RANGE (id);
@@ -43,7 +43,7 @@ mod tests {
     }
 
     fn scans(plan: &str) -> usize {
-        plan.matches("Custom Scan (bitbm25)").count()
+        plan.matches("Custom Scan (winnow)").count()
     }
 
     /// `==>` over a partitioned table plans each partition with its own index under an Append; the
@@ -51,7 +51,7 @@ mod tests {
     #[pg_test]
     fn partitions_plan_children() {
         docs_p();
-        Spi::run("CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body); ANALYZE docs_p").unwrap();
+        Spi::run("CREATE INDEX docs_p_idx ON docs_p USING winnow (body); ANALYZE docs_p").unwrap();
         let q = "SELECT id FROM docs_p WHERE body ==> 'w1'";
         let e = explain(q);
         assert!(e.contains("Append") && scans(&e) == 5, "{e}");
@@ -68,7 +68,7 @@ mod tests {
     #[pg_test]
     fn partition_pruning() {
         docs_p();
-        Spi::run("CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body); ANALYZE docs_p").unwrap();
+        Spi::run("CREATE INDEX docs_p_idx ON docs_p USING winnow (body); ANALYZE docs_p").unwrap();
         let q = "SELECT id FROM docs_p WHERE body ==> 'w1' AND id < 2000";
         let e = explain(q);
         assert!(scans(&e) == 1 && e.contains("on docs_p1"), "{e}");
@@ -92,7 +92,7 @@ mod tests {
              CREATE TABLE docs_q2a PARTITION OF docs_q2 FOR VALUES IN (0, 1, 2, 3, 4);
              CREATE TABLE docs_q2b PARTITION OF docs_q2 DEFAULT;
              INSERT INTO docs_q SELECT g, g % 10, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(0, 9999) g;
-             CREATE INDEX docs_q_idx ON docs_q USING bitbm25 (body); ANALYZE docs_q",
+             CREATE INDEX docs_q_idx ON docs_q USING winnow (body); ANALYZE docs_q",
         )
         .unwrap();
         let q = "SELECT id FROM docs_q WHERE body ==> 'w1'";
@@ -112,14 +112,14 @@ mod tests {
              INSERT INTO base SELECT g, g % 10, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 300) g;
              INSERT INTO c1 SELECT g, g % 10, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(301, 600) g;
              INSERT INTO c2 SELECT g, g % 10, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(601, 900) g;
-             CREATE INDEX c1_idx ON c1 USING bitbm25 (body); CREATE INDEX c2_idx ON c2 USING bitbm25 (body)",
+             CREATE INDEX c1_idx ON c1 USING winnow (body); CREATE INDEX c2_idx ON c2 USING winnow (body)",
         )
         .unwrap();
         let q = "SELECT id FROM base WHERE body ==> 'w1'";
         let f = fields(q);
-        assert_eq!(f[1], "==> on base.body needs a bitbm25 index on that column", "{f:?}");
-        assert!(f[3].ends_with("See bitbm25 error operator-without-index."), "{f:?}");
-        Spi::run("CREATE INDEX base_idx ON base USING bitbm25 (body)").unwrap();
+        assert_eq!(f[1], "==> on base.body needs a winnow index on that column", "{f:?}");
+        assert!(f[3].ends_with("See winnow error operator-without-index."), "{f:?}");
+        Spi::run("CREATE INDEX base_idx ON base USING winnow (body)").unwrap();
         let e = explain(q);
         assert!(e.contains("Append") && scans(&e) == 3, "{e}");
         let got = ids(q);
@@ -145,12 +145,12 @@ mod tests {
         Spi::run(
             "CREATE TABLE t (id int, body text);
              INSERT INTO t SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 2000) g;
-             CREATE INDEX t_idx ON t USING bitbm25 (body)",
+             CREATE INDEX t_idx ON t USING winnow (body)",
         )
         .unwrap();
         let f = fields("SELECT id FROM (SELECT id, body FROM t UNION ALL SELECT id, body FROM t) u WHERE body ==> 'w1'");
-        assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "==> has no bitbm25 index to read its left side with"), "{f:?}");
-        assert!(f[3].ends_with("See bitbm25 error operator-without-index."), "{f:?}");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "==> has no winnow index to read its left side with"), "{f:?}");
+        assert!(f[3].ends_with("See winnow error operator-without-index."), "{f:?}");
         let mut want = ids("SELECT id FROM t WHERE body ==> 'w1'");
         want.extend(ids("SELECT id FROM t WHERE body ==> 'w2'"));
         want.sort_unstable();
@@ -170,33 +170,33 @@ mod tests {
              CREATE TABLE fp2 PARTITION OF fp FOR VALUES FROM (1000) TO (2000);
              CREATE TABLE fp3 PARTITION OF fp FOR VALUES FROM (2000) TO (MAXVALUE);
              INSERT INTO fp SELECT g, g % 50, 'w' || g % 100 FROM generate_series(0, 2999) g;
-             CREATE INDEX fp_idx ON fp USING bitbm25 (body, n); ANALYZE fp;
+             CREATE INDEX fp_idx ON fp USING winnow (body, n); ANALYZE fp;
              CREATE TABLE fp_plain AS SELECT * FROM fp",
         )
         .unwrap();
         crate::scan::plan::LAST_PATHS.with(|p| p.borrow_mut().clear());
         explain("SELECT id FROM fp WHERE n = 5");
         let paths = crate::scan::plan::LAST_PATHS.with(|p| p.borrow().clone());
-        assert_eq!(paths.iter().filter(|p| p.as_str() == "bitbm25 Row").count(), 3, "{paths:?}");
+        assert_eq!(paths.iter().filter(|p| p.as_str() == "winnow Row").count(), 3, "{paths:?}");
         let got = ids("SELECT id FROM fp WHERE n = 5");
         assert_eq!(got.len(), 60);
         assert_eq!(got, ids("SELECT id FROM fp_plain WHERE n = 5"));
     }
 
-    /// A partition with no bitbm25 index (the parent's made ON ONLY, one partition left out)
+    /// A partition with no winnow index (the parent's made ON ONLY, one partition left out)
     /// raises operator-without-index naming it.
     #[pg_test]
     fn unindexed_partition_raises() {
         docs_p();
         Spi::run(
-            "CREATE INDEX docs_p_idx ON ONLY docs_p USING bitbm25 (body);
-             CREATE INDEX ON docs_p1 USING bitbm25 (body); CREATE INDEX ON docs_p2 USING bitbm25 (body);
-             CREATE INDEX ON docs_p3 USING bitbm25 (body); CREATE INDEX ON docs_pd USING bitbm25 (body)",
+            "CREATE INDEX docs_p_idx ON ONLY docs_p USING winnow (body);
+             CREATE INDEX ON docs_p1 USING winnow (body); CREATE INDEX ON docs_p2 USING winnow (body);
+             CREATE INDEX ON docs_p3 USING winnow (body); CREATE INDEX ON docs_pd USING winnow (body)",
         )
         .unwrap();
         let f = fields("SELECT id FROM docs_p WHERE body ==> 'w1'");
-        assert_eq!((f[0].as_str(), f[1].as_str()), ("42704", "==> on docs_p4.body needs a bitbm25 index on that column"), "{f:?}");
-        assert!(f[3].starts_with("CREATE INDEX ON docs_p4 USING bitbm25 (body)") && f[3].ends_with("See bitbm25 error operator-without-index."), "{f:?}");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("42704", "==> on docs_p4.body needs a winnow index on that column"), "{f:?}");
+        assert!(f[3].starts_with("CREATE INDEX ON docs_p4 USING winnow (body)") && f[3].ends_with("See winnow error operator-without-index."), "{f:?}");
         // pruned away, it isn't planned
         assert!(!ids("SELECT id FROM docs_p WHERE body ==> 'w1' AND id < 7500").is_empty());
     }
@@ -206,10 +206,10 @@ mod tests {
     #[pg_test]
     fn count_over_partitions() {
         docs_p();
-        Spi::run("CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body); ANALYZE docs_p").unwrap();
+        Spi::run("CREATE INDEX docs_p_idx ON docs_p USING winnow (body); ANALYZE docs_p").unwrap();
         let q = "SELECT count(*) FROM docs_p WHERE body ==> 'w1'";
         let e = explain(q);
-        assert!(e.contains("Aggregate") && e.contains("Append") && scans(&e) == 5 && !e.contains("bitbm25 count"), "{e}");
+        assert!(e.contains("Aggregate") && e.contains("Append") && scans(&e) == 5 && !e.contains("winnow count"), "{e}");
         let n: i64 = Spi::get_one(q).unwrap().unwrap();
         let want: i64 = LEAVES.iter().map(|l| Spi::get_one::<i64>(&q.replace("docs_p", l)).unwrap().unwrap()).sum();
         assert!(want > 0);
@@ -226,12 +226,12 @@ mod tests {
             "CREATE TABLE rx (n int, note text) PARTITION BY LIST (n);
              CREATE TABLE rx_a PARTITION OF rx FOR VALUES IN (0, 1, 2); CREATE TABLE rx_b PARTITION OF rx DEFAULT;
              INSERT INTO rx SELECT i % 5, 'n' FROM generate_series(1, 50) i;
-             CREATE INDEX rx_idx ON rx USING bitbm25 (((100 / n)::text)) WHERE n <> 0;
+             CREATE INDEX rx_idx ON rx USING winnow (((100 / n)::text)) WHERE n <> 0;
              ALTER TABLE rx ENABLE ROW LEVEL SECURITY; CREATE POLICY nz ON rx USING (n <> 0);
-             CREATE ROLE bitbm25_prx; GRANT SELECT ON rx TO bitbm25_prx; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_prx",
+             CREATE ROLE winnow_prx; GRANT SELECT ON rx TO winnow_prx; GRANT USAGE ON SCHEMA winnow TO winnow_prx",
         )
         .unwrap();
-        Spi::run("SET ROLE bitbm25_prx").unwrap();
+        Spi::run("SET ROLE winnow_prx").unwrap();
         let f = fields("SELECT count(*) FROM rx WHERE ((100 / n)::text ==> '25') OR note = 'x'");
         assert_eq!(f[1], "a matcher scan over an expression or partial index under row-level security is not supported yet", "{f:?}");
         Spi::run("RESET ROLE").unwrap();
@@ -239,28 +239,28 @@ mod tests {
             "CREATE TABLE h (id int, body text, secret bool) PARTITION BY RANGE (id);
              CREATE TABLE h1 PARTITION OF h FOR VALUES FROM (MINVALUE) TO (2500); CREATE TABLE h2 PARTITION OF h FOR VALUES FROM (2500) TO (MAXVALUE);
              INSERT INTO h SELECT i, CASE WHEN i % 10 = 0 THEN 'hiddenterm common' ELSE 'common' END, i % 10 = 0 FROM generate_series(1, 5000) i;
-             CREATE INDEX h_idx ON h USING bitbm25 (body); ANALYZE h;
-             CREATE ROLE bitbm25_ph; GRANT SELECT ON h TO bitbm25_ph; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_ph",
+             CREATE INDEX h_idx ON h USING winnow (body); ANALYZE h;
+             CREATE ROLE winnow_ph; GRANT SELECT ON h TO winnow_ph; GRANT USAGE ON SCHEMA winnow TO winnow_ph",
         )
         .unwrap();
         let rows = |sql: &str| -> f64 {
             fn find(n: &serde_json::Value) -> Option<f64> {
-                if n.get("Custom Plan Provider").and_then(|p| p.as_str()) == Some("bitbm25") {
+                if n.get("Custom Plan Provider").and_then(|p| p.as_str()) == Some("winnow") {
                     return n.get("Plan Rows")?.as_f64();
                 }
                 n.get("Plans")?.as_array()?.iter().find_map(find)
             }
             let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) {sql}")).unwrap().unwrap().0;
-            find(&plan[0]["Plan"]).unwrap_or_else(|| panic!("no bitbm25 node: {plan}"))
+            find(&plan[0]["Plan"]).unwrap_or_else(|| panic!("no winnow node: {plan}"))
         };
         let counters = |sql: &str| Spi::connect(|c| c.select(&format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
         let (hq, aq) = ("SELECT * FROM h WHERE body ==> 'hiddenterm'", "SELECT * FROM h WHERE body ==> 'absentterm'");
         // no policy: the role with SELECT on the parent only sees the real estimate and the counters
-        Spi::run("SET ROLE bitbm25_ph").unwrap();
+        Spi::run("SET ROLE winnow_ph").unwrap();
         assert!(rows(hq) > 5.0 * rows(aq), "{} vs {}", rows(hq), rows(aq));
         let text = counters(hq);
         assert!(text.contains("Rows Scored") && !text.contains("Engine Counters"), "{text}");
-        Spi::run("RESET ROLE; ALTER TABLE h ENABLE ROW LEVEL SECURITY; CREATE POLICY open ON h USING (NOT secret); SET ROLE bitbm25_ph").unwrap();
+        Spi::run("RESET ROLE; ALTER TABLE h ENABLE ROW LEVEL SECURITY; CREATE POLICY open ON h USING (NOT secret); SET ROLE winnow_ph").unwrap();
         assert_eq!(rows(hq), rows(aq), "a hidden-only term and an absent one estimate alike");
         let text = counters(hq);
         assert!(text.contains("Engine Counters: hidden (row-level security)") && !text.contains("Rows Scored"), "{text}");
@@ -284,7 +284,7 @@ mod tests {
 
     fn indexed_docs_p() {
         docs_p();
-        Spi::run("CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body); ANALYZE docs_p").unwrap();
+        Spi::run("CREATE INDEX docs_p_idx ON docs_p USING winnow (body); ANALYZE docs_p").unwrap();
     }
 
     fn verbose(sql: &str) -> String {
@@ -296,11 +296,11 @@ mod tests {
     #[pg_test]
     fn partition_top_k_merge_append() {
         indexed_docs_p();
-        let q = "SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+        let q = "SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC LIMIT 10";
         let e = explain(q);
         assert!(e.contains("Limit") && e.contains("Merge Append") && scans(&e) == 5 && e.matches("Limit Hint: 10").count() == 5, "{e}");
         let got = id_scores(q);
-        let all = union_scores("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'", "docs_p", &LEAVES);
+        let all = union_scores("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1'", "docs_p", &LEAVES);
         top_k_of(&got, &all, 10);
     }
 
@@ -311,10 +311,10 @@ mod tests {
     #[pg_test]
     fn partition_top_k_costs_one_heap() {
         indexed_docs_p();
-        Spi::run("CREATE TABLE docs_s AS SELECT * FROM docs_p; CREATE INDEX docs_s_idx ON docs_s USING bitbm25 (body); ANALYZE docs_s; SET LOCAL enable_sort = off").unwrap();
+        Spi::run("CREATE TABLE docs_s AS SELECT * FROM docs_p; CREATE INDEX docs_s_idx ON docs_s USING winnow (body); ANALYZE docs_s; SET LOCAL enable_sort = off").unwrap();
         // (startup, total) of the first node of the plan of the top 10 over `t` whose line has `node`
         let cost = |t: &str, node: &str| -> (f64, f64) {
-            let sql = format!("EXPLAIN SELECT id FROM {t} WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+            let sql = format!("EXPLAIN SELECT id FROM {t} WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC LIMIT 10");
             let plan: Vec<String> = Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
             let l = plan.iter().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node}: {plan:?}"));
             let c = l[l.find("cost=").unwrap() + 5..].split(' ').next().unwrap();
@@ -346,8 +346,8 @@ mod tests {
         indexed_docs_p();
         let paths = |on: bool| -> Vec<String> {
             Spi::run(&format!(
-                "SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL bitbm25.enable_generic_order_pushdown = {};
-                 PREPARE g(text) AS SELECT id FROM docs_p WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+                "SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL winnow.enable_generic_order_pushdown = {};
+                 PREPARE g(text) AS SELECT id FROM docs_p WHERE body ==> $1 ORDER BY winnow.score(ctid) DESC LIMIT 10",
                 if on { "on" } else { "off" }
             ))
             .unwrap();
@@ -359,8 +359,8 @@ mod tests {
         };
         let count = |p: &[String], t: &str| p.iter().filter(|x| *x == t).count();
         let (off, on) = (paths(false), paths(true));
-        assert_eq!((count(&off, "bitbm25 Row"), count(&off, "bitbm25 Row ordered")), (5, 5), "off: {off:?}");
-        assert_eq!((count(&on, "bitbm25 Row"), count(&on, "bitbm25 Row ordered")), (0, 5), "on: {on:?}");
+        assert_eq!((count(&off, "winnow Row"), count(&off, "winnow Row ordered")), (5, 5), "off: {off:?}");
+        assert_eq!((count(&on, "winnow Row"), count(&on, "winnow Row ordered")), (0, 5), "on: {on:?}");
     }
 
     /// `got` is a top `k` of `all` by score: `k` rows, none twice, each with its own score in
@@ -385,35 +385,35 @@ mod tests {
 
     /// Scores anywhere a query reads them, each row its partition's own score (bit for bit). Under
     /// C1's binding (54446c9: `c2-red18.log`, each statement also run alone) every statement here
-    /// raised `bitbm25.score can't find the scan it belongs to`.
+    /// raised `winnow.score can't find the scan it belongs to`.
     #[pg_test]
     fn partition_scores_everywhere() {
         indexed_docs_p();
-        let base = "SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'";
+        let base = "SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1'";
         let all = union_scores(base, "docs_p", &LEAVES);
         assert!(all.len() > 100);
         // the select list
         assert_eq!(id_scores(base), all);
         // only in ORDER BY: the order of the union by (score desc, id)
-        let order: Vec<i32> = Spi::connect(|c| c.select("SELECT id FROM docs_p WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC, id", None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
+        let order: Vec<i32> = Spi::connect(|c| c.select("SELECT id FROM docs_p WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC, id", None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
         let mut want = all.clone();
         want.sort_by(|a, b| f32::from_bits(b.1).total_cmp(&f32::from_bits(a.1)).then(a.0.cmp(&b.0)));
         assert_eq!(order, want.iter().map(|r| r.0).collect::<Vec<_>>());
         // a window function's order
-        let ranks: Vec<(i32, i64)> = Spi::connect(|c| c.select("SELECT id, rank() OVER (ORDER BY bitbm25.score(ctid) DESC) FROM docs_p WHERE body ==> 'w1' ORDER BY id", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap())).collect());
+        let ranks: Vec<(i32, i64)> = Spi::connect(|c| c.select("SELECT id, rank() OVER (ORDER BY winnow.score(ctid) DESC) FROM docs_p WHERE body ==> 'w1' ORDER BY id", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap())).collect());
         for (id, rank) in ranks {
             let s = f32::from_bits(all.iter().find(|r| r.0 == id).unwrap().1);
             assert_eq!(rank, 1 + all.iter().filter(|r| f32::from_bits(r.1) > s).count() as i64, "{id}");
         }
         // an aggregate grouped by another column
-        let maxes: Vec<(i32, u32)> = id_scores("SELECT tenant, max(bitbm25.score(ctid)) FROM docs_p WHERE body ==> 'w1' GROUP BY tenant");
+        let maxes: Vec<(i32, u32)> = id_scores("SELECT tenant, max(winnow.score(ctid)) FROM docs_p WHERE body ==> 'w1' GROUP BY tenant");
         assert!(!maxes.is_empty());
         for (tenant, m) in maxes {
             let want = all.iter().filter(|r| r.0 % 10 == tenant).map(|r| f32::from_bits(r.1)).fold(f32::MIN, f32::max);
             assert_eq!(m, want.to_bits(), "tenant {tenant}");
         }
         // read at an outer level
-        assert_eq!(id_scores("SELECT * FROM (SELECT id, bitbm25.score(ctid) s FROM docs_p WHERE body ==> 'w1') q WHERE s > 0"), all);
+        assert_eq!(id_scores("SELECT * FROM (SELECT id, winnow.score(ctid) s FROM docs_p WHERE body ==> 'w1') q WHERE s > 0"), all);
         // under an intermediate partitioned table
         Spi::run(
             "CREATE TABLE docs_q (id int, tenant int, body text) PARTITION BY RANGE (id);
@@ -422,13 +422,13 @@ mod tests {
              CREATE TABLE docs_q2a PARTITION OF docs_q2 FOR VALUES IN (0, 1, 2, 3, 4);
              CREATE TABLE docs_q2b PARTITION OF docs_q2 DEFAULT;
              INSERT INTO docs_q SELECT g, g % 10, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 3 % 100 FROM generate_series(0, 9999) g;
-             CREATE INDEX docs_q_idx ON docs_q USING bitbm25 (body); ANALYZE docs_q",
+             CREATE INDEX docs_q_idx ON docs_q USING winnow (body); ANALYZE docs_q",
         )
         .unwrap();
-        let q = "SELECT id, bitbm25.score(ctid) FROM docs_q WHERE body ==> 'w1'";
+        let q = "SELECT id, winnow.score(ctid) FROM docs_q WHERE body ==> 'w1'";
         let want = union_scores(q, "docs_q", &["docs_q1", "docs_q2a", "docs_q2b"]);
         assert_eq!(id_scores(q), want);
-        let top = id_scores(&format!("{q} ORDER BY bitbm25.score(ctid) DESC LIMIT 7"));
+        let top = id_scores(&format!("{q} ORDER BY winnow.score(ctid) DESC LIMIT 7"));
         top_k_of(&top, &want, 7);
     }
 
@@ -439,17 +439,17 @@ mod tests {
             "CREATE TABLE eq (id int, body text) PARTITION BY LIST (id);
              CREATE TABLE eq1 PARTITION OF eq FOR VALUES IN (1, 3, 4, 5); CREATE TABLE eq2 PARTITION OF eq FOR VALUES IN (2, 6, 7, 8);
              INSERT INTO eq VALUES (1, 'apple pie'), (2, 'apple tart'), (3, 'apple'), (4, 'apple crumble'), (5, 'pear'), (6, 'plum'), (7, 'fig'), (8, 'kiwi');
-             CREATE INDEX eq_idx ON eq USING bitbm25 (body)",
+             CREATE INDEX eq_idx ON eq USING winnow (body)",
         )
         .unwrap();
-        let rows: Vec<(String, i32, f32)> = Spi::connect(|c| c.select("SELECT ctid::text, id, bitbm25.score(ctid) FROM eq WHERE body ==> 'apple'", None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<f32>(3).unwrap().unwrap())).collect());
+        let rows: Vec<(String, i32, f32)> = Spi::connect(|c| c.select("SELECT ctid::text, id, winnow.score(ctid) FROM eq WHERE body ==> 'apple'", None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<f32>(3).unwrap().unwrap())).collect());
         let at = |id: i32| rows.iter().find(|r| r.1 == id).unwrap_or_else(|| panic!("{id}: {rows:?}")).clone();
         let (a, b) = (at(1), at(2));
         assert_eq!((a.0.as_str(), b.0.as_str()), ("(0,1)", "(0,1)"), "{rows:?}");
         assert_ne!(a.2.to_bits(), b.2.to_bits(), "{rows:?}");
-        let mut got = id_scores("SELECT id, bitbm25.score(ctid) FROM eq WHERE body ==> 'apple'");
+        let mut got = id_scores("SELECT id, winnow.score(ctid) FROM eq WHERE body ==> 'apple'");
         got.sort_unstable();
-        assert_eq!(got, union_scores("SELECT id, bitbm25.score(ctid) FROM eq WHERE body ==> 'apple'", " eq ", &[" eq1 ", " eq2 "]));
+        assert_eq!(got, union_scores("SELECT id, winnow.score(ctid) FROM eq WHERE body ==> 'apple'", " eq ", &[" eq1 ", " eq2 "]));
     }
 
     /// A score with options over partitions: each partition's own variant.
@@ -460,19 +460,19 @@ mod tests {
         // k1 and b are; longer rows repeating w1, in the first partition and the default one,
         // make k1 matter
         Spi::run("INSERT INTO docs_p SELECT g, 0, 'w1 w1 w2 w3 w4 w5 w6' FROM generate_series(-5, -1) g UNION ALL SELECT g, 0, 'w1 w1 w1 w9' FROM generate_series(10600, 10604) g").unwrap();
-        let q = "SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs_p WHERE body ==> 'w1'";
+        let q = "SELECT id, winnow.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs_p WHERE body ==> 'w1'";
         let v = verbose(q);
         assert!(v.contains("score_variant_bound_part"), "{v}");
         let got = id_scores(q);
         assert_eq!(got, union_scores(q, "docs_p", &LEAVES));
-        assert_ne!(got, id_scores("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'"), "k1 => 2 changes the scores");
+        assert_ne!(got, id_scores("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1'"), "k1 => 2 changes the scores");
         // explain_score too: each row's own partition's
         let ex = |sql: &str| -> Vec<(i32, String)> {
             let mut v: Vec<(i32, String)> = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<pgrx::JsonB>(2).unwrap().unwrap().0.to_string())).collect());
             v.sort();
             v
         };
-        let e = "SELECT id, bitbm25.explain_score(ctid) FROM docs_p WHERE body ==> 'w1' AND id % 97 = 0";
+        let e = "SELECT id, winnow.explain_score(ctid) FROM docs_p WHERE body ==> 'w1' AND id % 97 = 0";
         assert!(verbose(e).contains("explain_score_bound_part"), "{}", verbose(e));
         let mut want: Vec<(i32, String)> = LEAVES.iter().flat_map(|l| ex(&e.replace("docs_p", l))).collect();
         want.sort();
@@ -484,20 +484,20 @@ mod tests {
     #[pg_test]
     fn max_score_over_partitions_refused() {
         indexed_docs_p();
-        let f = fields("SELECT id, bitbm25.max_score(ctid) FROM docs_p WHERE body ==> 'w1'");
+        let f = fields("SELECT id, winnow.max_score(ctid) FROM docs_p WHERE body ==> 'w1'");
         assert_eq!(f[0], "0A000", "{f:?}");
-        assert!(f[1].contains("max_score") && f[3].ends_with("See bitbm25 error query-unsupported."), "{f:?}");
+        assert!(f[1].contains("max_score") && f[3].ends_with("See winnow error query-unsupported."), "{f:?}");
     }
 
     /// Functions' rule stands (its final review M4: a partitioned index is skipped): an explicit
-    /// query highlights standalone; with none, highlight-no-query, never not-a-bitbm25-index.
+    /// query highlights standalone; with none, highlight-no-query, never not-a-winnow-index.
     #[pg_test]
     fn highlight_over_partitions() {
         indexed_docs_p();
-        let hl: String = Spi::get_one("SELECT bitbm25.highlight(body, query => 'w1') FROM docs_p WHERE id = 1").unwrap().unwrap();
+        let hl: String = Spi::get_one("SELECT winnow.highlight(body, query => 'w1') FROM docs_p WHERE id = 1").unwrap().unwrap();
         assert_eq!(hl, "<b>w1</b> w7 w13");
-        let f = fields("SELECT bitbm25.highlight(body) FROM docs_p WHERE body ==> 'w1'");
-        assert!(f[3].ends_with("See bitbm25 error highlight-no-query."), "{f:?}");
+        let f = fields("SELECT winnow.highlight(body) FROM docs_p WHERE body ==> 'w1'");
+        assert!(f[3].ends_with("See winnow error highlight-no-query."), "{f:?}");
     }
 
     /// Children carrying a score get no partial paths (a worker's scan would score with its
@@ -509,16 +509,16 @@ mod tests {
             "CREATE TABLE pp (id int, body text) PARTITION BY RANGE (id);
              CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (MINVALUE) TO (5000); CREATE TABLE pp2 PARTITION OF pp FOR VALUES FROM (5000) TO (MAXVALUE);
              INSERT INTO pp SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(0, 9999) g;
-             SET maintenance_work_mem = '64MB'; CREATE INDEX pp_idx ON pp USING bitbm25 (body) WITH (target_segment_count = 4); ANALYZE pp;
+             SET maintenance_work_mem = '64MB'; CREATE INDEX pp_idx ON pp USING winnow (body) WITH (target_segment_count = 4); ANALYZE pp;
              SET max_parallel_workers_per_gather = 4; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;
-             SET min_parallel_table_scan_size = 0; SET bitbm25.max_parallel_workers = 4; SET bitbm25.parallel_min_matches = 0",
+             SET min_parallel_table_scan_size = 0; SET winnow.max_parallel_workers = 4; SET winnow.parallel_min_matches = 0",
         )
         .unwrap();
         assert_eq!(crate::testing::manifest_of("pp1_body_idx").segments.len(), 4);
         let plain = "SELECT id FROM pp WHERE body ==> 'w1'";
         let e = explain(plain);
-        assert!(e.contains("Parallel Append") && e.contains("Parallel Custom Scan (bitbm25)"), "{e}");
-        let scored = "SELECT id, bitbm25.score(ctid) FROM pp WHERE body ==> 'w1'";
+        assert!(e.contains("Parallel Append") && e.contains("Parallel Custom Scan (winnow)"), "{e}");
+        let scored = "SELECT id, winnow.score(ctid) FROM pp WHERE body ==> 'w1'";
         let e = explain(scored);
         assert!(!e.contains("Parallel Custom Scan") && scans(&e) == 2, "{e}");
         let got = id_scores(scored);
@@ -531,7 +531,7 @@ mod tests {
     // ---- C2: the parent's row-level security governs a scan reached through it ----
 
     /// rp(id, body) in partitions rp1 (ids 1-20) and rp2 (21-40), one index on the parent, and
-    /// role bitbm25_prl with SELECT on rp alone. Row 1 holds `common zebra fish`, row 2 `rare
+    /// role winnow_prl with SELECT on rp alone. Row 1 holds `common zebra fish`, row 2 `rare
     /// zebra`, rows 3-10 plain words; rows 11-40 `common zebrafish`.
     fn rls_partitions() {
         Spi::run(
@@ -540,8 +540,8 @@ mod tests {
              CREATE TABLE rp2 PARTITION OF rp FOR VALUES FROM (21) TO (MAXVALUE);
              INSERT INTO rp SELECT g, CASE g WHEN 1 THEN 'common zebra fish' WHEN 2 THEN 'rare zebra' ELSE 'plain words ' || g END FROM generate_series(1, 10) g;
              INSERT INTO rp SELECT g, 'common zebrafish ' || g FROM generate_series(11, 40) g;
-             CREATE INDEX rp_idx ON rp USING bitbm25 (body); ANALYZE rp;
-             CREATE ROLE bitbm25_prl; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_prl; GRANT SELECT ON rp TO bitbm25_prl",
+             CREATE INDEX rp_idx ON rp USING winnow (body); ANALYZE rp;
+             CREATE ROLE winnow_prl; GRANT USAGE ON SCHEMA winnow TO winnow_prl; GRANT SELECT ON rp TO winnow_prl",
         )
         .unwrap();
     }
@@ -579,15 +579,15 @@ mod tests {
     fn explain_score_hidden_through_parent() {
         rls_partitions();
         Spi::run("ALTER TABLE rp ENABLE ROW LEVEL SECURITY; CREATE POLICY low ON rp USING (id <= 10)").unwrap();
-        let sql = "SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM rp WHERE body ==> 'zebra OR rare' ORDER BY id";
-        let dense = "SELECT id, bitbm25.score(ctid, dense_ratio => 0.5), bitbm25.explain_score(ctid) FROM rp WHERE body ==> 'common OR rare' ORDER BY id";
+        let sql = "SELECT id, winnow.score(ctid), winnow.explain_score(ctid) FROM rp WHERE body ==> 'zebra OR rare' ORDER BY id";
+        let dense = "SELECT id, winnow.score(ctid, dense_ratio => 0.5), winnow.explain_score(ctid) FROM rp WHERE body ==> 'common OR rare' ORDER BY id";
         // the owner, whom row-level security doesn't restrict: nothing hidden
         for (_, _, e) in id_json(sql) {
             assert!(e.get("hidden").is_none(), "{e}");
             assert!(e["leaves"][0]["terms"][0]["df"].is_number(), "{e}");
         }
         assert!(id_json(dense).iter().all(|r| r.2.get("hidden").is_none()));
-        Spi::run("SET ROLE bitbm25_prl").unwrap();
+        Spi::run("SET ROLE winnow_prl").unwrap();
         let (rows, drows) = (id_json(sql), id_json(dense));
         Spi::run("RESET ROLE").unwrap();
         assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2]);
@@ -608,10 +608,10 @@ mod tests {
     #[pg_test]
     fn child_policy_ignored_through_parent() {
         rls_partitions();
-        Spi::run("ALTER TABLE rp1 ENABLE ROW LEVEL SECURITY; CREATE POLICY low ON rp1 USING (id <= 10); GRANT SELECT ON rp1 TO bitbm25_prl").unwrap();
-        let through = "SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM rp WHERE body ==> 'zebra OR rare OR zebrafish' ORDER BY id";
+        Spi::run("ALTER TABLE rp1 ENABLE ROW LEVEL SECURITY; CREATE POLICY low ON rp1 USING (id <= 10); GRANT SELECT ON rp1 TO winnow_prl").unwrap();
+        let through = "SELECT id, winnow.score(ctid), winnow.explain_score(ctid) FROM rp WHERE body ==> 'zebra OR rare OR zebrafish' ORDER BY id";
         let direct = through.replace(" rp ", " rp1 ");
-        Spi::run("SET ROLE bitbm25_prl").unwrap();
+        Spi::run("SET ROLE winnow_prl").unwrap();
         let (t, d) = (id_json(through), id_json(&direct));
         let (tc, dc) = (analyzed(through), analyzed(&direct));
         Spi::run("RESET ROLE").unwrap();
@@ -636,19 +636,19 @@ mod tests {
     fn score_inspect_names_a_partition_index() {
         rls_partitions();
         Spi::run("ALTER TABLE rp ENABLE ROW LEVEL SECURITY; CREATE POLICY low ON rp USING (id <= 10)").unwrap();
-        let q = |i: &str| format!("SELECT * FROM bitbm25.score_inspect('{i}', 'common rare^2', dense_ratio => 0.5)");
+        let q = |i: &str| format!("SELECT * FROM winnow.score_inspect('{i}', 'common rare^2', dense_ratio => 0.5)");
         let rows = |sql: &str| -> Vec<(String, Option<f32>, Option<String>)> {
             Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap(), r.get::<String>(3).unwrap())).collect())
         };
         let owner = rows(&q("rp1_body_idx"));
-        Spi::run("SET ROLE bitbm25_prl").unwrap();
+        Spi::run("SET ROLE winnow_prl").unwrap();
         let parent = fields(&q("rp_idx"));
         let child = fields(&q("rp1_body_idx"));
-        Spi::run("RESET ROLE; GRANT SELECT ON rp1 TO bitbm25_prl; SET ROLE bitbm25_prl").unwrap();
+        Spi::run("RESET ROLE; GRANT SELECT ON rp1 TO winnow_prl; SET ROLE winnow_prl").unwrap();
         let direct = Spi::get_one::<i64>("SELECT count(*) FROM rp1").unwrap();
         let granted = rows(&q("rp1_body_idx"));
         Spi::run("RESET ROLE").unwrap();
-        assert_eq!(parent[1], "\"rp_idx\" is not a bitbm25 index", "{parent:?}");
+        assert_eq!(parent[1], "\"rp_idx\" is not a winnow index", "{parent:?}");
         assert_eq!(child[0], "42501", "{child:?}");
         // the role reads every row of rp1 directly, so the index's statistics hide nothing from it
         assert_eq!(direct, Some(20));
@@ -656,12 +656,12 @@ mod tests {
         assert!(owner.iter().all(|r| r.2.is_none()), "{owner:?}");
     }
 
-    // ---- C3: bitbm25.partition_statistics = global ----
+    // ---- C3: winnow.partition_statistics = global ----
 
     /// `indexed_docs_p`, and `docs_one`: the same rows in one table with one index.
     fn global_setup() {
         indexed_docs_p();
-        Spi::run("CREATE TABLE docs_one AS SELECT * FROM docs_p; CREATE INDEX docs_one_idx ON docs_one USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE docs_one AS SELECT * FROM docs_p; CREATE INDEX docs_one_idx ON docs_one USING winnow (body)").unwrap();
     }
 
     fn gathers() -> u64 {
@@ -673,21 +673,21 @@ mod tests {
     #[pg_test]
     fn global_equals_one_index() {
         global_setup();
-        let q = "SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1 OR w7'";
+        let q = "SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1 OR w7'";
         let one = id_scores(&q.replace("docs_p", "docs_one"));
         assert!(one.len() > 100);
         assert_ne!(id_scores(q), one, "per partition, the scores are each partition's");
-        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        Spi::run("SET winnow.partition_statistics = global").unwrap();
         assert_eq!(id_scores(q), one);
         let pruned = id_scores(&format!("{q} AND id < 2000"));
         assert!(!pruned.is_empty());
         assert_eq!(pruned, one.iter().filter(|r| r.0 < 2000).copied().collect::<Vec<_>>(), "pruned partitions count");
-        let top = id_scores(&format!("{q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
+        let top = id_scores(&format!("{q} ORDER BY winnow.score(ctid) DESC LIMIT 10"));
         top_k_of(&top, &one, 10);
-        let e = analyzed(&format!("{q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
+        let e = analyzed(&format!("{q} ORDER BY winnow.score(ctid) DESC LIMIT 10"));
         assert!(e.contains("Merge Append") && e.matches("Partition Statistics: global").count() == 5, "{e}");
-        Spi::run("SET bitbm25.partition_statistics = partition").unwrap();
-        let e = analyzed(&format!("{q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
+        Spi::run("SET winnow.partition_statistics = partition").unwrap();
+        let e = analyzed(&format!("{q} ORDER BY winnow.score(ctid) DESC LIMIT 10"));
         assert!(!e.contains("Partition Statistics"), "{e}");
     }
 
@@ -697,20 +697,20 @@ mod tests {
     fn global_mismatch_error() {
         docs_p();
         Spi::run(
-            "CREATE INDEX docs_p_idx ON ONLY docs_p USING bitbm25 (body);
-             CREATE INDEX p1_idx ON docs_p1 USING bitbm25 (body); CREATE INDEX p2_idx ON docs_p2 USING bitbm25 (body);
-             CREATE INDEX p3_idx ON docs_p3 USING bitbm25 (body); CREATE INDEX pd_idx ON docs_pd USING bitbm25 (body);
-             CREATE INDEX p4_idx ON docs_p4 USING bitbm25 (body) WITH (k1 = 1.5);
+            "CREATE INDEX docs_p_idx ON ONLY docs_p USING winnow (body);
+             CREATE INDEX p1_idx ON docs_p1 USING winnow (body); CREATE INDEX p2_idx ON docs_p2 USING winnow (body);
+             CREATE INDEX p3_idx ON docs_p3 USING winnow (body); CREATE INDEX pd_idx ON docs_pd USING winnow (body);
+             CREATE INDEX p4_idx ON docs_p4 USING winnow (body) WITH (k1 = 1.5);
              ALTER INDEX docs_p_idx ATTACH PARTITION p1_idx; ALTER INDEX docs_p_idx ATTACH PARTITION p2_idx;
              ALTER INDEX docs_p_idx ATTACH PARTITION p3_idx; ALTER INDEX docs_p_idx ATTACH PARTITION p4_idx;
              ALTER INDEX docs_p_idx ATTACH PARTITION pd_idx;
-             SET bitbm25.partition_statistics = global",
+             SET winnow.partition_statistics = global",
         )
         .unwrap();
-        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000");
+        let f = fields("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000");
         assert_eq!(f[0], "22023", "{f:?}");
         assert!(f[2].contains("p4_idx") && f[2].contains("k1") && (f[2].contains("p1_idx") || f[2].contains("docs_p_idx")), "{f:?}");
-        assert!(f[3].ends_with("See bitbm25 error partition-statistics-mismatch."), "{f:?}");
+        assert!(f[3].ends_with("See winnow error partition-statistics-mismatch."), "{f:?}");
     }
 
     /// The setting is read when the statement runs: one generic plan scores per partition, then
@@ -718,16 +718,16 @@ mod tests {
     #[pg_test]
     fn global_follows_set() {
         global_setup();
-        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.partition_statistics").unwrap().unwrap(), "partition");
-        assert_eq!(fields("SET bitbm25.partition_statistics = 'everywhere'")[0], "22023");
-        let one = id_scores("SELECT id, bitbm25.score(ctid) FROM docs_one WHERE body ==> 'w1'");
-        let per = id_scores("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'");
+        assert_eq!(Spi::get_one::<String>("SHOW winnow.partition_statistics").unwrap().unwrap(), "partition");
+        assert_eq!(fields("SET winnow.partition_statistics = 'everywhere'")[0], "22023");
+        let one = id_scores("SELECT id, winnow.score(ctid) FROM docs_one WHERE body ==> 'w1'");
+        let per = id_scores("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1'");
         assert_ne!(per, one);
-        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE gs(text) AS SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> $1").unwrap();
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE gs(text) AS SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> $1").unwrap();
         assert_eq!(id_scores("EXECUTE gs('w1')"), per);
-        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        Spi::run("SET winnow.partition_statistics = global").unwrap();
         assert_eq!(id_scores("EXECUTE gs('w1')"), one);
-        Spi::run("SET bitbm25.partition_statistics = partition").unwrap();
+        Spi::run("SET winnow.partition_statistics = partition").unwrap();
         assert_eq!(id_scores("EXECUTE gs('w1')"), per);
     }
 
@@ -735,11 +735,11 @@ mod tests {
     #[pg_test]
     fn global_once_per_execution() {
         global_setup();
-        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        Spi::run("SET winnow.partition_statistics = global").unwrap();
         let before = gathers();
-        let e = explain("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'");
+        let e = explain("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1'");
         assert_eq!(scans(&e), 5, "{e}");
-        assert!(!id_scores("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'").is_empty());
+        assert!(!id_scores("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1'").is_empty());
         assert_eq!(gathers() - before, 1);
     }
 
@@ -748,23 +748,23 @@ mod tests {
     #[pg_test]
     fn global_two_searches_one_statement() {
         global_setup();
-        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
-        let two = "(SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' OFFSET 0) UNION ALL (SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w2 OR w3' OFFSET 0)";
+        Spi::run("SET winnow.partition_statistics = global").unwrap();
+        let two = "(SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1' OFFSET 0) UNION ALL (SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w2 OR w3' OFFSET 0)";
         let before = gathers();
         let got = id_scores(two);
         assert_eq!(gathers() - before, 2);
-        let w1 = id_scores("SELECT id, bitbm25.score(ctid) FROM docs_one WHERE body ==> 'w1'");
+        let w1 = id_scores("SELECT id, winnow.score(ctid) FROM docs_one WHERE body ==> 'w1'");
         assert!(!w1.is_empty() && got.len() > w1.len(), "both arms have rows");
         assert_eq!(got, id_scores(&two.replace("docs_p", "docs_one")));
         let texts = [(1, "w1"), (2, "w2"), (3, "w3 OR w4")];
         let lat = "SELECT q.n, s.id, s.sc FROM (VALUES (1, 'w1'), (2, 'w2'), (3, 'w3 OR w4')) q(n, t) CROSS JOIN LATERAL
-                   (SELECT id, bitbm25.score(ctid) sc FROM docs_p WHERE body ==> q.t ORDER BY 2 DESC LIMIT 5) s";
+                   (SELECT id, winnow.score(ctid) sc FROM docs_p WHERE body ==> q.t ORDER BY 2 DESC LIMIT 5) s";
         let before = gathers();
         let got: Vec<(i32, i32, u32)> = Spi::connect(|c| c.select(lat, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<f32>(3).unwrap().unwrap().to_bits())).collect());
         assert_eq!(gathers() - before, 3);
         for (n, t) in texts {
             let mine: Vec<(i32, u32)> = got.iter().filter(|r| r.0 == n).map(|r| (r.1, r.2)).collect();
-            top_k_of(&mine, &id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM docs_one WHERE body ==> '{t}'")), 5);
+            top_k_of(&mine, &id_scores(&format!("SELECT id, winnow.score(ctid) FROM docs_one WHERE body ==> '{t}'")), 5);
         }
     }
 
@@ -777,15 +777,15 @@ mod tests {
              CREATE TABLE jp1 PARTITION OF jp FOR VALUES FROM (MINVALUE) TO (1000); CREATE TABLE jp2 PARTITION OF jp FOR VALUES FROM (1000) TO (MAXVALUE);
              INSERT INTO jp VALUES (0, '{\"a\": \"w1 w2\"}'), (1000, '{\"b\": \"w1 w3\"}');
              INSERT INTO jp SELECT g, jsonb_build_object('a', 'w' || g % 10 || ' w' || g % 7, 'b', 'w' || g % 5 || ' w' || g % 3) FROM generate_series(1, 1999) g WHERE g <> 1000;
-             CREATE INDEX jp_idx ON jp USING bitbm25 (meta);
-             CREATE TABLE jp_one AS SELECT * FROM jp; CREATE INDEX jp_one_idx ON jp_one USING bitbm25 (meta);
-             SET bitbm25.partition_statistics = global",
+             CREATE INDEX jp_idx ON jp USING winnow (meta);
+             CREATE TABLE jp_one AS SELECT * FROM jp; CREATE INDEX jp_one_idx ON jp_one USING winnow (meta);
+             SET winnow.partition_statistics = global",
         )
         .unwrap();
-        let first = |idx: &str| -> String { Spi::get_one(&format!("SELECT (bitbm25.index_info('{idx}'::regclass)->'json_paths'->'first'->0)::text")).unwrap().unwrap_or_default() };
+        let first = |idx: &str| -> String { Spi::get_one(&format!("SELECT (winnow.index_info('{idx}'::regclass)->'json_paths'->'first'->0)::text")).unwrap().unwrap_or_default() };
         assert_ne!(first("jp1_meta_idx"), first("jp2_meta_idx"), "the two partitions' first paths differ");
         for q in ["meta->>'b' ==> 'w1'", "meta->>'a' ==> 'w1 OR w2'", "meta->>'a' ==> 'w1' AND meta->>'b' ==> 'w3'"] {
-            let sql = format!("SELECT id, bitbm25.score(ctid) FROM jp WHERE {q}");
+            let sql = format!("SELECT id, winnow.score(ctid) FROM jp WHERE {q}");
             let got = id_scores(&sql);
             assert!(!got.is_empty(), "{q}");
             assert_eq!(got, id_scores(&sql.replace("FROM jp ", "FROM jp_one ")), "{q}");
@@ -799,23 +799,23 @@ mod tests {
         Spi::run(
             "CREATE TABLE base (id int, body text); CREATE TABLE c1 () INHERITS (base);
              INSERT INTO base SELECT g, 'w' || g % 10 FROM generate_series(1, 100) g; INSERT INTO c1 SELECT g, 'w' || g % 10 FROM generate_series(101, 200) g;
-             CREATE INDEX ON base USING bitbm25 (body); CREATE INDEX ON c1 USING bitbm25 (body);
-             SET bitbm25.partition_statistics = global",
+             CREATE INDEX ON base USING winnow (body); CREATE INDEX ON c1 USING winnow (body);
+             SET winnow.partition_statistics = global",
         )
         .unwrap();
-        let f = fields("SELECT id, bitbm25.score(ctid) FROM base WHERE body ==> 'w1'");
+        let f = fields("SELECT id, winnow.score(ctid) FROM base WHERE body ==> 'w1'");
         assert_eq!(f[0], "0A000", "{f:?}");
-        assert!(f[1].contains("inheritance") && f[3].ends_with("See bitbm25 error query-unsupported."), "{f:?}");
+        assert!(f[1].contains("inheritance") && f[3].ends_with("See winnow error query-unsupported."), "{f:?}");
         // unscored, the statistics don't matter: planned as under `partition`
         assert_eq!(ids("SELECT id FROM base WHERE body ==> 'w1'").len(), 20);
         docs_p();
         Spi::run(
-            "CREATE INDEX docs_p_idx ON ONLY docs_p USING bitbm25 (body);
-             CREATE INDEX p1_idx ON docs_p1 USING bitbm25 (body); ALTER INDEX docs_p_idx ATTACH PARTITION p1_idx;
-             CREATE INDEX p2_idx ON docs_p2 USING bitbm25 (body)",
+            "CREATE INDEX docs_p_idx ON ONLY docs_p USING winnow (body);
+             CREATE INDEX p1_idx ON docs_p1 USING winnow (body); ALTER INDEX docs_p_idx ATTACH PARTITION p1_idx;
+             CREATE INDEX p2_idx ON docs_p2 USING winnow (body)",
         )
         .unwrap();
-        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 5000");
+        let f = fields("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 5000");
         assert_eq!(f[0], "0A000", "{f:?}");
         assert!(f[1].contains("docs_p2") && f[3].contains("ATTACH PARTITION"), "{f:?}");
     }
@@ -828,38 +828,38 @@ mod tests {
     fn global_unindexed_leaf_refused() {
         docs_p();
         Spi::run(
-            "CREATE FOREIGN DATA WRAPPER bitbm25_dummy; CREATE SERVER bitbm25_s FOREIGN DATA WRAPPER bitbm25_dummy;
-             CREATE FOREIGN TABLE docs_pf PARTITION OF docs_p FOR VALUES FROM (10500) TO (20000) SERVER bitbm25_s;
-             CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body);
-             SET bitbm25.partition_statistics = global",
+            "CREATE FOREIGN DATA WRAPPER winnow_dummy; CREATE SERVER winnow_s FOREIGN DATA WRAPPER winnow_dummy;
+             CREATE FOREIGN TABLE docs_pf PARTITION OF docs_p FOR VALUES FROM (10500) TO (20000) SERVER winnow_s;
+             CREATE INDEX docs_p_idx ON docs_p USING winnow (body);
+             SET winnow.partition_statistics = global",
         )
         .unwrap();
-        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000");
+        let f = fields("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000");
         assert_eq!(f[0], "0A000", "{f:?}");
         assert!(f[1].contains("docs_pf"), "{f:?}");
         // a foreign partition Postgres plans (file_fdw: a handler-less wrapper fails in Postgres's
         // own planning) isn't indexed: operator-without-index names it
         Spi::run(
-            "DROP FOREIGN TABLE docs_pf; CREATE EXTENSION file_fdw; CREATE SERVER bitbm25_f FOREIGN DATA WRAPPER file_fdw;
-             CREATE FOREIGN TABLE docs_pf PARTITION OF docs_p FOR VALUES FROM (10500) TO (20000) SERVER bitbm25_f OPTIONS (filename '/dev/null', format 'csv')",
+            "DROP FOREIGN TABLE docs_pf; CREATE EXTENSION file_fdw; CREATE SERVER winnow_f FOREIGN DATA WRAPPER file_fdw;
+             CREATE FOREIGN TABLE docs_pf PARTITION OF docs_p FOR VALUES FROM (10500) TO (20000) SERVER winnow_f OPTIONS (filename '/dev/null', format 'csv')",
         )
         .unwrap();
-        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'");
-        assert_eq!((f[0].as_str(), f[1].as_str()), ("42704", "==> on docs_pf.body needs a bitbm25 index on that column"), "{f:?}");
+        let f = fields("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1'");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("42704", "==> on docs_pf.body needs a winnow index on that column"), "{f:?}");
         Spi::run("DROP FOREIGN TABLE docs_pf; DROP INDEX docs_p_idx").unwrap();
         Spi::run(
-            "CREATE INDEX docs_p_idx ON ONLY docs_p USING bitbm25 (body);
-             CREATE INDEX p1_idx ON docs_p1 USING bitbm25 (body); ALTER INDEX docs_p_idx ATTACH PARTITION p1_idx;
-             CREATE INDEX p2_idx ON docs_p2 USING bitbm25 (body); ALTER INDEX docs_p_idx ATTACH PARTITION p2_idx;
-             CREATE INDEX p3_idx ON docs_p3 USING bitbm25 (body); ALTER INDEX docs_p_idx ATTACH PARTITION p3_idx;
-             CREATE INDEX pd_idx ON docs_pd USING bitbm25 (body); ALTER INDEX docs_p_idx ATTACH PARTITION pd_idx",
+            "CREATE INDEX docs_p_idx ON ONLY docs_p USING winnow (body);
+             CREATE INDEX p1_idx ON docs_p1 USING winnow (body); ALTER INDEX docs_p_idx ATTACH PARTITION p1_idx;
+             CREATE INDEX p2_idx ON docs_p2 USING winnow (body); ALTER INDEX docs_p_idx ATTACH PARTITION p2_idx;
+             CREATE INDEX p3_idx ON docs_p3 USING winnow (body); ALTER INDEX docs_p_idx ATTACH PARTITION p3_idx;
+             CREATE INDEX pd_idx ON docs_pd USING winnow (body); ALTER INDEX docs_p_idx ATTACH PARTITION pd_idx",
         )
         .unwrap();
-        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000");
+        let f = fields("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000");
         assert_eq!(f[0], "0A000", "{f:?}");
         assert!(f[1].contains("docs_p4"), "{f:?}");
-        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'");
-        assert_eq!((f[0].as_str(), f[1].as_str()), ("42704", "==> on docs_p4.body needs a bitbm25 index on that column"), "{f:?}");
+        let f = fields("SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1'");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("42704", "==> on docs_p4.body needs a winnow index on that column"), "{f:?}");
     }
 
     /// Leaves on two indexes of each partition (title's and body's), in every multi-source form:
@@ -872,21 +872,21 @@ mod tests {
             "CREATE TABLE tp (id int, title text, body text) PARTITION BY RANGE (id);
              CREATE TABLE tp1 PARTITION OF tp FOR VALUES FROM (MINVALUE) TO (3000); CREATE TABLE tp2 PARTITION OF tp FOR VALUES FROM (3000) TO (MAXVALUE);
              INSERT INTO tp SELECT g, 't' || g % 13 || ' t' || g % 4, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(0, 4999) g;
-             CREATE INDEX tp_t ON tp USING bitbm25 (title); CREATE INDEX tp_b ON tp USING bitbm25 (body);
-             CREATE TABLE tp_one AS SELECT * FROM tp; CREATE INDEX ON tp_one USING bitbm25 (title); CREATE INDEX ON tp_one USING bitbm25 (body);
+             CREATE INDEX tp_t ON tp USING winnow (title); CREATE INDEX tp_b ON tp USING winnow (body);
+             CREATE TABLE tp_one AS SELECT * FROM tp; CREATE INDEX ON tp_one USING winnow (title); CREATE INDEX ON tp_one USING winnow (body);
              ANALYZE tp; ANALYZE tp_one",
         )
         .unwrap();
-        let or = "SELECT id, bitbm25.score(ctid) FROM tp WHERE title ==> 't1' OR body ==> 'w3'";
-        let and = "SELECT id, bitbm25.score(ctid) FROM tp WHERE title ==> 't1' AND body ==> 'w3 OR w21'";
+        let or = "SELECT id, winnow.score(ctid) FROM tp WHERE title ==> 't1' OR body ==> 'w3'";
+        let and = "SELECT id, winnow.score(ctid) FROM tp WHERE title ==> 't1' AND body ==> 'w3 OR w21'";
         let one = |q: &str| id_scores(&q.replace("FROM tp ", "FROM tp_one "));
         let (want_or, want_and) = (one(or), one(and));
         assert!(!want_or.is_empty() && !want_and.is_empty());
         assert_ne!(id_scores(or), want_or, "per partition, the scores are each partition's");
-        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        Spi::run("SET winnow.partition_statistics = global").unwrap();
         for (q, want, forms) in [(or, &want_or, ["union", "matcher"]), (and, &want_and, ["intersect", "matcher"])] {
             for form in forms {
-                Spi::run(&format!("SET bitbm25.debug_multi_index = '{form}'")).unwrap();
+                Spi::run(&format!("SET winnow.debug_multi_index = '{form}'")).unwrap();
                 let e = explain(q);
                 assert!(e.contains("Source: tp1_title_idx") || e.contains("Source: tp1_body_idx"), "{form}: {e}");
                 assert_eq!(&id_scores(q), want, "{form}: {q}");
@@ -899,18 +899,18 @@ mod tests {
     #[pg_test]
     fn global_scoring_options_refused() {
         global_setup();
-        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        Spi::run("SET winnow.partition_statistics = global").unwrap();
         for q in [
-            "SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs_p WHERE body ==> 'w1'",
-            "SELECT id, bitbm25.score(ctid, dense_ratio => 0.5) FROM docs_p WHERE body ==> 'w1'",
-            "SELECT id, bitbm25.explain_score(ctid) FROM docs_p WHERE body ==> 'w1'",
+            "SELECT id, winnow.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs_p WHERE body ==> 'w1'",
+            "SELECT id, winnow.score(ctid, dense_ratio => 0.5) FROM docs_p WHERE body ==> 'w1'",
+            "SELECT id, winnow.explain_score(ctid) FROM docs_p WHERE body ==> 'w1'",
         ] {
             let f = fields(q);
             assert_eq!(f[0], "0A000", "{q}: {f:?}");
-            assert!(f[1].contains("bitbm25.partition_statistics = global") && f[3].ends_with("See bitbm25 error query-unsupported."), "{q}: {f:?}");
+            assert!(f[1].contains("winnow.partition_statistics = global") && f[3].ends_with("See winnow error query-unsupported."), "{q}: {f:?}");
         }
-        Spi::run("SET bitbm25.partition_statistics = partition").unwrap();
-        assert!(!id_scores("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs_p WHERE body ==> 'w1'").is_empty());
+        Spi::run("SET winnow.partition_statistics = partition").unwrap();
+        assert!(!id_scores("SELECT id, winnow.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs_p WHERE body ==> 'w1'").is_empty());
     }
 
     /// A role with SELECT on the parent alone reads every partition through it, so global
@@ -920,14 +920,14 @@ mod tests {
     #[pg_test]
     fn global_through_parent_privileges() {
         global_setup();
-        Spi::run("CREATE ROLE bitbm25_pgs; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_pgs; GRANT SELECT ON docs_p TO bitbm25_pgs; SET bitbm25.partition_statistics = global").unwrap();
-        let q = "SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000";
+        Spi::run("CREATE ROLE winnow_pgs; GRANT USAGE ON SCHEMA winnow TO winnow_pgs; GRANT SELECT ON docs_p TO winnow_pgs; SET winnow.partition_statistics = global").unwrap();
+        let q = "SELECT id, winnow.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000";
         let owner = id_scores(q);
         assert_eq!(owner, id_scores(&q.replace("docs_p", "docs_one")));
-        Spi::run("SET ROLE bitbm25_pgs").unwrap();
+        Spi::run("SET ROLE winnow_pgs").unwrap();
         let granted = id_scores(q);
         let direct = fields("SELECT count(*) FROM docs_p2");
-        Spi::run("RESET ROLE; ALTER TABLE docs_p ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON docs_p USING (id % 2 = 0); SET ROLE bitbm25_pgs").unwrap();
+        Spi::run("RESET ROLE; ALTER TABLE docs_p ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON docs_p USING (id % 2 = 0); SET ROLE winnow_pgs").unwrap();
         let even = id_scores(q);
         Spi::run("RESET ROLE").unwrap();
         assert_eq!(direct[0], "42501", "{direct:?}");
@@ -939,7 +939,7 @@ mod tests {
 
     /// ua(id, body) range-partitioned into ua1 (ids below 1000) and ua2, itself partitioned into
     /// ua2a; one index on ua. ub(id, body) a plain table with its own index. Every tenth row holds
-    /// `rare common`, the rest `common`. Role bitbm25_pua: SELECT on ub, USAGE on bitbm25.
+    /// `rare common`, the rest `common`. Role winnow_pua: SELECT on ub, USAGE on winnow.
     fn union_over_partitions() {
         Spi::run(
             "CREATE TABLE ua (id int, body text) PARTITION BY RANGE (id);
@@ -947,11 +947,11 @@ mod tests {
              CREATE TABLE ua2 PARTITION OF ua FOR VALUES FROM (1000) TO (MAXVALUE) PARTITION BY RANGE (id);
              CREATE TABLE ua2a PARTITION OF ua2 FOR VALUES FROM (1000) TO (MAXVALUE);
              INSERT INTO ua SELECT g, CASE WHEN g % 10 = 0 THEN 'rare common' ELSE 'common' END FROM generate_series(1, 2000) g;
-             CREATE INDEX ua_idx ON ua USING bitbm25 (body); ANALYZE ua;
+             CREATE INDEX ua_idx ON ua USING winnow (body); ANALYZE ua;
              CREATE TABLE ub (id int, body text);
              INSERT INTO ub SELECT g, CASE WHEN g % 10 = 0 THEN 'rare common' ELSE 'common' END FROM generate_series(1, 500) g;
-             CREATE INDEX ub_idx ON ub USING bitbm25 (body); ANALYZE ub;
-             CREATE ROLE bitbm25_pua; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_pua; GRANT SELECT ON ub TO bitbm25_pua",
+             CREATE INDEX ub_idx ON ub USING winnow (body); ANALYZE ub;
+             CREATE ROLE winnow_pua; GRANT USAGE ON SCHEMA winnow TO winnow_pua; GRANT SELECT ON ub TO winnow_pua",
         )
         .unwrap();
     }
@@ -989,7 +989,7 @@ mod tests {
     #[pg_test]
     fn union_member_column_grant() {
         union_over_partitions();
-        Spi::run("GRANT SELECT (id, body) ON ua TO bitbm25_pua; SET ROLE bitbm25_pua").unwrap();
+        Spi::run("GRANT SELECT (id, body) ON ua TO winnow_pua; SET ROLE winnow_pua").unwrap();
         // Postgres's own: ua1's rows of body = 'common' estimated from its statistics (nine in
         // ten rows), which the column grant on ua allows
         let own = scan_rows(&format!("{OVER_UA} = 'common'"), "ua1");
@@ -1005,7 +1005,7 @@ mod tests {
     #[pg_test]
     fn union_member_child_policy() {
         union_over_partitions();
-        Spi::run("ALTER TABLE ua1 ENABLE ROW LEVEL SECURITY; CREATE POLICY nothing ON ua1 USING (false); GRANT SELECT ON ua, ua1, ua2, ua2a TO bitbm25_pua; SET ROLE bitbm25_pua").unwrap();
+        Spi::run("ALTER TABLE ua1 ENABLE ROW LEVEL SECURITY; CREATE POLICY nothing ON ua1 USING (false); GRANT SELECT ON ua, ua1, ua2, ua2a TO winnow_pua; SET ROLE winnow_pua").unwrap();
         let through: i64 = Spi::get_one("SELECT count(*) FROM (SELECT id, body FROM ua UNION ALL SELECT id, body FROM ub) u WHERE id = 1").unwrap().unwrap();
         let direct: i64 = Spi::get_one("SELECT count(*) FROM ua1").unwrap().unwrap();
         let seen: Vec<bool> = ["ua1", "ua2a", "ub"].iter().map(|t| member_sees_stats(t)).collect();
@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!((through, direct), (2, 0), "ua1's policy applies only where ua1 is named");
         assert_eq!(seen, [true, true, true]);
         // the parent's policy governs every partition read through it
-        Spi::run("ALTER TABLE ua ENABLE ROW LEVEL SECURITY; CREATE POLICY most ON ua USING (id % 10 <> 5); SET ROLE bitbm25_pua").unwrap();
+        Spi::run("ALTER TABLE ua ENABLE ROW LEVEL SECURITY; CREATE POLICY most ON ua USING (id % 10 <> 5); SET ROLE winnow_pua").unwrap();
         let seen: Vec<bool> = ["ua1", "ua2a", "ub"].iter().map(|t| member_sees_stats(t)).collect();
         Spi::run("RESET ROLE").unwrap();
         assert_eq!(seen, [false, false, true]);
@@ -1028,7 +1028,7 @@ mod tests {
     fn join_clause_over_partitions() {
         indexed_docs_p();
         Spi::run(
-            "CREATE TABLE docs_one AS SELECT * FROM docs_p; CREATE INDEX ON docs_one USING bitbm25 (body);
+            "CREATE TABLE docs_one AS SELECT * FROM docs_p; CREATE INDEX ON docs_one USING winnow (body);
              CREATE TABLE q (t text, n int); INSERT INTO q VALUES ('w1', 1), ('w2 OR w3', 2), ('w4', 1), ('w5 w6', 3), ('w7 AND w8', 4);
              ANALYZE",
         )
@@ -1062,10 +1062,10 @@ mod tests {
         Spi::run(
             "ALTER TABLE docs_p ENABLE ROW LEVEL SECURITY; CREATE POLICY few ON docs_p USING (tenant < 3);
              ALTER TABLE docs_one ENABLE ROW LEVEL SECURITY; CREATE POLICY few ON docs_one USING (tenant < 3);
-             CREATE ROLE bitbm25_pjr; GRANT SELECT ON docs_p, docs_one, q TO bitbm25_pjr; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_pjr",
+             CREATE ROLE winnow_pjr; GRANT SELECT ON docs_p, docs_one, q TO winnow_pjr; GRANT USAGE ON SCHEMA winnow TO winnow_pjr",
         )
         .unwrap();
-        Spi::run("SET ROLE bitbm25_pjr; SET enable_mergejoin = off; SET enable_nestloop = off").unwrap();
+        Spi::run("SET ROLE winnow_pjr; SET enable_mergejoin = off; SET enable_nestloop = off").unwrap();
         for sql in [shapes[0], shapes[1], shapes[2]] {
             let got = ids(sql);
             assert_eq!(got, ids(&sql.replace("docs_p", "docs_one")), "{sql}");
@@ -1083,13 +1083,13 @@ mod tests {
     fn join_clause_over_partitions_edges() {
         indexed_docs_p();
         Spi::run(
-            "CREATE TABLE docs_one AS SELECT * FROM docs_p; CREATE INDEX ON docs_one USING bitbm25 (body);
+            "CREATE TABLE docs_one AS SELECT * FROM docs_p; CREATE INDEX ON docs_one USING winnow (body);
              CREATE TABLE q (t text, n int); INSERT INTO q VALUES ('w1', 1), ('w2 OR w3', 2), ('w4', 1);
              CREATE TABLE docs_m (id int, tenant int, body text) PARTITION BY RANGE (id);
              CREATE TABLE docs_m1 PARTITION OF docs_m FOR VALUES FROM (MINVALUE) TO (5000) PARTITION BY LIST (tenant);
              CREATE TABLE docs_m1a PARTITION OF docs_m1 FOR VALUES IN (0, 1, 2, 3, 4); CREATE TABLE docs_m1b PARTITION OF docs_m1 DEFAULT;
              CREATE TABLE docs_m2 PARTITION OF docs_m DEFAULT;
-             INSERT INTO docs_m SELECT * FROM docs_one; CREATE INDEX docs_m_idx ON docs_m USING bitbm25 (body);
+             INSERT INTO docs_m SELECT * FROM docs_one; CREATE INDEX docs_m_idx ON docs_m USING winnow (body);
              ANALYZE",
         )
         .unwrap();
@@ -1109,17 +1109,17 @@ mod tests {
         // an inheritance parent: refused (its children's indexes belong to no index of it)
         Spi::run(
             "CREATE TABLE ih (id int, tenant int, body text); CREATE TABLE ih1 () INHERITS (ih);
-             INSERT INTO ih1 SELECT * FROM docs_one; CREATE INDEX ON ih USING bitbm25 (body); CREATE INDEX ON ih1 USING bitbm25 (body); ANALYZE ih, ih1",
+             INSERT INTO ih1 SELECT * FROM docs_one; CREATE INDEX ON ih USING winnow (body); CREATE INDEX ON ih1 USING winnow (body); ANALYZE ih, ih1",
         )
         .unwrap();
         let f = fields("SELECT d.id FROM q JOIN ih d ON d.tenant = q.n AND d.body ==> q.t");
-        assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "==> has no bitbm25 index to read its left side with"), "{f:?}");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "==> has no winnow index to read its left side with"), "{f:?}");
         // a foreign-table partition (no index: partitioned indexes skip it) whose row reaches the join
         Spi::run(
-            "CREATE EXTENSION file_fdw; CREATE SERVER bitbm25_jf FOREIGN DATA WRAPPER file_fdw;
+            "CREATE EXTENSION file_fdw; CREATE SERVER winnow_jf FOREIGN DATA WRAPPER file_fdw;
              DO $$ BEGIN
-               EXECUTE format('COPY (SELECT 10600, 1, %L) TO %L (FORMAT csv)', 'w1 w5', current_setting('data_directory') || '/bitbm25_jf.csv');
-               EXECUTE format('CREATE FOREIGN TABLE docs_pf PARTITION OF docs_p FOR VALUES FROM (10500) TO (20000) SERVER bitbm25_jf OPTIONS (filename %L, format %L)', current_setting('data_directory') || '/bitbm25_jf.csv', 'csv');
+               EXECUTE format('COPY (SELECT 10600, 1, %L) TO %L (FORMAT csv)', 'w1 w5', current_setting('data_directory') || '/winnow_jf.csv');
+               EXECUTE format('CREATE FOREIGN TABLE docs_pf PARTITION OF docs_p FOR VALUES FROM (10500) TO (20000) SERVER winnow_jf OPTIONS (filename %L, format %L)', current_setting('data_directory') || '/winnow_jf.csv', 'csv');
              END $$",
         )
         .unwrap();
@@ -1130,14 +1130,14 @@ mod tests {
         assert_eq!(ids(pruned), ids(&pruned.replace("docs_p", "docs_one")));
         Spi::run("RESET ALL").unwrap();
         // called directly: each overload, a table outside the index, an oid that isn't an index
-        let call = |args: &str| Spi::get_one::<bool>(&format!("SELECT bitbm25.match_bound_part({args})")).unwrap().unwrap();
+        let call = |args: &str| Spi::get_one::<bool>(&format!("SELECT winnow.match_bound_part({args})")).unwrap().unwrap();
         assert!(call("'w1 w2', 'w1', 'docs_p1'::regclass, 'docs_p_idx'::regclass, 1::int2"));
         assert!(!call("'w1 w2', 'w9', 'docs_p2'::regclass, 'docs_p_idx'::regclass, 1::int2"));
         assert!(call("ARRAY['w7', 'w1 w2'], 'w1', 'docs_m1a'::regclass, 'docs_m_idx'::regclass, 1::int2"));
-        let f = fields("SELECT bitbm25.match_bound_part('w1', 'w1', 'q'::regclass, 'docs_p_idx'::regclass, 1::int2)");
+        let f = fields("SELECT winnow.match_bound_part('w1', 'w1', 'q'::regclass, 'docs_p_idx'::regclass, 1::int2)");
         assert_eq!(f[0], "0A000", "{f:?}");
         assert!(f[1].contains("\"q\""), "{f:?}");
-        let f = fields("SELECT bitbm25.match_bound_part('w1', 'w1', 'docs_p1'::regclass, 'q'::regclass, 1::int2)");
-        assert_eq!((f[0].as_str(), f[1].as_str()), ("42809", "\"q\" is not a bitbm25 index"), "{f:?}");
+        let f = fields("SELECT winnow.match_bound_part('w1', 'w1', 'docs_p1'::regclass, 'q'::regclass, 1::int2)");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("42809", "\"q\" is not a winnow index"), "{f:?}");
     }
 }

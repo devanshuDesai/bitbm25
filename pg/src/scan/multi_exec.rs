@@ -1,5 +1,5 @@
 //! Executing a multi-source scan (spec "Sources and the two plan forms", "Execution order"): each
-//! streamed bitbm25 source's search drained and sorted by id, each bitmap source's TIDs (Task 18),
+//! streamed winnow source's search drained and sorted by id, each bitmap source's TIDs (Task 18),
 //! the candidates their intersection or union in heap order, each candidate's leaf values from the sources that returned it (a union's
 //! other sources' leaves not TRUE, decided per row by `Inner::not_true_value`), probed sources
 //! searched in batches of candidates when scores are needed (else their leaves are evaluated by
@@ -10,13 +10,13 @@
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
-use bitbm25::{Cursor, Search, Truth};
+use winnow::{Cursor, Search, Truth};
 
 use crate::diag::{raise_engine, EngineAt};
 use crate::scan::multi::Form;
 use crate::scan::pred::Tree;
 
-/// A streamed bitbm25 source's search and each logical leaf's engine leaf in it.
+/// A streamed winnow source's search and each logical leaf's engine leaf in it.
 pub(crate) struct Searched {
     pub(crate) src: u8,
     pub(crate) search: Search,

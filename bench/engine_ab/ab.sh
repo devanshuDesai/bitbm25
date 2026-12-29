@@ -28,7 +28,7 @@
 # Builds must not be reused. git archive stamps every file with its commit's time, and a plain tar
 # extraction keeps those times, so cargo can judge the sources older than the last build and keep
 # the old binary (Task 9 fix round 1: a bisect measured stale binaries). So each tree is extracted
-# with tar -m, and a side is measured only if its build compiled bitbm25 and left a binary newer than
+# with tar -m, and a side is measured only if its build compiled winnow and left a binary newer than
 # the extraction. The commit a side extracted is written beside its binary, and the log names it from
 # there. Each run compiles its bench's dependencies afresh, in a target directory of its own whatever
 # CARGO_TARGET_DIR the caller has set.
@@ -100,7 +100,7 @@ default = [$features]
 build_merge = [] # the side has the merge that ends a build in a budget
 
 [dependencies]
-bitbm25 = { path = "../$name", default-features = false }
+winnow = { path = "../$name", default-features = false }
 
 [workspace]
 
@@ -140,8 +140,8 @@ EOF
 		;;
 	esac
 	bin=$bench/target/release/t9bench
-	if ! grep -q "Compiling bitbm25 v" "$bench/build.log"; then
-		refuse "$name ($commit): the build did not compile bitbm25, so its binary may be an earlier one; not measuring" "$bench/build.log"
+	if ! grep -q "Compiling winnow v" "$bench/build.log"; then
+		refuse "$name ($commit): the build did not compile winnow, so its binary may be an earlier one; not measuring" "$bench/build.log"
 	fi
 	if [ ! "$bin" -nt "$bench/extracted" ]; then
 		refuse "$name ($commit): $bin is not newer than the extraction; not measuring" "$bench/build.log"
@@ -150,7 +150,7 @@ EOF
 		refuse "$name ($commit): the vendored rust-stemmers was not built; not measuring" "$bench/build.log"
 	fi
 	cp "$bin" "$RUN/$name.bin"
-	echo "# $name=$(cat "$bench/extracted"): $(grep -E 'Compiling (bitbm25|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $pinned registry packages, each as its Cargo.lock pins" >>"$OUT"
+	echo "# $name=$(cat "$bench/extracted"): $(grep -E 'Compiling (winnow|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $pinned registry packages, each as its Cargo.lock pins" >>"$OUT"
 }
 
 MODES=${AB_MODES:-"build 300000

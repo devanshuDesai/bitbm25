@@ -1883,6 +1883,7 @@ impl Column {
     }
 }
 
+// from when the project was named bitbm25: a new value would only make old segments unreadable
 const MAGIC: &[u8; 8] = b"BITBM25\0";
 pub(crate) const VERSION: u32 = 7;
 #[cfg(any(test, feature = "oracle", feature = "lab"))]
@@ -2469,7 +2470,7 @@ impl Index {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Index> {
         let file = File::open(path)?;
         // SAFETY: see above. Writes to the file by another process would be visible through the
-        // map; bitbm25 itself never writes to a file in place.
+        // map; winnow itself never writes to a file in place.
         Self::from_bytes(Arc::new(unsafe { Mmap::map(&file)? }))
     }
 
@@ -2483,7 +2484,7 @@ impl Index {
             return Err(bad_input("buffer is not 8-byte aligned"));
         }
         if h.len() < FIELDS_AT || &h[..8] != MAGIC {
-            return Err(invalid("not a bitbm25 index"));
+            return Err(invalid("not a winnow index"));
         }
         let u16_at = |o: usize| u16::from_le_bytes(h[o..o + 2].try_into().unwrap());
         let u32_at = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
@@ -3525,7 +3526,7 @@ pub(crate) struct FieldInput {
 /// where opening refuses the header.
 pub(crate) fn metadata_bytes(h: &[u8]) -> io::Result<Metadata> {
     if h.len() < FIELDS_AT || &h[..8] != MAGIC {
-        return Err(invalid("not a bitbm25 index"));
+        return Err(invalid("not a winnow index"));
     }
     let u16_at = |o: usize| u16::from_le_bytes(h[o..o + 2].try_into().unwrap());
     let u32_at = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
@@ -3749,7 +3750,7 @@ impl TempDir {
     /// `new_in`, its scratch files counted against `held` (a prepared merge's limits).
     pub(crate) fn new_in_held(dir: &Path, what: &str, held: Held) -> io::Result<TempDir> {
         for n in 0.. {
-            let path = dir.join(format!(".bitbm25-{what}-{}-{n}", std::process::id()));
+            let path = dir.join(format!(".winnow-{what}-{}-{n}", std::process::id()));
             match std::fs::create_dir(&path) {
                 Ok(()) => return Ok(TempDir(path, held)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

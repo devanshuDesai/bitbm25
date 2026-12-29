@@ -1,5 +1,5 @@
 //! The trace of VACUUM's and validation's index callbacks (measure builds; write-path R18, I14,
-//! I24): `bitbm25 maintenance:` LOG lines, one operation per (index, local transaction), so a
+//! I24): `winnow maintenance:` LOG lines, one operation per (index, local transaction), so a
 //! harness can replay the swaps of an interval against the operations that made them.
 //!
 //! An operation begins at its first callback (`ambulkdelete`, or `amvacuumcleanup` with none:
@@ -11,7 +11,7 @@
 //! never `amvacuumcleanup`) ends where its bulk delete returns: its `end` is logged then and its
 //! entry leaves the map, so the callback can't log it `incomplete` too.
 //!
-//! Logged only with `bitbm25.trace_swaps` on, like every line of the trace.
+//! Logged only with `winnow.trace_swaps` on, like every line of the trace.
 //!
 //! The op id is `(procNumber << 32) | lxid` printed as one decimal: the swap lines carry it as
 //! `op=`, and 0 for a swap made outside an operation. The entry's `generation` and `segments` are
@@ -124,7 +124,7 @@ fn line(index: u32, o: &Op, phase: &str, returned: Option<&Returned>) {
         return;
     }
     pgrx::log!(
-        "bitbm25 maintenance: index={index} table={} op={} kind={} phase={phase} generation={} segments={}{}",
+        "winnow maintenance: index={index} table={} op={} kind={} phase={phase} generation={} segments={}{}",
         o.table,
         o.op,
         o.kind.name(),
@@ -197,7 +197,7 @@ pub(crate) fn finish(index: &PgRelation, callback: Callback, returned: *const pg
         }
     });
     if ended {
-        crate::inject::injection_point(c"bitbm25-validate-end-logged");
+        crate::inject::injection_point(c"winnow-validate-end-logged");
     }
 }
 

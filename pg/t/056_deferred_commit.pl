@@ -14,7 +14,7 @@ use Test::More;
 
 my $node = PostgreSQL::Test::Cluster->new('deferred_commit');
 $node->init;
-$node->append_conf('postgresql.conf', "autovacuum = off\nbitbm25.trace_swaps = on");
+$node->append_conf('postgresql.conf', "autovacuum = off\nwinnow.trace_swaps = on");
 $node->start;
 my $q = sub { $node->safe_psql('postgres', $_[0]) };
 # The queries an equality check reads (M9): one that matches every row of `$t`, any of each row's
@@ -30,13 +30,13 @@ sub checked
 sub tin_array { 'ARRAY[' . join(',', map { "'$_'" } @_) . ']' }
 # '' when index `$idx` answers each query as the heap does (test_check: its rows, and the top ten's
 # scores), else what differs
-sub exact_all { my ($idx, $run, @queries) = @_; $run //= $q; return join('; ', grep { $_ ne 'ok' } map { $run->("SELECT bitbm25.test_check('$idx'::regclass, '$_')") } @queries) }
+sub exact_all { my ($idx, $run, @queries) = @_; $run //= $q; return join('; ', grep { $_ ne 'ok' } map { $run->("SELECT winnow.test_check('$idx'::regclass, '$_')") } @queries) }
 my $with = 'max_mutable_segment_size = 131072, pending_analyzed = false';
 $q->(qq{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE t (id serial, body text) WITH (vacuum_truncate = off, autovacuum_enabled = off);
-	CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ($with);
-	CREATE INDEX t_off ON t USING bitbm25 (body) WITH ($with);
+	CREATE INDEX t_idx ON t USING winnow (body) WITH ($with);
+	CREATE INDEX t_off ON t USING winnow (body) WITH ($with);
 });
 # One unit: 32 rows of 2,000 bytes of entropy text and a last row of 76,000, which together pass the
 # flush limit (128 KiB) only with the last row: a statement of one unit flushes once, at its end.
@@ -45,11 +45,11 @@ sub unit_sql
 {
 	my ($from, $to) = ($next, $next + 32);
 	$next = $to + 1;
-	return "INSERT INTO t (body) SELECT bitbm25.test_entropy_text(i, CASE WHEN i = $to THEN 76000 ELSE 2000 END) FROM generate_series($from, $to) i";
+	return "INSERT INTO t (body) SELECT winnow.test_entropy_text(i, CASE WHEN i = $to THEN 76000 ELSE 2000 END) FROM generate_series($from, $to) i";
 }
 $q->(unit_sql()) for 1 .. 3;
 $q->(q{ALTER INDEX t_idx SET (merge_on_insert = true)});    # t_off never merges
-my $segments = sub { $q->("SELECT bitbm25.segment_count('$_[0]'::regclass)") };
+my $segments = sub { $q->("SELECT winnow.segment_count('$_[0]'::regclass)") };
 is($segments->('t_idx') . ' ' . $segments->('t_off'), '3 3', 'both indexes hold the three flushed segments');
 my $rows = $q->('SELECT count(*) FROM t');
 
@@ -79,10 +79,10 @@ ok(defined $inputs, "the statement made a merge attempt: the trace names its inp
 my $n = scalar(split /,/, $inputs // '');
 is($segments->('t_off'), 4, "the twin that never merges holds the flush's segment: 4");
 is($segments->('t_idx'), 4 - ($n - 1), "the merged index's segment_count is lower by its $n inputs less one: " . (4 - ($n - 1)));
-$q->(q{SELECT bitbm25.verify('t_idx'::regclass)});
-$q->(q{SELECT bitbm25.verify('t_off'::regclass)});
+$q->(q{SELECT winnow.verify('t_idx'::regclass)});
+$q->(q{SELECT winnow.verify('t_off'::regclass)});
 my @checked = checked('t');
-is($q->("SELECT bitbm25.test_twin_rows('t_idx'::regclass, 't_off'::regclass, " . tin_array(@checked) . ", true)"), 'ok', 'the merged index answers as its merge-off twin does on every row: rows and score bits (I5)');
+is($q->("SELECT winnow.test_twin_rows('t_idx'::regclass, 't_off'::regclass, " . tin_array(@checked) . ", true)"), 'ok', 'the merged index answers as its merge-off twin does on every row: rows and score bits (I5)');
 is(exact_all('t_idx', undef, @checked), '', 'and as the heap does: its rows, and the top ten\'s scores');
 # the failed transaction's flush stays published (the rows it flushed are dead: VACUUM drops them),
 # so the next statement that flushes merges as before
@@ -90,8 +90,8 @@ my $before = $segments->('t_idx');
 $q->(unit_sql());
 cmp_ok($segments->('t_idx'), '<=', $before, "a later flushing statement flushes and merges once more (segment_count $before before it)");
 $q->(q{VACUUM t});
-$q->(q{SELECT bitbm25.verify('t_idx'::regclass)});
-is($q->(q{SELECT unaccounted FROM bitbm25.test_page_accounting('t_idx'::regclass)}), '0', 'every page is accounted for');
+$q->(q{SELECT winnow.verify('t_idx'::regclass)});
+is($q->(q{SELECT unaccounted FROM winnow.test_page_accounting('t_idx'::regclass)}), '0', 'every page is accounted for');
 
 $node->stop;
 done_testing();

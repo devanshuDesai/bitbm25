@@ -82,7 +82,7 @@ impl Out {
 struct In<'a>(&'a [u8]);
 impl In<'_> {
     fn take<const N: usize>(&mut self) -> [u8; N] {
-        let (head, rest) = self.0.split_at_checked(N).unwrap_or_else(|| crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 metapage is corrupt (too short)").hint("Run REINDEX INDEX on the index.").raise());
+        let (head, rest) = self.0.split_at_checked(N).unwrap_or_else(|| crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "winnow metapage is corrupt (too short)").hint("Run REINDEX INDEX on the index.").raise());
         self.0 = rest;
         head.try_into().unwrap()
     }
@@ -111,7 +111,7 @@ impl In<'_> {
 #[cold]
 #[inline(never)]
 fn past_its_bytes(n: u32, entry: usize, left: usize) -> ! {
-    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 metapage is corrupt (a count past its bytes)").detail(format!("{n} entries of at least {entry} bytes each in {left} bytes")).hint("Run REINDEX INDEX on the index.").raise()
+    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "winnow metapage is corrupt (a count past its bytes)").detail(format!("{n} entries of at least {entry} bytes each in {left} bytes")).hint("Run REINDEX INDEX on the index.").raise()
 }
 
 /// Encoded sizes, the least each entry takes (`encode`): a run (start, length); an in-flight
@@ -160,7 +160,7 @@ fn encode(m: &Meta) -> Vec<u8> {
 fn decode(b: &[u8], read_in_recovery: bool) -> Meta {
     let mut i = In(b);
     if i.u32() != MAGIC {
-        crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "not a bitbm25 metapage").hint("Run REINDEX INDEX on the index.").raise();
+        crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "not a winnow metapage").hint("Run REINDEX INDEX on the index.").raise();
     }
     let layout_version = i.u32();
     if layout_version != LAYOUT_VERSION {
@@ -189,7 +189,7 @@ fn decode(b: &[u8], read_in_recovery: bool) -> Meta {
 
 /// Whether recovery is in progress, read before a metapage read (promotion is one-way, so a
 /// metapage read during recovery is never taken as read after it); in test builds also
-/// `bitbm25.test_metapage_in_recovery`. Once Postgres says recovery is over, this backend doesn't
+/// `winnow.test_metapage_in_recovery`. Once Postgres says recovery is over, this backend doesn't
 /// ask again: a backend never sees recovery resume (Postgres's `RecoveryInProgress` caches the same
 /// answer in `LocalRecoveryInProgress`), and each ask is a guarded call into Postgres, about 160
 /// instructions, made by every metapage read (about twelve a plan of case 17's WHERE). Inlined:
@@ -201,7 +201,7 @@ pub(crate) fn recovery_in_progress() -> bool {
     crate::testing::count_recovery_check();
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if crate::mutations::TEST_METAPAGE_IN_RECOVERY.get() {
-        crate::mutations::mark("bitbm25-mutation:test_metapage_in_recovery");
+        crate::mutations::mark("winnow-mutation:test_metapage_in_recovery");
         return true;
     }
     if RECOVERY_OVER.load(std::sync::atomic::Ordering::Relaxed) {
@@ -244,7 +244,7 @@ fn read_meta_as(rel: &PgRelation, read_in_recovery: bool) -> Meta {
     // SAFETY: the locked metapage.
     unsafe {
         if super::stamp::get(b.page()).is_none_or(|s| s.kind != Kind::Meta as u8) {
-            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, format!("bitbm25 index {} has no metapage", rel.name())).hint("Run REINDEX INDEX on the index.").raise();
+            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, format!("winnow index {} has no metapage", rel.name())).hint("Run REINDEX INDEX on the index.").raise();
         }
         decode(page_data(b.page()), read_in_recovery)
     }
@@ -261,7 +261,7 @@ pub(crate) unsafe fn get(page: *const u8) -> Meta {
 pub(crate) fn bytes_of(m: &Meta) -> Vec<u8> {
     let bytes = encode(m);
     if bytes.len() > CAPACITY {
-        crate::diag::Diag::new("metapage-full", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, "bitbm25 metapage is full")
+        crate::diag::Diag::new("metapage-full", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, "winnow metapage is full")
             .detail(format!("{} pages are claimed by writers in flight.", m.in_flight.iter().map(|c| c.pages.len()).sum::<usize>()))
             .hint("Run VACUUM on the table: it frees the claims of writers that died.")
             .raise();
@@ -392,7 +392,7 @@ pub(crate) fn init_meta(rel: &PgRelation, m: &Meta) {
     // SAFETY: P_NEW extends the relation by one block, returned zeroed and locked.
     unsafe {
         if pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) != 0 {
-            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25 index {} already has a metapage", rel.name())).hint("This is a bug in pg_bitbm25; please report it.").raise();
+            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("winnow index {} already has a metapage", rel.name())).hint("This is a bug in pg_winnow; please report it.").raise();
         }
         let b = Buf::zeroed(rel.as_ptr(), pg_sys::InvalidBlockNumber, std::ptr::null_mut());
         assert_eq!(pg_sys::BufferGetBlockNumber(b.buf), 0);

@@ -29,30 +29,30 @@ pub(crate) mod tests {
 
     pub(crate) fn merges() -> Merges {
         Spi::connect(|c| {
-            let r = c.select("SELECT attempts, merges, no_run, deferred_planning, skipped_busy, output_over_cap, interrupted, publish_busy, refused, errored FROM bitbm25.backend_merges()", None, &[]).unwrap().first();
+            let r = c.select("SELECT attempts, merges, no_run, deferred_planning, skipped_busy, output_over_cap, interrupted, publish_busy, refused, errored FROM winnow.backend_merges()", None, &[]).unwrap().first();
             let g = |i: usize| r.get::<i64>(i).unwrap().unwrap();
             Merges { attempts: g(1), merges: g(2), no_run: g(3), deferred_planning: g(4), skipped_busy: g(5), output_over_cap: g(6), interrupted: g(7), publish_busy: g(8), refused: g(9), errored: g(10) }
         })
     }
 
     pub(crate) fn flushes() -> i64 {
-        Spi::get_one::<i64>("SELECT bitbm25.backend_flushes()").unwrap().unwrap()
+        Spi::get_one::<i64>("SELECT winnow.backend_flushes()").unwrap().unwrap()
     }
 
     /// `rows` rows of `bytes` bytes of words that hardly repeat, from seed `from`.
     pub(crate) fn insert(table: &str, from: i64, rows: i64, bytes: i64) {
-        Spi::run(&format!("INSERT INTO {table} (body) SELECT bitbm25.test_entropy_text(i, {bytes}) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
+        Spi::run(&format!("INSERT INTO {table} (body) SELECT winnow.test_entropy_text(i, {bytes}) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
     }
 
     pub(crate) fn table(t: &str, with: &str) {
-        Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH ({with})")).unwrap();
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING winnow (body) WITH ({with})")).unwrap();
     }
 
     /// The option is off unless set, also for an index with no reloptions at all (rd_options NULL),
     /// and it changes with no rebuild.
     #[pg_test]
     fn merge_option_default_without_reloptions() {
-        Spi::run("CREATE TABLE mo (id serial, body text); CREATE INDEX mo_idx ON mo USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE mo (id serial, body text); CREATE INDEX mo_idx ON mo USING winnow (body)").unwrap();
         let on = || crate::options::merge_on_insert(&crate::testing::open_named("mo_idx"));
         assert!(!on(), "off with no reloptions");
         Spi::run("ALTER INDEX mo_idx SET (merge_on_insert = true)").unwrap();
@@ -68,7 +68,7 @@ pub(crate) mod tests {
         for s in 0..3 {
             insert("sc", s * 100, 100, 64);
             crate::test_helpers::flush_all("sc_idx");
-            let n = Spi::get_one::<i64>("SELECT bitbm25.segment_count('sc_idx'::regclass)").unwrap().unwrap();
+            let n = Spi::get_one::<i64>("SELECT winnow.segment_count('sc_idx'::regclass)").unwrap().unwrap();
             assert_eq!(n as usize, manifest_of("sc_idx").segments.len());
             assert_eq!(n, s + 1);
         }
@@ -114,7 +114,7 @@ pub(crate) mod tests {
     /// on the same table does, bit for bit.
     #[pg_test]
     fn insert_merge_once_per_statement() {
-        Spi::run(&format!("CREATE TABLE os (id serial, body text); CREATE INDEX os_on ON os USING bitbm25 (body) WITH ({SMALL}, merge_on_insert = true); CREATE INDEX os_off ON os USING bitbm25 (body) WITH ({SMALL})")).unwrap();
+        Spi::run(&format!("CREATE TABLE os (id serial, body text); CREATE INDEX os_on ON os USING winnow (body) WITH ({SMALL}, merge_on_insert = true); CREATE INDEX os_off ON os USING winnow (body) WITH ({SMALL})")).unwrap();
         let (before, f) = (merges(), flushes());
         insert("os", 0, 4000, 200);
         assert!(flushes() - f >= 4, "both indexes flushed at least twice: {}", flushes() - f);
@@ -137,9 +137,9 @@ pub(crate) mod tests {
         let rel = crate::testing::open_named("ch_idx");
         let next = crate::testing::meta_of("ch_idx").next_chain_id;
         let seen = std::cell::RefCell::new(Vec::new());
-        Spi::run("SET bitbm25.test_error_at = 'between-holds'").unwrap();
+        Spi::run("SET winnow.test_error_at = 'between-holds'").unwrap();
         let r = crate::diag::catching(|| try_claim(&rel, 100, &|| false, &|_| true, Points::Generic, &|p| seen.borrow_mut().push(p), TakeId::InFirstAdmittedHold).is_ok());
-        Spi::run("RESET bitbm25.test_error_at").unwrap();
+        Spi::run("RESET winnow.test_error_at").unwrap();
         assert!(r.as_ref().is_err_and(|e| e.contains("between-holds")), "{r:?}");
         assert_eq!(seen.into_inner(), vec![Progress::Hold { chain_id: Some(next), pages: 0, extended: 0 }]);
         assert_eq!(crate::testing::meta_of("ch_idx").next_chain_id, next + 1, "the id stays taken");
@@ -182,7 +182,7 @@ pub(crate) mod tests {
     /// `test_merge_run`'s row: outcome, chain ids taken, claimed pages, heap peak.
     pub(crate) fn merge_run_row(index: &str, ids: &str, budget: u64, cap: u64) -> (String, i64, i64, i64) {
         Spi::connect(|c| {
-            let r = c.select(&format!("SELECT outcome, chain_ids_taken, claims, heap_peak FROM bitbm25.test_merge_run('{index}'::regclass, {ids}, false, {budget}, {cap})"), None, &[]).unwrap().first();
+            let r = c.select(&format!("SELECT outcome, chain_ids_taken, claims, heap_peak FROM winnow.test_merge_run('{index}'::regclass, {ids}, false, {budget}, {cap})"), None, &[]).unwrap().first();
             (r.get::<String>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap(), r.get::<i64>(3).unwrap().unwrap(), r.get::<i64>(4).unwrap().unwrap())
         })
     }
@@ -201,7 +201,7 @@ pub(crate) mod tests {
             crate::test_helpers::flush_all("sb_idx");
         }
         let ids = chain_ids("sb_idx");
-        let need = |ids: &str| Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('sb_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
+        let need = |ids: &str| Spi::get_one::<i64>(&format!("SELECT winnow.test_prepare_run('sb_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
         let n = need(&ids);
         let next = crate::testing::meta_of("sb_idx").next_chain_id;
         assert_eq!(merge_run_row("sb_idx", &ids, n - 1, CAP).0, "no_run", "refused at need - 1");
@@ -215,13 +215,13 @@ pub(crate) mod tests {
         // from 20,000). A twin merged first, under a wide cap, gives the output's size, so the
         // cap can be set just above it.
         let twin = |t: &str| {
-            Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864); SELECT setseed(0.25)")).unwrap();
+            Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING winnow (body) WITH (max_mutable_segment_size = 67108864); SELECT setseed(0.25)")).unwrap();
             for _ in 0..2 {
                 Spi::run(&format!("INSERT INTO {t} (body) SELECT (SELECT string_agg('w' || floor(random() * 20000)::int, ' ') FROM generate_series(1, 2000) w WHERE r > 0) FROM generate_series(1, 3000) r")).unwrap();
                 crate::test_helpers::flush_all(&format!("{t}_idx"));
             }
         };
-        let prepare = |t: &str, ids: &str| Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('{t}_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
+        let prepare = |t: &str, ids: &str| Spi::get_one::<i64>(&format!("SELECT winnow.test_prepare_run('{t}_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
         twin("sc1");
         let ids = chain_ids("sc1_idx");
         assert_eq!(merge_run_row("sc1_idx", &ids, prepare("sc1", &ids), CAP).0, "merged");
@@ -290,12 +290,12 @@ pub(crate) mod tests {
         assert!(segs[0].chain.bytes > kb * 1024, "{:?} against a {kb} kB cap", segs.iter().map(|e| e.chain.bytes).collect::<Vec<_>>());
         Spi::run(&format!("ALTER INDEX ri_idx SET (max_merged_segment_size = {kb})")).unwrap();
         crate::view::forget(&crate::testing::open_named("ri_idx"));
-        let left = || Spi::get_one::<i64>("SELECT left_over_cap + left_excluded + left_barrier + left_under_target + left_singleton + left_not_cached + left_damaged + left_over_budget FROM bitbm25.backend_merges()").unwrap().unwrap();
-        let probes = || Spi::get_one::<i64>("SELECT probes FROM bitbm25.backend_merges()").unwrap().unwrap();
+        let left = || Spi::get_one::<i64>("SELECT left_over_cap + left_excluded + left_barrier + left_under_target + left_singleton + left_not_cached + left_damaged + left_over_budget FROM winnow.backend_merges()").unwrap().unwrap();
+        let probes = || Spi::get_one::<i64>("SELECT probes FROM winnow.backend_merges()").unwrap().unwrap();
         let (before, was, probed) = (merges(), left(), probes());
-        Spi::run("SET bitbm25.test_stop_after = 'probe:1'").unwrap();
+        Spi::run("SET winnow.test_stop_after = 'probe:1'").unwrap();
         crate::insert_merge::attempt(&crate::testing::open_named("ri_idx"));
-        Spi::run("RESET bitbm25.test_stop_after").unwrap();
+        Spi::run("RESET winnow.test_stop_after").unwrap();
         let after = merges();
         assert_eq!((after.attempts - before.attempts, after.interrupted - before.interrupted), (1, 1), "{after:?}");
         assert_eq!(left() - was, 1, "the run left before the stop is counted though the attempt was interrupted");
@@ -318,10 +318,10 @@ pub(crate) mod tests {
         assert!(pages >= 3, "a manifest of {pages} pages");
         let rel = crate::testing::open_named("pw_idx");
         let before = merges();
-        Spi::run("SET bitbm25.test_walk_stride = 2; SET bitbm25.test_stop_after = 'page:1'").unwrap();
+        Spi::run("SET winnow.test_walk_stride = 2; SET winnow.test_stop_after = 'page:1'").unwrap();
         crate::insert_merge::attempt(&rel);
         let walked = crate::mutations::ops_done(crate::mutations::Op::Page);
-        Spi::run("RESET bitbm25.test_walk_stride; RESET bitbm25.test_stop_after").unwrap();
+        Spi::run("RESET winnow.test_walk_stride; RESET winnow.test_stop_after").unwrap();
         let after = merges();
         assert_eq!((after.attempts - before.attempts, after.interrupted - before.interrupted), (1, 1), "{after:?}");
         assert!(1 < walked && walked <= 1 + 2 && u64::from(pages) > walked, "walked {walked} of the manifest's {pages} pages at a stride of 2");
@@ -352,10 +352,10 @@ pub(crate) mod tests {
         });
         let left = || crate::merge::REJECTIONS.with(|r| gone.iter().filter(|&&id| r.borrow().missed(rel.oid(), inc, id)).count());
         let before = merges();
-        Spi::run("SET bitbm25.test_stop_after = 'prune:1'").unwrap();
+        Spi::run("SET winnow.test_stop_after = 'prune:1'").unwrap();
         crate::insert_merge::attempt(&rel);
         let (pruned, at) = (crate::mutations::ops_done(crate::mutations::Op::Prune), crate::mutations::stopped_at());
-        Spi::run("RESET bitbm25.test_stop_after").unwrap();
+        Spi::run("RESET winnow.test_stop_after").unwrap();
         let after = merges();
         assert_eq!((after.attempts - before.attempts, after.interrupted - before.interrupted), (1, 1), "{after:?}");
         assert_eq!((pruned, at), (1025, "pruning"), "one stride visited, then the stop heard inside the pass, and nothing visited after");
@@ -378,14 +378,14 @@ pub(crate) mod tests {
             crate::test_helpers::flush_all("pu_idx");
         }
         let rel = crate::testing::open_named("pu_idx");
-        Spi::run("SELECT bitbm25.test_search('pu_idx'::regclass, 'x', 1)").unwrap();
+        Spi::run("SELECT winnow.test_search('pu_idx'::regclass, 'x', 1)").unwrap();
         let (slots, _) = crate::view::fill_slots(50_000, 0);
         assert!(slots >= 50_000, "{slots} slots");
         let before = merges();
-        Spi::run("SET bitbm25.test_stop_after = 'prune:1'").unwrap();
+        Spi::run("SET winnow.test_stop_after = 'prune:1'").unwrap();
         crate::insert_merge::attempt(&rel);
         let (visited, at) = (crate::mutations::ops_done(crate::mutations::Op::Prune), crate::mutations::stopped_at());
-        Spi::run("RESET bitbm25.test_stop_after").unwrap();
+        Spi::run("RESET winnow.test_stop_after").unwrap();
         let after = merges();
         assert_eq!((after.attempts - before.attempts, after.interrupted - before.interrupted), (1, 1), "{after:?}");
         assert_eq!((visited, at), (1025, "pruning"), "one stride visited, then the stop heard, and nothing visited after");
@@ -413,13 +413,13 @@ pub(crate) mod tests {
             (m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
         };
         let ids = || -> BTreeSet<u64> { manifest_of("sm_idx").segments.iter().map(|e| e.chain.chain_id).collect() };
-        let looked = || Spi::get_one::<i64>("SELECT probes + maps FROM bitbm25.backend_merges()").unwrap().unwrap();
+        let looked = || Spi::get_one::<i64>("SELECT probes + maps FROM winnow.backend_merges()").unwrap().unwrap();
         let st = stamp();
 
         let (f0, ids0, before, l0) = (files(), ids(), merges(), looked());
-        Spi::run("SET bitbm25.test_stamp_mismatch = 'plan'").unwrap();
+        Spi::run("SET winnow.test_stamp_mismatch = 'plan'").unwrap();
         insert("sm", 10_000, 2000, 200);
-        Spi::run("RESET bitbm25.test_stamp_mismatch").unwrap();
+        Spi::run("RESET winnow.test_stamp_mismatch").unwrap();
         let after = merges();
         assert_eq!((after.attempts - before.attempts, after.deferred_planning - before.deferred_planning), (1, 1), "'plan' defers: {after:?}");
         assert_eq!(looked(), l0, "nothing probed or mapped");
@@ -430,9 +430,9 @@ pub(crate) mod tests {
         assert_eq!(stamp(), st, "STAMP untouched");
 
         let before = merges();
-        Spi::run("SET bitbm25.test_stamp_mismatch = 'draft'").unwrap();
+        Spi::run("SET winnow.test_stamp_mismatch = 'draft'").unwrap();
         insert("sm", 20_000, 2000, 200);
-        Spi::run("RESET bitbm25.test_stamp_mismatch").unwrap();
+        Spi::run("RESET winnow.test_stamp_mismatch").unwrap();
         let after = merges();
         assert_eq!((after.attempts - before.attempts, after.merges - before.merges), (1, 1), "'draft' merges: {after:?}");
         // the merge took its chain id after the statement's flushes took theirs
@@ -441,7 +441,7 @@ pub(crate) mod tests {
         assert!(!has_file(&f2, output), "no cache file for the output {output}");
         assert!(f1.is_subset(&f2), "every file present before is still there");
         assert_eq!(stamp(), st, "STAMP untouched");
-        Spi::run("SELECT bitbm25.test_search('sm_idx'::regclass, 'x', 1)").unwrap();
+        Spi::run("SELECT winnow.test_search('sm_idx'::regclass, 'x', 1)").unwrap();
         assert!(has_file(&files(), output), "the next query builds the output's file");
 
         let before = merges();
@@ -464,7 +464,7 @@ pub(crate) mod tests {
 
     /// One `backend_merges()` column.
     pub(crate) fn counter(col: &str) -> i64 {
-        Spi::get_one::<i64>(&format!("SELECT {col} FROM bitbm25.backend_merges()")).unwrap().unwrap()
+        Spi::get_one::<i64>(&format!("SELECT {col} FROM winnow.backend_merges()")).unwrap().unwrap()
     }
 
     /// `f`, then the `backend_merges()` deltas of planning's four counts.
@@ -506,9 +506,9 @@ pub(crate) mod tests {
         crate::insert_merge::attempt(&rel);
         Spi::run("RESET maintenance_work_mem").unwrap();
         assert_eq!(merges().deferred_planning - before.deferred_planning, 1);
-        let row = Spi::get_one::<String>("SELECT concat_ws('|', outcome, probes, prepares, chain_ids_taken, claimed_pages, budget, coalesce(estimate::text, 'null'), refusal, need > budget) FROM bitbm25.test_last_merge()").unwrap().unwrap();
+        let row = Spi::get_one::<String>("SELECT concat_ws('|', outcome, probes, prepares, chain_ids_taken, claimed_pages, budget, coalesce(estimate::text, 'null'), refusal, need > budget) FROM winnow.test_last_merge()").unwrap().unwrap();
         assert_eq!(row, "deferred_planning|0|0|0||1048576|null|planning-floor|t");
-        let next = Spi::get_one::<i64>("SELECT bitbm25.test_next_chain_id('pf_idx'::regclass)").unwrap().unwrap();
+        let next = Spi::get_one::<i64>("SELECT winnow.test_next_chain_id('pf_idx'::regclass)").unwrap().unwrap();
         assert_eq!(next, crate::insert_merge::last().next_chain_id, "the captured next chain id, none taken since");
         assert_eq!(counter("left_over_budget"), over);
         assert_eq!(crate::merge::REJECTIONS.with(|r| r.borrow().over_count(oid)), 0);
@@ -521,12 +521,12 @@ pub(crate) mod tests {
 
     /// `wide` with `rows` rows in each of the two segments.
     fn wide_rows(t: &str, rows: i64) -> (pgrx::PgRelation, String) {
-        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING winnow (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
         for s in 0..2 {
             Spi::run(&format!("INSERT INTO {t} (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, {rows}) i")).unwrap();
             crate::test_helpers::flush_all(&format!("{t}_idx"));
         }
-        Spi::run(&format!("SELECT bitbm25.test_widen_paths('{t}_idx'::regclass, 1000)")).unwrap();
+        Spi::run(&format!("SELECT winnow.test_widen_paths('{t}_idx'::regclass, 1000)")).unwrap();
         let rel = crate::testing::open_named(&format!("{t}_idx"));
         // the attempt takes only cached ones (finding 1): this backend reads the new descriptor
         let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
@@ -546,7 +546,7 @@ pub(crate) mod tests {
     #[pg_test]
     fn insert_left_over_budget() {
         let (rel, ids) = wide("lb");
-        let need = Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('lb_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
+        let need = Spi::get_one::<i64>(&format!("SELECT winnow.test_prepare_run('lb_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
         let budget = (need / 2) & !1023;
         let manifest = crate::page::meta::read_meta(&rel).manifest.bytes;
         assert!(crate::merge::planning(manifest, budget).is_ok(), "the budget {budget} is above planning's floor (need {need})");
@@ -577,7 +577,7 @@ pub(crate) mod tests {
         Spi::run(
             "CREATE TABLE no (id int, tenant int, body text);
              INSERT INTO no SELECT i, i % 64, 'w' || (i % 7) || ' t' || (i % 300) FROM generate_series(1, 6400) i;
-             CREATE INDEX no_idx ON no USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', max_mutable_segment_size = 67108864)",
+             CREATE INDEX no_idx ON no USING winnow (body, tenant) WITH (partition_by = 'tenant', max_mutable_segment_size = 67108864)",
         )
         .unwrap();
         // 64 tenants in eight ranges of eight: each flush's rows in one range, one segment each
@@ -594,7 +594,7 @@ pub(crate) mod tests {
             added.push(new[0]);
         }
         let pair = |a: usize| format!("ARRAY[{},{}]::int8[]", added[a], added[a + 1]);
-        let need = |ids: &str| Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('no_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
+        let need = |ids: &str| Spi::get_one::<i64>(&format!("SELECT winnow.test_prepare_run('no_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
         let (older, newest) = (need(&pair(0)), need(&pair(2)));
         assert!(newest >= 2 * older, "the newest run's need {newest} is at least twice the older's {older}");
         let budget = (((older as f64) * (newest as f64)).sqrt() as u64) & !1023;
@@ -633,7 +633,7 @@ pub(crate) mod tests {
         let items = crate::merge::fixed_items();
         let sum: u64 = items.iter().map(|i| i.1).sum();
         assert!(items.iter().all(|i| i.1 > 0), "an item of nothing: {items:#?}");
-        assert!(items.iter().any(|i| i.1 == bitbm25::MERGE_FIXED), "the engine's share is its own constant: {items:#?}");
+        assert!(items.iter().any(|i| i.1 == winnow::MERGE_FIXED), "the engine's share is its own constant: {items:#?}");
         assert!(sum <= crate::merge::FIXED_BYTES, "the items sum to {sum} bytes, past FIXED_BYTES {}: {items:#?}", crate::merge::FIXED_BYTES);
     }
 
@@ -649,7 +649,7 @@ pub(crate) mod tests {
         let segs = manifest_of("wo_idx").segments;
         let inputs: u64 = segs.iter().map(|e| e.chain.bytes).sum();
         assert!(segs.len() == 2 && inputs <= CAP, "{} segments of {inputs} bytes against a cap of {CAP}", segs.len());
-        let need = Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('wo_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
+        let need = Spi::get_one::<i64>(&format!("SELECT winnow.test_prepare_run('wo_idx'::regclass, {ids})")).unwrap().unwrap() as u64 + crate::merge::FIXED_BYTES;
         assert!((128 << 20) < need && need <= 512 << 20, "need {need}");
         let (before, over) = (merges(), counter("left_over_budget"));
         Spi::run("SET maintenance_work_mem = '64MB'").unwrap();
@@ -678,8 +678,8 @@ pub(crate) mod tests {
     fn copy_64_flushes_target_128() {
         table("cp", &format!("{SMALL}, pending_analyzed = false, target_segment_count = 128, merge_on_insert = true"));
         let dir = Spi::get_one::<String>("SHOW data_directory").unwrap().unwrap();
-        let file = format!("{dir}/bitbm25_copy64.csv");
-        Spi::run(&format!("COPY (SELECT bitbm25.test_entropy_text(i, CASE WHEN i % 33 = 0 THEN 76000 ELSE 2000 END) FROM generate_series(1, 64 * 33) i) TO '{file}' (FORMAT csv)")).unwrap();
+        let file = format!("{dir}/winnow_copy64.csv");
+        Spi::run(&format!("COPY (SELECT winnow.test_entropy_text(i, CASE WHEN i % 33 = 0 THEN 76000 ELSE 2000 END) FROM generate_series(1, 64 * 33) i) TO '{file}' (FORMAT csv)")).unwrap();
         let (before, f, left) = (merges(), flushes(), counter("left_under_target"));
         Spi::run(&format!("COPY cp (body) FROM '{file}' (FORMAT csv)")).unwrap();
         std::fs::remove_file(&file).unwrap();
@@ -687,7 +687,7 @@ pub(crate) mod tests {
         assert_eq!(flushes() - f, 64, "one flush a unit");
         assert_eq!((after.attempts - before.attempts, after.merges - before.merges), (1, 0), "one attempt for the statement, no merge: {after:?}");
         assert!(counter("left_under_target") > left, "runs left under the target");
-        let n = Spi::get_one::<i64>("SELECT bitbm25.segment_count('cp_idx'::regclass)").unwrap().unwrap();
+        let n = Spi::get_one::<i64>("SELECT winnow.segment_count('cp_idx'::regclass)").unwrap().unwrap();
         assert_eq!((n, manifest_of("cp_idx").segments.len()), (64, 64), "all 64 segments, as the manifest has them");
     }
 
@@ -697,9 +697,9 @@ pub(crate) mod tests {
     fn manifest_cap_defers() {
         let rel = segments("mc", 3);
         let bytes = crate::page::meta::read_meta(&rel).manifest.bytes;
-        Spi::run(&format!("SET bitbm25.test_manifest_cap = '{}'", bytes - 1)).unwrap();
+        Spi::run(&format!("SET winnow.test_manifest_cap = '{}'", bytes - 1)).unwrap();
         crate::insert_merge::attempt(&rel);
-        Spi::run("RESET bitbm25.test_manifest_cap").unwrap();
+        Spi::run("RESET winnow.test_manifest_cap").unwrap();
         let r = crate::insert_merge::last();
         assert_eq!((r.outcome, r.walked_pages, r.estimate, r.chain_ids_taken, r.refusal), ("deferred_planning", 0, None, 0, "manifest-too-large"), "{r:?}");
         crate::insert_merge::attempt(&rel);
@@ -727,13 +727,13 @@ pub(crate) mod tests {
     /// Every in-flight record of `index`: its owner and pages.
     pub(crate) fn all_in_flight(index: &str) -> Vec<(i64, String)> {
         Spi::connect(|c| {
-            c.select(&format!("SELECT owner, pages FROM bitbm25.test_in_flight('{index}'::regclass)"), None, &[]).unwrap().map(|r| (r.get::<i64>(1).unwrap().unwrap(), r.get::<String>(2).unwrap().unwrap())).collect()
+            c.select(&format!("SELECT owner, pages FROM winnow.test_in_flight('{index}'::regclass)"), None, &[]).unwrap().map(|r| (r.get::<i64>(1).unwrap().unwrap(), r.get::<String>(2).unwrap().unwrap())).collect()
         })
     }
 
     /// The pages `owner` holds in flight on `index`'s metapage, comma-separated ('' if none).
     pub(crate) fn in_flight(index: &str, owner: i64) -> String {
-        Spi::get_one::<String>(&format!("SELECT coalesce(string_agg(pages, ','), '') FROM bitbm25.test_in_flight('{index}'::regclass) WHERE owner = {owner}")).unwrap().unwrap()
+        Spi::get_one::<String>(&format!("SELECT coalesce(string_agg(pages, ','), '') FROM winnow.test_in_flight('{index}'::regclass) WHERE owner = {owner}")).unwrap().unwrap()
     }
 
     /// I2, RC-I16: a stop seen at the explicit check after `Writing::finish` ends the attempt
@@ -743,16 +743,16 @@ pub(crate) mod tests {
     #[pg_test]
     fn cancel_after_finish() {
         let rel = segments("cf", 3);
-        Spi::run("SET bitbm25.test_cancel_after_bytes = -2").unwrap();
+        Spi::run("SET winnow.test_cancel_after_bytes = -2").unwrap();
         crate::insert_merge::attempt(&rel);
-        Spi::run("RESET bitbm25.test_cancel_after_bytes").unwrap();
+        Spi::run("RESET winnow.test_cancel_after_bytes").unwrap();
         let r = crate::insert_merge::last();
         assert_eq!((r.outcome, r.reached, r.stopped_at), ("interrupted", "finished", "finished"), "{r:?}");
         assert_eq!(crate::page::meta::read_meta(&rel).generation as i64, r.planned_generation, "no swap");
         assert!(!r.claimed_pages.is_empty());
         assert_eq!(in_flight("cf_idx", 1), r.claimed_pages, "released exactly");
-        Spi::run("SELECT bitbm25.test_recycle('cf_idx'::regclass)").unwrap();
-        let free = Spi::get_one::<String>("SELECT bitbm25.test_free_pages('cf_idx'::regclass)").unwrap().unwrap();
+        Spi::run("SELECT winnow.test_recycle('cf_idx'::regclass)").unwrap();
+        let free = Spi::get_one::<String>("SELECT winnow.test_free_pages('cf_idx'::regclass)").unwrap().unwrap();
         let free: std::collections::BTreeSet<&str> = free.split(',').collect();
         assert!(r.claimed_pages.split(',').all(|p| free.contains(p)), "free after a recycling swap");
         assert_eq!(in_flight("cf_idx", 1), "");
@@ -768,9 +768,9 @@ pub(crate) mod tests {
         let dir = crate::cache::index_dir(&rel, crate::page::meta::read_meta(&rel).incarnation);
         let files = || std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".seg")).count();
         let before = files();
-        Spi::run("SET bitbm25.test_cancel_after_bytes = -1").unwrap();
+        Spi::run("SET winnow.test_cancel_after_bytes = -1").unwrap();
         crate::insert_merge::attempt(&rel);
-        Spi::run("RESET bitbm25.test_cancel_after_bytes").unwrap();
+        Spi::run("RESET winnow.test_cancel_after_bytes").unwrap();
         let r = crate::insert_merge::last();
         assert_eq!((r.outcome, r.reached, r.stopped_at), ("interrupted", "installed", "publish-last"), "{r:?}");
         assert_eq!(crate::page::meta::read_meta(&rel).generation as i64, r.planned_generation, "no swap");
@@ -790,19 +790,19 @@ pub(crate) mod tests {
             crate::view::forget(rel);
             Spi::run(set).unwrap();
             let d = plan_deltas(|| crate::insert_merge::attempt(rel));
-            Spi::run("RESET maintenance_work_mem; RESET bitbm25.test_stop_after").unwrap();
+            Spi::run("RESET maintenance_work_mem; RESET winnow.test_stop_after").unwrap();
             let r = crate::insert_merge::last();
             assert_eq!(d, record_counts(&r), "{set}: {r:?}");
             r
         };
         let rel = segments("ps", 4);
         assert_eq!(check(&rel, "SET maintenance_work_mem = '1MB'").outcome, "deferred_planning");
-        let r = check(&rel, "SET bitbm25.test_stop_after = 'probe:3'");
+        let r = check(&rel, "SET winnow.test_stop_after = 'probe:3'");
         assert_eq!((r.outcome, r.probes), ("interrupted", 3), "{r:?}");
-        let r = check(&rel, "SET bitbm25.test_stop_after = 'checksum:2'");
+        let r = check(&rel, "SET winnow.test_stop_after = 'checksum:2'");
         assert_eq!((r.outcome, r.checksummed.split(',').count()), ("interrupted", 2), "{r:?}");
         assert!(r.examined_bytes > 0);
-        let r = check(&rel, "SET bitbm25.test_stop_after = 'prepare:1'");
+        let r = check(&rel, "SET winnow.test_stop_after = 'prepare:1'");
         assert_eq!((r.outcome, r.prepares), ("interrupted", 1), "{r:?}");
         assert_eq!(check(&rel, "SELECT 1").outcome, "merged");
         let one = segments("ps1", 1);

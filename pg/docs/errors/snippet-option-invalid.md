@@ -10,7 +10,7 @@ max_num_chars is <n> (or "limit" / "offset" is <n>, or sort_by is "<value>")
 
 ## Causes
 
-A snippet function (`bitbm25.snippet`, `snippets`, `snippet_positions`) got `max_num_chars` below 1, a negative `limit` or `offset`, or a `sort_by` other than `score` and `position`.
+A snippet function (`winnow.snippet`, `snippets`, `snippet_positions`) got `max_num_chars` below 1, a negative `limit` or `offset`, or a `sort_by` other than `score` and `position`.
 
 ## Diagnose
 
@@ -25,5 +25,5 @@ Pass `max_num_chars` of 1 or more (the fragment's length in bytes, as pg_search 
 ```
 ERROR:  sort_by is "x"
 DETAIL:  sort_by is 'score' (best first) or 'position' (document order).
-HINT:  Pass a value the detail allows.  See bitbm25 error snippet-option-invalid.
+HINT:  Pass a value the detail allows.  See winnow error snippet-option-invalid.
 ```

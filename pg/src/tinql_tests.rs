@@ -42,14 +42,14 @@ mod tests {
 
     #[pg_test]
     fn fuzzy_transposition_guc() {
-        Spi::run("CREATE TABLE f (id int, body text); INSERT INTO f VALUES (1, 'abcd'), (2, 'acbd'), (3, 'xyz'); CREATE INDEX f_idx ON f USING bitbm25 (body) WITH (positions = true)").unwrap();
-        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.fuzzy_transposition_cost").unwrap().unwrap(), "2");
+        Spi::run("CREATE TABLE f (id int, body text); INSERT INTO f VALUES (1, 'abcd'), (2, 'acbd'), (3, 'xyz'); CREATE INDEX f_idx ON f USING winnow (body) WITH (positions = true)").unwrap();
+        assert_eq!(Spi::get_one::<String>("SHOW winnow.fuzzy_transposition_cost").unwrap().unwrap(), "2");
         assert_eq!(ids("SELECT id FROM f WHERE body ==> 'abcd~1'"), [1], "a swap is two edits at TIN's cost");
-        Spi::run("SET bitbm25.fuzzy_transposition_cost = 1").unwrap();
+        Spi::run("SET winnow.fuzzy_transposition_cost = 1").unwrap();
         assert_eq!(ids("SELECT id FROM f WHERE body ==> 'abcd~1'"), [1, 2]);
-        assert_eq!(fields("SET bitbm25.fuzzy_transposition_cost = 3")[0], "22023");
-        let f = fields("SET bitbm25.fuzzy_transposition_costs = 1");
-        assert!(f[1].contains("bitbm25.fuzzy_transposition_costs"), "a misspelt setting is refused: {f:?}");
+        assert_eq!(fields("SET winnow.fuzzy_transposition_cost = 3")[0], "22023");
+        let f = fields("SET winnow.fuzzy_transposition_costs = 1");
+        assert!(f[1].contains("winnow.fuzzy_transposition_costs"), "a misspelt setting is refused: {f:?}");
     }
 
     /// The tables of `options_reach_every_parse_site`: `p1` (one field) and `p2` (two fields),
@@ -61,7 +61,7 @@ mod tests {
                 "CREATE TABLE {t} (id int, title text, body text, note int);
                  INSERT INTO {t} VALUES (1, 't', 'abcd', 1), (2, 't', 'acbd', 2);
                  INSERT INTO {t} SELECT i, 't', 'xyz', i FROM generate_series(3, 202) i;
-                 CREATE INDEX {t}_idx ON {t} USING bitbm25 {cols} WITH (positions = true{extra});
+                 CREATE INDEX {t}_idx ON {t} USING winnow {cols} WITH (positions = true{extra});
                  ANALYZE {t}"
             ))
             .unwrap();
@@ -81,14 +81,14 @@ mod tests {
             vec![
                 (format!("SELECT id FROM {t1} WHERE body ==> '{q}'"), "Predicate: Leaf 0"),
                 (format!("SELECT id FROM {t2} WHERE title ==> 'zz' OR body ==> '{q}'"), "Predicate: (Leaf 0 OR Leaf 1)"),
-                (format!("SELECT count(*) FROM {t1} WHERE body ==> '{q}'"), "bitbm25 count"),
-                (format!("SELECT count(*) FROM {t2} WHERE title ==> 'zz' OR body ==> '{q}'"), "bitbm25 count"),
+                (format!("SELECT count(*) FROM {t1} WHERE body ==> '{q}'"), "winnow count"),
+                (format!("SELECT count(*) FROM {t2} WHERE title ==> 'zz' OR body ==> '{q}'"), "winnow count"),
                 (format!("SELECT id FROM {t1} WHERE body ==> '{q}' OR note < 0"), "Mode: matcher"),
                 (format!("SELECT id FROM {t1} WHERE body ==> '*' AND (body ==> label(id, '{q}')) IS TRUE"), "label(id, "),
             ]
         };
         for cost in [2, 1] {
-            Spi::run(&format!("SET bitbm25.fuzzy_transposition_cost = {cost}")).unwrap();
+            Spi::run(&format!("SET winnow.fuzzy_transposition_cost = {cost}")).unwrap();
             let want: &[i32] = if cost == 1 { &[1, 2] } else { &[1] };
             for (sql, shape) in paths("p1", "p2", "abcd~1") {
                 assert!(explain(&sql).contains(shape), "{sql}: {}", explain(&sql));
@@ -115,7 +115,7 @@ mod tests {
         for gaps in ["preserve", "collapse"] {
             Spi::run(&format!(
                 "CREATE TABLE pa_{gaps} (id int, tags text[]); INSERT INTO pa_{gaps} VALUES (1, ARRAY['w1 w2', 'w3 w4']), (2, ARRAY['w9']);
-                 CREATE INDEX pa_{gaps}_idx ON pa_{gaps} USING bitbm25 (tags) WITH (positions = true, position_gaps = '{gaps}')"
+                 CREATE INDEX pa_{gaps}_idx ON pa_{gaps} USING winnow (tags) WITH (positions = true, position_gaps = '{gaps}')"
             ))
             .unwrap();
             let phrase = ids(&format!("SELECT id FROM pa_{gaps} WHERE tags ==> '\"w2 w3\"'"));
@@ -138,7 +138,7 @@ mod tests {
             ("search", "search_stopwords = 'en'", "positions = false"),
             ("plain", "positions = false", "positions = false"),
         ] {
-            Spi::run(&format!("CREATE TABLE {t} (id int, body text); INSERT INTO {t} {rows}; CREATE INDEX ON {t} USING bitbm25 (body bitbm25_text_ops ({field})) WITH ({with})")).unwrap();
+            Spi::run(&format!("CREATE TABLE {t} (id int, body text); INSERT INTO {t} {rows}; CREATE INDEX ON {t} USING winnow (body winnow_text_ops ({field})) WITH ({with})")).unwrap();
         }
         let q = |t: &str, q: &str| ids(&format!("SELECT id FROM {t} WHERE body ==> {}", pgrx::spi::quote_literal(q)));
         assert_eq!(q("s_pre", "the cat"), [1, 2]);
@@ -157,7 +157,7 @@ mod tests {
     /// and the index.
     #[pg_test]
     fn tinql_errors_have_ids() {
-        Spi::run("CREATE TABLE e (body text); INSERT INTO e VALUES ('a b'); CREATE INDEX e_idx ON e USING bitbm25 (body) WITH (positions = true, max_token_bytes = 4)").unwrap();
+        Spi::run("CREATE TABLE e (body text); INSERT INTO e VALUES ('a b'); CREATE INDEX e_idx ON e USING winnow (body) WITH (positions = true, max_token_bytes = 4)").unwrap();
         for (q, state, id, context) in [
             ("\"\"", "42601", "tinql-empty", "character 1: \"\""),
             ("a~4294967296", "22003", "tinql-number-out-of-range", "character 3: a~4294967296"),
@@ -171,8 +171,8 @@ mod tests {
         ] {
             let f = fields(&format!("SELECT * FROM e WHERE body ==> '{q}'"));
             assert_eq!(f[0], state, "{q}: {f:?}");
-            assert!(f[3].ends_with(&format!("See bitbm25 error {id}.")), "{q}: {f:?}");
-            assert!(f[4].contains(&format!("bitbm25 query text, {context}")), "{q}: {f:?}");
+            assert!(f[3].ends_with(&format!("See winnow error {id}.")), "{q}: {f:?}");
+            assert!(f[4].contains(&format!("winnow query text, {context}")), "{q}: {f:?}");
             assert_eq!((f[5].as_str(), f[6].as_str()), ("e", "e_idx"), "{q}: {f:?}");
         }
     }
@@ -182,11 +182,11 @@ mod tests {
     fn fill_build_errors() {
         Spi::run(
             "CREATE TABLE b1 (id int, body text); INSERT INTO b1 SELECT i, 'a b' FROM generate_series(1, 50) i;
-             CREATE INDEX b1_idx ON b1 USING bitbm25 (body);
+             CREATE INDEX b1_idx ON b1 USING winnow (body);
              CREATE TABLE b2 (id int, title text, body text, note int); INSERT INTO b2 SELECT i, 'x', 'a b', i FROM generate_series(1, 50) i;
-             CREATE INDEX b2_idx ON b2 USING bitbm25 (title, body);
+             CREATE INDEX b2_idx ON b2 USING winnow (title, body);
              CREATE TABLE b4 (id int, title text, body text, note int); INSERT INTO b4 SELECT i, 'x', 'a b', i FROM generate_series(1, 50) i;
-             CREATE INDEX b4_idx ON b4 USING bitbm25 (title, body, note);
+             CREATE INDEX b4_idx ON b4 USING winnow (title, body, note);
              ANALYZE b1, b2, b4",
         )
         .unwrap();
@@ -204,14 +204,14 @@ mod tests {
     #[pg_test]
     fn build_error_at_its_leaf() {
         fill_build_errors();
-        let phrase = "bitbm25 query text, character 1: \"a b\"";
+        let phrase = "winnow query text, character 1: \"a b\"";
         for (sql, table, shape) in [
             ("SELECT id FROM b2 WHERE title ==> 'x' AND body ==> '\"a b\"'", "b2", "Predicate:"),
             ("SELECT id FROM b1 WHERE body ==> '\"a b\"'", "b1", "Predicate: Leaf 0"),
-            ("SELECT count(*) FROM b1 WHERE body ==> '\"a b\"'", "b1", "bitbm25 count"),
-            ("SELECT count(*) FROM b2 WHERE title ==> 'x' AND body ==> '\"a b\"'", "b2", "bitbm25 count"),
+            ("SELECT count(*) FROM b1 WHERE body ==> '\"a b\"'", "b1", "winnow count"),
+            ("SELECT count(*) FROM b2 WHERE title ==> 'x' AND body ==> '\"a b\"'", "b2", "winnow count"),
             ("SELECT id FROM b2 WHERE body ==> '\"a b\"' OR note < 0", "b2", "Mode: matcher"),
-            ("SELECT count(*), sum(note) FROM b4 WHERE title ==> 'x' AND body ==> '\"a b\"'", "b4", "bitbm25 count"),
+            ("SELECT count(*), sum(note) FROM b4 WHERE title ==> 'x' AND body ==> '\"a b\"'", "b4", "winnow count"),
         ] {
             assert!(explain(sql).contains(shape), "{sql}: {}", explain(sql));
             assert_eq!(fields(sql)[0], "55000", "{sql}");
@@ -223,14 +223,14 @@ mod tests {
     fn expansion_limit_at_its_pattern() {
         Spi::run(
             "CREATE TABLE b3 (body text); INSERT INTO b3 SELECT string_agg('x' || g, ' ') FROM generate_series(1, 70000) g;
-             CREATE INDEX b3_idx ON b3 USING bitbm25 (body) WITH (tokenizer = 'whitespace')",
+             CREATE INDEX b3_idx ON b3 USING winnow (body) WITH (tokenizer = 'whitespace')",
         )
         .unwrap();
         let sql = "SELECT * FROM b3 WHERE body ==> 'y OR x*'";
         let f = fields(sql);
         assert_eq!(f[0], "54000", "{f:?}");
-        assert!(f[3].ends_with("See bitbm25 error query-too-many-terms."), "{f:?}");
-        at_leaf(sql, "b3", "bitbm25 query text, character 6: y OR x*");
+        assert!(f[3].ends_with("See winnow error query-too-many-terms."), "{f:?}");
+        at_leaf(sql, "b3", "winnow query text, character 6: y OR x*");
     }
 
     /// The positions HINT from the catalog: the index's columns, opclasses and options, the field
@@ -239,28 +239,28 @@ mod tests {
     fn positions_hint_from_catalog() {
         Spi::run(
             "CREATE TABLE pt (id int, title text, body text, meta jsonb); INSERT INTO pt VALUES (1, 'x', 'a b', '{\"c\": \"a b\"}');
-             CREATE INDEX pt_idx ON pt USING bitbm25 (title, body bitbm25_text_ops (k1 = 2)) WITH (b = 0.5) WHERE id > 0;
+             CREATE INDEX pt_idx ON pt USING winnow (title, body winnow_text_ops (k1 = 2)) WITH (b = 0.5) WHERE id > 0;
              CREATE TABLE pj (id int, title text, meta jsonb); INSERT INTO pj VALUES (1, 'x', '{\"c\": \"a b\"}');
-             CREATE INDEX pj_idx ON pj USING bitbm25 (title, meta)",
+             CREATE INDEX pj_idx ON pj USING winnow (title, meta)",
         )
         .unwrap();
         let q = |sql: &str| Spi::get_one::<String>(sql).unwrap().unwrap();
         let (db, system) = (q("SELECT current_database()::text"), q("SELECT system_identifier::text FROM pg_control_system()"));
-        let (oid, nsp, ops) = (q("SELECT 'pt_idx'::regclass::oid::text"), q("SELECT quote_ident(relnamespace::regnamespace::text) FROM pg_class WHERE relname = 'pt'"), q("SELECT quote_ident(n.nspname) FROM pg_opclass o JOIN pg_namespace n ON n.oid = o.opcnamespace WHERE opcname = 'bitbm25_text_ops'"));
+        let (oid, nsp, ops) = (q("SELECT 'pt_idx'::regclass::oid::text"), q("SELECT quote_ident(relnamespace::regnamespace::text) FROM pg_class WHERE relname = 'pt'"), q("SELECT quote_ident(n.nspname) FROM pg_opclass o JOIN pg_namespace n ON n.oid = o.opcnamespace WHERE opcname = 'winnow_text_ops'"));
         let f = fields("SELECT * FROM pt WHERE id > 0 AND body ==> '\"a b\"'");
         assert_eq!(f[0], "55000", "{f:?}");
-        let want = format!("CREATE INDEX CONCURRENTLY pt_idx_positions_{oid} ON {nsp}.pt USING bitbm25 (title {ops}.bitbm25_text_ops, body {ops}.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$");
+        let want = format!("CREATE INDEX CONCURRENTLY pt_idx_positions_{oid} ON {nsp}.pt USING winnow (title {ops}.winnow_text_ops, body {ops}.winnow_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$");
         // first the check of the database, the cluster and the old index, then the CREATE
         assert!(f[3].starts_with(&format!("DO $swap$ DECLARE old_idx oid := {oid}; differs text; BEGIN IF pg_catalog.current_database() <> '{db}' OR (SELECT system_identifier FROM pg_catalog.pg_control_system()) <> {system} THEN")), "{}", f[3]);
         assert!(f[3].contains(&format!("END $swap$; {want}")), "{}\n{want}", f[3]);
         assert!(f[3].contains(&format!("DO $swap$ DECLARE old_idx oid := {oid}; new_idx regclass := pg_catalog.to_regclass('{nsp}.pt_idx_positions_{oid}');")), "{}", f[3]);
-        assert!(f[3].ends_with(&format!("DROP INDEX CONCURRENTLY IF EXISTS {nsp}.pt_idx_retired_{oid}; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d '<connection string of the writable primary>' -f <file>.  See bitbm25 error phrase-needs-positions.")), "{}", f[3]);
+        assert!(f[3].ends_with(&format!("DROP INDEX CONCURRENTLY IF EXISTS {nsp}.pt_idx_retired_{oid}; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d '<connection string of the writable primary>' -f <file>.  See winnow error phrase-needs-positions.")), "{}", f[3]);
         let f = fields("SELECT * FROM pj WHERE meta->>'c' ==> '\"a b\"'");
         assert_eq!(f[0], "55000", "{f:?}");
-        assert!(f[3].contains(&format!("(title {ops}.bitbm25_text_ops (positions = 'false'), meta {ops}.bitbm25_json_ops) WITH (positions = 'true', retired = 'true');")), "{}", f[3]);
+        assert!(f[3].contains(&format!("(title {ops}.winnow_text_ops (positions = 'false'), meta {ops}.winnow_json_ops) WITH (positions = 'true', retired = 'true');")), "{}", f[3]);
         Spi::run(
             "CREATE TABLE pp (id int, body text) PARTITION BY RANGE (id); CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (100);
-             INSERT INTO pp VALUES (1, 'a b'); CREATE INDEX pp_idx ON pp USING bitbm25 (body)",
+             INSERT INTO pp VALUES (1, 'a b'); CREATE INDEX pp_idx ON pp USING winnow (body)",
         )
         .unwrap();
         let f = fields("SELECT * FROM pp1 WHERE body ==> '\"a b\"'");
@@ -278,7 +278,7 @@ mod tests {
         let rows: Vec<String> = corpus.lines().enumerate().map(|(i, l)| format!("({}, {})", i + 1, pgrx::spi::quote_literal(l))).collect();
         Spi::run(&format!(
             "CREATE TABLE docs (id int, body text); INSERT INTO docs VALUES {};
-             INSERT INTO docs SELECT 1000 + n, t FROM bitbm25.test_corpus(2000, 41, 40) WITH ORDINALITY AS c(t, n);
+             INSERT INTO docs SELECT 1000 + n, t FROM winnow.test_corpus(2000, 41, 40) WITH ORDINALITY AS c(t, n);
              CREATE FUNCTION pg_temp.digest(t text, q text) RETURNS text LANGUAGE plpgsql AS $f$
              DECLARE r text; s text; m text;
              BEGIN
@@ -302,11 +302,11 @@ mod tests {
         manifest_corpus();
         Spi::run(
             "CREATE TABLE docs_ws AS SELECT * FROM docs; CREATE TABLE docs_pre AS SELECT * FROM docs; CREATE TABLE docs_col AS SELECT * FROM docs;
-             CREATE INDEX docs_idx ON docs USING bitbm25 (body) WITH (positions = true);
-             CREATE INDEX docs_ws_idx ON docs_ws USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true);
-             CREATE INDEX docs_pre_idx ON docs_pre USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve');
-             CREATE INDEX docs_col_idx ON docs_col USING bitbm25 (body) WITH (positions = true, position_gaps = 'collapse');
-             SET bitbm25.fuzzy_transposition_cost = 2;",
+             CREATE INDEX docs_idx ON docs USING winnow (body) WITH (positions = true);
+             CREATE INDEX docs_ws_idx ON docs_ws USING winnow (body) WITH (tokenizer = 'whitespace', positions = true);
+             CREATE INDEX docs_pre_idx ON docs_pre USING winnow (body) WITH (positions = true, position_gaps = 'preserve');
+             CREATE INDEX docs_col_idx ON docs_col USING winnow (body) WITH (positions = true, position_gaps = 'collapse');
+             SET winnow.fuzzy_transposition_cost = 2;",
         )
         .unwrap();
         let (mut seen, mut matched, mut runs) = (std::collections::BTreeMap::<&str, usize>::new(), 0, 0);
@@ -328,7 +328,7 @@ mod tests {
                         assert!(!got.starts_with("error"), "{table}: {q}: {got}");
                         assert_eq!(got, digest(table, equivalent.expect("an equivalent")), "{table}: {q} as {equivalent:?}");
                     }
-                    "refused" => assert!(got.ends_with("See bitbm25 error tinql-unsupported-construct."), "{table}: {q}: {got}"),
+                    "refused" => assert!(got.ends_with("See winnow error tinql-unsupported-construct."), "{table}: {q}: {got}"),
                     "error" => assert!(got.starts_with("error"), "{table}: {q}: {got}"),
                     // a documented difference from Lead (t/030 notes Lead's rows): ours answers
                     "differs" => assert!(!got.starts_with("error"), "{table}: {q}: {got}"),
@@ -354,7 +354,7 @@ mod tests {
                 for max in [4, 7] {
                     for gaps in ["collapse", "preserve"] {
                         let t = format!("a_{long}_{graphemes}_{max}_{gaps}");
-                        Spi::run(&format!("CREATE TABLE {t} AS SELECT * FROM docs; CREATE INDEX ON {t} USING bitbm25 (body) WITH (long_tokens = '{long}', graphemes = '{graphemes}', max_token_bytes = {max}, position_gaps = '{gaps}', positions = true)")).unwrap();
+                        Spi::run(&format!("CREATE TABLE {t} AS SELECT * FROM docs; CREATE INDEX ON {t} USING winnow (body) WITH (long_tokens = '{long}', graphemes = '{graphemes}', max_token_bytes = {max}, position_gaps = '{gaps}', positions = true)")).unwrap();
                         sets.push(t);
                     }
                 }
@@ -371,7 +371,7 @@ mod tests {
                         matched += !got.starts_with("0 rows") as usize;
                         runs += 1;
                     }
-                    "refused" => assert!(got.ends_with("See bitbm25 error tinql-unsupported-construct."), "{t}: {q}: {got}"),
+                    "refused" => assert!(got.ends_with("See winnow error tinql-unsupported-construct."), "{t}: {q}: {got}"),
                     other => panic!("unknown kind {other}"),
                 }
             }

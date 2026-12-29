@@ -6,17 +6,17 @@ setup
 {
 	CREATE TABLE e (id int, n int DEFAULT 0, body text);
 	INSERT INTO e (id, body) VALUES (1, 'apple one'), (2, 'apple two two'), (3, 'apple three'), (4, 'pear');
-	CREATE INDEX e_idx ON e USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX e_idx ON e USING winnow (body) WITH (tokenizer = 'whitespace');
 	CREATE TABLE x (id int, n int DEFAULT 0, body text);
 	INSERT INTO x (id, body) VALUES (1, 'Apple One'), (2, 'APPLE two'), (3, 'pear');
-	CREATE INDEX x_idx ON x USING bitbm25 (lower(body)) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
+	CREATE INDEX x_idx ON x USING winnow (lower(body)) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
 	CREATE TABLE e2 (id int, n int, body text);
 	INSERT INTO e2 VALUES (1, 10, 'apple one'), (2, 0, 'apple two two'), (3, 0, 'apple three'), (4, 0, 'pear');
-	CREATE INDEX e2_idx ON e2 USING bitbm25 (body, n) WITH (tokenizer = 'whitespace');
+	CREATE INDEX e2_idx ON e2 USING winnow (body, n) WITH (tokenizer = 'whitespace');
 	CREATE TABLE e3 (id int, n int DEFAULT 0, title text, body text);
 	INSERT INTO e3 (id, title, body) VALUES (1, 'red', 'apple one'), (2, 'red', 'apple two'), (3, 'green', 'apple three'), (4, 'red', 'pear');
-	CREATE INDEX e3_t ON e3 USING bitbm25 (title) WITH (tokenizer = 'whitespace');
-	CREATE INDEX e3_b ON e3 USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX e3_t ON e3 USING winnow (title) WITH (tokenizer = 'whitespace');
+	CREATE INDEX e3_b ON e3 USING winnow (body) WITH (tokenizer = 'whitespace');
 	CREATE INDEX e3_id ON e3 (id);
 }
 teardown	{ DROP TABLE e, x, e2, e3; }
@@ -24,9 +24,9 @@ teardown	{ DROP TABLE e, x, e2, e3; }
 session s1
 step s1_update	{ UPDATE e SET n = n + 1 WHERE body ==> 'apple'; }
 step s1_update_x	{ UPDATE x SET n = n + 1 WHERE lower(body) ==> 'apple'; }
-step s1_scores	{ SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e WHERE body ==> 'apple' ORDER BY id; }
-step s1_returning	{ UPDATE e SET n = n + 1 WHERE body ==> 'apple' RETURNING id, round(bitbm25.score(ctid)::numeric, 4) AS score; }
-step s1_for_update	{ SELECT id, body, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e WHERE body ==> 'apple' ORDER BY id FOR UPDATE; }
+step s1_scores	{ SELECT id, round(winnow.score(ctid)::numeric, 4) AS score FROM e WHERE body ==> 'apple' ORDER BY id; }
+step s1_returning	{ UPDATE e SET n = n + 1 WHERE body ==> 'apple' RETURNING id, round(winnow.score(ctid)::numeric, 4) AS score; }
+step s1_for_update	{ SELECT id, body, round(winnow.score(ctid)::numeric, 4) AS score FROM e WHERE body ==> 'apple' ORDER BY id FOR UPDATE; }
 step s1_show	{ SELECT id, n, body FROM e ORDER BY id; }
 step s1_show_x	{ SELECT id, n, body FROM x ORDER BY id; }
 step s1_or	{ UPDATE e2 SET n = n + 100 WHERE body ==> 'apple' OR n > 5; }
@@ -36,10 +36,10 @@ step s1_show_e2	{ SELECT id, n, body FROM e2 ORDER BY id; }
 step s1_matcher_or	{ UPDATE e SET n = n + 100 WHERE body ==> 'apple' OR n > 5; }
 step s1_e_n10	{ UPDATE e SET n = 10 WHERE id = 4; }
 step s1_multi	{ UPDATE e3 SET n = n + 1 WHERE title ==> 'red' AND body ==> 'apple'; }
-step s1_multi_for_update	{ SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e3 WHERE title ==> 'red' OR body ==> 'apple' ORDER BY id FOR UPDATE; }
+step s1_multi_for_update	{ SELECT id, round(winnow.score(ctid)::numeric, 4) AS score FROM e3 WHERE title ==> 'red' OR body ==> 'apple' ORDER BY id FOR UPDATE; }
 step s1_show_e3	{ SELECT id, n, title, body FROM e3 ORDER BY id; }
-step s1_multi_and_for_update	{ SET bitbm25.debug_multi_index = 'intersect'; SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e3 WHERE title ==> 'red' AND body ==> 'apple' ORDER BY id FOR UPDATE; RESET bitbm25.debug_multi_index; }
-step s1_multi_bitmap	{ SET bitbm25.debug_multi_index = 'union'; SET bitbm25.enable_index_probe = on; UPDATE e3 SET n = n + 1 WHERE body ==> 'apple' OR id = 4; RESET bitbm25.debug_multi_index; RESET bitbm25.enable_index_probe; }
+step s1_multi_and_for_update	{ SET winnow.debug_multi_index = 'intersect'; SELECT id, round(winnow.score(ctid)::numeric, 4) AS score FROM e3 WHERE title ==> 'red' AND body ==> 'apple' ORDER BY id FOR UPDATE; RESET winnow.debug_multi_index; }
+step s1_multi_bitmap	{ SET winnow.debug_multi_index = 'union'; SET winnow.enable_index_probe = on; UPDATE e3 SET n = n + 1 WHERE body ==> 'apple' OR id = 4; RESET winnow.debug_multi_index; RESET winnow.enable_index_probe; }
 step s1_any_null	{ UPDATE e SET n = n + 1 WHERE (body ==> ANY (ARRAY['apple', NULL])) IS NOT FALSE; }
 step s1_matcher_generic	{ DEALLOCATE ALL; SET plan_cache_mode = force_generic_plan; PREPARE m(text) AS UPDATE e SET n = -1 WHERE NOT (body ==> $1) OR n > 5; EXECUTE m(NULL); }
 

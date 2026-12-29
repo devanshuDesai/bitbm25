@@ -7,7 +7,7 @@
 
 use std::io;
 
-use bitbm25::{Agg, AggState, BigSum, CmpOp, ColumnKind, ColumnSpec, GroupKey, IntWidth, SortKey, Sum, TruncUnit, Value};
+use winnow::{Agg, AggState, BigSum, CmpOp, ColumnKind, ColumnSpec, GroupKey, IntWidth, SortKey, Sum, TruncUnit, Value};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
@@ -17,7 +17,7 @@ use crate::scan::plan::Private;
 use crate::scan::pred::{btree_cmp, covered_column, deparse, deterministic, is_c_collation, strip, Col, PlanPred, Rule, Tree};
 use crate::scan::Elements;
 
-/// Whether the aggregate scan may be planned (`bitbm25.enable_aggregate_scan`).
+/// Whether the aggregate scan may be planned (`winnow.enable_aggregate_scan`).
 pub(crate) fn enabled() -> bool {
     crate::facet::ENABLE_AGGREGATE_SCAN.get()
 }
@@ -68,7 +68,7 @@ pub(crate) enum Fin {
     Percentile { cont: bool, array: bool, fractions: Option<Vec<Option<f64>>> },
     ArrayAgg,
     StringAgg { delimiter: String },
-    /// `bitbm25.facet`'s buckets through `facet::render`; `top` as given (None: NULL or omitted;
+    /// `winnow.facet`'s buckets through `facet::render`; `top` as given (None: NULL or omitted;
     /// a negative one raises for a group with rows, M11).
     Facet { top: Option<i32> },
 }
@@ -517,7 +517,7 @@ struct Cx<'a> {
     index: *mut pg_sys::IndexOptInfo,
     desc: &'a Descriptor,
     columns: Vec<ColumnSpec>,
-    /// The binding keys of the `bitbm25.score` calls bound to the row scan (plan.rs's `bind_scores`).
+    /// The binding keys of the `winnow.score` calls bound to the row scan (plan.rs's `bind_scores`).
     scores: Vec<i64>,
 }
 
@@ -686,10 +686,10 @@ impl Cx<'_> {
             if !deterministic(coll) {
                 return Err(self.no(Rule::NondeterministicCollation, e));
             }
-            if crate::scan::pred::btree_cmp((*sgc).eqop, ty) != Some(bitbm25::CmpOp::Eq) {
+            if crate::scan::pred::btree_cmp((*sgc).eqop, ty) != Some(winnow::CmpOp::Eq) {
                 return Err(self.no(Rule::NonDefaultOperator, e));
             }
-            if !bitbm25::key_fits(&key, &self.columns[c.col as usize]) {
+            if !winnow::key_fits(&key, &self.columns[c.col as usize]) {
                 return Err(self.no(Rule::GroupKeyUnsupported, e));
             }
             Ok(KeyPlan { key, ty, typmod: pg_sys::exprTypmod(e) })
@@ -701,7 +701,7 @@ impl Cx<'_> {
     unsafe fn agg_plan(&self, a: *mut pg_sys::Aggref) -> Result<(AggPlan, Option<*mut pg_sys::Node>), NotPushed> {
         // SAFETY: an Aggref of the statement.
         unsafe {
-            use bitbm25::{Agg, ColumnKind, Value};
+            use winnow::{Agg, ColumnKind, Value};
             use pg_sys::*;
             let whole = a.cast::<Node>();
             let no = |rule| self.no(rule, whole);
@@ -735,7 +735,7 @@ impl Cx<'_> {
             let sorts: Vec<*mut SortGroupClause> = PgList::<SortGroupClause>::from_pg((*a).aggorder).ptrs().collect();
             let Some((&arg, rest)) = inputs.split_first() else { return Err(no(Rule::AggregateUnsupported)) };
             let input = exprType(arg);
-            let fits = |agg: &Agg, c: &Col| if bitbm25::agg_fits(agg, &self.columns[c.col as usize]) { Ok(()) } else { Err(no(Rule::AggregateUnsupported)) };
+            let fits = |agg: &Agg, c: &Col| if winnow::agg_fits(agg, &self.columns[c.col as usize]) { Ok(()) } else { Err(no(Rule::AggregateUnsupported)) };
             let done = |agg: Agg, fin: Fin| Ok((AggPlan { agg, fin, filter: None, result, input }, Some(arg)));
             if let Some((cont, array)) = percentile {
                 // ascending (the type's `<`; NULLs are left out wherever they sort)
@@ -779,7 +779,7 @@ impl Cx<'_> {
                 return done(agg, Fin::Percentile { cont, array, fractions });
             }
             if facet {
-                // bitbm25.facet(col[, top]): a type the SQL aggregate counts (keywords by bytes,
+                // winnow.facet(col[, top]): a type the SQL aggregate counts (keywords by bytes,
                 // whatever the collation), `top` a Const (A3)
                 let top = match rest {
                     [] => None,
@@ -877,7 +877,7 @@ impl Cx<'_> {
                     let e = pg_sys::get_sortgroupclause_expr(s, (*a).args).cast::<pg_sys::Node>();
                     let cmp = btree_cmp((*s).sortop, pg_sys::exprType(e));
                     if crate::scan::plan::is_score_of(e, self.rel) {
-                        // `bitbm25.score_bound(ctid, K)` of this scan, best first
+                        // `winnow.score_bound(ctid, K)` of this scan, best first
                         let f = e.cast::<pg_sys::FuncExpr>();
                         let k = PgList::<pg_sys::Node>::from_pg((*f).args).at(1).and_then(|k| const_int(k));
                         let bound = Some((*f).funcid) == crate::scan::score_bound_function() && k.is_some_and(|k| self.scores.contains(&k));
@@ -1090,7 +1090,7 @@ pub(crate) unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sy
     }
 }
 
-/// The Row-mode bitbm25 paths of `rel`, bare or under the projection `apply_scanjoin_target_to_paths`
+/// The Row-mode winnow paths of `rel`, bare or under the projection `apply_scanjoin_target_to_paths`
 /// puts above them whenever the grouping input target differs from the rel's (B2), its partial
 /// paths among them: a Gather over a partial path can take the serial path's place in `pathlist`
 /// (`add_path`), and the aggregate scan, serial itself, is made from either one's tree.
@@ -1141,7 +1141,7 @@ unsafe fn node_list(v: &[*mut pg_sys::Node]) -> *mut pg_sys::List {
     l.into_pg()
 }
 
-/// What both hooks start from: the rel's Row-mode bitbm25 paths, and the scan they share (its
+/// What both hooks start from: the rel's Row-mode winnow paths, and the scan they share (its
 /// Private, its values, its index and descriptor).
 struct Base {
     paths: Vec<*mut pg_sys::CustomPath>,
@@ -1167,7 +1167,7 @@ unsafe fn base(input: *mut pg_sys::RelOptInfo, paths: Vec<*mut pg_sys::CustomPat
     unsafe {
         let &cp = paths.first()?;
         if !enabled() {
-            note_text(&paths, "bitbm25.enable_aggregate_scan is off".into());
+            note_text(&paths, "winnow.enable_aggregate_scan is off".into());
             return None;
         }
         let private = Private::from_list((*cp).custom_private);
@@ -1367,7 +1367,7 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
         // (Within work_mem the scan is planned and has no files, whatever the lesser is: it isn't asked for.)
         if bytes + beside > work_mem {
             let aggs: Vec<Agg> = scan.aggs().iter().map(|a| a.agg.clone()).collect();
-            if let Some(in_words) = bitbm25::bytes_in_words(&aggs, &scan.keys(), columns, held.ceil() as usize) {
+            if let Some(in_words) = winnow::bytes_in_words(&aggs, &scan.keys(), columns, held.ceil() as usize) {
                 bytes = bytes.min(in_words as f64);
             }
         }
@@ -1385,7 +1385,7 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 thread_local! {
     /// The engine aggregates of the last aggregate scan planned in this backend, as Debug text
-    /// (tests: `bitbm25.test_aggs`).
+    /// (tests: `winnow.test_aggs`).
     pub(crate) static LAST_AGGS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
@@ -1736,7 +1736,7 @@ pub(crate) fn subtractable(a: &Agg, desc: &Descriptor) -> bool {
 
 /// Whether `e` is an engine `pushed-expression-error`.
 pub(crate) fn expression_error(e: &io::Error) -> bool {
-    matches!(bitbm25::diagnostic(e), Some(bitbm25::Diagnostic::Refused { id: "pushed-expression-error", .. }))
+    matches!(winnow::diagnostic(e), Some(winnow::Diagnostic::Refused { id: "pushed-expression-error", .. }))
 }
 
 const EXPRESSION_HINT: &str = "The pushed GROUP BY expression or aggregate raised this on a stored value, as Postgres would on that row; check the data or the expression.";
@@ -1776,7 +1776,7 @@ fn expression_message(cause: &str, function: &str, value: &str) -> Option<(PgSql
 /// SQLSTATE and message for its cause; memory that the allocator refused (past its budget a run
 /// writes temporary files) as a failed palloc raises it; anything else as any engine error.
 pub(crate) fn raise_aggregate_error(e: io::Error) -> ! {
-    if let Some(bitbm25::Diagnostic::Refused { id, construct, values, .. }) = bitbm25::diagnostic(&e) {
+    if let Some(winnow::Diagnostic::Refused { id, construct, values, .. }) = winnow::diagnostic(&e) {
         let value = |k: &str| values.iter().find(|v| v.0 == k).map(|v| v.1.as_str()).unwrap_or("");
         match *id {
             "agg-memory-exceeded" => crate::diag::out_of_memory(construct.clone()),
@@ -1913,7 +1913,7 @@ fn fmt_g(x: f64) -> String {
     trim(format!("{x:.*}", (5 - exp) as usize))
 }
 
-/// Has the engine round `percentile_cont` as this server's does (`bitbm25::set_percentile_fma`):
+/// Has the engine round `percentile_cont` as this server's does (`winnow::set_percentile_fma`):
 /// asked of the server once per backend, by two statements whose results differ by the rounding.
 pub(crate) fn round_percentiles_as_server() {
     thread_local! {
@@ -1937,7 +1937,7 @@ pub(crate) fn round_percentiles_as_server() {
         Some((Some(p), Some(l))) if [0.6999999999999997, 0.6999999999999993].contains(&p) && [0.11, 0.11000000000000001].contains(&l) => (p == 0.6999999999999997, l == 0.11),
         other => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("percentile_cont rounds neither with nor without fused multiply-adds here: {other:?}")).raise(),
     };
-    bitbm25::set_percentile_fma(proportion, lerp);
+    winnow::set_percentile_fma(proportion, lerp);
     ASKED.set(true);
 }
 
@@ -2204,7 +2204,7 @@ unsafe fn value_datum(v: &Value, t: pg_sys::Oid) -> (pg_sys::Datum, bool) {
             (Value::Int(i), _) => pg_sys::Datum::from(*i),
             (Value::Float(f), pg_sys::FLOAT4OID) => (*f as f32).into_datum().unwrap(),
             (Value::Float(f), _) => f.into_datum().unwrap(),
-            (Value::Numeric(bitbm25::Decimal::Finite { digits, scale }), _) if i64::try_from(*digits).is_ok() && *scale <= 1000 => short_numeric(*digits, *scale).expect("they fit"),
+            (Value::Numeric(winnow::Decimal::Finite { digits, scale }), _) if i64::try_from(*digits).is_ok() && *scale <= 1000 => short_numeric(*digits, *scale).expect("they fit"),
             (Value::Numeric(_) | Value::WideNumeric(_), _) => numeric_of(&v.numeric_text().unwrap_or_else(|| Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("a numeric aggregate value outside Postgres's bounds: {v:.80?}")).raise())),
             (Value::Bool(b), _) => pg_sys::Datum::from(*b),
             (Value::Date(d), _) => pg_sys::Datum::from(*d),

@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bitbm25::{BuildMerge, BuildOptions, Builder, Segment};
+use winnow::{BuildMerge, BuildOptions, Builder, Segment};
 use pgrx::prelude::*;
 use pgrx::{PgMemoryContexts, PgRelation};
 
@@ -60,7 +60,7 @@ pub(crate) static RESTARTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LAST_SUMMARY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// A directory for one operation's temporary files, in the tablespace's `pgsql_tmp`, named
-/// `pgsql_tmp<pid>.bitbm25.<n>` so Postgres removes it at startup after a crash. Removed when dropped.
+/// `pgsql_tmp<pid>.winnow.<n>` so Postgres removes it at startup after a crash. Removed when dropped.
 pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl Drop for TempDir {
@@ -79,7 +79,7 @@ pub(crate) fn scratch_dir(tablespace: pg_sys::Oid) -> TempDir {
         pg_sys::MakePGDirectory(path.as_ptr());
         std::ffi::CStr::from_ptr(path.as_ptr()).to_string_lossy().into_owned()
     };
-    let dir = PathBuf::from(base).join(format!("pgsql_tmp{}.bitbm25.{}", std::process::id(), N.fetch_add(1, Relaxed)));
+    let dir = PathBuf::from(base).join(format!("pgsql_tmp{}.winnow.{}", std::process::id(), N.fetch_add(1, Relaxed)));
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| crate::diag::raise_io(&format!("create {}", dir.display()), e));
     TempDir(dir)
 }
@@ -188,7 +188,7 @@ impl State {
             files,
             runs: Vec::new(),
             rows: 0,
-            tmp: PgMemoryContexts::new("bitbm25 build row"),
+            tmp: PgMemoryContexts::new("winnow build row"),
             parallel,
         }
     }
@@ -213,7 +213,7 @@ impl State {
         let info = b.write_run(self.budget.saturating_sub(self.held), &RunFiles(self.files), &mut file).unwrap_or_else(|e| failed(&format!("write {}", file.path().display()), e));
         FILES.fetch_add(1, Relaxed);
         self.runs.push((RunInfo { range: range as u64, rows: info.rows, bytes: info.bytes }, file));
-        injection_point(c"bitbm25-build-run");
+        injection_point(c"winnow-build-run");
     }
 
     /// Records what range `range`'s builder holds and what writing it takes.
@@ -332,12 +332,12 @@ const SAMPLE_KEYS: usize = 30_000;
 /// The pre-pass's reservoir of `partition_by` keys (Algorithm R). Its seed is fixed, so a build
 /// over the same rows cuts the same ranges every time.
 struct Sample {
-    keys: Vec<Vec<bitbm25::Value<'static>>>,
+    keys: Vec<Vec<winnow::Value<'static>>>,
     /// Keys offered (NULL ones are not: they form the NULL range).
     seen: u64,
     rng: u64,
     /// Each key column: its index column (0-based), type and kind.
-    cols: Vec<(usize, pg_sys::Oid, bitbm25::ColumnKind)>,
+    cols: Vec<(usize, pg_sys::Oid, winnow::ColumnKind)>,
     tmp: PgMemoryContexts,
 }
 
@@ -353,7 +353,7 @@ impl Sample {
                 (at, types[at], d.kind.clone())
             })
             .collect();
-        Sample { keys: Vec::new(), seen: 0, rng: 0x9e37_79b9_7f4a_7c15, cols, tmp: PgMemoryContexts::new("bitbm25 key sample") }
+        Sample { keys: Vec::new(), seen: 0, rng: 0x9e37_79b9_7f4a_7c15, cols, tmp: PgMemoryContexts::new("winnow key sample") }
     }
 
     /// SplitMix64.
@@ -397,7 +397,7 @@ impl Sample {
 /// column with statistics: each most common value at its frequency, and each histogram bin's
 /// share of the rest of the non-NULL rows at its lower bound (a bin's rows lie at or above it).
 /// None without usable statistics.
-unsafe fn statistics_points(heap: pg_sys::Relation, info: *mut pg_sys::IndexInfo, desc: &Descriptor, types: &[pg_sys::Oid]) -> Option<Vec<(Vec<bitbm25::Value<'static>>, f64)>> {
+unsafe fn statistics_points(heap: pg_sys::Relation, info: *mut pg_sys::IndexInfo, desc: &Descriptor, types: &[pg_sys::Oid]) -> Option<Vec<(Vec<winnow::Value<'static>>, f64)>> {
     let [col] = desc.base.partition_by[..] else { return None };
     let kind = &desc.base.columns.iter().find(|c| c.column == col)?.kind;
     let t = types[col as usize - 1];
@@ -444,9 +444,9 @@ unsafe fn statistics_points(heap: pg_sys::Relation, info: *mut pg_sys::IndexInfo
 /// ranges: cut i (i = 1..r) is the smallest key whose mass strictly below it is at least i/r of
 /// all the mass; a cut equal to the one before is dropped. So a key holding more than 1/r of the
 /// mass stays whole in one range, and a key equal to a cut belongs to the range above it.
-pub(crate) fn cuts_of(mut points: Vec<(Vec<bitbm25::Value<'static>>, f64)>, r: usize) -> Vec<Vec<bitbm25::Value<'static>>> {
+pub(crate) fn cuts_of(mut points: Vec<(Vec<winnow::Value<'static>>, f64)>, r: usize) -> Vec<Vec<winnow::Value<'static>>> {
     points.sort_by(|a, b| crate::descriptor::key_cmp(&a.0, &b.0));
-    let mut keys: Vec<(Vec<bitbm25::Value<'static>>, f64)> = Vec::with_capacity(points.len());
+    let mut keys: Vec<(Vec<winnow::Value<'static>>, f64)> = Vec::with_capacity(points.len());
     for (k, m) in points {
         match keys.last_mut() {
             Some(last) if crate::descriptor::key_cmp(&last.0, &k) == std::cmp::Ordering::Equal => last.1 += m,
@@ -454,7 +454,7 @@ pub(crate) fn cuts_of(mut points: Vec<(Vec<bitbm25::Value<'static>>, f64)>, r: u
         }
     }
     let total: f64 = keys.iter().map(|k| k.1).sum();
-    let (mut cuts, mut below, mut j) = (Vec::<Vec<bitbm25::Value<'static>>>::new(), 0.0, 0);
+    let (mut cuts, mut below, mut j) = (Vec::<Vec<winnow::Value<'static>>>::new(), 0.0, 0);
     for i in 1..r {
         let goal = total * i as f64 / r as f64;
         // below: the mass of keys[..j]
@@ -475,7 +475,7 @@ pub(crate) fn cuts_of(mut points: Vec<(Vec<bitbm25::Value<'static>>, f64)>, r: u
 /// `partition_by`'s ranges (spec §5): `target_segment_count` of them, else max(8, 2 ×
 /// `max_parallel_workers_per_gather`), cut over `points` from `source` ("statistics" or
 /// "sample"); merged duplicate cuts record fewer.
-fn boundaries(index: &PgRelation, points: Vec<(Vec<bitbm25::Value<'static>>, f64)>, source: &'static str) -> Ranges {
+fn boundaries(index: &PgRelation, points: Vec<(Vec<winnow::Value<'static>>, f64)>, source: &'static str) -> Ranges {
     // SAFETY: a plain read of the GUC.
     let gather = unsafe { pg_sys::max_parallel_workers_per_gather };
     let r = crate::options::from_relation(index).target_segment_count.map_or_else(|| (2 * u32::try_from(gather).unwrap_or(0)).max(8), |t| t);
@@ -594,7 +594,7 @@ fn prepass_limit() -> i64 {
 
 /// Builds the index's segments from `heap` and publishes them, `desc` (the catalog's) first, as
 /// the pre-pass completes it; returns (heap tuples seen, rows indexed). With workers planned for
-/// it (and `bitbm25.enable_parallel_build`), the scan is a parallel one; with none launched, or no
+/// it (and `winnow.enable_parallel_build`), the scan is a parallel one; with none launched, or no
 /// DSM segment to give them, it is serial, as Postgres's own builds fall back.
 pub(crate) fn build(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: Descriptor) -> (f64, u64) {
     #[cfg(feature = "measure")]
@@ -613,7 +613,7 @@ fn build_with(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::Ind
         crate::descriptor::publish(index, &guard, &desc);
     }
     if workers > 0 {
-        injection_point(c"bitbm25-parallel-build-after-prepass");
+        injection_point(c"winnow-parallel-build-after-prepass");
     }
     let mem = memory();
     let target = crate::options::from_relation(index).target_segment_count;
@@ -645,7 +645,7 @@ fn build_with(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::Ind
 /// object). Its refusals (a limit, a cancel) and an allocation it was refused are errors of their own. Any
 /// other is a file's, and so are bytes that no segment has: they aren't the index's here.
 fn failed(what: &str, e: std::io::Error) -> ! {
-    let refused = e.kind() != ErrorKind::InvalidData && bitbm25::diagnostic(&e).is_some();
+    let refused = e.kind() != ErrorKind::InvalidData && winnow::diagnostic(&e).is_some();
     if refused || e.kind() == ErrorKind::OutOfMemory {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
@@ -675,7 +675,7 @@ impl Run {
 }
 
 /// Merges the build's runs, publishes the segments left (checking they hold every row the scan
-/// added), and reports the build when it took at least `bitbm25.build_summary_min_duration`.
+/// added), and reports the build when it took at least `winnow.build_summary_min_duration`.
 /// `workers`: those launched; `started`: when the build began.
 fn finish(index: &PgRelation, desc: &Descriptor, files: TempFiles, runs: Vec<Run>, rows: u64, workers: i32, started: Instant) {
     progress(PHASE_MERGE);
@@ -686,12 +686,12 @@ fn finish(index: &PgRelation, desc: &Descriptor, files: TempFiles, runs: Vec<Run
     MERGE_HEAP.store(heap.peak() as u64, Relaxed);
     let held: u64 = segs.iter().map(|s| s.info.rows).sum();
     if held != rows {
-        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("a bitbm25 build's segments hold {held} rows, its scan added {rows}"))
-            .hint("This is a bug in pg_bitbm25; please report it.")
+        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("a winnow build's segments hold {held} rows, its scan added {rows}"))
+            .hint("This is a bug in pg_winnow; please report it.")
             .raise();
     }
     if workers > 0 {
-        injection_point(c"bitbm25-parallel-build-before-publish");
+        injection_point(c"winnow-parallel-build-before-publish");
     }
     progress(PHASE_PUBLISH);
     let (segments, bytes) = (segs.len(), segs.iter().map(|s| s.info.bytes).sum());
@@ -705,7 +705,7 @@ fn finish(index: &PgRelation, desc: &Descriptor, files: TempFiles, runs: Vec<Run
 /// structure lock. Each one's file goes as soon as it is in the index.
 fn publish_all(index: &PgRelation, segs: Vec<Run>) {
     let drafts: Vec<crate::cache::Draft> = segs.iter().map(|s| crate::cache::Draft::copy(index, &s.path)).collect();
-    injection_point(c"bitbm25-build-publish");
+    injection_point(c"winnow-build-publish");
     {
         let guard = structure_lock(index, true).expect("waited for");
         for (seg, draft) in segs.into_iter().zip(drafts) {
@@ -722,7 +722,7 @@ fn summary(started: Instant, rows: u64, segments: usize, bytes: u64, workers: i3
     if min < 0 || took.as_millis() < u128::from(min.unsigned_abs()) {
         return;
     }
-    let text = format!("bitbm25 build: {rows} rows, {segments} segments, {bytes} bytes, {workers} workers, {:.3} s", took.as_secs_f64());
+    let text = format!("winnow build: {rows} rows, {segments} segments, {bytes} bytes, {workers} workers, {:.3} s", took.as_secs_f64());
     #[cfg(any(test, feature = "pg_test"))]
     {
         *LAST_SUMMARY.lock().unwrap() = Some(text.clone());
@@ -742,11 +742,11 @@ fn restart(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexI
     } else {
         crate::synonyms::field_names(index, &desc.with_paths(paths))[desc.field_count()..].join(", ")
     };
-    crate::diag::Diag::new("parallel-build-restarted", PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format!("bitbm25 parallel-build-restarted: {shown}"))
+    crate::diag::Diag::new("parallel-build-restarted", PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format!("winnow parallel-build-restarted: {shown}"))
         .detail("A participant of a parallel build met jsonb paths the pre-pass hadn't seen; the build ran again serially.")
         .hint("Nothing to do: the index is whole.")
         .log();
-    injection_point(c"bitbm25-parallel-build-restart");
+    injection_point(c"winnow-parallel-build-restart");
     build_with(heap, index, info, desc.clone(), 0)
 }
 
@@ -833,7 +833,7 @@ fn groups(runs: &[Run], keyed: bool, target: Option<u32>, cap: Option<u64>) -> V
 
 /// The merge's interrupt check, a place for tests to stop it.
 fn merge_interrupt() -> bool {
-    injection_point(c"bitbm25-build-merge");
+    injection_point(c"winnow-build-merge");
     crate::diag::engine_interrupt()
 }
 
@@ -858,7 +858,7 @@ fn merge_runs(index: &PgRelation, desc: &Descriptor, files: TempFiles, mut runs:
         let (names, runs): (Vec<_>, _) = group.into_iter().map(|r| (r.path.display().to_string(), r.bytes)).unzip();
         let merge = BuildMerge::new(Some(schema.clone()), runs).tuning(&tuning);
         let merged = merge.and_then(|m| m.names(names).memory(memory()).interrupt(merge_interrupt).write_to(&files, &mut out));
-        let info = merged.unwrap_or_else(|e| failed("merge the temporary files of a bitbm25 build", e));
+        let info = merged.unwrap_or_else(|e| failed("merge the temporary files of a winnow build", e));
         Run::new(RunInfo { range, rows: info.rows, bytes: info.bytes }, out)
     };
     loop {
@@ -895,7 +895,7 @@ fn publish(index: &PgRelation, guard: &StructureGuard, run: Run, draft: crate::c
     if (chain.bytes, crc) != written {
         fail(crate::scratch::changed());
     }
-    let entry = SegmentEntry { chain, rows: run.info.rows, format_version: *bitbm25::SEGMENT_FORMATS.end(), exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
+    let entry = SegmentEntry { chain, rows: run.info.rows, format_version: *winnow::SEGMENT_FORMATS.end(), exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
     let (segs, installed) = crate::cache::install(guard, [(entry, Some(draft))]);
     swap(index, Delta::AddSegments { segs, flushed: None, claims });
     installed.published();
@@ -1080,7 +1080,7 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
     unsafe {
         let concurrent = (*info).ii_Concurrent;
         pg_sys::EnterParallelMode();
-        let pcxt = pg_sys::CreateParallelContext(c"pg_bitbm25".as_ptr(), c"bitbm25_parallel_build_main".as_ptr(), workers);
+        let pcxt = pg_sys::CreateParallelContext(c"pg_winnow".as_ptr(), c"winnow_parallel_build_main".as_ptr(), workers);
         // the build's snapshot: SnapshotAny, or under CREATE INDEX CONCURRENTLY a registered MVCC one
         let snapshot = if concurrent { pg_sys::RegisterSnapshot(pg_sys::GetTransactionSnapshot()) } else { &raw mut pg_sys::SnapshotAnyData };
         let parallel = Parallel { pcxt, registered: concurrent.then_some(snapshot) };
@@ -1203,7 +1203,7 @@ unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_
 
 /// The participants' runs, by range, then participant, then number (R15).
 fn participants_runs(shared: Shared, files: SharedFiles) -> Vec<Run> {
-    injection_point(c"bitbm25-parallel-build-scanned");
+    injection_point(c"winnow-parallel-build-scanned");
     let take = |name: &CStr| files.take(name).unwrap_or_else(|e| crate::diag::raise_io(&format!("open a parallel build's file {}", name.to_string_lossy()), e));
     let mut listed = Vec::new();
     for participant in 0..shared.head().participants as usize {
@@ -1236,7 +1236,7 @@ fn participants_runs(shared: Shared, files: SharedFiles) -> Vec<Run> {
 #[pg_guard]
 #[no_mangle]
 #[allow(clippy::unnecessary_cast)] // the query id is int64 on 18, uint64 on 17
-pub unsafe extern "C-unwind" fn bitbm25_parallel_build_main(seg: *mut pg_sys::dsm_segment, toc: *mut pg_sys::shm_toc) {
+pub unsafe extern "C-unwind" fn winnow_parallel_build_main(seg: *mut pg_sys::dsm_segment, toc: *mut pg_sys::shm_toc) {
     #[cfg(feature = "measure")]
     crate::scratch_server::scratch_server_attach();
     // SAFETY: the toc the leader filled; the relations it holds open and locked.

@@ -25,7 +25,7 @@ my $q = sub { $node->safe_psql('postgres', $_[0]) };
 # again, in reverse, in its second half, and whose texts under a and b are about as long; HOT chains,
 # whose rows are indexed under their roots' ids
 $q->(q{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE t (id int, body text, n int, meta jsonb, note int) WITH (fillfactor = 80, parallel_workers = 4);
 	INSERT INTO t SELECT g, 'w' || g % 50 || ' x' || g % 7 || repeat(' f', g % 11), g * 7919 % 1000,
 		jsonb_build_object('k' || CASE WHEN g <= 15000 THEN g / 1501 ELSE 9 - (g - 15001) / 1500 END, 'v' || g % 5,
@@ -51,7 +51,7 @@ my %index = (
 	'no text' => '(n)',
 	'partition_by' => "(body, n) WITH ($with, partition_by = 'n', target_segment_count = 4)",
 );
-my $digest = sub { "SELECT string_agg(md5(b), ' ') FROM bitbm25.test_segment_bytes('i$n'::regclass) b" };
+my $digest = sub { "SELECT string_agg(md5(b), ' ') FROM winnow.test_segment_bytes('i$n'::regclass) b" };
 for my $what (sort keys %index)
 {
 	my ($want, @wrong);
@@ -62,9 +62,9 @@ for my $what (sort keys %index)
 		$n++;
 		$other->query_safe('MOVE FORWARD 2500 FROM c');
 		$elsewhere++ if $q->(q{SELECT (ctid::text::point)[0] > 0 FROM t LIMIT 1}) eq 't';
-		my ($ret, $out, $err) = $node->psql('postgres', qq{SET max_parallel_maintenance_workers = $workers; SET bitbm25.build_summary_min_duration = 0;
-			CREATE INDEX i$n ON t USING bitbm25 $index{$what}; @{[ $digest->() ]};}, on_error_die => 1);
-		like($err, qr/bitbm25 build: \d+ rows, \d+ segments, \d+ bytes, $workers workers/, "$what: $workers workers");
+		my ($ret, $out, $err) = $node->psql('postgres', qq{SET max_parallel_maintenance_workers = $workers; SET winnow.build_summary_min_duration = 0;
+			CREATE INDEX i$n ON t USING winnow $index{$what}; @{[ $digest->() ]};}, on_error_die => 1);
+		like($err, qr/winnow build: \d+ rows, \d+ segments, \d+ bytes, $workers workers/, "$what: $workers workers");
 		$want //= $out;
 		push @wrong, "$workers workers" if $out ne $want;
 		push @wrong, "REINDEX, $workers workers" if $q->("SET max_parallel_maintenance_workers = $workers; REINDEX INDEX i$n; @{[ $digest->() ]}") ne $want;

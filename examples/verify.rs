@@ -13,7 +13,7 @@
 use std::collections::{BinaryHeap, HashMap};
 use std::io::{BufRead, BufReader};
 
-use bitbm25::{AllVisible, Part, Query, Search, Segment};
+use winnow::{AllVisible, Part, Query, Search, Segment};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -279,11 +279,11 @@ fn main() -> std::io::Result<()> {
                         Err(e) => Some(Err(e)),
                     });
                     let builder = || {
-                        let mut o = bitbm25::BuildOptions::default();
-                        (o.analyzer, o.positions) = (bitbm25::Analyzer::whitespace(), true);
-                        bitbm25::Builder::new(o)
+                        let mut o = winnow::BuildOptions::default();
+                        (o.analyzer, o.positions) = (winnow::Analyzer::whitespace(), true);
+                        winnow::Builder::new(o)
                     };
-                    bitbm25::build_file(&path, rows, builder, 4)?;
+                    winnow::build_file(&path, rows, builder, 4)?;
                     eprintln!("built {name} in {:.0} s", t0.elapsed().as_secs_f64());
                 }
                 out.push(Segment::open(&path)?);

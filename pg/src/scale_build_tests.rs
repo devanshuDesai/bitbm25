@@ -39,7 +39,7 @@ mod tests {
 
     /// `insert` with documents of 3 to `max_len + 2` words.
     fn insert_len(table: &str, from: usize, n: usize, seed: u64, max_len: u64) {
-        let docs = bitbm25::oracle::corpus(n, seed, max_len);
+        let docs = winnow::oracle::corpus(n, seed, max_len);
         for (c, chunk) in docs.chunks(1000).enumerate() {
             let values: Vec<String> = chunk.iter().enumerate().map(|(i, d)| format!("({}, '{d}')", from + c * 1000 + i + 1)).collect();
             Spi::run(&format!("INSERT INTO {table} VALUES {}", values.join(","))).unwrap();
@@ -50,9 +50,9 @@ mod tests {
         Spi::run(&format!("CREATE TABLE {name} (id int, body text)")).unwrap();
     }
 
-    /// The segment count `bitbm25.index_info` reports.
+    /// The segment count `winnow.index_info` reports.
     fn segments(index: &str) -> i64 {
-        Spi::get_one::<i32>(&format!("SELECT (bitbm25.index_info('{index}'::regclass)->'segments'->>'count')::int")).unwrap().unwrap() as i64
+        Spi::get_one::<i32>(&format!("SELECT (winnow.index_info('{index}'::regclass)->'segments'->>'count')::int")).unwrap().unwrap() as i64
     }
 
     /// SQLSTATE, message, detail and hint of the error `sql` raises.
@@ -75,7 +75,7 @@ mod tests {
 
     /// Every matching row's (id, score bits) of `q` on `table`.
     fn scored(table: &str, q: &str) -> BTreeMap<i32, u32> {
-        let sql = format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE body ==> {}", pgrx::spi::quote_literal(q));
+        let sql = format!("SELECT id, winnow.score(ctid) FROM {table} WHERE body ==> {}", pgrx::spi::quote_literal(q));
         Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect())
     }
 
@@ -88,7 +88,7 @@ mod tests {
     fn maintenance_options_without_reindex() {
         table("t");
         insert("t", 0, 2_000, 11);
-        Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ({WS})")).unwrap();
+        Spi::run(&format!("CREATE INDEX t_idx ON t USING winnow (body) WITH ({WS})")).unwrap();
         let before = scored("t", "t1 OR t7");
         Spi::run("ALTER INDEX t_idx SET (target_segment_count = 4, max_merged_segment_size = 1024)").unwrap();
         assert_eq!(scored("t", "t1 OR t7"), before, "answered without reindex-required");
@@ -115,7 +115,7 @@ mod tests {
             Spi::run(&format!("SET maintenance_work_mem = '{mem}'")).unwrap();
             crate::build::FILES.store(0, Relaxed);
             crate::build::CUTS.store(0, Relaxed);
-            Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ({WS}, target_segment_count = 4)")).unwrap();
+            Spi::run(&format!("CREATE INDEX t_idx ON t USING winnow (body) WITH ({WS}, target_segment_count = 4)")).unwrap();
             let (written, cuts) = (crate::build::FILES.load(Relaxed), crate::build::CUTS.load(Relaxed));
             match files {
                 Some(n) => assert_eq!((written, cuts), (n, 0), "{mem}: the row cuts only"),
@@ -127,7 +127,7 @@ mod tests {
             if files.is_some() {
                 assert_eq!(rows, [5_000; 4], "{mem}: equal parts");
             }
-            assert_matches_oracle("t", "body", "t_idx", &bitbm25::Query::Term("t1".into()), 50);
+            assert_matches_oracle("t", "body", "t_idx", &winnow::Query::Term("t1".into()), 50);
             Spi::run("DROP INDEX t_idx").unwrap();
         }
     }
@@ -137,7 +137,7 @@ mod tests {
     #[pg_test]
     fn merges_keep_target() {
         table("t");
-        Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ({WS}, target_segment_count = 4)")).unwrap();
+        Spi::run(&format!("CREATE INDEX t_idx ON t USING winnow (body) WITH ({WS}, target_segment_count = 4)")).unwrap();
         for i in 0..10 {
             insert("t", i * 200, 200, 100 + i as u64);
             flush("t_idx");
@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(segments("t_idx"), 4, "merged down to the target, not below it");
         assert_eq!(manifest_of("t_idx").segments.iter().map(|s| s.rows).sum::<u64>(), 2_000);
         for w in ["t1", "t5", "t30"] {
-            assert_matches_oracle("t", "body", "t_idx", &bitbm25::Query::Term(w.into()), 30);
+            assert_matches_oracle("t", "body", "t_idx", &winnow::Query::Term(w.into()), 30);
         }
         // and without the option the same flushes merge to one
         Spi::run("ALTER INDEX t_idx RESET (target_segment_count)").unwrap();
@@ -162,7 +162,7 @@ mod tests {
         const CAP: u64 = 64 * 1024;
         for (name, rows, merges) in [("big", 1_000, false), ("small", 60, true)] {
             table(name);
-            Spi::run(&format!("CREATE INDEX {name}_idx ON {name} USING bitbm25 (body) WITH ({WS}, max_merged_segment_size = 64)")).unwrap();
+            Spi::run(&format!("CREATE INDEX {name}_idx ON {name} USING winnow (body) WITH ({WS}, max_merged_segment_size = 64)")).unwrap();
             let index = format!("{name}_idx");
             for i in 0..10 {
                 insert(name, i * rows, rows, 200 + i as u64);
@@ -181,7 +181,7 @@ mod tests {
             assert!(merged.iter().all(|&b| b <= CAP), "{name}: merged segments of {merged:?} bytes");
             assert_eq!(!merged.is_empty(), merges, "{name}: {} segments, merged {merged:?}", after.len());
             assert_eq!(after.iter().map(|s| s.rows).sum::<u64>(), 10 * rows as u64);
-            assert_matches_oracle(name, "body", &index, &bitbm25::Query::Term("t1".into()), 30);
+            assert_matches_oracle(name, "body", &index, &winnow::Query::Term("t1".into()), 30);
         }
     }
 
@@ -189,14 +189,14 @@ mod tests {
     #[pg_test]
     fn merged_size_minimum() {
         table("t");
-        let f = fields("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (max_merged_segment_size = 63)");
+        let f = fields("CREATE INDEX t_idx ON t USING winnow (body) WITH (max_merged_segment_size = 63)");
         assert_eq!(f[..2], ["22023", "value 63 out of bounds for option \"max_merged_segment_size\""]);
     }
 
     #[pg_test]
     fn target_count_minimum() {
         table("t");
-        let f = fields("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (target_segment_count = 0)");
+        let f = fields("CREATE INDEX t_idx ON t USING winnow (body) WITH (target_segment_count = 0)");
         assert_eq!(f[..2], ["22023", "value 0 out of bounds for option \"target_segment_count\""]);
     }
 
@@ -207,8 +207,8 @@ mod tests {
         table("a");
         insert("a", 0, 6_000, 17);
         Spi::run("CREATE TABLE b AS SELECT * FROM a; ANALYZE a; ANALYZE b").unwrap();
-        Spi::run(&format!("CREATE INDEX a_idx ON a USING bitbm25 (body) WITH ({WS})")).unwrap();
-        Spi::run(&format!("CREATE INDEX b_idx ON b USING bitbm25 (body) WITH ({WS}, target_segment_count = 4, max_merged_segment_size = 64)")).unwrap();
+        Spi::run(&format!("CREATE INDEX a_idx ON a USING winnow (body) WITH ({WS})")).unwrap();
+        Spi::run(&format!("CREATE INDEX b_idx ON b USING winnow (body) WITH ({WS}, target_segment_count = 4, max_merged_segment_size = 64)")).unwrap();
         assert_eq!((segments("a_idx"), segments("b_idx")), (1, 4));
         for (i, t) in ["a", "b"].iter().enumerate() {
             for f in 0..3 {
@@ -238,9 +238,9 @@ mod tests {
     #[pg_test]
     fn initial_segment_count_hint() {
         table("t");
-        let f = fields("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (initial_segment_count = 4)");
+        let f = fields("CREATE INDEX t_idx ON t USING winnow (body) WITH (initial_segment_count = 4)");
         assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "index option initial_segment_count is not supported yet"), "{f:?}");
-        assert!(f[3].contains("target_segment_count") && f[3].ends_with("See bitbm25 error option-unsupported."), "{f:?}");
+        assert!(f[3].contains("target_segment_count") && f[3].ends_with("See winnow error option-unsupported."), "{f:?}");
     }
 
     // ---- Task B5: parallel builds ----
@@ -262,7 +262,7 @@ mod tests {
     }
 
     fn wide_index(name: &str, with: &str) {
-        Spi::run(&format!("CREATE INDEX {name}_idx ON {name} USING bitbm25 (title, body, n, meta) WITH ({WS}, positions = true{with})")).unwrap();
+        Spi::run(&format!("CREATE INDEX {name}_idx ON {name} USING winnow (title, body, n, meta) WITH ({WS}, positions = true{with})")).unwrap();
     }
 
     /// 40 queries over `wide`'s columns: OR, AND, phrases (two words of a row's body), `n`
@@ -284,7 +284,7 @@ mod tests {
 
     /// Every matching row's (id, score bits) of `cond` on `table`.
     fn scored_where(table: &str, cond: &str) -> BTreeMap<i32, u32> {
-        let sql = format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE {cond}");
+        let sql = format!("SELECT id, winnow.score(ctid) FROM {table} WHERE {cond}");
         Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect())
     }
 
@@ -315,13 +315,13 @@ mod tests {
     fn parallel_build_equals_serial() {
         wide("b", 30_000, None);
         Spi::run("CREATE TABLE s AS SELECT * FROM b; ANALYZE b; ANALYZE s").unwrap();
-        Spi::run("SET maintenance_work_mem = '96MB'; SET bitbm25.build_summary_min_duration = 0; SET max_parallel_maintenance_workers = 2").unwrap();
+        Spi::run("SET maintenance_work_mem = '96MB'; SET winnow.build_summary_min_duration = 0; SET max_parallel_maintenance_workers = 2").unwrap();
         summary();
         crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
         wide_index("b", "");
         assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), 2);
         let notice = summary().expect("a summary");
-        assert!(notice.starts_with("bitbm25 build: 30000 rows, ") && notice.contains(", 2 workers, ") && notice.ends_with(" s"), "{notice}");
+        assert!(notice.starts_with("winnow build: 30000 rows, ") && notice.contains(", 2 workers, ") && notice.ends_with(" s"), "{notice}");
         Spi::run("SET max_parallel_maintenance_workers = 0").unwrap();
         crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
         wide_index("s", "");
@@ -332,14 +332,14 @@ mod tests {
     }
 
     /// `target_segment_count` holds in a parallel build: the participants' files are dealt into
-    /// that many segments. `bitbm25.enable_parallel_build = off` builds serially whatever Postgres
+    /// that many segments. `winnow.enable_parallel_build = off` builds serially whatever Postgres
     /// planned.
     #[pg_test]
     fn parallel_build_target_count() {
         wide("b", 30_000, None);
         Spi::run("ANALYZE b; SET maintenance_work_mem = '96MB'; SET max_parallel_maintenance_workers = 2").unwrap();
         for (switch, launched) in [("on", 2), ("off", 0)] {
-            Spi::run(&format!("SET bitbm25.enable_parallel_build = {switch}")).unwrap();
+            Spi::run(&format!("SET winnow.enable_parallel_build = {switch}")).unwrap();
             crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
             wide_index("b", ", target_segment_count = 3");
             assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), launched, "enable_parallel_build = {switch}");
@@ -418,7 +418,7 @@ mod tests {
             for workers in [0, 2, 4, 2, 4, 2, 4] {
                 Spi::run(&format!("SET max_parallel_maintenance_workers = {workers}")).unwrap();
                 crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
-                Spi::run(&format!("CREATE INDEX i ON {table} USING bitbm25 {columns}")).unwrap();
+                Spi::run(&format!("CREATE INDEX i ON {table} USING winnow {columns}")).unwrap();
                 assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), workers, "{what}");
                 let got = built();
                 assert_eq!(got.1.len(), segments, "{what}");
@@ -440,11 +440,11 @@ mod tests {
     /// By default (one minute) a short build says nothing.
     #[pg_test]
     fn build_summary_default_quiet() {
-        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.build_summary_min_duration").unwrap().as_deref(), Some("1min"));
+        assert_eq!(Spi::get_one::<String>("SHOW winnow.build_summary_min_duration").unwrap().as_deref(), Some("1min"));
         table("t");
         insert("t", 0, 1_000, 5);
         summary();
-        Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ({WS})")).unwrap();
+        Spi::run(&format!("CREATE INDEX t_idx ON t USING winnow (body) WITH ({WS})")).unwrap();
         assert_eq!(summary(), None);
     }
 
@@ -452,10 +452,10 @@ mod tests {
     #[pg_test]
     fn phase_names() {
         for (n, name) in [(1, "initializing"), (2, "scanning table"), (3, "merging segments"), (4, "publishing segments")] {
-            let got = Spi::get_one::<String>(&format!("SELECT pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'bitbm25'), {n})")).unwrap();
+            let got = Spi::get_one::<String>(&format!("SELECT pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'winnow'), {n})")).unwrap();
             assert_eq!(got.as_deref(), Some(name), "phase {n}");
         }
-        let past = Spi::get_one::<String>("SELECT pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'bitbm25'), 5)").unwrap();
+        let past = Spi::get_one::<String>("SELECT pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'winnow'), 5)").unwrap();
         assert_eq!(past, None);
     }
 }

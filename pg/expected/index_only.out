@@ -10,7 +10,7 @@ page_of_r|last_page_of_top10
 step s1_plan: EXPLAIN (COSTS OFF) SELECT id, i2 FROM io WHERE body ==> 'w1';
 QUERY PLAN                 
 ---------------------------
-Custom Scan (bitbm25) on io
+Custom Scan (winnow) on io
   Index: io_idx            
   Predicate: Leaf 0        
   Output From Index: id, i2
@@ -18,7 +18,7 @@ Custom Scan (bitbm25) on io
 
 step s2_delete: DELETE FROM io WHERE id = 50;
 step s1_begin: BEGIN;
-step s1_open: DECLARE cur CURSOR FOR SELECT id, i2 FROM io WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC;
+step s1_open: DECLARE cur CURSOR FOR SELECT id, i2 FROM io WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC;
 step s1_fetch1: FETCH 1 FROM cur;
 id|i2
 --+--

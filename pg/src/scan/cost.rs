@@ -1,11 +1,11 @@
 //! Selectivity and costs (plan Task 15): `==>`'s selectivity from the index's document
-//! frequencies, cached per backend by (index, generation), and the costs of every bitbm25 path.
+//! frequencies, cached per backend by (index, generation), and the costs of every winnow path.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use bitbm25::{FieldStats, Query};
+use winnow::{FieldStats, Query};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 use crate::scan::Elements;
@@ -24,7 +24,7 @@ thread_local! {
     static CACHE: RefCell<HashMap<Key, (u64, HashMap<(u16, String), (f64, f64)>)>> = RefCell::new(HashMap::new());
     /// Per `partition_by` index: its segments with their live rows, whose key bounds the
     /// estimate prunes by (spec §5).
-    static SEGMENTS: RefCell<HashMap<Key, std::rc::Rc<Vec<(u64, bitbm25::Segment)>>>> = RefCell::new(HashMap::new());
+    static SEGMENTS: RefCell<HashMap<Key, std::rc::Rc<Vec<(u64, winnow::Segment)>>>> = RefCell::new(HashMap::new());
 }
 
 /// Lets go of the estimate's segments of the index at `rel` (its locator) from any other
@@ -166,11 +166,11 @@ unsafe fn field_of(index: *mut pg_sys::IndexOptInfo, desc: &crate::descriptor::D
 }
 
 /// `==>`'s selectivity and postings fraction for `left ==> text` on `rel`, when an eligible
-/// bitbm25 index holds `left`; None to use the default.
+/// winnow index holds `left`; None to use the default.
 unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, text: &str) -> Option<(f64, f64)> {
     // SAFETY: the planner's structures for the relation.
     unsafe {
-        let am = crate::am::bitbm25_am();
+        let am = crate::am::winnow_am();
         for i in PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).ptrs() {
             if (*i).relam != am {
                 continue;
@@ -194,8 +194,8 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
             let Ok((q, _)) = crate::tinql::parse(f, text) else { return None };
             PART_OPENS.fetch_add(1, Relaxed);
             let (parts, segments) = crate::view::segment_parts(&r);
-            let pred = bitbm25::Pred::Leaf { field, query: q.clone(), weight: bitbm25::Weighting::Bm25 };
-            let st = bitbm25::Search::in_schema(schema.clone(), parts, pred).and_then(|s| s.stats()).ok()?;
+            let pred = winnow::Pred::Leaf { field, query: q.clone(), weight: winnow::Weighting::Bm25 };
+            let st = winnow::Search::in_schema(schema.clone(), parts, pred).and_then(|s| s.stats()).ok()?;
             let fs = st.fields.get(&field).cloned().unwrap_or_default();
             let n = (fs.rows + meta.pending.rows) as f64;
             let p = if n < 1.0 { (0.0, 0.0) } else { (fraction(&q, &fs, n).clamp(1.0 / n, 1.0), postings(&q, &fs, n).max(1.0 / n)) };
@@ -331,7 +331,7 @@ unsafe fn stats_visible_attrs(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
     }
 }
 
-/// `bitbm25_match_sel(internal, oid, internal, int4)`: `==>`'s restriction selectivity.
+/// `winnow_match_sel(internal, oid, internal, int4)`: `==>`'s restriction selectivity.
 pub(crate) unsafe fn match_sel(root: *mut pg_sys::PlannerInfo, args: *mut pg_sys::List, var_relid: i32) -> f64 {
     // SAFETY: the planner's arguments to a restriction estimator.
     unsafe { leaf_estimate(root, args, var_relid).0 }
@@ -686,7 +686,7 @@ fn batched(e: &Estimate, rows: f64) -> f64 {
 /// the others: `Segment::filter_truth`), and their share of the segments' live rows. None, so
 /// that nothing is pruned, when the user may not see the key columns' statistics
 /// (`stats_visible`'s rule): the bounds are statistics of rows (R18).
-unsafe fn matching(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, r: &PgRelation, meta: &crate::page::meta::Meta, key: Key, filters: &[bitbm25::Filter]) -> Option<(u64, f64)> {
+unsafe fn matching(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, r: &PgRelation, meta: &crate::page::meta::Meta, key: Key, filters: &[winnow::Filter]) -> Option<(u64, f64)> {
     // SAFETY: the planner's structures for the relation and its index.
     unsafe {
         // the key columns' heap attributes (an expression's columns for an expression column)
@@ -734,7 +734,7 @@ unsafe fn matching(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo,
 /// are constants at planning (`pred::key_filters`; none otherwise): only the segments they can
 /// match are counted, and the `==>`s' postings and posting blocks scaled by those segments' share
 /// of the rows (spec §5).
-pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, restrictions: *mut pg_sys::List, key_filters: &[bitbm25::Filter]) -> Estimate {
+pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, restrictions: *mut pg_sys::List, key_filters: &[winnow::Filter]) -> Estimate {
     // SAFETY: the planner's structures.
     unsafe {
         let sel = if restrictions.is_null() { 1.0 } else { pg_sys::clauselist_selectivity(root, restrictions, (*rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut()) };
@@ -771,7 +771,7 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
     }
 }
 
-/// The passes an ordered scan's engine cursor (`bitbm25::Search::cursor_from`) makes to return
+/// The passes an ordered scan's engine cursor (`winnow::Search::cursor_from`) makes to return
 /// `rows` rows: it ranks the top `first`, then `growth` times as many, ..., each pass a search of
 /// its own.
 pub(crate) fn passes(rows: f64, first: f64, growth: f64) -> f64 {

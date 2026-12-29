@@ -1,4 +1,4 @@
-# A logical subscriber (Task D1): the subscriber's copy of a table has its own bitbm25 index, which
+# A logical subscriber (Task D1): the subscriber's copy of a table has its own winnow index, which
 # the initial copy and the apply worker fill through inserts, updates and deletes; its answers equal
 # the publisher's.
 use strict;
@@ -20,9 +20,9 @@ my $s = sub { $sub->safe_psql('postgres', $_[0]) };
 my $rows = q{g, 'a' || (g % 5) || ' b' || (g % 11) || ' c' || (g % 300) || ' w' || (g % 997)};
 
 # d has a primary key (the replica identity); f has none and REPLICA IDENTITY FULL, so the apply
-# worker finds its rows by scanning (a bitbm25 index is no lookup index for it)
+# worker finds its rows by scanning (a winnow index is no lookup index for it)
 my $tables = q{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE d (id int PRIMARY KEY, body text, n int DEFAULT 0);
 	CREATE TABLE f (id int, body text);
 	ALTER TABLE f REPLICA IDENTITY FULL;
@@ -31,15 +31,15 @@ $p->(qq{
 	$tables
 	INSERT INTO d (id, body) SELECT $rows FROM generate_series(1, 20000) g;
 	INSERT INTO f SELECT $rows FROM generate_series(1, 2000) g;
-	CREATE INDEX d_idx ON d USING bitbm25 (body) WITH (tokenizer = 'whitespace');
-	CREATE INDEX f_idx ON f USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX d_idx ON d USING winnow (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX f_idx ON f USING winnow (body) WITH (tokenizer = 'whitespace');
 	CREATE PUBLICATION pub FOR TABLE d, f;
 });
 # the subscriber's indexes exist before the initial copy, which inserts every row through them
 $s->(qq{
 	$tables
-	CREATE INDEX d_idx ON d USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
-	CREATE INDEX f_idx ON f USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
+	CREATE INDEX d_idx ON d USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
+	CREATE INDEX f_idx ON f USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
 });
 my $connstr = $pub->connstr . ' dbname=postgres';
 $s->("CREATE SUBSCRIPTION sub CONNECTION '$connstr' PUBLICATION pub");
@@ -88,8 +88,8 @@ for my $round (1 .. 4)
 	$s->('VACUUM d; VACUUM f');
 	same("round $round, after VACUUM on the subscriber");
 }
-cmp_ok($s->(q{SELECT bitbm25.index_info('d_idx')->>'generation'}), '>', 10, 'the copy and the apply worker flushed the subscriber\'s pending list again and again');
-$s->(q{SELECT bitbm25.verify('d_idx'); SELECT bitbm25.verify('f_idx')});
+cmp_ok($s->(q{SELECT winnow.index_info('d_idx')->>'generation'}), '>', 10, 'the copy and the apply worker flushed the subscriber\'s pending list again and again');
+$s->(q{SELECT winnow.verify('d_idx'); SELECT winnow.verify('f_idx')});
 $sub->stop;
 $pub->stop;
 done_testing();

@@ -73,7 +73,7 @@ pub(crate) fn pd_table() {
     Spi::run(
         "CREATE TABLE pd (id int, body text);
          INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100 FROM generate_series(1, 1000) g;
-         CREATE INDEX pd_idx ON pd USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)",
+         CREATE INDEX pd_idx ON pd USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)",
     )
     .unwrap();
 }
@@ -84,7 +84,7 @@ pub(crate) fn pd_batch(from: i32) {
 }
 
 /// Each query's answer over `index`'s view equals the exactness reference's
-/// (`bitbm25.test_reference_check`): the view's own parts with its pending rows built afresh, under
+/// (`winnow.test_reference_check`): the view's own parts with its pending rows built afresh, under
 /// the descriptor and metapage it captured. Panics with the first difference.
 pub(crate) fn reference_ok(index: &str, queries: &[&str]) {
     for q in queries {
@@ -93,9 +93,9 @@ pub(crate) fn reference_ok(index: &str, queries: &[&str]) {
     }
 }
 
-/// `bitbm25.test_reference_check(index, q)`: 'ok <answer>' or the first difference.
+/// `winnow.test_reference_check(index, q)`: 'ok <answer>' or the first difference.
 pub(crate) fn reference_check(index: &str, q: &str) -> String {
-    Spi::get_one::<String>(&format!("SELECT bitbm25.test_reference_check('{index}'::regclass, {})", pgrx::spi::quote_literal(q))).unwrap().unwrap()
+    Spi::get_one::<String>(&format!("SELECT winnow.test_reference_check('{index}'::regclass, {})", pgrx::spi::quote_literal(q))).unwrap().unwrap()
 }
 
 /// The engine ids (`ids::pack`) of `table`'s rows where `filter`.
@@ -108,26 +108,26 @@ pub(crate) fn row_ids(table: &str, filter: &str) -> Vec<u64> {
 pub(crate) fn exclusion_swap(index: &str, table: &str) {
     let chain = crate::testing::manifest_of(index).segments[0].chain.chain_id;
     let list = row_ids(table, "id <= 5").iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-    Spi::run(&format!("SELECT bitbm25.test_exclusion_swap('{index}'::regclass, {chain}, ARRAY[{list}]::int8[])")).unwrap();
+    Spi::run(&format!("SELECT winnow.test_exclusion_swap('{index}'::regclass, {chain}, ARRAY[{list}]::int8[])")).unwrap();
 }
 
-/// `bytes` bytes of words that hardly repeat (`bitbm25.test_entropy_text`).
+/// `bytes` bytes of words that hardly repeat (`winnow.test_entropy_text`).
 pub(crate) fn entropy_text(seed: u64, bytes: usize) -> String {
     crate::testing::entropy_text(seed, bytes)
 }
 
 /// 'ok' if `a` and `b` answer every query with the same rows and score bits through their views
-/// (`bitbm25.test_twin_bits`), else the first difference.
+/// (`winnow.test_twin_bits`), else the first difference.
 pub(crate) fn twin_bits(a: &str, b: &str, queries: &[&str]) -> String {
     let list = queries.iter().map(|q| pgrx::spi::quote_literal(q)).collect::<Vec<_>>().join(",");
-    Spi::get_one::<String>(&format!("SELECT bitbm25.test_twin_bits('{a}'::regclass, '{b}'::regclass, ARRAY[{list}]::text[])")).unwrap().unwrap()
+    Spi::get_one::<String>(&format!("SELECT winnow.test_twin_bits('{a}'::regclass, '{b}'::regclass, ARRAY[{list}]::text[])")).unwrap().unwrap()
 }
 
 /// Every statement of `sqls`, with `{t}` replaced by each table, gives the same rows on both
 /// (each row as text, in the statement's order); the first difference otherwise. Before either
 /// runs, its plan is checked (I5): a statement that scans the table must scan it with that table's
-/// bitbm25 index and its scan node, so a twin that silently fell back to a heap scan can't pass for
-/// an index that answers; a statement with no scan of the table (`SELECT bitbm25.index_info(..)`)
+/// winnow index and its scan node, so a twin that silently fell back to a heap scan can't pass for
+/// an index that answers; a statement with no scan of the table (`SELECT winnow.index_info(..)`)
 /// is compared as metadata.
 pub(crate) fn twin_tables(a: &str, b: &str, sqls: &[&str]) -> Result<(), String> {
     let run = |sql: &str| -> Vec<String> {
@@ -149,14 +149,14 @@ pub(crate) fn twin_tables(a: &str, b: &str, sqls: &[&str]) -> Result<(), String>
     Ok(())
 }
 
-/// `table`'s bitbm25 index: the one index of the table that uses the access method.
-fn bitbm25_index_of(table: &str) -> String {
-    let sql = format!("SELECT c.relname::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am m ON m.oid = c.relam WHERE i.indrelid = '{table}'::regclass AND m.amname = 'bitbm25'");
-    Spi::get_one::<String>(&sql).unwrap().unwrap_or_else(|| panic!("{table} has no bitbm25 index"))
+/// `table`'s winnow index: the one index of the table that uses the access method.
+fn winnow_index_of(table: &str) -> String {
+    let sql = format!("SELECT c.relname::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am m ON m.oid = c.relam WHERE i.indrelid = '{table}'::regclass AND m.amname = 'winnow'");
+    Spi::get_one::<String>(&sql).unwrap().unwrap_or_else(|| panic!("{table} has no winnow index"))
 }
 
-/// `EXPLAIN (FORMAT JSON)` of `sql`: every node that scans `table` is a bitbm25 scan on `table`'s
-/// bitbm25 index (a plan with no scan of it passes).
+/// `EXPLAIN (FORMAT JSON)` of `sql`: every node that scans `table` is a winnow scan on `table`'s
+/// winnow index (a plan with no scan of it passes).
 fn plan_uses_index(table: &str, sql: &str) -> Result<(), String> {
     fn scans<'a>(node: &'a serde_json::Value, table: &str, found: &mut Vec<&'a serde_json::Value>) {
         if node["Relation Name"] == table {
@@ -169,11 +169,11 @@ fn plan_uses_index(table: &str, sql: &str) -> Result<(), String> {
     let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) {sql}")).unwrap().unwrap().0;
     let mut found = Vec::new();
     scans(&plan[0]["Plan"], table, &mut found);
-    let index = bitbm25_index_of(table);
+    let index = winnow_index_of(table);
     for node in found {
-        let ours = node["Custom Plan Provider"].as_str().is_some_and(|p| p.starts_with("bitbm25")) && node["Index"] == index.as_str();
+        let ours = node["Custom Plan Provider"].as_str().is_some_and(|p| p.starts_with("winnow")) && node["Index"] == index.as_str();
         if !ours {
-            return Err(format!("{sql}: the plan scans {table} with {} {}, not with its bitbm25 index {index}", node["Node Type"], node["Index Name"]));
+            return Err(format!("{sql}: the plan scans {table} with {} {}, not with its winnow index {index}", node["Node Type"], node["Index Name"]));
         }
     }
     Ok(())

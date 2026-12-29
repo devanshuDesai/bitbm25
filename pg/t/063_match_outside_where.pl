@@ -14,15 +14,15 @@ $node->init;
 $node->append_conf('postgresql.conf', "autovacuum = off\nmax_parallel_workers_per_gather = 0");
 $node->start;
 $node->safe_psql('postgres', q{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE t (id int, body text);
 	INSERT INTO t SELECT g, CASE WHEN g % 10 > 0 THEN 'x' || (g % 3) || ' y' || (g % 5) END FROM generate_series(1, 1000) g;
-	CREATE INDEX t_idx ON t USING bitbm25 (body);
+	CREATE INDEX t_idx ON t USING winnow (body);
 	CREATE TABLE p (id int, body text) PARTITION BY RANGE (id);
 	CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (500);
 	CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (500) TO (2000);
 	INSERT INTO p SELECT * FROM t;
-	CREATE INDEX p_idx ON p USING bitbm25 (body);
+	CREATE INDEX p_idx ON p USING winnow (body);
 	CREATE TABLE plain (id int);
 	INSERT INTO plain VALUES (1), (2);
 	ANALYZE;
@@ -53,7 +53,7 @@ for my $case (
 for my $depth (200, 1000, 2000, 5000, 20000)
 {
 	my ($ret, $out, $err) = $node->psql('postgres', 'SELECT count(*) FROM t WHERE ' . 'coalesce(' x $depth . 'body' . ", '')" x $depth . " ==> 'y2'");
-	like($err, $depth < 1000 ? qr/needs a bitbm25 index/ : qr/needs a bitbm25 index|stack depth limit exceeded|memory exhausted/, "a document $depth deep");
+	like($err, $depth < 1000 ? qr/needs a winnow index/ : qr/needs a winnow index|stack depth limit exceeded|memory exhausted/, "a document $depth deep");
 }
 unlike(slurp_file($node->logfile), qr/terminated by signal/, 'which ends no session');
 my $deep = 'coalesce(' x 200 . 's.body' . ", '')" x 200;
@@ -73,8 +73,8 @@ $s->query_safe(q{SET plan_cache_mode = force_generic_plan;
 	PREPARE any_of(text) AS SELECT count(*) FILTER (WHERE body ==> ANY (ARRAY[$1, 'nosuch'])), count(*) FILTER (WHERE body ==> ANY (ARRAY['X1'])) FROM t HAVING count(*) > 0;
 	PREPARE output(text) AS SELECT count(*) FILTER (WHERE body ==> $1), count(*) FILTER (WHERE body ==> 'X1') FROM (SELECT body FROM t OFFSET 0) s;
 	PREPARE outer_row(text) AS SELECT count(*) FILTER (WHERE (SELECT t.body ==> $1)), count(*) FILTER (WHERE (SELECT t.body ==> 'X1')) FROM t});
-like($s->query_safe("EXPLAIN EXECUTE q('y2')"), qr/bitbm25 count/, 'one from the index');
-unlike($s->query_safe("EXPLAIN EXECUTE r('y2')"), qr/bitbm25/, "one on each row (the index lacks the rows without a text, which count(*) counts)");
+like($s->query_safe("EXPLAIN EXECUTE q('y2')"), qr/winnow count/, 'one from the index');
+unlike($s->query_safe("EXPLAIN EXECUTE r('y2')"), qr/winnow/, "one on each row (the index lacks the rows without a text, which count(*) counts)");
 # what each answers
 sub run_each {
 	my %by = map { $_ => run_plan("EXECUTE $_('y2')") } qw(q r any_of outer_row output);
@@ -97,7 +97,7 @@ sub kept {
 	is(run_plan("SELECT pg_get_viewdef('v')"), $rule, "the view's rule is as written $when");
 }
 my $folded = $node->safe_psql('postgres', "SELECT count(*) FROM t WHERE body ==> 'x1'");
-my $none = 'error: ==> has no bitbm25 index to read its left side with';
+my $none = 'error: ==> has no winnow index to read its left side with';
 is(run_each(), "$hits|$folded", 'a generic plan');
 is(run_each(), "$hits|$folded", 'and again');
 kept($hits, 'before a change');
@@ -114,11 +114,11 @@ is(run_each(), "$hits|$folded", 'and back');
 $node->safe_psql('postgres', 'DROP INDEX t_idx');
 is(run_each(), $none, 'once it is dropped');
 kept($none, 'once it is dropped');
-$node->safe_psql('postgres', 'CREATE INDEX t_again ON t USING bitbm25 (body)');
+$node->safe_psql('postgres', 'CREATE INDEX t_again ON t USING winnow (body)');
 is(run_each(), "$hits|$folded", 'by an index of another name');
 kept($hits, 'by an index of another name');
 $node->safe_psql('postgres', 'DROP INDEX t_again');
-$node->safe_psql('postgres', "CREATE INDEX t_ws ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve')");
+$node->safe_psql('postgres', "CREATE INDEX t_ws ON t USING winnow (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve')");
 is(run_each(), "$hits|0", 'and read as the next index reads it');
 $s->quit;
 
@@ -127,15 +127,15 @@ $s->quit;
 $node->safe_psql('postgres', q{
 	CREATE TABLE w (id int, k int, body text);
 	INSERT INTO w SELECT g, g % 7, CASE WHEN g % 10 > 0 THEN 'x' || (g % 3) || ' y' || (g % 5) END FROM generate_series(1, 20000) g;
-	CREATE INDEX w_idx ON w USING bitbm25 (body, k, id);
+	CREATE INDEX w_idx ON w USING winnow (body, k, id);
 });
 my $agg = "SELECT k, count(*), count(*) FILTER (WHERE body ==> 'y2 x1'), sum(id) FILTER (WHERE NOT body ==> 'y2') FROM w GROUP BY k ORDER BY k";
-like($node->safe_psql('postgres', "EXPLAIN $agg"), qr/bitbm25 count/, 'planned from the index');
+like($node->safe_psql('postgres', "EXPLAIN $agg"), qr/winnow count/, 'planned from the index');
 sub same { # in `$s` (its snapshot), or a new session
 	my ($name, $s) = @_;
 	my $run = sub { return $s ? $s->query_safe($_[0]) : $node->safe_psql('postgres', $_[0]) };
-	my $own = $run->("SET bitbm25.enable_aggregate_scan = off; $agg");
-	is($run->("SET bitbm25.enable_aggregate_scan = on; $agg"), $own, $name);
+	my $own = $run->("SET winnow.enable_aggregate_scan = off; $agg");
+	is($run->("SET winnow.enable_aggregate_scan = on; $agg"), $own, $name);
 	return $own;
 }
 my $first = same('no page all-visible');
@@ -161,19 +161,19 @@ $_->quit for $old, $writer;
 $node->safe_psql('postgres', q{
 	CREATE TABLE n (id int, body text);
 	INSERT INTO n SELECT g, CASE WHEN g % 10 > 0 THEN 'x' || g % 3 END FROM generate_series(1, 2000) g;
-	CREATE INDEX n_idx ON n USING bitbm25 (body); ANALYZE n;
+	CREATE INDEX n_idx ON n USING winnow (body); ANALYZE n;
 });
 my $counts = "SELECT count(*), count(*) FILTER (WHERE body ==> 'x1') FROM n";
 $old = $node->background_psql('postgres');
 $old->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1');
 $node->safe_psql('postgres', 'DELETE FROM n WHERE body IS NULL; ALTER TABLE n ALTER body SET NOT NULL');
 is($old->query_safe($counts), '2000|600', 'an old snapshot counts the rows that were there');
-unlike($old->query_safe("EXPLAIN $counts"), qr/bitbm25 count/, 'by the table');
-like($node->safe_psql('postgres', "EXPLAIN $counts"), qr/bitbm25 count/, 'a new one by the index');
+unlike($old->query_safe("EXPLAIN $counts"), qr/winnow count/, 'by the table');
+like($node->safe_psql('postgres', "EXPLAIN $counts"), qr/winnow count/, 'a new one by the index');
 is($node->safe_psql('postgres', $counts), '1800|600', 'those that are');
 $old->query_safe('COMMIT');
 is($old->query_safe($counts), '1800|600', 'as the old session does from then on');
-like($old->query_safe("EXPLAIN $counts"), qr/bitbm25 count/, 'by the index too');
+like($old->query_safe("EXPLAIN $counts"), qr/winnow count/, 'by the index too');
 $old->quit;
 
 $node->stop;

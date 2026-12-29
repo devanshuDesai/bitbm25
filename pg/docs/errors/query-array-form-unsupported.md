@@ -30,5 +30,5 @@ For `ANY`, `EXISTS (SELECT 1 FROM unnest(arr) AS q(t) WHERE col ==> q.t)` return
 
 ```
 ERROR:  ==> ALL (..) isn't a TIN form: not supported
-HINT:  Rewrite with unnest: EXISTS (SELECT 1 FROM unnest(arr) AS q(t) WHERE col ==> q.t) for ANY; the docs page gives the ALL form and its NULL-element caveat.  See bitbm25 error query-array-form-unsupported.
+HINT:  Rewrite with unnest: EXISTS (SELECT 1 FROM unnest(arr) AS q(t) WHERE col ==> q.t) for ANY; the docs page gives the ALL form and its NULL-element caveat.  See winnow error query-array-form-unsupported.
 ```

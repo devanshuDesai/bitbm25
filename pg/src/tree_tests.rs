@@ -5,9 +5,9 @@
 mod tests {
     use pgrx::prelude::*;
 
-    /// The tree the planner built for `sql`'s bitbm25 scan.
+    /// The tree the planner built for `sql`'s winnow scan.
     fn tree(sql: &str) -> String {
-        Spi::get_one::<String>(&format!("SELECT bitbm25.test_tree({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap_or_default()
+        Spi::get_one::<String>(&format!("SELECT winnow.test_tree({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap_or_default()
     }
 
     /// Table d(id, title, body, price int4, at timestamptz, category text, category_c text C,
@@ -16,12 +16,12 @@ mod tests {
     /// category_c 3, during 4, nums 5, flag 6.
     fn setup() {
         Spi::run(
-            r#"SELECT bitbm25.test_allow_any_shape(true);
+            r#"SELECT winnow.test_allow_any_shape(true);
                CREATE TABLE d (id int, title text, body text, price int4, at timestamptz, category text, category_c text COLLATE "C",
                                note text, during tstzrange, nums int4[], flag bool, v varchar(20), meta jsonb);
-               CREATE INDEX d_idx ON d USING bitbm25 (title, body, price, at, category bitbm25_keyword_ops,
-                               category_c bitbm25_keyword_ops, during, nums, flag, v, meta);
-               SELECT bitbm25.test_allow_any_shape(false)"#,
+               CREATE INDEX d_idx ON d USING winnow (title, body, price, at, category winnow_keyword_ops,
+                               category_c winnow_keyword_ops, during, nums, flag, v, meta);
+               SELECT winnow.test_allow_any_shape(false)"#,
         )
         .unwrap();
     }
@@ -38,10 +38,10 @@ mod tests {
     #[pg_test]
     fn candidates_and_narrowing() {
         setup();
-        assert_eq!(Spi::get_one::<String>("SELECT bitbm25.test_candidate('SELECT * FROM d WHERE body ==> ''a'' OR note = ''x''')").unwrap().unwrap(), "And(Or(Leaf 0, True)) admits every row");
-        assert_eq!(Spi::get_one::<String>("SELECT bitbm25.test_candidate('SELECT * FROM d WHERE body ==> ''a'' AND note = ''x''')").unwrap().unwrap(), "And(Leaf 0) narrows");
+        assert_eq!(Spi::get_one::<String>("SELECT winnow.test_candidate('SELECT * FROM d WHERE body ==> ''a'' OR note = ''x''')").unwrap().unwrap(), "And(Or(Leaf 0, True)) admits every row");
+        assert_eq!(Spi::get_one::<String>("SELECT winnow.test_candidate('SELECT * FROM d WHERE body ==> ''a'' AND note = ''x''')").unwrap().unwrap(), "And(Leaf 0) narrows");
         assert_eq!(
-            Spi::get_one::<String>("SELECT bitbm25.test_candidate('SELECT * FROM d WHERE title ==> ''b'' AND (body ==> ''a'' OR note = ''x'')')").unwrap().unwrap(),
+            Spi::get_one::<String>("SELECT winnow.test_candidate('SELECT * FROM d WHERE title ==> ''b'' AND (body ==> ''a'' OR note = ''x'')')").unwrap().unwrap(),
             "And(Leaf 0, Or(Leaf 1, True)) narrows"
         );
     }
@@ -50,8 +50,8 @@ mod tests {
     fn leaf_ordinals() {
         setup();
         assert_eq!(tree("SELECT * FROM d WHERE (body ==> 'a' OR price > 3) AND (body ==> 'a' OR title ==> 'b')"), "And(Or(Leaf 0, Filter Cmp(Gt) col 0), Or(Leaf 1, Leaf 2))");
-        assert_eq!(Spi::get_one::<String>("SELECT bitbm25.test_implied('SELECT * FROM d WHERE body ==> ''a'' AND price > 3')").unwrap().unwrap(), "[0]");
-        assert_eq!(Spi::get_one::<String>("SELECT bitbm25.test_implied('SELECT * FROM d WHERE (body ==> ''a'' OR price > 3) AND title ==> ''b''')").unwrap().unwrap(), "[1]");
+        assert_eq!(Spi::get_one::<String>("SELECT winnow.test_implied('SELECT * FROM d WHERE body ==> ''a'' AND price > 3')").unwrap().unwrap(), "[0]");
+        assert_eq!(Spi::get_one::<String>("SELECT winnow.test_implied('SELECT * FROM d WHERE (body ==> ''a'' OR price > 3) AND title ==> ''b''')").unwrap().unwrap(), "[1]");
         assert_eq!(
             tree("SELECT * FROM d WHERE (body ==> 'a') IS NOT TRUE AND title ==> 'b'"),
             "And(Residual(Unrecognized), Leaf 1)",
@@ -107,7 +107,7 @@ mod tests {
         setup();
         Spi::run(r#"INSERT INTO d (id, meta) VALUES (1, '{"a": 1}')"#).unwrap();
         assert_eq!(
-            Spi::get_one::<String>("SELECT bitbm25.test_candidate_impure('SELECT * FROM d WHERE NOT ((meta->>''a'')::bigint > 1) AND body ==> ''x''')").unwrap().unwrap(),
+            Spi::get_one::<String>("SELECT winnow.test_candidate_impure('SELECT * FROM d WHERE NOT ((meta->>''a'')::bigint > 1) AND body ==> ''x''')").unwrap().unwrap(),
             "And(Leaf 0)"
         );
     }
@@ -116,7 +116,7 @@ mod tests {
     fn relabel_and_expression_columns() {
         setup();
         assert_eq!(tree("SELECT * FROM d WHERE v ==> 'x'"), "And(Leaf 0)");
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE e (body text, k varchar(10)); CREATE INDEX e_idx ON e USING bitbm25 (lower(body), k bitbm25_keyword_ops)").unwrap();
+        Spi::run("SELECT winnow.test_allow_any_shape(true); CREATE TABLE e (body text, k varchar(10)); CREATE INDEX e_idx ON e USING winnow (lower(body), k winnow_keyword_ops)").unwrap();
         assert_eq!(tree("SELECT * FROM e WHERE lower(body) ==> 'x' AND k = 'y'"), "And(Leaf 0, Filter Cmp(Eq) col 0)");
     }
 
@@ -142,7 +142,7 @@ mod tests {
             // query shape: an ==> ANY leaf (array flags) and a NOT over one
             "SELECT * FROM d WHERE body ==> ANY(ARRAY['a', 'b']) AND NOT (title ==> ANY(ARRAY['c']))",
         ] {
-            assert_eq!(Spi::get_one::<bool>(&format!("SELECT bitbm25.test_tree_round_trip({})", pgrx::spi::quote_literal(q))).unwrap(), Some(true), "{q}");
+            assert_eq!(Spi::get_one::<bool>(&format!("SELECT winnow.test_tree_round_trip({})", pgrx::spi::quote_literal(q))).unwrap(), Some(true), "{q}");
         }
     }
 }

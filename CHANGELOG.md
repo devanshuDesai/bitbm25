@@ -1,6 +1,6 @@
 # Changelog
 
-This file records the user-visible changes to the bitbm25 engine and to pg_bitbm25, its Postgres
+This file records the user-visible changes to the winnow engine and to pg_winnow, its Postgres
 extension. It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version numbers
 follow [docs/versioning.md](docs/versioning.md).
 
@@ -10,16 +10,23 @@ engine as it stood at commit 39367f4, so the engine's first release needs a late
 
 ## Unreleased
 
-Everything in this section is new since 0.1.0. The largest addition is pg_bitbm25, the Postgres
+Everything in this section is new since 0.1.0. The largest addition is pg_winnow, the Postgres
 extension, whose reference is [pg/README.md](pg/README.md). The extension is at 0.1.1. Earlier builds
 of it from `main` called themselves 0.1.0, and
 [pg/docs/upgrading.md](pg/docs/upgrading.md) says how to upgrade from one.
 
+### Renamed
+
+The project was named bitbm25 until December 2026. The extension is now `pg_winnow`, and its index method,
+schema and settings are `winnow`. The engine's package is `winnow-core`, and its Rust library and Python
+module are `winnow`. No release had the old name. An installation built from `main` under it can't be
+upgraded in place: [pg/docs/upgrading.md](pg/docs/upgrading.md#from-a-build-named-bitbm25) says how to move.
+
 ### Postgres extension
 
-- An index access method named `bitbm25`, for Postgres 17 and 18. `CREATE EXTENSION pg_bitbm25`
+- An index access method named `winnow`, for Postgres 17 and 18. `CREATE EXTENSION pg_winnow`
   needs no `shared_preload_libraries` entry and no settings.
-- The `==>` operator on `text` and `text[]`. A bitbm25 index says how both sides are read. With no
+- The `==>` operator on `text` and `text[]`. A winnow index says how both sides are read. With no
   index on the column, the query is an error, never a guessed analyzer. In `WHERE` and `ON` the
   index finds the rows. In a select list, `CASE`, `ORDER BY`, `GROUP BY`, `HAVING`, an aggregate's or
   a window's `FILTER`, `UPDATE .. SET`, `RETURNING`, a `MERGE` condition, `ON CONFLICT DO UPDATE` and a
@@ -27,7 +34,7 @@ of it from `main` called themselves 0.1.0, and
   subquery on a row of the outer query: `(SELECT count(*) FROM alerts a WHERE d.body ==> a.query)`, and on
   the output of a subquery with `LIMIT`, `DISTINCT` or `GROUP BY`, in `WHERE` too, if the output column
   is plainly a table's column.
-- `bitbm25.score(ctid)`, the row's exact BM25 score for the `==>` on its table, readable above that
+- `winnow.score(ctid)`, the row's exact BM25 score for the `==>` on its table, readable above that
   table's scan. A join can score each table separately. A call evaluated where no scan in the
   query searches raises `score-without-search`, and one that the planner can't bind to its table's
   searching scan raises `score-unbound`. An `ORDER BY` of the score of a table with no `==>` can
@@ -37,7 +44,7 @@ of it from `main` called themselves 0.1.0, and
   to check the visibility of matching rows on pages that aren't all-visible.
 - Index pages follow the WAL rules of Postgres's own indexes, so crash recovery, streaming
   replicas and base backups work for them as for any index.
-- Cache files. Each server keeps a copy of each segment's bytes in `$PGDATA/bitbm25_cache`, and
+- Cache files. Each server keeps a copy of each segment's bytes in `$PGDATA/winnow_cache`, and
   every backend maps that file. A build, a flush or a merge tries to write the cache files of the
   segments it publishes. In a transaction whose inserts flush more than once, only the first flush
   does, unless the index has `merge_on_insert`. One backend builds a missing file from the pages
@@ -53,21 +60,21 @@ of it from `main` called themselves 0.1.0, and
 - Index option `pending_analyzed`, off by default. With it, an insert stores each row's analyzed
   terms, so queries and flushes don't analyze the row again.
 - Index option `merge_on_insert`, off by default. With it, a statement that flushed the pending list
-  merges segments once at its end, within `maintenance_work_mem`. `bitbm25.backend_merges()` counts
-  this backend's attempts by outcome, `bitbm25.backend_flushes()` its flushes, and
-  `bitbm25.segment_count(index)` returns the index's number of segments.
+  merges segments once at its end, within `maintenance_work_mem`. `winnow.backend_merges()` counts
+  this backend's attempts by outcome, `winnow.backend_flushes()` its flushes, and
+  `winnow.segment_count(index)` returns the index's number of segments.
 - VACUUM frees the page claims of writers that died, excludes dead rows, flushes the pending list,
   merges segments as the engine's merge plan and the merge options say, and recycles pages. It
   estimates each merge's memory against `maintenance_work_mem`, merges a run that needs more in parts
   that fit, and limits the work it spends on merges that turn out not to fit.
 - VACUUM and merges check the checksum of what they read of a segment's cache file. A damaged file is
   removed, and the server log gets a line with `cache-file-mismatch`.
-- A backend refuses to write a bitbm25 index while a live backend of another build of the library may
+- A backend refuses to write a winnow index while a live backend of another build of the library may
   write one, and a parallel worker refuses a leader of another build. The error is `restart-required`,
   SQLSTATE 55006. An upgrade therefore needs a restart of Postgres, as
   [pg/docs/upgrading.md](pg/docs/upgrading.md) describes. Builds from before this check, such as
   0.1.0, are not detected.
-- Wait events `Bitbm25CacheFileWrite`, `Bitbm25CacheFileSync` and `Bitbm25StructureLock`, of type
+- Wait events `WinnowCacheFileWrite`, `WinnowCacheFileSync` and `WinnowStructureLock`, of type
   `Extension`.
 - Index options `k1`, `b`, `positions`, `max_mutable_segment_size`, `dead_percent_threshold`,
   `engine_tuning`, `order_field` and `retired`.
@@ -81,20 +88,20 @@ of it from `main` called themselves 0.1.0, and
   streaming replicas. On a replica, a query that meets an index page that replay has reused reads
   the index again, and answers exactly for its own snapshot. SQLSTATE 40001 is left for the client to
   retry when that happens on each of three tries, in a process of a parallel query once the leader
-  has shared its view, or in `bitbm25.verify`.
+  has shared its view, or in `winnow.verify`.
 - `pg_upgrade` carries an index to a new major version of Postgres, by `--copy`, `--link` or `--swap`,
   and every query answers as before. Dumps, and databases copied from a template or moved to another
   tablespace, are tested too. [docs/versioning.md](docs/versioning.md#major-upgrades-of-postgres) gives
   the steps.
 - An hourly sweep removes the cache files of databases that were dropped or moved out of a tablespace,
   and those of dropped or moved indexes that no other index's queries would sweep.
-- `bitbm25.verify(index, deep)` checks the segments of an index's current manifest, their
+- `winnow.verify(index, deep)` checks the segments of an index's current manifest, their
   exclusions, the pending list and those segments' cache files on the server where it runs. It
   reports the first problem and repairs nothing.
-  `bitbm25.cache_bytes(index)` returns the sum of the lengths of the regular files in the index's
+  `winnow.cache_bytes(index)` returns the sum of the lengths of the regular files in the index's
   cache directory.
 - Errors raised through the extension's diagnostic catalog have a stable id, a SQLSTATE, a HINT
-  that names the id, and a page in `pg/docs/errors/`. `bitbm25.explain_error(id)` returns that
+  that names the id, and a page in `pg/docs/errors/`. `winnow.explain_error(id)` returns that
   page. Some errors the extension raises directly, and Postgres's own errors such as a numeric
   overflow, have no id.
 
@@ -112,10 +119,10 @@ of it from `main` called themselves 0.1.0, and
   outside the HINT's database and cluster or when the old index is no longer valid and active, finds
   the old index by its OID and checks the new one before it swaps them. For an index attached to a
   partitioned index, the HINT names the partitioned index to build again.
-- `bitbm25.fuzzy_transposition_cost = 1` counts a swap of neighbouring characters as one edit
+- `winnow.fuzzy_transposition_cost = 1` counts a swap of neighbouring characters as one edit
   instead of two.
 - In the engine, `Query::parse_tin`, `Query::parse_tin_field` and `Query::parse_tin_leaf` read
-  TINQL. A TINQL error carries a stable id, read with `bitbm25::diagnostic`. A syntax error also
+  TINQL. A TINQL error carries a stable id, read with `winnow::diagnostic`. A syntax error also
   carries the span of the query text, and some later errors carry none.
 
 ### Analysis
@@ -132,17 +139,17 @@ of it from `main` called themselves 0.1.0, and
 - Tokenizers with large data are cargo features, off in a source build: `icu`, `jieba`,
   `chinese-convert`, `lindera-ja`, `lindera-ko` and `lindera-zh`. An index that names a tokenizer
   the build lacks fails with `analyzer-not-built`.
-- `bitbm25.expand_synonyms` rewrites the words a user typed with alternatives from Solr-format
-  rules. `bitbm25.check_synonym_rule` checks one rule.
-- The event trigger `bitbm25_check_create_index` checks analysis options before `CREATE INDEX`
+- `winnow.expand_synonyms` rewrites the words a user typed with alternatives from Solr-format
+  rules. `winnow.check_synonym_rule` checks one rule.
+- The event trigger `winnow_check_create_index` checks analysis options before `CREATE INDEX`
   runs.
 - In the engine, `ANALYSIS_VERSION` changes whenever any analyzer's output changes. The extension
   refuses an index whose text fields were analyzed under another analysis version.
 
 ### Covering and facets
 
-- Operator classes `bitbm25_text_ops`, `bitbm25_text_array_ops`, `bitbm25_json_ops`,
-  `bitbm25_column_ops` and `bitbm25_keyword_ops`. One index covers several text fields, `jsonb`
+- Operator classes `winnow_text_ops`, `winnow_text_array_ops`, `winnow_json_ops`,
+  `winnow_column_ops` and `winnow_keyword_ops`. One index covers several text fields, `jsonb`
   key paths discovered as rows arrive, and typed columns: integers, floats, `numeric` of any
   precision, `bool`, `uuid`, dates and timestamps; the ranges `int4range`, `int8range`,
   `numrange`, `daterange`, `tsrange` and `tstzrange`; and arrays of the scalar types. A covered
@@ -155,7 +162,7 @@ of it from `main` called themselves 0.1.0, and
   `percentile_disc`, `array_agg`, `string_agg`, and the standard deviation and variance aggregates
   over integers and `numeric`, without `DISTINCT`. Aggregates may have `FILTER` clauses, and the
   query may group by one or more covered columns. `EXPLAIN` then shows
-  `Custom Scan (bitbm25 count)`, and otherwise may say why the planner declined. Float results and
+  `Custom Scan (winnow count)`, and otherwise may say why the planner declined. Float results and
   some results over unconstrained `numeric` can differ from Postgres's, as
   [Documented differences](pg/README.md#documented-differences) lists.
 - An aggregate in the index that needs more memory than four times `work_mem` writes its rows to
@@ -172,57 +179,57 @@ of it from `main` called themselves 0.1.0, and
   from the whole index when that costs less than testing each row, and the index holds every row: it
   covers a column besides its texts, or a text column is `NOT NULL`. In the engine this is `Search::aggregate_spilling`, over files that the host
   gives it (`Tapes`).
-- `bitbm25.facet(value, top)`, an aggregate that counts values into JSON buckets. Beside a top-k
-  query whose order the scan gives, `count(*) OVER ()` and `bitbm25.facet(...) OVER ()` over empty
+- `winnow.facet(value, top)`, an aggregate that counts values into JSON buckets. Beside a top-k
+  query whose order the scan gives, `count(*) OVER ()` and `winnow.facet(...) OVER ()` over empty
   windows can be computed once over every match in the index.
-- `bitbm25.enable_aggregate_scan = off` leaves every aggregate and facet to Postgres.
+- `winnow.enable_aggregate_scan = off` leaves every aggregate and facet to Postgres.
 
 ### Query shape
 
 - Boosts `^N`, negative ones included, constant scores `(q)^=c`, and `AT LEAST n OF [...]`.
 - `col ==> ANY (ARRAY[...])` as one leaf, with SQL's three-valued `= ANY`. Outside `WHERE` and `ON` it
   tests each row, as `==>` does there.
-- `bitbm25.disjunction_max(ARRAY[...], tie_breaker)`.
+- `winnow.disjunction_max(ARRAY[...], tie_breaker)`.
 - Joins. A `LATERAL` subquery searches once per outer row and scores each search. A join clause
   such as `p.body ==> a.topics` plans a parameterized scan inside a nested loop, and
-  `bitbm25.match_bound` evaluates it at a hash or merge join. There it now refuses an index whose
+  `winnow.match_bound` evaluates it at a hash or merge join. There it now refuses an index whose
   options changed since it was built (`reindex-required`), as a search in `WHERE` does, where it
   answered by the old options before: run `REINDEX INDEX <index>`.
-- The planner can combine several bitbm25 indexes in one query into one scan, which intersects or
-  unites their results. Some ordered plans of `ORDER BY bitbm25.score(ctid) DESC LIMIT k` over
+- The planner can combine several winnow indexes in one query into one scan, which intersects or
+  unites their results. Some ordered plans of `ORDER BY winnow.score(ctid) DESC LIMIT k` over
   several indexes stop once the k-th row is certain. Others read every candidate, or read the heap
   row of each candidate to probe another index's leaves. A query that no such plan takes runs the
   matcher scan, which row-level security refuses over an index with expressions or a predicate.
 - A restriction that another Postgres index answers can be read as that index's bitmap in the same
-  scan. `bitbm25.enable_index_probe`, on by default, controls it.
-- A bitbm25 index that covers the filtered columns can compete with other plans for those filters,
+  scan. `winnow.enable_index_probe`, on by default, controls it.
+- A winnow index that covers the filtered columns can compete with other plans for those filters,
   even in a query with no `==>`.
-- `bitbm25.alias(col, 'name')` indexes one column under a second analysis.
+- `winnow.alias(col, 'name')` indexes one column under a second analysis.
 - The matcher scan, a heap scan that tests each row, answers trees no index narrows.
-  `bitbm25.enable_matcher_scan = off` makes such a query an error instead.
-- `bitbm25.planner_warnings = on` reports, as NOTICEs, what the planner didn't push down.
+  `winnow.enable_matcher_scan = off` makes such a query an error instead.
+- `winnow.planner_warnings = on` reports, as NOTICEs, what the planner didn't push down.
 
 ### Functions
 
-- Highlighting with `bitbm25.highlight`, `highlight_ansi` and `highlight_info`. A call with no
+- Highlighting with `winnow.highlight`, `highlight_ansi` and `highlight_info`. A call with no
   `query` argument binds the statement's `==>` on the same column, on the same expression, or on the
   same `jsonb` sub-field. The call takes its analysis from the index key that answers that `==>`.
-- `begin_tag` in `bitbm25.highlight` can hold `$QUERY_PART`, the parts of the query that matched, with `; `
+- `begin_tag` in `winnow.highlight` can hold `$QUERY_PART`, the parts of the query that matched, with `; `
   between them, and `$QUERY_LABEL`, the same as names for CSS classes: `"t1 t2"` is `t1-t2`, with no `-`
   at either end.
-- Snippets with `bitbm25.snippet`, `snippets` and `snippet_positions`.
-- `bitbm25.highlight_memory_limit`, 1 GB by default, limits the memory of one highlight or snippet
+- Snippets with `winnow.snippet`, `snippets` and `snippet_positions`.
+- `winnow.highlight_memory_limit`, 1 GB by default, limits the memory of one highlight or snippet
   call that grows with its document and its query. A call that would pass it fails with
   `highlight-memory-limit`, SQLSTATE 53400. Only a superuser can change the setting.
   [The error's page](pg/docs/errors/highlight-memory-limit.md) lists what the limit covers and how long
   a text each function serves by default.
 - `highlight_ansi` wraps lines in one pass, and a cancel or `statement_timeout` ends it.
-- `bitbm25.tokenize` and `bitbm25.maybe_quote`.
-- Inspection with `bitbm25.explain_query`, `bitbm25.index_info` and their `_text` forms.
-- Scoring controls: `bitbm25.score(ctid, dense_ratio, k1, b, term_add, term_replace)`,
-  `bitbm25.max_score`, `bitbm25.explain_score`, `bitbm25.score_inspect`, and the index option
+- `winnow.tokenize` and `winnow.maybe_quote`.
+- Inspection with `winnow.explain_query`, `winnow.index_info` and their `_text` forms.
+- Scoring controls: `winnow.score(ctid, dense_ratio, k1, b, term_add, term_replace)`,
+  `winnow.max_score`, `winnow.explain_score`, `winnow.score_inspect`, and the index option
   `score_stop_words`.
-- `bitbm25.more_like_this(index, document)`. For a `text` document it returns a TINQL string, and
+- `winnow.more_like_this(index, document)`. For a `text` document it returns a TINQL string, and
   for a `jsonb` document a `jsonb` mapping of fields to queries. For `text` input on an index with
   several text fields, name the field with `field`.
 - A page for each function in `pg/docs/functions/`, listed in `pg/docs/llms.txt`.
@@ -234,14 +241,14 @@ of it from `main` called themselves 0.1.0, and
   `Heap Fetches`, `Heap Pages`, `Cache Files Mapped`, `Cache Files Built` and
   `Pending Rows Searched`, and the pending rows' preparation in `Pending Prepared`,
   `Pending Built`, `Pending Claims`, `Pending Bytes`, `Pending Peak` and `Pending Rewritten`.
-- Five switches, each off by default: `bitbm25.enable_read_stream`, `bitbm25.enable_index_only`,
-  `bitbm25.enable_join_limit_hint`, `bitbm25.enable_pending_reuse` and
-  `bitbm25.enable_generic_order_pushdown`.
+- Five switches, each off by default: `winnow.enable_read_stream`, `winnow.enable_index_only`,
+  `winnow.enable_join_limit_hint`, `winnow.enable_pending_reuse` and
+  `winnow.enable_generic_order_pushdown`.
 - Planner costs calibrated against measured scans. The heap pages of a scan in score or column order
   are priced as Postgres prices an index scan's, and a `LIMIT` is priced by the rows it returns.
 - Parallel `CREATE INDEX` and `REINDEX` with the workers Postgres plans for them, controlled by
-  `bitbm25.enable_parallel_build`. A parallel build falls back to a serial one when no worker
-  starts. A build that takes at least `bitbm25.build_summary_min_duration`, one minute by default,
+  `winnow.enable_parallel_build`. A parallel build falls back to a serial one when no worker
+  starts. A build that takes at least `winnow.build_summary_min_duration`, one minute by default,
   ends with a summary NOTICE, and `pg_stat_progress_create_index` names its phases.
 - `CREATE INDEX` and `REINDEX` stay within `maintenance_work_mem`, whatever the table's size, down to
   the few hundred kilobytes that a build needs. The row being read isn't counted: one of 50 MB takes
@@ -273,20 +280,20 @@ of it from `main` called themselves 0.1.0, and
   matching rows, each by its own page, and no longer sorts those on pages that are. It does so only
   while that pays: once fewer than about one in four of the rows it asked about were on such a page,
   the count asks about no more single rows, and sorts the rest as before.
-- Parallel scans under Gather and Gather Merge, capped by `bitbm25.max_parallel_workers`, which is
+- Parallel scans under Gather and Gather Merge, capped by `winnow.max_parallel_workers`, which is
   0 by default. A parallel scan returns the rows and scores a serial one returns. Under a `LIMIT`,
   it can keep other rows among those tied on every `ORDER BY` key, so add a unique key to the
   `ORDER BY` for reproducible results.
 - Index options `target_segment_count` and `max_merged_segment_size`.
 - Partitioned tables and inheritance parents. Each partition has its own index, and
-  `ORDER BY bitbm25.score(ctid) DESC LIMIT k` over the parent runs as a Merge Append.
-  `bitbm25.partition_statistics = global` scores the partitions of a declaratively partitioned
+  `ORDER BY winnow.score(ctid) DESC LIMIT k` over the parent runs as a Merge Append.
+  `winnow.partition_statistics = global` scores the partitions of a declaratively partitioned
   table with all of their statistics summed, through compatible, valid indexes attached to one
-  partitioned index. Inheritance parents, scoring options and `bitbm25.explain_score` can't use
+  partitioned index. Inheritance parents, scoring options and `winnow.explain_score` can't use
   global statistics.
 - Index option `partition_by`, with which a build or flush writes the rows of each range of a key
   to their own segments, so a filter on the key can skip searching whole segments.
-- `bitbm25.prewarm(index, mode)` builds the missing cache files of the index's current segments and
+- `winnow.prewarm(index, mode)` builds the missing cache files of the index's current segments and
   reads the files through.
 - A keyword filter looks its constants up in a segment's dictionary once a segment, not once for each
   64 rows. Patterns that every term is tested against (such as `*foo*`) and filters with the empty
@@ -310,7 +317,7 @@ of it from `main` called themselves 0.1.0, and
   feature, and checks that `lindera_zh` is refused and that no function or setting named with the
   `test_` prefix is present.
 - Each package installs the licences and notices of the code and data it embeds under
-  `pg_config --docdir`, in `extension/pg_bitbm25/`. The Homebrew formula installs them in its own
+  `pg_config --docdir`, in `extension/pg_winnow/`. The Homebrew formula installs them in its own
   `doc` directory.
 
 ### Engine and Python
@@ -320,7 +327,7 @@ of it from `main` called themselves 0.1.0, and
   `tests/contract.rs` checks every promise through it.
 - Positions and phrase queries, and prefix, wildcard, fuzzy and regex patterns.
 - Several text fields per segment, covered columns, filters, sort keys and aggregates.
-- `bitbm25::highlight` and `bitbm25::snippet`, which work from a row's text alone.
+- `winnow::highlight` and `winnow::snippet`, which work from a row's text alone.
 - `Highlighter` prepares a set of queries once for many rows. `Highlighter::bound` gives the most heap
   that a highlight of a value can use, and `Highlighter::highlights_within` holds a highlight to a
   `Budget`.
@@ -335,10 +342,10 @@ of it from `main` called themselves 0.1.0, and
   `Builder::as_one_build` and `Merge::as_one_build` give a build's rows one order, however its files
   split them. `BuildMerge` makes that merge's segment inside a memory budget, and `BuildMerge::tuning`
   takes the tuning that the build gave its builders.
-- In Python, `bitbm25.build` writes an index file from batches of rows, several at once on its
+- In Python, `winnow.build` writes an index file from batches of rows, several at once on its
   threads, through temporary segments. Its final merge holds arrays that grow with the number of
-  rows. `bitbm25.highlight` and
-  `bitbm25.snippet` are new. `Index` takes `positions`, and its `top_k` and `count` take
+  rows. `winnow.highlight` and
+  `winnow.snippet` are new. `Index` takes `positions`, and its `top_k` and `count` take
   `phrase=True`.
 
 ### Changed

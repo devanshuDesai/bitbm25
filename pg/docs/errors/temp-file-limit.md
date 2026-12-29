@@ -1,6 +1,6 @@
 # temp-file-limit
 
-Postgres raises this error, not pg_bitbm25, so its message names no page here.
+Postgres raises this error, not pg_winnow, so its message names no page here.
 
 ## Message
 
@@ -34,7 +34,7 @@ index.
 
 An aggregate computed in the index writes temporary files when its groups and states need more memory
 than four times `work_mem`. For each matching row it writes 8 bytes, 4 more for each 32 different
-`FILTER`s, and 4 more for an aggregate ordered by `bitbm25.score`. It splits the rows into parts, and
+`FILTER`s, and 4 more for an aggregate ordered by `winnow.score`. It splits the rows into parts, and
 splits a part that still doesn't fit again. (A facet over an array splits its elements, 4 bytes more for
 each.)
 
@@ -66,7 +66,7 @@ Raise `temp_file_limit`, which only a superuser or a role granted `SET` on it ca
 - For a build, a `maintenance_work_mem` that holds the whole table saves the merge and its files. More
   parallel workers divide the runs among more processes.
 - For an aggregate, raise `work_mem` for the statement, so that it writes less or nothing. `SET
-  bitbm25.enable_aggregate_scan = off` leaves the aggregate to Postgres, whose HashAggregate and sorts
+  winnow.enable_aggregate_scan = off` leaves the aggregate to Postgres, whose HashAggregate and sorts
   have the same limit.
 
 ## Example

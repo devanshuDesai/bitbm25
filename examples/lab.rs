@@ -18,8 +18,8 @@
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
-use bitbm25::lab::{Index, Order};
-use bitbm25::{Analyzer, Builder, Query};
+use winnow::lab::{Index, Order};
+use winnow::{Analyzer, Builder, Query};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -31,19 +31,19 @@ fn main() -> std::io::Result<()> {
             let threads = std::env::var("THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or(4);
             let lines = BufReader::with_capacity(1 << 20, std::fs::File::open(&args[2])?).lines().take(limit);
             let builder = || {
-                let mut o = bitbm25::BuildOptions::default();
+                let mut o = winnow::BuildOptions::default();
                 (o.analyzer, o.positions) = (Analyzer::whitespace(), !opt("nopos"));
                 o.tuning = if order == Order::Added { "order=added" } else { "order=length" }.into();
                 Builder::new(o)
             };
-            bitbm25::build_file(&args[4], lines.enumerate().map(|(i, l)| l.map(|l| (i as u64, l))), builder, threads)?;
+            winnow::build_file(&args[4], lines.enumerate().map(|(i, l)| l.map(|l| (i as u64, l))), builder, threads)?;
             let idx = Index::open(&args[4])?;
             println!("{} docs  {threads} threads  {:.1}s  {:.1} MB", idx.rows(), t0.elapsed().as_secs_f64(), idx.size_bytes() as f64 / 1e6);
         }
-        Some("stats") => print!("{}", bitbm25::lab::composition(&Index::open(&args[2])?)),
+        Some("stats") => print!("{}", winnow::lab::composition(&Index::open(&args[2])?)),
         Some("terms") => {
             let words: Vec<&str> = args[3..].iter().map(String::as_str).collect();
-            print!("{}", bitbm25::lab::describe(&Index::open(&args[2])?, &words));
+            print!("{}", winnow::lab::describe(&Index::open(&args[2])?, &words));
         }
         Some("hot") => {
             // lab hot <index> <queries.tsv> <kind> <top10|count> <seconds>: one workload in a loop, to profile
@@ -54,9 +54,9 @@ fn main() -> std::io::Result<()> {
             while t0.elapsed().as_secs_f64() < secs {
                 for q in &qs {
                     if args[5] == "top10" {
-                        std::hint::black_box(bitbm25::lab::top_k(&segs, q, 10)?);
+                        std::hint::black_box(winnow::lab::top_k(&segs, q, 10)?);
                     } else {
-                        std::hint::black_box(bitbm25::lab::count(&segs, q)?);
+                        std::hint::black_box(winnow::lab::count(&segs, q)?);
                     }
                     n += 1;
                 }
@@ -72,7 +72,7 @@ fn main() -> std::io::Result<()> {
                 }
                 let (mut best, mut terms) = (f64::INFINITY, 0);
                 for _ in 0..3 {
-                    let (ms, n) = bitbm25::lab::expand(&idx, &q)?;
+                    let (ms, n) = winnow::lab::expand(&idx, &q)?;
                     (best, terms) = (best.min(ms), n);
                 }
                 println!("{best:>9.3} ms {terms:>8} terms  {q:?}");
@@ -84,10 +84,10 @@ fn main() -> std::io::Result<()> {
             for text in &args[3..] {
                 let q = Query::parse(&Analyzer::whitespace(), text)?;
                 let t0 = Instant::now();
-                std::hint::black_box(bitbm25::lab::top_k(&segs, &q, 10)?);
+                std::hint::black_box(winnow::lab::top_k(&segs, &q, 10)?);
                 let top10 = t0.elapsed().as_secs_f64() * 1e3;
                 let t0 = Instant::now();
-                let n = bitbm25::lab::count(&segs, &q)?;
+                let n = winnow::lab::count(&segs, &q)?;
                 println!("top-10 {top10:>9.1} ms  count {:>9.1} ms {n:>9} rows  {text}", t0.elapsed().as_secs_f64() * 1e3);
             }
         }
@@ -100,12 +100,12 @@ fn main() -> std::io::Result<()> {
                 let mut best = [f64::INFINITY; 4];
                 let mut counts = [0u64; 2];
                 for _ in 0..5 {
-                    bitbm25::lab::work();
+                    winnow::lab::work();
                     let t0 = Instant::now();
                     for q in &qs {
-                        std::hint::black_box(bitbm25::lab::top_k(&segs, q, 10)?);
+                        std::hint::black_box(winnow::lab::top_k(&segs, q, 10)?);
                     }
-                    let (total, w) = (t0.elapsed().as_secs_f64() * 1e3, bitbm25::lab::work());
+                    let (total, w) = (t0.elapsed().as_secs_f64() * 1e3, winnow::lab::work());
                     if total < best[0] {
                         best = [total, w[0] as f64 / 1e6, w[1] as f64 / 1e6, w[2] as f64 / 1e6];
                         counts = [w[3], w[4]];
@@ -120,9 +120,9 @@ fn main() -> std::io::Result<()> {
             // prof, the blocks and rows it scored
             let idx = Index::open(&args[2])?;
             let words: Vec<&str> = args[3..].iter().map(String::as_str).collect();
-            bitbm25::lab::work();
-            let hits = bitbm25::lab::top_k(&[(&idx, &[][..])], &bitbm25::lab::words(&words, std::env::var("AND").is_ok()), 10)?;
-            let w = bitbm25::lab::work();
+            winnow::lab::work();
+            let hits = winnow::lab::top_k(&[(&idx, &[][..])], &winnow::lab::words(&words, std::env::var("AND").is_ok()), 10)?;
+            let w = winnow::lab::work();
             println!("{hits:?}\nblocks scored {}, rows scored {}", w[3], w[4]);
         }
         Some("bench") => bench(&args[2], &args[3], args.get(4).map_or(5, |r| r.parse().unwrap()))?,
@@ -151,7 +151,7 @@ fn load(queries: &str) -> std::io::Result<Vec<(String, Vec<Query>)>> {
             uniq.dedup();
             let q = match how {
                 2 => Query::Phrase(words.iter().map(|w| w.to_string()).collect()),
-                how => bitbm25::lab::words(&uniq, how == 1),
+                how => winnow::lab::words(&uniq, how == 1),
             };
             match sets.iter_mut().find(|(n, _)| n == name) {
                 Some((_, qs)) => qs.push(q),
@@ -200,9 +200,9 @@ fn bench(index: &str, queries: &str, reps: usize) -> std::io::Result<()> {
                 for (q, b) in qs.iter().zip(&mut best) {
                     let t0 = Instant::now();
                     if mode == "top" {
-                        std::hint::black_box(bitbm25::lab::top_k(&segs, q, k)?);
+                        std::hint::black_box(winnow::lab::top_k(&segs, q, k)?);
                     } else {
-                        std::hint::black_box(bitbm25::lab::count(&segs, q)?);
+                        std::hint::black_box(winnow::lab::count(&segs, q)?);
                     }
                     *b = b.min(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -213,7 +213,7 @@ fn bench(index: &str, queries: &str, reps: usize) -> std::io::Result<()> {
             // counts aren't checked here. `examples/verify.rs` checks both against the corpus itself.
             let exact = match mode {
                 "count" => "-",
-                _ if qs.iter().take(50).all(|q| bitbm25::lab::top_k(&segs, q, k).unwrap() == bitbm25::lab::top_k_exhaustive(&segs, q, k).unwrap()) => "same",
+                _ if qs.iter().take(50).all(|q| winnow::lab::top_k(&segs, q, k).unwrap() == winnow::lab::top_k_exhaustive(&segs, q, k).unwrap()) => "same",
                 _ => "DIFFERS",
             };
             if let Ok(path) = std::env::var("DUMP") {

@@ -1,11 +1,11 @@
-# Operating pg_bitbm25
+# Operating pg_winnow
 
-This guide is for the people who run Postgres servers with bitbm25 indexes. It covers failover,
+This guide is for the people who run Postgres servers with winnow indexes. It covers failover,
 replicas, monitoring, capacity, backups and routine maintenance. The SQL reference is
 [pg/README.md](../pg/README.md).
 
 Where a procedure is Postgres's own, such as a promotion or a `REINDEX`, this guide links to
-Postgres's documentation and says only what pg_bitbm25 adds. The links point to version 18. The
+Postgres's documentation and says only what pg_winnow adds. The links point to version 18. The
 version 17 pages have the same paths under `/docs/17/`.
 
 ## Where an index keeps its data
@@ -22,7 +22,7 @@ are the durable copy. The cache files are a copy that each server makes for itse
   on a permanent table as they treat any index's.
 - **Cache files** hold a copy of each segment's bytes, so that every backend can map the segment
   and the operating system's page cache holds the only copy in memory. They live under
-  `$PGDATA/bitbm25_cache/<tablespace oid>/<database oid>/<relfilenumber>-<incarnation>/`, in the
+  `$PGDATA/winnow_cache/<tablespace oid>/<database oid>/<relfilenumber>-<incarnation>/`, in the
   data directory even when the index is in another tablespace. Cache files are not WAL-logged, and
   each server builds its own. A physical backup such as `pg_basebackup` copies the directory with
   the rest of the data directory, but recovery doesn't need it.
@@ -39,7 +39,7 @@ query that needs the others builds them. With `merge_on_insert`, every flush wri
 the merge at the end of the statement reads them.
 
 Just before it publishes a segment, the publisher removes any file that a crash left at the path of
-that segment's cache file, and logs a line that starts `bitbm25: removed the cache file`. If a file is
+that segment's cache file, and logs a line that starts `winnow: removed the cache file`. If a file is
 there and can't be removed, the statement fails with `io-error` and nothing is published.
 
 One backend builds a missing file, and the others that need it wait for its lock, a page lock on the
@@ -56,7 +56,7 @@ new cache directory at each start of the server.
 
 Searches don't check a cache file's section checksums when they open the file. The backend checks
 only the header, with its own checksum, and the layout. A file that fails these checks is built again
-and replaced, and the server log gets a line that starts `bitbm25: rebuilding damaged cache file`
+and replaced, and the server log gets a line that starts `winnow: rebuilding damaged cache file`
 before the rebuild starts. A file whose sections are damaged can pass these checks, and queries that
 read it can return wrong results or fail with an error.
 
@@ -66,9 +66,9 @@ file, and VACUUM's bulk-delete pass reads the header and the row ids. A damaged 
 the server log gets a line that ends `(cache-file-mismatch)`. VACUUM then builds the file again. An
 inserter's merge leaves that segment to VACUUM.
 
-### Check an index with `bitbm25.verify`
+### Check an index with `winnow.verify`
 
-`bitbm25.verify(index)` checks one index on the server where it runs. For each segment in the
+`winnow.verify(index)` checks one index on the server where it runs. For each segment in the
 index's current manifest, it compares the pages with the checksum recorded for the segment, compares
 the cache file on disk with the same checksum, building the file first if there is none, and runs
 the engine's checks on the segment. It also reads each segment's exclusion, the pending list and
@@ -93,7 +93,7 @@ standby. These signs show corruption:
 - A query, `verify`, `prewarm` or `index_info` raises `index-corrupted`. That includes a cache
   build that copied the pages and found the copy's checksum wrong, or its header, section, layout
   or padding corrupt by the engine's checks.
-- The server log shows `bitbm25: rebuilding damaged cache file` or `(cache-file-mismatch)`.
+- The server log shows `winnow: rebuilding damaged cache file` or `(cache-file-mismatch)`.
 
 When you see one, do these steps:
 
@@ -113,7 +113,7 @@ The cache directory holds a `STAMP` file with the cluster's system identifier, i
 whether `fsync` is on. With `fsync = off` it also holds the time the server started. On a standby,
 the timeline is that of the last WAL record replayed. Before a backend opens or builds a
 cache file, it compares the stamp with the server's. When the stamp is missing, unreadable or
-different, the backend tries to delete the whole `$PGDATA/bitbm25_cache` directory and write a new
+different, the backend tries to delete the whole `$PGDATA/winnow_cache` directory and write a new
 stamp, and it goes on if either step fails. Files that survive a failed delete, and files that
 backends have already mapped, stay in use. A promotion moves the server to a new timeline, and so
 does a point-in-time recovery or a restore that ends in a promotion. Turning `fsync` on or off
@@ -121,10 +121,10 @@ changes the stamp too, and with `fsync = off` so does every start of the server.
 
 A standby made from a file-system snapshot of a running primary, or by `pg_rewind` from one, has the
 primary's stamp and cache files. In rare cases one of them can belong to a segment that the primary
-lost in a later crash. Delete `$PGDATA/bitbm25_cache` before the first start of such a standby. A
+lost in a later crash. Delete `$PGDATA/winnow_cache` before the first start of such a standby. A
 standby made with `pg_basebackup` doesn't need this.
 
-Keep `bitbm25_cache` a plain directory in the data directory. If it is a symbolic link or a mount of
+Keep `winnow_cache` a plain directory in the data directory. If it is a symbolic link or a mount of
 its own, the sync that Postgres runs when it starts after a crash may not reach it, and a file removed
 before the crash can come back later. In that case, delete its contents after a crash, before you
 start the server.
@@ -147,37 +147,37 @@ clears the cache, and an unlogged index's cache starts over at each start whatev
 > query that needs that segment is cancelled before the copy finishes, and the server never warms
 > up. Run the prewarm below with `statement_timeout = 0` before you send traffic.
 
-`bitbm25.index_info` builds the missing cache files of the first 64 segments, which it lists one by
+`winnow.index_info` builds the missing cache files of the first 64 segments, which it lists one by
 one. On an index with `partition_by` key ranges, it opens every segment to place its rows in a
 range, so it builds every missing cache file. A monitoring query that calls it on a server that was
 just promoted pays for those builds.
 
 ### Prewarm the cache
 
-`bitbm25.prewarm(index regclass, mode text DEFAULT 'cache') RETURNS bigint` walks the index's
+`winnow.prewarm(index regclass, mode text DEFAULT 'cache') RETURNS bigint` walks the index's
 current manifest. It builds each missing cache file from the index's pages and reads each file
 through, skipping a file that a concurrent VACUUM removes meanwhile. It returns the bytes it read.
 
 - `mode => 'cache'` builds and reads the cache files.
 - `mode => 'all'` also reads every block of the index into shared buffers, as `pg_prewarm` does.
 
-`EXECUTE` on `bitbm25.prewarm` is revoked from `PUBLIC`, so run it as a superuser or grant
+`EXECUTE` on `winnow.prewarm` is revoked from `PUBLIC`, so run it as a superuser or grant
 `EXECUTE` to the role that runs it. The role also needs `SELECT` on the index's table. `SELECT` on
 every indexed column is enough when no index column is an expression. The function works on one
-database's indexes, so run it in each database that has bitbm25 indexes. For a partitioned index,
+database's indexes, so run it in each database that has winnow indexes. For a partitioned index,
 prewarm each partition's index. The statement in the script below selects those.
 
-This script prewarms the valid bitbm25 indexes on one server. It needs Bash and `psql`. It covers
+This script prewarms the valid winnow indexes on one server. It needs Bash and `psql`. It covers
 every database that accepts connections and is not a template. It skips invalid indexes, such as
 one that a failed concurrent build left, temporary indexes, and on a standby, unlogged indexes,
 which a standby can't read. Save it as
-`/usr/local/bin/bitbm25-prewarm.sh`, make it executable with `chmod +x`, and set `PGHOST`,
+`/usr/local/bin/winnow-prewarm.sh`, make it executable with `chmod +x`, and set `PGHOST`,
 `PGPORT`, `PGUSER` and a password source such as `~/.pgpass`, so that `psql` reaches this server as
 a superuser:
 
 ```bash
 #!/usr/bin/env bash
-# Builds and reads the bitbm25 cache files of every database on this server.
+# Builds and reads the winnow cache files of every database on this server.
 # Exits with a nonzero status if any step fails.
 set -euo pipefail
 unset PGSERVICE PGHOSTADDR
@@ -185,13 +185,13 @@ psql -X -v ON_ERROR_STOP=1 -At0 -d postgres \
 	-c "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate" |
 while IFS= read -r -d '' db; do
 	installed=$(PGDATABASE="$db" psql -X -v ON_ERROR_STOP=1 -At \
-		-c "SELECT count(*) FROM pg_extension WHERE extname = 'pg_bitbm25'")
+		-c "SELECT count(*) FROM pg_extension WHERE extname = 'pg_winnow'")
 	[ "$installed" = 1 ] || continue
 	PGDATABASE="$db" psql -X -v ON_ERROR_STOP=1 -Atq \
 		-c "SET statement_timeout = 0" \
-		-c "SELECT coalesce(sum(bitbm25.prewarm(c.oid::regclass)), 0)
+		-c "SELECT coalesce(sum(winnow.prewarm(c.oid::regclass)), 0)
 			FROM pg_class c
-			JOIN pg_am a ON a.oid = c.relam AND a.amname = 'bitbm25'
+			JOIN pg_am a ON a.oid = c.relam AND a.amname = 'winnow'
 			JOIN pg_index i ON i.indexrelid = c.oid
 			WHERE c.relkind = 'i' AND i.indisvalid
 				AND (c.relpersistence = 'p' OR (c.relpersistence = 'u' AND NOT pg_is_in_recovery()))"
@@ -214,8 +214,8 @@ cache files.
 
 Promote a standby as Postgres's
 [failover documentation](https://www.postgresql.org/docs/18/warm-standby-failover.html) describes.
-pg_bitbm25 adds one step. Once the promotion has finished, run
-`/usr/local/bin/bitbm25-prewarm.sh` on the promoted server and check that it exits with status 0.
+pg_winnow adds one step. Once the promotion has finished, run
+`/usr/local/bin/winnow-prewarm.sh` on the promoted server and check that it exits with status 0.
 Until it finishes, queries build the cache files they need themselves, and the warning about
 `statement_timeout` above applies to them.
 
@@ -248,14 +248,14 @@ unset PGSERVICE PGHOSTADDR
 i=0
 while :; do
 	if state=$(psql -X -At -d postgres -c 'SELECT pg_is_in_recovery()'); then
-		[ "$state" = f ] && exec /usr/local/bin/bitbm25-prewarm.sh
+		[ "$state" = f ] && exec /usr/local/bin/winnow-prewarm.sh
 		last="the last check found the server in recovery"
 	else
 		last="the last check failed"
 	fi
 	i=$((i + 1))
 	if [ "$i" -ge 300 ]; then
-		echo "bitbm25-on-role-change: promotion not confirmed after 300 checks; $last" >&2
+		echo "winnow-on-role-change: promotion not confirmed after 300 checks; $last" >&2
 		exit 1
 	fi
 	sleep 1
@@ -264,13 +264,13 @@ done
 
 Patroni must run it with the `PGHOST`, `PGPORT`, `PGUSER` and password source that the prewarm
 script needs, set to reach the local server. If you changed `-d postgres` in the prewarm script,
-make the same change here. Save it as `/usr/local/bin/bitbm25-on-role-change.sh`,
+make the same change here. Save it as `/usr/local/bin/winnow-on-role-change.sh`,
 make it executable, and name the callback in the `postgresql` section of `patroni.yml`:
 
 ```yaml
 postgresql:
   callbacks:
-    on_role_change: /usr/local/bin/bitbm25-on-role-change.sh
+    on_role_change: /usr/local/bin/winnow-on-role-change.sh
 ```
 
 Patroni's documentation describes `before_stop` as running synchronously, as opposed to a
@@ -280,7 +280,7 @@ callback. So the promotion doesn't wait for the prewarm to finish, and the warni
 ## Replicas
 
 A streaming standby replays the index's pages and builds its own cache files, so it needs disk
-space for its own cache. `bitbm25.prewarm` works on a standby too, except on an index of an
+space for its own cache. `winnow.prewarm` works on a standby too, except on an index of an
 unlogged table, which a standby can't read. `pg/t/043_prewarm.pl` checks that a standby prewarms
 the same bytes as its primary.
 
@@ -298,7 +298,7 @@ the client should retry:
 - The query met a reused page on each of three tries.
 - A process of a parallel query met one after the leader shared its view of the index. All of them
   must read the same segments and pending rows, so none can read the index again on its own. The
-  leader itself can meet one there when the pending rows pass `bitbm25.parallel_pending_bytes`, since
+  leader itself can meet one there when the pending rows pass `winnow.parallel_pending_bytes`, since
   each process then reads them from the pages.
 - `verify` met one. It raises the error at the first.
 
@@ -320,7 +320,7 @@ count too, so the primary keeps retired pages longer and the index file grows to
 carry no recovery-conflict information, and `pg/t/020_replica.pl` sees pages reused under its queries
 with the delay set to 600 seconds.
 
-A logical replication subscriber's copy of a table can have its own bitbm25 index, which the
+A logical replication subscriber's copy of a table can have its own winnow index, which the
 initial copy and the apply worker fill. `pg/t/041_logical_subscriber.pl` runs 50 queries on each of
 two tables after replay catches up, and checks that the subscriber returns the same counts and the
 same matching row ids as the publisher. It doesn't compare scores.
@@ -341,7 +341,7 @@ import psycopg
 from psycopg import errors
 
 SEARCH = """
-	SELECT id, bitbm25.score(ctid) AS score
+	SELECT id, winnow.score(ctid) AS score
 	FROM posts
 	WHERE body ==> %s
 	ORDER BY score DESC, id
@@ -369,9 +369,9 @@ the primary.
 
 ## Monitoring
 
-### `bitbm25.index_info`
+### `winnow.index_info`
 
-`bitbm25.index_info(index regclass) RETURNS jsonb` describes one index. The caller needs `SELECT` on
+`winnow.index_info(index regclass) RETURNS jsonb` describes one index. The caller needs `SELECT` on
 the table. `SELECT` on every indexed column is enough when no index column is an expression. Under
 row-level security, it hides the discovered `jsonb` path names and the bounds and row counts of the
 `partition_by` ranges, as `pg_stats` hides a table's statistics, and still reports the keys below.
@@ -389,7 +389,7 @@ These keys matter for operations:
 | `cache.files`, `cache.bytes` | The regular files in the index's cache directory on this server, and the sum of their lengths, read before the call opens the segments of `partition_by` ranges |
 | `generation` | A counter that changes when the index's structure changes |
 
-This query collects those keys for every valid bitbm25 index in the current database:
+This query collects those keys for every valid winnow index in the current database:
 
 ```sql
 SELECT c.oid::regclass AS index,
@@ -403,9 +403,9 @@ SELECT c.oid::regclass AS index,
 	(i -> 'metapage' ->> 'capacity')::int AS metapage_capacity,
 	(i -> 'cache' ->> 'bytes')::bigint AS cache_bytes
 FROM pg_class c
-JOIN pg_am a ON a.oid = c.relam AND a.amname = 'bitbm25'
+JOIN pg_am a ON a.oid = c.relam AND a.amname = 'winnow'
 JOIN pg_index x ON x.indexrelid = c.oid AND x.indisvalid
-CROSS JOIN LATERAL bitbm25.index_info(c.oid::regclass) AS i
+CROSS JOIN LATERAL winnow.index_info(c.oid::regclass) AS i
 WHERE c.relkind = 'i'
 	AND (c.relpersistence = 'p' OR (c.relpersistence = 'u' AND NOT pg_is_in_recovery()));
 ```
@@ -416,7 +416,7 @@ promoted, run the query after the prewarm.
 
 ### Cache size
 
-`bitbm25.cache_bytes(index regclass) RETURNS bigint` returns the sum of the lengths of the regular
+`winnow.cache_bytes(index regclass) RETURNS bigint` returns the sum of the lengths of the regular
 files in the index's cache directory on this server. `EXECUTE` is revoked from `PUBLIC`, so grant it
 to a monitoring role, which also needs the `SELECT` privilege that `index_info` needs. Or read
 `cache.bytes` from `index_info`, which needs no `EXECUTE` grant.
@@ -425,13 +425,13 @@ The value counts the temporary files of builds and the files of merged-away segm
 yet removed. It leaves out deleted files that a backend still has mapped and directory entries it
 can't read, and it is 0 when the directory doesn't exist or can't be read. The disk space the files
 take can differ from their lengths. The value doesn't tell which segments have a cache file. To
-build the missing files, run `bitbm25.prewarm`.
+build the missing files, run `winnow.prewarm`.
 
 VACUUM tries to delete the cache files of segments whose pages it recycles. On any server, a backend
 that opens the index also runs a sweep, at most once a minute, that removes stale files. Once an hour
 one of them removes the files of databases that were dropped or moved out of a tablespace. The same
 sweep removes the files of an index that was dropped or moved to another tablespace, where its database
-has no other bitbm25 index in the old tablespace whose queries would remove them. On a primary, it
+has no other winnow index in the old tablespace whose queries would remove them. On a primary, it
 finds such an index only after the next checkpoint, which deletes the index's own file.
 
 A backend lets go of the cache files of merged-away segments when it next opens the index. Until
@@ -440,7 +440,7 @@ no longer shows.
 
 ### `EXPLAIN (ANALYZE)` counters
 
-`EXPLAIN (ANALYZE)` of a bitbm25 scan shows what the search and the heap did. The counters exist
+`EXPLAIN (ANALYZE)` of a winnow scan shows what the search and the heap did. The counters exist
 only under `ANALYZE`. A role that may not see the table's statistics sees
 `Engine Counters: hidden (row-level security)` in place of the engine's counters.
 
@@ -461,13 +461,13 @@ what the operating system's page cache holds.
 
 ### Wait events
 
-pg_bitbm25 registers three wait events, which `pg_stat_activity` shows with the type `Extension`:
+pg_winnow registers three wait events, which `pg_stat_activity` shows with the type `Extension`:
 
 | Wait event | What the backend is doing |
 |---|---|
-| `Bitbm25CacheFileWrite` | Writing a cache file |
-| `Bitbm25CacheFileSync` | Making a cache file durable: a sync, or putting it in place |
-| `Bitbm25StructureLock` | An insert, or the merge at its end, waiting for the index's structure lock, which another backend holds |
+| `WinnowCacheFileWrite` | Writing a cache file |
+| `WinnowCacheFileSync` | Making a cache file durable: a sync, or putting it in place |
+| `WinnowStructureLock` | An insert, or the merge at its end, waiting for the index's structure lock, which another backend holds |
 
 If the cluster has no room for another custom wait event, these waits show as the generic `Extension`
 event. An inserter tries the structure lock, sleeps for up to 10 ms and tries again, so that wait isn't
@@ -476,20 +476,20 @@ in `pg_locks`, and `lock_timeout` doesn't apply to it. A cancel, `statement_time
 waits for an inserter's merge to finish, show `Lock:page`. Index page reads go through Postgres's
 buffer manager and show its usual wait events. A build that writes its temporary files shows
 `BuffileWrite`, as a sort does. The scratch files of VACUUM's and inserters' merges use plain file I/O,
-which reports no wait event. A backend's first write to a bitbm25 index takes a short lock to
+which reports no wait event. A backend's first write to a winnow index takes a short lock to
 check that no other build of the library is writing, which shows as the `LWLock` event
-`pg_bitbm25 builds`.
+`pg_winnow builds`.
 
 For long builds, `pg_stat_progress_create_index` names the phases: scanning table, merging
 segments, and publishing segments. A build that takes at least
-`bitbm25.build_summary_min_duration`, one minute by default, ends with a NOTICE that gives its
+`winnow.build_summary_min_duration`, one minute by default, ends with a NOTICE that gives its
 rows, segments, bytes, workers and seconds.
 
 ### What to alert on
 
 - **SQLSTATE XX001 or XX002, error id `index-corrupted`.** Follow
   [Recover from corruption](#recover-from-corruption).
-- **SQLSTATE 54000 with `bitbm25 metapage is full`.** The metapage has no room to record another
+- **SQLSTATE 54000 with `winnow metapage is full`.** The metapage has no room to record another
   writer's page claims. The claims of running writers, of the pending list and of writers that died
   all take room. Look for long-running writers, and run `VACUUM` on the table, which frees the
   claims of writers that died.
@@ -505,16 +505,16 @@ rows, segments, bytes, workers and seconds.
   more temporary files than a process may have: see its
   [page](../pg/docs/errors/temp-file-limit.md).
 - **SQLSTATE 55000, error id `reindex-required`.** The index uses a format that this version of
-  pg_bitbm25 can't read, which `verify`, `prewarm` and `index_info` report for the formats each reads
+  pg_winnow can't read, which `verify`, `prewarm` and `index_info` report for the formats each reads
 ([docs/versioning.md](versioning.md#the-on-disk-format)), or an
   `ALTER INDEX ... SET` changed an option that the build recorded. See
   [Rebuild without downtime](#rebuild-without-downtime) and [docs/versioning.md](versioning.md).
-- **SQLSTATE 55006, error id `restart-required`.** New pg_bitbm25 files were installed, and Postgres was
-  not restarted. A write is refused while a session of another build may write a bitbm25 index, and so
+- **SQLSTATE 55006, error id `restart-required`.** New pg_winnow files were installed, and Postgres was
+  not restarted. A write is refused while a session of another build may write a winnow index, and so
   is a parallel scan or build whose workers load another build than their session's. Restart Postgres,
   as [pg/docs/upgrading.md](../pg/docs/upgrading.md) describes.
 - **A rising rate of SQLSTATE 40001 on standbys.** See [Replicas](#replicas).
-- **The log line `bitbm25: rebuilding damaged cache file`.** A cache file failed the checks that a
+- **The log line `winnow: rebuilding damaged cache file`.** A cache file failed the checks that a
   backend runs when it opens one, and the backend started to rebuild it. Those checks don't read
   the whole file, and other backends can still map the damaged file. Check the storage under the
   data directory, and follow [Recover from corruption](#recover-from-corruption).
@@ -527,14 +527,14 @@ rows, segments, bytes, workers and seconds.
 - **`segments` growing from one VACUUM to the next.** Flushes of the pending list may add segments
   faster than merges remove them, or VACUUM may be leaving merges out. See
   [`maintenance_work_mem`](#maintenance_work_mem). The index option `merge_on_insert` merges between
-  VACUUMs, and `bitbm25.backend_merges()` says how a session's attempts ended.
+  VACUUMs, and `winnow.backend_merges()` says how a session's attempts ended.
 - **`metapage_bytes` above half of `metapage_capacity`.** Past half, a writer extends the index
   file instead of claiming scattered free pages. Look for long-running writers, and run `VACUUM`,
   which frees the claims of writers that died.
 - **`pending_rows` staying above 16,384, or `pending.bytes` above `max_mutable_segment_size`.**
   When an insert leaves the list over either threshold, the inserter tries to flush it, and gives
   up if another backend holds the index's structure lock. Over four times either threshold, the
-  inserter waits for the lock (wait event `Bitbm25StructureLock`), then flushes if the list is still
+  inserter waits for the lock (wait event `WinnowStructureLock`), then flushes if the list is still
   over a threshold. Every query
   searches the list until it is flushed.
 - **Free disk space.** Watch the data directory, which holds the cache files, and each
@@ -566,7 +566,7 @@ above, `ngram=3,3` emits one gram a position and still takes 52.7 MB against 24.
 `standard`. Measure n-gram fields on representative data.
 
 The best estimate comes from your own data. Build the index on a sample, then compare
-`pg_relation_size(index)` and `bitbm25.cache_bytes(index)` after a prewarm with the sample's size.
+`pg_relation_size(index)` and `winnow.cache_bytes(index)` after a prewarm with the sample's size.
 
 Leave room for growth on top of the steady size:
 
@@ -609,7 +609,7 @@ Memory under load is not measured yet. These are the consumers:
   `hash_mem_multiplier` times `work_mem`. `temp_tablespaces`, `temp_file_limit` and `log_temp_files`
   apply to them. For each row it writes 8 to 20 bytes with up to 32 `FILTER`s. The
   [temp-file-limit page](../pg/docs/errors/temp-file-limit.md) says how much that comes to.
-- A highlight or a snippet holds the document's tokens and marks. `bitbm25.highlight_memory_limit`,
+- A highlight or a snippet holds the document's tokens and marks. `winnow.highlight_memory_limit`,
   1 GB by default, limits the memory of one call that grows with its document and its query. A call
   that would pass it fails with `highlight-memory-limit`. Sessions that highlight at once each have
   the limit to themselves. State that is built once in a backend, such as a dictionary, is outside
@@ -622,10 +622,10 @@ Memory under load is not measured yet. These are the consumers:
   16,384-row threshold bounds that analysis or a backend's memory, since the list can grow past
   both before a flush runs.
 - A parallel scan that searches the index's parts passes the pending rows' segments from the leader
-  to its workers through shared memory, if they fit in `bitbm25.parallel_pending_bytes`, 64 MB by
+  to its workers through shared memory, if they fit in `winnow.parallel_pending_bytes`, 64 MB by
   default. A matcher scan searches them only to rescore, and otherwise passes none. When they don't
   fit, as at 0, the participant that claims the pending rows builds a segment of them. A scan with `score`
-  options or `bitbm25.explain_score` is the exception. Each of its participants opens every part
+  options or `winnow.explain_score` is the exception. Each of its participants opens every part
   before it claims any, so without a transfer each participant builds its own copy. The setting
   limits the transfer. It doesn't limit the memory of the leader or of a participant that builds a
   copy.
@@ -645,23 +645,23 @@ WAL.
 Base backups and point-in-time recovery restore the pages of an index on a permanent table as they
 restore any index. The tests build streaming standbys from base backups.
 
-Cache files need no backup, and recovery doesn't read them. You can leave `$PGDATA/bitbm25_cache`
+Cache files need no backup, and recovery doesn't read them. You can leave `$PGDATA/winnow_cache`
 out of a file-level backup. A restored server builds any missing cache file from the pages, and it
 treats copied files as [the cache stamp](#the-cache-stamp) describes.
 
-After a restore, run `/usr/local/bin/bitbm25-prewarm.sh` and check that it exits with status 0. To
-check an index, run `bitbm25.verify` on it, as
-[Check an index with `bitbm25.verify`](#check-an-index-with-bitbm25verify) describes.
+After a restore, run `/usr/local/bin/winnow-prewarm.sh` and check that it exits with status 0. To
+check an index, run `winnow.verify` on it, as
+[Check an index with `winnow.verify`](#check-an-index-with-winnowverify) describes.
 `deep => false` gives a faster check that skips re-encoding every term.
 
 A logical dump with `pg_dump` holds each index's definition, not its pages. Restoring it builds the
 index again from its table, as [Move with a dump](versioning.md#move-with-a-dump) describes.
 
-After a crash, an unlogged table is empty, and its bitbm25 index is empty and valid.
+After a crash, an unlogged table is empty, and its winnow index is empty and valid.
 
 ## Copy, move or drop a database
 
-`CREATE DATABASE ... TEMPLATE` copies a database's bitbm25 indexes with their pages, by either
+`CREATE DATABASE ... TEMPLATE` copies a database's winnow indexes with their pages, by either
 strategy. The copy answers as its template does and builds cache files of its own. Afterwards, writes
 and VACUUM in one database neither change nor block the other's index.
 
@@ -671,9 +671,9 @@ queries build them again. Run the prewarm script after the move.
 `DROP DATABASE` and `DROP INDEX` leave the cache files, and `SET TABLESPACE` those of the old place.
 A [sweep](#cache-size) in any database of the server removes them within an hour of queries, for an
 index counted from the next checkpoint. To have the space at once, run `CHECKPOINT`, delete
-`$PGDATA/bitbm25_cache/SWEPT` and, in a new session, run a query that uses a bitbm25 index. If no
+`$PGDATA/winnow_cache/SWEPT` and, in a new session, run a query that uses a winnow index. If no
 database has such an index left, no backend runs a sweep, and you can delete
-`$PGDATA/bitbm25_cache`.
+`$PGDATA/winnow_cache`.
 
 `pg/t/066_copies.pl` tests all of this.
 
@@ -682,7 +682,7 @@ database has such an index left, no backend runs a sweep, and you can delete
 ### Upgrade the extension
 
 Install the new files on every server, restart Postgres, standbys before the primary, and then run
-`ALTER EXTENSION pg_bitbm25 UPDATE` in each database.
+`ALTER EXTENSION pg_winnow UPDATE` in each database.
 [pg/docs/upgrading.md](../pg/docs/upgrading.md) gives the steps and the way back.
 
 ### VACUUM
@@ -718,18 +718,18 @@ The merge budget and the merge options below can leave it unmerged.
   `target_segment_count`, `partition_by` or `max_merged_segment_size` asks for more. Postgres plans the
   workers from
   `max_parallel_maintenance_workers` or the table's `parallel_workers`.
-  `bitbm25.enable_parallel_build = off` builds serially.
+  `winnow.enable_parallel_build = off` builds serially.
 - **VACUUM merges.** VACUUM estimates each merge's memory against `maintenance_work_mem`, or
   `autovacuum_work_mem` in an autovacuum worker. It merges a run that needs more in parts that fit,
   the newest segments first, and limits the work it spends on merges that turn out not to fit. What it
   leaves unmerged raises no error. A segment with many deleted rows is rewritten alone if that fits;
-  otherwise its deleted rows wait. Compare `bitbm25.segment_count(index)` before and after a VACUUM: if
+  otherwise its deleted rows wait. Compare `winnow.segment_count(index)` before and after a VACUUM: if
   it stays high, or if `excluded_fraction` stays above `dead_percent_threshold` after VACUUM and the merge options below
   don't account for it, raise the setting for the session that runs VACUUM, or set
   `autovacuum_work_mem`, and run VACUUM again.
 - **Merges on insert.** A statement on an index with `merge_on_insert` reads the session's
   `maintenance_work_mem` when it ends. A merge that needs more is left to a later statement or VACUUM,
-  and `bitbm25.backend_merges()` counts it in `left_over_budget`.
+  and `winnow.backend_merges()` counts it in `left_over_budget`.
 - **Merge options.** Without `partition_by`, `target_segment_count` shortens a VACUUM merge that
   would leave fewer segments than the target, though VACUUM still drops a run of segments that have
   no live row. With `partition_by`, it sets how many key ranges a build asks for, and VACUUM merges
@@ -839,25 +839,25 @@ queries, use the switchover above, not `ALTER INDEX ... SET` followed by `REINDE
 
 ### Useful settings
 
-- `bitbm25.enable_matcher_scan = off` makes a query that needs a bitbm25 matcher scan an error.
+- `winnow.enable_matcher_scan = off` makes a query that needs a winnow matcher scan an error.
   Postgres can still test a `==>` row by row as a filter, for example when its query text is
   another column of the same row (`body ==> q`), so check `EXPLAIN`.
-- `bitbm25.highlight_memory_limit` limits the memory of one highlight or snippet call, as
+- `winnow.highlight_memory_limit` limits the memory of one highlight or snippet call, as
   [Memory](#memory) describes. Only a superuser can change it.
-- `session_preload_libraries = 'pg_bitbm25'` loads the library at connection. Until the library
-  loads, Postgres doesn't check `bitbm25.` settings, and at load it drops a misspelt one with a
+- `session_preload_libraries = 'pg_winnow'` loads the library at connection. Until the library
+  loads, Postgres doesn't check `winnow.` settings, and at load it drops a misspelt one with a
   warning.
 
 ### Documented limits
 
 [Limits this round](../pg/README.md#limits-this-round) lists every limit. These affect operations:
 
-- Only heap tables can have a bitbm25 index.
+- Only heap tables can have a winnow index.
 - A table under steady inserts pays for pending-row analysis in every backend that searches it.
   Lower `max_mutable_segment_size` or set `pending_analyzed` on such tables, or expect slower queries.
 - Idle pooled connections can hold the disk space of deleted cache files.
 - Many writers in flight, or many writers that crashed since the last VACUUM, can fill the
-  metapage, and writes then fail with `bitbm25 metapage is full`.
+  metapage, and writes then fail with `winnow metapage is full`.
 - [What isn't tested](versioning.md#what-isnt-tested) lists the ways to a new major version of Postgres
   that no test covers.
 - Write throughput under load and memory are not measured yet.

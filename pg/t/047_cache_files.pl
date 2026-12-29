@@ -30,25 +30,25 @@ $node->append_conf('postgresql.conf', "autovacuum = off\nfsync = on\nwal_writer_
 $node->start;
 my $sql = sub { $node->safe_psql('postgres', $_[0]) };
 $sql->(q{
-	CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points;
+	CREATE EXTENSION pg_winnow; CREATE EXTENSION injection_points;
 	CREATE TABLE t (id int, body text);
 	INSERT INTO t SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 20000) g;
-	CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
+	CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
 	CREATE TABLE u (id int, body text);
 	INSERT INTO u SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 20000) g;
-	CREATE INDEX u_idx ON u USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX u_idx ON u USING winnow (body) WITH (tokenizer = 'whitespace');
 	ANALYZE t; ANALYZE u;
 });
-my $cache = $node->data_dir . '/bitbm25_cache';
-my $segments = sub { $sql->("SELECT bitbm25.index_info('$_[0]'::regclass)->'segments'->>'count'") };
+my $cache = $node->data_dir . '/winnow_cache';
+my $segments = sub { $sql->("SELECT winnow.index_info('$_[0]'::regclass)->'segments'->>'count'") };
 my $flushing = sub { $sql->("INSERT INTO t VALUES ($_[0], 'flushed w1 ' || repeat('pad ', 35000))") };
-my $q = q{SELECT id FROM t WHERE body ==> 'w1 OR flushed' ORDER BY bitbm25.score(ctid) DESC LIMIT 10};
+my $q = q{SELECT id FROM t WHERE body ==> 'w1 OR flushed' ORDER BY winnow.score(ctid) DESC LIMIT 10};
 
 # a new connection's first query: (EXPLAIN's Cache Files Built, this backend's files mapped and built
 # over the whole statement, planning included)
 sub first_query
 {
-	my $out = $sql->("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $q; SELECT bitbm25.test_cache_files()");
+	my $out = $sql->("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $q; SELECT winnow.test_cache_files()");
 	my ($explained) = $out =~ /Cache Files Built: (\d+)/;
 	my ($mapped, $built) = (split /\n/, $out)[-1] =~ /^(\d+) (\d+)$/;
 	return ($explained, $mapped, $built);
@@ -69,23 +69,23 @@ $flushing->(100002);
 $flushing->(100003);
 my $before = $segments->('t_idx');
 my $vacuum = $node->background_psql('postgres');
-$vacuum->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-merge-after-swap', 'wait')});
+$vacuum->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('winnow-merge-after-swap', 'wait')});
 $vacuum->query_until(qr/go/, "\\echo go\nVACUUM t;\n");
-$node->wait_for_event('client backend', 'bitbm25-merge-after-swap');
+$node->wait_for_event('client backend', 'winnow-merge-after-swap');
 ($explained, $mapped, $built) = first_query();
 is($built, '0', '(a) after a merge, a fresh backend builds no cache file (before the VACUUM has mapped it)');
 is($explained, '0', '(a) and EXPLAIN reports Cache Files Built: 0');
 cmp_ok($segments->('t_idx'), '<', $before, '(a) VACUUM had merged, and waits after its swap');
 cmp_ok($mapped, '>=', $segments->('t_idx'), '(a) the first query mapped every segment\'s file');
-$sql->(q{SELECT injection_points_detach('bitbm25-merge-after-swap'); SELECT injection_points_wakeup('bitbm25-merge-after-swap')});
+$sql->(q{SELECT injection_points_detach('winnow-merge-after-swap'); SELECT injection_points_wakeup('winnow-merge-after-swap')});
 $vacuum->query_until(qr/done/, "\\echo done\n");
 $vacuum->quit;
-$sql->(q{SELECT bitbm25.verify('t_idx'::regclass)});
+$sql->(q{SELECT winnow.verify('t_idx'::regclass)});
 
 my $tnode = $sql->(q{SELECT pg_relation_filenode('t_idx')});
 my $files = sub { join(' ', sort map { s{.*/}{}r } glob("$cache/*/*/*/*.seg")) };
 my $temps = sub { [glob("$cache/*/*/$tnode-*/*.tmp.*")] };
-my $in_manifest = sub { $sql->(q{SELECT bitbm25.test_segments('t_idx'::regclass)}) };
+my $in_manifest = sub { $sql->(q{SELECT winnow.test_segments('t_idx'::regclass)}) };
 my $pause = sub {
 	my ($s, @points) = @_;
 	$s->query_safe("SELECT injection_points_set_local()");
@@ -97,24 +97,24 @@ my $resume = sub { $sql->("SELECT injection_points_detach('$_[0]'); SELECT injec
 $flushing->(100006);
 $flushing->(100007);
 $vacuum = $node->background_psql('postgres');
-$pause->($vacuum, 'bitbm25-merge-locked', 'bitbm25-merge-installed');
+$pause->($vacuum, 'winnow-merge-locked', 'winnow-merge-installed');
 $vacuum->query_until(qr/go/, "\\echo go\nVACUUM t;\n");
-$node->wait_for_event('client backend', 'bitbm25-merge-locked');
+$node->wait_for_event('client backend', 'winnow-merge-locked');
 my @tmp = @{ $temps->() };
 is(scalar(@tmp), 1, '(a) at the structure lock, the merge\'s file is a temporary one') or diag("@tmp");
 my $tsize = -s $tmp[0];
 my $listed = $in_manifest->();
 my $published = $files->();
-$resume->('bitbm25-merge-locked');
-$node->wait_for_event('client backend', 'bitbm25-merge-installed');
+$resume->('winnow-merge-locked');
+$node->wait_for_event('client backend', 'winnow-merge-installed');
 my @new = grep { index(" $published ", " $_ ") < 0 } split / /, $files->();
 is(scalar(@new), 1, '(a) before its swap, the merge\'s file is in place') or diag("@new");
 is($in_manifest->(), $listed, '(a) and the manifest doesn\'t list it yet');
 my ($merged_file) = glob("$cache/*/*/$tnode-*/$new[0]");
 is(-s $merged_file, $tsize, '(a) the temporary file was whole at the structure lock (as large as the file installed)');
-$sql->(q{SELECT bitbm25.test_sweep('t_idx'::regclass)});
+$sql->(q{SELECT winnow.test_sweep('t_idx'::regclass)});
 ok(-e $merged_file, '(a) a sweep racing the merge leaves its installed file');
-$resume->('bitbm25-merge-installed');
+$resume->('winnow-merge-installed');
 $vacuum->query_until(qr/done/, "\\echo done\n");
 $vacuum->quit;
 cmp_ok($in_manifest->(), '<', $listed, '(a) the VACUUM merged');
@@ -122,7 +122,7 @@ cmp_ok($in_manifest->(), '<', $listed, '(a) the VACUUM merged');
 is($built, '0', '(a) after the merge, a fresh backend builds no cache file');
 
 # a publication failing between its file's install and its swap removes the file
-for my $case (['bitbm25-merge-installed', 'VACUUM t'], ['bitbm25-flush-ranges-before-swap', "INSERT INTO t VALUES (100010, 'flushed w1 ' || repeat('pad ', 35000))"])
+for my $case (['winnow-merge-installed', 'VACUUM t'], ['winnow-flush-ranges-before-swap', "INSERT INTO t VALUES (100010, 'flushed w1 ' || repeat('pad ', 35000))"])
 {
 	my ($point, $stmt) = @$case;
 	$flushing->(100008) if $point =~ /merge/;
@@ -136,14 +136,14 @@ for my $case (['bitbm25-merge-installed', 'VACUUM t'], ['bitbm25-flush-ranges-be
 	is($files->(), $before, "(a) and removed the file it had installed ($point)");
 	is(scalar(@{ $temps->() }), 0, "(a) leaving no temporary file ($point)");
 }
-$sql->(q{SELECT bitbm25.verify('t_idx'::regclass)});
+$sql->(q{SELECT winnow.verify('t_idx'::regclass)});
 
 # ---- (b) one builder per file ----
-my $uq = q{SELECT bitbm25.test_search('u_idx'::regclass, 'w1 OR w2', 10)};
+my $uq = q{SELECT winnow.test_search('u_idx'::regclass, 'w1 OR w2', 10)};
 my $want = $sql->($uq);
 is($segments->('u_idx'), '1', '(b) u_idx has one segment');
 my $unode = $sql->(q{SELECT pg_relation_filenode('u_idx')});
-my $point = 'bitbm25-cache-build-after-copy';
+my $point = 'winnow-cache-build-after-copy';
 # u_idx's cache files deleted (the cache's stamp kept: a fresh cache's first backends may wipe it once)
 my $wipe = sub { unlink glob("$cache/*/*/$unode-*/*.seg") or die "no cache file of u_idx" };
 
@@ -179,7 +179,7 @@ sub waiter
 sub finish
 {
 	my ($s) = @_;
-	my ($out) = $s->query('SELECT bitbm25.test_cache_files()');
+	my ($out) = $s->query('SELECT winnow.test_cache_files()');
 	my $err = $s->{stderr};
 	$s->quit;
 	my @lines = split /\n/, $out;
@@ -241,25 +241,25 @@ for my $s (@s)
 	$total += $n;
 }
 is($total, 1, '(b) eight backends racing on one missing file built it once');
-is($sql->(q{SELECT string_agg(name, ' ' ORDER BY name) FROM pg_wait_events WHERE type = 'Extension' AND name LIKE 'Bitbm25%'}),
-	'Bitbm25CacheFileSync Bitbm25CacheFileWrite Bitbm25StructureLock',
+is($sql->(q{SELECT string_agg(name, ' ' ORDER BY name) FROM pg_wait_events WHERE type = 'Extension' AND name LIKE 'Winnow%'}),
+	'WinnowCacheFileSync WinnowCacheFileWrite WinnowStructureLock',
 	'(b) the extension\'s wait events are registered with the cache\'s: writing a file, making it durable (a builder\'s waiters wait as for a lock), and an inserter polling for the structure lock');
 
 # a sweep that fails is logged, and the query that ran it answers
-my $udir = $node->data_dir . '/' . $sql->(q{SELECT bitbm25.test_cache_dir('u_idx'::regclass)});
+my $udir = $node->data_dir . '/' . $sql->(q{SELECT winnow.test_cache_dir('u_idx'::regclass)});
 my $fake = "$udir/0-00000000.seg";    # (a chain id handed out long ago: a sweep leaves a later one)
 open(my $fh, '>', $fake) or die "$fake: $!";
 close($fh);
 my $sw = $node->background_psql('postgres', on_error_stop => 0);
-$sw->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-sweep-reread', 'error')});
+$sw->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('winnow-sweep-reread', 'error')});
 my $log = -s $node->logfile;
 my ($swept) = $sw->query($uq);
 is($swept, $want, '(b) a query whose sweep failed answers');
 is($sw->{stderr}, '', '(b) with no error');
 $sw->quit;
-ok($node->log_contains(qr/bitbm25: could not sweep the cache of index u_idx: error triggered for injection point bitbm25-sweep-reread/, $log), '(b) the sweep\'s failure is in the server log');
+ok($node->log_contains(qr/winnow: could not sweep the cache of index u_idx: error triggered for injection point winnow-sweep-reread/, $log), '(b) the sweep\'s failure is in the server log');
 ok(-e $fake, '(b) (the unlisted file waits for the next sweep)');
-$sql->(q{SELECT bitbm25.test_sweep('u_idx'::regclass)});
+$sql->(q{SELECT winnow.test_sweep('u_idx'::regclass)});
 ok(!-e $fake, '(b) which removes it');
 
 # a cancel that arrives during a sweep cancels the query that ran it, as PL/pgSQL's WHEN OTHERS
@@ -268,22 +268,22 @@ open($fh, '>', $fake) or die "$fake: $!";
 close($fh);
 $sw = $node->background_psql('postgres', on_error_stop => 0);
 my $swpid = $sw->query_safe('SELECT pg_backend_pid()');
-$sw->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-sweep-reread', 'wait')});
+$sw->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('winnow-sweep-reread', 'wait')});
 $sw->query_until(qr/started/, "\\echo started\n$uq;\n");
-$node->wait_for_event('client backend', 'bitbm25-sweep-reread');
+$node->wait_for_event('client backend', 'winnow-sweep-reread');
 $sql->("SELECT pg_cancel_backend($swpid)");
 my ($cancelled, undef, $sw_err) = finish($sw);
 like($sw_err, qr/canceling statement due to user request/, '(b) a cancel during the sweep cancels the query');
 is($cancelled, undef, '(b) which answers nothing');
-$sql->(q{SELECT bitbm25.test_sweep('u_idx'::regclass)});
+$sql->(q{SELECT winnow.test_sweep('u_idx'::regclass)});
 ok(!-e $fake, '(b) (the next sweep removes the unlisted file)');
 
 # ---- (c) a publication that crashed after writing its file ----
-my $tq = q{SELECT bitbm25.test_search('t_idx'::regclass, 'w1 OR flushed OR w3', 20)};
-my $next_id = sub { $sql->(q{SELECT bitbm25.test_next_chain_id('t_idx'::regclass)}) };
+my $tq = q{SELECT winnow.test_search('t_idx'::regclass, 'w1 OR flushed OR w3', 20)};
+my $next_id = sub { $sql->(q{SELECT winnow.test_next_chain_id('t_idx'::regclass)}) };
 for my $case (
-	[ 'flush', 'bitbm25-flush-ranges-before-swap', "INSERT INTO t VALUES (100004, 'orphan w1 ' || repeat('pad ', 35000))" ],
-	[ 'merge', 'bitbm25-merge-installed', 'VACUUM t' ])
+	[ 'flush', 'winnow-flush-ranges-before-swap', "INSERT INTO t VALUES (100004, 'orphan w1 ' || repeat('pad ', 35000))" ],
+	[ 'merge', 'winnow-merge-installed', 'VACUUM t' ])
 {
 	my ($who, $point, $stmt) = @$case;
 	if ($who eq 'merge') { $flushing->($_) for 100012, 100013 }
@@ -298,7 +298,7 @@ for my $case (
 	my @stray = grep { index(" $published ", " $_ ") < 0 } split / /, $files->();
 	is(scalar(@stray), 1, "(c) the $who wrote its cache file before its swap") or diag("@stray");
 	my ($id) = ($stray[0] // '') =~ /^(\d+)-/;
-	$sql->(q{SELECT bitbm25.test_sweep('t_idx'::regclass)});
+	$sql->(q{SELECT winnow.test_sweep('t_idx'::regclass)});
 	is(join(' ', grep { index(" $published ", " $_ ") < 0 } split / /, $files->()), $stray[0], "(c) a sweep racing the $who leaves its installed file");
 	$node->stop('immediate');
 	eval { $crash->quit };
@@ -312,7 +312,7 @@ for my $case (
 	$node->start;
 	cmp_ok($next_id->(), '<=', $id, "(c) the $who\'s crash lost its chain id: it will be handed out again");
 	is($sql->($tq), $twant, "(c) after the $who\'s crash the index answers as before");
-	$sql->(q{SELECT bitbm25.test_sweep('t_idx'::regclass)});
+	$sql->(q{SELECT winnow.test_sweep('t_idx'::regclass)});
 	ok(-e $path, '(c) a sweep leaves the stray to the publication that takes its id');
 	my $log = -s $node->logfile;
 	$sql->($stmt);
@@ -322,12 +322,12 @@ for my $case (
 	else
 	{
 		# (the row can land elsewhere in the table, which gives its segment another CRC, and name)
-		$sql->(q{SELECT bitbm25.test_sweep('t_idx'::regclass)});
+		$sql->(q{SELECT winnow.test_sweep('t_idx'::regclass)});
 		ok($cleared || !-e $path, '(c) and cleared its name, or left the stray to a sweep, which takes it now');
 	}
 	(undef, undef, my $built) = first_query();
 	is($built, '0', "(c) its file is in place");
-	$sql->(q{SELECT bitbm25.verify('t_idx'::regclass)});
+	$sql->(q{SELECT winnow.verify('t_idx'::regclass)});
 	is($sql->(q{SELECT count(*) FROM t WHERE body ==> 'orphan'}), $orphans + ($who eq 'flush'), "(c) the $who run again is published, and answers from its own bytes");
 }
 
@@ -351,7 +351,7 @@ for my $case ([ 'a flushed segment\'s file', 1 ], [ 'the index\'s cache director
 	my (undef, undef, $built) = first_query();
 	is($built, $one ? 1 : $n, "(d) the first query after losing $what built what was missing");
 	is($sql->($tq), $twant, '(d) and the index answers as before');
-	$sql->(q{SELECT bitbm25.verify('t_idx'::regclass)});
+	$sql->(q{SELECT winnow.verify('t_idx'::regclass)});
 }
 $node->stop;
 done_testing();

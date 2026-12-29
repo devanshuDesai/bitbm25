@@ -9,7 +9,7 @@ test_count_passes|test_heap_fetches|measure_count_corrections
 step s2_delete_k: DELETE FROM k WHERE id % 4 = 0;
 step s1_count_k: SELECT count(*) FROM k WHERE body ==> 'apple'; <waiting ...>
 step s2_vacuum_k: VACUUM k;
-step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+step s3_wake: SELECT injection_points_wakeup('winnow-count-before-vm');
 injection_points_wakeup
 -----------------------
                        
@@ -21,13 +21,13 @@ count
  1500
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+step s1_work: SELECT winnow.test_count_passes() AS full_counts, winnow.test_heap_fetches() AS heap_fetches, winnow.measure_count_corrections() AS corrections;
 full_counts|heap_fetches|corrections
 -----------+------------+-----------
           1|           0|          1
 (1 row)
 
-step s2_segments: SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded;
+step s2_segments: SELECT winnow.test_segments('k_idx'::regclass) AS k_segments, winnow.test_excluded('k_idx'::regclass) AS k_excluded, winnow.test_excluded('j_idx'::regclass) AS j_excluded;
 k_segments|k_excluded|j_excluded
 ----------+----------+----------
          1|       500|         0
@@ -48,7 +48,7 @@ test_count_passes|test_heap_fetches|measure_count_corrections
 step s2_delete_j: DELETE FROM j WHERE id % 4 = 0;
 step s1_count_j: SELECT count(*) FROM j WHERE body ==> 'apple'; <waiting ...>
 step s2_vacuum_j: VACUUM j;
-step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+step s3_wake: SELECT injection_points_wakeup('winnow-count-before-vm');
 injection_points_wakeup
 -----------------------
                        
@@ -60,13 +60,13 @@ count
  1500
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+step s1_work: SELECT winnow.test_count_passes() AS full_counts, winnow.test_heap_fetches() AS heap_fetches, winnow.measure_count_corrections() AS corrections;
 full_counts|heap_fetches|corrections
 -----------+------------+-----------
           2|           0|          0
 (1 row)
 
-step s2_segments: SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded;
+step s2_segments: SELECT winnow.test_segments('k_idx'::regclass) AS k_segments, winnow.test_excluded('k_idx'::regclass) AS k_excluded, winnow.test_excluded('j_idx'::regclass) AS j_excluded;
 k_segments|k_excluded|j_excluded
 ----------+----------+----------
          1|         0|         0
@@ -87,7 +87,7 @@ test_count_passes|test_heap_fetches|measure_count_corrections
 step s2_churn_half_k: INSERT INTO k SELECT g, 'apple ' || g FROM generate_series(3001, 3100) g; DELETE FROM k WHERE id > 3000 AND id % 2 = 0;
 step s1_count_k: SELECT count(*) FROM k WHERE body ==> 'apple'; <waiting ...>
 step s2_vacuum_k: VACUUM k;
-step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+step s3_wake: SELECT injection_points_wakeup('winnow-count-before-vm');
 injection_points_wakeup
 -----------------------
                        
@@ -99,13 +99,13 @@ count
  2050
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+step s1_work: SELECT winnow.test_count_passes() AS full_counts, winnow.test_heap_fetches() AS heap_fetches, winnow.measure_count_corrections() AS corrections;
 full_counts|heap_fetches|corrections
 -----------+------------+-----------
           2|           0|          0
 (1 row)
 
-step s2_segments: SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded;
+step s2_segments: SELECT winnow.test_segments('k_idx'::regclass) AS k_segments, winnow.test_excluded('k_idx'::regclass) AS k_excluded, winnow.test_excluded('j_idx'::regclass) AS j_excluded;
 k_segments|k_excluded|j_excluded
 ----------+----------+----------
          2|        50|         0
@@ -126,7 +126,7 @@ test_count_passes|test_heap_fetches|measure_count_corrections
 step s2_churn_k: INSERT INTO k SELECT g, 'apple ' || g FROM generate_series(3001, 3100) g; DELETE FROM k WHERE id > 3000;
 step s1_count_k: SELECT count(*) FROM k WHERE body ==> 'apple'; <waiting ...>
 step s2_vacuum_k: VACUUM k;
-step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+step s3_wake: SELECT injection_points_wakeup('winnow-count-before-vm');
 injection_points_wakeup
 -----------------------
                        
@@ -138,13 +138,13 @@ count
  2000
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+step s1_work: SELECT winnow.test_count_passes() AS full_counts, winnow.test_heap_fetches() AS heap_fetches, winnow.measure_count_corrections() AS corrections;
 full_counts|heap_fetches|corrections
 -----------+------------+-----------
           2|           0|          0
 (1 row)
 
-step s2_segments: SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded;
+step s2_segments: SELECT winnow.test_segments('k_idx'::regclass) AS k_segments, winnow.test_excluded('k_idx'::regclass) AS k_excluded, winnow.test_excluded('j_idx'::regclass) AS j_excluded;
 k_segments|k_excluded|j_excluded
 ----------+----------+----------
          1|         0|         0
@@ -165,7 +165,7 @@ test_count_passes|test_heap_fetches|measure_count_corrections
 step s2_delete_ka: DELETE FROM ka WHERE id % 4 = 0;
 step s1_sum_ka: SELECT sum(v), count(*) FROM ka WHERE body ==> 'apple'; <waiting ...>
 step s2_vacuum_ka: VACUUM ka;
-step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+step s3_wake: SELECT injection_points_wakeup('winnow-count-before-vm');
 injection_points_wakeup
 -----------------------
                        
@@ -177,7 +177,7 @@ step s1_sum_ka: <... completed>
 1500000| 1500
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+step s1_work: SELECT winnow.test_count_passes() AS full_counts, winnow.test_heap_fetches() AS heap_fetches, winnow.measure_count_corrections() AS corrections;
 full_counts|heap_fetches|corrections
 -----------+------------+-----------
           1|           0|          1
@@ -204,7 +204,7 @@ test_count_passes|test_heap_fetches|measure_count_corrections
 step s2_delete_ka: DELETE FROM ka WHERE id % 4 = 0;
 step s1_min_ka: SELECT min(v), max(v), count(*) FROM ka WHERE body ==> 'apple'; <waiting ...>
 step s2_vacuum_ka: VACUUM ka;
-step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+step s3_wake: SELECT injection_points_wakeup('winnow-count-before-vm');
 injection_points_wakeup
 -----------------------
                        
@@ -216,7 +216,7 @@ min| max|count
   1|1999| 1500
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+step s1_work: SELECT winnow.test_count_passes() AS full_counts, winnow.test_heap_fetches() AS heap_fetches, winnow.measure_count_corrections() AS corrections;
 full_counts|heap_fetches|corrections
 -----------+------------+-----------
           2|           0|          0
@@ -243,7 +243,7 @@ test_count_passes|test_heap_fetches|measure_count_corrections
 step s2_churn_ka: INSERT INTO ka SELECT g, 'apple ' || g, g FROM generate_series(3001, 3100) g; DELETE FROM ka WHERE id > 3000;
 step s1_sum_ka: SELECT sum(v), count(*) FROM ka WHERE body ==> 'apple'; <waiting ...>
 step s2_vacuum_ka: VACUUM ka;
-step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+step s3_wake: SELECT injection_points_wakeup('winnow-count-before-vm');
 injection_points_wakeup
 -----------------------
                        
@@ -255,7 +255,7 @@ step s1_sum_ka: <... completed>
 2001000| 2000
 (1 row)
 
-step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections;
+step s1_work: SELECT winnow.test_count_passes() AS full_counts, winnow.test_heap_fetches() AS heap_fetches, winnow.measure_count_corrections() AS corrections;
 full_counts|heap_fetches|corrections
 -----------+------------+-----------
           2|           0|          0

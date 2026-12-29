@@ -1,6 +1,6 @@
-//! Query-time synonyms in SQL (the analysis spec's "Synonyms"): `bitbm25.expand_synonyms` turns
+//! Query-time synonyms in SQL (the analysis spec's "Synonyms"): `winnow.expand_synonyms` turns
 //! words and Solr-format rules into TINQL for `==>`, matched with the field's search analyzer as
-//! the index stored it; `bitbm25.check_synonym_rule` checks one rule, for a `CHECK` constraint.
+//! the index stored it; `winnow.check_synonym_rule` checks one rule, for a `CHECK` constraint.
 
 use pgrx::prelude::*;
 use pgrx::PgRelation;
@@ -34,9 +34,9 @@ fn argument(message: String) -> Diag {
 }
 
 /// The engine's refusal `e` as the SQL error, with the HINT for its cause; `call` is the start of
-/// the call that would work (`bitbm25.expand_synonyms('<index>', <field>`).
+/// the call that would work (`winnow.expand_synonyms('<index>', <field>`).
 fn raise(e: std::io::Error, call: &str) -> ! {
-    let Some(::bitbm25::Diagnostic::Refused { id, construct, values, .. }) = ::bitbm25::diagnostic(&e) else { raise_engine(e, EngineAt::Other) };
+    let Some(::winnow::Diagnostic::Refused { id, construct, values, .. }) = ::winnow::diagnostic(&e) else { raise_engine(e, EngineAt::Other) };
     let get = |k: &str| values.iter().find(|v| v.0 == k).map(|v| v.1.as_str());
     let detail = values.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", ");
     let (code, hint) = match *id {
@@ -110,7 +110,7 @@ fn check_select(index: &PgRelation, d: &Descriptor) {
 pub(crate) fn expand(index: Option<PgRelation>, field: Option<&str>, words: Option<&str>, rules: Option<pgrx::Array<&str>>, mode: Option<&str>, max_alternatives: Option<i32>) -> Option<String> {
     // NULL index, words, mode or max_alternatives: NULL, as a STRICT function would give
     let (index, words, mode, max) = (index?, words?, mode?, max_alternatives?);
-    let rel = crate::am::open_bitbm25_index(index.oid());
+    let rel = crate::am::open_winnow_index(index.oid());
     let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
     check_select(&rel, &d);
     let names = field_names(&rel, &d);
@@ -120,18 +120,18 @@ pub(crate) fn expand(index: Option<PgRelation>, field: Option<&str>, words: Opti
         None if names.len() == 1 => 0,
         None => argument(format!("index \"{}\" has several text fields: name one", rel.name()))
             .detail(listed)
-            .hint(format!("Name one of the fields the detail lists: bitbm25.expand_synonyms('{}', '{}', ...).", rel.name(), names[0].replace('\'', "''")))
+            .hint(format!("Name one of the fields the detail lists: winnow.expand_synonyms('{}', '{}', ...).", rel.name(), names[0].replace('\'', "''")))
             .raise(),
         Some(name) => names.iter().position(|n| n == name).unwrap_or_else(|| {
             argument(format!("field \"{name}\" is not a text field of index \"{}\"", rel.name()))
                 .detail(listed.clone())
-                .hint(format!("Name one of the fields the detail lists: bitbm25.expand_synonyms('{}', '{}', ...).", rel.name(), names[0].replace('\'', "''")))
+                .hint(format!("Name one of the fields the detail lists: winnow.expand_synonyms('{}', '{}', ...).", rel.name(), names[0].replace('\'', "''")))
                 .raise()
         }),
     };
     let mode = match mode.to_ascii_lowercase().as_str() {
-        "all" => ::bitbm25::SynonymMode::All,
-        "any" => ::bitbm25::SynonymMode::Any,
+        "all" => ::winnow::SynonymMode::All,
+        "any" => ::winnow::SynonymMode::Any,
         _ => argument(format!("mode is \"{mode}\"; it must be all or any")).hint("Pass mode => 'all' or mode => 'any'.").raise(),
     };
     let max = usize::try_from(max).ok().filter(|&m| m >= 1).unwrap_or_else(|| argument(format!("max_alternatives is {max}; it must be 1 to 4096")).hint("Pass max_alternatives from 1 to 4096.").raise());
@@ -139,12 +139,12 @@ pub(crate) fn expand(index: Option<PgRelation>, field: Option<&str>, words: Opti
     let spec = &schema.fields[f];
     let analyzer = crate::tinql::search_analyzer(spec);
     let rules: Vec<Option<&str>> = rules.as_ref().map(|a| a.iter().collect()).unwrap_or_default();
-    let call = format!("bitbm25.expand_synonyms('{}', {}", rel.name(), field.map_or("NULL".to_string(), |n| format!("'{}'", n.replace('\'', "''"))));
-    Some(::bitbm25::expand_synonyms(analyzer, spec.positions, words, &rules, mode, max, &crate::diag::engine_interrupt).unwrap_or_else(|e| raise(e, &call)))
+    let call = format!("winnow.expand_synonyms('{}', {}", rel.name(), field.map_or("NULL".to_string(), |n| format!("'{}'", n.replace('\'', "''"))));
+    Some(::winnow::expand_synonyms(analyzer, spec.positions, words, &rules, mode, max, &crate::diag::engine_interrupt).unwrap_or_else(|e| raise(e, &call)))
 }
 
 #[pg_schema]
-mod bitbm25 {
+mod winnow {
     use pgrx::prelude::*;
     use pgrx::PgRelation;
 
@@ -166,7 +166,7 @@ mod bitbm25 {
     /// saying where (for a `CHECK` constraint on a rules table).
     #[pg_extern(immutable, parallel_safe, strict)]
     fn check_synonym_rule(rule: &str) -> bool {
-        ::bitbm25::check_synonym_rule(rule).unwrap_or_else(|e| super::raise(e, ""));
+        ::winnow::check_synonym_rule(rule).unwrap_or_else(|e| super::raise(e, ""));
         true
     }
 }
@@ -180,11 +180,11 @@ mod tests {
 
     /// `d (id int PRIMARY KEY, body text)` with `d_idx` on `body` as `opts` says.
     fn d(opts: &str) {
-        Spi::run(&format!("CREATE TABLE d (id int PRIMARY KEY, body text); CREATE INDEX d_idx ON d USING bitbm25 (body bitbm25_text_ops ({opts}))")).unwrap();
+        Spi::run(&format!("CREATE TABLE d (id int PRIMARY KEY, body text); CREATE INDEX d_idx ON d USING winnow (body winnow_text_ops ({opts}))")).unwrap();
     }
 
     fn ex(sql_args: &str) -> Option<String> {
-        Spi::get_one(&format!("SELECT bitbm25.expand_synonyms({sql_args})")).unwrap()
+        Spi::get_one(&format!("SELECT winnow.expand_synonyms({sql_args})")).unwrap()
     }
 
     #[pg_test]
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(ex("'d_idx', 'body', 'a_b', NULL").unwrap(), r#""a\_b""#);
         // an autocomplete field: its search analyzer (unicode) is the one used
         Spi::run(
-            "CREATE TABLE ac (title text); CREATE INDEX ac_idx ON ac USING bitbm25 (title bitbm25_text_ops \
+            "CREATE TABLE ac (title text); CREATE INDEX ac_idx ON ac USING winnow (title winnow_text_ops \
              (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 10, search_tokenizer = 'unicode'))",
         )
         .unwrap();
@@ -253,19 +253,19 @@ mod tests {
     fn expand_field_names() {
         Spi::run(
             r#"CREATE TABLE e (id int, title text, body text, meta jsonb); INSERT INTO e VALUES (1, 'x', 'y', '{"a": {"b": "x"}, "c d": "y"}');
-               CREATE INDEX e_idx ON e USING bitbm25 (title, body, meta)"#,
+               CREATE INDEX e_idx ON e USING winnow (title, body, meta)"#,
         )
         .unwrap();
-        let f = fields("SELECT bitbm25.expand_synonyms('e_idx', 'titel', 'x', NULL)");
+        let f = fields("SELECT winnow.expand_synonyms('e_idx', 'titel', 'x', NULL)");
         assert_eq!(f[0], "22023", "{f:?}");
         assert_eq!(f[1], r#"field "titel" is not a text field of index "e_idx""#);
         assert_eq!(f[2], r#"The index's fields are title, body, meta #>> '{a}', meta #>> '{a,b}', meta #>> '{"c d"}'."#);
-        assert!(f[3].ends_with("See bitbm25 error synonym-argument-invalid."), "{f:?}");
+        assert!(f[3].ends_with("See winnow error synonym-argument-invalid."), "{f:?}");
         assert_eq!(ex("'e_idx', 'meta #>> ''{a,b}''', 'x', NULL").unwrap(), r#""x""#);
         assert_eq!(ex(r#"'e_idx', 'meta #>> ''{"c d"}''', 'x', NULL"#).unwrap(), r#""x""#);
-        let f = fields("SELECT bitbm25.expand_synonyms('e_idx', NULL, 'x', NULL)");
+        let f = fields("SELECT winnow.expand_synonyms('e_idx', NULL, 'x', NULL)");
         assert_eq!((f[0].as_str(), f[1].as_str()), ("22023", r#"index "e_idx" has several text fields: name one"#));
-        Spi::run("CREATE INDEX e_expr ON e USING bitbm25 ((body || ''))").unwrap();
+        Spi::run("CREATE INDEX e_expr ON e USING winnow ((body || ''))").unwrap();
         assert_eq!(ex("'e_expr', 'expr', 'x', NULL").unwrap(), r#""x""#);
     }
 
@@ -273,11 +273,11 @@ mod tests {
     fn expand_needs_select() {
         Spi::run(
             r#"CREATE TABLE e (id int, meta jsonb); INSERT INTO e VALUES (1, '{"secret_key": "y"}');
-               CREATE INDEX e_idx ON e USING bitbm25 (meta); CREATE ROLE syn_reader"#,
+               CREATE INDEX e_idx ON e USING winnow (meta); CREATE ROLE syn_reader"#,
         )
         .unwrap();
         Spi::run("SET ROLE syn_reader").unwrap();
-        let f = fields("SELECT bitbm25.expand_synonyms('e_idx', 'x', 'x', NULL)");
+        let f = fields("SELECT winnow.expand_synonyms('e_idx', 'x', 'x', NULL)");
         Spi::run("RESET ROLE").unwrap();
         assert_eq!((f[0].as_str(), f[1].as_str()), ("42501", "permission denied for table e"), "{f:?}");
         Spi::run("GRANT SELECT (meta) ON e TO syn_reader; SET ROLE syn_reader").unwrap();
@@ -291,26 +291,26 @@ mod tests {
     fn expand_refused_under_row_security() {
         Spi::run(
             r#"CREATE TABLE e (id int, meta jsonb); INSERT INTO e VALUES (1, '{"mine": "y"}'), (2, '{"ssn": "z"}');
-               CREATE INDEX e_idx ON e USING bitbm25 (meta); CREATE ROLE syn_rls;
+               CREATE INDEX e_idx ON e USING winnow (meta); CREATE ROLE syn_rls;
                GRANT SELECT ON e TO syn_rls; ALTER TABLE e ENABLE ROW LEVEL SECURITY;
                CREATE POLICY own ON e FOR SELECT USING (id = 1)"#,
         )
         .unwrap();
         Spi::run("SET ROLE syn_rls").unwrap();
-        let f = fields("SELECT bitbm25.expand_synonyms('e_idx', 'meta #>> ''{ssn}''', 'x', NULL)");
-        let g = fields("SELECT bitbm25.expand_synonyms('e_idx', 'nope', 'x', NULL)");
+        let f = fields("SELECT winnow.expand_synonyms('e_idx', 'meta #>> ''{ssn}''', 'x', NULL)");
+        let g = fields("SELECT winnow.expand_synonyms('e_idx', 'nope', 'x', NULL)");
         Spi::run("RESET ROLE").unwrap();
         for f in [f, g] {
             assert_eq!(f[0], "42501", "{f:?}");
             assert!(!f[2].contains("ssn") && !f[1].contains("ssn"), "no hidden key shown: {f:?}");
-            assert!(f[3].ends_with("See bitbm25 error synonym-argument-invalid."), "{f:?}");
+            assert!(f[3].ends_with("See winnow error synonym-argument-invalid."), "{f:?}");
         }
     }
 
     #[pg_test]
     fn expand_no_text_field() {
-        Spi::run("CREATE TABLE n (v int4); CREATE INDEX n_idx ON n USING bitbm25 (v)").unwrap();
-        let f = fields("SELECT bitbm25.expand_synonyms('n_idx', NULL, 'x', NULL)");
+        Spi::run("CREATE TABLE n (v int4); CREATE INDEX n_idx ON n USING winnow (v)").unwrap();
+        let f = fields("SELECT winnow.expand_synonyms('n_idx', NULL, 'x', NULL)");
         assert_eq!((f[0].as_str(), f[1].as_str()), ("22023", r#"index "n_idx" has no text field"#), "{f:?}");
     }
 
@@ -325,7 +325,7 @@ mod tests {
     }
     refused!(expand_mode_invalid, "positions = true", "'d_idx', 'body', 'x', NULL, mode => 'some'", r#"mode is "some"; it must be all or any"#);
     refused!(expand_max_range, "positions = true", "'d_idx', 'body', 'x', NULL, max_alternatives => 0", "max_alternatives is 0; it must be 1 to 4096");
-    refused!(expand_not_bitbm25, "positions = true", "'d_pkey', 'body', 'x', NULL", r#""d_pkey" is not a bitbm25 index"#);
+    refused!(expand_not_winnow, "positions = true", "'d_pkey', 'body', 'x', NULL", r#""d_pkey" is not a winnow index"#);
     refused!(
         expand_stacked,
         "tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 4",
@@ -363,27 +363,27 @@ mod tests {
     #[pg_test]
     fn expand_too_many() {
         d("positions = true");
-        let f = fields(&format!("SELECT bitbm25.expand_synonyms('d_idx', 'body', 'w', {MANY})"));
+        let f = fields(&format!("SELECT winnow.expand_synonyms('d_idx', 'body', 'w', {MANY})"));
         assert_eq!(f[0], "54000", "{f:?}");
         assert_eq!(f[1], r#""w" has 33 synonym alternatives, more than max_alternatives (32): call again with max_alternatives => 33"#);
         assert_eq!(f[2], "run = w, needed = 33, max_alternatives = 32");
-        assert_eq!(f[3], "Call it again with max_alternatives => 33: bitbm25.expand_synonyms('d_idx', 'body', ..., max_alternatives => 33).  See bitbm25 error synonym-too-many-alternatives.");
+        assert_eq!(f[3], "Call it again with max_alternatives => 33: winnow.expand_synonyms('d_idx', 'body', ..., max_alternatives => 33).  See winnow error synonym-too-many-alternatives.");
         assert!(ex(&format!("'d_idx', 'body', 'w', {MANY}, max_alternatives => 33")).unwrap().starts_with(r#"["w" "w0" "w1" "w10""#));
     }
 
     #[pg_test]
     fn error_fields() {
         d("positions = true");
-        let f = fields("SELECT bitbm25.expand_synonyms('d_idx', 'body', 'x', ARRAY['a =>'])");
+        let f = fields("SELECT winnow.expand_synonyms('d_idx', 'body', 'x', ARRAY['a =>'])");
         assert_eq!((f[0].as_str(), f[2].as_str()), ("22023", "rule = 1, offset = 4"), "{f:?}");
-        assert_eq!(f[3], "Fix rule 1 at byte 4: write a, b, c or x, y => p, q r, with \\, for a comma in a term.  See bitbm25 error synonym-rule-invalid.");
+        assert_eq!(f[3], "Fix rule 1 at byte 4: write a, b, c or x, y => p, q r, with \\, for a comma in a term.  See winnow error synonym-rule-invalid.");
     }
 
     #[pg_test]
     fn check_rule() {
-        assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.check_synonym_rule('a, b')").unwrap(), Some(true));
-        assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.check_synonym_rule(NULL)").unwrap(), None);
-        Spi::run("CREATE TABLE syn (rule text CHECK (bitbm25.check_synonym_rule(rule))); INSERT INTO syn VALUES ('a, b => c')").unwrap();
+        assert_eq!(Spi::get_one::<bool>("SELECT winnow.check_synonym_rule('a, b')").unwrap(), Some(true));
+        assert_eq!(Spi::get_one::<bool>("SELECT winnow.check_synonym_rule(NULL)").unwrap(), None);
+        Spi::run("CREATE TABLE syn (rule text CHECK (winnow.check_synonym_rule(rule))); INSERT INTO syn VALUES ('a, b => c')").unwrap();
         let f = fields("INSERT INTO syn VALUES ('a =>')");
         assert_eq!(f[0], "22023", "{f:?}");
         assert!(f[1].starts_with("synonym rule 1 doesn't parse at byte 4"), "{f:?}");
@@ -414,16 +414,16 @@ mod tests {
         d("positions = true");
         Spi::run(&format!("INSERT INTO d {rows}")).unwrap();
         let search = |t: &str, words: &str, rules: &str, more: &str| {
-            ids(&format!("SELECT id FROM {t} WHERE body ==> bitbm25.expand_synonyms('{t}_idx', 'body', '{words}', ARRAY[{rules}]{more})"))
+            ids(&format!("SELECT id FROM {t} WHERE body ==> winnow.expand_synonyms('{t}_idx', 'body', '{words}', ARRAY[{rules}]{more})"))
         };
         assert_eq!(search("d", "sofa", "'sofa, couch, settee chair'", ""), [1, 2, 4]);
         assert_eq!(search("d", "couch bed", "'sofa, couch, settee chair'", ", mode => 'any'"), [1, 2, 3, 4]);
         assert_eq!(search("d", "couch bed", "'sofa, couch, settee chair'", ""), Vec::<i32>::new());
-        Spi::run(&format!("CREATE TABLE n (id int PRIMARY KEY, body text); INSERT INTO n {rows}; CREATE INDEX n_idx ON n USING bitbm25 (body)")).unwrap();
+        Spi::run(&format!("CREATE TABLE n (id int PRIMARY KEY, body text); INSERT INTO n {rows}; CREATE INDEX n_idx ON n USING winnow (body)")).unwrap();
         assert_eq!(search("n", "sofa", "'sofa, couch'", ""), [1, 2]);
-        let f = fields("SELECT id FROM n WHERE body ==> bitbm25.expand_synonyms('n_idx', 'body', 'sofa', ARRAY['sofa, settee chair'])");
+        let f = fields("SELECT id FROM n WHERE body ==> winnow.expand_synonyms('n_idx', 'body', 'sofa', ARRAY['sofa, settee chair'])");
         assert_eq!(f[0], "22023", "{f:?}");
         assert_eq!(f[1], r#"the synonym alternative "settee chair" has several words, and the field has no positions to match it as a phrase: index the field with positions"#);
-        assert!(f[3].ends_with("See bitbm25 error synonym-argument-invalid."), "{f:?}");
+        assert!(f[3].ends_with("See winnow error synonym-argument-invalid."), "{f:?}");
     }
 }

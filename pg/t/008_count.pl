@@ -10,10 +10,10 @@ my $node = PostgreSQL::Test::Cluster->new('count');
 $node->init;
 $node->start;
 $node->safe_psql('postgres', q{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE t (id int, body text);
 	INSERT INTO t SELECT g, 'w' || (g % 50) || ' x' || (g % 7) || ' y' || (g % 3) FROM generate_series(1, 30000) g;
-	CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace');
 	VACUUM (FREEZE) t;
 });
 my %truth = (
@@ -22,12 +22,12 @@ my %truth = (
 	'w1 OR x5' => q{body LIKE 'w1 %' OR body LIKE '% x5 %'},
 	'y0 AND NOT x0' => q{body LIKE '% y0' AND body NOT LIKE '% x0 %'},
 );
-like($node->safe_psql('postgres', q{EXPLAIN SELECT count(*) FROM t WHERE body ==> 'w3'}), qr/Custom Scan \(bitbm25 count\)/, 'the count is the custom scan');
+like($node->safe_psql('postgres', q{EXPLAIN SELECT count(*) FROM t WHERE body ==> 'w3'}), qr/Custom Scan \(winnow count\)/, 'the count is the custom scan');
 sub check {
 	my ($label, $expect_no_fetches) = @_;
 	my $total = 0;
 	for my $q (sort keys %truth) {
-		my $out = $node->safe_psql('postgres', qq{SELECT count(*) FROM t WHERE body ==> '$q'; SELECT bitbm25.test_heap_fetches();});
+		my $out = $node->safe_psql('postgres', qq{SELECT count(*) FROM t WHERE body ==> '$q'; SELECT winnow.test_heap_fetches();});
 		my ($got, $fetches) = split /\n/, $out;
 		my $want = $node->safe_psql('postgres', qq{SELECT count(*) FROM t WHERE $truth{$q}});
 		is($got, $want, "$label: count of '$q'");
@@ -48,11 +48,11 @@ SELECT count(*) FROM pg_locks WHERE mode = 'SIReadLock' AND relation = 't'::regc
 $node->safe_psql('postgres', q{
 	CREATE TABLE s (id int, body text);
 	INSERT INTO s SELECT g, 'w' || (g % 5) || repeat(' f', g % 40) FROM generate_series(1, 30000) g;
-	CREATE INDEX s_idx ON s USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX s_idx ON s USING winnow (body) WITH (tokenizer = 'whitespace');
 	VACUUM (FREEZE) s;
 	DELETE FROM s WHERE id = 1;
 });
-my ($got, $fetches) = split /\n/, $node->safe_psql('postgres', q{SELECT count(*) FROM s WHERE body ==> 'w1'; SELECT bitbm25.test_heap_fetches();});
+my ($got, $fetches) = split /\n/, $node->safe_psql('postgres', q{SELECT count(*) FROM s WHERE body ==> 'w1'; SELECT winnow.test_heap_fetches();});
 is($got, $node->safe_psql('postgres', q{SELECT count(*) FROM s WHERE body LIKE 'w1%'}), 'spread rows: the count is exact');
 my $on_page = $node->safe_psql('postgres', q{SELECT count(*) FROM s WHERE (ctid::text::point)[0] = 0 AND body LIKE 'w1%'});
 cmp_ok($fetches, '<=', $on_page + 1, "spread rows: only the changed page's rows are fetched");
@@ -62,11 +62,11 @@ cmp_ok($fetches, '<=', $on_page + 1, "spread rows: only the changed page's rows 
 $node->safe_psql('postgres', q{
 	CREATE TABLE g (id int, body text, cat text COLLATE "C");
 	INSERT INTO g SELECT g, 'x', 'c' || (g % 5) FROM generate_series(1, 50000) g;
-	CREATE INDEX g_idx ON g USING bitbm25 (body, id, cat bitbm25_keyword_ops);
+	CREATE INDEX g_idx ON g USING winnow (body, id, cat winnow_keyword_ops);
 	VACUUM ANALYZE g;
 });
 my $grouped = q{SELECT cat, count(*), sum(id) FROM g WHERE body ==> 'x' GROUP BY cat ORDER BY cat};
-like($node->safe_psql('postgres', "SET work_mem = '64kB'; EXPLAIN $grouped"), qr/Custom Scan \(bitbm25 count\)/, 'all-visible: the grouped aggregate is computed in the index');
-is($node->safe_psql('postgres', "SET work_mem = '64kB'; $grouped"), $node->safe_psql('postgres', "SET bitbm25.enable_aggregate_scan = off; $grouped"), 'all-visible: and equals Postgres\'s');
+like($node->safe_psql('postgres', "SET work_mem = '64kB'; EXPLAIN $grouped"), qr/Custom Scan \(winnow count\)/, 'all-visible: the grouped aggregate is computed in the index');
+is($node->safe_psql('postgres', "SET work_mem = '64kB'; $grouped"), $node->safe_psql('postgres', "SET winnow.enable_aggregate_scan = off; $grouped"), 'all-visible: and equals Postgres\'s');
 $node->stop;
 done_testing();

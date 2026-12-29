@@ -20,14 +20,14 @@ mod tests {
         unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
     }
 
-    const TOP: &str = "SELECT id FROM t WHERE body ==> 'w1 OR flushed' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+    const TOP: &str = "SELECT id FROM t WHERE body ==> 'w1 OR flushed' ORDER BY winnow.score(ctid) DESC LIMIT 10";
 
     /// t(id, body): 2,000 rows, an index that flushes at 128 kB of pending text.
     fn t_table() {
         Spi::run(
             "CREATE TABLE t (id int, body text);
              INSERT INTO t SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 2000) g;
-             CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072); ANALYZE t",
+             CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072); ANALYZE t",
         )
         .unwrap();
         swept("t_idx");
@@ -36,7 +36,7 @@ mod tests {
     /// Runs this backend's sweep now, so that none runs by itself for a minute: it would remove the
     /// directories other tests rolled back, and sync the one that held them, while a test counts.
     fn swept(index: &str) {
-        Spi::run(&format!("SELECT bitbm25.test_sweep('{index}'::regclass)")).unwrap();
+        Spi::run(&format!("SELECT winnow.test_sweep('{index}'::regclass)")).unwrap();
     }
 
     /// One INSERT whose 140 kB text passes the flush threshold: the insert flushes, as the first of
@@ -170,7 +170,7 @@ mod tests {
         assert_eq!(requests(|| drop(analyze(TOP))), [1, 0], "a query's build: the file");
         assert_eq!(requests(|| flushing_insert(90_001)), [1, 1], "a flush: its file, synced under the lock");
         assert_eq!(merge_requests("t", "t_idx"), [1, 0], "a merge: its file, synced before the lock");
-        let r = requests(|| Spi::run("CREATE INDEX t_idx2 ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3)").unwrap());
+        let r = requests(|| Spi::run("CREATE INDEX t_idx2 ON t USING winnow (body) WITH (tokenizer = 'whitespace', target_segment_count = 3)").unwrap());
         let segs = manifest_of("t_idx2").segments.len() as u64;
         assert!(segs >= 2, "the build published {segs} segments");
         assert_eq!(r, [segs + 1, 0], "a build of {segs} segments: each file before the lock, one directory after it");
@@ -179,7 +179,7 @@ mod tests {
         Spi::run(
             "CREATE TABLE fr (id int, tenant int, body text);
              INSERT INTO fr SELECT i, i % 64, 'w' || i % 300 || ' w' || i * 7 % 300 FROM generate_series(1, 6400) i;
-             CREATE INDEX fr_idx ON fr USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4);
+             CREATE INDEX fr_idx ON fr USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4);
              INSERT INTO fr SELECT i, i % 48, 'w' || i % 300 FROM generate_series(10001, 11000) i",
         )
         .unwrap();
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(requests(|| flushing_insert(90_006)), [1, 1]);
         // with merge_on_insert every flush does: the merge at the statement's end maps them, and builds none
         Spi::run("ALTER INDEX t_idx SET (merge_on_insert = true)").unwrap();
-        let merges = || Spi::get_one::<i64>("SELECT merges FROM bitbm25.backend_merges()").unwrap().unwrap();
+        let merges = || Spi::get_one::<i64>("SELECT merges FROM winnow.backend_merges()").unwrap().unwrap();
         let (n, m) = (flushes(), merges());
         let r = requests(|| Spi::run("INSERT INTO t SELECT g, 'flushed w1 ' || repeat('pad ', 35000) FROM generate_series(90011, 90015) g").unwrap());
         assert_eq!((flushes() - n, merges() - m), (5, 1), "five flushes, and the merge at the end");
@@ -258,7 +258,7 @@ mod tests {
     #[pg_test]
     fn a_vacuum_writes_the_files_of_all_its_flushes() {
         t_table();
-        Spi::run("CREATE INDEX t_idx2 ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)").unwrap();
+        Spi::run("CREATE INDEX t_idx2 ON t USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)").unwrap();
         flushing_insert(90_001); // (this transaction has flushed)
         Spi::run("INSERT INTO t SELECT g, 'w1 pending' FROM generate_series(1, 50) g").unwrap();
         let all_there = |index: &str| {
@@ -345,7 +345,7 @@ mod tests {
             if merged {
                 assert_eq!(r, [2, 1], "a merge: its file before the lock, the directory under it");
                 assert!((0..manifest_of("t_idx").segments.len()).all(whole), "every file is its segment's");
-                Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+                Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
                 return;
             }
         }
@@ -363,7 +363,7 @@ mod tests {
         crate::pending::as_a_new_transaction();
         let e = crate::diag_tests::tests::fields("INSERT INTO t VALUES (90001, 'flushed w1 ' || repeat('pad ', 35000))");
         assert!(e.iter().any(|f| f.contains("could not clear the cache path of a segment being published in index t_idx")), "{e:?}");
-        assert!(e.iter().any(|f| f.contains("remove bitbm25_cache/")), "the detail names the path: {e:?}");
+        assert!(e.iter().any(|f| f.contains("remove winnow_cache/")), "the detail names the path: {e:?}");
         assert!(e.iter().any(|f| f.contains("permissions")), "{e:?}");
         assert!(e.iter().any(|f| f.contains("error io-error")), "{e:?}");
         assert_eq!(manifest_of("t_idx"), before, "nothing was published");
@@ -526,7 +526,7 @@ mod tests {
                 let id = SWEPT.load(Relaxed);
                 assert!(manifest_of("t_idx").segments.iter().any(|e| e.chain.chain_id == id), "the merge published chain {id}");
                 assert_eq!(r[1], 1, "under the lock: the sweep's directory, and nothing of the merge's: {r:?}");
-                Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+                Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
                 return;
             }
         }
@@ -584,7 +584,7 @@ mod tests {
     fn a_wipe_is_durable_before_the_new_stamp() {
         use std::sync::atomic::AtomicU32;
         static SEEN: AtomicU32 = AtomicU32::new(0);
-        let dir = std::path::PathBuf::from(format!("bitbm25_restamp_test_{}", std::process::id()));
+        let dir = std::path::PathBuf::from(format!("winnow_restamp_test_{}", std::process::id()));
         let root = dir.join("cache");
         std::fs::create_dir_all(root.join("1/2")).unwrap();
         std::fs::write(root.join("1/2/3-0.seg"), b"old").unwrap();
@@ -613,7 +613,7 @@ mod tests {
                 Spi::run(&format!(
                     "CREATE {kind} TABLE {table} (id int, body text);
                      INSERT INTO {table} SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 2000) g;
-                     CREATE INDEX {table}_idx ON {table} USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)"
+                     CREATE INDEX {table}_idx ON {table} USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)"
                 ))
                 .unwrap();
                 flushing_insert_into(table, 90_001);
@@ -669,7 +669,7 @@ mod tests {
 
         {
             let _mangle = Mangle::on();
-            Spi::run("CREATE INDEX t_idx2 ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+            Spi::run("CREATE INDEX t_idx2 ON t USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         }
         let rel = open_named("t_idx2");
         let m = manifest_of("t_idx2");
@@ -693,18 +693,18 @@ mod tests {
         let live = dir.join(format!("8.seg.tmp.{pid}.{start}.00000000"));
         std::fs::write(&stale, b"x").unwrap();
         std::fs::write(&live, b"x").unwrap();
-        Spi::run("SELECT bitbm25.test_sweep('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_sweep('t_idx'::regclass)").unwrap();
         assert!(!stale.exists(), "a temporary file from before the server started was swept");
         assert!(live.exists(), "this backend's own temporary file was kept");
         std::fs::remove_file(&live).unwrap();
     }
 
-    /// `bitbm25.backend_flushes()` counts this backend's flushes (review M11): read in the
+    /// `winnow.backend_flushes()` counts this backend's flushes (review M11): read in the
     /// transaction of an INSERT, it says exactly whether that INSERT flushed.
     #[pg_test]
     fn backend_flushes_counts_this_backends_flushes() {
         t_table();
-        let n = || Spi::get_one::<i64>("SELECT bitbm25.backend_flushes()").unwrap().unwrap();
+        let n = || Spi::get_one::<i64>("SELECT winnow.backend_flushes()").unwrap().unwrap();
         let a = n();
         flushing_insert(90_001);
         assert_eq!(n(), a + 1, "a flushing insert flushed once");

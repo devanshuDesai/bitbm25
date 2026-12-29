@@ -1,5 +1,5 @@
 //! Tests of the inserter merge's trace (measure builds; write-path I7, I9, I15, I29): the lines
-//! `bitbm25 insert merge:` logs for an attempt (`selected`, `claim`, `grown`, `end`) beside the
+//! `winnow insert merge:` logs for an attempt (`selected`, `claim`, `grown`, `end`) beside the
 //! swap and claim lines it makes, each read back against the attempt's own record
 //! (`test_last_merge`) and the index.
 
@@ -22,7 +22,7 @@ pub(crate) mod tests {
     }
 
     fn insert_merge_lines(lines: &[String]) -> Vec<&String> {
-        lines.iter().filter(|l| l.starts_with("bitbm25 insert merge:")).collect()
+        lines.iter().filter(|l| l.starts_with("winnow insert merge:")).collect()
     }
 
     fn phases(lines: &[&String]) -> Vec<String> {
@@ -41,8 +41,8 @@ pub(crate) mod tests {
     fn trace_inserter_merge() {
         table("tm", &format!("{SMALL}, merge_on_insert = true"));
         let oid = index_oid("tm_idx");
-        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
-        let lines = log_lines("bitbm25 ", || insert("tm", 0, 4000, 200));
+        Spi::run("SET winnow.trace_swaps = on").unwrap();
+        let lines = log_lines("winnow ", || insert("tm", 0, 4000, 200));
         let r = crate::insert_merge::last();
         assert_eq!(r.outcome, "merged", "{r:?}");
         let mine = insert_merge_lines(&lines);
@@ -73,7 +73,7 @@ pub(crate) mod tests {
         assert!(lsn(field(claim, "claim_lsn")) > 0, "{claim}");
         // the publication: the manifest's claim, then the merge's swap, which the attempt's own
         // metadata capture made the next generation, and `who` the inserter
-        let swap = lines.iter().find(|l| l.starts_with("bitbm25 swap:") && field(l, "kind") == "merge").unwrap_or_else(|| panic!("a merge swap line: {lines:#?}"));
+        let swap = lines.iter().find(|l| l.starts_with("winnow swap:") && field(l, "kind") == "merge").unwrap_or_else(|| panic!("a merge swap line: {lines:#?}"));
         assert_eq!((field(swap, "who"), field(swap, "op"), field(swap, "refused"), field(swap, "added")), ("inserter", "0", "0", "1"), "{swap}");
         assert_eq!(field(swap, "removed"), r.inputs.split(',').count().to_string(), "{swap}");
         assert_eq!(field(swap, "generation"), (r.planned_generation + 1).to_string(), "{swap}");
@@ -83,8 +83,8 @@ pub(crate) mod tests {
         assert_eq!(field(end, "outcome"), "merged", "{end}");
         field(end, "max_check_gap_us").parse::<u64>().unwrap();
         // off: none of them
-        Spi::run("SET bitbm25.trace_swaps = off").unwrap();
-        assert!(log_lines("bitbm25 ", || insert("tm", 4000, 4000, 200)).is_empty());
+        Spi::run("SET winnow.trace_swaps = off").unwrap();
+        assert!(log_lines("winnow ", || insert("tm", 4000, 4000, 200)).is_empty());
     }
 
     /// An attempt that leaves no merge still ends with one `end` line naming its outcome (here,
@@ -93,10 +93,10 @@ pub(crate) mod tests {
     fn trace_attempt_ends() {
         table("te", "max_mutable_segment_size = 67108864");
         let oid = index_oid("te_idx");
-        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        Spi::run("SET winnow.trace_swaps = on").unwrap();
         // a one-segment index has nothing to merge
-        let lines = log_lines("bitbm25 ", || {
-            Spi::run(&format!("SELECT bitbm25.test_insert_merge({oid}::oid)")).unwrap();
+        let lines = log_lines("winnow ", || {
+            Spi::run(&format!("SELECT winnow.test_insert_merge({oid}::oid)")).unwrap();
         });
         assert_eq!(phases(&insert_merge_lines(&lines)), ["end"], "{lines:#?}");
         let end = insert_merge_lines(&lines)[0];
@@ -111,14 +111,14 @@ pub(crate) mod tests {
     fn trace_grown_at_swap() {
         use crate::merge::BEFORE_SWAP;
         fn grow(_: &pgrx::PgRelation) {
-            Spi::run("SET bitbm25.test_manifest_cap = '1'").unwrap();
+            Spi::run("SET winnow.test_manifest_cap = '1'").unwrap();
         }
         table("tg", &format!("{SMALL}, merge_on_insert = true"));
         let oid = index_oid("tg_idx");
-        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        Spi::run("SET winnow.trace_swaps = on").unwrap();
         BEFORE_SWAP.with(|h| h.set(Some(grow)));
-        let lines = log_lines("bitbm25 ", || insert("tg", 0, 4000, 200));
-        Spi::run("RESET bitbm25.test_manifest_cap").unwrap();
+        let lines = log_lines("winnow ", || insert("tg", 0, 4000, 200));
+        Spi::run("RESET winnow.test_manifest_cap").unwrap();
         let r = crate::insert_merge::last();
         assert_eq!(r.outcome, "deferred_planning", "{r:?}");
         let mine = insert_merge_lines(&lines);
@@ -128,7 +128,7 @@ pub(crate) mod tests {
         assert_eq!(field(grown, "manifest"), crate::testing::meta_of("tg_idx").manifest.bytes.to_string(), "the manifest the check read, which this attempt never swapped: {grown}");
         assert!(field(grown, "estimate").parse::<u64>().is_ok(), "{grown}");
         assert_eq!(field(mine[3], "outcome"), "deferred_planning");
-        assert!(!lines.iter().any(|l| l.starts_with("bitbm25 swap:") && field(l, "kind") == "merge"), "no merge swap: {lines:#?}");
+        assert!(!lines.iter().any(|l| l.starts_with("winnow swap:") && field(l, "kind") == "merge"), "no merge swap: {lines:#?}");
     }
 
     /// The four ways a claim ends, as the `claim` line prints them: its pages, or `full`,
@@ -140,15 +140,15 @@ pub(crate) mod tests {
         table("tf", "max_mutable_segment_size = 67108864");
         let rel = crate::testing::open_named("tf_idx");
         let oid = index_oid("tf_idx");
-        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        Spi::run("SET winnow.trace_swaps = on").unwrap();
         let stats = ClaimStats { holds: 3, free_scans: 1, pre_extended: 64, hold_extended: 100, max_hold_extended: 64 };
         let pages = Runs::from_runs(vec![(5, 3), (9, 1)]);
-        let line = |end: ClaimEnd| log_lines("bitbm25 ", || claim_phase(&rel, end, &stats, 0x1_0000_00A0)).remove(0);
+        let line = |end: ClaimEnd| log_lines("winnow ", || claim_phase(&rel, end, &stats, 0x1_0000_00A0)).remove(0);
         let stat = "holds=3 free_scans=1 pre_extended=64 hold_extended=100 max_hold_extended=64 claim_lsn=1/000000A0";
-        assert_eq!(line(ClaimEnd::Pages(&pages)), format!("bitbm25 insert merge: index={oid} phase=claim pages=5-7,9-9 {stat}"));
-        assert_eq!(line(ClaimEnd::Full), format!("bitbm25 insert merge: index={oid} phase=claim full {stat}"));
-        assert_eq!(line(ClaimEnd::Grown(4_194_305)), format!("bitbm25 insert merge: index={oid} phase=claim grown=4194305 {stat}"));
-        assert_eq!(line(ClaimEnd::Stopped), format!("bitbm25 insert merge: index={oid} phase=claim stopped {stat}"));
+        assert_eq!(line(ClaimEnd::Pages(&pages)), format!("winnow insert merge: index={oid} phase=claim pages=5-7,9-9 {stat}"));
+        assert_eq!(line(ClaimEnd::Full), format!("winnow insert merge: index={oid} phase=claim full {stat}"));
+        assert_eq!(line(ClaimEnd::Grown(4_194_305)), format!("winnow insert merge: index={oid} phase=claim grown=4194305 {stat}"));
+        assert_eq!(line(ClaimEnd::Stopped), format!("winnow insert merge: index={oid} phase=claim stopped {stat}"));
     }
 
     /// The gap clock: the interval between two checks for a pending interrupt, the clock starting
@@ -158,8 +158,8 @@ pub(crate) mod tests {
     fn trace_check_gap_clock() {
         use crate::measure::{gap_check, gap_start, gap_stop};
         let max = || {
-            Spi::run("SET bitbm25.trace_swaps = on").unwrap();
-            let line = log_lines("bitbm25 ", || crate::measure::attempt_end(7, "merged")).remove(0);
+            Spi::run("SET winnow.trace_swaps = on").unwrap();
+            let line = log_lines("winnow ", || crate::measure::attempt_end(7, "merged")).remove(0);
             field(&line, "max_check_gap_us").parse::<u64>().unwrap()
         };
         gap_start();
@@ -169,7 +169,7 @@ pub(crate) mod tests {
         // a long wait inside an injection point, then a check: only the time since it returned counts
         gap_start();
         std::thread::sleep(std::time::Duration::from_millis(60));
-        crate::inject::injection_point(c"bitbm25-test-gap");
+        crate::inject::injection_point(c"winnow-test-gap");
         gap_check();
         assert!(max() < 40_000, "the clock restarted when the point returned: {}", max());
         gap_stop();

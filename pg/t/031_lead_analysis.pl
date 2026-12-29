@@ -1,5 +1,5 @@
 # TIN's analysis options, end to end: Lead (PlanetScale's open-source, TIN-compatible extension;
-# AGPL, run and never copied) and pg_bitbm25 index the same texts under every combination of
+# AGPL, run and never copied) and pg_winnow index the same texts under every combination of
 # long_tokens (truncate, discard), graphemes (retain, discard), max_token_bytes (4, 7) and
 # position_gaps (collapse, preserve), and every query of t/lead_analysis_queries.txt returns the
 # same rows from both (or, marked refused, is refused here as tinql-unsupported-construct). Needs a Lead
@@ -19,8 +19,8 @@ use LeadServer;
 my $node = PostgreSQL::Test::Cluster->new('analysis');
 $node->init;
 $node->start;
-$node->safe_psql('postgres', 'CREATE EXTENSION pg_bitbm25; CREATE TABLE c (body text); INSERT INTO c VALUES (\'x\')');
-my ($ret, $out, $err) = $node->psql('postgres', "CREATE INDEX CONCURRENTLY c_idx ON c USING bitbm25 (body bitbm25_text_ops (trim = 'maybe'))");
+$node->safe_psql('postgres', 'CREATE EXTENSION pg_winnow; CREATE TABLE c (body text); INSERT INTO c VALUES (\'x\')');
+my ($ret, $out, $err) = $node->psql('postgres', "CREATE INDEX CONCURRENTLY c_idx ON c USING winnow (body winnow_text_ops (trim = 'maybe'))");
 isnt($ret, 0, 'CREATE INDEX CONCURRENTLY with a bad parameter fails');
 like($err, qr/invalid value for index option "trim": "maybe"/, 'and says which parameter');
 is($node->safe_psql('postgres', 'SELECT count(*) FROM pg_index WHERE NOT indisvalid'), '0', 'no INVALID index is left behind');
@@ -54,7 +54,7 @@ my $rest = 5000 - @lines;
 $node->safe_psql('postgres', qq{
 	CREATE TABLE docs (id int, body text);
 	\\copy docs FROM '$dir/fixture.csv' (FORMAT csv)
-	INSERT INTO docs SELECT 1000 + n, t FROM bitbm25.test_corpus($rest, 41, 40) WITH ORDINALITY AS c(t, n);
+	INSERT INTO docs SELECT 1000 + n, t FROM winnow.test_corpus($rest, 41, 40) WITH ORDINALITY AS c(t, n);
 	\\copy (SELECT id, body FROM docs ORDER BY id) TO '$dir/docs.csv' (FORMAT csv, FORCE_QUOTE *)
 });
 my ($cnt, $lerr) = lead(qq{
@@ -79,7 +79,7 @@ for my $long ('truncate', 'discard') {
 }
 for my $s (@sets) {
 	my ($t, $with) = @$s;
-	$node->safe_psql('postgres', "CREATE TABLE $t AS SELECT * FROM docs; CREATE INDEX ON $t USING bitbm25 (body) WITH ($with, positions = true)");
+	$node->safe_psql('postgres', "CREATE TABLE $t AS SELECT * FROM docs; CREATE INDEX ON $t USING winnow (body) WITH ($with, positions = true)");
 	my (undef, $e) = lead("DROP TABLE IF EXISTS $t; CREATE TABLE $t AS SELECT * FROM docs; CREATE INDEX ON $t USING tin (body) WITH ($with);");
 	is($e, '', "Lead indexes $t");
 }

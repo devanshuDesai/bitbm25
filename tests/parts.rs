@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use bitbm25::{Analyzer, Budget, Highlighter, PositionGaps, Query, TextValue};
+use winnow::{Analyzer, Budget, Highlighter, PositionGaps, Query, TextValue};
 
 struct Counting;
 thread_local! {

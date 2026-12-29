@@ -1,7 +1,7 @@
 #!/bin/sh
 # Analysis A/B: the instructions of analyzing (or highlighting) a corpus, for two commits, each
 # built fresh, as bench/engine_ab/ab.sh builds them (read its header: tar -m, a side measured
-# only if its build compiled bitbm25 and left a binary newer than the extraction).
+# only if its build compiled winnow and left a binary newer than the extraction).
 #
 #   AB_DIR=<dir> bench/analysis_ab/ab.sh LABEL ROUNDS BASE_NAME=COMMIT HEAD_NAME=COMMIT
 #
@@ -138,7 +138,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-bitbm25 = { path = "../$name", default-features = false }
+winnow = { path = "../$name", default-features = false }
 
 [workspace]
 
@@ -159,7 +159,7 @@ TOML
 		(cd "$bench" && cargo build --release --offline) >"$bench/build.log" 2>&1
 	fi || refuse "$name ($commit): its build failed; not measuring" "$bench/build.log"
 	bin=$bench/target/release/abench
-	grep -q "Compiling bitbm25 v" "$bench/build.log" || refuse "$name ($commit): the build did not compile bitbm25; not measuring" "$bench/build.log"
+	grep -q "Compiling winnow v" "$bench/build.log" || refuse "$name ($commit): the build did not compile winnow; not measuring" "$bench/build.log"
 	[ "$bin" -nt "$bench/extracted" ] || refuse "$name ($commit): $bin is not newer than the extraction; not measuring" "$bench/build.log"
 	if [ -n "$patch" ]; then
 		grep -q "Compiling rust-stemmers v1.2.0 (" "$bench/build.log" || refuse "$name ($commit): the vendored rust-stemmers was not built; not measuring" "$bench/build.log"
@@ -182,7 +182,7 @@ PY
 		;;
 	esac
 	cp "$bin" "$RUN/$name.bin"
-	echo "# $name=$commit: $(grep -E 'Compiling (bitbm25|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $resolved" >>"$OUT"
+	echo "# $name=$commit: $(grep -E 'Compiling (winnow|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $resolved" >>"$OUT"
 }
 
 build_side "$A" "${3#*=}"

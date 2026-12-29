@@ -19,7 +19,7 @@ pub(crate) mod tests {
 
     fn map(index: &str) -> Vec<Row> {
         Spi::connect(|c| {
-            c.select(&format!("SELECT block, state, chain_id, in_file FROM bitbm25.test_page_map('{index}'::regclass)"), None, &[])
+            c.select(&format!("SELECT block, state, chain_id, in_file FROM winnow.test_page_map('{index}'::regclass)"), None, &[])
                 .unwrap()
                 .map(|r| (r.get::<i64>(1).unwrap().unwrap(), r.get::<String>(2).unwrap().unwrap(), r.get::<i64>(3).unwrap().unwrap(), r.get::<bool>(4).unwrap().unwrap()))
                 .collect()
@@ -32,7 +32,7 @@ pub(crate) mod tests {
 
     fn accounting(index: &str) -> (i64, i64, i64, i64, i64) {
         Spi::connect(|c| {
-            let r = c.select(&format!("SELECT * FROM bitbm25.test_page_accounting('{index}'::regclass)"), None, &[]).unwrap().first();
+            let r = c.select(&format!("SELECT * FROM winnow.test_page_accounting('{index}'::regclass)"), None, &[]).unwrap().first();
             (r.get::<i64>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap(), r.get::<i64>(3).unwrap().unwrap(), r.get::<i64>(4).unwrap().unwrap(), r.get::<i64>(5).unwrap().unwrap())
         })
     }
@@ -46,12 +46,12 @@ pub(crate) mod tests {
     fn page_map_names_every_state() {
         let rel = segments("pm", 4);
         insert("pm", 9000, 5, 256);
-        let ids = Spi::get_one::<String>("SELECT string_agg(chain_id::text, ',' ORDER BY chain_id) FROM (SELECT chain_id FROM bitbm25.test_manifest('pm_idx'::regclass) ORDER BY chain_id LIMIT 2) s").unwrap().unwrap();
-        let merged = Spi::get_one::<String>(&format!("SELECT outcome FROM bitbm25.test_merge_run('pm_idx'::regclass, ARRAY[{ids}]::int8[], false, 1::int8 << 30, 1::int8 << 32)")).unwrap().unwrap();
+        let ids = Spi::get_one::<String>("SELECT string_agg(chain_id::text, ',' ORDER BY chain_id) FROM (SELECT chain_id FROM winnow.test_manifest('pm_idx'::regclass) ORDER BY chain_id LIMIT 2) s").unwrap().unwrap();
+        let merged = Spi::get_one::<String>(&format!("SELECT outcome FROM winnow.test_merge_run('pm_idx'::regclass, ARRAY[{ids}]::int8[], false, 1::int8 << 30, 1::int8 << 32)")).unwrap().unwrap();
         assert_eq!(merged, "merged");
-        Spi::run("SELECT bitbm25.test_fragment_free('pm_idx'::regclass, 6)").unwrap();
+        Spi::run("SELECT winnow.test_fragment_free('pm_idx'::regclass, 6)").unwrap();
         // a claim takes the first free pages: they stay in the manifest's free list until a swap
-        let claimed = Spi::get_one::<String>("SELECT bitbm25.test_claim_private('pm_idx'::regclass, 3)").unwrap().unwrap();
+        let claimed = Spi::get_one::<String>("SELECT winnow.test_claim_private('pm_idx'::regclass, 3)").unwrap().unwrap();
         let given = alloc::claim(&rel, 2);
         let released = given.pages.pages().collect::<BTreeSet<u32>>();
         assert_eq!(alloc::release(&rel, &[given]), alloc::Released::Released);
@@ -123,7 +123,7 @@ pub(crate) mod tests {
     }
 
     /// The pause line (I12): a walk between its first page and its second logs the chain and the
-    /// block it reads next, only for the chain `bitbm25.test_pause_chain` names, and in a parallel
+    /// block it reads next, only for the chain `winnow.test_pause_chain` names, and in a parallel
     /// worker only when `test_pause_worker` names it. (Without injection points the point itself is
     /// nothing: the TAP cases park there.)
     #[pg_test]
@@ -139,25 +139,25 @@ pub(crate) mod tests {
         let read = || {
             let _ = crate::page::chain::read_chain(&rel, &e.chain, Kind::Segment, meta_of("cp_idx").blocks).unwrap();
         };
-        let lines = log_lines("bitbm25 chain pause", || {
-            Spi::run(&format!("SET bitbm25.test_pause_chain = {id}")).unwrap();
+        let lines = log_lines("winnow chain pause", || {
+            Spi::run(&format!("SET winnow.test_pause_chain = {id}")).unwrap();
             read();
         });
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!((field(&lines[0], "chain"), field(&lines[0], "next")), (id.to_string().as_str(), pages[1].to_string().as_str()));
         assert_eq!(field(&lines[0], "pid"), unsafe { pg_sys::MyProcPid }.to_string());
-        assert!(log_lines("bitbm25 chain pause", || {
-            Spi::run(&format!("SET bitbm25.test_pause_chain = {}", id + 1)).unwrap();
+        assert!(log_lines("winnow chain pause", || {
+            Spi::run(&format!("SET winnow.test_pause_chain = {}", id + 1)).unwrap();
             read();
         })
         .is_empty(), "another chain's setting pauses nothing");
-        assert!(log_lines("bitbm25 chain pause", || {
-            Spi::run(&format!("SET bitbm25.test_pause_chain = {id}; SET bitbm25.test_pause_worker = 1")).unwrap();
+        assert!(log_lines("winnow chain pause", || {
+            Spi::run(&format!("SET winnow.test_pause_chain = {id}; SET winnow.test_pause_worker = 1")).unwrap();
             read();
         })
         .is_empty(), "a worker's pause is not the leader's");
-        assert!(log_lines("bitbm25 chain pause", || {
-            Spi::run("RESET bitbm25.test_pause_worker; RESET bitbm25.test_pause_chain").unwrap();
+        assert!(log_lines("winnow chain pause", || {
+            Spi::run("RESET winnow.test_pause_worker; RESET winnow.test_pause_chain").unwrap();
             read();
         })
         .is_empty(), "off by default");

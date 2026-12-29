@@ -29,7 +29,7 @@ impl<'a> SnowballEnv<'a> {
         self.current
     }
 
-    // bitbm25 patch: None, changing nothing, where `bra` or `ket` isn't a character boundary of
+    // winnow patch: None, changing nothing, where `bra` or `ket` isn't a character boundary of
     // the word (1.2.0 panicked in `split_at`), so a step that writes to a slice it has deleted
     // fails, as Snowball's C runtime has it (`slice_check`): Greek's step s3 on "ισαισα"
     fn replace_s(&mut self, bra: usize, ket: usize, s: &str) -> Option<i32> {
@@ -87,7 +87,7 @@ impl<'a> SnowballEnv<'a> {
     /// Replace string between `bra` and `ket` with s
     pub fn slice_from(&mut self, s: &str) -> bool {
         let (bra, ket) = (self.bra, self.ket);
-        self.replace_s(bra, ket, s).is_some() // bitbm25 patch: false off the word
+        self.replace_s(bra, ket, s).is_some() // winnow patch: false off the word
     }
 
     /// Move cursor to next charater
@@ -235,7 +235,7 @@ impl<'a> SnowballEnv<'a> {
     }
 
     pub fn insert(&mut self, bra: usize, ket: usize, s: &str) {
-        let Some(adjustment) = self.replace_s(bra, ket, s) else { return }; // bitbm25 patch
+        let Some(adjustment) = self.replace_s(bra, ket, s) else { return }; // winnow patch
         if bra <= self.bra {
             self.bra = (self.bra as i32 + adjustment) as usize;
         }
@@ -245,7 +245,7 @@ impl<'a> SnowballEnv<'a> {
     }
 
     pub fn slice_to(&mut self) -> String {
-        // bitbm25 patch: empty, which every caller takes as failure, off the word (1.2.0 panicked)
+        // winnow patch: empty, which every caller takes as failure, off the word (1.2.0 panicked)
         self.current.get(self.bra..self.ket).unwrap_or("").to_string()
     }
 

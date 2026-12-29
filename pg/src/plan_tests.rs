@@ -15,35 +15,35 @@ mod tests {
     #[pg_test]
     fn custom_scan_chosen() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); SET enable_seqscan = on").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body); SET enable_seqscan = on").unwrap();
         let p = plan("SELECT * FROM t WHERE body ==> 'apple'");
-        assert!(p.contains("\"Custom Plan Provider\":\"bitbm25\""), "{p}");
+        assert!(p.contains("\"Custom Plan Provider\":\"winnow\""), "{p}");
         assert!(p.contains("t_idx"), "EXPLAIN names the index: {p}");
     }
 
     #[pg_test]
     fn ordered_path_has_no_sort() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
-        let p = plan("SELECT id FROM t WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
-        assert!(p.contains("bitbm25") && !p.contains("\"Node Type\":\"Sort\""), "{p}");
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
+        let p = plan("SELECT id FROM t WHERE body ==> 'apple' ORDER BY winnow.score(ctid) DESC LIMIT 10");
+        assert!(p.contains("winnow") && !p.contains("\"Node Type\":\"Sort\""), "{p}");
     }
 
     #[pg_test]
     fn partial_index() {
         setup();
-        Spi::run("CREATE INDEX t_pub ON t USING bitbm25 (body) WHERE published").unwrap();
+        Spi::run("CREATE INDEX t_pub ON t USING winnow (body) WHERE published").unwrap();
         assert!(plan("SELECT * FROM t WHERE published AND body ==> 'apple'").contains("t_pub"));
     }
 
-    #[pg_test(error = "==> on t.body needs a bitbm25 index on that column")]
+    #[pg_test(error = "==> on t.body needs a winnow index on that column")]
     fn partial_index_not_implied() {
         setup();
-        Spi::run("CREATE INDEX t_pub ON t USING bitbm25 (body) WHERE published").unwrap();
+        Spi::run("CREATE INDEX t_pub ON t USING winnow (body) WHERE published").unwrap();
         plan("SELECT * FROM t WHERE body ==> 'apple'");
     }
 
-    #[pg_test(error = "==> on t.body needs a bitbm25 index on that column")]
+    #[pg_test(error = "==> on t.body needs a winnow index on that column")]
     fn no_index() {
         setup();
         plan("SELECT * FROM t WHERE body ==> 'apple'");
@@ -52,42 +52,42 @@ mod tests {
     #[pg_test]
     fn two_indexes_same_settings() {
         setup();
-        Spi::run("CREATE INDEX t_a ON t USING bitbm25 (body); CREATE INDEX t_b ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE INDEX t_a ON t USING winnow (body); CREATE INDEX t_b ON t USING winnow (body)").unwrap();
         let p = plan("SELECT * FROM t WHERE body ==> 'apple'");
         assert!(p.contains("t_a") || p.contains("t_b"), "{p}");
     }
 
-    #[pg_test(error = "bitbm25 indexes t_a and t_b on t.body have different settings; drop one")]
+    #[pg_test(error = "winnow indexes t_a and t_b on t.body have different settings; drop one")]
     fn two_indexes_different_settings() {
         setup();
-        Spi::run("CREATE INDEX t_a ON t USING bitbm25 (body); CREATE INDEX t_b ON t USING bitbm25 (body) WITH (k1 = 2)").unwrap();
+        Spi::run("CREATE INDEX t_a ON t USING winnow (body); CREATE INDEX t_b ON t USING winnow (body) WITH (k1 = 2)").unwrap();
         plan("SELECT * FROM t WHERE body ==> 'apple'");
     }
 
     /// The tree `sql` was planned from (several leaves, OR and NOT were refused before Task 6's
     /// restriction tree; they plan now, and execute from Task 11 on).
     fn planned(sql: &str) -> String {
-        Spi::get_one::<String>(&format!("SELECT bitbm25.test_tree({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap()
+        Spi::get_one::<String>(&format!("SELECT winnow.test_tree({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap()
     }
 
     #[pg_test]
     fn two_matches() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         assert_eq!(planned("SELECT * FROM t WHERE body ==> 'apple' AND body ==> 'pie'"), "And(Leaf 0, Leaf 1)");
     }
 
     #[pg_test]
     fn under_or() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         assert_eq!(planned("SELECT * FROM t WHERE body ==> 'apple' OR id = 3"), "And(Or(Leaf 0, Residual(UncoveredColumn)))");
     }
 
     #[pg_test]
     fn under_not() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         assert_eq!(planned("SELECT * FROM t WHERE NOT (body ==> 'apple')"), "And(Not(Leaf 0))");
     }
 
@@ -96,7 +96,7 @@ mod tests {
     #[pg_test]
     fn query_from_another_table_plans() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE q (txt text); INSERT INTO q VALUES ('apple'), ('3'), (NULL)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body); CREATE TABLE q (txt text); INSERT INTO q VALUES ('apple'), ('3'), (NULL)").unwrap();
         plan("SELECT * FROM t, q WHERE t.body ==> q.txt");
         let n = Spi::get_one::<i64>("SELECT count(*) FROM t, q WHERE t.body ==> q.txt").unwrap().unwrap();
         let want = Spi::get_one::<i64>("SELECT (SELECT count(*) FROM t WHERE body ==> 'apple') + (SELECT count(*) FROM t WHERE body ==> '3')").unwrap().unwrap();
@@ -107,21 +107,21 @@ mod tests {
     #[pg_test]
     fn score_two_scans() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE u AS SELECT * FROM t; CREATE INDEX u_idx ON u USING bitbm25 (body)").unwrap();
-        plan("SELECT bitbm25.score(t.ctid), bitbm25.score(u.ctid) FROM t, u WHERE t.body ==> 'apple' AND u.body ==> 'apple' AND t.id = u.id");
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body); CREATE TABLE u AS SELECT * FROM t; CREATE INDEX u_idx ON u USING winnow (body)").unwrap();
+        plan("SELECT winnow.score(t.ctid), winnow.score(u.ctid) FROM t, u WHERE t.body ==> 'apple' AND u.body ==> 'apple' AND t.id = u.id");
     }
 
     #[pg_test(error = "run REINDEX after changing k1, b, analysis options or a column's type")]
     fn options_changed_needs_reindex() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); ALTER INDEX t_idx SET (k1 = 2)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body); ALTER INDEX t_idx SET (k1 = 2)").unwrap();
         plan("SELECT * FROM t WHERE body ==> 'apple'");
     }
 
-    #[pg_test(error = "==> on t.body needs a bitbm25 index on that column")]
+    #[pg_test(error = "==> on t.body needs a winnow index on that column")]
     fn plan_invalidated_on_drop() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); PREPARE p AS SELECT id FROM t WHERE body ==> 'apple'").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body); PREPARE p AS SELECT id FROM t WHERE body ==> 'apple'").unwrap();
         plan("EXECUTE p");
         Spi::run("DROP INDEX t_idx").unwrap();
         plan("EXECUTE p");
@@ -133,7 +133,7 @@ mod tests {
     #[pg_test]
     fn operator_found_off_the_search_path() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         let schema: String = Spi::get_one("SELECT oprnamespace::regnamespace::text FROM pg_operator WHERE oprname = '==>'").unwrap().unwrap();
         let table: String = Spi::get_one("SELECT 't'::regclass::oid::regclass::text").unwrap().unwrap();
         let here: String = Spi::get_one("SELECT relnamespace::regnamespace::text FROM pg_class WHERE oid = 't'::regclass").unwrap().unwrap();
@@ -155,10 +155,10 @@ mod tests {
         Spi::run("CREATE TABLE p (id int, body text) PARTITION BY RANGE (id)").unwrap();
         Spi::run("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200)").unwrap();
         Spi::run("INSERT INTO p SELECT g, CASE WHEN g % 3 = 0 THEN 'apple ' ELSE 'pear ' END || g FROM generate_series(0, 199) g").unwrap();
-        Spi::run("CREATE INDEX p_idx ON p USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE INDEX p_idx ON p USING winnow (body)").unwrap();
         let n: i64 = Spi::get_one("SELECT count(*) FROM p1 WHERE body ==> 'apple'").unwrap().unwrap();
         assert_eq!(n, 34);
-        let top: i32 = Spi::get_one("SELECT id FROM p2 WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1").unwrap().unwrap();
+        let top: i32 = Spi::get_one("SELECT id FROM p2 WHERE body ==> 'apple' ORDER BY winnow.score(ctid) DESC, id LIMIT 1").unwrap().unwrap();
         assert!(top >= 100 && top % 3 == 0);
         let n: i64 = Spi::get_one("SELECT count(*) FROM (SELECT id FROM p WHERE body ==> 'apple' OFFSET 0) x").unwrap().unwrap();
         assert_eq!(n, 67);
@@ -166,10 +166,10 @@ mod tests {
 
     /// An inheritance parent's children are planned with their own indexes (C1): a child with
     /// none raises operator-without-index naming it; `ONLY` searches the parent alone.
-    #[pg_test(error = "==> on kid.body needs a bitbm25 index on that column")]
+    #[pg_test(error = "==> on kid.body needs a winnow index on that column")]
     fn inheritance_parent() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE kid () INHERITS (t); INSERT INTO kid SELECT * FROM t").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body); CREATE TABLE kid () INHERITS (t); INSERT INTO kid SELECT * FROM t").unwrap();
         let alone: i64 = Spi::get_one("SELECT count(*) FROM (SELECT id FROM ONLY t WHERE body ==> 'apple' OFFSET 0) x").unwrap().unwrap();
         assert!(alone > 0);
         Spi::run("SELECT id FROM t WHERE body ==> 'apple'").unwrap();
@@ -178,7 +178,7 @@ mod tests {
     #[pg_test]
     fn expression_index() {
         setup();
-        Spi::run("CREATE INDEX t_low ON t USING bitbm25 (lower(body))").unwrap();
+        Spi::run("CREATE INDEX t_low ON t USING winnow (lower(body))").unwrap();
         assert!(plan("SELECT * FROM t WHERE lower(body) ==> 'apple'").contains("t_low"));
     }
 
@@ -204,7 +204,7 @@ mod tests {
         Spi::run(
             "CREATE TABLE s (id int, body text, price int4);
              INSERT INTO s SELECT i, CASE WHEN i % 2 = 0 THEN 'common' ELSE 'other' END || CASE WHEN i % 1000 = 0 THEN ' rare' ELSE '' END, i % 100 FROM generate_series(1, 10000) i;
-             CREATE INDEX s_idx ON s USING bitbm25 (body, price);
+             CREATE INDEX s_idx ON s USING winnow (body, price);
              ANALYZE s",
         )
         .unwrap();
@@ -225,7 +225,7 @@ mod tests {
         Spi::run("CREATE TABLE small AS SELECT i % 10000 AS id FROM generate_series(1, 200000) i; CREATE INDEX ON small (id); ANALYZE small").unwrap();
         let plan = explain_lines("SELECT * FROM small JOIN s ON small.id = s.id WHERE s.body ==> 'rare'").join("\n");
         let (nl, scan) = (plan.find("Nested Loop"), plan.find("Custom Scan"));
-        assert!(nl.is_some() && scan.is_some() && plan[scan.unwrap()..].contains("Index"), "the bitbm25 scan outer, the index probe inner: {plan}");
+        assert!(nl.is_some() && scan.is_some() && plan[scan.unwrap()..].contains("Index"), "the winnow scan outer, the index probe inner: {plan}");
         let plan = explain_lines("SELECT * FROM small JOIN s ON small.id = s.id WHERE s.body ==> 'common'").join("\n");
         assert!(plan.contains("Hash Join"), "{plan}");
     }
@@ -237,7 +237,7 @@ mod tests {
         let plan = explain_lines("SELECT * FROM s WHERE id = 5").join("\n");
         assert!(plan.contains("Index Scan using s_id"), "{plan}");
         let plan = Spi::connect(|c| c.select("EXPLAIN (VERBOSE) SELECT * FROM s WHERE price > 10 ORDER BY price LIMIT 5", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
-        assert!(plan.contains("Custom Scan (bitbm25)") && plan.contains("Sort Keys: price") && plan.contains("Limit Hint: 5"), "{plan}");
+        assert!(plan.contains("Custom Scan (winnow)") && plan.contains("Sort Keys: price") && plan.contains("Limit Hint: 5"), "{plan}");
     }
 
     /// M-2: a filter-only ordered scan (no `==>`) is added beside Postgres's paths, so a btree on its
@@ -246,7 +246,7 @@ mod tests {
     /// (`consider_startup`), and a Limit's cost is a convex mix of startup and total, so `add_path`
     /// drops a path only when the other is cheaper under every LIMIT: the plan is the cheaper of the
     /// two after the Limit. Three copies of one table (each sampled whole by ANALYZE): with the
-    /// bitbm25 index only, the btree only, and both; with both, the plan costs the lesser of the
+    /// winnow index only, the btree only, and both; with both, the plan costs the lesser of the
     /// other two for each category and LIMIT, and each of the two plans is the cheaper somewhere.
     #[pg_test]
     fn filter_only_order_beside_a_btree() {
@@ -258,8 +258,8 @@ mod tests {
             .unwrap();
         }
         Spi::run(
-            "CREATE INDEX cb_idx ON cb USING bitbm25 (body, cat, price) WITH (tokenizer = 'whitespace');
-             CREATE INDEX cd_idx ON cd USING bitbm25 (body, cat, price) WITH (tokenizer = 'whitespace');
+            "CREATE INDEX cb_idx ON cb USING winnow (body, cat, price) WITH (tokenizer = 'whitespace');
+             CREATE INDEX cd_idx ON cd USING winnow (body, cat, price) WITH (tokenizer = 'whitespace');
              CREATE INDEX ct_price ON ct (price); CREATE INDEX cd_price ON cd (price);
              ANALYZE cb, ct, cd",
         )
@@ -270,17 +270,17 @@ mod tests {
             let q = |t: &str| format!("SELECT id FROM {t} WHERE cat = {cat} ORDER BY price LIMIT {k}");
             let (b, t, d) = (costs(&q("cb"), "Limit").1, costs(&q("ct"), "Limit").1, costs(&q("cd"), "Limit").1);
             let plan = explain_lines(&q("cd")).join("\n");
-            assert!((d - b.min(t)).abs() <= 0.01, "cat {cat}, LIMIT {k}: both indexes {d}, bitbm25 alone {b}, the btree alone {t}: {plan}");
+            assert!((d - b.min(t)).abs() <= 0.01, "cat {cat}, LIMIT {k}: both indexes {d}, winnow alone {b}, the btree alone {t}: {plan}");
             ours |= b < t && plan.contains("Sort Keys: price");
             btree |= t < b && plan.contains("Index Scan using cd_price");
         }
-        assert!(ours && btree, "each plan the cheaper at some LIMIT: ordered bitbm25 {ours}, btree {btree}");
+        assert!(ours && btree, "each plan the cheaper at some LIMIT: ordered winnow {ours}, btree {btree}");
     }
 
     #[pg_test]
     fn count_cheaper_than_scan_plus_agg() {
         fill_sel();
-        let (_, count) = node_estimate("SELECT count(*) FROM s WHERE body ==> 'common'", "bitbm25 count");
+        let (_, count) = node_estimate("SELECT count(*) FROM s WHERE body ==> 'common'", "winnow count");
         let (_, agg) = node_estimate("SELECT count(*) FROM (SELECT 1 FROM s WHERE body ==> 'common' OFFSET 0) x", "Aggregate");
         assert!(count < agg, "{count} vs {agg}");
     }
@@ -296,7 +296,7 @@ mod tests {
     #[pg_test]
     fn prepared_top_k_keeps_generic_plan() {
         fill_sel();
-        Spi::run("PREPARE q(text) AS SELECT id FROM s WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 10").unwrap();
+        Spi::run("PREPARE q(text) AS SELECT id FROM s WHERE body ==> $1 ORDER BY winnow.score(ctid) DESC LIMIT 10").unwrap();
         for _ in 0..10 {
             Spi::run("EXECUTE q('common')").unwrap();
         }
@@ -313,12 +313,12 @@ mod tests {
         (a.parse().unwrap(), b.parse().unwrap())
     }
 
-    /// What a Limit of `k` rows takes of the bitbm25 scan's run past its startup: k over the scan's
+    /// What a Limit of `k` rows takes of the winnow scan's run past its startup: k over the scan's
     /// rows of it (`adjust_limit_rows_costs`), from the scan's own line (a Result between them
     /// adds its own per-row costs).
     fn scan_share(sql: &str, k: f64) -> f64 {
         let lines = explain_lines(sql);
-        let l = lines.iter().find(|l| l.contains("Custom Scan (bitbm25)")).unwrap_or_else(|| panic!("no scan in {lines:?}"));
+        let l = lines.iter().find(|l| l.contains("Custom Scan (winnow)")).unwrap_or_else(|| panic!("no scan in {lines:?}"));
         let c = &l[l.find("cost=").unwrap() + 5..];
         let (a, b) = c.split(' ').next().unwrap().split_once("..").unwrap();
         let rows: f64 = c[c.find("rows=").unwrap() + 5..].split(' ').next().unwrap().parse().unwrap();
@@ -335,7 +335,7 @@ mod tests {
     fn top_k_heap_is_k_rows_whatever_the_matches() {
         fill_sel();
         Spi::run("SET LOCAL enable_sort = off").unwrap();
-        let sql = |q: &str| format!("SELECT id FROM s WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+        let sql = |q: &str| format!("SELECT id FROM s WHERE body ==> '{q}' ORDER BY winnow.score(ctid) DESC LIMIT 10");
         let [rare, common, both] = ["rare", "common", "common OR other"].map(|q| (costs(&sql(q), "Custom Scan").0, scan_share(&sql(q), 10.0)));
         assert!(rare.0 < common.0 && common.0 < both.0, "the search grows: startups {}, {}, {}", rare.0, common.0, both.0);
         let same = |a: f64, b: f64| (a - b).abs() <= 0.02;
@@ -351,7 +351,7 @@ mod tests {
     fn top_k_heap_prorates_rejected_rows() {
         fill_sel();
         Spi::run("SET LOCAL enable_sort = off").unwrap();
-        let top = |w: &str, k: u32| scan_share(&format!("SELECT id FROM s WHERE body ==> 'common'{w} ORDER BY bitbm25.score(ctid) DESC LIMIT {k}"), k as f64);
+        let top = |w: &str, k: u32| scan_share(&format!("SELECT id FROM s WHERE body ==> 'common'{w} ORDER BY winnow.score(ctid) DESC LIMIT {k}"), k as f64);
         let (residual, top10, top2000) = (top(" AND id % 7 = 0", 10), top("", 10), top("", 2000));
         assert!(top10 < residual && residual < 0.75 * top2000, "the residual's top 10 {residual}, a top 10 {top10}, a top 2,000 {top2000}");
     }
@@ -363,7 +363,7 @@ mod tests {
     #[pg_test]
     fn top_k_scaling_needs_a_known_limit() {
         fill_sel();
-        let order = "ORDER BY bitbm25.score(ctid) DESC";
+        let order = "ORDER BY winnow.score(ctid) DESC";
         Spi::run(&format!(
             "SET LOCAL enable_sort = off; SET LOCAL plan_cache_mode = force_generic_plan;
              PREPARE lim(text, int) AS SELECT id FROM s WHERE body ==> $1 {order} LIMIT $2;
@@ -386,7 +386,7 @@ mod tests {
     fn top_k_offset_costs_its_rows() {
         fill_sel();
         Spi::run("SET LOCAL enable_sort = off").unwrap();
-        let limit = |tail: &str| node_estimate(&format!("SELECT id FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC {tail}"), "Limit").1;
+        let limit = |tail: &str| node_estimate(&format!("SELECT id FROM s WHERE body ==> 'common' ORDER BY winnow.score(ctid) DESC {tail}"), "Limit").1;
         let (offset, plain) = (limit("LIMIT 10 OFFSET 90"), limit("LIMIT 100"));
         assert!((offset - plain).abs() <= 0.01 * offset.max(plain), "LIMIT 10 OFFSET 90: {offset}, LIMIT 100: {plain}");
     }
@@ -397,7 +397,7 @@ mod tests {
     fn top_k_unscaled_with_ties() {
         fill_sel();
         Spi::run("SET LOCAL enable_sort = off").unwrap();
-        let scan = |tail: &str| costs(&format!("SELECT id FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC {tail}"), "Custom Scan");
+        let scan = |tail: &str| costs(&format!("SELECT id FROM s WHERE body ==> 'common' ORDER BY winnow.score(ctid) DESC {tail}"), "Custom Scan");
         assert_eq!(scan("FETCH FIRST 10 ROWS WITH TIES"), scan(""));
     }
 
@@ -406,7 +406,7 @@ mod tests {
     #[pg_test]
     fn top_k_unscaled_with_a_generic_offset() {
         fill_sel();
-        let order = "ORDER BY bitbm25.score(ctid) DESC";
+        let order = "ORDER BY winnow.score(ctid) DESC";
         Spi::run(&format!(
             "SET LOCAL enable_sort = off; SET LOCAL plan_cache_mode = force_generic_plan;
              PREPARE off1(int) AS SELECT id FROM s WHERE body ==> 'common' {order} LIMIT 10 OFFSET $1"
@@ -420,7 +420,7 @@ mod tests {
     fn top_k_unscaled_with_row_locks() {
         fill_sel();
         Spi::run("SET LOCAL enable_sort = off").unwrap();
-        let scan = |tail: &str| costs(&format!("SELECT id FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC {tail}"), "Custom Scan");
+        let scan = |tail: &str| costs(&format!("SELECT id FROM s WHERE body ==> 'common' ORDER BY winnow.score(ctid) DESC {tail}"), "Custom Scan");
         assert_eq!(scan("LIMIT 10 FOR UPDATE"), scan(""));
     }
 
@@ -432,11 +432,11 @@ mod tests {
     fn window_count_credits_the_k_rows_heap() {
         fill_sel();
         Spi::run("SET LOCAL enable_sort = off").unwrap();
-        let plain = costs("SELECT count(*) FROM s WHERE body ==> 'common'", "bitbm25 count").1;
-        let win = "SELECT id, count(*) OVER () FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
-        let own = costs(win, "bitbm25 count").1 - costs(win, "Custom Scan (bitbm25)").1;
+        let plain = costs("SELECT count(*) FROM s WHERE body ==> 'common'", "winnow count").1;
+        let win = "SELECT id, count(*) OVER () FROM s WHERE body ==> 'common' ORDER BY winnow.score(ctid) DESC LIMIT 10";
+        let own = costs(win, "winnow count").1 - costs(win, "Custom Scan (winnow)").1;
         // a top 10's share less its ten tuples (cpu_tuple_cost each): its heap
-        let heap = scan_share("SELECT id FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC LIMIT 10", 10.0) - 0.1;
+        let heap = scan_share("SELECT id FROM s WHERE body ==> 'common' ORDER BY winnow.score(ctid) DESC LIMIT 10", 10.0) - 0.1;
         assert!((plain - own - heap).abs() <= 0.05, "credited {}, the top 10's heap {heap} (plain count {plain}, the window's count {own})", plain - own);
     }
 
@@ -450,7 +450,7 @@ mod tests {
         has_node(lines, "Sort") || has_node(lines, "Incremental Sort")
     }
 
-    /// Whether a bitbm25 scan of the plan gives an order (the scan's `Sort Keys:`; a Sort's is
+    /// Whether a winnow scan of the plan gives an order (the scan's `Sort Keys:`; a Sort's is
     /// `Sort Key:`).
     fn pushed(lines: &[String]) -> bool {
         lines.iter().any(|l| l.trim_start().starts_with("Sort Keys: "))
@@ -478,11 +478,11 @@ mod tests {
     }
 
     /// EXPLAIN's lines for the generic plan of `sql` (its `$n` typed `types`, run with `args`) with
-    /// bitbm25.enable_generic_order_pushdown on or off: prepared afresh under that setting, as a
+    /// winnow.enable_generic_order_pushdown on or off: prepared afresh under that setting, as a
     /// cached plan keeps the shape it was made with.
     fn generic(sql: &str, types: &str, args: &str, on: bool) -> Vec<String> {
         let (t, a) = if types.is_empty() { (String::new(), String::new()) } else { (format!("({types})"), format!("({args})")) };
-        Spi::run(&format!("SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL bitbm25.enable_generic_order_pushdown = {}; PREPARE g{t} AS {sql}", if on { "on" } else { "off" })).unwrap();
+        Spi::run(&format!("SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL winnow.enable_generic_order_pushdown = {}; PREPARE g{t} AS {sql}", if on { "on" } else { "off" })).unwrap();
         let lines = unkeyed(explain_lines(&format!("EXECUTE g{a}")));
         Spi::run("DEALLOCATE g").unwrap();
         lines
@@ -544,7 +544,7 @@ mod tests {
         let q = "SELECT id FROM s WHERE body ==> $1";
         let cases = [
             (format!("{q} ORDER BY price"), "text", "'common'"),
-            (format!("{q} ORDER BY bitbm25.score(ctid) DESC"), "text", "'common'"),
+            (format!("{q} ORDER BY winnow.score(ctid) DESC"), "text", "'common'"),
             (format!("{q} ORDER BY price LIMIT $2"), "text, int", "'common', 1000"),
             (format!("{q} ORDER BY price LIMIT 1000 OFFSET $2"), "text, int", "'common', 10"),
             ("SELECT DISTINCT price FROM s WHERE body ==> $1 ORDER BY price LIMIT 10".to_string(), "text", "'common'"),
@@ -554,7 +554,7 @@ mod tests {
                 .iter()
                 .map(|(sql, types, args)| {
                     let p = generic_paths(sql, types, args, true);
-                    if p.iter().any(|t| t == "bitbm25 Row") { c_same(sql, types, args) } else { Err(format!("on, {sql} offers no unordered scan: {p:?}")) }
+                    if p.iter().any(|t| t == "winnow Row") { c_same(sql, types, args) } else { Err(format!("on, {sql} offers no unordered scan: {p:?}")) }
                 })
                 .collect(),
         );
@@ -567,7 +567,7 @@ mod tests {
     #[pg_test]
     fn generic_order_pushdown_window_needs_its_count() {
         fill_sel();
-        let order = "FROM s WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC";
+        let order = "FROM s WHERE body ==> $1 ORDER BY winnow.score(ctid) DESC";
         all_ok(vec![
             c_leaves(&format!("SELECT id, count(*) OVER () {order}"), "text", "'common'"),
             c_leaves(&format!("SELECT id, array_agg(id) OVER () {order} LIMIT 1000"), "text", "'common'"),
@@ -590,7 +590,7 @@ mod tests {
             ("SELECT id FROM s WHERE body ==> 'common' AND body ==> $1 ORDER BY price LIMIT 10", false),
         ] {
             let p = generic_paths(sql, "text", "'common'", true);
-            if !p.iter().any(|t| t == "bitbm25 Row ordered") || p.iter().any(|t| t == "bitbm25 Row") != offered {
+            if !p.iter().any(|t| t == "winnow Row ordered") || p.iter().any(|t| t == "winnow Row") != offered {
                 bad.push(format!("{sql}: the unordered scan should{} be offered: {p:?}", if offered { "" } else { " not" }));
             }
         }
@@ -651,15 +651,15 @@ mod tests {
             let f = format!("top_price_{}", n.get());
             Spi::run(&format!(
                 "CREATE FUNCTION {f}(q text) RETURNS SETOF int LANGUAGE sql AS $$ SELECT id FROM s WHERE body ==> q ORDER BY price LIMIT 1000 $$;
-                 SET LOCAL bitbm25.enable_generic_order_pushdown = {}; SET LOCAL plan_cache_mode = {mode}",
+                 SET LOCAL winnow.enable_generic_order_pushdown = {}; SET LOCAL plan_cache_mode = {mode}",
                 if on { "on" } else { "off" }
             ))
             .unwrap();
             crate::scan::plan::LAST_PATHS.with(|p| p.borrow_mut().clear());
             assert_eq!(Spi::get_one::<i64>(&format!("SELECT count(*) FROM {f}('common')")).unwrap(), Some(1000));
             let p = crate::scan::plan::LAST_PATHS.with(|p| p.borrow().clone());
-            assert!(p.iter().any(|t| t == "bitbm25 Row ordered"), "{p:?}");
-            p.iter().any(|t| t == "bitbm25 Row")
+            assert!(p.iter().any(|t| t == "winnow Row ordered"), "{p:?}");
+            p.iter().any(|t| t == "winnow Row")
         };
         assert!(paths(false, "auto") && paths(false, "force_generic_plan"), "off, the unordered scan is offered");
         #[cfg(feature = "pg17")]
@@ -673,9 +673,9 @@ mod tests {
     #[pg_test]
     fn generic_order_pushdown_shown_by_explain_settings() {
         fill_sel();
-        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = on").unwrap();
+        Spi::run("SET LOCAL winnow.enable_generic_order_pushdown = on").unwrap();
         let e = explain_lines("(SETTINGS) SELECT id FROM s WHERE body ==> 'common' ORDER BY price LIMIT 10").join("\n");
-        assert!(e.contains("bitbm25.enable_generic_order_pushdown = 'on'"), "{e}");
+        assert!(e.contains("winnow.enable_generic_order_pushdown = 'on'"), "{e}");
     }
 
     /// For decision 25's switch: generic plans (the `==> $1` estimate is the default 0.5% of rows,
@@ -685,23 +685,23 @@ mod tests {
         Spi::run(
             "SET LOCAL plan_cache_mode = force_generic_plan;
              PREPARE a(text) AS SELECT id FROM s WHERE body ==> $1 ORDER BY price LIMIT 1000;
-             PREPARE w(text) AS SELECT id, count(*) OVER () FROM s WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 1000",
+             PREPARE w(text) AS SELECT id, count(*) OVER () FROM s WHERE body ==> $1 ORDER BY winnow.score(ctid) DESC LIMIT 1000",
         )
         .unwrap();
     }
 
-    /// Decision 25 (option C): `bitbm25.enable_generic_order_pushdown` exists, is off, and off
+    /// Decision 25 (option C): `winnow.enable_generic_order_pushdown` exists, is off, and off
     /// leaves the generic plans as they were: the unordered scan under a Sort (the top 1000 by a
     /// column) and under a WindowAgg and a Sort (the count beside a top 1000).
     #[pg_test]
     fn generic_order_pushdown_off_changes_no_plan() {
         fill_sel();
-        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_generic_order_pushdown").unwrap().as_deref(), Some("off"));
+        assert_eq!(Spi::get_one::<String>("SHOW winnow.enable_generic_order_pushdown").unwrap().as_deref(), Some("off"));
         generic_prepares();
         let default = (unkeyed(explain_lines("EXECUTE a('common')")), unkeyed(explain_lines("EXECUTE w('common')")));
         assert!(has_node(&default.0, "Sort") && has_node(&default.1, "Sort") && has_node(&default.1, "WindowAgg"), "off: the generic plans sort the unordered scan: {default:?}");
         // (statements prepared afresh: a cached plan keeps its shape)
-        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = off; DEALLOCATE a; DEALLOCATE w").unwrap();
+        Spi::run("SET LOCAL winnow.enable_generic_order_pushdown = off; DEALLOCATE a; DEALLOCATE w").unwrap();
         generic_prepares();
         assert_eq!((unkeyed(explain_lines("EXECUTE a('common')")), unkeyed(explain_lines("EXECUTE w('common')"))), default);
     }
@@ -712,7 +712,7 @@ mod tests {
     #[pg_test]
     fn generic_order_pushdown_takes_the_pushed_path() {
         fill_sel();
-        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = on").unwrap();
+        Spi::run("SET LOCAL winnow.enable_generic_order_pushdown = on").unwrap();
         generic_prepares();
         let (sort, win) = (explain_lines("EXECUTE a('common')"), explain_lines("EXECUTE w('common')"));
         assert!(!has_sort(&sort) && sort.iter().any(|l| l.contains("Sort Keys: price")), "the top 1000 by price: {sort:?}");
@@ -740,10 +740,10 @@ mod tests {
             ]
             .map(explain_lines)
         };
-        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = off").unwrap();
+        Spi::run("SET LOCAL winnow.enable_generic_order_pushdown = off").unwrap();
         let off = plans();
         assert!(has_node(&off[0], "Sort") && has_node(&off[1], "Sort"), "the residual's literal and custom plans sort the unordered scan: {off:?}");
-        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = on").unwrap();
+        Spi::run("SET LOCAL winnow.enable_generic_order_pushdown = on").unwrap();
         assert_eq!(plans(), off);
     }
 
@@ -766,8 +766,8 @@ mod tests {
         fill_sel();
         Spi::run("INSERT INTO s SELECT i, 'pending x', 1 FROM generate_series(1, 1000) i").unwrap();
         assert!(crate::testing::meta_of("s_idx").pending.rows > 0, "rows are pending");
-        let builds = || Spi::get_one::<i64>("SELECT bitbm25.test_pending_builds()").unwrap().unwrap();
-        let opens = || Spi::get_one::<i64>("SELECT bitbm25.test_part_opens()").unwrap().unwrap();
+        let builds = || Spi::get_one::<i64>("SELECT winnow.test_pending_builds()").unwrap().unwrap();
+        let opens = || Spi::get_one::<i64>("SELECT winnow.test_part_opens()").unwrap().unwrap();
         let (b0, o0) = (builds(), opens());
         explain_lines("SELECT * FROM s WHERE body ==> 'x'");
         let o1 = opens();
@@ -785,16 +785,16 @@ mod tests {
         Spi::run(
             "CREATE TABLE h (id int, body text, secret bool);
              INSERT INTO h SELECT i, CASE WHEN i % 10 = 0 THEN 'hiddenterm common' ELSE 'common' END, i % 10 = 0 FROM generate_series(1, 5000) i;
-             CREATE INDEX h_idx ON h USING bitbm25 (body);
+             CREATE INDEX h_idx ON h USING winnow (body);
              ANALYZE h;
              ALTER TABLE h ENABLE ROW LEVEL SECURITY; CREATE POLICY open ON h USING (NOT secret);
-             CREATE ROLE bitbm25_est; GRANT SELECT ON h TO bitbm25_est",
+             CREATE ROLE winnow_est; GRANT SELECT ON h TO winnow_est",
         )
         .unwrap();
         let (owner_hidden, _) = node_estimate("SELECT * FROM h WHERE body ==> 'hiddenterm'", "Custom Scan");
         let (owner_absent, _) = node_estimate("SELECT * FROM h WHERE body ==> 'absentterm'", "Custom Scan");
         assert!(owner_hidden > 5.0 * owner_absent, "the owner sees the real estimate: {owner_hidden} vs {owner_absent}");
-        Spi::run("SET ROLE bitbm25_est").unwrap();
+        Spi::run("SET ROLE winnow_est").unwrap();
         let (hidden, _) = node_estimate("SELECT * FROM h WHERE body ==> 'hiddenterm'", "Custom Scan");
         let (absent, _) = node_estimate("SELECT * FROM h WHERE body ==> 'absentterm'", "Custom Scan");
         assert_eq!(hidden, absent, "a hidden-only term and an absent one estimate alike");
@@ -808,19 +808,19 @@ mod tests {
         Spi::run(
             "CREATE TABLE cg (id int, body text, other text);
              INSERT INTO cg SELECT i, CASE WHEN i % 10 = 0 THEN 'rareterm common' ELSE 'common' END, 'x' FROM generate_series(1, 5000) i;
-             CREATE INDEX cg_idx ON cg USING bitbm25 (body);
+             CREATE INDEX cg_idx ON cg USING winnow (body);
              ANALYZE cg;
-             CREATE ROLE bitbm25_cols; GRANT SELECT (id, body) ON cg TO bitbm25_cols",
+             CREATE ROLE winnow_cols; GRANT SELECT (id, body) ON cg TO winnow_cols",
         )
         .unwrap();
-        Spi::run("SET ROLE bitbm25_cols").unwrap();
+        Spi::run("SET ROLE winnow_cols").unwrap();
         let (rare, _) = node_estimate("SELECT id FROM cg WHERE body ==> 'rareterm'", "Custom Scan");
         let (absent, _) = node_estimate("SELECT id FROM cg WHERE body ==> 'absentterm'", "Custom Scan");
         Spi::run("RESET ROLE").unwrap();
         assert!(rare > 5.0 * absent, "a column grant shows the statistics: {rare} vs {absent}");
     }
 
-    /// Review fix: TABLESAMPLE is never ignored by a bitbm25 scan.
+    /// Review fix: TABLESAMPLE is never ignored by a winnow scan.
     #[pg_test(error = "==> with TABLESAMPLE is not supported yet")]
     fn tablesample_refused() {
         fill_sel();
@@ -839,7 +839,7 @@ mod tests {
         let n = Spi::get_one::<i64>(&format!("SELECT count(*) FROM ({q}) z")).unwrap().unwrap();
         let rare = Spi::get_one::<i64>("SELECT count(*) FROM s WHERE body ==> 'rare'").unwrap().unwrap();
         assert_eq!(n, 2 * rare.max(1));
-        assert!(plan(q).contains("bitbm25"), "{}", plan(q));
+        assert!(plan(q).contains("winnow"), "{}", plan(q));
     }
 
     /// Review fix: the estimator answers the default for ==> over a non-relation (here a
@@ -855,7 +855,7 @@ mod tests {
     #[pg_test]
     fn json_array_path_not_an_object_path() {
         Spi::run(
-            "CREATE TABLE j (id int, doc jsonb); CREATE INDEX ON j USING bitbm25 (doc);
+            "CREATE TABLE j (id int, doc jsonb); CREATE INDEX ON j USING winnow (doc);
              INSERT INTO j VALUES (1, '{\"a\": {\"0\": \"red\"}, \"t\": \"x\"}'), (2, '{\"a\": [\"red\"], \"t\": \"x\"}')",
         )
         .unwrap();
@@ -863,9 +863,9 @@ mod tests {
         assert_eq!(ids, [1, 2]);
     }
 
-    #[pg_test(error = "==> on j.(expression) needs a bitbm25 index on that column")]
+    #[pg_test(error = "==> on j.(expression) needs a winnow index on that column")]
     fn json_array_path_leaf_refused() {
-        Spi::run("CREATE TABLE j (id int, doc jsonb); CREATE INDEX ON j USING bitbm25 (doc); INSERT INTO j VALUES (2, '{\"a\": [\"red\"]}')").unwrap();
+        Spi::run("CREATE TABLE j (id int, doc jsonb); CREATE INDEX ON j USING winnow (doc); INSERT INTO j VALUES (2, '{\"a\": [\"red\"]}')").unwrap();
         Spi::run("SELECT id FROM j WHERE doc #>> '{a,0}' ==> 'red'").unwrap();
     }
 
@@ -876,7 +876,7 @@ mod tests {
     fn like_under_nondeterministic_collation() {
         Spi::run(
             "CREATE COLLATION IF NOT EXISTS bench_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
-             CREATE TABLE k (id int, body text, cat text COLLATE \"C\"); CREATE INDEX ON k USING bitbm25 (body, cat bitbm25_keyword_ops);
+             CREATE TABLE k (id int, body text, cat text COLLATE \"C\"); CREATE INDEX ON k USING winnow (body, cat winnow_keyword_ops);
              INSERT INTO k VALUES (1, 'x', 'abc'), (2, 'x', 'ABD'), (3, 'x', 'zz')",
         )
         .unwrap();
@@ -894,10 +894,10 @@ mod tests {
     #[pg_test]
     fn residual_through_a_view() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE VIEW dv AS SELECT * FROM t").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body); CREATE VIEW dv AS SELECT * FROM t").unwrap();
         assert_eq!(Spi::get_one::<String>("SELECT body FROM dv WHERE id = 1").unwrap().as_deref(), Some("apple 1"));
         let p = plan("SELECT id FROM dv WHERE body ==> 'apple' AND id = 1");
-        assert!(p.contains("\"Custom Plan Provider\":\"bitbm25\"") && p.contains("\"Not Pushed Down\":[\"(id = 1) ("), "{p}");
+        assert!(p.contains("\"Custom Plan Provider\":\"winnow\"") && p.contains("\"Not Pushed Down\":[\"(id = 1) ("), "{p}");
         assert_eq!(ids("SELECT id FROM dv WHERE body ==> 'apple' AND id = 1"), [1]);
     }
 
@@ -906,16 +906,16 @@ mod tests {
     #[pg_test]
     fn warm_planning_builds_no_engine_schema() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         let _ = plan("SELECT count(*) FROM t WHERE body ==> 'apple'");
         let before = crate::testing::engine_schemas();
         for sql in [
             "SELECT count(*) FROM t WHERE body ==> 'apple'",
             "SELECT count(*) FROM t WHERE body ==> 'apple OR pear'",
-            "SELECT id, count(*) OVER () FROM t WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid) DESC LIMIT 3",
+            "SELECT id, count(*) OVER () FROM t WHERE body ==> 'apple' ORDER BY winnow.score(ctid) DESC LIMIT 3",
         ] {
             let p = plan(sql);
-            assert!(p.contains("\"Custom Plan Provider\":\"bitbm25"), "{p}");
+            assert!(p.contains("\"Custom Plan Provider\":\"winnow"), "{p}");
         }
         assert_eq!(crate::testing::engine_schemas() - before, 0, "warm plans build no engine schema");
     }
@@ -928,19 +928,19 @@ mod tests {
     fn residual_beside_another_relation() {
         setup();
         Spi::run(
-            "CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE o (x int, y int); INSERT INTO o VALUES (2, 1), (3, 5), (4, 0);
+            "CREATE INDEX t_idx ON t USING winnow (body); CREATE TABLE o (x int, y int); INSERT INTO o VALUES (2, 1), (3, 5), (4, 0);
              SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off",
         )
         .unwrap();
         let join = "SELECT t.id FROM o JOIN t ON t.id = o.x + o.y WHERE t.body ==> 'apple' AND t.id % 2 = 1";
         let p = plan(join);
-        assert!(p.contains("\"Node Type\":\"Nested Loop\"") && p.contains("\"Custom Plan Provider\":\"bitbm25\""), "{p}");
+        assert!(p.contains("\"Node Type\":\"Nested Loop\"") && p.contains("\"Custom Plan Provider\":\"winnow\""), "{p}");
         assert!(p.contains("\"Not Pushed Down\":[\"((id % 2) = 1) ("), "{p}");
         assert!(p.contains("\"Join Filter\":\"((o.x + o.y) = t.id)\""), "the join qual stays with the join: {p}");
         assert_eq!(ids(join), [3]);
         let correlated = "SELECT (SELECT count(*) FROM t WHERE t.body ==> 'apple' AND t.id > o.x)::int FROM o ORDER BY o.x";
         let p = plan(correlated);
-        assert!(p.contains("\"Custom Plan Provider\":\"bitbm25\"") && p.contains("\"Not Pushed Down\":[\"(id > $"), "{p}");
+        assert!(p.contains("\"Custom Plan Provider\":\"winnow\"") && p.contains("\"Not Pushed Down\":[\"(id > $"), "{p}");
         assert_eq!(ids(correlated), [8, 7, 6]);
     }
 
@@ -951,7 +951,7 @@ mod tests {
     fn planning_again_reads_no_recovery_state() {
         Spi::run(
             "CREATE TABLE r AS SELECT g AS id, 't' || (g % 7) AS title, 'apple w' || g AS body, 'k' || (g % 5) AS tag FROM generate_series(1, 50) g;
-             CREATE INDEX r_idx ON r USING bitbm25 (title, body, tag bitbm25_keyword_ops)",
+             CREATE INDEX r_idx ON r USING winnow (title, body, tag winnow_keyword_ops)",
         )
         .unwrap();
         let q = "EXPLAIN (COSTS OFF) SELECT id FROM r WHERE title ==> 't3' AND body ==> 'apple' AND tag = 'k2'";

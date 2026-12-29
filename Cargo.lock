@@ -42,33 +42,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
-name = "bitbm25"
-version = "0.1.0"
-dependencies = [
- "bitbm25",
- "crc32fast",
- "icu_segmenter",
- "jieba-rs",
- "lindera",
- "lindera-analysis",
- "lindera-dictionary",
- "memmap2",
- "opencc-jieba-rs",
- "pyo3",
- "rayon-core",
- "regex",
- "regex-automata",
- "regex-syntax",
- "rust-stemmers",
- "serde_json",
- "stop-words",
- "tantivy-stemmers",
- "unicode-normalization",
- "unicode-properties",
- "unicode-segmentation",
-]
-
-[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1897,6 +1870,33 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow-core"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "icu_segmenter",
+ "jieba-rs",
+ "lindera",
+ "lindera-analysis",
+ "lindera-dictionary",
+ "memmap2",
+ "opencc-jieba-rs",
+ "pyo3",
+ "rayon-core",
+ "regex",
+ "regex-automata",
+ "regex-syntax",
+ "rust-stemmers",
+ "serde_json",
+ "stop-words",
+ "tantivy-stemmers",
+ "unicode-normalization",
+ "unicode-properties",
+ "unicode-segmentation",
+ "winnow-core",
+]
 
 [[package]]
 name = "writeable"

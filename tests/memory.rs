@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
-use bitbm25::{oracle, Agg, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, GroupKey, Merge, Part, Query, Schema, SchemaId, Search, TextValue, Value, Visibility};
+use winnow::{oracle, Agg, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, GroupKey, Merge, Part, Query, Schema, SchemaId, Search, TextValue, Value, Visibility};
 
 #[path = "support/tapes.rs"]
 mod tapes;
@@ -130,7 +130,7 @@ fn builder_holds_terms_densely() {
 /// keyword (a host cutting segments by `memory_bytes` would otherwise overrun its bound).
 #[test]
 fn builder_memory_bytes_counts_columns() {
-    use bitbm25::{ColumnKind, ColumnSpec, FieldSpec, Schema, SchemaId, TextValue, Value};
+    use winnow::{ColumnKind, ColumnSpec, FieldSpec, Schema, SchemaId, TextValue, Value};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut o = BuildOptions::default();
     o.schema = Some(Schema::new(SchemaId { base: 1, paths: 0 }, vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Keyword, false)]));
@@ -191,7 +191,7 @@ fn aggregate_asks_about_rows_within_its_charge() {
 mod aggregates {
     use super::*;
     use super::tapes::{MemTapes, BLOCK};
-    use bitbm25::{diagnostic, AggOutput, Aggregated, AllVisible, CmpOp, Decimal, Diagnostic, Filter, Group, Pred, SortKey, Sum, Tapes, Weighting};
+    use winnow::{diagnostic, AggOutput, Aggregated, AllVisible, CmpOp, Decimal, Diagnostic, Filter, Group, Pred, SortKey, Sum, Tapes, Weighting};
     use std::borrow::Cow;
     use std::io;
 
@@ -701,7 +701,7 @@ fn merge_heap_within_budget() {
             Part::new(b.finish().unwrap(), None)
         })
         .collect();
-    let dir = std::env::temp_dir().join(format!("bitbm25-memory-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("winnow-memory-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for threads in [1, 4] {
     let need = Merge::new(parts.clone()).unwrap().threads(threads).memory_needed();
@@ -723,7 +723,7 @@ fn merge_heap_within_budget() {
 /// start parses its leaves, and every plan's estimate parses those its cache hasn't seen.
 #[test]
 fn tinql_leaf_parse_allocates_a_few_times_a_word() {
-    use bitbm25::{PositionGaps, Query, TinqlOptions};
+    use winnow::{PositionGaps, Query, TinqlOptions};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (a, o) = (Analyzer::whitespace(), TinqlOptions::default());
     for (text, words) in [("w1", 1), ("w25 w258 w26", 3), ("w232 OR w26737 OR w504 OR w52 OR w8191", 5)] {
@@ -745,7 +745,7 @@ fn tinql_leaf_parse_allocates_a_few_times_a_word() {
 /// peak and 13.9x held, under ceilings of 25x and 14x, and one-letter tokens 68.0x and 40.0x.
 #[test]
 fn highlight_heap_per_document_byte() {
-    use bitbm25::{Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = move || {
@@ -787,7 +787,7 @@ fn highlight_heap_per_document_byte() {
             let (mpeak, mheld) = (PEAK.get() - before, LIVE.get() - before);
             eprintln!("{name} {form}, marks alone: peak {mpeak} ({:.1}x), held {mheld} ({:.1}x)", mpeak as f64 / doc.len() as f64, mheld as f64 / doc.len() as f64);
             // without their terms, which only a snippet scores (fixes-fr2 F2)
-            let plain = |ms: &[bitbm25::Mark]| ms.iter().map(|m| (m.element, m.range.clone(), m.parts.clone())).collect::<Vec<_>>();
+            let plain = |ms: &[winnow::Mark]| ms.iter().map(|m| (m.element, m.range.clone(), m.parts.clone())).collect::<Vec<_>>();
             assert!(m.tokens.is_empty() && m.marks.iter().all(|m| m.terms.is_empty()) && plain(&m.marks) == plain(&h.marks) && m.parts == h.parts, "{name} {form}: the marks alone differ");
             assert!(mpeak <= peak && mheld <= held, "{name} {form}: the marks alone took peak {mpeak}, held {mheld}");
         }
@@ -807,7 +807,7 @@ fn highlight_heap_per_document_byte() {
 /// proximity's marks is refused as they come, within it.
 #[test]
 fn highlight_heap_within_its_bound() {
-    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = 0x2545_f491_4f6c_dd1du64;
     let mut next = move || {
@@ -932,7 +932,7 @@ fn highlight_heap_within_its_bound() {
 /// after a starter, and each normalizing filter (accent fold, stopwords, stemmer).
 #[test]
 fn folding_a_word_holds_no_run_of_marks() {
-    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let marks = "\u{344}".repeat(10_000);
     let after = format!("a{}", "\u{301}".repeat(10_000));
@@ -981,7 +981,7 @@ fn folding_a_word_holds_no_run_of_marks() {
 /// a slot (1 and 65 bytes), highlighted within 64 KiB, each peak within it.
 #[test]
 fn field_highlighter_slots_within_budget() {
-    use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a = Analyzer::whitespace();
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "a", &Default::default()).unwrap().0;
@@ -1012,7 +1012,7 @@ fn field_highlighter_slots_within_budget() {
 /// table, by at most its bytes.
 #[test]
 fn field_highlighter_slots_outside_every_call() {
-    use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
     const SLOTS: u64 = 114_688; // the size the error page gives
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a = Analyzer::whitespace();
@@ -1054,7 +1054,7 @@ fn field_highlighter_slots_outside_every_call() {
 /// refused within 64 KiB, then its bound for the DETAIL: together they peak within the 64 KiB.
 #[test]
 fn field_highlighter_refusal_bound_within_budget() {
-    use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a = Analyzer::whitespace();
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "a", &Default::default()).unwrap().0;
@@ -1082,7 +1082,7 @@ fn field_highlighter_refusal_bound_within_budget() {
 /// bound's charge for the token past a held most (a most of k tokens bounded as k + 1).
 #[test]
 fn highlight_token_past_its_most_within_budget() {
-    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a = Analyzer::whitespace();
     // a query that marks nothing: past placement the highlight charges nothing
@@ -1124,7 +1124,7 @@ fn highlight_token_past_its_most_within_budget() {
 /// their charge, the snippet is refused within it (copied all at once, it peaks past it).
 #[test]
 fn snippet_refused_while_copying_terms_within_budget() {
-    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a: Analyzer = "whitespace maxtoken=2692".parse().unwrap();
     let word = format!("x{}", "y".repeat(1999));
@@ -1154,7 +1154,7 @@ fn snippet_refused_while_copying_terms_within_budget() {
 /// within its heap.
 #[test]
 fn highlight_bound_of_far_fuzzy_terms() {
-    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let text: String = (0..1 << 17).map(|i| ["word ", "ward ", "wordy "][i % 3]).collect();
@@ -1214,7 +1214,7 @@ fn highlight_bound_of_far_fuzzy_terms() {
 /// others are 257, tests the term alone in three rows.
 #[test]
 fn fuzzy_rows_within_their_cap() {
-    use bitbm25::{Budget, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a: Analyzer = "whitespace maxtoken=none".parse().unwrap();
     let text = "x".repeat(100_000);
@@ -1237,7 +1237,7 @@ fn fuzzy_rows_within_their_cap() {
 /// it should and peaks within the heap it reports, unbudgeted and within 64 MiB.
 #[test]
 fn a_querys_regular_expression_within_its_bound() {
-    use bitbm25::{Budget, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let ab = |i: usize| (0..24).map(|k| if (i.wrapping_mul(2_654_435_761) >> k) & 1 == 1 { 'a' } else { 'b' }).collect::<String>();
     let many: String = (0..3000).map(|i| ab(i) + " ").collect();
@@ -1308,7 +1308,7 @@ fn a_regular_expressions_search_state_within_its_count() {
 /// served within 1 MiB, and peak within what they count.
 #[test]
 fn ordinary_regular_expressions_fit_a_small_limit() {
-    use bitbm25::{Budget, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a = Analyzer::whitespace();
     let words = (0..40).map(|i| format!("foo{i}bar")).collect::<Vec<_>>().join("|");
@@ -1334,12 +1334,12 @@ fn ordinary_regular_expressions_fit_a_small_limit() {
 /// first, so its dictionary is loaded (once a process, outside every call) before measuring.
 #[cfg(any(feature = "icu", feature = "jieba", feature = "chinese-convert", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 fn packaged_within(form: &str, text: &str, budgets: &[u64]) -> Vec<String> {
-    value_within(form, bitbm25::TextValue::One(text), budgets)
+    value_within(form, winnow::TextValue::One(text), budgets)
 }
 
 /// `packaged_within` of any value.
-fn value_within(form: &str, value: bitbm25::TextValue, budgets: &[u64]) -> Vec<String> {
-    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+fn value_within(form: &str, value: winnow::TextValue, budgets: &[u64]) -> Vec<String> {
+    use winnow::{Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
     let a: Analyzer = form.parse().unwrap();
     a.for_each_token("warm 日本語 中文 한국어 ไทย", |_, _, _| {});
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "x", &Default::default()).unwrap().0;
@@ -1401,7 +1401,7 @@ fn empty_elements_within_budget() {
     let empties = vec![""; 4096];
     let mut wrong = Vec::new();
     for form in forms {
-        wrong.extend(value_within(form, bitbm25::TextValue::Many(&empties), &[64 << 10]));
+        wrong.extend(value_within(form, winnow::TextValue::Many(&empties), &[64 << 10]));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -1420,7 +1420,7 @@ fn folded_map_within_its_charge() {
         a.for_each_token("warm \u{130}", |_, _, _| {});
         for k in [1, 7, 10, 14] {
             let text = "\u{130}".repeat((1 << k) + 1);
-            wrong.extend(value_within(form, bitbm25::TextValue::One(&text), &[64 << 10]));
+            wrong.extend(value_within(form, winnow::TextValue::One(&text), &[64 << 10]));
             let charge = oracle::tokenizer_heap(&a, &text);
             let before = LIVE.get();
             PEAK.set(before);
@@ -1515,7 +1515,7 @@ fn lindera_cases(lang: &str, prose: &str, run: &str, dense: &str) -> Vec<(String
 #[cfg(any(feature = "icu", feature = "jieba", feature = "chinese-convert", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
 #[test]
 fn packaged_heap_within_their_charge() {
-    use bitbm25::{Downstream, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Downstream, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut wrong = Vec::new();
     for (form, text) in &packaged_cases() {
@@ -1603,7 +1603,7 @@ fn packaged_cases() -> Vec<(String, String)> {
 #[cfg(feature = "chinese-convert")]
 #[test]
 fn a_highlight_converts_once() {
-    use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let form = "chinese_compatible convert=t2s";
     let a: Analyzer = form.parse().unwrap();
@@ -1617,7 +1617,7 @@ fn a_highlight_converts_once() {
     // (budget, the conversions it allows, whether it must be served)
     for (what, bytes, most, served) in [("proven", u64::MAX, 1, Some(true)), ("held", bound - 1, 1, None), ("refused", 1024, 0, Some(false))] {
         let budget = Budget { bytes, then: Downstream::default() };
-        let mut check = |who: String, h: std::io::Result<bitbm25::Highlights>, n: u64| {
+        let mut check = |who: String, h: std::io::Result<winnow::Highlights>, n: u64| {
             let ok = h.as_ref().map(|h| h.marks.len()).map_err(|e| e.kind());
             if n > most || (what == "proven" && n != 1) || served.is_some_and(|s| s != ok.is_ok()) {
                 wrong.push(format!("{what}, {who}: {n} conversions, {ok:?}"));
@@ -1644,7 +1644,7 @@ fn a_highlight_converts_once() {
 #[cfg(feature = "chinese-convert")]
 #[test]
 fn a_highlight_sizes_its_value_once() {
-    use bitbm25::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
+    use winnow::{Budget, Downstream, FieldHighlighter, Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let form = "chinese_compatible convert=t2s";
     let a: Analyzer = form.parse().unwrap();
@@ -1657,7 +1657,7 @@ fn a_highlight_sizes_its_value_once() {
     let mut wrong = Vec::new();
     for (what, bytes, most) in [("proven", u64::MAX, 1), ("held", bound - 1, 1), ("refused", 1024, 0)] {
         let budget = Budget { bytes, then: Downstream::default() };
-        let mut check = |who: String, h: std::io::Result<bitbm25::Highlights>, n: u64| {
+        let mut check = |who: String, h: std::io::Result<winnow::Highlights>, n: u64| {
             let ok = h.as_ref().map(|h| h.marks.len()).map_err(|e| e.kind());
             let refused = ok == Err(std::io::ErrorKind::QuotaExceeded);
             if n > most || (what == "proven" && ok.is_err()) || (what == "refused" && !refused) {

@@ -7,12 +7,12 @@ mod tests {
 
     fn fill(n: usize, tuning: &str) {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
-        let docs = bitbm25::oracle::corpus(n, 17, 40);
+        let docs = winnow::oracle::corpus(n, 17, 40);
         let values: Vec<String> = docs.iter().enumerate().map(|(i, d)| format!("({}, '{d}')", i + 1)).collect();
         for chunk in values.chunks(2000) {
             Spi::run(&format!("INSERT INTO t VALUES {}", chunk.join(","))).unwrap();
         }
-        Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', engine_tuning = '{tuning}')")).unwrap();
+        Spi::run(&format!("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace', engine_tuning = '{tuning}')")).unwrap();
     }
 
     fn plan(sql: &str) -> String {
@@ -25,8 +25,8 @@ mod tests {
             c.select("SELECT id, body FROM t", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap() as u64, r.get::<String>(2).unwrap().unwrap())).collect()
         });
         let refs: Vec<(u64, &str, bool)> = rows.iter().map(|(i, t)| (*i, t.as_str(), false)).collect();
-        let a: bitbm25::Analyzer = "whitespace case=fold accents=fold maxtoken=256".parse().unwrap();
-        bitbm25::oracle::score(&refs, &bitbm25::Query::parse_tin(&a, text).unwrap(), bitbm25::Params::default(), &a).len() as i64
+        let a: winnow::Analyzer = "whitespace case=fold accents=fold maxtoken=256".parse().unwrap();
+        winnow::oracle::score(&refs, &winnow::Query::parse_tin(&a, text).unwrap(), winnow::Params::default(), &a).len() as i64
     }
 
     fn count(text: &str) -> i64 {
@@ -39,9 +39,9 @@ mod tests {
     fn count_plan_shape() {
         fill(200, "");
         let p = plan("SELECT count(*) FROM t WHERE body ==> 't1'");
-        assert!(p.contains("bitbm25 count") && !p.contains("\"Node Type\":\"Aggregate\""), "{p}");
+        assert!(p.contains("winnow count") && !p.contains("\"Node Type\":\"Aggregate\""), "{p}");
         let p = plan("SELECT count(*) FROM t WHERE body ==> 't1' AND id > 5");
-        assert!(p.contains("\"Node Type\":\"Aggregate\"") && p.contains("\"Custom Plan Provider\":\"bitbm25\""), "{p}");
+        assert!(p.contains("\"Node Type\":\"Aggregate\"") && p.contains("\"Custom Plan Provider\":\"winnow\""), "{p}");
     }
 
     #[pg_test]
@@ -82,29 +82,29 @@ mod tests {
     fn count_under_row_level_security() {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
         Spi::run("INSERT INTO t SELECT g, 'w x' FROM generate_series(1, 100) g").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         Spi::run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY few ON t USING (id <= 10)").unwrap();
-        Spi::run("CREATE ROLE bitbm25_counter; GRANT SELECT ON t TO bitbm25_counter; SET ROLE bitbm25_counter").unwrap();
-        assert!(!plan("SELECT count(*) FROM t WHERE body ==> 'w'").contains("bitbm25 count"));
+        Spi::run("CREATE ROLE winnow_counter; GRANT SELECT ON t TO winnow_counter; SET ROLE winnow_counter").unwrap();
+        assert!(!plan("SELECT count(*) FROM t WHERE body ==> 'w'").contains("winnow count"));
         assert_eq!(count("w"), 10);
     }
 
-    /// A role that may not use schema bitbm25 (so not `bitbm25.score`) still searches with `==>`.
+    /// A role that may not use schema winnow (so not `winnow.score`) still searches with `==>`.
     #[pg_test]
     fn search_without_schema_usage() {
         fill(300, "");
-        Spi::run("REVOKE USAGE ON SCHEMA bitbm25 FROM PUBLIC; CREATE ROLE bitbm25_plain; GRANT SELECT ON t TO bitbm25_plain; SET ROLE bitbm25_plain").unwrap();
+        Spi::run("REVOKE USAGE ON SCHEMA winnow FROM PUBLIC; CREATE ROLE winnow_plain; GRANT SELECT ON t TO winnow_plain; SET ROLE winnow_plain").unwrap();
         assert_eq!(count("t1"), oracle_count("t1"));
         let n: i64 = Spi::get_one("SELECT count(*) FROM (SELECT id FROM t WHERE body ==> 't1' OFFSET 0) x").unwrap().unwrap();
         assert_eq!(n, oracle_count("t1"));
     }
 
-    /// `bitbm25.verify` reads every page of an index: like amcheck's checks, not for PUBLIC.
+    /// `winnow.verify` reads every page of an index: like amcheck's checks, not for PUBLIC.
     #[pg_test(error = "permission denied for function verify")]
     fn verify_is_not_for_public() {
         fill(10, "");
-        Spi::run("CREATE ROLE bitbm25_nobody; SET ROLE bitbm25_nobody").unwrap();
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("CREATE ROLE winnow_nobody; SET ROLE winnow_nobody").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     // ---- Task 14: count and aggregate modes ----
@@ -123,7 +123,7 @@ mod tests {
         };
         let direct = format!("SELECT {select} FROM {from} WHERE {where_} {tail}");
         let plan = plan_of(&direct);
-        assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{direct}: {plan}");
+        assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "{direct}: {plan}");
         (rows(direct), rows(format!("SELECT {select} FROM (SELECT * FROM {from} WHERE {where_} OFFSET 0) s {tail}")))
     }
 
@@ -136,7 +136,7 @@ mod tests {
                  date '2020-01-01' + i, timestamptz '2020-01-01 00:00:00+00' + i * interval '1 hour', CASE WHEN i % 13 = 0 THEN NULL ELSE 'k' || (i % 4) END,
                  CASE WHEN i % 2 = 0 THEN 'x' ELSE 'y' END
              FROM generate_series(1, 600) i;
-             CREATE INDEX a_idx ON a USING bitbm25 (body, i4, i8, n, nw, f8, d, ts, cat bitbm25_keyword_ops)",
+             CREATE INDEX a_idx ON a USING winnow (body, i4, i8, n, nw, f8, d, ts, cat winnow_keyword_ops)",
         )
         .unwrap();
     }
@@ -183,11 +183,11 @@ mod tests {
         Spi::run(
             "CREATE TABLE fl (id int, body text, v float8, w float4);
              INSERT INTO fl VALUES (1, 'x', 1e16, 1e7), (2, 'x', 1, 1), (3, 'x', -1e16, -1e7), (4, 'x', 1, 0.1);
-             CREATE INDEX ON fl USING bitbm25 (body, v, w)",
+             CREATE INDEX ON fl USING winnow (body, v, w)",
         )
         .unwrap();
         for order in ["id", "-id"] {
-            Spi::run(&format!("CREATE TABLE fo AS SELECT * FROM fl ORDER BY {order}; CREATE INDEX ON fo USING bitbm25 (body, v, w)")).unwrap();
+            Spi::run(&format!("CREATE TABLE fo AS SELECT * FROM fl ORDER BY {order}; CREATE INDEX ON fo USING winnow (body, v, w)")).unwrap();
             let (got, heap): (f64, f64) = Spi::get_two("SELECT (SELECT sum(v) FROM fo WHERE body ==> 'x'), (SELECT sum(v) FROM (SELECT * FROM fo WHERE body ==> 'x' OFFSET 0) s)").map(|(a, b)| (a.unwrap(), b.unwrap())).unwrap();
             let bound = 3.0 * f64::EPSILON / 2.0 / (1.0 - 3.0 * f64::EPSILON / 2.0) * 2.0000000000000002e16 + f64::EPSILON * 2.0;
             assert_eq!(got, 2.0, "exactly rounded");
@@ -201,8 +201,8 @@ mod tests {
 
     #[pg_test(error = "value out of range: overflow")]
     fn float_sum_overflow() {
-        Spi::run("CREATE TABLE fl (body text, v float8); INSERT INTO fl VALUES ('x', 1e308), ('x', 1e308); CREATE INDEX ON fl USING bitbm25 (body, v)").unwrap();
-        assert!(plan_of("SELECT sum(v) FROM fl WHERE body ==> 'x'").contains("bitbm25 count"));
+        Spi::run("CREATE TABLE fl (body text, v float8); INSERT INTO fl VALUES ('x', 1e308), ('x', 1e308); CREATE INDEX ON fl USING winnow (body, v)").unwrap();
+        assert!(plan_of("SELECT sum(v) FROM fl WHERE body ==> 'x'").contains("winnow count"));
         Spi::run("SELECT sum(v) FROM fl WHERE body ==> 'x'").unwrap();
     }
 
@@ -211,7 +211,7 @@ mod tests {
         Spi::run(
             "CREATE TABLE big (body text, v int8);
              INSERT INTO big SELECT 'x', 9223372036854775807 - i FROM generate_series(0, 9) i;
-             CREATE INDEX ON big USING bitbm25 (body, v)",
+             CREATE INDEX ON big USING winnow (body, v)",
         )
         .unwrap();
         let (got, want) = both("sum(v), avg(v)", "big", "body ==> 'x'", "");
@@ -221,7 +221,7 @@ mod tests {
     #[pg_test]
     fn group_by_kinds() {
         fill_a();
-        Spi::run("CREATE TABLE g (body text, v float8, n numeric(6,2), cat text COLLATE \"C\"); INSERT INTO g SELECT 'x', (ARRAY['NaN', '-0', '0', '1', NULL])[i % 5 + 1]::float8, (i % 3)::numeric(6,2), CASE WHEN i % 4 = 0 THEN NULL ELSE 'c' || (i % 3) END FROM generate_series(1, 50) i; CREATE INDEX ON g USING bitbm25 (body, v, n, cat bitbm25_keyword_ops)").unwrap();
+        Spi::run("CREATE TABLE g (body text, v float8, n numeric(6,2), cat text COLLATE \"C\"); INSERT INTO g SELECT 'x', (ARRAY['NaN', '-0', '0', '1', NULL])[i % 5 + 1]::float8, (i % 3)::numeric(6,2), CASE WHEN i % 4 = 0 THEN NULL ELSE 'c' || (i % 3) END FROM generate_series(1, 50) i; CREATE INDEX ON g USING winnow (body, v, n, cat winnow_keyword_ops)").unwrap();
         for (col, tail) in [("cat", "GROUP BY cat"), ("v", "GROUP BY v"), ("n", "GROUP BY n")] {
             let (got, want) = both(&format!("{col}, count(*)"), "g", "body ==> 'x'", tail);
             let norm = |v: Vec<String>| v.into_iter().map(|s| s.replace("(-0,", "(0,")).collect::<Vec<_>>();
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(got, want);
         let sql = "SELECT cat FROM (SELECT cat, count(*), sum(i4) FROM a WHERE body ==> 'a' GROUP BY cat) x";
         let p = plan_of(sql);
-        assert!(p.contains("bitbm25 count") && !p.contains("Aggregate"), "{p}");
+        assert!(p.contains("winnow count") && !p.contains("Aggregate"), "{p}");
         let (got, want) = both("cat, NULL::int, count(*)", "a", "body ==> 'a'", "GROUP BY cat");
         assert_eq!(got, want);
     }
@@ -249,20 +249,20 @@ mod tests {
     fn residual_or_json_keeps_aggregate() {
         fill_a();
         let p = plan_of("SELECT count(*) FROM a WHERE body ==> 'a' AND note = 'x'");
-        assert!(p.contains("Aggregate") && !p.contains("bitbm25 count"), "{p}");
-        Spi::run("CREATE TABLE j (body text, meta jsonb); INSERT INTO j VALUES ('x', '{\"k\": 1}'); CREATE INDEX ON j USING bitbm25 (body, meta)").unwrap();
+        assert!(p.contains("Aggregate") && !p.contains("winnow count"), "{p}");
+        Spi::run("CREATE TABLE j (body text, meta jsonb); INSERT INTO j VALUES ('x', '{\"k\": 1}'); CREATE INDEX ON j USING winnow (body, meta)").unwrap();
         let p = plan_of("SELECT count(*) FROM j WHERE body ==> 'x' AND (meta->>'k')::bigint > 0");
-        assert!(p.contains("Aggregate") && !p.contains("bitbm25 count"), "{p}");
-        Spi::run("ALTER TABLE a ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON a USING (id % 2 = 0); CREATE ROLE bitbm25_agg; GRANT SELECT ON a TO bitbm25_agg; SET ROLE bitbm25_agg").unwrap();
+        assert!(p.contains("Aggregate") && !p.contains("winnow count"), "{p}");
+        Spi::run("ALTER TABLE a ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON a USING (id % 2 = 0); CREATE ROLE winnow_agg; GRANT SELECT ON a TO winnow_agg; SET ROLE winnow_agg").unwrap();
         let p = plan_of("SELECT count(*), sum(i4) FROM a WHERE body ==> 'a'");
-        assert!(p.contains("Aggregate") && !p.contains("bitbm25 count"), "{p}");
+        assert!(p.contains("Aggregate") && !p.contains("winnow count"), "{p}");
     }
 
     /// Review fix: a numeric filter value not exact at the column's scale (an IN list, a
     /// parameter, beyond i128) never makes the count or aggregate path overcount.
     #[pg_test]
     fn count_inexact_numeric_filter() {
-        Spi::run("CREATE TABLE p (id int, body text, price numeric(10,2)); CREATE INDEX ON p USING bitbm25 (body, price); INSERT INTO p SELECT g, 'apple', CASE WHEN g % 10 = 0 THEN NULL ELSE 1.00 END FROM generate_series(1, 100) g").unwrap();
+        Spi::run("CREATE TABLE p (id int, body text, price numeric(10,2)); CREATE INDEX ON p USING winnow (body, price); INSERT INTO p SELECT g, 'apple', CASE WHEN g % 10 = 0 THEN NULL ELSE 1.00 END FROM generate_series(1, 100) g").unwrap();
         for w in ["price IN (1.001, 5.00)", "price = (SELECT 1.001)", "price <> (SELECT 1.001)", "price < (SELECT 1e40)", "price > 1.001", "price IN (1.00, 2.005)"] {
             for sel in ["count(*)", "sum(price)"] {
                 let direct = Spi::get_one::<String>(&format!("SELECT {sel}::text FROM p WHERE body ==> 'apple' AND {w}")).unwrap();

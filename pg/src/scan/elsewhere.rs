@@ -3,8 +3,8 @@
 //! on its own (LIMIT, DISTINCT, GROUP BY). No table that the level scans has an index that holds it, so
 //! neither a scan nor `shape::bind_outside` can answer it. While Postgres simplifies the level's
 //! expressions the document still names its table, or the subquery's target list does. That is when
-//! Postgres asks `bitbm25.match_support`, the planner support function of `==>`, which writes
-//! `bitbm25.match_bound` on the index that reads the document.
+//! Postgres asks `winnow.match_support`, the planner support function of `==>`, which writes
+//! `winnow.match_bound` on the index that reads the document.
 
 use std::ffi::c_void;
 
@@ -20,7 +20,7 @@ const WRITTEN_HERE: i32 = -2;
 
 #[no_mangle]
 #[doc(hidden)]
-pub extern "C" fn pg_finfo_bitbm25_match_support() -> &'static pg_sys::Pg_finfo_record {
+pub extern "C" fn pg_finfo_winnow_match_support() -> &'static pg_sys::Pg_finfo_record {
     const V1: pg_sys::Pg_finfo_record = pg_sys::Pg_finfo_record { api_version: 1 };
     &V1
 }
@@ -32,7 +32,7 @@ pub extern "C" fn pg_finfo_bitbm25_match_support() -> &'static pg_sys::Pg_finfo_
 /// can't fail, without pgrx's guard. (Asking loads the library, too: its hooks see a session's first
 /// `==>` statement whole.)
 #[no_mangle]
-pub unsafe extern "C-unwind" fn bitbm25_match_support(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
+pub unsafe extern "C-unwind" fn winnow_match_support(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
     #[pg_guard]
     unsafe extern "C-unwind" fn bind(root: *mut pg_sys::PlannerInfo, call: *mut pg_sys::FuncExpr) -> *mut pg_sys::Node {
         // SAFETY: as below.
@@ -229,7 +229,7 @@ unsafe fn goes_inside(parse: *mut pg_sys::Query, doc: *mut pg_sys::Node) -> bool
 
 /// `doc ==> query` in an expression of `root`'s level as a call on the index that reads `doc`, a
 /// document from elsewhere; None if the range tables don't say surely which index does. Every
-/// bitbm25 index of its table joins the plan's dependencies.
+/// winnow index of its table joins the plan's dependencies.
 unsafe fn bound(root: *mut pg_sys::PlannerInfo, doc: *mut pg_sys::Node, query: *mut pg_sys::Node, collation: pg_sys::Oid) -> Option<*mut pg_sys::FuncExpr> {
     // SAFETY: the planner's roots, their parse trees and an expression of this level.
     unsafe {
@@ -331,7 +331,7 @@ unsafe fn reads_groups(q: *mut pg_sys::Query) -> bool {
     }
 }
 
-/// The constant that names the index of a `bitbm25.match_bound` or `match_bound_part` call.
+/// The constant that names the index of a `winnow.match_bound` or `match_bound_part` call.
 unsafe fn index_argument(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Const> {
     // SAFETY: a call's arguments.
     unsafe {
@@ -341,7 +341,7 @@ unsafe fn index_argument(call: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Con
     }
 }
 
-/// `match_bound`'s own `SupportRequestSimplify`: a call that `bitbm25.match_support` wrote is bound again
+/// `match_bound`'s own `SupportRequestSimplify`: a call that `winnow.match_support` wrote is bound again
 /// by the query that it is planned in, or is a `==>` again where that query's scan returns the document.
 /// Postgres pushes a clause on a subquery's output down into it where that is safe, so its index finds
 /// the rows; and it simplifies a clause under another query than its own (an EXISTS's WHERE, by

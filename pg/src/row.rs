@@ -1,11 +1,11 @@
-//! A row of a bitbm25 index as the engine takes it (plan Task 4): each text field's value (one
+//! A row of a winnow index as the engine takes it (plan Task 4): each text field's value (one
 //! string, or an array's elements) and each covered column's `Value`, converted once from the
 //! Datums Postgres hands over, with a compact byte form for the pending list (entry format 2).
 
 use std::borrow::Cow;
 use std::io;
 
-use bitbm25::{BoundedBuf, Builder, ColumnKind, Decimal, RangeFlags, RangeValue, TextValue, Value};
+use winnow::{BoundedBuf, Builder, ColumnKind, Decimal, RangeFlags, RangeValue, TextValue, Value};
 use pgrx::prelude::*;
 
 use crate::descriptor::{ColKind, Descriptor, JsonKind, PathDesc};
@@ -31,15 +31,15 @@ pub(crate) struct TextOwned {
 }
 
 fn row_error(what: String) -> ! {
-    crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, what).hint("This is a bug in pg_bitbm25; please report it with the row's types.").raise()
+    crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, what).hint("This is a bug in pg_winnow; please report it with the row's types.").raise()
 }
 
 /// A number with more digits after the point than its column of the index holds. Postgres's own values
 /// have their column's scale, so the column had this one when the index was built and has another now.
 fn scale_error(text: &str, scale: i16) -> ! {
-    crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, format!("numeric {text:.40} does not fit a bitbm25 index of the table"))
+    crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, format!("numeric {text:.40} does not fit a winnow index of the table"))
         .detail(format!("The index holds this column with {scale} digits after the point, as the column's type was when it was built."))
-        .hint("REINDEX the table's bitbm25 index that has this column (rebuilds every row; blocks writes while it runs).")
+        .hint("REINDEX the table's winnow index that has this column (rebuilds every row; blocks writes while it runs).")
         .raise()
 }
 

@@ -2,7 +2,7 @@
 
 ## Message
 
-bitbm25 index <index>: the row at <ctid> takes more than one pending record holds
+winnow index <index>: the row at <ctid> takes more than one pending record holds
 
 ## SQLSTATE
 
@@ -30,7 +30,7 @@ instead, which is smaller under n-gram analyzers.
 ## Example
 
 ```
-ERROR:  bitbm25 index docs_idx: the row at (0,1) takes more than one pending record holds
+ERROR:  winnow index docs_idx: the row at (0,1) takes more than one pending record holds
 DETAIL:  Its record body takes 2147483900 bytes of the 2147483647 it may hold.
-HINT:  Shorten or split the row's text and covered values.  See bitbm25 error pending-record-too-large.
+HINT:  Shorten or split the row's text and covered values.  See winnow error pending-record-too-large.
 ```

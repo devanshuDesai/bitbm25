@@ -1,9 +1,9 @@
-# bitbm25.disjunction_max
+# winnow.disjunction_max
 
 ## Signature
 
 ```sql
-bitbm25.disjunction_max(preds boolean[], tie_breaker real DEFAULT 0.0) RETURNS boolean
+winnow.disjunction_max(preds boolean[], tie_breaker real DEFAULT 0.0) RETURNS boolean
 ```
 
 IMMUTABLE, PARALLEL SAFE.
@@ -20,8 +20,8 @@ SQL's `OR` of `preds`: true where any element is, NULL where none is true and on
 ## Example
 
 ```sql
-SELECT id, bitbm25.score(ctid) FROM posts
-WHERE bitbm25.disjunction_max(ARRAY[title ==> 'shoes', body ==> 'shoes'], 0.3)
+SELECT id, winnow.score(ctid) FROM posts
+WHERE winnow.disjunction_max(ARRAY[title ==> 'shoes', body ==> 'shoes'], 0.3)
 ORDER BY 2 DESC LIMIT 10;
 ```
 

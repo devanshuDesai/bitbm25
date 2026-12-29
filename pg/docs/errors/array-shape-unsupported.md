@@ -10,7 +10,7 @@ array value of column 2 is not one-dimensional from 1
 
 ## Causes
 
-A row being inserted, or indexed by CREATE INDEX or REINDEX, has a value of a covered array column (a typed array, or a `text[]` under `bitbm25_keyword_ops`) with more than one dimension (`'{{1,2},{3,4}}'`) or a lower bound other than 1 (`'[0:1]={1,2}'`). The index stores one-dimensional arrays from 1, so element order is the stored order. The column number is the index column's (1-based). An empty array `'{}'` is stored.
+A row being inserted, or indexed by CREATE INDEX or REINDEX, has a value of a covered array column (a typed array, or a `text[]` under `winnow_keyword_ops`) with more than one dimension (`'{{1,2},{3,4}}'`) or a lower bound other than 1 (`'[0:1]={1,2}'`). The index stores one-dimensional arrays from 1, so element order is the stored order. The column number is the index column's (1-based). An empty array `'{}'` is stored.
 
 ## Diagnose
 
@@ -24,5 +24,5 @@ Store one-dimensional arrays starting at 1 (`array_cat('{}', col)` renumbers one
 
 ```
 ERROR:  array value of column 2 is not one-dimensional from 1
-HINT:  Store a one-dimensional array starting at 1 (array_cat('{}', col) normalizes), or don't index the column.  See bitbm25 error array-shape-unsupported.
+HINT:  Store a one-dimensional array starting at 1 (array_cat('{}', col) normalizes), or don't index the column.  See winnow error array-shape-unsupported.
 ```

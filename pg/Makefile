@@ -3,7 +3,7 @@
 # their own clusters. Build and install the extension first with `cargo pgrx install`.
 PG_CONFIG ?= pg_config
 ISOLATION = $(basename $(notdir $(wildcard specs/*.spec)))
-ISOLATION_OPTS = --load-extension=injection_points --load-extension=pg_bitbm25
+ISOLATION_OPTS = --load-extension=injection_points --load-extension=pg_winnow
 TAP_TESTS = 1
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)

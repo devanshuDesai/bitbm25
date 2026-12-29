@@ -1,5 +1,5 @@
 # Segment accounting and the memory of an inserter's merge (write-path Task 10; plan R18, R14, R19;
-# review findings 7 and 8). A measure build: the trace lines (`bitbm25 swap:`, `maintenance:`,
+# review findings 7 and 8). A measure build: the trace lines (`winnow swap:`, `maintenance:`,
 # `anchor:`, `manifest claim:`, `claim:`, `insert merge:`) are read from the server log, and the
 # observers (measure_manifest_state, measure_claims, measure_mappings, measure_scratch_server) and
 # the attempt's own record (test_last_merge, test_last_merge_sites) from SQL.
@@ -8,7 +8,7 @@
 #             the exact census, the manifest sampler, the global identity, the claims, every
 #             attempt's own peak, and that the segment count has no constant bound; then four quiet
 #             pairs of units, one fresh session each, that each merge at least once
-#   rounds    a table of two bitbm25 indexes through two bulk-delete rounds: one operation each
+#   rounds    a table of two winnow indexes through two bulk-delete rounds: one operation each
 #   parallel  VACUUM (PARALLEL 2) beside a serial VACUUM of the same data
 #   cancelled a VACUUM cancelled in heap truncation: the census cannot tell, so the harness says so
 #   validate  two concurrent CREATE INDEX CONCURRENTLY validations; validation then commit and
@@ -35,7 +35,7 @@ use Time::HiRes qw(time usleep);
 
 my $node = PostgreSQL::Test::Cluster->new('segment_accounting');
 $node->init;
-$node->append_conf('postgresql.conf', "shared_preload_libraries = 'injection_points'\nautovacuum = off\nbitbm25.trace_swaps = on\nmax_parallel_maintenance_workers = 2\nmax_worker_processes = 16");
+$node->append_conf('postgresql.conf', "shared_preload_libraries = 'injection_points'\nautovacuum = off\nwinnow.trace_swaps = on\nmax_parallel_maintenance_workers = 2\nmax_worker_processes = 16");
 $node->start;
 my $q = sub { $node->safe_psql('postgres', $_[0]) };
 # The queries an equality check reads (M9): one that matches every row of `$t`, any of each row's
@@ -47,7 +47,7 @@ sub checked
 	return split /\n/, $q->("SELECT (SELECT '[' || string_agg(DISTINCT split_part(body, ' ', 1), ' ') || ']' FROM $t) UNION ALL (SELECT w FROM $t, regexp_split_to_table(body, ' ') w WHERE w <> '' GROUP BY w ORDER BY count(DISTINCT id) DESC, w LIMIT 5)");
 }
 sub tin_array { 'ARRAY[' . join(',', map { "'$_'" } @_) . ']' }
-$q->('CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points;');
+$q->('CREATE EXTENSION pg_winnow; CREATE EXTENSION injection_points;');
 my $data = $node->data_dir;
 
 sub want { my $only = $ENV{T52_CASES} // ''; return 1 if $only eq ''; my @l = split /,/, $only; return 1 if grep { $_ eq $_[0] } @l; return $_[0] =~ /^mem_/ && grep { $_ eq 'memory' } @l }
@@ -115,8 +115,8 @@ sub resume
 	}
 }
 sub row { my ($s, $sql) = @_; return decode_json($s->query_safe("SELECT row_to_json(r)::text FROM ($sql) r")) }
-sub merges { row($_[0], 'SELECT * FROM bitbm25.backend_merges()') }
-sub last_merge { row($_[0], 'SELECT * FROM bitbm25.test_last_merge()') }
+sub merges { row($_[0], 'SELECT * FROM winnow.backend_merges()') }
+sub last_merge { row($_[0], 'SELECT * FROM winnow.test_last_merge()') }
 sub log_since { slurp_file($node->logfile, $_[0]) }
 sub oid { $q->("SELECT '$_[0]'::regclass::oid") }
 my @OUTCOMES = qw(merges no_run deferred_planning skipped_busy output_over_cap interrupted publish_busy refused errored);    # backend_merges' counters
@@ -130,7 +130,7 @@ sub outcome_sum { my ($m) = @_; my $n = 0; $n += $m->{$_} for @OUTCOMES; $n }
 sub unit_insert
 {
 	my ($t, $grp, $seed) = @_;
-	return "INSERT INTO $t (grp, body) SELECT $grp, bitbm25.test_entropy_text($seed + k, CASE WHEN k = 32 THEN 76000 ELSE 2000 END) FROM generate_series(0, 32) k";
+	return "INSERT INTO $t (grp, body) SELECT $grp, winnow.test_entropy_text($seed + k, CASE WHEN k = 32 THEN 76000 ELSE 2000 END) FROM generate_series(0, 32) k";
 }
 
 my %IDX;     # index name => oid
@@ -146,7 +146,7 @@ sub parse_trace
 	my @ev;
 	for my $line (split /\n/, $text)
 	{
-		next unless $line =~ /\[(\d+)\] .*?LOG:  bitbm25 (swap|maintenance|anchor|manifest claim|claim|insert merge): (.*)$/;
+		next unless $line =~ /\[(\d+)\] .*?LOG:  winnow (swap|maintenance|anchor|manifest claim|claim|insert merge): (.*)$/;
 		my ($pid, $type, $rest) = ($1, $2, $3);
 		my %f = $rest =~ /(\w+)=(\S*)/g;
 		push @ev, { %f, type => $type, pid => $pid, n => scalar(@ev) };
@@ -322,7 +322,7 @@ sub anchor
 	my %c;
 	for my $t (@tables)
 	{
-		$q->("SELECT * FROM bitbm25.measure_anchor('$_'::regclass, '$label')") for @{ $TAB{$t}{indexes} };
+		$q->("SELECT * FROM winnow.measure_anchor('$_'::regclass, '$label')") for @{ $TAB{$t}{indexes} };
 		$c{$t} = census($t);
 	}
 	return \%c;
@@ -347,12 +347,12 @@ if (want('main'))
 	$q->("CREATE TABLE m (id bigserial, grp int, body text) WITH ($tbl)");
 	# the build's rows come from eight groups, so the index has eight key ranges
 	$q->("INSERT INTO m (grp, body) SELECT i % 8, 'w' || (i % 50) || ' x' || i FROM generate_series(1, 1600) i");
-	$q->("CREATE INDEX m_idx ON m USING bitbm25 (body, grp) WITH (partition_by = 'grp', target_segment_count = 8, max_mutable_segment_size = $LIMIT, max_merged_segment_size = 1024, merge_on_insert = true, pending_analyzed = false)");
-	$q->("CREATE INDEX m_b ON m USING bitbm25 (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
+	$q->("CREATE INDEX m_idx ON m USING winnow (body, grp) WITH (partition_by = 'grp', target_segment_count = 8, max_mutable_segment_size = $LIMIT, max_merged_segment_size = 1024, merge_on_insert = true, pending_analyzed = false)");
+	$q->("CREATE INDEX m_b ON m USING winnow (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
 	register_table('m', 'm_idx', 'm_b');
 	$q->('CREATE TABLE done (g int, first int, last int, backend_merges jsonb, claims jsonb, waits jsonb)');
-	$q->('CREATE TABLE att AS SELECT 0 AS sess, 0 AS round, 0::bigint AS delta, l.* FROM bitbm25.test_last_merge() l WHERE false');
-	cmp_ok($q->("SELECT bitbm25.segment_count('m_idx'::regclass)"), '>=', 8, 'main: the build made a segment per range');
+	$q->('CREATE TABLE att AS SELECT 0 AS sess, 0 AS round, 0::bigint AS delta, l.* FROM winnow.test_last_merge() l WHERE false');
+	cmp_ok($q->("SELECT winnow.segment_count('m_idx'::regclass)"), '>=', 8, 'main: the build made a segment per range');
 
 	my $from = -s $node->logfile;
 	my $c0 = anchor('start', 'm');
@@ -365,17 +365,17 @@ if (want('main'))
 	{
 		my ($sess, $g, $first, $units, $report) = @_;
 		my $last = $first + $units - 1;
-		my $done = $report ? "INSERT INTO done SELECT $g, $first, $last, (SELECT to_jsonb(b) FROM bitbm25.backend_merges() b), (SELECT to_jsonb(c) FROM bitbm25.measure_claims() c), (SELECT to_jsonb(w) FROM bitbm25.measure_waits() w);" : '';
+		my $done = $report ? "INSERT INTO done SELECT $g, $first, $last, (SELECT to_jsonb(b) FROM winnow.backend_merges() b), (SELECT to_jsonb(c) FROM winnow.measure_claims() c), (SELECT to_jsonb(w) FROM winnow.measure_waits() w);" : '';
 		return <<"SQL";
 DO \$\$
 DECLARE a0 bigint; a1 bigint; r int;
 BEGIN
   FOR r IN $first .. $last LOOP
-    SELECT attempts INTO a0 FROM bitbm25.backend_merges();
-    INSERT INTO m (grp, body) SELECT $g, bitbm25.test_entropy_text($g * 1000000 + r * 40 + k, CASE WHEN k = 32 THEN 76000 ELSE 2000 END) FROM generate_series(0, 32) k;
-    SELECT attempts INTO a1 FROM bitbm25.backend_merges();
+    SELECT attempts INTO a0 FROM winnow.backend_merges();
+    INSERT INTO m (grp, body) SELECT $g, winnow.test_entropy_text($g * 1000000 + r * 40 + k, CASE WHEN k = 32 THEN 76000 ELSE 2000 END) FROM generate_series(0, 32) k;
+    SELECT attempts INTO a1 FROM winnow.backend_merges();
     IF a1 > a0 THEN
-      INSERT INTO att SELECT $sess, r, a1 - a0, l.* FROM bitbm25.test_last_merge() l;
+      INSERT INTO att SELECT $sess, r, a1 - a0, l.* FROM winnow.test_last_merge() l;
     END IF;
     COMMIT;
   END LOOP;
@@ -396,7 +396,7 @@ SQL
 		{
 			for my $name ('m_idx', 'm_b')
 			{
-				my ($g, $n) = split /\|/, $q->("SELECT generation, segments FROM bitbm25.measure_manifest_state('$name'::regclass)");
+				my ($g, $n) = split /\|/, $q->("SELECT generation, segments FROM winnow.measure_manifest_state('$name'::regclass)");
 				push @samples, { index => $name, generation => $g, segments => $n };
 			}
 			last if $q->('SELECT count(*) FROM done') - $done0 >= 8;
@@ -412,23 +412,23 @@ SQL
 	my $judge = sub
 	{
 		my ($step, $scored) = @_;
-		$q->("SELECT bitbm25.verify('m_idx'::regclass); SELECT bitbm25.verify('m_b'::regclass)");
-		is($q->("SELECT unaccounted FROM bitbm25.test_page_accounting('m_idx'::regclass)"), '0', "main, $step: every page of m_idx accounted for");
+		$q->("SELECT winnow.verify('m_idx'::regclass); SELECT winnow.verify('m_b'::regclass)");
+		is($q->("SELECT unaccounted FROM winnow.test_page_accounting('m_idx'::regclass)"), '0', "main, $step: every page of m_idx accounted for");
 		my $queries = tin_array(checked('m'));
-		is($q->("SELECT bitbm25.test_twin_rows('m_idx'::regclass, 'm_b'::regclass, $queries, false)"), 'ok', "main, $step: m_idx answers as m_b does, every row");
-		my $bits = $q->("SELECT bitbm25.test_twin_rows('m_idx'::regclass, 'm_b'::regclass, $queries, true)");
+		is($q->("SELECT winnow.test_twin_rows('m_idx'::regclass, 'm_b'::regclass, $queries, false)"), 'ok', "main, $step: m_idx answers as m_b does, every row");
+		my $bits = $q->("SELECT winnow.test_twin_rows('m_idx'::regclass, 'm_b'::regclass, $queries, true)");
 		if ($scored) { is($bits, 'ok', "main, $step: and with the same score bits") }
 		else { like($bits, qr/^(ok$|stats-differ: )/, "main, $step: and score bits equal wherever the statistics are (" . substr($bits, 0, 60) . ')') }
 	};
 	my $flushed0 = 0;
 	$run->(1, 3);
 	$judge->('after the first run', 1);
-	my ($segs_a, $gen_a) = split /\|/, $q->("SELECT segments, generation FROM bitbm25.measure_manifest_state('m_idx'::regclass)");
-	my $flushes_a = () = log_since($from) =~ /bitbm25 swap: index=$IDX{m_idx} .*? kind=flush /g;
+	my ($segs_a, $gen_a) = split /\|/, $q->("SELECT segments, generation FROM winnow.measure_manifest_state('m_idx'::regclass)");
+	my $flushes_a = () = log_since($from) =~ /winnow swap: index=$IDX{m_idx} .*? kind=flush /g;
 	$run->(4, 15);
 	$judge->('after the second run', 1);
-	my ($segs_b) = split /\|/, $q->("SELECT segments FROM bitbm25.measure_manifest_state('m_idx'::regclass)");
-	my $flushes_b = () = log_since($from) =~ /bitbm25 swap: index=$IDX{m_idx} .*? kind=flush /g;
+	my ($segs_b) = split /\|/, $q->("SELECT segments FROM winnow.measure_manifest_state('m_idx'::regclass)");
+	my $flushes_b = () = log_since($from) =~ /winnow swap: index=$IDX{m_idx} .*? kind=flush /g;
 	cmp_ok($flushes_b, '>=', 4 * $flushes_a, "main: $flushes_b flushes in all, at least four times the first run's $flushes_a");
 	cmp_ok($segs_b, '>', $segs_a, "main: over four times the flushes the segment count grew ($segs_a to $segs_b): the scheduler gives no constant bound");
 	note("main: " . scalar(@samples) . " samples of the manifests");
@@ -455,7 +455,7 @@ SQL
 
 	# every attempt: its own peak within the estimate it was admitted on and FIXED_BYTES, an outcome
 	# among the nine, and a merge's claim the exact length of its output (R14, C15, C17)
-	my $cap = $q->("SELECT bitbm25.index_info('m_idx'::regclass)->'metapage'->>'capacity'");
+	my $cap = $q->("SELECT winnow.index_info('m_idx'::regclass)->'metapage'->>'capacity'");
 	my @att = map { [split /\|/, $_, -1] } split /\n/, $q->(q{SELECT outcome, claimed_pages, output_bytes, heap_peak, coalesce(estimate::text, ''), holds, extended, max_hold_extended FROM att});
 	my $attempts = @att;
 	# what the attempts ended as, per run, and each writer's own counters: noted, and printed once a
@@ -501,11 +501,11 @@ SQL
 
 	# the sampler opens no segment: with one cache file removed, a pass over both indexes leaves
 	# cache_bytes as it was (a sampler that opens the index's segments would build the file again)
-	my $chain = $q->("SELECT chain_id FROM bitbm25.test_manifest('m_b'::regclass) ORDER BY chain_id LIMIT 1");
-	$q->("SELECT bitbm25.test_remove_cache_file('m_b'::regclass, $chain)");
-	my $bytes0 = $q->("SELECT bitbm25.cache_bytes('m_b'::regclass) + bitbm25.cache_bytes('m_idx'::regclass)");
-	$q->("SELECT * FROM bitbm25.measure_manifest_state('m_b'::regclass); SELECT * FROM bitbm25.measure_manifest_state('m_idx'::regclass)");
-	is($q->("SELECT bitbm25.cache_bytes('m_b'::regclass) + bitbm25.cache_bytes('m_idx'::regclass)"), $bytes0, 'main: a sampler pass leaves cache_bytes() as it was');
+	my $chain = $q->("SELECT chain_id FROM winnow.test_manifest('m_b'::regclass) ORDER BY chain_id LIMIT 1");
+	$q->("SELECT winnow.test_remove_cache_file('m_b'::regclass, $chain)");
+	my $bytes0 = $q->("SELECT winnow.cache_bytes('m_b'::regclass) + winnow.cache_bytes('m_idx'::regclass)");
+	$q->("SELECT * FROM winnow.measure_manifest_state('m_b'::regclass); SELECT * FROM winnow.measure_manifest_state('m_idx'::regclass)");
+	is($q->("SELECT winnow.cache_bytes('m_b'::regclass) + winnow.cache_bytes('m_idx'::regclass)"), $bytes0, 'main: a sampler pass leaves cache_bytes() as it was');
 
 	# ---- the operation shapes (C6, M5), each one op id, one start and one terminal record ----
 	my $ops_since = sub { ops_in(log_since($_[0])) };
@@ -535,7 +535,7 @@ SQL
 		is($p, 'start bulkdelete-start bulkdelete-end cleanup-start cleanup-end end', "main (2): an ordinary VACUUM, $n: one bulk-delete pair between start and cleanup");
 		my ($tuples, $removed) = $text =~ /index=$IDX{$n} table=\d+ op=$op kind=vacuum phase=bulkdelete-end .*? num_index_tuples=(\d+) estimated_count=false tuples_removed=(\d+)/;
 		is("$tuples $removed", "$live $deleted", "main (2): ${n}'s bulkdelete-end says num_index_tuples = the live rows and tuples_removed = the deleted ones");
-		my %swap_ops = map { $_ => 1 } $text =~ /bitbm25 swap: index=$IDX{$n} \S+ generation=\d+ \S+ kind=\w+ who=vacuum op=(\d+) /g;
+		my %swap_ops = map { $_ => 1 } $text =~ /winnow swap: index=$IDX{$n} \S+ generation=\d+ \S+ kind=\w+ who=vacuum op=(\d+) /g;
 		is(join(',', sort keys %swap_ops), $op, "main (2): ${n}'s VACUUM swaps (an exclusion, a merge, a recycle) all carry its op id (I14)");
 	}
 	unlike($text, qr/failsafe/, 'main (2): no failsafe ran');
@@ -545,15 +545,15 @@ SQL
 	# list flushed), a session inserts a unit that flushes; the operation's own swaps are its alone
 	# and the identity is the global one (I14: no identity per operation)
 	my ($v, $vpid) = session();
-	my $point = 'bitbm25-cleanup-before-merge';
+	my $point = 'winnow-cleanup-before-merge';
 	attach($v, $point);
 	$l = -s $node->logfile;
 	start($v, 'VACUUM m');
 	parked($vpid, $point, 'main (3) the VACUUM');
 	my ($w) = session();
-	my $g_before = $q->("SELECT generation FROM bitbm25.measure_manifest_state('m_idx'::regclass)");
+	my $g_before = $q->("SELECT generation FROM winnow.measure_manifest_state('m_idx'::regclass)");
 	$w->query_safe(unit_insert('m', 3, 7_000_000));
-	cmp_ok($q->("SELECT generation FROM bitbm25.measure_manifest_state('m_idx'::regclass)"), '>', $g_before, 'main (3): the INSERT flushed while the operation was open');
+	cmp_ok($q->("SELECT generation FROM winnow.measure_manifest_state('m_idx'::regclass)"), '>', $g_before, 'main (3): the INSERT flushed while the operation was open');
 	resume($point);
 	is(finish($v), '', 'main (3): the VACUUM completes');
 	$w->quit;
@@ -603,19 +603,19 @@ SQL
 	$show->();
 }
 
-# ---- rounds: a table of two bitbm25 indexes through two bulk-delete rounds ----
+# ---- rounds: a table of two winnow indexes through two bulk-delete rounds ----
 # maintenance_work_mem at its least makes the heap pass stop for index vacuuming twice: two pairs of
 # bulk-delete callbacks to each index, interleaved (the rounds visit index A then index B), and one
 # operation per index, the two sharing one op id: a table operation the census counts once.
 
-# a table `$t` of `$rows` rows of short text with two bitbm25 indexes `${t}_a` and `${t}_b`
+# a table `$t` of `$rows` rows of short text with two winnow indexes `${t}_a` and `${t}_b`
 sub small_table
 {
 	my ($t, $rows, @opts) = @_;
 	$q->("CREATE TABLE $t (id serial, grp int, body text) WITH ($tbl)");
 	$q->("INSERT INTO $t (grp, body) SELECT i % 8, 'w' || (i % 100) || ' x' || i FROM generate_series(1, $rows) i");
-	$q->("CREATE INDEX ${t}_a ON $t USING bitbm25 (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
-	$q->("CREATE INDEX ${t}_b ON $t USING bitbm25 (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
+	$q->("CREATE INDEX ${t}_a ON $t USING winnow (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
+	$q->("CREATE INDEX ${t}_b ON $t USING winnow (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
 	register_table($t, "${t}_a", "${t}_b");
 }
 
@@ -657,7 +657,7 @@ if (want('parallel'))
 		$q->("CREATE TABLE $t (id serial, grp int, body text) WITH ($tbl)");
 		$q->("CREATE INDEX ${t}_b1 ON $t (id)");
 		$q->("CREATE INDEX ${t}_b2 ON $t (grp, id)");
-		$q->("CREATE INDEX ${t}_a ON $t USING bitbm25 (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
+		$q->("CREATE INDEX ${t}_a ON $t USING winnow (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
 		$q->("INSERT INTO $t (grp, body) SELECT i % 8, 'w' || (i % 100) || ' x' || i FROM generate_series(1, 30000) i");
 		$q->("DELETE FROM $t WHERE id % 3 = 0");
 		register_table($t, "${t}_a");
@@ -686,7 +686,7 @@ if (want('parallel'))
 	cmp_ok($n, '>=', 1, 'parallel: VERBOSE says it launched parallel vacuum workers for index vacuuming');
 	is($s, $n == 1 ? 'worker' : 'workers', "parallel: in the " . ($n == 1 ? 'singular' : 'plural') . " form for $n");
 	unlike($res{pv_ser}{err}, qr/launched/, 'parallel: the serial run launched none');
-	is($res{pv_par}{bulk}, $res{pv_ser}{bulk}, 'parallel: bitbm25\'s bulk-delete result is the serial run\'s');
+	is($res{pv_par}{bulk}, $res{pv_ser}{bulk}, 'parallel: winnow\'s bulk-delete result is the serial run\'s');
 	is($res{pv_par}{cleanup}, $res{pv_ser}{cleanup}, 'parallel: and its cleanup result');
 	is($res{pv_par}{verbose}, $res{pv_ser}{verbose}, 'parallel: and its page fields in VERBOSE');
 	# every callback ran in the backend that ran the VACUUM (the leader), whose pid the statement log names
@@ -697,7 +697,7 @@ if (want('parallel'))
 	is((keys %uniq)[0], $leader, 'parallel: which is the process that ran the statement');
 }
 
-# ---- cancelled: a VACUUM cancelled in heap truncation, after bitbm25's cleanup (I1, C9) ----
+# ---- cancelled: a VACUUM cancelled in heap truncation, after winnow's cleanup (I1, C9) ----
 # `vacuum_truncate` on, the table's tail deleted, another session holding ACCESS SHARE: the VACUUM
 # waits in lazy_truncate_heap (wait_event VacuumTruncate) after its cleanup, and is cancelled
 # there. The trace shows cleanup-end then abort; PostgreSQL did not count it (the census moved by
@@ -708,7 +708,7 @@ if (want('cancelled'))
 {
 	$q->("CREATE TABLE tr (id serial, body text) WITH (autovacuum_enabled = off)");
 	$q->("INSERT INTO tr (body) SELECT 'w' || (i % 100) || ' x' || i FROM generate_series(1, 30000) i");
-	$q->("CREATE INDEX tr_idx ON tr USING bitbm25 (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
+	$q->("CREATE INDEX tr_idx ON tr USING winnow (body) WITH (max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
 	register_table('tr', 'tr_idx');
 	$q->("DELETE FROM tr WHERE id > 12000");
 	my $from = -s $node->logfile;
@@ -736,7 +736,7 @@ if (want('cancelled'))
 
 # ---- validate: CREATE INDEX CONCURRENTLY's validation pass (I24, I35) ----
 # A validation calls ambulkdelete and never amvacuumcleanup: its operation (kind=validate) ends where
-# its bulk delete returns, so the entry is gone before the point bitbm25-validate-end-logged, and
+# its bulk delete returns, so the entry is gone before the point winnow-validate-end-logged, and
 # the transaction's commit or abort callback finds nothing to log a second time.
 if (want('validate'))
 {
@@ -745,15 +745,15 @@ if (want('validate'))
 		$q->("CREATE TABLE $t (id serial, body text) WITH ($tbl)");
 		$q->("INSERT INTO $t (body) SELECT 'w' || (i % 100) || ' x' || i FROM generate_series(1, 3000) i");
 	}
-	my $point = 'bitbm25-validate-end-logged';
+	my $point = 'winnow-validate-end-logged';
 	my $from = -s $node->logfile;
 	# two at once, each parked right after the AM logged its `end`
 	$q->("SELECT injection_points_attach('$point', 'wait')");    # for every backend: one name, two parked
 	my ($s1, $p1) = session();
 	my ($s2, $p2) = session();
-	start($s1, "CREATE INDEX CONCURRENTLY va1_idx ON va1 USING bitbm25 (body)");
-	start($s2, "CREATE INDEX CONCURRENTLY va2_idx ON va2 USING bitbm25 (body)");
-	ok(eventually("SELECT count(*) = 2 FROM pg_stat_activity WHERE wait_event = '$point'"), 'validate: both validations parked at bitbm25-validate-end-logged (pg_stat_activity.wait_event), their operations ended in the trace');
+	start($s1, "CREATE INDEX CONCURRENTLY va1_idx ON va1 USING winnow (body)");
+	start($s2, "CREATE INDEX CONCURRENTLY va2_idx ON va2 USING winnow (body)");
+	ok(eventually("SELECT count(*) = 2 FROM pg_stat_activity WHERE wait_event = '$point'"), 'validate: both validations parked at winnow-validate-end-logged (pg_stat_activity.wait_event), their operations ended in the trace');
 	# their operations already ended in the trace, before either transaction commits
 	my $mid = ops_in(log_since($from));
 	%IDX = (%IDX, va1_idx => oid('va1_idx'), va2_idx => oid('va2_idx'));
@@ -779,9 +779,9 @@ if (want('validate'))
 	my ($s3) = session();
 	$q->("SELECT injection_points_attach('$point', 'error')");
 	$from = -s $node->logfile;
-	$s3->query("CREATE INDEX CONCURRENTLY va3_idx ON va3 USING bitbm25 (body)");
+	$s3->query("CREATE INDEX CONCURRENTLY va3_idx ON va3 USING winnow (body)");
 	my $err = $s3->{stderr};
-	like($err, qr/ERROR:.*bitbm25-validate-end-logged/, 'validate: the validation raised its ERROR at the point');
+	like($err, qr/ERROR:.*winnow-validate-end-logged/, 'validate: the validation raised its ERROR at the point');
 	$s3->{stderr} = '';
 	$IDX{va3_idx} = oid('va3_idx');
 	$ops = ops_in(log_since($from));
@@ -809,7 +809,7 @@ sub unit_sql
 	my $big = $limit == $LIMIT ? 76_000 : $limit - 55_000;
 	my ($from, $to) = ($next{$t}, $next{$t} + 32);
 	$next{$t} = $to + 1;
-	return "INSERT INTO $t (body) SELECT bitbm25.test_entropy_text(i, CASE WHEN i = $to THEN $big ELSE 2000 END) FROM generate_series($from, $to) i";
+	return "INSERT INTO $t (body) SELECT winnow.test_entropy_text(i, CASE WHEN i = $to THEN $big ELSE 2000 END) FROM generate_series($from, $to) i";
 }
 my $tables = 0;
 # a table with an index that merges nothing on insert and `$o{segments}` flushed segments of one size
@@ -820,18 +820,18 @@ sub fixture
 	my $limit = $o{limit} // $LIMIT;
 	my $with = "max_mutable_segment_size = $limit, pending_analyzed = false" . ($o{with} ? ", $o{with}" : '');
 	$q->("CREATE TABLE $t (id serial, body text) WITH ($tbl)");
-	$q->("CREATE INDEX ${t}_idx ON $t USING bitbm25 (body) WITH ($with)");
+	$q->("CREATE INDEX ${t}_idx ON $t USING winnow (body) WITH ($with)");
 	$next{$t} = 1;
 	$q->(unit_sql($t, $limit)) for 1 .. ($o{segments} // 2);
 	return $t;
 }
-sub chain_ids { my ($t, $n) = @_; return $q->("SELECT string_agg(chain_id::text, ',' ORDER BY chain_id) FROM (SELECT chain_id FROM bitbm25.test_manifest('${t}_idx'::regclass) ORDER BY chain_id DESC LIMIT $n) s") }
+sub chain_ids { my ($t, $n) = @_; return $q->("SELECT string_agg(chain_id::text, ',' ORDER BY chain_id) FROM (SELECT chain_id FROM winnow.test_manifest('${t}_idx'::regclass) ORDER BY chain_id DESC LIMIT $n) s") }
 # the attempt's AM sites: class => { charge, peak }
 sub sites
 {
 	my ($s) = @_;
 	my %h;
-	for my $l (split /\n/, $s->query_safe("SELECT class, coalesce(charge::text, ''), peak FROM bitbm25.test_last_merge_sites()"))
+	for my $l (split /\n/, $s->query_safe("SELECT class, coalesce(charge::text, ''), peak FROM winnow.test_last_merge_sites()"))
 	{
 		my ($c, $ch, $p) = split /\|/, $l;
 		$h{$c} = { charge => $ch eq '' ? undef : $ch, peak => $p };
@@ -859,7 +859,7 @@ sub check_sites
 	return $h;
 }
 # maintenance_work_mem (kB) that admits the run `$ids` of `$t` with `$slack` bytes over its need
-sub budget_kb { my ($t, $ids, $slack) = @_; my $need = $q->("SELECT bitbm25.test_prepare_run('${t}_idx'::regclass, ARRAY[$ids]::int8[])"); return (int(($need + $FIXED + $slack) / 1024), $need) }
+sub budget_kb { my ($t, $ids, $slack) = @_; my $need = $q->("SELECT winnow.test_prepare_run('${t}_idx'::regclass, ARRAY[$ids]::int8[])"); return (int(($need + $FIXED + $slack) / 1024), $need) }
 
 # the manifest's encoded size now, as an attempt that defers at the planning floor records it (the
 # attempt does nothing else: no flush, no merge)
@@ -868,7 +868,7 @@ sub manifest_bytes
 	my ($t) = @_;
 	my ($s) = session();
 	$s->query_safe("SET maintenance_work_mem = '1MB'");
-	$s->query_safe("SELECT bitbm25.test_insert_merge('${t}_idx'::regclass)");
+	$s->query_safe("SELECT winnow.test_insert_merge('${t}_idx'::regclass)");
 	my $e = last_merge($s)->{manifest_bytes};
 	$s->quit;
 	return $e;
@@ -880,13 +880,13 @@ sub warm_session
 	my ($t, $kb, %o) = @_;
 	my ($s, $pid) = session();
 	$s->query_safe("SET maintenance_work_mem = '${kb}kB'");
-	$s->query_safe('SET bitbm25.test_claim_trace = on') if $o{trace};
-	$s->query_safe("SET bitbm25.test_manifest_cap = '$o{cap}'") if $o{cap};
+	$s->query_safe('SET winnow.test_claim_trace = on') if $o{trace};
+	$s->query_safe("SET winnow.test_manifest_cap = '$o{cap}'") if $o{cap};
 	$s->query_safe("INSERT INTO $t (body) VALUES ('warm')");
 	return ($s, $pid);
 }
-sub attempt { my ($s, $t) = @_; $s->query_safe("SELECT bitbm25.test_insert_merge('${t}_idx'::regclass)"); return last_merge($s) }
-sub state { my ($t) = @_; return $q->("SELECT row_to_json(r) FROM bitbm25.measure_manifest_state('${t}_idx'::regclass) r") }
+sub attempt { my ($s, $t) = @_; $s->query_safe("SELECT winnow.test_insert_merge('${t}_idx'::regclass)"); return last_merge($s) }
+sub state { my ($t) = @_; return $q->("SELECT row_to_json(r) FROM winnow.measure_manifest_state('${t}_idx'::regclass) r") }
 # an attempt's own peak is within the estimate it was admitted on (R14 allows FIXED_BYTES more; these
 # cases' peaks, 2 to 24 MB, need none of it, and with it the check would pass mem_runs' and
 # mem_entries' peaks, under 4 MiB, at any estimate: M10)
@@ -903,7 +903,7 @@ if (want('mem_runs'))
 {
 	my $t = fixture(name => 'mr1', segments => 2);
 	my $pair = chain_ids($t, 2);
-	$q->("SELECT bitbm25.test_fragment_free('${t}_idx'::regclass, 800)") for 1 .. 3;
+	$q->("SELECT winnow.test_fragment_free('${t}_idx'::regclass, 800)") for 1 .. 3;
 	my $E = manifest_bytes($t);
 	my $st = decode_json(state($t));
 	cmp_ok($st->{free_runs} * 8, '>=', 0.9 * $E, "mem_runs: the manifest ($E bytes) is at least 90% one-page free runs ($st->{free_runs} runs of 8 bytes)");
@@ -926,7 +926,7 @@ if (want('mem_entries'))
 {
 	$q->("CREATE TABLE me1 (id serial, grp int, body text) WITH ($tbl)");
 	$q->("INSERT INTO me1 (body) SELECT 'w' || (i % 100) || ' x' || i FROM generate_series(1, 8000) i");
-	$q->("CREATE INDEX me1_idx ON me1 USING bitbm25 (body) WITH (target_segment_count = 400, max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
+	$q->("CREATE INDEX me1_idx ON me1 USING winnow (body) WITH (target_segment_count = 400, max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
 	$next{me1} = 1;
 	$q->(unit_sql('me1')) for 1 .. 2;
 	my $pair = chain_ids('me1', 2);
@@ -960,8 +960,8 @@ sub wide_fixture
 	my ($t) = @_;
 	my $stop = join(' ', map { sprintf('w%04d', $_) } 0 .. 189);
 	$q->("CREATE TABLE $t (id serial, body text, doc jsonb) WITH ($tbl)");
-	$q->("CREATE INDEX ${t}_idx ON $t USING bitbm25 (body, doc) WITH (max_mutable_segment_size = $LIMIT, max_merged_segment_size = 262144, stopword_list = '$stop', pending_analyzed = false)");
-	$q->("SELECT bitbm25.test_widen_paths('${t}_idx'::regclass, 1000)");
+	$q->("CREATE INDEX ${t}_idx ON $t USING winnow (body, doc) WITH (max_mutable_segment_size = $LIMIT, max_merged_segment_size = 262144, stopword_list = '$stop', pending_analyzed = false)");
+	$q->("SELECT winnow.test_widen_paths('${t}_idx'::regclass, 1000)");
 	$next{$t} = 1;
 	$q->(unit_sql($t)) for 1 .. 2;
 	$q->("ALTER INDEX ${t}_idx SET (max_mutable_segment_size = 67108864)");
@@ -970,14 +970,14 @@ if (want('mem_meta'))
 {
 	wide_fixture('mw1');
 	my @ids = split /,/, chain_ids('mw1', 2);
-	my @headers = map { $q->("SELECT bitbm25.test_segment_metadata('mw1_idx'::regclass, $_)") } @ids;
+	my @headers = map { $q->("SELECT winnow.test_segment_metadata('mw1_idx'::regclass, $_)") } @ids;
 	cmp_ok($headers[0], '>', 64 << 10, "mem_meta: each input header's metadata is over 64 KiB ($headers[0] and $headers[1] bytes, test_segment_metadata)");
 	cmp_ok($headers[1], '>', 64 << 10, 'mem_meta: both');
-	my $bytes = $q->("SELECT sum(bytes) FROM bitbm25.test_manifest('mw1_idx'::regclass)");
+	my $bytes = $q->("SELECT sum(bytes) FROM winnow.test_manifest('mw1_idx'::regclass)");
 	my ($kb, $est) = budget_kb('mw1', "$ids[0],$ids[1]", 2 << 20);
 	my ($s) = warm_session('mw1', $kb);
 	# the slot tables' growth the attempt admits beside the headers (A3, Codex I2)
-	my $growth = $s->query_safe("SELECT bitbm25.test_slot_growth('mw1_idx'::regclass)");
+	my $growth = $s->query_safe("SELECT winnow.test_slot_growth('mw1_idx'::regclass)");
 	my $l = attempt($s, 'mw1');
 	is($l->{outcome}, 'merged', "mem_meta: the cold attempt merges the two wide segments ($bytes bytes in, $l->{output_bytes} out)");
 	cmp_ok($l->{output_bytes}, '<=', 256 << 20, 'mem_meta: the output is under the insert cap (256 MiB)');
@@ -993,8 +993,8 @@ if (want('mem_meta'))
 	my @ids2 = split /,/, chain_ids('mw2', 2);
 	my ($kb2) = budget_kb('mw2', "$ids2[0],$ids2[1]", 2 << 20);
 	my ($w) = warm_session('mw2', $kb2);
-	$w->query_safe("SELECT bitbm25.test_search('mw2_idx'::regclass, 'w1', 1)");
-	cmp_ok(row($w, "SELECT metadata_bytes FROM bitbm25.measure_mappings('mw2_idx'::regclass)")->{metadata_bytes}, '>=', $max / 2, 'mem_meta: warm: the backend holds the inputs\' metadata before the attempt');
+	$w->query_safe("SELECT winnow.test_search('mw2_idx'::regclass, 'w1', 1)");
+	cmp_ok(row($w, "SELECT metadata_bytes FROM winnow.measure_mappings('mw2_idx'::regclass)")->{metadata_bytes}, '>=', $max / 2, 'mem_meta: warm: the backend holds the inputs\' metadata before the attempt');
 	my $lw = attempt($w, 'mw2');
 	is($lw->{outcome}, 'merged', 'mem_meta: warm: the attempt merges');
 	my $hw = sites($w);
@@ -1028,10 +1028,10 @@ if (want('mem_claims'))
 {
 	my $t = fixture(name => 'mc1', limit => 1048576, segments => 2);
 	my $pair = chain_ids($t, 2);
-	my $free = $q->("SELECT bitbm25.test_fragment_free('${t}_idx'::regclass, 200)");
+	my $free = $q->("SELECT winnow.test_fragment_free('${t}_idx'::regclass, 200)");
 	my @free = split /,/, $free;
 	is(scalar(@free), 200, 'mem_claims: 200 one-page free runs');
-	is(join(',', split /,/, $q->("SELECT bitbm25.test_free_pages('${t}_idx'::regclass)")), $free, 'mem_claims: and they are the whole free list');
+	is(join(',', split /,/, $q->("SELECT winnow.test_free_pages('${t}_idx'::regclass)")), $free, 'mem_claims: and they are the whole free list');
 	my $E = manifest_bytes($t);
 	my ($kb) = budget_kb($t, $pair, 2 << 20);
 	my ($s) = warm_session($t, $kb, trace => 1);
@@ -1042,14 +1042,14 @@ if (want('mem_claims'))
 	my $n = scalar(keys %claimed);
 	cmp_ok($n, '>', 200 + 64, "mem_claims: the claim is $n pages: the 200 free runs and more than 64 blocks to extend");
 	is(scalar(grep { $claimed{$_} } @free), 200, 'mem_claims: the claim consumed every one of the 200 free runs');
-	my @holds = grep { $_->{kind} eq 'merge' } @{ decode_json($s->query_safe("SELECT coalesce(json_agg(row_to_json(h) ORDER BY claim, hold), '[]') FROM bitbm25.test_claim_holds() h")) };
+	my @holds = grep { $_->{kind} eq 'merge' } @{ decode_json($s->query_safe("SELECT coalesce(json_agg(row_to_json(h) ORDER BY claim, hold), '[]') FROM winnow.test_claim_holds() h")) };
 	my $runs = runs_of(map { $_->{recorded} } @holds);
 	cmp_ok($runs, '>=', 200, "mem_claims: the claim's holds recorded $runs runs of blocks (test_claim_holds)");
 	check_sites('mem_claims', $s, { A4 => $E, A5 => 8 * $runs });
 	within_estimate('mem_claims', $l);
 	# the claim extended its blocks outside its holds (R14, I45): none past 64 in a hold, none repaired
 	cmp_ok((sort { $b <=> $a } map { $_->{hold_extended} } @holds)[0], '<=', 64, "mem_claims: no hold extended more than 64 blocks (the claim extended " . ($n - 200) . ' in all)');
-	my $c = row($s, 'SELECT * FROM bitbm25.measure_claims()');
+	my $c = row($s, 'SELECT * FROM winnow.measure_claims()');
 	is(join(' ', $c->{hold_repaired}, $c->{max_hold_extended} <= 64 ? 'within' : 'over'), '0 within', 'mem_claims: measure_claims: hold_repaired 0, max_hold_extended within 64');
 	$s->quit;
 }
@@ -1067,10 +1067,10 @@ if (want('mem_swap'))
 	$snap->query_safe("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM $t");
 	for (my $left = $ENV{T52_SWAP} // 60000; $left > 0; $left -= 40000)
 	{
-		$q->("SELECT bitbm25.test_pad_manifest('${t}_idx'::regclass, " . ($left > 40000 ? 40000 : $left) . ')');
+		$q->("SELECT winnow.test_pad_manifest('${t}_idx'::regclass, " . ($left > 40000 ? 40000 : $left) . ')');
 	}
 	my $E = manifest_bytes($t);
-	cmp_ok($q->("SELECT count(*) FROM bitbm25.test_retired('${t}_idx'::regclass)") * 33, '>=', 0.9 * $E, "mem_swap: the manifest ($E bytes) is at least 90% retired entries");
+	cmp_ok($q->("SELECT count(*) FROM winnow.test_retired('${t}_idx'::regclass)") * 33, '>=', 0.9 * $E, "mem_swap: the manifest ($E bytes) is at least 90% retired entries");
 	my ($kb) = budget_kb($t, $pair, 2 << 20);
 	my ($s) = warm_session($t, $kb);
 	my $l = attempt($s, $t);
@@ -1100,7 +1100,7 @@ if (want('mem_cap'))
 	{
 		last if $E > $CAP - 8192 && $E <= $CAP;
 		my $n = int(($CAP - 4096 - $E) / 33);
-		$q->("SELECT bitbm25.test_pad_manifest('${t}_idx'::regclass, " . ($n > 40000 ? 40000 : $n) . ')');
+		$q->("SELECT winnow.test_pad_manifest('${t}_idx'::regclass, " . ($n > 40000 ? 40000 : $n) . ')');
 		$E = manifest_bytes($t);
 	}
 	cmp_ok($E, '>', $CAP - 8192, "mem_cap: the manifest ($E bytes) is within one page of the bound ($CAP)");
@@ -1112,8 +1112,8 @@ if (want('mem_cap'))
 	is($l->{inputs}, $pair, 'mem_cap: the seeded pair');
 	check_sites('mem_cap', $s, { A1 => $E, A6 => 2 * $E });
 	within_estimate('mem_cap', $l);
-	$q->("SELECT bitbm25.verify('${t}_idx'::regclass)");
-	$q->("SELECT bitbm25.test_pad_manifest('${t}_idx'::regclass, 400)");
+	$q->("SELECT winnow.verify('${t}_idx'::regclass)");
+	$q->("SELECT winnow.test_pad_manifest('${t}_idx'::regclass, 400)");
 	my $over = manifest_bytes($t);
 	cmp_ok($over, '>', $CAP, "mem_cap: grown past the bound ($over bytes)");
 	my $m0 = merges($s);
@@ -1132,8 +1132,8 @@ if (want('mem_consec'))
 	my $t = fixture(name => 'mq1', segments => 6);
 	my $idx = "${t}_idx";
 	my ($s, $pid) = warm_session($t, 65536);
-	my $live = sub { row($s, 'SELECT live FROM bitbm25.measure_heap_scope(false)')->{live} };
-	my $meta = sub { row($s, "SELECT metadata_bytes FROM bitbm25.measure_mappings('$idx'::regclass)")->{metadata_bytes} };
+	my $live = sub { row($s, 'SELECT live FROM winnow.measure_heap_scope(false)')->{live} };
+	my $meta = sub { row($s, "SELECT metadata_bytes FROM winnow.measure_mappings('$idx'::regclass)")->{metadata_bytes} };
 	my $step = sub
 	{
 		my ($label, $before, $m_before, $outcome) = @_;
@@ -1146,16 +1146,16 @@ if (want('mem_consec'))
 		return ($after, $m_after, $l);
 	};
 	# a first statement warms what a backend keeps for good (its caches, its tables)
-	$s->query_safe("SELECT bitbm25.test_insert_merge('$idx'::regclass)");
+	$s->query_safe("SELECT winnow.test_insert_merge('$idx'::regclass)");
 	is(last_merge($s)->{outcome}, 'merged', 'mem_consec: a first merge warms the backend');
 	my ($l0, $m0) = ($live->(), $meta->());
 	# (1) merged
-	$s->query_safe("SELECT bitbm25.test_insert_merge('$idx'::regclass)");
+	$s->query_safe("SELECT winnow.test_insert_merge('$idx'::regclass)");
 	my ($l1, $m1, $r1) = $step->('the merged statement', $l0, $m0, 'merged');
 	# (2) cancelled at -copy
-	my $point = 'bitbm25-insert-merge-copy';
+	my $point = 'winnow-insert-merge-copy';
 	attach($s, $point);
-	start($s, "SELECT bitbm25.test_insert_merge('$idx'::regclass)");
+	start($s, "SELECT winnow.test_insert_merge('$idx'::regclass)");
 	parked($pid, $point, 'mem_consec: the cancelled statement');
 	$q->("SELECT pg_cancel_backend($pid)");
 	resume($point);
@@ -1164,8 +1164,8 @@ if (want('mem_consec'))
 	is($r2->{stopped_at}, 'copy', 'mem_consec: it stopped in the copy');
 	# (3) errored at finish, in a DO block with EXCEPTION
 	$s->query_safe('BEGIN');
-	$s->query_safe("SET LOCAL bitbm25.test_error_at = 'finish'");
-	$s->query_safe("DO \$\$ BEGIN PERFORM bitbm25.test_insert_merge('$idx'::regclass); EXCEPTION WHEN OTHERS THEN NULL; END \$\$");
+	$s->query_safe("SET LOCAL winnow.test_error_at = 'finish'");
+	$s->query_safe("DO \$\$ BEGIN PERFORM winnow.test_insert_merge('$idx'::regclass); EXCEPTION WHEN OTHERS THEN NULL; END \$\$");
 	$s->query_safe('COMMIT');
 	my ($l3, $m3, $r3) = $step->('the errored statement', $l2, $m2, 'errored');
 	$s->quit;
@@ -1180,13 +1180,13 @@ if (want('mem_consec'))
 if (want('mem_planner'))
 {
 	my $t = fixture(name => 'mp1', segments => 2);
-	$q->("SELECT bitbm25.test_fragment_free('${t}_idx'::regclass, 800)") for 1 .. 3;
+	$q->("SELECT winnow.test_fragment_free('${t}_idx'::regclass, 800)") for 1 .. 3;
 	my ($s) = warm_session($t, 6144);
-	my $live = sub { row($s, 'SELECT live FROM bitbm25.measure_heap_scope(false)')->{live} };
+	my $live = sub { row($s, 'SELECT live FROM winnow.measure_heap_scope(false)')->{live} };
 	my %at;
 	for my $k (1 .. 50)
 	{
-		$s->query_safe("SELECT bitbm25.test_insert_merge('${t}_idx'::regclass)");
+		$s->query_safe("SELECT winnow.test_insert_merge('${t}_idx'::regclass)");
 		$at{$k} = $live->() if $k == 10 || $k == 50;
 	}
 	my $m = merges($s);
@@ -1200,7 +1200,7 @@ if (want('mem_planner'))
 # attempt prunes the four obsolete slots (their `metadata_bytes` M, read from measure_mappings) and
 # tells its scope what that freed of what was live before it, so its base drops by M and the attempt is
 # not credited for caches it merely found and freed: its peak is the same, within 1%, as the same
-# attempt's in a fresh backend over the same state. With bitbm25.test_skip_pruned_credit = on the
+# attempt's in a fresh backend over the same state. With winnow.test_skip_pruned_credit = on the
 # credit is skipped and the peak is lower than the fresh backend's by at least 0.9 x M, so the
 # comparison can see a missing credit (I9's control). Each backend first runs a throwaway attempt
 # elsewhere: what a backend keeps for good (its caches, its tables) is warmed in all three alike.
@@ -1208,15 +1208,15 @@ sub obsolete_table
 {
 	my ($t) = @_;
 	$q->("CREATE TABLE $t (id serial, body text, doc jsonb) WITH ($tbl)");
-	$q->("CREATE INDEX ${t}_idx ON $t USING bitbm25 (body, doc) WITH (max_mutable_segment_size = $LIMIT, max_merged_segment_size = 262144, pending_analyzed = false)");
-	$q->("SELECT bitbm25.test_widen_paths('${t}_idx'::regclass, 300)");
+	$q->("CREATE INDEX ${t}_idx ON $t USING winnow (body, doc) WITH (max_mutable_segment_size = $LIMIT, max_merged_segment_size = 262144, pending_analyzed = false)");
+	$q->("SELECT winnow.test_widen_paths('${t}_idx'::regclass, 300)");
 	$next{$t} = 1;
 }
 sub obsolete_merge_away
 {
 	my ($t) = @_;
 	my $all = chain_ids($t, 4);
-	$q->("SELECT outcome FROM bitbm25.test_merge_run('${t}_idx'::regclass, ARRAY[$all]::int8[], false, 1::int8 << 30, 1::int8 << 32)");
+	$q->("SELECT outcome FROM winnow.test_merge_run('${t}_idx'::regclass, ARRAY[$all]::int8[], false, 1::int8 << 30, 1::int8 << 32)");
 	$q->(unit_sql($t)) for 1 .. 2;
 	# the wide segments are over the least limit's cap: the cap of the attempt is a large one
 	$q->("ALTER INDEX ${t}_idx SET (max_mutable_segment_size = 67108864)");
@@ -1226,7 +1226,7 @@ if (want('obsolete'))
 	my $peak = sub
 	{
 		my ($s, $t) = @_;
-		$s->query_safe("SELECT bitbm25.test_insert_merge('${t}_idx'::regclass)");
+		$s->query_safe("SELECT winnow.test_insert_merge('${t}_idx'::regclass)");
 		my $l = last_merge($s);
 		is($l->{outcome}, 'merged', "obsolete: $t: the attempt merges") or diag explain $l;
 		return $l->{heap_peak};
@@ -1240,7 +1240,7 @@ if (want('obsolete'))
 		fixture(name => $w, segments => 3);
 		obsolete_table($t);
 		my ($s) = warm_session($t, 1048576);
-		$s->query_safe("SELECT bitbm25.test_insert_merge('${w}_idx'::regclass)");
+		$s->query_safe("SELECT winnow.test_insert_merge('${w}_idx'::regclass)");
 		$q->(unit_sql($t)) for 1 .. 4;
 		return $s;
 	};
@@ -1250,17 +1250,17 @@ if (want('obsolete'))
 	my $fresh = $peak->($f, 'ob0');
 	# the backend that holds obsolete slots
 	my $b = $backend->('ob1', 'ow2');
-	$b->query_safe("SELECT bitbm25.test_search('ob1_idx'::regclass, 'w1', 1)");
-	my $M = row($b, "SELECT metadata_bytes FROM bitbm25.measure_mappings('ob1_idx'::regclass)")->{metadata_bytes};
+	$b->query_safe("SELECT winnow.test_search('ob1_idx'::regclass, 'w1', 1)");
+	my $M = row($b, "SELECT metadata_bytes FROM winnow.measure_mappings('ob1_idx'::regclass)")->{metadata_bytes};
 	cmp_ok($M, '>=', 1 << 20, "obsolete: the four slots B holds retain $M bytes of metadata");
 	obsolete_merge_away('ob1');
 	my $credited = $peak->($b, 'ob1');
 	# the control: the same state with the credit skipped
 	my $c = $backend->('ob2', 'ow3');
-	$c->query_safe("SELECT bitbm25.test_search('ob2_idx'::regclass, 'w1', 1)");
-	my $M2 = row($c, "SELECT metadata_bytes FROM bitbm25.measure_mappings('ob2_idx'::regclass)")->{metadata_bytes};
+	$c->query_safe("SELECT winnow.test_search('ob2_idx'::regclass, 'w1', 1)");
+	my $M2 = row($c, "SELECT metadata_bytes FROM winnow.measure_mappings('ob2_idx'::regclass)")->{metadata_bytes};
 	obsolete_merge_away('ob2');
-	$c->query_safe('SET bitbm25.test_skip_pruned_credit = on');
+	$c->query_safe('SET winnow.test_skip_pruned_credit = on');
 	my $skipped = $peak->($c, 'ob2');
 	my $numbers = "fresh $fresh, credited $credited, skipped $skipped; the obsolete slots retain $M and $M2";
 	cmp_ok(abs($credited - $fresh), '<=', $fresh / 100, "obsolete: the credited peak is the fresh backend's within 1% ($numbers)");
@@ -1273,7 +1273,7 @@ if (want('obsolete'))
 # measure_scratch_server(false): live = base + L1 + L2 within one page each, L read from each session's
 # test_last_merge().output_bytes after wake (the copy reads the assembled file whole). A reset while
 # both are parked leaves peak >= live. After s1 merges and s2 errors at `finish`, live returns to base.
-# The control (I10; finding 8): a session with bitbm25.test_skip_scratch_attach = on runs a merging
+# The control (I10; finding 8): a session with winnow.test_skip_scratch_attach = on runs a merging
 # statement, so its merge writes scratch unattached, and the third session's read raises
 # scratch-meter-incomplete WHILE that writer is still alive and parked (the miss is in the shared
 # segment at once, not when the writer next attaches or exits), keeps raising after the writer's next
@@ -1283,11 +1283,11 @@ if (want('obsolete'))
 # held region; the exit callback that covers a backend dying with bytes held is not reachable from a test).
 if (want('scratch'))
 {
-	my $point = 'bitbm25-insert-merge-copy';
+	my $point = 'winnow-insert-merge-copy';
 	my $page = 8192;
 	my $merging = sub { my ($t) = @_; fixture(name => $t, segments => 1); $q->("ALTER INDEX ${t}_idx SET (merge_on_insert = true)"); return $t };
 	# the third session: one reading, or the error that says the meter is incomplete
-	my $read = sub { my ($reset) = @_; my ($ret, $out, $err) = $node->psql('postgres', 'SELECT live, peak FROM bitbm25.measure_scratch_server(' . ($reset ? 'true' : 'false') . ')'); return ($ret, $out, $err) };
+	my $read = sub { my ($reset) = @_; my ($ret, $out, $err) = $node->psql('postgres', 'SELECT live, peak FROM winnow.measure_scratch_server(' . ($reset ? 'true' : 'false') . ')'); return ($ret, $out, $err) };
 	my $live = sub { my ($ret, $out, $err) = $read->(0); die "the meter raised: $err" if $ret; my ($l, $p) = split /\|/, $out; return ($l, $p) };
 	my ($base) = $live->();
 	is($base, 0, 'scratch: no scratch file is held at the start');
@@ -1295,7 +1295,7 @@ if (want('scratch'))
 	$q->("SELECT injection_points_attach('$point', 'wait')");    # for every backend: one name, two parked
 	my ($s1, $p1) = session();
 	my ($s2, $p2) = session();
-	$s2->query_safe("SET bitbm25.test_error_at = 'finish'");
+	$s2->query_safe("SET winnow.test_error_at = 'finish'");
 	start($s1, unit_sql($t[0]));
 	start($s2, unit_sql($t[1]));
 	parked($p1, $point, 'scratch: s1');
@@ -1311,7 +1311,7 @@ if (want('scratch'))
 	my ($l1, $l2) = map { last_merge($_)->{output_bytes} } ($s1, $s2);
 	is(join(' ', map { last_merge($_)->{outcome} } ($s1, $s2)), 'merged errored', 'scratch: s1 merged, s2 errored');
 	cmp_ok(abs($parked - ($base + $l1 + $l2)), '<=', 2 * $page, "scratch: at the park live ($parked) was base ($base) + L1 ($l1) + L2 ($l2) within one page each");
-	ok(eventually("SELECT live = 0 FROM bitbm25.measure_scratch_server(false)"), 'scratch: after both ended, live returns to base');
+	ok(eventually("SELECT live = 0 FROM winnow.measure_scratch_server(false)"), 'scratch: after both ended, live returns to base');
 	my ($after, $peak1) = $live->();
 	cmp_ok($peak1, '>=', $parked, "scratch: and peak ($peak1) kept the parked pair's total");
 	$_->quit for ($s1, $s2);
@@ -1321,7 +1321,7 @@ if (want('scratch'))
 		my $t = $merging->("scu_$how");
 		$q->("SELECT injection_points_attach('$point', 'wait')");
 		my ($u, $up) = session();
-		$u->query_safe('SET bitbm25.test_skip_scratch_attach = on');
+		$u->query_safe('SET winnow.test_skip_scratch_attach = on');
 		start($u, unit_sql($t));
 		parked($up, $point, "scratch: the unattached writer ($how)");
 		my ($ret, $out, $err) = $read->(0);
@@ -1374,7 +1374,7 @@ if (want('scratch'))
 		$q->("SELECT pg_terminate_backend($kp)");
 		resume($point);
 		ok(eventually("SELECT count(*) = 0 FROM pg_stat_activity WHERE pid = $kp"), 'scratch: the terminated writer has gone');
-		ok(eventually("SELECT live = 0 FROM bitbm25.measure_scratch_server(false)"), 'scratch: and its bytes returned to base');
+		ok(eventually("SELECT live = 0 FROM winnow.measure_scratch_server(false)"), 'scratch: and its bytes returned to base');
 		eval { $k->quit };
 	}
 }
@@ -1390,7 +1390,7 @@ if (want('cold'))
 		my $t = "cp$n";
 		$q->("CREATE TABLE $t (id serial, body text) WITH ($tbl)");
 		$q->("INSERT INTO $t (body) SELECT 'w' || (i % 100) || ' x' || i FROM generate_series(1, " . ($n * 6) . ') i');
-		$q->("CREATE INDEX ${t}_idx ON $t USING bitbm25 (body) WITH (target_segment_count = $n, max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
+		$q->("CREATE INDEX ${t}_idx ON $t USING winnow (body) WITH (target_segment_count = $n, max_mutable_segment_size = $LIMIT, pending_analyzed = false)");
 		# the build's target keeps merges from leaving fewer segments than it made: lower it, so the inserter has runs to plan
 		$q->("ALTER INDEX ${t}_idx SET (target_segment_count = 1)");
 		my $st = decode_json(state($t));

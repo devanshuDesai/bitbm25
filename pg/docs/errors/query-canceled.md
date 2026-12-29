@@ -24,5 +24,5 @@ Run it again, or raise statement_timeout.
 
 ```
 ERROR:  canceling statement
-HINT:  The statement was canceled; run it again.  See bitbm25 error query-canceled.
+HINT:  The statement was canceled; run it again.  See winnow error query-canceled.
 ```

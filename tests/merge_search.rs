@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use bitbm25::{merge_plan, MergeSearch, RunMember, SegmentStats, Tried};
+use winnow::{merge_plan, MergeSearch, RunMember, SegmentStats, Tried};
 
 struct Rng(u64);
 

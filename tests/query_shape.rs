@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
-use bitbm25::oracle::{self, Row};
-use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, PositionGaps, Pred, Query, Schema, SchemaId, Search, Span, Value, Weighting};
+use winnow::oracle::{self, Row};
+use winnow::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, PositionGaps, Pred, Query, Schema, SchemaId, Search, Span, Value, Weighting};
 
 fn schema(fields: usize, positions: bool) -> Schema {
     let mut f = FieldSpec::new(Analyzer::whitespace());
@@ -21,7 +21,7 @@ fn build_rows(s: &Schema, rows: &[Row]) -> Part {
     let mut b = Builder::new(o).unwrap();
     for r in rows {
         let els: Vec<Vec<&str>> = r.texts.iter().take(s.fields.len()).map(|t| t.as_ref().map_or_else(Vec::new, |t| t.iter().map(String::as_str).collect())).collect();
-        let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
+        let texts: Vec<Option<winnow::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| winnow::TextValue::Many(e))).collect();
         b.add_row(r.id, &texts, &r.values).unwrap();
     }
     let seg = b.finish().unwrap();
@@ -34,8 +34,8 @@ fn bits(h: &[(u64, f32)]) -> Vec<(u64, u32)> {
 }
 
 fn id(e: &std::io::Error) -> &'static str {
-    match bitbm25::diagnostic(e) {
-        Some(bitbm25::Diagnostic::Refused { id, .. }) => id,
+    match winnow::diagnostic(e) {
+        Some(winnow::Diagnostic::Refused { id, .. }) => id,
         _ => "",
     }
 }
@@ -277,7 +277,7 @@ fn slot(r: &mut Rng) -> Query {
 
 /// A random span: NEAR, THEN, phrases with slots, relations, WITHIN and IN.
 fn span(r: &mut Rng, depth: u32) -> Span {
-    use bitbm25::PosFilter;
+    use winnow::PosFilter;
     use Span::*;
     if depth == 0 || r.next(3) == 0 {
         return match r.next(10) {
@@ -349,7 +349,7 @@ fn three_ways(parts: &[Part], s: &Schema, rows: &[Row], q: &Query) -> [BTreeSet<
     let matcher = rows
         .iter()
         .filter(|r| !r.excluded)
-        .filter(|r| r.texts[0].as_ref().is_some_and(|t| m.matches_value(&f.analyzer, f.gaps, bitbm25::TextValue::Many(&t.iter().map(String::as_str).collect::<Vec<_>>())).unwrap()))
+        .filter(|r| r.texts[0].as_ref().is_some_and(|t| m.matches_value(&f.analyzer, f.gaps, winnow::TextValue::Many(&t.iter().map(String::as_str).collect::<Vec<_>>())).unwrap()))
         .map(|r| r.id)
         .collect();
     let oracle = oracle::search(rows, s, &p, &[]).into_iter().map(|h| h.0).collect();
@@ -398,12 +398,12 @@ fn boosted_repeats_group_as_written() {
 /// depth-first): each TRUE leaf's contributions added in order to one `f64`; a dis-max adds the
 /// best of its children holding a TRUE leaf, each accumulated apart. Returns whether a leaf
 /// under `p` is TRUE.
-fn replay(p: &Pred, leaves: &[bitbm25::Truth], contribs: &[Vec<f64>], next: &mut usize, acc: &mut f64) -> bool {
+fn replay(p: &Pred, leaves: &[winnow::Truth], contribs: &[Vec<f64>], next: &mut usize, acc: &mut f64) -> bool {
     match p {
         Pred::Leaf { .. } => {
             let i = *next;
             *next += 1;
-            let on = leaves[i] == bitbm25::Truth::True;
+            let on = leaves[i] == winnow::Truth::True;
             if on {
                 contribs[i].iter().for_each(|c| *acc += c);
             }
@@ -457,7 +457,7 @@ fn contributions_replay_to_the_score() {
         let p = reweighed(oracle::random_pred(seed, &s, &vocab), seed % 2 == 1);
         let Ok(search) = Search::in_schema(s.clone(), parts.clone(), p.clone()) else { continue };
         tried += 1;
-        for keys in [vec![bitbm25::SortKey::Score], vec![bitbm25::SortKey::Column { col: 0, desc: false, nulls_first: false }]] {
+        for keys in [vec![winnow::SortKey::Score], vec![winnow::SortKey::Column { col: 0, desc: false, nulls_first: false }]] {
             let mut cur = search.clone().with_contributions().order(keys.clone()).unwrap().cursor();
             let mut plain = search.clone().order(keys.clone()).unwrap().cursor();
             while let Some(hit) = cur.next() {
@@ -644,7 +644,7 @@ fn lead_walk(g: &Gen) -> Vec<(String, f64)> {
 
 /// `text` as one leaf: the query and how it scores (whitespace analyzer, positions on).
 fn tin_leaf(text: &str) -> std::io::Result<(Query, Weighting)> {
-    let mut o = bitbm25::TinqlOptions::default();
+    let mut o = winnow::TinqlOptions::default();
     o.positions = true;
     Query::parse_tin_leaf(&Analyzer::whitespace(), PositionGaps::Collapse, text, &o)
 }
@@ -764,7 +764,7 @@ fn constant_leaf_and_boosted_and_agree() {
         let mut cur = Search::new(parts.clone(), p.clone()).unwrap().cursor();
         while let Some(h) = cur.next() {
             assert_eq!(h.unwrap().1, c);
-            assert_eq!(cur.leaves(), &[bitbm25::Truth::True]);
+            assert_eq!(cur.leaves(), &[winnow::Truth::True]);
         }
     }
     let boost = |q: Query, w: f32| Query::Boost(Box::new(q), w);

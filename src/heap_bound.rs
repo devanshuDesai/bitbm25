@@ -61,7 +61,7 @@ impl Budget {
 /// The most an analyzer yields for a value read: tokens, and bytes over its distinct terms. The
 /// placement holds the value to both (a token past them is refused, its term numbered first, which
 /// `bound` charges; a term past them is refused before it is stored), so the bound's own premises
-/// hold however the analyzer behaves: as a bitbm25 bug where each was proved of the analyzer
+/// hold however the analyzer behaves: as a winnow bug where each was proved of the analyzer
 /// (`tokens_proven`, `terms_proven`), as past the budget where it was taken from the budget.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Most {

@@ -804,7 +804,7 @@ impl PreparedMerge {
         // the largest column's merge, the merged columns' table, and one column's own fixed
         // state: its inputs' table, its name, and each input's feed and heap entry
         // every merged column kept until the header: its `Out` with four paths under the
-        // columns' directory, `<scratch>/.bitbm25-prepared-<pid>-<n>/.bitbm25-columns-<pid>-<n>/
+        // columns' directory, `<scratch>/.winnow-prepared-<pid>-<n>/.winnow-columns-<pid>-<n>/
         // column-<c>.<k>` (each of the two directories' names at most 52 bytes), and a range's
         // boxed inner kind
         let dir = self.scratch.as_ref().map_or(0, |d| d.as_os_str().len()) as u64 + 2 * 52;
@@ -1929,7 +1929,7 @@ impl Segment {
     /// A segment file's bytes, mapped, for `metadata_bytes` to read before `from_bytes` builds
     /// anything from them (R14 class A3). The file must not change while mapped.
     pub fn map_file(file: &std::fs::File) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
-        // SAFETY: as `Segment::open`: bitbm25 never writes a file in place.
+        // SAFETY: as `Segment::open`: winnow never writes a file in place.
         Ok(Arc::new(unsafe { memmap2::Mmap::map(file)? }))
     }
 }

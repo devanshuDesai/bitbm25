@@ -1,5 +1,5 @@
 //! What a highlight builds once (fixes-fr8): state of a fixed size, outside
-//! `bitbm25.highlight_memory_limit`, and no part of a later call's peak. Each test runs in a
+//! `winnow.highlight_memory_limit`, and no part of a later call's peak. Each test runs in a
 //! process of its own, so what it measures is a first use; its own test binary, under a counting
 //! global allocator whose counters are the calling thread's.
 
@@ -38,7 +38,7 @@ static A: Counting = Counting;
 
 /// Runs `body`, the test `name`'s, in a process of its own: this binary again, for that test alone.
 fn alone(name: &str, body: impl FnOnce()) {
-    const CHILD: &str = "BITBM25_ONE_TIME";
+    const CHILD: &str = "WINNOW_ONE_TIME";
     if std::env::var_os(CHILD).is_some() {
         return body();
     }
@@ -58,7 +58,7 @@ fn alone(name: &str, body: impl FnOnce()) {
 #[test]
 fn jieba_compiles_nothing_in_a_later_call() {
     alone("jieba_compiles_nothing_in_a_later_call", || {
-        use bitbm25::{Analyzer, Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
+        use winnow::{Analyzer, Budget, Downstream, Highlighter, PositionGaps, Query, TextValue};
         let calls = |form: &str| {
             let a: Analyzer = form.parse().unwrap();
             // loads the dictionary on the process's first thread, and is the first use on another
@@ -95,11 +95,11 @@ fn jieba_compiles_nothing_in_a_later_call() {
 #[cfg(any(feature = "jieba", feature = "chinese-convert", feature = "lindera-ja", feature = "lindera-ko", feature = "lindera-zh"))]
 #[test]
 fn first_uses_are_what_the_page_says() {
-    const FORM: &str = "BITBM25_ONE_TIME_FORM";
+    const FORM: &str = "WINNOW_ONE_TIME_FORM";
     let used = |form: &str| {
         let before = LIVE.get();
         PEAK.set(before);
-        let a: bitbm25::Analyzer = form.parse().unwrap();
+        let a: winnow::Analyzer = form.parse().unwrap();
         a.for_each_token("漢字", |_, _, _| {});
         println!("first use: {} {}", LIVE.get() - before, PEAK.get() - before);
     };
@@ -140,7 +140,7 @@ fn first_uses_are_what_the_page_says() {
 /// word for a query of 1,000 words.
 #[test]
 fn a_prepared_query_is_what_the_page_says() {
-    use bitbm25::{Analyzer, FieldHighlighter, Highlighter, PositionGaps, Query};
+    use winnow::{Analyzer, FieldHighlighter, Highlighter, PositionGaps, Query};
     let a: Analyzer = "standard case=fold accents=fold maxtoken=256".parse().unwrap();
     let words: Vec<String> = (0..1000).map(|i| format!("w{i}")).collect();
     let own = std::mem::size_of::<FieldHighlighter>();
@@ -162,7 +162,7 @@ fn a_prepared_query_is_what_the_page_says() {
 /// `\w{n}` of a few that isn't refused, whose most held while it is made the page gives too.
 #[test]
 fn a_compiled_expression_is_what_the_page_says() {
-    use bitbm25::{Analyzer, FieldHighlighter, Highlighter, PositionGaps, Query};
+    use winnow::{Analyzer, FieldHighlighter, Highlighter, PositionGaps, Query};
     alone("a_compiled_expression_is_what_the_page_says", || {
         // the figure between two texts of the page, its lines joined
         let page = include_str!("../pg/docs/errors/highlight-memory-limit.md").split_whitespace().collect::<Vec<_>>().join(" ");
@@ -188,7 +188,7 @@ fn a_compiled_expression_is_what_the_page_says() {
         let q = site(r"\b\w{50}\b".into()).unwrap();
         let before = LIVE.get();
         PEAK.set(before);
-        let a: Analyzer = format!("regex regex={}", bitbm25::encode_analyzer_value(r"\b\w{50}\b")).parse().unwrap();
+        let a: Analyzer = format!("regex regex={}", winnow::encode_analyzer_value(r"\b\w{50}\b")).parse().unwrap();
         let t = (mb(LIVE.get() - before), mb(PEAK.get() - before));
         drop(a);
         let (n, largest) = [500, 400, 300, 200, 100].iter().find_map(|n| Some((n, site(format!(r"\w{{{n}}}"))?))).expect("one that isn't refused");
@@ -216,7 +216,7 @@ fn a_regex_tokenizers_search_state_within_its_bound() {
         // the page's figure: what an expression is held to with the backtracker, and what the proof
         // gives for any without it is within that (`heap_bound::tokenizer_state`)
         const MOST: usize = 100 << 20;
-        let (without, with) = bitbm25::oracle::regex_tokenizer_state();
+        let (without, with) = winnow::oracle::regex_tokenizer_state();
         assert!(include_str!("../pg/docs/errors/highlight-memory-limit.md").contains("at most 100 MB for any expression") && with as usize == MOST && without <= with, "proved {without} and {with}, on the page {MOST}");
         let ab: String = (0..1usize << 15).map(|i| if i.wrapping_mul(2_654_435_761) >> 13 & 1 == 1 { 'a' } else { 'b' }).collect();
         let thai = "ก".repeat(50) + " " + &"ก é b ".repeat(400);
@@ -235,7 +235,7 @@ fn a_regex_tokenizers_search_state_within_its_bound() {
         ];
         let mut wrong = Vec::new();
         for (what, pattern, text) in cases {
-            let a: bitbm25::Analyzer = format!("regex regex={}", bitbm25::encode_analyzer_value(&pattern)).parse().unwrap();
+            let a: winnow::Analyzer = format!("regex regex={}", winnow::encode_analyzer_value(&pattern)).parse().unwrap();
             let before = LIVE.get();
             PEAK.set(before);
             let mut tokens = 0;

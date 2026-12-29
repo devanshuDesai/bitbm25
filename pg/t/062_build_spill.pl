@@ -31,7 +31,7 @@ log_temp_files = 0
 $node->start;
 my $q = sub { $node->safe_psql('postgres', $_[0]) };
 $q->(q{
-	CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points;
+	CREATE EXTENSION pg_winnow; CREATE EXTENSION injection_points;
 	CREATE TABLE t (id int, title text, body text, tag text) WITH (parallel_workers = 2);
 	INSERT INTO t SELECT g, 'w' || g % 50 || ' w' || g % 13,
 		(SELECT string_agg('t' || ((g::bigint * k * 7919 + k * k) % 3000), ' ') FROM generate_series(1, 3 + g % 20) k),
@@ -39,10 +39,10 @@ $q->(q{
 	FROM generate_series(1, 40000) g;
 	ANALYZE t;
 });
-my $on = q{ON t USING bitbm25 (title, body, tag bitbm25_keyword_ops, id)};
+my $on = q{ON t USING winnow (title, body, tag winnow_keyword_ops, id)};
 my $with = q{tokenizer = 'whitespace', positions = true};
 my $create = "CREATE INDEX t_idx $on WITH ($with)";
-my $digest = q{SELECT string_agg(md5(b), ' ') FROM bitbm25.test_segment_bytes('t_idx'::regclass) b};
+my $digest = q{SELECT string_agg(md5(b), ' ') FROM winnow.test_segment_bytes('t_idx'::regclass) b};
 # enough memory for the whole table, and enough for a run of a few thousand rows
 sub memory { my ($mem, $workers) = @_; return "SET maintenance_work_mem = '$mem'; SET max_parallel_maintenance_workers = $workers;" }
 my $want = $q->(memory('256MB', 0) . "$create; $digest; DROP INDEX t_idx");
@@ -107,7 +107,7 @@ sub finished
 }
 # where a build stands: in the middle of a run, a part of which is in a file of its own; a run was written; its
 # merge began; a working file of its merge was made
-my @places = map { my $w = $_; map { [ $_, $w ] } ('bitbm25-build-run-file', 'bitbm25-build-run', 'bitbm25-build-merge', 'bitbm25-build-merge-file') } (0, 2);
+my @places = map { my $w = $_; map { [ $_, $w ] } ('winnow-build-run-file', 'winnow-build-run', 'winnow-build-merge', 'winnow-build-merge-file') } (0, 2);
 
 # (a) a cancel
 if (wanted('a'))
@@ -158,9 +158,9 @@ my $runs = 0;    # the runs' size, kB
 if (wanted('[cd]'))
 {
 	my $s = session(0);
-	park($s, 'bitbm25-build-merge', $create);
+	park($s, 'winnow-build-merge', $create);
 	$runs += (-s $_) / 1024 for files();
-	$q->(q{SELECT injection_points_detach('bitbm25-build-merge'); SELECT injection_points_wakeup('bitbm25-build-merge')});
+	$q->(q{SELECT injection_points_detach('winnow-build-merge'); SELECT injection_points_wakeup('winnow-build-merge')});
 	is(finished($s), '', "(c) a build of $runs kB of runs");
 	$s->query_safe('DROP INDEX t_idx');
 	$s->quit;
@@ -175,13 +175,13 @@ if (wanted('c'))
 		my $kb = int($runs * $share);
 		my $what = "(c) $workers workers, temp_file_limit $kb kB";
 		my $s = session($workers);
-		$s->query_safe("SET temp_file_limit = '${kb}kB'; SELECT injection_points_attach('bitbm25-build-merge', 'notice')");
+		$s->query_safe("SET temp_file_limit = '${kb}kB'; SELECT injection_points_attach('winnow-build-merge', 'notice')");
 		my $err = try($s, $create);
 		like($err, limit_error($kb), "$what: the build fails");
-		is($err =~ /notice triggered for injection point bitbm25-build-merge/ ? 1 : 0, $merging, "$what: " . ($merging ? 'in its merge' : 'in its scan')) if defined $merging;
+		is($err =~ /notice triggered for injection point winnow-build-merge/ ? 1 : 0, $merging, "$what: " . ($merging ? 'in its merge' : 'in its scan')) if defined $merging;
 		no_file("$what: no file is left");
 		no_index("$what: no index is left");
-		$s->query_safe(q{RESET temp_file_limit; SELECT injection_points_detach('bitbm25-build-merge')});
+		$s->query_safe(q{RESET temp_file_limit; SELECT injection_points_detach('winnow-build-merge')});
 		$s->quit;
 		builds($what, $workers);
 	}
@@ -210,7 +210,7 @@ if (wanted('d'))
 # (e) a parallel worker terminated in its scan, with runs of every participant on disk
 if (wanted('e'))
 {
-	my $point = 'bitbm25-build-run';
+	my $point = 'winnow-build-run';
 	my $s = session(2);
 	$q->("SELECT injection_points_attach('$point', 'wait')");
 	$s->query_until(qr/started/, "\\echo started\n$create;\n\\echo finished\n");
@@ -279,7 +279,7 @@ if (wanted('g'))
 	{
 		my $what = "(g) $workers workers";
 		my $s = session($workers);
-		park($s, 'bitbm25-build-merge', $create);
+		park($s, 'winnow-build-merge', $create);
 		$node->stop('immediate');
 		eval { $s->quit };
 		cmp_ok(scalar files(), '>', 0, "$what: a crash leaves files");
@@ -292,7 +292,7 @@ if (wanted('g'))
 		$node->reload;
 		$s = session($workers);
 		my $pid = $s->query_safe('SELECT pg_backend_pid()');
-		park($s, 'bitbm25-build-merge', $create);
+		park($s, 'winnow-build-merge', $create);
 		# (a connection can succeed after the kill and before the postmaster has noticed it)
 		my $at = -s $node->logfile;
 		kill 'KILL', $pid;
@@ -311,8 +311,8 @@ if (wanted('h'))
 	for my $workers (0, 2)
 	{
 		$q->(memory('1MB', $workers) . "CREATE INDEX t_idx $on WITH ($with, target_segment_count = 4)");
-		is($q->(q{SELECT bitbm25.test_segments('t_idx'::regclass)}), '4', "(h) $workers workers: target_segment_count = 4");
-		$q->(q{SELECT bitbm25.verify('t_idx')});
+		is($q->(q{SELECT winnow.test_segments('t_idx'::regclass)}), '4', "(h) $workers workers: target_segment_count = 4");
+		$q->(q{SELECT winnow.verify('t_idx')});
 		$q->('DROP INDEX t_idx');
 		my $ranges = "CREATE INDEX t_idx $on WITH ($with, partition_by = 'id', target_segment_count = 4)";
 		my ($small, $large) = map { $q->(memory($_, $workers) . "$ranges; $digest; DROP INDEX t_idx") } ('1MB', '256MB');
@@ -373,7 +373,7 @@ sub damaged
 	my ($err, $did, $file, $what) = @_;
 	like($err, qr/ERROR:  58030: could not $did\n/, "$what: the build fails");
 	like($err, qr/\Q$file\E/, "$what: naming the file");
-	like($err, qr/HINT:  The file's bytes changed after they were written, .*check that disk.*See bitbm25 error io-error\./, "$what: and what to do");
+	like($err, qr/HINT:  The file's bytes changed after they were written, .*check that disk.*See winnow error io-error\./, "$what: and what to do");
 }
 
 # (j) a byte of a build's file that changed on disk, in its header or anywhere else, is a file's error:
@@ -385,17 +385,17 @@ if (wanted('j'))
 		my ($workers, $where) = @$_;
 		my $what = "(j) $workers workers, a run damaged at $where of its length";
 		my $s = session($workers);
-		park($s, 'bitbm25-build-merge', $create);
+		park($s, 'winnow-build-merge', $create);
 		my $file = damage($where);
-		$q->(q{SELECT injection_points_detach('bitbm25-build-merge'); SELECT injection_points_wakeup('bitbm25-build-merge')});
-		damaged(finished($s), 'merge the temporary files of a bitbm25 build', $file, $what);
+		$q->(q{SELECT injection_points_detach('winnow-build-merge'); SELECT injection_points_wakeup('winnow-build-merge')});
+		damaged(finished($s), 'merge the temporary files of a winnow build', $file, $what);
 		no_file("$what: no file is left");
 		$s->quit;
 		builds($what, $workers);
 	}
 	# the file that is copied into the index, which no merge reads: what the runs were merged into, and the
 	# only run of a build with enough memory. And once more when it has been read for the cache file.
-	for ([ 2, '1MB', 'bitbm25-parallel-build-before-publish' ], [ 0, '256MB', 'bitbm25-build-run' ], [ 2, '1MB', 'bitbm25-build-publish' ], [ 0, '256MB', 'bitbm25-build-publish' ])
+	for ([ 2, '1MB', 'winnow-parallel-build-before-publish' ], [ 0, '256MB', 'winnow-build-run' ], [ 2, '1MB', 'winnow-build-publish' ], [ 0, '256MB', 'winnow-build-publish' ])
 	{
 		my ($workers, $mem, $point) = @$_;
 		my $what = "(j) $workers workers, $mem, the index's own file damaged at $point";
@@ -412,7 +412,7 @@ if (wanted('j'))
 	}
 	# the list of a participant's runs: the key range of the first
 	{
-		my $point = 'bitbm25-parallel-build-scanned';
+		my $point = 'winnow-parallel-build-scanned';
 		my $s = session(2);
 		park($s, $point, "CREATE INDEX t_idx $on WITH ($with, partition_by = 'id', target_segment_count = 8)");
 		my ($list) = sort grep { m{/p\d+$} } files();
@@ -433,7 +433,7 @@ if (wanted('k'))
 	$node->append_conf('postgresql.conf', 'restart_after_crash = on');
 	$node->reload;
 	# (a run's working files are closed as it is written, so the limit is one that its first file passes)
-	my $point = 'bitbm25-build-file-closing';
+	my $point = 'winnow-build-file-closing';
 	for ([ 0, 'a cancel in the merge' ], [ 2, 'a cancel in the merge' ], [ 0, 'temp_file_limit in the first run' ])
 	{
 		my ($workers, $first) = @$_;
@@ -448,7 +448,7 @@ if (wanted('k'))
 		}
 		else
 		{
-			park($s, 'bitbm25-build-merge', $create);
+			park($s, 'winnow-build-merge', $create);
 			$q->("SELECT injection_points_attach('$point', 'wait'); SELECT pg_cancel_backend($pid)");
 			$node->wait_for_event('client backend', $point);
 		}

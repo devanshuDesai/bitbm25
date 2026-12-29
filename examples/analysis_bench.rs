@@ -8,7 +8,7 @@
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
-use bitbm25::{Analyzer, BuildOptions, Builder};
+use winnow::{Analyzer, BuildOptions, Builder};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();

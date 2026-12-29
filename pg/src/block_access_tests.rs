@@ -19,7 +19,7 @@ mod tests {
         Spi::run(&format!(
             "CREATE TABLE c (id int, body text);
              INSERT INTO c SELECT g, 'w' || g % 300 || ' w' || g * 7 % 1000 || ' u' || g FROM generate_series(1, 5000) g;
-             CREATE INDEX c_idx ON c USING bitbm25 (body) WITH ({BIG}, pending_analyzed = false);
+             CREATE INDEX c_idx ON c USING winnow (body) WITH ({BIG}, pending_analyzed = false);
              INSERT INTO c VALUES (-1, 'w1 pending one'), (-2, 'w2 pending two')"
         ))
         .unwrap();
@@ -27,17 +27,17 @@ mod tests {
 
     fn read_chain(index: &str, r: &crate::page::chain::ChainRef, bytes: u64, pages: u32) -> (String, i64, i64, i64) {
         Spi::connect(|c| {
-            let row = c.select(&format!("SELECT * FROM bitbm25.test_read_chain('{index}'::regclass, {}, {}, {bytes}, {pages})", r.first, r.chain_id), None, &[]).unwrap().first();
+            let row = c.select(&format!("SELECT * FROM winnow.test_read_chain('{index}'::regclass, {}, {}, {bytes}, {pages})", r.first, r.chain_id), None, &[]).unwrap().first();
             (row.get(1).unwrap().unwrap(), row.get(2).unwrap().unwrap(), row.get(3).unwrap().unwrap(), row.get(4).unwrap().unwrap())
         })
     }
 
     fn corrupt_link(index: &str, chain_id: u64, ordinal: u32, next: u32) {
-        Spi::run(&format!("SELECT bitbm25.test_corrupt_chain_link('{index}'::regclass, {chain_id}, {ordinal}, {next})")).unwrap();
+        Spi::run(&format!("SELECT winnow.test_corrupt_chain_link('{index}'::regclass, {chain_id}, {ordinal}, {next})")).unwrap();
     }
 
     fn set_endpoint(index: &str, which: &str, block: i64) {
-        Spi::run(&format!("SELECT bitbm25.test_set_meta_endpoint('{index}'::regclass, '{which}', {block})")).unwrap();
+        Spi::run(&format!("SELECT winnow.test_set_meta_endpoint('{index}'::regclass, '{which}', {block})")).unwrap();
     }
 
     #[pg_test]
@@ -87,7 +87,7 @@ mod tests {
             crate::view::forget(&open_named("c_idx"));
             let was = size("c_idx");
             corrupted("SELECT count(*) FROM c WHERE body ==> 'pending'");
-            Spi::run("SELECT bitbm25.test_set_pending_rows('c_idx'::regclass, 20000)").unwrap();
+            Spi::run("SELECT winnow.test_set_pending_rows('c_idx'::regclass, 20000)").unwrap();
             corrupted("INSERT INTO c VALUES (-3, 'w3 small')");
             assert_eq!(size("c_idx"), was, "case {k}: the relation didn't grow");
             Spi::run("DROP TABLE c").unwrap();
@@ -123,7 +123,7 @@ mod tests {
         let pages = chain_pages(&rel, &seg, Kind::Segment, meta.blocks);
         write_stamp_for_test(&rel, pages[1], Stamp::new(Kind::Pending, 0, 1, pages[2]));
         crate::view::forget(&rel);
-        let dir = Spi::get_one::<String>("SELECT current_setting('data_directory') || '/' || bitbm25.test_cache_dir('c_idx'::regclass)").unwrap().unwrap();
+        let dir = Spi::get_one::<String>("SELECT current_setting('data_directory') || '/' || winnow.test_cache_dir('c_idx'::regclass)").unwrap().unwrap();
         for f in std::fs::read_dir(&dir).unwrap() {
             std::fs::remove_file(f.unwrap().path()).unwrap();
         }
@@ -156,7 +156,7 @@ mod tests {
 
     /// The blocks of `c`'s pending list, in order.
     fn pending_blocks() -> Vec<u32> {
-        Spi::connect(|c| c.select("SELECT block FROM bitbm25.test_pending_pages('c_idx'::regclass) ORDER BY ordinal", None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap() as u32).collect())
+        Spi::connect(|c| c.select("SELECT block FROM winnow.test_pending_pages('c_idx'::regclass) ORDER BY ordinal", None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap() as u32).collect())
     }
 
     /// An append that needs a page finds a free one without reading the manifest, while its
@@ -169,7 +169,7 @@ mod tests {
         chained();
         let rel = open_named("c_idx");
         let page = |k: i32| move || Spi::run(&format!("INSERT INTO c VALUES ({k}, 'big {}')", "y".repeat(7800))).unwrap();
-        let accounted = || Spi::run("SELECT bitbm25.test_page_accounting('c_idx'::regclass)").unwrap(); // (raises for a page of two owners)
+        let accounted = || Spi::run("SELECT winnow.test_page_accounting('c_idx'::regclass)").unwrap(); // (raises for a page of two owners)
         crate::view::forget(&rel);
         fill_tail();
         assert!(manifest_reads(page(-99)).0 >= 1, "the first page needed: the manifest is read");
@@ -178,7 +178,7 @@ mod tests {
         assert_eq!(pending_blocks().len(), before + 5);
         accounted();
         for round in 0..2 {
-            let freed: Vec<u32> = Spi::get_one::<String>("SELECT bitbm25.test_fragment_free('c_idx'::regclass, 12)").unwrap().unwrap().split(',').map(|b| b.parse().unwrap()).collect();
+            let freed: Vec<u32> = Spi::get_one::<String>("SELECT winnow.test_fragment_free('c_idx'::regclass, 12)").unwrap().unwrap().split(',').map(|b| b.parse().unwrap()).collect();
             let had = pending_blocks().len();
             assert!(manifest_reads(page(-200 - round)).0 >= 1, "round {round}: a swap came between, so the new manifest is read");
             assert_eq!(manifest_reads(|| (1..8).for_each(|k| page(-200 - 10 * k - round)())), (0, 0), "round {round}: and then known");
@@ -203,7 +203,7 @@ mod tests {
         let rel = open_named("c_idx");
         let page = |k: i32| format!("INSERT INTO c VALUES ({k}, 'big {}')", "y".repeat(7800));
         fill_tail();
-        let freed: Vec<u32> = Spi::get_one::<String>("SELECT bitbm25.test_fragment_free('c_idx'::regclass, 12)").unwrap().unwrap().split(',').map(|b| b.parse().unwrap()).collect();
+        let freed: Vec<u32> = Spi::get_one::<String>("SELECT winnow.test_fragment_free('c_idx'::regclass, 12)").unwrap().unwrap().split(',').map(|b| b.parse().unwrap()).collect();
         Spi::run(&page(-400)).unwrap();
         let (next, blocks) = (freed[1], meta_of("c_idx").blocks);
         for run in [(next, u32::MAX - next + 10), (next, 0), (0, 1), (blocks - 1, 2), (blocks, 1)] {
@@ -228,7 +228,7 @@ mod tests {
         let rel = open_named("c_idx");
         let page = |k: i32| Spi::run(&format!("INSERT INTO c VALUES ({k}, 'big {}')", "y".repeat(7800))).unwrap();
         fill_tail();
-        let freed: Vec<u32> = Spi::get_one::<String>("SELECT bitbm25.test_fragment_free('c_idx'::regclass, 12)").unwrap().unwrap().split(',').map(|b| b.parse().unwrap()).collect();
+        let freed: Vec<u32> = Spi::get_one::<String>("SELECT winnow.test_fragment_free('c_idx'::regclass, 12)").unwrap().unwrap().split(',').map(|b| b.parse().unwrap()).collect();
         page(-300);
         let claimed = crate::page::alloc::claim(&rel, 3);
         assert_eq!(claimed.pages.pages().collect::<Vec<_>>(), freed[1..4], "a writer took the next three");
@@ -236,7 +236,7 @@ mod tests {
         assert_eq!(crate::page::alloc::release(&rel, std::slice::from_ref(&claimed)), crate::page::alloc::Released::Released);
         page(-302);
         assert_eq!(pending_blocks().iter().rev().take(3).rev().copied().collect::<Vec<_>>(), [freed[0], freed[4], freed[5]]);
-        Spi::run("SELECT bitbm25.test_page_accounting('c_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_page_accounting('c_idx'::regclass)").unwrap();
     }
 
     #[pg_test]
@@ -251,7 +251,7 @@ mod tests {
         Spi::run("DROP TABLE c").unwrap();
         chained();
         fill_tail();
-        Spi::run("SELECT bitbm25.test_retire_chain('c_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_retire_chain('c_idx'::regclass)").unwrap();
         force_manifest("c_idx", |m| {
             let r = m.retired[0].pages.clone();
             m.free = m.free.union(&r.first(1));
@@ -299,7 +299,7 @@ mod tests {
             let was = size("c_idx");
             let started = std::time::Instant::now();
             let f = fields(&format!("INSERT INTO c VALUES ({}, '{}')", -10 - n as i32, "y".repeat(7800)));
-            assert!(f[3].ends_with("See bitbm25 error index-corrupted."), "link to {next}: {f:?}");
+            assert!(f[3].ends_with("See winnow error index-corrupted."), "link to {next}: {f:?}");
             assert!(started.elapsed() < std::time::Duration::from_secs(30), "link to {next}: {:?}", started.elapsed());
             assert_eq!(size("c_idx"), was, "link to {next}");
         }
@@ -321,7 +321,7 @@ mod tests {
     #[pg_test]
     fn scan_allocation_bounded() {
         chained();
-        Spi::run("SELECT bitbm25.test_set_pending_rows('c_idx'::regclass, 1099511627776, 1099511627776)").unwrap();
+        Spi::run("SELECT winnow.test_set_pending_rows('c_idx'::regclass, 1099511627776, 1099511627776)").unwrap();
         crate::view::forget(&open_named("c_idx"));
         crate::pending::SCAN_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
         let ok = crate::diag::catching(|| Spi::get_one::<i64>("SELECT count(*) FROM c WHERE body ==> 'pending'").unwrap().unwrap());
@@ -343,17 +343,17 @@ mod tests {
         flush_all("c_idx");
         let p = meta_of("c_idx").pending;
         assert!(p.head == p.tail && p.rows == 0, "{p:?}");
-        Spi::run("SELECT bitbm25.test_set_pending_rows('c_idx'::regclass, 20000)").unwrap();
+        Spi::run("SELECT winnow.test_set_pending_rows('c_idx'::regclass, 20000)").unwrap();
         corrupted("INSERT INTO c VALUES (-3, 'w3 small')");
         Spi::run("DROP TABLE c").unwrap();
         chained();
-        Spi::run("SELECT bitbm25.test_set_pending_rows('c_idx'::regclass, 0)").unwrap();
+        Spi::run("SELECT winnow.test_set_pending_rows('c_idx'::regclass, 0)").unwrap();
         corrupted("INSERT INTO c VALUES (-3, 'w3 small')");
         // no row, but text bytes, on a used empty list
         Spi::run("DROP TABLE c").unwrap();
         chained();
         flush_all("c_idx");
-        Spi::run("SELECT bitbm25.test_set_pending_rows('c_idx'::regclass, 0, 5)").unwrap();
+        Spi::run("SELECT winnow.test_set_pending_rows('c_idx'::regclass, 0, 5)").unwrap();
         let p = meta_of("c_idx").pending;
         assert!(p.head == p.tail && p.tail.block != 0 && (p.rows, p.bytes) == (0, 5), "{p:?}");
         corrupted("INSERT INTO c VALUES (-3, 'w3 small')");
@@ -453,7 +453,7 @@ mod tests {
         assert_eq!(read(0, swap), (vec![g], Ok("read")));
         let (given, got) = read(1, swap);
         assert!(given == [g] && got.as_ref().is_err_and(|e| e.contains("corrupt")), "nothing is replayed: {given:?} {got:?}");
-        Spi::run("SET bitbm25.test_metapage_in_recovery = on").unwrap();
+        Spi::run("SET winnow.test_metapage_in_recovery = on").unwrap();
         let g = generation();
         assert_eq!(read(2, swap), (vec![g, g + 1, g + 2], Ok("read")));
         let g = generation();
@@ -462,7 +462,7 @@ mod tests {
         let g = generation();
         let (given, got) = read(1, |m| m.incarnation ^= 1);
         assert!(given == [g] && got.as_ref().is_err_and(|e| e.contains("retry")), "another incarnation: {given:?} {got:?}");
-        Spi::run("RESET bitbm25.test_metapage_in_recovery").unwrap();
+        Spi::run("RESET winnow.test_metapage_in_recovery").unwrap();
     }
 
     /// A view that meets another chain's page leaves in the backend's caches and on the disk only what
@@ -494,7 +494,7 @@ mod tests {
         fails("an exclusion's page");
         assert!(mapped() && files() == without + 1, "the segment read before it was read whole");
         corrupt_link("c_idx", ex.chain_id, ex.pages - 1, pg_sys::InvalidBlockNumber);
-        let stamp = || Spi::run(&format!("SELECT bitbm25.test_corrupt_stamp('c_idx'::regclass, {})", meta.pending.tail.block)).unwrap();
+        let stamp = || Spi::run(&format!("SELECT winnow.test_corrupt_stamp('c_idx'::regclass, {})", meta.pending.tail.block)).unwrap();
         stamp();
         fails("a pending page");
         assert!(crate::view::cached_parts(&rel).is_empty(), "no pending part");
@@ -508,7 +508,7 @@ mod tests {
     /// on a standby promoted between the metapage read and a chain replay had reused they raised
     /// index-corrupted (REINDEX) on a sound index. Each read under a metapage read during
     /// recovery reports such a chain as replay's (40001, retry); read after it, as corruption.
-    /// A broken link stands for the reused chain, `bitbm25.test_metapage_in_recovery` for a
+    /// A broken link stands for the reused chain, `winnow.test_metapage_in_recovery` for a
     /// metapage read before the promotion (recovery is over by the chain read).
     #[pg_test]
     fn planning_and_inspection_read_as_their_metapage_did() {
@@ -520,8 +520,8 @@ mod tests {
         let entries = manifest_of("c_idx").segments;
         let statements = [
             ("planning", "EXPLAIN SELECT count(*) FROM c WHERE body ==> 'w1'"),
-            ("index_info", "SELECT bitbm25.index_info('c_idx')::text"),
-            ("prewarm", "SELECT bitbm25.prewarm('c_idx')::text"),
+            ("index_info", "SELECT winnow.index_info('c_idx')::text"),
+            ("prewarm", "SELECT winnow.prewarm('c_idx')::text"),
         ];
         let outcomes = |chain: &str, in_recovery: bool| -> Vec<(String, String)> {
             statements
@@ -531,9 +531,9 @@ mod tests {
                     for e in &entries {
                         let _ = std::fs::remove_file(crate::cache::segment_path(&rel, meta.incarnation, e));
                     }
-                    Spi::run(&format!("SET bitbm25.test_metapage_in_recovery = {in_recovery}")).unwrap();
+                    Spi::run(&format!("SET winnow.test_metapage_in_recovery = {in_recovery}")).unwrap();
                     let f = fields(sql);
-                    Spi::run("RESET bitbm25.test_metapage_in_recovery").unwrap();
+                    Spi::run("RESET winnow.test_metapage_in_recovery").unwrap();
                     (format!("{what}, {chain} reused, metapage read in recovery {in_recovery}"), format!("{} {}", f[0], f[1]))
                 })
                 .collect()

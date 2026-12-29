@@ -17,7 +17,7 @@ pub(crate) mod tests {
     /// max_repair_step, append_size_reads).
     fn claims() -> [i64; 6] {
         Spi::connect(|c| {
-            let r = c.select("SELECT pre_extended, hold_extended, max_hold_extended, hold_repaired, max_repair_step, append_size_reads FROM bitbm25.measure_claims()", None, &[]).unwrap().first();
+            let r = c.select("SELECT pre_extended, hold_extended, max_hold_extended, hold_repaired, max_repair_step, append_size_reads FROM winnow.measure_claims()", None, &[]).unwrap().first();
             std::array::from_fn(|i| r.get::<i64>(i + 1).unwrap().unwrap())
         })
     }
@@ -35,7 +35,7 @@ pub(crate) mod tests {
 
     fn windows() -> Vec<Window> {
         Spi::connect(|c| {
-            c.select("SELECT kind, site, blocks, pages, start_us, end_us FROM bitbm25.measure_extension_windows()", None, &[])
+            c.select("SELECT kind, site, blocks, pages, start_us, end_us FROM winnow.measure_extension_windows()", None, &[])
                 .unwrap()
                 .map(|r| Window {
                     kind: r.get::<String>(1).unwrap().unwrap(),
@@ -107,7 +107,7 @@ pub(crate) mod tests {
         for i in 0..1000 {
             Spi::run(&format!("INSERT INTO af (body) VALUES ('word{i} common words of one short row')")).unwrap();
         }
-        let tail: i64 = Spi::get_one("SELECT tail FROM bitbm25.measure_manifest_state('af_idx'::regclass)").unwrap().unwrap();
+        let tail: i64 = Spi::get_one("SELECT tail FROM winnow.measure_manifest_state('af_idx'::regclass)").unwrap().unwrap();
         let pages = (tail >> 16) + 1;
         assert!(pages >= 5, "the thousand rows filled several pages: {pages}");
         assert_eq!(claims()[5] - before, pages, "one size read for each page the list gained, not 1000");
@@ -120,7 +120,7 @@ pub(crate) mod tests {
         table("fr", "max_mutable_segment_size = 67108864");
         let state = || {
             Spi::connect(|c| {
-                let t = c.select("SELECT * FROM bitbm25.measure_manifest_state('fr_idx'::regclass)", None, &[]).unwrap();
+                let t = c.select("SELECT * FROM winnow.measure_manifest_state('fr_idx'::regclass)", None, &[]).unwrap();
                 let cols = t.columns().unwrap();
                 let r = t.first();
                 (cols, (1..=6).map(|i| r.get::<i64>(i).unwrap().unwrap()).collect::<Vec<_>>())
@@ -129,7 +129,7 @@ pub(crate) mod tests {
         let (cols, v) = state();
         assert_eq!(cols, 6, "the five columns, then free_runs");
         assert_eq!(v[5], 0, "no free page yet");
-        Spi::run("SELECT bitbm25.test_fragment_free('fr_idx'::regclass, 12)").unwrap();
+        Spi::run("SELECT winnow.test_fragment_free('fr_idx'::regclass, 12)").unwrap();
         let (_, v) = state();
         assert_eq!(v[5], 12, "twelve one-page runs");
         assert_eq!(v[5], manifest_of("fr_idx").free.runs().len() as i64);
@@ -144,9 +144,9 @@ pub(crate) mod tests {
         crate::test_helpers::flush_all("an_idx");
         let oid = open_named("an_idx").oid().to_u32().to_string();
         let mut got = (0, 0, 0);
-        let lines = log_lines("bitbm25 anchor:", || {
+        let lines = log_lines("winnow anchor:", || {
             got = Spi::connect(|c| {
-                let r = c.select("SELECT incarnation, generation, segments FROM bitbm25.measure_anchor('an_idx'::regclass, 'start')", None, &[]).unwrap().first();
+                let r = c.select("SELECT incarnation, generation, segments FROM winnow.measure_anchor('an_idx'::regclass, 'start')", None, &[]).unwrap().first();
                 (r.get::<i64>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap(), r.get::<i64>(3).unwrap().unwrap())
             });
         });
@@ -156,7 +156,7 @@ pub(crate) mod tests {
         let l = &lines[0];
         assert_eq!((field(l, "label"), field(l, "index"), field(l, "incarnation"), field(l, "generation"), field(l, "segments")), ("start", oid.as_str(), got.0.to_string().as_str(), got.1.to_string().as_str(), got.2.to_string().as_str()), "{l}");
         for bad in ["two words", "", "tab\there"] {
-            let r = crate::diag::catching(|| Spi::run(&format!("SELECT bitbm25.measure_anchor('an_idx'::regclass, '{bad}')")).unwrap());
+            let r = crate::diag::catching(|| Spi::run(&format!("SELECT winnow.measure_anchor('an_idx'::regclass, '{bad}')")).unwrap());
             assert!(r.is_err_and(|e| e.contains("label")), "{bad:?} is refused");
         }
     }
@@ -166,9 +166,9 @@ pub(crate) mod tests {
     /// lock behind (a driver's hold, and the wait it makes, is t/049's).
     #[pg_test]
     fn publication_gate_passes_when_free() {
-        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.measure_publication_gate").unwrap().unwrap(), "0");
+        assert_eq!(Spi::get_one::<String>("SHOW winnow.measure_publication_gate").unwrap().unwrap(), "0");
         table("pg", &format!("{SMALL}, merge_on_insert = true"));
-        Spi::run("SET bitbm25.measure_publication_gate = 4242").unwrap();
+        Spi::run("SET winnow.measure_publication_gate = 4242").unwrap();
         let before = crate::insert_merge::counters().merges;
         insert("pg", 0, 4000, 200);
         assert_eq!(crate::insert_merge::counters().merges, before + 1, "the merge passed its gate: {:?}", crate::insert_merge::last());
@@ -176,7 +176,7 @@ pub(crate) mod tests {
         let held: i64 = Spi::get_one("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()").unwrap().unwrap();
         assert_eq!(held, 0, "the gate's lock was released once taken");
         // a negative key is no key
-        assert!(crate::diag::catching(|| Spi::run("SET bitbm25.measure_publication_gate = -1").unwrap()).is_err());
+        assert!(crate::diag::catching(|| Spi::run("SET winnow.measure_publication_gate = -1").unwrap()).is_err());
     }
 
     /// Every block the file grows has a window of the work that grew it, and the windows' blocks
@@ -323,7 +323,7 @@ pub(crate) mod tests {
         let r = crate::insert_merge::last();
         assert_eq!(r.outcome, "merged", "{r:?}");
         let rows: Vec<(String, Option<i64>, i64)> = Spi::connect(|c| {
-            c.select("SELECT class, charge, peak FROM bitbm25.test_last_merge_sites()", None, &[])
+            c.select("SELECT class, charge, peak FROM winnow.test_last_merge_sites()", None, &[])
                 .unwrap()
                 .map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap(), r.get::<i64>(3).unwrap().unwrap()))
                 .collect()
@@ -335,7 +335,7 @@ pub(crate) mod tests {
             assert!(peak <= &charge.unwrap(), "{class} held {peak} bytes, past its charge {charge:?}: {rows:?}");
         }
         // an attempt that admitted no run has no charges
-        Spi::run("SELECT bitbm25.test_insert_merge('st_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_insert_merge('st_idx'::regclass)").unwrap();
         let after = crate::insert_merge::last();
         if after.am.is_none() {
             assert!(after.site_charges.iter().all(Option::is_none), "{after:?}");
@@ -353,13 +353,13 @@ pub(crate) mod tests {
         let e = &m.segments[0];
         let meta = meta_of("sm_idx");
         let file = std::fs::read(crate::cache::segment_path(&open_named("sm_idx"), meta.incarnation, e)).expect("a flush installs its cache file");
-        let want = ::bitbm25::Segment::metadata_bytes(&file).unwrap() as i64;
-        let ask = || Spi::get_one::<i64>(&format!("SELECT bitbm25.test_segment_metadata('sm_idx'::regclass, {})", e.chain.chain_id)).unwrap().unwrap();
+        let want = ::winnow::Segment::metadata_bytes(&file).unwrap() as i64;
+        let ask = || Spi::get_one::<i64>(&format!("SELECT winnow.test_segment_metadata('sm_idx'::regclass, {})", e.chain.chain_id)).unwrap().unwrap();
         assert!(want > 0);
         assert_eq!(ask(), want, "from the file");
-        Spi::run(&format!("SELECT bitbm25.test_remove_cache_file('sm_idx'::regclass, {})", e.chain.chain_id)).unwrap();
+        Spi::run(&format!("SELECT winnow.test_remove_cache_file('sm_idx'::regclass, {})", e.chain.chain_id)).unwrap();
         assert_eq!(ask(), want, "from the chain, the file gone");
-        assert!(crate::diag::catching(|| Spi::get_one::<i64>("SELECT bitbm25.test_segment_metadata('sm_idx'::regclass, 999999)")).is_err(), "a chain id the manifest lacks");
+        assert!(crate::diag::catching(|| Spi::get_one::<i64>("SELECT winnow.test_segment_metadata('sm_idx'::regclass, 999999)")).is_err(), "a chain id the manifest lacks");
     }
 
     /// Codex I2: `view::table_bytes` bounds what each slot table made `with_capacity(n)`
@@ -401,7 +401,7 @@ pub(crate) mod tests {
         };
         let (a, b) = (twin("ga"), twin("gb"));
         // a real slot to copy, then each twin cold: its attempt maps both its segments
-        Spi::run("SELECT bitbm25.test_search('ga_idx'::regclass, 'x', 1)").unwrap();
+        Spi::run("SELECT winnow.test_search('ga_idx'::regclass, 'x', 1)").unwrap();
         crate::view::fill_slots(28_672, 64);
         crate::view::forget(&a);
         crate::view::forget(&b);
@@ -451,7 +451,7 @@ pub(crate) mod tests {
         let rel = open_named("rg_idx");
         let ids: Vec<u64> = manifest_of("rg_idx").segments.iter().map(|e| e.chain.chain_id).collect();
         for id in &ids {
-            Spi::run(&format!("SELECT bitbm25.test_remove_cache_file('rg_idx'::regclass, {id})")).unwrap();
+            Spi::run(&format!("SELECT winnow.test_remove_cache_file('rg_idx'::regclass, {id})")).unwrap();
         }
         crate::view::forget(&rel);
         let (len, cap) = REJECTIONS.with(|r| r.borrow_mut().fill_misses(28_672));

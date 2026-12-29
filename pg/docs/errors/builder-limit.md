@@ -29,5 +29,5 @@ Where a segment's rows or terms are too many, set the index option `target_segme
 ```
 ERROR:  a build limit was reached
 DETAIL:  limit = ..., found = ...
-HINT:  The detail names the limit and what exceeded it.  See bitbm25 error builder-limit.
+HINT:  The detail names the limit and what exceeded it.  See winnow error builder-limit.
 ```

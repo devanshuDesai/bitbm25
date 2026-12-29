@@ -24,6 +24,6 @@ Wrap the whole query: `body ==> '(a OR b)^=1'`. For a constant on one part only,
 
 ```
 ERROR:  a constant score ^=c must enclose the whole query
-HINT:  Wrap the whole query: '(..)^=c'; for a constant part, split it into its own ==>.  See bitbm25 error tinql-constant-not-whole-query.
-CONTEXT:  bitbm25 query text, character 6: a OR b^=1
+HINT:  Wrap the whole query: '(..)^=c'; for a constant part, split it into its own ==>.  See winnow error tinql-constant-not-whole-query.
+CONTEXT:  winnow query text, character 6: a OR b^=1
 ```

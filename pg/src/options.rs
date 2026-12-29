@@ -4,7 +4,7 @@
 
 use std::ffi::{c_char, CStr};
 
-use bitbm25::{Analyzer, BuildOptions, Builder, Params, PositionGaps};
+use winnow::{Analyzer, BuildOptions, Builder, Params, PositionGaps};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
@@ -186,7 +186,7 @@ pub(crate) fn value_text(i: usize, v: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let word = |set: &'static [&'static str], w: &str| set.iter().find(|s| s.eq_ignore_ascii_case(w.trim())).copied();
-    let lang = |code: &str| bitbm25::analysis_language(code).expect("LANGUAGES are the engine's");
+    let lang = |code: &str| winnow::analysis_language(code).expect("LANGUAGES are the engine's");
     let none = if CLEARABLE.contains(&i) { ", or '' for none" } else { "" };
     match ANALYSIS[i].kind {
         Kind::Set(set) => match word(set, v) {
@@ -209,7 +209,7 @@ pub(crate) fn value_text(i: usize, v: &str) -> Result<Option<String>, String> {
         },
         Kind::Bool => parse_bool(v).map(|b| Some(if b { "on" } else { "off" }.to_string())).ok_or_else(|| "The valid values are true and false.".to_string()),
         Kind::Encoded if v.is_empty() => Err("An empty pattern matches nothing: give a pattern.".into()),
-        Kind::Encoded => Ok(Some(bitbm25::encode_analyzer_value(v))),
+        Kind::Encoded => Ok(Some(winnow::encode_analyzer_value(v))),
     }
 }
 
@@ -258,7 +258,7 @@ impl Clause {
         let pairs: Vec<String> = pairs.iter().map(|(k, v)| format!("{k} = '{}'", v.replace('\'', "''"))).collect();
         match (scope(level), &self.column) {
             (2, Some((col, opclass))) => format!("{col} {opclass} ({})", pairs.join(", ")),
-            (2, None) => format!("<column> bitbm25_text_ops ({})", pairs.join(", ")),
+            (2, None) => format!("<column> winnow_text_ops ({})", pairs.join(", ")),
             _ => format!("CREATE INDEX ... WITH ({})", pairs.join(", ")),
         }
     }
@@ -377,8 +377,8 @@ pub(crate) fn resolve(p: &Picked, at: &Clause) -> Result<Analyzer, OptionError> 
     }
     form.parse::<Analyzer>().map_err(|e| {
         // a refusal naming a key goes back to the option that wrote it
-        let (key, why) = match bitbm25::diagnostic(&e) {
-            Some(bitbm25::Diagnostic::Refused { id: "analyzer-config-invalid", values, construct, .. }) => (values.iter().find(|v| v.0 == "option").map(|v| v.1.clone()), construct.clone()),
+        let (key, why) = match winnow::diagnostic(&e) {
+            Some(winnow::Diagnostic::Refused { id: "analyzer-config-invalid", values, construct, .. }) => (values.iter().find(|v| v.0 == "option").map(|v| v.1.clone()), construct.clone()),
             _ => (None, String::new()),
         };
         match key.and_then(|k| (1..N).find(|&i| ANALYSIS[i].key == k)).and_then(|i| p.0[i].map(|(v, l)| (i, v, l))) {
@@ -447,7 +447,7 @@ struct Raw {
 
 static mut KIND: pg_sys::relopt_kind::Type = 0;
 
-const DESCRIPTION: &CStr = c"a bitbm25 analysis option (see the README)";
+const DESCRIPTION: &CStr = c"a winnow analysis option (see the README)";
 
 /// Registers the options, once per backend, in `_PG_init`.
 pub(crate) fn register() {
@@ -499,13 +499,13 @@ pub(crate) fn register() {
 
 static mut PREV_PROCESS_UTILITY: pg_sys::ProcessUtility_hook_type = None;
 
-/// Checks the size of a bitbm25 `CREATE INDEX`'s opclass parameters before Postgres stores them:
+/// Checks the size of a winnow `CREATE INDEX`'s opclass parameters before Postgres stores them:
 /// `index_create` writes `pg_attribute` rows (and rebuilds the index's relcache entry) before it
 /// validates opclass options, so `check_field` comes too late for a row past the TOAST threshold
 /// (an upstream bug: `CatalogTuplesMultiInsertWithInfo` indexes the uncompressed tuple, whose
 /// `t_self` was never set; an assert build traps in `index_fetch_heap`). This hook is installed
 /// when the library loads; the statement that loads it is checked by the `ddl_command_start`
-/// event trigger (`bitbm25_check_create_index`). Calls the hook installed before it.
+/// event trigger (`winnow_check_create_index`). Calls the hook installed before it.
 #[pg_guard]
 unsafe extern "C-unwind" fn process_utility(
     pstmt: *mut pg_sys::PlannedStmt,
@@ -527,7 +527,7 @@ unsafe extern "C-unwind" fn process_utility(
     }
 }
 
-/// Refuses a bitbm25 `IndexStmt` whose column's opclass parameters would take more than
+/// Refuses a winnow `IndexStmt` whose column's opclass parameters would take more than
 /// `CLAUSE_BYTES` as Postgres stores them, or whose columns' analysis options (over the `WITH`
 /// clause's) can't be resolved: before `DefineIndex`, so `CREATE INDEX CONCURRENTLY` leaves no
 /// INVALID index behind (the build resolves them alike, `field_options`).
@@ -538,7 +538,7 @@ unsafe fn check_index_stmt(node: *mut pg_sys::Node) {
             return;
         }
         let stmt = node.cast::<pg_sys::IndexStmt>();
-        if (*stmt).accessMethod.is_null() || CStr::from_ptr((*stmt).accessMethod) != c"bitbm25" {
+        if (*stmt).accessMethod.is_null() || CStr::from_ptr((*stmt).accessMethod) != c"winnow" {
             return;
         }
         for elem in pgrx::PgList::<pg_sys::IndexElem>::from_pg((*stmt).indexParams).iter_ptr() {
@@ -556,8 +556,8 @@ unsafe fn check_index_stmt(node: *mut pg_sys::Node) {
             // options are written only beside a named opclass; the text ones take analysis options
             let Some(opclass) = pgrx::PgList::<pg_sys::String>::from_pg((*elem).opclass).iter_ptr().last() else { continue };
             let opclass = match CStr::from_ptr((*opclass).sval).to_bytes() {
-                b"bitbm25_text_ops" => "bitbm25_text_ops",
-                b"bitbm25_text_array_ops" => "bitbm25_text_array_ops",
+                b"winnow_text_ops" => "winnow_text_ops",
+                b"winnow_text_array_ops" => "winnow_text_array_ops",
                 _ => continue,
             };
             let (f, fs) = written((*elem).opclassopts);
@@ -599,7 +599,7 @@ unsafe fn written<'a>(defs: *mut pg_sys::List) -> (Values<'a>, Values<'a>) {
     (own, search)
 }
 
-/// The statement that loads this library (a backend's first `CREATE INDEX ... USING bitbm25`, in
+/// The statement that loads this library (a backend's first `CREATE INDEX ... USING winnow`, in
 /// `DefineIndex`) has passed `ProcessUtility` already, so the hook above can't see it: an event
 /// trigger on `ddl_command_start` runs the same check before it, loading the library as it is
 /// called. `CREATE SCHEMA` fires it too, so the hook is in place for its elements, which run as
@@ -610,14 +610,14 @@ mod event_trigger {
 
     #[no_mangle]
     #[doc(hidden)]
-    pub extern "C" fn pg_finfo_bitbm25_check_create_index() -> &'static pg_sys::Pg_finfo_record {
+    pub extern "C" fn pg_finfo_winnow_check_create_index() -> &'static pg_sys::Pg_finfo_record {
         const V1: pg_sys::Pg_finfo_record = pg_sys::Pg_finfo_record { api_version: 1 };
         &V1
     }
 
     #[no_mangle]
     #[pg_guard]
-    pub unsafe extern "C-unwind" fn bitbm25_check_create_index(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
+    pub unsafe extern "C-unwind" fn winnow_check_create_index(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
         // SAFETY: an event trigger's call: its context is the EventTriggerData with the statement.
         unsafe {
             let cx = (*fcinfo).context;
@@ -629,9 +629,9 @@ mod event_trigger {
     }
 
     extension_sql!(
-        "CREATE FUNCTION bitbm25.check_create_index() RETURNS event_trigger LANGUAGE c AS 'MODULE_PATHNAME', 'bitbm25_check_create_index';
-         CREATE EVENT TRIGGER bitbm25_check_create_index ON ddl_command_start WHEN TAG IN ('CREATE INDEX', 'CREATE SCHEMA') EXECUTE FUNCTION bitbm25.check_create_index();",
-        name = "bitbm25_check_create_index"
+        "CREATE FUNCTION winnow.check_create_index() RETURNS event_trigger LANGUAGE c AS 'MODULE_PATHNAME', 'winnow_check_create_index';
+         CREATE EVENT TRIGGER winnow_check_create_index ON ddl_command_start WHEN TAG IN ('CREATE INDEX', 'CREATE SCHEMA') EXECUTE FUNCTION winnow.check_create_index();",
+        name = "winnow_check_create_index"
     );
 }
 
@@ -753,7 +753,7 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
     raw.cast()
 }
 
-/// The options of an open bitbm25 index (the defaults where none were given). No analyzer is
+/// The options of an open winnow index (the defaults where none were given). No analyzer is
 /// built here (every scan and estimate calls this): `field_options` resolves analysis.
 pub(crate) fn from_relation(index: &PgRelation) -> IndexOptions {
     thread_local! {
@@ -830,7 +830,7 @@ struct FieldRaw {
     search: [i32; N],
 }
 
-/// `bitbm25_text_options(internal)`: declares a text field's opclass parameters (Postgres
+/// `winnow_text_options(internal)`: declares a text field's opclass parameters (Postgres
 /// initializes `relopts` before and builds the options after).
 pub(crate) unsafe fn text_field_options(relopts: *mut pg_sys::local_relopts) {
     use std::mem::offset_of;
@@ -876,7 +876,7 @@ unsafe extern "C-unwind" fn check_field(parsed: *mut std::ffi::c_void, _vals: *m
     }
 }
 
-/// `bitbm25_column_options(internal)`: keyword, typed and jsonb columns take no parameters.
+/// `winnow_column_options(internal)`: keyword, typed and jsonb columns take no parameters.
 pub(crate) unsafe fn column_options(relopts: *mut pg_sys::local_relopts) {
     // SAFETY: as above.
     unsafe { pg_sys::init_local_reloptions(relopts, std::mem::size_of::<i32>()) }
@@ -928,7 +928,7 @@ pub(crate) fn field_options(index: &PgRelation, attno: i16) -> FieldOptions {
     result.unwrap_or_else(|e| e.raise())
 }
 
-/// Analysis options given as a function's arguments (`bitbm25.tokenize`, the highlight
+/// Analysis options given as a function's arguments (`winnow.tokenize`, the highlight
 /// functions; piece 4's ruling R14), by name, NULL ones `None`: each set at the field level, over
 /// TIN's defaults (`field` None) or over field `attno` of `index` as `field_options` resolves it
 /// (0: a jsonb sub-field, the index-level options), and resolved as `CREATE INDEX` resolves
@@ -975,7 +975,7 @@ fn column_of(index: &PgRelation, attno: i16) -> (String, &'static str) {
         let att = pgrx::PgTupleDesc::from_pg_unchecked((*rel).rd_att);
         let name = att.get(attno as usize - 1).map_or_else(String::new, |a| a.name().to_string());
         let array = *(*rel).rd_opcintype.add(attno as usize - 1) == pg_sys::TEXTARRAYOID;
-        (name, if array { "bitbm25_text_array_ops" } else { "bitbm25_text_ops" })
+        (name, if array { "winnow_text_array_ops" } else { "winnow_text_ops" })
     }
 }
 
@@ -983,7 +983,7 @@ fn column_of(index: &PgRelation, attno: i16) -> (String, &'static str) {
 /// The index's `Raw` options; None when it was created with none (every default: nothing is
 /// parsed again for it, as every scan, plan and estimate asks).
 fn index_raw(index: &PgRelation) -> Option<*const Raw> {
-    // SAFETY: rd_options of a bitbm25 index is the Raw our amoptions built, or null.
+    // SAFETY: rd_options of a winnow index is the Raw our amoptions built, or null.
     let raw = unsafe { (*index.as_ptr()).rd_options };
     (!raw.is_null()).then(|| raw.cast_const().cast())
 }

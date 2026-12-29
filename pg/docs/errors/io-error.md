@@ -27,7 +27,7 @@ Read the path in the server log, then free disk space or fix permissions on that
 ## Example
 
 ```
-ERROR:  could not build bitbm25 cache file ...
+ERROR:  could not build winnow cache file ...
 DETAIL:  No space left on device (os error 28)
-HINT:  Check free space and permissions in the data directory; the server log names the file.  See bitbm25 error io-error.
+HINT:  Check free space and permissions in the data directory; the server log names the file.  See winnow error io-error.
 ```

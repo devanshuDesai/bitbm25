@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
-use bitbm25::{
+use winnow::{
     decode_analyzed, field_terms, highlights, oracle, placed_tokens, row_limits, try_field_tokens, AnalyzedSink, Analyzer, BoundedBuf, BuildOptions, Builder, CheckOnly, ColumnKind,
     ColumnSpec, Diagnostic, FieldSpec, PositionGaps, Query, RowAnalyzer, RowScratch, Schema, SchemaId, TextValue, TinqlOptions, Value,
 };
@@ -69,7 +69,7 @@ impl Rng {
 }
 
 fn id_of(e: &io::Error) -> &'static str {
-    match bitbm25::diagnostic(e) {
+    match winnow::diagnostic(e) {
         Some(Diagnostic::Refused { id, .. }) => id,
         _ => "",
     }
@@ -1189,7 +1189,7 @@ fn placement_boundaries() {
 // ---- Task 4: a merge held in memory, and an in-memory segment's own bytes (R2)
 
 /// Three segments of one schema (two fields, a covered column), each with rows of its own words.
-fn three_segments() -> (Arc<Schema>, Vec<bitbm25::Segment>) {
+fn three_segments() -> (Arc<Schema>, Vec<winnow::Segment>) {
     let cols = vec![ColumnSpec::new(ColumnKind::Int, false)];
     let s = Arc::new(schema(&an("whitespace"), &[false, true], PositionGaps::Preserve, true, cols));
     let segs = (0..3u64)
@@ -1206,8 +1206,8 @@ fn three_segments() -> (Arc<Schema>, Vec<bitbm25::Segment>) {
     (s, segs)
 }
 
-fn merge_of(schema: &Arc<Schema>, segs: &[bitbm25::Segment]) -> bitbm25::Merge {
-    bitbm25::Merge::in_schema(schema.clone(), segs.iter().map(|s| bitbm25::Part::new(s.clone(), None)).collect()).unwrap()
+fn merge_of(schema: &Arc<Schema>, segs: &[winnow::Segment]) -> winnow::Merge {
+    winnow::Merge::in_schema(schema.clone(), segs.iter().map(|s| winnow::Part::new(s.clone(), None)).collect()).unwrap()
 }
 
 /// `Merge::finish` then `Segment::write_to` writes exactly W0's `Merge::write_to` bytes (both of
@@ -1219,7 +1219,7 @@ fn merge_finish_equals_write_to() {
     let (s, segs) = three_segments();
     let mut w0 = Vec::new();
     merge_of(&s, &segs).write_to(&mut w0).unwrap();
-    let scratch = std::env::temp_dir().join(format!("bitbm25-merge-finish-{}", std::process::id()));
+    let scratch = std::env::temp_dir().join(format!("winnow-merge-finish-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let mut w0_scratch = Vec::new();
     merge_of(&s, &segs).scratch(&scratch).write_to(&mut w0_scratch).unwrap();
@@ -1248,7 +1248,7 @@ fn merge_finish_equals_write_to() {
     merge_of(&wide, &segs).finish().unwrap().write_to(&mut out3).unwrap();
     assert_ne!(w0_wide, w0, "the wider schema shows in the segment");
     assert_eq!(out3, w0_wide, "finish under the current schema");
-    let dir = std::env::temp_dir().join(format!("bitbm25-merge-finish-refused-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("winnow-merge-finish-refused-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (what, m) in [("a budget", merge_of(&s, &segs).memory(1 << 30)), ("a scratch directory", merge_of(&s, &segs).scratch(&dir)), ("both", merge_of(&s, &segs).memory(1 << 30).scratch(&dir))] {
         let e = m.finish().map(|s| s.info()).expect_err(what);
@@ -1271,7 +1271,7 @@ fn segment_write_to_equals_builder() {
         assert_eq!(n, out.len() as u64);
         assert_eq!(seg.serialized_len(), n, "segment {k}");
         assert_eq!(seg.info().bytes, n, "segment {k}");
-        assert_eq!(bitbm25::Segment::from_bytes(Arc::new(aligned(&out))).unwrap().info(), seg.info());
+        assert_eq!(winnow::Segment::from_bytes(Arc::new(aligned(&out))).unwrap().info(), seg.info());
     }
     // one field without positions, and an empty segment
     for (positions, rows) in [(false, 25u64), (true, 0)] {

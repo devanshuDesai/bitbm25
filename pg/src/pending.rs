@@ -66,7 +66,7 @@ pub(crate) enum RecordKind {
 struct Head {
     tid: u64,
     /// The paths without the analyzed flag.
-    schema: bitbm25::SchemaId,
+    schema: winnow::SchemaId,
     kind: RecordKind,
     /// The body's length, without the overflow flag.
     len: u32,
@@ -79,7 +79,7 @@ impl Head {
         let (paths, len) = (word(16), word(20));
         Head {
             tid: u64::from_le_bytes(b[..8].try_into().expect("8 bytes")),
-            schema: bitbm25::SchemaId { base: u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")), paths: paths & !ANALYZED_PATHS },
+            schema: winnow::SchemaId { base: u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")), paths: paths & !ANALYZED_PATHS },
             kind: if paths & ANALYZED_PATHS != 0 { RecordKind::Analyzed } else { RecordKind::Raw },
             len: len & !OVERFLOW,
             overflow: len & OVERFLOW != 0,
@@ -107,7 +107,7 @@ pub(crate) enum PendingBody {
     Raw(OwnedRow),
     /// The analyzed section (validated whole where it is read: `add_analyzed`, `check_sections`),
     /// the text fields it was written under, and its values half.
-    Analyzed { section: Box<[u8]>, fields: usize, values: Vec<bitbm25::Value<'static>>, impure: Vec<u16> },
+    Analyzed { section: Box<[u8]>, fields: usize, values: Vec<winnow::Value<'static>>, impure: Vec<u16> },
 }
 
 /// One pending row, as a flush or a full build takes it.
@@ -115,13 +115,13 @@ pub(crate) struct PendingRow {
     pub(crate) tid: u64,
     /// The descriptor identity the record was written under (its paths without the flag).
     #[allow(dead_code)] // read by the tests
-    pub(crate) schema: bitbm25::SchemaId,
+    pub(crate) schema: winnow::SchemaId,
     pub(crate) body: PendingBody,
 }
 
 impl PendingRow {
     /// Its covered columns' values, NULL past its record's paths.
-    pub(crate) fn values(&self) -> &[bitbm25::Value<'static>] {
+    pub(crate) fn values(&self) -> &[winnow::Value<'static>] {
         match &self.body {
             PendingBody::Raw(r) => &r.values,
             PendingBody::Analyzed { values, .. } => values,
@@ -138,7 +138,7 @@ impl PendingRow {
     }
 
     /// Adds the row to `b`: its impure columns marked, then `add_row` (raw) or `add_analyzed`.
-    pub(crate) fn add_to(&self, b: &mut bitbm25::Builder) -> io::Result<()> {
+    pub(crate) fn add_to(&self, b: &mut winnow::Builder) -> io::Result<()> {
         match &self.body {
             PendingBody::Raw(r) => r.add_to(b, self.tid),
             PendingBody::Analyzed { section, fields, values, impure } => {
@@ -177,13 +177,13 @@ impl Capture {
     }
 }
 
-/// The longest body a record may have: `MAX_BODY`, or in test builds `bitbm25.test_body_limit`.
+/// The longest body a record may have: `MAX_BODY`, or in test builds `winnow.test_body_limit`.
 fn body_limit() -> usize {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     {
         let n = crate::mutations::TEST_BODY_LIMIT.get();
         if n != 0 {
-            crate::mutations::mark("bitbm25-mutation:test_body_limit");
+            crate::mutations::mark("winnow-mutation:test_body_limit");
             return n as usize;
         }
     }
@@ -192,7 +192,7 @@ fn body_limit() -> usize {
 
 /// Refuses a body past the record's limit, before anything is written (write-path R23).
 fn too_large(index: &PgRelation, tid: pg_sys::ItemPointerData, what: String) -> ! {
-    crate::diag::Diag::new("pending-record-too-large", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("bitbm25 index {}: the row at {} takes more than one pending record holds", index.name(), ctid_text(pack(tid))))
+    crate::diag::Diag::new("pending-record-too-large", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("winnow index {}: the row at {} takes more than one pending record holds", index.name(), ctid_text(pack(tid))))
         .detail(what)
         .hint("Shorten or split the row's text and covered values.")
         .raise()
@@ -200,8 +200,8 @@ fn too_large(index: &PgRelation, tid: pg_sys::ItemPointerData, what: String) -> 
 
 /// The engine's refusal id of `e`, if it is one.
 fn refusal(e: &io::Error) -> Option<&'static str> {
-    match bitbm25::diagnostic(e) {
-        Some(bitbm25::Diagnostic::Refused { id, .. }) => Some(id),
+    match winnow::diagnostic(e) {
+        Some(winnow::Diagnostic::Refused { id, .. }) => Some(id),
         _ => None,
     }
 }
@@ -210,7 +210,7 @@ fn refusal(e: &io::Error) -> Option<&'static str> {
 /// a record stored before the limit was in force, which no build can take while the row is live.
 fn positions_over_limit(index: &PgRelation, tid: u64, e: &io::Error) -> ! {
     let (code, _, hint) = crate::diag::engine_mapping("row-positions-over-limit", false);
-    crate::diag::Diag::new("row-positions-over-limit", code, format!("bitbm25 index {}: the row at {} passes the position limits", index.name(), ctid_text(tid))).detail(e.to_string()).hint(hint).raise()
+    crate::diag::Diag::new("row-positions-over-limit", code, format!("winnow index {}: the row at {} passes the position limits", index.name(), ctid_text(tid))).detail(e.to_string()).hint(hint).raise()
 }
 
 /// Raises the error an engine refusal of raw row `row` (at `tid`) is: past the position limits
@@ -225,7 +225,7 @@ pub(crate) fn raise_raw_refusal(index: &PgRelation, desc: &Arc<Descriptor>, tid:
 
 /// Adds a pending row to `b`, raising what its refusal is: for a raw record, `raise_raw_refusal`;
 /// for an analyzed one, `raise_analyzed`.
-pub(crate) fn add_pending(index: &PgRelation, desc: &Arc<Descriptor>, b: &mut bitbm25::Builder, r: &PendingRow) {
+pub(crate) fn add_pending(index: &PgRelation, desc: &Arc<Descriptor>, b: &mut winnow::Builder, r: &PendingRow) {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::arm_expansion();
     if let Err(e) = r.add_to(b) {
@@ -242,7 +242,7 @@ pub(crate) fn add_pending(index: &PgRelation, desc: &Arc<Descriptor>, b: &mut bi
 /// bytes, which its writer checked whole: `index-corrupted` with the engine's message.
 fn raise_analyzed(index: &PgRelation, tid: u64, e: io::Error) -> ! {
     match e.kind() {
-        io::ErrorKind::OutOfMemory => crate::diag::out_of_memory(format!("bitbm25 index {}: expanding the analyzed record of the row at {}: {e}", index.name(), ctid_text(tid))),
+        io::ErrorKind::OutOfMemory => crate::diag::out_of_memory(format!("winnow index {}: expanding the analyzed record of the row at {}: {e}", index.name(), ctid_text(tid))),
         io::ErrorKind::Interrupted => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         _ => corrupt(index, format!("the analyzed record of the row at {}: {e}", ctid_text(tid))),
     }
@@ -295,7 +295,7 @@ fn finish_analyzed(buf: &mut Vec<u8>, slot: usize, row: &OwnedRow, values_len: u
     let at = slot - n;
     crate::row::put_varint_into(&mut buf[at + HEAD..HEAD + slot], section as u64);
     buf.reserve(values_len + 4);
-    let mut body = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), at + HEAD + total);
+    let mut body = winnow::BoundedBuf::from_vec(std::mem::take(buf), at + HEAD + total);
     let r = row.encode_values(&mut body);
     *buf = body.into_inner();
     r.map(|()| at).map_err(NoRecord::Refused)
@@ -304,13 +304,13 @@ fn finish_analyzed(buf: &mut Vec<u8>, slot: usize, row: &OwnedRow, values_len: u
 /// The row's analyzed record (write-path spec §4.1: the framed section, then the values half) in
 /// `buf`, the section written in place (`start_analyzed`), within the room the values leave.
 /// Returns where the record starts in `buf`.
-fn analyzed_entry(a: &bitbm25::RowAnalyzer, scratch: &mut bitbm25::RowScratch, row: &OwnedRow, texts: &[Option<bitbm25::TextValue>], limit: usize, buf: &mut Vec<u8>) -> Result<usize, NoRecord> {
+fn analyzed_entry(a: &winnow::RowAnalyzer, scratch: &mut winnow::RowScratch, row: &OwnedRow, texts: &[Option<winnow::TextValue>], limit: usize, buf: &mut Vec<u8>) -> Result<usize, NoRecord> {
     let values_len = row.values_len();
     if values_len >= limit {
         return Err(NoRecord::TooLarge(format!("Its covered values take {values_len} bytes of the {limit} a record body holds.")));
     }
     let slot = start_analyzed(buf, limit);
-    let mut out = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + slot + section_room(limit, values_len));
+    let mut out = winnow::BoundedBuf::from_vec(std::mem::take(buf), HEAD + slot + section_room(limit, values_len));
     let r = a.analyze_row(scratch, texts, &mut out, &crate::diag::engine_interrupt);
     *buf = out.into_inner();
     match r {
@@ -323,10 +323,10 @@ fn analyzed_entry(a: &bitbm25::RowAnalyzer, scratch: &mut bitbm25::RowScratch, r
 /// C16 for a raw row its text bytes don't bound: analyzed in full, each field once
 /// (`analyze_or_check`), and stored as that analysis where its record can be written, `Some` of
 /// where it starts in `buf`; else `None`, the row stored raw. Refused as `check_row` refuses.
-fn checked_entry(a: &bitbm25::RowAnalyzer, scratch: &mut bitbm25::RowScratch, row: &OwnedRow, texts: &[Option<bitbm25::TextValue>], limit: usize, buf: &mut Vec<u8>) -> io::Result<Option<usize>> {
+fn checked_entry(a: &winnow::RowAnalyzer, scratch: &mut winnow::RowScratch, row: &OwnedRow, texts: &[Option<winnow::TextValue>], limit: usize, buf: &mut Vec<u8>) -> io::Result<Option<usize>> {
     let values_len = row.values_len();
     let slot = start_analyzed(buf, limit);
-    let mut out = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + slot + section_room(limit, values_len));
+    let mut out = winnow::BoundedBuf::from_vec(std::mem::take(buf), HEAD + slot + section_room(limit, values_len));
     let kept = a.analyze_or_check(scratch, texts, &mut out, &crate::diag::engine_interrupt);
     *buf = out.into_inner();
     if !kept? {
@@ -358,7 +358,7 @@ fn raw_entry(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &OwnedRow, l
         }
         buf.reserve_exact(len + 4);
     }
-    let mut body = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + limit);
+    let mut body = winnow::BoundedBuf::from_vec(std::mem::take(buf), HEAD + limit);
     let encoded = row.encode_texts(&mut body).and_then(|()| row.encode_values(&mut body));
     match encoded {
         Ok(()) => *buf = body.into_inner(),
@@ -391,7 +391,7 @@ pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &Own
         // and stored analyzed when it can be (b)
         let checked = with_row_analyzer(desc, |a, scratch| {
             row.with_texts(|t| {
-                let (positions, spans) = bitbm25::row_limits();
+                let (positions, spans) = winnow::row_limits();
                 if a.position_bound(t).is_some_and(|bound| bound <= positions.min(spans)) {
                     return Ok((RecordKind::Raw, 0));
                 }
@@ -436,7 +436,7 @@ fn write_record(index: &PgRelation, tid: pg_sys::ItemPointerData, desc: &Arc<Des
         buf.extend_from_slice(&chain.pages.to_le_bytes());
         buf.extend_from_slice(&crc.to_le_bytes());
         claimed = Some(claim);
-        crate::inject::injection_point(c"bitbm25-overflow-after-write");
+        crate::inject::injection_point(c"winnow-overflow-after-write");
     }
     buf[at..at + HEAD].copy_from_slice(&head.bytes());
     let crc = crc32fast::hash(&buf[at..]);
@@ -475,7 +475,7 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
             pgrx::check_for_interrupts();
             false
         });
-        crate::inject::injection_point(c"bitbm25-append-repaired");
+        crate::inject::injection_point(c"winnow-append-repaired");
     }
 }
 
@@ -572,7 +572,7 @@ fn link_once(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: &Optio
     }
 }
 
-/// Tests: the next block of `bitbm25.test_pending_alloc_blocks` for a new pending page (each
+/// Tests: the next block of `winnow.test_pending_alloc_blocks` for a new pending page (each
 /// taken once, in order; the list starts over when the setting changes), refused unless free.
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 fn test_alloc_block(index: &PgRelation, m: &Meta) -> Option<pg_sys::BlockNumber> {
@@ -583,10 +583,10 @@ fn test_alloc_block(index: &PgRelation, m: &Meta) -> Option<pg_sys::BlockNumber>
     if text.trim().is_empty() {
         return None;
     }
-    crate::mutations::mark("bitbm25-mutation:test_pending_alloc_blocks");
+    crate::mutations::mark("winnow-mutation:test_pending_alloc_blocks");
     let blocks: Vec<pg_sys::BlockNumber> = text
         .split(',')
-        .map(|b| b.trim().parse().unwrap_or_else(|_| crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.test_pending_alloc_blocks is {text:?}, not block numbers")).raise()))
+        .map(|b| b.trim().parse().unwrap_or_else(|_| crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("winnow.test_pending_alloc_blocks is {text:?}, not block numbers")).raise()))
         .collect();
     let i = TAKEN.with(|t| {
         let mut t = t.borrow_mut();
@@ -598,7 +598,7 @@ fn test_alloc_block(index: &PgRelation, m: &Meta) -> Option<pg_sys::BlockNumber>
     });
     let block = *blocks.get(i)?;
     if !crate::page::alloc::free_now(index, m, usize::MAX).pages().any(|b| b == block) {
-        crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.test_pending_alloc_blocks names block {block}, which isn't free")).raise();
+        crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("winnow.test_pending_alloc_blocks names block {block}, which isn't free")).raise();
     }
     Some(block)
 }
@@ -620,15 +620,15 @@ pub(crate) fn set_last_tids(tids: Vec<pg_sys::ItemPointerData>) {
 }
 
 fn corrupt(index: &PgRelation, detail: String) -> ! {
-    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: the pending list is corrupt", index.name()))
+    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("winnow index {}: the pending list is corrupt", index.name()))
         .detail(detail)
         .hint("Run REINDEX INDEX on the index.")
         .raise()
 }
 
-/// The flushes this backend has published (`bitbm25.backend_flushes`).
+/// The flushes this backend has published (`winnow.backend_flushes`).
 pub(crate) static FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// The segments those flushes published, and their encoded bytes (`bitbm25.backend_merges`).
+/// The segments those flushes published, and their encoded bytes (`winnow.backend_merges`).
 pub(crate) static FLUSHED_SEGMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static FLUSHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -719,8 +719,8 @@ fn flush(index: &PgRelation, guard: &StructureGuard, files: bool) {
         }
         let mut bytes = Vec::new();
         let info = b.write_to(&mut bytes).unwrap_or_else(raise);
-        let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
-        crate::inject::injection_point(c"bitbm25-flush-after-write");
+        let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"winnow-flush-after-claim"));
+        crate::inject::injection_point(c"winnow-flush-after-write");
         let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() };
         drafts.push(files.then(|| crate::cache::Draft::bytes(index, &bytes)));
         segs.push(entry);
@@ -728,7 +728,7 @@ fn flush(index: &PgRelation, guard: &StructureGuard, files: bool) {
     }
     let (n, written) = (segs.len() as u64, segs.iter().map(|e| e.chain.bytes).sum::<u64>());
     let (segs, installed) = crate::cache::install(guard, segs.into_iter().zip(drafts));
-    crate::inject::injection_point(c"bitbm25-flush-ranges-before-swap");
+    crate::inject::injection_point(c"winnow-flush-ranges-before-swap");
     let flushed = Flushed { head: p.tail, rows: rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
     swap(index, Delta::AddSegments { segs, flushed: Some(flushed), claims });
     FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -827,7 +827,7 @@ pub(crate) fn check_sections(index: &PgRelation, desc: &Arc<Descriptor>, rows: &
         if let PendingBody::Analyzed { section, fields, .. } = &r.body {
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             crate::mutations::arm_expansion();
-            bitbm25::decode_analyzed(&schema, *fields, section, &mut bitbm25::CheckOnly, &crate::diag::engine_interrupt).unwrap_or_else(|e| raise_analyzed(index, r.tid, e));
+            winnow::decode_analyzed(&schema, *fields, section, &mut winnow::CheckOnly, &crate::diag::engine_interrupt).unwrap_or_else(|e| raise_analyzed(index, r.tid, e));
         }
     }
 }
@@ -841,10 +841,10 @@ pub(crate) fn check_sections(index: &PgRelation, desc: &Arc<Descriptor>, rows: &
 pub(crate) fn read_pending_under(index: &PgRelation, r: &PendingRef, desc: &Arc<Descriptor>, capture: Capture) -> Result<Vec<PendingRow>, Mismatch> {
     // after the capture, before any pending page is read: where the tests park a reader while
     // others append
-    crate::inject::injection_point(c"bitbm25-pending-before-decode");
+    crate::inject::injection_point(c"winnow-pending-before-decode");
     let s = scan(index, r, capture.blocks)?;
     // the range's pages read, before they are accepted: where the tests park a standby's reader
-    crate::inject::injection_point(c"bitbm25-pending-after-read");
+    crate::inject::injection_point(c"winnow-pending-after-read");
     crate::view::accept_range(index, &capture)?;
     let rows = decode_rows(index, desc, s.rows);
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -925,7 +925,7 @@ fn walk_records(index: &PgRelation, r: &PendingRef, bound: u32, mut page: impl F
         let Some(data) = data else { corrupt(index, format!("page {} holds fewer bytes than its list says", at.block)) };
         if last && strict && next != pg_sys::InvalidBlockNumber {
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-            crate::mutations::mark("bitbm25-mutation:test_strict_pending_walk");
+            crate::mutations::mark("winnow-mutation:test_strict_pending_walk");
             return Err(ReadError::Link { ordinal: at.ordinal, block: next, why: "follows the captured tail (late terminator)" }.into());
         }
         let (mut d, mut offset) = (&data[..], at.offset as usize);
@@ -1015,7 +1015,7 @@ impl Holds<'_> {
     /// where its bytes don't bound them: C16's preflight); an analyzed row's section is decoded,
     /// and refused, as `add_analyzed` decodes it. A refusal is raised as `add_pending` raises it,
     /// if the range is `accepted` (Err: it isn't).
-    fn read(&mut self, index: &PgRelation, desc: &Arc<Descriptor>, schema: &bitbm25::Schema, row: &PendingRow, accepted: &dyn Fn() -> Result<(), Mismatch>) -> Result<(), Mismatch> {
+    fn read(&mut self, index: &PgRelation, desc: &Arc<Descriptor>, schema: &winnow::Schema, row: &PendingRow, accepted: &dyn Fn() -> Result<(), Mismatch>) -> Result<(), Mismatch> {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         crate::mutations::arm_expansion();
         match &row.body {
@@ -1023,12 +1023,12 @@ impl Holds<'_> {
                 let (field, spec) = (self.field, schema.fields.get(self.field));
                 let placed = with_row_analyzer(desc, |a, scratch| {
                     r.with_texts(|texts| {
-                        let (positions, spans) = bitbm25::row_limits();
+                        let (positions, spans) = winnow::row_limits();
                         if !a.position_bound(texts).is_some_and(|bound| bound <= positions.min(spans)) {
                             a.check_row(scratch, texts, &crate::diag::engine_interrupt)?;
                         }
                         match (spec, texts.get(field)) {
-                            (Some(spec), Some(Some(value))) => bitbm25::try_field_tokens(&spec.analyzer, spec.gaps, *value, |t, _| self.mark(t.as_bytes())),
+                            (Some(spec), Some(Some(value))) => winnow::try_field_tokens(&spec.analyzer, spec.gaps, *value, |t, _| self.mark(t.as_bytes())),
                             _ => Ok(()),
                         }
                     })
@@ -1040,7 +1040,7 @@ impl Holds<'_> {
             }
             PendingBody::Analyzed { section, fields, .. } => {
                 self.here = false;
-                if let Err(e) = bitbm25::decode_analyzed(schema, *fields, section, self, &crate::diag::engine_interrupt) {
+                if let Err(e) = winnow::decode_analyzed(schema, *fields, section, self, &crate::diag::engine_interrupt) {
                     accepted()?;
                     raise_analyzed(index, row.tid, e);
                 }
@@ -1050,7 +1050,7 @@ impl Holds<'_> {
     }
 }
 
-impl bitbm25::AnalyzedSink for Holds<'_> {
+impl winnow::AnalyzedSink for Holds<'_> {
     fn field(&mut self, field: usize, _: u32, _: u32) -> io::Result<()> {
         self.here = field == self.field;
         Ok(())
@@ -1074,7 +1074,7 @@ impl bitbm25::AnalyzedSink for Holds<'_> {
 /// is accepted (`accept_range`), which `read_pending_under` checks before it decodes. Err as
 /// `read_pending_under`'s: `df` then holds part of the range's counts.
 pub(crate) fn count_terms(index: &PgRelation, (from, to): (PendingPos, PendingPos), desc: &Arc<Descriptor>, capture: Capture, field: u16, terms: &[String], df: &mut [u64]) -> Result<(), Mismatch> {
-    crate::inject::injection_point(c"bitbm25-pending-before-decode");
+    crate::inject::injection_point(c"winnow-pending-before-decode");
     let (schema, base) = (crate::descriptor::engine_schema_of(desc), desc.id().base);
     let mut holds = Holds { terms, seen: vec![false; terms.len()], marked: Vec::with_capacity(terms.len()), field: field as usize, here: false };
     let accepted = || crate::view::accept_range(index, &capture);
@@ -1095,6 +1095,6 @@ pub(crate) fn count_terms(index: &PgRelation, (from, to): (PendingPos, PendingPo
         }
         Ok(())
     })?;
-    crate::inject::injection_point(c"bitbm25-pending-after-read");
+    crate::inject::injection_point(c"winnow-pending-after-read");
     accepted()
 }

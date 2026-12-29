@@ -1,11 +1,11 @@
 # For a tap. url and sha256 name a release tarball, filled in when one is tagged.
-class PgBitbm25 < Formula
+class PgWinnow < Formula
   desc "Exact-BM25 full-text search index for PostgreSQL"
-  homepage "https://github.com/devanshuDesai/bitbm25"
-  url "https://github.com/devanshuDesai/bitbm25/archive/refs/tags/v0.1.1.tar.gz"
+  homepage "https://github.com/devanshuDesai/pg_winnow"
+  url "https://github.com/devanshuDesai/pg_winnow/archive/refs/tags/v0.1.1.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license any_of: ["MIT", "Apache-2.0"]
-  head "https://github.com/devanshuDesai/bitbm25.git", branch: "main"
+  head "https://github.com/devanshuDesai/pg_winnow.git", branch: "main"
 
   depends_on "rust" => :build
   depends_on "postgresql@17" => [:build, :test]
@@ -31,7 +31,7 @@ class PgBitbm25 < Formula
       dir = ->(name) { "#{out}#{Utils.safe_popen_read(pg_config, "--#{name}").chomp}" }
       (lib/postgresql.name).install Dir["#{dir.call("pkglibdir")}/*"]
       (share/postgresql.name/"extension").install Dir["#{dir.call("sharedir")}/extension/*"]
-      (doc/postgresql.name).install Dir["#{dir.call("docdir")}/extension/pg_bitbm25/*"]
+      (doc/postgresql.name).install Dir["#{dir.call("docdir")}/extension/pg_winnow/*"]
     end
     pkgshare.install "packaging/smoke.sh"
   end

@@ -182,7 +182,7 @@ mod unit {
     #[test]
     fn switchover_text() {
         use crate::diag::{switchover, LeafColumn};
-        let d = def(vec![column("title x.bitbm25_text_ops", &[], true), column("body x.bitbm25_text_ops", &[("k1", "'2'"), ("positions", "'false'")], true)], &[("b", "'0.5'"), ("retired", "'false'")]);
+        let d = def(vec![column("title x.winnow_text_ops", &[], true), column("body x.winnow_text_ops", &[("k1", "'2'"), ("positions", "'false'")], true)], &[("b", "'0.5'"), ("retired", "'false'")]);
         assert_eq!(
             switchover(&d, LeafColumn::Text(2)),
             "DO $swap$ DECLARE old_idx oid := 16384; differs text; BEGIN \
@@ -193,7 +193,7 @@ mod unit {
              FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; \
              IF differs IS NULL THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was done; run the query again for a fresh HINT from the current index'; END IF; \
              IF differs <> '' THEN RAISE EXCEPTION 'the old index (OID 16384) is %: nothing was done; run the query again for a fresh HINT from the current index', differs; END IF; END $swap$; \
-             CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); \
+             CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING winnow (title x.winnow_text_ops, body x.winnow_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); \
              DO $swap$ DECLARE old_idx oid := 16384; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_16384'); differs text; BEGIN \
              SELECT pg_catalog.concat_ws(', ', CASE WHEN NOT o.indisvalid THEN 'not valid' END, CASE WHEN coalesce((SELECT option_value::boolean FROM pg_catalog.pg_options_to_table(oc.reloptions) WHERE option_name = 'retired'), false) THEN 'retired' END) INTO differs \
              FROM pg_catalog.pg_index o JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid WHERE o.indexrelid = old_idx; \
@@ -219,12 +219,12 @@ mod unit {
              DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: env -u PGSERVICE -u PGHOSTADDR psql -X -v ON_ERROR_STOP=1 -d '<connection string of the writable primary>' -f <file>"
         );
         // a jsonb path's field takes the index-level positions; text columns that inherited false keep it
-        let d = def(vec![column("title x.bitbm25_text_ops", &[], true), column("tags x.bitbm25_text_array_ops", &[("k1", "'2'")], true), column("meta x.bitbm25_json_ops", &[], false)], &[("b", "'0.5'"), ("positions", "'false'")]);
+        let d = def(vec![column("title x.winnow_text_ops", &[], true), column("tags x.winnow_text_array_ops", &[("k1", "'2'")], true), column("meta x.winnow_json_ops", &[], false)], &[("b", "'0.5'"), ("positions", "'false'")]);
         let json = switchover(&d, LeafColumn::Json);
-        assert!(json.contains("USING bitbm25 (title x.bitbm25_text_ops (positions = 'false'), tags x.bitbm25_text_array_ops (k1 = '2', positions = 'false'), meta x.bitbm25_json_ops) WITH (b = '0.5', positions = 'true', retired = 'true')"), "{json}");
+        assert!(json.contains("USING winnow (title x.winnow_text_ops (positions = 'false'), tags x.winnow_text_array_ops (k1 = '2', positions = 'false'), meta x.winnow_json_ops) WITH (b = '0.5', positions = 'true', retired = 'true')"), "{json}");
         assert!(json.contains("CASE WHEN ('positions=true' = ANY (c.reloptions)) IS NOT TRUE THEN 'no positions on the field' END) INTO differs"), "{json}");
         // names that need quoting stay quoted in the regclass literals
-        let mut d = def(vec![column("body x.bitbm25_text_ops", &[], true)], &[]);
+        let mut d = def(vec![column("body x.winnow_text_ops", &[], true)], &[]);
         (d.new, d.retired, d.table) = ("\"q'idx_positions_1\"".into(), "\"q'idx_retired_1\"".into(), "public.\"q t\"".into());
         let q = switchover(&d, LeafColumn::Text(1));
         assert!(q.contains("new_idx regclass := pg_catalog.to_regclass('public.\"q''idx_positions_1\"');"), "{q}");
@@ -235,7 +235,7 @@ mod unit {
         let q = switchover(&d, LeafColumn::Text(1));
         assert!(q.contains("current_database() <> 'it''s 100%' OR") && q.contains("from the current index', 'it''s 100%', 7000000000000000001, pg_catalog.current_database()"), "{q}");
         // a backslash holds under either standard_conforming_strings
-        let mut b = def(vec![column("body x.bitbm25_text_ops", &[], true)], &[]);
+        let mut b = def(vec![column("body x.winnow_text_ops", &[], true)], &[]);
         b.new = "\"a\\b_positions_1\"".into();
         assert!(switchover(&b, LeafColumn::Text(1)).contains("pg_catalog.to_regclass(E'public.\"a\\\\b_positions_1\"')"), "{}", switchover(&b, LeafColumn::Text(1)));
         // the dollar tag avoids the text's own
@@ -274,20 +274,20 @@ pub(crate) mod tests {
     #[pg_test]
     fn option_error_is_22023_with_id() {
         Spi::run("CREATE TABLE t (body text)").unwrap();
-        let f = fields("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (stemmer = 'englsh')");
+        let f = fields("CREATE INDEX t_idx ON t USING winnow (body) WITH (stemmer = 'englsh')");
         assert_eq!(f[0], "22023", "{f:?}");
         assert_eq!(f[1], "invalid value for index option \"stemmer\": \"englsh\"");
         assert!(f[2].contains("en") && f[2].contains("fr"), "detail lists the codes: {f:?}");
-        assert!(f[3].ends_with("See bitbm25 error option-invalid."), "{f:?}");
+        assert!(f[3].ends_with("See winnow error option-invalid."), "{f:?}");
     }
 
     #[pg_test]
     fn query_syntax_has_caret_and_context() {
-        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body); INSERT INTO t VALUES ('apple')").unwrap();
+        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING winnow (body); INSERT INTO t VALUES ('apple')").unwrap();
         let f = fields("SELECT * FROM t WHERE body ==> 'apple AND )'");
         assert_eq!(f[0], "42601", "{f:?}");
-        assert!(f[4].contains("bitbm25 query text, character"), "{f:?}");
-        assert!(f[3].contains("See bitbm25 error"), "{f:?}");
+        assert!(f[4].contains("winnow query text, character"), "{f:?}");
+        assert!(f[3].contains("See winnow error"), "{f:?}");
         assert_eq!((f[5].as_str(), f[6].as_str()), ("t", "t_idx"), "the index is named: {f:?}");
         // The caret (the literal's position) is checked through psql in t/013_diag.pl: the
         // caught error's cursor position isn't exposed to Rust.
@@ -295,13 +295,13 @@ pub(crate) mod tests {
 
     #[pg_test]
     fn no_debug_dumps() {
-        Spi::run("CREATE TABLE t (body text); INSERT INTO t SELECT 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE t (body text); INSERT INTO t SELECT 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         let first = crate::testing::manifest_of("t_idx").segments[0].chain.first;
-        Spi::run(&format!("SELECT bitbm25.test_corrupt_stamp('t_idx'::regclass, {first})")).unwrap();
-        let f = fields("SELECT bitbm25.verify('t_idx'::regclass)");
+        Spi::run(&format!("SELECT winnow.test_corrupt_stamp('t_idx'::regclass, {first})")).unwrap();
+        let f = fields("SELECT winnow.verify('t_idx'::regclass)");
         assert!(f[0].starts_with("XX"), "{f:?}");
         assert!(!f[2].contains('{'), "no Debug dump in DETAIL: {f:?}");
-        assert!(f[3].ends_with("See bitbm25 error index-corrupted."), "{f:?}");
+        assert!(f[3].ends_with("See winnow error index-corrupted."), "{f:?}");
     }
 
     /// Raises `sqlstate` from Postgres (a PL/pgSQL `RAISE` run through SPI) inside `catching`.

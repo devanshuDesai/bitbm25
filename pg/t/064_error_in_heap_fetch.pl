@@ -20,13 +20,13 @@ my $q = sub { $node->safe_psql('postgres', $_[0]) };
 
 # no VACUUM: no page is all-visible, so each match is looked up in the heap
 $q->(q{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE sound (id int, body text);
 	INSERT INTO sound SELECT g, 'w' || g % 10 || ' ' || repeat('x', 100) FROM generate_series(1, 1000) g;
 	CREATE TABLE hurt (LIKE sound);
 	INSERT INTO hurt SELECT * FROM sound;
-	CREATE INDEX sound_idx ON sound USING bitbm25 (body, id);
-	CREATE INDEX hurt_idx ON hurt USING bitbm25 (body, id);
+	CREATE INDEX sound_idx ON sound USING winnow (body, id);
+	CREATE INDEX hurt_idx ON hurt USING winnow (body, id);
 	CHECKPOINT;
 });
 my %statement = (
@@ -36,7 +36,7 @@ my %statement = (
 my %want = (count => 100, sum => 49600);
 for my $name (sort keys %statement) {
 	my $sql = sprintf $statement{$name}, 'hurt';
-	like($q->("EXPLAIN (COSTS OFF) $sql"), qr/bitbm25 count/, "$name: computed in the index");
+	like($q->("EXPLAIN (COSTS OFF) $sql"), qr/winnow count/, "$name: computed in the index");
 	is($q->($sql), $want{$name}, "$name: right while the page is sound");
 }
 
@@ -65,7 +65,7 @@ for my $name (sort keys %statement) {
 		like($err, qr/invalid page in block 1 of relation/, "$name, try $try: the page's error");
 		unlike($err, qr/not owned by resource owner/, "$name, try $try: and no other");
 	}
-	my ($out, $err) = $run->("CREATE INDEX sound_$name ON sound USING bitbm25 (body)");
+	my ($out, $err) = $run->("CREATE INDEX sound_$name ON sound USING winnow (body)");
 	is($err, '', "$name: an index is built in the same session");
 	($out, $err) = $run->(sprintf $statement{$name}, 'sound');
 	is($out, $want{$name}, "$name: and a sound table's rows are counted") or diag($err);

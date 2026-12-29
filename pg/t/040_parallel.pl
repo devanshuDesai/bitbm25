@@ -25,18 +25,18 @@ my $with = q{tokenizer = 'whitespace', max_mutable_segment_size = 131072};
 my $words = sub { my ($g) = @_; "'w' || ($g) % 100 || ' w' || ($g) * 7 % 100 || ' w' || ($g) * 13 % 100" };
 # parallel plans wherever the planner may: 4 workers, no setup or tuple cost
 my $parallel = q{SET max_parallel_workers_per_gather = 4; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;
-SET min_parallel_table_scan_size = 0; SET bitbm25.max_parallel_workers = 4; SET bitbm25.parallel_min_matches = 0;};
-$q->('CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points');
+SET min_parallel_table_scan_size = 0; SET winnow.max_parallel_workers = 4; SET winnow.parallel_min_matches = 0;};
+$q->('CREATE EXTENSION pg_winnow; CREATE EXTENSION injection_points');
 
 # A build, which must report `$workers` launched workers in its summary NOTICE.
 sub build
 {
 	my ($workers, $sql) = @_;
-	my ($ret, $out, $err) = $node->psql('postgres', "SET bitbm25.build_summary_min_duration = 0;\n$sql;", on_error_die => 1);
-	like($err, qr/NOTICE:  bitbm25 build: \d+ rows, \d+ segments, \d+ bytes, $workers workers, /, "$sql: $workers workers");
+	my ($ret, $out, $err) = $node->psql('postgres', "SET winnow.build_summary_min_duration = 0;\n$sql;", on_error_die => 1);
+	like($err, qr/NOTICE:  winnow build: \d+ rows, \d+ segments, \d+ bytes, $workers workers, /, "$sql: $workers workers");
 }
-my $segments = sub { $q->("SELECT bitbm25.test_segments('$_[0]'::regclass)") };
-my $generation = sub { $q->("SELECT bitbm25.test_generation('$_[0]'::regclass)") };
+my $segments = sub { $q->("SELECT winnow.test_segments('$_[0]'::regclass)") };
+my $generation = sub { $q->("SELECT winnow.test_generation('$_[0]'::regclass)") };
 
 # ---- (a) parallel scans under writers and VACUUM ----
 $q->(qq{
@@ -47,7 +47,7 @@ $q->(qq{
 	CREATE TABLE writer_done (session int, rounds int);
 	CREATE TABLE vacuums (n int);
 });
-build(2, "CREATE INDEX p_idx ON p USING bitbm25 (body) WITH ($with, target_segment_count = 8)");
+build(2, "CREATE INDEX p_idx ON p USING winnow (body) WITH ($with, target_segment_count = 8)");
 is($segments->('p_idx'), 8, 'p_idx has 8 segments');
 my $g0 = $generation->('p_idx');
 
@@ -56,7 +56,7 @@ my $g0 = $generation->('p_idx');
 is($q->(q{SELECT relallvisible FROM pg_class WHERE relname = 'p'}), '0', '(a) no page of p is all-visible');
 my $count = q{SELECT count(*) FROM p WHERE body ==> 'w1 OR w2'};
 my $count_plan = $q->("$parallel EXPLAIN (COSTS OFF) $count");
-like($count_plan, qr/Custom Scan \(bitbm25 count\)/, '(a) count(*) takes the count scan');
+like($count_plan, qr/Custom Scan \(winnow count\)/, '(a) count(*) takes the count scan');
 unlike($count_plan, qr/Parallel|Gather/, '(a) with no parallel node');
 is($q->("$parallel $count"), $q->("SET max_parallel_workers_per_gather = 0; $count"), '(a) and counts as the serial plan does');
 
@@ -98,7 +98,7 @@ $vacuum->query_until(qr/go/, "\\echo go\n\\i $vacuum_loop\n");
 # workers planned, its EXPLAIN ANALYZE, and the answer with none.
 my @shapes = (
 	"SELECT id FROM p WHERE body ==> '%s'",
-	"SELECT id FROM (SELECT id FROM p WHERE body ==> '%s' ORDER BY bitbm25.score(ctid) DESC LIMIT 100000) x",
+	"SELECT id FROM (SELECT id FROM p WHERE body ==> '%s' ORDER BY winnow.score(ctid) DESC LIMIT 100000) x",
 	"SELECT id FROM p WHERE body ==> '%s' OR note = 'x'");
 my @texts = ((map { "w$_" } 0 .. 9), (map { "w$_ OR w" . ($_ * 7 + 3) % 100 } 0 .. 9), (map { "w$_ w" . $_ * 7 % 100 } 1 .. 5));
 my ($runs, @wrong, @serial_plans, @no_workers) = (0);
@@ -120,7 +120,7 @@ $digest;
 COMMIT;});
 			my $plan = join("\n", @out[1 .. $#out - 1]);
 			push @wrong, "$sql: $out[0] against $out[-1]" if $out[0] ne $out[-1];
-			push @serial_plans, $sql if $plan !~ /Parallel Custom Scan \(bitbm25\)/;
+			push @serial_plans, $sql if $plan !~ /Parallel Custom Scan \(winnow\)/;
 			push @no_workers, $sql if $plan !~ /Workers Launched: [1-9]/;
 			$runs++;
 		}
@@ -133,15 +133,15 @@ $vacuum->query_until(qr/vacuum-done/, "\\echo vacuum-done\n");
 $vacuum->quit;
 cmp_ok($runs, '>=', 3 * @shapes, "(a) $runs parallel answers compared");
 is(join('; ', @wrong), '', '(a) every parallel answer is the serial one under its snapshot');
-is(join('; ', @serial_plans), '', '(a) every query planned a parallel bitbm25 scan');
+is(join('; ', @serial_plans), '', '(a) every query planned a parallel winnow scan');
 is(join('; ', @no_workers), '', '(a) and launched workers');
 like($q->(q{SELECT string_agg(rounds::text, ' ' ORDER BY session) FROM writer_done}), qr/^[1-9]\d* [1-9]\d*$/, '(a) both writers inserted meanwhile');
 cmp_ok($q->('SELECT count(*) FROM vacuums'), '>', 0, '(a) and VACUUM ran');
 cmp_ok($generation->('p_idx'), '>', $g0, '(a) the index changed under the queries');
-$q->(q{SELECT bitbm25.verify('p_idx')});
+$q->(q{SELECT winnow.verify('p_idx')});
 
 # ---- (b) parallel_view_is_leaders ----
-# The leader waits at bitbm25-parallel-after-dsm, its view written to the DSA; meanwhile a flush, a
+# The leader waits at winnow-parallel-after-dsm, its view written to the DSA; meanwhile a flush, a
 # merge and a row with a new jsonb key (a new descriptor) commit. The query, with a leaf on that key
 # and pending rows, answers from the view it wrote: no participant opens a newer one (whose term the
 # leader's statistics lack: stats-missing-term).
@@ -150,14 +150,14 @@ $q->(qq{
 	INSERT INTO j SELECT g, @{[ $words->('g') ]}, jsonb_build_object('a', 'w' || g % 10) FROM generate_series(1, 20000) g;
 	ANALYZE j;
 });
-build(2, "CREATE INDEX j_idx ON j USING bitbm25 (body, doc) WITH ($with, target_segment_count = 4)");
+build(2, "CREATE INDEX j_idx ON j USING winnow (body, doc) WITH ($with, target_segment_count = 4)");
 $q->(qq{INSERT INTO j SELECT g, @{[ $words->('g') ]}, jsonb_build_object('a', 'w' || g % 10) FROM generate_series(20001, 20300) g});
-cmp_ok($q->(q{SELECT bitbm25.test_pending_rows('j_idx'::regclass)}), '>', 0, '(b) j_idx has pending rows');
+cmp_ok($q->(q{SELECT winnow.test_pending_rows('j_idx'::regclass)}), '>', 0, '(b) j_idx has pending rows');
 my $next = 30000;
 sub paused_query
 {
 	my ($statement, $key) = @_;
-	my $point = 'bitbm25-parallel-after-dsm';
+	my $point = 'winnow-parallel-after-dsm';
 	my $s = $node->background_psql('postgres', on_error_stop => 0);
 	$s->query_safe("SELECT injection_points_set_local(); SELECT injection_points_attach('$point', 'wait');\n$parallel");
 	$s->query_until(qr/started/, "\\echo started\n$statement;\n");
@@ -179,9 +179,9 @@ sub paused_query
 	return ($out, $err);
 }
 # (OFFSET 0 keeps the scored scan out of the aggregate's level, where it gets no partial path)
-my $leaf = sub { "SELECT id, bitbm25.score(ctid) FROM j WHERE body ==> 'w1' OR doc->>'$_[0]' ==> 'w1' OFFSET 0" };
+my $leaf = sub { "SELECT id, winnow.score(ctid) FROM j WHERE body ==> 'w1' OR doc->>'$_[0]' ==> 'w1' OFFSET 0" };
 my $digest = sub { "SELECT count(*) || ':' || md5(string_agg(y::text, ',' ORDER BY y::text)) FROM (@{[ $leaf->($_[0]) ]}) y" };
-like($q->("$parallel EXPLAIN (COSTS OFF) " . $digest->('fresh1')), qr/Parallel Custom Scan \(bitbm25\)/, '(b) the query plans a parallel scan');
+like($q->("$parallel EXPLAIN (COSTS OFF) " . $digest->('fresh1')), qr/Parallel Custom Scan \(winnow\)/, '(b) the query plans a parallel scan');
 my ($plan, $err) = paused_query('EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) ' . $digest->('fresh1'), 'fresh1');
 like($plan, qr/Workers Launched: [1-9]/, '(b) workers took part');
 unlike($err, qr/ERROR|stats-missing-term/, '(b) with no error');
@@ -189,7 +189,7 @@ my $want = $q->('SET max_parallel_workers_per_gather = 0; ' . $digest->('fresh2'
 my ($got, $err2) = paused_query($digest->('fresh2'), 'fresh2');
 is($got, $want, '(b) the parallel answer is the one of the view the leader wrote');
 unlike($err2, qr/ERROR|stats-missing-term/, '(b) with no error');
-$q->(q{SELECT bitbm25.verify('j_idx')});
+$q->(q{SELECT winnow.verify('j_idx')});
 
 # ---- (c) crashes in a parallel build ----
 $q->(qq{
@@ -197,7 +197,7 @@ $q->(qq{
 	INSERT INTO c SELECT g, @{[ $words->('g') ]}, jsonb_build_object('a', 'w' || g % 10) FROM generate_series(1, 20000) g;
 	ANALYZE c;
 });
-my $create = "c_idx ON c USING bitbm25 (body, doc) WITH ($with)";
+my $create = "c_idx ON c USING winnow (body, doc) WITH ($with)";
 # The build `CREATE INDEX $how $create` waits at `$point`; with `$restart`, first at the point after its
 # pre-pass, where a row with a new jsonb key commits (so the build restarts). Then the server crashes.
 sub crash
@@ -205,15 +205,15 @@ sub crash
 	my ($how, $point, $restart) = @_;
 	my $s = $node->background_psql('postgres', on_error_stop => 0);
 	$s->query_safe('SELECT injection_points_set_local()');
-	$s->query_safe("SELECT injection_points_attach('bitbm25-parallel-build-after-prepass', 'wait')") if $restart;
+	$s->query_safe("SELECT injection_points_attach('winnow-parallel-build-after-prepass', 'wait')") if $restart;
 	$s->query_safe("SELECT injection_points_attach('$point', 'wait')");
 	$s->query_until(qr/started/, "\\echo started\nCREATE INDEX $how $create;\n");
 	if ($restart)
 	{
-		$node->wait_for_event('client backend', 'bitbm25-parallel-build-after-prepass');
+		$node->wait_for_event('client backend', 'winnow-parallel-build-after-prepass');
 		$q->(qq{INSERT INTO c VALUES ($next, 'w1', '{"k$next": "w1"}')});
 		$next++;
-		$q->(q{SELECT injection_points_detach('bitbm25-parallel-build-after-prepass'); SELECT injection_points_wakeup('bitbm25-parallel-build-after-prepass')});
+		$q->(q{SELECT injection_points_detach('winnow-parallel-build-after-prepass'); SELECT injection_points_wakeup('winnow-parallel-build-after-prepass')});
 	}
 	$node->wait_for_event('client backend', $point);
 	$node->stop('immediate');
@@ -223,11 +223,11 @@ sub crash
 sub whole
 {
 	my ($what) = @_;
-	$q->(q{SELECT bitbm25.verify('c_idx')});
-	my $bad = join('; ', grep { $_ ne 'ok' } map { $q->("SELECT bitbm25.test_check('c_idx'::regclass, '$_')") } ('w1', 'w2 OR w3', 'w4 w28', 'w99'));
+	$q->(q{SELECT winnow.verify('c_idx')});
+	my $bad = join('; ', grep { $_ ne 'ok' } map { $q->("SELECT winnow.test_check('c_idx'::regclass, '$_')") } ('w1', 'w2 OR w3', 'w4 w28', 'w99'));
 	is($bad, '', "$what: the rebuilt index answers exactly");
 }
-for my $case (['bitbm25-parallel-build-before-publish', 0], ['bitbm25-parallel-build-restart', 1])
+for my $case (['winnow-parallel-build-before-publish', 0], ['winnow-parallel-build-restart', 1])
 {
 	my ($point, $restart) = @$case;
 	# a plain build holds ShareLock from its pre-pass to its end: no row can bring a new path, so
@@ -244,7 +244,7 @@ for my $case (['bitbm25-parallel-build-before-publish', 0], ['bitbm25-parallel-b
 	whole("(c) after the crash at $point");
 	$q->('DROP INDEX c_idx');
 }
-build(2, "CREATE INDEX CONCURRENTLY c_idx ON c USING bitbm25 (body, doc) WITH ($with)");
+build(2, "CREATE INDEX CONCURRENTLY c_idx ON c USING winnow (body, doc) WITH ($with)");
 whole('(c) a concurrent build with no crash');
 
 # ---- (d) the restart under CREATE INDEX CONCURRENTLY ----
@@ -255,20 +255,20 @@ $q->(qq{
 });
 my $log = -s $node->logfile;
 my $s = $node->background_psql('postgres', on_error_stop => 0);
-$s->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-parallel-build-after-prepass', 'wait')});
-$s->query_until(qr/started/, "\\echo started\nSET bitbm25.build_summary_min_duration = 0;\nCREATE INDEX CONCURRENTLY r_idx ON r USING bitbm25 (body, doc) WITH ($with);\n");
-$node->wait_for_event('client backend', 'bitbm25-parallel-build-after-prepass');
+$s->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('winnow-parallel-build-after-prepass', 'wait')});
+$s->query_until(qr/started/, "\\echo started\nSET winnow.build_summary_min_duration = 0;\nCREATE INDEX CONCURRENTLY r_idx ON r USING winnow (body, doc) WITH ($with);\n");
+$node->wait_for_event('client backend', 'winnow-parallel-build-after-prepass');
 $q->(q{INSERT INTO r VALUES (30001, 'w1 w2', '{"fresh": "w1 w3"}')});
-$q->(q{SELECT injection_points_detach('bitbm25-parallel-build-after-prepass'); SELECT injection_points_wakeup('bitbm25-parallel-build-after-prepass')});
+$q->(q{SELECT injection_points_detach('winnow-parallel-build-after-prepass'); SELECT injection_points_wakeup('winnow-parallel-build-after-prepass')});
 $s->query_until(qr/finished/, "\\echo finished\n");
 my $notice = $s->{stderr};
 $s->quit;
 unlike($notice, qr/ERROR/, '(d) the build finished');
-like($notice, qr/NOTICE:  bitbm25 build: \d+ rows, \d+ segments, \d+ bytes, 0 workers, /, '(d) its second, serial run reports no workers');
+like($notice, qr/NOTICE:  winnow build: \d+ rows, \d+ segments, \d+ bytes, 0 workers, /, '(d) its second, serial run reports no workers');
 ok($node->log_contains(qr/parallel-build-restarted: .*fresh/, $log), '(d) parallel-build-restarted in the server log, naming the new path');
 is($q->(q{SELECT indisvalid FROM pg_index WHERE indexrelid = 'r_idx'::regclass}), 't', '(d) the index is valid');
-$q->(q{SELECT bitbm25.verify('r_idx')});
-build(0, "SET max_parallel_maintenance_workers = 0; CREATE INDEX r_serial ON r USING bitbm25 (body, doc) WITH ($with, retired = true)");
+$q->(q{SELECT winnow.verify('r_idx')});
+build(0, "SET max_parallel_maintenance_workers = 0; CREATE INDEX r_serial ON r USING winnow (body, doc) WITH ($with, retired = true)");
 my @rq = (
 	(map { "body ==> 'w$_'" } 0 .. 9), (map { "body ==> 'w$_ OR w" . ($_ * 7 + 3) % 100 . "'" } 0 .. 9),
 	(map { "doc->>'a' ==> 'w$_'" } 0 .. 7), q{doc->>'fresh' ==> 'w1'}, q{doc->>'fresh' ==> 'w3' OR body ==> 'w2'});
@@ -278,7 +278,7 @@ sub r_answers
 	my ($live, $retired) = @_;
 	$q->("ALTER INDEX $live SET (retired = false); ALTER INDEX $retired SET (retired = true)");
 	like($q->(qq{EXPLAIN (COSTS OFF) SELECT id FROM r WHERE body ==> 'w1'}), qr/Index: $live\b/, "(d) only $live is live");
-	return $q->(join("\n", map { qq{SELECT count(*) || ':' || coalesce(md5(string_agg(id || ' ' || bitbm25.score(ctid), ',' ORDER BY id)), '') FROM r WHERE $_;} } @rq));
+	return $q->(join("\n", map { qq{SELECT count(*) || ':' || coalesce(md5(string_agg(id || ' ' || winnow.score(ctid), ',' ORDER BY id)), '') FROM r WHERE $_;} } @rq));
 }
 my $serial = r_answers('r_serial', 'r_idx');
 like($serial, qr/^[1-9]/m, '(d) the serial build answers');
@@ -293,19 +293,19 @@ $q->(qq{
 	INSERT INTO e SELECT g, @{[ $words->('g') ]}, 0 FROM generate_series(1, 20000) g;
 	ANALYZE e;
 });
-build(2, "CREATE INDEX old_idx ON e USING bitbm25 (body) WITH ($with)");
+build(2, "CREATE INDEX old_idx ON e USING winnow (body) WITH ($with)");
 my $old = $node->background_psql('postgres');
 $old->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
-my $eq = q{SELECT count(*) || ':' || md5(string_agg(id || ' ' || bitbm25.score(ctid), ',' ORDER BY id)) FROM e WHERE body ==> 'w1 OR w2'};
+my $eq = q{SELECT count(*) || ':' || md5(string_agg(id || ' ' || winnow.score(ctid), ',' ORDER BY id)) FROM e WHERE body ==> 'w1 OR w2'};
 my $before = $old->query_safe($eq);
 cmp_ok($q->(q{BEGIN; UPDATE e SET x = x + 1 WHERE id % 3 = 0; SELECT pg_stat_get_xact_tuples_hot_updated('e'::regclass); COMMIT;}), '>', 0, '(e) the updates were HOT');
-build(2, "CREATE INDEX new_idx ON e USING bitbm25 (body, x) WITH ($with)");
+build(2, "CREATE INDEX new_idx ON e USING winnow (body, x) WITH ($with)");
 is($q->(q{SELECT indcheckxmin FROM pg_index WHERE indexrelid = 'new_idx'::regclass}), 't', '(e) the parallel build set indcheckxmin');
 like($old->query_safe("EXPLAIN (COSTS OFF) $eq"), qr/Index: old_idx\b/, '(e) the old session plans with old_idx');
 is($old->query_safe($eq), $before, '(e) and answers as before');
 $old->query_safe('COMMIT');
 $old->quit;
-$q->(q{SELECT bitbm25.verify('new_idx')});
+$q->(q{SELECT winnow.verify('new_idx')});
 
 $node->stop;
 done_testing();

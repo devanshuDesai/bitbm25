@@ -16,7 +16,7 @@ use Test::More;
 
 my $node = PostgreSQL::Test::Cluster->new('crash');
 $node->init;
-$node->append_conf('postgresql.conf', "autovacuum = off\nshared_preload_libraries = 'injection_points'\nbitbm25.trace_swaps = on\nrestart_after_crash = on");
+$node->append_conf('postgresql.conf', "autovacuum = off\nshared_preload_libraries = 'injection_points'\nwinnow.trace_swaps = on\nrestart_after_crash = on");
 $node->start;
 my $sql = sub { $node->safe_psql('postgres', $_[0]) };
 # The queries an equality check reads (M9): one that matches every row of `$t`, any of each row's
@@ -32,28 +32,28 @@ sub checked
 sub tin_array { 'ARRAY[' . join(',', map { "'$_'" } @_) . ']' }
 # '' when index `$idx` answers each query as the heap does (test_check: its rows, and the top ten's
 # scores), else what differs
-sub exact_all { my ($idx, $run, @queries) = @_; $run //= $sql; return join('; ', grep { $_ ne 'ok' } map { $run->("SELECT bitbm25.test_check('$idx'::regclass, '$_')") } @queries) }
-$sql->(q{CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points; CREATE TABLE wal_flush (x int);});
+sub exact_all { my ($idx, $run, @queries) = @_; $run //= $sql; return join('; ', grep { $_ ne 'ok' } map { $run->("SELECT winnow.test_check('$idx'::regclass, '$_')") } @queries) }
+$sql->(q{CREATE EXTENSION pg_winnow; CREATE EXTENSION injection_points; CREATE TABLE wal_flush (x int);});
 my $rows = q{g, 'a' || (g % 5) || ' b' || (g % 11) || ' c' || (g % 300)};
 my @queries = ('a1', 'a2 b3', 'a0 OR c7', 'big', 'c250 OR c251');
 
 # name of the point => [what is true before, the operation that reaches the point]
 my $long = q{repeat('big ', 40000)};    # 160 kB: over the flush limit, and longer than a page
 my @cases = (
-	['bitbm25-flush-after-claim', "INSERT INTO t SELECT $rows FROM generate_series(1001, 1200) g", "INSERT INTO t VALUES (0, $long)"],
-	['bitbm25-flush-after-write', "INSERT INTO t SELECT $rows FROM generate_series(1001, 1200) g", "INSERT INTO t VALUES (0, $long)"],
-	['bitbm25-overflow-after-write', "INSERT INTO t VALUES (-1, $long)", "INSERT INTO t VALUES (0, $long)"],
-	['bitbm25-merge-after-write', "INSERT INTO t SELECT $rows FROM generate_series(1001, 2500) g", 'VACUUM t'],
-	['bitbm25-merge-before-swap', "INSERT INTO t SELECT $rows FROM generate_series(1001, 2500) g", 'VACUUM t'],
-	['bitbm25-schema-after-write', '', "SELECT bitbm25.test_republish('t_idx'::regclass)"],
-	['bitbm25-schema-after-swap', '', "SELECT bitbm25.test_republish('t_idx'::regclass)"],
-	['bitbm25-bulkdelete-before-swap', "INSERT INTO t SELECT $rows FROM generate_series(1001, 1200) g; DELETE FROM t WHERE id % 3 = 0", 'VACUUM t'],
+	['winnow-flush-after-claim', "INSERT INTO t SELECT $rows FROM generate_series(1001, 1200) g", "INSERT INTO t VALUES (0, $long)"],
+	['winnow-flush-after-write', "INSERT INTO t SELECT $rows FROM generate_series(1001, 1200) g", "INSERT INTO t VALUES (0, $long)"],
+	['winnow-overflow-after-write', "INSERT INTO t VALUES (-1, $long)", "INSERT INTO t VALUES (0, $long)"],
+	['winnow-merge-after-write', "INSERT INTO t SELECT $rows FROM generate_series(1001, 2500) g", 'VACUUM t'],
+	['winnow-merge-before-swap', "INSERT INTO t SELECT $rows FROM generate_series(1001, 2500) g", 'VACUUM t'],
+	['winnow-schema-after-write', '', "SELECT winnow.test_republish('t_idx'::regclass)"],
+	['winnow-schema-after-swap', '', "SELECT winnow.test_republish('t_idx'::regclass)"],
+	['winnow-bulkdelete-before-swap', "INSERT INTO t SELECT $rows FROM generate_series(1001, 1200) g; DELETE FROM t WHERE id % 3 = 0", 'VACUUM t'],
 );
 sub check {
 	my ($label) = @_;
-	my $bad = join('; ', grep { $_ ne 'ok' } map { $sql->("SELECT bitbm25.test_check('t_idx'::regclass, '$_')") } @queries);
+	my $bad = join('; ', grep { $_ ne 'ok' } map { $sql->("SELECT winnow.test_check('t_idx'::regclass, '$_')") } @queries);
 	is($bad, '', "$label: results are exact");
-	$sql->(q{SELECT bitbm25.verify('t_idx'::regclass)});
+	$sql->(q{SELECT winnow.verify('t_idx'::regclass)});
 }
 # Each crash twice: with the writer's claim made durable first (another transaction's commit
 # flushes the WAL that holds it), and at once, when the claim's own WAL record may be lost too.
@@ -65,7 +65,7 @@ for my $case (map { [@$_, 1], [@$_, 0] } @cases) {
 		DROP TABLE IF EXISTS t;
 		CREATE TABLE t (id int, body text);
 		INSERT INTO t SELECT $rows FROM generate_series(1, 1000) g;
-		CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
+		CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
 		@{[ $before ? "$before;" : '' ]}
 	});
 	my $committed = $sql->(q{SELECT count(*) FROM t});
@@ -81,14 +81,14 @@ for my $case (map { [@$_, 1], [@$_, 0] } @cases) {
 	is($sql->(q{SELECT count(*) FROM t}), $committed, "$name: the table holds its committed rows");
 	check("$name, after recovery");
 	# (after a swap the claim is published: nothing is in flight)
-	cmp_ok($sql->(q{SELECT in_flight FROM bitbm25.test_page_accounting('t_idx'::regclass)}), '>', 0, "$name: the crashed writer's claim is on record") if $durable && $point !~ /after-swap/;
+	cmp_ok($sql->(q{SELECT in_flight FROM winnow.test_page_accounting('t_idx'::regclass)}), '>', 0, "$name: the crashed writer's claim is on record") if $durable && $point !~ /after-swap/;
 	$sql->(q{VACUUM t;});
-	my ($reachable, $free, $retired, $flying, $lost) = split /\|/, $sql->(q{SELECT * FROM bitbm25.test_page_accounting('t_idx'::regclass)});
+	my ($reachable, $free, $retired, $flying, $lost) = split /\|/, $sql->(q{SELECT * FROM winnow.test_page_accounting('t_idx'::regclass)});
 	is($lost, '0', "$name: after one VACUUM no page is unaccounted ($reachable in use, $free free, $retired retired, $flying claimed)");
 	is($flying, '0', "$name: and the crashed writer's claim is freed");
 	$sql->(qq{INSERT INTO t SELECT $rows FROM generate_series(5001, 5300) g; DELETE FROM t WHERE id % 7 = 0; VACUUM t;});
 	check("$name, after more work");
-	is($sql->(q{SELECT unaccounted FROM bitbm25.test_page_accounting('t_idx'::regclass)}), '0', "$name: and still none");
+	is($sql->(q{SELECT unaccounted FROM winnow.test_page_accounting('t_idx'::regclass)}), '0', "$name: and still none");
 }
 
 
@@ -119,7 +119,7 @@ sub unit_sql
 	my (undef, $n, $big) = @{ $UNIT_OF->{$k} };
 	my ($from, $to) = ($next_seed{$t}, $next_seed{$t} + $n);
 	$next_seed{$t} = $to + 1;
-	return "INSERT INTO $t (body) SELECT bitbm25.test_entropy_text(i, CASE WHEN i = $to THEN $big ELSE 2000 END) FROM generate_series($from, $to) i";
+	return "INSERT INTO $t (body) SELECT winnow.test_entropy_text(i, CASE WHEN i = $to THEN $big ELSE 2000 END) FROM generate_series($from, $to) i";
 }
 sub expand { map { /^(\d+)-(\d+)$/ ? ($1 .. $2) : length($_) ? $_ : () } split /,/, $_[0] }
 sub kv { my ($line, $key) = @_; return $line =~ /(?:^|\s)\Q$key\E=(\S+)/ ? $1 : undef }
@@ -132,17 +132,17 @@ sub fixture
 {
 	my ($k, %o) = @_;
 	$sql->('DROP TABLE IF EXISTS t');
-	$sql->("CREATE TABLE t (id serial, body text) WITH (vacuum_truncate = off, autovacuum_enabled = off); CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (max_mutable_segment_size = $UNIT_OF->{$k}[0], pending_analyzed = false)");
+	$sql->("CREATE TABLE t (id serial, body text) WITH (vacuum_truncate = off, autovacuum_enabled = off); CREATE INDEX t_idx ON t USING winnow (body) WITH (max_mutable_segment_size = $UNIT_OF->{$k}[0], pending_analyzed = false)");
 	$next_seed{t} = 1;
 	$sql->(unit_sql('t', $k)) for 1 .. 3;
 	return unless $o{free};
-	my $ids = $sql->("SELECT string_agg(chain_id::text, ',' ORDER BY chain_id) FROM (SELECT chain_id FROM bitbm25.test_manifest('t_idx'::regclass) ORDER BY chain_id LIMIT 2) s");
-	die 'fixture: the hand merge did not merge' unless $sql->("SELECT outcome FROM bitbm25.test_merge_run('t_idx'::regclass, ARRAY[$ids]::int8[], false, 1::int8 << 30, 1::int8 << 32)") eq 'merged';
-	$sql->(q{SELECT bitbm25.test_recycle('t_idx'::regclass)});
+	my $ids = $sql->("SELECT string_agg(chain_id::text, ',' ORDER BY chain_id) FROM (SELECT chain_id FROM winnow.test_manifest('t_idx'::regclass) ORDER BY chain_id LIMIT 2) s");
+	die 'fixture: the hand merge did not merge' unless $sql->("SELECT outcome FROM winnow.test_merge_run('t_idx'::regclass, ARRAY[$ids]::int8[], false, 1::int8 << 30, 1::int8 << 32)") eq 'merged';
+	$sql->(q{SELECT winnow.test_recycle('t_idx'::regclass)});
 	if (defined $o{leave})
 	{
-		my $free = $sql->(q{SELECT count(*) FROM bitbm25.test_page_map('t_idx'::regclass) WHERE state = 'free'});
-		$sql->("SELECT bitbm25.test_claim_private('t_idx'::regclass, " . ($free - $o{leave}) . ')') if $free > $o{leave};
+		my $free = $sql->(q{SELECT count(*) FROM winnow.test_page_map('t_idx'::regclass) WHERE state = 'free'});
+		$sql->("SELECT winnow.test_claim_private('t_idx'::regclass, " . ($free - $o{leave}) . ')') if $free > $o{leave};
 	}
 }
 # a background psql with injection_points_set_local in force, and its backend's pid
@@ -162,14 +162,14 @@ sub wake { my ($point) = @_; $sql->("SELECT injection_points_detach('$point'); S
 # test_page_map as one snapshot: block => 'state|chain'
 sub page_map
 {
-	return { map { split /\|/, $_, 2 } split /\n/, $sql->(q{SELECT block || '|' || state || '|' || chain_id FROM bitbm25.test_page_map('t_idx'::regclass) ORDER BY block}) };
+	return { map { split /\|/, $_, 2 } split /\n/, $sql->(q{SELECT block || '|' || state || '|' || chain_id FROM winnow.test_page_map('t_idx'::regclass) ORDER BY block}) };
 }
 sub blocks_in { my ($m, $re) = @_; return sort { $a <=> $b } grep { $m->{$_} =~ $re } keys %$m }
 sub count_in { my @b = blocks_in(@_); return scalar(@b) }
 sub file_blocks { $sql->(q{SELECT pg_relation_size('t_idx') / 8192}) }
-sub meta_blocks { $sql->(q{SELECT bitbm25.test_blocks('t_idx'::regclass)}) }
-sub chain_ids { split /,/, $sql->(q{SELECT coalesce(string_agg(chain_id::text, ',' ORDER BY chain_id), '') FROM bitbm25.test_manifest('t_idx'::regclass)}) }
-sub manifest_pages { return { map { split /\|/ } split /\n/, $sql->(q{SELECT chain_id || '|' || pages FROM bitbm25.test_manifest('t_idx'::regclass)}) } }
+sub meta_blocks { $sql->(q{SELECT winnow.test_blocks('t_idx'::regclass)}) }
+sub chain_ids { split /,/, $sql->(q{SELECT coalesce(string_agg(chain_id::text, ',' ORDER BY chain_id), '') FROM winnow.test_manifest('t_idx'::regclass)}) }
+sub manifest_pages { return { map { split /\|/ } split /\n/, $sql->(q{SELECT chain_id || '|' || pages FROM winnow.test_manifest('t_idx'::regclass)}) } }
 # the records of a case, in WAL order: [name, end LSN, pages] (the trace's lines of this index since byte `$from`; the flush's own swap, kind=flush, is no record of the case)
 sub records
 {
@@ -178,15 +178,15 @@ sub records
 	my $started = 0;
 	for my $line (split /\n/, slurp_file($node->logfile, $from))
 	{
-		next unless $line =~ /bitbm25 (?:swap|claim|manifest claim|insert merge): index=$oid\b/;
+		next unless $line =~ /winnow (?:swap|claim|manifest claim|insert merge): index=$oid\b/;
 		# a merge's records follow its selected line (what came before is the statement's flush)
 		if ($line =~ /phase=selected/) { $started = 1; @r = (); next }
 		next if !$started && $from_merge;
-		if ($line =~ /bitbm25 claim: index=$oid hold=(\d+) pages=(\S*) lsn=(\S+)/) { push @r, ["hold $1", $3, [expand($2)]] }
-		elsif ($line =~ /bitbm25 claim: index=$oid owner=(\d+) pages=(\S*) lsn=(\S+)/) { push @r, ['private claim', $3, [expand($2)]] }
+		if ($line =~ /winnow claim: index=$oid hold=(\d+) pages=(\S*) lsn=(\S+)/) { push @r, ["hold $1", $3, [expand($2)]] }
+		elsif ($line =~ /winnow claim: index=$oid owner=(\d+) pages=(\S*) lsn=(\S+)/) { push @r, ['private claim', $3, [expand($2)]] }
 		elsif ($line =~ /phase=claim pages=(\S*) .*claim_lsn=(\S+)/) { push @r, ['merge claim', $2, [expand($1)]] }
-		elsif ($line =~ /bitbm25 manifest claim: index=$oid .* pages=(\S*) .*lsn=(\S+)/) { push @r, ['manifest claim', $2, [expand($1)]] }
-		elsif ($line =~ /bitbm25 swap: .* kind=merge /) { push @r, ['merge swap', kv($line, 'lsn'), []] }
+		elsif ($line =~ /winnow manifest claim: index=$oid .* pages=(\S*) .*lsn=(\S+)/) { push @r, ['manifest claim', $2, [expand($1)]] }
+		elsif ($line =~ /winnow swap: .* kind=merge /) { push @r, ['merge swap', kv($line, 'lsn'), []] }
 	}
 	return @r;
 }
@@ -214,12 +214,12 @@ sub crash_case
 	# ---- captured before the case's records: the statement's flush made durable (a commit of
 	# another transaction), then every block's state, the free runs, the claims in flight and the manifest ----
 	$sql->('INSERT INTO wal_flush VALUES (0)');
-	my %cap = (map => page_map(), free_pages => $sql->(q{SELECT bitbm25.test_free_pages('t_idx'::regclass)}), ids => [chain_ids()], file => file_blocks(), meta => meta_blocks(),
+	my %cap = (map => page_map(), free_pages => $sql->(q{SELECT winnow.test_free_pages('t_idx'::regclass)}), ids => [chain_ids()], file => file_blocks(), meta => meta_blocks(),
 		bytes => $sql->(q{SELECT pg_relation_size('t_idx')}), manifest => manifest_pages());
 	my @inputs;
 	if ($c->{barrier})
 	{
-		my ($sel) = slurp_file($node->logfile, $log0) =~ /bitbm25 insert merge: index=$oid phase=selected inputs=([\d,]+)/;
+		my ($sel) = slurp_file($node->logfile, $log0) =~ /winnow insert merge: index=$oid phase=selected inputs=([\d,]+)/;
 		die "$label: no selected line in the trace" unless $sel;
 		@inputs = split /,/, $sel;
 	}
@@ -228,7 +228,7 @@ sub crash_case
 	my @free_s0 = blocks_in($cap{map}, qr/^free\|/);
 	if ($c->{private})
 	{
-		my $pages = $s->query_safe("SELECT bitbm25.test_claim_private('t_idx'::regclass, 40)");
+		my $pages = $s->query_safe("SELECT winnow.test_claim_private('t_idx'::regclass, 40)");
 		is(scalar(split /,/, $pages), 40, "$label: a claim of 40 pages, none of them ever written");
 	}
 	else
@@ -325,7 +325,7 @@ sub crash_case
 	my ($file, $meta) = (file_blocks(), meta_blocks());
 	my @spare = blocks_in($S1, qr/^spare\|/);
 	is(join(',', @spare), join(',', $meta < $file ? ($meta .. $file - 1) : ()), "$label: the spare tail is " . ($meta < $file ? "exactly [meta.blocks $meta, file $file), referenced by nothing" : "empty (meta.blocks $meta, file $file)"));
-	my $outside = $sql->(q{SELECT count(*) FROM bitbm25.test_page_map('t_idx'::regclass) WHERE NOT in_file});
+	my $outside = $sql->(q{SELECT count(*) FROM winnow.test_page_map('t_idx'::regclass) WHERE NOT in_file});
 	if ($c->{how} eq 'immediate, extension lost') { cmp_ok($outside, '>', 0, "$label: the recovered file is shorter than meta.blocks ($file < $meta): $outside blocks of the map are not in the file") }
 	else { is($outside, '0', "$label: every block of the map is in the file") }
 	if ($c->{point} && $c->{point} =~ /pre-extending/)
@@ -351,26 +351,26 @@ sub crash_case
 	if ($c->{how} eq 'immediate, extension lost')
 	{
 		my %dead = map { $_ => 1 } blocks_in($S1, qr/^in_flight\|/);
-		my @new = split /,/, $sql->(q{SELECT bitbm25.test_claim_private('t_idx'::regclass, 10)});
+		my @new = split /,/, $sql->(q{SELECT winnow.test_claim_private('t_idx'::regclass, 10)});
 		is(scalar(grep { $dead{$_} } @new), 0, "$label: a claim of 10 pages after recovery takes none of the dead claim's " . scalar(keys %dead) . ' pages: ' . join(',', @new[0, -1]));
 		cmp_ok(file_blocks(), '>=', meta_blocks(), "$label: the first claim extended the file to meta.blocks (" . meta_blocks() . ') before it recorded');
 		my $S4 = page_map();
 		is(count_in($S4, qr/^unaccounted\|/), 0, "$label: and no block of the map is unaccounted");
-		is($sql->(q{SELECT count(*) FROM bitbm25.test_page_map('t_idx'::regclass) WHERE NOT in_file}), '0', "$label: and every block of the map is in the file");
+		is($sql->(q{SELECT count(*) FROM winnow.test_page_map('t_idx'::regclass) WHERE NOT in_file}), '0', "$label: and every block of the map is in the file");
 	}
 
 	# ---- the results are exact ----
 	my @checked = checked('t');
 	is(exact_all('t_idx', undef, @checked), '', "$label: results are exact on every row");
-	is(join('; ', grep { $_ !~ /^ok/ } map { $sql->("SELECT bitbm25.test_reference_check('t_idx'::regclass, '$_')") } @checked), '', "$label: the pending representation agrees with the exactness reference");
-	$sql->(q{SELECT bitbm25.verify('t_idx'::regclass)});
+	is(join('; ', grep { $_ !~ /^ok/ } map { $sql->("SELECT winnow.test_reference_check('t_idx'::regclass, '$_')") } @checked), '', "$label: the pending representation agrees with the exactness reference");
+	$sql->(q{SELECT winnow.verify('t_idx'::regclass)});
 	pass("$label: verify is clean");
 
 	# ---- the next claim takes the spare tail before it extends the file again ----
 	if (@spare)
 	{
 		my $want = count_in($S1, qr/^free\|/) + @spare;
-		$sql->("SELECT bitbm25.test_claim_private('t_idx'::regclass, $want)");
+		$sql->("SELECT winnow.test_claim_private('t_idx'::regclass, $want)");
 		my $S3 = page_map();
 		is(join(',', map { $S3->{$_} } @spare), join(',', map { 'in_flight|0' } @spare), "$label: a claim of every free page and the tail takes the tail's blocks");
 		is(file_blocks(), $file, "$label: and the file is not extended: it is still $file blocks");
@@ -383,21 +383,21 @@ sub crash_case
 	my $S2 = page_map();
 	is(count_in($S2, qr/^(in_flight|released|unaccounted)\|/), 0, "$label: after one VACUUM no block is in flight, released or unaccounted: the crashed writer's claims are freed");
 	is(scalar(grep { exists $want{$_} } blocks_in($S2, qr/^retired\|/)), 0, "$label: and none of the swap's retired pages (the inputs', the old manifest's) is still retired") if $swapped;
-	$sql->(q{SELECT bitbm25.verify('t_idx'::regclass)});
-	$sql->("CREATE INDEX t_off ON t USING bitbm25 (body) WITH (max_mutable_segment_size = $UNIT_OF->{$c->{k}}[0], pending_analyzed = false)");
+	$sql->(q{SELECT winnow.verify('t_idx'::regclass)});
+	$sql->("CREATE INDEX t_off ON t USING winnow (body) WITH (max_mutable_segment_size = $UNIT_OF->{$c->{k}}[0], pending_analyzed = false)");
 	@checked = checked('t');
-	is($sql->("SELECT bitbm25.test_twin_rows('t_idx'::regclass, 't_off'::regclass, " . tin_array(@checked) . ", false)"), 'ok', "$label: it answers as a merge-off index built on the committed rows does, every row (I5)");
+	is($sql->("SELECT winnow.test_twin_rows('t_idx'::regclass, 't_off'::regclass, " . tin_array(@checked) . ", false)"), 'ok', "$label: it answers as a merge-off index built on the committed rows does, every row (I5)");
 	$sql->('DROP INDEX t_off');
-	$sql->(q{INSERT INTO t (body) SELECT bitbm25.test_entropy_text(i, 500) FROM generate_series(900000, 900300) i; DELETE FROM t WHERE id % 7 = 0; VACUUM t});
-	is($sql->(q{SELECT unaccounted FROM bitbm25.test_page_accounting('t_idx'::regclass)}), '0', "$label: after more work still no block is unaccounted");
+	$sql->(q{INSERT INTO t (body) SELECT winnow.test_entropy_text(i, 500) FROM generate_series(900000, 900300) i; DELETE FROM t WHERE id % 7 = 0; VACUUM t});
+	is($sql->(q{SELECT unaccounted FROM winnow.test_page_accounting('t_idx'::regclass)}), '0', "$label: after more work still no block is unaccounted");
 	is(exact_all('t_idx', undef, checked('t')), '', "$label: and results are exact on every row");
 }
 
 my @crashes = (
-	{ name => 'a merge claim over free runs', k => 128, free => 1, barrier => 'bitbm25-insert-merge-assembly', point => 'bitbm25-insert-merge-after-claim' },
-	{ name => 'a claim extending before its second hold', k => 256, free => 1, leave => 126, barrier => 'bitbm25-insert-merge-assembly', point => 'bitbm25-merge-claim-pre-extending' },
-	{ name => 'a manifest written, the metapage not', k => 128, free => 0, barrier => 'bitbm25-insert-merge-before-lock', point => 'bitbm25-insert-merge-in-publish' },
-	{ name => 'a swap published', k => 128, free => 0, barrier => 'bitbm25-insert-merge-before-lock', point => 'bitbm25-insert-merge-after-swap' },
+	{ name => 'a merge claim over free runs', k => 128, free => 1, barrier => 'winnow-insert-merge-assembly', point => 'winnow-insert-merge-after-claim' },
+	{ name => 'a claim extending before its second hold', k => 256, free => 1, leave => 126, barrier => 'winnow-insert-merge-assembly', point => 'winnow-merge-claim-pre-extending' },
+	{ name => 'a manifest written, the metapage not', k => 128, free => 0, barrier => 'winnow-insert-merge-before-lock', point => 'winnow-insert-merge-in-publish' },
+	{ name => 'a swap published', k => 128, free => 0, barrier => 'winnow-insert-merge-before-lock', point => 'winnow-insert-merge-after-swap' },
 	{ name => 'an oversized claim never written', k => 128, free => 0, private => 1 },
 );
 for my $c (@crashes)
@@ -424,7 +424,7 @@ $sql->(qq{
 	CREATE TABLE t (id int, body text);
 	INSERT INTO t SELECT $rows FROM generate_series(1, 3000) g;
 	CHECKPOINT;
-	CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace');
 });
 $node->stop('immediate');
 $node->start;

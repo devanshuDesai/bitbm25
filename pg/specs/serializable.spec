@@ -6,7 +6,7 @@ setup
 {
 	CREATE TABLE z (id int, body text);
 	INSERT INTO z SELECT g, 'pear ' || g FROM generate_series(1, 50) g;
-	CREATE INDEX z_idx ON z USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX z_idx ON z USING winnow (body) WITH (tokenizer = 'whitespace');
 }
 teardown	{ DROP TABLE z; }
 

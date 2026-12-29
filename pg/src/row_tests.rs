@@ -3,17 +3,17 @@
 
 #[pgrx::pg_schema]
 mod tests {
-    use bitbm25::{Decimal, Value};
+    use winnow::{Decimal, Value};
     use pgrx::prelude::*;
     use pgrx::PgRelation;
 
     use crate::descriptor::{read_descriptor, Descriptor, JsonKind};
     use crate::row::OwnedRow;
 
-    /// An empty table with these columns, a bitbm25 index over all of them (the descriptor alone
+    /// An empty table with these columns, a winnow index over all of them (the descriptor alone
     /// is read: no row goes through the index), and the descriptor.
     fn setup(cols: &str, index_cols: &str) -> Descriptor {
-        Spi::run(&format!("SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE d ({cols}); CREATE INDEX d_idx ON d USING bitbm25 ({index_cols})")).unwrap();
+        Spi::run(&format!("SELECT winnow.test_allow_any_shape(true); CREATE TABLE d ({cols}); CREATE INDEX d_idx ON d USING winnow ({index_cols})")).unwrap();
         let rel = unsafe { PgRelation::open_with_name("d_idx").unwrap() };
         (*read_descriptor(&rel, &crate::page::meta::read_meta(&rel))).clone()
     }
@@ -78,7 +78,7 @@ mod tests {
 
     #[pg_test]
     fn ranges_and_arrays() {
-        let d = setup("a int4range, b int8range, c int4[], t text[], k text[]", "a, b, c, t, k bitbm25_keyword_ops");
+        let d = setup("a int4range, b int8range, c int4[], t text[], k text[]", "a, b, c, t, k winnow_keyword_ops");
         let r = convert(&d, "SELECT 'empty'::int4range, '(,5]'::int8range, '{1,NULL,3}'::int4[], '{a,NULL,b}'::text[], '{x,y}'::text[]");
         let Value::Range(e) = &r.values[0] else { panic!("{:?}", r.values[0]) };
         assert!(e.flags.empty);
@@ -95,7 +95,7 @@ mod tests {
 
     #[pg_test]
     fn scalars_and_keyword() {
-        let d = setup("a int2, b int8, c bool, u uuid, k varchar(10), body text", "a, b, c, u, k bitbm25_keyword_ops, body");
+        let d = setup("a int2, b int8, c bool, u uuid, k varchar(10), body text", "a, b, c, u, k winnow_keyword_ops, body");
         let r = convert(&d, "SELECT -3::int2, 9000000000::int8, true, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, 'Kw', 'hello world'");
         assert_eq!(r.values[0], Value::Int(-3));
         assert_eq!(r.values[1], Value::Int(9_000_000_000));
@@ -125,12 +125,12 @@ mod tests {
         assert_eq!(text("f").as_deref(), Some("[1, 2]"));
         assert_eq!(text("g"), None);
         assert_eq!(text("d").as_deref(), Some("1.5"));
-        let col = |p: &str, k: bitbm25::ColumnKind| d.path_column(at(p), &k).unwrap();
-        assert_eq!(r.values[col("a", bitbm25::ColumnKind::Int) as usize], Value::Int(1));
-        assert_eq!(r.values[col("d", bitbm25::ColumnKind::Float) as usize], Value::Float(1.5));
-        assert!(r.impure.contains(&col("d", bitbm25::ColumnKind::Int)), "1.5 isn't a bigint");
-        assert_eq!(r.values[col("e", bitbm25::ColumnKind::Bool) as usize], Value::Bool(true));
-        assert_eq!(r.values[col("b.c", bitbm25::ColumnKind::Keyword) as usize], Value::Keyword(b"x".to_vec().into()));
+        let col = |p: &str, k: winnow::ColumnKind| d.path_column(at(p), &k).unwrap();
+        assert_eq!(r.values[col("a", winnow::ColumnKind::Int) as usize], Value::Int(1));
+        assert_eq!(r.values[col("d", winnow::ColumnKind::Float) as usize], Value::Float(1.5));
+        assert!(r.impure.contains(&col("d", winnow::ColumnKind::Int)), "1.5 isn't a bigint");
+        assert_eq!(r.values[col("e", winnow::ColumnKind::Bool) as usize], Value::Bool(true));
+        assert_eq!(r.values[col("b.c", winnow::ColumnKind::Keyword) as usize], Value::Keyword(b"x".to_vec().into()));
     }
 
     #[pg_test]

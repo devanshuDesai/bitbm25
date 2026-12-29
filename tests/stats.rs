@@ -1,7 +1,7 @@
 //! Two-phase search: N segments, each searched on its own with the statistics of all of them added
 //! up, give the same top-k and scores, bit for bit, as one index of every row.
 
-use bitbm25::{Analyzer, BuildOptions, Builder, CollectionStats, Part, Query, Search, Segment};
+use winnow::{Analyzer, BuildOptions, Builder, CollectionStats, Part, Query, Search, Segment};
 
 fn corpus(n: usize) -> Vec<String> {
     let mut s = 0x2545f4914f6cdd1du64;
@@ -75,7 +75,7 @@ fn split_segments_score_as_one_index() {
 /// The two-phase check over a two-field index, for a leaf on each field.
 #[test]
 fn two_field_split_parts() {
-    use bitbm25::{oracle, FieldSpec, Pred, Schema, SchemaId, TextValue, Weighting};
+    use winnow::{oracle, FieldSpec, Pred, Schema, SchemaId, TextValue, Weighting};
     let mut f = FieldSpec::new(Analyzer::whitespace());
     f.positions = true;
     let s = Schema::new(SchemaId::default(), vec![f; 2], vec![]);

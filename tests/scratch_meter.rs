@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 
-use bitbm25::{oracle, take_scratch_peak, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, Schema, SchemaId, TextValue, Value};
+use winnow::{oracle, take_scratch_peak, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, Schema, SchemaId, TextValue, Value};
 
 /// Two segments of a field with positions (a merge to a file spills its postings) and a keyword
 /// column (whose sections go through files too).
@@ -29,7 +29,7 @@ fn parts() -> Vec<Part> {
 
 #[test]
 fn scratch_counted_as_written() {
-    let dir = std::env::temp_dir().join(format!("bitbm25-scratch-meter-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("winnow-scratch-meter-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     take_scratch_peak();
     // positive control: a merge in memory writes no scratch file

@@ -1,16 +1,16 @@
-# bitbm25.verify
+# winnow.verify
 
 ## Signature
 
 ```sql
-bitbm25.verify(index regclass, deep boolean DEFAULT true) RETURNS void
+winnow.verify(index regclass, deep boolean DEFAULT true) RETURNS void
 ```
 
 VOLATILE, PARALLEL UNSAFE; EXECUTE revoked from PUBLIC (grant it as for amcheck).
 
 ## Arguments
 
-- `index`: a bitbm25 index.
+- `index`: a winnow index.
 - `deep`: true re-encodes every term of every segment (about a tenth of a build); false checks checksums and layout only.
 
 ## Returns
@@ -20,10 +20,10 @@ Nothing. It stops at the first problem and raises an error that names it. It che
 ## Example
 
 ```sql
-SELECT bitbm25.verify('posts_body_idx');
-SELECT bitbm25.verify('posts_body_idx', deep => false);
+SELECT winnow.verify('posts_body_idx');
+SELECT winnow.verify('posts_body_idx', deep => false);
 ```
 
 ## Errors
 
-`index-corrupted` for damage, `io-error` when a cache file can't be read or built, `reindex-required` for an index in a format this version can't read: the metapage layout, every segment's version, then the descriptor's encoding and analysis version, all before any segment or cache-file checksum, so an old index with a stale cache file is not reported as damaged. An exclusion of another format is `reindex-required` too, but `verify` reaches it only after that segment's checksums, so earlier damage is reported as `index-corrupted` first; an exclusion it can't decode is `index-corrupted`, `not-a-bitbm25-index`, `permission-denied` (needs SELECT on the table or the index's columns). On a standby, a page chain that doesn't read as its reference says is `replica-page-reused` (SQLSTATE 40001): replay reused the pages, so run it again.
+`index-corrupted` for damage, `io-error` when a cache file can't be read or built, `reindex-required` for an index in a format this version can't read: the metapage layout, every segment's version, then the descriptor's encoding and analysis version, all before any segment or cache-file checksum, so an old index with a stale cache file is not reported as damaged. An exclusion of another format is `reindex-required` too, but `verify` reaches it only after that segment's checksums, so earlier damage is reported as `index-corrupted` first; an exclusion it can't decode is `index-corrupted`, `not-a-winnow-index`, `permission-denied` (needs SELECT on the table or the index's columns). On a standby, a page chain that doesn't read as its reference says is `replica-page-reused` (SQLSTATE 40001): replay reused the pages, so run it again.

@@ -14,7 +14,7 @@ The engine refuses a merge of segments that needs more memory than the budget it
 
 ## Diagnose
 
-After a VACUUM, the index keeps more segments (`bitbm25.index_info(index)->'segments'`) than `target_segment_count` or the engine's merge plan asks for. Compare SHOW maintenance_work_mem with the segments' sizes there.
+After a VACUUM, the index keeps more segments (`winnow.index_info(index)->'segments'`) than `target_segment_count` or the engine's merge plan asks for. Compare SHOW maintenance_work_mem with the segments' sizes there.
 
 ## Fix
 
@@ -24,5 +24,5 @@ Raise maintenance_work_mem for the session that runs VACUUM (or autovacuum_work_
 
 ```
 ERROR:  this merge needs 805306368 bytes of memory, 67108864 given
-HINT:  Raise maintenance_work_mem (SET maintenance_work_mem = '1GB') and run the statement again.  See bitbm25 error merge-memory-budget.
+HINT:  Raise maintenance_work_mem (SET maintenance_work_mem = '1GB') and run the statement again.  See winnow error merge-memory-budget.
 ```

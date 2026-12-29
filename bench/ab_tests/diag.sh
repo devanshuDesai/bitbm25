@@ -28,10 +28,10 @@ check_kept() {
 	! /bin/ls -d "$AB_DIR"/run-* >/dev/null 2>&1 || fail "$what: a run directory is left behind"
 }
 
-# a build that did not compile bitbm25 (a stale binary): the old message said "see <build.log>", in
+# a build that did not compile winnow (a stale binary): the old message said "see <build.log>", in
 # the directory removed at exit
 for kind in engine analysis; do
-	FAKE_CARGO_NO_COMPILE=1 "$REPO/bench/${kind}_ab/ab.sh" "${kind}stale" 1 a=$c1 b=$c2 >"$WORK/${kind}stale.out" 2>&1 && fail "$kind: a build that did not compile bitbm25 was measured"
+	FAKE_CARGO_NO_COMPILE=1 "$REPO/bench/${kind}_ab/ab.sh" "${kind}stale" 1 a=$c1 b=$c2 >"$WORK/${kind}stale.out" 2>&1 && fail "$kind: a build that did not compile winnow was measured"
 	check_kept "$kind, stale build" "${kind}stale" "fake cargo build log marker"
 	FAKE_CARGO_FAIL=1 "$REPO/bench/${kind}_ab/ab.sh" "${kind}fail" 1 a=$c1 b=$c2 >"$WORK/${kind}fail.out" 2>&1 && fail "$kind: a build that failed was measured"
 	check_kept "$kind, failed build" "${kind}fail" "fake cargo build log marker" "fake cargo was told to fail"
@@ -40,7 +40,7 @@ done
 echo "SELECT 1" >"$WORK/setup.sql"
 echo "SELECT 1" >"$WORK/cases.txt"
 export AB_SETUP=$WORK/setup.sql AB_CASES=$WORK/cases.txt
-FAKE_CARGO_NO_COMPILE=1 AB_PORT=29963 "$REPO/bench/pg_ab/ab.sh" pgstale 1 a=$c1 b=$c2 >"$WORK/pgstale.out" 2>&1 && fail "Postgres: a build that did not compile pg_bitbm25 was measured"
+FAKE_CARGO_NO_COMPILE=1 AB_PORT=29963 "$REPO/bench/pg_ab/ab.sh" pgstale 1 a=$c1 b=$c2 >"$WORK/pgstale.out" 2>&1 && fail "Postgres: a build that did not compile pg_winnow was measured"
 check_kept "Postgres, stale build" pgstale "fake cargo build log marker"
 
 # a setup that fails: psql's error, after the server's log, is what is kept

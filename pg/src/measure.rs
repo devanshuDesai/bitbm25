@@ -1,5 +1,5 @@
 //! Read-only observers for measurement builds (feature `measure`; write-path R30): the SQL
-//! functions `bitbm25.measure_*`, the setting `bitbm25.trace_swaps`, and a counting global
+//! functions `winnow.measure_*`, the setting `winnow.trace_swaps`, and a counting global
 //! allocator. Test builds (`pg_test`, `injection_points`) have them too; release builds have none
 //! of it. Nothing here changes an index: `measure_hold_structure_lock` only holds a lock (and only
 //! a superuser may call it).
@@ -333,10 +333,10 @@ impl Drop for AmSite {
     }
 }
 
-/// `bitbm25.trace_swaps`: a LOG line per swap (Task 3: flushes and exclusion swaps).
+/// `winnow.trace_swaps`: a LOG line per swap (Task 3: flushes and exclusion swaps).
 pub(crate) static TRACE_SWAPS: GucSetting<bool> = GucSetting::<bool>::new(false);
 
-/// `bitbm25.measure_publication_gate` (I16; an `i32` advisory key, M13): 0 is off. Just before the
+/// `winnow.measure_publication_gate` (I16; an `i32` advisory key, M13): 0 is off. Just before the
 /// inserter merge's publication takes the structure lock it waits until it can take the advisory
 /// lock of this key shared (the benchmark's driver holds it exclusive), so a merge parks after its
 /// flush, assembly, claims and copy, and the competing hold starts then.
@@ -384,7 +384,7 @@ pub(crate) fn publication_gate(stop: &dyn Fn() -> bool) -> bool {
 
 pub(crate) fn register_gucs() {
     GucRegistry::define_int_guc(
-        c"bitbm25.measure_publication_gate",
+        c"winnow.measure_publication_gate",
         c"Measurement builds: parks the inserter merge's publication on an advisory lock.",
         c"Before an inserter merge's publication takes the structure lock it waits until it can take the advisory lock of this key shared; 0 is off.",
         &PUBLICATION_GATE,
@@ -394,7 +394,7 @@ pub(crate) fn register_gucs() {
         GucFlags::default(),
     );
     GucRegistry::define_bool_guc(
-        c"bitbm25.trace_swaps",
+        c"winnow.trace_swaps",
         c"Measurement builds: logs each swap of an index's manifest.",
         c"A LOG line per flush and exclusion swap: the index, the generation it published, its WAL position, who swapped and the segments it added.",
         &TRACE_SWAPS,
@@ -589,8 +589,8 @@ fn take_windows() -> Vec<Window> {
         pgrx::ereport!(
             PgLogLevel::ERROR,
             PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-            format!("extension-windows-overflowed: bitbm25.measure_extension_windows kept {WINDOW_ROWS} windows and dropped later ones"),
-            "Call bitbm25.measure_extension_windows() after every statement."
+            format!("extension-windows-overflowed: winnow.measure_extension_windows kept {WINDOW_ROWS} windows and dropped later ones"),
+            "Call winnow.measure_extension_windows() after every statement."
         );
     }
     out
@@ -633,7 +633,7 @@ impl Traced {
         let Traced { kind, before, added, removed } = self;
         let index = rel.oid().to_u32();
         pgrx::log!(
-            "bitbm25 swap: index={index} incarnation={incarnation} generation={generation} lsn={} kind={kind} who={who} op={} before={before} added={added} removed={removed} manifest_claim_lsn={} refused={}",
+            "winnow swap: index={index} incarnation={incarnation} generation={generation} lsn={} kind={kind} who={who} op={} before={before} added={added} removed={removed} manifest_claim_lsn={} refused={}",
             lsn_text(lsn),
             crate::maintenance::current_op(index),
             lsn_text(claim_lsn),
@@ -650,7 +650,7 @@ pub(crate) fn manifest_claim(rel: &PgRelation, incarnation: u64, generation: u64
     }
     let s = c.stats;
     pgrx::log!(
-        "bitbm25 manifest claim: index={} incarnation={incarnation} generation={generation} pages={} holds={} free_scans={} pre_extended={} hold_extended={} max_hold_extended={} lsn={}",
+        "winnow manifest claim: index={} incarnation={incarnation} generation={generation} pages={} holds={} free_scans={} pre_extended={} hold_extended={} max_hold_extended={} lsn={}",
         rel.oid().to_u32(),
         c.claim.pages.text(),
         s.holds,
@@ -663,10 +663,10 @@ pub(crate) fn manifest_claim(rel: &PgRelation, incarnation: u64, generation: u64
 }
 
 /// One hold of a claim over 64 pages, logged after its record and before the extension that may
-/// follow (`bitbm25-claim-pre-extending`): what t/010 judges durability by.
+/// follow (`winnow-claim-pre-extending`): what t/010 judges durability by.
 pub(crate) fn claim_hold(rel: &PgRelation, hold: u32, pages: &crate::page::alloc::Runs, lsn: u64) {
     if TRACE_SWAPS.get() {
-        pgrx::log!("bitbm25 claim: index={} hold={hold} pages={} lsn={}", rel.oid().to_u32(), pages.text(), lsn_text(lsn));
+        pgrx::log!("winnow claim: index={} hold={hold} pages={} lsn={}", rel.oid().to_u32(), pages.text(), lsn_text(lsn));
     }
 }
 
@@ -674,18 +674,18 @@ pub(crate) fn claim_hold(rel: &PgRelation, hold: u32, pages: &crate::page::alloc
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) fn claim_private(rel: &PgRelation, owner: u32, pages: &crate::page::alloc::Runs, lsn: u64) {
     if TRACE_SWAPS.get() {
-        pgrx::log!("bitbm25 claim: index={} owner={owner} pages={} lsn={}", rel.oid().to_u32(), pages.text(), lsn_text(lsn));
+        pgrx::log!("winnow claim: index={} owner={owner} pages={} lsn={}", rel.oid().to_u32(), pages.text(), lsn_text(lsn));
     }
 }
 
-// ---- the inserter merge's lines (`bitbm25 insert merge:`) ----
+// ---- the inserter merge's lines (`winnow insert merge:`) ----
 
 /// `phase=selected`, before assembly: the run the attempt admitted. The inputs, and the estimate by
 /// class: the engine's E1 to E12 by name (`PreparedMerge::estimate_terms`; E13 is the apart
 /// `bound=`), then the AM's A1 to A6 at planning's manifest size. `generation` and `manifest` are
 /// planning's, recorded when it captured the metadata, never read again. No pages: assembly
 /// hasn't fixed them yet.
-pub(crate) fn selected(rel: &PgRelation, merge: &::bitbm25::PreparedMerge, a: &crate::merge::Admission, generation: u64, manifest_bytes: u64) {
+pub(crate) fn selected(rel: &PgRelation, merge: &::winnow::PreparedMerge, a: &crate::merge::Admission, generation: u64, manifest_bytes: u64) {
     if !TRACE_SWAPS.get() {
         return;
     }
@@ -697,7 +697,7 @@ pub(crate) fn selected(rel: &PgRelation, merge: &::bitbm25::PreparedMerge, a: &c
     let class = |c: &str| c.split(' ').next().unwrap_or(c).to_string();
     let terms: Vec<String> = merge.estimate_terms().into_iter().map(|(c, b)| format!("{}:{b}", class(c))).chain(am.into_iter().flatten().map(|(c, b)| format!("{c}:{b}"))).collect();
     pgrx::log!(
-        "bitbm25 insert merge: index={} phase=selected inputs={} generation={generation} manifest={manifest_bytes} budget={} estimate={estimate} bound={bound} terms={}",
+        "winnow insert merge: index={} phase=selected inputs={} generation={generation} manifest={manifest_bytes} budget={} estimate={estimate} bound={bound} terms={}",
         rel.oid().to_u32(),
         ids.join(","),
         a.budget(),
@@ -731,7 +731,7 @@ pub(crate) fn claim_phase(rel: &PgRelation, end: ClaimEnd<'_>, s: &crate::page::
         ClaimEnd::Stopped => "stopped".to_string(),
     };
     pgrx::log!(
-        "bitbm25 insert merge: index={} phase=claim {what} holds={} free_scans={} pre_extended={} hold_extended={} max_hold_extended={} claim_lsn={}",
+        "winnow insert merge: index={} phase=claim {what} holds={} free_scans={} pre_extended={} hold_extended={} max_hold_extended={} claim_lsn={}",
         rel.oid().to_u32(),
         s.holds,
         s.free_scans,
@@ -749,7 +749,7 @@ pub(crate) fn grown_at_swap(rel: &PgRelation, a: &crate::merge::Admission, manif
         return;
     }
     let estimate = a.am(manifest_bytes).and_then(|am| a.engine().0.checked_add(am)).map_or_else(|| "none".to_string(), |n| n.to_string());
-    pgrx::log!("bitbm25 insert merge: index={} phase=grown at=swap manifest={manifest_bytes} estimate={estimate} budget={}", rel.oid().to_u32(), a.budget());
+    pgrx::log!("winnow insert merge: index={} phase=grown at=swap manifest={manifest_bytes} estimate={estimate} budget={}", rel.oid().to_u32(), a.budget());
 }
 
 /// `phase=end`, the attempt's last line: how it ended and the largest interval between two of its
@@ -757,7 +757,7 @@ pub(crate) fn grown_at_swap(rel: &PgRelation, a: &crate::merge::Admission, manif
 /// injection point returned, so a park never counts as a gap.
 pub(crate) fn attempt_end(index: u32, outcome: &str) {
     if TRACE_SWAPS.get() {
-        pgrx::log!("bitbm25 insert merge: index={index} phase=end outcome={outcome} max_check_gap_us={}", GAP_MAX.get());
+        pgrx::log!("winnow insert merge: index={index} phase=end outcome={outcome} max_check_gap_us={}", GAP_MAX.get());
     }
 }
 
@@ -842,7 +842,7 @@ pub(crate) fn took_workers(w: impl IntoIterator<Item = WorkerHeap>) {
 }
 
 #[pg_schema]
-mod bitbm25 {
+mod winnow {
     use super::*;
 
     /// Full counts this backend's count scans made since the last call (measurement builds).
@@ -897,7 +897,7 @@ mod bitbm25 {
     #[pg_extern(volatile, parallel_restricted)]
     #[allow(clippy::type_complexity)]
     fn measure_mappings(index: PgRelation) -> TableIterator<'static, (name!(slots, i64), name!(mapped_bytes, i64), name!(unlinked, i64), name!(unlinked_bytes, i64), name!(metadata_bytes, i64))> {
-        let rel = crate::am::open_bitbm25_index(index.oid());
+        let rel = crate::am::open_winnow_index(index.oid());
         let m = crate::view::mappings(&rel);
         TableIterator::once((m.slots as i64, m.mapped_bytes as i64, m.unlinked as i64, m.unlinked_bytes as i64, m.metadata_bytes as i64))
     }
@@ -906,7 +906,7 @@ mod bitbm25 {
     /// class of the engine's estimate with its bytes (`PreparedMerge::estimate_terms`).
     #[pg_extern(volatile, parallel_unsafe)]
     fn measure_estimate_terms(index: PgRelation, inputs: Vec<i64>) -> String {
-        let rel = crate::am::open_bitbm25_index(index.oid());
+        let rel = crate::am::open_winnow_index(index.oid());
         crate::merge::estimate_terms(&rel, &inputs.iter().map(|&i| i as u64).collect::<Vec<_>>())
     }
 
@@ -934,7 +934,7 @@ mod bitbm25 {
         index: PgRelation,
         query: &str,
     ) -> TableIterator<'static, (name!(participant, i32), name!(pid, i32), name!(peak, i64), name!(live, i64), name!(len, Option<i64>), name!(complete, bool))> {
-        let rel = crate::am::open_bitbm25_index(index.oid());
+        let rel = crate::am::open_winnow_index(index.oid());
         PARTICIPANTS.with(|p| p.borrow_mut().clear());
         // SPI refuses EXPLAIN when read-only (a utility statement counts as a write), so it runs
         // with read_only = false, but through SPI_execute itself: pgrx's update() first assigns the
@@ -991,7 +991,7 @@ mod bitbm25 {
     /// at that capture. Run it in a fresh backend (measurement builds).
     #[pg_extern(volatile, parallel_unsafe)]
     fn measure_single_reference(index: PgRelation, generation: i64, head: i64, tail: i64) -> TableIterator<'static, (name!(peak, i64), name!(retained, i64), name!(complete, bool))> {
-        let rel = crate::am::open_bitbm25_index(index.oid());
+        let rel = crate::am::open_winnow_index(index.oid());
         let base = LIVE.load(Relaxed);
         let outer = PEAK.swap(base, Relaxed);
         let seg = crate::view::single_reference(&rel, generation, head, tail);
@@ -1006,7 +1006,7 @@ mod bitbm25 {
     /// The pending list's rows in list order, from its records' heads (measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
     fn measure_pending_ids(index: PgRelation) -> TableIterator<'static, (name!(ordinal, i64), name!(tid, pg_sys::ItemPointerData))> {
-        let rel = crate::am::open_bitbm25_index(index.oid());
+        let rel = crate::am::open_winnow_index(index.oid());
         let meta = crate::page::meta::read_meta(&rel);
         let tids = crate::pending::tids(&rel, &meta.pending, meta.blocks);
         TableIterator::new(tids.into_iter().enumerate().map(|(i, id)| (i as i64, crate::ids::unpack(id))))
@@ -1015,7 +1015,7 @@ mod bitbm25 {
     /// Where every block of the index is (`test_page_accounting`'s columns; measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
     fn measure_page_accounting(index: PgRelation) -> TableIterator<'static, (name!(reachable, i64), name!(free, i64), name!(retired, i64), name!(in_flight, i64), name!(unaccounted, i64))> {
-        TableIterator::once(crate::page::blocks::page_accounting(&crate::am::open_bitbm25_index(index.oid())))
+        TableIterator::once(crate::page::blocks::page_accounting(&crate::am::open_winnow_index(index.oid())))
     }
 
     /// The metapage's generation and the manifest's segments, opening no segment, and the capture
@@ -1024,7 +1024,7 @@ mod bitbm25 {
     /// (measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
     fn measure_manifest_state(index: PgRelation) -> TableIterator<'static, (name!(generation, i64), name!(segments, i64), name!(incarnation, i64), name!(head, i64), name!(tail, i64), name!(free_runs, i64))> {
-        let rel = crate::am::open_bitbm25_index(index.oid());
+        let rel = crate::am::open_winnow_index(index.oid());
         let meta = crate::page::meta::read_meta(&rel);
         let m = crate::page::manifest::read_manifest(&rel, &meta);
         let key = crate::view::position_key;
@@ -1032,21 +1032,21 @@ mod bitbm25 {
     }
 
     /// The same values as `measure_manifest_state`'s first three (the metapage's incarnation and
-    /// generation, the manifest's segments), logged as one `bitbm25 anchor:` line carrying `label`
+    /// generation, the manifest's segments), logged as one `winnow anchor:` line carrying `label`
     /// (no whitespace) and returned: a quiescent reading the accounting replays the swap trace
     /// between (R18; measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
     fn measure_anchor(index: PgRelation, label: &str) -> TableIterator<'static, (name!(incarnation, i64), name!(generation, i64), name!(segments, i64))> {
         if label.is_empty() || label.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.measure_anchor's label is {label:?}: it must be non-empty, with no whitespace"))
+            crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("winnow.measure_anchor's label is {label:?}: it must be non-empty, with no whitespace"))
                 .hint("A label is one word the log line carries as label=<word>.")
                 .raise();
         }
-        let rel = crate::am::open_bitbm25_index(index.oid());
+        let rel = crate::am::open_winnow_index(index.oid());
         let meta = crate::page::meta::read_meta(&rel);
         let segments = crate::page::manifest::read_manifest(&rel, &meta).segments.len() as i64;
         let (incarnation, generation) = (meta.incarnation as i64, meta.generation as i64);
-        pgrx::log!("bitbm25 anchor: label={label} index={} incarnation={incarnation} generation={generation} segments={segments}", rel.oid().to_u32());
+        pgrx::log!("winnow anchor: label={label} index={} incarnation={incarnation} generation={generation} segments={segments}", rel.oid().to_u32());
         TableIterator::once((incarnation, generation, segments))
     }
 
@@ -1126,7 +1126,7 @@ mod bitbm25 {
     /// temporary files, counted as they are written (measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
     fn measure_scratch_peak() -> i64 {
-        ::bitbm25::take_scratch_peak() as i64
+        ::winnow::take_scratch_peak() as i64
     }
 
     /// Takes the index's structure lock, waits for the advisory lock `signal_key` (which the
@@ -1138,11 +1138,11 @@ mod bitbm25 {
     fn measure_hold_structure_lock(index: PgRelation, signal_key: i64, reacquire: i32) -> f64 {
         // SAFETY: reads the session's role.
         if !unsafe { pg_sys::superuser() } {
-            crate::diag::Diag::new("permission-denied", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, "bitbm25.measure_hold_structure_lock holds an index's structure lock: only a superuser may call it")
+            crate::diag::Diag::new("permission-denied", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, "winnow.measure_hold_structure_lock holds an index's structure lock: only a superuser may call it")
                 .hint("Call it as a superuser (measurement builds only).")
                 .raise();
         }
-        let rel = crate::am::open_bitbm25_index(index.oid());
+        let rel = crate::am::open_winnow_index(index.oid());
         let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
         Spi::run(&format!("SELECT pg_advisory_lock({signal_key})")).unwrap_or_else(|e| panic!("{e}"));
         drop(guard);

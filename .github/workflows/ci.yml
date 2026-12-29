@@ -201,7 +201,7 @@ jobs:
           version: "18.7"
           sha256: 441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd
       # The two share pgrx's config.toml, and each wrote or restored one that names itself alone.
-      - name: pg_bitbm25 in both, with the same features
+      - name: pg_winnow in both, with the same features
         working-directory: pg
         run: |
           cargo pgrx init --pg17="$OLD/bin/pg_config" --pg18="$NEW/bin/pg_config"
@@ -213,7 +213,7 @@ jobs:
         timeout-minutes: 30
         working-directory: pg
         env:
-          BITBM25_OLD_INSTALL: ${{ env.OLD }}
+          WINNOW_OLD_INSTALL: ${{ env.OLD }}
         run: |
           set -o pipefail
           make installcheck PG_CONFIG="$NEW/bin/pg_config" ISOLATION= PROVE_FLAGS=-v \

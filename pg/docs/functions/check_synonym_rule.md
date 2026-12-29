@@ -1,9 +1,9 @@
-# bitbm25.check_synonym_rule
+# winnow.check_synonym_rule
 
 ## Signature
 
 ```sql
-bitbm25.check_synonym_rule(rule text) RETURNS boolean
+winnow.check_synonym_rule(rule text) RETURNS boolean
 ```
 
 IMMUTABLE, PARALLEL SAFE, STRICT.
@@ -19,7 +19,7 @@ True for a valid rule; otherwise raises `synonym-rule-invalid` saying where (for
 ## Example
 
 ```sql
-CREATE TABLE rules (rule text CHECK (bitbm25.check_synonym_rule(rule)));
+CREATE TABLE rules (rule text CHECK (winnow.check_synonym_rule(rule)));
 ```
 
 ## Errors

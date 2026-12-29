@@ -7,7 +7,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering::Relaxed;
 
-    use bitbm25::Value;
+    use winnow::Value;
     use pgrx::prelude::*;
     use pgrx::PgRelation;
     use serde_json::{json, Value as Json};
@@ -36,7 +36,7 @@ mod tests {
     }
 
     fn info(index: &str) -> Json {
-        Spi::get_one::<pgrx::JsonB>(&format!("SELECT bitbm25.index_info('{index}'::regclass)")).unwrap().unwrap().0
+        Spi::get_one::<pgrx::JsonB>(&format!("SELECT winnow.index_info('{index}'::regclass)")).unwrap().unwrap().0
     }
 
     /// `index_info`'s ranges: each cut (the first key column of every range's lower bound but the
@@ -67,20 +67,20 @@ mod tests {
     fn partition_by_invalid() {
         Spi::run("CREATE TABLE pv (id int, body text, tags text[] COLLATE \"C\", meta jsonb, k text, kc text COLLATE \"C\", r numrange)").unwrap();
         let refused = |cols: &str, by: &str| {
-            let f = fields(&format!("CREATE INDEX ON pv USING bitbm25 ({cols}) WITH (partition_by = '{by}')"));
+            let f = fields(&format!("CREATE INDEX ON pv USING winnow ({cols}) WITH (partition_by = '{by}')"));
             assert_eq!(f[0], "22023", "{f:?}");
             assert_eq!(f[1], format!("invalid value for index option \"partition_by\": \"{by}\""), "{f:?}");
-            assert!(f[3].ends_with("See bitbm25 error partition-by-invalid."), "{f:?}");
+            assert!(f[3].ends_with("See winnow error partition-by-invalid."), "{f:?}");
             f
         };
         let f = refused("body", "body");
         assert!(f[2].contains("\"body\"") && f[2].contains("text field"), "{f:?}");
-        let f = refused("body, tags bitbm25_keyword_ops", "tags");
+        let f = refused("body, tags winnow_keyword_ops", "tags");
         assert!(f[2].contains("\"tags\"") && f[2].contains("array"), "{f:?}");
         let f = refused("body, meta", "meta");
         assert!(f[2].contains("\"meta\"") && f[2].contains("jsonb"), "{f:?}");
         // a keyword under the database's default collation: its order isn't bytewise
-        let f = refused("body, k bitbm25_keyword_ops", "k");
+        let f = refused("body, k winnow_keyword_ops", "k");
         assert!(f[2].contains("\"k\"") && f[2].contains("collation") && f[3].contains("COLLATE \"C\""), "{f:?}");
         let f = refused("body, r", "r");
         assert!(f[2].contains("\"r\"") && f[2].contains("range"), "{f:?}");
@@ -89,9 +89,9 @@ mod tests {
         let f = refused("body, id", "id, id");
         assert!(f[2].contains("\"id\"") && f[2].contains("twice"), "{f:?}");
         // a keyword under C, and two columns; the HINT's form, COLLATE "C" on the index column
-        Spi::run("CREATE INDEX pv_idx ON pv USING bitbm25 (body, kc bitbm25_keyword_ops, id) WITH (partition_by = 'kc, id')").unwrap();
+        Spi::run("CREATE INDEX pv_idx ON pv USING winnow (body, kc winnow_keyword_ops, id) WITH (partition_by = 'kc, id')").unwrap();
         assert_eq!(info("pv_idx")["partition_by"]["columns"], json!(["kc", "id"]));
-        Spi::run("CREATE INDEX pv_k_idx ON pv USING bitbm25 (body, k COLLATE \"C\" bitbm25_keyword_ops) WITH (partition_by = 'k')").unwrap();
+        Spi::run("CREATE INDEX pv_k_idx ON pv USING winnow (body, k COLLATE \"C\" winnow_keyword_ops) WITH (partition_by = 'k')").unwrap();
         assert_eq!(info("pv_k_idx")["partition_by"]["columns"], json!(["k"]));
     }
 
@@ -100,7 +100,7 @@ mod tests {
     #[pg_test]
     fn partition_by_boundaries() {
         tenants("pt", 3);
-        Spi::run("CREATE INDEX pt_idx ON pt USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
+        Spi::run("CREATE INDEX pt_idx ON pt USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
         assert_eq!(source(), "sample");
         assert_eq!(ranges("pt_idx"), (vec![json!(2), json!(19), json!(61)], vec![8000, 2040, 5040, 4920]));
         Spi::run("ANALYZE pt; REINDEX INDEX pt_idx").unwrap();
@@ -127,7 +127,7 @@ mod tests {
         tenants("pe0", 3);
         Spi::run(
             "CREATE TABLE pe AS SELECT id, CASE WHEN id % 10 = 0 THEN NULL ELSE tenant END AS tenant, body FROM pe0;
-             CREATE INDEX pe_idx ON pe USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)",
+             CREATE INDEX pe_idx ON pe USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)",
         )
         .unwrap();
         let p = info("pe_idx")["partition_by"].clone();
@@ -143,7 +143,7 @@ mod tests {
         Spi::run(
             "CREATE TABLE pf (id int, f float8, body text);
              INSERT INTO pf SELECT i, CASE WHEN i % 7 = 0 THEN 'NaN' WHEN i % 11 = 0 THEN '-Infinity' ELSE (i % 100)::float8 END, 'w' || i % 9 FROM generate_series(1, 5000) i;
-             CREATE INDEX pf_idx ON pf USING bitbm25 (body, f) WITH (partition_by = 'f', target_segment_count = 4)",
+             CREATE INDEX pf_idx ON pf USING winnow (body, f) WITH (partition_by = 'f', target_segment_count = 4)",
         )
         .unwrap();
         let (cuts, rows) = ranges("pf_idx");
@@ -162,11 +162,11 @@ mod tests {
         tenants("ps", 60);
         Spi::run("SET maintenance_work_mem = '64kB'; SET max_parallel_maintenance_workers = 0").unwrap();
         crate::build::FILES.store(0, Relaxed);
-        Spi::run("CREATE INDEX ps_idx ON ps USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
+        Spi::run("CREATE INDEX ps_idx ON ps USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
         assert!(crate::build::FILES.load(Relaxed) > 8, "several files per range: {}", crate::build::FILES.load(Relaxed));
         assert_eq!(segments("ps_idx"), 4);
         assert_eq!(ranges("ps_idx").1, [8000, 2040, 5040, 4920]);
-        Spi::run("DROP INDEX ps_idx; CREATE INDEX ps_idx ON ps USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4, max_merged_segment_size = 64)").unwrap();
+        Spi::run("DROP INDEX ps_idx; CREATE INDEX ps_idx ON ps USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4, max_merged_segment_size = 64)").unwrap();
         assert!(segments("ps_idx") > 4, "{}", segments("ps_idx"));
         assert_eq!(ranges("ps_idx").1, [8000, 2040, 5040, 4920]);
     }
@@ -184,7 +184,7 @@ mod tests {
         .unwrap();
         let build = |memory: &str| {
             crate::build::FILES.store(0, Relaxed);
-            Spi::run(&format!("SET maintenance_work_mem = '{memory}'; CREATE INDEX pl_idx ON pl USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)")).unwrap();
+            Spi::run(&format!("SET maintenance_work_mem = '{memory}'; CREATE INDEX pl_idx ON pl USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)")).unwrap();
             let bytes = crate::testing::segment_bytes(&crate::testing::open_named("pl_idx"));
             Spi::run("DROP INDEX pl_idx").unwrap();
             (bytes, crate::build::FILES.load(Relaxed))
@@ -207,7 +207,7 @@ mod tests {
     }
 
     fn scored(table: &str, cond: &str) -> BTreeMap<i32, u32> {
-        let sql = format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE {cond}");
+        let sql = format!("SELECT id, winnow.score(ctid) FROM {table} WHERE {cond}");
         Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect())
     }
 
@@ -230,14 +230,14 @@ mod tests {
         tenants("pq", 12);
         Spi::run("CREATE TABLE pu AS SELECT * FROM pq; CREATE TABLE pp AS SELECT * FROM pq; ALTER TABLE pp SET (parallel_workers = 2); SET max_parallel_maintenance_workers = 0").unwrap();
         Spi::run(
-            "CREATE INDEX pq_idx ON pq USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4);
-             CREATE INDEX pu_idx ON pu USING bitbm25 (body, tenant)",
+            "CREATE INDEX pq_idx ON pq USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4);
+             CREATE INDEX pu_idx ON pu USING winnow (body, tenant)",
         )
         .unwrap();
         same_answers("pq", "pu");
         Spi::run("SET maintenance_work_mem = '96MB'; SET max_parallel_maintenance_workers = 2").unwrap();
         crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
-        Spi::run("CREATE INDEX pp_idx ON pp USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
+        Spi::run("CREATE INDEX pp_idx ON pp USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
         assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), 2);
         assert_eq!(ranges("pp_idx"), ranges("pq_idx"), "the participants route as the serial build");
         assert_eq!(segments("pp_idx"), 4);
@@ -249,7 +249,7 @@ mod tests {
     fn partition_by_default_ranges() {
         Spi::run("CREATE TABLE pd (id int, k int, body text); INSERT INTO pd SELECT i, i % 1000, 'w' || i % 7 FROM generate_series(1, 10000) i").unwrap();
         for (workers, want) in [(2, 8u16), (6, 12)] {
-            Spi::run(&format!("SET max_parallel_workers_per_gather = {workers}; DROP INDEX IF EXISTS pd_idx; CREATE INDEX pd_idx ON pd USING bitbm25 (body, k) WITH (partition_by = 'k')")).unwrap();
+            Spi::run(&format!("SET max_parallel_workers_per_gather = {workers}; DROP INDEX IF EXISTS pd_idx; CREATE INDEX pd_idx ON pd USING winnow (body, k) WITH (partition_by = 'k')")).unwrap();
             assert_eq!(desc("pd_idx").ranges.as_ref().expect("ranges").count, want);
             assert_eq!(ranges("pd_idx").1.len(), want as usize);
         }
@@ -262,7 +262,7 @@ mod tests {
         tenants("pfp", 3);
         Spi::run(
             "ALTER TABLE pfp ADD COLUMN other int; UPDATE pfp SET other = id % 5;
-             CREATE INDEX pfp_idx ON pfp USING bitbm25 (body, tenant, other) WITH (partition_by = 'tenant', target_segment_count = 4)",
+             CREATE INDEX pfp_idx ON pfp USING winnow (body, tenant, other) WITH (partition_by = 'tenant', target_segment_count = 4)",
         )
         .unwrap();
         let q = "SELECT count(*) FROM pfp WHERE body ==> 't1'";
@@ -276,7 +276,7 @@ mod tests {
         Spi::run("ALTER INDEX pfp_idx SET (partition_by = 'other')").unwrap();
         let f = fields(q);
         assert_eq!(f[0], "55000", "{f:?}");
-        assert!(f[2].contains("partition_by") && f[3].ends_with("See bitbm25 error reindex-required."), "{f:?}");
+        assert!(f[2].contains("partition_by") && f[3].ends_with("See winnow error reindex-required."), "{f:?}");
         Spi::run("REINDEX INDEX pfp_idx").unwrap();
         assert_eq!(info("pfp_idx")["partition_by"]["columns"], json!(["other"]));
         assert_eq!(count(q), n);
@@ -292,12 +292,12 @@ mod tests {
             let meta = crate::page::meta::read_meta(&rel);
             crate::page::chain::read_chain(&rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(e)).as_ref().to_vec()
         };
-        Spi::run("CREATE TABLE t (id int, body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE t (id int, body text); CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         let bytes = stored("t_idx");
         assert_eq!(bytes[..4], 4u32.to_le_bytes());
         assert_eq!(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(), PINNED);
         assert_eq!(desc("t_idx").base.fingerprint(), 0x525c_366a_122c_f96f);
-        Spi::run("CREATE TABLE t5 (id int, body text); INSERT INTO t5 SELECT i, 'w' FROM generate_series(1, 100) i; CREATE INDEX t5_idx ON t5 USING bitbm25 (body, id) WITH (partition_by = 'id', target_segment_count = 3)").unwrap();
+        Spi::run("CREATE TABLE t5 (id int, body text); INSERT INTO t5 SELECT i, 'w' FROM generate_series(1, 100) i; CREATE INDEX t5_idx ON t5 USING winnow (body, id) WITH (partition_by = 'id', target_segment_count = 3)").unwrap();
         assert_eq!(stored("t5_idx")[..4], 5u32.to_le_bytes());
         let d = desc("t5_idx");
         assert_eq!(crate::descriptor::Descriptor::decode(&d.encode(), &crate::row::key_types(&crate::testing::open_named("t5_idx"))), *d);
@@ -376,7 +376,7 @@ mod tests {
     #[pg_test]
     fn flush_per_range() {
         uniform("fr", 6400);
-        Spi::run("CREATE INDEX fr_idx ON fr USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
+        Spi::run("CREATE INDEX fr_idx ON fr USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
         let (cuts, _) = ranges("fr_idx");
         assert_eq!(ints(&cuts), [16, 32, 48]);
         let (before, gen) = (segments("fr_idx"), generation("fr_idx"));
@@ -399,8 +399,8 @@ mod tests {
         uniform("mr", 6400);
         Spi::run(
             "CREATE TABLE mu AS SELECT * FROM mr;
-             CREATE INDEX mr_idx ON mr USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4);
-             CREATE INDEX mu_idx ON mu USING bitbm25 (body, tenant)",
+             CREATE INDEX mr_idx ON mr USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4);
+             CREATE INDEX mu_idx ON mu USING winnow (body, tenant)",
         )
         .unwrap();
         // the build's four segments, one per range, stay apart
@@ -432,7 +432,7 @@ mod tests {
     #[pg_test]
     fn segments_pruned_explain() {
         uniform("sp", 8000);
-        Spi::run("CREATE INDEX sp_idx ON sp USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 8)").unwrap();
+        Spi::run("CREATE INDEX sp_idx ON sp USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 8)").unwrap();
         let q = "SELECT id FROM sp WHERE tenant = 5 AND body ==> 't1 OR t2 OR t3 OR t4'";
         let pruned = |sql: &str| property(&analyzed(sql), "Segments Pruned");
         assert!(count(&format!("SELECT count(*) FROM ({q}) x")) > 0);
@@ -451,7 +451,7 @@ mod tests {
         // under row-level security the engine's counters are hidden (R19)
         Spi::run(
             "ALTER TABLE sp ENABLE ROW LEVEL SECURITY; CREATE POLICY every ON sp USING (true);
-             CREATE ROLE bitbm25_spr; GRANT SELECT ON sp TO bitbm25_spr; SET ROLE bitbm25_spr",
+             CREATE ROLE winnow_spr; GRANT SELECT ON sp TO winnow_spr; SET ROLE winnow_spr",
         )
         .unwrap();
         let text = analyzed(q);
@@ -468,16 +468,16 @@ mod tests {
         Spi::connect(|c| c.select(&format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
     }
 
-    /// The first bitbm25 node's `cost` (startup or total) in EXPLAIN.
+    /// The first winnow node's `cost` (startup or total) in EXPLAIN.
     fn cost(sql: &str, cost: &str) -> f64 {
         fn find(n: &Json, cost: &str) -> Option<f64> {
-            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("bitbm25")) {
+            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("winnow")) {
                 return n[cost].as_f64();
             }
             n.get("Plans")?.as_array()?.iter().find_map(|k| find(k, cost))
         }
         let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) {sql}")).unwrap().unwrap().0;
-        find(&plan[0]["Plan"], cost).unwrap_or_else(|| panic!("no bitbm25 node: {plan}"))
+        find(&plan[0]["Plan"], cost).unwrap_or_else(|| panic!("no winnow node: {plan}"))
     }
 
     fn startup(sql: &str) -> f64 {
@@ -495,15 +495,15 @@ mod tests {
         uniform("ec", 8000);
         Spi::run(
             "CREATE TABLE ecu AS SELECT * FROM ec;
-             CREATE INDEX ec_idx ON ec USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 8);
-             CREATE INDEX ecu_idx ON ecu USING bitbm25 (body, tenant);
+             CREATE INDEX ec_idx ON ec USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 8);
+             CREATE INDEX ecu_idx ON ecu USING winnow (body, tenant);
              ANALYZE ec, ecu",
         )
         .unwrap();
         assert_eq!((segments("ec_idx"), segments("ecu_idx")), (8, 1));
         let filtered = |t: &str| format!("SELECT id FROM {t} WHERE tenant = 5 AND body ==> 't1 OR t2'");
         let all = |t: &str| format!("SELECT id FROM {t} WHERE body ==> 't1 OR t2'");
-        let top = |t: &str| format!("SELECT id FROM {t} WHERE tenant = 5 AND body ==> 't1 OR t2' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+        let top = |t: &str| format!("SELECT id FROM {t} WHERE tenant = 5 AND body ==> 't1 OR t2' ORDER BY winnow.score(ctid) DESC LIMIT 10");
         // unordered, the startup is opening the segments: one of eight
         assert_eq!(startup(&filtered("ec")) * 8.0, startup(&all("ec")));
         // the search's postings too: an ordered scan's startup holds its search (the ordered path
@@ -517,7 +517,7 @@ mod tests {
         // the bounds are statistics of rows: under row-level security no segment is pruned
         Spi::run(
             "ALTER TABLE ec ENABLE ROW LEVEL SECURITY; CREATE POLICY every ON ec USING (true);
-             CREATE ROLE bitbm25_ecr; GRANT SELECT ON ec TO bitbm25_ecr; SET ROLE bitbm25_ecr",
+             CREATE ROLE winnow_ecr; GRANT SELECT ON ec TO winnow_ecr; SET ROLE winnow_ecr",
         )
         .unwrap();
         let (f, a) = (startup(&filtered("ec")), startup(&all("ec")));
@@ -525,8 +525,8 @@ mod tests {
         assert_eq!(f, a, "row-level security: every segment counted");
         // SELECT on the columns the query reads (Postgres's acl_ok for its own statistics): pruned
         Spi::run(
-            "ALTER TABLE ec DISABLE ROW LEVEL SECURITY; REVOKE SELECT ON ec FROM bitbm25_ecr;
-             GRANT SELECT (id, tenant, body) ON ec TO bitbm25_ecr; SET ROLE bitbm25_ecr",
+            "ALTER TABLE ec DISABLE ROW LEVEL SECURITY; REVOKE SELECT ON ec FROM winnow_ecr;
+             GRANT SELECT (id, tenant, body) ON ec TO winnow_ecr; SET ROLE winnow_ecr",
         )
         .unwrap();
         let (f, a) = (startup(&filtered("ec")), startup(&all("ec")));
@@ -541,7 +541,7 @@ mod tests {
     #[pg_test]
     fn index_info_ranges() {
         uniform("ir", 6400);
-        Spi::run("CREATE INDEX ir_idx ON ir USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
+        Spi::run("CREATE INDEX ir_idx ON ir USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
         more("ir", 10_001, 900, 64, 9);
         flush("ir_idx");
         let p = info("ir_idx")["partition_by"].clone();
@@ -555,12 +555,12 @@ mod tests {
         assert_eq!(p["ranges"][1]["upper"], json!([32]), "{p}");
         Spi::run(
             "ALTER TABLE ir ENABLE ROW LEVEL SECURITY; CREATE POLICY every ON ir USING (true);
-             CREATE ROLE bitbm25_irr; GRANT SELECT ON ir TO bitbm25_irr; CREATE ROLE bitbm25_irn; SET ROLE bitbm25_irr",
+             CREATE ROLE winnow_irr; GRANT SELECT ON ir TO winnow_irr; CREATE ROLE winnow_irn; SET ROLE winnow_irr",
         )
         .unwrap();
         let h = info("ir_idx")["partition_by"].clone();
-        Spi::run("SET ROLE bitbm25_irn").unwrap();
-        let f = fields("SELECT bitbm25.index_info('ir_idx'::regclass)");
+        Spi::run("SET ROLE winnow_irn").unwrap();
+        let f = fields("SELECT winnow.index_info('ir_idx'::regclass)");
         Spi::run("RESET ROLE").unwrap();
         assert_eq!(h["hidden"], json!("row-level security"), "{h}");
         assert_eq!(h["columns"], json!(["tenant"]), "{h}");
@@ -581,8 +581,8 @@ mod tests {
             "CREATE TABLE mc (id int, a int, b int, body text);
              INSERT INTO mc SELECT i, i % 6, i % 50, 't' || i % 300 || ' t' || i * 7 % 300 FROM generate_series(1, 6000) i;
              CREATE TABLE mcu AS SELECT * FROM mc;
-             CREATE INDEX mc_idx ON mc USING bitbm25 (body, a, b) WITH (partition_by = 'a, b', target_segment_count = 8);
-             CREATE INDEX mcu_idx ON mcu USING bitbm25 (body, a, b)",
+             CREATE INDEX mc_idx ON mc USING winnow (body, a, b) WITH (partition_by = 'a, b', target_segment_count = 8);
+             CREATE INDEX mcu_idx ON mcu USING winnow (body, a, b)",
         )
         .unwrap();
         for round in 0..12u32 {
@@ -614,7 +614,7 @@ mod tests {
     #[pg_test]
     fn estimate_lets_go_of_merged_segments() {
         uniform("lg", 6400);
-        Spi::run("CREATE INDEX lg_idx ON lg USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4); ANALYZE lg").unwrap();
+        Spi::run("CREATE INDEX lg_idx ON lg USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4); ANALYZE lg").unwrap();
         let oid = open("lg_idx").oid();
         Spi::run("EXPLAIN SELECT id FROM lg WHERE tenant = 5 AND body ==> 't1 OR t2'").unwrap();
         let before = generation("lg_idx");

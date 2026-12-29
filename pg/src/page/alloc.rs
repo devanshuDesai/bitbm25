@@ -224,15 +224,15 @@ pub(crate) enum Points {
 impl Points {
     fn repaired(self) -> &'static std::ffi::CStr {
         match self {
-            Points::Merge => c"bitbm25-merge-claim-repaired",
-            Points::Generic => c"bitbm25-claim-repaired",
+            Points::Merge => c"winnow-merge-claim-repaired",
+            Points::Generic => c"winnow-claim-repaired",
         }
     }
 
     fn pre_extending(self) -> &'static std::ffi::CStr {
         match self {
-            Points::Merge => c"bitbm25-merge-claim-pre-extending",
-            Points::Generic => c"bitbm25-claim-pre-extending",
+            Points::Merge => c"winnow-merge-claim-pre-extending",
+            Points::Generic => c"winnow-claim-pre-extending",
         }
     }
 }
@@ -351,7 +351,7 @@ fn claim_or_raise(rel: &PgRelation, n: u32, reserve: usize, admit: &dyn Fn(u64) 
 }
 
 fn metapage_full(m: &Meta) -> ! {
-    crate::diag::Diag::new("metapage-full", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, "bitbm25 metapage is full")
+    crate::diag::Diag::new("metapage-full", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, "winnow metapage is full")
         .detail(format!("{} pages are claimed by writers in flight.", m.in_flight.iter().map(|c| c.pages.len()).sum::<usize>()))
         .hint("Run VACUUM on the table: it frees the claims of writers that died.")
         .raise()
@@ -752,7 +752,7 @@ pub(crate) fn take_done(in_flight: &mut Vec<Claim>, done: &Runs) {
 
 
 /// Test builds: the claim trace (I11, finding 9): each hold of every claim, recorded after the hold
-/// (never under the metapage lock) while `bitbm25.test_claim_trace` is on, for `test_claim_holds()`
+/// (never under the metapage lock) while `winnow.test_claim_trace` is on, for `test_claim_holds()`
 /// to drain. The setting is an interval of observation: a large fixture makes more claims than the
 /// rows hold, and a trace that fills up raises when read, never drops a row silently.
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -821,7 +821,7 @@ pub(crate) mod trace {
             if !crate::mutations::TEST_CLAIM_TRACE.get() {
                 return;
             }
-            crate::mutations::mark("bitbm25-mutation:test_claim_trace");
+            crate::mutations::mark("winnow-mutation:test_claim_trace");
             HOLDS.with(|rows| {
                 let mut rows = rows.borrow_mut();
                 if rows.len() >= ROWS {
@@ -840,7 +840,7 @@ pub(crate) mod trace {
     pub(crate) fn drain() -> Result<Vec<Hold>, String> {
         let rows = HOLDS.with(|r| std::mem::take(&mut *r.borrow_mut()));
         if OVERFLOWED.replace(false) {
-            return Err(format!("the claim trace filled up: more than {ROWS} holds since the last read (bitbm25.test_claim_trace is for an interval of observation)"));
+            return Err(format!("the claim trace filled up: more than {ROWS} holds since the last read (winnow.test_claim_trace is for an interval of observation)"));
         }
         Ok(rows)
     }
@@ -946,12 +946,12 @@ pub(crate) fn record(m: &mut Meta, c: &Claim) {
 /// past it is no one's.
 pub(crate) fn extend(rel: &PgRelation, m: &mut Meta, n: u32, max_new: u32) -> (Vec<pg_sys::BlockNumber>, u32) {
     // where a Postgres ERROR (a full disk) meets the locked metapage in both callers (t/058)
-    crate::inject::injection_point(c"bitbm25-extend-locked");
+    crate::inject::injection_point(c"winnow-extend-locked");
     // SAFETY: the relation's extension lock, held across the size read and the extension.
     unsafe { pg_sys::LockRelationForExtension(rel.as_ptr(), pg_sys::ExclusiveLock as pg_sys::LOCKMODE) };
     let mut size = nblocks(rel);
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-    crate::inject::injection_point(c"bitbm25-extend-sized");
+    crate::inject::injection_point(c"winnow-extend-sized");
     // a caller that didn't repair (none should): never hand out a block past the file's end
     while size < m.blocks {
         let got = extend_by(rel, m.blocks - size, true).1;

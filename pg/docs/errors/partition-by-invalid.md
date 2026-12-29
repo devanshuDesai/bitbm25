@@ -15,10 +15,10 @@ must have an order the index keeps as Postgres orders them. It was given a name 
 the index's columns, a column twice, or a column that can't be a key:
 
 - a text field (a `text` column indexed for search) or a `jsonb` column;
-- an array column (`text[]` under `bitbm25_keyword_ops`, `int4[]`, ...), whose rows hold several
+- an array column (`text[]` under `winnow_keyword_ops`, `int4[]`, ...), whose rows hold several
   values;
 - a range column (`numrange`, `tstzrange`, ...);
-- a keyword column (`bitbm25_keyword_ops`) under a collation other than `C` or `POSIX`, the
+- a keyword column (`winnow_keyword_ops`) under a collation other than `C` or `POSIX`, the
   database's default included: ranges follow Postgres's order, which only those collations give
   bytewise.
 
@@ -35,7 +35,7 @@ Name a column the index covers as a key, add it to the index, or index a keyword
 `COLLATE "C"`:
 
 ```
-CREATE INDEX ON docs USING bitbm25 (body, tenant COLLATE "C" bitbm25_keyword_ops) WITH (partition_by = 'tenant');
+CREATE INDEX ON docs USING winnow (body, tenant COLLATE "C" winnow_keyword_ops) WITH (partition_by = 'tenant');
 ```
 
 ## Example
@@ -43,5 +43,5 @@ CREATE INDEX ON docs USING bitbm25 (body, tenant COLLATE "C" bitbm25_keyword_ops
 ```
 ERROR:  invalid value for index option "partition_by": "tenant"
 DETAIL:  Column "tenant" is a keyword under collation "default", whose order isn't bytewise.
-HINT:  Index it with COLLATE "C" (or "POSIX"), as in (tenant COLLATE "C" bitbm25_keyword_ops): key ranges follow Postgres's order, which only those collations give bytewise.  See bitbm25 error partition-by-invalid.
+HINT:  Index it with COLLATE "C" (or "POSIX"), as in (tenant COLLATE "C" winnow_keyword_ops): key ranges follow Postgres's order, which only those collations give bytewise.  See winnow error partition-by-invalid.
 ```

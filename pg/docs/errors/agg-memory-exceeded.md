@@ -6,7 +6,7 @@ versions failed there with this error.
 
 ## Message (older versions)
 
-bitbm25 aggregate needs more memory than its budget of N bytes (4 × work_mem)
+winnow aggregate needs more memory than its budget of N bytes (4 × work_mem)
 
 ## SQLSTATE
 
@@ -33,7 +33,7 @@ of a very large group can end that way.
 ## Fix
 
 Upgrade. In an older version, raise `work_mem` for the statement to at least the HINT's value, or let
-Postgres aggregate: `SET bitbm25.enable_aggregate_scan = off`. With the setting off, a statement with
+Postgres aggregate: `SET winnow.enable_aggregate_scan = off`. With the setting off, a statement with
 `==>` inside an aggregate's `FILTER` fails in a version that can't evaluate `==>` row by row.
 
 An aggregate that writes temporary files is slower than one that fits. To keep one in memory, raise
@@ -42,7 +42,7 @@ An aggregate that writes temporary files is slower than one that fits. To keep o
 ## Example
 
 ```
-ERROR:  bitbm25 aggregate needs more memory than its budget of 262144 bytes (4 × work_mem)
+ERROR:  winnow aggregate needs more memory than its budget of 262144 bytes (4 × work_mem)
 DETAIL:  1172168 bytes in use when the budget was passed
-HINT:  SET work_mem = '287kB' or more, or SET bitbm25.enable_aggregate_scan = off.  See bitbm25 error agg-memory-exceeded.
+HINT:  SET work_mem = '287kB' or more, or SET winnow.enable_aggregate_scan = off.  See winnow error agg-memory-exceeded.
 ```

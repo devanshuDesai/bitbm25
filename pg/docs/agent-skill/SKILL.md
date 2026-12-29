@@ -1,25 +1,25 @@
 ---
-name: pg-bitbm25
-description: Search, rank, highlight and diagnose full-text queries in Postgres with the pg_bitbm25 extension (bitbm25 indexes, the ==> operator, TINQL query text, bitbm25.score). Use when writing or debugging queries against a bitbm25 index, choosing index options, or reading a bitbm25 error.
+name: pg-winnow
+description: Search, rank, highlight and diagnose full-text queries in Postgres with the pg_winnow extension (winnow indexes, the ==> operator, TINQL query text, winnow.score). Use when writing or debugging queries against a winnow index, choosing index options, or reading a winnow error.
 ---
 
-# pg_bitbm25 for agents
+# pg_winnow for agents
 
 When results look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`.
 
 ## Querying
 
 ```sql
-CREATE INDEX posts_body_idx ON posts USING bitbm25 (body) WITH (stemmer = 'en', positions = true);
+CREATE INDEX posts_body_idx ON posts USING winnow (body) WITH (stemmer = 'en', positions = true);
 
-SELECT id, bitbm25.score(ctid) AS s, bitbm25.highlight(body)
+SELECT id, winnow.score(ctid) AS s, winnow.highlight(body)
 FROM posts WHERE body ==> 'apple pie' ORDER BY s DESC LIMIT 10;
 ```
 
-- `column ==> 'tinql'` needs a bitbm25 index on the column. Search in `WHERE`, where the index finds the rows. In a select list, `CASE`, `ORDER BY`, `FILTER`, `HAVING` or `RETURNING`, on an outer query's row in a correlated subquery, and on the output of a subquery with `LIMIT`, it gives the same answer, but tests each row.
-- `bitbm25.score(ctid)` is the row's exact BM25 score for the `==>` on its table.
-- `bitbm25.highlight(body)`, `bitbm25.snippet(body)` with no `query =>` bind the statement's `==>` on the same column; elsewhere pass `query => '...'`.
-- `body ==> ANY (ARRAY['q1', 'q2'])` is one `==>` over the `OR` of its elements; `bitbm25.disjunction_max(ARRAY[title ==> 'q', body ==> 'q'], 0.3)` scores a row by its best element's score plus 0.3 times the other matching elements' scores; `bitbm25.alias(col, 'name')` indexes and searches one column under a second analysis; a join's `p.body ==> a.topics` works (scored in a nested loop or a `LATERAL` subquery).
+- `column ==> 'tinql'` needs a winnow index on the column. Search in `WHERE`, where the index finds the rows. In a select list, `CASE`, `ORDER BY`, `FILTER`, `HAVING` or `RETURNING`, on an outer query's row in a correlated subquery, and on the output of a subquery with `LIMIT`, it gives the same answer, but tests each row.
+- `winnow.score(ctid)` is the row's exact BM25 score for the `==>` on its table.
+- `winnow.highlight(body)`, `winnow.snippet(body)` with no `query =>` bind the statement's `==>` on the same column; elsewhere pass `query => '...'`.
+- `body ==> ANY (ARRAY['q1', 'q2'])` is one `==>` over the `OR` of its elements; `winnow.disjunction_max(ARRAY[title ==> 'q', body ==> 'q'], 0.3)` scores a row by its best element's score plus 0.3 times the other matching elements' scores; `winnow.alias(col, 'name')` indexes and searches one column under a second analysis; a join's `p.body ==> a.topics` works (scored in a nested loop or a `LATERAL` subquery).
 
 ## TINQL in one table
 
@@ -39,7 +39,7 @@ FROM posts WHERE body ==> 'apple pie' ORDER BY s DESC LIMIT 10;
 | one score for every match | `(shoes boots)^=1` (around the whole text only) |
 | at least n of a list | `AT LEAST 2 OF [a b c]`, `AT LEAST 50% OF [a b c d]` |
 
-Keywords are upper case. Phrases, spans and positional filters need `positions = true`. `bitbm25.maybe_quote(word)` makes any word safe to splice into TINQL.
+Keywords are upper case. Phrases, spans and positional filters need `positions = true`. `winnow.maybe_quote(word)` makes any word safe to splice into TINQL.
 
 ### From tsquery (no converter: rewrite)
 
@@ -55,20 +55,20 @@ Keywords are upper case. Phrases, spans and positional filters need `positions =
 
 ## Switches
 
-- Index options in `WITH (...)`, which a text column can override in `bitbm25_text_ops (...)`: the analysis options (`tokenizer`, `stemmer`, `stopwords`, `case_folding`, `accent_folding` and more), `search_<option>` for the query side, `positions`, `position_gaps`, `k1` and `b`. Only in `WITH (...)`: `max_mutable_segment_size`, `pending_analyzed` (inserts store analyzed terms, so queries and flushes don't analyze pending rows again), `merge_on_insert` (a statement that flushed merges once at its end, within `maintenance_work_mem`; read `bitbm25.backend_merges()` and `bitbm25.segment_count(index)`), `dead_percent_threshold`, `order_field`, `retired` (take an index out of planning without a rebuild). Rebuild when a change alters what the build recorded.
-- Settings: `bitbm25.enable_matcher_scan` (off: a query needing a bitbm25 matcher scan is an error; Postgres can still test a `==>` per row as a filter), `bitbm25.planner_warnings` (on: NOTICEs saying what wasn't pushed down), `bitbm25.fuzzy_transposition_cost` (2, TIN's; 1, ParadeDB's), `bitbm25.debug_multi_index` (forces how `==>` on several indexes combine; tests and comparisons).
+- Index options in `WITH (...)`, which a text column can override in `winnow_text_ops (...)`: the analysis options (`tokenizer`, `stemmer`, `stopwords`, `case_folding`, `accent_folding` and more), `search_<option>` for the query side, `positions`, `position_gaps`, `k1` and `b`. Only in `WITH (...)`: `max_mutable_segment_size`, `pending_analyzed` (inserts store analyzed terms, so queries and flushes don't analyze pending rows again), `merge_on_insert` (a statement that flushed merges once at its end, within `maintenance_work_mem`; read `winnow.backend_merges()` and `winnow.segment_count(index)`), `dead_percent_threshold`, `order_field`, `retired` (take an index out of planning without a rebuild). Rebuild when a change alters what the build recorded.
+- Settings: `winnow.enable_matcher_scan` (off: a query needing a winnow matcher scan is an error; Postgres can still test a `==>` per row as a filter), `winnow.planner_warnings` (on: NOTICEs saying what wasn't pushed down), `winnow.fuzzy_transposition_cost` (2, TIN's; 1, ParadeDB's), `winnow.debug_multi_index` (forces how `==>` on several indexes combine; tests and comparisons).
 
 ## Errors
 
-The HINT of an error raised through the extension's diagnostic catalog ends with `See bitbm25 error <id>.`. `SELECT bitbm25.explain_error('<id>')` returns the page (Message, SQLSTATE, Causes, Diagnose, Fix, Example); `bitbm25.explain_error('')` lists every id. `\set VERBOSITY verbose` shows the SQLSTATE and DETAIL. The `highlight-truncated` NOTICE means a stacking analyzer (n-grams) read only the start of a long text.
+The HINT of an error raised through the extension's diagnostic catalog ends with `See winnow error <id>.`. `SELECT winnow.explain_error('<id>')` returns the page (Message, SQLSTATE, Causes, Diagnose, Fix, Example); `winnow.explain_error('')` lists every id. `\set VERBOSITY verbose` shows the SQLSTATE and DETAIL. The `highlight-truncated` NOTICE means a stacking analyzer (n-grams) read only the start of a long text.
 
 ## Inspection
 
-- `bitbm25.explain_query(index, query, field)`: the analysis in force, the lowered query tree, each pattern's expansion, each term's `df` and weight, the field's statistics; a query that doesn't parse comes back as `{"error": ...}` instead of raising. `explain_query_text` prints it indented.
-- `bitbm25.index_info(index)`: options as stored and built, fields, columns, jsonb paths, generation, segments, pending rows, merge debt, metapage claims, cache files. `index_info_text` prints it.
-- `bitbm25.tokenize(text, index, field)`: the tokens a field makes of a text, with positions and byte ranges; `search => true` for the query side.
-- `bitbm25.highlight_info(text, query => ...)`: what a highlight marks, as data.
-- `EXPLAIN (VERBOSE)`: the scan's `Predicate`, `Sort Keys`, `Limit Hint`, `Not Pushed Down`; `bitbm25.highlight_bound(...)` where a highlight was bound.
-- `bitbm25.verify(index)`: the current segments, exclusions, pending list, descriptor and this server's cache files; stops at the first problem and repairs nothing (granted like amcheck).
+- `winnow.explain_query(index, query, field)`: the analysis in force, the lowered query tree, each pattern's expansion, each term's `df` and weight, the field's statistics; a query that doesn't parse comes back as `{"error": ...}` instead of raising. `explain_query_text` prints it indented.
+- `winnow.index_info(index)`: options as stored and built, fields, columns, jsonb paths, generation, segments, pending rows, merge debt, metapage claims, cache files. `index_info_text` prints it.
+- `winnow.tokenize(text, index, field)`: the tokens a field makes of a text, with positions and byte ranges; `search => true` for the query side.
+- `winnow.highlight_info(text, query => ...)`: what a highlight marks, as data.
+- `EXPLAIN (VERBOSE)`: the scan's `Predicate`, `Sort Keys`, `Limit Hint`, `Not Pushed Down`; `winnow.highlight_bound(...)` where a highlight was bound.
+- `winnow.verify(index)`: the current segments, exclusions, pending list, descriptor and this server's cache files; stops at the first problem and repairs nothing (granted like amcheck).
 
 Under row-level security, functions that print or choose by whole-index statistics (`explain_query`'s `df`, `index_info`'s jsonb paths, snippets' fragment choice) hide them, as `pg_stats` does; `score()` still uses them.

@@ -51,5 +51,5 @@ row out).
 ```
 ERROR:  lower bound cannot equal upper bound
 DETAIL:  cause = bounds-equal, function = width_bucket
-HINT:  The pushed GROUP BY expression or aggregate raised this on a stored value, as Postgres would on that row; check the data or the expression.  See bitbm25 error pushed-expression-error.
+HINT:  The pushed GROUP BY expression or aggregate raised this on a stored value, as Postgres would on that row; check the data or the expression.  See winnow error pushed-expression-error.
 ```

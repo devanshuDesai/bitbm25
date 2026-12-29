@@ -6,7 +6,7 @@
 //! read; or every line the search matches. Starting a search tests the index's terms against the
 //! query's patterns, so `search` counts a pattern's cost a term.
 //! usage: abench analyze <analyzer> <corpus> | highlight|search <analyzer> <query> <corpus>
-use bitbm25::{Analyzer, BuildOptions, Builder, Highlighter, Part, PositionGaps, Query, Search, TextValue};
+use winnow::{Analyzer, BuildOptions, Builder, Highlighter, Part, PositionGaps, Query, Search, TextValue};
 use std::ops::ControlFlow;
 use std::hash::{DefaultHasher, Hasher};
 use std::time::Instant;

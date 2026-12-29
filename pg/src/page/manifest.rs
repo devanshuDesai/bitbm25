@@ -34,8 +34,8 @@ pub(crate) struct SegmentEntry {
 }
 
 impl SegmentEntry {
-    pub(crate) fn stats(&self) -> bitbm25::SegmentStats {
-        bitbm25::SegmentStats::new(self.rows, self.excluded, self.chain.bytes)
+    pub(crate) fn stats(&self) -> winnow::SegmentStats {
+        winnow::SegmentStats::new(self.rows, self.excluded, self.chain.bytes)
     }
 }
 
@@ -200,7 +200,7 @@ struct In<'a>(&'a [u8]);
 impl In<'_> {
     fn take<const N: usize>(&mut self) -> [u8; N] {
         let Some((h, rest)) = self.0.split_at_checked(N) else {
-            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 manifest is corrupt (too short)").hint("Run REINDEX INDEX on the index.").raise();
+            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "winnow manifest is corrupt (too short)").hint("Run REINDEX INDEX on the index.").raise();
         };
         self.0 = rest;
         h.try_into().unwrap()
@@ -222,7 +222,7 @@ impl In<'_> {
     fn count(&mut self, entry: usize) -> u32 {
         let n = self.u32();
         if n as usize > self.0.len() / entry {
-            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 manifest is corrupt (a count past its bytes)").detail(format!("{n} entries of at least {entry} bytes each in {} bytes", self.0.len())).hint("Run REINDEX INDEX on the index.").raise();
+            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "winnow manifest is corrupt (a count past its bytes)").detail(format!("{n} entries of at least {entry} bytes each in {} bytes", self.0.len())).hint("Run REINDEX INDEX on the index.").raise();
         }
         n
     }
@@ -365,7 +365,7 @@ pub(crate) const WALK_STRIDE: u32 = 128;
 /// hold-off (R7, finding 2): the walk asks `stop` every `WALK_STRIDE` pages, the decoding every
 /// `DECODE_STRIDE` bytes (Codex M1), and once after `check_runs`, whose sorts
 /// `INSERT_MANIFEST_BYTES` bounds; None once it says stop. Test builds log the
-/// chain and its pages, and pause at `bitbm25-insert-merge-walk`, after the first page: planning's
+/// chain and its pages, and pause at `winnow-insert-merge-walk`, after the first page: planning's
 /// walk alone, never a flush's.
 pub(crate) fn read_manifest_with(rel: &PgRelation, meta: &Meta, stop: fn() -> bool) -> Option<Manifest> {
     if meta.manifest.pages == 0 && meta.manifest.bytes == 0 {
@@ -380,8 +380,8 @@ pub(crate) fn read_manifest_with(rel: &PgRelation, meta: &Meta, stop: fn() -> bo
     let mut stop_at = |ordinal: u32| {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         if ordinal == 1 {
-            pgrx::log!("bitbm25: planning walks manifest chain {} of {} pages", meta.manifest.chain_id, meta.manifest.pages);
-            crate::inject::injection_point(c"bitbm25-insert-merge-walk");
+            pgrx::log!("winnow: planning walks manifest chain {} of {} pages", meta.manifest.chain_id, meta.manifest.pages);
+            crate::inject::injection_point(c"winnow-insert-merge-walk");
         }
         ordinal % stride == 0 && stop()
     };
@@ -645,11 +645,11 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     check_runs(&after, &m, &own.pages).unwrap_or_else(|e| stamp_mismatch_error(e));
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     {
-        crate::mutations::swap_point(c"bitbm25-insert-merge-in-publish");
+        crate::mutations::swap_point(c"winnow-insert-merge-in-publish");
         crate::mutations::swap_error_at("before-meta");
     }
     // every swap's: the new manifest written, the metapage still naming the old one
-    crate::inject::injection_point(c"bitbm25-swap-before-meta");
+    crate::inject::injection_point(c"winnow-swap-before-meta");
     let (_, _lsn) = {
         #[cfg(feature = "measure")]
         let _window = crate::measure::open(crate::measure::Site::Swap);
@@ -660,7 +660,7 @@ pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swap
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     {
         crate::mutations::swap_error_at("after-meta");
-        crate::mutations::swap_point(c"bitbm25-insert-merge-after-swap");
+        crate::mutations::swap_point(c"winnow-insert-merge-after-swap");
     }
     #[cfg(feature = "measure")]
     if let Some(t) = traced {
@@ -717,7 +717,7 @@ pub(crate) enum Waiter {
 /// queued for it in the lock manager behind an autovacuum worker's `ambulkdelete` would have its
 /// deadlock check cancel the worker after `deadlock_timeout` (`ProcSleep`), so an inserter never
 /// queues: it tries `ConditionalLockPage`, and while the lock is busy sleeps on its latch under
-/// the wait event `Bitbm25StructureLock` (1 ms, doubling to 10 ms; each wait starts again at 1 ms),
+/// the wait event `WinnowStructureLock` (1 ms, doubling to 10 ms; each wait starts again at 1 ms),
 /// resets the latch and checks for interrupts, as `lazy_truncate_heap` polls for its lock. So a
 /// cancel, `statement_timeout` or `transaction_timeout` ends the wait and `lock_timeout` doesn't,
 /// and the waiter has no place in a queue: at each release another backend can take the lock

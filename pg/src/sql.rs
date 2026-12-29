@@ -3,22 +3,22 @@
 use pgrx::prelude::*;
 
 #[allow(unused_imports)] // named in `requires` below
-use crate::am::bitbm25_handler;
+use crate::am::winnow_handler;
 
 /// What the operator raises when a row reaches it: the planner found no index that says how to
-/// analyze its left side (one that did is a scan's leaf or a `bitbm25.match_bound` call by then).
+/// analyze its left side (one that did is a scan's leaf or a `winnow.match_bound` call by then).
 fn no_index() -> ! {
-    crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> has no bitbm25 index to read its left side with")
-        .hint("The left side must be a column or expression that a bitbm25 index of its own table holds: CREATE INDEX ON <table> USING bitbm25 (<column>). A partial index counts only if WHERE implies its predicate, and two indexes that read the column differently count only once one is dropped or retired. Over what a subquery computes, write the ==> inside it; in a UNION ALL, in each arm's WHERE.")
+    crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> has no winnow index to read its left side with")
+        .hint("The left side must be a column or expression that a winnow index of its own table holds: CREATE INDEX ON <table> USING winnow (<column>). A partial index counts only if WHERE implies its predicate, and two indexes that read the column differently count only once one is dropped or retired. Over what a subquery computes, write the ==> inside it; in a UNION ALL, in each arm's WHERE.")
         .raise()
 }
 
-/// `text ==> text`: whether the text matches the query, as the bitbm25 index of its left side
+/// `text ==> text`: whether the text matches the query, as the winnow index of its left side
 /// analyzes both. The planner's hooks answer it: in WHERE and ON by an index scan, elsewhere by
-/// `bitbm25.match_bound` on each row. The function itself runs only where no index was found.
+/// `winnow.match_bound` on each row. The function itself runs only where no index was found.
 #[pg_operator(stable, parallel_safe)]
 #[opname(==>)]
-fn bitbm25_match(_document: &str, _query: &str) -> bool {
+fn winnow_match(_document: &str, _query: &str) -> bool {
     no_index()
 }
 
@@ -26,23 +26,23 @@ fn bitbm25_match(_document: &str, _query: &str) -> bool {
 /// `position_gaps` says), answered as `text ==> text`.
 #[pg_operator(stable, parallel_safe)]
 #[opname(==>)]
-fn bitbm25_match_array(_document: pgrx::Array<&str>, _query: &str) -> bool {
+fn winnow_match_array(_document: pgrx::Array<&str>, _query: &str) -> bool {
     no_index()
 }
 
 // What the planner asks about a `==>` whose document no scan of its query level returns: the one of
 // Postgres's hooks for it that every such `==>` passes (`scan::elsewhere`).
 extension_sql!(
-    "CREATE FUNCTION bitbm25.match_support(internal) RETURNS internal IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'bitbm25_match_support';
-ALTER FUNCTION bitbm25_match(text, text) SUPPORT bitbm25.match_support;
-ALTER FUNCTION bitbm25_match_array(text[], text) SUPPORT bitbm25.match_support;",
+    "CREATE FUNCTION winnow.match_support(internal) RETURNS internal IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'winnow_match_support';
+ALTER FUNCTION winnow_match(text, text) SUPPORT winnow.match_support;
+ALTER FUNCTION winnow_match_array(text[], text) SUPPORT winnow.match_support;",
     name = "match_support",
-    requires = [bitbm25_match, bitbm25_match_array]
+    requires = [winnow_match, winnow_match_array]
 );
 
 /// The opclass parameters of a text field (opclass support function 1).
 #[pg_extern(immutable, parallel_safe)]
-fn bitbm25_text_options(relopts: pgrx::Internal) {
+fn winnow_text_options(relopts: pgrx::Internal) {
     if let Some(d) = relopts.unwrap() {
         // SAFETY: Postgres passes the local_relopts it is building.
         unsafe { crate::options::text_field_options(d.cast_mut_ptr()) }
@@ -51,7 +51,7 @@ fn bitbm25_text_options(relopts: pgrx::Internal) {
 
 /// Keyword, typed and jsonb columns take no opclass parameters (opclass support function 1).
 #[pg_extern(immutable, parallel_safe)]
-fn bitbm25_column_options(relopts: pgrx::Internal) {
+fn winnow_column_options(relopts: pgrx::Internal) {
     if let Some(d) = relopts.unwrap() {
         // SAFETY: as above.
         unsafe { crate::options::column_options(d.cast_mut_ptr()) }
@@ -62,27 +62,27 @@ fn bitbm25_column_options(relopts: pgrx::Internal) {
 // type and checked at build; `varchar` and `citext` resolve to the text opclass, being
 // binary-coercible to text.
 extension_sql!(
-    "CREATE OPERATOR CLASS bitbm25_text_ops DEFAULT FOR TYPE text USING bitbm25 AS
-         OPERATOR 1 ==> (text, text), FUNCTION 1 bitbm25_text_options(internal);
-     CREATE OPERATOR CLASS bitbm25_text_array_ops DEFAULT FOR TYPE text[] USING bitbm25 AS
-         OPERATOR 1 ==> (text[], text), FUNCTION 1 bitbm25_text_options(internal);
-     CREATE OPERATOR CLASS bitbm25_keyword_ops FOR TYPE anyelement USING bitbm25 AS
-         FUNCTION 1 bitbm25_column_options(internal);
-     CREATE OPERATOR CLASS bitbm25_column_ops DEFAULT FOR TYPE anyelement USING bitbm25 AS
-         FUNCTION 1 bitbm25_column_options(internal);
-     CREATE OPERATOR CLASS bitbm25_json_ops DEFAULT FOR TYPE jsonb USING bitbm25 AS
-         FUNCTION 1 bitbm25_column_options(internal);",
-    name = "bitbm25_text_ops",
-    requires = [bitbm25_handler, bitbm25_match, bitbm25_match_array, bitbm25_text_options, bitbm25_column_options]
+    "CREATE OPERATOR CLASS winnow_text_ops DEFAULT FOR TYPE text USING winnow AS
+         OPERATOR 1 ==> (text, text), FUNCTION 1 winnow_text_options(internal);
+     CREATE OPERATOR CLASS winnow_text_array_ops DEFAULT FOR TYPE text[] USING winnow AS
+         OPERATOR 1 ==> (text[], text), FUNCTION 1 winnow_text_options(internal);
+     CREATE OPERATOR CLASS winnow_keyword_ops FOR TYPE anyelement USING winnow AS
+         FUNCTION 1 winnow_column_options(internal);
+     CREATE OPERATOR CLASS winnow_column_ops DEFAULT FOR TYPE anyelement USING winnow AS
+         FUNCTION 1 winnow_column_options(internal);
+     CREATE OPERATOR CLASS winnow_json_ops DEFAULT FOR TYPE jsonb USING winnow AS
+         FUNCTION 1 winnow_column_options(internal);",
+    name = "winnow_text_ops",
+    requires = [winnow_handler, winnow_match, winnow_match_array, winnow_text_options, winnow_column_options]
 );
 
-// Everyone may call bitbm25.score (and the planner looks it up as the querying role); verify reads
+// Everyone may call winnow.score (and the planner looks it up as the querying role); verify reads
 // every page of an index, so like amcheck's checks it is the superuser's to grant; cache_bytes and
 // prewarm too.
 /// `==>`'s restriction selectivity (the operators' RESTRICT): from the index's document
 /// frequencies when the query is known at planning, else `DEFAULT_MATCH_SEL`.
 #[pg_extern(stable, parallel_safe)]
-fn bitbm25_match_sel(root: pgrx::Internal, _op: pg_sys::Oid, args: pgrx::Internal, var_relid: i32) -> f64 {
+fn winnow_match_sel(root: pgrx::Internal, _op: pg_sys::Oid, args: pgrx::Internal, var_relid: i32) -> f64 {
     // SAFETY: the planner calls a restriction estimator with its PlannerInfo and the clause's
     // argument list.
     unsafe {
@@ -92,14 +92,14 @@ fn bitbm25_match_sel(root: pgrx::Internal, _op: pg_sys::Oid, args: pgrx::Interna
 }
 
 extension_sql!(
-    "ALTER OPERATOR ==> (text, text) SET (RESTRICT = bitbm25_match_sel);\nALTER OPERATOR ==> (text[], text) SET (RESTRICT = bitbm25_match_sel);\nGRANT USAGE ON SCHEMA bitbm25 TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.verify(regclass, boolean) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.cache_bytes(regclass) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.prewarm(regclass, text) FROM PUBLIC;
+    "ALTER OPERATOR ==> (text, text) SET (RESTRICT = winnow_match_sel);\nALTER OPERATOR ==> (text[], text) SET (RESTRICT = winnow_match_sel);\nGRANT USAGE ON SCHEMA winnow TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION winnow.verify(regclass, boolean) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION winnow.cache_bytes(regclass) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION winnow.prewarm(regclass, text) FROM PUBLIC;
 DO $$ DECLARE f regprocedure; BEGIN
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
-           WHERE p.pronamespace = 'bitbm25'::regnamespace
+           WHERE p.pronamespace = 'winnow'::regnamespace
              AND regexp_replace(p.proname, '_bound$', '') IN ('highlight', 'highlight_ansi', 'highlight_info', 'snippet', 'snippets', 'snippet_positions')
-  LOOP EXECUTE format('ALTER FUNCTION %s SUPPORT bitbm25_highlight_support', f); END LOOP;
+  LOOP EXECUTE format('ALTER FUNCTION %s SUPPORT winnow_highlight_support', f); END LOOP;
 END $$;",
-    name = "bitbm25_privileges",
+    name = "winnow_privileges",
     finalize
 );
 
@@ -107,12 +107,12 @@ END $$;",
 /// binds a call to its statement's `==>` (piece 4, "Binding the statement's query"). Never
 /// called at execution.
 #[pg_extern(immutable, parallel_unsafe)]
-fn bitbm25_highlight_support(request: pgrx::Internal) -> pgrx::Internal {
+fn winnow_highlight_support(request: pgrx::Internal) -> pgrx::Internal {
     crate::functions::highlight_support(request)
 }
 
 #[pg_schema]
-mod bitbm25 {
+mod winnow {
     use pgrx::prelude::*;
 
     /// Checks every chain of the index: stamps, the engine's checksums of each segment (`deep`:
@@ -245,7 +245,7 @@ mod bitbm25 {
         crate::inspect::index_info(index)
     }
 
-    /// The row's exact BM25 score for the `==>` on its table; only valid in a bitbm25 scan, and NULL
+    /// The row's exact BM25 score for the `==>` on its table; only valid in a winnow scan, and NULL
     /// for a row rechecked after a concurrent update.
     #[pg_extern(stable, parallel_safe)]
     fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
@@ -268,17 +268,17 @@ mod bitbm25 {
         let _ = (dense_ratio, k1, b, term_add, term_replace); // bound by the planner, never read here
         // a NULL tid is NULL, as the STRICT one-argument score's (ruling B4)
         tid?;
-        crate::scan::exec::unbound_call("bitbm25.score")
+        crate::scan::exec::unbound_call("winnow.score")
     }
 
-    /// `bitbm25.score(t.ctid)` bound by the planner to the scan of `t` (key `k`): internal; the
+    /// `winnow.score(t.ctid)` bound by the planner to the scan of `t` (key `k`): internal; the
     /// planner writes it in place of `score`, and EXPLAIN VERBOSE shows it.
     #[pg_extern(stable, parallel_safe)]
     fn score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
         crate::scan::exec::score_bound(tid, k)
     }
 
-    /// `bitbm25.score(t.ctid, <options>)` bound to the scan of `t` (key `k`), its options the
+    /// `winnow.score(t.ctid, <options>)` bound to the scan of `t` (key `k`), its options the
     /// scan's variant `v`: internal.
     #[pg_extern(stable, parallel_safe)]
     fn score_variant_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<f32> {
@@ -289,10 +289,10 @@ mod bitbm25 {
     #[pg_extern(stable, parallel_safe)]
     fn max_score(tid: pg_sys::ItemPointerData) -> Option<f32> {
         let _ = tid;
-        crate::scan::exec::unbound_call("bitbm25.max_score")
+        crate::scan::exec::unbound_call("winnow.max_score")
     }
 
-    /// `bitbm25.max_score(t.ctid)` bound to the scan of `t` (key `k`): internal.
+    /// `winnow.max_score(t.ctid)` bound to the scan of `t` (key `k`): internal.
     #[pg_extern(stable, parallel_safe)]
     fn max_score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
         crate::scan::exec::max_score_bound(tid, k)
@@ -302,17 +302,17 @@ mod bitbm25 {
     #[pg_extern(stable, parallel_safe)]
     fn explain_score(tid: pg_sys::ItemPointerData) -> Option<pgrx::JsonB> {
         let _ = tid;
-        crate::scan::exec::unbound_call("bitbm25.explain_score")
+        crate::scan::exec::unbound_call("winnow.explain_score")
     }
 
-    /// `bitbm25.explain_score(t.ctid)` bound to the scan of `t` (key `k`), the policy of variant
+    /// `winnow.explain_score(t.ctid)` bound to the scan of `t` (key `k`), the policy of variant
     /// `v` (-1: the default policy): internal.
     #[pg_extern(stable, parallel_safe)]
     fn explain_score_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<pgrx::JsonB> {
         crate::scan::exec::explain_score_bound(tid, k, v)
     }
 
-    /// `bitbm25.score(t.ctid)` over a partitioned table or an inheritance parent, bound by the
+    /// `winnow.score(t.ctid)` over a partitioned table or an inheritance parent, bound by the
     /// planner to the partitions' scans of key `k`: the one whose table is `rel` (the row's
     /// `tableoid`), so two partitions' equal ctids never mix. Internal.
     #[pg_extern(stable, parallel_safe)]
@@ -320,14 +320,14 @@ mod bitbm25 {
         crate::scan::exec::score_bound_part(tid, rel, k)
     }
 
-    /// `bitbm25.score(t.ctid, <options>)` over partitions, as `score_bound_part`, with the scans'
+    /// `winnow.score(t.ctid, <options>)` over partitions, as `score_bound_part`, with the scans'
     /// variant `v`: internal.
     #[pg_extern(stable, parallel_safe)]
     fn score_variant_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys::Oid, k: i64, v: i32) -> Option<f32> {
         crate::scan::exec::score_variant_bound_part(tid, rel, k, v)
     }
 
-    /// `bitbm25.explain_score(t.ctid)` over partitions, as `score_bound_part`, the policy of
+    /// `winnow.explain_score(t.ctid)` over partitions, as `score_bound_part`, the policy of
     /// variant `v` (-1: the default policy): internal.
     #[pg_extern(stable, parallel_safe)]
     fn explain_score_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys::Oid, k: i64, v: i32) -> Option<pgrx::JsonB> {
@@ -445,7 +445,7 @@ mod bitbm25 {
 
     /// `document` with `begin_tag` and `end_tag` around the text that produced the match (TIN's
     /// `tin.highlight`): of `query`, or, when NULL, of the statement's `==>` on this document
-    /// (bound at planning by `bitbm25_highlight_support`).
+    /// (bound at planning by `winnow_highlight_support`).
     #[pg_extern(stable, parallel_safe)]
     #[allow(clippy::too_many_arguments)]
     fn highlight(
@@ -775,7 +775,7 @@ mod bitbm25 {
 
     /// Every mark of `document` as `{{start, end}, ..}` byte offsets (half-open), after `offset`
     /// and `limit`; NULL with none.
-    #[pg_extern(sql = "CREATE FUNCTION bitbm25.snippet_positions(document text, \"limit\" int DEFAULT NULL, \"offset\" int DEFAULT NULL, query text DEFAULT NULL) RETURNS int[] STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';")]
+    #[pg_extern(sql = "CREATE FUNCTION winnow.snippet_positions(document text, \"limit\" int DEFAULT NULL, \"offset\" int DEFAULT NULL, query text DEFAULT NULL) RETURNS int[] STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';")]
     fn snippet_positions(document: Option<&str>, limit: Option<i32>, offset: Option<i32>, query: Option<&str>, fcinfo: pg_sys::FunctionCallInfo) -> Option<pgrx::AnyArray> {
         crate::functions::snippet_positions(fcinfo, document, limit, offset, query, None)
     }
@@ -808,7 +808,7 @@ mod bitbm25 {
     }
 
     /// `snippet_positions` bound to the statement's `==>` (internal).
-    #[pg_extern(sql = "CREATE FUNCTION bitbm25.snippet_positions_bound(document text, \"limit\" int, \"offset\" int, queries text[], index oid, attno int2, path text[]) RETURNS int[] STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';")]
+    #[pg_extern(sql = "CREATE FUNCTION winnow.snippet_positions_bound(document text, \"limit\" int, \"offset\" int, queries text[], index oid, attno int2, path text[]) RETURNS int[] STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';")]
     #[allow(clippy::too_many_arguments)]
     fn snippet_positions_bound(document: Option<&str>, limit: Option<i32>, offset: Option<i32>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, fcinfo: pg_sys::FunctionCallInfo) -> Option<pgrx::AnyArray> {
         crate::functions::snippet_positions(fcinfo, document, limit, offset, None, Some(crate::functions::Bound::of(queries, index, attno, path)))
@@ -831,35 +831,35 @@ mod bitbm25 {
     /// `tin.maybe_quote`).
     #[pg_extern(immutable, parallel_safe, strict)]
     fn maybe_quote(term: &str) -> String {
-        bitbm25::quote_term(term)
+        winnow::quote_term(term)
     }
 
-    /// Window aggregate `slot` of a bitbm25 count scan beside a top-k (`typ`: a NULL of its type):
+    /// Window aggregate `slot` of a winnow count scan beside a top-k (`typ`: a NULL of its type):
     /// internal; the planner writes it in place of the `WindowFunc` in the scan's output, which the
     /// scan fills, so it is never evaluated.
     #[pg_extern(stable, parallel_unsafe)]
     fn window_value(slot: i32, typ: Option<pgrx::AnyElement>) -> Option<pgrx::AnyElement> {
         let _ = typ;
-        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25.window_value({slot}) was evaluated"))
-            .hint("bitbm25.window_value is written by the planner into a bitbm25 count scan's output; it isn't called directly.")
+        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("winnow.window_value({slot}) was evaluated"))
+            .hint("winnow.window_value is written by the planner into a winnow count scan's output; it isn't called directly.")
             .raise()
     }
 }
 
 // `explain_query`'s twin for people: the same content as indented text (ruling R27).
 extension_sql!(
-    "CREATE FUNCTION bitbm25.explain_query_text(index regclass, query text, field text DEFAULT NULL, path text[] DEFAULT NULL)
+    "CREATE FUNCTION winnow.explain_query_text(index regclass, query text, field text DEFAULT NULL, path text[] DEFAULT NULL)
        RETURNS text STABLE PARALLEL SAFE LANGUAGE sql
-       AS 'SELECT jsonb_pretty(bitbm25.explain_query($1, $2, $3, $4))';",
+       AS 'SELECT jsonb_pretty(winnow.explain_query($1, $2, $3, $4))';",
     name = "explain_query_text",
     requires = [explain_query]
 );
 
 // `index_info`'s twin for people (ruling R27).
 extension_sql!(
-    "CREATE FUNCTION bitbm25.index_info_text(index regclass)
+    "CREATE FUNCTION winnow.index_info_text(index regclass)
        RETURNS text STABLE PARALLEL RESTRICTED LANGUAGE sql
-       AS 'SELECT jsonb_pretty(bitbm25.index_info($1))';",
+       AS 'SELECT jsonb_pretty(winnow.index_info($1))';",
     name = "index_info_text",
     requires = [index_info]
 );
