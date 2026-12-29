@@ -1163,6 +1163,7 @@ pub(crate) mod tests {
     #[pg_test]
     fn idle_reader_rebuilds() {
         pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
         pd_batch(1001);
         let queries = pd_queries();
         pd_query(0);
@@ -1186,6 +1187,8 @@ pub(crate) mod tests {
     #[pg_test]
     fn failed_rebuild_keeps_the_window() {
         pd_table();
+        Spi::run("ALTER INDEX pd_idx SET (pending_analyzed = false)").unwrap();
+        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
         pd_batch(1001);
         pd_query(0);
         let g0 = meta_of("pd_idx").generation;
@@ -1216,7 +1219,7 @@ pub(crate) mod tests {
         let wrap_table = |t: &str| {
             Spi::run(&format!(
                 "CREATE TABLE {t} (id int, body text);
-                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG});
+                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG}, pending_analyzed = false);
                  INSERT INTO {t} VALUES (0, 'w0 seed')"
             ))
             .unwrap();
@@ -1387,6 +1390,7 @@ pub(crate) mod tests {
         let one = |sql: &str| Spi::get_one::<i64>(sql).unwrap().unwrap();
         let two = |sql: &str| Spi::get_two::<i64, i64>(sql).unwrap();
         pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
         pd_batch(1001);
         let pages_before = accounting("pd_idx");
         // count passes, swapped to 0 on read
@@ -1618,7 +1622,7 @@ pub(crate) mod tests {
     fn parts_across_ordinal_wrap() {
         Spi::run(&format!(
             "CREATE TABLE ow (id int, body text);
-             CREATE INDEX ow_idx ON ow USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG});
+             CREATE INDEX ow_idx ON ow USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG}, pending_analyzed = false);
              INSERT INTO ow VALUES (0, 'w0 seed')"
         ))
         .unwrap();
@@ -1817,7 +1821,7 @@ pub(crate) mod tests {
             Spi::run(&format!(
                 "CREATE TABLE {t} (id int, body text);
                  INSERT INTO {t} SELECT g, 'w' || g % 100 FROM generate_series(1, 1000) g;
-                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG})"
+                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG}, pending_analyzed = false)"
             ))
             .unwrap();
             let index = format!("{t}_idx");
@@ -1861,7 +1865,7 @@ pub(crate) mod tests {
     /// (`alloc::extend`): never a lost page, nor one with two owners.
     #[pg_test]
     fn tail_refused_after_extending_leaves_slack_the_next_extension_takes() {
-        Spi::run("CREATE TABLE wt (id int, body text); CREATE INDEX wt_idx ON wt USING bitbm25 (body) WITH (tokenizer = 'whitespace'); INSERT INTO wt VALUES (1, repeat('a ', 2500))").unwrap();
+        Spi::run("CREATE TABLE wt (id int, body text); CREATE INDEX wt_idx ON wt USING bitbm25 (body) WITH (tokenizer = 'whitespace', pending_analyzed = false); INSERT INTO wt VALUES (1, repeat('a ', 2500))").unwrap();
         let tail: i64 = Spi::get_one("SELECT block FROM bitbm25.test_pending_pages('wt_idx'::regclass) ORDER BY ordinal DESC LIMIT 1").unwrap().unwrap();
         let sizes = || Spi::get_two::<i64, i64>("SELECT bitbm25.test_blocks('wt_idx'::regclass), pg_relation_size('wt_idx') / 8192").unwrap();
         let (recorded, file) = sizes();

@@ -1715,7 +1715,7 @@ mod tests {
     fn index_info_matches_counters() {
         Spi::run(
             "CREATE TABLE ic (id int, body text);
-             CREATE INDEX ic_idx ON ic USING bitbm25 (body) WITH (max_mutable_segment_size = 131072);
+             CREATE INDEX ic_idx ON ic USING bitbm25 (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false);
              INSERT INTO ic SELECT g, repeat('w' || (g % 500) || ' ', 100) FROM generate_series(1, 400) g",
         )
         .unwrap();
@@ -1834,7 +1834,7 @@ mod tests {
     fn index_info_caps_segments() {
         Spi::run(
             "CREATE TABLE sg (id int, body text);
-             CREATE INDEX sg_idx ON sg USING bitbm25 (body) WITH (max_mutable_segment_size = 131072);
+             CREATE INDEX sg_idx ON sg USING bitbm25 (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false);
              INSERT INTO sg SELECT g, repeat('w' || (g % 997) || ' ', 120) FROM generate_series(1, 16000) g",
         )
         .unwrap();
