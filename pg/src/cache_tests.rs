@@ -22,12 +22,12 @@ mod tests {
 
     const TOP: &str = "SELECT id FROM t WHERE body ==> 'w1 OR flushed' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
 
-    /// t(id, body): 2,000 rows, an index that flushes at 128 kB of pending text (raw records).
+    /// t(id, body): 2,000 rows, an index that flushes at 128 kB of pending text.
     fn t_table() {
         Spi::run(
             "CREATE TABLE t (id int, body text);
              INSERT INTO t SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 2000) g;
-             CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false); ANALYZE t",
+             CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072); ANALYZE t",
         )
         .unwrap();
         swept("t_idx");
@@ -613,7 +613,7 @@ mod tests {
                 Spi::run(&format!(
                     "CREATE {kind} TABLE {table} (id int, body text);
                      INSERT INTO {table} SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 2000) g;
-                     CREATE INDEX {table}_idx ON {table} USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false)"
+                     CREATE INDEX {table}_idx ON {table} USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)"
                 ))
                 .unwrap();
                 flushing_insert_into(table, 90_001);

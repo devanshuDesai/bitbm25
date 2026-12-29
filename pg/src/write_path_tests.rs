@@ -1187,7 +1187,6 @@ pub(crate) mod tests {
     #[pg_test]
     fn failed_rebuild_keeps_the_window() {
         pd_table();
-        Spi::run("ALTER INDEX pd_idx SET (pending_analyzed = false)").unwrap();
         Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
         pd_batch(1001);
         pd_query(0);
@@ -1219,7 +1218,7 @@ pub(crate) mod tests {
         let wrap_table = |t: &str| {
             Spi::run(&format!(
                 "CREATE TABLE {t} (id int, body text);
-                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG}, pending_analyzed = false);
+                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG});
                  INSERT INTO {t} VALUES (0, 'w0 seed')"
             ))
             .unwrap();
@@ -1622,7 +1621,7 @@ pub(crate) mod tests {
     fn parts_across_ordinal_wrap() {
         Spi::run(&format!(
             "CREATE TABLE ow (id int, body text);
-             CREATE INDEX ow_idx ON ow USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG}, pending_analyzed = false);
+             CREATE INDEX ow_idx ON ow USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG});
              INSERT INTO ow VALUES (0, 'w0 seed')"
         ))
         .unwrap();
@@ -1821,7 +1820,7 @@ pub(crate) mod tests {
             Spi::run(&format!(
                 "CREATE TABLE {t} (id int, body text);
                  INSERT INTO {t} SELECT g, 'w' || g % 100 FROM generate_series(1, 1000) g;
-                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG}, pending_analyzed = false)"
+                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG})"
             ))
             .unwrap();
             let index = format!("{t}_idx");
@@ -1860,12 +1859,58 @@ pub(crate) mod tests {
         assert!(bracket_retained - bracket_live > 64 << 10, "negative control: a scope reopened per query calls {bracket_live} live, missing the retained parts' {bracket_retained}: {seen:?}");
     }
 
+    /// What a backend that searches between inserts holds of the pending rows, reuse off and on, over
+    /// the same 12,000 rows in 120 batches with a search after each: the most it keeps after a search,
+    /// and the most it holds during one. Off keeps one segment, and holds it while it builds the next
+    /// over the whole list; on keeps the parts, whose dictionaries repeat words, and holds a compaction's
+    /// inputs beside its output. So on may keep more, at most twice as much, and holds no more at its peak.
+    #[pg_test]
+    fn reuse_memory_beside_rebuilding() {
+        let two = |sql: &str| {
+            let (a, b) = Spi::get_two::<i64, i64>(sql).unwrap();
+            (a.unwrap(), b.unwrap())
+        };
+        let mut seen = Vec::new();
+        for (t, reuse) in [("mo", "off"), ("mr", "on")] {
+            // 60 words a row out of 20,000, the low numbers far more often
+            let insert = |from: i32, n: i32| {
+                Spi::run(&format!(
+                    "INSERT INTO {t} SELECT g, (SELECT string_agg('w' || floor(20000 * power((g::bigint * 7919 + i * 104729) % 10007 / 10007.0::float8, 3))::int, ' ') FROM generate_series(1, 60) i)
+                     FROM generate_series({from}, {}) g",
+                    from + n - 1
+                ))
+                .unwrap()
+            };
+            Spi::run(&format!("CREATE TABLE {t} (id int, body text)")).unwrap();
+            insert(1, 1000);
+            Spi::run(&format!("CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG}); SET bitbm25.enable_pending_reuse = {reuse}")).unwrap();
+            let q = format!("SELECT id FROM {t} WHERE body ==> 'w1 OR w70' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+            Spi::run(&q).unwrap(); // the catalogs, the descriptor and the segment mapped: no pending row yet
+            let (base, _) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(true)");
+            let (mut kept, mut peak) = (0, 0);
+            for batch in 0..120 {
+                insert(1001 + batch * 100, 100);
+                two("SELECT live, peak FROM bitbm25.measure_heap_scope(true)");
+                Spi::run(&q).unwrap();
+                let (live, top) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(false)");
+                (kept, peak) = (kept.max(live - base), peak.max(top - base));
+            }
+            let parts = parts_of(&format!("{t}_idx"));
+            assert_eq!(parts.iter().map(|p| p.0).sum::<i64>(), 12_000, "{t}: every row pending, none flushed: {parts:?}");
+            seen.push((reuse, kept, peak, parts.len(), parts.iter().map(|p| p.1).sum::<i64>()));
+        }
+        pgrx::notice!("pending memory (reuse, most kept after a search, most held during one, parts at the end, their serialized bytes): {seen:?}");
+        let ((_, off_kept, off_peak, ..), (_, on_kept, on_peak, ..)) = (seen[0], seen[1]);
+        assert!(on_kept <= 2 * off_kept, "reuse keeps at most twice what a rebuild keeps: {seen:?}");
+        assert!(on_peak <= off_peak, "reuse holds no more during a search than a rebuild: {seen:?}");
+    }
+
     /// W7: a tail refused (C11) after `link` extended the file leaves the new block past the
     /// metapage's size, which the accounting counts free and the next extension hands out first
     /// (`alloc::extend`): never a lost page, nor one with two owners.
     #[pg_test]
     fn tail_refused_after_extending_leaves_slack_the_next_extension_takes() {
-        Spi::run("CREATE TABLE wt (id int, body text); CREATE INDEX wt_idx ON wt USING bitbm25 (body) WITH (tokenizer = 'whitespace', pending_analyzed = false); INSERT INTO wt VALUES (1, repeat('a ', 2500))").unwrap();
+        Spi::run("CREATE TABLE wt (id int, body text); CREATE INDEX wt_idx ON wt USING bitbm25 (body) WITH (tokenizer = 'whitespace'); INSERT INTO wt VALUES (1, repeat('a ', 2500))").unwrap();
         let tail: i64 = Spi::get_one("SELECT block FROM bitbm25.test_pending_pages('wt_idx'::regclass) ORDER BY ordinal DESC LIMIT 1").unwrap().unwrap();
         let sizes = || Spi::get_two::<i64, i64>("SELECT bitbm25.test_blocks('wt_idx'::regclass), pg_relation_size('wt_idx') / 8192").unwrap();
         let (recorded, file) = sizes();

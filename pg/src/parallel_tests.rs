@@ -1165,7 +1165,7 @@ mod tests {
             "CREATE TABLE p (id int PRIMARY KEY, body text, note text);
              INSERT INTO p SELECT g, 'w' || g % 100 || ' common' || CASE WHEN g % 2000 = 7 THEN ' rare' ELSE '' END, NULL FROM generate_series(1, 6000) g;
              ANALYZE p; SET maintenance_work_mem = '64MB';
-             CREATE INDEX p_idx ON p USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864, pending_analyzed = false);
+             CREATE INDEX p_idx ON p USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864);
              INSERT INTO p VALUES (9000, 'seed common', NULL)",
         )
         .unwrap();

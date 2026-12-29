@@ -743,8 +743,8 @@ A role that may not see the table's statistics (row-level security, or no `SELEC
 columns, `pg_stats`' rule) sees `Engine Counters: hidden (row-level security)` in place of the row
 and block counts and of the data-dependent pending counters (all but `Pending Prepared`).
 
-Five switches change how a scan reads the heap and how it is planned. Each is a `Userset` GUC, off
-by default this round:
+Five switches change how a scan reads the heap and the pending rows, and how it is planned. Each is a
+`Userset` GUC. `bitbm25.enable_pending_reuse` is on by default, and the others are off this round:
 
 | Switch | What it does | Shown in `EXPLAIN` |
 |---|---|---|
@@ -948,11 +948,11 @@ indexes of every database on a server and stops at the first error.
   `bitbm25.verify` fails at the first such page.
   `hot_standby_feedback = on` keeps the pages outside feedback lag, but for a rare moment
   (docs/operations.md, "Replicas").
-- Rows in the pending list are searched through a segment each backend builds in memory, by
-  default again after every insert by anyone: a table under steady inserts pays text analysis in
-  every backend that searches it, and the list can grow past `max_mutable_segment_size` before a
-  flush. On such tables, lower the option, set `pending_analyzed`, which moves the analysis to the
-  insert, or expect slower queries.
+- Rows in the pending list are searched through segments each backend builds in memory. After more
+  inserts it builds only the rows appended since (`bitbm25.enable_pending_reuse`), but every backend
+  that searches still analyzes each pending row once, a new connection's first search analyzes the
+  whole list, and the list can grow past `max_mutable_segment_size` before a flush.
+  `pending_analyzed` moves the analysis to the insert, which makes bulk loads slower.
 - Cache files are per server, not replicated: a backend builds a missing one from the index's pages
   when it first needs it, and a `statement_timeout` shorter than one segment's copy keeps
   cancelling that. Prewarm with the timeout off first

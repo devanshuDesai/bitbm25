@@ -23,12 +23,12 @@ fixtures only, so each item below adds its own.
 
 ## 1. Measure searches during steady writes
 
-New rows go to a pending list. Each backend that searches builds that list in its own memory, and by default builds
-it again after every insert by anyone. Merging happens in VACUUM, or at the end of an insert with `merge_on_insert`. This is the likeliest weak spot under heavy
+New rows go to a pending list. Each backend that searches builds that list in its own memory, and after more inserts
+builds only the new rows (`bitbm25.enable_pending_reuse`, on by default). Merging happens in VACUUM, or at the end of an insert with `merge_on_insert`. This is the likeliest weak spot under heavy
 writes, and it hasn't been compared with other engines yet.
 
 **Done when:** a published benchmark shows searches and inserts running together, with `pending_analyzed`,
-`bitbm25.enable_pending_reuse` and `merge_on_insert` each off and on. Those three exist today and are off by default.
+`bitbm25.enable_pending_reuse` and `merge_on_insert` each off and on. Those three exist today. Only `enable_pending_reuse` is on by default.
 If they close the gap, item 2 waits.
 
 ## 2. Optional background maintenance

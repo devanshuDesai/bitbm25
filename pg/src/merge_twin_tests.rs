@@ -57,7 +57,7 @@ pub(crate) mod tests {
     fn table(t: &str, on: bool) {
         Spi::run(&format!(
             "CREATE TABLE {t} (id int, grp int, doc jsonb, body text);
-             CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc, grp) WITH (positions = true, partition_by = 'grp', target_segment_count = 4, max_mutable_segment_size = 131072, pending_analyzed = false, merge_on_insert = {on})"
+             CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc, grp) WITH (positions = true, partition_by = 'grp', target_segment_count = 4, max_mutable_segment_size = 131072, merge_on_insert = {on})"
         ))
         .unwrap();
     }

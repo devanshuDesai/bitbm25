@@ -234,9 +234,9 @@ of it from `main` called themselves 0.1.0, and
   `Heap Fetches`, `Heap Pages`, `Cache Files Mapped`, `Cache Files Built` and
   `Pending Rows Searched`, and the pending rows' preparation in `Pending Prepared`,
   `Pending Built`, `Pending Claims`, `Pending Bytes`, `Pending Peak` and `Pending Rewritten`.
-- Five switches, each off by default: `bitbm25.enable_read_stream`, `bitbm25.enable_index_only`,
-  `bitbm25.enable_join_limit_hint`, `bitbm25.enable_pending_reuse` and
-  `bitbm25.enable_generic_order_pushdown`.
+- Five switches. `bitbm25.enable_pending_reuse` is on by default. `bitbm25.enable_read_stream`,
+  `bitbm25.enable_index_only`, `bitbm25.enable_join_limit_hint` and
+  `bitbm25.enable_generic_order_pushdown` are off by default.
 - Planner costs calibrated against measured scans. The heap pages of a scan in score or column order
   are priced as Postgres prices an index scan's, and a `LIMIT` is priced by the rows it returns.
 - Parallel `CREATE INDEX` and `REINDEX` with the workers Postgres plans for them, controlled by

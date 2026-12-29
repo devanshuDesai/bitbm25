@@ -381,7 +381,7 @@ These keys matter for operations:
 |---|---|
 | `extension_version`, `formats` | The running extension's version, and the index's metapage layout, descriptor and segment format versions |
 | `segments.count`, `segments.rows`, `segments.excluded`, `segments.bytes` | The segments, their rows, the rows excluded as deleted, and the segments' bytes |
-| `pending.rows`, `pending.bytes` | Rows in the pending list, which every query searches. By default each backend builds the list's segment again when it searches after the list has changed, and analyzes the text of the rows whose terms `pending_analyzed` didn't store |
+| `pending.rows`, `pending.bytes` | Rows in the pending list, which every query searches. Each backend builds segments of them in memory. When it searches after more inserts, it builds only the rows appended since, and analyzes the text of those whose terms `pending_analyzed` didn't store |
 | `merge_debt.excluded_fraction`, `merge_debt.dead_percent_threshold` | The share of all segment rows that are excluded but not yet merged away, and the share of one segment's rows past which VACUUM plans to rewrite that segment |
 | `metapage.claims`, `metapage.bytes`, `metapage.capacity` | The page claims the metapage records, which are those of running writers, of the pending list and of writers that died, and how full the metapage is |
 | `metapage.claims_by_owner` | The same claims by owner: `pending` (the pending list's), `released` (given back by a cancelled writer), `live` (a running writer's) and `ended` (a writer that ended without publishing, whose pages VACUUM frees) |
@@ -615,9 +615,10 @@ Memory under load is not measured yet. These are the consumers:
   the limit to themselves. State that is built once in a backend, such as a dictionary, is outside
   it. The [error's page](../pg/docs/errors/highlight-memory-limit.md#what-the-limit-covers) lists
   what is inside and outside, with sizes.
-- Each backend that searches the index builds a segment of the pending rows in memory. By default
-  it builds the segment again when it searches after the list has changed, so steady inserts cost
-  text analysis in every backend that searches. `pending_analyzed = true` moves that analysis to the
+- Each backend that searches the index builds segments of the pending rows in memory and keeps them.
+  When it searches after more inserts, it builds only the rows appended since. With
+  `bitbm25.enable_pending_reuse = off` it builds the whole list again. Either way each backend that
+  searches analyzes the text of the pending rows. `pending_analyzed = true` moves that analysis to the
   insert. Neither `max_mutable_segment_size` nor the
   16,384-row threshold bounds that analysis or a backend's memory, since the list can grow past
   both before a flush runs.
@@ -853,8 +854,9 @@ queries, use the switchover above, not `ALTER INDEX ... SET` followed by `REINDE
 [Limits this round](../pg/README.md#limits-this-round) lists every limit. These affect operations:
 
 - Only heap tables can have a bitbm25 index.
-- A table under steady inserts pays for pending-row analysis in every backend that searches it.
-  Lower `max_mutable_segment_size` or set `pending_analyzed` on such tables, or expect slower queries.
+- Under steady inserts, every backend that searches a table analyzes each new row once, and a new
+  connection's first search analyzes all the pending rows. `pending_analyzed` moves that work to the
+  insert, which makes bulk loads slower.
 - Idle pooled connections can hold the disk space of deleted cache files.
 - Many writers in flight, or many writers that crashed since the last VACUUM, can fill the
   metapage, and writes then fail with `bitbm25 metapage is full`.
