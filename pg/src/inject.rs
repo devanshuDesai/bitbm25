@@ -1,6 +1,6 @@
 //! Postgres's injection points (17+), the first-party way to pause a backend at a named place in
 //! a test. Without the `injection_points` feature they are nothing. Names are
-//! `bitbm25-<operation>-<place>`.
+//! `winnow-<operation>-<place>`.
 
 #[cfg(feature = "injection_points")]
 mod imp {

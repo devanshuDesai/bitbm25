@@ -1,7 +1,7 @@
 #!/bin/sh
 # Postgres A/B: a backend's instructions running SQL statements, for two commits' release builds
-# of pg_bitbm25, each built fresh as bench/engine_ab/ab.sh builds (read its header: tar -m, and a
-# side measured only if its build compiled pg_bitbm25 and left a library newer than the extraction).
+# of pg_winnow, each built fresh as bench/engine_ab/ab.sh builds (read its header: tar -m, and a
+# side measured only if its build compiled pg_winnow and left a library newer than the extraction).
 #
 #   AB_DIR=<dir> AB_SETUP=<sql file> AB_CASES=<file of statements, one a line> \
 #     bench/pg_ab/ab.sh LABEL ROUNDS BASE_NAME=COMMIT HEAD_NAME=COMMIT
@@ -121,10 +121,10 @@ build_side() {
 	else
 		(cd "$tree/pg" && $run) >"$tree/build.log" 2>&1
 	fi || refuse "$name ($commit): its build failed; not measuring" "$tree/build.log"
-	grep -q "Compiling pg_bitbm25 v" "$tree/build.log" || refuse "$name ($commit): the build did not compile pg_bitbm25; not measuring" "$tree/build.log"
-	lib=$(find "$pkg" -name 'pg_bitbm25.dylib' -o -name 'pg_bitbm25.so' | head -1)
+	grep -q "Compiling pg_winnow v" "$tree/build.log" || refuse "$name ($commit): the build did not compile pg_winnow; not measuring" "$tree/build.log"
+	lib=$(find "$pkg" -name 'pg_winnow.dylib' -o -name 'pg_winnow.so' | head -1)
 	[ -n "$lib" ] && [ "$lib" -nt "$tree/extracted" ] || refuse "$name ($commit): no library newer than the extraction; not measuring" "$tree/build.log"
-	control=$(find "$pkg" -name pg_bitbm25.control | head -1)
+	control=$(find "$pkg" -name pg_winnow.control | head -1)
 	sed -i '' "s|^module_pathname = .*|module_pathname = '${lib%.*}'|" "$control"
 	data=$RUN/data-$name
 	"$BIN/initdb" -D "$data" -A trust -E UTF8 --locale=C >/dev/null
@@ -142,11 +142,11 @@ build_side() {
 	fi
 	STARTED="$STARTED $data"
 	"$BIN/pg_ctl" -D "$data" -l "$data/log" -w start >/dev/null || refuse "$name: its server did not start (port $3)" "$data/log"
-	"$BIN/psql" -X -q -v ON_ERROR_STOP=1 -h "$SOCK" -p "$3" -d postgres -c "CREATE EXTENSION pg_bitbm25" -f "$AB_SETUP" >/dev/null 2>"$data/setup.err" || {
+	"$BIN/psql" -X -q -v ON_ERROR_STOP=1 -h "$SOCK" -p "$3" -d postgres -c "CREATE EXTENSION pg_winnow" -f "$AB_SETUP" >/dev/null 2>"$data/setup.err" || {
 		cat "$data/log" "$data/setup.err" >"$data/setup.diag" 2>/dev/null
 		refuse "$name: CREATE EXTENSION or $AB_SETUP failed (psql's error, after the server log's end, below)" "$data/setup.diag"
 	}
-	echo "# $name=$commit: $(grep -E 'Compiling pg_bitbm25|Finished' "$tree/build.log" | tr -s ' ' | tr '\n' ';') library $lib $(stat -f '%Sm' "$lib")" >>"$OUT"
+	echo "# $name=$commit: $(grep -E 'Compiling pg_winnow|Finished' "$tree/build.log" | tr -s ' ' | tr '\n' ';') library $lib $(stat -f '%Sm' "$lib")" >>"$OUT"
 }
 
 echo "# Postgres A/B $LABEL: $3 vs $4, base $A, head $B, $ROUNDS rounds, from $REPO (bench/pg_ab/ab.sh)" >>"$OUT"

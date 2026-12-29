@@ -26,6 +26,6 @@ Remove it, or put a word inside.
 ERROR:  empty phrase "": put a word inside, or remove it
 LINE 1: SELECT * FROM t WHERE body ==> '""';
                                        ^
-HINT:  Remove the empty phrase or list, or put a word inside it.  See bitbm25 error tinql-empty.
-CONTEXT:  bitbm25 query text, character 1: ""
+HINT:  Remove the empty phrase or list, or put a word inside it.  See winnow error tinql-empty.
+CONTEXT:  winnow query text, character 1: ""
 ```

@@ -24,5 +24,5 @@ Split the query or narrow its patterns.
 
 ```
 ERROR:  ...
-HINT:  Split the query, or narrow its patterns.  See bitbm25 error query-too-many-terms.
+HINT:  Split the query, or narrow its patterns.  See winnow error query-too-many-terms.
 ```

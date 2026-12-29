@@ -7,8 +7,8 @@ mod tests {
     use crate::testing::{assert_matches_oracle, manifest_of, parts_of};
 
     /// `q` with each phrase made the AND of its words: the index has no positions this round.
-    fn no_phrases(q: bitbm25::Query) -> bitbm25::Query {
-        use bitbm25::Query::*;
+    fn no_phrases(q: winnow::Query) -> winnow::Query {
+        use winnow::Query::*;
         match q {
             Phrase(ts) => And(ts.into_iter().map(Term).collect()),
             And(qs) => And(qs.into_iter().map(no_phrases).collect()),
@@ -18,14 +18,14 @@ mod tests {
         }
     }
 
-    fn random(seed: u64, depth: u32) -> bitbm25::Query {
-        no_phrases(bitbm25::oracle::random_query(seed, depth))
+    fn random(seed: u64, depth: u32) -> winnow::Query {
+        no_phrases(winnow::oracle::random_query(seed, depth))
     }
 
     /// `n` rows of the oracle's corpus in table `t`, ids 1..=n.
     fn fill(n: usize, seed: u64) {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
-        let docs = bitbm25::oracle::corpus(n, seed, 40);
+        let docs = winnow::oracle::corpus(n, seed, 40);
         for chunk in docs.chunks(1000).enumerate() {
             let values: Vec<String> = chunk.1.iter().enumerate().map(|(i, d)| format!("({}, '{d}')", chunk.0 * 1000 + i + 1)).collect();
             Spi::run(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
@@ -35,36 +35,36 @@ mod tests {
     #[pg_test]
     fn build_matches_oracle() {
         fill(20_000, 3);
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         for seed in 0..50 {
             assert_matches_oracle("t", "body", "t_idx", &random(seed, 3), 10);
         }
         for text in ["t1 t2", "t3 OR t40", "[t5, t6] AND NOT t1", "ALL OF [t0 t1 t2]"] {
-            let q = bitbm25::Query::parse_tin(&"whitespace case=fold accents=fold maxtoken=256".parse().unwrap(), text).unwrap();
+            let q = winnow::Query::parse_tin(&"whitespace case=fold accents=fold maxtoken=256".parse().unwrap(), text).unwrap();
             assert_matches_oracle("t", "body", "t_idx", &q, 100);
         }
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     /// A build ends with one segment, also where its first run holds more rows than all later ones
     /// (which `merge_plan` keeps apart in an index that grew): CREATE INDEX and REINDEX.
     #[pg_test]
     fn build_leaves_one_segment() {
-        Spi::run("CREATE TABLE e (body text); CREATE INDEX e_idx ON e USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE TABLE e (body text); CREATE INDEX e_idx ON e USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         // as many rows as fit in 1 MB, and a tenth more
-        let mut b = bitbm25::Builder::new(desc_of("e_idx").build_options()).unwrap();
-        let docs = bitbm25::oracle::corpus(50_000, 5, 40);
-        let text = |d| [Some(bitbm25::TextValue::One(d))];
+        let mut b = winnow::Builder::new(desc_of("e_idx").build_options()).unwrap();
+        let docs = winnow::oracle::corpus(50_000, 5, 40);
+        let text = |d| [Some(winnow::TextValue::One(d))];
         let full = docs.iter().enumerate().position(|(i, d)| !b.add_row_within(1 << 20, 0, i as u64, &text(d), &[]).unwrap()).expect("more than 1 MB");
         fill(full + full / 10, 5);
         Spi::run("SET maintenance_work_mem = '1MB'").unwrap();
-        for sql in ["CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')", "REINDEX INDEX t_idx"] {
+        for sql in ["CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')", "REINDEX INDEX t_idx"] {
             crate::build::FILES.store(0, std::sync::atomic::Ordering::Relaxed);
             Spi::run(sql).unwrap();
             assert_eq!(crate::build::FILES.load(std::sync::atomic::Ordering::Relaxed), 2, "{sql}: a full run and a small one");
             assert_eq!(manifest_of("t_idx").segments.iter().map(|s| s.rows as usize).collect::<Vec<_>>(), [full + full / 10], "{sql}");
         }
-        assert_matches_oracle("t", "body", "t_idx", &bitbm25::Query::Term("t1".into()), 50);
+        assert_matches_oracle("t", "body", "t_idx", &winnow::Query::Term("t1".into()), 50);
     }
 
     #[pg_test]
@@ -72,10 +72,10 @@ mod tests {
         fill(50_000, 5);
         Spi::run("SET maintenance_work_mem = '1MB'").unwrap();
         crate::build::CUTS.store(0, std::sync::atomic::Ordering::Relaxed);
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         assert!(crate::build::CUTS.load(std::sync::atomic::Ordering::Relaxed) > 1, "the build cut more than one segment");
         assert_eq!(manifest_of("t_idx").segments.iter().map(|s| s.rows).collect::<Vec<_>>(), [50_000], "merged into one");
-        assert_matches_oracle("t", "body", "t_idx", &bitbm25::Query::Term("t1".into()), 50);
+        assert_matches_oracle("t", "body", "t_idx", &winnow::Query::Term("t1".into()), 50);
     }
 
     /// A covered column's values count against the build's memory: 20,000 rows of one short word
@@ -86,7 +86,7 @@ mod tests {
         Spi::run("CREATE TABLE wk (body text, k text); INSERT INTO wk SELECT 'w', lpad(g::text, 200, '0') FROM generate_series(1, 20000) g").unwrap();
         Spi::run("SET maintenance_work_mem = '1MB'").unwrap();
         crate::build::CUTS.store(0, std::sync::atomic::Ordering::Relaxed);
-        Spi::run("CREATE INDEX wk_idx ON wk USING bitbm25 (body, k bitbm25_keyword_ops)").unwrap();
+        Spi::run("CREATE INDEX wk_idx ON wk USING winnow (body, k winnow_keyword_ops)").unwrap();
         let cuts = crate::build::CUTS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(cuts >= 4, "{cuts} cuts");
         assert_eq!(manifest_of("wk_idx").segments.iter().map(|s| s.rows).sum::<u64>(), 20_000);
@@ -96,14 +96,14 @@ mod tests {
     fn rows_added_in_any_order() {
         // ids inserted shuffled: heap order (ctids) is not id order, and no row version is dead
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
-        let docs = bitbm25::oracle::corpus(5_000, 7, 40);
+        let docs = winnow::oracle::corpus(5_000, 7, 40);
         let mut order: Vec<usize> = (0..docs.len()).collect();
         order.sort_by_key(|&i| (i as u64).wrapping_mul(0x9E3779B97F4A7C15));
         for chunk in order.chunks(1000) {
             let values: Vec<String> = chunk.iter().map(|&i| format!("({}, '{}')", i + 1, docs[i])).collect();
             Spi::run(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
         }
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', engine_tuning = 'order=added')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace', engine_tuning = 'order=added')").unwrap();
         for seed in 100..120 {
             assert_matches_oracle("t", "body", "t_idx", &random(seed, 2), 20);
         }
@@ -114,10 +114,10 @@ mod tests {
         Spi::run("CREATE TABLE t (id int, body text) WITH (fillfactor = 50)").unwrap();
         Spi::run("INSERT INTO t SELECT g, 'apple ' || g FROM generate_series(1, 200) g").unwrap();
         Spi::run("UPDATE t SET body = 'pear' WHERE id = 7").unwrap(); // HOT: no index on body yet
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         // The broken HOT chain is indexed once, at its root TID, with its newest values (an index
         // fetch follows the chain from there), so ctids from the heap can't be compared directly.
-        let hits = |w: &str| bitbm25::Search::new(parts_of("t_idx"), bitbm25::Query::Term(w.into())).unwrap().count(&mut bitbm25::AllVisible).unwrap();
+        let hits = |w: &str| winnow::Search::new(parts_of("t_idx"), winnow::Query::Term(w.into())).unwrap().count(&mut winnow::AllVisible).unwrap();
         assert_eq!((hits("pear"), hits("apple")), (1, 199));
         let check: bool = Spi::get_one("SELECT indcheckxmin FROM pg_index WHERE indexrelid = 't_idx'::regclass").unwrap().unwrap();
         assert!(check, "Postgres marked the index for indcheckxmin");
@@ -127,22 +127,22 @@ mod tests {
     fn empty_and_null_rows() {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
         Spi::run("INSERT INTO t VALUES (1, ''), (2, '!!!'), (3, NULL), (4, 'apple pie'), (5, 'apple')").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         let rows: u64 = manifest_of("t_idx").segments.iter().map(|s| s.rows).sum();
         assert_eq!(rows, 4, "NULL is not indexed; empty texts are, and count toward N");
-        assert_matches_oracle("t", "body", "t_idx", &bitbm25::Query::Term("apple".into()), 10);
+        assert_matches_oracle("t", "body", "t_idx", &winnow::Query::Term("apple".into()), 10);
     }
 
     #[pg_test]
     fn unicode_round_trip() {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
         Spi::run("INSERT INTO t VALUES (1, 'Café'), (2, '東京タワー'), (3, 'I ❤️ pizza'), (4, 'MiXeD')").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
-        let a: bitbm25::Analyzer = "standard case=fold accents=fold maxtoken=256".parse().unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
+        let a: winnow::Analyzer = "standard case=fold accents=fold maxtoken=256".parse().unwrap();
         // (`東京` is two terms, which TIN reads as a phrase: refused this round; `タワー` is one)
         for (text, want) in [("cafe", 1), ("CAFÉ", 1), ("タワー", 2), ("❤️", 3), ("mixed", 4)] {
-            let q = bitbm25::Query::parse_tin(&a, text).unwrap_or_else(|e| panic!("{text}: {e}"));
-            let s = bitbm25::Search::new(parts_of("t_idx"), q).unwrap();
+            let q = winnow::Query::parse_tin(&a, text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            let s = winnow::Search::new(parts_of("t_idx"), q).unwrap();
             let ids: Vec<u64> = s.top_k(10).unwrap().into_iter().map(|h| h.0).collect();
             let id: i32 = Spi::get_one(&format!("SELECT id FROM t WHERE ctid = '{}'", crate::ids::ctid_text(ids[0]))).unwrap().unwrap();
             assert_eq!((ids.len(), id), (1, want), "{text}");
@@ -155,32 +155,32 @@ mod tests {
         Spi::run("INSERT INTO t SELECT g, 'common word ' || g FROM generate_series(1, 1000) g").unwrap();
         Spi::run("INSERT INTO t VALUES (0, repeat('filler ', 7000000) || ' needle')").unwrap();
         Spi::run("SET maintenance_work_mem = '64MB'").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
-        let s = bitbm25::Search::new(parts_of("t_idx"), bitbm25::Query::Term("needle".into())).unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
+        let s = winnow::Search::new(parts_of("t_idx"), winnow::Query::Term("needle".into())).unwrap();
         assert_eq!(s.top_k(10).unwrap().len(), 1);
     }
 
-    #[pg_test(error = "bitbm25 index t_idx: segment chain 3 is corrupt")]
+    #[pg_test(error = "winnow index t_idx: segment chain 3 is corrupt")]
     fn verify_detects_corruption() {
         fill(2_000, 9);
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         let first = manifest_of("t_idx").segments[0].chain.first;
-        Spi::run(&format!("SELECT bitbm25.test_corrupt('t_idx'::regclass, {first})")).unwrap();
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run(&format!("SELECT winnow.test_corrupt('t_idx'::regclass, {first})")).unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     /// The scan, the count and VACUUM read the table as heap pages (as amcheck does): a table of
     /// another access method, even one that is the heap's code under another name, is refused.
-    #[pg_test(error = "bitbm25 indexes are only supported on tables that use the heap access method")]
+    #[pg_test(error = "winnow indexes are only supported on tables that use the heap access method")]
     fn refuses_other_table_access_methods() {
         Spi::run("CREATE ACCESS METHOD heap_too TYPE TABLE HANDLER heap_tableam_handler").unwrap();
         Spi::run("CREATE TABLE t (id int, body text) USING heap_too").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
     }
 
     #[pg_test]
     fn unlogged_index_init_fork() {
-        Spi::run("CREATE UNLOGGED TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE UNLOGGED TABLE t (body text); CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         let forks: i64 = Spi::get_one("SELECT pg_relation_size('t_idx', 'init')").unwrap().unwrap();
         assert_eq!(forks, 16384, "the init fork holds a metapage and the schema descriptor's chain");
     }
@@ -190,7 +190,7 @@ mod tests {
     use std::sync::atomic::Ordering::Relaxed;
     use std::sync::Arc;
 
-    fn infos(index: &str) -> Vec<bitbm25::SegmentInfo> {
+    fn infos(index: &str) -> Vec<winnow::SegmentInfo> {
         parts_of(index).into_iter().map(|p| p.segment.info()).collect()
     }
 
@@ -206,8 +206,8 @@ mod tests {
     /// The rows whose engine field `field` holds `word`, searched over the index's segments
     /// under its descriptor (as the scan will from Task 11).
     fn find(index: &str, field: u16, word: &str) -> Vec<String> {
-        let pred = bitbm25::Pred::Leaf { field, query: bitbm25::Query::Term(word.into()), weight: bitbm25::Weighting::Bm25 };
-        let s = bitbm25::Search::in_schema(Arc::new(desc_of(index).engine_schema()), parts_of(index), pred).unwrap();
+        let pred = winnow::Pred::Leaf { field, query: winnow::Query::Term(word.into()), weight: winnow::Weighting::Bm25 };
+        let s = winnow::Search::in_schema(Arc::new(desc_of(index).engine_schema()), parts_of(index), pred).unwrap();
         s.top_k(10).unwrap().into_iter().map(|(id, _)| crate::ids::ctid_text(id)).collect()
     }
 
@@ -222,7 +222,7 @@ mod tests {
              INSERT INTO m SELECT i, CASE WHEN i % 10 = 0 THEN NULL ELSE 'title ' || i END,
                     CASE WHEN i % 10 = 0 THEN NULL ELSE 'body ' || i END, 'c' || (i % 5), i
              FROM generate_series(1, 1000) i;
-             CREATE INDEX m_idx ON m USING bitbm25 (title, body, category bitbm25_keyword_ops, price)",
+             CREATE INDEX m_idx ON m USING winnow (title, body, category winnow_keyword_ops, price)",
         )
         .unwrap();
         let infos = infos("m_idx");
@@ -235,7 +235,7 @@ mod tests {
         Spi::run(
             "CREATE TABLE m (id int, title text, body text);
              INSERT INTO m SELECT i, CASE WHEN i % 3 = 1 THEN 'a' END, CASE WHEN i % 3 = 2 THEN 'b' END FROM generate_series(1, 300) i;
-             CREATE INDEX m_idx ON m USING bitbm25 (title, body)",
+             CREATE INDEX m_idx ON m USING winnow (title, body)",
         )
         .unwrap();
         assert_eq!(infos("m_idx").iter().map(|i| i.rows).sum::<u64>(), 200, "rows with one NULL text kept, both NULL skipped");
@@ -252,7 +252,7 @@ mod tests {
         crate::descriptor::PUBLISHES.store(0, Relaxed);
         crate::build::CUTS.store(0, Relaxed);
         crate::build::FILES.store(0, Relaxed);
-        Spi::run("CREATE INDEX j_idx ON j USING bitbm25 (meta)").unwrap();
+        Spi::run("CREATE INDEX j_idx ON j USING winnow (meta)").unwrap();
         assert_eq!(crate::descriptor::PUBLISHES.load(Relaxed), 1, "one descriptor, published before the first builder");
         assert_eq!(crate::build::FILES.load(Relaxed), 1, "one build file");
         let d = desc_of("j_idx");
@@ -271,7 +271,7 @@ mod tests {
         crate::descriptor::PUBLISHES.store(0, Relaxed);
         // the pre-pass sees only the first 500 rows: rows 501.. bring `c` during the build
         crate::build::TEST_PREPASS_ROWS.store(500, Relaxed);
-        Spi::run("CREATE INDEX j_idx ON j USING bitbm25 (meta)").unwrap();
+        Spi::run("CREATE INDEX j_idx ON j USING winnow (meta)").unwrap();
         crate::build::TEST_PREPASS_ROWS.store(-1, Relaxed);
         assert_eq!(crate::descriptor::PUBLISHES.load(Relaxed), 2, "the pre-pass's descriptor, then the extension");
         let d = desc_of("j_idx");
@@ -285,12 +285,12 @@ mod tests {
         Spi::run(
             "CREATE TABLE j (id int, meta jsonb);
              INSERT INTO j SELECT i, jsonb_build_object('d', CASE WHEN i = 7 THEN 1.5 ELSE i END) FROM generate_series(1, 50) i;
-             CREATE INDEX j_idx ON j USING bitbm25 (meta);
+             CREATE INDEX j_idx ON j USING winnow (meta);
              INSERT INTO j SELECT i, jsonb_build_object('d', i) FROM generate_series(51, 100) i",
         )
         .unwrap();
         let d = desc_of("j_idx");
-        let int = d.path_column(0, &bitbm25::ColumnKind::Int).unwrap();
+        let int = d.path_column(0, &winnow::ColumnKind::Int).unwrap();
         assert!(infos("j_idx")[0].impure.contains(&int), "the build saw 1.5 under an integer column");
         // amvacuumcleanup as VACUUM calls it (a pg_test runs in a transaction, where VACUUM can't)
         let index = crate::testing::open_named("j_idx");
@@ -314,15 +314,15 @@ mod tests {
         )
         .unwrap();
         crate::build::SIZING_PASSES.store(0, Relaxed);
-        Spi::run("CREATE INDEX o_idx ON o USING bitbm25 (title, body)").unwrap();
+        Spi::run("CREATE INDEX o_idx ON o USING winnow (title, body)").unwrap();
         assert_eq!(crate::build::SIZING_PASSES.load(Relaxed), 1);
         assert_eq!(desc_of("o_idx").order_field, Some(1));
         assert!(infos("o_idx").iter().all(|i| i.order_field == Some(1)));
         // the option wins, and needs no sizing pass
-        Spi::run("CREATE INDEX o_title ON o USING bitbm25 (title, body) WITH (order_field = 'title')").unwrap();
+        Spi::run("CREATE INDEX o_title ON o USING winnow (title, body) WITH (order_field = 'title')").unwrap();
         assert_eq!(desc_of("o_title").order_field, Some(0));
         assert!(infos("o_title").iter().all(|i| i.order_field == Some(0)));
-        Spi::run("CREATE INDEX o_body ON o USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE INDEX o_body ON o USING winnow (body)").unwrap();
         assert_eq!(crate::build::SIZING_PASSES.load(Relaxed), 1, "neither the option nor one field runs a sizing pass");
 
         // an inverted table: long titles fill the first segment, long bodies come after the cut
@@ -334,7 +334,7 @@ mod tests {
         )
         .unwrap();
         crate::build::CUTS.store(0, Relaxed);
-        Spi::run("CREATE INDEX p_idx ON p USING bitbm25 (title, body)").unwrap();
+        Spi::run("CREATE INDEX p_idx ON p USING winnow (title, body)").unwrap();
         assert!(crate::build::CUTS.load(Relaxed) > 0, "the build cut a segment");
         assert_eq!(desc_of("p_idx").order_field, Some(1));
         assert!(infos("p_idx").iter().all(|i| i.order_field == Some(1)), "the engine's own first-build choice never ran");
@@ -343,8 +343,8 @@ mod tests {
     #[pg_test]
     fn one_field_index_unchanged() {
         fill(2_000, 5);
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (positions = false)").unwrap();
-        let mut b = bitbm25::Builder::new(desc_of("t_idx").build_options()).unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (positions = false)").unwrap();
+        let mut b = winnow::Builder::new(desc_of("t_idx").build_options()).unwrap();
         Spi::connect(|c| {
             for r in c.select("SELECT ctid, body FROM t ORDER BY ctid", None, &[]).unwrap() {
                 let tid: pg_sys::ItemPointerData = r.get(1).unwrap().unwrap();
@@ -361,9 +361,9 @@ mod tests {
         Spi::run(
             "CREATE TABLE m (id int, title text, body text);
              INSERT INTO m SELECT i, 'title ' || i, 'body ' || i FROM generate_series(1, 100) i;
-             CREATE INDEX m_a ON m USING bitbm25 (title, body);
-             CREATE INDEX m_k1 ON m USING bitbm25 (title bitbm25_text_ops (k1 = 0.5), body);
-             CREATE INDEX m_sa ON m USING bitbm25 (title bitbm25_text_ops (search_tokenizer = 'whitespace'), body)",
+             CREATE INDEX m_a ON m USING winnow (title, body);
+             CREATE INDEX m_k1 ON m USING winnow (title winnow_text_ops (k1 = 0.5), body);
+             CREATE INDEX m_sa ON m USING winnow (title winnow_text_ops (search_tokenizer = 'whitespace'), body)",
         )
         .unwrap();
         assert_eq!(desc_of("m_k1").engine_schema().fields[0].params.k1, 0.5);
@@ -378,7 +378,7 @@ mod tests {
         Spi::run(
             "CREATE TABLE h (id int, body text, price int4, note text) WITH (fillfactor = 50);
              INSERT INTO h SELECT i, 'body ' || i, i, 'n' FROM generate_series(1, 10) i;
-             CREATE INDEX h_idx ON h USING bitbm25 (body, price)",
+             CREATE INDEX h_idx ON h USING winnow (body, price)",
         )
         .unwrap();
         let hot = || Spi::get_one::<i64>("SELECT pg_stat_get_xact_tuples_hot_updated('h'::regclass)").unwrap().unwrap();
@@ -391,7 +391,7 @@ mod tests {
 
     #[pg_test]
     fn one_field_aminsert_no_extra_lookups() {
-        Spi::run("CREATE TABLE t (id int, body text); CREATE INDEX t_idx ON t USING bitbm25 (body); INSERT INTO t VALUES (0, 'warm')").unwrap();
+        Spi::run("CREATE TABLE t (id int, body text); CREATE INDEX t_idx ON t USING winnow (body); INSERT INTO t VALUES (0, 'warm')").unwrap();
         let before = crate::testing::descriptor_reads();
         Spi::run("INSERT INTO t SELECT i, 'body ' || i FROM generate_series(1, 1000) i").unwrap();
         assert!(crate::testing::descriptor_reads() - before <= 1, "the descriptor is read from pages at most once over 1,000 inserts");
@@ -410,7 +410,7 @@ mod tests {
              FROM generate_series(1, {n}) i"
         ))
         .unwrap();
-        "ON l USING bitbm25 (title, body, tag bitbm25_keyword_ops, id) WITH (tokenizer = 'whitespace', positions = true)"
+        "ON l USING winnow (title, body, tag winnow_keyword_ops, id) WITH (tokenizer = 'whitespace', positions = true)"
     }
 
     /// CREATE INDEX and REINDEX hold no more than maintenance_work_mem while they merge, or the floor that
@@ -486,8 +486,8 @@ mod tests {
                 if state == "built" {
                     break;
                 }
-                let what = ["53100 could not write ", "53100 could not merge the temporary files of a bitbm25 build "];
-                assert!(what.iter().any(|w| state.starts_with(w)) && state.ends_with("See bitbm25 error io-error."), "{workers} workers, write {at}: {state}");
+                let what = ["53100 could not write ", "53100 could not merge the temporary files of a winnow build "];
+                assert!(what.iter().any(|w| state.starts_with(w)) && state.ends_with("See winnow error io-error."), "{workers} workers, write {at}: {state}");
                 at += 1 + at / 4;
             }
             assert!(crate::scratch::FULL_AT.swap(0, Relaxed) > 0, "the last build had fewer writes");
@@ -504,7 +504,7 @@ mod tests {
         use std::io::{Read, Seek, SeekFrom, Write};
         let live = || crate::scratch_server::METER.mine();
         let before = live();
-        Spi::run("CREATE TABLE x (body text); CREATE INDEX x_idx ON x USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE x (body text); CREATE INDEX x_idx ON x USING winnow (body)").unwrap();
         let files = crate::scratch::TempFiles::of(&crate::testing::open_named("x_idx"));
         let mut f = files.file();
         let path = f.path();
@@ -535,7 +535,7 @@ mod tests {
     /// come: nothing that is dropped may raise it, or the backend aborts and the server restarts.
     fn dropped_by_an_error<T>(hold: fn(crate::scratch::TempFile) -> T) {
         use std::io::Write;
-        Spi::run("SET log_temp_files = 0; CREATE TABLE x (body text); CREATE INDEX x_idx ON x USING bitbm25 (body)").unwrap();
+        Spi::run("SET log_temp_files = 0; CREATE TABLE x (body text); CREATE INDEX x_idx ON x USING winnow (body)").unwrap();
         let files = crate::scratch::TempFiles::of(&crate::testing::open_named("x_idx"));
         // SAFETY: the flags that the signal's handler sets.
         let cancel = |on: i32| unsafe { (pg_sys::QueryCancelPending, pg_sys::InterruptPending) = (on, on) };

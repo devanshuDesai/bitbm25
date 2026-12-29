@@ -14,7 +14,7 @@
 
 ## Diagnose
 
-The HINT lists the index's text fields. `SELECT bitbm25.index_info('<index>')` lists its fields and discovered jsonb paths.
+The HINT lists the index's text fields. `SELECT winnow.index_info('<index>')` lists its fields and discovered jsonb paths.
 
 ## Fix
 
@@ -24,5 +24,5 @@ Name one of the listed fields. For a jsonb sub-field, pass the jsonb column as `
 
 ```
 ERROR:  "nope" is not a text field of index "docs_idx"
-HINT:  Name one of the index's text fields: title, body.  See bitbm25 error field-unknown.
+HINT:  Name one of the index's text fields: title, body.  See winnow error field-unknown.
 ```

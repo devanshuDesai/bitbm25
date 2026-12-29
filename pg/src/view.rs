@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bitbm25::{Exclusion, Part, Segment};
+use winnow::{Exclusion, Part, Segment};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
@@ -89,7 +89,7 @@ pub(crate) fn drop_list(rel: &PgRelation) {
 }
 
 /// An index's pending rows as in-memory parts, oldest first and contiguous: one built over the
-/// whole list, or with `bitbm25.enable_pending_reuse` several, each over the rows appended
+/// whole list, or with `winnow.enable_pending_reuse` several, each over the rows appended
 /// between two of this backend's reads (R20). `at` is the (incarnation, generation) it was last
 /// validated at: R16's revisit window counts from there.
 struct PendingCache {
@@ -205,15 +205,15 @@ fn range_stands(capture: &Capture, now: impl FnOnce() -> (u64, u64, u32)) -> boo
 }
 
 /// The block count R16's rules take: the metapage's, or in test builds
-/// `bitbm25.test_validity_blocks` when set.
+/// `winnow.test_validity_blocks` when set.
 fn validity_blocks(blocks: u32) -> u32 {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if let Some(b) = crate::mutations::TEST_VALIDITY_BLOCKS.get() {
-        crate::mutations::mark("bitbm25-mutation:test_validity_blocks");
+        crate::mutations::mark("winnow-mutation:test_validity_blocks");
         let text = b.to_string_lossy();
         if !text.is_empty() {
             return text.parse::<u64>().ok().and_then(|b| u32::try_from(b).ok()).unwrap_or_else(|| {
-                crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.test_validity_blocks is {text:?}, not a block count below 2^32")).hint("Set a decimal below 2^32, or '' for the metapage's.").raise()
+                crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("winnow.test_validity_blocks is {text:?}, not a block count below 2^32")).hint("Set a decimal below 2^32, or '' for the metapage's.").raise()
             });
         }
     }
@@ -226,7 +226,7 @@ fn validity_blocks(blocks: u32) -> u32 {
 pub(crate) fn accept_range(rel: &PgRelation, capture: &Capture) -> Result<(), Mismatch> {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if crate::mutations::TEST_SKIP_COMPLETION_CHECK.get() {
-        crate::mutations::mark("bitbm25-mutation:test_skip_completion_check");
+        crate::mutations::mark("winnow-mutation:test_skip_completion_check");
         return Ok(());
     }
     let now = || {
@@ -256,7 +256,7 @@ fn raise<T>(e: std::io::Error) -> T {
 }
 
 /// A builder holding `rows`, under `desc`.
-fn pending_builder(rel: &PgRelation, desc: &Arc<Descriptor>, rows: Vec<PendingRow>) -> bitbm25::Builder {
+fn pending_builder(rel: &PgRelation, desc: &Arc<Descriptor>, rows: Vec<PendingRow>) -> winnow::Builder {
     let mut b = desc.builder();
     for r in &rows {
         crate::pending::add_pending(rel, desc, &mut b, r);
@@ -272,7 +272,7 @@ fn pending_builder(rel: &PgRelation, desc: &Arc<Descriptor>, rows: Vec<PendingRo
 /// - off: the parts are reused while they cover exactly [head, tail), whether the generation is
 ///   the same or moved inside the window (an exclusion swap or a merge moves it, leaving the list
 ///   as it was); otherwise the whole list is built again as one part;
-/// - `bitbm25.enable_pending_reuse`: `plan_ranges` names the parts to keep and the ranges to read,
+/// - `winnow.enable_pending_reuse`: `plan_ranges` names the parts to keep and the ranges to read,
 ///   each range built into a part under the view's capture, then `merge_plan` over the parts' row
 ///   counts compacts runs (`Merge::finish` under the captured schema) until it names none (R20).
 /// Err: what a page of the list was instead of the list's.
@@ -323,7 +323,7 @@ fn pending_parts(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<De
                 parts.push(PendingPart::of(from, to, n, seg));
                 at = to;
             } else {
-                crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25: the pending parts planned don't run from the head to the tail (at {at:?}, head {:?}, tail {:?})", p.head, p.tail)).raise();
+                crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("winnow: the pending parts planned don't run from the head to the tail (at {at:?}, head {:?}, tail {:?})", p.head, p.tail)).raise();
             }
         }
         compact(desc, &mut parts);
@@ -345,12 +345,12 @@ fn pending_parts(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<De
 fn compact(desc: &Arc<Descriptor>, parts: &mut Vec<PendingPart>) {
     use std::sync::atomic::Ordering::Relaxed;
     loop {
-        let stats: Vec<_> = parts.iter().map(|p| bitbm25::SegmentStats::new(p.rows, 0, p.len)).collect();
-        let Some(run) = bitbm25::merge_plan(&stats, 0.0).into_iter().find(|g| g.len() > 1) else { return };
+        let stats: Vec<_> = parts.iter().map(|p| winnow::SegmentStats::new(p.rows, 0, p.len)).collect();
+        let Some(run) = winnow::merge_plan(&stats, 0.0).into_iter().find(|g| g.len() > 1) else { return };
         let (lo, hi) = (run[0], run[run.len() - 1]);
         let held: u64 = parts.iter().map(|p| p.len).sum();
         let inputs = parts[lo..=hi].iter().map(|p| Part::new(p.segment.clone(), None)).collect();
-        let seg = bitbm25::Merge::in_schema(crate::descriptor::engine_schema_of(desc), inputs).and_then(|m| m.interrupt(crate::diag::engine_interrupt).finish()).unwrap_or_else(raise);
+        let seg = winnow::Merge::in_schema(crate::descriptor::engine_schema_of(desc), inputs).and_then(|m| m.interrupt(crate::diag::engine_interrupt).finish()).unwrap_or_else(raise);
         let rows = parts[lo..=hi].iter().map(|p| p.rows).sum();
         let merged = PendingPart::of(parts[lo].from, parts[hi].to, rows, seg);
         PEAK.fetch_max(held + merged.len, Relaxed);
@@ -423,7 +423,7 @@ pub(crate) struct View {
     pub(crate) entries: Arc<Vec<SegmentEntry>>,
     pub(crate) parts: Vec<Part>,
     /// The pending rows' parts, oldest first and contiguous over `pending_at`: none, one, or with
-    /// `bitbm25.enable_pending_reuse` several (R20).
+    /// `winnow.enable_pending_reuse` several (R20).
     pub(crate) pending: Vec<PendingPart>,
     /// The pending list's head and tail when the view was opened.
     pub(crate) pending_at: (PendingPos, PendingPos),
@@ -461,7 +461,7 @@ impl View {
 }
 
 pub(crate) fn reindex_needed() -> ! {
-    crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "the index was built by another version of pg_bitbm25; run REINDEX")
+    crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "the index was built by another version of pg_winnow; run REINDEX")
         .hint("Run REINDEX INDEX on the index (rebuilds every row; blocks writes while it runs).")
         .raise()
 }
@@ -470,7 +470,7 @@ pub(crate) fn reindex_needed() -> ! {
 /// not REINDEXed): old, not damaged. The view and the cache file's build both call it, so every
 /// way to a segment says the same.
 pub(crate) fn require_current_format<'a>(entries: impl IntoIterator<Item = &'a SegmentEntry>) {
-    if entries.into_iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
+    if entries.into_iter().any(|e| !winnow::SEGMENT_FORMATS.contains(&e.format_version)) {
         reindex_needed();
     }
 }
@@ -1063,7 +1063,7 @@ pub(crate) static PENDING_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atom
 /// Pending caches dropped past R16's revisit window (every build: Task 3, P23).
 pub(crate) static PENDING_EXPIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Pending parts built from ranges of the list (`bitbm25.enable_pending_reuse`, R20), and the
+/// Pending parts built from ranges of the list (`winnow.enable_pending_reuse`, R20), and the
 /// rows read into them.
 pub(crate) static PENDING_PART_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static PENDING_ROWS_ADDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1098,7 +1098,7 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
 
 /// The index as `open_view` opens it under `meta`, its pending rows built into nothing (fixes-fr6 I2):
 /// the view without them; the parts of them this backend's cache holds that R20's planner keeps
-/// for the view's list, under R16's rule (whatever `bitbm25.enable_pending_reuse` says: nothing is
+/// for the view's list, under R16's rule (whatever `winnow.enable_pending_reuse` says: nothing is
 /// built), whose segments a search reads; and the ranges of the list those leave, which a reader
 /// streams (`pending::count_terms`), as part of the same `reread::current`. The cache is read, never
 /// changed.

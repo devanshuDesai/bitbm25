@@ -69,7 +69,7 @@ fn cached(name: &'static std::ffi::CStr, lookup: fn() -> Option<pg_sys::Oid>) ->
         static CACHE: std::cell::RefCell<Vec<(&'static std::ffi::CStr, pg_sys::Oid, pg_sys::Oid, Option<pg_sys::Oid>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     // SAFETY: a syscache lookup and the current user.
-    let (am, user) = unsafe { (crate::am::bitbm25_am(), pg_sys::GetUserId()) };
+    let (am, user) = unsafe { (crate::am::winnow_am(), pg_sys::GetUserId()) };
     if let Some(hit) = CACHE.with(|c| c.borrow().iter().find(|e| e.0 == name && e.1 == am && e.2 == user).map(|e| e.3)) {
         return hit;
     }
@@ -97,7 +97,7 @@ pub(crate) fn match_operators() -> Option<MatchOps> {
     // extension made again gets a new oid)
     // SAFETY: catalog lookups that return InvalidOid for what isn't there.
     unsafe {
-        let am = crate::am::bitbm25_am();
+        let am = crate::am::winnow_am();
         if am == pg_sys::InvalidOid {
             return None;
         }
@@ -120,7 +120,7 @@ pub(crate) fn match_operators() -> Option<MatchOps> {
     }
 }
 
-/// `bitbm25.score(tid)`'s oid; None for a role that may not use schema bitbm25 (it cannot call
+/// `winnow.score(tid)`'s oid; None for a role that may not use schema winnow (it cannot call
 /// the function, and the qualified lookup would raise "permission denied" for its every query).
 pub(crate) fn score_function() -> Option<pg_sys::Oid> {
     cached(c"score_function", score_function_uncached)
@@ -129,14 +129,14 @@ pub(crate) fn score_function() -> Option<pg_sys::Oid> {
 fn score_function_uncached() -> Option<pg_sys::Oid> {
     // SAFETY: as above.
     let oid = unsafe {
-        let nsp = pg_sys::get_namespace_oid(c"bitbm25".as_ptr(), true);
+        let nsp = pg_sys::get_namespace_oid(c"winnow".as_ptr(), true);
         if nsp == pg_sys::InvalidOid
             || pg_sys::object_aclcheck(pg_sys::NamespaceRelationId, nsp, pg_sys::GetUserId(), pg_sys::ACL_USAGE as pg_sys::AclMode) != pg_sys::AclResult::ACLCHECK_OK
         {
             return None;
         }
         let mut names = pgrx::PgList::<pg_sys::Node>::new();
-        names.push(pg_sys::makeString(c"bitbm25".as_ptr() as *mut _).cast());
+        names.push(pg_sys::makeString(c"winnow".as_ptr() as *mut _).cast());
         names.push(pg_sys::makeString(c"score".as_ptr() as *mut _).cast());
         let mut tid = pg_sys::TIDOID;
         pg_sys::LookupFuncName(names.as_ptr(), 1, &mut tid, true)
@@ -144,15 +144,15 @@ fn score_function_uncached() -> Option<pg_sys::Oid> {
     (oid != pg_sys::InvalidOid).then_some(oid)
 }
 
-/// A function in schema bitbm25 with these argument types, if the role may use the schema.
-fn bitbm25_function(name: &CStr, args: &[pg_sys::Oid], need_usage: bool) -> Option<pg_sys::Oid> {
+/// A function in schema winnow with these argument types, if the role may use the schema.
+fn winnow_function(name: &CStr, args: &[pg_sys::Oid], need_usage: bool) -> Option<pg_sys::Oid> {
     // SAFETY: catalog lookups that return InvalidOid for what isn't there. The function is found
-    // by name and argument types in schema bitbm25 through pg_proc's syscache — never the search
+    // by name and argument types in schema winnow through pg_proc's syscache — never the search
     // path, and without the role's USAGE on the schema — and must belong to this extension, so a
     // function some role created elsewhere (or in the schema) is never called from our plans.
     unsafe {
-        let ext = pg_sys::get_extension_oid(c"pg_bitbm25".as_ptr(), true);
-        let nsp = pg_sys::get_namespace_oid(c"bitbm25".as_ptr(), true);
+        let ext = pg_sys::get_extension_oid(c"pg_winnow".as_ptr(), true);
+        let nsp = pg_sys::get_namespace_oid(c"winnow".as_ptr(), true);
         if ext == pg_sys::InvalidOid
             || nsp == pg_sys::InvalidOid
             || need_usage && pg_sys::object_aclcheck(pg_sys::NamespaceRelationId, nsp, pg_sys::GetUserId(), pg_sys::ACL_USAGE as pg_sys::AclMode) != pg_sys::AclResult::ACLCHECK_OK
@@ -172,13 +172,13 @@ fn bitbm25_function(name: &CStr, args: &[pg_sys::Oid], need_usage: bool) -> Opti
     }
 }
 
-/// `bitbm25.score_bound(tid, bigint)`: a score call bound to one scan.
+/// `winnow.score_bound(tid, bigint)`: a score call bound to one scan.
 pub(crate) fn score_bound_function() -> Option<pg_sys::Oid> {
     cached(c"score_bound_function", score_bound_function_uncached)
 }
 
 fn score_bound_function_uncached() -> Option<pg_sys::Oid> {
-    bitbm25_function(c"score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID], true)
+    winnow_function(c"score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID], true)
 }
 
 /// Part B's scoring functions and their bound forms (`score(tid, real, real, real, text[],
@@ -186,27 +186,27 @@ fn score_bound_function_uncached() -> Option<pg_sys::Oid> {
 /// bigint)`, `explain_score(tid)`, `explain_score_bound(tid, bigint, int)`), looked up as
 /// `score_bound` is.
 pub(crate) fn score_options_function() -> Option<pg_sys::Oid> {
-    cached(c"score_options_function", || bitbm25_function(c"score", &[pg_sys::TIDOID, pg_sys::FLOAT4OID, pg_sys::FLOAT4OID, pg_sys::FLOAT4OID, pg_sys::TEXTARRAYOID, pg_sys::TEXTARRAYOID], true))
+    cached(c"score_options_function", || winnow_function(c"score", &[pg_sys::TIDOID, pg_sys::FLOAT4OID, pg_sys::FLOAT4OID, pg_sys::FLOAT4OID, pg_sys::TEXTARRAYOID, pg_sys::TEXTARRAYOID], true))
 }
 
 pub(crate) fn score_variant_bound_function() -> Option<pg_sys::Oid> {
-    cached(c"score_variant_bound_function", || bitbm25_function(c"score_variant_bound", &[pg_sys::TIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
+    cached(c"score_variant_bound_function", || winnow_function(c"score_variant_bound", &[pg_sys::TIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
 }
 
 pub(crate) fn max_score_function() -> Option<pg_sys::Oid> {
-    cached(c"max_score_function", || bitbm25_function(c"max_score", &[pg_sys::TIDOID], true))
+    cached(c"max_score_function", || winnow_function(c"max_score", &[pg_sys::TIDOID], true))
 }
 
 pub(crate) fn max_score_bound_function() -> Option<pg_sys::Oid> {
-    cached(c"max_score_bound_function", || bitbm25_function(c"max_score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID], true))
+    cached(c"max_score_bound_function", || winnow_function(c"max_score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID], true))
 }
 
 pub(crate) fn explain_score_function() -> Option<pg_sys::Oid> {
-    cached(c"explain_score_function", || bitbm25_function(c"explain_score", &[pg_sys::TIDOID], true))
+    cached(c"explain_score_function", || winnow_function(c"explain_score", &[pg_sys::TIDOID], true))
 }
 
 pub(crate) fn explain_score_bound_function() -> Option<pg_sys::Oid> {
-    cached(c"explain_score_bound_function", || bitbm25_function(c"explain_score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
+    cached(c"explain_score_bound_function", || winnow_function(c"explain_score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
 }
 
 /// The bound forms over a partitioned table or an inheritance parent (C2, spec §4 "Scores"),
@@ -214,18 +214,18 @@ pub(crate) fn explain_score_bound_function() -> Option<pg_sys::Oid> {
 /// `score_variant_bound_part(tid, oid, bigint, int)`, `explain_score_bound_part(tid, oid, bigint,
 /// int)`, looked up as `score_bound` is.
 pub(crate) fn score_bound_part_function() -> Option<pg_sys::Oid> {
-    cached(c"score_bound_part_function", || bitbm25_function(c"score_bound_part", &[pg_sys::TIDOID, pg_sys::OIDOID, pg_sys::INT8OID], true))
+    cached(c"score_bound_part_function", || winnow_function(c"score_bound_part", &[pg_sys::TIDOID, pg_sys::OIDOID, pg_sys::INT8OID], true))
 }
 
 pub(crate) fn score_variant_bound_part_function() -> Option<pg_sys::Oid> {
-    cached(c"score_variant_bound_part_function", || bitbm25_function(c"score_variant_bound_part", &[pg_sys::TIDOID, pg_sys::OIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
+    cached(c"score_variant_bound_part_function", || winnow_function(c"score_variant_bound_part", &[pg_sys::TIDOID, pg_sys::OIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
 }
 
 pub(crate) fn explain_score_bound_part_function() -> Option<pg_sys::Oid> {
-    cached(c"explain_score_bound_part_function", || bitbm25_function(c"explain_score_bound_part", &[pg_sys::TIDOID, pg_sys::OIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
+    cached(c"explain_score_bound_part_function", || winnow_function(c"explain_score_bound_part", &[pg_sys::TIDOID, pg_sys::OIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
 }
 
-/// `bitbm25.leaf(bigint, int)`: a `==>`'s per-row value from its scan. The planner writes it into
+/// `winnow.leaf(bigint, int)`: a `==>`'s per-row value from its scan. The planner writes it into
 /// the scan's quals whatever the role (a plan's function calls need EXECUTE, not schema USAGE), so
 /// it's looked up without a USAGE check.
 pub(crate) fn leaf_function() -> Option<pg_sys::Oid> {
@@ -233,20 +233,20 @@ pub(crate) fn leaf_function() -> Option<pg_sys::Oid> {
 }
 
 fn leaf_function_uncached() -> Option<pg_sys::Oid> {
-    bitbm25_function(c"leaf", &[pg_sys::INT8OID, pg_sys::INT4OID], false)
+    winnow_function(c"leaf", &[pg_sys::INT8OID, pg_sys::INT4OID], false)
 }
 
-/// `bitbm25.facet(anyelement)` and `bitbm25.facet(anyelement, int)`, the aggregates the aggregate
+/// `winnow.facet(anyelement)` and `winnow.facet(anyelement, int)`, the aggregates the aggregate
 /// scan computes as facets.
 pub(crate) fn facet_functions() -> [Option<pg_sys::Oid>; 2] {
     [
-        cached(c"facet_function", || bitbm25_function(c"facet", &[pg_sys::ANYELEMENTOID], false)),
-        cached(c"facet_top_function", || bitbm25_function(c"facet", &[pg_sys::ANYELEMENTOID, pg_sys::INT4OID], false)),
+        cached(c"facet_function", || winnow_function(c"facet", &[pg_sys::ANYELEMENTOID], false)),
+        cached(c"facet_top_function", || winnow_function(c"facet", &[pg_sys::ANYELEMENTOID, pg_sys::INT4OID], false)),
     ]
 }
 
-/// `bitbm25.window_value(int, anyelement)`: the placeholder the window path's plan writes in place
+/// `winnow.window_value(int, anyelement)`: the placeholder the window path's plan writes in place
 /// of each window aggregate (its scan fills the value).
 pub(crate) fn window_value_function() -> Option<pg_sys::Oid> {
-    cached(c"window_value_function", || bitbm25_function(c"window_value", &[pg_sys::INT4OID, pg_sys::ANYELEMENTOID], false))
+    cached(c"window_value_function", || winnow_function(c"window_value", &[pg_sys::INT4OID, pg_sys::ANYELEMENTOID], false))
 }

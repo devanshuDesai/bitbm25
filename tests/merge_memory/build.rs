@@ -3,8 +3,8 @@
 
 use std::io::{Cursor, Seek, SeekFrom, Write};
 
-use bitbm25::oracle::{random_rows, Row, Site, BUILD_MERGE_HELD, BUILD_MERGE_PASSES, BUILD_MERGE_SITE, IGNORED};
-use bitbm25::{BuildMerge, PositionGaps, Scratch, ScratchFile};
+use winnow::oracle::{random_rows, Row, Site, BUILD_MERGE_HELD, BUILD_MERGE_PASSES, BUILD_MERGE_SITE, IGNORED};
+use winnow::{BuildMerge, PositionGaps, Scratch, ScratchFile};
 
 use super::*;
 

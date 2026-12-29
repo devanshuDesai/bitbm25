@@ -24,5 +24,5 @@ Flatten the nesting.
 
 ```
 ERROR:  ...
-HINT:  Flatten the query's nesting of parentheses.  See bitbm25 error query-too-deep.
+HINT:  Flatten the query's nesting of parentheses.  See winnow error query-too-deep.
 ```

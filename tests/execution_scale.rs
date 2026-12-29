@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use bitbm25::oracle;
-use bitbm25::{AllVisible, Agg, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, Part, Pred, Query, RowAt, ScanCounters, Schema, SchemaId, Search, Segment, SortKey, TextValue, Value, Weighting};
+use winnow::oracle;
+use winnow::{AllVisible, Agg, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, Part, Pred, Query, RowAt, ScanCounters, Schema, SchemaId, Search, Segment, SortKey, TextValue, Value, Weighting};
 
 fn schema() -> Schema {
     let mut f = FieldSpec::new(Analyzer::whitespace());
@@ -178,7 +178,7 @@ mod accessors {
 
     #[test]
     fn cursor_from_first_refill() {
-        let pull = |c: bitbm25::Cursor, n: usize| -> (Vec<(u64, f32)>, u64) {
+        let pull = |c: winnow::Cursor, n: usize| -> (Vec<(u64, f32)>, u64) {
             let mut c = c;
             let hits: Vec<(u64, f32)> = c.by_ref().take(n).map(|r| r.unwrap()).collect();
             (hits, c.counters().searches)
@@ -294,8 +294,8 @@ mod accessors {
         c.next().unwrap().unwrap();
         let e = c.values(&[0]).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
-        match bitbm25::diagnostic(&e) {
-            Some(bitbm25::Diagnostic::Refused { id, .. }) => assert_eq!(*id, "values-without-locations"),
+        match winnow::diagnostic(&e) {
+            Some(winnow::Diagnostic::Refused { id, .. }) => assert_eq!(*id, "values-without-locations"),
             d => panic!("{d:?}"),
         }
         assert_eq!(c.row(), None);
@@ -412,8 +412,8 @@ mod accessors {
 
 mod bounds {
     use super::*;
-    use bitbm25::oracle::Row;
-    use bitbm25::ColumnBounds;
+    use winnow::oracle::Row;
+    use winnow::ColumnBounds;
     use std::cmp::Ordering;
     use std::collections::HashSet;
 

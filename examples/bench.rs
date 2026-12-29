@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, Part, Query, Search, Segment};
+use winnow::{AllVisible, Analyzer, BuildOptions, Builder, Part, Query, Search, Segment};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();

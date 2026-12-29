@@ -1,12 +1,12 @@
 //! Executing the custom scan (spec "Execution"): the engine's `Search` over the index's view,
 //! each match fetched from the heap under the query's snapshot, best first or in heap order.
-//! `bitbm25.score(ctid)` reads the score of the row the scan returned.
+//! `winnow.score(ctid)` reads the score of the row the scan returned.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use bitbm25::{Cursor, Search, SharedThreshold, SortTuple, TextValue, Truth};
+use winnow::{Cursor, Search, SharedThreshold, SortTuple, TextValue, Truth};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
@@ -23,7 +23,7 @@ pub(crate) use parallel::TEST_NO_DSA;
 use parallel::Rows;
 
 pub(crate) static mut EXEC_METHODS: pg_sys::CustomExecMethods = pg_sys::CustomExecMethods {
-    CustomName: c"bitbm25".as_ptr(),
+    CustomName: c"winnow".as_ptr(),
     BeginCustomScan: Some(begin),
     ExecCustomScan: Some(exec),
     EndCustomScan: Some(end),
@@ -129,7 +129,7 @@ struct BatchRow {
     leaves: Vec<Truth>,
     /// Where the cursor found it (`Cursor::row`), read as the batch was taken: the cursor has
     /// moved past it by the time the row is returned.
-    at: Option<bitbm25::RowAt>,
+    at: Option<winnow::RowAt>,
     /// Index-only output (A6): its values come from the index (its page all-visible), unfetched.
     from_index: bool,
 }
@@ -149,9 +149,9 @@ struct IndexOnly {
     /// fetched (VACUUM may have marked a page all-visible after excluding rows the view holds).
     stale: bool,
     /// A heap-order scan's search, for `Search::values_at`.
-    search: Option<bitbm25::Search>,
+    search: Option<winnow::Search>,
     /// A heap-order scan's rows returned from the index, each at its location.
-    at: HashMap<u64, bitbm25::RowAt>,
+    at: HashMap<u64, winnow::RowAt>,
 }
 
 impl IndexOnly {
@@ -188,7 +188,7 @@ impl IndexOnly {
     }
 }
 
-/// A read stream over the heap (`bitbm25.enable_read_stream`, A5, spec §6): the blocks of the rows
+/// A read stream over the heap (`winnow.enable_read_stream`, A5, spec §6): the blocks of the rows
 /// the scan will fetch, in the order it fetches them, a run of rows on one block yielding it once.
 /// The scan keeps the buffer of the block at hand pinned (heapam's `xs_cbuf`), so a run's rows
 /// take one pin and the page's pruning finds no pin of the scan's beside it, and fetches each row
@@ -261,7 +261,7 @@ impl HeapStream {
                     self.buf = pg_sys::InvalidBuffer as pg_sys::Buffer;
                 }
                 let buf = pg_sys::read_stream_next_buffer(self.stream, std::ptr::null_mut());
-                assert!(buf != pg_sys::InvalidBuffer as pg_sys::Buffer && pg_sys::BufferGetBlockNumber(buf) == block, "bitbm25: the read stream's buffers follow the scan's rows");
+                assert!(buf != pg_sys::InvalidBuffer as pg_sys::Buffer && pg_sys::BufferGetBlockNumber(buf) == block, "winnow: the read stream's buffers follow the scan's rows");
                 (self.buf, self.block) = (buf, block);
                 pg_sys::heap_page_prune_opt(heap, buf);
             }
@@ -308,7 +308,7 @@ pub(crate) struct HostCounters {
     pub(crate) cache_mapped: u64,
     pub(crate) cache_built: u64,
     pub(crate) pending_rows: u64,
-    pub(crate) engine: bitbm25::ScanCounters,
+    pub(crate) engine: winnow::ScanCounters,
     pub(crate) pending_prepared: u64,
     pub(crate) pending_built: u64,
     pub(crate) pending_claims: u64,
@@ -527,11 +527,11 @@ pub(crate) struct Inner {
     values: Option<Vec<Option<(pg_sys::Datum, pg_sys::Oid)>>>,
     values_cxt: pg_sys::MemoryContext,
     desc: Option<Arc<Descriptor>>,
-    schema: Option<Arc<bitbm25::Schema>>,
+    schema: Option<Arc<winnow::Schema>>,
     /// Leaves on several indexes: the plan's other sources (source k is `sources[k - 1]`), open
     /// for the scan, and their descriptors and engine schemas, read once per execution.
     sources: Vec<pg_sys::Relation>,
-    source_descs: Vec<Option<(Arc<Descriptor>, Arc<bitbm25::Schema>)>>,
+    source_descs: Vec<Option<(Arc<Descriptor>, Arc<winnow::Schema>)>>,
     /// Leaves UNKNOWN in every row (NULL query text, or a jsonb path still absent).
     unknown: BTreeSet<u16>,
     /// Each `==> ANY` leaf's array this execution (None: not an array leaf, or one tested per row).
@@ -539,7 +539,7 @@ pub(crate) struct Inner {
     /// Each leaf's index among the engine's leaves (None: not in the engine's tree).
     engine_idx: Vec<Option<usize>>,
     /// Each leaf's query as a test of one row's value, made when first needed.
-    matchers: Vec<Option<bitbm25::Matcher>>,
+    matchers: Vec<Option<winnow::Matcher>>,
     /// The leaves' values for the row stored last (None: not evaluated yet), and when it was.
     truths: Vec<Option<Truth>>,
     /// A multi-source union's leaves known not TRUE on that row (its source didn't return it):
@@ -569,7 +569,7 @@ pub(crate) struct Inner {
     max_qual: *mut pg_sys::ExprState,
     /// Under `EXPLAIN ANALYZE` (the node instrumented), what the scan reads (A4).
     counting: Option<Box<Counting>>,
-    /// An ordered or heap-order scan's read stream, with `bitbm25.enable_read_stream` (A5; None:
+    /// An ordered or heap-order scan's read stream, with `winnow.enable_read_stream` (A5; None:
     /// each row fetched through `index_fetch_tuple`).
     stream: Option<HeapStream>,
     /// Index-only output (A6; None: the heap's tuple in the scan's slot).
@@ -578,7 +578,7 @@ pub(crate) struct Inner {
     /// parallel-aware scan Postgres runs with no DSM).
     parallel: Option<Box<parallel::Parallel>>,
     /// This execution scores with every partition's statistics (C3: a scored scan of a partition
-    /// read through its parent, under `bitbm25.partition_statistics = global`).
+    /// read through its parent, under `winnow.partition_statistics = global`).
     global: bool,
 }
 
@@ -587,7 +587,7 @@ pub(crate) struct Inner {
 /// `above`), and `max_score`.
 struct Scoring {
     /// The policy's scoring (None: the default policy and no variant).
-    rescore: Option<bitbm25::Rescore>,
+    rescore: Option<winnow::Rescore>,
     /// The scan's own score is the policy's: the default, or a policy that drives the scan.
     own_is_policy: bool,
     /// A matcher scan under a policy: its own score is rescored per row, when first read.
@@ -602,8 +602,8 @@ struct Scoring {
     /// Where the current row stands in the index (None: a matcher's row), what `rescore_row`
     /// reads its term frequencies and lengths from instead of its text; `located` holds each
     /// row of a Sorted scan's, for a scan whose search keeps them (`with_rows`).
-    at: Option<bitbm25::RowAt>,
-    located: Option<HashMap<u64, bitbm25::RowAt>>,
+    at: Option<winnow::RowAt>,
+    located: Option<HashMap<u64, winnow::RowAt>>,
     current: Vec<Option<Option<f32>>>,
     above: HashMap<u64, Vec<Option<f32>>>,
     max: Option<Option<f32>>,
@@ -655,13 +655,13 @@ fn with_text<R>(texts: &[(u16, RowText)], run: impl for<'a> FnOnce(&'a dyn Fn(u1
 }
 
 /// `r`'s score of a row: `truths` its engine leaves, `texts` its fields' values.
-fn rescore_with(r: &bitbm25::Rescore, truths: &[Truth], texts: &[(u16, RowText)], k1: Option<f64>, b: Option<f64>) -> f32 {
+fn rescore_with(r: &winnow::Rescore, truths: &[Truth], texts: &[(u16, RowText)], k1: Option<f64>, b: Option<f64>) -> f32 {
     with_text(texts, |t| r.score(truths, t, k1, b)).unwrap_or_else(|e| raise_engine(e, EngineAt::Other))
 }
 
 /// `explain_score`'s document (spec): the row's value, each leaf's terms and numbers (dis-max
 /// children marked `taken`, term-edit pseudo-leaves `"pseudo": true`), and the f64 sum.
-fn explain_json(e: &bitbm25::ScoreExplain, value: f32, x: &Explaining) -> serde_json::Value {
+fn explain_json(e: &winnow::ScoreExplain, value: f32, x: &Explaining) -> serde_json::Value {
     use serde_json::json;
     let truth = |t: Truth| match t {
         Truth::True => json!(true),
@@ -708,7 +708,7 @@ fn explain_json(e: &bitbm25::ScoreExplain, value: f32, x: &Explaining) -> serde_
 
 /// Each engine leaf's pinned terms (`Query::pinned_terms`: an explicit `^`), as `Rescore` takes
 /// them: the leaf's query text (an ANY's elements) parsed again with its field's options.
-fn pinned_terms(tree: &crate::scan::pred::Tree, engine_idx: &[Option<usize>], values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], desc: &Descriptor, schema: &bitbm25::Schema) -> Vec<HashSet<String>> {
+fn pinned_terms(tree: &crate::scan::pred::Tree, engine_idx: &[Option<usize>], values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], desc: &Descriptor, schema: &winnow::Schema) -> Vec<HashSet<String>> {
     let mut out = vec![HashSet::new(); engine_idx.iter().flatten().count()];
     for (i, l) in tree.leaves.iter().enumerate() {
         let (Some(j), Some(f)) = (engine_idx.get(i).copied().flatten(), Inner::field_of(desc, &l.target)) else { continue };
@@ -922,7 +922,7 @@ impl Inner {
     }
 
     /// Source `k`'s descriptor and engine schema (0: the scan's index), read once per execution.
-    fn desc_of(&mut self, k: u8) -> (Arc<Descriptor>, Arc<bitbm25::Schema>) {
+    fn desc_of(&mut self, k: u8) -> (Arc<Descriptor>, Arc<winnow::Schema>) {
         if k == 0 {
             let d = self.desc();
             return (d, self.schema.clone().unwrap());
@@ -1072,7 +1072,7 @@ impl Inner {
                 None => self.values.as_ref().unwrap()[leaf.query as usize].map(|(q, _)| unsafe { array_of(q) }.1.unwrap_or_default()).unwrap_or_default(),
             };
             let f = &schema.fields[field as usize];
-            let parsed = elems.iter().map(|e| crate::tinql::parse_element(f, e)).collect::<std::io::Result<Vec<_>>>().and_then(|qs| crate::tinql::matcher(f, bitbm25::Query::Or(qs)));
+            let parsed = elems.iter().map(|e| crate::tinql::parse_element(f, e)).collect::<std::io::Result<Vec<_>>>().and_then(|qs| crate::tinql::matcher(f, winnow::Query::Or(qs)));
             self.matchers[i] = Some(parsed.unwrap_or_else(|e| raise_engine(e, EngineAt::Other)));
         }
         let f = &schema.fields[field as usize];
@@ -1178,7 +1178,7 @@ impl Inner {
     /// The statistics a search of `index` (this scan's or another source's) with `pred` scores
     /// with, given its own parts' (`own`): under global partition statistics (`global`, C3) every
     /// leaf partition's summed (`scale::global_stats`), else `own`.
-    unsafe fn stats_for(&self, index: pg_sys::Relation, desc: &Descriptor, pred: &bitbm25::Pred, own: bitbm25::CollectionStats) -> bitbm25::CollectionStats {
+    unsafe fn stats_for(&self, index: pg_sys::Relation, desc: &Descriptor, pred: &winnow::Pred, own: winnow::CollectionStats) -> winnow::CollectionStats {
         if !self.global {
             return own;
         }
@@ -1188,7 +1188,7 @@ impl Inner {
 
     /// `search` (of `index` with `pred`) scoring with every leaf partition's statistics (`global`
     /// only): its own parts' statistics read by `own`, the rest gathered.
-    unsafe fn with_global(&self, search: Search, index: pg_sys::Relation, desc: &Descriptor, pred: &bitbm25::Pred, own: impl FnOnce(&Search) -> bitbm25::CollectionStats) -> Search {
+    unsafe fn with_global(&self, search: Search, index: pg_sys::Relation, desc: &Descriptor, pred: &winnow::Pred, own: impl FnOnce(&Search) -> winnow::CollectionStats) -> Search {
         let mine = own(&search);
         // SAFETY: as `stats_for`.
         let all = unsafe { self.stats_for(index, desc, pred, mine) };
@@ -1275,7 +1275,7 @@ impl Inner {
     /// `from_index` (its location) or, with none, the heap slot's (the row fetched there); its
     /// `ctid` column and TID are the row's id (the one its score is found by) or the fetched
     /// version's. Values are built in the per-tuple memory ExecScan resets.
-    unsafe fn fill_index_only(&mut self, slot: *mut pg_sys::TupleTableSlot, id: u64, from_index: Option<bitbm25::RowAt>) {
+    unsafe fn fill_index_only(&mut self, slot: *mut pg_sys::TupleTableSlot, id: u64, from_index: Option<winnow::RowAt>) {
         use crate::scan::plan::IndexOut;
         let io = self.index_only.as_deref().expect("index-only output");
         // SAFETY: the scan's slot, its descriptor `custom_scan_tlist`'s (one column per output);
@@ -1325,7 +1325,7 @@ impl Inner {
     /// The ordered scan's next row from its batch (refilled when spent): id, score, leaves and
     /// where the cursor found it, and whether it comes from the index (A6); None when the cursor has
     /// no more rows.
-    unsafe fn next_batched(&mut self, want_leaves: bool) -> Option<(u64, f32, Vec<Truth>, Option<bitbm25::RowAt>, bool)> {
+    unsafe fn next_batched(&mut self, want_leaves: bool) -> Option<(u64, f32, Vec<Truth>, Option<winnow::RowAt>, bool)> {
         // SAFETY: our open heap (`refill` reads its pages).
         if self.batch.pos == self.batch.rows.len() && !unsafe { self.refill(want_leaves) } {
             return None;
@@ -1408,7 +1408,7 @@ fn fetched_ahead(id: Option<u64>) {
 }
 
 impl Scoring {
-    fn new(rescore: Option<bitbm25::Rescore>, own_is_policy: bool, rescore_own: bool, variants: Vec<(Option<f64>, Option<f64>)>, fields: Vec<(u16, u16)>) -> Scoring {
+    fn new(rescore: Option<winnow::Rescore>, own_is_policy: bool, rescore_own: bool, variants: Vec<(Option<f64>, Option<f64>)>, fields: Vec<(u16, u16)>) -> Scoring {
         let current = vec![None; variants.len()];
         Scoring { rescore, own_is_policy, rescore_own, own_pending: false, variants, fields, truths: Vec::new(), at: None, located: None, current, above: HashMap::new(), max: None, max_from: None, explain: None }
     }
@@ -1425,7 +1425,7 @@ impl Inner {
             let base = self.private.scores.base as usize;
             let values = if self.exprs.len() > base { self.values()[base..].to_vec() } else { Vec::new() };
             self.private.scores.resolve(&table, &mut |i, typ| {
-                let (d, t) = values.get(i as usize).copied().unwrap_or_else(|| pgrx::error!("bitbm25: score option expression {i} is not in the plan"))?;
+                let (d, t) = values.get(i as usize).copied().unwrap_or_else(|| pgrx::error!("winnow: score option expression {i} is not in the plan"))?;
                 if t != typ {
                     let name = |t| std::ffi::CStr::from_ptr(pg_sys::format_type_be(t)).to_string_lossy().into_owned();
                     pgrx::ereport!(PgLogLevel::ERROR, PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH, format!("a score option's value is of type {}, not {}", name(t), name(typ)));
@@ -1438,20 +1438,20 @@ impl Inner {
     /// The execution's Scoring: the policy's `Rescore` over `search` (the scan's, before any
     /// elision) when there is a policy or a variant, the fields a row's text is read from, and
     /// whether the scan's own score is the policy's (`matcher`: its own score is rescored).
-    fn scoring_for(&mut self, r: crate::scan::variants::Resolved, search: &Search, desc: &Descriptor, schema: &bitbm25::Schema, matcher: bool) -> Scoring {
+    fn scoring_for(&mut self, r: crate::scan::variants::Resolved, search: &Search, desc: &Descriptor, schema: &winnow::Schema, matcher: bool) -> Scoring {
         let stop_words = if r.dense_ratio.is_some() {
             // SAFETY: the scan's index, open while it runs.
             crate::options::score_stop_words(&unsafe { PgRelation::from_pg(self.index) })
         } else {
             Vec::new()
         };
-        let policy = bitbm25::Policy { dense_ratio: r.dense_ratio.map(f64::from), stop_words, edit: r.edit };
-        let default = policy == bitbm25::Policy::default();
+        let policy = winnow::Policy { dense_ratio: r.dense_ratio.map(f64::from), stop_words, edit: r.edit };
+        let default = policy == winnow::Policy::default();
         let drives = policy.dense_ratio.is_some() && policy.edit.is_none();
         let tree = &self.private.tree;
         let rescore = (!default || !r.variants.is_empty() || r.explain).then(|| {
             let pinned = pinned_terms(tree, &self.engine_idx, self.values.as_ref().unwrap(), desc, schema);
-            bitbm25::Rescore::new(search, schema, &policy, &pinned).unwrap_or_else(|e| raise_engine(e, EngineAt::Other))
+            winnow::Rescore::new(search, schema, &policy, &pinned).unwrap_or_else(|e| raise_engine(e, EngineAt::Other))
         });
         let mut fields: Vec<(u16, u16)> = Vec::new();
         for (i, l) in tree.leaves.iter().enumerate() {
@@ -1602,7 +1602,7 @@ impl Inner {
     /// query could return: the scan's quals as ExecScan applies them to a row it returns (the
     /// plan's order, security quals first; `max_qual`), in `econtext`, the scan's current row put
     /// back after. If it is, its score under the policy (`rescore`: rescored, only now).
-    unsafe fn counted(&mut self, econtext: *mut pg_sys::ExprContext, slot: *mut pg_sys::TupleTableSlot, own: f32, leaves: &[Truth], at: Option<bitbm25::RowAt>, rescore: bool) -> Option<f32> {
+    unsafe fn counted(&mut self, econtext: *mut pg_sys::ExprContext, slot: *mut pg_sys::TupleTableSlot, own: f32, leaves: &[Truth], at: Option<winnow::RowAt>, rescore: bool) -> Option<f32> {
         // SAFETY: the scan's executor state; a row of its heap in `slot`.
         unsafe {
             let saved = (self.econtext, self.slot, self.in_quals, self.last, self.truths.clone(), self.stored_at);
@@ -1640,7 +1640,7 @@ impl Inner {
         // SAFETY: the scan's heap, snapshot and executor state, open while it runs.
         unsafe {
             let s = self.scoring.as_deref_mut().expect("a scoring scan");
-            let from = s.max_from.take().unwrap_or_else(|| unbound("bitbm25.max_score"));
+            let from = s.max_from.take().unwrap_or_else(|| unbound("winnow.max_score"));
             let (own_is_policy, rescore_own) = (s.own_is_policy, s.rescore_own);
             let heap = self.heap;
             let snapshot = (*self.estate).es_snapshot;
@@ -1659,7 +1659,7 @@ impl Inner {
                     // else (a term-edit policy) every candidate counted is rescored
                     let fetch = (*(*heap).rd_tableam).index_fetch_begin.expect("heap AM fetches")(heap);
                     let fetch_tuple = (*(*heap).rd_tableam).index_fetch_tuple.expect("heap AM fetches");
-                    let mut c = if own_is_policy { search.order(vec![bitbm25::SortKey::Score]).unwrap_or_else(raise).cursor() } else { search.cursor() };
+                    let mut c = if own_is_policy { search.order(vec![winnow::SortKey::Score]).unwrap_or_else(raise).cursor() } else { search.cursor() };
                     while let Some(h) = c.next() {
                         pgrx::check_for_interrupts();
                         let (id, score) = h.unwrap_or_else(raise);
@@ -1749,13 +1749,13 @@ pub(crate) fn engine_pred(
     tree: &crate::scan::pred::Tree,
     values: &[Option<(pg_sys::Datum, pg_sys::Oid)>],
     desc: &Descriptor,
-    schema: &bitbm25::Schema,
+    schema: &winnow::Schema,
     impure: &BTreeSet<u16>,
     carets: &[i32],
     estate: *mut pg_sys::EState,
     relation: Option<(pg_sys::Oid, pg_sys::Oid)>,
     only: Option<u8>,
-) -> (bitbm25::Pred, BTreeSet<u16>, Vec<Option<usize>>, LeafTexts) {
+) -> (winnow::Pred, BTreeSet<u16>, Vec<Option<usize>>, LeafTexts) {
     let text_of = |i: usize| {
         // SAFETY: an evaluated text datum.
         values[tree.leaves[i].query as usize].map(|(d, _)| unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or("").to_owned())
@@ -1924,18 +1924,18 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         // C3: a scored scan of a partition read through its parent, under global statistics,
         // scores with every partition's (read when the scan starts, so a cached plan follows SET)
         inner.global = inner.private.parent != pg_sys::InvalidOid
-            && (inner.private.score_used() || inner.private.keys.contains(&bitbm25::SortKey::Score))
+            && (inner.private.score_used() || inner.private.keys.contains(&winnow::SortKey::Score))
             && crate::scale::PARTITION_STATISTICS.get() == crate::scale::PartitionStatistics::Global;
         if inner.global {
             if inner.private.scores.needs_execution() {
                 // a variant, a policy or an explanation rescores rows with the parts' own statistics
-                crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "scoring options and bitbm25.explain_score under bitbm25.partition_statistics = global are not supported yet")
+                crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "scoring options and winnow.explain_score under winnow.partition_statistics = global are not supported yet")
                     .detail("A score with k1, b, dense_ratio, term_add or term_replace, and explain_score, rescore a row with its own partition's statistics, not every partition's.")
-                    .hint("SET bitbm25.partition_statistics = partition, or score with bitbm25.score(ctid) alone.")
+                    .hint("SET winnow.partition_statistics = partition, or score with winnow.score(ctid) alone.")
                     .raise();
             }
             // planning gives scored children no partial paths (C2), so no worker scores here
-            assert!(inner.parallel.is_none(), "bitbm25: a parallel scan under global partition statistics");
+            assert!(inner.parallel.is_none(), "winnow: a parallel scan under global partition statistics");
         }
         if inner.parallel.is_some() {
             parallel::start(inner);
@@ -1966,13 +1966,13 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         // the scoring calls' options, parameters read and checked (spec "Scoring controls")
         let resolved = inner.private.scores.needs_execution().then(|| inner.resolve());
         let p = &inner.private;
-        if resolved.is_none() && p.mode == crate::scan::plan::Mode::Row && p.keys.iter().all(|k| *k == bitbm25::SortKey::Score) && plain(&p.tree, &desc) {
+        if resolved.is_none() && p.mode == crate::scan::plan::Mode::Row && p.keys.iter().all(|k| *k == winnow::SortKey::Score) && plain(&p.tree, &desc) {
             let Some(text) = inner.query_of(0) else {
                 inner.mode = Some(Mode::Sorted(Vec::new().into_iter())); // NULL query text: no row
                 return;
             };
             let (query, weight) = crate::tinql::parse(&schema.fields[0], &text).unwrap_or_else(|e| raise_engine(e, inner.at(&text, 0)));
-            let pred = bitbm25::Pred::Leaf { field: 0, query, weight };
+            let pred = winnow::Pred::Leaf { field: 0, query, weight };
             let global = inner.global.then(|| pred.clone());
             let search = Search::new(parts, pred).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
                 Some(_) => raise_engine(e, inner.at(&text, 0)),
@@ -1987,17 +1987,17 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             mark("plain");
             inner.mode = Some(start_mode(search, inner.private.ordered(), inner.private.score_used(), first_refill(&inner.private)));
             if timing.is_some() {
-                pgrx::notice!("bitbm25 timing (us since start, plain): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
+                pgrx::notice!("winnow timing (us since start, plain): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
             }
             return;
         }
         if inner.private.mode == crate::scan::plan::Mode::Multi {
             // planning offers part B's scoring no multi-source plan (`multi_paths`): never silently
-            assert!(resolved.is_none(), "bitbm25: a multi-source plan with scoring options");
+            assert!(resolved.is_none(), "winnow: a multi-source plan with scoring options");
             start_multi(heap, estate, inner, parts, desc, schema, impure);
             mark("multi");
             if timing.is_some() {
-                pgrx::notice!("bitbm25 timing (us since start, multi): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
+                pgrx::notice!("winnow timing (us since start, multi): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
             }
             return;
         }
@@ -2051,7 +2051,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         // index-only output was planned for leaves the engine answers: one it doesn't would be
         // evaluated on a row the scan never read
         if inner.index_only.is_some() && (0..inner.engine_idx.len()).any(|i| inner.engine_idx[i].is_none() && !inner.unknown.contains(&(i as u16))) {
-            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "bitbm25: an index-only scan's leaf is not the engine's".to_string()).raise();
+            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "winnow: an index-only scan's leaf is not the engine's".to_string()).raise();
         }
         inner.arrays = (0..inner.private.tree.leaves.len()).map(|i| array_state(&inner.private.tree, inner.values.as_ref().unwrap(), i)).collect();
         if inner.private.mode == crate::scan::plan::Mode::Matcher {
@@ -2105,7 +2105,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let p = &inner.private;
         inner.mode = Some(if p.ordered() {
             let search = search.order(p.keys.clone()).unwrap_or_else(raise);
-            if p.k > 0 && p.keys.iter().any(|k| matches!(k, bitbm25::SortKey::Column { .. })) {
+            if p.k > 0 && p.keys.iter().any(|k| matches!(k, winnow::SortKey::Column { .. })) {
                 let th = Arc::new(HostThreshold::default());
                 inner.threshold = Some(th.clone());
                 // (its first refill the rows it expects to read: at least k)
@@ -2116,7 +2116,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         } else {
             let mut hits = Vec::new();
             // index-only output: every hit's location, then those returned from the index
-            let mut locs: Option<HashMap<u64, bitbm25::RowAt>> = inner.index_only.as_ref().map(|_| HashMap::new());
+            let mut locs: Option<HashMap<u64, winnow::RowAt>> = inner.index_only.as_ref().map(|_| HashMap::new());
             let values_from = inner.index_only.as_ref().map(|_| search.clone());
             if p.score_used() || inner.leaves_in_quals() {
                 let mut c = search.cursor_from(usize::MAX);
@@ -2171,7 +2171,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         });
         mark("cursor");
         if timing.is_some() {
-            pgrx::notice!("bitbm25 timing (us since start): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
+            pgrx::notice!("winnow timing (us since start): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
         }
     }
 }
@@ -2192,7 +2192,7 @@ pub(crate) fn multi_counts(inner: &Inner) -> Option<MultiCounts> {
 /// source 0's view is the scan's), the probed sources' statistics when scores are needed, then
 /// the merge.
 #[allow(clippy::too_many_arguments)]
-unsafe fn start_multi(heap: pg_sys::Relation, estate: *mut pg_sys::EState, inner: &mut Inner, parts: Vec<bitbm25::Part>, desc: Arc<Descriptor>, schema: Arc<bitbm25::Schema>, impure: BTreeSet<u16>) {
+unsafe fn start_multi(heap: pg_sys::Relation, estate: *mut pg_sys::EState, inner: &mut Inner, parts: Vec<winnow::Part>, desc: Arc<Descriptor>, schema: Arc<winnow::Schema>, impure: BTreeSet<u16>) {
     // SAFETY: the scan's open relations and executor state.
     unsafe {
         let plan = inner.private.multi.clone().expect("a multi-source plan");
@@ -2576,7 +2576,7 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
             inner.source_descs.iter_mut().for_each(|d| *d = None);
             // each execution's values in a context reset at the next rescan
             if inner.values_cxt.is_null() {
-                inner.values_cxt = pg_sys::AllocSetContextCreateExtended((*inner.estate).es_query_cxt, c"bitbm25 scan values".as_ptr(), 0, 1024, 8 * 1024 * 1024);
+                inner.values_cxt = pg_sys::AllocSetContextCreateExtended((*inner.estate).es_query_cxt, c"winnow scan values".as_ptr(), 0, 1024, 8 * 1024 * 1024);
             } else {
                 pg_sys::MemoryContextReset(inner.values_cxt);
             }
@@ -2626,17 +2626,17 @@ fn searching() -> bool {
 
 pub(crate) fn unbound(what: &str) -> ! {
     crate::diag::Diag::new("score-unbound", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} can't find the scan it belongs to"))
-        .hint("Call bitbm25.score in the select list of the query that has the ==>; for a score per joined row, search inside a LATERAL subquery: .. CROSS JOIN LATERAL (SELECT .., bitbm25.score(ctid) FROM t WHERE col ==> outer.text ..)")
+        .hint("Call winnow.score in the select list of the query that has the ==>; for a score per joined row, search inside a LATERAL subquery: .. CROSS JOIN LATERAL (SELECT .., winnow.score(ctid) FROM t WHERE col ==> outer.text ..)")
         .raise()
 }
 
-/// `bitbm25.score(tid)` left unbound: the planner binds every call it sees (`score_bound`), so
+/// `winnow.score(tid)` left unbound: the planner binds every call it sees (`score_bound`), so
 /// this one is in an expression it never showed us (a correlated subquery).
 pub(crate) fn score(_tid: pg_sys::ItemPointerData) -> Option<f32> {
     if !searching() {
-        crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.score requires a bitbm25 index scan in the same query").hint("Call bitbm25.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
+        crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "winnow.score requires a winnow index scan in the same query").hint("Call winnow.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
     }
-    unbound("bitbm25.score")
+    unbound("winnow.score")
 }
 
 /// The score `inner` returned for the row with this TID.
@@ -2658,7 +2658,7 @@ fn score_of(inner: &Inner, tid: pg_sys::ItemPointerData) -> Option<f32> {
             return s;
         }
     }
-    crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.score requires a bitbm25 index scan in the same query").hint("Call bitbm25.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
+    crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "winnow.score requires a winnow index scan in the same query").hint("Call winnow.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
 }
 
 fn unsupported_until(what: &str, task: u32) -> ! {
@@ -2672,12 +2672,12 @@ fn unsupported_until(what: &str, task: u32) -> ! {
 /// `score-without-search` where no scan searches.
 pub(crate) fn unbound_call(what: &str) -> ! {
     if !searching() {
-        crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} requires a bitbm25 index scan in the same query")).hint("Call it with t.ctid in a query whose WHERE clause has a ==> on table t.").raise()
+        crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} requires a winnow index scan in the same query")).hint("Call it with t.ctid in a query whose WHERE clause has a ==> on table t.").raise()
     }
     unbound(what)
 }
 
-/// `bitbm25.score_variant_bound(tid, k, v)`: variant `v` of the scan bound to key `k`, for the
+/// `winnow.score_variant_bound(tid, k, v)`: variant `v` of the scan bound to key `k`, for the
 /// row with this TID: scored when the scan returned it, read back by TID above it.
 /// Whether `i` is a scan bound to key `k`, and over partitions (`rel`) the one of that table.
 fn bound_to(i: &Inner, k: i64, rel: Option<pg_sys::Oid>) -> bool {
@@ -2693,10 +2693,10 @@ pub(crate) fn score_variant_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys
 }
 fn variant_bound_in(tid: pg_sys::ItemPointerData, rel: Option<pg_sys::Oid>, k: i64, v: i32) -> Option<f32> {
     let found = nearest(|i| bound_to(i, k, rel));
-    let Some(&inner) = found.last() else { unbound("bitbm25.score") };
+    let Some(&inner) = found.last() else { unbound("winnow.score") };
     // SAFETY: a registered scan, alive while its query runs.
     let inner = unsafe { &mut *inner };
-    let v = usize::try_from(v).ok().filter(|&v| inner.scoring.as_ref().is_some_and(|s| v < s.variants.len())).unwrap_or_else(|| unbound("bitbm25.score"));
+    let v = usize::try_from(v).ok().filter(|&v| inner.scoring.as_ref().is_some_and(|s| v < s.variants.len())).unwrap_or_else(|| unbound("winnow.score"));
     let id = pack(tid);
     let current = |inner: &mut Inner| match inner.last {
         Some((_, None)) => None, // a rechecked version has no score
@@ -2716,10 +2716,10 @@ fn variant_bound_in(tid: pg_sys::ItemPointerData, rel: Option<pg_sys::Oid>, k: i
             return current(inner);
         }
     }
-    crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.score requires a bitbm25 index scan in the same query").hint("Call bitbm25.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
+    crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "winnow.score requires a winnow index scan in the same query").hint("Call winnow.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
 }
 
-/// `bitbm25.explain_score_bound(tid, k, v)`: the row's score explained (the policy with the
+/// `winnow.explain_score_bound(tid, k, v)`: the row's score explained (the policy with the
 /// fields' own `k1` and `b`; `v`, the policy's variant, has no `k1` or `b` of its own), for the row
 /// the scan bound to key `k` returned last, or read back by TID above it.
 pub(crate) fn explain_score_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<pgrx::JsonB> {
@@ -2731,7 +2731,7 @@ pub(crate) fn explain_score_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys
 }
 fn explain_bound_in(tid: pg_sys::ItemPointerData, rel: Option<pg_sys::Oid>, k: i64, _v: i32) -> Option<pgrx::JsonB> {
     let found = nearest(|i| bound_to(i, k, rel) && i.scoring.as_ref().is_some_and(|s| s.explain.is_some()));
-    let Some(&inner) = found.last() else { unbound("bitbm25.explain_score") };
+    let Some(&inner) = found.last() else { unbound("winnow.explain_score") };
     // SAFETY: a registered scan, alive while its query runs.
     let inner = unsafe { &mut *inner };
     let id = pack(tid);
@@ -2752,14 +2752,14 @@ fn explain_bound_in(tid: pg_sys::ItemPointerData, rel: Option<pg_sys::Oid>, k: i
             return current(inner);
         }
     }
-    crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.explain_score requires a bitbm25 index scan in the same query").hint("Call bitbm25.explain_score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
+    crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "winnow.explain_score requires a winnow index scan in the same query").hint("Call winnow.explain_score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
 }
 
-/// `bitbm25.max_score_bound(tid, k)`: the highest score of the policy among the visible
+/// `winnow.max_score_bound(tid, k)`: the highest score of the policy among the visible
 /// candidates of the scan bound to key `k`, computed once per execution.
 pub(crate) fn max_score_bound(_tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
     let found = nearest(|i| i.private.scores.contains(&k) && i.scoring.is_some());
-    let Some(&inner) = found.last() else { unbound("bitbm25.max_score") };
+    let Some(&inner) = found.last() else { unbound("winnow.max_score") };
     // SAFETY: a registered scan, alive while its query runs.
     let inner = unsafe { &mut *inner };
     if let Some(m) = inner.scoring.as_ref().and_then(|s| s.max) {
@@ -2771,7 +2771,7 @@ pub(crate) fn max_score_bound(_tid: pg_sys::ItemPointerData, k: i64) -> Option<f
     m
 }
 
-/// `bitbm25.score_bound(tid, k)`: the score of the row with this TID in the scan the planner
+/// `winnow.score_bound(tid, k)`: the score of the row with this TID in the scan the planner
 /// bound key `k` to, in the nearest query running.
 pub(crate) fn score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
     score_bound_in(tid, None, k)
@@ -2783,32 +2783,32 @@ pub(crate) fn score_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys::Oid, k
 }
 fn score_bound_in(tid: pg_sys::ItemPointerData, rel: Option<pg_sys::Oid>, k: i64) -> Option<f32> {
     let found = nearest(|i| bound_to(i, k, rel));
-    let Some(&inner) = found.last() else { unbound("bitbm25.score") };
+    let Some(&inner) = found.last() else { unbound("winnow.score") };
     // SAFETY: a registered scan, alive while its query runs.
     let inner = unsafe { &mut *inner };
     inner.resolve_own();
     score_of(inner, tid)
 }
 
-/// `bitbm25.leaf(s, i)`: the current row's value of leaf `i` of the scan with key `s`, answered
+/// `winnow.leaf(s, i)`: the current row's value of leaf `i` of the scan with key `s`, answered
 /// only while that scan's quals run on its own row (the planner writes it there, ruling R1): of
 /// that query's states with key `s` (EvalPlanQual's shares it), the one that stored a row last.
 /// Anything else, a direct call included, raises `leaf-unbound`.
 pub(crate) fn leaf(s: i64, i: i32) -> Option<bool> {
     fn refuse(msg: String) -> ! {
         crate::diag::Diag::new("leaf-unbound", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, msg)
-            .hint("bitbm25.leaf is written by the planner into a bitbm25 scan's quals; it isn't called directly.")
+            .hint("winnow.leaf is written by the planner into a winnow scan's quals; it isn't called directly.")
             .raise()
     }
     let found = nearest(|x| x.private.scan_key == s && x.in_quals);
     // SAFETY: registered scans, alive while their query runs.
-    let Some(inner) = found.into_iter().max_by_key(|&x| unsafe { (*x).stored_at }) else { refuse("bitbm25.leaf can't find the scan it belongs to".into()) };
+    let Some(inner) = found.into_iter().max_by_key(|&x| unsafe { (*x).stored_at }) else { refuse("winnow.leaf can't find the scan it belongs to".into()) };
     let inner = unsafe { &mut *inner };
     // SAFETY: the scan's own context: ExecScan set its scan tuple to the row being qualified.
     if unsafe { (*inner.econtext).ecxt_scantuple } != inner.slot || inner.slot.is_null() {
-        refuse("bitbm25.leaf can't find the scan it belongs to".into());
+        refuse("winnow.leaf can't find the scan it belongs to".into());
     }
-    let Some(i) = usize::try_from(i).ok().filter(|&i| i < inner.private.tree.leaves.len()) else { refuse(format!("bitbm25.leaf has no leaf {i}")) };
+    let Some(i) = usize::try_from(i).ok().filter(|&i| i < inner.private.tree.leaves.len()) else { refuse(format!("winnow.leaf has no leaf {i}")) };
     let t = match inner.truths[i] {
         Some(t) => t,
         None => {

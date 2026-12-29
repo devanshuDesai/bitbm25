@@ -1,9 +1,9 @@
-# bitbm25.maybe_quote
+# winnow.maybe_quote
 
 ## Signature
 
 ```sql
-bitbm25.maybe_quote(term text) RETURNS text
+winnow.maybe_quote(term text) RETURNS text
 ```
 
 IMMUTABLE, PARALLEL SAFE, STRICT.
@@ -19,8 +19,8 @@ IMMUTABLE, PARALLEL SAFE, STRICT.
 ## Example
 
 ```sql
-SELECT bitbm25.maybe_quote('AND');   -- "AND"
-SELECT bitbm25.maybe_quote('apple'); -- apple
+SELECT winnow.maybe_quote('AND');   -- "AND"
+SELECT winnow.maybe_quote('apple'); -- apple
 ```
 
 ## Errors

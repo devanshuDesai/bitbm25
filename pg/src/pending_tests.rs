@@ -11,7 +11,7 @@ mod tests {
     /// Table t with an index, `built` corpus rows in it before the index and the rest inserted after.
     fn fill(built: usize, pending: usize) {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
-        let docs = bitbm25::oracle::corpus(built + pending, 23, 40);
+        let docs = winnow::oracle::corpus(built + pending, 23, 40);
         let insert = |from: usize, to: usize| {
             let values: Vec<String> = (from..to).map(|i| format!("({}, '{}')", i + 1, docs[i])).collect();
             for chunk in values.chunks(1000) {
@@ -19,7 +19,7 @@ mod tests {
             }
         };
         insert(0, built);
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', pending_analyzed = false)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace', pending_analyzed = false)").unwrap();
         insert(built, built + pending);
     }
 
@@ -38,8 +38,8 @@ mod tests {
         });
         let mut refs: Vec<(u64, &str, bool)> = rows.iter().map(|(i, t)| (*i, t.as_str(), false)).collect();
         refs.extend(dead.iter().enumerate().map(|(i, t)| (u64::MAX - i as u64, *t, true)));
-        let a: bitbm25::Analyzer = WS.parse().unwrap();
-        bitbm25::oracle::score(&refs, &bitbm25::Query::parse_tin(&a, text).unwrap(), bitbm25::Params::default(), &a)
+        let a: winnow::Analyzer = WS.parse().unwrap();
+        winnow::oracle::score(&refs, &winnow::Query::parse_tin(&a, text).unwrap(), winnow::Params::default(), &a)
     }
 
     /// (packed ctid, score) rows of `sql`, whose columns are ctid and score.
@@ -61,8 +61,8 @@ mod tests {
         let want = oracle(q, dead);
         // the ordered scan's order (ties by id), not a Sort's (ruling 23)
         Spi::run("SET enable_sort = off").unwrap();
-        let top = run(&format!("SELECT ctid, bitbm25.score(ctid) AS score FROM t WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
-        bitbm25::oracle::check_ranking(&top, &want, 10).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let top = run(&format!("SELECT ctid, winnow.score(ctid) AS score FROM t WHERE body ==> '{q}' ORDER BY winnow.score(ctid) DESC LIMIT 10"));
+        winnow::oracle::check_ranking(&top, &want, 10).unwrap_or_else(|e| panic!("{q}: {e}"));
         let mut all: Vec<u64> = run(&format!("SELECT ctid, 0::real AS score FROM t WHERE body ==> '{q}'")).into_iter().map(|h| h.0).collect();
         let mut ids: Vec<u64> = want.iter().map(|w| w.0).collect();
         all.sort_unstable();
@@ -82,10 +82,10 @@ mod tests {
     #[pg_test]
     fn pending_any_ctid_order() {
         Spi::run("CREATE TABLE t (id int, body text) WITH (fillfactor = 50)").unwrap();
-        let docs = bitbm25::oracle::corpus(3_000, 29, 40);
+        let docs = winnow::oracle::corpus(3_000, 29, 40);
         let values: Vec<String> = docs.iter().enumerate().map(|(i, d)| format!("({}, '{d}')", i + 1)).collect();
         Spi::run(&format!("INSERT INTO t VALUES {}", values[..2_000].join(","))).unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', pending_analyzed = false)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace', pending_analyzed = false)").unwrap();
         Spi::run(&format!("INSERT INTO t VALUES {}", values[2_000..].join(","))).unwrap();
         // new versions of early rows land in their pages' free half: ctids below the inserts'
         Spi::run("UPDATE t SET body = body || ' t1 extra' WHERE id % 9 = 0 AND id <= 2000").unwrap();
@@ -105,14 +105,14 @@ mod tests {
         assert_eq!(count("needle"), 2);
         let id: i32 = Spi::get_one("SELECT id FROM t WHERE body ==> 'filler'").unwrap().unwrap();
         assert_eq!(id, 0);
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     #[pg_test]
     fn empty_index_and_pending_only() {
         fill(0, 0);
         assert_eq!(count("t1"), 0);
-        assert!(run("SELECT ctid, bitbm25.score(ctid) AS score FROM t WHERE body ==> 't1' ORDER BY 2 DESC LIMIT 5").is_empty());
+        assert!(run("SELECT ctid, winnow.score(ctid) AS score FROM t WHERE body ==> 't1' ORDER BY 2 DESC LIMIT 5").is_empty());
         assert!(run("SELECT ctid, 0::real AS score FROM t WHERE body ==> 't1 OR t2'").is_empty());
         Spi::run("DROP TABLE t").unwrap();
         fill(0, 300);
@@ -144,12 +144,12 @@ mod tests {
         check("pie", &[]);
     }
 
-    #[pg_test(error = "bitbm25 index t_idx: the pending list is corrupt")]
+    #[pg_test(error = "winnow index t_idx: the pending list is corrupt")]
     fn verify_detects_pending_corruption() {
         fill(0, 200);
         let block = crate::testing::meta_of("t_idx").pending.head.block;
-        Spi::run(&format!("SELECT bitbm25.test_corrupt('t_idx'::regclass, {block})")).unwrap();
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run(&format!("SELECT winnow.test_corrupt('t_idx'::regclass, {block})")).unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     /// A free list in a thousand pieces doesn't stop a long text: a claim is recorded in the
@@ -175,19 +175,19 @@ mod tests {
         assert_eq!(count("needle"), 1);
         Spi::run("INSERT INTO t VALUES (-1, 'another needle')").unwrap();
         assert_eq!(count("needle"), 2);
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     #[pg_test]
     fn flush_at_threshold() {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
-        let docs = bitbm25::oracle::corpus(20_500, 31, 40);
+        let docs = winnow::oracle::corpus(20_500, 31, 40);
         let insert = |from: usize, to: usize| {
             let values: Vec<String> = (from..to).map(|i| format!("({}, '{}')", i + 1, docs[i])).collect();
             Spi::run(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
         };
         insert(0, 500);
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false)").unwrap();
         let segments = || crate::testing::manifest_of("t_idx").segments.len();
         let was = segments();
         let mut at = 500;
@@ -206,7 +206,7 @@ mod tests {
         for q in QUERIES {
             check(q, &[]);
         }
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     /// A flush builds its segment as the index was built, whatever ALTER INDEX has set since
@@ -216,22 +216,22 @@ mod tests {
     fn flush_keeps_the_options_the_index_was_built_with() {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
         Spi::run("INSERT INTO t SELECT g, 'built wi-fi ' || g FROM generate_series(1, 50) g").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false)").unwrap();
         Spi::run("ALTER INDEX t_idx SET (k1 = 2.0, b = 0.5, tokenizer = 'unicode')").unwrap();
         Spi::run("INSERT INTO t VALUES (0, 'flushed wi-fi ' || repeat('pad ', 35000))").unwrap(); // 140 kB: flushes
         let parts = crate::testing::parts_of("t_idx");
         assert_eq!(parts.len(), 2, "the insert flushed");
         // the whitespace tokenizer keeps wi-fi whole; the unicode one would have split it
-        let hits = bitbm25::Search::new(parts.clone(), bitbm25::Query::Term("wi-fi".into())).unwrap().count(&mut bitbm25::AllVisible).unwrap();
+        let hits = winnow::Search::new(parts.clone(), winnow::Query::Term("wi-fi".into())).unwrap().count(&mut winnow::AllVisible).unwrap();
         assert_eq!(hits, 51);
-        bitbm25::Merge::new(parts).unwrap_or_else(|e| panic!("VACUUM could not merge the segments: {e}"));
+        winnow::Merge::new(parts).unwrap_or_else(|e| panic!("VACUUM could not merge the segments: {e}"));
     }
 
     /// A flushed long text's own chain is retired with the pending pages before the new head.
     #[pg_test]
     fn flush_retires_overflow() {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072, pending_analyzed = false)").unwrap();
         Spi::run("INSERT INTO t VALUES (1, 'small one')").unwrap();
         Spi::run("INSERT INTO t VALUES (2, repeat('long ', 40000) || 'needle')").unwrap(); // 200 kB: flushes
         let p = crate::testing::meta_of("t_idx").pending;
@@ -244,14 +244,14 @@ mod tests {
         assert_eq!((count("needle"), count("small"), count("long OR one")), (1, 1, 2));
         Spi::run("INSERT INTO t VALUES (3, 'small two')").unwrap();
         assert_eq!(count("small"), 2);
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     /// Pending pages come off the free list before the file grows.
     #[pg_test]
     fn pending_pages_reuse_free_pages() {
         fill(200, 0);
-        let free: i64 = Spi::get_one("SELECT bitbm25.test_retire_chain('t_idx'::regclass)").unwrap().unwrap();
+        let free: i64 = Spi::get_one("SELECT winnow.test_retire_chain('t_idx'::regclass)").unwrap().unwrap();
         // (one transaction: nothing retired is past its horizon yet, so free pages come from the
         // segment writer's unused claim)
         let before = crate::testing::manifest_of("t_idx").free;
@@ -263,7 +263,7 @@ mod tests {
         assert!(before.contains(p.head.block) && before.contains(p.tail.block) && p.head.block != p.tail.block, "{p:?} of {before:?}");
         assert_eq!(size(()), was, "the file didn't grow");
         // a swap takes them off the free list; none is handed out twice
-        Spi::run("SELECT bitbm25.test_retire_chain('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_retire_chain('t_idx'::regclass)").unwrap();
         let m = crate::testing::manifest_of("t_idx");
         assert!(!m.free.contains(p.head.block) && !m.free.contains(p.tail.block));
         assert!(crate::testing::meta_of("t_idx").in_flight.is_empty(), "nothing is left in flight");

@@ -16,13 +16,13 @@ pub(crate) mod tests {
     /// `rows` rows from seed `from`, each of 50,000 bytes after the words `common` and `w<k>`: at
     /// `SMALL`'s 128 KiB threshold three of them make one flush and leave the pending list empty.
     fn big(t: &str, from: i64, rows: i64) {
-        Spi::run(&format!("INSERT INTO {t} (body) SELECT 'common w' || (i % 7) || ' ' || bitbm25.test_entropy_text(i, 50000) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
+        Spi::run(&format!("INSERT INTO {t} (body) SELECT 'common w' || (i % 7) || ' ' || winnow.test_entropy_text(i, 50000) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
     }
 
     /// The index's manifest as `test_manifest` lists it: chain id, rows, excluded rows, bytes.
     fn listed(index: &str) -> Vec<(i64, i64, i64, i64)> {
         Spi::connect(|c| {
-            c.select(&format!("SELECT chain_id, rows, excluded, bytes FROM bitbm25.test_manifest('{index}'::regclass)"), None, &[])
+            c.select(&format!("SELECT chain_id, rows, excluded, bytes FROM winnow.test_manifest('{index}'::regclass)"), None, &[])
                 .unwrap()
                 .map(|r| (r.get::<i64>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap(), r.get::<i64>(3).unwrap().unwrap(), r.get::<i64>(4).unwrap().unwrap()))
                 .collect()
@@ -30,7 +30,7 @@ pub(crate) mod tests {
     }
 
     fn segment_count(index: &str) -> i64 {
-        Spi::get_one::<i64>(&format!("SELECT bitbm25.segment_count('{index}'::regclass)")).unwrap().unwrap()
+        Spi::get_one::<i64>(&format!("SELECT winnow.segment_count('{index}'::regclass)")).unwrap().unwrap()
     }
 
     // ---- what answers stay as a merge-off index's give ----
@@ -49,8 +49,8 @@ pub(crate) mod tests {
     fn insert_merge_scores_bit_equal() {
         Spi::run(
             "CREATE TABLE be (id serial, body text);
-             CREATE INDEX be_on ON be USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, merge_on_insert = true);
-             CREATE INDEX be_off ON be USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)",
+             CREATE INDEX be_on ON be USING winnow (body) WITH (max_mutable_segment_size = 67108864, merge_on_insert = true);
+             CREATE INDEX be_off ON be USING winnow (body) WITH (max_mutable_segment_size = 67108864)",
         )
         .unwrap();
         // 16,000 rows stay under the pending list's 16,384-row bound: one flush_all, one segment
@@ -94,7 +94,7 @@ pub(crate) mod tests {
         // a block whose INSERT flushes twice, merges, and then raises: the merge stays published,
         // the rows are rolled back, and the indexes (which both hold the rolled-back rows) are alike
         let (m0, segments) = (merges(), manifest_of("be_on").segments.len());
-        Spi::run("DO $$ BEGIN INSERT INTO be (body) SELECT 'common w' || (i % 7) || ' ' || bitbm25.test_entropy_text(i, 50000) FROM generate_series(300000, 300005) i; RAISE EXCEPTION 'after the merge'; EXCEPTION WHEN OTHERS THEN NULL; END $$").unwrap();
+        Spi::run("DO $$ BEGIN INSERT INTO be (body) SELECT 'common w' || (i % 7) || ' ' || winnow.test_entropy_text(i, 50000) FROM generate_series(300000, 300005) i; RAISE EXCEPTION 'after the merge'; EXCEPTION WHEN OTHERS THEN NULL; END $$").unwrap();
         let m = merges();
         assert_eq!((m.attempts - m0.attempts, m.merges - m0.merges), (1, 1), "the INSERT merged before the block raised: {m:?} {:?}", crate::insert_merge::last());
         let on = manifest_of("be_on").segments;
@@ -102,7 +102,7 @@ pub(crate) mod tests {
         assert_eq!((on[0].chain.chain_id, on[0].excluded), (s0.chain.chain_id, 4_800), "the excluded segment survived every statement");
         assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM be WHERE body ==> 'common'").unwrap().unwrap(), 6, "the block's rows are gone, the two statements' stay");
         assert_eq!(twin_bits("be_on", "be_off", &Q), "ok", "after the block");
-        Spi::run("SELECT bitbm25.verify('be_on'::regclass); SELECT bitbm25.verify('be_off'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('be_on'::regclass); SELECT winnow.verify('be_off'::regclass)").unwrap();
     }
 
     /// §4.3's equality contract (C1): merge on and merge off give the same scores with the same
@@ -117,7 +117,7 @@ pub(crate) mod tests {
     fn equality_contract_after_vacuum() {
         const Q: [&str; 3] = ["common", "w1", "common AND w2"];
         for (t, on) in [("eq_on", "true"), ("eq_off", "false")] {
-            Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, merge_on_insert = {on}, dead_percent_threshold = 0.2)")).unwrap();
+            Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING winnow (body) WITH (max_mutable_segment_size = 67108864, merge_on_insert = {on}, dead_percent_threshold = 0.2)")).unwrap();
             // rows 1 to 30 are long documents, the other seventy of the first segment short ones
             for s in 0..2 {
                 Spi::run(&format!("INSERT INTO {t} (body) SELECT 'common w' || (i % 5) || CASE WHEN i <= 30 THEN repeat(' pad' || (i % 3), 40) ELSE '' END FROM generate_series({}, {}) i", 1 + 100 * s, 100 + 100 * s)).unwrap();
@@ -146,7 +146,7 @@ pub(crate) mod tests {
         assert!(d != "ok" && d.contains("differs"), "the indexes' statistics differ now, so their scores do: {d}");
         for (t, index) in [("eq_on", "eq_on_idx"), ("eq_off", "eq_off_idx")] {
             for q in Q {
-                let c = Spi::get_one::<String>(&format!("SELECT bitbm25.test_check('{index}'::regclass, '{q}')")).unwrap().unwrap();
+                let c = Spi::get_one::<String>(&format!("SELECT winnow.test_check('{index}'::regclass, '{q}')")).unwrap().unwrap();
                 assert_eq!(c, "ok", "{t} against its heap, {q}");
             }
         }
@@ -162,7 +162,7 @@ pub(crate) mod tests {
     #[pg_test]
     fn insert_merge_respects_cap() {
         table("rc", "max_mutable_segment_size = 67108864");
-        Spi::run("INSERT INTO rc (body) SELECT 'common ' || bitbm25.test_entropy_text(i, 50000) FROM generate_series(1, 40) i").unwrap();
+        Spi::run("INSERT INTO rc (body) SELECT 'common ' || winnow.test_entropy_text(i, 50000) FROM generate_series(1, 40) i").unwrap();
         flush_all("rc_idx");
         let big = manifest_of("rc_idx").segments[0].clone();
         Spi::run("ALTER INDEX rc_idx SET (max_mutable_segment_size = 131072, merge_on_insert = true)").unwrap();
@@ -238,8 +238,8 @@ pub(crate) mod tests {
         }
         Spi::run("ALTER INDEX nc_idx SET (max_merged_segment_size = 64, merge_on_insert = true)").unwrap();
         // the newest run is the last two; its first member loses its file
-        Spi::run(&format!("SELECT bitbm25.test_remove_cache_file('nc_idx'::regclass, {})", ids[2])).unwrap();
-        Spi::run("SELECT bitbm25.test_forget_slots('nc_idx'::regclass)").unwrap();
+        Spi::run(&format!("SELECT winnow.test_remove_cache_file('nc_idx'::regclass, {})", ids[2])).unwrap();
+        Spi::run("SELECT winnow.test_forget_slots('nc_idx'::regclass)").unwrap();
         assert!(!seg_files("nc_idx").iter().any(|n| n.starts_with(&format!("{}-", ids[2]))), "the file is gone");
         let (files, known) = (seg_files("nc_idx"), manifest_of("nc_idx").segments.iter().map(|e| e.chain.chain_id).collect::<BTreeSet<u64>>());
         let (before, left, f) = (merges(), counter("left_not_cached"), flushes());

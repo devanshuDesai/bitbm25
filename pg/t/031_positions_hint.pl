@@ -16,14 +16,14 @@ use IPC::Run;
 my $node = PostgreSQL::Test::Cluster->new('hint');
 $node->init;
 $node->start;
-$node->safe_psql('postgres', 'CREATE EXTENSION pg_bitbm25');
+$node->safe_psql('postgres', 'CREATE EXTENSION pg_winnow');
 my $dir = PostgreSQL::Test::Utils::tempdir();
 
 # The HINT of `$sql`'s phrase-needs-positions error.
 sub hint_of {
 	my ($sql) = @_;
 	my ($ret, $out, $err) = $node->psql('postgres', $sql);
-	like($err, qr/See bitbm25 error phrase-needs-positions\./, "$sql needs positions");
+	like($err, qr/See winnow error phrase-needs-positions\./, "$sql needs positions");
 	my ($hint) = $err =~ /^HINT:\s+(.*)$/m;
 	return $hint;
 }
@@ -68,11 +68,11 @@ my $create = qr/(?:^|; )CREATE INDEX CONCURRENTLY/;
 $node->safe_psql('postgres', q{
 	CREATE TABLE pt (id int, title text, body text);
 	INSERT INTO pt VALUES (1, 'x y', 'a b'), (2, 'y x', 'b a');
-	CREATE INDEX pt_idx ON pt USING bitbm25 (title, body bitbm25_text_ops (k1 = 2)) WITH (b = 0.5) WHERE id > 0;
+	CREATE INDEX pt_idx ON pt USING winnow (title, body winnow_text_ops (k1 = 2)) WITH (b = 0.5) WHERE id > 0;
 });
 my $q = q{SELECT id FROM pt WHERE id > 0 AND body ==> '"a b"' ORDER BY id};
 my $hint = hint_of($q);
-like($hint, qr/$create pt_idx_positions_\d+ ON public\.pt USING bitbm25 /, 'the HINT is the switchover');
+like($hint, qr/$create pt_idx_positions_\d+ ON public\.pt USING winnow /, 'the HINT is the switchover');
 my ($ret, $err) = run_file($hint);
 is($ret, 0, "the switchover runs as a file ($err)");
 unlike($err, qr/ERROR/, "the switchover runs ($err)");
@@ -86,7 +86,7 @@ is(ids(q{SELECT id FROM pt WHERE id > 0 AND body ==> 'a' ORDER BY id}), "1\n2", 
 $node->safe_psql('postgres', q{
 	CREATE TABLE pj (id int, title text, meta jsonb);
 	INSERT INTO pj VALUES (1, 'x y', '{"c": "a b"}'), (2, 'y x', '{"c": "b a"}');
-	CREATE INDEX pj_idx ON pj USING bitbm25 (title, meta);
+	CREATE INDEX pj_idx ON pj USING winnow (title, meta);
 });
 my $jq = q{SELECT id FROM pj WHERE meta->>'c' ==> '"a b"' ORDER BY id};
 ($ret, $err) = run_file(hint_of($jq));
@@ -98,7 +98,7 @@ hint_of(q{SELECT id FROM pj WHERE title ==> '"x y"'});
 $node->safe_psql('postgres', q{
 	CREATE TABLE "q t" (id int, body text);
 	INSERT INTO "q t" VALUES (1, 'a b');
-	CREATE INDEX "q'idx" ON "q t" USING bitbm25 (body);
+	CREATE INDEX "q'idx" ON "q t" USING winnow (body);
 });
 my $qq = q{SELECT id FROM "q t" WHERE body ==> '"a b"'};
 ($ret, $err) = run_file(hint_of($qq));
@@ -108,12 +108,12 @@ is(ids($qq), '1', 'the quoted table answers the phrase');
 # failures leave the old index serving: (i) the new name taken meanwhile by another table's index
 $node->safe_psql('postgres', q{
 	CREATE TABLE f1 (id int, body text); INSERT INTO f1 VALUES (1, 'a b');
-	CREATE INDEX f1_idx ON f1 USING bitbm25 (body);
+	CREATE INDEX f1_idx ON f1 USING winnow (body);
 	CREATE TABLE other (id int, body text);
 });
 $hint = hint_of(q{SELECT id FROM f1 WHERE body ==> '"a b"'});
 my ($new) = $hint =~ /$create (\S+) /;
-$node->safe_psql('postgres', qq{CREATE INDEX $new ON other USING bitbm25 (body)});
+$node->safe_psql('postgres', qq{CREATE INDEX $new ON other USING winnow (body)});
 $err = paste($hint);
 like($err, qr/not the copy the HINT builds \(another table, not retired, no positions on the field\)/, 'the swap refuses another table\'s index');
 is(ids(q{SELECT id FROM f1 WHERE body ==> 'a'}), '1', 'f1_idx still answers');
@@ -122,12 +122,12 @@ is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'f1_idx'}), '1', 'f1_idx 
 # (ii) the new index left invalid (as a stopped concurrent build leaves it)
 $node->safe_psql('postgres', q{
 	CREATE TABLE f2 (id int, body text); INSERT INTO f2 VALUES (1, 'a b');
-	CREATE INDEX f2_idx ON f2 USING bitbm25 (body);
+	CREATE INDEX f2_idx ON f2 USING winnow (body);
 });
 $hint = hint_of(q{SELECT id FROM f2 WHERE body ==> '"a b"'});
 ($new) = $hint =~ /$create (\S+) /;
 $node->safe_psql('postgres', qq{
-	CREATE INDEX $new ON f2 USING bitbm25 (body bitbm25_text_ops (positions = true)) WITH (retired = true);
+	CREATE INDEX $new ON f2 USING winnow (body winnow_text_ops (positions = true)) WITH (retired = true);
 	UPDATE pg_index SET indisvalid = false WHERE indexrelid = '$new'::regclass;
 });
 $err = paste($hint);
@@ -143,11 +143,11 @@ is(ids(q{SELECT count(*) FROM pg_index WHERE indrelid = 'f2'::regclass}), '2', '
 # and the run: the swap refuses (the HINT names the old index by OID) and the script stops
 $node->safe_psql('postgres', q{
 	CREATE TABLE f3 (id int, body text); INSERT INTO f3 VALUES (1, 'a b');
-	CREATE INDEX f3_idx ON f3 USING bitbm25 (body);
+	CREATE INDEX f3_idx ON f3 USING winnow (body);
 	CREATE TABLE f3b (id int, body text); INSERT INTO f3b VALUES (1, 'a b');
 });
 $hint = hint_of(q{SELECT id FROM f3 WHERE body ==> '"a b"'});
-$node->safe_psql('postgres', q{DROP INDEX f3_idx; CREATE INDEX f3_idx ON f3b USING bitbm25 (body)});
+$node->safe_psql('postgres', q{DROP INDEX f3_idx; CREATE INDEX f3_idx ON f3b USING winnow (body)});
 my $other = ids(q{SELECT 'f3_idx'::regclass::oid});
 ($ret, $err) = run_file($hint);
 isnt($ret, 0, 'the switchover stops');
@@ -160,12 +160,12 @@ is($answer, '1', 'and still answers');
 # old index and the one holding that name are kept
 $node->safe_psql('postgres', q{
 	CREATE TABLE f4 (id int, body text); INSERT INTO f4 VALUES (1, 'a b');
-	CREATE INDEX f4_idx ON f4 USING bitbm25 (body);
+	CREATE INDEX f4_idx ON f4 USING winnow (body);
 	CREATE TABLE f4b (id int, body text);
 });
 $hint = hint_of(q{SELECT id FROM f4 WHERE body ==> '"a b"'});
 my ($retired) = $hint =~ /DROP INDEX CONCURRENTLY (?:IF EXISTS )?[^.\s]+\.(\S+);/;
-$node->safe_psql('postgres', qq{CREATE INDEX $retired ON f4b USING bitbm25 (body)});
+$node->safe_psql('postgres', qq{CREATE INDEX $retired ON f4b USING winnow (body)});
 ($ret, $err) = run_file($hint);
 isnt($ret, 0, 'the switchover stops');
 like($err, qr/relation "\Q$retired\E" already exists/, 'the rename refuses the taken name');
@@ -176,11 +176,11 @@ is(ids(q{SELECT id FROM f4 WHERE body ==> 'a'}), '1', 'f4_idx still answers');
 # pasted, the CREATE fails and the swap refuses that index, so nothing is dropped
 $node->safe_psql('postgres', q{
 	CREATE TABLE f5 (id int, body text); INSERT INTO f5 VALUES (1, 'a b');
-	CREATE INDEX f5_idx ON f5 USING bitbm25 (body);
+	CREATE INDEX f5_idx ON f5 USING winnow (body);
 });
 $hint = hint_of(q{SELECT id FROM f5 WHERE body ==> '"a b"'});
 ($new) = $hint =~ /$create (\S+) /;
-$node->safe_psql('postgres', qq{CREATE INDEX $new ON f5 USING bitbm25 (body) WITH (retired = true)});
+$node->safe_psql('postgres', qq{CREATE INDEX $new ON f5 USING winnow (body) WITH (retired = true)});
 $err = paste($hint);
 like($err, qr/not the copy the HINT builds \(no positions on the field\)/, 'the swap refuses an index without positions');
 is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'f5_idx'}), '1', 'f5_idx is kept');
@@ -194,26 +194,26 @@ sub refuses_copy {
 	my ($t, $part, $copy) = @_;
 	$node->safe_psql('postgres', qq{
 		CREATE TABLE $t (id int, title text, body text); INSERT INTO $t VALUES (1, 'x y', 'a b');
-		CREATE INDEX ${t}_idx ON $t USING bitbm25 (title, body) WHERE id > 0;
+		CREATE INDEX ${t}_idx ON $t USING winnow (title, body) WHERE id > 0;
 	});
 	my $hint = hint_of(qq{SELECT id FROM $t WHERE id > 0 AND body ==> '"a b"'});
 	my ($new) = $hint =~ /$create (\S+) /;
-	$node->safe_psql('postgres', "CREATE INDEX $new ON $t USING bitbm25 $copy");
+	$node->safe_psql('postgres', "CREATE INDEX $new ON $t USING winnow $copy");
 	my $err = paste($hint);
 	like($err, qr/not the copy the HINT builds \(\Q$part\E\)/, "the swap refuses a copy with $part");
 	is(ids(qq{SELECT count(*) FROM pg_class WHERE relname = '${t}_idx' AND NOT 'retired=true' = ANY (coalesce(reloptions, '{}'))}), '1', "${t}_idx is kept, serving");
 }
-refuses_copy('g1', 'another predicate', q{(title, body bitbm25_text_ops (positions = true)) WITH (retired = true) WHERE id > 1});
-refuses_copy('g2', 'other operator classes', q{(title bitbm25_keyword_ops, body bitbm25_text_ops (positions = true)) WITH (retired = true) WHERE id > 0});
-refuses_copy('g3', 'other collations', q{(title COLLATE "C", body bitbm25_text_ops (positions = true)) WITH (retired = true) WHERE id > 0});
-refuses_copy('g4', 'other column options', q{(title bitbm25_text_ops (k1 = 3), body bitbm25_text_ops (positions = true)) WITH (retired = true) WHERE id > 0});
-refuses_copy('g5', 'other options', q{(title, body bitbm25_text_ops (positions = true)) WITH (retired = true, b = 0.3) WHERE id > 0});
+refuses_copy('g1', 'another predicate', q{(title, body winnow_text_ops (positions = true)) WITH (retired = true) WHERE id > 1});
+refuses_copy('g2', 'other operator classes', q{(title winnow_keyword_ops, body winnow_text_ops (positions = true)) WITH (retired = true) WHERE id > 0});
+refuses_copy('g3', 'other collations', q{(title COLLATE "C", body winnow_text_ops (positions = true)) WITH (retired = true) WHERE id > 0});
+refuses_copy('g4', 'other column options', q{(title winnow_text_ops (k1 = 3), body winnow_text_ops (positions = true)) WITH (retired = true) WHERE id > 0});
+refuses_copy('g5', 'other options', q{(title, body winnow_text_ops (positions = true)) WITH (retired = true, b = 0.3) WHERE id > 0});
 
 # (vii) the old index changed after the HINT was made: run as a file, the copy is built from the
 # HINT, the swap compares it with the old index as it now is and refuses it, and the script stops
 $node->safe_psql('postgres', q{
 	CREATE TABLE g6 (id int, body text); INSERT INTO g6 VALUES (1, 'a b');
-	CREATE INDEX g6_idx ON g6 USING bitbm25 (body);
+	CREATE INDEX g6_idx ON g6 USING winnow (body);
 });
 $hint = hint_of(q{SELECT id FROM g6 WHERE body ==> '"a b"'});
 $node->safe_psql('postgres', q{ALTER INDEX g6_idx SET (score_stop_words = 'a')});
@@ -227,7 +227,7 @@ is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'g6_idx' AND 'score_stop_
 $node->safe_psql('postgres', q{
 	SET allow_in_place_tablespaces = on; CREATE TABLESPACE g7_ts LOCATION '';
 	CREATE TABLE g7 (id int, body text); INSERT INTO g7 VALUES (1, 'a b');
-	CREATE INDEX g7_idx ON g7 USING bitbm25 (body);
+	CREATE INDEX g7_idx ON g7 USING winnow (body);
 });
 $hint = hint_of(q{SELECT id FROM g7 WHERE body ==> '"a b"'});
 ($ret, $err) = run_file("SET default_tablespace = g7_ts; $hint");
@@ -239,7 +239,7 @@ is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'g7_idx' AND reltablespac
 # the switchover refuses before it builds anything, naming both databases
 $node->safe_psql('postgres', q{
 	CREATE TABLE h1 (id int, body text); INSERT INTO h1 VALUES (1, 'a b');
-	CREATE INDEX h1_idx ON h1 USING bitbm25 (body);
+	CREATE INDEX h1_idx ON h1 USING winnow (body);
 });
 $hint = hint_of(q{SELECT id FROM h1 WHERE body ==> '"a b"'});
 $node->safe_psql('template1', 'CREATE DATABASE hint_copy TEMPLATE postgres');
@@ -255,7 +255,7 @@ is(ids(q{SELECT id FROM h1 WHERE body ==> 'a'}, 'hint_copy'), '1', 'and still an
 # alike
 $node->safe_psql('postgres', q{
 	CREATE TABLE h2 (id int, body text); INSERT INTO h2 VALUES (1, 'a b');
-	CREATE INDEX h2_idx ON h2 USING bitbm25 (body);
+	CREATE INDEX h2_idx ON h2 USING winnow (body);
 });
 $hint = hint_of(q{SELECT id FROM h2 WHERE body ==> '"a b"'});
 my $sysid = ids(q{SELECT system_identifier FROM pg_control_system()});
@@ -268,15 +268,15 @@ is(indexes_of('h2'), 'h2_idx', 'h2_idx is kept, serving, and nothing was built b
 # (xi) the old index retired (another index took over) or invalid when the SQL runs: refused before
 # anything is built, naming the fresh HINT. Postgres keeps the spelling given ('on', 1) in reloptions
 # and reads it as true, so those are retired too.
-for my $case (['h3', q{CREATE INDEX h3_other ON h3 USING bitbm25 (body); ALTER INDEX h3_idx SET (retired = true)}, 'retired', 'h3_idx*,h3_other'],
-	['h6', q{CREATE INDEX h6_other ON h6 USING bitbm25 (body); ALTER INDEX h6_idx SET (retired = 'on')}, 'retired', 'h6_idx*,h6_other'],
-	['h7', q{CREATE INDEX h7_other ON h7 USING bitbm25 (body); ALTER INDEX h7_idx SET (retired = 1)}, 'retired', 'h7_idx*,h7_other'],
-	['h9', q{CREATE INDEX h9_other ON h9 USING bitbm25 (body); ALTER INDEX h9_idx SET (k1 = 1.2); ALTER INDEX h9_idx SET (retired = 'on')}, 'retired', 'h9_idx*,h9_other'],
+for my $case (['h3', q{CREATE INDEX h3_other ON h3 USING winnow (body); ALTER INDEX h3_idx SET (retired = true)}, 'retired', 'h3_idx*,h3_other'],
+	['h6', q{CREATE INDEX h6_other ON h6 USING winnow (body); ALTER INDEX h6_idx SET (retired = 'on')}, 'retired', 'h6_idx*,h6_other'],
+	['h7', q{CREATE INDEX h7_other ON h7 USING winnow (body); ALTER INDEX h7_idx SET (retired = 1)}, 'retired', 'h7_idx*,h7_other'],
+	['h9', q{CREATE INDEX h9_other ON h9 USING winnow (body); ALTER INDEX h9_idx SET (k1 = 1.2); ALTER INDEX h9_idx SET (retired = 'on')}, 'retired', 'h9_idx*,h9_other'],
 	['h4', q{UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'h4_idx'::regclass}, 'not valid', 'h4_idx']) {
 	my ($t, $change, $state, $kept) = @$case;
 	$node->safe_psql('postgres', qq{
 		CREATE TABLE $t (id int, body text); INSERT INTO $t VALUES (1, 'a b');
-		CREATE INDEX ${t}_idx ON $t USING bitbm25 (body);
+		CREATE INDEX ${t}_idx ON $t USING winnow (body);
 	});
 	my $hint = hint_of(qq{SELECT id FROM $t WHERE body ==> '"a b"'});
 	$node->safe_psql('postgres', $change);
@@ -291,12 +291,12 @@ for my $case (['h3', q{CREATE INDEX h3_other ON h3 USING bitbm25 (body); ALTER I
 # name), so the old index is dropped and the copy answers
 $node->safe_psql('postgres', q{
 	CREATE TABLE h8 (id int, body text); INSERT INTO h8 VALUES (1, 'a b');
-	CREATE INDEX h8_idx ON h8 USING bitbm25 (body);
+	CREATE INDEX h8_idx ON h8 USING winnow (body);
 });
 my $h8 = q{SELECT id FROM h8 WHERE body ==> '"a b"'};
 $hint = hint_of($h8);
 ($new) = $hint =~ /$create (\S+) /;
-$node->safe_psql('postgres', qq{CREATE INDEX $new ON h8 USING bitbm25 (body bitbm25_text_ops (positions = true)) WITH (retired = 'on')});
+$node->safe_psql('postgres', qq{CREATE INDEX $new ON h8 USING winnow (body winnow_text_ops (positions = true)) WITH (retired = 'on')});
 $err = paste($hint);
 unlike($err, qr/not the copy the HINT builds/, "the swap takes a copy retired as 'on' ($err)");
 is(indexes_of('h8'), $new, 'the old index is dropped and the copy is no longer retired');
@@ -308,7 +308,7 @@ is($answer, '1', 'the phrase is answered');
 $node->safe_psql('postgres', q{
 	CREATE ROLE hint_owner LOGIN; GRANT CREATE ON SCHEMA public TO hint_owner; SET ROLE hint_owner;
 	CREATE TABLE h5 (id int, body text); INSERT INTO h5 VALUES (1, 'a b');
-	CREATE INDEX h5_idx ON h5 USING bitbm25 (body);
+	CREATE INDEX h5_idx ON h5 USING winnow (body);
 });
 my $h5 = q{SELECT id FROM h5 WHERE body ==> '"a b"'};
 ($ret, $err) = run_file(hint_of($h5), 'postgres', 'hint_owner');

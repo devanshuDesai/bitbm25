@@ -24,6 +24,6 @@ Pick one of those terms as the bound, or use `MATCHES` with a regex over whole t
 
 ```
 ERROR:  a range bound must be one term after analysis; "wi-fi" became ["wi", "fi"]: pick one of those, or use MATCHES with a regex over whole terms
-HINT:  A range bound must be one term after analysis (the message lists what it became): pick one of those terms as the bound, or use MATCHES with a regex over whole terms.  See bitbm25 error tinql-bad-range-bound.
-CONTEXT:  bitbm25 query text, character 1: wi-fi
+HINT:  A range bound must be one term after analysis (the message lists what it became): pick one of those terms as the bound, or use MATCHES with a regex over whole terms.  See winnow error tinql-bad-range-bound.
+CONTEXT:  winnow query text, character 1: wi-fi
 ```

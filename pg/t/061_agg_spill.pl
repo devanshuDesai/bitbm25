@@ -24,19 +24,19 @@ $node->init(allows_streaming => 1);
 $node->append_conf('postgresql.conf', "autovacuum = off\nshared_preload_libraries = 'injection_points'\nrestart_after_crash = off");
 $node->start;
 $node->safe_psql('postgres', q{
-	CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points;
+	CREATE EXTENSION pg_winnow; CREATE EXTENSION injection_points;
 	CREATE TABLE t (id int, body text, k int, n numeric(10, 2));
 	INSERT INTO t SELECT g, 'x w' || g % 5, g * 7919 % 30011, g % 1000 / 8.0 FROM generate_series(1, 40000) g;
-	CREATE INDEX t_idx ON t USING bitbm25 (body, id, k, n) WITH (tokenizer = 'whitespace');
+	CREATE INDEX t_idx ON t USING winnow (body, id, k, n) WITH (tokenizer = 'whitespace');
 	VACUUM ANALYZE t;
 });
 # plans with enough memory, runs with little: every aggregate below writes temporary files
-my $set = q{SET work_mem = '64MB'; SET max_parallel_workers_per_gather = 0; SET bitbm25.test_agg_budget = 262144;};
+my $set = q{SET work_mem = '64MB'; SET max_parallel_workers_per_gather = 0; SET winnow.test_agg_budget = 262144;};
 my $agg = q{SELECT k, count(*), sum(n) FROM t WHERE body ==> 'x' GROUP BY k};
 sub digest { return "SELECT count(*) || ' ' || sum(hashtextextended(a::text, 0)) FROM ($_[0]) a" }
-my $own = $node->safe_psql('postgres', 'SET bitbm25.enable_aggregate_scan = off; ' . digest($agg));
+my $own = $node->safe_psql('postgres', 'SET winnow.enable_aggregate_scan = off; ' . digest($agg));
 like($own, qr/^30011 /, "Postgres's own answer");
-like($node->safe_psql('postgres', "$set EXPLAIN (ANALYZE) $agg"), qr/Custom Scan \(bitbm25 count\).*Batches: \d+  Memory Usage: \d+kB  Disk Usage: \d+kB/s, 'the aggregate spills');
+like($node->safe_psql('postgres', "$set EXPLAIN (ANALYZE) $agg"), qr/Custom Scan \(winnow count\).*Batches: \d+  Memory Usage: \d+kB  Disk Usage: \d+kB/s, 'the aggregate spills');
 is($node->safe_psql('postgres', $set . digest($agg)), $own, 'and equals it');
 
 # the temporary files on `$n`, of tablespace `$ts` or the default one
@@ -78,7 +78,7 @@ sub finished {
 	$out =~ s/\s*finished\s*//;
 	return ($out, $err);
 }
-my @points = ('bitbm25-agg-spill-pass', 'bitbm25-agg-spill-batch');
+my @points = ('winnow-agg-spill-pass', 'winnow-agg-spill-batch');
 
 # (a) a cancel while the rows are written, and while a tape is read back
 if (wanted('a')) {
@@ -187,7 +187,7 @@ if (wanted('f')) {
 		CROSS JOIN LATERAL (SELECT k, count(*) AS c, sum(n) FROM t WHERE body ==> ('w' || v.i) GROUP BY k LIMIT 3) a
 		CROSS JOIN LATERAL (SELECT count(*) AS files FROM pg_ls_tmpdir((1663 + 0 * a.k)::oid)) f};    # (of pg_default, asked again for each row)
 	my $nested = "$set SET enable_material = off; SET enable_memoize = off;";
-	like($node->safe_psql('postgres', "$nested EXPLAIN (ANALYZE) $sql"), qr/Custom Scan \(bitbm25 count\)[^\n]*loops=5\).*Batches: \d+/s, '(f) five runs of a spilled aggregate');
+	like($node->safe_psql('postgres', "$nested EXPLAIN (ANALYZE) $sql"), qr/Custom Scan \(winnow count\)[^\n]*loops=5\).*Batches: \d+/s, '(f) five runs of a spilled aggregate');
 	my @rows = map { [ split /\|/ ] } split /\n/, $node->safe_psql('postgres', "$nested $sql");
 	note("(f) $_->[0]: $_->[1] with $_->[3] files") for @rows;
 	is(scalar @rows, 15, '(f) three rows of each');
@@ -197,7 +197,7 @@ if (wanted('f')) {
 	# (how often a run splits its rows varies by one with its hash)
 	cmp_ok($files{4}, '<=', $files{0} + 1, "(f) the last run has as many as the first: none is left of those between");
 	my $each = q{SELECT v.i, a.* FROM (VALUES (0), (1), (2), (3), (4)) v(i) CROSS JOIN LATERAL (SELECT count(DISTINCT k), md5(array_agg(id ORDER BY id)::text), count(*) FROM t WHERE body ==> ('w' || v.i)) a ORDER BY 1};
-	is($node->safe_psql('postgres', "$set SET bitbm25.test_agg_budget = 65536; $each"), $node->safe_psql('postgres', "SET bitbm25.enable_aggregate_scan = off; $each"), '(f) each run answers for its row');
+	is($node->safe_psql('postgres', "$set SET winnow.test_agg_budget = 65536; $each"), $node->safe_psql('postgres', "SET winnow.enable_aggregate_scan = off; $each"), '(f) each run answers for its row');
 	is(files($node), 0, '(f) no file is left');
 }
 
@@ -205,7 +205,7 @@ if (wanted('f')) {
 if (wanted('g')) {
 	my $parallel = q{SET debug_parallel_query = on; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; SET max_parallel_workers_per_gather = 4;};
 	my $plan = $node->safe_psql('postgres', "$set $parallel EXPLAIN (COSTS OFF) $agg");
-	like($plan, qr/Custom Scan \(bitbm25 count\)/, '(g) the aggregate scan');
+	like($plan, qr/Custom Scan \(winnow count\)/, '(g) the aggregate scan');
 	unlike($plan, qr/Gather/, '(g) under no Gather');
 	is($node->safe_psql('postgres', $set . $parallel . digest($agg)), $own, '(g) equals');
 	my $hash = "$parallel SET enable_sort = off;";
@@ -222,9 +222,9 @@ if (wanted('h')) {
 	for my $in ('', 'ts') {
 		my $s = session($node);
 		$s->query_safe("SET temp_tablespaces = '$in'");
-		park($node, $s, 'bitbm25-agg-spill-batch', digest($agg));
+		park($node, $s, 'winnow-agg-spill-batch', digest($agg));
 		is((files($node) > 0) . '|' . (files($node, $ts) > 0), $in eq '' ? '1|' : '|1', "(h) temp_tablespaces = '$in': the files are there, and there alone");
-		wake($node, 'bitbm25-agg-spill-batch');
+		wake($node, 'winnow-agg-spill-batch');
 		my ($out, $err) = finished($s);
 		is("$out|$err", "$own|", '(h) the answer');
 		$s->quit;
@@ -238,14 +238,14 @@ if (wanted('h')) {
 # hash's seed: the last cancel comes well before any run's end.)
 if (wanted('i')) {
 	my $s = session($node);
-	my $calls = sub { return $s->query_safe('SELECT bitbm25.test_agg_tape_calls()') };    # (the last run's)
+	my $calls = sub { return $s->query_safe('SELECT winnow.test_agg_tape_calls()') };    # (the last run's)
 	is($s->query_safe(digest($agg)), $own, '(i) a whole run');
 	my $all = $calls->();
 	cmp_ok($all, '>', 400, '(i) takes many calls');
 	for my $n (20, int($all / 2), int($all * 3 / 4)) {
-		$s->query_safe("SET bitbm25.test_cancel_in_spill = $n");
+		$s->query_safe("SET winnow.test_cancel_in_spill = $n");
 		like(try($s, digest($agg)), qr/ERROR:  57014/, "(i) a cancel at call $n of $all");
-		$s->query_safe('SET bitbm25.test_cancel_in_spill = 0');
+		$s->query_safe('SET winnow.test_cancel_in_spill = 0');
 		cmp_ok($calls->(), '<=', $n + 10, '(i) is seen soon after');
 	}
 	is(files($node), 0, '(i) no file is left');
@@ -259,7 +259,7 @@ sub dead_rows {
 	$node->safe_psql('postgres', qq{
 		CREATE TABLE $t (id int, body text, f float8) WITH (vacuum_truncate = off);
 		INSERT INTO $t SELECT g, 'x', CASE WHEN g % 3000 = 0 THEN 'NaN'::float8 ELSE g END FROM generate_series(1, 40000) g;
-		CREATE INDEX ${t}_idx ON $t USING bitbm25 (body, id, f) WITH (tokenizer = 'whitespace', dead_percent_threshold = 0);
+		CREATE INDEX ${t}_idx ON $t USING winnow (body, id, f) WITH (tokenizer = 'whitespace', dead_percent_threshold = 0);
 		VACUUM ANALYZE $t;
 		DELETE FROM $t WHERE id % 3 = 0;
 	});
@@ -275,22 +275,22 @@ my %asked = (
 sub vacuumed_under {
 	my ($n, $case, $prefix) = @_;
 	my $i = 0;
-	for my $point ('bitbm25-count-before-vm', 'bitbm25-agg-spill-pass') {
+	for my $point ('winnow-count-before-vm', 'winnow-agg-spill-pass') {
 		for my $what (sort keys %asked) {
 			my $t = $prefix . $i++;
 			dead_rows($t);
 			my $sql = digest($asked{$what} =~ s/\bT\b/$t/r);
-			my $want = $node->safe_psql('postgres', "SET bitbm25.enable_aggregate_scan = off; $sql");
+			my $want = $node->safe_psql('postgres', "SET winnow.enable_aggregate_scan = off; $sql");
 			$node->wait_for_catchup($n, 'replay', $node->lsn('insert')) if $n != $node;
 			my $s = session($n);
-			$s->query_safe('SELECT bitbm25.test_count_passes()');    # (each call counts from the last one)
+			$s->query_safe('SELECT winnow.test_count_passes()');    # (each call counts from the last one)
 			park($n, $s, $point, $sql);
 			$node->safe_psql('postgres', "VACUUM $t; VACUUM $t");
 			$node->wait_for_catchup($n, 'replay', $node->lsn('insert')) if $n != $node;
 			wake($n, $point);
 			my ($out, $err) = finished($s);
 			is("$out|$err", "$want|", "($case) $what, vacuumed at $point");
-			cmp_ok($s->query_safe('SELECT bitbm25.test_count_passes()'), '>', 1, "($case) after another run");
+			cmp_ok($s->query_safe('SELECT winnow.test_count_passes()'), '>', 1, "($case) after another run");
 			is(files($n), 0, "($case) no file is left");
 			$s->quit;
 		}
@@ -318,19 +318,19 @@ if (wanted('l')) {
 	$node->safe_psql('postgres', q{
 		CREATE TABLE f (id int, body text);
 		INSERT INTO f SELECT g, 'x' FROM generate_series(1, 40000) g;
-		CREATE INDEX f_idx ON f USING bitbm25 (body, id) WITH (tokenizer = 'whitespace');
+		CREATE INDEX f_idx ON f USING winnow (body, id) WITH (tokenizer = 'whitespace');
 		VACUUM ANALYZE f;
 	});
 	for my $sql ('SELECT id, count(*) FROM f WHERE body ==> \'x\' GROUP BY id', 'SELECT count(DISTINCT id), sum(id) FROM f WHERE body ==> \'x\'') {
-		my $want = $node->safe_psql('postgres', 'SET bitbm25.enable_aggregate_scan = off; ' . digest($sql));
+		my $want = $node->safe_psql('postgres', 'SET winnow.enable_aggregate_scan = off; ' . digest($sql));
 		my $s = session($node);
-		$s->query_safe('SELECT bitbm25.test_count_passes()');
-		park($node, $s, 'bitbm25-agg-spill-pass', digest($sql));
+		$s->query_safe('SELECT winnow.test_count_passes()');
+		park($node, $s, 'winnow-agg-spill-pass', digest($sql));
 		$node->safe_psql('postgres', q{INSERT INTO f SELECT g, 'x' FROM generate_series(100001, 101000) g; VACUUM f});    # (which flushes them)
-		wake($node, 'bitbm25-agg-spill-pass');
+		wake($node, 'winnow-agg-spill-pass');
 		my ($out, $err) = finished($s);
 		is("$out|$err", "$want|", '(l) the answer of the snapshot');
-		is($s->query_safe('SELECT bitbm25.test_count_passes()'), 2, '(l) after one more run');
+		is($s->query_safe('SELECT winnow.test_count_passes()'), 2, '(l) after one more run');
 		is(files($node), 0, '(l) no file is left');
 		isnt($s->query_safe(digest($sql)), $want, '(l) the next statement sees the new rows');
 		$s->quit;

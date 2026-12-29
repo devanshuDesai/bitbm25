@@ -7,8 +7,8 @@ use std::sync::Arc;
 #[path = "support/tapes.rs"]
 mod tapes;
 
-use bitbm25::oracle::{self, Row};
-use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind as K, ColumnSpec, Decimal, FieldSpec, Part, Pred, Schema, SchemaId, Search, SharedThreshold, SortKey, SortTuple, Value};
+use winnow::oracle::{self, Row};
+use winnow::{Analyzer, BuildOptions, Builder, ColumnKind as K, ColumnSpec, Decimal, FieldSpec, Part, Pred, Schema, SchemaId, Search, SharedThreshold, SortKey, SortTuple, Value};
 
 /// A builder holding `rows` under `s`.
 fn builder_of(s: &Schema, rows: &[Row]) -> Builder {
@@ -17,7 +17,7 @@ fn builder_of(s: &Schema, rows: &[Row]) -> Builder {
     let mut b = Builder::new(o).unwrap();
     for r in rows {
         let els: Vec<Vec<&str>> = r.texts.iter().take(s.fields.len()).map(|t| t.as_ref().map_or_else(Vec::new, |t| t.iter().map(String::as_str).collect())).collect();
-        let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
+        let texts: Vec<Option<winnow::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| winnow::TextValue::Many(e))).collect();
         b.add_row(r.id, &texts, &r.values[..s.columns.len().min(r.values.len())]).unwrap();
     }
     b
@@ -86,7 +86,7 @@ mod order {
         let wide = Value::numeric_from_text(&format!("1{}.5", "0".repeat(60)), None).unwrap();
         assert!(matches!(wide, Value::WideNumeric(_)));
         let arr = Value::Multi(Cow::Owned(vec![one.clone(), Value::Null, wide.clone()]));
-        let r = Value::Range(Box::new(bitbm25::RangeValue { lower: one.clone(), upper: wide.clone(), flags: Default::default() }));
+        let r = Value::Range(Box::new(winnow::RangeValue { lower: one.clone(), upper: wide.clone(), flags: Default::default() }));
         b.add_row(1, &[None], &[one.clone(), arr, r.clone()]).unwrap();
         b.add_row(2, &[None], &[wide, Value::Null, Value::Null]).unwrap();
         assert!(b.add_row(3, &[None], &[Value::Null, Value::Null, one]).is_err(), "a bare numeric in a numrange column is refused");
@@ -105,7 +105,7 @@ mod order {
 
 mod filters {
     use super::*;
-    use bitbm25::{ArrayOp, CmpOp, Filter, Query, RangeFlags, RangeOp, RangeTest, RangeValue, Weighting};
+    use winnow::{ArrayOp, CmpOp, Filter, Query, RangeFlags, RangeOp, RangeTest, RangeValue, Weighting};
 
     fn multi(v: &[Option<i64>]) -> Value<'static> {
         Value::Multi(Cow::Owned(v.iter().map(|x| x.map_or(Value::Null, Value::Int)).collect()))
@@ -276,7 +276,7 @@ mod filters {
 
 mod groups {
     use super::*;
-    use bitbm25::{agg_reference_by, diagnostic, Agg, AggOutput, AllVisible, CmpOp, Diagnostic, Filter, GroupKey, Query, Visibility, Weighting};
+    use winnow::{agg_reference_by, diagnostic, Agg, AggOutput, AllVisible, CmpOp, Diagnostic, Filter, GroupKey, Query, Visibility, Weighting};
 
     pub(crate) fn all_kinds() -> Schema {
         schema(&[
@@ -421,7 +421,7 @@ mod groups {
 mod keys {
     use super::groups::{rand, same};
     use super::*;
-    use bitbm25::{agg_reference_by, diagnostic, Agg, AllVisible, Diagnostic, GroupKey, IntWidth, TruncUnit, Visibility};
+    use winnow::{agg_reference_by, diagnostic, Agg, AllVisible, Diagnostic, GroupKey, IntWidth, TruncUnit, Visibility};
 
     fn rows(seed: u64, n: usize) -> (Schema, Vec<Row>) {
         let s = schema(&[(K::Timestamp, false), (K::Float, false), (K::Int, false), (K::TimestampTz, false)]);
@@ -500,7 +500,7 @@ mod keys {
 mod aggs {
     use super::groups::{all_kinds, rand, random_pred, same};
     use super::*;
-    use bitbm25::{agg_reference_by, Agg, AggState, AllVisible, BigSum, CmpOp, Filter, GroupKey, Query, Sum, Weighting};
+    use winnow::{agg_reference_by, Agg, AggState, AllVisible, BigSum, CmpOp, Filter, GroupKey, Query, Sum, Weighting};
 
     fn one_col(kind: K, multi: bool, vals: Vec<Value<'static>>) -> Search {
         let s = schema(&[(kind, multi)]);
@@ -628,7 +628,7 @@ mod aggs {
 mod ordered {
     use super::groups::{all_kinds, rand, same};
     use super::*;
-    use bitbm25::{agg_reference_by, diagnostic, Agg, AggState, AllVisible, Diagnostic, GroupKey, Query, Weighting};
+    use winnow::{agg_reference_by, diagnostic, Agg, AggState, AllVisible, Diagnostic, GroupKey, Query, Weighting};
 
     fn one_col(kind: K, vals: Vec<Value<'static>>) -> Search {
         let s = schema(&[(kind, false)]);
@@ -726,7 +726,7 @@ mod ordered {
 mod encoded {
     use super::groups::rand;
     use super::*;
-    use bitbm25::{force_plain_columns, ArrayOp, CmpOp, Filter};
+    use winnow::{force_plain_columns, ArrayOp, CmpOp, Filter};
 
     fn kinds() -> Schema {
         schema(&[(K::Int, false), (K::Float, false), (K::Numeric { scale: 2 }, false), (K::Date, false), (K::Timestamp, false), (K::Keyword, false), (K::Int, true), (K::Keyword, true), (K::Float, true)])
@@ -792,8 +792,8 @@ mod encoded {
             out.push(Filter::In { col: c, values: vec![cs[2].clone(), Value::Null] });
             if c >= 6 {
                 out.push(Filter::ArrayOp { col: c, op: ArrayOp::Contains, values: Some(cs[1..3].to_vec()) });
-                out.push(Filter::RangeOp { col: c, op: bitbm25::RangeOp::Overlaps, value: Value::Multi(Cow::Owned(cs[1..4].to_vec())) });
-                out.push(Filter::RangeOp { col: c, op: bitbm25::RangeOp::Overlaps, value: Value::Multi(Cow::Owned(vec![cs[0].clone(), Value::Null])) });
+                out.push(Filter::RangeOp { col: c, op: winnow::RangeOp::Overlaps, value: Value::Multi(Cow::Owned(cs[1..4].to_vec())) });
+                out.push(Filter::RangeOp { col: c, op: winnow::RangeOp::Overlaps, value: Value::Multi(Cow::Owned(vec![cs[0].clone(), Value::Null])) });
                 out.push(Filter::In { col: c, values: vec![Value::Null] });
             }
             if c == 5 || c == 7 {
@@ -818,7 +818,7 @@ mod encoded {
         let (enc, plain) = (parts(&rows, false), parts(&rows, true));
         let live: Vec<Row> = rows.iter().filter(|r| !r.excluded).cloned().collect();
         let ids = |ps: &[Part], p: Pred| -> Vec<u64> { let mut v: Vec<u64> = Search::new(ps.to_vec(), p).unwrap().cursor().map(|r| r.unwrap().0).collect(); v.sort(); v };
-        let leaf = |w: &str| Pred::Leaf { field: 0, query: bitbm25::Query::Term(w.into()), weight: bitbm25::Weighting::Bm25 };
+        let leaf = |w: &str| Pred::Leaf { field: 0, query: winnow::Query::Term(w.into()), weight: winnow::Weighting::Bm25 };
         for f in filters() {
             // alone (whole blocks), and beside a leaf (the fused path: a few candidate rows a block)
             for p in [Pred::Filter(f.clone()), Pred::Not(Box::new(Pred::Filter(f.clone()))), Pred::And(vec![leaf("t1"), Pred::Filter(f.clone())]), Pred::And(vec![leaf("t3"), Pred::Not(Box::new(Pred::Filter(f.clone())))])] {
@@ -869,7 +869,7 @@ mod encoded {
 mod review {
     use super::groups::same;
     use super::*;
-    use bitbm25::{agg_reference_by, diagnostic, Agg, AllVisible, CmpOp, Diagnostic, Filter, GroupKey, IntWidth};
+    use winnow::{agg_reference_by, diagnostic, Agg, AllVisible, CmpOp, Diagnostic, Filter, GroupKey, IntWidth};
 
     fn one_col(kind: K, vals: Vec<Value<'static>>) -> (Schema, Vec<Row>, Search) {
         let s = schema(&[(kind, false)]);
@@ -954,7 +954,7 @@ mod review {
 mod filtered_codes {
     use super::groups::same;
     use super::*;
-    use bitbm25::{agg_reference_by, force_plain_columns, Agg, AllVisible, CmpOp, Filter, GroupKey};
+    use winnow::{agg_reference_by, force_plain_columns, Agg, AllVisible, CmpOp, Filter, GroupKey};
 
     #[test]
     fn filters_gate_code_counts() {
@@ -980,7 +980,7 @@ mod filtered_codes {
 
 mod zero_fields {
     use super::*;
-    use bitbm25::{agg_reference_by, Agg, AllVisible, Filter, GroupKey, Merge, Query, Segment, Weighting};
+    use winnow::{agg_reference_by, Agg, AllVisible, Filter, GroupKey, Merge, Query, Segment, Weighting};
 
     struct Aligned(Vec<u64>, usize);
     impl AsRef<[u8]> for Aligned {
@@ -1008,7 +1008,7 @@ mod zero_fields {
         let none = Schema::new(SchemaId { base: 7, paths: 0 }, vec![], vec![]);
         // positions and k1/b of its own, which a part without the field has none of
         let mut f = FieldSpec::new(Analyzer::whitespace());
-        (f.positions, f.params) = (true, bitbm25::Params { k1: 2.0, b: 0.5 });
+        (f.positions, f.params) = (true, winnow::Params { k1: 2.0, b: 0.5 });
         let s = Schema::new(SchemaId { base: 7, paths: 1 }, vec![f], vec![ColumnSpec::new(K::Keyword, false)]);
         let row = |id, text: Option<&str>, kw: Option<&str>| Row { id, texts: vec![text.map(|t| vec![t.to_string()])], values: vec![kw.map_or(Value::Null, |k| Value::Keyword(Cow::Owned(k.as_bytes().to_vec())))], excluded: false };
         let rows: Vec<Row> = (1..=5).map(|id| row(id, None, None)).chain([row(6, Some("a b"), Some("x")), row(7, Some("a"), Some("y")), row(8, Some("c"), None)]).collect();
@@ -1050,7 +1050,7 @@ mod numeric_any {
     use super::groups::same;
     use super::zero_fields::{reopen, written};
     use super::*;
-    use bitbm25::{agg_reference_by, diagnostic, Agg, AggState, AllVisible, ArrayOp, BigSum, CmpOp, Diagnostic, Filter, GroupKey, Query, RangeOp, Sum, Weighting};
+    use winnow::{agg_reference_by, diagnostic, Agg, AggState, AllVisible, ArrayOp, BigSum, CmpOp, Diagnostic, Filter, GroupKey, Query, RangeOp, Sum, Weighting};
 
     fn num(t: &str) -> Value<'static> {
         Value::numeric_from_text(t, None).unwrap_or_else(|| panic!("{t}"))
@@ -1440,7 +1440,7 @@ mod spill {
     use super::groups::{rand, random_pred};
     use super::tapes::{MemTapes, BLOCK};
     use super::*;
-    use bitbm25::{agg_fits, agg_reference_by, diagnostic, key_fits, Agg, AggOutput, AggState, Aggregated, AllVisible, CmpOp, Diagnostic, Filter, Group, GroupKey, IntWidth, Query, Spilled, Sum, TruncUnit, Visibility};
+    use winnow::{agg_fits, agg_reference_by, diagnostic, key_fits, Agg, AggOutput, AggState, Aggregated, AllVisible, CmpOp, Diagnostic, Filter, Group, GroupKey, IntWidth, Query, Spilled, Sum, TruncUnit, Visibility};
     use std::collections::HashMap;
     use std::io;
 
@@ -1757,9 +1757,9 @@ mod spill {
             let pred = random_pred(&mut next);
             let what = format!("seed {seed}: {aggs:?} by {keys:?}");
             let want = agg_reference_by(&all, &s, &pred, &aggs, &keys).unwrap();
-            bitbm25::force_plain_columns(seed % 5 == 4); // (keywords without a dictionary, as they are where most differ)
+            winnow::force_plain_columns(seed % 5 == 4); // (keywords without a dictionary, as they are where most differ)
             let mut parts: Vec<Part> = all.chunks(1_100).map(|c| build_rows(&s, c)).collect();
-            bitbm25::force_plain_columns(false);
+            winnow::force_plain_columns(false);
             if seed % 4 > 1 {
                 parts.reverse(); // the lowest ids come last
             }
@@ -1844,9 +1844,9 @@ mod spill {
             ];
         }
         for plain in [true, false] {
-            bitbm25::force_plain_columns(plain);
+            winnow::force_plain_columns(plain);
             let parts = rows.chunks(5_000).map(|c| build_rows(&s, c)).collect();
-            bitbm25::force_plain_columns(false);
+            winnow::force_plain_columns(false);
             let search = Search::new(parts, Pred::True).unwrap();
             for (c, spec) in (0..).zip(&s.columns) {
                 for agg in [Agg::CountDistinct(c), Agg::SumDistinct(c), Agg::AvgDistinct(c), Agg::Facet(c)].into_iter().filter(|a| agg_fits(a, spec)) {
@@ -2018,9 +2018,9 @@ mod spill {
                 (id + salt) % 97 == 5
             }
             for plain in [false, true] {
-                bitbm25::force_plain_columns(plain);
+                winnow::force_plain_columns(plain);
                 let parts = rows.chunks(13_000).map(|c| build_rows(&s, c)).collect();
-                bitbm25::force_plain_columns(false);
+                winnow::force_plain_columns(false);
                 let search = Search::new(parts, Pred::True).unwrap();
                 let aggs = [Agg::Count(None), Agg::Sum(0), Agg::Min(2)];
                 for keys in [&[1u16][..], &[1, 0], &[0, 2, 1]] {
@@ -2150,7 +2150,7 @@ mod spill {
                 let groups = if keys.contains(&1) { 2 * n } else { n };
                 let keys: Vec<GroupKey> = keys.iter().map(|&c| GroupKey::Column(c)).collect();
                 for aggs in [vec![], vec![Agg::Count(None)], vec![Agg::Count(None), Agg::Sum(1)], vec![Agg::Sum(3)], vec![Agg::Avg(4), Agg::Max(2)]] {
-                    let told = bitbm25::bytes_in_words(&aggs, &keys, &s.columns, groups as usize).unwrap();
+                    let told = winnow::bytes_in_words(&aggs, &keys, &s.columns, groups as usize).unwrap();
                     let ran = |budget: usize| spilling(&search, &aggs, &keys, budget, 512, false).unwrap().spilled;
                     let what = format!("{groups} groups of {aggs:?} by {keys:?}, {told} bytes");
                     assert!(ran(told + (16 << 10) + n as usize).is_none(), "{what}: not enough");
@@ -2159,9 +2159,9 @@ mod spill {
             }
         }
         let count = [Agg::Count(None)];
-        assert_eq!(bitbm25::bytes_in_words(&count, &[], &s.columns, 1), None);
-        assert_eq!(bitbm25::bytes_in_words(&count, &[GroupKey::Column(4)], &s.columns, 1), None);
-        assert_eq!(bitbm25::bytes_in_words(&[Agg::CountDistinct(0)], &[GroupKey::Column(0)], &s.columns, 1), None);
+        assert_eq!(winnow::bytes_in_words(&count, &[], &s.columns, 1), None);
+        assert_eq!(winnow::bytes_in_words(&count, &[GroupKey::Column(4)], &s.columns, 1), None);
+        assert_eq!(winnow::bytes_in_words(&[Agg::CountDistinct(0)], &[GroupKey::Column(0)], &s.columns, 1), None);
     }
 
     /// Splitting ends where every value, or every group, is the same: neither a hash nor a range tells
@@ -2216,7 +2216,7 @@ mod spill {
         let [g] = &ran.groups[..] else { panic!("{} groups", ran.groups.len()) };
         assert_eq!(format!("{:?}", g.key), format!("{:?}", [one(1, 0), Value::Float(-0.0)]));
         assert_eq!(format!("{:?}", (&g.states[1].min, &g.states[2].max)), format!("{:?}", (Some(one(1, 0)), Some(Value::Float(-0.0)))));
-        let Some(bitbm25::Sum::Exact(sum)) = &g.states[4].sum else { panic!("{:?}", g.states[4]) };
+        let Some(winnow::Sum::Exact(sum)) = &g.states[4].sum else { panic!("{:?}", g.states[4]) };
         assert_eq!((&sum.magnitude[..], sum.scale), (&[1u8][..], 0));
         assert_same(&ran.groups, &search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap(), "in memory");
     }
@@ -2233,7 +2233,7 @@ mod spill {
             Row { id, texts: vec![Some(vec![text.into()])], values: vec![Value::Int(if no && block % 3 == 1 { -1 } else { id as i64 })], excluded: no && block % 3 == 2 }
         };
         let rows: Vec<Row> = (0..40 * 64).map(row).collect();
-        let phrase = Pred::Leaf { field: 0, query: Query::Phrase(vec!["a".into(), "b".into()]), weight: bitbm25::Weighting::Bm25 };
+        let phrase = Pred::Leaf { field: 0, query: Query::Phrase(vec!["a".into(), "b".into()]), weight: winnow::Weighting::Bm25 };
         let cmp = |op, x| Pred::Filter(Filter::Cmp { col: 0, op, value: Value::Int(x) });
         let search = Search::new(vec![build_rows(&s, &rows)], Pred::And(vec![phrase, cmp(CmpOp::Ge, 0)])).unwrap();
         let aggs = [Agg::Collect { col: 0, order: vec![SortKey::Score], limit: None }, Agg::Filtered(Box::new(Agg::CountDistinct(0)), cmp(CmpOp::Lt, 1_000))];
@@ -2359,7 +2359,7 @@ mod spill {
         let rows = rows(3, &s, 3_000);
         let few = Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Int(100) });
         let aggs = [Agg::CountDistinct(0), Agg::Filtered(Box::new(Agg::Facet(10)), few), Agg::Percentile { col: 1, fractions: vec![0.5], cont: true }, Agg::Collect { col: 8, order: vec![SortKey::Score], limit: None }];
-        let leaf = Pred::Leaf { field: 0, query: Query::Term("t1".into()), weight: bitbm25::Weighting::Bm25 };
+        let leaf = Pred::Leaf { field: 0, query: Query::Term("t1".into()), weight: winnow::Weighting::Bm25 };
         let search = Search::new(vec![build_rows(&s, &rows)], leaf).unwrap();
         let run = |search: &Search, tapes: &mut MemTapes| -> io::Result<usize> {
             let Aggregated::Parts(mut parts) = search.aggregate_spilling(&aggs, &[GroupKey::Column(4)], 16 << 10, &mut Third, tapes)? else { panic!("it fitted") };

@@ -2,7 +2,7 @@
 
 #[pgrx::pg_schema]
 mod tests {
-    use bitbm25::Value;
+    use winnow::Value;
     use pgrx::prelude::*;
     use pgrx::PgRelation;
 
@@ -14,7 +14,7 @@ mod tests {
     }
 
     /// The pending rows of `index`, as the list holds them.
-    fn pending(index: &str) -> Vec<(u64, bitbm25::SchemaId, crate::row::OwnedRow)> {
+    fn pending(index: &str) -> Vec<(u64, winnow::SchemaId, crate::row::OwnedRow)> {
         crate::pending::pending_rows(&rel(index))
             .into_iter()
             .map(|r| match r.body {
@@ -28,10 +28,10 @@ mod tests {
     /// the empty table: its build reads no row (multi-column builds come with Task 9).
     fn wide() {
         Spi::run(
-            "SELECT bitbm25.test_allow_any_shape(true);
+            "SELECT winnow.test_allow_any_shape(true);
              CREATE TABLE d (id int, title text, body text, n int4, price numeric(10,2), flag bool, tags text[], meta jsonb);
-             CREATE INDEX d_idx ON d USING bitbm25 (title, body, n, price, flag, tags, meta) WITH (pending_analyzed = false);
-             SELECT bitbm25.test_allow_any_shape(false)",
+             CREATE INDEX d_idx ON d USING winnow (title, body, n, price, flag, tags, meta) WITH (pending_analyzed = false);
+             SELECT winnow.test_allow_any_shape(false)",
         )
         .unwrap();
     }
@@ -53,12 +53,12 @@ mod tests {
         let first = &rows[0].2;
         assert_eq!(first.texts[0].as_ref().unwrap().items, vec!["a title"]);
         assert_eq!(first.values[0], Value::Int(7));
-        assert_eq!(first.values[1], Value::Numeric(bitbm25::Decimal::Finite { digits: 1230, scale: 2 }));
+        assert_eq!(first.values[1], Value::Numeric(winnow::Decimal::Finite { digits: 1230, scale: 2 }));
         assert_eq!(first.texts[2].as_ref().unwrap().items, vec!["x", "y"]);
         let at = desc.paths.iter().position(|p| p.path == ["k"]).unwrap();
         assert_eq!(first.texts[desc.path_field(at) as usize].as_ref().unwrap().items, vec!["v"]);
         assert_eq!(rows[1].2.texts[0], None);
-        assert_eq!(rows[1].2.values[1], Value::Numeric(bitbm25::Decimal::NaN));
+        assert_eq!(rows[1].2.values[1], Value::Numeric(winnow::Decimal::NaN));
     }
 
     #[pg_test]
@@ -69,16 +69,16 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2.texts[0].as_ref().unwrap().items[0].len(), 6000);
         assert_eq!(rows[0].2.texts[1].as_ref().unwrap().items[0].len(), 3000);
-        Spi::run("SELECT bitbm25.verify('d_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('d_idx'::regclass)").unwrap();
     }
 
-    #[pg_test(error = "bitbm25 index d_idx: the pending list is corrupt")]
+    #[pg_test(error = "winnow index d_idx: the pending list is corrupt")]
     fn overflow_crc_checked() {
         wide();
         Spi::run("INSERT INTO d (id, title) VALUES (1, repeat('t ', 6000))").unwrap();
         let p = read_meta(&rel("d_idx")).pending;
         let chain = crate::pending::overflow_chains(&rel("d_idx"), &p)[0];
-        Spi::run(&format!("SELECT bitbm25.test_corrupt('d_idx'::regclass, {})", chain.first)).unwrap();
+        Spi::run(&format!("SELECT winnow.test_corrupt('d_idx'::regclass, {})", chain.first)).unwrap();
         pending("d_idx");
     }
 
@@ -94,7 +94,7 @@ mod tests {
         assert_eq!(desc.paths.len(), crate::row::MAX_JSON_PATHS, "discovery stops at the cap");
         let at = desc.paths.len() - 1;
         let k: i64 = desc.paths[at].path[0][1..].parse().unwrap();
-        assert_eq!(rows[0].2.values[desc.path_column(at, &bitbm25::ColumnKind::Int).unwrap() as usize], Value::Int(k));
+        assert_eq!(rows[0].2.values[desc.path_column(at, &winnow::ColumnKind::Int).unwrap() as usize], Value::Int(k));
     }
 
     #[pg_test]
@@ -102,7 +102,7 @@ mod tests {
         wide();
         Spi::run("INSERT INTO d (id) VALUES (1)").unwrap();
         assert_eq!(pending("d_idx").len(), 1, "an index with covered columns holds every row");
-        Spi::run("CREATE TABLE t (title text, body text); CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (pending_analyzed = false)").unwrap();
+        Spi::run("CREATE TABLE t (title text, body text); CREATE INDEX t_idx ON t USING winnow (body) WITH (pending_analyzed = false)").unwrap();
         Spi::run("INSERT INTO t VALUES ('x', NULL)").unwrap();
         assert_eq!(pending("t_idx").len(), 0, "a text-only index skips rows with every text NULL");
     }

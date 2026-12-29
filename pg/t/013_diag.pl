@@ -11,10 +11,10 @@ my $node = PostgreSQL::Test::Cluster->new('diag');
 $node->init;
 $node->start;
 $node->safe_psql('postgres', q{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE t (id int, body text);
 	INSERT INTO t VALUES (1, 'apple pie');
-	CREATE INDEX t_idx ON t USING bitbm25 (body);
+	CREATE INDEX t_idx ON t USING winnow (body);
 });
 
 my $sql = q{SELECT * FROM t WHERE body ==> 'apple AND )'};
@@ -24,18 +24,18 @@ like($stderr, qr/LINE 1: \Q$sql\E/, 'psql shows the statement');
 # the caret sits under the literal's opening quote
 my $col = index($sql, q{'apple});
 like($stderr, qr/\n\s{@{[8 + $col]}}\^/, 'caret on the query literal');
-like($stderr, qr/CONTEXT:\s+bitbm25 query text, character \d+: apple AND \)/, 'CONTEXT quotes the text up to the error');
-like($stderr, qr/HINT:.*See bitbm25 error \S+\./, 'HINT ends with the error id');
+like($stderr, qr/CONTEXT:\s+winnow query text, character \d+: apple AND \)/, 'CONTEXT quotes the text up to the error');
+like($stderr, qr/HINT:.*See winnow error \S+\./, 'HINT ends with the error id');
 
 # A report with extra fields that an older context callback interrupts with its own ERROR (task 2
 # review, Important 1): the nested error reaches the client and the backend lives on, as Postgres
 # reports an error raised inside errfinish. Needs the test functions (an injection points build).
 SKIP: {
 	skip 'needs an install built with the test functions', 4
-	  if $node->safe_psql('postgres', q{SELECT to_regproc('bitbm25.test_diag_nested_error') IS NULL}) eq 't';
+	  if $node->safe_psql('postgres', q{SELECT to_regproc('winnow.test_diag_nested_error') IS NULL}) eq 't';
 	my $started = $node->safe_psql('postgres', q{SELECT pg_postmaster_start_time()});
 	my $log = -s $node->logfile;
-	($ret, $stdout, $stderr) = $node->psql('postgres', q{SELECT bitbm25.test_diag_nested_error('t_idx'::regclass)});
+	($ret, $stdout, $stderr) = $node->psql('postgres', q{SELECT winnow.test_diag_nested_error('t_idx'::regclass)});
 	like($stderr, qr/ERROR:\s+an older context callback failed/, 'the nested error reaches the client');
 	is($node->safe_psql('postgres', 'SELECT 1'), '1', 'the server answers after it');
 	is($node->safe_psql('postgres', q{SELECT pg_postmaster_start_time()}), $started, 'postmaster start time unchanged');

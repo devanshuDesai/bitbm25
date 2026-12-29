@@ -10,7 +10,7 @@ example the latest minor version only. -->
 | `main`, unreleased | Yes |
 | 0.1.0, the engine at commit 39367f4, never tagged | No |
 
-pg_bitbm25 has no release yet. Security fixes land on `main`. Once releases exist, this table
+pg_winnow has no release yet. Security fixes land on `main`. Once releases exist, this table
 lists the release lines that receive fixes.
 
 ## Reporting a vulnerability
@@ -30,7 +30,7 @@ A useful report includes these details:
 - The commit or version, the Postgres major version, and the platform and architecture.
 - Whether the build carries the large-data tokenizers: a release package, or a source build and
   its cargo features.
-- The SQL or the steps that reproduce the problem, starting from `CREATE EXTENSION pg_bitbm25`.
+- The SQL or the steps that reproduce the problem, starting from `CREATE EXTENSION pg_winnow`.
 - What an attacker gains, and which privileges they need first.
 
 ## What to expect
@@ -55,7 +55,7 @@ Reports like these are in scope:
 - A backend crash or memory corruption that a role without superuser rights can cause with SQL.
 - A way to read rows, column values or index contents that the role's privileges or row-level
   security policies don't allow.
-- A way to call `bitbm25.verify`, `bitbm25.cache_bytes` or `bitbm25.prewarm` without a grant.
+- A way to call `winnow.verify`, `winnow.cache_bytes` or `winnow.prewarm` without a grant.
   The extension revokes `EXECUTE` on these three from `PUBLIC`.
 - A damaged index page or cache file that leads to memory unsafety rather than an error.
 
@@ -63,12 +63,12 @@ These are documented behaviour, not vulnerabilities:
 
 - BM25 statistics count the indexed, non-NULL field values of every row the index holds,
   including rows that a row-level security policy hides from the caller, and deleted rows until
-  VACUUM merges them away. `bitbm25.score(ctid)` and `==>` ranking reflect those statistics, as
-  other Postgres search indexes do. Under row-level security, `bitbm25.index_info` hides the
+  VACUUM merges them away. `winnow.score(ctid)` and `==>` ranking reflect those statistics, as
+  other Postgres search indexes do. Under row-level security, `winnow.index_info` hides the
   discovered `jsonb` path names and the `partition_by` range bounds, and still reports counts. See
   [Limits this round](pg/README.md#limits-this-round).
 - A cache file whose sections are damaged can give wrong results until the index is rebuilt.
-  `bitbm25.verify` checks the files on disk but doesn't repair them or check the maps that backends
+  `winnow.verify` checks the files on disk but doesn't repair them or check the maps that backends
   already hold. [docs/operations.md](docs/operations.md#recover-from-corruption) gives the
   recovery.
 - Only a superuser can install the extension. Its control file sets `superuser = true` and

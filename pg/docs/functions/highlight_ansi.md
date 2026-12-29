@@ -1,9 +1,9 @@
-# bitbm25.highlight_ansi
+# winnow.highlight_ansi
 
 ## Signature
 
 ```sql
-bitbm25.highlight_ansi(document text, wrap_to integer DEFAULT NULL, query text DEFAULT NULL, <analysis options>) RETURNS text
+winnow.highlight_ansi(document text, wrap_to integer DEFAULT NULL, query text DEFAULT NULL, <analysis options>) RETURNS text
 ```
 
 STABLE, PARALLEL SAFE.
@@ -21,7 +21,7 @@ STABLE, PARALLEL SAFE.
 ## Example
 
 ```sql
-SELECT bitbm25.highlight_ansi(body, 80) FROM posts WHERE body ==> 'apple';
+SELECT winnow.highlight_ansi(body, 80) FROM posts WHERE body ==> 'apple';
 ```
 
 ## Errors

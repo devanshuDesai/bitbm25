@@ -34,7 +34,7 @@ pub struct Policy {
     pub edit: Option<TermEdit>,
 }
 
-/// A row's score, explained (`bitbm25.explain_score`).
+/// A row's score, explained (`winnow.explain_score`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScoreExplain {
     pub value: f32,

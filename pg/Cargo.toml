@@ -1,8 +1,8 @@
 [package]
-name = "pg_bitbm25"
+name = "pg_winnow"
 version = "0.1.1"
 edition = "2021"
-description = "Exact-BM25 full-text search for Postgres: an index access method on the bitbm25 engine"
+description = "Exact-BM25 full-text search for Postgres: an index access method on the winnow engine"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -13,29 +13,29 @@ crate-type = ["cdylib"]
 default = ["pg18"]
 pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
 pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
-pg_test = ["bitbm25/oracle", "bitbm25/fail_reservation", "measure"]
+pg_test = ["winnow/oracle", "winnow/fail_reservation", "measure"]
 # Calls Postgres's injection points (and adds test-only SQL); needs a server built with them.
-injection_points = ["bitbm25/oracle", "bitbm25/fail_reservation", "measure"]
-# Read-only observers for measurement builds (write-path R30): `bitbm25.measure_*`,
-# `bitbm25.trace_swaps`, a counting allocator, and the engine's scratch meter.
-measure = ["bitbm25/measure"]
+injection_points = ["winnow/oracle", "winnow/fail_reservation", "measure"]
+# Read-only observers for measurement builds (write-path R30): `winnow.measure_*`,
+# `winnow.trace_swaps`, a counting allocator, and the engine's scratch meter.
+measure = ["winnow/measure"]
 # R30's controls, outside every default and package set. `negative_control`: keeps the
 # `test_skip_merge_lock` branch and its marker, exports nothing (t/054 must fail on it).
 # `diag_skip_input_crc`: a release diagnostic that compiles R31's input check out, never packaged
 # (attributes an autovacuum cost; t/054 must fail on it too).
-negative_control = ["bitbm25/negative_control"]
+negative_control = ["winnow/negative_control"]
 diag_skip_input_crc = []
 # The analysis piece's tokenizers with large data, off by default (spec "Build features"); release
 # packages enable all but lindera-zh (CC-CEDICT is CC BY-SA 4.0: a build with it carries the notice).
-icu = ["bitbm25/icu"]
-jieba = ["bitbm25/jieba"]
-chinese-convert = ["bitbm25/chinese-convert"]
-lindera-zh = ["bitbm25/lindera-zh"]
-lindera-ja = ["bitbm25/lindera-ja"]
-lindera-ko = ["bitbm25/lindera-ko"]
+icu = ["winnow/icu"]
+jieba = ["winnow/jieba"]
+chinese-convert = ["winnow/chinese-convert"]
+lindera-zh = ["winnow/lindera-zh"]
+lindera-ja = ["winnow/lindera-ja"]
+lindera-ko = ["winnow/lindera-ko"]
 
 [dependencies]
-bitbm25 = { path = ".." }
+winnow = { package = "winnow-core", path = ".." }
 crc32fast = "1.5.5"
 pgrx = "=0.20.1"
 serde_json = "1"
@@ -44,7 +44,7 @@ serde_json = "1"
 rust-stemmers = { path = "../vendor/rust-stemmers" } # the engine's fixed copy (its Cargo.toml says why)
 
 [dev-dependencies]
-bitbm25 = { path = "..", features = ["oracle"] }
+winnow = { package = "winnow-core", path = "..", features = ["oracle"] }
 pgrx-tests = "=0.20.1"
 
 [profile.dev]

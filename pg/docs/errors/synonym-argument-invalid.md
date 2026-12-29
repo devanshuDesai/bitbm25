@@ -14,7 +14,7 @@ the caller (its jsonb fields are named after keys from every row).
 
 ## Causes
 
-`bitbm25.expand_synonyms` was called with arguments it can't use.
+`winnow.expand_synonyms` was called with arguments it can't use.
 
 ## Diagnose
 
@@ -33,5 +33,5 @@ for multi-word alternatives, index the field with positions.
 ```
 ERROR:  field "titel" is not a text field of index "docs_idx"
 DETAIL:  The index's fields are title, body, meta #>> '{color}'.
-HINT:  Name one of the fields the detail lists: bitbm25.expand_synonyms('docs_idx', 'title', ...).  See bitbm25 error synonym-argument-invalid.
+HINT:  Name one of the fields the detail lists: winnow.expand_synonyms('docs_idx', 'title', ...).  See winnow error synonym-argument-invalid.
 ```

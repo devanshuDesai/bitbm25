@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use bitbm25::{explain, ExplainNode, best_fragment, fragment_html, fragments, highlights, label, mark_scores, merge_touching, quote_term, render, render_tags, top_fragments, Analyzer, Fragment, Highlights, Mark, PositionGaps, Query, TextValue, TinqlOptions};
+use winnow::{explain, ExplainNode, best_fragment, fragment_html, fragments, highlights, label, mark_scores, merge_touching, quote_term, render, render_tags, top_fragments, Analyzer, Fragment, Highlights, Mark, PositionGaps, Query, TextValue, TinqlOptions};
 
 fn analyzer(form: &str) -> Analyzer {
     form.parse().unwrap_or_else(|e| panic!("{form}: {e}"))
@@ -463,22 +463,22 @@ fn top_fragments_order() {
 
 /// An index of one positional whitespace field: `oracle::corpus` rows, and one row holding every
 /// term `t0..t299`.
-fn explain_index() -> (Arc<bitbm25::Schema>, Vec<bitbm25::Part>) {
-    let mut f = bitbm25::FieldSpec::new(Analyzer::whitespace());
+fn explain_index() -> (Arc<winnow::Schema>, Vec<winnow::Part>) {
+    let mut f = winnow::FieldSpec::new(Analyzer::whitespace());
     f.positions = true;
-    let schema = bitbm25::Schema::new(bitbm25::SchemaId::default(), vec![f], vec![]);
-    let mut o = bitbm25::BuildOptions::default();
+    let schema = winnow::Schema::new(winnow::SchemaId::default(), vec![f], vec![]);
+    let mut o = winnow::BuildOptions::default();
     o.schema = Some(schema.clone());
-    let mut b = bitbm25::Builder::new(o).unwrap();
-    let mut rows = bitbm25::oracle::corpus(1_000, 7, 20);
+    let mut b = winnow::Builder::new(o).unwrap();
+    let mut rows = winnow::oracle::corpus(1_000, 7, 20);
     rows.push((0..300).map(|i| format!("t{i}")).collect::<Vec<_>>().join(" "));
     for (i, r) in rows.iter().enumerate() {
         b.add_row(i as u64, &[Some(TextValue::One(r))], &[]).unwrap();
     }
-    (Arc::new(schema), vec![bitbm25::Part::new(b.finish().unwrap(), None)])
+    (Arc::new(schema), vec![winnow::Part::new(b.finish().unwrap(), None)])
 }
 
-fn explained(q: &str) -> bitbm25::Explained {
+fn explained(q: &str) -> winnow::Explained {
     let (schema, parts) = explain_index();
     let mut opts = TinqlOptions::default();
     opts.positions = true;
@@ -502,7 +502,7 @@ fn explain_stats_equal_search() {
     let (schema, parts) = explain_index();
     let q = Query::parse_tin_field(&ws(), PositionGaps::Collapse, "t3 OR t7", &TinqlOptions::default()).unwrap();
     let e = explain(schema.clone(), parts.clone(), 0, &q).unwrap();
-    let st = bitbm25::Search::in_schema(schema, parts, bitbm25::Pred::Leaf { field: 0, query: q, weight: bitbm25::Weighting::Bm25 }).unwrap().stats().unwrap();
+    let st = winnow::Search::in_schema(schema, parts, winnow::Pred::Leaf { field: 0, query: q, weight: winnow::Weighting::Bm25 }).unwrap().stats().unwrap();
     let f = &st.fields[&0];
     let got: Vec<(String, u64, f64)> = e.terms.iter().map(|t| (t.term.clone(), t.df, t.weight)).collect();
     assert_eq!(got, [("t3".to_string(), f.df["t3"], 1.0), ("t7".to_string(), f.df["t7"], 1.0)]);
@@ -543,8 +543,8 @@ fn explain_tree_kinds() {
 mod without_scoring {
     use std::ops::ControlFlow;
 
-    use bitbm25::oracle::{self, Row};
-    use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Part, PositionGaps, Pred, Query, Schema, SchemaId, Search, Weighting};
+    use winnow::oracle::{self, Row};
+    use winnow::{AllVisible, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Part, PositionGaps, Pred, Query, Schema, SchemaId, Search, Weighting};
 
     fn schema() -> Schema {
         let mut f = FieldSpec::new(Analyzer::whitespace());
@@ -559,7 +559,7 @@ mod without_scoring {
         let mut b = Builder::new(o).unwrap();
         for r in rows {
             let els: Vec<Vec<&str>> = r.texts.iter().take(s.fields.len()).map(|t| t.as_ref().map_or_else(Vec::new, |t| t.iter().map(String::as_str).collect())).collect();
-            let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
+            let texts: Vec<Option<winnow::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| winnow::TextValue::Many(e))).collect();
             b.add_row(r.id, &texts, &r.values).unwrap();
         }
         let seg = b.finish().unwrap();

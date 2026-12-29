@@ -1,12 +1,12 @@
 //! Multi-source plans (spec "Several indexes and other Postgres indexes in one scan"): a scan's
-//! sources (the cover's bitbm25 indexes, filter sources, bitmap sources), which atoms of the
+//! sources (the cover's winnow indexes, filter sources, bitmap sources), which atoms of the
 //! logical tree each owns, and the two streamed forms over them — intersect (a driving set's rows,
 //! the other sources probed) and union (every source's rows) — with each source's search tree and
 //! the plan's implied leaves. Execution is `multi_exec`.
 
 use crate::scan::pred::{PlanPred, Tree};
 
-/// One source of a multi-source scan. Sources `0..n` are bitbm25 indexes (source 0 the scan's
+/// One source of a multi-source scan. Sources `0..n` are winnow indexes (source 0 the scan's
 /// `index`, source k its `sources[k - 1]`); bitmap sources follow them.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Source {
@@ -97,7 +97,7 @@ impl MultiPlan {
         MultiPlan { sources, form, nra, key_source }
     }
 
-    /// The bitbm25 sources the scan searches: the driving ones (intersect) or every one owning a
+    /// The winnow sources the scan searches: the driving ones (intersect) or every one owning a
     /// leaf or a positive filter (union).
     pub(crate) fn streamed(&self, tree: &Tree) -> Vec<u8> {
         let n = self.sources.iter().filter(|s| matches!(s, Source::Index { .. })).count();
@@ -120,7 +120,7 @@ impl MultiPlan {
             .collect()
     }
 
-    /// The bitbm25 sources not searched whose leaves are probed per candidate (intersect).
+    /// The winnow sources not searched whose leaves are probed per candidate (intersect).
     pub(crate) fn probed(&self, tree: &Tree) -> Vec<u8> {
         let Form::Intersect { driving } = &self.form else { return Vec::new() };
         let n = self.sources.iter().filter(|s| matches!(s, Source::Index { .. })).count();
@@ -246,7 +246,7 @@ pub(crate) fn source_pred(tree: &Tree, src: u8, form: &Form, sources: &[Source])
 }
 
 /// The plan's implied leaves (spec "Implied leaves per plan"): the top-level leaves of driving
-/// bitbm25 sources; none in a union.
+/// winnow sources; none in a union.
 pub(crate) fn implied_for(tree: &Tree, form: &Form, sources: &[Source]) -> Vec<u16> {
     let Form::Intersect { driving } = form else { return Vec::new() };
     top(tree)
@@ -353,8 +353,8 @@ pub(crate) fn bound_of(lasts: &[f32], n_leaves: usize) -> f32 {
 
 /// Whether a query scores some term with a negative weight (any boost below zero: nested boosts
 /// multiply, and refusing the sign of one factor is the simple safe side).
-fn negative_query(q: &bitbm25::Query) -> bool {
-    use bitbm25::Query;
+fn negative_query(q: &winnow::Query) -> bool {
+    use winnow::Query;
     match q {
         Query::Boost(q, w) => *w < 0.0 || negative_query(q),
         Query::And(v) | Query::Or(v) | Query::AtLeast { kids: v, .. } => v.iter().any(negative_query),
@@ -367,8 +367,8 @@ fn negative_query(q: &bitbm25::Query) -> bool {
 
 /// Whether an engine predicate holds a leaf scoring below zero: a negative constant or boost
 /// (ruling 19: found at execution, the scan collects and sorts instead of NRA or TA).
-pub(crate) fn negative(p: &bitbm25::Pred) -> bool {
-    use bitbm25::{Pred, Weighting};
+pub(crate) fn negative(p: &winnow::Pred) -> bool {
+    use winnow::{Pred, Weighting};
     match p {
         Pred::Leaf { query, weight, .. } => matches!(weight, Weighting::Constant(c) if *c < 0.0) || negative_query(query),
         Pred::And(v) | Pred::Or(v) | Pred::DisMax(v) => v.iter().any(negative),
@@ -403,8 +403,8 @@ pub(crate) fn nra_applies(tree: &Tree, const_texts: &[Option<&str>]) -> bool {
             _ => false,
         }
     }
-    let ok = |t: &str| match bitbm25::Query::parse_tin_leaf(&bitbm25::Analyzer::whitespace(), bitbm25::PositionGaps::Collapse, t, &bitbm25::TinqlOptions::default()) {
-        Ok((q, w)) => !negative_query(&q) && !matches!(w, bitbm25::Weighting::Constant(c) if c < 0.0),
+    let ok = |t: &str| match winnow::Query::parse_tin_leaf(&winnow::Analyzer::whitespace(), winnow::PositionGaps::Collapse, t, &winnow::TinqlOptions::default()) {
+        Ok((q, w)) => !negative_query(&q) && !matches!(w, winnow::Weighting::Constant(c) if c < 0.0),
         Err(_) => false,
     };
     !cross(&tree.pred, tree) && tree.leaves.iter().all(|l| l.weight >= 0.0) && const_texts.iter().flatten().all(|t| ok(t))
@@ -421,10 +421,10 @@ pub(crate) fn atoms_hold_every_leaf(tree: &Tree, sources: &[Source]) -> bool {
     })
 }
 
-/// Whether `rel` has an index a bitmap source may read: not bitbm25, with bitmap scans, its
+/// Whether `rel` has an index a bitmap source may read: not winnow, with bitmap scans, its
 /// predicate (if partial) implied by the query.
 pub(crate) unsafe fn probe_indexes(rel: *mut pg_sys::RelOptInfo) -> bool {
-    let am = crate::am::bitbm25_am();
+    let am = crate::am::winnow_am();
     // SAFETY: the planner's index list of the relation.
     unsafe { pgrx::PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).ptrs().any(|i| (*i).relam != am && (*i).amhasgetbitmap && ((*i).indpred.is_null() || (*i).predOK)) }
 }
@@ -448,7 +448,7 @@ unsafe fn bitmap_qual(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         if !pg_sys::restriction_is_securely_promotable(rinfo, rel) {
             return None;
         }
-        let am = crate::am::bitbm25_am();
+        let am = crate::am::winnow_am();
         let mut best: Option<(*mut pg_sys::Path, f64)> = None;
         for index in pgrx::PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).ptrs() {
             if (*index).relam == am || !(*index).amhasgetbitmap || !((*index).indpred.is_null() || (*index).predOK) {
@@ -528,7 +528,7 @@ unsafe fn index_clause(root: *mut pg_sys::PlannerInfo, index: *mut pg_sys::Index
 
 #[cfg(any(test, feature = "pg_test"))]
 thread_local! {
-    /// Tests: the intersect plan's driving set, by source name (`bitbm25.debug_multi_index =
+    /// Tests: the intersect plan's driving set, by source name (`winnow.debug_multi_index =
     /// intersect` decides the form).
     pub(crate) static FORCE_DRIVING: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }

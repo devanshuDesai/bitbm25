@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use bitbm25::{oracle, Analyzer, BuildOptions, Builder, Part, Query, Search, Segment};
+use winnow::{oracle, Analyzer, BuildOptions, Builder, Part, Query, Search, Segment};
 
 fn segment(docs: &[String]) -> Segment {
     let mut o = BuildOptions::default();
@@ -16,8 +16,8 @@ fn segment(docs: &[String]) -> Segment {
 }
 
 fn id(e: &std::io::Error) -> &'static str {
-    match bitbm25::diagnostic(e) {
-        Some(bitbm25::Diagnostic::Refused { id, .. }) => id,
+    match winnow::diagnostic(e) {
+        Some(winnow::Diagnostic::Refused { id, .. }) => id,
         _ => "",
     }
 }
@@ -44,8 +44,8 @@ fn hand_built_patterns_are_bounded() {
 
 pub(crate) mod engine {
     use super::*;
-    use bitbm25::oracle::Row;
-    use bitbm25::{AllVisible, FieldSpec, PosFilter, PositionGaps, Pred, Schema, SchemaId, Span, Weighting};
+    use winnow::oracle::Row;
+    use winnow::{AllVisible, FieldSpec, PosFilter, PositionGaps, Pred, Schema, SchemaId, Span, Weighting};
     use std::collections::BTreeSet;
     use std::ops::ControlFlow;
 
@@ -62,7 +62,7 @@ pub(crate) mod engine {
         let mut b = Builder::new(o).unwrap();
         for r in rows {
             let els: Vec<Vec<&str>> = r.texts.iter().take(s.fields.len()).map(|t| t.as_ref().map_or_else(Vec::new, |t| t.iter().map(String::as_str).collect())).collect();
-            let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
+            let texts: Vec<Option<winnow::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| winnow::TextValue::Many(e))).collect();
             b.add_row(r.id, &texts, &[]).unwrap();
         }
         let seg = b.finish().unwrap();
@@ -273,8 +273,8 @@ pub(crate) mod engine {
     fn build_errors_name_their_leaf() {
         let docs: Vec<String> = (0..7_000).map(|i| (0..10).map(|j| format!("w{:05}", i * 10 + j)).collect::<Vec<_>>().join(" ")).collect();
         let parts = vec![Part::new(segment(&docs), None)];
-        let leaf_of = |e: &std::io::Error| match bitbm25::diagnostic(e) {
-            Some(bitbm25::Diagnostic::Refused { values, .. }) => values.iter().find(|(k, _)| *k == "leaf").map(|(_, v)| v.clone()),
+        let leaf_of = |e: &std::io::Error| match winnow::diagnostic(e) {
+            Some(winnow::Diagnostic::Refused { values, .. }) => values.iter().find(|(k, _)| *k == "leaf").map(|(_, v)| v.clone()),
             _ => None,
         };
         let wide = || unscored(Query::Prefix("w".into())); // past 65,536 terms
@@ -296,7 +296,7 @@ pub(crate) mod engine {
         let wide = Query::Unscored { inner: Box::new(Query::Prefix("w".into())), src: src.clone() };
         let e = Search::new(parts.clone(), wide).err().expect("refused");
         assert_eq!(id(&e), "query-too-many-terms");
-        assert!(matches!(bitbm25::diagnostic(&e), Some(bitbm25::Diagnostic::Refused { span, .. }) if *span == src));
+        assert!(matches!(winnow::diagnostic(&e), Some(winnow::Diagnostic::Refused { span, .. }) if *span == src));
         let ok = unscored(Query::Prefix("w0".into())); // 10,000 terms
         assert_eq!(Search::new(parts.clone(), ok).unwrap().count(&mut AllVisible).unwrap(), 1_000);
         let sixty = Query::Or((0..6).map(|d| unscored(Query::Prefix(format!("w{d}")))).collect()); // 60,000 terms
@@ -321,8 +321,8 @@ pub(crate) mod engine {
 mod tinql {
     use super::engine::{agree, bits, build_rows, Rng};
     use super::*;
-    use bitbm25::oracle::Row;
-    use bitbm25::{AllVisible, FieldSpec, PositionGaps, Pred, Schema, SchemaId, TinqlOptions, Weighting};
+    use winnow::oracle::Row;
+    use winnow::{AllVisible, FieldSpec, PositionGaps, Pred, Schema, SchemaId, TinqlOptions, Weighting};
 
     const WORDS: [&str; 16] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t10", "t11", "the", "of", "wi-fi", "e-mail", "colour", "color", "x"];
 
@@ -503,7 +503,7 @@ mod tinql {
         for _ in 0..200 {
             let words: Vec<String> = (0..2 + r.next(3)).map(|_| format!("t{}", r.next(6))).collect();
             let phrase = Query::Phrase(words.clone());
-            let span = Query::Span(Box::new(bitbm25::Span::Gaps { lo: 0, hi: 0, inner: Box::new(bitbm25::Span::Ordered(words.iter().map(|w| bitbm25::Span::Slot(Query::Term(w.clone()))).collect())) }));
+            let span = Query::Span(Box::new(winnow::Span::Gaps { lo: 0, hi: 0, inner: Box::new(winnow::Span::Ordered(words.iter().map(|w| winnow::Span::Slot(Query::Term(w.clone()))).collect())) }));
             let a = Search::new(parts.clone(), phrase).unwrap();
             let b = Search::new(parts.clone(), span).unwrap();
             assert_eq!(bits(&a.top_k(20).unwrap()), bits(&b.top_k(20).unwrap()), "{words:?}");
@@ -517,8 +517,8 @@ mod tinql {
 mod review {
     use super::engine::{agree, build_rows};
     use super::*;
-    use bitbm25::oracle::Row;
-    use bitbm25::{FieldSpec, PositionGaps, Pred, Schema, SchemaId, TinqlOptions, Weighting};
+    use winnow::oracle::Row;
+    use winnow::{FieldSpec, PositionGaps, Pred, Schema, SchemaId, TinqlOptions, Weighting};
     use std::time::Instant;
 
     fn tin(text: &str) -> std::io::Result<Query> {
@@ -581,9 +581,9 @@ mod review {
     #[test]
     fn colliding_children_regroup_in_one_pass() {
         let (s, all, parts) = rows(&["abc", "abc abc", "x"]);
-        let pre = |p: String| bitbm25::Span::Slot(Query::Unscored { inner: Box::new(Query::Prefix(p)), src: None });
-        let kids: Vec<bitbm25::Span> = (0..63).map(|i| if i % 2 == 0 { pre("a".into()) } else { bitbm25::Span::Or(vec![pre("ab".into())]) }).chain([pre("abc".into())]).collect();
-        let q = Query::Span(Box::new(bitbm25::Span::Unordered(kids)));
+        let pre = |p: String| winnow::Span::Slot(Query::Unscored { inner: Box::new(Query::Prefix(p)), src: None });
+        let kids: Vec<winnow::Span> = (0..63).map(|i| if i % 2 == 0 { pre("a".into()) } else { winnow::Span::Or(vec![pre("ab".into())]) }).chain([pre("abc".into())]).collect();
+        let q = Query::Span(Box::new(winnow::Span::Unordered(kids)));
         let t0 = Instant::now();
         agree(&parts, &s, &all, &Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 });
         assert!(t0.elapsed().as_secs_f64() < 10.0, "{:?}", t0.elapsed());
@@ -616,8 +616,8 @@ mod review {
         assert_eq!(ids("(ab* AND abc*) WITHIN 5"), [2, 3]);
         assert_eq!(ids("(ab* AND abc*) NEAR/5 x"), Vec::<u64>::new());
         // hand-built: a wrap that keeps two groups apart must not merge one with a third
-        let pre = |p: &str| bitbm25::Span::Slot(Query::Unscored { inner: Box::new(Query::Prefix(p.into())), src: None });
-        let q = Query::Span(Box::new(bitbm25::Span::Unordered(vec![pre("a"), pre("ab"), bitbm25::Span::Or(vec![pre("a")])])));
+        let pre = |p: &str| winnow::Span::Slot(Query::Unscored { inner: Box::new(Query::Prefix(p.into())), src: None });
+        let q = Query::Span(Box::new(winnow::Span::Unordered(vec![pre("a"), pre("ab"), winnow::Span::Or(vec![pre("a")])])));
         assert!(agree(&parts, &s, &all, &Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 }) > 0);
     }
 }

@@ -1,7 +1,7 @@
 //! Today's one-field bytes and answers, pinned before format 7 (foundation plan, Task 2). A later
 //! change may move these constants only where the parity foundation spec allows it.
 
-use bitbm25::{oracle, AllVisible, Analyzer, BuildOptions, Builder, Part, Query, Search, Segment};
+use winnow::{oracle, AllVisible, Analyzer, BuildOptions, Builder, Part, Query, Search, Segment};
 
 fn segment(positions: bool) -> Segment {
     let mut o = BuildOptions::default();

@@ -2300,7 +2300,7 @@ pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData
     }
     let elements = if spec.multi { elements } else { live };
     let widest = if spec.multi { widest } else { 1 };
-    // the negative control of C20 leaves out only this term (`bitbm25::negative`)
+    // the negative control of C20 leaves out only this term (`winnow::negative`)
     let payload = if crate::kept("E7 payload") { inputs.iter().flatten().map(|c| rebuilt_entry_bound(c)).max().unwrap_or(0) } else { 0 };
     let vals = inputs.iter().flatten().map(|c| c.vals.len()).max().unwrap_or(0);
     let n = inputs.len();
@@ -3103,7 +3103,7 @@ mod tests {
         old.columns.pop();
         let mut rows = random_rows(43, &s, 3_000);
         rows[..900].iter_mut().for_each(|r| *r.values.last_mut().unwrap() = Value::Null); // built before the column
-        let dir = std::env::temp_dir().join(format!("bitbm25-cv-merge-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("winnow-cv-merge-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for plain in [false, true] {
             super::force_plain_columns(plain);

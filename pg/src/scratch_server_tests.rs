@@ -25,7 +25,7 @@ pub(crate) mod tests {
     }
 
     /// The backend's meter pointed at a segment of the test's own while it lives; the test's
-    /// `bitbm25.test_skip_scratch_attach` and the meter's counting restored when it drops.
+    /// `winnow.test_skip_scratch_attach` and the meter's counting restored when it drops.
     struct Private {
         seg: &'static Shared,
         was: Option<&'static Shared>,
@@ -158,26 +158,26 @@ pub(crate) mod tests {
         assert_eq!(p.seg.read(), Ok((0, peak)));
     }
 
-    /// The control (I10): with `bitbm25.test_skip_scratch_attach` on, the attempt's scratch is not
+    /// The control (I10): with `winnow.test_skip_scratch_attach` on, the attempt's scratch is not
     /// counted and the segment says so at once: a read raises `scratch-meter-incomplete`, naming
     /// the function a harness calls, and keeps raising until a reset with nothing held clears it.
     #[pg_test]
     fn skipped_attach_is_seen_at_once() {
         let p = Private::enter();
         let rel = segments("sv2", 3);
-        Spi::run("SET bitbm25.test_skip_scratch_attach = on").unwrap();
+        Spi::run("SET winnow.test_skip_scratch_attach = on").unwrap();
         crate::insert_merge::attempt(&rel);
-        Spi::run("RESET bitbm25.test_skip_scratch_attach").unwrap();
+        Spi::run("RESET winnow.test_skip_scratch_attach").unwrap();
         let r = crate::insert_merge::last();
         assert_eq!(r.outcome, "merged", "{r:?}");
         let (live, peak, missed) = fields(p.seg);
         assert_eq!((live, peak), (0, 0), "nothing was counted");
         assert!(missed >= r.output_bytes as u64, "the segment's own bytes were missed: {missed}");
-        let err = crate::diag::catching(|| Spi::get_two::<i64, i64>("SELECT live, peak FROM bitbm25.measure_scratch_server(false)")).expect_err("a read of an incomplete meter raises");
+        let err = crate::diag::catching(|| Spi::get_two::<i64, i64>("SELECT live, peak FROM winnow.measure_scratch_server(false)")).expect_err("a read of an incomplete meter raises");
         assert!(err.starts_with("scratch-meter-incomplete"), "{err}");
-        let err = crate::diag::catching(|| Spi::get_two::<i64, i64>("SELECT live, peak FROM bitbm25.measure_scratch_server(false)")).expect_err("and keeps raising");
+        let err = crate::diag::catching(|| Spi::get_two::<i64, i64>("SELECT live, peak FROM winnow.measure_scratch_server(false)")).expect_err("and keeps raising");
         assert!(err.starts_with("scratch-meter-incomplete"), "{err}");
-        let cleared = Spi::get_two::<i64, i64>("SELECT live, peak FROM bitbm25.measure_scratch_server(true)").unwrap();
+        let cleared = Spi::get_two::<i64, i64>("SELECT live, peak FROM winnow.measure_scratch_server(true)").unwrap();
         assert_eq!(cleared, (Some(0), Some(0)), "a reset with nothing held clears it");
         assert_eq!(fields(p.seg).2, 0);
         // and with the attach back, the same merge is counted again
@@ -194,27 +194,27 @@ pub(crate) mod tests {
     fn every_entry_point_attaches() {
         let _p = Private::enter();
         let rel = segments("sv4", 3);
-        Spi::run("SET bitbm25.test_skip_scratch_attach = on").unwrap();
+        Spi::run("SET winnow.test_skip_scratch_attach = on").unwrap();
         let entries: [(&str, &dyn Fn()); 4] = [
             ("the inserter's attempt", &|| crate::insert_merge::attempt(&rel)),
             ("amvacuumcleanup", &|| crate::test_helpers::cleanup("sv4_idx")),
             ("ambulkdelete", &|| drop(crate::test_helpers::bulk_delete("sv4_idx", &HashSet::new()))),
-            ("ambuild", &|| Spi::run("CREATE INDEX sv4_built ON sv4 USING bitbm25 (body)").unwrap()),
+            ("ambuild", &|| Spi::run("CREATE INDEX sv4_built ON sv4 USING winnow (body)").unwrap()),
         ];
         for (name, entry) in entries {
             METER.skipping(false);
             entry();
             assert!(METER.is_skipping(), "{name} didn't call scratch_server_attach");
         }
-        Spi::run("RESET bitbm25.test_skip_scratch_attach").unwrap();
+        Spi::run("RESET winnow.test_skip_scratch_attach").unwrap();
     }
 
-    /// `bitbm25.measure_scratch_server`, against the server's own segment: one row, the segment
+    /// `winnow.measure_scratch_server`, against the server's own segment: one row, the segment
     /// mapped (`GetNamedDSMSegment`), `peak >= live >= 0`.
     #[pg_test]
     fn measure_scratch_server_reads_the_segment() {
         assert!(METER.attached(), "attached when the library loaded (before any entry point or read)");
-        let (live, peak) = Spi::get_two::<i64, i64>("SELECT live, peak FROM bitbm25.measure_scratch_server(false)").unwrap();
+        let (live, peak) = Spi::get_two::<i64, i64>("SELECT live, peak FROM winnow.measure_scratch_server(false)").unwrap();
         let (live, peak) = (live.unwrap(), peak.unwrap());
         assert!(live >= 0 && peak >= live, "live {live}, peak {peak}");
     }

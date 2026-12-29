@@ -24,5 +24,5 @@ Nothing is needed: the segments stay as they are, and VACUUM merges within the c
 
 ```
 ERROR:  this merge's output of 70254592 bytes passes its limit
-HINT:  The segments stay unmerged; raise the index's max_merged_segment_size to merge them into larger segments.  See bitbm25 error merge-scratch-limit.
+HINT:  The segments stay unmerged; raise the index's max_merged_segment_size to merge them into larger segments.  See winnow error merge-scratch-limit.
 ```

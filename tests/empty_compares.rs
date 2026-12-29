@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::hint::black_box;
 
-use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, Pred, Query, Schema, SchemaId, Search, Segment, TextValue, Value};
+use winnow::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, Pred, Query, Schema, SchemaId, Search, Segment, TextValue, Value};
 
 thread_local! {
     static EMPTY: Cell<u64> = const { Cell::new(0) };
@@ -94,7 +94,7 @@ const KINDS: [(&str, bool); 2] = [("codes", false), ("values", true)];
 /// Rows of one keyword column, every fourth '' and the others of 1,000 kinds, as a segment kept as
 /// its values if `plain`.
 fn keywords(plain: bool) -> Segment {
-    bitbm25::force_plain_columns(plain);
+    winnow::force_plain_columns(plain);
     let mut o = BuildOptions::default();
     o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Keyword, false)]));
     let mut b = Builder::new(o).unwrap();
@@ -103,7 +103,7 @@ fn keywords(plain: bool) -> Segment {
         b.add_row(i, &[Some(TextValue::One("x"))], &[Value::Keyword(Cow::Owned(k))]).unwrap();
     }
     let s = b.finish().unwrap();
-    bitbm25::force_plain_columns(false);
+    winnow::force_plain_columns(false);
     s
 }
 
@@ -125,7 +125,7 @@ fn filters_compare_nothing_a_block() {
             (Filter::Prefix { col: 0, prefix: Vec::new() }, ROWS),
         ] {
             // beside a leaf (`keep`), and alone in a tree (`tri`)
-            let leaf = Pred::Leaf { field: 0, query: Query::Term("x".into()), weight: bitbm25::Weighting::Bm25 };
+            let leaf = Pred::Leaf { field: 0, query: Query::Term("x".into()), weight: winnow::Weighting::Bm25 };
             for (path, p) in [("beside a leaf", Pred::And(vec![leaf.clone(), Pred::Filter(f.clone())])), ("alone", Pred::Filter(f.clone()))] {
                 let (n, found) = empty(|| Search::new(vec![part.clone()], p).unwrap().count(&mut AllVisible).unwrap());
                 assert_eq!(found, rows, "{kind}, {path}: {f:?}");

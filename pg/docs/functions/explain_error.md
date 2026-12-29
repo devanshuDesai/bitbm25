@@ -1,16 +1,16 @@
-# bitbm25.explain_error
+# winnow.explain_error
 
 ## Signature
 
 ```sql
-bitbm25.explain_error(id text) RETURNS text
+winnow.explain_error(id text) RETURNS text
 ```
 
 STABLE, PARALLEL SAFE, STRICT.
 
 ## Arguments
 
-- `id`: an error id, the word after `See bitbm25 error` in a HINT.
+- `id`: an error id, the word after `See winnow error` in a HINT.
 
 ## Returns
 
@@ -19,7 +19,7 @@ The catalog page of that error (`docs/errors/<id>.md`, compiled in, so it matche
 ## Example
 
 ```sql
-SELECT bitbm25.explain_error('highlight-no-query');
+SELECT winnow.explain_error('highlight-no-query');
 ```
 
 ## Errors

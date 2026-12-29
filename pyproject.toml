@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2"]
 build-backend = "maturin"
 
 [project]
-name = "bitbm25"
+name = "winnow-core"
 version = "0.1.0"
 requires-python = ">=3.12"
 license = "MIT OR Apache-2.0"

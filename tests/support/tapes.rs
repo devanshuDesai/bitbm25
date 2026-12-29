@@ -3,7 +3,7 @@
 
 use std::io;
 
-use bitbm25::{TapeId, Tapes};
+use winnow::{TapeId, Tapes};
 
 /// A buffer as large as one of Postgres's blocks.
 pub const BLOCK: usize = 8 << 10;

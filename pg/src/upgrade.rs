@@ -1,4 +1,4 @@
-//! The upgrade rule (docs/upgrading.md): one build of pg_bitbm25 writes a server's indexes at a
+//! The upgrade rule (docs/upgrading.md): one build of pg_winnow writes a server's indexes at a
 //! time. A backend loads the library once and keeps it, so after new files are installed without a
 //! restart, backends that started before keep the old build while new ones load the new one. Two
 //! builds' write paths interleaved can damage an index: an old VACUUM can publish a merge of
@@ -44,14 +44,14 @@ use pgrx::prelude::*;
 
 /// This library's build ID: 128 random bits from `build.rs`, new whenever anything compiled into
 /// the library changes.
-const BUILD_ID: [u8; 16] = match parse_id(env!("BITBM25_BUILD_ID").as_bytes()) {
+const BUILD_ID: [u8; 16] = match parse_id(env!("WINNOW_BUILD_ID").as_bytes()) {
     Some(id) => id,
-    None => panic!("BITBM25_BUILD_ID is not 32 hex digits"),
+    None => panic!("WINNOW_BUILD_ID is not 32 hex digits"),
 };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The registry's name in the DSM registry (the contract above).
-const SEGMENT: &std::ffi::CStr = c"pg_bitbm25 builds v1";
+const SEGMENT: &std::ffi::CStr = c"pg_winnow builds v1";
 /// `Header::magic`.
 const MAGIC: u32 = u32::from_be_bytes(*b"bb25");
 
@@ -115,8 +115,8 @@ pub(crate) unsafe fn check_leader<T>(shared: *const T, what: &str) {
     let leader = unsafe { shared.cast::<[u8; 16]>().read_unaligned() };
     let me = this_build();
     if leader != me {
-        crate::diag::Diag::new("restart-required", PgSqlErrorCode::ERRCODE_OBJECT_IN_USE, format!("a parallel worker of a bitbm25 {what} runs another build of pg_bitbm25 than its leader"))
-            .detail(format!("The worker runs pg_bitbm25 {VERSION} (build {}); its leader, the session's backend, loaded the library before new files were installed.", hex(&me)))
+        crate::diag::Diag::new("restart-required", PgSqlErrorCode::ERRCODE_OBJECT_IN_USE, format!("a parallel worker of a winnow {what} runs another build of pg_winnow than its leader"))
+            .detail(format!("The worker runs pg_winnow {VERSION} (build {}); its leader, the session's backend, loaded the library before new files were installed.", hex(&me)))
             .hint("Restart Postgres to finish the upgrade. Without a restart, reconnect this session, so that its backend loads the installed build.")
             .raise();
     }
@@ -148,19 +148,19 @@ fn record(me: [u8; 16]) -> Vec<Slot> {
     }
 }
 
-/// This process's build: the library's, or in test builds `bitbm25.test_build_id`'s (in a parallel
-/// worker `bitbm25.test_worker_build_id`'s first).
+/// This process's build: the library's, or in test builds `winnow.test_build_id`'s (in a parallel
+/// worker `winnow.test_worker_build_id`'s first).
 pub(crate) fn this_build() -> [u8; 16] {
     // SAFETY: a plain read of this process's worker number (-1: not a worker).
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if let Some(v) = crate::mutations::TEST_WORKER_BUILD_ID.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty() && unsafe { pg_sys::ParallelWorkerNumber } >= 0) {
-        crate::mutations::mark("bitbm25-mutation:test_worker_build_id");
-        return parse_id(v.as_bytes()).unwrap_or_else(|| pgrx::error!("bitbm25.test_worker_build_id = '{v}': expected 32 hex digits"));
+        crate::mutations::mark("winnow-mutation:test_worker_build_id");
+        return parse_id(v.as_bytes()).unwrap_or_else(|| pgrx::error!("winnow.test_worker_build_id = '{v}': expected 32 hex digits"));
     }
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if let Some(v) = crate::mutations::TEST_BUILD_ID.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty()) {
-        crate::mutations::mark("bitbm25-mutation:test_build_id");
-        return parse_id(v.as_bytes()).unwrap_or_else(|| pgrx::error!("bitbm25.test_build_id = '{v}': expected 32 hex digits"));
+        crate::mutations::mark("winnow-mutation:test_build_id");
+        return parse_id(v.as_bytes()).unwrap_or_else(|| pgrx::error!("winnow.test_build_id = '{v}': expected 32 hex digits"));
     }
     BUILD_ID
 }
@@ -178,12 +178,12 @@ fn registry() -> *mut Header {
     // by `init`, before any backend can map it.
     let (magic, slots, tranche) = unsafe { ((*reg).magic, (*reg).slots, (*reg).tranche) };
     if magic != MAGIC || slots != proc_count() {
-        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("pg_bitbm25's build registry has magic {magic:#x} and {slots} slots, not {MAGIC:#x} and {}", proc_count()))
-            .hint("Report this as a bug in pg_bitbm25; restarting Postgres makes the registry again.")
+        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("pg_winnow's build registry has magic {magic:#x} and {slots} slots, not {MAGIC:#x} and {}", proc_count()))
+            .hint("Report this as a bug in pg_winnow; restarting Postgres makes the registry again.")
             .raise();
     }
     // SAFETY: names the tranche in this backend's wait events; the name is static.
-    unsafe { pg_sys::LWLockRegisterTranche(tranche, c"pg_bitbm25 builds".as_ptr()) };
+    unsafe { pg_sys::LWLockRegisterTranche(tranche, c"pg_winnow builds".as_ptr()) };
     REGISTRY.store(reg, Relaxed);
     reg
 }
@@ -230,8 +230,8 @@ unsafe fn my_slot(reg: *mut Header) -> usize {
     let (n, slots) = unsafe { (pg_sys::MyProcNumber, (*reg).slots) };
     match usize::try_from(n) {
         Ok(i) if i < slots as usize => i,
-        _ => crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ProcNumber {n} is outside pg_bitbm25's build registry of {slots} slots"))
-            .hint("Report this as a bug in pg_bitbm25.")
+        _ => crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("ProcNumber {n} is outside pg_winnow's build registry of {slots} slots"))
+            .hint("Report this as a bug in pg_winnow.")
             .raise(),
     }
 }
@@ -268,7 +268,7 @@ fn on_exit() {
 unsafe extern "C-unwind" fn at_exit(_code: std::ffi::c_int, _arg: pg_sys::Datum) {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if crate::mutations::TEST_SKIP_BUILD_UNREGISTER.get() {
-        crate::mutations::mark("bitbm25-mutation:test_skip_build_unregister");
+        crate::mutations::mark("winnow-mutation:test_skip_build_unregister");
         return;
     }
     let reg = REGISTRY.load(Relaxed);
@@ -311,11 +311,11 @@ fn refuse(index: pg_sys::Relation, me: [u8; 16], others: &[Slot]) -> ! {
             }
             let (backends, run) = if pids.len() == 1 { ("backend", "runs") } else { ("backends", "run") };
             let version = String::from_utf8_lossy(&version[..version.iter().position(|&c| c == 0).unwrap_or(16)]).into_owned();
-            format!("{backends} {} {run} pg_bitbm25 {version} (build {})", who.join(", "), hex(build))
+            format!("{backends} {} {run} pg_winnow {version} (build {})", who.join(", "), hex(build))
         })
         .collect();
-    crate::diag::Diag::new("restart-required", PgSqlErrorCode::ERRCODE_OBJECT_IN_USE, format!("bitbm25 index \"{name}\" can't be written while backends run another build of pg_bitbm25"))
-        .detail(format!("This backend runs pg_bitbm25 {VERSION} (build {}); {} and may write. Two builds never write a server's indexes at once.", hex(&me), theirs.join("; ")))
+    crate::diag::Diag::new("restart-required", PgSqlErrorCode::ERRCODE_OBJECT_IN_USE, format!("winnow index \"{name}\" can't be written while backends run another build of pg_winnow"))
+        .detail(format!("This backend runs pg_winnow {VERSION} (build {}); {} and may write. Two builds never write a server's indexes at once.", hex(&me), theirs.join("; ")))
         .hint("Restart Postgres to finish the upgrade. Without a restart, end every session that started before the new files were installed, this one included if it did. Writes resume once one build is left.")
         .relation(heap, oid)
         .raise()

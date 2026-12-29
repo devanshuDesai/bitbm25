@@ -16,8 +16,8 @@ $node->init;
 $node->append_conf('postgresql.conf', "autovacuum = off\nshared_preload_libraries = 'injection_points'\nmax_worker_processes = 16");
 $node->start;
 my $q = sub { $node->safe_psql('postgres', $_[0]) };
-$q->(q{CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points});
-if ($q->(q{SELECT to_regproc('bitbm25.test_reference_check') IS NULL}) eq 't') {
+$q->(q{CREATE EXTENSION pg_winnow; CREATE EXTENSION injection_points});
+if ($q->(q{SELECT to_regproc('winnow.test_reference_check') IS NULL}) eq 't') {
 	plan skip_all => 'needs an install built with injection points';
 }
 
@@ -27,10 +27,10 @@ if ($q->(q{SELECT to_regproc('bitbm25.test_reference_check') IS NULL}) eq 't') {
 	$q->(q{
 		CREATE TABLE mp (id int, body text);
 		INSERT INTO mp SELECT g, 'w' || g % 10 FROM generate_series(1, 300) g;
-		CREATE INDEX mp_idx ON mp USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864);
+		CREATE INDEX mp_idx ON mp USING winnow (body) WITH (max_mutable_segment_size = 67108864);
 		INSERT INTO mp SELECT g, 'w' || g % 10 || ' late' FROM generate_series(1001, 1100) g;
 	});
-	is($q->(q{BEGIN; SELECT count(*) FROM bitbm25.measure_pending_peaks('mp_idx'::regclass, $$SELECT id FROM mp WHERE body ==> 'w1 OR late'$$); SELECT txid_current_if_assigned() IS NULL; COMMIT;}),
+	is($q->(q{BEGIN; SELECT count(*) FROM winnow.measure_pending_peaks('mp_idx'::regclass, $$SELECT id FROM mp WHERE body ==> 'w1 OR late'$$); SELECT txid_current_if_assigned() IS NULL; COMMIT;}),
 		"1\nt", 'measure_pending_peaks assigns no transaction id');
 }
 
@@ -47,7 +47,7 @@ sub straddle {
 		$q->(qq{
 			CREATE TABLE $x (id int, body text, n int, grp int, doc jsonb);
 			INSERT INTO $x SELECT g, 'w' || g % 10 || ' common', g % 13, g % 3, jsonb_build_object('a', g) FROM generate_series(1, 300) g;
-			CREATE INDEX ${x}_idx ON $x USING bitbm25 ($cols) WITH ($with);
+			CREATE INDEX ${x}_idx ON $x USING winnow ($cols) WITH ($with);
 		});
 	}
 	my $rows = sub {
@@ -59,22 +59,22 @@ sub straddle {
 		my ($x) = @_;
 		(qq{SELECT array_agg(id ORDER BY id) FROM $x WHERE body ==> 'common' AND n > 7},
 		 qq{SELECT array_agg(id ORDER BY id) FROM $x WHERE body ==> 'b1 OR c2' AND n BETWEEN 2 AND 5},
-		 qq{SELECT id, bitbm25.score(ctid) FROM $x WHERE body ==> 'w1 OR d3' AND n % 2 = 0 ORDER BY 2 DESC, id LIMIT 20});
+		 qq{SELECT id, winnow.score(ctid) FROM $x WHERE body ==> 'w1 OR d3' AND n % 2 = 0 ORDER BY 2 DESC, id LIMIT 20});
 	};
 
 	# 1: batch 1a under D, then a row with a new jsonb path P, committed: D + 1 published
 	$rows->('a1', 1001, 100, q{jsonb_build_object('a', g)});
 	$q->("ALTER INDEX $idx SET (pending_analyzed = true)") if $variant eq 'mixed';
 	$q->("INSERT INTO $_ VALUES (1500, 'p common', 1, 1, '{\"p\": \"x\"}')") for @tables;
-	like($q->("SELECT split_part(bitbm25.test_pending_json('$idx'::regclass), ';', 1)"), qr/\bp\b/, "$variant: P's descriptor is published");
+	like($q->("SELECT split_part(winnow.test_pending_json('$idx'::regclass), ';', 1)"), qr/\bp\b/, "$variant: P's descriptor is published");
 
 	# 2: A's flush parks after writing its segment, holding the structure lock
 	my $a = $node->background_psql('postgres', on_error_stop => 0);
 	$a->set_query_timer_restart();
 	my $apid = $a->query_safe('SELECT pg_backend_pid()');
-	$a->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-flush-after-write', 'wait')});
+	$a->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('winnow-flush-after-write', 'wait')});
 	$a->query_until(qr/started/, "\\echo started\nVACUUM $t;\n");
-	$node->wait_for_event('client backend', 'bitbm25-flush-after-write');
+	$node->wait_for_event('client backend', 'winnow-flush-after-write');
 	my $held = "SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = '$idx'::regclass AND granted AND pid = $apid";
 	is($q->($held), '1', "$variant: the parked flush holds the structure lock");
 
@@ -86,15 +86,15 @@ sub straddle {
 	# R: reuse on; after each query the exactness reference holds, and covered values match the twin
 	my $r = $node->background_psql('postgres', on_error_stop => 0);
 	$r->set_query_timer_restart();
-	$r->query_safe('SET bitbm25.enable_pending_reuse = on');
-	my $counters = sub { [split /\|/, $r->query_safe(q{SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()})] };
-	my $parts = sub { $r->query_safe("SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('$idx'::regclass)") };
-	my $lens = sub { [split /\n/, $r->query_safe("SELECT rows || ':' || cached_len || ':' || actual_len FROM bitbm25.test_pending_parts('$idx'::regclass)")] };
+	$r->query_safe('SET winnow.enable_pending_reuse = on');
+	my $counters = sub { [split /\|/, $r->query_safe(q{SELECT part_builds, rows_added, compactions, rows_rewritten FROM winnow.measure_pending_counters()})] };
+	my $parts = sub { $r->query_safe("SELECT string_agg(rows::text, ',') FROM winnow.test_pending_parts('$idx'::regclass)") };
+	my $lens = sub { [split /\n/, $r->query_safe("SELECT rows || ':' || cached_len || ':' || actual_len FROM winnow.test_pending_parts('$idx'::regclass)")] };
 	my $read = sub {
 		my ($what) = @_;
 		$r->query_safe("SELECT count(*) FROM $t WHERE body ==> 'common'");
 		for my $w (@words) {
-			like($r->query_safe("SELECT bitbm25.test_reference_check('$idx'::regclass, '$w')"), qr/^ok /, "$variant, $what: the reference for '$w'");
+			like($r->query_safe("SELECT winnow.test_reference_check('$idx'::regclass, '$w')"), qr/^ok /, "$variant, $what: the reference for '$w'");
 		}
 		if ($variant eq 'covered') {
 			my @mine = $covered->($t);
@@ -114,8 +114,8 @@ sub straddle {
 	my $p2 = $lens->()->[1];
 
 	# 6: the flush publishes; the head lies inside P1
-	$q->(q{SELECT injection_points_detach('bitbm25-flush-after-write')});
-	$q->(q{SELECT injection_points_wakeup('bitbm25-flush-after-write')});
+	$q->(q{SELECT injection_points_detach('winnow-flush-after-write')});
+	$q->(q{SELECT injection_points_wakeup('winnow-flush-after-write')});
 	$a->query(q{SELECT 'flushed'});
 	unlike($a->{stderr}, qr/ERROR/, "$variant: the flush finished") or diag($a->{stderr});
 	$a->quit;
@@ -138,7 +138,7 @@ sub straddle {
 	is($after->[2] - $before->[2], 1, "$variant: one compaction (parts $before->[2] -> @now)");
 	is($after->[3] - $before->[3], $now[-1], "$variant: rows rewritten are the merged run's");
 	if ($variant eq 'mixed') {
-		my $kinds = $q->("SELECT array_to_string(bitbm25.test_pending_kinds('$idx'::regclass), ',')");
+		my $kinds = $q->("SELECT array_to_string(winnow.test_pending_kinds('$idx'::regclass), ',')");
 		like($kinds, qr/analyzed/, "$variant: analyzed records");
 		like($kinds, qr/raw/, "$variant: raw records");
 	}
@@ -159,38 +159,38 @@ for my $analyzed ('false', 'true') {
 	$q->(qq{
 		CREATE TABLE $t (id int, body text, doc jsonb);
 		INSERT INTO $t SELECT g, 'w' || g % 10 || ' apple', jsonb_build_object('a', g) FROM generate_series(1, 300) g;
-		CREATE INDEX ${t}_idx ON $t USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864, pending_analyzed = $analyzed);
+		CREATE INDEX ${t}_idx ON $t USING winnow (body, doc) WITH (max_mutable_segment_size = 67108864, pending_analyzed = $analyzed);
 		INSERT INTO $t SELECT g, 'w' || g % 10 || ' apple first', jsonb_build_object('a', g) FROM generate_series(1001, 1100) g;
 	});
 	my $a = $node->background_psql('postgres', on_error_stop => 0);
 	$a->set_query_timer_restart();
-	$a->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-flush-after-write', 'wait')});
+	$a->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('winnow-flush-after-write', 'wait')});
 	$a->query_until(qr/started/, "\\echo started\nVACUUM $t;\n");
-	$node->wait_for_event('client backend', 'bitbm25-flush-after-write');
+	$node->wait_for_event('client backend', 'winnow-flush-after-write');
 	$q->("INSERT INTO $t SELECT g, 'w' || g % 10 || ' apple second', jsonb_build_object('a', g) FROM generate_series(2001, 2100) g");
 	my $r = $node->background_psql('postgres', on_error_stop => 0);
 	$r->set_query_timer_restart();
-	$r->query_safe('SET bitbm25.enable_pending_reuse = on');
+	$r->query_safe('SET winnow.enable_pending_reuse = on');
 	$r->query_safe("SELECT count(*) FROM $t WHERE body ==> 'apple'");
 	$q->("INSERT INTO $t SELECT g, 'w' || g % 10 || ' apple third', jsonb_build_object('a', g) FROM generate_series(3001, 3050) g");
 	$r->query_safe("SELECT count(*) FROM $t WHERE body ==> 'apple'");
-	is($r->query_safe("SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('${t}_idx'::regclass)"), '200,50', "(d) records $analyzed: R holds two parts");
-	$q->(q{SELECT injection_points_detach('bitbm25-flush-after-write')});
-	$q->(q{SELECT injection_points_wakeup('bitbm25-flush-after-write')});
+	is($r->query_safe("SELECT string_agg(rows::text, ',') FROM winnow.test_pending_parts('${t}_idx'::regclass)"), '200,50', "(d) records $analyzed: R holds two parts");
+	$q->(q{SELECT injection_points_detach('winnow-flush-after-write')});
+	$q->(q{SELECT injection_points_wakeup('winnow-flush-after-write')});
 	$a->query(q{SELECT 'flushed'});
 	$a->quit;
-	my $pre = $q->("SELECT bitbm25.test_search_bits('${t}_idx'::regclass, 'apple', 1000)");
-	$r->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-pending-before-decode', 'wait')});
-	$r->query_until(qr/started/, "\\echo started\nSELECT bitbm25.test_reference_check('${t}_idx'::regclass, 'apple');\n");
-	$node->wait_for_event('client backend', 'bitbm25-pending-before-decode');
+	my $pre = $q->("SELECT winnow.test_search_bits('${t}_idx'::regclass, 'apple', 1000)");
+	$r->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('winnow-pending-before-decode', 'wait')});
+	$r->query_until(qr/started/, "\\echo started\nSELECT winnow.test_reference_check('${t}_idx'::regclass, 'apple');\n");
+	$node->wait_for_event('client backend', 'winnow-pending-before-decode');
 	$q->("INSERT INTO $t VALUES (9000, 'w1 apple late', jsonb_build_object('late', 1))");
-	like($q->("SELECT split_part(bitbm25.test_pending_json('${t}_idx'::regclass), ';', 1)"), qr/\blate\b/, "(d) records $analyzed: the newer descriptor is published");
-	$q->(q{SELECT injection_points_detach('bitbm25-pending-before-decode')});
-	$q->(q{SELECT injection_points_wakeup('bitbm25-pending-before-decode')});
+	like($q->("SELECT split_part(winnow.test_pending_json('${t}_idx'::regclass), ';', 1)"), qr/\blate\b/, "(d) records $analyzed: the newer descriptor is published");
+	$q->(q{SELECT injection_points_detach('winnow-pending-before-decode')});
+	$q->(q{SELECT injection_points_wakeup('winnow-pending-before-decode')});
 	my $out = $r->query(q{SELECT 'done'});
 	unlike($r->{stderr}, qr/ERROR/, "(d) records $analyzed: no error") or diag($r->{stderr});
 	like($out, qr/^\Qok $pre\E$/m, "(d) records $analyzed: the incremental build answers with the captured view");
-	is($r->query_safe("SELECT string_agg(rows::text, ',') FROM bitbm25.test_pending_parts('${t}_idx'::regclass)"), '100,50', "(d) records $analyzed: the remainder rebuilt, the newer part kept");
+	is($r->query_safe("SELECT string_agg(rows::text, ',') FROM winnow.test_pending_parts('${t}_idx'::regclass)"), '100,50', "(d) records $analyzed: the remainder rebuilt, the newer part kept");
 	$r->quit;
 }
 
@@ -202,25 +202,25 @@ for my $analyzed ('false', 'true') {
 	$q->(q{
 		CREATE TABLE fr (id int, body text);
 		INSERT INTO fr VALUES (0, 'seed');
-		CREATE INDEX fr_idx ON fr USING bitbm25 (body) WITH (max_mutable_segment_size = 2147483647);
-		INSERT INTO fr SELECT g, 'w' || g % 10 || ' ' || bitbm25.test_entropy_text(g, 9000) FROM generate_series(1, 2000) g;
+		CREATE INDEX fr_idx ON fr USING winnow (body) WITH (max_mutable_segment_size = 2147483647);
+		INSERT INTO fr SELECT g, 'w' || g % 10 || ' ' || winnow.test_entropy_text(g, 9000) FROM generate_series(1, 2000) g;
 	});
 	my $a = $node->background_psql('postgres', on_error_stop => 0);
 	$a->set_query_timer_restart();
-	my ($gen) = $a->query_safe(q{SELECT generation FROM bitbm25.measure_manifest_state('fr_idx'::regclass)});
-	my $tail = $a->query_safe(q{SELECT ordinal << 16 | lower FROM bitbm25.test_pending_pages('fr_idx'::regclass) ORDER BY ordinal DESC LIMIT 1});
-	my $fresh = sub { $q->("SELECT peak || ',' || complete FROM bitbm25.measure_single_reference('fr_idx'::regclass, $gen, -1, $tail)") };
+	my ($gen) = $a->query_safe(q{SELECT generation FROM winnow.measure_manifest_state('fr_idx'::regclass)});
+	my $tail = $a->query_safe(q{SELECT ordinal << 16 | lower FROM winnow.test_pending_pages('fr_idx'::regclass) ORDER BY ordinal DESC LIMIT 1});
+	my $fresh = sub { $q->("SELECT peak || ',' || complete FROM winnow.measure_single_reference('fr_idx'::regclass, $gen, -1, $tail)") };
 	my ($none, $c0) = split /,/, $fresh->();
 	is($c0, 'true', 'the fresh reference is complete with A holding no parts');
-	$a->query_safe('SET bitbm25.enable_pending_reuse = on');
+	$a->query_safe('SET winnow.enable_pending_reuse = on');
 	$a->query_safe(q{SELECT count(*) FROM fr WHERE body ==> 'w1'});
-	my $held = $a->query_safe(q{SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr_idx'::regclass)});
+	my $held = $a->query_safe(q{SELECT sum(cached_len) FROM winnow.test_pending_parts('fr_idx'::regclass)});
 	cmp_ok($held, '>=', 16_000_000, "A holds 16 MB of parts ($held bytes)");
 	my ($some, $c1) = split /,/, $fresh->();
 	is($c1, 'true', 'and complete with A holding them');
 	cmp_ok(abs($some - $none), '<=', 64 * 1024, "its peak is the same within 64 kB ($none, $some)");
 	# A's last query comes after the measurement, which can outlast A's timer (quit checks it)
-	is($a->query_safe(q{SELECT sum(cached_len) FROM bitbm25.test_pending_parts('fr_idx'::regclass)}), $held, 'A held its parts throughout');
+	is($a->query_safe(q{SELECT sum(cached_len) FROM winnow.test_pending_parts('fr_idx'::regclass)}), $held, 'A held its parts throughout');
 	$a->quit;
 }
 

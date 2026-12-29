@@ -24,13 +24,13 @@ path calls `Lanes`, the head now counts fewer instructions than fd58fc6, not mor
 - **bench_v2, the head / fd58fc6: 3 of the 50 top10 rows are over 1.005:** tin/prefix4 (1.0059),
   tin/matches (1.0212) and qs-const/w0^=1 (1.0222). The fix does not change them: the head / 7262d7e
   is 1.0003, 0.9999 and 1.0001. The profiles below put 96% of each difference in
-  `bitbm25::scan::run_in::<false>`, Part A's scan. These rows do not run `Lanes`.
+  `winnow::scan::run_in::<false>`, Part A's scan. These rows do not run `Lanes`.
 - **The 16 other top10 rows that were over at Part A** (the pilot's 19 less those 3) are now
   0.7523 to 0.9732 of fd58fc6. Against 7262d7e, no top10 row is over 1.005 (the largest is 1.0014,
   covered/order-by-price and covered/order-by-during).
 - **Two rows that are not top10 are over 1.005 against fd58fc6:** qs-boost/(w0-w1)^-0.5/count
   (1.0102; the head / 7262d7e is 1.0000), whose difference is in Part A's
-  `bitbm25::scan::emit::<false>`, and covered/two-keys/agg (1.0177; the head / 7262d7e is
+  `winnow::scan::emit::<false>`, and covered/two-keys/agg (1.0177; the head / 7262d7e is
   **1.0095**).
   covered/two-keys/agg depends on the allocator, as the pilot found. Run alone (`ONLY=two-keys`), it
   is 1.0001 against fd58fc6 and 1.0000 against 7262d7e with `detalloc`, and 1.0001 against fd58fc6
@@ -63,7 +63,7 @@ same at the three revisions. Between 7262d7e and the head, only `src/scan.rs` ch
 | Revision | `Lanes>::` symbols in `bench` | `paddusb` in `bench` | The same in `bench_v2` | `popcnt` in `bench` |
 |---|---|---|---|---|
 | fd58fc6 | 0 | 0 | 0 and 0 | 123 |
-| 7262d7e | 1: `<bitbm25::scan::Lanes>::any_reaching` | 0 | 1 and 0 | 190 |
+| 7262d7e | 1: `<winnow::scan::Lanes>::any_reaching` | 0 | 1 and 0 | 190 |
 | 1923fd7 | 0 | 32 | 0 and 32 | 189 |
 
 This is what the step requires, and the same as the x86_64-apple-darwin builds in
@@ -514,7 +514,7 @@ line for any of these four functions, or for fd58fc6's `<Scan>::ranked_block`.
 
 The functions with a "0" in the fd58fc6 column have their own symbol at 7262d7e and at the head,
 and none at fd58fc6. fd58fc6 inlines `emit`, `<TermPos as SpecFromElem>::from_elem` and
-`drop_glue::<RefCell<Adjacency>>`. `bitbm25::lowest_ids` is new in Part A.
+`drop_glue::<RefCell<Adjacency>>`. `winnow::lowest_ids` is new in Part A.
 
 ### tin/matches/top10
 
@@ -522,20 +522,20 @@ Profile: fd58fc6 3,337,351, the head 3,408,337, difference +70,986 (1.0213). Gat
 
 | Function: fd58fc6 → the head | fd58fc6 | The head | Difference | Share |
 |---|---:|---:|---:|---:|
-| `bitbm25::scan::run` → `bitbm25::scan::run_in::<false>` | 563,530 | 631,902 | +68,372 | 96.3% |
-| `<bitbm25::scan::TermPos as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>` | 0 | 1,332 | +1,332 | 1.9% |
-| `bitbm25::lowest_ids::<false>` | 0 | 1,224 | +1,224 | 1.7% |
-| `core::ptr::drop_glue::<core::cell::RefCell<bitbm25::scan::Adjacency>>` | 0 | 868 | +868 | 1.2% |
-| `core::ptr::drop_glue::<bitbm25::scan::Scan>` → `core::ptr::drop_glue::<bitbm25::scan::Scan<false>>` | 1,664 | 1,048 | -616 | -0.9% |
-| `<bitbm25::scan::Scan>::new` → `<bitbm25::scan::Scan<false>>::new` | 17,690 | 17,194 | -496 | -0.7% |
-| `bitbm25::visit_tree` | 4,038 | 4,246 | +208 | 0.3% |
+| `winnow::scan::run` → `winnow::scan::run_in::<false>` | 563,530 | 631,902 | +68,372 | 96.3% |
+| `<winnow::scan::TermPos as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>` | 0 | 1,332 | +1,332 | 1.9% |
+| `winnow::lowest_ids::<false>` | 0 | 1,224 | +1,224 | 1.7% |
+| `core::ptr::drop_glue::<core::cell::RefCell<winnow::scan::Adjacency>>` | 0 | 868 | +868 | 1.2% |
+| `core::ptr::drop_glue::<winnow::scan::Scan>` → `core::ptr::drop_glue::<winnow::scan::Scan<false>>` | 1,664 | 1,048 | -616 | -0.9% |
+| `<winnow::scan::Scan>::new` → `<winnow::scan::Scan<false>>::new` | 17,690 | 17,194 | -496 | -0.7% |
+| `winnow::visit_tree` | 4,038 | 4,246 | +208 | 0.3% |
 | `__memcmp_avx2_movbe` | 9,107 | 9,228 | +121 | 0.2% |
-| `<bitbm25::Search>::ranked` | 11,362 | 11,290 | -72 | -0.1% |
+| `<winnow::Search>::ranked` | 11,362 | 11,290 | -72 | -0.1% |
 | `bench_v2::main::{closure#7}` | 1,384 | 1,456 | +72 | 0.1% |
 | 1 other functions | | | -27 | -0.0% |
 | Total | 3,337,351 | 3,408,337 | +70,986 | 100% |
 
-96.3% of the difference is in the scan, `bitbm25::scan::run_in::<false>`. The rest is under 2% a
+96.3% of the difference is in the scan, `winnow::scan::run_in::<false>`. The rest is under 2% a
 function.
 
 ### qs-const/w0^=1/top10
@@ -544,18 +544,18 @@ Profile: fd58fc6 3,590,758, the head 3,670,184, difference +79,426 (1.0221). Gat
 
 | Function: fd58fc6 → the head | fd58fc6 | The head | Difference | Share |
 |---|---:|---:|---:|---:|
-| `bitbm25::scan::run` → `bitbm25::scan::run_in::<false>` | 641,775 | 718,420 | +76,645 | 96.5% |
-| `<bitbm25::scan::TermPos as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>` | 0 | 1,400 | +1,400 | 1.8% |
-| `bitbm25::lowest_ids::<false>` | 0 | 1,360 | +1,360 | 1.7% |
-| `core::ptr::drop_glue::<core::cell::RefCell<bitbm25::scan::Adjacency>>` | 0 | 920 | +920 | 1.2% |
-| `core::ptr::drop_glue::<bitbm25::scan::Scan>` → `core::ptr::drop_glue::<bitbm25::scan::Scan<false>>` | 1,760 | 1,120 | -640 | -0.8% |
-| `<bitbm25::scan::Scan>::new` → `<bitbm25::scan::Scan<false>>::new` | 19,380 | 18,980 | -400 | -0.5% |
-| `bitbm25::visit_tree` | 4,140 | 4,380 | +240 | 0.3% |
+| `winnow::scan::run` → `winnow::scan::run_in::<false>` | 641,775 | 718,420 | +76,645 | 96.5% |
+| `<winnow::scan::TermPos as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>` | 0 | 1,400 | +1,400 | 1.8% |
+| `winnow::lowest_ids::<false>` | 0 | 1,360 | +1,360 | 1.7% |
+| `core::ptr::drop_glue::<core::cell::RefCell<winnow::scan::Adjacency>>` | 0 | 920 | +920 | 1.2% |
+| `core::ptr::drop_glue::<winnow::scan::Scan>` → `core::ptr::drop_glue::<winnow::scan::Scan<false>>` | 1,760 | 1,120 | -640 | -0.8% |
+| `<winnow::scan::Scan>::new` → `<winnow::scan::Scan<false>>::new` | 19,380 | 18,980 | -400 | -0.5% |
+| `winnow::visit_tree` | 4,140 | 4,380 | +240 | 0.3% |
 | `_int_malloc` | 7,481 | 7,382 | -99 | -0.1% |
 | 2 other functions | | | +0 | 0.0% |
 | Total | 3,590,758 | 3,670,184 | +79,426 | 100% |
 
-96.5% of the difference is in `bitbm25::scan::run_in::<false>`, as for tin/matches.
+96.5% of the difference is in `winnow::scan::run_in::<false>`, as for tin/matches.
 
 ### tin/prefix4/top10
 
@@ -563,18 +563,18 @@ Profile: fd58fc6 11,430,942, the head 11,495,551, difference +64,609 (1.0057). G
 
 | Function: fd58fc6 → the head | fd58fc6 | The head | Difference | Share |
 |---|---:|---:|---:|---:|
-| `bitbm25::scan::run` → `bitbm25::scan::run_in::<false>` | 579,621 | 641,829 | +62,208 | 96.3% |
-| `<bitbm25::scan::TermPos as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>` | 0 | 10,630 | +10,630 | 16.5% |
-| `<bitbm25::scan::Scan>::new` → `<bitbm25::scan::Scan<false>>::new` | 27,962 | 18,893 | -9,069 | -14.0% |
-| `core::ptr::drop_glue::<core::cell::RefCell<bitbm25::scan::Adjacency>>` | 0 | 7,000 | +7,000 | 10.8% |
-| `core::ptr::drop_glue::<bitbm25::scan::Scan>` → `core::ptr::drop_glue::<bitbm25::scan::Scan<false>>` | 13,940 | 7,150 | -6,790 | -10.5% |
-| `bitbm25::visit_tree` | 52,323 | 51,241 | -1,082 | -1.7% |
-| `bitbm25::lowest_ids::<false>` | 0 | 1,020 | +1,020 | 1.6% |
+| `winnow::scan::run` → `winnow::scan::run_in::<false>` | 579,621 | 641,829 | +62,208 | 96.3% |
+| `<winnow::scan::TermPos as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>` | 0 | 10,630 | +10,630 | 16.5% |
+| `<winnow::scan::Scan>::new` → `<winnow::scan::Scan<false>>::new` | 27,962 | 18,893 | -9,069 | -14.0% |
+| `core::ptr::drop_glue::<core::cell::RefCell<winnow::scan::Adjacency>>` | 0 | 7,000 | +7,000 | 10.8% |
+| `core::ptr::drop_glue::<winnow::scan::Scan>` → `core::ptr::drop_glue::<winnow::scan::Scan<false>>` | 13,940 | 7,150 | -6,790 | -10.5% |
+| `winnow::visit_tree` | 52,323 | 51,241 | -1,082 | -1.7% |
+| `winnow::lowest_ids::<false>` | 0 | 1,020 | +1,020 | 1.6% |
 | `_int_malloc` | 53,663 | 54,485 | +822 | 1.3% |
 | 15 other functions | | | -130 | -0.2% |
 | Total | 11,430,942 | 11,495,551 | +64,609 | 100% |
 
-96.3% of the difference is in `bitbm25::scan::run_in::<false>`. Four other lines are larger
+96.3% of the difference is in `winnow::scan::run_in::<false>`. Four other lines are larger
 than 1% but almost cancel: `Scan::new` and the drop of `Scan` count 15,859 less at the head, and
 `TermPos::from_elem` and the drop of `RefCell<Adjacency>`, which fd58fc6 inlines, count 17,630
 more.
@@ -585,18 +585,18 @@ Profile: fd58fc6 17,548,194, the head 17,726,577, difference +178,383 (1.0102). 
 
 | Function: fd58fc6 → the head | fd58fc6 | The head | Difference | Share |
 |---|---:|---:|---:|---:|
-| `bitbm25::scan::emit::<false>` | 0 | 184,008 | +184,008 | 103.2% |
-| `bitbm25::visit_tree` | 2,389,194 | 2,382,319 | -6,875 | -3.9% |
-| `<bitbm25::scan::TermPos as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>` | 0 | 1,580 | +1,580 | 0.9% |
-| `core::ptr::drop_glue::<core::cell::RefCell<bitbm25::scan::Adjacency>>` | 0 | 1,020 | +1,020 | 0.6% |
-| `<bitbm25::scan::Scan>::new` → `<bitbm25::scan::Scan<false>>::new` | 20,000 | 19,260 | -740 | -0.4% |
-| `core::ptr::drop_glue::<bitbm25::scan::Scan>` → `core::ptr::drop_glue::<bitbm25::scan::Scan<false>>` | 1,960 | 1,220 | -740 | -0.4% |
-| `<bitbm25::Search>::count::<bitbm25::AllVisible>` → `<bitbm25::Search>::count_rows::<bitbm25::AllVisible>` | 1,720 | 1,820 | +100 | 0.1% |
+| `winnow::scan::emit::<false>` | 0 | 184,008 | +184,008 | 103.2% |
+| `winnow::visit_tree` | 2,389,194 | 2,382,319 | -6,875 | -3.9% |
+| `<winnow::scan::TermPos as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>` | 0 | 1,580 | +1,580 | 0.9% |
+| `core::ptr::drop_glue::<core::cell::RefCell<winnow::scan::Adjacency>>` | 0 | 1,020 | +1,020 | 0.6% |
+| `<winnow::scan::Scan>::new` → `<winnow::scan::Scan<false>>::new` | 20,000 | 19,260 | -740 | -0.4% |
+| `core::ptr::drop_glue::<winnow::scan::Scan>` → `core::ptr::drop_glue::<winnow::scan::Scan<false>>` | 1,960 | 1,220 | -740 | -0.4% |
+| `<winnow::Search>::count::<winnow::AllVisible>` → `<winnow::Search>::count_rows::<winnow::AllVisible>` | 1,720 | 1,820 | +100 | 0.1% |
 | 5 other functions | | | +30 | 0.0% |
 | Total | 17,548,194 | 17,726,577 | +178,383 | 100% |
 
 This row counts rows and does not rank them, so `run_in` does not run. The difference is in
-`bitbm25::scan::emit::<false>`, which counts or visits the matching rows of one block. fd58fc6
+`winnow::scan::emit::<false>`, which counts or visits the matching rows of one block. fd58fc6
 has no `emit` symbol: the compiler inlined it. At 7262d7e and at the head, `emit` has its own
 symbol: `visit_tree` calls it 7,667 times, for 24 instructions a call (184,008). `visit_tree`
 itself counts 6,875 less. The head / 7262d7e is 1.0000 for this row.
@@ -630,8 +630,8 @@ Profile: fd58fc6 6,682,512,421, the head 6,801,105,355, difference +118,592,934 
 | `_int_free_maybe_consolidate` | 72,778,258 | 81,658,948 | +8,880,690 | 7.5% |
 | `_int_realloc` | 148,913,746 | 151,866,642 | +2,952,896 | 2.5% |
 | `__memcmp_avx2_movbe` | 43,217,225 | 44,125,918 | +908,693 | 0.8% |
-| `<bitbm25::Search>::aggregate_by::<bitbm25::AllVisible>::{closure#19}` → `bitbm25::scan::emit::<false>`, which enters it by a tail jump | 733,111,180 | 733,861,420 | +750,240 | 0.6% |
-| `bitbm25::visit_tree` | 1,286,440 | 1,036,560 | -249,880 | -0.2% |
+| `<winnow::Search>::aggregate_by::<winnow::AllVisible>::{closure#19}` → `winnow::scan::emit::<false>`, which enters it by a tail jump | 733,111,180 | 733,861,420 | +750,240 | 0.6% |
+| `winnow::visit_tree` | 1,286,440 | 1,036,560 | -249,880 | -0.2% |
 | `malloc_consolidate` | 2,697,497 | 2,751,943 | +54,446 | 0.0% |
 | 14 other functions | | | +47,712 | 0.0% |
 | Total | 6,682,512,421 | 6,801,105,355 | +118,592,934 | 100% |
@@ -651,14 +651,14 @@ Profile: fd58fc6 6,754,293,896, the head 6,754,795,414, difference +501,518 (1.0
 
 | Function: fd58fc6 → the head | fd58fc6 | The head | Difference | Share |
 |---|---:|---:|---:|---:|
-| `<bitbm25::Search>::aggregate_by::<bitbm25::AllVisible>::{closure#19}` → `bitbm25::scan::emit::<false>`, which enters it by a tail jump | 733,111,180 | 733,861,420 | +750,240 | 149.6% |
-| `bitbm25::visit_tree` | 1,286,440 | 1,036,560 | -249,880 | -49.8% |
-| `<bitbm25::scan::TermPos as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>` | 0 | 1,080 | +1,080 | 0.2% |
-| `core::ptr::drop_glue::<core::cell::RefCell<bitbm25::scan::Adjacency>>` | 0 | 720 | +720 | 0.1% |
-| `core::ptr::drop_glue::<core::option::Option<std::collections::hash::map::IntoValues<alloc::vec::Vec<u8>, bitbm25::agg::Entry>>>` | 500 | 0 | -500 | -0.1% |
-| `core::ptr::drop_glue::<core::iter::adapters::chain::Chain<std::collections::hash::map::IntoValues<u64, bitbm25::agg::Entry>, std::collections::hash::map::IntoValues<alloc::vec::Vec<u8>, bitbm25::agg::Entry>>>` | 420 | 920 | +500 | 0.1% |
-| `core::ptr::drop_glue::<bitbm25::scan::Scan>` → `core::ptr::drop_glue::<bitbm25::scan::Scan<false>>` | 1,160 | 720 | -440 | -0.1% |
-| `<bitbm25::scan::Scan>::new` → `<bitbm25::scan::Scan<false>>::new` | 18,140 | 17,860 | -280 | -0.1% |
+| `<winnow::Search>::aggregate_by::<winnow::AllVisible>::{closure#19}` → `winnow::scan::emit::<false>`, which enters it by a tail jump | 733,111,180 | 733,861,420 | +750,240 | 149.6% |
+| `winnow::visit_tree` | 1,286,440 | 1,036,560 | -249,880 | -49.8% |
+| `<winnow::scan::TermPos as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<alloc::alloc::Global>` | 0 | 1,080 | +1,080 | 0.2% |
+| `core::ptr::drop_glue::<core::cell::RefCell<winnow::scan::Adjacency>>` | 0 | 720 | +720 | 0.1% |
+| `core::ptr::drop_glue::<core::option::Option<std::collections::hash::map::IntoValues<alloc::vec::Vec<u8>, winnow::agg::Entry>>>` | 500 | 0 | -500 | -0.1% |
+| `core::ptr::drop_glue::<core::iter::adapters::chain::Chain<std::collections::hash::map::IntoValues<u64, winnow::agg::Entry>, std::collections::hash::map::IntoValues<alloc::vec::Vec<u8>, winnow::agg::Entry>>>` | 420 | 920 | +500 | 0.1% |
+| `core::ptr::drop_glue::<winnow::scan::Scan>` → `core::ptr::drop_glue::<winnow::scan::Scan<false>>` | 1,160 | 720 | -440 | -0.1% |
+| `<winnow::scan::Scan>::new` → `<winnow::scan::Scan<false>>::new` | 18,140 | 17,860 | -280 | -0.1% |
 | 6 other functions | | | +78 | 0.0% |
 | Total | 6,754,293,896 | 6,754,795,414 | +501,518 | 100% |
 
@@ -668,11 +668,11 @@ Part A's: the per-row work counts 750,240 more and `visit_tree` 249,880 less.
 Three groups of lines in these two tables are functions that the head's missing symbols name
 differently ("One limit stays", above):
 
-- At the head, `bitbm25::scan::emit::<false>` ends in a tail jump (`jmp *0x20(%rax)`) into the
+- At the head, `winnow::scan::emit::<false>` ends in a tail jump (`jmp *0x20(%rax)`) into the
   `Sink::Blocks` closure, which is `aggregate_by::{closure#19}`. Callgrind counts the closure as
   part of `emit`. `visit_tree` calls the closure 31,260 times at fd58fc6 and `emit` 31,260 times at
   the head. At fd58fc6, `emit` is inlined into `visit_tree`. The table puts them on one line.
-- `bitbm25::agg::canon_into` enters `<bitbm25::value::Value>::encode` by a tail jump at both
+- `winnow::agg::canon_into` enters `<winnow::value::Value>::encode` by a tail jump at both
   revisions. At fd58fc6 they are two lines, at the head one. Their sum is 158,000,000 on both
   sides, so the table leaves them out.
 - The three lines of the stable sort in `Groups::finish` (callgrind's recursion levels) sum to the

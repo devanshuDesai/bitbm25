@@ -1,9 +1,9 @@
-# bitbm25.snippets
+# winnow.snippets
 
 ## Signature
 
 ```sql
-bitbm25.snippets(document text, start_tag text DEFAULT '<b>', end_tag text DEFAULT '</b>', max_num_chars int DEFAULT 150, "limit" int DEFAULT 5, "offset" int DEFAULT 0, sort_by text DEFAULT 'score', query text DEFAULT NULL) RETURNS text[]
+winnow.snippets(document text, start_tag text DEFAULT '<b>', end_tag text DEFAULT '</b>', max_num_chars int DEFAULT 150, "limit" int DEFAULT 5, "offset" int DEFAULT 0, sort_by text DEFAULT 'score', query text DEFAULT NULL) RETURNS text[]
 ```
 
 STABLE, PARALLEL SAFE.
@@ -22,7 +22,7 @@ STABLE, PARALLEL SAFE.
 ## Example
 
 ```sql
-SELECT bitbm25.snippets(body, max_num_chars => 50, "limit" => 3) FROM posts WHERE body ==> 'apple';
+SELECT winnow.snippets(body, max_num_chars => 50, "limit" => 3) FROM posts WHERE body ==> 'apple';
 ```
 
 ## Errors

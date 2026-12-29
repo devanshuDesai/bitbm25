@@ -1,9 +1,9 @@
-# bitbm25.snippet
+# winnow.snippet
 
 ## Signature
 
 ```sql
-bitbm25.snippet(document text, start_tag text DEFAULT '<b>', end_tag text DEFAULT '</b>', max_num_chars int DEFAULT 150, query text DEFAULT NULL) RETURNS text
+winnow.snippet(document text, start_tag text DEFAULT '<b>', end_tag text DEFAULT '</b>', max_num_chars int DEFAULT 150, query text DEFAULT NULL) RETURNS text
 ```
 
 STABLE, PARALLEL SAFE.
@@ -21,7 +21,7 @@ The best fragment of the document, as pg_search's `pdb.snippet` (Tantivy's fragm
 ## Example
 
 ```sql
-SELECT bitbm25.snippet(body, max_num_chars => 100) FROM posts WHERE body ==> 'apple';
+SELECT winnow.snippet(body, max_num_chars => 100) FROM posts WHERE body ==> 'apple';
 ```
 
 ## Errors

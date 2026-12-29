@@ -1,9 +1,9 @@
-# bitbm25.explain_query
+# winnow.explain_query
 
 ## Signature
 
 ```sql
-bitbm25.explain_query(index regclass, query text, field text DEFAULT NULL, path text[] DEFAULT NULL) RETURNS jsonb
+winnow.explain_query(index regclass, query text, field text DEFAULT NULL, path text[] DEFAULT NULL) RETURNS jsonb
 ```
 
 STABLE, PARALLEL SAFE.
@@ -20,9 +20,9 @@ What the scan does with the query on that field: `analysis` (index and search an
 ## Example
 
 ```sql
-SELECT bitbm25.explain_query('posts_body_idx', 'apple OR appl*', 'body');
+SELECT winnow.explain_query('posts_body_idx', 'apple OR appl*', 'body');
 ```
 
 ## Errors
 
-`field-ambiguous`, `field-unknown`, `not-a-bitbm25-index`, `permission-denied`; expansion limits (`query-too-many-terms`).
+`field-ambiguous`, `field-unknown`, `not-a-winnow-index`, `permission-denied`; expansion limits (`query-too-many-terms`).

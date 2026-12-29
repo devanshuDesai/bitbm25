@@ -2,7 +2,7 @@
 
 ## Message
 
-bitbm25 parallel-build-restarted: <jsonb paths>
+winnow parallel-build-restarted: <jsonb paths>
 
 ## SQLSTATE
 
@@ -24,12 +24,12 @@ pass between processes. The server log has one line per restarted build.
 
 Nothing to do: the index is whole. The serial build took longer than the parallel one would have.
 A table whose jsonb keys keep changing under concurrent builds can set
-`bitbm25.enable_parallel_build = off` for its builds.
+`winnow.enable_parallel_build = off` for its builds.
 
 ## Example
 
 ```
-LOG:  bitbm25 parallel-build-restarted: meta #>> '{k3}', meta #>> '{k0}'
+LOG:  winnow parallel-build-restarted: meta #>> '{k3}', meta #>> '{k0}'
 DETAIL:  A participant of a parallel build met jsonb paths the pre-pass hadn't seen; the build ran again serially.
-HINT:  Nothing to do: the index is whole.  See bitbm25 error parallel-build-restarted.
+HINT:  Nothing to do: the index is whole.  See winnow error parallel-build-restarted.
 ```

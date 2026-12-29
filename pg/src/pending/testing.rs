@@ -156,7 +156,7 @@ pub(crate) fn frame_analyzed(section: &[u8], row: &OwnedRow, limit: usize) -> Re
     let mut buf = Vec::new();
     let values_len = row.values_len();
     let slot = start_analyzed(&mut buf, limit);
-    let mut out = bitbm25::BoundedBuf::from_vec(buf, HEAD + slot + section_room(limit, values_len));
+    let mut out = winnow::BoundedBuf::from_vec(buf, HEAD + slot + section_room(limit, values_len));
     out.extend(section).map_err(|e| e.to_string())?;
     let mut buf = out.into_inner();
     match finish_analyzed(&mut buf, slot, row, values_len, limit) {

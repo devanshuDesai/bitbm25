@@ -1,16 +1,16 @@
-# bitbm25.segment_count
+# winnow.segment_count
 
 ## Signature
 
 ```sql
-bitbm25.segment_count(index regclass) RETURNS bigint
+winnow.segment_count(index regclass) RETURNS bigint
 ```
 
-STABLE, PARALLEL SAFE. Added in 0.1.1 (`ALTER EXTENSION pg_bitbm25 UPDATE`).
+STABLE, PARALLEL SAFE. Added in 0.1.1 (`ALTER EXTENSION pg_winnow UPDATE`).
 
 ## Arguments
 
-- `index`: a bitbm25 index.
+- `index`: a winnow index.
 
 ## Returns
 
@@ -24,12 +24,12 @@ raises it by one or more, and a merge in progress changes nothing until its swap
 ## Example
 
 ```sql
-SELECT bitbm25.segment_count('posts_body_idx');   -- 3
+SELECT winnow.segment_count('posts_body_idx');   -- 3
 ```
 
 ## Errors
 
-- [not-a-bitbm25-index](../errors/not-a-bitbm25-index.md): `index` is not a bitbm25 index.
+- [not-a-winnow-index](../errors/not-a-winnow-index.md): `index` is not a winnow index.
 - `permission denied`: as `index_info`, it needs SELECT on the index's table and the columns it
   covers.
 - [replica-page-reused](../errors/replica-page-reused.md): on a standby, replay reused the pages of

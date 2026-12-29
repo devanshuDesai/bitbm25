@@ -1,9 +1,9 @@
-# bitbm25.highlight_info
+# winnow.highlight_info
 
 ## Signature
 
 ```sql
-bitbm25.highlight_info(document text, query text DEFAULT NULL, <analysis options>) RETURNS jsonb
+winnow.highlight_info(document text, query text DEFAULT NULL, <analysis options>) RETURNS jsonb
 ```
 
 STABLE, PARALLEL SAFE.
@@ -19,7 +19,7 @@ What `highlight` marks, as data: `{"marks": [[start, end, [part, ..]], ..], "par
 ## Example
 
 ```sql
-SELECT bitbm25.highlight_info('fuji apple', query => 'apple OR "fuji apple"');
+SELECT winnow.highlight_info('fuji apple', query => 'apple OR "fuji apple"');
 ```
 
 ## Errors

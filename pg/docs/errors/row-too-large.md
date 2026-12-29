@@ -10,14 +10,14 @@ a row's analyzed section passes its <n> bytes
 
 ## Causes
 
-pg_bitbm25 analyzes a row once, when it is inserted, into a compact record of its terms, their
+pg_winnow analyzes a row once, when it is inserted, into a compact record of its terms, their
 frequencies and positions. The record has a fixed room; a row whose terms take more than that is
 refused, and nothing of it is written.
 
 ## Diagnose
 
 The message gives the room. Count the row's terms with
-`SELECT count(*) FROM bitbm25.tokenize(<text>, '<index>', '<field>')`: a long text with many
+`SELECT count(*) FROM winnow.tokenize(<text>, '<index>', '<field>')`: a long text with many
 distinct terms, or an n-gram analyzer, fills it fastest.
 
 ## Fix
@@ -29,5 +29,5 @@ terms (for example without `ngram`).
 
 ```
 ERROR:  a row's analyzed section passes its ... bytes
-HINT:  The row's analyzed terms pass the room of one record: shorten or split it.  See bitbm25 error row-too-large.
+HINT:  The row's analyzed terms pass the room of one record: shorten or split it.  See winnow error row-too-large.
 ```

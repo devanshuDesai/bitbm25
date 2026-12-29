@@ -12,7 +12,7 @@ mod tests {
     use crate::page::stamp::{read_stamp, write_stamp_for_test, Kind};
 
     fn index() -> PgRelation {
-        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body);").unwrap();
+        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING winnow (body);").unwrap();
         unsafe { PgRelation::open_with_name("t_idx").unwrap() }
     }
 
@@ -58,16 +58,16 @@ mod tests {
     #[pg_test]
     fn engine_bytes_through_chain() {
         let idx = index();
-        let mut o = bitbm25::BuildOptions::default();
-        o.analyzer = bitbm25::Analyzer::whitespace();
-        let mut b = bitbm25::Builder::new(o).unwrap();
+        let mut o = winnow::BuildOptions::default();
+        o.analyzer = winnow::Analyzer::whitespace();
+        let mut b = winnow::Builder::new(o).unwrap();
         for i in 0..5000u64 {
             b.add(i << 16 | 1, &format!("t{} t{} t{}", i % 7, i % 13, i % 101)).unwrap();
         }
         let mut w = ChainWriter::new(&idx, Kind::Segment, 7, WriteMode::Shared);
         let info = b.write_to(&mut w).unwrap();
         let (r, _, _) = w.finish().unwrap();
-        let seg = bitbm25::Segment::from_bytes(std::sync::Arc::new(read_chain(&idx, &r, Kind::Segment, read_meta(&idx).blocks).unwrap())).unwrap();
+        let seg = winnow::Segment::from_bytes(std::sync::Arc::new(read_chain(&idx, &r, Kind::Segment, read_meta(&idx).blocks).unwrap())).unwrap();
         seg.verify().unwrap();
         assert_eq!(seg.info(), info);
     }
@@ -439,7 +439,7 @@ mod tests {
         }).collect()
     }
 
-    /// `bitbm25.trace_swaps`: one `swap` line per publishing swap of every kind, with the segments
+    /// `winnow.trace_swaps`: one `swap` line per publishing swap of every kind, with the segments
     /// it added and removed as the manifest it wrote has them (a refused swap shows none, and
     /// `refused=1`), each preceded by its `manifest claim` line naming the generation it writes,
     /// the pages of the manifest chain and the record that claimed them. A recycle that finds
@@ -450,7 +450,7 @@ mod tests {
         use crate::test_helpers::{field, log_lines, lsn};
         let idx = index();
         let oid = idx.oid().to_u32().to_string();
-        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        Spi::run("SET winnow.trace_swaps = on").unwrap();
         let _lock = structure_lock(&idx, true).unwrap();
         let (a, ca) = written(&idx, 5_000, 3);
         let (b, cb) = written(&idx, 5_000, 3);
@@ -467,7 +467,7 @@ mod tests {
             f();
             want.push(want_line);
         };
-        let lines = log_lines("bitbm25 ", || {
+        let lines = log_lines("winnow ", || {
             step(("add", 0, 2, 0, 0), &|| {
                 swap(&idx, Delta::AddSegments { segs: vec![a.clone(), b.clone()], flushed: None, claims: [ca.clone(), cb.clone()].concat() });
             });
@@ -517,8 +517,8 @@ mod tests {
                 crate::descriptor::publish(&idx, &_lock, &d);
             });
         });
-        let swaps: Vec<&String> = lines.iter().filter(|l| l.starts_with("bitbm25 swap:")).collect();
-        let claims: Vec<&String> = lines.iter().filter(|l| l.starts_with("bitbm25 manifest claim:")).collect();
+        let swaps: Vec<&String> = lines.iter().filter(|l| l.starts_with("winnow swap:")).collect();
+        let claims: Vec<&String> = lines.iter().filter(|l| l.starts_with("winnow manifest claim:")).collect();
         assert_eq!((swaps.len(), claims.len()), (want.len(), want.len()), "one swap line and one manifest claim line per publishing swap: {lines:#?}");
         let meta = read_meta(&idx);
         let mut last = 0;
@@ -541,8 +541,8 @@ mod tests {
         let pages = chain_pages(&idx, &meta.manifest, Kind::Manifest, meta.blocks);
         assert_eq!(pages_in(field(claims[claims.len() - 1], "pages")), pages, "{}", claims[claims.len() - 1]);
         // off: nothing
-        Spi::run("SET bitbm25.trace_swaps = off").unwrap();
-        assert!(log_lines("bitbm25 ", || {
+        Spi::run("SET winnow.trace_swaps = off").unwrap();
+        assert!(log_lines("winnow ", || {
             swap(&idx, Delta::ReclaimInFlight);
             let given = claim(&idx, 1);
             crate::page::alloc::release(&idx, &[given]);
@@ -618,10 +618,10 @@ mod tests {
         use crate::test_helpers::{field, log_lines, lsn};
         let idx = index();
         let oid = idx.oid().to_u32().to_string();
-        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
-        assert!(log_lines("bitbm25 claim:", || drop(claim(&idx, 64))).is_empty(), "one hold of at most 64 pages");
+        Spi::run("SET winnow.trace_swaps = on").unwrap();
+        assert!(log_lines("winnow claim:", || drop(claim(&idx, 64))).is_empty(), "one hold of at most 64 pages");
         let mut done = None;
-        let lines = log_lines("bitbm25 claim:", || done = Some(crate::page::alloc::claim_full(&idx, 200)));
+        let lines = log_lines("winnow claim:", || done = Some(crate::page::alloc::claim_full(&idx, 200)));
         let done = done.unwrap();
         assert_eq!(lines.len() as u32, done.stats.holds, "one line per hold: {lines:#?}");
         assert!(done.stats.holds >= 2, "an empty file: a first hold that records none, then those that record what was extended: {:?}", done.stats);
@@ -636,8 +636,8 @@ mod tests {
         pages.sort_unstable();
         assert_eq!(pages, done.claim.pages.pages().collect::<Vec<_>>(), "the holds' pages are the claim's");
         assert_eq!(last, done.lsn, "the claim's own end is its last hold's");
-        Spi::run("SET bitbm25.trace_swaps = off").unwrap();
-        assert!(log_lines("bitbm25 claim:", || drop(crate::page::alloc::claim_full(&idx, 100))).is_empty());
+        Spi::run("SET winnow.trace_swaps = off").unwrap();
+        assert!(log_lines("winnow claim:", || drop(crate::page::alloc::claim_full(&idx, 100))).is_empty());
     }
 
     /// `test_claim_private` logs its claim: the owner's transaction id, its pages and the record's
@@ -647,10 +647,10 @@ mod tests {
         use crate::test_helpers::{field, log_lines, lsn};
         let idx = index();
         let oid = idx.oid().to_u32().to_string();
-        assert!(log_lines("bitbm25 claim:", || drop(Spi::get_one::<String>(&format!("SELECT bitbm25.test_claim_private({oid}::oid, 5)")))).is_empty(), "trace off");
-        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        assert!(log_lines("winnow claim:", || drop(Spi::get_one::<String>(&format!("SELECT winnow.test_claim_private({oid}::oid, 5)")))).is_empty(), "trace off");
+        Spi::run("SET winnow.trace_swaps = on").unwrap();
         let mut got = String::new();
-        let lines = log_lines("bitbm25 claim:", || got = Spi::get_one::<String>(&format!("SELECT bitbm25.test_claim_private({oid}::oid, 40)")).unwrap().unwrap());
+        let lines = log_lines("winnow claim:", || got = Spi::get_one::<String>(&format!("SELECT winnow.test_claim_private({oid}::oid, 40)")).unwrap().unwrap());
         assert_eq!(lines.len(), 1, "{lines:#?}");
         let owner: String = Spi::get_one("SELECT pg_current_xact_id()::xid::text").unwrap().unwrap();
         assert_eq!((field(&lines[0], "index"), field(&lines[0], "owner")), (oid.as_str(), owner.as_str()), "{}", lines[0]);

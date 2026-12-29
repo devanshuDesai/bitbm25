@@ -10,7 +10,7 @@
 
 ## Causes
 
-A TIN index option or value that pg_bitbm25 doesn't support yet.
+A TIN index option or value that pg_winnow doesn't support yet.
 
 ## Diagnose
 
@@ -25,5 +25,5 @@ segments a build makes, and merges never leave fewer (one name per setting, as P
 
 ```
 ERROR:  index option initial_segment_count is not supported yet
-HINT:  Use target_segment_count instead: it sets the segments a build makes, and merges never leave fewer.  See bitbm25 error option-unsupported.
+HINT:  Use target_segment_count instead: it sets the segments a build makes, and merges never leave fewer.  See winnow error option-unsupported.
 ```

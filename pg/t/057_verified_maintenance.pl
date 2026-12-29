@@ -6,7 +6,7 @@
 #       so a fresh session answers exactly. Positive control: a valid copy is kept (same inode),
 #       nothing logged.
 #   (b) S1 kept live across two attempts (RC-I18): an inserter merge cancelled at
-#       bitbm25-insert-merge-finished leaves its inputs in the manifest, and the next attempt, after
+#       winnow-insert-merge-finished leaves its inputs in the manifest, and the next attempt, after
 #       a query mapped S1 again, checksums it afresh (it is no longer the verified slot). Control:
 #       without the query the verified slot serves it and nothing is checksummed.
 #   (c) the rebuild race in a bulk delete: a damaged file found by the bulk delete's verification,
@@ -38,8 +38,8 @@ $node->init;
 $node->append_conf('postgresql.conf', "autovacuum = off\nshared_preload_libraries = 'injection_points'");
 $node->start;
 my $sql = sub { $node->safe_psql('postgres', $_[0]) };
-$sql->('CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points;');
-my $cache = $node->data_dir . '/bitbm25_cache';
+$sql->('CREATE EXTENSION pg_winnow; CREATE EXTENSION injection_points;');
+my $cache = $node->data_dir . '/winnow_cache';
 
 # a table `$t` whose index holds two segments: a build's (ids 1..2000) and a flush's
 sub two_segments
@@ -48,11 +48,11 @@ sub two_segments
 	$sql->(qq{
 		CREATE TABLE $t (id int, body text);
 		INSERT INTO $t SELECT g, 'w' || g % 10 || ' x' || g FROM generate_series(1, 2000) g;
-		CREATE INDEX ${t}_idx ON $t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
+		CREATE INDEX ${t}_idx ON $t USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
 		INSERT INTO $t SELECT g, 'w' || g % 10 || ' x' || g FROM generate_series(2001, 4000) g;
 		INSERT INTO $t VALUES (100001, 'flushed ' || repeat('pad ', 35000));
 	});
-	my $n = $sql->("SELECT bitbm25.test_segments('${t}_idx'::regclass)");
+	my $n = $sql->("SELECT winnow.test_segments('${t}_idx'::regclass)");
 	cmp_ok($n, '>=', 2, "$t: the index holds two segments at least");
 }
 
@@ -102,7 +102,7 @@ sub unit_sql
 	my ($t) = @_;
 	my ($from, $to) = ($next{$t}, $next{$t} + 32);
 	$next{$t} = $to + 1;
-	return "INSERT INTO $t (body) SELECT bitbm25.test_entropy_text(i, CASE WHEN i = $to THEN 76000 ELSE 2000 END) FROM generate_series($from, $to) i";
+	return "INSERT INTO $t (body) SELECT winnow.test_entropy_text(i, CASE WHEN i = $to THEN 76000 ELSE 2000 END) FROM generate_series($from, $to) i";
 }
 
 # a table `$t` whose index holds `$n` segments (one unit each, merging off while they are made), then
@@ -110,10 +110,10 @@ sub unit_sql
 sub merging_table
 {
 	my ($t, $n) = @_;
-	$sql->("CREATE TABLE $t (id serial, body text) WITH (vacuum_truncate = off, autovacuum_enabled = off); CREATE INDEX ${t}_idx ON $t USING bitbm25 (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false)");
+	$sql->("CREATE TABLE $t (id serial, body text) WITH (vacuum_truncate = off, autovacuum_enabled = off); CREATE INDEX ${t}_idx ON $t USING winnow (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false)");
 	$next{$t} = 1;
 	$sql->(unit_sql($t)) for 1 .. $n;
-	is($sql->("SELECT bitbm25.segment_count('${t}_idx'::regclass)"), $n, "$t: $n segments, the pending list empty");
+	is($sql->("SELECT winnow.segment_count('${t}_idx'::regclass)"), $n, "$t: $n segments, the pending list empty");
 	$sql->("ALTER INDEX ${t}_idx SET (merge_on_insert = true)");
 }
 
@@ -153,12 +153,12 @@ sub parked
 }
 
 sub row { my ($s, $q) = @_; return decode_json($s->query_safe("SELECT row_to_json(r)::text FROM ($q) r")) }
-sub last_merge { row($_[0], 'SELECT * FROM bitbm25.test_last_merge()') }
-sub merges { row($_[0], 'SELECT * FROM bitbm25.backend_merges()') }
-sub generation { $sql->("SELECT generation FROM bitbm25.measure_manifest_state('$_[0]_idx'::regclass)") }
+sub last_merge { row($_[0], 'SELECT * FROM winnow.test_last_merge()') }
+sub merges { row($_[0], 'SELECT * FROM winnow.backend_merges()') }
+sub generation { $sql->("SELECT generation FROM winnow.measure_manifest_state('$_[0]_idx'::regclass)") }
 # the manifest as `chain:exclusion:excluded` triples, oldest first
-sub manifest { my ($t) = @_; $sql->("SELECT coalesce(string_agg(chain_id || ':' || coalesce(exclusion_id::text, '-') || ':' || excluded, ',' ORDER BY ord), '') FROM (SELECT *, row_number() OVER () ord FROM bitbm25.test_manifest('${t}_idx'::regclass)) m") }
-sub mapping { my ($s, $t, $chain) = @_; return $s->query_safe("SELECT state || ',' || token FROM bitbm25.test_mapping_state('${t}_idx'::regclass, $chain)") }
+sub manifest { my ($t) = @_; $sql->("SELECT coalesce(string_agg(chain_id || ':' || coalesce(exclusion_id::text, '-') || ':' || excluded, ',' ORDER BY ord), '') FROM (SELECT *, row_number() OVER () ord FROM winnow.test_manifest('${t}_idx'::regclass)) m") }
+sub mapping { my ($s, $t, $chain) = @_; return $s->query_safe("SELECT state || ',' || token FROM winnow.test_mapping_state('${t}_idx'::regclass, $chain)") }
 
 # ---- (a) a competing destination
 # each case on its own two segments: a cleanup VACUUM reads (and so rebuilds) only the files of a
@@ -174,10 +174,10 @@ for my $valid (0, 1)
 	my $whole = slurp_file($s1);
 	unlink $s1 or die "no cache file $s1";
 	my $log = -s $node->logfile;
-	my $vac = parked_vacuum($ta, 'bitbm25-cache-build-after-copy');
-	$sql->("SELECT bitbm25.test_put_cache_file('${ta}_idx'::regclass, $chain, " . ($valid ? 'true' : 'false') . ")");
+	my $vac = parked_vacuum($ta, 'winnow-cache-build-after-copy');
+	$sql->("SELECT winnow.test_put_cache_file('${ta}_idx'::regclass, $chain, " . ($valid ? 'true' : 'false') . ")");
 	my $ino = (stat $s1)[1];
-	$resume->('bitbm25-cache-build-after-copy');
+	$resume->('winnow-cache-build-after-copy');
 	finish($vac);
 	if ($valid)
 	{
@@ -191,10 +191,10 @@ for my $valid (0, 1)
 		# the same inode)
 		ok(slurp_file($s1) eq $whole, "$case: the verified file replaced it");
 	}
-	is($sql->("SELECT bitbm25.test_segments('${ta}_idx'::regclass)"), 1, "$case: the run was merged");
+	is($sql->("SELECT winnow.test_segments('${ta}_idx'::regclass)"), 1, "$case: the run was merged");
 	is($count->($ta, 'x17'), $heap->($ta, 'x17'), "$case: a fresh session answers as the heap does");
 	is($count->($ta, 'w3'), $heap->($ta, 'w3'), "$case: and for a term in every segment");
-	$sql->("SELECT bitbm25.verify('${ta}_idx'::regclass)");
+	$sql->("SELECT winnow.verify('${ta}_idx'::regclass)");
 }
 
 # ---- (b) S1 kept live across two attempts (C13, RC-I18)
@@ -209,11 +209,11 @@ for my $evict (1, 0)
 	my $t = "tb$evict";
 	merging_table($t, 3);
 	my ($s, $pid) = session();
-	attach($s, 'bitbm25-insert-merge-finished');
+	attach($s, 'winnow-insert-merge-finished');
 	start($s, unit_sql($t));
-	parked($pid, 'bitbm25-insert-merge-finished', $case);
+	parked($pid, 'winnow-insert-merge-finished', $case);
 	$sql->("SELECT pg_cancel_backend($pid)");
-	$resume->('bitbm25-insert-merge-finished');
+	$resume->('winnow-insert-merge-finished');
 	like(stmt_end($s), qr/ERROR:  canceling statement due to user request/, "$case: the first attempt's statement is cancelled");
 	my $l1 = last_merge($s);
 	is($l1->{outcome}, 'interrupted', "$case: the first attempt ended interrupted, at its -finished park");
@@ -224,7 +224,7 @@ for my $evict (1, 0)
 	is($state1, 'verified', "$case: the cancelled attempt left S1's slot verified");
 	if ($evict)
 	{
-		$s->query_safe("SELECT bitbm25.test_forget_slots('${t}_idx'::regclass)");
+		$s->query_safe("SELECT winnow.test_forget_slots('${t}_idx'::regclass)");
 		$s->query_safe("SELECT count(*) FROM $t WHERE body ==> 'zzzzzzzz'");    # maps every segment of the index
 		my ($state2, $token2) = split /,/, mapping($s, $t, $s1);
 		is($state2, 'unverified', "$case: a query mapped S1 again, unverified");
@@ -237,7 +237,7 @@ for my $evict (1, 0)
 	my $checked = scalar(grep { $_ == $s1 } split /,/, $l2->{checksummed});
 	if ($evict) { is($checked, 1, "$case: and it checksummed S1 afresh ($l2->{checksummed})") }
 	else { is($checked, 0, "$case: it did not checksum S1: the verified slot serves it (checksummed: '$l2->{checksummed}')") }
-	$sql->("SELECT bitbm25.verify('${t}_idx'::regclass)");
+	$sql->("SELECT winnow.verify('${t}_idx'::regclass)");
 	$s->quit;
 }
 
@@ -250,19 +250,19 @@ if (want('c'))
 	system('cp', $s2, $s1) == 0 or die "cp: $!";    # the wrong segment's bytes, header-valid
 	$sql->('DELETE FROM tc WHERE id <= 30 AND id <> 17');
 	my $log = -s $node->logfile;
-	my $vac = parked_vacuum('tc', 'bitbm25-cache-build-after-copy');
-	$sql->("SELECT bitbm25.test_put_cache_file('tc_idx'::regclass, $chain, false)");
-	$resume->('bitbm25-cache-build-after-copy');
+	my $vac = parked_vacuum('tc', 'winnow-cache-build-after-copy');
+	$sql->("SELECT winnow.test_put_cache_file('tc_idx'::regclass, $chain, false)");
+	$resume->('winnow-cache-build-after-copy');
 	finish($vac);
 	ok($node->log_contains(qr/cache-file-mismatch/, $log), '(c) the damaged files are logged');
 	is($count->('tc', 'x17'), '1', '(c) row 17 stays found');
 	is($count->('tc', 'x18'), '0', '(c) a deleted row is gone');
 	is($count->('tc', 'w7'), $heap->('tc', 'w7'), '(c) a fresh session answers as the heap does');
-	$sql->("SELECT bitbm25.verify('tc_idx'::regclass)");
+	$sql->("SELECT winnow.verify('tc_idx'::regclass)");
 }
 
 # ---- (d) the inverse exclusion race (I15, finding 20)
-# VACUUM's bulk delete releases the structure lock at bitbm25-bulkdelete-unlocked, still holding the
+# VACUUM's bulk delete releases the structure lock at winnow-bulkdelete-unlocked, still holding the
 # merge lock; an inserter that bypasses the merge lock merges S1 away meanwhile (its statement's flush
 # is the generation's G1 + 1 and its merge G1 + 2). VACUUM retakes the lock and its exclusion swap is
 # refused atomically: it publishes its claims unused (G1 + 3) and leaves the segments and exclusions
@@ -276,31 +276,31 @@ if (want('d'))
 	$sql->("DELETE FROM td WHERE id BETWEEN $lo AND $hi");
 	my ($s1) = session();
 	my ($s2, $p2) = session();
-	$s1->query_safe('SET bitbm25.test_skip_merge_lock = on');
-	$s2->query_safe('SET bitbm25.test_unlock_before_exclusion_swap = on');
-	attach($s2, 'bitbm25-bulkdelete-unlocked');
+	$s1->query_safe('SET winnow.test_skip_merge_lock = on');
+	$s2->query_safe('SET winnow.test_unlock_before_exclusion_swap = on');
+	attach($s2, 'winnow-bulkdelete-unlocked');
 	my $g1 = generation('td');
 	start($s2, 'VACUUM (INDEX_CLEANUP on) td');
-	parked($p2, 'bitbm25-bulkdelete-unlocked', '(d) VACUUM');
+	parked($p2, 'winnow-bulkdelete-unlocked', '(d) VACUUM');
 	is(generation('td'), $g1, '(d) VACUUM has published nothing yet');
 	$s1->query_safe(unit_sql('td'));
 	is(merges($s1)->{merges}, 1, '(d) the inserter merged');
 	is(generation('td'), $g1 + 2, '(d) its flush and its merge are published: generation G1 + 2');
 	is(scalar(grep { (split /:/)[0] == $s1id } split /,/, manifest('td')), 0, "(d) S1 (chain $s1id) is gone from the manifest");
 	my $m2 = manifest('td');
-	$resume->('bitbm25-bulkdelete-unlocked');
-	like(stmt_end($s2), qr/ERROR:  bitbm25 index td_idx: the exclusions of this bulk delete were refused: a segment or its exclusion changed while they were written/, '(d) VACUUM fails with exclusions-refused');
+	$resume->('winnow-bulkdelete-unlocked');
+	like(stmt_end($s2), qr/ERROR:  winnow index td_idx: the exclusions of this bulk delete were refused: a segment or its exclusion changed while they were written/, '(d) VACUUM fails with exclusions-refused');
 	is(generation('td'), $g1 + 3, '(d) the refused exclusion swap published its claims unused: G1 + 3');
 	is(manifest('td'), $m2, "(d) the segment and exclusion identities are those at G1 + 2");
-	is($sql->("SELECT unaccounted FROM bitbm25.test_page_accounting('$idx'::regclass)"), '0', '(d) every page accounted for');
+	is($sql->("SELECT unaccounted FROM winnow.test_page_accounting('$idx'::regclass)"), '0', '(d) every page accounted for');
 	$sql->('VACUUM (INDEX_CLEANUP on) td');
-	is($sql->("SELECT sum(rows - excluded) FROM bitbm25.test_manifest('$idx'::regclass)"), 33 * 3 + 33 - 32, '(d) a normal VACUUM then leaves the merged output without the 32 rows');
+	is($sql->("SELECT sum(rows - excluded) FROM winnow.test_manifest('$idx'::regclass)"), 33 * 3 + 33 - 32, '(d) a normal VACUUM then leaves the merged output without the 32 rows');
 	# a word of a surviving row and one of a deleted row, each from the row's own text
-	my ($kept, $gone) = map { $sql->("SELECT w FROM regexp_split_to_table(bitbm25.test_entropy_text($_, 2000), ' ') w WHERE length(w) >= 5 LIMIT 1") } (1, $lo);
+	my ($kept, $gone) = map { $sql->("SELECT w FROM regexp_split_to_table(winnow.test_entropy_text($_, 2000), ' ') w WHERE length(w) >= 5 LIMIT 1") } (1, $lo);
 	cmp_ok($count->('td', $kept), '>=', 1, "(d) and the index answers: a surviving row's word ($kept) matches");
 	is($count->('td', $kept), $heap->('td', $kept), '(d) as many rows as the heap holds');
 	is($count->('td', $gone), $heap->('td', $gone), "(d) and a deleted row's word ($gone) as the heap does");
-	$sql->("SELECT bitbm25.verify('$idx'::regclass)");
+	$sql->("SELECT winnow.verify('$idx'::regclass)");
 	$_->quit for ($s1, $s2);
 }
 
@@ -325,13 +325,13 @@ if (want('e'))
 	my ($w) = session();
 	my ($r) = session();
 	# a word the rows hold (of row 50, which the cycles' deletes reach only after the reader's ten)
-	my $word = $sql->("SELECT w FROM regexp_split_to_table(bitbm25.test_entropy_text(50, 2000), ' ') w WHERE length(w) >= 5 LIMIT 1");
+	my $word = $sql->("SELECT w FROM regexp_split_to_table(winnow.test_entropy_text(50, 2000), ' ') w WHERE length(w) >= 5 LIMIT 1");
 	$r->query_safe("BEGIN ISOLATION LEVEL REPEATABLE READ");
 	my $n0 = $r->query_safe("SELECT count(*) FROM (SELECT id FROM te WHERE body ==> '$word') x");
 	cmp_ok($n0, '>=', 1, "(e) the reader's word ($word) matches $n0 rows");
 	$r->query_safe("DECLARE c CURSOR FOR SELECT id FROM te WHERE body ==> '$word'");
 	$r->query_safe("FETCH 1 FROM c");
-	my $reader0 = $r->query_safe("SELECT slots FROM bitbm25.measure_mappings('$idx'::regclass)");
+	my $reader0 = $r->query_safe("SELECT slots FROM winnow.measure_mappings('$idx'::regclass)");
 	cmp_ok($reader0, '>=', 1, "(e) the reader's cursor holds $reader0 mappings");
 	my ($worst, $maxslots, $unlinked, $examined, $most) = (0, 0, 0, 0, 0);
 	for my $cycle (1 .. $cycles)
@@ -341,18 +341,18 @@ if (want('e'))
 		$w->query_safe(unit_sql('te'));
 		my $m1 = merges($w);
 		$examined++ if $m1->{left_over_budget} > $m0->{left_over_budget};
-		my ($slots, $unl) = split /,/, $w->query_safe("SELECT slots || ',' || unlinked FROM bitbm25.measure_mappings('$idx'::regclass)");
-		my $live = $sql->("SELECT count(*) + count(exclusion_id) FROM bitbm25.test_manifest('$idx'::regclass)");
+		my ($slots, $unl) = split /,/, $w->query_safe("SELECT slots || ',' || unlinked FROM winnow.measure_mappings('$idx'::regclass)");
+		my $live = $sql->("SELECT count(*) + count(exclusion_id) FROM winnow.test_manifest('$idx'::regclass)");
 		$worst = $slots - $live if $slots - $live > $worst;
 		$maxslots = $slots if $slots > $maxslots;
 		$unlinked += $unl;
 		$sql->("DELETE FROM te WHERE id IN (SELECT id FROM te ORDER BY id LIMIT 4)");
 		$sql->('VACUUM te');
-		my $left = $sql->("SELECT count(*) FROM bitbm25.test_manifest('$idx'::regclass)");
+		my $left = $sql->("SELECT count(*) FROM winnow.test_manifest('$idx'::regclass)");
 		$most = $left if $left > $most;
 		if ($cycle == 10)
 		{
-			cmp_ok($r->query_safe("SELECT slots FROM bitbm25.measure_mappings('$idx'::regclass)"), '>=', $reader0, "(e) the reader's mappings are still there after ten cycles of merges: a cursor keeps its own");
+			cmp_ok($r->query_safe("SELECT slots FROM winnow.measure_mappings('$idx'::regclass)"), '>=', $reader0, "(e) the reader's mappings are still there after ten cycles of merges: a cursor keeps its own");
 			is($r->query_safe("SELECT count(*) FROM (SELECT id FROM te WHERE body ==> '$word') x"), $n0, "(e) and the reader's query still answers for its snapshot ($n0 rows)");
 			$r->query_safe('CLOSE c; COMMIT');
 			$r->quit;    # now: its timer runs on while it idles and quit checks it, and the cycles left can outlast it
@@ -364,7 +364,7 @@ if (want('e'))
 	cmp_ok($examined, '>=', int($cycles / 4), "(e) on the odd cycles the attempt mostly examined its run and left it over budget ($examined of " . int($cycles / 2) . ' times)');
 	is(merges($w)->{attempts}, $cycles, '(e) one attempt per cycle');
 	cmp_ok(merges($w)->{merges}, '>', 0, '(e) the even ones merged');
-	$sql->("SELECT bitbm25.verify('$idx'::regclass)");
+	$sql->("SELECT winnow.verify('$idx'::regclass)");
 	$w->quit;
 }
 
@@ -378,33 +378,33 @@ if (want('f'))
 {
 	two_segments('tf');
 	my %before = map { chain_of($_) => 1 } files('tf');
-	my @inputs = split /\n/, $sql->("SELECT chain_id FROM bitbm25.test_manifest('tf_idx'::regclass) ORDER BY chain_id");
+	my @inputs = split /\n/, $sql->("SELECT chain_id FROM winnow.test_manifest('tf_idx'::regclass) ORDER BY chain_id");
 	my ($win) = session();
-	$win->query_safe('SET bitbm25.test_skip_merge_lock = on');
+	$win->query_safe('SET winnow.test_skip_merge_lock = on');
 	map { is((split /,/, mapping($win, 'tf', $_))[0], 'absent', "(f) the winner has no slot for input $_ yet") } @inputs;
 	my $log = -s $node->logfile;
-	my $vac = parked_vacuum('tf', 'bitbm25-vacuum-merge-before-swap');
-	my $out = $win->query_safe("SELECT outcome FROM bitbm25.test_merge_run('tf_idx'::regclass, ARRAY[" . join(',', @inputs) . "]::int8[], false, 1::int8 << 40, 1::int8 << 32)");
+	my $vac = parked_vacuum('tf', 'winnow-vacuum-merge-before-swap');
+	my $out = $win->query_safe("SELECT outcome FROM winnow.test_merge_run('tf_idx'::regclass, ARRAY[" . join(',', @inputs) . "]::int8[], false, 1::int8 << 40, 1::int8 << 32)");
 	is($out, 'merged', '(f) the competing session merged first');
 	map { is((split /,/, mapping($win, 'tf', $_))[0], 'absent', "(f) the winner's slot for input $_ is absent after its publication") } @inputs;
-	$resume->('bitbm25-vacuum-merge-before-swap');
+	$resume->('winnow-vacuum-merge-before-swap');
 	finish($vac);
 	my $text = slurp_file($node->logfile, $log);
 	ok($text =~ /a merge's swap was refused/, '(f) VACUUM logs its refused swap');
 	my ($refused) = $text =~ /a merge's swap was refused[^\n]*output=(\d+)/;
 	ok(defined $refused, '(f) the line names the output VACUUM wrote' . (defined $refused ? " (chain $refused)" : ''));
-	is($sql->("SELECT bitbm25.test_segments('tf_idx'::regclass)"), '1', '(f) the competing merge\'s output alone is in the manifest');
-	my ($survivor) = split /\n/, $sql->("SELECT chain_id FROM bitbm25.test_manifest('tf_idx'::regclass)");
+	is($sql->("SELECT winnow.test_segments('tf_idx'::regclass)"), '1', '(f) the competing merge\'s output alone is in the manifest');
+	my ($survivor) = split /\n/, $sql->("SELECT chain_id FROM winnow.test_manifest('tf_idx'::regclass)");
 	my @new = grep { !$before{chain_of($_)} } files('tf');
 	is(scalar(@new), 1, '(f) exactly one new cache file') or diag("@new");
 	is(chain_of($new[0] // ''), $survivor, "(f) its chain id is the surviving segment's ($survivor)");
 	is(scalar(grep { defined $refused && chain_of($_) == $refused } files('tf')), 0, '(f) and no file stays for the refused output');
-	is($sql->("SELECT unaccounted FROM bitbm25.test_page_accounting('tf_idx'::regclass)"), '0', '(f) every page accounted for: the refused claims are free');
+	is($sql->("SELECT unaccounted FROM winnow.test_page_accounting('tf_idx'::regclass)"), '0', '(f) every page accounted for: the refused claims are free');
 	is(mapping($win, 'tf', $survivor) =~ /^absent/ ? 'absent' : 'mapped', 'absent', '(f) the winner has not mapped the output yet');
 	is($win->query_safe("SELECT count(*) FROM tf WHERE body ==> 'w5'"), $heap->('tf', 'w5'), '(f) a query in the winner answers as the heap does');
 	isnt((split /,/, mapping($win, 'tf', $survivor))[0], 'absent', '(f) and maps the output (the remapping control)');
 	is($count->('tf', 'w5'), $heap->('tf', 'w5'), '(f) the index answers as the heap does');
-	$sql->("SELECT bitbm25.verify('tf_idx'::regclass)");
+	$sql->("SELECT winnow.verify('tf_idx'::regclass)");
 	$sql->('VACUUM tf');
 	is($count->('tf', 'x2500'), '1', '(f) a later VACUUM leaves it exact');
 	$win->quit;
@@ -420,16 +420,16 @@ if (want('g'))
 {
 	my ($rows, $keep, $cycles) = (4000, 6, 40);
 	my $idx = 'tg_idx';
-	$sql->("CREATE TABLE tg (id int, body text) WITH (autovacuum_enabled = off, vacuum_index_cleanup = on); CREATE INDEX $idx ON tg USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)");
+	$sql->("CREATE TABLE tg (id int, body text) WITH (autovacuum_enabled = off, vacuum_index_cleanup = on); CREATE INDEX $idx ON tg USING winnow (body) WITH (max_mutable_segment_size = 67108864)");
 	my $batch = sub { my ($n) = @_; $sql->("INSERT INTO tg SELECT i, 'x' || i || ' y' || i * 7 || ' z' || i * 13 || ' common' FROM generate_series($n * $rows + 1, ($n + 1) * $rows) i") };
-	my $segments = sub { $sql->("SELECT count(*) FROM bitbm25.test_manifest('$idx'::regclass)") };
+	my $segments = sub { $sql->("SELECT count(*) FROM winnow.test_manifest('$idx'::regclass)") };
 	for my $n (0 .. $keep - 1)
 	{
 		$batch->($n);
 		$sql->("SET maintenance_work_mem = '64kB'; VACUUM tg");    # flushed, nothing merged
 	}
 	is($segments->(), $keep, "(g) $keep segments of $rows rows each");
-	my ($one, $two) = map { $sql->("SELECT bitbm25.test_prepare_run('$idx'::regclass, (SELECT array_agg(chain_id) FROM (SELECT chain_id FROM bitbm25.test_manifest('$idx'::regclass) ORDER BY chain_id LIMIT $_) x))") } (1, 2);
+	my ($one, $two) = map { $sql->("SELECT winnow.test_prepare_run('$idx'::regclass, (SELECT array_agg(chain_id) FROM (SELECT chain_id FROM winnow.test_manifest('$idx'::regclass) ORDER BY chain_id LIMIT $_) x))") } (1, 2);
 	my $kb = 4096 + int((3 * $one + $two) / 4 / 1024);
 	my ($most, @size) = (0);
 	for my $cycle (1 .. $cycles)
@@ -444,7 +444,7 @@ if (want('g'))
 	cmp_ok($most, '<=', $keep + 1, "(g) at most $most segments after any of $cycles VACUUMs at $kb kB, for $keep batches of live rows (a merge of one estimated at $one bytes, of two at $two)");
 	cmp_ok($size[-1], '<=', 1.25 * $size[9], "(g) the index is $size[-1] bytes after $cycles VACUUMs, $size[9] after 10");
 	is($count->('tg', 'common'), $heap->('tg', 'common'), '(g) and answers as the heap does');
-	$sql->("SELECT bitbm25.verify('$idx'::regclass)");
+	$sql->("SELECT winnow.verify('$idx'::regclass)");
 }
 
 done_testing();

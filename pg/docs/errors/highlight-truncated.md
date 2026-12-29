@@ -16,16 +16,16 @@ The field's analyzer stacks tokens (`ngram`, `edge_ngram`, Jieba's search mode),
 
 ## Diagnose
 
-`bitbm25.highlight_info(document, query => ...)` returns `truncated` and `read_bytes`, which says where marking stopped; the NOTICE's DETAIL gives the bytes read and the document's bytes.
+`winnow.highlight_info(document, query => ...)` returns `truncated` and `read_bytes`, which says where marking stopped; the NOTICE's DETAIL gives the bytes read and the document's bytes.
 
 ## Fix
 
-Highlight an expression column with a non-stacking analysis, for example an index field `bitbm25.alias(body, 'plain')` with `tokenizer = 'unicode'`, or highlight shorter texts.
+Highlight an expression column with a non-stacking analysis, for example an index field `winnow.alias(body, 'plain')` with `tokenizer = 'unicode'`, or highlight shorter texts.
 
 ## Example
 
 ```
 NOTICE:  a document was highlighted only in part
 DETAIL:  only the first 349525 of 400007 bytes of a document were highlighted (the field's analyzer stacks tokens)
-HINT:  use bitbm25.highlight_info to see where; highlight an expression column with a non-stacking analysis, e.g. bitbm25.alias(body, 'plain').  See bitbm25 error highlight-truncated.
+HINT:  use winnow.highlight_info to see where; highlight an expression column with a non-stacking analysis, e.g. winnow.alias(body, 'plain').  See winnow error highlight-truncated.
 ```

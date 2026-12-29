@@ -10,7 +10,7 @@ the engine's message, naming the construct
 
 ## Causes
 
-The statement uses a construct that a later parity piece of pg_bitbm25 adds; the engine recognizes it but doesn't run it yet.
+The statement uses a construct that a later parity piece of pg_winnow adds; the engine recognizes it but doesn't run it yet.
 
 ## Diagnose
 
@@ -24,5 +24,5 @@ Rewrite the statement without the construct, or wait for the release that adds i
 
 ```
 ERROR:  ...
-HINT:  Rewrite the statement without the construct the message names.  See bitbm25 error not-supported-yet.
+HINT:  Rewrite the statement without the construct the message names.  See winnow error not-supported-yet.
 ```

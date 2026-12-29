@@ -1,14 +1,14 @@
-# TIN queries run against Lead and against pg_bitbm25 (t/030_lead_compat.pl), one a line:
+# TIN queries run against Lead and against pg_winnow (t/030_lead_compat.pl), one a line:
 #   same<TAB>query      both return the same rows, on every table pair
-#   refused<TAB>query   valid TIN that pg_bitbm25 doesn't support yet: its error is
+#   refused<TAB>query   valid TIN that pg_winnow doesn't support yet: its error is
 #                       tinql-unsupported-construct (none since query shape, piece 3)
-#   differs<TAB>query<TAB>reason   a known, documented difference from Lead: pg_bitbm25 answers,
+#   differs<TAB>query<TAB>reason   a known, documented difference from Lead: pg_winnow answers,
 #                       Lead's rows are only noted
 #   error<TAB>query     text both reject (only that both reject is asserted)
-#   superset<TAB>query<TAB>equivalent   Lead rejects the query, pg_bitbm25 accepts it (the
+#   superset<TAB>query<TAB>equivalent   Lead rejects the query, pg_winnow accepts it (the
 #                       query-language spec's calls) with the rows Lead gives the equivalent
 # The corpus is fixtures/tin-analysis/corpus.txt and oracle::corpus rows (terms t0 to t299).
-# Lines with a fuzzy term run under SET bitbm25.fuzzy_transposition_cost = 2 (TIN's, Lead's only).
+# Lines with a fuzzy term run under SET winnow.fuzzy_transposition_cost = 2 (TIN's, Lead's only).
 # A line may end with only=<table>,...: the tables it applies to (`...` is punctuation, which drops
 # out, under the default tokenizer, and a term under whitespace).
 same	t1

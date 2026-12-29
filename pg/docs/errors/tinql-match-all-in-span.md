@@ -24,6 +24,6 @@ Put a term, phrase or list there; to exclude documents use `* AND NOT x`.
 
 ```
 ERROR:  * matches documents, not positions: put a term, phrase or list here; to exclude documents use * AND NOT x
-HINT:  Put a term, phrase or list where the * stands, or write * AND NOT x to exclude documents.  See bitbm25 error tinql-match-all-in-span.
-CONTEXT:  bitbm25 query text, character 10: a NEAR/3 *
+HINT:  Put a term, phrase or list where the * stands, or write * AND NOT x to exclude documents.  See winnow error tinql-match-all-in-span.
+CONTEXT:  winnow query text, character 10: a NEAR/3 *
 ```

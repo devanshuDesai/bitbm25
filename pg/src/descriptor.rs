@@ -7,7 +7,7 @@
 use std::ffi::CStr;
 use std::sync::Arc;
 
-use bitbm25::{ColumnKind, ColumnSpec, FieldSpec, Params, PositionGaps, SchemaId};
+use winnow::{ColumnKind, ColumnSpec, FieldSpec, Params, PositionGaps, SchemaId};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
@@ -137,7 +137,7 @@ impl ColumnTable {
 /// (ascending key tuples, `count - 1` of them), then one more of keys with a NULL, last.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Ranges {
-    pub(crate) cuts: Vec<Vec<bitbm25::Value<'static>>>,
+    pub(crate) cuts: Vec<Vec<winnow::Value<'static>>>,
     pub(crate) count: u16,
 }
 
@@ -145,8 +145,8 @@ impl Ranges {
     /// The range of `key` (one value per key column): the number of cuts at or below it in
     /// Postgres's order, column by column, so a key equal to a cut belongs to the range above it;
     /// a key with a NULL: the NULL range, `count`.
-    pub(crate) fn range_of(&self, key: &[bitbm25::Value]) -> u16 {
-        if key.iter().any(|v| matches!(v, bitbm25::Value::Null)) {
+    pub(crate) fn range_of(&self, key: &[winnow::Value]) -> u16 {
+        if key.iter().any(|v| matches!(v, winnow::Value::Null)) {
             return self.count;
         }
         let n = self.cuts.partition_point(|c| key_cmp(c, key) != std::cmp::Ordering::Greater);
@@ -158,7 +158,7 @@ impl Ranges {
     /// in every row puts every row in the NULL range; otherwise a NULL anywhere, or a cut whose
     /// first column falls within the first column's bounds (where a later column decides), leaves
     /// the segment unplaced. Exact for a one-column key: a segment inside one range is placed.
-    pub(crate) fn place(&self, bounds: &[bitbm25::ColumnBounds]) -> Option<u16> {
+    pub(crate) fn place(&self, bounds: &[winnow::ColumnBounds]) -> Option<u16> {
         let g = self.group(bounds)?;
         (g.lo == g.hi && (!g.nulls || g.lo == self.count)).then_some(g.lo)
     }
@@ -168,18 +168,18 @@ impl Ranges {
     /// segment within one range of a one-column key), and whether a key column holds a NULL. A
     /// key column NULL in every row: the NULL range alone. None when the bounds tell nothing (no
     /// row). Segments of one group merge into a segment of that group, never wider.
-    pub(crate) fn group(&self, bounds: &[bitbm25::ColumnBounds]) -> Option<Group> {
+    pub(crate) fn group(&self, bounds: &[winnow::ColumnBounds]) -> Option<Group> {
         self.group_of(&bounds.iter().map(|b| (b.min_max.as_ref().map(|(min, max)| (min, max)), b.nulls)).collect::<Vec<_>>())
     }
 
     /// `group`, from bounds read in place.
-    pub(crate) fn group_in_place(&self, bounds: &[bitbm25::ColumnBoundsRef]) -> Option<Group> {
+    pub(crate) fn group_in_place(&self, bounds: &[winnow::ColumnBoundsRef]) -> Option<Group> {
         self.group_of(&bounds.iter().map(|b| (b.min_max.as_ref().map(|(min, max)| (min, max)), b.nulls)).collect::<Vec<_>>())
     }
 
     /// `group`, from each key column's least and greatest value, and whether it holds a NULL.
     #[allow(clippy::type_complexity)]
-    fn group_of<'b, 'v>(&self, bounds: &[(Option<(&'b bitbm25::Value<'v>, &'b bitbm25::Value<'v>)>, bool)]) -> Option<Group> {
+    fn group_of<'b, 'v>(&self, bounds: &[(Option<(&'b winnow::Value<'v>, &'b winnow::Value<'v>)>, bool)]) -> Option<Group> {
         use std::cmp::Ordering::{Equal, Less};
         if bounds.iter().any(|b| b.0.is_none() && b.1) {
             return Some(Group { lo: self.count, hi: self.count, nulls: true });
@@ -201,7 +201,7 @@ impl Ranges {
         w.u16(self.count);
         w.u32(self.cuts.len() as u32);
         for c in &self.cuts {
-            let t = bitbm25::SortTuple { keys: c.iter().cloned().map(bitbm25::SortValue::Value).collect(), id: 0 }.to_bytes();
+            let t = winnow::SortTuple { keys: c.iter().cloned().map(winnow::SortValue::Value).collect(), id: 0 }.to_bytes();
             w.u32(t.len() as u32);
             w.0.extend_from_slice(&t);
         }
@@ -214,12 +214,12 @@ impl Ranges {
                 let n = r.u32() as usize;
                 let Some((b, rest)) = r.0.split_at_checked(n) else { corrupt("cut short".into()) };
                 r.0 = rest;
-                let t = bitbm25::SortTuple::from_bytes(b).unwrap_or_else(|e| corrupt(format!("a partition_by cut: {e}")));
+                let t = winnow::SortTuple::from_bytes(b).unwrap_or_else(|e| corrupt(format!("a partition_by cut: {e}")));
                 t.keys
                     .into_iter()
                     .map(|k| match k {
-                        bitbm25::SortValue::Value(v) => v,
-                        bitbm25::SortValue::Score(_) => corrupt("a partition_by cut holds a score".into()),
+                        winnow::SortValue::Value(v) => v,
+                        winnow::SortValue::Score(_) => corrupt("a partition_by cut holds a score".into()),
                     })
                     .collect()
             })
@@ -237,12 +237,12 @@ pub(crate) struct Group {
 }
 
 /// Two key tuples in Postgres's order, column by column (`Value::pg_cmp`).
-pub(crate) fn key_cmp(a: &[bitbm25::Value], b: &[bitbm25::Value]) -> std::cmp::Ordering {
+pub(crate) fn key_cmp(a: &[winnow::Value], b: &[winnow::Value]) -> std::cmp::Ordering {
     for (x, y) in a.iter().zip(b) {
         match x.pg_cmp(y) {
             Some(std::cmp::Ordering::Equal) => {}
             Some(o) => return o,
-            None => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("partition_by key values {x:?} and {y:?} have no order")).hint("This is a bug in pg_bitbm25; please report it.").raise(),
+            None => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("partition_by key values {x:?} and {y:?} have no order")).hint("This is a bug in pg_winnow; please report it.").raise(),
         }
     }
     a.len().cmp(&b.len())
@@ -289,7 +289,7 @@ fn scalar_kind(t: pg_sys::Oid, typmod: i32) -> Option<ColumnKind> {
     })
 }
 
-/// The kind of a column under `bitbm25_column_ops`: a scalar, a range over one, or an array of
+/// The kind of a column under `winnow_column_ops`: a scalar, a range over one, or an array of
 /// scalars (multi-valued).
 fn column_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> (ColumnKind, bool) {
     use pg_sys::*;
@@ -316,11 +316,11 @@ fn column_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> (ColumnKind, bool) 
         }
     }
     let hint = match t {
-        TEXTOID | TEXTARRAYOID => format!("Text is a searchable field by default; for exact values write ({column} bitbm25_keyword_ops)."),
+        TEXTOID | TEXTARRAYOID => format!("Text is a searchable field by default; for exact values write ({column} winnow_keyword_ops)."),
         VARCHARARRAYOID => format!("Index the expression ({column}::text[]) instead."),
         _ => "The supported kinds are integers, floats, numeric, bool, uuid, date, timestamp, timestamptz, their ranges and arrays, text, and jsonb.".to_string(),
     };
-    refuse("column-type-unsupported", format!("bitbm25 can't cover column \"{column}\" of type {}", type_name(t, typmod)), hint)
+    refuse("column-type-unsupported", format!("winnow can't cover column \"{column}\" of type {}", type_name(t, typmod)), hint)
 }
 
 /// Column `i` of `desc`, as Postgres's macro TupleDescAttr finds it (18 keeps them after the compact ones).
@@ -358,7 +358,7 @@ pub(crate) enum Opclass {
 }
 
 /// The opclass kind of index column `i`, from its opclass input type (and, for the two
-/// `anyelement` opclasses, its family: `bitbm25_column_ops` is the default one).
+/// `anyelement` opclasses, its family: `winnow_column_ops` is the default one).
 pub(crate) fn opclass_of(index: &PgRelation, i: usize) -> Opclass {
     // SAFETY: an open index's per-column opclass input types and families, one per key column.
     unsafe {
@@ -382,7 +382,7 @@ impl FieldDesc {
             column,
             analyzer: f.analyzer.to_string(),
             search_analyzer: f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(),
-            analysis_version: bitbm25::ANALYSIS_VERSION,
+            analysis_version: winnow::ANALYSIS_VERSION,
             k1: f.params.k1,
             b: f.params.b,
             positions: f.positions,
@@ -416,7 +416,7 @@ impl FieldDesc {
 
     /// The engine's spec of a field with these settings.
     pub(crate) fn spec(&self) -> FieldSpec {
-        let parse = |a: &str| a.parse::<bitbm25::Analyzer>().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let parse = |a: &str| a.parse::<winnow::Analyzer>().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         let mut s = FieldSpec::new(parse(&self.analyzer));
         s.search_analyzer = (!self.search_analyzer.is_empty()).then(|| parse(&self.search_analyzer));
         s.params = Params { k1: self.k1, b: self.b };
@@ -460,7 +460,7 @@ fn resolve_partition_by(want: &str, names: &[String], fields: &[FieldDesc], colu
                 };
                 bad(
                     format!("Column \"{name}\" is a keyword under collation \"{coll}\", whose order isn't bytewise."),
-                    format!("Index it with COLLATE \"C\" (or \"POSIX\"), as in ({name} COLLATE \"C\" bitbm25_keyword_ops): key ranges follow Postgres's order, which only those collations give bytewise."),
+                    format!("Index it with COLLATE \"C\" (or \"POSIX\"), as in ({name} COLLATE \"C\" winnow_keyword_ops): key ranges follow Postgres's order, which only those collations give bytewise."),
                 )
             }
             _ => {}
@@ -472,7 +472,7 @@ fn resolve_partition_by(want: &str, names: &[String], fields: &[FieldDesc], colu
 
 impl BaseDescriptor {
     /// Resolves an index's definition: one field per text column, one column per keyword or
-    /// typed column, and the jsonb columns (refusing what bitbm25 can't cover).
+    /// typed column, and the jsonb columns (refusing what winnow can't cover).
     pub(crate) fn from_catalog(index: &PgRelation) -> BaseDescriptor {
         let o = crate::options::from_relation(index);
         let (mut fields, mut columns, mut json_columns) = (Vec::new(), Vec::new(), Vec::new());
@@ -497,10 +497,10 @@ impl BaseDescriptor {
                         _ if type_name(t, -1) == "citext" => refuse(
                             "keyword-citext",
                             format!("column \"{name}\" is citext, whose equality is case-insensitive"),
-                            format!("Index ({name}::text) bitbm25_keyword_ops, or lower({name}) for case-insensitive values."),
+                            format!("Index ({name}::text) winnow_keyword_ops, or lower({name}) for case-insensitive values."),
                         ),
-                        pg_sys::VARCHARARRAYOID => refuse("column-type-unsupported", format!("bitbm25 can't cover column \"{name}\" of type character varying[]"), format!("Index the expression ({name}::text[]) instead.")),
-                        _ => refuse("column-type-unsupported", format!("bitbm25_keyword_ops can't cover column \"{name}\" of type {}", type_name(t, typmod)), "bitbm25_keyword_ops covers text, varchar and text[].".to_string()),
+                        pg_sys::VARCHARARRAYOID => refuse("column-type-unsupported", format!("winnow can't cover column \"{name}\" of type character varying[]"), format!("Index the expression ({name}::text[]) instead.")),
+                        _ => refuse("column-type-unsupported", format!("winnow_keyword_ops can't cover column \"{name}\" of type {}", type_name(t, typmod)), "winnow_keyword_ops covers text, varchar and text[].".to_string()),
                     };
                     columns.push(ColumnDesc { column, kind: ColumnKind::Keyword, pg_type: t, typmod, collation, multi });
                 }
@@ -663,7 +663,7 @@ fn scalar_kind_in(r: &mut In, k: u8) -> ColumnKind {
 }
 
 fn corrupt(what: String) -> ! {
-    Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 schema descriptor is corrupt").detail(what).hint("Run REINDEX INDEX on the index.").raise()
+    Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "winnow schema descriptor is corrupt").detail(what).hint("Run REINDEX INDEX on the index.").raise()
 }
 
 impl Descriptor {
@@ -711,7 +711,7 @@ impl Descriptor {
 
     /// The key range of a row's engine column values (`Ranges::range_of` over `key_columns`);
     /// 0 without `partition_by`.
-    pub(crate) fn range_of_row(&self, key_cols: &[usize], values: &[bitbm25::Value<'static>]) -> u16 {
+    pub(crate) fn range_of_row(&self, key_cols: &[usize], values: &[winnow::Value<'static>]) -> u16 {
         match &self.ranges {
             Some(r) if !key_cols.is_empty() => r.range_of(&key_cols.iter().map(|&c| values[c].clone()).collect::<Vec<_>>()),
             _ => 0,
@@ -729,7 +729,7 @@ impl Descriptor {
         Out(&mut o).u32(version);
         if version != UNPARTITIONED && self.base.partition_by.is_empty() {
             // ranges without columns: nothing reads them; a bug if ever written
-            Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "a bitbm25 descriptor with key ranges and no partition_by columns".to_string()).hint("This is a bug in pg_bitbm25; please report it.").raise();
+            Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "a winnow descriptor with key ranges and no partition_by columns".to_string()).hint("This is a bug in pg_winnow; please report it.").raise();
         }
         self.base.encode(&mut o);
         let mut w = Out(&mut o);
@@ -849,7 +849,7 @@ impl Descriptor {
     }
 
     /// The engine's schema: every field and column, the order field, and the identity.
-    pub(crate) fn engine_schema(&self) -> bitbm25::Schema {
+    pub(crate) fn engine_schema(&self) -> winnow::Schema {
         #[cfg(any(test, feature = "pg_test"))]
         crate::testing::count_engine_schema();
         let mut fields = Vec::with_capacity(self.field_count());
@@ -859,7 +859,7 @@ impl Descriptor {
             let spec = j.spec();
             fields.extend(self.paths.iter().map(|_| spec.clone()));
         }
-        let mut s = bitbm25::Schema::new(self.id(), fields, self.engine_columns());
+        let mut s = winnow::Schema::new(self.id(), fields, self.engine_columns());
         s.order_field = self.order_field;
         s
     }
@@ -884,21 +884,21 @@ impl Descriptor {
 
     /// A builder for a segment of this descriptor (a jsonb-only index's before any path is
     /// discovered has no field and no column: its rows are ids only, NULL on every path found later).
-    pub(crate) fn builder(&self) -> bitbm25::Builder {
+    pub(crate) fn builder(&self) -> winnow::Builder {
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         crate::mutations::apply_test_limits();
-        let b = bitbm25::Builder::new(self.build_options()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let b = winnow::Builder::new(self.build_options()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         b.interrupt(crate::diag::engine_interrupt)
     }
 
     /// `builder`, for CREATE INDEX and REINDEX: the order of its rows doesn't depend on the scan's.
-    pub(crate) fn build_builder(&self) -> bitbm25::Builder {
+    pub(crate) fn build_builder(&self) -> winnow::Builder {
         self.builder().as_one_build()
     }
 
     /// The options every segment of the index is built with.
-    pub(crate) fn build_options(&self) -> bitbm25::BuildOptions {
-        let mut b = bitbm25::BuildOptions::default();
+    pub(crate) fn build_options(&self) -> winnow::BuildOptions {
+        let mut b = winnow::BuildOptions::default();
         b.tuning = self.base.tuning.clone();
         b.schema = Some(self.engine_schema());
         b
@@ -973,7 +973,7 @@ type DescriptorKey = (u32, u32, u32, u64, u64);
 
 thread_local! {
     static DESCRIPTORS: std::cell::RefCell<std::collections::HashMap<DescriptorKey, Arc<Descriptor>>> = std::cell::RefCell::new(std::collections::HashMap::new());
-    static SCHEMAS: std::cell::RefCell<Vec<(std::sync::Weak<Descriptor>, Arc<bitbm25::Schema>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCHEMAS: std::cell::RefCell<Vec<(std::sync::Weak<Descriptor>, Arc<winnow::Schema>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn descriptor_key(rel: &PgRelation, meta: &crate::page::meta::Meta) -> DescriptorKey {
@@ -990,7 +990,7 @@ pub(crate) fn cached_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta
 }
 
 /// The engine schema `engine_schema_of` would return, if it was built: no analyzer parsed.
-pub(crate) fn cached_engine_schema(d: &Arc<Descriptor>) -> Option<Arc<bitbm25::Schema>> {
+pub(crate) fn cached_engine_schema(d: &Arc<Descriptor>) -> Option<Arc<winnow::Schema>> {
     let me = Arc::downgrade(d);
     SCHEMAS.with(|c| c.borrow().iter().find(|(w, _)| w.ptr_eq(&me)).map(|(_, s)| s.clone()))
 }
@@ -1026,7 +1026,7 @@ pub(crate) fn try_read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Me
     crate::testing::count_descriptor_read();
     let bytes = crate::page::chain::read_chain(rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks)?;
     let d = Arc::new(Descriptor::decode(bytes.as_ref(), &crate::row::key_types(rel)));
-    if d.base.fields.iter().chain(&d.base.json).any(|f| f.analysis_version != bitbm25::ANALYSIS_VERSION) {
+    if d.base.fields.iter().chain(&d.base.json).any(|f| f.analysis_version != winnow::ANALYSIS_VERSION) {
         crate::view::reindex_needed();
     }
     DESCRIPTORS.with(|c| {
@@ -1039,7 +1039,7 @@ pub(crate) fn try_read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Me
 
 /// The engine schema of a cached descriptor, built once per descriptor (analyzers parsed once),
 /// not at every scan.
-pub(crate) fn engine_schema_of(d: &Arc<Descriptor>) -> Arc<bitbm25::Schema> {
+pub(crate) fn engine_schema_of(d: &Arc<Descriptor>) -> Arc<winnow::Schema> {
     SCHEMAS.with(|c| {
         let mut c = c.borrow_mut();
         let me = Arc::downgrade(d);
@@ -1057,12 +1057,12 @@ pub(crate) fn engine_schema_of(d: &Arc<Descriptor>) -> Arc<bitbm25::Schema> {
 /// descriptor, beside its engine schema (`engine_schema_of`), and one `RowScratch`, shrunk back to
 /// 1 MiB after a row that grew it past that.
 struct RowAnalyzers {
-    analyzers: Vec<(std::sync::Weak<Descriptor>, Arc<bitbm25::RowAnalyzer>)>,
-    scratch: bitbm25::RowScratch,
+    analyzers: Vec<(std::sync::Weak<Descriptor>, Arc<winnow::RowAnalyzer>)>,
+    scratch: winnow::RowScratch,
 }
 
 thread_local! {
-    static ROW_ANALYZERS: std::cell::RefCell<RowAnalyzers> = std::cell::RefCell::new(RowAnalyzers { analyzers: Vec::new(), scratch: bitbm25::RowScratch::new() });
+    static ROW_ANALYZERS: std::cell::RefCell<RowAnalyzers> = std::cell::RefCell::new(RowAnalyzers { analyzers: Vec::new(), scratch: winnow::RowScratch::new() });
 }
 
 /// The most a backend's `RowScratch` keeps between rows.
@@ -1070,7 +1070,7 @@ const SCRATCH_KEPT: usize = 1 << 20;
 
 /// Runs `f` with `desc`'s row analyzer and the backend's scratch. Analyzers of descriptors no
 /// longer in use are dropped first.
-pub(crate) fn with_row_analyzer<T>(desc: &Arc<Descriptor>, f: impl FnOnce(&bitbm25::RowAnalyzer, &mut bitbm25::RowScratch) -> T) -> T {
+pub(crate) fn with_row_analyzer<T>(desc: &Arc<Descriptor>, f: impl FnOnce(&winnow::RowAnalyzer, &mut winnow::RowScratch) -> T) -> T {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::apply_test_limits();
     let me = Arc::downgrade(desc);
@@ -1080,7 +1080,7 @@ pub(crate) fn with_row_analyzer<T>(desc: &Arc<Descriptor>, f: impl FnOnce(&bitbm
         let a = match c.analyzers.iter().find(|(w, _)| w.ptr_eq(&me)) {
             Some((_, a)) => a.clone(),
             None => {
-                let a = Arc::new(bitbm25::RowAnalyzer::new(engine_schema_of(desc)));
+                let a = Arc::new(winnow::RowAnalyzer::new(engine_schema_of(desc)));
                 c.analyzers.push((me, a.clone()));
                 a
             }
@@ -1103,7 +1103,7 @@ pub(crate) fn row_analyzer_bytes() -> (Vec<usize>, usize) {
         let mut c = c.borrow_mut();
         c.analyzers.retain(|(w, _)| w.strong_count() > 0);
         let fields = c.analyzers.iter().filter_map(|(w, _)| w.upgrade()).map(|d| d.field_count()).collect::<Vec<_>>();
-        let each = std::mem::size_of::<bitbm25::RowAnalyzer>() + 2 * std::mem::size_of::<usize>();
+        let each = std::mem::size_of::<winnow::RowAnalyzer>() + 2 * std::mem::size_of::<usize>();
         (fields, c.scratch.retained_bytes() + c.analyzers.len() * each)
     })
 }
@@ -1132,9 +1132,9 @@ pub(crate) fn fresh(index: &PgRelation) -> Descriptor {
 pub(crate) fn publish(index: &PgRelation, _guard: &crate::page::manifest::StructureGuard, d: &Descriptor) {
     PUBLISHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (chain, _crc, claim) = crate::page::chain::write_exact(index, crate::page::stamp::Kind::Schema, &d.encode(), || ());
-    crate::inject::injection_point(c"bitbm25-schema-after-write");
+    crate::inject::injection_point(c"winnow-schema-after-write");
     crate::page::manifest::swap(index, crate::page::manifest::Delta::ReplaceSchema { chain, claim });
-    crate::inject::injection_point(c"bitbm25-schema-after-swap");
+    crate::inject::injection_point(c"winnow-schema-after-swap");
 }
 
 /// FNV-1a 64, as the fingerprint uses, streamed.

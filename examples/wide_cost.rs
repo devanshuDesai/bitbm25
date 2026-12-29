@@ -9,7 +9,7 @@
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
-use bitbm25::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, Pred, Query, Schema, SchemaId, Search, Segment, SortKey, TextValue, Value, Weighting};
+use winnow::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, Pred, Query, Schema, SchemaId, Search, Segment, SortKey, TextValue, Value, Weighting};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();

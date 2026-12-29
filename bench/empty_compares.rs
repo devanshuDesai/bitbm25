@@ -6,7 +6,7 @@
 //! `terms`: patterns that must look at each of 1,000,000 terms. `filters`: a keyword filter over
 //! 1,000,000 rows, in a column kept as codes and in one kept as its values. `rows`: builds, merges and
 //! aggregates of 200,000 rows, a quarter of them '' or none. `keys`: a map from text keys to counts,
-//! as `bitbm25.facet` keeps them, and one whose empty keys borrow a static, at a mapped address. The
+//! as `winnow.facet` keeps them, and one whose empty keys borrow a static, at a mapped address. The
 //! engine still compares nothing in the last two: they show what that costs on a given machine.
 //!
 //! Each line is a case: the median of the rounds in ms, half the range between the quartiles, its
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Instant;
 
-use bitbm25::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Merge, Part, Pred, Query, Schema, SchemaId, Search, Segment, TextValue, Value};
+use winnow::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Merge, Part, Pred, Query, Schema, SchemaId, Search, Segment, TextValue, Value};
 
 #[cfg(target_os = "macos")]
 fn instructions() -> u64 {
@@ -94,7 +94,7 @@ fn terms(c: &Cases) {
 /// `n` rows of a keyword column of 1,000 values, every fourth '' if `empty`, as a segment that keeps
 /// them as codes, or as each row's value if `plain`.
 fn keywords(from: u64, n: u64, plain: bool, empty: bool) -> Segment {
-    bitbm25::force_plain_columns(plain);
+    winnow::force_plain_columns(plain);
     let mut o = BuildOptions::default();
     o.schema = Some(Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Keyword, false)]));
     let mut b = Builder::new(o).unwrap();
@@ -103,7 +103,7 @@ fn keywords(from: u64, n: u64, plain: bool, empty: bool) -> Segment {
         b.add_row(i, &[Some(TextValue::One("x"))], &[Value::Keyword(Cow::Owned(k))]).unwrap();
     }
     let s = b.finish().unwrap();
-    bitbm25::force_plain_columns(false);
+    winnow::force_plain_columns(false);
     s
 }
 

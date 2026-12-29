@@ -1,7 +1,7 @@
 # A Postgres ERROR raised while the index holds a buffer's content lock (write-path plan Task 9
 # Step 0, ruling R34, reviews C7 and C11). errfinish zeroes InterruptHoldoffCount before its
 # longjmp, so the buffer released as the Rust frames unwind must not resume interrupts once more
-# than they were held. The point `bitbm25-extend-locked`, at the start of `extend` (under the
+# than they were held. The point `winnow-extend-locked`, at the start of `extend` (under the
 # exclusive metapage in both callers), raises a native ERROR (injection_points' `error` action):
 # (a) VACUUM's cleanup flush claims pages, extending a fresh index's file;
 # (b) a fresh index's first pending append extends it;
@@ -31,12 +31,12 @@ $node->init;
 $node->append_conf('postgresql.conf', "autovacuum = off\nrestart_after_crash = on\nshared_preload_libraries = 'injection_points'");
 $node->start;
 my $q = sub { $node->safe_psql('postgres', $_[0]) };
-$q->(q{CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points});
-if ($q->(q{SELECT to_regproc('bitbm25.test_holdoff_count') IS NULL}) eq 't' && !$ENV{BITBM25_INJECTION}) {
+$q->(q{CREATE EXTENSION pg_winnow; CREATE EXTENSION injection_points});
+if ($q->(q{SELECT to_regproc('winnow.test_holdoff_count') IS NULL}) eq 't' && !$ENV{WINNOW_INJECTION}) {
 	$node->stop;
 	plan skip_all => 'needs an install built with injection points';
 }
-my $point = 'bitbm25-extend-locked';
+my $point = 'winnow-extend-locked';
 
 # A session of its own and its backend's pid.
 sub session {
@@ -74,7 +74,7 @@ my %shape = (
 	flush => {
 		setup => sub { "INSERT INTO $_[0] SELECT g, 'w' || g % 10 || ' pending' FROM generate_series(1, 100) g" },
 		stmt => sub { "VACUUM $_[0]" },
-		check => sub { "SELECT count(*) || ' ' || (bitbm25.index_info('$_[0]_idx'::regclass)->'pending'->>'rows') FROM $_[0] WHERE body ==> 'pending'" },
+		check => sub { "SELECT count(*) || ' ' || (winnow.index_info('$_[0]_idx'::regclass)->'pending'->>'rows') FROM $_[0] WHERE body ==> 'pending'" },
 		want => '100 0',
 	},
 	# (b) the first row of a fresh index: its append takes the list's first page
@@ -94,7 +94,7 @@ sub error_case {
 	my ($s, $pid) = session();
 	my $log = -s $node->logfile;
 	my $create = $temp ? 'CREATE TEMP TABLE' : 'CREATE TABLE';
-	$s->query_safe("$create $t (id int, body text); CREATE INDEX ${t}_idx ON $t USING bitbm25 (body)");
+	$s->query_safe("$create $t (id int, body text); CREATE INDEX ${t}_idx ON $t USING winnow (body)");
 	my $setup = $c->{setup}->($t);
 	$s->query_safe($setup) if $setup;
 	$s->query_safe("SELECT injection_points_set_local(); SELECT injection_points_attach('$point', 'error')") if $attach;
@@ -109,7 +109,7 @@ sub error_case {
 	is($out, $pid, "$name: the same backend answers") or diag($err);
 	$node->poll_query_until('postgres', undef, '');
 	ok(!$node->log_contains(qr/TRAP:|terminated by signal|reinitializing/, $log), "$name: no TRAP, no crash, no restart in the server log");
-	($out, $err) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');
+	($out, $err) = run_in($s, 'SELECT winnow.test_holdoff_count()');
 	is($out, '0', "$name: the hold-off count is 0") or diag($err);
 	my ($ok, $how) = cancel_serviced($s, $pid);
 	ok($ok, "$name: a cancel is serviced within 5 s") or diag($how);
@@ -120,7 +120,7 @@ sub error_case {
 	}
 	($out, $err) = run_in($s, $c->{check}->($t));
 	is($out, $c->{want}, "$name: its rows are found") or diag($err);
-	($out, $err) = run_in($s, "SELECT bitbm25.verify('${t}_idx'::regclass)");
+	($out, $err) = run_in($s, "SELECT winnow.verify('${t}_idx'::regclass)");
 	is($err, '', "$name: verify is clean");
 	eval { $s->quit };
 }
@@ -136,14 +136,14 @@ error_case('(b)', 'b', 'append', 0, 1);
 	my ($s, $pid) = session();
 	$s->query_safe(q{
 		CREATE TEMP TABLE c (id int, body text);
-		CREATE INDEX c_idx ON c USING bitbm25 (body) WITH (max_mutable_segment_size = 131072);
+		CREATE INDEX c_idx ON c USING winnow (body) WITH (max_mutable_segment_size = 131072);
 		INSERT INTO c SELECT g, 'w' || g % 10 || ' ' || repeat('pad', 100) FROM generate_series(1, 2000) g;
 	});
-	cmp_ok($s->query_safe(q{SELECT bitbm25.index_info('c_idx'::regclass)->'segments'->>'count'}), '>', 0, '(c) the inserts flushed');
+	cmp_ok($s->query_safe(q{SELECT winnow.index_info('c_idx'::regclass)->'segments'->>'count'}), '>', 0, '(c) the inserts flushed');
 	$s->query_safe(q{DELETE FROM c WHERE id % 3 = 0; VACUUM c});
 	is($s->query_safe(q{SELECT (SELECT count(*) FROM c WHERE body ==> 'w1') = (SELECT count(*) FROM c WHERE body LIKE 'w1 %')}), 't', '(c) queries find the rows');
-	$s->query_safe(q{SELECT bitbm25.verify('c_idx'::regclass)});
-	my ($out, $err) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');
+	$s->query_safe(q{SELECT winnow.verify('c_idx'::regclass)});
+	my ($out, $err) = run_in($s, 'SELECT winnow.test_holdoff_count()');
 	is($out, '0', '(c) the hold-off count is 0') or diag($err);
 	my ($ok, $how) = cancel_serviced($s, $pid);
 	ok($ok, '(c) a cancel is serviced within 5 s') or diag($how);
@@ -159,7 +159,7 @@ error_case('(d) append', 'd_append', 'append', 1, 1);
 # sweep's case: its reads of the metapage and the manifest run under `catching` (cache.rs).
 $q->(q{
 	CREATE TABLE e (id int, body text);
-	CREATE INDEX e_idx ON e USING bitbm25 (body);
+	CREATE INDEX e_idx ON e USING winnow (body);
 	INSERT INTO e SELECT g, 'w' || g % 10 FROM generate_series(1, 10) g;
 });
 for my $c (['(e)', 'false', qr/^raised under the metapage$/], ['(f)', 'true', qr/could not read block/]) {
@@ -167,11 +167,11 @@ for my $c (['(e)', 'false', qr/^raised under the metapage$/], ['(f)', 'true', qr
 	my ($s, $pid) = session();
 	my $log = -s $node->logfile;
 	$s->query_safe('BEGIN');
-	my ($before) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');
+	my ($before) = run_in($s, 'SELECT winnow.test_holdoff_count()');
 	like($before // '', qr/^\d+$/, "$name: the hold-off count before the call is a number");
-	my ($out, $err) = run_in($s, "SELECT bitbm25.test_raise_under_buffer('e_idx'::regclass, $native)");
+	my ($out, $err) = run_in($s, "SELECT winnow.test_raise_under_buffer('e_idx'::regclass, $native)");
 	like($out, $want, "$name: the error is caught") or diag($err);
-	($out, $err) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');
+	($out, $err) = run_in($s, 'SELECT winnow.test_holdoff_count()');
 	is($out, $before, "$name: the hold-off count is as before the call") or diag($err);
 	$node->poll_query_until('postgres', undef, '');
 	ok(!$node->log_contains(qr/TRAP:|terminated by signal|reinitializing/, $log), "$name: no TRAP, no crash, no restart in the server log");

@@ -1,16 +1,16 @@
-# bitbm25.index_info
+# winnow.index_info
 
 ## Signature
 
 ```sql
-bitbm25.index_info(index regclass) RETURNS jsonb
+winnow.index_info(index regclass) RETURNS jsonb
 ```
 
 STABLE, PARALLEL RESTRICTED.
 
 ## Arguments
 
-- `index`: a bitbm25 index.
+- `index`: a winnow index.
 
 ## Returns
 
@@ -19,9 +19,9 @@ What the index is and holds: `index`, `table`, `extension_version` (running), `f
 ## Example
 
 ```sql
-SELECT bitbm25.index_info('posts_body_idx') -> 'segments';
+SELECT winnow.index_info('posts_body_idx') -> 'segments';
 ```
 
 ## Errors
 
-`not-a-bitbm25-index`, `permission-denied` (needs SELECT on the table or every indexed column), `reindex-required` (an unsupported metapage layout, descriptor encoding or analysis version, or a segment version in a segment it opens: the first 64 it lists, or every one with `partition_by` ranges; it doesn't decode exclusions).
+`not-a-winnow-index`, `permission-denied` (needs SELECT on the table or every indexed column), `reindex-required` (an unsupported metapage layout, descriptor encoding or analysis version, or a segment version in a segment it opens: the first 64 it lists, or every one with `partition_by` ranges; it doesn't decode exclusions).

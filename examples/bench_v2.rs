@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use std::borrow::Cow;
 
-use bitbm25::{Agg, AggOutput, Aggregated, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, GroupKey, Part, PositionGaps, Pred, Query, RangeFlags, RangeOp, RangeValue, Schema, SchemaId, Search, Segment, SortKey, TapeId, Tapes, TextValue, TinqlOptions, Value, Visibility, Weighting};
+use winnow::{Agg, AggOutput, Aggregated, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, GroupKey, Part, PositionGaps, Pred, Query, RangeFlags, RangeOp, RangeValue, Schema, SchemaId, Search, Segment, SortKey, TapeId, Tapes, TextValue, TinqlOptions, Value, Visibility, Weighting};
 
 /// Instructions this process has retired so far (macOS `proc_pid_rusage`, `ri_instructions`).
 #[cfg(target_os = "macos")]
@@ -48,7 +48,7 @@ fn instructions() -> Option<u64> {
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    bitbm25::force_plain_columns(std::env::var("PLAIN").is_ok_and(|p| p == "1"));
+    winnow::force_plain_columns(std::env::var("PLAIN").is_ok_and(|p| p == "1"));
     let docs: usize = args[2].parse().expect("a doc count");
     // a corpus shorter than <docs> is read again from the start (the ids stay distinct)
     let all: Vec<String> = BufReader::new(std::fs::File::open(&args[1])?).lines().take(docs).collect::<Result<_, _>>()?;
@@ -468,7 +468,7 @@ fn spilled(name: &str, reps: usize, all: &Search, aggs: &[Agg], keys: &[GroupKey
     let (before, t0) = (instructions(), Instant::now());
     let (mut last, mut groups) = (None, 0);
     for _ in 0..reps {
-        let mut tapes = FileTapes { dir: std::env::temp_dir().join(format!("bitbm25-bench-{}", std::process::id())), tapes: Vec::new() };
+        let mut tapes = FileTapes { dir: std::env::temp_dir().join(format!("winnow-bench-{}", std::process::id())), tapes: Vec::new() };
         std::fs::create_dir_all(&tapes.dir)?;
         groups = match all.aggregate_spilling(aggs, keys, budget, &mut AllVisible, &mut tapes)? {
             Aggregated::Whole(out) => std::hint::black_box(out).groups.len(),
@@ -574,8 +574,8 @@ impl Visibility for HalfVisible {
 }
 
 struct NoThreshold;
-impl bitbm25::SharedThreshold for NoThreshold {
-    fn get(&self) -> Option<bitbm25::SortTuple> {
+impl winnow::SharedThreshold for NoThreshold {
+    fn get(&self) -> Option<winnow::SortTuple> {
         None
     }
 }

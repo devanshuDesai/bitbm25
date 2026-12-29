@@ -90,7 +90,7 @@ impl Diag {
         let character = text[..start].chars().count() + 1;
         let upto: Vec<char> = text[..end].chars().collect();
         let shown: String = upto[upto.len().saturating_sub(60)..].iter().collect();
-        self.query = Some((format!("bitbm25 query text, character {character}: {shown}"), cursor));
+        self.query = Some((format!("winnow query text, character {character}: {shown}"), cursor));
         self
     }
 
@@ -107,10 +107,10 @@ impl Diag {
     #[cfg(not(test))]
     fn report(self) -> ! {
         let hint = match &self.hint {
-            Some(h) => format!("{}  See bitbm25 error {}.", h.trim_end_matches('.').to_string() + ".", self.id),
-            None => format!("See bitbm25 error {}.", self.id),
+            Some(h) => format!("{}  See winnow error {}.", h.trim_end_matches('.').to_string() + ".", self.id),
+            None => format!("See winnow error {}.", self.id),
         };
-        let mut report = ErrorReport::new(self.code, self.message, "bitbm25").set_hint(hint);
+        let mut report = ErrorReport::new(self.code, self.message, "winnow").set_hint(hint);
         if let Some(d) = self.detail {
             report = report.set_detail(d);
         }
@@ -141,10 +141,10 @@ impl Diag {
 
     fn emit(self, level: PgLogLevel) {
         let hint = match &self.hint {
-            Some(h) => format!("{}  See bitbm25 error {}.", h.trim_end_matches('.').to_string() + ".", self.id),
-            None => format!("See bitbm25 error {}.", self.id),
+            Some(h) => format!("{}  See winnow error {}.", h.trim_end_matches('.').to_string() + ".", self.id),
+            None => format!("See winnow error {}.", self.id),
         };
-        let mut report = ErrorReport::new(self.code, self.message, "bitbm25").set_hint(hint);
+        let mut report = ErrorReport::new(self.code, self.message, "winnow").set_hint(hint);
         if let Some(d) = self.detail {
             report = report.set_detail(d);
         }
@@ -324,7 +324,7 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("value-out-of-range", "value-out-of-range", ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "Use a value within the range the detail gives."),
         ("weight-out-of-range", "weight-out-of-range", ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "Use a finite weight within the range the detail gives."),
         // piece 4 part B: `rescore` refuses term edits beside a DisMax, and the two edits together
-        ("score-option-conflict", "score-option-conflict", ERRCODE_INVALID_PARAMETER_VALUE, "Keep one of term_add and term_replace; term edits can't be combined with bitbm25.disjunction_max."),
+        ("score-option-conflict", "score-option-conflict", ERRCODE_INVALID_PARAMETER_VALUE, "Keep one of term_add and term_replace; term edits can't be combined with winnow.disjunction_max."),
         ("builder-limit", "builder-limit", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "The detail names the limit and what exceeded it."),
         // the write path: a row's analyzed record (its writer refuses what its reader would), its
         // room, and positions past the builder's 32 bits (a row an earlier version indexed
@@ -333,12 +333,12 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("row-too-large", "row-too-large", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "The row's analyzed terms pass the room of one record: shorten or split it."),
         ("row-positions-over-limit", "row-positions-over-limit", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "Shorten or split the row; a row an earlier version indexed past the limit needs deleting or shortening, then REINDEX INDEX on the index."),
         ("exclusion-foreign", "index-corrupted", ERRCODE_INDEX_CORRUPTED, "Run REINDEX INDEX on the index."),
-        ("filter-type-mismatch", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
-        ("order-too-many-keys", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
-        ("order-unsupported-column", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
-        ("stats-missing-term", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
+        ("filter-type-mismatch", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
+        ("order-too-many-keys", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
+        ("order-unsupported-column", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
+        ("stats-missing-term", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
         // fixes-fr2 F2: an analyzer yielded more than the highlight's heap bound proved it can
-        ("highlight-analysis-past-bound", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement and the field's analysis."),
+        ("highlight-analysis-past-bound", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement and the field's analysis."),
         ("invalid-input", "invalid-input", ERRCODE_INVALID_PARAMETER_VALUE, "Check the value the message names."),
         ("tinql-syntax-error", "query-syntax", ERRCODE_SYNTAX_ERROR, "Fix the query text at the position shown; the docs page lists TINQL's syntax."),
         ("not-supported-yet", "not-supported-yet", ERRCODE_FEATURE_NOT_SUPPORTED, "Rewrite the statement without the construct the message names."),
@@ -347,28 +347,28 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("merge-memory-budget", "merge-memory-budget", ERRCODE_OUT_OF_MEMORY, "Raise maintenance_work_mem (SET maintenance_work_mem = '1GB') and run the statement again."),
         // the prepared merge (write-path R14): its output past the cap, a batch past its bound
         ("merge-scratch-limit", "merge-scratch-limit", ERRCODE_DISK_FULL, "The segments stay unmerged; raise the index's max_merged_segment_size to merge them into larger segments."),
-        ("merge-batch-bound", "merge-batch-bound", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
+        ("merge-batch-bound", "merge-batch-bound", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
         ("analyzer-config-invalid", "option-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Check the index's analyzer options; the message names the one refused."),
         // the analysis piece: a tokenizer behind a cargo feature this build lacks (the HINT names
         // the feature: `raise_engine`), and the synonym functions' refusals
-        ("analyzer-not-built", "analyzer-not-built", ERRCODE_FEATURE_NOT_SUPPORTED, "Install a pg_bitbm25 built with the cargo feature the detail names, or choose another tokenizer."),
+        ("analyzer-not-built", "analyzer-not-built", ERRCODE_FEATURE_NOT_SUPPORTED, "Install a pg_winnow built with the cargo feature the detail names, or choose another tokenizer."),
         ("synonym-rule-invalid", "synonym-rule-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Fix the rule the detail names: write a, b, c or x, y => p, q r, with \\, for a comma in a term."),
         ("synonym-argument-invalid", "synonym-argument-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Pass the arguments the message asks for."),
         ("synonym-too-many-alternatives", "synonym-too-many-alternatives", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "Call it again with max_alternatives set to the needed number the detail gives."),
         // the extension keeps no engine Collection, so a collection's lock or commit error is a bug
-        ("collection-locked", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
-        ("commit-durability-unknown", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
+        ("collection-locked", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
+        ("commit-durability-unknown", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
         // a span whose expanded children regroup differently: an engine bug
-        ("internal-span-groups", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
+        ("internal-span-groups", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
         // the descriptor never builds a range of ranges, nor recognition a key the engine can't
         // group by
-        ("column-kind-unsupported", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
-        ("group-key-unsupported", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
+        ("column-kind-unsupported", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
+        ("group-key-unsupported", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
         // the scan opens every search whose covered values it reads with rows (`with_rows`)
-        ("values-without-locations", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
+        ("values-without-locations", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_winnow; please report it with the statement."),
         // fallbacks: the aggregate scan raises the first as Postgres's `out of memory`, the second as
         // Postgres raises its cause (`raise_aggregate_error`)
-        ("agg-memory-exceeded", "agg-memory-exceeded", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "SET bitbm25.enable_aggregate_scan = off, or raise work_mem."),
+        ("agg-memory-exceeded", "agg-memory-exceeded", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "SET winnow.enable_aggregate_scan = off, or raise work_mem."),
         ("pushed-expression-error", "pushed-expression-error", ERRCODE_DATA_EXCEPTION, "The pushed GROUP BY expression raised this on a stored value, as Postgres would on that row; check the data or the expression."),
     ]
 };
@@ -389,12 +389,12 @@ pub(crate) fn engine_mapping(id: &str, query: bool) -> (PgSqlErrorCode, &'static
 /// Raises an engine error as a Postgres error, from its `Diagnostic` payload.
 pub(crate) fn raise_engine(e: io::Error, at: EngineAt) -> ! {
     let query = matches!(at, EngineAt::Query { .. });
-    match bitbm25::diagnostic(&e) {
-        Some(bitbm25::Diagnostic::Incompatible(i)) => Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "the index was built by another version of pg_bitbm25; run REINDEX")
+    match winnow::diagnostic(&e) {
+        Some(winnow::Diagnostic::Incompatible(i)) => Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "the index was built by another version of pg_winnow; run REINDEX")
             .detail(format!("{i}"))
             .hint("Run REINDEX INDEX on the index (rebuilds every row; blocks writes while it runs).")
             .raise(),
-        Some(bitbm25::Diagnostic::Refused { id, construct, span, values }) => {
+        Some(winnow::Diagnostic::Refused { id, construct, span, values }) => {
             if *id == "interrupted" {
                 // SAFETY: raises the pending cancel or timeout, if any, as Postgres's own error.
                 unsafe { pg_sys::ProcessInterrupts() };
@@ -402,7 +402,7 @@ pub(crate) fn raise_engine(e: io::Error, at: EngineAt) -> ! {
             let (code, ours, hint) = engine_mapping(id, query);
             let feature = values.iter().find(|v| v.0 == "feature" && *id == "analyzer-not-built");
             let hint = match feature {
-                Some((_, f)) => format!("Install a pg_bitbm25 built with the cargo feature {f} (release packages have every analysis feature but lindera-zh), or choose another tokenizer."),
+                Some((_, f)) => format!("Install a pg_winnow built with the cargo feature {f} (release packages have every analysis feature but lindera-zh), or choose another tokenizer."),
                 None => hint.to_string(),
             };
             let mut d = Diag::new(ours, code, construct.clone()).hint(hint);
@@ -436,8 +436,8 @@ pub(crate) fn raise_engine(e: io::Error, at: EngineAt) -> ! {
 /// The engine's leaf number an error found while a search was built names (`("leaf", n)`), when
 /// the error is about that leaf's query: not for `invalid-input`, a host inconsistency.
 pub(crate) fn query_leaf(e: &io::Error) -> Option<usize> {
-    match bitbm25::diagnostic(e)? {
-        bitbm25::Diagnostic::Refused { id, values, .. } if *id != "invalid-input" => values.iter().find(|(k, _)| *k == "leaf")?.1.parse().ok(),
+    match winnow::diagnostic(e)? {
+        winnow::Diagnostic::Refused { id, values, .. } if *id != "invalid-input" => values.iter().find(|(k, _)| *k == "leaf")?.1.parse().ok(),
         _ => None,
     }
 }
@@ -454,7 +454,7 @@ fn raise_kind(e: io::Error, at: EngineAt) -> ! {
         // an allocation the engine refused is PostgreSQL's `out of memory`, wherever it is raised (F12)
         io::ErrorKind::OutOfMemory => out_of_memory(msg),
         io::ErrorKind::Interrupted => canceled(),
-        _ => raise_io("read or write a file of a bitbm25 index", e),
+        _ => raise_io("read or write a file of a winnow index", e),
     };
     match at {
         EngineAt::Query { text, cursor, relation: Some((heap, index)), .. } => d.query_span(text, 0..text.len(), cursor).relation(heap, index).raise(),
@@ -542,7 +542,7 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
         false => format!("'{}'", s.replace('\'', "''")),
     };
     let create = format!(
-        "CREATE INDEX CONCURRENTLY {} ON {} USING bitbm25 ({}) WITH ({}){}{};",
+        "CREATE INDEX CONCURRENTLY {} ON {} USING winnow ({}) WITH ({}){}{};",
         d.new,
         d.table,
         columns.join(", "),
@@ -677,7 +677,7 @@ fn index_def(index: pg_sys::Oid) -> IndexDef {
                               JOIN pg_catalog.pg_namespace cn ON cn.oid = oc.opcnamespace WHERE oc.oid = i.indclass[k - 1]),
                         (SELECT a.attoptions FROM pg_catalog.pg_attribute a WHERE a.attrelid = i.indexrelid AND a.attnum = k),
                         EXISTS (SELECT FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_amproc ap ON ap.amprocfamily = oc.opcfamily
-                              JOIN pg_catalog.pg_proc pr ON pr.oid = ap.amproc WHERE oc.oid = i.indclass[k - 1] AND pr.proname = 'bitbm25_text_options')
+                              JOIN pg_catalog.pg_proc pr ON pr.oid = ap.amproc WHERE oc.oid = i.indclass[k - 1] AND pr.proname = 'winnow_text_options')
                  FROM pg_catalog.pg_index i, pg_catalog.generate_series(1, i.indnkeyatts) k WHERE i.indexrelid = {oid} ORDER BY k"
             ), None, &[])
             .expect("the index's columns")

@@ -24,5 +24,5 @@ Use a value within the range.
 
 ```
 ERROR:  ...
-HINT:  Use a value within the range the detail gives.  See bitbm25 error value-out-of-range.
+HINT:  Use a value within the range the detail gives.  See winnow error value-out-of-range.
 ```

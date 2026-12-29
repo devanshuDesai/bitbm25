@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::{incompatible, invalid, merge_plan, replace_file, AllVisible, Analyzer, Builder, Exclusion, Merge, Params, Part, Query, Replace, Search, Segment, SegmentStats};
 
 const MANIFEST_VERSION: u32 = 2;
-const MANIFEST_HEADER: &str = "bitbm25-collection 2";
+const MANIFEST_HEADER: &str = "winnow-collection 2";
 
 // ponytail: merges run inside commit on a fixed 2 threads, leaving the other cores to queries; make it
 // a setting if hosts need to trade commit time against query latency differently.
@@ -125,10 +125,10 @@ impl Collection {
         let text = fs::read_to_string(&manifest)?;
         let mut lines = text.lines();
         let num = |line: Option<&str>, key: &str| line.and_then(|l| l.strip_prefix(key)).and_then(|v| v.parse().ok()).ok_or_else(|| invalid("bad MANIFEST"));
-        match lines.next().and_then(|l| l.strip_prefix("bitbm25-collection ")).map(str::parse::<u32>) {
+        match lines.next().and_then(|l| l.strip_prefix("winnow-collection ")).map(str::parse::<u32>) {
             Some(Ok(MANIFEST_VERSION)) => {}
             Some(Ok(v)) => return Err(incompatible("collection", v, MANIFEST_VERSION..=MANIFEST_VERSION)),
-            _ => return Err(invalid("not a bitbm25 collection")),
+            _ => return Err(invalid("not a winnow collection")),
         }
         let next_id = num(lines.next(), "next_id ")?;
         let next_file = num(lines.next(), "next_file ")?;
@@ -813,7 +813,7 @@ mod tests {
     fn old_manifest_refused_as_incompatible() {
         let dir = TempPath::new("old-manifest");
         std::fs::create_dir_all(&dir.0).unwrap();
-        std::fs::write(dir.0.join("MANIFEST"), "bitbm25-collection 1\nnext_id 0\nnext_file 0\n").unwrap();
+        std::fs::write(dir.0.join("MANIFEST"), "winnow-collection 1\nnext_id 0\nnext_file 0\n").unwrap();
         let e = Collection::open(&dir.0).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         let Some(crate::Diagnostic::Incompatible(i)) = crate::diagnostic(&e) else { panic!("an Incompatible payload") };

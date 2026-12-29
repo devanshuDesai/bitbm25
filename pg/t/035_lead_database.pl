@@ -45,7 +45,7 @@ for my $end ('exit 0;', 'die "failing on purpose\n";') {
 	} else {
 		isnt($status, 0, 'the failed test still fails');
 	}
-	like($db, qr/^bitbm25_lead_\d+_\d+$/, "$end: it worked in a database of its own ($db)");
+	like($db, qr/^winnow_lead_\d+_\d+$/, "$end: it worked in a database of its own ($db)");
 	is($lead->safe_psql('postgres', 'SELECT string_agg(datname, \' \' ORDER BY datname) FROM pg_database'), $databases, "$end: and dropped it at exit");
 	my (undef, $sentinel) = $lead->psql('postgres', 'SELECT sentinel FROM docs');
 	is($sentinel, 'keep', "$end: the postgres database's docs is untouched");
@@ -60,7 +60,7 @@ close($f);
 for my $env ([PGHOSTADDR => '::1'], [PGSERVICE => 'elsewhere', PGSERVICEFILE => $service]) {
 	my ($status, $db, $err) = lead_test('exit 0;', @$env);
 	is($status, 0, "$env->[0] exported: the test still reaches the Lead server ($err)");
-	like($db, qr/^bitbm25_lead_\d+_\d+$/, "$env->[0] exported: and works in a database of its own");
+	like($db, qr/^winnow_lead_\d+_\d+$/, "$env->[0] exported: and works in a database of its own");
 }
 is($lead->safe_psql('postgres', 'SELECT string_agg(datname, \' \' ORDER BY datname) FROM pg_database'), $databases, 'and every run dropped its database');
 

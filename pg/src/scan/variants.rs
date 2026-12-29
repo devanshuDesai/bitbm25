@@ -1,4 +1,4 @@
-//! `bitbm25.score`'s options (piece 4 part B, spec "Scoring controls"): how the planner records a
+//! `winnow.score`'s options (piece 4 part B, spec "Scoring controls"): how the planner records a
 //! call's options for its scan, and the checks shared by planning (constants) and scan start
 //! (expressions over parameters).
 
@@ -157,7 +157,7 @@ pub(crate) struct Scores {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Resolved {
     pub(crate) dense_ratio: Option<f32>,
-    pub(crate) edit: Option<bitbm25::TermEdit>,
+    pub(crate) edit: Option<winnow::TermEdit>,
     pub(crate) variants: Vec<(Option<f64>, Option<f64>)>,
     pub(crate) max: bool,
     pub(crate) explain: bool,
@@ -226,8 +226,8 @@ impl Scores {
             conflict(true);
         }
         let edit = match (add, replace) {
-            (Some(a), _) => Some(bitbm25::TermEdit::Add(a)),
-            (_, Some(r)) => Some(bitbm25::TermEdit::Replace(r)),
+            (Some(a), _) => Some(winnow::TermEdit::Add(a)),
+            (_, Some(r)) => Some(winnow::TermEdit::Replace(r)),
             _ => None,
         };
         // an own k1 or b is dropped, as planning drops a constant's
@@ -392,13 +392,13 @@ pub(crate) fn check_domain(name: &str, v: f32) {
 pub(crate) fn conflict(both: bool) -> ! {
     let msg = if both { "term_add and term_replace can't be given together" } else { "term edits can't be combined with a dis-max" };
     Diag::new("score-option-conflict", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, msg)
-        .hint("Keep one of term_add and term_replace; term edits can't be combined with bitbm25.disjunction_max.")
+        .hint("Keep one of term_add and term_replace; term edits can't be combined with winnow.disjunction_max.")
         .raise()
 }
 
 /// Raises `score-options-differ` for two policies of one relation.
 pub(crate) fn differ(table: &str, a: &Variant, b: &Variant) -> ! {
-    Diag::new("score-options-differ", PgSqlErrorCode::ERRCODE_SYNTAX_ERROR, format!("bitbm25.score calls on \"{table}\" have different scoring options"))
+    Diag::new("score-options-differ", PgSqlErrorCode::ERRCODE_SYNTAX_ERROR, format!("winnow.score calls on \"{table}\" have different scoring options"))
         .detail(format!("One call has {}, another {}.", a.describe(), b.describe()))
         .hint("Write dense_ratio, term_add and term_replace identically in every call (only k1 and b may differ).")
         .raise()

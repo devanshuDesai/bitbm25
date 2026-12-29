@@ -10,7 +10,7 @@ analysis options (<names>) given with an index
 
 ## Causes
 
-`bitbm25.tokenize` was given an index and analysis options (`tokenizer`, `stemmer`, ...). With an index the named field's own analysis applies, so the options would be ignored.
+`winnow.tokenize` was given an index and analysis options (`tokenizer`, `stemmer`, ...). With an index the named field's own analysis applies, so the options would be ignored.
 
 ## Diagnose
 
@@ -25,5 +25,5 @@ Drop the options to see the field's tokens, or drop the index to tokenize with t
 ```
 ERROR:  analysis options (stemmer) given with an index
 DETAIL:  With an index, the field's own analysis applies.
-HINT:  Drop the options, or the index.  See bitbm25 error tokenize-options-with-index.
+HINT:  Drop the options, or the index.  See winnow error tokenize-options-with-index.
 ```

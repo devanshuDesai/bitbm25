@@ -7,7 +7,7 @@ mod tests {
     use crate::outside_tests::tests::{both, changed, equal_the_reference, outcome, p_table, plan, rows, t_table, verbose};
     use pgrx::prelude::*;
 
-    const NONE: &str = "0A000 ==> has no bitbm25 index to read its left side with";
+    const NONE: &str = "0A000 ==> has no winnow index to read its left side with";
 
     /// A row of a query around the one that holds the `==>`, however deep and wherever it stands.
     #[pg_test]
@@ -40,7 +40,7 @@ mod tests {
         );
         // the level's own table is still searched by its index
         let sql = "SELECT count(*) FROM t WHERE t.id < 9 AND (SELECT count(*) FROM t x WHERE x.body ==> 'w1' AND t.body ==> 'w2') > 0";
-        assert!(plan("COSTS OFF", sql).contains("Custom Scan (bitbm25"), "{}", plan("COSTS OFF", sql));
+        assert!(plan("COSTS OFF", sql).contains("Custom Scan (winnow"), "{}", plan("COSTS OFF", sql));
         assert_eq!(rows(sql), rows("SELECT count(*) FROM t WHERE t.id < 9 AND body ==> 'w2'"));
         // a group's own column
         let grouped = "SELECT count(*) FROM (SELECT (SELECT t.body ==> 'w1') AS m FROM t GROUP BY body) s WHERE m";
@@ -88,7 +88,7 @@ mod tests {
             "CREATE TABLE d (id int PRIMARY KEY, body text, v varchar(60), tags text[], meta jsonb);
              INSERT INTO d SELECT g, CASE WHEN g % 11 > 0 THEN 'Red' || g % 5 || ' blue' || g % 3 END, 'Red' || g % 7, CASE WHEN g % 6 > 0 THEN ARRAY['red' || g % 5, 'x y', NULL] END,
                jsonb_build_object('k', 'red' || g % 4, 'a', jsonb_build_object('b', 'deep' || g % 3)) FROM generate_series(1, 400) g;
-             CREATE INDEX d_idx ON d USING bitbm25 (body, v, tags, meta, (lower(body || '!')), (bitbm25.alias(body, 'grams')) bitbm25_text_ops (tokenizer = 'ngram', ngram_min = 3, ngram_max = 3)) WITH (positions = true); ANALYZE d",
+             CREATE INDEX d_idx ON d USING winnow (body, v, tags, meta, (lower(body || '!')), (winnow.alias(body, 'grams')) winnow_text_ops (tokenizer = 'ngram', ngram_min = 3, ngram_max = 3)) WITH (positions = true); ANALYZE d",
         )
         .unwrap();
         for (doc, q) in [
@@ -98,7 +98,7 @@ mod tests {
             ("meta->>'k'", "red2"),
             ("meta->'a'->>'b'", "deep1"),
             ("lower(body || '!')", "red1 blue*"),
-            ("bitbm25.alias(body, 'grams')", "lue"),
+            ("winnow.alias(body, 'grams')", "lue"),
         ] {
             let hits = rows(&format!("SELECT id FROM d WHERE {doc} ==> '{q}' ORDER BY id"));
             assert!(!hits.is_empty(), "{doc}");
@@ -116,16 +116,16 @@ mod tests {
         Spi::run("CREATE TABLE c (id int, live boolean, body text); INSERT INTO c VALUES (1, true, 'Alpha,beta'), (2, false, 'beta')").unwrap();
         let all = "SELECT string_agg((SELECT c.body ==> 'beta')::text, ',' ORDER BY id) FROM c";
         assert_eq!(outcome(all), NONE, "no index");
-        Spi::run("CREATE INDEX c_live ON c USING bitbm25 (body) WHERE live").unwrap();
+        Spi::run("CREATE INDEX c_live ON c USING winnow (body) WHERE live").unwrap();
         assert_eq!(outcome(all), NONE, "a partial one");
         assert_eq!(outcome(&format!("{all} WHERE live")), "gives true", "a partial one whose predicate WHERE implies");
         // a plan follows its indexes
         Spi::run(&format!("SET plan_cache_mode = force_generic_plan; PREPARE kept AS {all}")).unwrap();
         let kept = "EXECUTE kept";
         assert_eq!(outcome(kept), NONE);
-        Spi::run("CREATE INDEX c_all ON c USING bitbm25 (body, id)").unwrap();
+        Spi::run("CREATE INDEX c_all ON c USING winnow (body, id)").unwrap();
         assert_eq!((outcome(all).as_str(), outcome(kept).as_str()), ("gives true,true", "gives true,true"));
-        Spi::run("CREATE INDEX c_ws ON c USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX c_ws ON c USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         assert_eq!((outcome(all).as_str(), outcome(kept).as_str()), (NONE, NONE), "two that read it differently");
         Spi::run("ALTER INDEX c_all SET (retired = true)").unwrap();
         assert_eq!((outcome(all).as_str(), outcome(kept).as_str()), ("gives false,true", "gives false,true"), "a retired one");
@@ -134,13 +134,13 @@ mod tests {
         // of two that differ in the positions they keep, the one that has them
         let phrase = all.replace("beta", "\"alpha beta\"");
         assert!(outcome(&phrase).contains("position"), "{}", outcome(&phrase));
-        Spi::run("CREATE INDEX c_pos ON c USING bitbm25 (body) WITH (positions = true)").unwrap();
+        Spi::run("CREATE INDEX c_pos ON c USING winnow (body) WITH (positions = true)").unwrap();
         assert_eq!(outcome(&phrase), "gives true,false");
         Spi::run("DROP INDEX c_pos, c_all").unwrap();
         assert_eq!((outcome(all).as_str(), outcome(kept).as_str()), (NONE, NONE), "none again");
         // an inheritance parent's index says nothing of its children's rows
         Spi::run(
-            "CREATE TABLE old (id int, body text); CREATE TABLE young () INHERITS (old); INSERT INTO old VALUES (1, 'x'); CREATE INDEX ON old USING bitbm25 (body); CREATE INDEX ON young USING bitbm25 (body)",
+            "CREATE TABLE old (id int, body text); CREATE TABLE young () INHERITS (old); INSERT INTO old VALUES (1, 'x'); CREATE INDEX ON old USING winnow (body); CREATE INDEX ON young USING winnow (body)",
         )
         .unwrap();
         assert_eq!(outcome("SELECT (SELECT old.body ==> 'x') FROM old"), NONE);
@@ -180,8 +180,8 @@ mod tests {
     #[pg_test]
     fn an_exists_reads_its_own_tables() {
         Spi::run(
-            "CREATE TABLE raw (id int, body text); INSERT INTO raw VALUES (1, 'Alpha,beta'); CREATE INDEX ON raw USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
-             CREATE TABLE d (id int, body text); INSERT INTO d SELECT g, CASE WHEN g % 2 = 1 THEN 'Alpha,beta' ELSE 'gamma' END FROM generate_series(1, 3000) g; CREATE INDEX ON d USING bitbm25 (body);
+            "CREATE TABLE raw (id int, body text); INSERT INTO raw VALUES (1, 'Alpha,beta'); CREATE INDEX ON raw USING winnow (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
+             CREATE TABLE d (id int, body text); INSERT INTO d SELECT g, CASE WHEN g % 2 = 1 THEN 'Alpha,beta' ELSE 'gamma' END FROM generate_series(1, 3000) g; CREATE INDEX ON d USING winnow (body);
              CREATE TABLE f (id int, body text, word text); INSERT INTO f SELECT g, '', CASE WHEN g < 3000 THEN 'word' || g ELSE 'yes' END FROM generate_series(1, 3000) g; ANALYZE raw, d, f",
         )
         .unwrap();
@@ -213,7 +213,7 @@ mod tests {
         }
         // a function in FROM of a subquery that is pulled up is simplified a level off: right, or an error
         let pulled = outcome("SELECT (SELECT (SELECT count(*) FROM (SELECT u FROM unnest(ARRAY[d.body ==> 'alpha']) u) s WHERE u) FROM d WHERE d.id = 1) FROM raw");
-        assert!(pulled == "gives 1" || pulled.contains("no bitbm25 index"), "{pulled}");
+        assert!(pulled == "gives 1" || pulled.contains("no winnow index"), "{pulled}");
         // a clause that stays in it, on a row two levels up
         let stays = "SELECT (SELECT (SELECT count(*) FROM f x WHERE EXISTS (SELECT 1 FROM f WHERE f.id = x.id AND d.body ==> 'alpha') OR x.id < 0) FROM d WHERE d.id = 1) FROM raw";
         hashed(stays);
@@ -242,7 +242,7 @@ mod tests {
             assert_eq!(rows("SELECT * FROM u1 ORDER BY id"), rows("SELECT * FROM u2 ORDER BY id"), "{sql}");
         }
         // each version's own text
-        Spi::run("CREATE TABLE v (id int PRIMARY KEY, body text, was boolean, now boolean); CREATE INDEX ON v USING bitbm25 (body, (lower(body || '!'))); INSERT INTO v VALUES (1, 'old one')").unwrap();
+        Spi::run("CREATE TABLE v (id int PRIMARY KEY, body text, was boolean, now boolean); CREATE INDEX ON v USING winnow (body, (lower(body || '!'))); INSERT INTO v VALUES (1, 'old one')").unwrap();
         let meet = "INSERT INTO v VALUES (1, 'new two') ON CONFLICT (id) DO UPDATE SET body = excluded.body, was = v.body ==> 'one', now = excluded.body ==> 'one'";
         assert_eq!(changed(&format!("{meet} RETURNING was, now, body ==> 'two', lower(body || '!') ==> 'two'")), ["(t,f,t,t)"]);
         #[cfg(feature = "pg18")]
@@ -255,12 +255,12 @@ mod tests {
     #[pg_test]
     fn checks_of_inserted_rows() {
         Spi::run(
-            "CREATE TABLE sec (id int PRIMARY KEY, body text); INSERT INTO sec VALUES (1, 'open one'), (2, 'shut two'); CREATE INDEX ON sec USING bitbm25 (body);
+            "CREATE TABLE sec (id int PRIMARY KEY, body text); INSERT INTO sec VALUES (1, 'open one'), (2, 'shut two'); CREATE INDEX ON sec USING winnow (body);
              CREATE VIEW open_sec AS SELECT * FROM sec WHERE body ==> 'open' WITH CHECK OPTION;
              ALTER TABLE sec ENABLE ROW LEVEL SECURITY; CREATE POLICY see ON sec FOR SELECT USING (true);
              CREATE POLICY add ON sec FOR INSERT WITH CHECK (body ==> 'open'); CREATE POLICY keep ON sec FOR UPDATE USING (body ==> 'open OR ajar') WITH CHECK (body ==> 'open');
              CREATE TABLE secp (id int, body text) PARTITION BY RANGE (id); CREATE TABLE secp1 PARTITION OF secp FOR VALUES FROM (0) TO (10); CREATE TABLE secp2 PARTITION OF secp FOR VALUES FROM (10) TO (20);
-             CREATE INDEX secp_idx ON ONLY secp USING bitbm25 (body); CREATE INDEX secp1_i ON secp1 USING bitbm25 (body); CREATE INDEX secp2_i ON secp2 USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
+             CREATE INDEX secp_idx ON ONLY secp USING winnow (body); CREATE INDEX secp1_i ON secp1 USING winnow (body); CREATE INDEX secp2_i ON secp2 USING winnow (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
              ALTER INDEX secp_idx ATTACH PARTITION secp1_i; ALTER INDEX secp_idx ATTACH PARTITION secp2_i;
              ALTER TABLE secp ENABLE ROW LEVEL SECURITY; CREATE POLICY see ON secp FOR SELECT USING (true); CREATE POLICY add ON secp FOR INSERT WITH CHECK (body ==> 'open');
              CREATE ROLE clerk; GRANT SELECT, INSERT, UPDATE ON sec, secp TO clerk; SET ROLE clerk",
@@ -315,14 +315,14 @@ mod tests {
     /// it differently, none.
     #[pg_test]
     fn the_index_that_reads_an_inserted_row() {
-        Spi::run("CREATE TABLE c (id int, body text); CREATE INDEX c_some ON c USING bitbm25 (body) WHERE id > 0").unwrap();
+        Spi::run("CREATE TABLE c (id int, body text); CREATE INDEX c_some ON c USING winnow (body) WHERE id > 0").unwrap();
         let sql = "INSERT INTO c VALUES (1, 'Alpha,beta') RETURNING body ==> 'beta'";
         assert_eq!(outcome(sql), NONE);
-        Spi::run(&format!("SET plan_cache_mode = force_generic_plan; PREPARE kept AS {sql}; CREATE INDEX c_all ON c USING bitbm25 (body)")).unwrap();
+        Spi::run(&format!("SET plan_cache_mode = force_generic_plan; PREPARE kept AS {sql}; CREATE INDEX c_all ON c USING winnow (body)")).unwrap();
         let both = || (outcome(sql), outcome("EXECUTE kept"));
         let twice = |s: &str| (s.to_string(), s.to_string());
         assert_eq!(both(), twice("gives true"));
-        Spi::run("CREATE INDEX c_ws ON c USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX c_ws ON c USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         assert_eq!(both(), twice(NONE));
         Spi::run("ALTER INDEX c_all SET (retired = true)").unwrap();
         assert_eq!(both(), twice("gives false"));
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(both(), twice(NONE));
         assert_eq!(rows("SELECT count(*) FROM c"), ["(4)"], "a row whose match can't be told isn't written");
         // (its own table's `==>` in an EXISTS that Postgres plans a second time)
-        Spi::run("DROP INDEX c_all; CREATE INDEX ON c USING bitbm25 (body) WITH (tokenizer = 'whitespace'); CREATE TABLE d (id int, body text); INSERT INTO d SELECT g, 'Alpha,beta' FROM generate_series(1, 3000) g; CREATE INDEX ON d USING bitbm25 (body); ANALYZE d").unwrap();
+        Spi::run("DROP INDEX c_all; CREATE INDEX ON c USING winnow (body) WITH (tokenizer = 'whitespace'); CREATE TABLE d (id int, body text); INSERT INTO d SELECT g, 'Alpha,beta' FROM generate_series(1, 3000) g; CREATE INDEX ON d USING winnow (body); ANALYZE d").unwrap();
         let sql = "INSERT INTO c SELECT g, 'x' FROM generate_series(1, 3000) g RETURNING EXISTS (SELECT 1 FROM d WHERE d.id = c.id AND d.body ==> 'beta') AS found";
         assert!(verbose(sql).contains("hashed SubPlan"), "{}", verbose(sql));
         Spi::run(&format!("CREATE TEMP TABLE seen (found boolean); WITH w AS ({sql}) INSERT INTO seen SELECT * FROM w")).unwrap();
@@ -394,14 +394,14 @@ mod tests {
         for sub in ["SELECT DISTINCT id, body FROM t", "SELECT body, min(id) AS id FROM t GROUP BY body", "SELECT id, body FROM t UNION SELECT id, body FROM t WHERE k = 1", "SELECT id, body FROM (SELECT DISTINCT id, body FROM t) x GROUP BY id, body"] {
             let sql = format!("SELECT s.id FROM ({sub}) s WHERE s.body ==> 'w1' ORDER BY id");
             let p = verbose(&sql);
-            assert!(p.contains("Custom Scan (bitbm25") && !p.contains("match_bound("), "{sql}\n{p}");
+            assert!(p.contains("Custom Scan (winnow") && !p.contains("match_bound("), "{sql}\n{p}");
             assert_eq!(rows(&sql), rows(&format!("SELECT id FROM ({sub}) s WHERE id IN (SELECT id FROM t WHERE body ==> 'w1') ORDER BY id")), "{sql}");
         }
         // the same `==>` beside the one that goes inside, in an EXISTS, in a view, and conditions that can't go
         let hits = rows("SELECT id FROM t WHERE body ==> 'w1' ORDER BY id");
         let both = "SELECT s.id, s.body ==> 'w1' AS m FROM (SELECT DISTINCT id, body FROM t) s WHERE s.body ==> 'w1' AND s.id > 0";
         assert_eq!(rows(&format!("SELECT id FROM ({both} OFFSET 0) x WHERE m ORDER BY id")), hits);
-        assert!(verbose(both).contains("Custom Scan (bitbm25") && verbose(both).contains("match_bound("), "{}", verbose(both));
+        assert!(verbose(both).contains("Custom Scan (winnow") && verbose(both).contains("match_bound("), "{}", verbose(both));
         Spi::run(&format!("CREATE VIEW inside AS {both}")).unwrap();
         assert_eq!(rows("SELECT id FROM inside WHERE m ORDER BY id"), hits, "a view");
         for sql in [
@@ -415,7 +415,7 @@ mod tests {
             assert_eq!(rows(sql), hits, "{sql}\n{}", verbose(sql));
         }
         // a column that a subquery hands on, which Postgres copies with its one place in the text
-        Spi::run("CREATE FUNCTION is_w1(text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT $1 ==> 'w1' $$; CREATE TABLE two AS SELECT id, body, 'w2'::text AS title FROM t; CREATE INDEX ON two USING bitbm25 (body, title); ANALYZE two").unwrap();
+        Spi::run("CREATE FUNCTION is_w1(text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT $1 ==> 'w1' $$; CREATE TABLE two AS SELECT id, body, 'w2'::text AS title FROM t; CREATE INDEX ON two USING winnow (body, title); ANALYZE two").unwrap();
         for sql in [
             "SELECT x.id, x.b ==> 'w1' AS m FROM (SELECT s.id, s.body AS b FROM (SELECT DISTINCT id, body FROM t) s) x WHERE x.b ==> 'w0 OR w1 OR w2'",
             "WITH s AS (SELECT DISTINCT id, body FROM t), x AS (SELECT id, body AS b FROM s) SELECT x.id, x.b ==> 'w1' AS m FROM x WHERE x.b ==> 'w0 OR w1 OR w2'",
@@ -427,8 +427,8 @@ mod tests {
             let want = rows("SELECT id FROM t WHERE body ==> 'w1' AND body ==> 'w0 OR w1 OR w2' ORDER BY id");
             assert_eq!(rows(&format!("SELECT id FROM ({sql} OFFSET 0) y WHERE m ORDER BY id")), want, "{sql}\n{}", verbose(sql));
         }
-        let marked = "SELECT s.id, h.marked FROM (SELECT DISTINCT id, body FROM t WHERE id < 200) s, LATERAL (SELECT bitbm25.highlight(s.body) AS marked OFFSET 0) h WHERE s.body ==> 'w1' ORDER BY s.id";
-        assert_eq!(rows(marked), rows("SELECT id, bitbm25.highlight(body) FROM t WHERE id < 200 AND body ==> 'w1' ORDER BY id"));
+        let marked = "SELECT s.id, h.marked FROM (SELECT DISTINCT id, body FROM t WHERE id < 200) s, LATERAL (SELECT winnow.highlight(s.body) AS marked OFFSET 0) h WHERE s.body ==> 'w1' ORDER BY s.id";
+        assert_eq!(rows(marked), rows("SELECT id, winnow.highlight(body) FROM t WHERE id < 200 AND body ==> 'w1' ORDER BY id"));
         assert!(rows(marked)[0].contains("<b>") || rows(marked)[0].contains("<mark>"), "{}", rows(marked)[0]);
     }
 
@@ -436,7 +436,7 @@ mod tests {
     #[pg_test]
     fn outputs_that_stay_refused() {
         t_table();
-        Spi::run("CREATE TABLE e (id int, live boolean, body text); INSERT INTO e VALUES (1, true, 'Alpha,beta'); CREATE INDEX e_live ON e USING bitbm25 (body) WHERE live; CREATE TABLE unread AS SELECT * FROM t LIMIT 3").unwrap();
+        Spi::run("CREATE TABLE e (id int, live boolean, body text); INSERT INTO e VALUES (1, true, 'Alpha,beta'); CREATE INDEX e_live ON e USING winnow (body) WHERE live; CREATE TABLE unread AS SELECT * FROM t LIMIT 3").unwrap();
         for sub in [
             "SELECT max(body) AS body FROM t",
             "SELECT body || '' AS body FROM t LIMIT 1",
@@ -452,11 +452,11 @@ mod tests {
         assert_eq!(outcome("SELECT count(*) FROM ((SELECT body FROM t LIMIT 1) UNION ALL (SELECT body FROM t LIMIT 1)) s WHERE s.body ==> 'w1'"), NONE, "a UNION ALL's arms");
         assert_eq!(outcome("WITH s AS (UPDATE t SET k = k WHERE id < 9 RETURNING body) SELECT count(*) FILTER (WHERE body ==> 'w1') FROM s"), NONE, "what a statement returns");
         assert_eq!(outcome("SELECT s.body ==> 'beta' FROM (SELECT body FROM e WHERE live LIMIT 1) s"), "gives true", "a partial index that the subquery's WHERE implies");
-        Spi::run("CREATE INDEX t_ws ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve')").unwrap();
+        Spi::run("CREATE INDEX t_ws ON t USING winnow (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve')").unwrap();
         assert_eq!(outcome("SELECT s.body ==> 'w1' FROM (SELECT body FROM t ORDER BY id LIMIT 1) s"), NONE, "two that read it differently");
         Spi::run("ALTER INDEX t_idx SET (retired = true)").unwrap();
         assert_eq!(outcome("SELECT s.body ==> 'W1' FROM (SELECT body FROM t ORDER BY id LIMIT 1) s"), "gives true");
-        Spi::run("CREATE TABLE parted (id int, body text) PARTITION BY RANGE (id); CREATE TABLE parted1 PARTITION OF parted DEFAULT; INSERT INTO parted VALUES (1, 'w1'); CREATE INDEX ON parted USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE parted (id int, body text) PARTITION BY RANGE (id); CREATE TABLE parted1 PARTITION OF parted DEFAULT; INSERT INTO parted VALUES (1, 'w1'); CREATE INDEX ON parted USING winnow (body)").unwrap();
         assert_eq!(outcome("SELECT body ==> 'w1' FROM parted"), "gives true");
         assert_eq!(outcome("SELECT s.body ==> 'w1' FROM (SELECT body FROM parted LIMIT 1) s"), NONE, "a partitioned table's");
     }
@@ -465,13 +465,13 @@ mod tests {
     #[pg_test]
     fn an_exists_beside_a_subquery() {
         Spi::run(
-            "CREATE TABLE raw (id int, body text); INSERT INTO raw SELECT g, 'x' FROM generate_series(1, 3000) g; CREATE INDEX ON raw USING bitbm25 (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
-             CREATE TABLE d (id int, body text); INSERT INTO d SELECT g, CASE WHEN g % 2 = 1 THEN 'Alpha,beta' ELSE 'gamma' END FROM generate_series(1, 3000) g; CREATE INDEX ON d USING bitbm25 (body); ANALYZE raw, d",
+            "CREATE TABLE raw (id int, body text); INSERT INTO raw SELECT g, 'x' FROM generate_series(1, 3000) g; CREATE INDEX ON raw USING winnow (body) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
+             CREATE TABLE d (id int, body text); INSERT INTO d SELECT g, CASE WHEN g % 2 = 1 THEN 'Alpha,beta' ELSE 'gamma' END FROM generate_series(1, 3000) g; CREATE INDEX ON d USING winnow (body); ANALYZE raw, d",
         )
         .unwrap();
         let sql = "SELECT count(*) FROM (SELECT EXISTS (SELECT 1 FROM d WHERE d.id = s.id AND d.body ==> 'alpha') AS found FROM (SELECT id, body FROM raw LIMIT 5000) s OFFSET 0) x WHERE found";
         let p = verbose(sql);
-        assert!(p.contains("hashed SubPlan") && p.contains("Custom Scan (bitbm25"), "{p}");
+        assert!(p.contains("hashed SubPlan") && p.contains("Custom Scan (winnow"), "{p}");
         assert_eq!(rows(sql), ["(1500)"]);
     }
 }

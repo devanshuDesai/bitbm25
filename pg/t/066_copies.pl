@@ -1,4 +1,4 @@
-# Copies and moves of a database that has a bitbm25 index of each kind (MovedDatabase.pm), on one
+# Copies and moves of a database that has a winnow index of each kind (MovedDatabase.pm), on one
 # server. (a) A dump restored, as SQL and by four jobs, answers as its source does once its indexes are
 # built again. (b) CREATE DATABASE ... TEMPLATE, by both strategies, gives a database whose indexes have
 # the source's OIDs, files and incarnations: it answers as the source does, each goes on without the
@@ -37,7 +37,7 @@ my $spaces = sub { return join ' ', sort map { $spc{$_} } @_ };
 # the last look for databases that are gone, two hours ago: the next session's sweep looks again
 my $hours_pass = sub {
 	my $then = time - 7200;
-	utime($then, $then, $node->data_dir . '/bitbm25_cache/SWEPT') == 1 or die 'no look was noted';
+	utime($then, $then, $node->data_dir . '/winnow_cache/SWEPT') == 1 or die 'no look was noted';
 };
 
 # ---- (a) a dump restored ----
@@ -55,7 +55,7 @@ for my $format (qw(sql directory))
 is($node->safe_psql('from_sql', q{SELECT to_regclass('docs_bad') IS NULL}), 't', '(a) an invalid index is not dumped');
 
 # ---- (b) a database copied from a template ----
-my $dir = sub { $node->safe_psql($_[0], q{SELECT bitbm25.test_cache_dir('docs_idx'::regclass)}) };
+my $dir = sub { $node->safe_psql($_[0], q{SELECT winnow.test_cache_dir('docs_idx'::regclass)}) };
 for my $strategy (qw(wal_log file_copy))
 {
 	my $copy = "by_$strategy";
@@ -79,7 +79,7 @@ for my $strategy (qw(wal_log file_copy))
 # a VACUUM of the source's docs, parked with docs_idx's merge lock and structure lock held
 $node->safe_psql('app', 'CREATE EXTENSION injection_points');
 $sql->('CREATE DATABASE beside TEMPLATE app');
-my $point = 'bitbm25-bulkdelete-after-flush';
+my $point = 'winnow-bulkdelete-after-flush';
 $node->safe_psql('app', 'DELETE FROM docs WHERE id % 13 = 0');
 my $vacuum = $node->background_psql('app');
 $vacuum->query_safe("SELECT injection_points_set_local(); SELECT injection_points_attach('$point', 'wait')");
@@ -142,7 +142,7 @@ is($cached->($app), '', '(d) and its queries sweep the cache files of app from e
 # (d) the look is made though its time can't be noted, as on a full disk, where the space is wanted most
 {
 	my $gone = $oid->('crashed');
-	my $noted = $node->data_dir . '/bitbm25_cache/SWEPT';
+	my $noted = $node->data_dir . '/winnow_cache/SWEPT';
 	$sql->('DROP DATABASE crashed');
 	isnt($cached->($gone), '', '(d) crashed dropped: its cache files are still there');
 	unlink($noted) or die "$noted: $!";
@@ -163,9 +163,9 @@ $lead->safe_psql('postgres', $_) for "CREATE TABLESPACE there LOCATION ''", 'CRE
 for my $db (qw(postgres one))
 {
 	$lead->safe_psql($db, q{
-		CREATE EXTENSION pg_bitbm25;
+		CREATE EXTENSION pg_winnow;
 		CREATE TABLE t AS SELECT 'w' || g % 7 AS body FROM generate_series(1, 700) g;
-		CREATE INDEX t_idx ON t USING bitbm25 (body)});
+		CREATE INDEX t_idx ON t USING winnow (body)});
 }
 $lead->backup('base');
 my $follow = PostgreSQL::Test::Cluster->new('follow');
@@ -176,7 +176,7 @@ my $search = q{SELECT count(*) FROM t WHERE body ==> 'w1'};
 # where t_idx is, as <tablespace>/<relfilenumber>
 my $at = sub { $lead->safe_psql('one', q{SELECT coalesce(nullif(c.reltablespace, 0), d.dattablespace) || '/' || c.relfilenode FROM pg_class c, pg_database d WHERE c.relname = 't_idx' AND d.datname = current_database()}) };
 # the cache directories of database one on `$n`, as $at names them; its own are listed as <tablespace>/
-my $held = sub { my ($n) = @_; return join ' ', sort map { m{/bitbm25_cache/(\d+)/$one(?:/(\d+)-[^/]+)?$} ? "$1/" . ($2 // '') : () } map { glob($n->data_dir . "/bitbm25_cache/*/$_") } $one, "$one/*" };
+my $held = sub { my ($n) = @_; return join ' ', sort map { m{/winnow_cache/(\d+)/$one(?:/(\d+)-[^/]+)?$} ? "$1/" . ($2 // '') : () } map { glob($n->data_dir . "/winnow_cache/*/$_") } $one, "$one/*" };
 my $both = sub { my ($dir) = @_; return $dir =~ s{\d+$}{}r . " $dir" };
 # an hourly look by another database's backend, after a checkpoint (which unlinks a dropped index's file)
 my $look = sub {
@@ -184,7 +184,7 @@ my $look = sub {
 	$lead->wait_for_catchup($follow, 'replay', $lead->lsn('insert'));
 	for my $n ($lead, $follow)
 	{
-		unlink($n->data_dir . '/bitbm25_cache/SWEPT');
+		unlink($n->data_dir . '/winnow_cache/SWEPT');
 		is($n->safe_psql('postgres', $search), '100', '(f) ' . $n->name . ': the other database answers');
 	}
 };
@@ -207,7 +207,7 @@ $reader{$_->name}->quit for $lead, $follow;
 
 # a temporary index's file has a name of its own
 my $session = $lead->background_psql('one');
-$session->query_safe(q{CREATE TEMP TABLE mine AS SELECT 'w1' AS body; CREATE INDEX mine_idx ON mine USING bitbm25 (body)});
+$session->query_safe(q{CREATE TEMP TABLE mine AS SELECT 'w1' AS body; CREATE INDEX mine_idx ON mine USING winnow (body)});
 is($session->query_safe(q{SELECT count(*) FROM mine WHERE body ==> 'w1'}), '1', '(f) a temporary index answers');
 my $temporary = $first =~ s{\d+$}{}r . $session->query_safe(q{SELECT relfilenode FROM pg_class WHERE relname = 'mine_idx'});
 $look->();

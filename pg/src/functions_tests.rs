@@ -65,27 +65,27 @@ mod tests {
         Spi::get_one::<String>(sql).unwrap()
     }
 
-    /// The error id at the end of a HINT (`See bitbm25 error <id>.`).
+    /// The error id at the end of a HINT (`See winnow error <id>.`).
     fn id_of(f: &[String]) -> &str {
-        f[3].rsplit("See bitbm25 error ").next().unwrap_or("").trim_end_matches('.')
+        f[3].rsplit("See winnow error ").next().unwrap_or("").trim_end_matches('.')
     }
 
     // ---- Task A7: tokenize, maybe_quote, field resolution ----
 
     #[pg_test]
     fn tokenize_defaults() {
-        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('Hello, World')"), [t("hello", 0, 0, 5), t("world", 1, 7, 12)]);
+        assert_eq!(tokens("SELECT * FROM winnow.tokenize('Hello, World')"), [t("hello", 0, 0, 5), t("world", 1, 7, 12)]);
     }
 
     #[pg_test]
     fn tokenize_preserved_gaps() {
-        let got = tokens("SELECT * FROM bitbm25.tokenize('the cat of hat', stopwords => 'en', position_gaps => 'preserve')");
+        let got = tokens("SELECT * FROM winnow.tokenize('the cat of hat', stopwords => 'en', position_gaps => 'preserve')");
         assert_eq!(got, [t("cat", 1, 4, 7), t("hat", 3, 11, 14)]);
     }
 
     #[pg_test]
     fn tokenize_stacked_positions() {
-        let got = tokens("SELECT * FROM bitbm25.tokenize('abc', tokenizer => 'ngram', ngram_min => 1, ngram_max => 2)");
+        let got = tokens("SELECT * FROM winnow.tokenize('abc', tokenizer => 'ngram', ngram_min => 1, ngram_max => 2)");
         assert!(got.len() >= 5, "{got:?}");
         let mut stacked = 0;
         for w in got.windows(2) {
@@ -98,17 +98,17 @@ mod tests {
     }
 
     fn two_fields() {
-        Spi::run("CREATE TABLE t (title text, body text); CREATE INDEX i ON t USING bitbm25 (title, body bitbm25_text_ops (stemmer = 'en'))").unwrap();
+        Spi::run("CREATE TABLE t (title text, body text); CREATE INDEX i ON t USING winnow (title, body winnow_text_ops (stemmer = 'en'))").unwrap();
     }
 
     #[pg_test]
     fn tokenize_index_field() {
         two_fields();
-        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('running', 'i', 'body')"), [t("run", 0, 0, 7)]);
-        let f = fields("SELECT * FROM bitbm25.tokenize('running', 'i')");
+        assert_eq!(tokens("SELECT * FROM winnow.tokenize('running', 'i', 'body')"), [t("run", 0, 0, 7)]);
+        let f = fields("SELECT * FROM winnow.tokenize('running', 'i')");
         assert_eq!((f[0].as_str(), id_of(&f)), ("42702", "field-ambiguous"), "{f:?}");
         assert!(f[2].contains("title, body"), "{f:?}");
-        let f = fields("SELECT * FROM bitbm25.tokenize('running', 'i', field => 'nope')");
+        let f = fields("SELECT * FROM winnow.tokenize('running', 'i', field => 'nope')");
         assert_eq!((f[0].as_str(), id_of(&f)), ("42703", "field-unknown"), "{f:?}");
         assert!(f[3].contains("title") && f[3].contains("body"), "the HINT lists the fields: {f:?}");
     }
@@ -116,34 +116,34 @@ mod tests {
     #[pg_test]
     fn tokenize_options_with_index() {
         two_fields();
-        let f = fields("SELECT * FROM bitbm25.tokenize('x', 'i', 'body', stemmer => 'en')");
+        let f = fields("SELECT * FROM winnow.tokenize('x', 'i', 'body', stemmer => 'en')");
         assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "tokenize-options-with-index"), "{f:?}");
     }
 
     #[pg_test]
-    fn tokenize_not_bitbm25() {
+    fn tokenize_not_winnow() {
         Spi::run("CREATE TABLE b (x text); CREATE INDEX b_idx ON b (x)").unwrap();
-        let f = fields("SELECT * FROM bitbm25.tokenize('x', 'b_idx')");
-        assert_eq!(id_of(&f), "not-a-bitbm25-index", "{f:?}");
+        let f = fields("SELECT * FROM winnow.tokenize('x', 'b_idx')");
+        assert_eq!(id_of(&f), "not-a-winnow-index", "{f:?}");
     }
 
     #[pg_test]
     fn maybe_quote_values() {
         for (w, q) in [("AND", "\"AND\""), ("apple", "apple"), ("", ""), ("a b", "\"a b\"")] {
-            assert_eq!(text(&format!("SELECT bitbm25.maybe_quote({})", pgrx::spi::quote_literal(w))).as_deref(), Some(q), "{w:?}");
+            assert_eq!(text(&format!("SELECT winnow.maybe_quote({})", pgrx::spi::quote_literal(w))).as_deref(), Some(q), "{w:?}");
         }
-        assert_eq!(text("SELECT bitbm25.maybe_quote(NULL)"), None);
+        assert_eq!(text("SELECT winnow.maybe_quote(NULL)"), None);
     }
 
     #[pg_test]
     fn permission_denied_without_select() {
         two_fields();
         Spi::run("CREATE ROLE fn_reader; GRANT USAGE ON SCHEMA public TO fn_reader; SET ROLE fn_reader").unwrap();
-        let f = fields("SELECT * FROM bitbm25.tokenize('x', 'i', 'body')");
+        let f = fields("SELECT * FROM winnow.tokenize('x', 'i', 'body')");
         assert_eq!((f[0].as_str(), id_of(&f)), ("42501", "permission-denied"), "{f:?}");
         assert!(f[3].contains("GRANT SELECT ON"), "{f:?}");
         Spi::run("RESET ROLE; GRANT SELECT (body) ON t TO fn_reader; SET ROLE fn_reader").unwrap();
-        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('x', 'i', 'body')"), [t("x", 0, 0, 1)]);
+        assert_eq!(tokens("SELECT * FROM winnow.tokenize('x', 'i', 'body')"), [t("x", 0, 0, 1)]);
         Spi::run("RESET ROLE").unwrap();
     }
 
@@ -153,7 +153,7 @@ mod tests {
         Spi::run(
             "CREATE TABLE r (id int, body text, meta jsonb);
              INSERT INTO r VALUES (1, 'open', '{\"public\": \"apple\"}'), (2, 'hidden', '{\"secret\": \"apple\"}');
-             CREATE INDEX ri ON r USING bitbm25 (body, meta) WITH (positions = true);
+             CREATE INDEX ri ON r USING winnow (body, meta) WITH (positions = true);
              ALTER TABLE r ENABLE ROW LEVEL SECURITY;
              CREATE POLICY r_open ON r FOR SELECT USING (id = 1);
              CREATE ROLE fn_rls; GRANT USAGE ON SCHEMA public TO fn_rls; GRANT SELECT ON r TO fn_rls",
@@ -165,12 +165,12 @@ mod tests {
     fn rls_hides_paths_and_terms() {
         rls_table();
         // the owner sees the paths
-        let f = fields("SELECT * FROM bitbm25.tokenize('x', 'ri')");
+        let f = fields("SELECT * FROM winnow.tokenize('x', 'ri')");
         assert!(f[2].contains("secret"), "{f:?}");
         Spi::run("SET ROLE fn_rls").unwrap();
-        let f = fields_as("fn_rls", "SELECT * FROM bitbm25.tokenize('x', 'ri', path => '{secret}')");
+        let f = fields_as("fn_rls", "SELECT * FROM winnow.tokenize('x', 'ri', path => '{secret}')");
         assert_eq!((f[0].as_str(), id_of(&f)), ("42501", "permission-denied"), "{f:?}");
-        let f = fields_as("fn_rls", "SELECT * FROM bitbm25.tokenize('x', 'ri')");
+        let f = fields_as("fn_rls", "SELECT * FROM winnow.tokenize('x', 'ri')");
         assert_eq!(id_of(&f), "field-ambiguous", "{f:?}");
         assert!(!f[2].contains("secret") && !f[2].contains("public") && f[2].contains("hidden: row-level security"), "{f:?}");
         Spi::run("RESET ROLE").unwrap();
@@ -182,15 +182,15 @@ mod tests {
     fn field_errors_hide_paths_without_select() {
         rls_table();
         Spi::run("ALTER TABLE r DISABLE ROW LEVEL SECURITY; CREATE ROLE fn_body; GRANT USAGE ON SCHEMA public TO fn_body; GRANT SELECT (body) ON r TO fn_body; SET ROLE fn_body").unwrap();
-        let f = fields_as("fn_body", "SELECT * FROM bitbm25.tokenize('x', 'ri', field => 'nope')");
+        let f = fields_as("fn_body", "SELECT * FROM winnow.tokenize('x', 'ri', field => 'nope')");
         assert_eq!(id_of(&f), "field-unknown", "{f:?}");
         assert!(!f[3].contains("secret") && !f[3].contains("public") && f[3].contains("hidden"), "{f:?}");
-        let f = fields_as("fn_body", "SELECT * FROM bitbm25.tokenize('x', 'ri')");
+        let f = fields_as("fn_body", "SELECT * FROM winnow.tokenize('x', 'ri')");
         assert_eq!(id_of(&f), "field-ambiguous", "{f:?}");
         assert!(!f[2].contains("secret") && !f[2].contains("public"), "{f:?}");
-        let f = fields_as("fn_body", "SELECT * FROM bitbm25.tokenize('x', 'ri', path => '{nothere}')");
+        let f = fields_as("fn_body", "SELECT * FROM winnow.tokenize('x', 'ri', path => '{nothere}')");
         assert_eq!(id_of(&f), "permission-denied", "naming a path needs SELECT on its column before any lookup: {f:?}");
-        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('x', 'ri', 'body')"), [t("x", 0, 0, 1)]);
+        assert_eq!(tokens("SELECT * FROM winnow.tokenize('x', 'ri', 'body')"), [t("x", 0, 0, 1)]);
         Spi::run("RESET ROLE").unwrap();
     }
 
@@ -199,11 +199,11 @@ mod tests {
     #[pg_test]
     fn tokenize_stacked_is_capped() {
         Spi::run("SET client_min_messages = warning").unwrap();
-        let sql = "SELECT count(*), max(end_byte) FROM bitbm25.tokenize(repeat('x', 400000) || ' needle', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)";
+        let sql = "SELECT count(*), max(end_byte) FROM winnow.tokenize(repeat('x', 400000) || ' needle', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)";
         let (n, end) = Spi::get_two::<i64, i32>(sql).unwrap();
         assert!(n.unwrap() <= 1 << 20, "{n:?} tokens");
         assert_eq!(end.unwrap(), 349_525, "the prefix ends at the cap");
-        let n = Spi::get_one::<i64>("SELECT count(*) FROM bitbm25.tokenize(repeat('x ', 300000) || 'needle', tokenizer => 'whitespace') WHERE token = 'needle'").unwrap();
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM winnow.tokenize(repeat('x ', 300000) || 'needle', tokenizer => 'whitespace') WHERE token = 'needle'").unwrap();
         assert_eq!(n, Some(1), "a non-stacking analyzer reads everything");
     }
 
@@ -211,11 +211,11 @@ mod tests {
 
     #[pg_test]
     fn highlight_tin_examples() {
-        assert_eq!(text("SELECT bitbm25.highlight('run runs running runner', query => 'runs', stemmer => 'en')").unwrap(), "<b>run</b> <b>runs</b> <b>running</b> runner");
-        assert_eq!(text("SELECT bitbm25.highlight('send email now', '<b title=\"$QUERY_PART\">', '</b>', 'email*')").unwrap(), "send <b title=\"MATCHES email.*\">email</b> now");
-        assert_eq!(text("SELECT bitbm25.highlight('b a b', query => 'a BEFORE b')").unwrap(), "b <b>a</b> <b>b</b>");
-        assert_eq!(text("SELECT bitbm25.highlight('a x b', query => '\"a _ b\"')").unwrap(), "<b>a x b</b>");
-        assert_eq!(text("SELECT bitbm25.highlight('t0 t1', query => 't0 OR (t1 AND t9)', tokenizer => 'whitespace')").unwrap(), "<b>t0</b> <b>t1</b>");
+        assert_eq!(text("SELECT winnow.highlight('run runs running runner', query => 'runs', stemmer => 'en')").unwrap(), "<b>run</b> <b>runs</b> <b>running</b> runner");
+        assert_eq!(text("SELECT winnow.highlight('send email now', '<b title=\"$QUERY_PART\">', '</b>', 'email*')").unwrap(), "send <b title=\"MATCHES email.*\">email</b> now");
+        assert_eq!(text("SELECT winnow.highlight('b a b', query => 'a BEFORE b')").unwrap(), "b <b>a</b> <b>b</b>");
+        assert_eq!(text("SELECT winnow.highlight('a x b', query => '\"a _ b\"')").unwrap(), "<b>a x b</b>");
+        assert_eq!(text("SELECT winnow.highlight('t0 t1', query => 't0 OR (t1 AND t9)', tokenizer => 'whitespace')").unwrap(), "<b>t0</b> <b>t1</b>");
     }
 
     /// A word over `max_token_bytes` is indexed in pieces, and a match on any of them marks the word: in
@@ -223,7 +223,7 @@ mod tests {
     /// instead leaves no later piece to match.
     #[pg_test]
     fn highlight_long_words() {
-        let marked = |doc: &str, query: &str, options: &str| text(&format!("SELECT bitbm25.highlight('{doc}', query => '{query}', max_token_bytes => 4{options})")).unwrap();
+        let marked = |doc: &str, query: &str, options: &str| text(&format!("SELECT winnow.highlight('{doc}', query => '{query}', max_token_bytes => 4{options})")).unwrap();
         for (doc, query, want) in [
             ("abcdefghij x", "ij", "<b>abcdefghij</b> x"),
             ("abcdefghij x", "abcd", "<b>abcdefghij</b> x"),
@@ -242,21 +242,21 @@ mod tests {
         }
         assert_eq!(marked("abcdefghij ij", "ij", ", long_tokens => 'truncate'"), "abcdefghij <b>ij</b>");
         assert_eq!(marked("abcdefghij ij", "abc*", ", long_tokens => 'truncate'"), "<b>abcdefghij</b> ij");
-        let got = text("SELECT bitbm25.highlight(ARRAY['x', 'abcdef ef'], query => 'ef', max_token_bytes => 4)::text");
+        let got = text("SELECT winnow.highlight(ARRAY['x', 'abcdef ef'], query => 'ef', max_token_bytes => 4)::text");
         assert_eq!(got.unwrap(), "{x,\"<b>abcdef</b> <b>ef</b>\"}");
-        let got = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.highlight_info('x abcdefghij', query => 'e* OR ij', max_token_bytes => 4)").unwrap().unwrap().0;
+        let got = Spi::get_one::<pgrx::JsonB>("SELECT winnow.highlight_info('x abcdefghij', query => 'e* OR ij', max_token_bytes => 4)").unwrap().unwrap().0;
         assert_eq!(got["marks"], serde_json::json!([[2, 12, ["MATCHES e.*", "ij"]]]));
-        assert_eq!(text("SELECT bitbm25.highlight_ansi('abcdef', query => 'ef', max_token_bytes => 4)").unwrap(), "\x1b[1mabcdef\x1b[22m");
+        assert_eq!(text("SELECT winnow.highlight_ansi('abcdef', query => 'ef', max_token_bytes => 4)").unwrap(), "\x1b[1mabcdef\x1b[22m");
 
         // the default, 256 bytes, on an index's field
-        Spi::run("CREATE TABLE lw (id int, body text); INSERT INTO lw VALUES (1, repeat('x', 257) || ' y'), (2, 'y y y ' || repeat('x', 600) || ' ' || repeat('x', 257) || ' y y y x'); CREATE INDEX ON lw USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE lw (id int, body text); INSERT INTO lw VALUES (1, repeat('x', 257) || ' y'), (2, 'y y y ' || repeat('x', 600) || ' ' || repeat('x', 257) || ' y y y x'); CREATE INDEX ON lw USING winnow (body)").unwrap();
         let long = |n: usize| format!("<b>{}</b>", "x".repeat(n));
-        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM lw WHERE body ==> 'x' AND id = 1"), format!("{} y", long(257)));
-        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM lw WHERE body ==> 'x' AND id = 2"), format!("y y y {} {} y y y <b>x</b>", "x".repeat(600), long(257)));
+        assert_eq!(runs("SELECT winnow.highlight(body) FROM lw WHERE body ==> 'x' AND id = 1"), format!("{} y", long(257)));
+        assert_eq!(runs("SELECT winnow.highlight(body) FROM lw WHERE body ==> 'x' AND id = 2"), format!("y y y {} {} y y y <b>x</b>", "x".repeat(600), long(257)));
         // (a fragment opens at a word too long for it, and holds it whole)
-        assert_eq!(runs("SELECT bitbm25.snippet(body, max_num_chars => 5) FROM lw WHERE body ==> 'x' AND id = 1"), long(257));
-        assert_eq!(runs("SELECT bitbm25.snippet_positions(body)::text FROM lw WHERE body ==> 'x' AND id = 2"), "{{607,864},{871,872}}");
-        let both = |query: &str| runs(&format!("SELECT bitbm25.snippets(body, max_num_chars => 5, sort_by => 'position')::text FROM lw WHERE body ==> '{query}' AND id = 2"));
+        assert_eq!(runs("SELECT winnow.snippet(body, max_num_chars => 5) FROM lw WHERE body ==> 'x' AND id = 1"), long(257));
+        assert_eq!(runs("SELECT winnow.snippet_positions(body)::text FROM lw WHERE body ==> 'x' AND id = 2"), "{{607,864},{871,872}}");
+        let both = |query: &str| runs(&format!("SELECT winnow.snippets(body, max_num_chars => 5, sort_by => 'position')::text FROM lw WHERE body ==> '{query}' AND id = 2"));
         assert_eq!(both("x"), format!("{{{},<b>x</b>}}", long(257)));
         assert_eq!(both("x*"), format!("{{{},{},<b>x</b>}}", long(600), long(257)));
     }
@@ -265,14 +265,14 @@ mod tests {
     /// function that reads marks, a snippet's scores among them.
     #[pg_test]
     fn long_word_beside_an_empty_span() {
-        Spi::run("CREATE TABLE le (body text); INSERT INTO le VALUES (repeat('x', 257)); CREATE INDEX ON le USING bitbm25 (body) WITH (positions = true)").unwrap();
+        Spi::run("CREATE TABLE le (body text); INSERT INTO le VALUES (repeat('x', 257)); CREATE INDEX ON le USING winnow (body) WITH (positions = true)").unwrap();
         let long = "x".repeat(257);
         for q in ["x OR ([(* NOT ENCLOSES zz) qq] IN FIRST 9 WORDS)", "([(* NOT ENCLOSES zz) qq] IN FIRST 9 WORDS) OR x*"] {
             for (call, want) in [("highlight", format!("<b>{long}</b>")), ("snippet", format!("<b>{long}</b>")), ("snippets", format!("{{<b>{long}</b>}}")), ("snippet_positions", "{{0,257}}".to_string())] {
-                assert_eq!(runs(&format!("SELECT bitbm25.{call}(repeat('x', 257), query => '{q}')::text")), want, "{call}: {q}");
-                assert_eq!(runs(&format!("SELECT bitbm25.{call}(body)::text FROM le WHERE body ==> '{q}'")), want, "{call}, bound: {q}");
+                assert_eq!(runs(&format!("SELECT winnow.{call}(repeat('x', 257), query => '{q}')::text")), want, "{call}: {q}");
+                assert_eq!(runs(&format!("SELECT winnow.{call}(body)::text FROM le WHERE body ==> '{q}'")), want, "{call}, bound: {q}");
             }
-            let marks = Spi::get_one::<pgrx::JsonB>(&format!("SELECT bitbm25.highlight_info(repeat('x', 257), query => '{q}')->'marks'")).unwrap().unwrap().0;
+            let marks = Spi::get_one::<pgrx::JsonB>(&format!("SELECT winnow.highlight_info(repeat('x', 257), query => '{q}')->'marks'")).unwrap().unwrap().0;
             assert_eq!((marks.as_array().unwrap().len(), &marks[0][0], &marks[0][1]), (1, &serde_json::json!(0), &serde_json::json!(257)), "{q}");
         }
     }
@@ -293,7 +293,7 @@ mod tests {
             ("東", "東", "", "東"),
         ] {
             let doc = if query.contains("AFTER") { format!("a {doc}") } else { doc.to_string() };
-            let got = text(&format!("SELECT bitbm25.highlight('{doc}', '<b class=\"$QUERY_LABEL\" title=\"$QUERY_PART\">', '</b>', '{query}')")).unwrap();
+            let got = text(&format!("SELECT winnow.highlight('{doc}', '<b class=\"$QUERY_LABEL\" title=\"$QUERY_PART\">', '</b>', '{query}')")).unwrap();
             let tag = format!("<b class=\"{label}\" title=\"{part}\">");
             assert!(got.contains(&tag), "{query} in {doc}: {got}, not {tag}");
         }
@@ -301,36 +301,36 @@ mod tests {
 
     #[pg_test]
     fn highlight_not_excluded() {
-        assert_eq!(text("SELECT bitbm25.highlight('a b c', query => 'a OR (b AND NOT c)', tokenizer => 'whitespace')").unwrap(), "<b>a</b> <b>b</b> c");
+        assert_eq!(text("SELECT winnow.highlight('a b c', query => 'a OR (b AND NOT c)', tokenizer => 'whitespace')").unwrap(), "<b>a</b> <b>b</b> c");
     }
 
     #[pg_test]
     fn highlight_one_position_phrase() {
-        let got = text("SELECT bitbm25.highlight('abcd', query => '\"abc\"', tokenizer => 'edge_ngram', ngram_min => 1, ngram_max => 3)");
+        let got = text("SELECT winnow.highlight('abcd', query => '\"abc\"', tokenizer => 'edge_ngram', ngram_min => 1, ngram_max => 3)");
         assert_eq!(got.unwrap(), "<b>abc</b>d");
     }
 
     #[pg_test]
     fn highlight_stacked_phrase() {
-        let got = text("SELECT bitbm25.highlight('xabcx', query => '\"abc\"', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)");
+        let got = text("SELECT winnow.highlight('xabcx', query => '\"abc\"', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)");
         assert_eq!(got.unwrap(), "x<b>abc</b>x");
     }
 
     #[pg_test]
     fn highlight_array() {
-        let got = text("SELECT bitbm25.highlight(ARRAY['a b', NULL, 'c a'], query => 'a', tokenizer => 'whitespace')::text");
+        let got = text("SELECT winnow.highlight(ARRAY['a b', NULL, 'c a'], query => 'a', tokenizer => 'whitespace')::text");
         assert_eq!(got.unwrap(), "{\"<b>a</b> b\",NULL,\"c <b>a</b>\"}");
     }
 
     #[pg_test]
     fn highlight_null_inputs() {
         for sql in [
-            "SELECT bitbm25.highlight(NULL::text, query => 'a')",
-            "SELECT bitbm25.highlight('a', NULL, '</b>', 'a')",
-            "SELECT bitbm25.highlight('a', '<b>', NULL, 'a')",
-            "SELECT bitbm25.highlight_ansi(NULL, query => 'a')",
-            "SELECT bitbm25.highlight_info(NULL, query => 'a')::text",
-            "SELECT bitbm25.highlight(NULL::text[], query => 'a')::text",
+            "SELECT winnow.highlight(NULL::text, query => 'a')",
+            "SELECT winnow.highlight('a', NULL, '</b>', 'a')",
+            "SELECT winnow.highlight('a', '<b>', NULL, 'a')",
+            "SELECT winnow.highlight_ansi(NULL, query => 'a')",
+            "SELECT winnow.highlight_info(NULL, query => 'a')::text",
+            "SELECT winnow.highlight(NULL::text[], query => 'a')::text",
         ] {
             assert_eq!(text(sql), None, "{sql}");
         }
@@ -338,14 +338,14 @@ mod tests {
 
     #[pg_test]
     fn highlight_no_query() {
-        let f = fields("SELECT bitbm25.highlight('a')");
+        let f = fields("SELECT winnow.highlight('a')");
         assert_eq!((f[0].as_str(), id_of(&f)), ("42601", "highlight-no-query"), "{f:?}");
     }
 
     #[pg_test]
     fn highlight_ansi_bold() {
-        assert_eq!(text("SELECT bitbm25.highlight_ansi('a b', query => 'b', tokenizer => 'whitespace')").unwrap(), "a \x1b[1mb\x1b[22m");
-        assert_eq!(text("SELECT bitbm25.highlight_ansi('aa bb cc', wrap_to => 3, query => 'bb')").unwrap(), "aa\n\x1b[1mbb\x1b[22m\ncc");
+        assert_eq!(text("SELECT winnow.highlight_ansi('a b', query => 'b', tokenizer => 'whitespace')").unwrap(), "a \x1b[1mb\x1b[22m");
+        assert_eq!(text("SELECT winnow.highlight_ansi('aa bb cc', wrap_to => 3, query => 'bb')").unwrap(), "aa\n\x1b[1mbb\x1b[22m\ncc");
     }
 
     /// F5: the wrap looked over every mark for one joining two words, word by word (O(words x
@@ -356,7 +356,7 @@ mod tests {
         let doc = (0..40_000).map(|i| if i % 2 == 0 { "apple" } else { "pear" }).collect::<Vec<_>>().join(" ");
         let run = |wrap: i32| {
             let t = std::time::Instant::now();
-            let out: String = Spi::get_one_with_args("SELECT bitbm25.highlight_ansi($1, $2, query => 'apple')", &[doc.as_str().into(), wrap.into()]).unwrap().unwrap();
+            let out: String = Spi::get_one_with_args("SELECT winnow.highlight_ansi($1, $2, query => 'apple')", &[doc.as_str().into(), wrap.into()]).unwrap().unwrap();
             assert_eq!(out.matches("\x1b[1m").count(), 20_000);
             t.elapsed()
         };
@@ -373,7 +373,7 @@ mod tests {
         let words: Vec<String> = (0..20_000).map(|i| (10_000 + i).to_string()).collect();
         let run = |doc: &str, marks: usize| {
             let t = std::time::Instant::now();
-            let out: String = Spi::get_one_with_args("SELECT bitbm25.highlight_ansi($1, 80, query => 'MATCHES .*', tokenizer => 'regex', regex_pattern => '[0-9]{5}')", &[doc.into()]).unwrap().unwrap();
+            let out: String = Spi::get_one_with_args("SELECT winnow.highlight_ansi($1, 80, query => 'MATCHES .*', tokenizer => 'regex', regex_pattern => '[0-9]{5}')", &[doc.into()]).unwrap().unwrap();
             assert_eq!(out.matches("\x1b[1m").count(), marks);
             t.elapsed()
         };
@@ -385,20 +385,20 @@ mod tests {
     /// Finding 2 (fixes-fr2): a highlight's heap had no bound, so a document large enough for its
     /// marks to outgrow memory aborted the backend (an infallible allocation) or met the OOM
     /// killer (an allocation overcommitted). A call whose heap bound passes
-    /// `bitbm25.highlight_memory_limit` is refused before it allocates: 53400, naming the setting.
+    /// `winnow.highlight_memory_limit` is refused before it allocates: 53400, naming the setting.
     /// Each highlight function alike, standalone and bound to a `==>`; under the default the same
     /// calls give their whole results, and give them again once the setting is reset.
     #[pg_test]
     fn highlight_refused_past_its_memory_limit() {
         let doc = "a b ".repeat(50_000);
-        Spi::run(&format!("CREATE TABLE hb (body text); INSERT INTO hb VALUES ('{doc}'); CREATE INDEX hb_idx ON hb USING bitbm25 (body)")).unwrap();
+        Spi::run(&format!("CREATE TABLE hb (body text); INSERT INTO hb VALUES ('{doc}'); CREATE INDEX hb_idx ON hb USING winnow (body)")).unwrap();
         let calls = [
-            ("highlight", "SELECT length(bitbm25.highlight(body, query => 'a'))::text FROM hb"),
-            ("highlight of an array", "SELECT array_length(bitbm25.highlight(ARRAY[body, body], query => 'a'), 1)::text FROM hb"),
-            ("highlight_ansi", "SELECT length(bitbm25.highlight_ansi(body, 80, query => 'a'))::text FROM hb"),
-            ("highlight_info", "SELECT jsonb_array_length(bitbm25.highlight_info(body, query => 'a')->'marks')::text FROM hb"),
-            ("snippet", "SELECT length(bitbm25.snippet(body, query => 'a'))::text FROM hb"),
-            ("bound highlight", "SELECT length(bitbm25.highlight(body))::text FROM hb WHERE body ==> 'a'"),
+            ("highlight", "SELECT length(winnow.highlight(body, query => 'a'))::text FROM hb"),
+            ("highlight of an array", "SELECT array_length(winnow.highlight(ARRAY[body, body], query => 'a'), 1)::text FROM hb"),
+            ("highlight_ansi", "SELECT length(winnow.highlight_ansi(body, 80, query => 'a'))::text FROM hb"),
+            ("highlight_info", "SELECT jsonb_array_length(winnow.highlight_info(body, query => 'a')->'marks')::text FROM hb"),
+            ("snippet", "SELECT length(winnow.snippet(body, query => 'a'))::text FROM hb"),
+            ("bound highlight", "SELECT length(winnow.highlight(body))::text FROM hb WHERE body ==> 'a'"),
         ];
         let mut wrong = Vec::new();
         for (what, sql) in calls {
@@ -406,13 +406,13 @@ mod tests {
             if whole.starts_with("ERROR") || whole == "(null)" {
                 wrong.push(format!("{what} under the default: {whole}"));
             }
-            match Spi::run("SET bitbm25.highlight_memory_limit = '1MB'") {
-                Err(e) => wrong.push(format!("{what}: SET bitbm25.highlight_memory_limit: {e}")),
+            match Spi::run("SET winnow.highlight_memory_limit = '1MB'") {
+                Err(e) => wrong.push(format!("{what}: SET winnow.highlight_memory_limit: {e}")),
                 Ok(()) => {
                     let refused = outcome(sql);
-                    Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
-                    if !(refused.starts_with("ERROR 53400: ") && refused.contains("bitbm25.highlight_memory_limit")) {
-                        wrong.push(format!("{what} under 1MB: got {refused:?}, want ERROR 53400 naming bitbm25.highlight_memory_limit"));
+                    Spi::run("RESET winnow.highlight_memory_limit").unwrap();
+                    if !(refused.starts_with("ERROR 53400: ") && refused.contains("winnow.highlight_memory_limit")) {
+                        wrong.push(format!("{what} under 1MB: got {refused:?}, want ERROR 53400 naming winnow.highlight_memory_limit"));
                     }
                 }
             }
@@ -426,7 +426,7 @@ mod tests {
 
     /// Fix round 3, Important 1: an English document of a few megabytes, which 98eb1cb highlighted
     /// with about 14 bytes of heap per byte, is served under the default
-    /// `bitbm25.highlight_memory_limit` by each highlight function (before: refused, its analyzer's
+    /// `winnow.highlight_memory_limit` by each highlight function (before: refused, its analyzer's
     /// worst case of a token per byte past the limit). A document whose real tokens pass a limit is
     /// still refused under it: the same document under 64MB.
     #[pg_test]
@@ -435,15 +435,15 @@ mod tests {
                     In the spring the water rises over the banks, and the farmers move their sheep to the higher fields until it falls again. \
                     Nobody remembers who built the bridge, but every winter someone climbs down to clear the ice from its arches before the river freezes. ";
         let n = 3_500_000 / para.len() + 1;
-        Spi::run(&format!("CREATE TABLE hm (id int, body text); INSERT INTO hm VALUES (1, repeat('{para}', {n})); CREATE INDEX hm_idx ON hm USING bitbm25 (body)")).unwrap();
+        Spi::run(&format!("CREATE TABLE hm (id int, body text); INSERT INTO hm VALUES (1, repeat('{para}', {n})); CREATE INDEX hm_idx ON hm USING winnow (body)")).unwrap();
         // 'river' twice a paragraph; marks merged in highlight_info and ANSI are as many
         let rivers = 2 * n;
         let calls = [
-            ("highlight", "SELECT (length(bitbm25.highlight(body, query => 'river')) - length(body)) / length('<b></b>') FROM hm", rivers.to_string()),
-            ("highlight_ansi", "SELECT (length(bitbm25.highlight_ansi(body, 0, query => 'river')) - length(body)) / 9 FROM hm", rivers.to_string()),
-            ("highlight_info", "SELECT jsonb_array_length(bitbm25.highlight_info(body, query => 'river')->'marks') FROM hm", rivers.to_string()),
-            ("snippet", "SELECT bitbm25.snippet(body, query => 'river') LIKE '%<b>river</b>%' FROM hm", "true".to_string()),
-            ("bound highlight", "SELECT (length(bitbm25.highlight(body)) - length(body)) / length('<b></b>') FROM hm WHERE body ==> 'river'", rivers.to_string()),
+            ("highlight", "SELECT (length(winnow.highlight(body, query => 'river')) - length(body)) / length('<b></b>') FROM hm", rivers.to_string()),
+            ("highlight_ansi", "SELECT (length(winnow.highlight_ansi(body, 0, query => 'river')) - length(body)) / 9 FROM hm", rivers.to_string()),
+            ("highlight_info", "SELECT jsonb_array_length(winnow.highlight_info(body, query => 'river')->'marks') FROM hm", rivers.to_string()),
+            ("snippet", "SELECT winnow.snippet(body, query => 'river') LIKE '%<b>river</b>%' FROM hm", "true".to_string()),
+            ("bound highlight", "SELECT (length(winnow.highlight(body)) - length(body)) / length('<b></b>') FROM hm WHERE body ==> 'river'", rivers.to_string()),
         ];
         let mut wrong = Vec::new();
         for (what, sql, want) in &calls {
@@ -452,14 +452,14 @@ mod tests {
                 wrong.push(format!("{what} of {} bytes under the default limit: {got}, want {want}", n * para.len()));
             }
         }
-        Spi::run("SET bitbm25.highlight_memory_limit = '64MB'").unwrap();
+        Spi::run("SET winnow.highlight_memory_limit = '64MB'").unwrap();
         for (what, sql, _) in &calls {
             let refused = outcome(&format!("SELECT ({sql})::text"));
-            if !(refused.starts_with("ERROR 53400: ") && refused.contains("bitbm25.highlight_memory_limit")) {
-                wrong.push(format!("{what} under 64MB: got {refused:?}, want ERROR 53400 naming bitbm25.highlight_memory_limit"));
+            if !(refused.starts_with("ERROR 53400: ") && refused.contains("winnow.highlight_memory_limit")) {
+                wrong.push(format!("{what} under 64MB: got {refused:?}, want ERROR 53400 naming winnow.highlight_memory_limit"));
             }
         }
-        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        Spi::run("RESET winnow.highlight_memory_limit").unwrap();
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
@@ -481,18 +481,18 @@ mod tests {
         Spi::run(&format!("CREATE TABLE hp (body text, parts text[]); INSERT INTO hp VALUES ('{letters}', (SELECT array_agg('a b c ' || g) FROM generate_series(1, 5000) g))")).unwrap();
         let q = "query => 'a OR b* OR \"a b\" OR a NEAR/3 c', tokenizer => 'whitespace'";
         let calls = [
-            ("tags", format!("SELECT length(bitbm25.highlight(body, '<b title=\"$QUERY_PART $QUERY_LABEL\">', '</b>', {q}))::text FROM hp")),
-            ("array", format!("SELECT array_length(bitbm25.highlight(parts, '<b title=\"$QUERY_PART\">', '</b>', {q}), 1)::text FROM hp")),
-            ("ansi", format!("SELECT length(bitbm25.highlight_ansi(body, 40, {q}))::text FROM hp")),
-            ("info", format!("SELECT length(bitbm25.highlight_info(body, {q})::text)::text FROM hp")),
-            ("snippets", "SELECT array_length(bitbm25.snippets(body, max_num_chars => 10, \"limit\" => 0, query => 'a OR b* OR \"a b\"'), 1)::text FROM hp".to_string()),
-            ("positions", format!("SELECT array_length(bitbm25.snippet_positions(body, query => 'a OR b*'), 1)::text FROM hp")),
+            ("tags", format!("SELECT length(winnow.highlight(body, '<b title=\"$QUERY_PART $QUERY_LABEL\">', '</b>', {q}))::text FROM hp")),
+            ("array", format!("SELECT array_length(winnow.highlight(parts, '<b title=\"$QUERY_PART\">', '</b>', {q}), 1)::text FROM hp")),
+            ("ansi", format!("SELECT length(winnow.highlight_ansi(body, 40, {q}))::text FROM hp")),
+            ("info", format!("SELECT length(winnow.highlight_info(body, {q})::text)::text FROM hp")),
+            ("snippets", "SELECT array_length(winnow.snippets(body, max_num_chars => 10, \"limit\" => 0, query => 'a OR b* OR \"a b\"'), 1)::text FROM hp".to_string()),
+            ("positions", format!("SELECT array_length(winnow.snippet_positions(body, query => 'a OR b*'), 1)::text FROM hp")),
         ];
         let (mut wrong, mut seen) = (Vec::new(), Vec::new());
         for (what, sql) in &calls {
-            let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+            let base = Spi::get_one::<i64>("SELECT live FROM winnow.measure_heap_scope(true)").unwrap().unwrap();
             let got = outcome(sql);
-            let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+            let peak = Spi::get_one::<i64>("SELECT peak FROM winnow.measure_heap_scope(false)").unwrap().unwrap();
             let counted = Spi::get_one::<i64>("SELECT tests.test_last_highlight_heap()").unwrap().unwrap();
             let used = peak - base;
             seen.push(format!("{what}: {got}, used {used}, counted {counted} ({:.1}x)", counted as f64 / used.max(1) as f64));
@@ -510,11 +510,11 @@ mod tests {
     #[pg_test]
     fn literal_closing_tag_charged_as_written() {
         let end = "$QUERY_PART".repeat(100);
-        Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
-        let closing = outcome("SELECT bitbm25.highlight(repeat('a ', 12), '<b>', repeat('$QUERY_PART', 100), query => 'a')");
-        let opening = outcome("SELECT bitbm25.highlight('a b', repeat('$QUERY_PART', 2), '</b>', query => 'a')");
-        let both = outcome("SELECT bitbm25.highlight('a b', '<b title=\"$QUERY_PART\">', '$QUERY_PART</b>', query => 'a')");
-        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        Spi::run("SET winnow.highlight_memory_limit = '64kB'").unwrap();
+        let closing = outcome("SELECT winnow.highlight(repeat('a ', 12), '<b>', repeat('$QUERY_PART', 100), query => 'a')");
+        let opening = outcome("SELECT winnow.highlight('a b', repeat('$QUERY_PART', 2), '</b>', query => 'a')");
+        let both = outcome("SELECT winnow.highlight('a b', '<b title=\"$QUERY_PART\">', '$QUERY_PART</b>', query => 'a')");
+        Spi::run("RESET winnow.highlight_memory_limit").unwrap();
         let want = format!("<b>a{end} ").repeat(12);
         assert_eq!(closing, want, "a literal closing tag under 64kB");
         assert!(!opening.starts_with("ERROR") && !opening.contains("$QUERY_PART"), "an opening tag's placeholders filled: {opening}");
@@ -534,7 +534,7 @@ mod tests {
     /// refused before the slices are held.
     #[pg_test]
     fn array_preparation_within_its_limit() {
-        Spi::run("CREATE TABLE hn (body text); INSERT INTO hn VALUES ('a b'); CREATE INDEX hn_idx ON hn USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE hn (body text); INSERT INTO hn VALUES ('a b'); CREATE INDEX hn_idx ON hn USING winnow (body)").unwrap();
         let nulls = ["NULL"; 23].join(", ");
         let arrays = [
             ("10,000 NULLs", "array_fill(NULL::text, ARRAY[10000])", None),
@@ -545,19 +545,19 @@ mod tests {
         let mut wrong = Vec::new();
         for (what, array, served) in arrays {
             let calls = [
-                ("highlight", format!("SELECT coalesce(array_length(array_remove(bitbm25.highlight({array}, '<b>', '</b>', query => 'a'), NULL), 1), 0)::text")),
-                ("highlight_bound", format!("SELECT coalesce(array_length(array_remove(bitbm25.highlight_bound({array}, '<b>', '</b>', ARRAY['a'], 'hn_idx'::regclass, 1::int2, NULL, {nulls}), NULL), 1), 0)::text")),
+                ("highlight", format!("SELECT coalesce(array_length(array_remove(winnow.highlight({array}, '<b>', '</b>', query => 'a'), NULL), 1), 0)::text")),
+                ("highlight_bound", format!("SELECT coalesce(array_length(array_remove(winnow.highlight_bound({array}, '<b>', '</b>', ARRAY['a'], 'hn_idx'::regclass, 1::int2, NULL, {nulls}), NULL), 1), 0)::text")),
             ];
             for (entry, sql) in &calls {
-                Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
-                let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+                Spi::run("SET winnow.highlight_memory_limit = '64kB'").unwrap();
+                let base = Spi::get_one::<i64>("SELECT live FROM winnow.measure_heap_scope(true)").unwrap().unwrap();
                 let got = outcome(sql);
-                let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
-                Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+                let peak = Spi::get_one::<i64>("SELECT peak FROM winnow.measure_heap_scope(false)").unwrap().unwrap();
+                Spi::run("RESET winnow.highlight_memory_limit").unwrap();
                 let used = peak - base;
                 let ok = match served {
                     Some(want) => got == want,
-                    None => got.starts_with("ERROR 53400: ") && got.contains("bitbm25.highlight_memory_limit"),
+                    None => got.starts_with("ERROR 53400: ") && got.contains("winnow.highlight_memory_limit"),
                 };
                 if !ok || used > 64 << 10 {
                     wrong.push(format!("{entry} of {what} at 64kB: {got}, its heap peaked {used} bytes past its start"));
@@ -573,14 +573,14 @@ mod tests {
     /// default limit and marks the word.
     #[pg_test]
     fn regular_expressions_fit_the_limit() {
-        Spi::run("CREATE TABLE hr (body text); INSERT INTO hr VALUES ('a foobar and foo7bar'); CREATE INDEX hr_idx ON hr USING bitbm25 (body)").unwrap();
-        Spi::run("SET bitbm25.highlight_memory_limit = '1MB'").unwrap();
-        let standalone = outcome("SELECT bitbm25.highlight('a foobar and foo7bar', query => 'MATCHES foo.*bar')");
-        let bound = outcome("SELECT bitbm25.highlight(body) FROM hr WHERE body ==> 'MATCHES foo.*bar'");
-        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        Spi::run("CREATE TABLE hr (body text); INSERT INTO hr VALUES ('a foobar and foo7bar'); CREATE INDEX hr_idx ON hr USING winnow (body)").unwrap();
+        Spi::run("SET winnow.highlight_memory_limit = '1MB'").unwrap();
+        let standalone = outcome("SELECT winnow.highlight('a foobar and foo7bar', query => 'MATCHES foo.*bar')");
+        let bound = outcome("SELECT winnow.highlight(body) FROM hr WHERE body ==> 'MATCHES foo.*bar'");
+        Spi::run("RESET winnow.highlight_memory_limit").unwrap();
         let want = "a <b>foobar</b> and <b>foo7bar</b>";
         assert_eq!((standalone.as_str(), bound.as_str()), (want, want));
-        let groups = outcome(&format!("SELECT bitbm25.highlight('{}', query => 'MATCHES {}|\\b\\w{{50}}\\b', tokenizer => 'whitespace')", "ก".repeat(50), "(a)".repeat(500)));
+        let groups = outcome(&format!("SELECT winnow.highlight('{}', query => 'MATCHES {}|\\b\\w{{50}}\\b', tokenizer => 'whitespace')", "ก".repeat(50), "(a)".repeat(500)));
         assert_eq!(groups, format!("<b>{}</b>", "ก".repeat(50)));
     }
 
@@ -599,7 +599,7 @@ mod tests {
 
     /// Finding 4 (fixes-fr2): the engine's merge of touching marks, behind highlight with tags
     /// and highlight_info, polled no interrupt, so a cancel waited for the whole merge. It polls
-    /// every 4,096 marks: a cancel at its second poll (`bitbm25.test_cancel_in_expansion`, the
+    /// every 4,096 marks: a cancel at its second poll (`winnow.test_cancel_in_expansion`, the
     /// highlight pass) ends the statement as a user's cancel does (57014), and one past its last
     /// poll lets it finish with the whole result.
     #[pg_test]
@@ -608,15 +608,15 @@ mod tests {
         Spi::run(&format!("CREATE TABLE hm (body text); INSERT INTO hm VALUES ('{doc}')")).unwrap();
         let args = "query => 'MATCHES .*', tokenizer => 'regex', regex_pattern => '[0-9]{5}'";
         let calls = [
-            ("highlight", format!("SELECT length(bitbm25.highlight(body, {args}))::text FROM hm")),
-            ("highlight_info", format!("SELECT jsonb_array_length(bitbm25.highlight_info(body, {args})->'marks')::text FROM hm")),
+            ("highlight", format!("SELECT length(winnow.highlight(body, {args}))::text FROM hm")),
+            ("highlight_info", format!("SELECT jsonb_array_length(winnow.highlight_info(body, {args})->'marks')::text FROM hm")),
         ];
         let mut wrong = Vec::new();
         for (what, sql) in &calls {
             for (at, want) in [("highlight:2", "ERROR 57014: canceling statement due to user request"), ("highlight:1000", "")] {
-                Spi::run(&format!("SET bitbm25.test_cancel_in_expansion = '{at}'")).unwrap();
+                Spi::run(&format!("SET winnow.test_cancel_in_expansion = '{at}'")).unwrap();
                 let got = outcome(sql);
-                Spi::run("RESET bitbm25.test_cancel_in_expansion").unwrap();
+                Spi::run("RESET winnow.test_cancel_in_expansion").unwrap();
                 let ok = if want.is_empty() { got.parse::<u64>().is_ok() } else { got == want };
                 if !ok {
                     wrong.push(format!("{what} cancelled at {at}: got {got:?}, want {}", if want.is_empty() { "the whole result" } else { want }));
@@ -633,7 +633,7 @@ mod tests {
     #[pg_test]
     fn highlight_ansi_breaks_beside_marks_holding_whitespace() {
         let ansi = |args: &str| {
-            let sql = format!("SELECT bitbm25.highlight_ansi('a   b', 1, {args})");
+            let sql = format!("SELECT winnow.highlight_ansi('a   b', 1, {args})");
             Spi::run(&format!(
                 "CREATE OR REPLACE FUNCTION pg_temp.ansi_or_error() RETURNS text LANGUAGE plpgsql AS $f$
                  DECLARE r text; BEGIN EXECUTE {} INTO r; RETURN r; EXCEPTION WHEN OTHERS THEN RETURN 'ERROR: ' || SQLERRM; END $f$",
@@ -658,7 +658,7 @@ mod tests {
     /// whitespace before a word, after one, and both (n-grams), at widths 1 to 8.
     #[pg_test]
     fn highlight_ansi_lines_fit_beside_marks_holding_whitespace() {
-        let ansi = |doc: &str, width: i32, args: &str| -> String { Spi::get_one_with_args(&format!("SELECT bitbm25.highlight_ansi($1, $2, {args})"), &[doc.into(), width.into()]).unwrap().unwrap() };
+        let ansi = |doc: &str, width: i32, args: &str| -> String { Spi::get_one_with_args(&format!("SELECT winnow.highlight_ansi($1, $2, {args})"), &[doc.into(), width.into()]).unwrap().unwrap() };
         let mut wrong = Vec::new();
         // Codex's case, and the mark's whitespace after a word
         for (doc, width, args, want) in [
@@ -745,19 +745,19 @@ mod tests {
 
     /// F6: a highlight whose reservation fails raises ERROR 53200 naming the highlight and its
     /// bytes, never an abort, and the session goes on: the statement succeeds once the engine's
-    /// hook (`bitbm25.test_fail_reservation`) is off. One statement per highlight site.
+    /// hook (`winnow.test_fail_reservation`) is off. One statement per highlight site.
     #[pg_test]
     fn highlight_out_of_memory_is_an_error() {
         let doc = "an apple a day, the apple grower";
-        let hl = format!("SELECT bitbm25.highlight('{doc}', query => 'apple OR \"apple grower\"')");
-        let snippet = format!("SELECT bitbm25.snippet('{doc}', query => 'apple')");
+        let hl = format!("SELECT winnow.highlight('{doc}', query => 'apple OR \"apple grower\"')");
+        let snippet = format!("SELECT winnow.snippet('{doc}', query => 'apple')");
         for (site, sql) in [("placed", &hl), ("terms", &hl), ("rows", &hl), ("marks", &hl), ("slots", &hl), ("render", &hl), ("tokens", &snippet)] {
             let want = Spi::get_one::<String>(sql).unwrap();
-            Spi::run(&format!("SET bitbm25.test_fail_reservation = 'highlight:{site}:1'")).unwrap();
+            Spi::run(&format!("SET winnow.test_fail_reservation = 'highlight:{site}:1'")).unwrap();
             let f = fields(sql);
-            Spi::run("RESET bitbm25.test_fail_reservation").unwrap();
+            Spi::run("RESET winnow.test_fail_reservation").unwrap();
             assert_eq!((f[0].as_str(), f[1].as_str()), ("53200", "out of memory"), "{site}: {f:?}");
-            assert!(f[2].starts_with(&format!("bitbm25 highlight of a document of {} bytes", doc.len())), "{site}: {f:?}");
+            assert!(f[2].starts_with(&format!("winnow highlight of a document of {} bytes", doc.len())), "{site}: {f:?}");
             assert_eq!(Spi::get_one::<String>(sql).unwrap(), want, "{site}: after");
         }
     }
@@ -765,17 +765,17 @@ mod tests {
 
     #[pg_test]
     fn highlight_info_keys() {
-        let got = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.highlight_info('fuji apple', query => 'apple OR \"fuji apple\"')").unwrap().unwrap().0;
+        let got = Spi::get_one::<pgrx::JsonB>("SELECT winnow.highlight_info('fuji apple', query => 'apple OR \"fuji apple\"')").unwrap().unwrap().0;
         let want = serde_json::json!({"marks": [[0, 10, ["apple", "\"fuji apple\""]]], "parts": ["apple", "\"fuji apple\""], "truncated": false, "read_bytes": 10, "document_bytes": 10});
         assert_eq!(got, want);
     }
 
     #[pg_test]
     fn no_hooks_until_truncation() {
-        assert_eq!(text("SELECT bitbm25.highlight('a b', query => 'a')").unwrap(), "<b>a</b> b");
+        assert_eq!(text("SELECT winnow.highlight('a b', query => 'a')").unwrap(), "<b>a</b> b");
         assert!(!Spi::get_one::<bool>("SELECT tests.test_fn_hooks_installed()").unwrap().unwrap(), "a highlight that doesn't truncate installs nothing");
         Spi::run("SET client_min_messages = warning").unwrap();
-        Spi::run("SELECT bitbm25.highlight(repeat('x', 400000) || ' needle', query => 'nee', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)").unwrap();
+        Spi::run("SELECT winnow.highlight(repeat('x', 400000) || ' needle', query => 'nee', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)").unwrap();
         assert!(Spi::get_one::<bool>("SELECT tests.test_fn_hooks_installed()").unwrap().unwrap(), "a truncation installs the hooks");
     }
 
@@ -792,10 +792,10 @@ mod tests {
         Spi::run(
             "CREATE TABLE docs (id int PRIMARY KEY, body text, tags text[], meta jsonb);
              INSERT INTO docs VALUES (1, 'apple pie', '{\"red car\",blue}', '{\"title\": \"Apple pie\"}');
-             CREATE INDEX docs_idx ON docs USING bitbm25 (body bitbm25_text_ops (stemmer = 'en'), tags, meta) WITH (positions = true);
+             CREATE INDEX docs_idx ON docs USING winnow (body winnow_text_ops (stemmer = 'en'), tags, meta) WITH (positions = true);
              CREATE TABLE authors (id int, bio text);
              INSERT INTO authors VALUES (1, 'apple grower');
-             CREATE INDEX authors_idx ON authors USING bitbm25 (bio);
+             CREATE INDEX authors_idx ON authors USING winnow (bio);
              CREATE TABLE src (id int);
              INSERT INTO src VALUES (1)",
         )
@@ -829,7 +829,7 @@ mod tests {
     #[pg_test]
     fn bound_search_places() {
         bound_tables();
-        let hl = "bitbm25.highlight";
+        let hl = "winnow.highlight";
         let plain = format!("SELECT {hl}(body) FROM docs WHERE body ==> 'apple'");
         assert_eq!(decision(&plain), BOUND);
         assert_eq!(runs(&plain), "<b>apple</b> pie");
@@ -879,7 +879,7 @@ mod tests {
     /// is the recheck's).
     #[pg_test]
     fn scan_rows_always_marked() {
-        Spi::run("CREATE TABLE sr (id int, body text); INSERT INTO sr SELECT g, (SELECT string_agg('t' || ((g * 7 + k * 13) % 11), ' ') FROM generate_series(1, 8) k) FROM generate_series(1, 300) g; CREATE INDEX sr_idx ON sr USING bitbm25 (body) WITH (positions = true)").unwrap();
+        Spi::run("CREATE TABLE sr (id int, body text); INSERT INTO sr SELECT g, (SELECT string_agg('t' || ((g * 7 + k * 13) % 11), ' ') FROM generate_series(1, 8) k) FROM generate_series(1, 300) g; CREATE INDEX sr_idx ON sr USING winnow (body) WITH (positions = true)").unwrap();
         let mut s = 0x9E3779B97F4A7C15u64;
         let mut next = |n: u64| {
             s ^= s << 13;
@@ -898,7 +898,7 @@ mod tests {
                 4 => format!("{} NEAR/2 {}", t(&mut next), t(&mut next)),
                 _ => t(&mut next),
             };
-            let sql = format!("SELECT count(*) FILTER (WHERE bitbm25.highlight(body) = body), count(*) FROM sr WHERE body ==> {}", pgrx::spi::quote_literal(&q));
+            let sql = format!("SELECT count(*) FILTER (WHERE winnow.highlight(body) = body), count(*) FROM sr WHERE body ==> {}", pgrx::spi::quote_literal(&q));
             let (unmarked, n) = Spi::get_two::<i64, i64>(&sql).unwrap();
             assert_eq!(unmarked, Some(0), "{q}: a returned row unmarked");
             rows += n.unwrap();
@@ -910,22 +910,22 @@ mod tests {
     #[pg_test]
     fn bound_not_excluded() {
         bound_tables();
-        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM docs WHERE NOT (body ==> 'pie') AND body ==> 'apple'"), BOUND);
-        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM docs WHERE (body ==> 'apple') IS FALSE"), "unbound");
-        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM docs WHERE NOT EXISTS (SELECT 1 FROM authors a WHERE a.id = docs.id AND docs.body ==> 'apple')"), "unbound");
+        assert_eq!(decision("SELECT winnow.highlight(body) FROM docs WHERE NOT (body ==> 'pie') AND body ==> 'apple'"), BOUND);
+        assert_eq!(decision("SELECT winnow.highlight(body) FROM docs WHERE (body ==> 'apple') IS FALSE"), "unbound");
+        assert_eq!(decision("SELECT winnow.highlight(body) FROM docs WHERE NOT EXISTS (SELECT 1 FROM authors a WHERE a.id = docs.id AND docs.body ==> 'apple')"), "unbound");
     }
 
     #[pg_test]
     fn bound_several_or() {
         bound_tables();
-        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM docs WHERE body ==> 'apple' AND body ==> 'pie'"), "<b>apple</b> <b>pie</b>");
+        assert_eq!(runs("SELECT winnow.highlight(body) FROM docs WHERE body ==> 'apple' AND body ==> 'pie'"), "<b>apple</b> <b>pie</b>");
     }
 
     #[pg_test]
     fn bound_array_and_jsonb() {
         bound_tables();
-        assert_eq!(runs("SELECT bitbm25.highlight(tags)::text FROM docs WHERE tags ==> 'red'"), "{\"<b>red</b> car\",blue}");
-        let j = "SELECT bitbm25.highlight(meta->>'title') FROM docs WHERE meta->>'title' ==> 'apple'";
+        assert_eq!(runs("SELECT winnow.highlight(tags)::text FROM docs WHERE tags ==> 'red'"), "{\"<b>red</b> car\",blue}");
+        let j = "SELECT winnow.highlight(meta->>'title') FROM docs WHERE meta->>'title' ==> 'apple'";
         assert_eq!(decision(j), "apple|docs_idx|3|[\"title\"]");
         assert_eq!(runs(j), "<b>Apple</b> pie");
     }
@@ -934,16 +934,16 @@ mod tests {
     fn bound_explicit_query_takes_field_analysis() {
         bound_tables();
         Spi::run("INSERT INTO docs VALUES (2, 'run')").unwrap();
-        assert_eq!(runs("SELECT bitbm25.highlight(body, query => 'running') FROM docs WHERE id = 2"), "<b>run</b>");
-        assert_eq!(runs("SELECT bitbm25.highlight('run', query => 'running')"), "run");
+        assert_eq!(runs("SELECT winnow.highlight(body, query => 'running') FROM docs WHERE id = 2"), "<b>run</b>");
+        assert_eq!(runs("SELECT winnow.highlight('run', query => 'running')"), "run");
     }
 
     #[pg_test]
     fn bound_options_conflict() {
         bound_tables();
-        let f = fields("SELECT bitbm25.highlight(body, stemmer => 'fr') FROM docs WHERE body ==> 'apple'");
+        let f = fields("SELECT winnow.highlight(body, stemmer => 'fr') FROM docs WHERE body ==> 'apple'");
         assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "highlight-options-conflict"), "{f:?}");
-        assert_eq!(runs("SELECT bitbm25.highlight(body, stemmer => 'en') FROM docs WHERE body ==> 'apple'"), "<b>apple</b> pie");
+        assert_eq!(runs("SELECT winnow.highlight(body, stemmer => 'en') FROM docs WHERE body ==> 'apple'"), "<b>apple</b> pie");
     }
 
     /// F3: a jsonb sub-field document matched a jsonb column's index only, never an expression
@@ -951,8 +951,8 @@ mod tests {
     /// that index as its text field.
     #[pg_test]
     fn bound_jsonb_subfield_expression_index() {
-        Spi::run("CREATE TABLE jx (id int, meta jsonb); INSERT INTO jx VALUES (1, '{\"title\": \"Apple pie\"}'); CREATE INDEX jx_idx ON jx USING bitbm25 ((meta->>'title'))").unwrap();
-        let sql = "SELECT bitbm25.highlight(meta->>'title') FROM jx WHERE meta->>'title' ==> 'apple'";
+        Spi::run("CREATE TABLE jx (id int, meta jsonb); INSERT INTO jx VALUES (1, '{\"title\": \"Apple pie\"}'); CREATE INDEX jx_idx ON jx USING winnow ((meta->>'title'))").unwrap();
+        let sql = "SELECT winnow.highlight(meta->>'title') FROM jx WHERE meta->>'title' ==> 'apple'";
         assert_eq!(decision(sql), "apple|jx_idx|1|null");
         assert_eq!(runs(sql), "<b>Apple</b> pie");
     }
@@ -967,16 +967,16 @@ mod tests {
         Spi::run(
             "CREATE TABLE jk (meta jsonb);
              INSERT INTO jk VALUES ('{\"title\": \"running fast\"}');
-             CREATE INDEX jk_json ON jk USING bitbm25 ((meta->>'title') bitbm25_keyword_ops, meta);
+             CREATE INDEX jk_json ON jk USING winnow ((meta->>'title') winnow_keyword_ops, meta);
              CREATE TABLE jc (body text);
              INSERT INTO jc VALUES ('running fast');
-             CREATE INDEX jc_two ON jc USING bitbm25 (body bitbm25_keyword_ops, body)",
+             CREATE INDEX jc_two ON jc USING winnow (body winnow_keyword_ops, body)",
         )
         .unwrap();
-        let json = "SELECT bitbm25.highlight(meta->>'title') FROM jk WHERE meta->>'title' ==> 'running'";
+        let json = "SELECT winnow.highlight(meta->>'title') FROM jk WHERE meta->>'title' ==> 'running'";
         assert_eq!(runs(json), "<b>running</b> fast");
         assert_eq!(decision(json), "running|jk_json|2|[\"title\"]");
-        let column = "SELECT bitbm25.highlight(body) FROM jc WHERE body ==> 'running'";
+        let column = "SELECT winnow.highlight(body) FROM jc WHERE body ==> 'running'";
         assert_eq!(decision(column), "running|jc_two|2|null");
         assert_eq!(Spi::get_one::<i32>("SELECT 1").unwrap(), Some(1), "the backend that planned them lives on");
     }
@@ -989,13 +989,13 @@ mod tests {
     fn bound_jsonb_subfield_prefers_the_expression_key() {
         Spi::run(
             "CREATE TABLE ja (meta jsonb); INSERT INTO ja VALUES ('{\"title\": \"running fast\"}');
-             CREATE INDEX ja_idx ON ja USING bitbm25 (meta, (meta->>'title') bitbm25_text_ops (stemmer = 'en'));
+             CREATE INDEX ja_idx ON ja USING winnow (meta, (meta->>'title') winnow_text_ops (stemmer = 'en'));
              CREATE TABLE jb (meta jsonb); INSERT INTO jb VALUES ('{\"title\": \"running fast\"}');
-             CREATE INDEX jb_idx ON jb USING bitbm25 ((meta->>'title') bitbm25_text_ops (stemmer = 'en'), meta)",
+             CREATE INDEX jb_idx ON jb USING winnow ((meta->>'title') winnow_text_ops (stemmer = 'en'), meta)",
         )
         .unwrap();
         for (table, attno) in [("ja", 2), ("jb", 1)] {
-            let sql = format!("SELECT bitbm25.highlight(meta->>'title') FROM {table} WHERE meta->>'title' ==> 'run'");
+            let sql = format!("SELECT winnow.highlight(meta->>'title') FROM {table} WHERE meta->>'title' ==> 'run'");
             assert_eq!(runs(&sql), "<b>running</b> fast", "{table}");
             assert_eq!(decision(&sql), format!("run|{table}_idx|{attno}|null"), "{table}");
         }
@@ -1035,7 +1035,7 @@ mod tests {
     /// the planner estimates the same rows.
     #[pg_test]
     fn one_binding_rule_in_every_key_order() {
-        let (sub, kw, en) = ("(meta->>'title')", "bitbm25_keyword_ops", "bitbm25_text_ops (stemmer = 'en')");
+        let (sub, kw, en) = ("(meta->>'title')", "winnow_keyword_ops", "winnow_text_ops (stemmer = 'en')");
         // (table, its document, its keys, the text key's attno)
         let cases = [
             ("o1", "meta->>'title'", format!("{sub} {kw}, {sub} {en}, meta"), 2),
@@ -1048,7 +1048,7 @@ mod tests {
         let rows = "SELECT CASE WHEN g % 10 = 0 THEN 'running fast' ELSE 'walking slow' END AS body FROM generate_series(1, 200) g";
         for (t, doc, keys, _) in &cases {
             let (col, value) = if doc.starts_with("meta") { ("meta jsonb", "jsonb_build_object('title', body)") } else { ("body text", "body") };
-            Spi::run(&format!("CREATE TABLE {t} ({col}); INSERT INTO {t} SELECT {value} FROM ({rows}) r; CREATE INDEX {t}_idx ON {t} USING bitbm25 ({keys}); ANALYZE {t}")).unwrap();
+            Spi::run(&format!("CREATE TABLE {t} ({col}); INSERT INTO {t} SELECT {value} FROM ({rows}) r; CREATE INDEX {t}_idx ON {t} USING winnow ({keys}); ANALYZE {t}")).unwrap();
         }
         let estimate = |t: &str, doc: &str| {
             let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) SELECT 1 FROM {t} WHERE {doc} ==> 'run'")).unwrap().unwrap().0;
@@ -1063,13 +1063,13 @@ mod tests {
         };
         for (t, doc, _, attno) in &cases {
             check(format!("{t} scan"), outcome(&format!("SELECT count(*)::text FROM {t} WHERE {doc} ==> 'run'")), "20");
-            check(format!("{t} highlight"), outcome(&format!("SELECT bitbm25.highlight({doc}) FROM {t} WHERE {doc} ==> 'run' LIMIT 1")), "<b>running</b> fast");
-            check(format!("{t} highlight binding"), decision(&format!("SELECT bitbm25.highlight({doc}) FROM {t} WHERE {doc} ==> 'run'")), &format!("run|{t}_idx|{attno}|null"));
+            check(format!("{t} highlight"), outcome(&format!("SELECT winnow.highlight({doc}) FROM {t} WHERE {doc} ==> 'run' LIMIT 1")), "<b>running</b> fast");
+            check(format!("{t} highlight binding"), decision(&format!("SELECT winnow.highlight({doc}) FROM {t} WHERE {doc} ==> 'run'")), &format!("run|{t}_idx|{attno}|null"));
             check(format!("{t} join"), outcome(&format!("SELECT count(*)::text FROM q JOIN {t} ON {doc} ==> q.w")), "20");
             check(format!("{t} estimate"), estimate(t, doc).to_string(), &reference.to_string());
         }
         // the settings check: a second index holding the text key alone has the same settings
-        Spi::run(&format!("CREATE INDEX o1_alone ON o1 USING bitbm25 ({sub} {en}); CREATE INDEX o4_alone ON o4 USING bitbm25 (body {en})")).unwrap();
+        Spi::run(&format!("CREATE INDEX o1_alone ON o1 USING winnow ({sub} {en}); CREATE INDEX o4_alone ON o4 USING winnow (body {en})")).unwrap();
         for (t, doc) in [("o1", "meta->>'title'"), ("o4", "body")] {
             check(format!("{t} beside a second index"), outcome(&format!("SELECT count(*)::text FROM {t} WHERE {doc} ==> 'run'")), "20");
         }
@@ -1097,7 +1097,7 @@ mod tests {
                 wrong.push(format!("{what}: got {got:?}, want {want:?}"));
             }
         };
-        let sub = |extra: &str| format!("(SELECT bitbm25.highlight(d.body) FROM docs d WHERE d.body ==> a.bio{extra} LIMIT 1)");
+        let sub = |extra: &str| format!("(SELECT winnow.highlight(d.body) FROM docs d WHERE d.body ==> a.bio{extra} LIMIT 1)");
         for (from, why) in [("FROM authors a WHERE a.id = 2 GROUP BY a.bio", "grouped"), ("FROM src s LEFT JOIN authors a ON a.id = s.id + 1", "outer-joined")] {
             let both = format!("SELECT {} {from}", sub(" AND d.body ==> 'pie'"));
             check(format!("{why}: {both}"), outcome(&both), "<b>apple</b> <b>pie</b>");
@@ -1112,10 +1112,10 @@ mod tests {
         let (from, both) = ("FROM docs d JOIN authors a ON a.id = d.id + 1", "WHERE d.body ==> a.bio AND d.body ==> 'pie'");
         let pie = ("pie|docs_idx|1|null", "apple <b>pie</b>");
         for (sql, why, (decided, marked)) in [
-            (format!("SELECT (SELECT bitbm25.highlight(d.body)) {from} {both} GROUP BY d.body"), "R17 (c)", pie),
-            (format!("SELECT (SELECT (SELECT bitbm25.highlight(d.body))) {from} {both} GROUP BY d.body"), "R17 (c), two levels below", pie),
-            (format!("SELECT (SELECT bitbm25.highlight(d.body)) {from} {both} GROUP BY d.body, a.bio"), "grouped by both", ("a.bio^1,pie|docs_idx|1|null", "<b>apple</b> <b>pie</b>")),
-            (format!("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d LEFT JOIN authors a ON a.id = d.id + 1 {both}"), "R17 (b)", pie),
+            (format!("SELECT (SELECT winnow.highlight(d.body)) {from} {both} GROUP BY d.body"), "R17 (c)", pie),
+            (format!("SELECT (SELECT (SELECT winnow.highlight(d.body))) {from} {both} GROUP BY d.body"), "R17 (c), two levels below", pie),
+            (format!("SELECT (SELECT winnow.highlight(d.body)) {from} {both} GROUP BY d.body, a.bio"), "grouped by both", ("a.bio^1,pie|docs_idx|1|null", "<b>apple</b> <b>pie</b>")),
+            (format!("SELECT (SELECT winnow.highlight(d.body)) FROM docs d LEFT JOIN authors a ON a.id = d.id + 1 {both}"), "R17 (b)", pie),
         ] {
             check(format!("{why}, decision: {sql}"), decision(&sql), decided);
             check(format!("{why}: {sql}"), outcome(&sql), marked);
@@ -1130,29 +1130,29 @@ mod tests {
     fn bound_options_conflict_on_position_gaps() {
         Spi::run(
             "CREATE TABLE gp (body text); INSERT INTO gp VALUES ('apple pie');
-             CREATE INDEX gp_a ON gp USING bitbm25 (body) WITH (positions = true);
-             CREATE INDEX gp_b ON gp USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve')",
+             CREATE INDEX gp_a ON gp USING winnow (body) WITH (positions = true);
+             CREATE INDEX gp_b ON gp USING winnow (body) WITH (positions = true, position_gaps = 'preserve')",
         )
         .unwrap();
-        let f = fields("SELECT bitbm25.highlight(body) FROM gp WHERE body ==> 'apple'");
+        let f = fields("SELECT winnow.highlight(body) FROM gp WHERE body ==> 'apple'");
         assert_eq!((f[0].as_str(), id_of(&f)), ("42P08", "index-settings-conflict"), "{f:?}");
     }
 
     #[pg_test]
     fn bound_right_side_levels() {
         bound_tables();
-        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE p(text) AS SELECT bitbm25.highlight(body) FROM docs WHERE body ==> $1").unwrap();
-        assert_eq!(decision_typed("SELECT bitbm25.highlight(body) FROM docs WHERE body ==> $1", "{text}"), "$1|docs_idx|1|null");
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE p(text) AS SELECT winnow.highlight(body) FROM docs WHERE body ==> $1").unwrap();
+        assert_eq!(decision_typed("SELECT winnow.highlight(body) FROM docs WHERE body ==> $1", "{text}"), "$1|docs_idx|1|null");
         assert_eq!(runs("EXECUTE p('apple')"), "<b>apple</b> pie");
         Spi::run("INSERT INTO authors VALUES (2, 'apple')").unwrap();
-        let outer = "SELECT (SELECT bitbm25.highlight(d.body) FROM docs d WHERE d.body ==> a.bio LIMIT 1) FROM authors a WHERE a.id = 2";
+        let outer = "SELECT (SELECT winnow.highlight(d.body) FROM docs d WHERE d.body ==> a.bio LIMIT 1) FROM authors a WHERE a.id = 2";
         assert_eq!(decision(outer), "a.bio^1|docs_idx|1|null");
         assert_eq!(runs(outer), "<b>apple</b> pie");
-        assert_eq!(decision("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d, authors a WHERE d.body ==> a.bio"), "a.bio^1|docs_idx|1|null", "lifted one level");
-        assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM docs d WHERE EXISTS (SELECT 1 FROM authors a WHERE d.body ==> a.bio)"), "unbound", "R17 (a)");
-        assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON d.body ==> a.bio GROUP BY d.body"), "unbound", "R17 (c)");
-        assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON d.body ==> a.bio GROUP BY d.body, a.bio"), "a.bio|docs_idx|1|null");
-        assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM src s LEFT JOIN (docs d JOIN authors a ON d.body ==> a.bio) ON s.id = d.id"), "unbound", "R17 (b)");
+        assert_eq!(decision("SELECT (SELECT winnow.highlight(d.body)) FROM docs d, authors a WHERE d.body ==> a.bio"), "a.bio^1|docs_idx|1|null", "lifted one level");
+        assert_eq!(decision("SELECT winnow.highlight(d.body) FROM docs d WHERE EXISTS (SELECT 1 FROM authors a WHERE d.body ==> a.bio)"), "unbound", "R17 (a)");
+        assert_eq!(decision("SELECT winnow.highlight(d.body) FROM docs d JOIN authors a ON d.body ==> a.bio GROUP BY d.body"), "unbound", "R17 (c)");
+        assert_eq!(decision("SELECT winnow.highlight(d.body) FROM docs d JOIN authors a ON d.body ==> a.bio GROUP BY d.body, a.bio"), "a.bio|docs_idx|1|null");
+        assert_eq!(decision("SELECT winnow.highlight(d.body) FROM src s LEFT JOIN (docs d JOIN authors a ON d.body ==> a.bio) ON s.id = d.id"), "unbound", "R17 (b)");
     }
 
     /// `ex_o`, whose index doesn't stem, `ex_b`, whose does (with an array), and the plain `ex_a` and `ex_m`,
@@ -1163,10 +1163,10 @@ mod tests {
             "CREATE TABLE ex_o (id int, body text); CREATE TABLE ex_a (id int); CREATE TABLE ex_b (id int, body text, tags text[]); CREATE TABLE ex_m (m text);
              INSERT INTO ex_o SELECT g, 'Running' FROM generate_series(1, 50) g; INSERT INTO ex_a SELECT generate_series(1, 50);
              INSERT INTO ex_b SELECT g, 'Running fast', '{Running}' FROM generate_series(1, 50) g; INSERT INTO ex_m VALUES ('<b>Running</b> fast');
-             CREATE INDEX ex_o_idx ON ex_o USING bitbm25 (body); CREATE INDEX ex_b_idx ON ex_b USING bitbm25 (body, tags) WITH (stemmer = 'en');
-             CREATE FUNCTION ex_marked(t text) RETURNS text LANGUAGE sql STABLE RETURN bitbm25.highlight(t, query => 'run');
-             CREATE FUNCTION ex_row(d ex_b) RETURNS text LANGUAGE sql STABLE RETURN bitbm25.highlight(d.body, query => 'run');
-             CREATE FUNCTION ex_hit(t text, q text) RETURNS text LANGUAGE sql STABLE RETURN bitbm25.highlight(t, query => q);
+             CREATE INDEX ex_o_idx ON ex_o USING winnow (body); CREATE INDEX ex_b_idx ON ex_b USING winnow (body, tags) WITH (stemmer = 'en');
+             CREATE FUNCTION ex_marked(t text) RETURNS text LANGUAGE sql STABLE RETURN winnow.highlight(t, query => 'run');
+             CREATE FUNCTION ex_row(d ex_b) RETURNS text LANGUAGE sql STABLE RETURN winnow.highlight(d.body, query => 'run');
+             CREATE FUNCTION ex_hit(t text, q text) RETURNS text LANGUAGE sql STABLE RETURN winnow.highlight(t, query => q);
              CREATE OPERATOR ~> (LEFTARG = text, RIGHTARG = text, FUNCTION = ex_hit);
              ANALYZE ex_o, ex_a, ex_b, ex_m",
         )
@@ -1192,14 +1192,14 @@ mod tests {
         exists_tables();
         // every function that is bound, over a table with the same number as the outer one
         for test in [
-            "bitbm25.highlight(b.body, query => 'run') LIKE '%<b>%'",
-            "array_to_string(bitbm25.highlight(b.tags, query => 'run'), ' ') LIKE '%<b>%'",
-            "length(bitbm25.highlight_ansi(b.body, query => 'run')) > length(b.body)",
-            "bitbm25.highlight_info(b.body, query => 'run') -> 'marks' <> '[]'",
-            "bitbm25.snippet(b.body, query => 'run') LIKE '%<b>%'",
-            "(bitbm25.snippets(b.body, query => 'run'))[1] LIKE '%<b>%'",
-            "bitbm25.snippet_positions(b.body, query => 'run') <> '{}'",
-            "b.body ==> 'run' AND bitbm25.highlight(b.body) LIKE '%<b>%'",
+            "winnow.highlight(b.body, query => 'run') LIKE '%<b>%'",
+            "array_to_string(winnow.highlight(b.tags, query => 'run'), ' ') LIKE '%<b>%'",
+            "length(winnow.highlight_ansi(b.body, query => 'run')) > length(b.body)",
+            "winnow.highlight_info(b.body, query => 'run') -> 'marks' <> '[]'",
+            "winnow.snippet(b.body, query => 'run') LIKE '%<b>%'",
+            "(winnow.snippets(b.body, query => 'run'))[1] LIKE '%<b>%'",
+            "winnow.snippet_positions(b.body, query => 'run') <> '{}'",
+            "b.body ==> 'run' AND winnow.highlight(b.body) LIKE '%<b>%'",
             "ex_marked(b.body) LIKE '%<b>%'",
             "ex_row(b) LIKE '%<b>%'",
             "(b.body ~> 'run') LIKE '%<b>%'",
@@ -1207,33 +1207,33 @@ mod tests {
             assert_eq!(hashed("ex_o o", &format!("ex_b b WHERE b.id = o.id AND {test}")), 50, "{test}");
         }
         // one that has no index, though the outer table of its number does: read as text is without one
-        assert_eq!(hashed("ex_b o", "(SELECT id, body || '' AS body FROM ex_b OFFSET 0) b WHERE b.id = o.id AND bitbm25.highlight(b.body, query => 'run') LIKE '%<b>%'"), 0);
+        assert_eq!(hashed("ex_b o", "(SELECT id, body || '' AS body FROM ex_b OFFSET 0) b WHERE b.id = o.id AND winnow.highlight(b.body, query => 'run') LIKE '%<b>%'"), 0);
         // numbers that the outer query lacks: past its tables, and past the columns of its join
-        let mark = "bitbm25.highlight(b.body, query => 'run') LIKE '%<b>%'";
+        let mark = "winnow.highlight(b.body, query => 'run') LIKE '%<b>%'";
         assert_eq!(hashed("ex_o o", &format!("ex_a a, ex_b b WHERE a.id = b.id AND a.id = o.id AND {mark}")), 50);
         assert_eq!(hashed("ex_o o", &format!("ex_a a, ex_a a2, ex_a a3, ex_a a4, ex_a a5, ex_a a6, ex_b b WHERE a.id = b.id AND a2.id = a.id AND a3.id = a.id AND a4.id = a.id AND a5.id = a.id AND a6.id = a.id AND a.id = o.id AND {mark}")), 50);
         assert_eq!(hashed("(ex_a o JOIN ex_a o2 USING (id))", &format!("ex_a a, ex_a a2, ex_b b WHERE a.id = b.id AND a2.id = a.id AND a.id = o.id AND {mark}")), 50);
         // the same in a subquery of the text, which no index is asked for
-        assert_eq!(hashed("ex_o o", "ex_a a, ex_b b WHERE a.id = b.id AND a.id = o.id AND bitbm25.highlight((SELECT b.body), query => 'fast') LIKE '%<b>%'"), 50);
+        assert_eq!(hashed("ex_o o", "ex_a a, ex_b b WHERE a.id = b.id AND a.id = o.id AND winnow.highlight((SELECT b.body), query => 'fast') LIKE '%<b>%'"), 50);
         // a column of a view's join that was dropped since
         Spi::run(&format!("CREATE TABLE ex_j (id int, extra text); INSERT INTO ex_j SELECT generate_series(1, 50); CREATE VIEW ex_n AS SELECT count(*) FROM ex_j j JOIN ex_a k ON k.id = j.id WHERE j.id < 0 OR EXISTS (SELECT 1 FROM ex_a a, ex_a a2, ex_b b WHERE a.id = b.id AND a2.id = a.id AND a.id = j.id AND {mark}); ALTER TABLE ex_j DROP COLUMN extra")).unwrap();
         assert_eq!(count("SELECT * FROM ex_n"), 50);
         // in an arm of a UNION ALL
         assert_eq!(count(&format!("SELECT count(*) FROM (SELECT EXISTS (SELECT 1 FROM ex_b b WHERE b.id = o.id AND {mark}) AS e, o.body FROM ex_o o UNION ALL SELECT false, '' OFFSET 0) x WHERE e")), 50);
         // planned by itself, with no query around it
-        Spi::run("CREATE TYPE ex_pair AS (id int, body text); CREATE FUNCTION ex_text(ex_pair) RETURNS text LANGUAGE sql STABLE AS 'SELECT bitbm25.highlight(($1).body, query => ''running'')'; CREATE CAST (ex_pair AS text) WITH FUNCTION ex_text(ex_pair) AS ASSIGNMENT; CREATE TABLE ex_cast (t text); DO $$ DECLARE p ex_pair := (1, 'Running'); t text := p; BEGIN INSERT INTO ex_cast VALUES (t); END $$").unwrap();
+        Spi::run("CREATE TYPE ex_pair AS (id int, body text); CREATE FUNCTION ex_text(ex_pair) RETURNS text LANGUAGE sql STABLE AS 'SELECT winnow.highlight(($1).body, query => ''running'')'; CREATE CAST (ex_pair AS text) WITH FUNCTION ex_text(ex_pair) AS ASSIGNMENT; CREATE TABLE ex_cast (t text); DO $$ DECLARE p ex_pair := (1, 'Running'); t text := p; BEGIN INSERT INTO ex_cast VALUES (t); END $$").unwrap();
         assert_eq!(runs("SELECT t FROM ex_cast"), "<b>Running</b>");
         // in an EXISTS of an EXISTS
         assert_eq!(hashed("ex_o o", &format!("ex_a a WHERE a.id = o.id AND (a.id < 0 OR EXISTS (SELECT 1 FROM ex_b b WHERE b.id = a.id AND {mark}))")), 50);
         // beside an outer `==>` whose query is a column, which the EXISTS has no such table for; and in a view
         Spi::run("CREATE TABLE ex_q (q text); INSERT INTO ex_q VALUES ('running'); ANALYZE ex_q").unwrap();
-        let column = "SELECT count(*) FROM ex_o o, ex_a a1, ex_a a2, ex_q q WHERE a1.id = 1 AND a2.id = 1 AND o.body ==> q.q AND (o.id < 0 OR EXISTS (SELECT 1 FROM ex_b b JOIN ex_a x ON x.id = b.id WHERE b.id = o.id AND b.body ==> 'run' AND bitbm25.highlight(b.body) LIKE '%<b>%'))";
+        let column = "SELECT count(*) FROM ex_o o, ex_a a1, ex_a a2, ex_q q WHERE a1.id = 1 AND a2.id = 1 AND o.body ==> q.q AND (o.id < 0 OR EXISTS (SELECT 1 FROM ex_b b JOIN ex_a x ON x.id = b.id WHERE b.id = o.id AND b.body ==> 'run' AND winnow.highlight(b.body) LIKE '%<b>%'))";
         assert!(plan_of(column).contains("hashed SubPlan"), "{}", plan_of(column));
         assert_eq!(count(column), 50);
         Spi::run(&format!("CREATE VIEW ex_col AS {column}")).unwrap();
         assert_eq!(count("SELECT * FROM ex_col"), 50);
         // the outer table's indexes may disagree: they aren't asked
-        Spi::run("CREATE INDEX ex_o_fr ON ex_o USING bitbm25 (body) WITH (stemmer = 'fr')").unwrap();
+        Spi::run("CREATE INDEX ex_o_fr ON ex_o USING winnow (body) WITH (stemmer = 'fr')").unwrap();
         assert_eq!(hashed("ex_o o", &format!("ex_b b WHERE b.id = o.id AND {mark}")), 50);
     }
 
@@ -1242,15 +1242,15 @@ mod tests {
     #[pg_test]
     fn a_highlight_simplified_twice_stays_bound() {
         exists_tables();
-        assert_eq!(count("SELECT count(*) FROM ex_b o WHERE (SELECT a.id FROM ex_a a WHERE a.id = o.id GROUP BY a.id HAVING bitbm25.highlight(o.body, query => 'run') LIKE '%<b>%') IS NOT NULL"), 50, "HAVING that moves to WHERE");
-        assert_eq!(count("SELECT count(*) FROM (SELECT (SELECT string_agg(x, '') FROM ex_a a, LATERAL unnest(bitbm25.snippets(o.body)) x WHERE a.id = o.id) AS s FROM ex_b o WHERE o.body ==> 'run' OFFSET 0) t WHERE s LIKE '%<b>%'"), 50, "a function in FROM");
-        assert_eq!(count("SELECT count(*) FROM ex_o p, LATERAL (SELECT s.x FROM ex_b d, LATERAL (SELECT x FROM unnest(ARRAY[bitbm25.highlight(d.body, query => 'run')]) x) s OFFSET 0) q WHERE q.x LIKE '%<b>%'"), 2500, "one in a subquery that is pulled up");
+        assert_eq!(count("SELECT count(*) FROM ex_b o WHERE (SELECT a.id FROM ex_a a WHERE a.id = o.id GROUP BY a.id HAVING winnow.highlight(o.body, query => 'run') LIKE '%<b>%') IS NOT NULL"), 50, "HAVING that moves to WHERE");
+        assert_eq!(count("SELECT count(*) FROM (SELECT (SELECT string_agg(x, '') FROM ex_a a, LATERAL unnest(winnow.snippets(o.body)) x WHERE a.id = o.id) AS s FROM ex_b o WHERE o.body ==> 'run' OFFSET 0) t WHERE s LIKE '%<b>%'"), 50, "a function in FROM");
+        assert_eq!(count("SELECT count(*) FROM ex_o p, LATERAL (SELECT s.x FROM ex_b d, LATERAL (SELECT x FROM unnest(ARRAY[winnow.highlight(d.body, query => 'run')]) x) s OFFSET 0) q WHERE q.x LIKE '%<b>%'"), 2500, "one in a subquery that is pulled up");
         // subqueries of an expression, and a clause pushed down into a subquery in FROM
-        assert_eq!(count("WITH c AS MATERIALIZED (SELECT bitbm25.highlight(body) AS h FROM ex_b WHERE body ==> 'run') SELECT count(*) FROM c WHERE h LIKE '%<b>%'"), 50);
-        assert_eq!(count("SELECT count(*) FROM (SELECT (SELECT bitbm25.highlight(b.body) FROM ex_b b WHERE b.body ==> 'run' AND b.id = o.id) AS h FROM ex_o o OFFSET 0) x WHERE h LIKE '%<b>%'"), 50);
-        assert_eq!(count("SELECT (SELECT count(*) FROM (SELECT DISTINCT id, body FROM ex_b) x WHERE bitbm25.highlight(x.body, query => 'run') LIKE '%<b>%')"), 50);
+        assert_eq!(count("WITH c AS MATERIALIZED (SELECT winnow.highlight(body) AS h FROM ex_b WHERE body ==> 'run') SELECT count(*) FROM c WHERE h LIKE '%<b>%'"), 50);
+        assert_eq!(count("SELECT count(*) FROM (SELECT (SELECT winnow.highlight(b.body) FROM ex_b b WHERE b.body ==> 'run' AND b.id = o.id) AS h FROM ex_o o OFFSET 0) x WHERE h LIKE '%<b>%'"), 50);
+        assert_eq!(count("SELECT (SELECT count(*) FROM (SELECT DISTINCT id, body FROM ex_b) x WHERE winnow.highlight(x.body, query => 'run') LIKE '%<b>%')"), 50);
         // the functions that this needs a planner support function of
-        assert_eq!(count("SELECT count(*) FROM pg_proc WHERE pronamespace = 'bitbm25'::regnamespace AND proname ~ '^(highlight|snippet).*_bound$' AND prosupport = 'bitbm25_highlight_support'::regproc"), 7);
+        assert_eq!(count("SELECT count(*) FROM pg_proc WHERE pronamespace = 'winnow'::regnamespace AND proname ~ '^(highlight|snippet).*_bound$' AND prosupport = 'winnow_highlight_support'::regproc"), 7);
     }
 
     /// The outer query's own highlights keep their table's index beside such an EXISTS, whose table has
@@ -1258,9 +1258,9 @@ mod tests {
     #[pg_test]
     fn a_highlight_beside_an_exists_reads_its_own_table() {
         exists_tables();
-        let exists = "EXISTS (SELECT 1 FROM ex_o b WHERE b.id = o.id AND bitbm25.highlight(b.body, query => 'run') LIKE '%<b>%')";
+        let exists = "EXISTS (SELECT 1 FROM ex_o b WHERE b.id = o.id AND winnow.highlight(b.body, query => 'run') LIKE '%<b>%')";
         let marked = "<b>Running</b> fast";
-        for own in ["bitbm25.highlight(o.body, query => 'run')", "ex_row(o)", "ex_marked(o.body)", "(o.body ~> 'run')"] {
+        for own in ["winnow.highlight(o.body, query => 'run')", "ex_row(o)", "ex_marked(o.body)", "(o.body ~> 'run')"] {
             let cte = format!("WITH c AS MATERIALIZED (SELECT 7 AS id) SELECT {own} AS h FROM ex_b o, c WHERE o.id = c.id AND (o.id = 7 OR {exists})");
             let listed = format!("SELECT {exists}::text || {own} AS h FROM ex_b o WHERE o.id = 7 AND ({own} LIKE '%<b>%' OR {exists})");
             assert_eq!(runs(&cte), marked, "{own}");
@@ -1270,18 +1270,18 @@ mod tests {
         }
         // with a `==>` whose query is a column, in a view too
         Spi::run("CREATE TABLE ex_q (q text); INSERT INTO ex_q VALUES ('run')").unwrap();
-        let own = format!("SELECT bitbm25.highlight(o.body) AS h, {exists} AS e FROM ex_b o, ex_q q WHERE o.id = 7 AND o.body ==> q.q");
+        let own = format!("SELECT winnow.highlight(o.body) AS h, {exists} AS e FROM ex_b o, ex_q q WHERE o.id = 7 AND o.body ==> q.q");
         assert_eq!(runs(&own), marked);
         Spi::run(&format!("CREATE VIEW ex_own AS {own}")).unwrap();
         assert_eq!(runs("SELECT h FROM ex_own"), marked);
         // the same after a subquery was planned, beside an EXISTS that searches and highlights nothing
-        Spi::run("CREATE VIEW ex_late AS WITH c AS MATERIALIZED (SELECT 7 AS id) SELECT bitbm25.highlight(o.body) AS h FROM ex_b o, c, ex_q q WHERE o.id = c.id AND o.body ==> q.q AND (o.id = 7 OR EXISTS (SELECT 1 FROM ex_o b WHERE b.id = o.id AND b.body ==> 'running'))").unwrap();
+        Spi::run("CREATE VIEW ex_late AS WITH c AS MATERIALIZED (SELECT 7 AS id) SELECT winnow.highlight(o.body) AS h FROM ex_b o, c, ex_q q WHERE o.id = c.id AND o.body ==> q.q AND (o.id = 7 OR EXISTS (SELECT 1 FROM ex_o b WHERE b.id = o.id AND b.body ==> 'running'))").unwrap();
         assert_eq!(runs("SELECT h FROM ex_late"), marked);
         // an EXISTS with no highlight, over a join column that has no plain form
-        assert_eq!(count("SELECT count(h) FROM (SELECT bitbm25.highlight(o.body, query => 'run') AS h, EXISTS (SELECT 1 FROM ex_a x WHERE x.id = j.id) FROM ex_b o LEFT JOIN ((SELECT id + 1 AS id FROM ex_a) s LEFT JOIN (SELECT 1::bigint AS id) b USING (id)) j ON j.id = o.id OFFSET 0) x WHERE h LIKE '%<b>%'"), 50);
+        assert_eq!(count("SELECT count(h) FROM (SELECT winnow.highlight(o.body, query => 'run') AS h, EXISTS (SELECT 1 FROM ex_a x WHERE x.id = j.id) FROM ex_b o LEFT JOIN ((SELECT id + 1 AS id FROM ex_a) s LEFT JOIN (SELECT 1::bigint AS id) b USING (id)) j ON j.id = o.id OFFSET 0) x WHERE h LIKE '%<b>%'"), 50);
         // the outer table's, outside: with its query, with the `==>` around it, and a level down
-        assert_eq!(hashed("ex_b o", "ex_m m WHERE m.m = bitbm25.highlight(o.body, query => 'run')"), 50);
-        let around = "SELECT count(*) FROM ex_b o WHERE o.body ==> 'run' AND (o.id < 0 OR EXISTS (SELECT 1 FROM ex_m m WHERE m.m = bitbm25.highlight(o.body)))";
+        assert_eq!(hashed("ex_b o", "ex_m m WHERE m.m = winnow.highlight(o.body, query => 'run')"), 50);
+        let around = "SELECT count(*) FROM ex_b o WHERE o.body ==> 'run' AND (o.id < 0 OR EXISTS (SELECT 1 FROM ex_m m WHERE m.m = winnow.highlight(o.body)))";
         assert!(plan_of(around).contains("hashed SubPlan"), "{}", plan_of(around));
         assert_eq!(count(around), 50);
         assert_eq!(count(&format!("SELECT ({around}) FROM ex_o p WHERE p.body ==> 'running' LIMIT 1")), 50);
@@ -1303,33 +1303,33 @@ mod tests {
         };
         let sub = "EXISTS (SELECT 1 WHERE d.body ==> a.bio OFFSET 0)";
         for (sql, why) in [
-            (format!("SELECT bitbm25.highlight(d.body) FROM docs d LEFT JOIN authors a ON a.id = d.id WHERE {sub}"), "R17 (b)"),
-            (format!("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON a.id = d.id WHERE {sub} GROUP BY d.body"), "R17 (c)"),
+            (format!("SELECT winnow.highlight(d.body) FROM docs d LEFT JOIN authors a ON a.id = d.id WHERE {sub}"), "R17 (b)"),
+            (format!("SELECT winnow.highlight(d.body) FROM docs d JOIN authors a ON a.id = d.id WHERE {sub} GROUP BY d.body"), "R17 (c)"),
         ] {
             assert_eq!(planned(&sql), ("unbound".to_string(), None), "{why}: {sql}");
         }
-        let available = format!("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON a.id = d.id WHERE {sub}");
+        let available = format!("SELECT winnow.highlight(d.body) FROM docs d JOIN authors a ON a.id = d.id WHERE {sub}");
         assert_eq!(planned(&available), ("a.bio|docs_idx|1|null".to_string(), None));
     }
 
     #[pg_test]
     fn bound_partial_index() {
-        Spi::run("CREATE TABLE pd (id int, body text); INSERT INTO pd VALUES (6, 'apple'); CREATE INDEX pd_idx ON pd USING bitbm25 (body) WHERE id > 0").unwrap();
-        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM pd WHERE body ==> 'apple' AND id > 5"), "apple|pd_idx|1|null");
-        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM pd WHERE body ==> 'apple'"), "unbound");
+        Spi::run("CREATE TABLE pd (id int, body text); INSERT INTO pd VALUES (6, 'apple'); CREATE INDEX pd_idx ON pd USING winnow (body) WHERE id > 0").unwrap();
+        assert_eq!(decision("SELECT winnow.highlight(body) FROM pd WHERE body ==> 'apple' AND id > 5"), "apple|pd_idx|1|null");
+        assert_eq!(decision("SELECT winnow.highlight(body) FROM pd WHERE body ==> 'apple'"), "unbound");
     }
 
     #[pg_test]
     fn bound_retired_skipped() {
-        Spi::run("CREATE TABLE rt (body text); CREATE INDEX rt_idx ON rt USING bitbm25 (body); ALTER INDEX rt_idx SET (retired = true)").unwrap();
-        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM rt WHERE body ==> 'apple'"), "unbound");
+        Spi::run("CREATE TABLE rt (body text); CREATE INDEX rt_idx ON rt USING winnow (body); ALTER INDEX rt_idx SET (retired = true)").unwrap();
+        assert_eq!(decision("SELECT winnow.highlight(body) FROM rt WHERE body ==> 'apple'"), "unbound");
     }
 
     #[pg_test]
     fn bound_null_right_side() {
         bound_tables();
         let nulls = ["NULL"; 23].join(", ");
-        let sql = format!("SELECT bitbm25.highlight_bound('apple pie', '<b>', '</b>', ARRAY[NULL::text], 'docs_idx'::regclass, 1::int2, NULL, {nulls})");
+        let sql = format!("SELECT winnow.highlight_bound('apple pie', '<b>', '</b>', ARRAY[NULL::text], 'docs_idx'::regclass, 1::int2, NULL, {nulls})");
         assert_eq!(runs(&sql), "apple pie");
     }
 
@@ -1337,50 +1337,50 @@ mod tests {
 
     #[pg_test]
     fn snippet_window_and_escape() {
-        let got = text("SELECT bitbm25.snippet('a < b ' || repeat('x ', 100) || 'apple', max_num_chars => 20, query => 'apple')");
+        let got = text("SELECT winnow.snippet('a < b ' || repeat('x ', 100) || 'apple', max_num_chars => 20, query => 'apple')");
         assert_eq!(got.unwrap(), "x x x <b>apple</b>");
-        assert_eq!(text("SELECT bitbm25.snippet('<i>apple</i>', query => 'apple')").unwrap(), "&lt;i&gt;<b>apple</b>&lt;/i");
+        assert_eq!(text("SELECT winnow.snippet('<i>apple</i>', query => 'apple')").unwrap(), "&lt;i&gt;<b>apple</b>&lt;/i");
     }
 
     #[pg_test]
     fn snippet_null_when_unmatched() {
-        assert_eq!(text("SELECT bitbm25.snippet('pear', query => 'apple')"), None);
-        assert_eq!(text("SELECT bitbm25.snippet_positions('pear', query => 'apple')::text"), None);
-        assert_eq!(text("SELECT bitbm25.snippets('pear', query => 'apple')::text").unwrap(), "{}");
+        assert_eq!(text("SELECT winnow.snippet('pear', query => 'apple')"), None);
+        assert_eq!(text("SELECT winnow.snippet_positions('pear', query => 'apple')::text"), None);
+        assert_eq!(text("SELECT winnow.snippets('pear', query => 'apple')::text").unwrap(), "{}");
     }
 
     #[pg_test]
     fn snippets_limit_offset_sort() {
         // 600 bytes: apple at 0, 200 and 400 (`apple apple` there)
         let doc = "'apple ' || repeat('y', 193) || ' apple ' || repeat('z', 192) || ' apple apple ' || repeat('w', 186)";
-        let all: Vec<Option<String>> = Spi::get_one(&format!("SELECT bitbm25.snippets({doc}, max_num_chars => 50, query => 'apple')")).unwrap().unwrap();
+        let all: Vec<Option<String>> = Spi::get_one(&format!("SELECT winnow.snippets({doc}, max_num_chars => 50, query => 'apple')")).unwrap().unwrap();
         assert_eq!(all.len(), 3, "{all:?}");
         assert_eq!(all[0].as_deref(), Some("<b>apple</b> <b>apple</b>"), "the best (two marks) first: {all:?}");
-        let by_pos: Vec<Option<String>> = Spi::get_one(&format!("SELECT bitbm25.snippets({doc}, max_num_chars => 50, sort_by => 'position', query => 'apple')")).unwrap().unwrap();
+        let by_pos: Vec<Option<String>> = Spi::get_one(&format!("SELECT winnow.snippets({doc}, max_num_chars => 50, sort_by => 'position', query => 'apple')")).unwrap().unwrap();
         assert_eq!(by_pos[2], all[0], "text order: {by_pos:?}");
-        let second: Vec<Option<String>> = Spi::get_one(&format!("SELECT bitbm25.snippets({doc}, max_num_chars => 50, \"offset\" => 1, \"limit\" => 1, query => 'apple')")).unwrap().unwrap();
+        let second: Vec<Option<String>> = Spi::get_one(&format!("SELECT winnow.snippets({doc}, max_num_chars => 50, \"offset\" => 1, \"limit\" => 1, query => 'apple')")).unwrap().unwrap();
         assert_eq!(second, all[1..2], "the second best only");
     }
 
     #[pg_test]
     fn snippet_positions_values() {
-        assert_eq!(text("SELECT bitbm25.snippet_positions('I like apples and apple pie', query => 'apple')::text").unwrap(), "{{18,23}}");
+        assert_eq!(text("SELECT winnow.snippet_positions('I like apples and apple pie', query => 'apple')::text").unwrap(), "{{18,23}}");
         bound_tables();
         Spi::run("INSERT INTO docs VALUES (3, 'I like apples and apple pie')").unwrap();
-        assert_eq!(runs("SELECT bitbm25.snippet_positions(body)::text FROM docs WHERE body ==> 'apple' AND id = 3"), "{{7,13},{18,23}}");
-        assert_eq!(runs("SELECT bitbm25.snippet_positions(body, \"offset\" => 1)::text FROM docs WHERE body ==> 'apple' AND id = 3"), "{{18,23}}");
+        assert_eq!(runs("SELECT winnow.snippet_positions(body)::text FROM docs WHERE body ==> 'apple' AND id = 3"), "{{7,13},{18,23}}");
+        assert_eq!(runs("SELECT winnow.snippet_positions(body, \"offset\" => 1)::text FROM docs WHERE body ==> 'apple' AND id = 3"), "{{18,23}}");
     }
 
     #[pg_test]
     fn snippet_bound_uses_df() {
-        Spi::run("CREATE TABLE sd (id int, body text); INSERT INTO sd SELECT g, 'common filler' FROM generate_series(1, 99) g; INSERT INTO sd VALUES (100, 'common xxxxxxxxxx yyyyyyyyyy rare'); CREATE INDEX sd_idx ON sd USING bitbm25 (body)").unwrap();
-        assert_eq!(runs("SELECT bitbm25.snippet(body, max_num_chars => 10) FROM sd WHERE body ==> 'rare OR common' AND id = 100"), "<b>rare</b>");
-        assert_eq!(runs("SELECT bitbm25.snippet('common xxxxxxxxxx yyyyyyyyyy rare', max_num_chars => 10, query => 'rare OR common')"), "<b>common</b>", "standalone: equal scores, the first");
+        Spi::run("CREATE TABLE sd (id int, body text); INSERT INTO sd SELECT g, 'common filler' FROM generate_series(1, 99) g; INSERT INTO sd VALUES (100, 'common xxxxxxxxxx yyyyyyyyyy rare'); CREATE INDEX sd_idx ON sd USING winnow (body)").unwrap();
+        assert_eq!(runs("SELECT winnow.snippet(body, max_num_chars => 10) FROM sd WHERE body ==> 'rare OR common' AND id = 100"), "<b>rare</b>");
+        assert_eq!(runs("SELECT winnow.snippet('common xxxxxxxxxx yyyyyyyyyy rare', max_num_chars => 10, query => 'rare OR common')"), "<b>common</b>", "standalone: equal scores, the first");
     }
 
     /// fixes-fr6 I2: a bound snippet missing a term's df opened the index with its
     /// pending rows, and a backend holding none of them built the whole pending list into a
-    /// segment for it, outside `bitbm25.highlight_memory_limit`: the call's heap grew with the
+    /// segment for it, outside `winnow.highlight_memory_limit`: the call's heap grew with the
     /// list. Behind one tiny document, with 0, 1,000 and 10,000 filler rows pending, raw and
     /// analyzed, a call from a backend holding nothing of the index (`view::forget`) uses within
     /// 64 KiB of the Rust heap (`measure_heap_scope`) it uses over the shortest list; and its
@@ -1389,7 +1389,7 @@ mod tests {
     #[pg_test]
     fn snippet_df_holds_no_pending_list() {
         let doc = "kiwi xxxxxxxxxx plum yyyyyyyyyy fig";
-        let call = format!("SELECT bitbm25.snippets_bound('{doc}', '<b>', '</b>', 10, 0, 0, 'score', ARRAY['kiwi OR plum OR fig'], 'sp_idx'::regclass, 1::int2, NULL)::text");
+        let call = format!("SELECT winnow.snippets_bound('{doc}', '<b>', '</b>', 10, 0, 0, 'score', ARRAY['kiwi OR plum OR fig'], 'sp_idx'::regclass, 1::int2, NULL)::text");
         // each term its own fragment, the fewest rows first
         let ranked = |kiwi: u32, plum: u32, fig: u32| {
             let mut by = [(kiwi, "kiwi"), (plum, "plum"), (fig, "fig")];
@@ -1407,7 +1407,7 @@ mod tests {
                 Spi::run(&format!(
                     "DROP TABLE IF EXISTS sp; CREATE TABLE sp (id int, body text);
                      INSERT INTO sp VALUES (1, '{doc}'), (2, 'kiwi'), (3, 'kiwi'), (4, 'kiwi kiwi'), (5, 'kiwi'), (6, 'kiwi fig'), (7, 'fig');
-                     CREATE INDEX sp_idx ON sp USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, pending_analyzed = {analyzed})"
+                     CREATE INDEX sp_idx ON sp USING winnow (body) WITH (max_mutable_segment_size = 67108864, pending_analyzed = {analyzed})"
                 ))
                 .unwrap();
                 let (got, want) = (outcome(&call), ranked(6, 1, 3));
@@ -1423,9 +1423,9 @@ mod tests {
                 ))
                 .unwrap();
                 crate::view::forget(&crate::testing::open_named("sp_idx"));
-                let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+                let base = Spi::get_one::<i64>("SELECT live FROM winnow.measure_heap_scope(true)").unwrap().unwrap();
                 let cold = outcome(&call);
-                let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+                let peak = Spi::get_one::<i64>("SELECT peak FROM winnow.measure_heap_scope(false)").unwrap().unwrap();
                 let used = peak - base;
                 let least = *shortest.get_or_insert(used);
                 seen.push(format!("{what}: {used} bytes"));
@@ -1464,11 +1464,11 @@ mod tests {
     #[pg_test]
     fn snippet_refuses_nothing_for_a_sites_cache() {
         Spi::run("CREATE TABLE sc (id int, body text); INSERT INTO sc VALUES (1, repeat('c', 65)), (2, 'z'), (3, repeat('c', 65)), (4, 'z'), (5, 'z')").unwrap();
-        Spi::run("SET bitbm25.highlight_memory_limit = '128kB'").unwrap();
-        let call = "bitbm25.snippet(body, '', repeat('x', 30000), query => 'z')";
+        Spi::run("SET winnow.highlight_memory_limit = '128kB'").unwrap();
+        let call = "winnow.snippet(body, '', repeat('x', 30000), query => 'z')";
         let fresh: Vec<String> = (1..=5).map(|id| outcome(&format!("SELECT coalesce(length({call}), -1)::text FROM sc WHERE id = {id}"))).collect();
         let used = outcome(&format!("SELECT string_agg(coalesce(length(s), -1)::text, ',' ORDER BY id) FROM (SELECT id, {call} AS s FROM sc ORDER BY id) q"));
-        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        Spi::run("RESET winnow.highlight_memory_limit").unwrap();
         assert_eq!(fresh, ["-1", "30001", "-1", "30001", "30001"], "each value at its own call site");
         assert_eq!(used, fresh.join(","), "the same values at one call site");
     }
@@ -1487,22 +1487,22 @@ mod tests {
         Spi::run(
             "CREATE TABLE sk (id int, body text);
              INSERT INTO sk SELECT g, 'wall xxxxxxxxxx w' || lpad(g::text, 5, '0') FROM generate_series(1, 1500) g;
-             CREATE INDEX sk_idx ON sk USING bitbm25 (body);
+             CREATE INDEX sk_idx ON sk USING winnow (body);
              SET LOCAL max_parallel_workers_per_gather = 0",
         )
         .unwrap();
-        let sql = |rows: u32| format!("SELECT count(*) || ' ' || count(*) FILTER (WHERE s = '<b>w' || lpad(id::text, 5, '0') || '</b>') || ' ' || md5(string_agg(s, ',' ORDER BY id)) FROM (SELECT id, bitbm25.snippet(body, max_num_chars => 10, query => 'w*') AS s FROM sk WHERE id <= {rows}) q");
+        let sql = |rows: u32| format!("SELECT count(*) || ' ' || count(*) FILTER (WHERE s = '<b>w' || lpad(id::text, 5, '0') || '</b>') || ' ' || md5(string_agg(s, ',' ORDER BY id)) FROM (SELECT id, winnow.snippet(body, max_num_chars => 10, query => 'w*') AS s FROM sk WHERE id <= {rows}) q");
         let want = outcome(&sql(1500));
         assert!(want.starts_with("1500 1500 "), "under the default limit: {want}");
-        Spi::run("SET bitbm25.highlight_memory_limit = '64kB'").unwrap();
+        Spi::run("SET winnow.highlight_memory_limit = '64kB'").unwrap();
         let measured = |rows: u32| {
-            let base = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+            let base = Spi::get_one::<i64>("SELECT live FROM winnow.measure_heap_scope(true)").unwrap().unwrap();
             let got = outcome(&sql(rows));
-            (got, Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap() - base)
+            (got, Spi::get_one::<i64>("SELECT peak FROM winnow.measure_heap_scope(false)").unwrap().unwrap() - base)
         };
         let (_, few) = measured(100);
         let (got, many) = measured(1500);
-        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        Spi::run("RESET winnow.highlight_memory_limit").unwrap();
         assert_eq!(got, want, "the same snippets at 64 kB");
         assert!(many <= few + (64 << 10), "1,500 terms' df at 64 kB: a heap peak of {many} bytes, {} past 100 terms'", many - few);
     }
@@ -1518,20 +1518,20 @@ mod tests {
         Spi::run(
             "CREATE TABLE sl (id int, body text);
              INSERT INTO sl SELECT g, (SELECT string_agg('w' || lpad(i::text, 2, '0'), ' ' ORDER BY i) FROM generate_series(0, 29) i) || ' ' || repeat('lorem ipsum dolor sit amet consectetur ', 1000) || g FROM generate_series(1, 5) g;
-             CREATE INDEX sl_idx ON sl USING bitbm25 (body);
+             CREATE INDEX sl_idx ON sl USING winnow (body);
              SET LOCAL max_parallel_workers_per_gather = 0",
         )
         .unwrap();
         let looked_up = || {
             let before = crate::functions::DF_LOOKUPS.with(|n| n.get());
-            let got = outcome("SELECT string_agg(s, ',' ORDER BY id) FROM (SELECT id, bitbm25.snippet(body, query => 'w*') AS s FROM sl) q");
+            let got = outcome("SELECT string_agg(s, ',' ORDER BY id) FROM (SELECT id, winnow.snippet(body, query => 'w*') AS s FROM sl) q");
             (got, crate::functions::DF_LOOKUPS.with(|n| n.get()) - before)
         };
         let want = looked_up();
         assert!(want.0.contains("<b>w00</b>") && want.1 == 30, "under the default limit: {want:?}");
-        Spi::run("SET bitbm25.highlight_memory_limit = '6MB'").unwrap();
+        Spi::run("SET winnow.highlight_memory_limit = '6MB'").unwrap();
         let got = looked_up();
-        Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+        Spi::run("RESET winnow.highlight_memory_limit").unwrap();
         assert_eq!(got, want, "at 6 MB");
     }
 
@@ -1544,20 +1544,20 @@ mod tests {
             "CREATE TABLE sh (id int, body text);
              INSERT INTO sh SELECT g, 'common filler' FROM generate_series(1, 99) g;
              INSERT INTO sh VALUES (100, 'common xxxxxxxxxx yyyyyyyyyy rare');
-             CREATE INDEX sh_idx ON sh USING bitbm25 (body);
+             CREATE INDEX sh_idx ON sh USING winnow (body);
              ALTER TABLE sh ENABLE ROW LEVEL SECURITY;
              CREATE POLICY sh_one ON sh FOR SELECT USING (id = 100);
              CREATE ROLE fn_sh; GRANT USAGE ON SCHEMA public TO fn_sh; GRANT SELECT ON sh TO fn_sh",
         )
         .unwrap();
-        let bound = "SELECT bitbm25.snippet(body, max_num_chars => 10) FROM sh WHERE body ==> 'rare OR common' AND id = 100";
-        let positions = "SELECT bitbm25.snippet_positions(body)::text FROM sh WHERE body ==> 'rare OR common' AND id = 100";
+        let bound = "SELECT winnow.snippet(body, max_num_chars => 10) FROM sh WHERE body ==> 'rare OR common' AND id = 100";
+        let positions = "SELECT winnow.snippet_positions(body)::text FROM sh WHERE body ==> 'rare OR common' AND id = 100";
         assert_eq!(runs(bound), "<b>rare</b>", "the owner scores with df");
         Spi::run("SET ROLE fn_sh").unwrap();
-        let standalone = runs("SELECT bitbm25.snippet(body, max_num_chars => 10, query => 'rare OR common') FROM sh WHERE id = 100");
+        let standalone = runs("SELECT winnow.snippet(body, max_num_chars => 10, query => 'rare OR common') FROM sh WHERE id = 100");
         assert_eq!(standalone, "<b>common</b>");
         assert_eq!(runs(bound), standalone, "hidden rows' df choose nothing");
-        let standalone_pos = runs("SELECT bitbm25.snippet_positions(body, query => 'rare OR common')::text FROM sh WHERE id = 100");
+        let standalone_pos = runs("SELECT winnow.snippet_positions(body, query => 'rare OR common')::text FROM sh WHERE id = 100");
         assert_eq!(runs(positions), standalone_pos);
         Spi::run("RESET ROLE").unwrap();
     }
@@ -1565,9 +1565,9 @@ mod tests {
     #[pg_test]
     fn snippet_option_invalid() {
         for sql in [
-            "SELECT bitbm25.snippet('apple', max_num_chars => 0, query => 'apple')",
-            "SELECT bitbm25.snippets('apple', \"limit\" => -1, query => 'apple')",
-            "SELECT bitbm25.snippets('apple', sort_by => 'x', query => 'apple')",
+            "SELECT winnow.snippet('apple', max_num_chars => 0, query => 'apple')",
+            "SELECT winnow.snippets('apple', \"limit\" => -1, query => 'apple')",
+            "SELECT winnow.snippets('apple', sort_by => 'x', query => 'apple')",
         ] {
             let f = fields(sql);
             assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "snippet-option-invalid"), "{sql}: {f:?}");
@@ -1577,7 +1577,7 @@ mod tests {
 
     #[pg_test]
     fn snippet_fuzzy_marked() {
-        assert_eq!(text("SELECT bitbm25.snippet('apple', query => 'aple~1')").unwrap(), "<b>apple</b>");
+        assert_eq!(text("SELECT winnow.snippet('apple', query => 'aple~1')").unwrap(), "<b>apple</b>");
     }
 
     // ---- Task A11: explain_query, explain_error ----
@@ -1598,14 +1598,14 @@ mod tests {
     fn explain_query_keys() {
         bound_tables();
         Spi::run("INSERT INTO docs VALUES (2, 'applesauce'), (3, 'apply now and apples'), (4, 'banana')").unwrap();
-        let e = jsonb("SELECT bitbm25.explain_query('docs_idx', 'apple OR appl*', 'body')");
+        let e = jsonb("SELECT winnow.explain_query('docs_idx', 'apple OR appl*', 'body')");
         let rel = crate::testing::open_named("docs_idx");
         let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
         assert_eq!(e["analysis"]["index_analyzer"], serde_json::json!(d.base.fields[0].analyzer), "{e}");
         assert_eq!(e["tree"]["kind"], "or", "{e}");
         let x = e["expansions"].as_array().unwrap();
         assert_eq!(x.len(), 1, "{e}");
-        let want = Spi::get_one::<i64>("SELECT count(DISTINCT token) FROM docs, bitbm25.tokenize(body, 'docs_idx', 'body') WHERE token LIKE 'appl%'").unwrap().unwrap();
+        let want = Spi::get_one::<i64>("SELECT count(DISTINCT token) FROM docs, winnow.tokenize(body, 'docs_idx', 'body') WHERE token LIKE 'appl%'").unwrap().unwrap();
         assert_eq!(x[0]["count"], serde_json::json!(want), "{e}");
         let df = Spi::get_one::<i64>("SELECT count(*) FROM docs WHERE body ==> 'apple'").unwrap().unwrap();
         assert_eq!(e["terms"][0]["df"], serde_json::json!(df), "{e}");
@@ -1641,7 +1641,7 @@ mod tests {
             ("AT LEAST 2 OF [apple pie tart]", &["at_least", "term"]),
             ("apple^2", &["boost", "term"]),
         ] {
-            let e = jsonb(&format!("SELECT bitbm25.explain_query('docs_idx', {}, 'body')", pgrx::spi::quote_literal(q)));
+            let e = jsonb(&format!("SELECT winnow.explain_query('docs_idx', {}, 'body')", pgrx::spi::quote_literal(q)));
             let mut got = Vec::new();
             kinds(&e["tree"], &mut got);
             for k in want {
@@ -1654,20 +1654,20 @@ mod tests {
     #[pg_test]
     fn explain_query_reports_a_constant_score() {
         bound_tables();
-        let e = jsonb("SELECT bitbm25.explain_query('docs_idx', '(apple OR pie)^=2.5', 'body')");
+        let e = jsonb("SELECT winnow.explain_query('docs_idx', '(apple OR pie)^=2.5', 'body')");
         assert_eq!(e["constant"], serde_json::json!(2.5), "{e}");
         assert_eq!(e["tree"]["kind"], "or", "{e}");
-        let e = jsonb("SELECT bitbm25.explain_query('docs_idx', 'apple', 'body')");
+        let e = jsonb("SELECT winnow.explain_query('docs_idx', 'apple', 'body')");
         assert!(e.get("constant").is_none(), "{e}");
     }
 
     #[pg_test]
     fn explain_query_syntax_error_is_data() {
         bound_tables();
-        let e = jsonb("SELECT bitbm25.explain_query('docs_idx', 'apple AND )', 'body')");
+        let e = jsonb("SELECT winnow.explain_query('docs_idx', 'apple AND )', 'body')");
         let b = crate::functions::resolve_field(Spi::get_one::<pg_sys::Oid>("SELECT 'docs_idx'::regclass::oid").unwrap().unwrap(), Some("body"), None);
         let err = crate::tinql::parse(&b.spec, "apple AND )").unwrap_err();
-        let Some(bitbm25::Diagnostic::Refused { span: Some(span), .. }) = bitbm25::diagnostic(&err) else { panic!("{err}") };
+        let Some(winnow::Diagnostic::Refused { span: Some(span), .. }) = winnow::diagnostic(&err) else { panic!("{err}") };
         assert_eq!(e["error"]["id"], "query-syntax", "{e}");
         assert_eq!(e["error"]["span"], serde_json::json!([span.start, span.end]), "{e}");
         assert!(e["error"]["message"].is_string() && e["error"]["hint"].is_string(), "{e}");
@@ -1676,15 +1676,15 @@ mod tests {
     #[pg_test]
     fn explain_query_text_twin() {
         bound_tables();
-        let (a, b) = Spi::get_two::<String, String>("SELECT bitbm25.explain_query_text('docs_idx', 'apple', 'body'), jsonb_pretty(bitbm25.explain_query('docs_idx', 'apple', 'body'))").unwrap();
+        let (a, b) = Spi::get_two::<String, String>("SELECT winnow.explain_query_text('docs_idx', 'apple', 'body'), jsonb_pretty(winnow.explain_query('docs_idx', 'apple', 'body'))").unwrap();
         assert_eq!(a, b);
     }
 
     #[pg_test]
     fn explain_error_values() {
         let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/errors/highlight-no-query.md")).unwrap();
-        assert_eq!(text("SELECT bitbm25.explain_error('highlight-no-query')").unwrap(), page);
-        let list = text("SELECT bitbm25.explain_error('nope')").unwrap();
+        assert_eq!(text("SELECT winnow.explain_error('highlight-no-query')").unwrap(), page);
+        let list = text("SELECT winnow.explain_error('nope')").unwrap();
         let ids: Vec<&str> = list.lines().collect();
         let mut sorted = ids.clone();
         sorted.sort();
@@ -1696,12 +1696,12 @@ mod tests {
     fn rls_hides_explain_query_statistics() {
         rls_table();
         Spi::run("SET ROLE fn_rls").unwrap();
-        let e = jsonb("SELECT bitbm25.explain_query('ri', 'sec* OR open', 'body')");
+        let e = jsonb("SELECT winnow.explain_query('ri', 'sec* OR open', 'body')");
         assert_eq!(e["hidden"], "row-level security", "{e}");
         assert!(e["expansions"][0]["first"].is_null() && e["terms"][0]["df"].is_null() && e["stats"].is_null(), "{e}");
         assert!(e["expansions"][0]["count"].is_null(), "I4: the count says which hidden terms exist: {e}");
         Spi::run("RESET ROLE").unwrap();
-        let e = jsonb("SELECT bitbm25.explain_query('ri', 'sec* OR open', 'body')");
+        let e = jsonb("SELECT winnow.explain_query('ri', 'sec* OR open', 'body')");
         assert!(e["hidden"].is_null() && e["expansions"][0]["first"].is_array(), "the owner sees them: {e}");
     }
 
@@ -1715,7 +1715,7 @@ mod tests {
     fn index_info_matches_counters() {
         Spi::run(
             "CREATE TABLE ic (id int, body text);
-             CREATE INDEX ic_idx ON ic USING bitbm25 (body) WITH (max_mutable_segment_size = 131072);
+             CREATE INDEX ic_idx ON ic USING winnow (body) WITH (max_mutable_segment_size = 131072);
              INSERT INTO ic SELECT g, repeat('w' || (g % 500) || ' ', 100) FROM generate_series(1, 400) g",
         )
         .unwrap();
@@ -1737,12 +1737,12 @@ mod tests {
         // SAFETY: the arguments VACUUM passes: the open index, no earlier result, a callback.
         unsafe { crate::vacuum::bulk_delete(&mut info, std::ptr::null_mut(), Some(callback), (&raw const dead).cast_mut().cast()) };
         Spi::run("INSERT INTO ic VALUES (1000, 'late row')").unwrap();
-        let i = jsonb("SELECT bitbm25.index_info('ic_idx')");
+        let i = jsonb("SELECT winnow.index_info('ic_idx')");
         let oid = "'ic_idx'::regclass::oid";
-        assert_eq!(i["generation"], serde_json::json!(one(&format!("SELECT bitbm25.test_generation({oid})"))), "{i}");
-        assert_eq!(i["pending"]["rows"], serde_json::json!(one(&format!("SELECT bitbm25.test_pending_rows({oid})"))), "{i}");
-        assert_eq!(i["segments"]["count"], serde_json::json!(one(&format!("SELECT bitbm25.test_segments({oid})"))), "{i}");
-        assert_eq!(i["segments"]["excluded"], serde_json::json!(one(&format!("SELECT bitbm25.test_excluded({oid})"))), "{i}");
+        assert_eq!(i["generation"], serde_json::json!(one(&format!("SELECT winnow.test_generation({oid})"))), "{i}");
+        assert_eq!(i["pending"]["rows"], serde_json::json!(one(&format!("SELECT winnow.test_pending_rows({oid})"))), "{i}");
+        assert_eq!(i["segments"]["count"], serde_json::json!(one(&format!("SELECT winnow.test_segments({oid})"))), "{i}");
+        assert_eq!(i["segments"]["excluded"], serde_json::json!(one(&format!("SELECT winnow.test_excluded({oid})"))), "{i}");
         assert!(i["segments"]["count"].as_u64().unwrap() >= 2 && i["segments"]["excluded"].as_u64().unwrap() > 0, "a weak setup: {i}");
         for k in ["index", "table", "extension_version", "formats", "retired", "options", "fields", "columns", "order_field", "json_paths", "merge_debt", "metapage", "cache"] {
             assert!(i.get(k).is_some(), "{k}: {i}");
@@ -1758,22 +1758,22 @@ mod tests {
     fn index_info_reports_blocks() {
         Spi::run(
             "CREATE TABLE ib (id int, body text);
-             CREATE INDEX ib_idx ON ib USING bitbm25 (body) WITH (max_mutable_segment_size = 131072);
-             INSERT INTO ib SELECT g, bitbm25.test_entropy_text(g, 2000) FROM generate_series(1, 200) g",
+             CREATE INDEX ib_idx ON ib USING winnow (body) WITH (max_mutable_segment_size = 131072);
+             INSERT INTO ib SELECT g, winnow.test_entropy_text(g, 2000) FROM generate_series(1, 200) g",
         )
         .unwrap();
-        let blocks = || jsonb("SELECT bitbm25.index_info('ib_idx')")["metapage"]["blocks"].clone();
+        let blocks = || jsonb("SELECT winnow.index_info('ib_idx')")["metapage"]["blocks"].clone();
         let meta = crate::testing::meta_of("ib_idx").blocks;
         assert!(meta > 1, "a weak setup: meta.blocks {meta}");
         assert_eq!(blocks(), serde_json::json!(meta));
         assert!(meta as i64 <= one("SELECT pg_relation_size('ib_idx') / 8192"), "within the file");
-        Spi::run("INSERT INTO ib SELECT g, bitbm25.test_entropy_text(g, 2000) FROM generate_series(201, 400) g").unwrap();
+        Spi::run("INSERT INTO ib SELECT g, winnow.test_entropy_text(g, 2000) FROM generate_series(201, 400) g").unwrap();
         let grown = crate::testing::meta_of("ib_idx").blocks;
         assert!(grown > meta, "the flushes grew it: {meta} to {grown}");
         assert_eq!(blocks(), serde_json::json!(grown), "and index_info follows");
-        let free_runs = || jsonb("SELECT bitbm25.index_info('ib_idx')")["metapage"]["free_runs"].clone();
+        let free_runs = || jsonb("SELECT winnow.index_info('ib_idx')")["metapage"]["free_runs"].clone();
         assert_eq!(free_runs(), serde_json::json!(crate::testing::manifest_of("ib_idx").free.runs().len()), "the free list's runs");
-        Spi::run("SELECT bitbm25.test_fragment_free('ib_idx'::regclass, 7)").unwrap();
+        Spi::run("SELECT winnow.test_fragment_free('ib_idx'::regclass, 7)").unwrap();
         assert_eq!(crate::testing::manifest_of("ib_idx").free.runs().len(), 7, "a weak setup: the free list fragmented");
         assert_eq!(free_runs(), serde_json::json!(7), "seven one-page runs free");
     }
@@ -1789,12 +1789,12 @@ mod tests {
         use crate::page::alloc::{extend, Claim, Runs, VACUUM_OWNER};
         Spi::run(
             "CREATE TABLE io (id int, body text);
-             CREATE INDEX io_idx ON io USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, pending_analyzed = false);
+             CREATE INDEX io_idx ON io USING winnow (body) WITH (max_mutable_segment_size = 67108864, pending_analyzed = false);
              INSERT INTO io VALUES (1, repeat('long ', 4000))",
         )
         .unwrap();
         let kinds = || {
-            let m = jsonb("SELECT bitbm25.index_info('io_idx')")["metapage"].clone();
+            let m = jsonb("SELECT winnow.index_info('io_idx')")["metapage"].clone();
             let by = &m["claims_by_owner"];
             let k = ["pending", "released", "live", "ended"].map(|k| by[k].as_i64().unwrap_or(-1));
             assert_eq!(m["claims"].as_i64(), Some(k.iter().sum::<i64>()), "every claim has one kind: {m}");
@@ -1802,8 +1802,8 @@ mod tests {
         };
         let pending = kinds()[0];
         assert!(pending >= 1, "a weak setup: the long text's pages are not the pending list's claim ({pending})");
-        Spi::run("SELECT * FROM bitbm25.test_write_claimed('io_idx'::regclass, 9000)").unwrap();
-        Spi::run("SELECT bitbm25.test_claim_private('io_idx'::regclass, 2)").unwrap();
+        Spi::run("SELECT * FROM winnow.test_write_claimed('io_idx'::regclass, 9000)").unwrap();
+        Spi::run("SELECT winnow.test_claim_private('io_idx'::regclass, 2)").unwrap();
         let rel = crate::testing::open_named("io_idx");
         {
             let _lock = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
@@ -1815,14 +1815,14 @@ mod tests {
             });
         }
         assert_eq!(kinds(), [pending, 1, 1, 2], "pending, released, live, ended");
-        Spi::run("SELECT bitbm25.test_reclaim_in_flight('io_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_reclaim_in_flight('io_idx'::regclass)").unwrap();
         assert_eq!(kinds(), [0, 0, 1, 0], "the reclaim freed the ended writers' claims; the running writer's stays");
     }
 
     #[pg_test]
     fn index_info_lists_fields_and_columns() {
         bound_tables();
-        let i = jsonb("SELECT bitbm25.index_info('docs_idx')");
+        let i = jsonb("SELECT winnow.index_info('docs_idx')");
         let names: Vec<&str> = i["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"body") && names.contains(&"tags") && names.contains(&"meta #>> '{title}'"), "{i}");
         assert!(i["fields"][0]["analyzer"].as_str().unwrap().contains("stem=english"), "{i}");
@@ -1834,13 +1834,13 @@ mod tests {
     fn index_info_caps_segments() {
         Spi::run(
             "CREATE TABLE sg (id int, body text);
-             CREATE INDEX sg_idx ON sg USING bitbm25 (body) WITH (max_mutable_segment_size = 131072);
+             CREATE INDEX sg_idx ON sg USING winnow (body) WITH (max_mutable_segment_size = 131072);
              INSERT INTO sg SELECT g, repeat('w' || (g % 997) || ' ', 120) FROM generate_series(1, 16000) g",
         )
         .unwrap();
-        let n = one("SELECT bitbm25.test_segments('sg_idx'::regclass::oid)");
+        let n = one("SELECT winnow.test_segments('sg_idx'::regclass::oid)");
         assert!(n > 64, "{n} segments: a weak setup");
-        let i = jsonb("SELECT bitbm25.index_info('sg_idx')");
+        let i = jsonb("SELECT winnow.index_info('sg_idx')");
         let s = &i["segments"];
         assert_eq!(s["count"], serde_json::json!(n));
         assert_eq!(s["first"].as_array().unwrap().len(), 64);
@@ -1856,10 +1856,10 @@ mod tests {
         Spi::run(
             "CREATE TABLE jp (id int, meta jsonb, price numeric(10,2), span int4range);
              INSERT INTO jp SELECT g, jsonb_build_object('k' || g, 'v'), g, int4range(g, g + 1) FROM generate_series(1, 1100) g;
-             CREATE INDEX jp_idx ON jp USING bitbm25 (meta, price, span)",
+             CREATE INDEX jp_idx ON jp USING winnow (meta, price, span)",
         )
         .unwrap();
-        let i = jsonb("SELECT bitbm25.index_info('jp_idx')");
+        let i = jsonb("SELECT winnow.index_info('jp_idx')");
         assert_eq!(i["json_paths"]["count"], serde_json::json!(crate::row::MAX_JSON_PATHS), "{}", i["json_paths"]["count"]);
         assert_eq!(i["json_paths"]["first"].as_array().unwrap().len(), crate::row::MAX_JSON_PATHS);
         let kinds: Vec<String> = i["columns"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_string()).collect();
@@ -1869,7 +1869,7 @@ mod tests {
     #[pg_test]
     fn verify_regclass() {
         bound_tables();
-        Spi::run("SELECT count(*) FROM docs WHERE body ==> 'apple'; SELECT bitbm25.verify('docs_idx'); SELECT bitbm25.verify('docs_idx', deep => false)").unwrap();
+        Spi::run("SELECT count(*) FROM docs WHERE body ==> 'apple'; SELECT winnow.verify('docs_idx'); SELECT winnow.verify('docs_idx', deep => false)").unwrap();
         let rel = crate::testing::open_named("docs_idx");
         // the segment's own cache file (the directory may hold files of an earlier index with the
         // same relfilenode, from a rolled-back test)
@@ -1880,7 +1880,7 @@ mod tests {
         let at = bytes.len() / 2;
         bytes[at] ^= 0x55;
         std::fs::write(&file, &bytes).unwrap();
-        for sql in ["SELECT bitbm25.verify('docs_idx')", "SELECT bitbm25.verify('docs_idx', deep => false)"] {
+        for sql in ["SELECT winnow.verify('docs_idx')", "SELECT winnow.verify('docs_idx', deep => false)"] {
             assert_eq!(id_of(&fields(sql)), "index-corrupted", "{sql}");
         }
         bytes[at] ^= 0x55;
@@ -1892,11 +1892,11 @@ mod tests {
     /// not a file error of the data directory (io-error).
     #[pg_test]
     fn cache_build_page_checksum_is_corruption() {
-        Spi::run("CREATE TABLE cb (id int, body text); INSERT INTO cb SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX cb_idx ON cb USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE cb (id int, body text); INSERT INTO cb SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX cb_idx ON cb USING winnow (body)").unwrap();
         let rel = crate::testing::open_named("cb_idx");
         let meta = crate::page::meta::read_meta(&rel);
         let m = crate::page::manifest::read_manifest(&rel, &meta);
-        Spi::run(&format!("SELECT bitbm25.test_corrupt('cb_idx'::regclass, {})", m.segments[0].chain.first)).unwrap();
+        Spi::run(&format!("SELECT winnow.test_corrupt('cb_idx'::regclass, {})", m.segments[0].chain.first)).unwrap();
         // no cache file and no mapping of it in this backend, so the query builds it from the pages
         crate::view::forget(&rel);
         let _ = std::fs::remove_file(crate::cache::segment_path(&rel, meta.incarnation, &m.segments[0]));
@@ -1913,7 +1913,7 @@ mod tests {
     /// file error.
     #[pg_test]
     fn cache_build_content_checks_are_corruption() {
-        Spi::run("CREATE TABLE cc (id int, body text); INSERT INTO cc SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX cc_idx ON cc USING bitbm25 (body); SELECT count(*) FROM cc WHERE body ==> 'apple'").unwrap();
+        Spi::run("CREATE TABLE cc (id int, body text); INSERT INTO cc SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX cc_idx ON cc USING winnow (body); SELECT count(*) FROM cc WHERE body ==> 'apple'").unwrap();
         let rel = crate::testing::open_named("cc_idx");
         let meta = crate::page::meta::read_meta(&rel);
         let file = || crate::cache::segment_path(&rel, meta.incarnation, &crate::page::manifest::read_manifest(&rel, &meta).segments[0]);
@@ -1923,7 +1923,7 @@ mod tests {
         // SQLSTATE, id, whether its HINT is REINDEX, and the temporary files left beside the file
         let build = |bytes: &[u8]| {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            Spi::run(&format!("SELECT bitbm25.test_replace_segment('cc_idx'::regclass, '\\x{hex}'::bytea)")).unwrap();
+            Spi::run(&format!("SELECT winnow.test_replace_segment('cc_idx'::regclass, '\\x{hex}'::bytea)")).unwrap();
             crate::view::forget(&rel);
             let f = fields("SELECT count(*) FROM cc WHERE body ==> 'apple'");
             let tmp = format!("{}.tmp.", file().file_name().unwrap().to_string_lossy());
@@ -1949,15 +1949,15 @@ mod tests {
     }
 
     /// An index whose manifest records a segment of another format (left from another version of
-    /// the extension, not REINDEXed) is not damaged, it is old: `bitbm25.verify`, `prewarm` and
+    /// the extension, not REINDEXed) is not damaged, it is old: `winnow.verify`, `prewarm` and
     /// `index_info` say reindex-required, as a query does, not index-corrupted.
     #[pg_test]
     fn other_format_is_reindex_required_at_every_entry_point() {
-        Spi::run("CREATE TABLE fm (id int, body text); INSERT INTO fm SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX fm_idx ON fm USING bitbm25 (body)").unwrap();
-        let old = ::bitbm25::SEGMENT_FORMATS.start() - 1;
-        Spi::run(&format!("SELECT bitbm25.test_replace_segment_format('fm_idx'::regclass, {old})")).unwrap();
+        Spi::run("CREATE TABLE fm (id int, body text); INSERT INTO fm SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX fm_idx ON fm USING winnow (body)").unwrap();
+        let old = ::winnow::SEGMENT_FORMATS.start() - 1;
+        Spi::run(&format!("SELECT winnow.test_replace_segment_format('fm_idx'::regclass, {old})")).unwrap();
         crate::view::forget(&crate::testing::open_named("fm_idx"));
-        let got: Vec<_> = ["SELECT bitbm25.verify('fm_idx')", "SELECT bitbm25.prewarm('fm_idx')", "SELECT bitbm25.index_info('fm_idx')", "SELECT count(*) FROM fm WHERE body ==> 'apple'"]
+        let got: Vec<_> = ["SELECT winnow.verify('fm_idx')", "SELECT winnow.prewarm('fm_idx')", "SELECT winnow.index_info('fm_idx')", "SELECT count(*) FROM fm WHERE body ==> 'apple'"]
             .iter()
             .map(|sql| {
                 let f = fields(sql);
@@ -1967,7 +1967,7 @@ mod tests {
         assert_eq!(got, vec![("reindex-required".to_string(), true); 4], "{got:?}");
     }
 
-    /// `bitbm25.verify` says what a query says of an index left from another version, before any
+    /// `winnow.verify` says what a query says of an index left from another version, before any
     /// checksum: reindex-required, not index-corrupted. Each index is old in one way: its
     /// descriptor records another analysis version; its segment's exclusion, another exclusion
     /// format; its manifest, a segment of another format whose cache file is one from before
@@ -1975,7 +1975,7 @@ mod tests {
     #[pg_test]
     fn verify_says_reindex_required_for_every_old_format() {
         let make = |t: &str| {
-            Spi::run(&format!("CREATE TABLE {t} (id int, body text); INSERT INTO {t} SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX {t}_idx ON {t} USING bitbm25 (body)")).unwrap();
+            Spi::run(&format!("CREATE TABLE {t} (id int, body text); INSERT INTO {t} SELECT g, 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX {t}_idx ON {t} USING winnow (body)")).unwrap();
             crate::testing::open_named(&format!("{t}_idx"))
         };
         let rel = make("oa");
@@ -1986,9 +1986,9 @@ mod tests {
             crate::descriptor::publish(&rel, &guard, &d);
         }
         make("ox");
-        Spi::run(&format!("SELECT bitbm25.test_replace_exclusion_format('ox_idx'::regclass, {})", ::bitbm25::EXCLUSION_FORMATS.start() - 1)).unwrap();
+        Spi::run(&format!("SELECT winnow.test_replace_exclusion_format('ox_idx'::regclass, {})", ::winnow::EXCLUSION_FORMATS.start() - 1)).unwrap();
         let rel = make("os");
-        Spi::run(&format!("SELECT bitbm25.test_replace_segment_format('os_idx'::regclass, {})", ::bitbm25::SEGMENT_FORMATS.start() - 1)).unwrap();
+        Spi::run(&format!("SELECT winnow.test_replace_segment_format('os_idx'::regclass, {})", ::winnow::SEGMENT_FORMATS.start() - 1)).unwrap();
         let meta = crate::page::meta::read_meta(&rel);
         std::fs::write(crate::cache::segment_path(&rel, meta.incarnation, &crate::page::manifest::read_manifest(&rel, &meta).segments[0]), [9u8; 64]).unwrap();
         // each table's verify and query errors, as (SQLSTATE, message, DETAIL, HINT)
@@ -1996,7 +1996,7 @@ mod tests {
             .iter()
             .map(|t| {
                 crate::view::forget(&crate::testing::open_named(&format!("{t}_idx")));
-                (*t, fields(&format!("SELECT bitbm25.verify('{t}_idx')")), fields(&format!("SELECT count(*) FROM {t} WHERE body ==> 'apple'")))
+                (*t, fields(&format!("SELECT winnow.verify('{t}_idx')")), fields(&format!("SELECT count(*) FROM {t} WHERE body ==> 'apple'")))
             })
             .collect();
         let got: Vec<_> = raised.iter().map(|(t, verify, query)| (*t, id_of(verify), id_of(query))).collect();
@@ -2005,22 +2005,22 @@ mod tests {
 
     #[pg_test]
     fn verify_oid_form_gone() {
-        assert_eq!(text("SELECT to_regprocedure('bitbm25.verify(oid)')::text"), None);
-        assert_eq!(text("SELECT to_regprocedure('bitbm25.cache_bytes(oid)')::text"), None);
+        assert_eq!(text("SELECT to_regprocedure('winnow.verify(oid)')::text"), None);
+        assert_eq!(text("SELECT to_regprocedure('winnow.cache_bytes(oid)')::text"), None);
     }
 
     #[pg_test]
     fn cache_bytes_regclass() {
         bound_tables();
         Spi::run("SELECT count(*) FROM docs WHERE body ==> 'apple'").unwrap();
-        assert!(one("SELECT bitbm25.cache_bytes('docs_idx')") > 0);
+        assert!(one("SELECT winnow.cache_bytes('docs_idx')") > 0);
     }
 
     #[pg_test]
     fn index_info_needs_select() {
         bound_tables();
         Spi::run("CREATE ROLE fn_ii; GRANT USAGE ON SCHEMA public TO fn_ii; SET ROLE fn_ii").unwrap();
-        let f = fields_as("fn_ii", "SELECT bitbm25.index_info('docs_idx')");
+        let f = fields_as("fn_ii", "SELECT winnow.index_info('docs_idx')");
         assert_eq!(id_of(&f), "permission-denied", "{f:?}");
         Spi::run("RESET ROLE").unwrap();
     }
@@ -2029,7 +2029,7 @@ mod tests {
     fn index_info_hides_paths_under_rls() {
         rls_table();
         Spi::run("SET ROLE fn_rls").unwrap();
-        let i = jsonb("SELECT bitbm25.index_info('ri')");
+        let i = jsonb("SELECT winnow.index_info('ri')");
         assert!(i["json_paths"]["first"].is_null() && i["json_paths"]["hidden"] == "row-level security", "{i}");
         assert!(!i.to_string().contains("secret"), "{i}");
         Spi::run("RESET ROLE").unwrap();
@@ -2037,22 +2037,22 @@ mod tests {
 
     // ---- Task A13: docs for agents ----
 
-    /// Every function of schema `bitbm25` has its page (internal ones named on `internal.md`)
+    /// Every function of schema `winnow` has its page (internal ones named on `internal.md`)
     /// and a line in `llms.txt`; every page and README section is listed there.
     #[pg_test]
     fn every_function_has_page() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let llms = std::fs::read_to_string(root.join("docs/llms.txt")).unwrap();
         let internal = std::fs::read_to_string(root.join("docs/functions/internal.md")).unwrap();
-        let names: Vec<String> = Spi::connect(|c| c.select("SELECT DISTINCT proname::text FROM pg_proc WHERE pronamespace = 'bitbm25'::regnamespace ORDER BY 1", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        let names: Vec<String> = Spi::connect(|c| c.select("SELECT DISTINCT proname::text FROM pg_proc WHERE pronamespace = 'winnow'::regnamespace ORDER BY 1", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
         assert!(names.len() > 20, "{names:?}");
         for n in &names {
-            let is_internal = n.ends_with("_bound") || n == "leaf" || n.starts_with("test_") || internal.contains(&format!("`bitbm25.{n}`"));
+            let is_internal = n.ends_with("_bound") || n == "leaf" || n.starts_with("test_") || internal.contains(&format!("`winnow.{n}`"));
             if is_internal {
                 assert!(internal.contains(n.as_str()) || (n.starts_with("test_") && internal.contains("test_*")), "internal.md doesn't name {n}");
                 continue;
             }
-            assert!(root.join(format!("docs/functions/{n}.md")).exists(), "no page for bitbm25.{n}");
+            assert!(root.join(format!("docs/functions/{n}.md")).exists(), "no page for winnow.{n}");
             assert!(llms.contains(&format!("(functions/{n}.md)")), "llms.txt doesn't list {n}");
         }
         for dir in ["docs/functions", "docs/errors"] {
@@ -2086,25 +2086,25 @@ mod tests {
     fn review_bound_right_side_keeps_casts() {
         bound_tables();
         Spi::run("INSERT INTO docs VALUES (5, 'postgres pie')").unwrap();
-        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM docs WHERE body ==> 'postgres'::name AND id = 5"), "<b>postgres</b> pie");
+        assert_eq!(runs("SELECT winnow.highlight(body) FROM docs WHERE body ==> 'postgres'::name AND id = 5"), "<b>postgres</b> pie");
     }
 
     /// C2: a set operation's or a data-modifying CTE's output is not a plain target list: unbound.
     #[pg_test]
     fn review_setops_and_dml_ctes_unbound() {
         bound_tables();
-        assert_eq!(decision("SELECT bitbm25.highlight(u.t) FROM (SELECT bio t FROM authors WHERE bio ==> 'apple' UNION ALL SELECT body FROM docs WHERE body ==> 'pie') u"), "unbound");
-        assert_eq!(decision("WITH u AS (UPDATE docs SET body = body WHERE body ==> 'apple' RETURNING id, tags) SELECT bitbm25.highlight(u.tags) FROM u"), "unbound");
+        assert_eq!(decision("SELECT winnow.highlight(u.t) FROM (SELECT bio t FROM authors WHERE bio ==> 'apple' UNION ALL SELECT body FROM docs WHERE body ==> 'pie') u"), "unbound");
+        assert_eq!(decision("WITH u AS (UPDATE docs SET body = body WHERE body ==> 'apple' RETURNING id, tags) SELECT winnow.highlight(u.tags) FROM u"), "unbound");
     }
 
     /// I1: a CTE reached from a subquery that isn't pulled up, and a chain of CTEs.
     #[pg_test]
     fn review_cte_levels() {
         bound_tables();
-        let sub = "WITH c AS MATERIALIZED (SELECT * FROM docs WHERE body ==> 'apple') SELECT (SELECT bitbm25.highlight(c.body) FROM c LIMIT 1)";
+        let sub = "WITH c AS MATERIALIZED (SELECT * FROM docs WHERE body ==> 'apple') SELECT (SELECT winnow.highlight(c.body) FROM c LIMIT 1)";
         assert_eq!(decision(sub), BOUND);
         assert_eq!(runs(sub), "<b>apple</b> pie");
-        let chain = "WITH z AS MATERIALIZED (SELECT * FROM docs WHERE body ==> 'apple'), a AS MATERIALIZED (SELECT * FROM z), b AS MATERIALIZED (SELECT * FROM a) SELECT bitbm25.highlight(b.body) FROM b";
+        let chain = "WITH z AS MATERIALIZED (SELECT * FROM docs WHERE body ==> 'apple'), a AS MATERIALIZED (SELECT * FROM z), b AS MATERIALIZED (SELECT * FROM a) SELECT winnow.highlight(b.body) FROM b";
         assert_eq!(decision(chain), BOUND);
         assert_eq!(runs(chain), "<b>apple</b> pie");
     }
@@ -2117,17 +2117,17 @@ mod tests {
         // (no WHERE: 0b's planner fails a covered filter on a view's table with "bogus varno",
         // its own deparse context naming one relation; reported, not this piece's)
         Spi::run("CREATE VIEW dv AS SELECT * FROM docs; CREATE ROLE fn_view; GRANT USAGE ON SCHEMA public TO fn_view; GRANT SELECT ON dv TO fn_view; SET ROLE fn_view").unwrap();
-        assert_eq!(runs("SELECT bitbm25.highlight(body, query => 'apple') FROM dv"), "<b>apple</b> pie");
-        assert_eq!(runs("SELECT bitbm25.snippet(body, query => 'apple') FROM dv"), "<b>apple</b> pie");
+        assert_eq!(runs("SELECT winnow.highlight(body, query => 'apple') FROM dv"), "<b>apple</b> pie");
+        assert_eq!(runs("SELECT winnow.snippet(body, query => 'apple') FROM dv"), "<b>apple</b> pie");
         Spi::run("RESET ROLE").unwrap();
     }
 
-    /// M4 (re-graded Important): a partitioned table's index is not a bitbm25 index a call can
+    /// M4 (re-graded Important): a partitioned table's index is not a winnow index a call can
     /// read: an explicit query stays standalone instead of failing.
     #[pg_test]
     fn review_partitioned_index_skipped() {
-        Spi::run("CREATE TABLE pt (id int, body text) PARTITION BY RANGE (id); CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (100); INSERT INTO pt VALUES (1, 'apple pie'); CREATE INDEX pt_idx ON pt USING bitbm25 (body)").unwrap();
-        assert_eq!(runs("SELECT bitbm25.highlight(body, query => 'apple') FROM pt"), "<b>apple</b> pie");
+        Spi::run("CREATE TABLE pt (id int, body text) PARTITION BY RANGE (id); CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (100); INSERT INTO pt VALUES (1, 'apple pie'); CREATE INDEX pt_idx ON pt USING winnow (body)").unwrap();
+        assert_eq!(runs("SELECT winnow.highlight(body, query => 'apple') FROM pt"), "<b>apple</b> pie");
     }
 
     /// The `_bound` twins are callable by anyone with any index: a caller who couldn't read the
@@ -2137,18 +2137,18 @@ mod tests {
     fn bound_twins_without_select_score_standalone() {
         Spi::run(
             "CREATE TABLE sd (id int, body text); INSERT INTO sd SELECT g, 'common filler' FROM generate_series(1, 99) g;
-             INSERT INTO sd VALUES (100, 'common xxxxxxxxxx yyyyyyyyyy rare'); CREATE INDEX sd_idx ON sd USING bitbm25 (body);
+             INSERT INTO sd VALUES (100, 'common xxxxxxxxxx yyyyyyyyyy rare'); CREATE INDEX sd_idx ON sd USING winnow (body);
              CREATE VIEW sdv AS SELECT * FROM sd;
              CREATE ROLE fn_twin; GRANT USAGE ON SCHEMA public TO fn_twin; GRANT SELECT ON sdv TO fn_twin",
         )
         .unwrap();
         let doc = "'common xxxxxxxxxx yyyyyyyyyy rare'";
-        let twin = format!("SELECT bitbm25.snippet_bound({doc}, '<b>', '</b>', 10, ARRAY['rare OR common'], 'sd_idx'::regclass, 1::int2, NULL)");
-        let standalone = format!("SELECT bitbm25.snippet({doc}, max_num_chars => 10, query => 'rare OR common')");
+        let twin = format!("SELECT winnow.snippet_bound({doc}, '<b>', '</b>', 10, ARRAY['rare OR common'], 'sd_idx'::regclass, 1::int2, NULL)");
+        let standalone = format!("SELECT winnow.snippet({doc}, max_num_chars => 10, query => 'rare OR common')");
         let nulls = ["NULL"; 23].join(", ");
-        let hl_twin = format!("SELECT bitbm25.highlight_bound({doc}, '<b>', '</b>', ARRAY['rare OR common'], 'sd_idx'::regclass, 1::int2, NULL, {nulls})");
-        let hl_standalone = format!("SELECT bitbm25.highlight({doc}, query => 'rare OR common')");
-        let via_view = "SELECT bitbm25.snippet(body, max_num_chars => 10, query => 'rare OR common') FROM sdv ORDER BY id DESC LIMIT 1";
+        let hl_twin = format!("SELECT winnow.highlight_bound({doc}, '<b>', '</b>', ARRAY['rare OR common'], 'sd_idx'::regclass, 1::int2, NULL, {nulls})");
+        let hl_standalone = format!("SELECT winnow.highlight({doc}, query => 'rare OR common')");
+        let via_view = "SELECT winnow.snippet(body, max_num_chars => 10, query => 'rare OR common') FROM sdv ORDER BY id DESC LIMIT 1";
         assert_eq!(runs(&twin), "<b>rare</b>", "the owner scores with df");
         assert_eq!(runs(via_view), "<b>rare</b>");
         Spi::run("SET ROLE fn_twin").unwrap();
@@ -2163,14 +2163,14 @@ mod tests {
     #[pg_test]
     fn plain_plan_unchanged() {
         bound_tables();
-        let got: String = Spi::connect(|c| c.select("EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM docs WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid) DESC LIMIT 10", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+        let got: String = Spi::connect(|c| c.select("EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM docs WHERE body ==> 'apple' ORDER BY winnow.score(ctid) DESC LIMIT 10", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
         // the binding key is a per-backend counter: `'<n>'::bigint`
         let masked = got.split("score_bound(ctid, '").map(|p| p.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches("'::bigint").to_string()).collect::<Vec<_>>().join("score_bound(ctid, <K>");
         assert_eq!(masked, PLAIN_PLAN, "{got}");
     }
 
     /// The plan at W2 (6dd8b3c): part A edits nothing on this path.
-    const PLAIN_PLAN: &str = "Limit\n  Output: id, (bitbm25.score_bound(ctid, <K>))\n  ->  Result\n        Output: id, bitbm25.score_bound(ctid, <K>)\n        ->  Custom Scan (bitbm25) on public.docs\n              Output: id, ctid\n              Index: docs_idx\n              Predicate: Leaf 0\n              Sort Keys: score DESC\n              Limit Hint: 10";
+    const PLAIN_PLAN: &str = "Limit\n  Output: id, (winnow.score_bound(ctid, <K>))\n  ->  Result\n        Output: id, winnow.score_bound(ctid, <K>)\n        ->  Custom Scan (winnow) on public.docs\n              Output: id, ctid\n              Index: docs_idx\n              Predicate: Leaf 0\n              Sort Keys: score DESC\n              Limit Hint: 10";
 
     // ---- Part B, Task B0: part A's cases that need Query shape's surface ----
 
@@ -2178,18 +2178,18 @@ mod tests {
     fn highlight_join_query_text() {
         Spi::run(
             "CREATE TABLE posts (id int, body text); INSERT INTO posts VALUES (1, 'apple pie and cream'), (2, 'banana bread');
-             CREATE INDEX posts_idx ON posts USING bitbm25 (body);
+             CREATE INDEX posts_idx ON posts USING winnow (body);
              CREATE TABLE writers (id int, topics text); INSERT INTO writers VALUES (1, 'cream OR banana')",
         )
         .unwrap();
-        let got: Vec<String> = Spi::connect(|c| c.select("SELECT bitbm25.highlight(p.body) FROM posts p JOIN writers a ON p.body ==> a.topics ORDER BY p.id", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        let got: Vec<String> = Spi::connect(|c| c.select("SELECT winnow.highlight(p.body) FROM posts p JOIN writers a ON p.body ==> a.topics ORDER BY p.id", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
         assert_eq!(got, ["apple pie and <b>cream</b>", "<b>banana</b> bread"]);
     }
 
     #[pg_test]
     fn highlight_any_array() {
         bound_tables();
-        let sql = "SELECT bitbm25.highlight(body) FROM docs WHERE body ==> ANY (ARRAY['apple', 'pie'])";
+        let sql = "SELECT winnow.highlight(body) FROM docs WHERE body ==> ANY (ARRAY['apple', 'pie'])";
         assert_eq!(decision(sql), "apple,pie|docs_idx|1|null");
         assert_eq!(runs(sql), "<b>apple</b> <b>pie</b>");
     }
@@ -2198,14 +2198,14 @@ mod tests {
     fn highlight_alias_field() {
         Spi::run(
             "CREATE TABLE al (id int, body text); INSERT INTO al VALUES (1, 'running runs');
-             CREATE INDEX al_idx ON al USING bitbm25 (body bitbm25_text_ops (stemmer = 'en'), (bitbm25.alias(body, 'plain')))",
+             CREATE INDEX al_idx ON al USING winnow (body winnow_text_ops (stemmer = 'en'), (winnow.alias(body, 'plain')))",
         )
         .unwrap();
-        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM al WHERE body ==> 'running'"), "<b>running</b> <b>runs</b>");
-        assert_eq!(runs("SELECT bitbm25.highlight(bitbm25.alias(body, 'plain')) FROM al WHERE bitbm25.alias(body, 'plain') ==> 'running'"), "<b>running</b> runs");
-        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('running', 'al_idx', field => 'plain')"), [t("running", 0, 0, 7)]);
-        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('running', 'al_idx', field => 'body')"), [t("run", 0, 0, 7)]);
-        let f = fields("SELECT * FROM bitbm25.tokenize('running', 'al_idx')");
+        assert_eq!(runs("SELECT winnow.highlight(body) FROM al WHERE body ==> 'running'"), "<b>running</b> <b>runs</b>");
+        assert_eq!(runs("SELECT winnow.highlight(winnow.alias(body, 'plain')) FROM al WHERE winnow.alias(body, 'plain') ==> 'running'"), "<b>running</b> runs");
+        assert_eq!(tokens("SELECT * FROM winnow.tokenize('running', 'al_idx', field => 'plain')"), [t("running", 0, 0, 7)]);
+        assert_eq!(tokens("SELECT * FROM winnow.tokenize('running', 'al_idx', field => 'body')"), [t("run", 0, 0, 7)]);
+        let f = fields("SELECT * FROM winnow.tokenize('running', 'al_idx')");
         assert_eq!(id_of(&f), "field-ambiguous", "{f:?}");
         assert!(f[2].contains("body, plain"), "the alias is listed by its name: {f:?}");
     }
@@ -2213,20 +2213,20 @@ mod tests {
     #[pg_test]
     fn highlight_constant_score_text() {
         bound_tables();
-        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM docs WHERE body ==> '(apple pie)^=1'"), "<b>apple</b> <b>pie</b>");
+        assert_eq!(runs("SELECT winnow.highlight(body) FROM docs WHERE body ==> '(apple pie)^=1'"), "<b>apple</b> <b>pie</b>");
     }
 
     #[pg_test]
     fn highlight_at_least() {
-        Spi::run("CREATE TABLE atl (id int, body text); INSERT INTO atl VALUES (1, 'a b'), (2, 'a x'); CREATE INDEX atl_idx ON atl USING bitbm25 (body)").unwrap();
-        let got: Vec<String> = Spi::connect(|c| c.select("SELECT bitbm25.highlight(body) FROM atl WHERE body ==> 'AT LEAST 2 OF [a, b, c]'", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        Spi::run("CREATE TABLE atl (id int, body text); INSERT INTO atl VALUES (1, 'a b'), (2, 'a x'); CREATE INDEX atl_idx ON atl USING winnow (body)").unwrap();
+        let got: Vec<String> = Spi::connect(|c| c.select("SELECT winnow.highlight(body) FROM atl WHERE body ==> 'AT LEAST 2 OF [a, b, c]'", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
         assert_eq!(got, ["<b>a</b> <b>b</b>"]);
     }
 
     #[pg_test]
     fn explain_query_at_least() {
         bound_tables();
-        let e = jsonb("SELECT bitbm25.explain_query('docs_idx', 'AT LEAST 2 OF [apple, pie, tart]', 'body')");
+        let e = jsonb("SELECT winnow.explain_query('docs_idx', 'AT LEAST 2 OF [apple, pie, tart]', 'body')");
         assert_eq!(e["tree"]["kind"], "at_least", "{e}");
         assert_eq!(e["tree"]["kids"].as_array().map(Vec::len), Some(3), "{e}");
     }
@@ -2239,7 +2239,7 @@ mod tests {
         Spi::run(
             "CREATE TABLE sw (id int, body text);
              INSERT INTO sw SELECT i, CASE i % 3 WHEN 0 THEN 'zebra cat sat' WHEN 1 THEN 'zebra dog' ELSE 'yak cat and zebra hat' END FROM generate_series(1, 30) i;
-             CREATE INDEX sw_idx ON sw USING bitbm25 (body) WITH (score_stop_words = 'zebra,yak')",
+             CREATE INDEX sw_idx ON sw USING winnow (body) WITH (score_stop_words = 'zebra,yak')",
         )
         .unwrap();
     }
@@ -2263,12 +2263,12 @@ mod tests {
     #[pg_test]
     fn score_stop_words_plain_score_unaffected() {
         stop_words_table();
-        let q = |t: &str| floats(&format!("SELECT bitbm25.score(ctid) FROM {t} WHERE body ==> 'zebra cat' ORDER BY id"));
+        let q = |t: &str| floats(&format!("SELECT winnow.score(ctid) FROM {t} WHERE body ==> 'zebra cat' ORDER BY id"));
         let with = q("sw");
         assert_eq!(with.len(), 20, "the default operator is AND");
         Spi::run("ALTER INDEX sw_idx RESET (score_stop_words)").unwrap();
         assert_eq!(q("sw"), with);
-        Spi::run("CREATE TABLE sw2 AS SELECT * FROM sw; CREATE INDEX sw2_idx ON sw2 USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE sw2 AS SELECT * FROM sw; CREATE INDEX sw2_idx ON sw2 USING winnow (body)").unwrap();
         assert_eq!(q("sw2"), with, "the same as an index without the option");
     }
 
@@ -2276,8 +2276,8 @@ mod tests {
     fn score_stop_words_alter_without_reindex() {
         stop_words_table();
         Spi::run("ALTER INDEX sw_idx SET (score_stop_words = 'zebra')").unwrap();
-        let the_cat = floats("SELECT bitbm25.score(ctid, dense_ratio => 2) FROM sw WHERE body ==> 'zebra cat' ORDER BY id");
-        let cat = floats("SELECT bitbm25.score(ctid) FROM sw WHERE body ==> 'cat' ORDER BY id");
+        let the_cat = floats("SELECT winnow.score(ctid, dense_ratio => 2) FROM sw WHERE body ==> 'zebra cat' ORDER BY id");
+        let cat = floats("SELECT winnow.score(ctid) FROM sw WHERE body ==> 'cat' ORDER BY id");
         assert_eq!(the_cat.len(), 20);
         assert_eq!(the_cat, cat);
     }
@@ -2288,28 +2288,28 @@ mod tests {
     fn score_signature() {
         let has = |sig: &str| runs(&format!("SELECT (to_regprocedure('{sig}') IS NOT NULL)::text")) == "true";
         // two forms that never share an arity (Lead decision 2): the options form needs dense_ratio
-        assert!(has("bitbm25.score(tid,real,real,real,text[],text[])"));
-        assert!(has("bitbm25.score(tid)"));
-        let required = runs("SELECT pronargdefaults::text FROM pg_proc WHERE oid = 'bitbm25.score(tid,real,real,real,text[],text[])'::regprocedure");
+        assert!(has("winnow.score(tid,real,real,real,text[],text[])"));
+        assert!(has("winnow.score(tid)"));
+        let required = runs("SELECT pronargdefaults::text FROM pg_proc WHERE oid = 'winnow.score(tid,real,real,real,text[],text[])'::regprocedure");
         assert_eq!(required, "4", "dense_ratio has no default");
         for sig in [
-            "bitbm25.score_bound(tid,bigint)",
-            "bitbm25.score_variant_bound(tid,bigint,integer)",
-            "bitbm25.max_score(tid)",
-            "bitbm25.max_score_bound(tid,bigint)",
-            "bitbm25.explain_score(tid)",
-            "bitbm25.explain_score_bound(tid,bigint,integer)",
-            "bitbm25.score_inspect(regclass,text,real,text[],text[],text,text[])",
-            "bitbm25.more_like_this(regclass,text,text,text[],integer,integer,integer,integer,integer,integer,real,text[])",
-            "bitbm25.more_like_this(regclass,jsonb,text,text[],integer,integer,integer,integer,integer,integer,real,text[])",
+            "winnow.score_bound(tid,bigint)",
+            "winnow.score_variant_bound(tid,bigint,integer)",
+            "winnow.max_score(tid)",
+            "winnow.max_score_bound(tid,bigint)",
+            "winnow.explain_score(tid)",
+            "winnow.explain_score_bound(tid,bigint,integer)",
+            "winnow.score_inspect(regclass,text,real,text[],text[],text,text[])",
+            "winnow.more_like_this(regclass,text,text,text[],integer,integer,integer,integer,integer,integer,real,text[])",
+            "winnow.more_like_this(regclass,jsonb,text,text[],integer,integer,integer,integer,integer,integer,real,text[])",
         ] {
             assert!(has(sig), "{sig}");
         }
         // a plain call is the one-argument form, bound as score_bound(ctid, K)
         bound_tables();
-        let plan: String = Spi::connect(|c| c.select("EXPLAIN (VERBOSE, COSTS OFF) SELECT bitbm25.score(ctid) FROM docs WHERE body ==> 'apple'", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
-        assert!(plan.contains("bitbm25.score_bound(ctid, '") && plan.contains("'::bigint)"), "{plan}");
-        assert_eq!(floats("SELECT bitbm25.score(ctid) FROM docs WHERE body ==> 'apple'").len(), 1);
+        let plan: String = Spi::connect(|c| c.select("EXPLAIN (VERBOSE, COSTS OFF) SELECT winnow.score(ctid) FROM docs WHERE body ==> 'apple'", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+        assert!(plan.contains("winnow.score_bound(ctid, '") && plan.contains("'::bigint)"), "{plan}");
+        assert_eq!(floats("SELECT winnow.score(ctid) FROM docs WHERE body ==> 'apple'").len(), 1);
     }
 
     // ---- Part B, Task B5: binding ----
@@ -2344,7 +2344,7 @@ mod tests {
             })
             .collect();
         let setup = format!(
-            "CREATE TABLE gold (id int, body text);\nINSERT INTO gold VALUES {};\nCREATE INDEX gold_idx ON gold USING bitbm25 (body) WITH (positions = true);\n",
+            "CREATE TABLE gold (id int, body text);\nINSERT INTO gold VALUES {};\nCREATE INDEX gold_idx ON gold USING winnow (body) WITH (positions = true);\n",
             rows.join(",\n")
         );
         let mut queries = Vec::new();
@@ -2368,16 +2368,16 @@ mod tests {
     /// One query's top 10 as `q<TAB>id<TAB>score bits` lines (the same SQL pinned the golden file
     /// at W3a through psql).
     fn golden_sql(i: usize, q: &str) -> String {
-        format!("SELECT {i}, id, encode(float4send(bitbm25.score(ctid)), 'hex') FROM gold WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10;")
+        format!("SELECT {i}, id, encode(float4send(winnow.score(ctid)), 'hex') FROM gold WHERE body ==> '{q}' ORDER BY winnow.score(ctid) DESC LIMIT 10;")
     }
 
     /// The default score of 200 queries' top 10 is W3a's, bit for bit (anti-goal 1). With
-    /// `BITBM25_PIN=<dir>` the test writes the SQL that pinned it (`gold-setup.sql`,
+    /// `WINNOW_PIN=<dir>` the test writes the SQL that pinned it (`gold-setup.sql`,
     /// `gold-queries.sql`), run at W3a with `psql -At -F '\t'` into `pg/src/golden/default_scores.tsv`.
     #[pg_test]
     fn default_score_unchanged() {
         let (setup, queries) = golden_inputs();
-        if let Ok(dir) = std::env::var("BITBM25_PIN") {
+        if let Ok(dir) = std::env::var("WINNOW_PIN") {
             std::fs::write(format!("{dir}/gold-setup.sql"), &setup).unwrap();
             let all: Vec<String> = queries.iter().enumerate().map(|(i, q)| golden_sql(i, q)).collect();
             std::fs::write(format!("{dir}/gold-queries.sql"), all.join("\n") + "\n").unwrap();
@@ -2411,12 +2411,12 @@ mod tests {
     /// Lead, whose `tin.full_score` rounds what it computes from.
     #[pg_test]
     fn score_is_the_bm25_formula() {
-        Spi::run("CREATE TABLE fs (id int, body text); INSERT INTO fs SELECT n, t FROM bitbm25.test_corpus(3000, 41, 40) WITH ORDINALITY AS c(t, n); INSERT INTO fs VALUES (3001, NULL), (3002, ''), (3003, 'running runs run t1 t1 t1'), (3004, repeat('t7 ', 500))").unwrap();
+        Spi::run("CREATE TABLE fs (id int, body text); INSERT INTO fs SELECT n, t FROM winnow.test_corpus(3000, 41, 40) WITH ORDINALITY AS c(t, n); INSERT INTO fs VALUES (3001, NULL), (3002, ''), (3003, 'running runs run t1 t1 t1'), (3004, repeat('t7 ', 500))").unwrap();
         let mut rows = 0;
         for (index, options) in [("positions = true", ""), ("stemmer = 'en', tokenizer = 'whitespace'", ", stemmer => 'en', tokenizer => 'whitespace'")] {
             Spi::run(&format!(
-                "DROP INDEX IF EXISTS fs_idx; CREATE INDEX fs_idx ON fs USING bitbm25 (body) WITH ({index});
-                 DROP TABLE IF EXISTS tf; CREATE TABLE tf AS SELECT id, token, count(*)::float8 AS tf FROM fs, bitbm25.tokenize(body{options}) GROUP BY 1, 2"
+                "DROP INDEX IF EXISTS fs_idx; CREATE INDEX fs_idx ON fs USING winnow (body) WITH ({index});
+                 DROP TABLE IF EXISTS tf; CREATE TABLE tf AS SELECT id, token, count(*)::float8 AS tf FROM fs, winnow.tokenize(body{options}) GROUP BY 1, 2"
             ))
             .unwrap();
             for (query, terms) in [("t1", "t1"), ("t0 OR t7 OR t150", "t0,t7,t150"), ("t1 AND t3", "t1,t3"), ("running OR t1", if options.is_empty() { "running,t1" } else { "run,t1" }), ("t290 OR nosuchterm", "t290")] {
@@ -2427,7 +2427,7 @@ mod tests {
                               df AS (SELECT token, count(*)::float8 AS df FROM tf WHERE token = ANY ('{{{terms}}}') GROUP BY token),
                               want AS (SELECT id, sum(ln(1 + (n - df + 0.5) / (df + 0.5)) * tf * ({k1} + 1) / (tf + {k1} * (1 - {b} + {b} * dl / avgdl))) AS score
                                        FROM tf JOIN df USING (token) JOIN dl USING (id), f GROUP BY id),
-                              got AS (SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => {k1}, b => {b})::float8 AS score FROM fs WHERE body ==> '{query}')
+                              got AS (SELECT id, winnow.score(ctid, dense_ratio => NULL, k1 => {k1}, b => {b})::float8 AS score FROM fs WHERE body ==> '{query}')
                          SELECT max(abs(got.score / want.score - 1)), count(got.id), count(*) FILTER (WHERE want.id IS NULL) FROM got LEFT JOIN want USING (id)"
                     ))
                     .unwrap();
@@ -2444,13 +2444,13 @@ mod tests {
         bound_tables();
         // an options call whose options are all NULL, or the fields' own k1 and b, is the plain score
         for opts in ["", ", k1 => 1.2", ", b => 0.75", ", k1 => 1.2, b => 0.75"] {
-            let p = plan_of(&format!("SELECT bitbm25.score(ctid, dense_ratio => NULL{opts}) FROM docs WHERE body ==> 'apple'"));
-            assert!(p.contains("bitbm25.score_bound(ctid, '") && !p.contains("variant"), "{opts}: {p}");
+            let p = plan_of(&format!("SELECT winnow.score(ctid, dense_ratio => NULL{opts}) FROM docs WHERE body ==> 'apple'"));
+            assert!(p.contains("winnow.score_bound(ctid, '") && !p.contains("variant"), "{opts}: {p}");
         }
-        let p = plan_of("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs WHERE body ==> 'apple'");
-        assert!(p.contains("bitbm25.score_variant_bound(ctid, '") && p.contains("'::bigint, 0)"), "{p}");
+        let p = plan_of("SELECT winnow.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs WHERE body ==> 'apple'");
+        assert!(p.contains("winnow.score_variant_bound(ctid, '") && p.contains("'::bigint, 0)"), "{p}");
         // the same options are one variant; others another
-        let p = plan_of("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => 2), bitbm25.score(ctid, dense_ratio => NULL, k1 => 2), bitbm25.score(ctid, dense_ratio => NULL, k1 => 3, b => 0.5) FROM docs WHERE body ==> 'apple'");
+        let p = plan_of("SELECT winnow.score(ctid, dense_ratio => NULL, k1 => 2), winnow.score(ctid, dense_ratio => NULL, k1 => 2), winnow.score(ctid, dense_ratio => NULL, k1 => 3, b => 0.5) FROM docs WHERE body ==> 'apple'");
         assert_eq!(p.matches("'::bigint, 0)").count(), 2, "{p}");
         assert_eq!(p.matches("'::bigint, 1)").count(), 1, "{p}");
     }
@@ -2458,32 +2458,32 @@ mod tests {
     #[pg_test]
     fn bind_max_and_explain() {
         bound_tables();
-        let p = plan_of("SELECT bitbm25.max_score(ctid), bitbm25.explain_score(ctid) FROM docs WHERE body ==> 'apple'");
-        assert!(p.contains("bitbm25.max_score_bound(ctid, '") && p.contains("bitbm25.explain_score_bound(ctid, '") && p.contains("'::bigint, '-1'::integer)"), "{p}");
+        let p = plan_of("SELECT winnow.max_score(ctid), winnow.explain_score(ctid) FROM docs WHERE body ==> 'apple'");
+        assert!(p.contains("winnow.max_score_bound(ctid, '") && p.contains("winnow.explain_score_bound(ctid, '") && p.contains("'::bigint, '-1'::integer)"), "{p}");
         // under a policy, explain_score is its variant
-        let p = plan_of("SELECT bitbm25.score(ctid, dense_ratio => 0.5), bitbm25.explain_score(ctid) FROM docs WHERE body ==> 'apple'");
-        assert!(p.contains("bitbm25.score_bound(ctid, '") && p.contains("bitbm25.explain_score_bound(ctid, '") && p.contains("'::bigint, 0)"), "{p}");
+        let p = plan_of("SELECT winnow.score(ctid, dense_ratio => 0.5), winnow.explain_score(ctid) FROM docs WHERE body ==> 'apple'");
+        assert!(p.contains("winnow.score_bound(ctid, '") && p.contains("winnow.explain_score_bound(ctid, '") && p.contains("'::bigint, 0)"), "{p}");
     }
 
     #[pg_test]
     fn score_options_differ() {
         bound_tables();
-        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => 0.1), bitbm25.score(ctid, dense_ratio => 0.2) FROM docs WHERE body ==> 'apple'");
+        let f = fields("SELECT winnow.score(ctid, dense_ratio => 0.1), winnow.score(ctid, dense_ratio => 0.2) FROM docs WHERE body ==> 'apple'");
         assert_eq!((f[0].as_str(), id_of(&f)), ("42601", "score-options-differ"), "{f:?}");
         assert!(f[2].contains("dense_ratio => 0.1") && f[2].contains("dense_ratio => 0.2"), "{f:?}");
-        let f = fields("SELECT bitbm25.score(ctid), bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie']) FROM docs WHERE body ==> 'apple'");
+        let f = fields("SELECT winnow.score(ctid), winnow.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie']) FROM docs WHERE body ==> 'apple'");
         assert_eq!(id_of(&f), "score-options-differ", "{f:?}");
         // k1 and b may differ
-        plan_of("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => 2), bitbm25.score(ctid, dense_ratio => NULL, k1 => 3), bitbm25.score(ctid) FROM docs WHERE body ==> 'apple'");
+        plan_of("SELECT winnow.score(ctid, dense_ratio => NULL, k1 => 2), winnow.score(ctid, dense_ratio => NULL, k1 => 3), winnow.score(ctid) FROM docs WHERE body ==> 'apple'");
     }
 
     #[pg_test]
     fn score_option_not_constant() {
         bound_tables();
-        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => random()::real) FROM docs WHERE body ==> 'apple'");
+        let f = fields("SELECT winnow.score(ctid, dense_ratio => NULL, k1 => random()::real) FROM docs WHERE body ==> 'apple'");
         assert_eq!((f[0].as_str(), id_of(&f)), ("42601", "score-option-not-constant"), "{f:?}");
         assert!(f[1].contains("k1"), "{f:?}");
-        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY[body]) FROM docs WHERE body ==> 'apple'");
+        let f = fields("SELECT winnow.score(ctid, dense_ratio => NULL, term_add => ARRAY[body]) FROM docs WHERE body ==> 'apple'");
         assert_eq!(id_of(&f), "score-option-not-constant", "{f:?}");
     }
 
@@ -2491,31 +2491,31 @@ mod tests {
     fn score_option_out_of_range() {
         bound_tables();
         for (opt, domain) in [("dense_ratio => NULL, k1 => 10001", "between 0 and 10000"), ("dense_ratio => NULL, b => 1.5", "between 0 and 1"), ("dense_ratio => -1", "at least 0"), ("dense_ratio => 'NaN'", "finite")] {
-            let f = fields(&format!("SELECT bitbm25.score(ctid, {opt}) FROM docs WHERE body ==> 'apple'"));
+            let f = fields(&format!("SELECT winnow.score(ctid, {opt}) FROM docs WHERE body ==> 'apple'"));
             assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "score-option-out-of-range"), "{opt}: {f:?}");
             assert!(f[2].contains(domain), "{opt}: {f:?}");
         }
-        plan_of("SELECT bitbm25.score(ctid, dense_ratio => 0, k1 => 10000, b => 0) FROM docs WHERE body ==> 'apple'");
+        plan_of("SELECT winnow.score(ctid, dense_ratio => 0, k1 => 10000, b => 0) FROM docs WHERE body ==> 'apple'");
     }
 
     #[pg_test]
     fn score_option_conflict() {
         bound_tables();
-        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['a'], term_replace => ARRAY['b']) FROM docs WHERE body ==> 'apple'");
+        let f = fields("SELECT winnow.score(ctid, dense_ratio => NULL, term_add => ARRAY['a'], term_replace => ARRAY['b']) FROM docs WHERE body ==> 'apple'");
         assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "score-option-conflict"), "{f:?}");
-        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['a']) FROM docs WHERE bitbm25.disjunction_max(ARRAY[body ==> 'apple', body ==> 'pie'])");
+        let f = fields("SELECT winnow.score(ctid, dense_ratio => NULL, term_add => ARRAY['a']) FROM docs WHERE winnow.disjunction_max(ARRAY[body ==> 'apple', body ==> 'pie'])");
         assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "score-option-conflict"), "{f:?}");
         assert!(f[1].contains("dis-max"), "{f:?}");
         // dense_ratio, k1 and b are fine beside a dis-max
-        plan_of("SELECT bitbm25.score(ctid, dense_ratio => 0.5, k1 => 2) FROM docs WHERE bitbm25.disjunction_max(ARRAY[body ==> 'apple', body ==> 'pie'])");
+        plan_of("SELECT winnow.score(ctid, dense_ratio => 0.5, k1 => 2) FROM docs WHERE winnow.disjunction_max(ARRAY[body ==> 'apple', body ==> 'pie'])");
     }
 
     #[pg_test]
     fn policy_drives_scan() {
         bound_tables();
-        let p = plan_of("SELECT id FROM docs WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid, dense_ratio => 0.1) DESC LIMIT 10");
+        let p = plan_of("SELECT id FROM docs WHERE body ==> 'apple' ORDER BY winnow.score(ctid, dense_ratio => 0.1) DESC LIMIT 10");
         assert!(p.contains("Sort Keys: score DESC") && !p.contains("->  Sort"), "{p}");
-        let p = plan_of("SELECT id FROM docs WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) DESC LIMIT 10");
+        let p = plan_of("SELECT id FROM docs WHERE body ==> 'apple' ORDER BY winnow.score(ctid, dense_ratio => NULL, k1 => 2) DESC LIMIT 10");
         assert!(p.contains("->  Sort") && !p.contains("Sort Keys: score DESC"), "{p}");
     }
 
@@ -2523,9 +2523,9 @@ mod tests {
 
     /// 400 rows whose terms run from dense (t0, t1) to rare, and their index.
     fn variant_table() {
-        let docs = bitbm25::oracle::corpus(400, 23, 12);
+        let docs = winnow::oracle::corpus(400, 23, 12);
         let rows: Vec<String> = docs.iter().enumerate().map(|(i, d)| format!("({}, '{d}')", i + 1)).collect();
-        Spi::run(&format!("CREATE TABLE vr (id int, body text); INSERT INTO vr VALUES {}; CREATE INDEX vr_idx ON vr USING bitbm25 (body)", rows.join(","))).unwrap();
+        Spi::run(&format!("CREATE TABLE vr (id int, body text); INSERT INTO vr VALUES {}; CREATE INDEX vr_idx ON vr USING winnow (body)", rows.join(","))).unwrap();
     }
 
     const VQ: &str = "t0 OR t7 OR t31";
@@ -2536,32 +2536,32 @@ mod tests {
 
     /// `(id, score, f64 sum, mass)` of every row of vr matching `query`, by `Rescore` over vr_idx's
     /// parts as a scan builds it; `mass` sums the contributions' magnitudes.
-    fn rescored(query: &str, policy: &bitbm25::Policy, k1: Option<f64>, b: Option<f64>) -> Vec<(i32, f32, f64, f64)> {
+    fn rescored(query: &str, policy: &winnow::Policy, k1: Option<f64>, b: Option<f64>) -> Vec<(i32, f32, f64, f64)> {
         rescored_on("vr", query, policy, k1, b)
     }
 
     /// `rescored` over table `t` (`id`, `body`) and its index `<t>_idx`.
-    fn rescored_on(t: &str, query: &str, policy: &bitbm25::Policy, k1: Option<f64>, b: Option<f64>) -> Vec<(i32, f32, f64, f64)> {
+    fn rescored_on(t: &str, query: &str, policy: &winnow::Policy, k1: Option<f64>, b: Option<f64>) -> Vec<(i32, f32, f64, f64)> {
         let rel = crate::testing::open_named(&format!("{t}_idx"));
         let view = crate::view::open_view(&rel);
         let schema = crate::descriptor::engine_schema_of(&view.desc);
         let (q, w) = crate::tinql::parse(&schema.fields[0], query).unwrap();
         let pinned: Vec<std::collections::HashSet<String>> = vec![q.pinned_terms().into_iter().map(str::to_string).collect()];
-        let search = bitbm25::Search::new(view.all_parts(), bitbm25::Pred::Leaf { field: 0, query: q, weight: w }).unwrap();
-        let r = bitbm25::Rescore::new(&search, &schema, policy, &pinned).unwrap();
+        let search = winnow::Search::new(view.all_parts(), winnow::Pred::Leaf { field: 0, query: q, weight: w }).unwrap();
+        let r = winnow::Rescore::new(&search, &schema, policy, &pinned).unwrap();
         let rows: Vec<(i32, String)> = Spi::connect(|c| c.select(&format!("SELECT id, body FROM {t} WHERE body ==> '{query}' ORDER BY id"), None, &[]).unwrap().map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap())).collect());
         rows.iter()
             .map(|(id, body)| {
-                let text = |f: u16| (f == 0).then_some(bitbm25::TextValue::One(body));
-                let e = r.explain(&[bitbm25::Truth::True], &text, k1, b).unwrap();
+                let text = |f: u16| (f == 0).then_some(winnow::TextValue::One(body));
+                let e = r.explain(&[winnow::Truth::True], &text, k1, b).unwrap();
                 let mass = e.leaves.iter().flat_map(|l| &l.terms).map(|t| t.contribution.abs()).sum();
-                (*id, r.score(&[bitbm25::Truth::True], &text, k1, b).unwrap(), e.sum, mass)
+                (*id, r.score(&[winnow::Truth::True], &text, k1, b).unwrap(), e.sum, mass)
             })
             .collect()
     }
 
-    fn policy(dense_ratio: Option<f32>, edit: Option<bitbm25::TermEdit>) -> bitbm25::Policy {
-        bitbm25::Policy { dense_ratio: dense_ratio.map(f64::from), stop_words: Vec::new(), edit }
+    fn policy(dense_ratio: Option<f32>, edit: Option<winnow::TermEdit>) -> winnow::Policy {
+        winnow::Policy { dense_ratio: dense_ratio.map(f64::from), stop_words: Vec::new(), edit }
     }
 
     fn strings(v: &[&str]) -> Vec<String> {
@@ -2578,7 +2578,7 @@ mod tests {
 
     #[pg_test]
     fn variant_scores_equal_rescore() {
-        use bitbm25::TermEdit::{Add, Replace};
+        use winnow::TermEdit::{Add, Replace};
         variant_table();
         for (opts, policy, k1, b) in [
             ("dense_ratio => NULL, k1 => 2", policy(None, None), Some(2.0), None),
@@ -2588,7 +2588,7 @@ mod tests {
             ("dense_ratio => NULL, term_replace => ARRAY['t2']", policy(None, Some(Replace(strings(&["t2"])))), None, None),
             ("dense_ratio => 0.1, k1 => 3, b => 0.5, term_add => ARRAY['t3']", policy(Some(0.1), Some(Add(strings(&["t3"])))), Some(3.0), Some(0.5)),
         ] {
-            let got = id_scores(&format!("SELECT id, bitbm25.score(ctid, {opts}) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+            let got = id_scores(&format!("SELECT id, winnow.score(ctid, {opts}) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
             assert_same_bits(&got, &rescored(VQ, &policy, k1, b), opts);
         }
     }
@@ -2597,7 +2597,7 @@ mod tests {
     fn two_k1_variants_one_statement() {
         variant_table();
         let rows: Vec<(i32, f32, f32)> = Spi::connect(|c| {
-            c.select(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2), bitbm25.score(ctid, dense_ratio => NULL, k1 => 3) FROM vr WHERE body ==> '{VQ}' ORDER BY id"), None, &[])
+            c.select(&format!("SELECT id, winnow.score(ctid, dense_ratio => NULL, k1 => 2), winnow.score(ctid, dense_ratio => NULL, k1 => 3) FROM vr WHERE body ==> '{VQ}' ORDER BY id"), None, &[])
                 .unwrap()
                 .map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap(), r.get(3).unwrap().unwrap()))
                 .collect()
@@ -2612,7 +2612,7 @@ mod tests {
     fn variant_above_sort_and_limit() {
         variant_table();
         let want = rescored(VQ, &policy(None, None), Some(2.0), None);
-        let call = "bitbm25.score(ctid, dense_ratio => NULL, k1 => 2)";
+        let call = "winnow.score(ctid, dense_ratio => NULL, k1 => 2)";
         // read above the Sort and the Limit (Postgres postpones a costly target past them)
         let sql = format!("SELECT id, {call} FROM vr WHERE body ==> '{VQ}' ORDER BY id DESC LIMIT 5");
         let p = plan_of(&sql);
@@ -2633,16 +2633,16 @@ mod tests {
     #[pg_test]
     fn driving_policy_equals_rescore() {
         variant_table();
-        let sql = format!("SELECT id, bitbm25.score(ctid, dense_ratio => 0.1) FROM vr WHERE body ==> '{VQ}' ORDER BY bitbm25.score(ctid, dense_ratio => 0.1) DESC LIMIT 10");
+        let sql = format!("SELECT id, winnow.score(ctid, dense_ratio => 0.1) FROM vr WHERE body ==> '{VQ}' ORDER BY winnow.score(ctid, dense_ratio => 0.1) DESC LIMIT 10");
         let p = plan_of(&sql);
         assert!(p.contains("Sort Keys: score DESC") && !p.contains("->  Sort"), "pruned: {p}");
         let got: Vec<(u64, f32)> = id_scores(&sql).into_iter().map(|(id, s)| (id as u64, s)).collect();
         let mut want: Vec<(u64, f64, f64)> = rescored(VQ, &policy(Some(0.1), None), None, None).into_iter().map(|(id, _, sum, mass)| (id as u64, sum, mass)).collect();
         want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        bitbm25::oracle::check_ranking_mass(&got, &want, 10).unwrap();
+        winnow::oracle::check_ranking_mass(&got, &want, 10).unwrap();
         // the policy elides something here: some row's score differs from the plain one
-        let plain = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
-        let elided = id_scores(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => 0.1) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+        let plain = id_scores(&format!("SELECT id, winnow.score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+        let elided = id_scores(&format!("SELECT id, winnow.score(ctid, dense_ratio => 0.1) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
         assert!(plain.iter().zip(&elided).any(|(a, b)| a.1 != b.1), "nothing was dense");
     }
 
@@ -2651,35 +2651,35 @@ mod tests {
         variant_table();
         let one = |sql: &str| Spi::get_one::<f32>(sql).unwrap().unwrap();
         // the default policy: the scan's own score
-        let max = one(&format!("SELECT max(bitbm25.score(ctid)) FROM vr WHERE body ==> '{VQ}'"));
-        assert_eq!(one(&format!("SELECT bitbm25.max_score(ctid) FROM vr WHERE body ==> '{VQ}' LIMIT 1")).to_bits(), max.to_bits());
+        let max = one(&format!("SELECT max(winnow.score(ctid)) FROM vr WHERE body ==> '{VQ}'"));
+        assert_eq!(one(&format!("SELECT winnow.max_score(ctid) FROM vr WHERE body ==> '{VQ}' LIMIT 1")).to_bits(), max.to_bits());
         // an elided policy, and a term-edit policy (every candidate rescored)
         for opts in ["dense_ratio => 0.1", "dense_ratio => NULL, term_add => ARRAY['t2']"] {
             let rows: Vec<(f32, f32)> = Spi::connect(|c| {
-                c.select(&format!("SELECT bitbm25.score(ctid, {opts}), bitbm25.max_score(ctid) FROM vr WHERE body ==> '{VQ}'"), None, &[]).unwrap().map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap())).collect()
+                c.select(&format!("SELECT winnow.score(ctid, {opts}), winnow.max_score(ctid) FROM vr WHERE body ==> '{VQ}'"), None, &[]).unwrap().map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap())).collect()
             });
             let max = rows.iter().map(|r| r.0).fold(f32::MIN, f32::max);
             assert!(rows.iter().all(|r| r.1.to_bits() == max.to_bits()), "{opts}: {max} against {:?}", rows.first());
         }
         // a row the snapshot doesn't see isn't a candidate
-        let top = Spi::get_one::<i32>(&format!("SELECT id FROM vr WHERE body ==> '{VQ}' ORDER BY bitbm25.score(ctid) DESC LIMIT 1")).unwrap().unwrap();
+        let top = Spi::get_one::<i32>(&format!("SELECT id FROM vr WHERE body ==> '{VQ}' ORDER BY winnow.score(ctid) DESC LIMIT 1")).unwrap().unwrap();
         Spi::run(&format!("DELETE FROM vr WHERE id = {top}")).unwrap();
-        let max = one(&format!("SELECT max(bitbm25.score(ctid)) FROM vr WHERE body ==> '{VQ}'"));
-        assert_eq!(one(&format!("SELECT bitbm25.max_score(ctid) FROM vr WHERE body ==> '{VQ}' LIMIT 1")).to_bits(), max.to_bits());
+        let max = one(&format!("SELECT max(winnow.score(ctid)) FROM vr WHERE body ==> '{VQ}'"));
+        assert_eq!(one(&format!("SELECT winnow.max_score(ctid) FROM vr WHERE body ==> '{VQ}' LIMIT 1")).to_bits(), max.to_bits());
         // leaves on several indexes: every candidate scored
         Spi::run(
             "CREATE TABLE mm (id int, title text, body text);
              INSERT INTO mm SELECT g, 'w' || g % 7 || ' w' || (g * 3) % 11, 'w' || g % 5 || ' w' || (g * 7) % 13 FROM generate_series(1, 500) g;
-             CREATE INDEX mm_t ON mm USING bitbm25 (title); CREATE INDEX mm_b ON mm USING bitbm25 (body); ANALYZE mm",
+             CREATE INDEX mm_t ON mm USING winnow (title); CREATE INDEX mm_b ON mm USING winnow (body); ANALYZE mm",
         )
         .unwrap();
         let w = "title ==> 'w1 OR w3' OR body ==> 'w2'";
         assert!(plan_of(&format!("SELECT id FROM mm WHERE {w}")).contains("Source: mm_t"));
         // max_score over several indexes runs on the matcher (no streamed form: the merge's guard)
-        let p = plan_of(&format!("SELECT bitbm25.max_score(ctid) FROM mm WHERE {w} LIMIT 1"));
+        let p = plan_of(&format!("SELECT winnow.max_score(ctid) FROM mm WHERE {w} LIMIT 1"));
         assert!(p.contains("Source: mm_t") && !p.contains("Combine:"), "{p}");
-        let max = one(&format!("SELECT max(bitbm25.score(ctid)) FROM mm WHERE {w}"));
-        assert_eq!(one(&format!("SELECT bitbm25.max_score(ctid) FROM mm WHERE {w} LIMIT 1")).to_bits(), max.to_bits());
+        let max = one(&format!("SELECT max(winnow.score(ctid)) FROM mm WHERE {w}"));
+        assert_eq!(one(&format!("SELECT winnow.max_score(ctid) FROM mm WHERE {w} LIMIT 1")).to_bits(), max.to_bits());
     }
 
     /// The merge with Query shape's streamed forms (its rounds 2-3): part B's scoring runs on 0b's
@@ -2693,25 +2693,25 @@ mod tests {
              INSERT INTO ms SELECT g, CASE WHEN g % 10 = 0 THEN 'x y' WHEN g % 3 = 0 THEN 'x x x z' ELSE 'y z' END,
                CASE WHEN g % 1000 = 0 THEN 42 ELSE 100 + g % 1000 END, repeat('p', 1000)
              FROM generate_series(1, 20000) g;
-             CREATE INDEX ON ms (author_id); CREATE INDEX ms_b ON ms USING bitbm25 (body);
-             ANALYZE ms; SET bitbm25.enable_index_probe = on",
+             CREATE INDEX ON ms (author_id); CREATE INDEX ms_b ON ms USING winnow (body);
+             ANALYZE ms; SET winnow.enable_index_probe = on",
         )
         .unwrap();
         let w = "body ==> 'x OR y' AND author_id = 42";
-        for q in [format!("SELECT id FROM ms WHERE {w}"), format!("SELECT id, bitbm25.score(ctid) FROM ms WHERE {w}")] {
+        for q in [format!("SELECT id FROM ms WHERE {w}"), format!("SELECT id, winnow.score(ctid) FROM ms WHERE {w}")] {
             let p = plan_of(&q);
             assert!(p.contains("Combine: intersect"), "{q}: {p}");
         }
-        for call in ["bitbm25.score(ctid, dense_ratio => 0.5)", "bitbm25.score(ctid, dense_ratio => NULL, k1 => 2)", "bitbm25.max_score(ctid)", "bitbm25.explain_score(ctid)"] {
+        for call in ["winnow.score(ctid, dense_ratio => 0.5)", "winnow.score(ctid, dense_ratio => NULL, k1 => 2)", "winnow.max_score(ctid)", "winnow.explain_score(ctid)"] {
             let p = plan_of(&format!("SELECT id, {call} FROM ms WHERE {w}"));
             assert!(!p.contains("Combine:"), "{call}: {p}");
         }
         // the policy's scores: those of the same rows where no bitmap source can form
-        let got = id_scores(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => 0.5) FROM ms WHERE {w} ORDER BY id"));
-        let want = id_scores("SELECT id, bitbm25.score(ctid, dense_ratio => 0.5) FROM ms WHERE body ==> 'x OR y' AND author_id + 0 = 42 ORDER BY id");
+        let got = id_scores(&format!("SELECT id, winnow.score(ctid, dense_ratio => 0.5) FROM ms WHERE {w} ORDER BY id"));
+        let want = id_scores("SELECT id, winnow.score(ctid, dense_ratio => 0.5) FROM ms WHERE body ==> 'x OR y' AND author_id + 0 = 42 ORDER BY id");
         assert_eq!(got.len(), 20);
         assert_eq!(got.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), want.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>());
-        let plain = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM ms WHERE {w} ORDER BY id"));
+        let plain = id_scores(&format!("SELECT id, winnow.score(ctid) FROM ms WHERE {w} ORDER BY id"));
         assert!(plain.iter().zip(&got).all(|(a, b)| a.1 != b.1), "y (in 70% of rows) is elided: {plain:?} {got:?}");
     }
 
@@ -2727,7 +2727,7 @@ mod tests {
             let f = fields(&format!(
                 "DO $d$ DECLARE r record; BEGIN FOR i IN 1..2 LOOP
                    IF i = 1 THEN SELECT {good} AS k INTO r; ELSE SELECT {bad} AS k INTO r; END IF;
-                   PERFORM bitbm25.score(ctid, dense_ratio => NULL, {opt} => r.k) FROM docs WHERE body ==> 'apple';
+                   PERFORM winnow.score(ctid, dense_ratio => NULL, {opt} => r.k) FROM docs WHERE body ==> 'apple';
                  END LOOP; END $d$"
             ));
             assert_eq!(f[0], "42804", "{opt}: {f:?}");
@@ -2740,14 +2740,14 @@ mod tests {
     #[pg_test]
     fn aggregate_order_by_policy_score() {
         variant_table();
-        Spi::run("CREATE TABLE va AS SELECT * FROM vr; CREATE INDEX va_idx ON va USING bitbm25 (body, id)").unwrap();
+        Spi::run("CREATE TABLE va AS SELECT * FROM vr; CREATE INDEX va_idx ON va USING winnow (body, id)").unwrap();
         let agg = |score: &str| format!("SELECT array_agg(id ORDER BY {score} DESC, id)::text FROM va WHERE body ==> '{VQ}'");
-        let policy = agg("bitbm25.score(ctid, dense_ratio => 0.1)");
+        let policy = agg("winnow.score(ctid, dense_ratio => 0.1)");
         let got = Spi::get_one::<String>(&policy).unwrap();
-        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+        Spi::run("SET LOCAL winnow.enable_aggregate_scan = off").unwrap();
         let want = Spi::get_one::<String>(&policy).unwrap();
         assert_eq!(got, want);
-        assert_ne!(Spi::get_one::<String>(&agg("bitbm25.score(ctid)")).unwrap(), want, "the policy reorders");
+        assert_ne!(Spi::get_one::<String>(&agg("winnow.score(ctid)")).unwrap(), want, "the policy reorders");
     }
 
     /// I3: a `k1` equal to the relation's own leaves' stays when a join-bound `==>` (on a field
@@ -2757,14 +2757,14 @@ mod tests {
         Spi::run(
             "CREATE TABLE pk (id int, title text, body text);
              INSERT INTO pk SELECT g, CASE WHEN g % 2 = 0 THEN 'x y' ELSE 'x' END, 'apple' || repeat(' pie', g % 5) || CASE WHEN g % 3 = 0 THEN ' apple' ELSE '' END FROM generate_series(1, 60) g;
-             CREATE INDEX pk_idx ON pk USING bitbm25 (title, body bitbm25_text_ops (k1 = 2.0));
+             CREATE INDEX pk_idx ON pk USING winnow (title, body winnow_text_ops (k1 = 2.0));
              CREATE TABLE wq (q text); INSERT INTO wq VALUES ('apple'); ANALYZE pk; ANALYZE wq;
              SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off",
         )
         .unwrap();
         let bits = |v: Vec<(i32, f32)>| v.into_iter().map(|(i, s)| (i, s.to_bits())).collect::<Vec<_>>();
-        let joined = id_scores("SELECT p.id, bitbm25.score(p.ctid, dense_ratio => NULL, k1 => 1.2) FROM wq JOIN pk p ON p.body ==> wq.q WHERE p.title ==> 'x' ORDER BY p.id");
-        let inlined = id_scores("SELECT p.id, bitbm25.score(p.ctid, dense_ratio => NULL, k1 => 1.2) FROM pk p WHERE p.body ==> 'apple' AND p.title ==> 'x' ORDER BY p.id");
+        let joined = id_scores("SELECT p.id, winnow.score(p.ctid, dense_ratio => NULL, k1 => 1.2) FROM wq JOIN pk p ON p.body ==> wq.q WHERE p.title ==> 'x' ORDER BY p.id");
+        let inlined = id_scores("SELECT p.id, winnow.score(p.ctid, dense_ratio => NULL, k1 => 1.2) FROM pk p WHERE p.body ==> 'apple' AND p.title ==> 'x' ORDER BY p.id");
         assert_eq!(inlined.len(), 60);
         assert_eq!(bits(joined), bits(inlined));
     }
@@ -2772,7 +2772,7 @@ mod tests {
     /// Minor 5 (ruling B4): a NULL tid returns NULL, as the STRICT one-argument score does.
     #[pg_test]
     fn score_options_null_tid() {
-        assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.score(NULL::tid, dense_ratio => 0.1) IS NULL").unwrap(), Some(true));
+        assert_eq!(Spi::get_one::<bool>("SELECT winnow.score(NULL::tid, dense_ratio => 0.1) IS NULL").unwrap(), Some(true));
     }
 
     // ---- functions-b2 ----
@@ -2784,7 +2784,7 @@ mod tests {
     #[pg_test]
     fn option_expressions_in_generic_plans() {
         variant_table();
-        let sql = |opts: &str| format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, {opts}) FROM vr WHERE body ==> '{VQ}' ORDER BY id");
+        let sql = |opts: &str| format!("SELECT id, winnow.score(ctid, dense_ratio => NULL, {opts}) FROM vr WHERE body ==> '{VQ}' ORDER BY id");
         Spi::run(&format!(
             "PREPARE b2_k1(int) AS {}; PREPARE b2_ta(varchar[]) AS {}; PREPARE b2_x(real) AS {}",
             sql("k1 => $1"),
@@ -2809,9 +2809,9 @@ mod tests {
         // the outer one changes per outer row, and the scan, rescanned, takes it
         Spi::run("SET LOCAL plan_cache_mode = auto").unwrap();
         assert_eq!(bits(id_scores(&sql("k1 => (SELECT 2::real)"))), k1);
-        let per = |k: &str| Spi::get_one::<String>(&format!("SELECT array_agg(bitbm25.score(ctid, dense_ratio => NULL, k1 => {k}) ORDER BY id)::text FROM vr WHERE body ==> '{VQ}'")).unwrap().unwrap();
+        let per = |k: &str| Spi::get_one::<String>(&format!("SELECT array_agg(winnow.score(ctid, dense_ratio => NULL, k1 => {k}) ORDER BY id)::text FROM vr WHERE body ==> '{VQ}'")).unwrap().unwrap();
         let outer: Vec<String> = Spi::connect(|c| {
-            c.select(&format!("SELECT (SELECT array_agg(bitbm25.score(ctid, dense_ratio => NULL, k1 => o.k) ORDER BY id)::text FROM vr WHERE body ==> '{VQ}') FROM (VALUES (2::real), (3::real)) o(k) ORDER BY o.k"), None, &[])
+            c.select(&format!("SELECT (SELECT array_agg(winnow.score(ctid, dense_ratio => NULL, k1 => o.k) ORDER BY id)::text FROM vr WHERE body ==> '{VQ}') FROM (VALUES (2::real), (3::real)) o(k) ORDER BY o.k"), None, &[])
                 .unwrap()
                 .map(|r| r.get::<String>(1).unwrap().unwrap())
                 .collect()
@@ -2819,7 +2819,7 @@ mod tests {
         assert_eq!(outer, vec![per("2"), per("3")]);
         assert_ne!(per("2"), per("3"));
         // volatile stays refused
-        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => (random() + 1)::real) FROM vr WHERE body ==> 't0'");
+        let f = fields("SELECT winnow.score(ctid, dense_ratio => NULL, k1 => (random() + 1)::real) FROM vr WHERE body ==> 't0'");
         assert_eq!(id_of(&f), "score-option-not-constant", "{f:?}");
     }
 
@@ -2827,7 +2827,7 @@ mod tests {
     /// the index) equal `Rescore` over each row's text, bit for bit; a term edit's too.
     #[pg_test]
     fn variant_scores_equal_text_rescore_golden() {
-        use bitbm25::TermEdit::Add;
+        use winnow::TermEdit::Add;
         let (setup, queries) = golden_inputs();
         Spi::run(&setup).unwrap();
         let text_rescores = || crate::scan::exec::TEXT_RESCORES.load(std::sync::atomic::Ordering::Relaxed);
@@ -2840,7 +2840,7 @@ mod tests {
                 2 => ("dense_ratio => NULL, b => 1", policy(None, None), None, Some(1.0)),
                 _ => ("dense_ratio => NULL, k1 => 3, term_add => ARRAY['w3', 'w17']", policy(None, Some(Add(strings(&["w3", "w17"])))), Some(3.0), None),
             };
-            let got = id_scores(&format!("SELECT id, bitbm25.score(ctid, {opts}) FROM gold WHERE body ==> '{q}' ORDER BY id"));
+            let got = id_scores(&format!("SELECT id, winnow.score(ctid, {opts}) FROM gold WHERE body ==> '{q}' ORDER BY id"));
             let want = rescored_on("gold", q, &policy, k1, b);
             assert_eq!(got.len(), want.len(), "query {i} {q}");
             for (g, w) in got.iter().zip(&want) {
@@ -2874,7 +2874,7 @@ mod tests {
             .unwrap();
             crate::scan::exec::take_fetch_log();
             let before = text_rescores();
-            let got = id_scores(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM gold WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 60"));
+            let got = id_scores(&format!("SELECT id, winnow.score(ctid, dense_ratio => NULL, k1 => 2) FROM gold WHERE body ==> '{q}' ORDER BY winnow.score(ctid) DESC LIMIT 60"));
             batched |= crate::scan::exec::take_fetch_log().iter().any(|b| b.len() > 1);
             assert_eq!(got.len(), want.len().min(60), "{q}");
             for (id, score) in &got {
@@ -2890,23 +2890,23 @@ mod tests {
     #[pg_test]
     fn inspect_and_mlt_null_arguments() {
         bound_tables();
-        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM bitbm25.score_inspect(NULL::regclass, 'apple')").unwrap(), Some(0));
-        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM bitbm25.score_inspect('docs_idx', NULL)").unwrap(), Some(0));
-        assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.more_like_this(NULL::regclass, 'apple pie') IS NULL").unwrap(), Some(true));
-        assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.more_like_this(NULL::regclass, '{\"body\": \"apple\"}'::jsonb) IS NULL").unwrap(), Some(true));
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM winnow.score_inspect(NULL::regclass, 'apple')").unwrap(), Some(0));
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM winnow.score_inspect('docs_idx', NULL)").unwrap(), Some(0));
+        assert_eq!(Spi::get_one::<bool>("SELECT winnow.more_like_this(NULL::regclass, 'apple pie') IS NULL").unwrap(), Some(true));
+        assert_eq!(Spi::get_one::<bool>("SELECT winnow.more_like_this(NULL::regclass, '{\"body\": \"apple\"}'::jsonb) IS NULL").unwrap(), Some(true));
     }
 
-    /// b2-4: explain_score names a `bitbm25.alias` column by its alias, as the other functions do.
+    /// b2-4: explain_score names a `winnow.alias` column by its alias, as the other functions do.
     #[pg_test]
     fn explain_score_names_alias() {
         Spi::run(
             "CREATE TABLE al (id int, body text); INSERT INTO al VALUES (1, 'running runs');
-             CREATE INDEX al_idx ON al USING bitbm25 (body bitbm25_text_ops (stemmer = 'en'), (bitbm25.alias(body, 'plain')))",
+             CREATE INDEX al_idx ON al USING winnow (body winnow_text_ops (stemmer = 'en'), (winnow.alias(body, 'plain')))",
         )
         .unwrap();
-        let e = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.explain_score(ctid) FROM al WHERE bitbm25.alias(body, 'plain') ==> 'running'").unwrap().unwrap().0;
+        let e = Spi::get_one::<pgrx::JsonB>("SELECT winnow.explain_score(ctid) FROM al WHERE winnow.alias(body, 'plain') ==> 'running'").unwrap().unwrap().0;
         assert_eq!(e["leaves"][0]["field"], "plain", "{e}");
-        let e = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.explain_score(ctid) FROM al WHERE body ==> 'running'").unwrap().unwrap().0;
+        let e = Spi::get_one::<pgrx::JsonB>("SELECT winnow.explain_score(ctid) FROM al WHERE body ==> 'running'").unwrap().unwrap().0;
         assert_eq!(e["leaves"][0]["field"], "body", "{e}");
     }
 
@@ -2922,23 +2922,23 @@ mod tests {
             "CREATE TABLE nw (id int, body text); CREATE TABLE nf (id int, body text); CREATE TABLE nm (id int, body text);
              INSERT INTO nw SELECT g, 'apple pie ' || g FROM generate_series(1, 20) g;
              INSERT INTO nf SELECT * FROM nw; INSERT INTO nm SELECT * FROM nw;
-             CREATE INDEX nw_idx ON nw USING bitbm25 (body); CREATE INDEX nw_id ON nw (id);
-             CREATE INDEX nf_idx ON nf USING bitbm25 (body, id); CREATE INDEX nm_idx ON nm USING bitbm25 (body);
+             CREATE INDEX nw_idx ON nw USING winnow (body); CREATE INDEX nw_id ON nw (id);
+             CREATE INDEX nf_idx ON nf USING winnow (body, id); CREATE INDEX nm_idx ON nm USING winnow (body);
              ANALYZE nw; ANALYZE nf; ANALYZE nm",
         )
         .unwrap();
         let calls = [
-            "bitbm25.score(ctid)",
-            "bitbm25.score(ctid, dense_ratio => 0.1)",
-            "bitbm25.score(ctid, dense_ratio => NULL)",
-            "bitbm25.score(ctid, dense_ratio => NULL, k1 => (SELECT 2::real))",
-            "bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) * 2",
-            "bitbm25.max_score(ctid)",
-            "bitbm25.explain_score(ctid)",
+            "winnow.score(ctid)",
+            "winnow.score(ctid, dense_ratio => 0.1)",
+            "winnow.score(ctid, dense_ratio => NULL)",
+            "winnow.score(ctid, dense_ratio => NULL, k1 => (SELECT 2::real))",
+            "winnow.score(ctid, dense_ratio => NULL, k1 => 2) * 2",
+            "winnow.max_score(ctid)",
+            "winnow.explain_score(ctid)",
         ];
         // (table, enable_seqscan, enable_indexscan, the table's scan)
         let mut wrong = Vec::new();
-        let plans = [("nw", "on", "off", "Seq Scan on public.nw"), ("nw", "off", "on", "Index Scan using nw_id on public.nw"), ("nf", "off", "on", "Custom Scan (bitbm25) on public.nf")];
+        let plans = [("nw", "on", "off", "Seq Scan on public.nw"), ("nw", "off", "on", "Index Scan using nw_id on public.nw"), ("nf", "off", "on", "Custom Scan (winnow) on public.nf")];
         for (t, seq, idx, node) in plans {
             Spi::run(&format!("SET LOCAL enable_seqscan = {seq}; SET LOCAL enable_indexscan = {idx}; SET LOCAL enable_bitmapscan = off")).unwrap();
             // (the query's other tables and conditions, the id outside an order by)
@@ -2969,13 +2969,13 @@ mod tests {
             "CREATE TABLE sec (id int, body text);
              INSERT INTO sec VALUES (1, 'apple apple apple'), (2, 'apple pie and more words here'), (3, 'apple tart with other words'), (4, 'pear');
              INSERT INTO sec SELECT g, 'filler words ' || g FROM generate_series(5, 60) g;
-             CREATE INDEX sec_idx ON sec USING bitbm25 (body)",
+             CREATE INDEX sec_idx ON sec USING winnow (body)",
         )
         .unwrap();
         if rls {
             Spi::run(
                 "ALTER TABLE sec ENABLE ROW LEVEL SECURITY; CREATE POLICY not_one ON sec USING (id <> 1);
-                 CREATE ROLE fn_sec; GRANT SELECT ON sec TO fn_sec; GRANT USAGE ON SCHEMA bitbm25 TO fn_sec; SET ROLE fn_sec",
+                 CREATE ROLE fn_sec; GRANT SELECT ON sec TO fn_sec; GRANT USAGE ON SCHEMA winnow TO fn_sec; SET ROLE fn_sec",
             )
             .unwrap();
         }
@@ -2983,7 +2983,7 @@ mod tests {
 
     /// Every row's `(score, max_score)` for `wh` on sec; asserts max_score is the returned rows' best.
     fn assert_max_of_returned(score: &str, wh: &str, n: usize) {
-        let sql = format!("SELECT id, {score}, bitbm25.max_score(ctid) FROM sec WHERE {wh}");
+        let sql = format!("SELECT id, {score}, winnow.max_score(ctid) FROM sec WHERE {wh}");
         let rows: Vec<(i32, f32, f32)> = Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap(), r.get(3).unwrap().unwrap())).collect());
         assert_eq!(rows.len(), n, "{sql}: {rows:?}");
         assert!(rows.iter().all(|r| r.0 != 1), "{sql}: {rows:?}");
@@ -2994,7 +2994,7 @@ mod tests {
     #[pg_test]
     fn max_score_skips_hidden_rows() {
         hidden_best_table(true);
-        let scores = ["bitbm25.score(ctid)", "bitbm25.score(ctid, dense_ratio => 0.9)", "bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie'])"];
+        let scores = ["winnow.score(ctid)", "winnow.score(ctid, dense_ratio => 0.9)", "winnow.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie'])"];
         for score in scores {
             assert_max_of_returned(score, "body ==> 'apple'", 2);
         }
@@ -3008,7 +3008,7 @@ mod tests {
     #[pg_test]
     fn max_score_respects_residuals() {
         hidden_best_table(false);
-        let scores = ["bitbm25.score(ctid)", "bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie'])"];
+        let scores = ["winnow.score(ctid)", "winnow.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie'])"];
         for score in scores {
             assert_max_of_returned(score, "(body ==> 'apple' AND id <> 1) OR body ==> 'zzz'", 2);
         }
@@ -3017,7 +3017,7 @@ mod tests {
             assert_max_of_returned(score, "(body ==> 'apple' AND id <> 1) OR id > 1000", 2);
         }
         // a qual reading max_score itself is the one qual max_score doesn't apply
-        let n = Spi::get_one::<i64>("SELECT count(*) FROM sec WHERE body ==> 'apple' AND bitbm25.score(ctid) >= bitbm25.max_score(ctid)").unwrap().unwrap();
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM sec WHERE body ==> 'apple' AND winnow.score(ctid) >= winnow.max_score(ctid)").unwrap().unwrap();
         assert_eq!(n, 1);
     }
 
@@ -3029,13 +3029,13 @@ mod tests {
              CREATE TABLE sx (id int, body text);
              INSERT INTO sx VALUES (1, 'apple secret'), (2, 'apple pie'), (3, 'apple tart');
              INSERT INTO sx SELECT g, 'filler ' || g FROM generate_series(4, 40) g;
-             CREATE INDEX sx_idx ON sx USING bitbm25 ((fn_seen(body)));
+             CREATE INDEX sx_idx ON sx USING winnow ((fn_seen(body)));
              ALTER TABLE sx ENABLE ROW LEVEL SECURITY; CREATE POLICY not_one ON sx USING (id <> 1);
-             CREATE ROLE fn_sx; GRANT SELECT ON sx TO fn_sx; GRANT USAGE ON SCHEMA bitbm25 TO fn_sx;
+             CREATE ROLE fn_sx; GRANT SELECT ON sx TO fn_sx; GRANT USAGE ON SCHEMA winnow TO fn_sx;
              SELECT set_config('fntest.seen', '', false); SET ROLE fn_sx",
         )
         .unwrap();
-        let n = Spi::connect(|c| c.select("SELECT bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie']), bitbm25.max_score(ctid) FROM sx WHERE fn_seen(body) ==> 'apple'", None, &[]).unwrap().len());
+        let n = Spi::connect(|c| c.select("SELECT winnow.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie']), winnow.max_score(ctid) FROM sx WHERE fn_seen(body) ==> 'apple'", None, &[]).unwrap().len());
         assert_eq!(n, 2);
         let seen = Spi::get_one::<String>("SELECT current_setting('fntest.seen')").unwrap().unwrap();
         assert!(!seen.contains("secret"), "the index expression ran on the hidden row: {seen}");
@@ -3047,14 +3047,14 @@ mod tests {
         // max_score is called for a returned row, a visible candidate, so it is NULL only where
         // nothing is returned
         assert_eq!(runs("SELECT count(*)::text FROM vr WHERE body ==> 'nope'"), "0");
-        assert_eq!(runs("SELECT (max(m) IS NULL)::text FROM (SELECT bitbm25.max_score(ctid) m FROM vr WHERE body ==> 'nope') s"), "true");
+        assert_eq!(runs("SELECT (max(m) IS NULL)::text FROM (SELECT winnow.max_score(ctid) m FROM vr WHERE body ==> 'nope') s"), "true");
     }
 
     #[pg_test]
     fn no_scored_term_scores_zero() {
         variant_table();
         for opts in ["dense_ratio => NULL, term_replace => ARRAY['nope']", "dense_ratio => 0"] {
-            let got = floats(&format!("SELECT bitbm25.score(ctid, {opts}) FROM vr WHERE body ==> '{VQ}'"));
+            let got = floats(&format!("SELECT winnow.score(ctid, {opts}) FROM vr WHERE body ==> '{VQ}'"));
             assert!(!got.is_empty() && got.iter().all(|s| s.to_bits() == 0), "{opts}: {:?}", &got[..got.len().min(5)]);
         }
     }
@@ -3062,7 +3062,7 @@ mod tests {
     #[pg_test]
     fn new_functions_unbound() {
         bound_tables();
-        for call in ["bitbm25.max_score(d.ctid)", "bitbm25.explain_score(d.ctid)::text", "bitbm25.score(d.ctid, dense_ratio => NULL, k1 => 2)"] {
+        for call in ["winnow.max_score(d.ctid)", "winnow.explain_score(d.ctid)::text", "winnow.score(d.ctid, dense_ratio => NULL, k1 => 2)"] {
             let f = fields(&format!("SELECT (SELECT {call} FROM src) FROM docs d WHERE body ==> 'apple'"));
             assert_eq!(id_of(&f), "score-unbound", "{call}: {f:?}");
         }
@@ -3071,7 +3071,7 @@ mod tests {
     #[pg_test]
     fn param_option_out_of_range() {
         bound_tables();
-        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE p(real) AS SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => $1) FROM docs WHERE body ==> 'apple'").unwrap();
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE p(real) AS SELECT winnow.score(ctid, dense_ratio => NULL, k1 => $1) FROM docs WHERE body ==> 'apple'").unwrap();
         let f = fields("EXECUTE p(20000)");
         assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "score-option-out-of-range"), "{f:?}");
         assert!(f[2].contains("between 0 and 10000"), "{f:?}");
@@ -3081,7 +3081,7 @@ mod tests {
     #[pg_test]
     fn param_options_differ() {
         bound_tables();
-        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE q(real, real) AS SELECT bitbm25.score(ctid, dense_ratio => $1), bitbm25.score(ctid, dense_ratio => $2) FROM docs WHERE body ==> 'apple'").unwrap();
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE q(real, real) AS SELECT winnow.score(ctid, dense_ratio => $1), winnow.score(ctid, dense_ratio => $2) FROM docs WHERE body ==> 'apple'").unwrap();
         let f = fields("EXECUTE q(0.1, 0.2)");
         assert_eq!((f[0].as_str(), id_of(&f)), ("42601", "score-options-differ"), "{f:?}");
         assert!(f[2].contains("0.1") && f[2].contains("0.2"), "{f:?}");
@@ -3092,12 +3092,12 @@ mod tests {
     fn dense_ratio_above_one() {
         variant_table();
         // no stop words: elision off, the plain score bit for bit
-        let plain = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
-        let two = id_scores(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => 2) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+        let plain = id_scores(&format!("SELECT id, winnow.score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+        let two = id_scores(&format!("SELECT id, winnow.score(ctid, dense_ratio => 2) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
         assert_eq!(plain.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), two.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>());
         // stop words kept: zebra's contribution is gone ('the' is the default analyzer's stop word)
         stop_words_table();
-        let q = |opts: &str| floats(&format!("SELECT bitbm25.score(ctid{opts}) FROM sw WHERE body ==> 'zebra cat' ORDER BY id"));
+        let q = |opts: &str| floats(&format!("SELECT winnow.score(ctid{opts}) FROM sw WHERE body ==> 'zebra cat' ORDER BY id"));
         let (plain, two) = (q(""), q(", dense_ratio => 2"));
         assert_eq!(plain.len(), two.len());
         assert!(plain.iter().zip(&two).all(|(p, t)| t < p), "{plain:?} {two:?}");
@@ -3142,8 +3142,8 @@ mod tests {
         variant_table();
         // in the scan's projection, and above a Sort and a Limit (read back by TID)
         for sql in [
-            format!("SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"),
-            format!("SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY 2 DESC, id LIMIT 5"),
+            format!("SELECT id, winnow.score(ctid), winnow.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"),
+            format!("SELECT id, winnow.score(ctid), winnow.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY 2 DESC, id LIMIT 5"),
         ] {
             let rows = id_json(&sql);
             assert!(!rows.is_empty(), "{sql}");
@@ -3154,18 +3154,18 @@ mod tests {
             }
         }
         // a policy's: dense terms contribute nothing, and the value is that score
-        for (_, s, e) in id_json(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => 0.3), bitbm25.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id")) {
+        for (_, s, e) in id_json(&format!("SELECT id, winnow.score(ctid, dense_ratio => 0.3), winnow.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id")) {
             assert_explained(s, &e);
         }
         // dis-max children: each marked taken or not
-        let rows = id_json("SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM vr WHERE bitbm25.disjunction_max(ARRAY[body ==> 't0', body ==> 't7']) ORDER BY id");
+        let rows = id_json("SELECT id, winnow.score(ctid), winnow.explain_score(ctid) FROM vr WHERE winnow.disjunction_max(ARRAY[body ==> 't0', body ==> 't7']) ORDER BY id");
         assert!(rows.iter().any(|(_, _, e)| e["leaves"].as_array().unwrap().iter().any(|l| l["taken"] == false)), "a child not taken");
         for (_, s, e) in &rows {
             assert_explained(*s, e);
             assert!(e["leaves"].as_array().unwrap().iter().filter(|l| l["truth"] == true).all(|l| l["taken"].is_boolean()), "{e}");
         }
         // a term edit's pseudo-leaf, listed as a leaf of its own
-        let rows = id_json(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['t5']), bitbm25.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+        let rows = id_json(&format!("SELECT id, winnow.score(ctid, dense_ratio => NULL, term_add => ARRAY['t5']), winnow.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
         for (_, s, e) in &rows {
             assert_explained(*s, e);
             let pseudo: Vec<&serde_json::Value> = e["leaves"].as_array().unwrap().iter().filter(|l| l["pseudo"] == true).collect();
@@ -3189,31 +3189,31 @@ mod tests {
         let (parsed, _) = crate::tinql::parse(&schema.fields[0], q).unwrap();
         let want: Vec<(String, f32)> = parsed.positive_weighted().into_iter().map(|(t, w)| (t.to_string(), w as f32)).collect();
         assert_eq!(want.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["t0", "t7", "t31"]);
-        assert_eq!(inspect(&format!("SELECT * FROM bitbm25.score_inspect('vr_idx', '{q}')")), want);
+        assert_eq!(inspect(&format!("SELECT * FROM winnow.score_inspect('vr_idx', '{q}')")), want);
         // dense terms gone (t0 is in most rows), the pinned t7^2 kept
-        let dense = inspect(&format!("SELECT * FROM bitbm25.score_inspect('vr_idx', '{q}', dense_ratio => 0.3)"));
+        let dense = inspect(&format!("SELECT * FROM winnow.score_inspect('vr_idx', '{q}', dense_ratio => 0.3)"));
         assert_eq!(dense.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["t7", "t31"], "{dense:?}");
         // the added term at weight 1, after the query's
-        let add = inspect(&format!("SELECT * FROM bitbm25.score_inspect('vr_idx', '{q}', term_add => ARRAY['t5'])"));
+        let add = inspect(&format!("SELECT * FROM winnow.score_inspect('vr_idx', '{q}', term_add => ARRAY['t5'])"));
         assert_eq!(add.last(), Some(&("t5".to_string(), 1.0)), "{add:?}");
         assert_eq!(add[..add.len() - 1], want[..]);
         // only the replacements
-        let rep = inspect(&format!("SELECT * FROM bitbm25.score_inspect('vr_idx', '{q}', term_replace => ARRAY['t5', 't9'])"));
+        let rep = inspect(&format!("SELECT * FROM winnow.score_inspect('vr_idx', '{q}', term_replace => ARRAY['t5', 't9'])"));
         assert_eq!(rep, [("t5".to_string(), 1.0), ("t9".to_string(), 1.0)]);
         // stop words only with dense_ratio, and never re-added
         stop_words_table();
-        let sw = |opts: &str| inspect(&format!("SELECT * FROM bitbm25.score_inspect('sw_idx', 'zebra cat'{opts})")).into_iter().map(|w| w.0).collect::<Vec<_>>();
+        let sw = |opts: &str| inspect(&format!("SELECT * FROM winnow.score_inspect('sw_idx', 'zebra cat'{opts})")).into_iter().map(|w| w.0).collect::<Vec<_>>();
         assert_eq!(sw(""), ["zebra", "cat"]);
         assert_eq!(sw(", dense_ratio => 2"), ["cat"]);
         assert_eq!(sw(", dense_ratio => 2, term_add => ARRAY['zebra', 'dog']"), ["cat", "dog"]);
-        let e = fields("SELECT * FROM bitbm25.score_inspect('vr_idx', 't0', dense_ratio => -1)");
+        let e = fields("SELECT * FROM winnow.score_inspect('vr_idx', 't0', dense_ratio => -1)");
         assert_eq!(id_of(&e), "score-option-out-of-range", "{e:?}");
     }
 
     #[pg_test]
     fn explain_query_part_b() {
-        Spi::run("CREATE TABLE eq (body text); INSERT INTO eq VALUES ('apple pie'), ('fuji pie'); CREATE INDEX eq_idx ON eq USING bitbm25 (body bitbm25_text_ops (stopwords = 'en')) WITH (positions = true)").unwrap();
-        let e = jsonb("SELECT bitbm25.explain_query('eq_idx', 'apple^1.0 the \"fuji pie\"', 'body')");
+        Spi::run("CREATE TABLE eq (body text); INSERT INTO eq VALUES ('apple pie'), ('fuji pie'); CREATE INDEX eq_idx ON eq USING winnow (body winnow_text_ops (stopwords = 'en')) WITH (positions = true)").unwrap();
+        let e = jsonb("SELECT winnow.explain_query('eq_idx', 'apple^1.0 the \"fuji pie\"', 'body')");
         assert_eq!(e["syntax"]["kind"], "and", "{e}");
         assert_eq!(e["syntax"]["span"], serde_json::json!([0, 24]), "{e}");
         let kids: Vec<&str> = e["syntax"]["kids"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect();
@@ -3234,7 +3234,7 @@ mod tests {
             "CREATE TABLE {name} (id int, body text);
              INSERT INTO {name} SELECT g, CASE g WHEN 1 THEN 'common zebra fish' WHEN 2 THEN 'rare zebra' ELSE 'plain words ' || g END FROM generate_series(1, 10) g;
              INSERT INTO {name} SELECT g, {} FROM generate_series(11, 40) g;
-             CREATE INDEX {name}_idx ON {name} USING bitbm25 (body);
+             CREATE INDEX {name}_idx ON {name} USING winnow (body);
              ALTER TABLE {name} ENABLE ROW LEVEL SECURITY; CREATE POLICY low ON {name} USING (id <= 10);
              GRANT SELECT ON {name} TO fn_rl",
             if loaded { "'common zebrafish ' || g" } else { "'other stuff ' || g" }
@@ -3243,7 +3243,7 @@ mod tests {
     }
 
     fn rls_role() {
-        Spi::run("CREATE ROLE fn_rl; GRANT USAGE ON SCHEMA bitbm25 TO fn_rl").unwrap();
+        Spi::run("CREATE ROLE fn_rl; GRANT USAGE ON SCHEMA winnow TO fn_rl").unwrap();
     }
 
     fn inspect_rows(sql: &str) -> Vec<(String, Option<f32>, Option<String>)> {
@@ -3261,7 +3261,7 @@ mod tests {
             _ => vec![("rare".to_string(), Some(2.0), None)],
         };
         for q in ["zebra*", "rare^2 zebra*", "rare^2 zebra~1 zebraf?sh"] {
-            let sql = format!("SELECT * FROM bitbm25.score_inspect('rl_idx', '{q}')");
+            let sql = format!("SELECT * FROM winnow.score_inspect('rl_idx', '{q}')");
             let mut owner = want(q);
             if q.contains('~') {
                 owner.push(("zebra".to_string(), Some(1.0), None)); // the fuzzy literal itself
@@ -3280,7 +3280,7 @@ mod tests {
         rls_role();
         rls_split_table("ra", true);
         rls_split_table("rb", false);
-        let q = |t: &str| format!("SELECT * FROM bitbm25.score_inspect('{t}_idx', 'common rare^2', dense_ratio => 0.5)");
+        let q = |t: &str| format!("SELECT * FROM winnow.score_inspect('{t}_idx', 'common rare^2', dense_ratio => 0.5)");
         // the owner: common is dense in ra (31 of 40 rows), not in rb
         let terms = |rows: Vec<(String, Option<f32>, Option<String>)>| rows.into_iter().map(|r| r.0).collect::<Vec<_>>();
         assert_eq!(terms(inspect_rows(&q("ra"))), ["rare"]);
@@ -3295,7 +3295,7 @@ mod tests {
     fn explain_score_hides_statistics_under_rls() {
         rls_role();
         rls_split_table("rc", true);
-        let sql = "SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM rc WHERE body ==> 'zebra OR rare' ORDER BY id";
+        let sql = "SELECT id, winnow.score(ctid), winnow.explain_score(ctid) FROM rc WHERE body ==> 'zebra OR rare' ORDER BY id";
         for (_, _, e) in id_json(sql) {
             assert!(e.get("hidden").is_none(), "{e}");
             assert!(e["leaves"][0]["terms"][0]["df"].is_number(), "{e}");
@@ -3343,7 +3343,7 @@ mod tests {
 
     /// `explain_query`'s scored terms and weights of `query` on vr_idx.
     fn reparsed(query: &str) -> Vec<(String, f32)> {
-        let e = jsonb(&format!("SELECT bitbm25.explain_query('vr_idx', {})", pgrx::spi::quote_literal(query)));
+        let e = jsonb(&format!("SELECT winnow.explain_query('vr_idx', {})", pgrx::spi::quote_literal(query)));
         e["terms"].as_array().unwrap_or_else(|| panic!("{e}")).iter().map(|t| (t["term"].as_str().unwrap().to_string(), t["weight"].as_f64().unwrap() as f32)).collect()
     }
 
@@ -3351,7 +3351,7 @@ mod tests {
     fn mlt_reparses() {
         variant_table();
         for (id, n, bf) in [(3, 25, 1.0f32), (17, 5, 2.5)] {
-            let m = runs(&format!("SELECT bitbm25.more_like_this('vr_idx', (SELECT body FROM vr WHERE id = {id}), max_query_terms => {n}, boost_factor => {bf})"));
+            let m = runs(&format!("SELECT winnow.more_like_this('vr_idx', (SELECT body FROM vr WHERE id = {id}), max_query_terms => {n}, boost_factor => {bf})"));
             assert!(m.starts_with('[') && m.ends_with(']'), "{m}");
             let got = reparsed(&m);
             assert_eq!(got, mlt_expected(id, n, bf), "{m}");
@@ -3364,22 +3364,22 @@ mod tests {
         Spi::run(
             "CREATE TABLE tie (id int, body text);
              INSERT INTO tie VALUES (1, 'b a c'), (2, 'c b a'), (3, 'x y'), (4, 'y z');
-             CREATE INDEX tie_idx ON tie USING bitbm25 (body)",
+             CREATE INDEX tie_idx ON tie USING winnow (body)",
         )
         .unwrap();
-        assert_eq!(runs("SELECT bitbm25.more_like_this('tie_idx', 'c b a', max_query_terms => 2, boost_factor => NULL)"), "[a b]");
-        assert_eq!(runs("SELECT bitbm25.more_like_this('tie_idx', 'c b a', max_query_terms => 3)"), "[a^1 b^1 c^1]");
+        assert_eq!(runs("SELECT winnow.more_like_this('tie_idx', 'c b a', max_query_terms => 2, boost_factor => NULL)"), "[a b]");
+        assert_eq!(runs("SELECT winnow.more_like_this('tie_idx', 'c b a', max_query_terms => 3)"), "[a^1 b^1 c^1]");
     }
 
     #[pg_test]
     fn mlt_no_boosts() {
         variant_table();
-        let m = runs("SELECT bitbm25.more_like_this('vr_idx', (SELECT body FROM vr WHERE id = 3), boost_factor => NULL)");
+        let m = runs("SELECT winnow.more_like_this('vr_idx', (SELECT body FROM vr WHERE id = 3), boost_factor => NULL)");
         assert!(m.len() > 2 && !m.contains('^'), "{m}");
         assert_eq!(reparsed(&m).into_iter().map(|t| t.0).collect::<Vec<_>>(), mlt_expected(3, 25, 1.0).into_iter().map(|t| t.0).collect::<Vec<_>>());
         // no term written: '', which matches nothing
-        assert_eq!(runs("SELECT bitbm25.more_like_this('vr_idx', 'nothing here')"), "");
-        assert_eq!(runs("SELECT count(*)::text FROM vr WHERE body ==> bitbm25.more_like_this('vr_idx', 'nothing here')"), "0");
+        assert_eq!(runs("SELECT winnow.more_like_this('vr_idx', 'nothing here')"), "");
+        assert_eq!(runs("SELECT count(*)::text FROM vr WHERE body ==> winnow.more_like_this('vr_idx', 'nothing here')"), "0");
     }
 
     #[pg_test]
@@ -3387,12 +3387,12 @@ mod tests {
         Spi::run(
             "CREATE TABLE dr (id int, body text);
              INSERT INTO dr VALUES (1, 'running fast'), (2, 'running dogs'), (3, 'fast cars'), (4, 'slow boats'), (5, 'red cars');
-             CREATE INDEX dr_idx ON dr USING bitbm25 (body bitbm25_text_ops (search_stemmer = 'en'))",
+             CREATE INDEX dr_idx ON dr USING winnow (body winnow_text_ops (search_stemmer = 'en'))",
         )
         .unwrap();
         // indexed unstemmed, searched stemmed: running -> run and cars -> car can't be written
         let before = crate::functions::MLT_NOTICES.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(runs("SELECT bitbm25.more_like_this('dr_idx', 'running fast cars', boost_factor => 3)"), "[fast^3]");
+        assert_eq!(runs("SELECT winnow.more_like_this('dr_idx', 'running fast cars', boost_factor => 3)"), "[fast^3]");
         assert_eq!(crate::functions::MLT_NOTICES.load(std::sync::atomic::Ordering::Relaxed) - before, 1, "one NOTICE");
         assert_eq!(crate::functions::MLT_LAST_DETAIL.with(|d| d.borrow().clone()), "2 of 3 selected terms have no word in the document that the field's search analyzer turns back into that term.");
     }
@@ -3402,21 +3402,21 @@ mod tests {
         Spi::run(
             "CREATE TABLE two (id int, title text, body text);
              INSERT INTO two SELECT g, 'common title', CASE WHEN g = 1 THEN 'rare1 rare2 common' ELSE 'common body ' || g END FROM generate_series(1, 30) g;
-             CREATE INDEX two_idx ON two USING bitbm25 (title, body)",
+             CREATE INDEX two_idx ON two USING winnow (title, body)",
         )
         .unwrap();
         // the two rare body terms beat every title term: only body kept a term
-        let m = jsonb("SELECT bitbm25.more_like_this('two_idx', '{\"title\": \"common title\", \"body\": \"rare1 rare2 common\"}'::jsonb, max_query_terms => 2)");
+        let m = jsonb("SELECT winnow.more_like_this('two_idx', '{\"title\": \"common title\", \"body\": \"rare1 rare2 common\"}'::jsonb, max_query_terms => 2)");
         assert_eq!(m, serde_json::json!({"body": "[rare1^1 rare2^1]"}), "{m}");
         // with more terms, title keeps one too, boosted by the one best (a rare body term's)
-        let m = jsonb("SELECT bitbm25.more_like_this('two_idx', '{\"title\": \"title zzz\", \"body\": \"rare1\"}'::jsonb)");
+        let m = jsonb("SELECT winnow.more_like_this('two_idx', '{\"title\": \"title zzz\", \"body\": \"rare1\"}'::jsonb)");
         let obj = m.as_object().unwrap();
         assert_eq!(obj.keys().collect::<Vec<_>>(), ["body", "title"], "{m}");
         assert_eq!(obj["body"], "[rare1^1]", "{m}");
         let t = obj["title"].as_str().unwrap();
         assert!(t.starts_with("[title^") && !t.contains("title^1]"), "{m}");
         // the rows of the fields' ==>s
-        let n = Spi::get_one::<i64>("SELECT count(*) FROM two, LATERAL (SELECT bitbm25.more_like_this('two_idx', '{\"body\": \"rare1\"}'::jsonb) m) s WHERE body ==> (m->>'body')").unwrap().unwrap();
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM two, LATERAL (SELECT winnow.more_like_this('two_idx', '{\"body\": \"rare1\"}'::jsonb) m) s WHERE body ==> (m->>'body')").unwrap().unwrap();
         assert_eq!(n, 1);
     }
 
@@ -3424,17 +3424,17 @@ mod tests {
     fn mlt_option_invalid() {
         variant_table();
         for opts in ["min_doc_frequency => 5, max_doc_frequency => 2", "max_query_terms => -1", "min_term_frequency => -3", "min_word_length => 4, max_word_length => 2", "boost_factor => -1", "boost_factor => 'NaN'", "boost_factor => 10001"] {
-            let f = fields(&format!("SELECT bitbm25.more_like_this('vr_idx', 't1 t2', {opts})"));
+            let f = fields(&format!("SELECT winnow.more_like_this('vr_idx', 't1 t2', {opts})"));
             assert_eq!(f[0], "22023", "{opts}: {f:?}");
             assert_eq!(id_of(&f), "mlt-option-invalid", "{opts}: {f:?}");
         }
         // the jsonb form: its keys name the fields, each value is text
         for doc in ["'{\"body\": \"t1\"}'::jsonb, field => 'body'", "'{\"body\": 3}'::jsonb", "'[\"t1\"]'::jsonb"] {
-            let f = fields(&format!("SELECT bitbm25.more_like_this('vr_idx', {doc})"));
+            let f = fields(&format!("SELECT winnow.more_like_this('vr_idx', {doc})"));
             assert_eq!(id_of(&f), "mlt-option-invalid", "{doc}: {f:?}");
         }
-        assert_eq!(text("SELECT bitbm25.more_like_this('vr_idx', NULL::text)"), None);
-        assert_eq!(text("SELECT bitbm25.more_like_this('vr_idx', NULL::jsonb)::text"), None);
+        assert_eq!(text("SELECT winnow.more_like_this('vr_idx', NULL::text)"), None);
+        assert_eq!(text("SELECT winnow.more_like_this('vr_idx', NULL::jsonb)::text"), None);
     }
 
     #[pg_test]
@@ -3442,16 +3442,16 @@ mod tests {
         rls_role();
         rls_split_table("rm", true);
         // the owner: `common` and `zebra` are selected by frequencies over every row
-        assert!(runs("SELECT bitbm25.more_like_this('rm_idx', 'common zebra fish')").contains("zebra"));
+        assert!(runs("SELECT winnow.more_like_this('rm_idx', 'common zebra fish')").contains("zebra"));
         Spi::run("SET ROLE fn_rl").unwrap();
-        let f = fields("SELECT bitbm25.more_like_this('rm_idx', 'common zebra fish')");
+        let f = fields("SELECT winnow.more_like_this('rm_idx', 'common zebra fish')");
         assert_eq!((f[0].as_str(), id_of(&f)), ("42501", "permission-denied"), "{f:?}");
     }
 
     #[pg_test]
     fn mlt_rows_match_terms() {
         variant_table();
-        let m = runs("SELECT bitbm25.more_like_this('vr_idx', (SELECT body FROM vr WHERE id = 3), max_query_terms => 6)");
+        let m = runs("SELECT winnow.more_like_this('vr_idx', (SELECT body FROM vr WHERE id = 3), max_query_terms => 6)");
         let terms: Vec<String> = reparsed(&m).into_iter().map(|t| t.0).collect();
         let ids = |sql: &str| Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect::<Vec<_>>());
         let got = ids(&format!("SELECT id FROM vr WHERE body ==> {} ORDER BY id", pgrx::spi::quote_literal(&m)));
@@ -3462,10 +3462,10 @@ mod tests {
 
     #[pg_test]
     fn mlt_field_ambiguous() {
-        Spi::run("CREATE TABLE two (id int, title text, body text); CREATE INDEX two_idx ON two USING bitbm25 (title, body)").unwrap();
-        let f = fields("SELECT bitbm25.more_like_this('two_idx', 'a b')");
+        Spi::run("CREATE TABLE two (id int, title text, body text); CREATE INDEX two_idx ON two USING winnow (title, body)").unwrap();
+        let f = fields("SELECT winnow.more_like_this('two_idx', 'a b')");
         assert_eq!(id_of(&f), "field-ambiguous", "{f:?}");
-        assert_eq!(runs("SELECT bitbm25.more_like_this('two_idx', 'a b', field => 'body')"), "");
+        assert_eq!(runs("SELECT winnow.more_like_this('two_idx', 'a b', field => 'body')"), "");
     }
 
     /// Plans `sql` (its `$n` typed by `types`, type names) in an internal subtransaction and

@@ -1,4 +1,4 @@
-//! Execution and scale (wave 4): its settings and `bitbm25.prewarm`. Part A's switches of the scan's
+//! Execution and scale (wave 4): its settings and `winnow.prewarm`. Part A's switches of the scan's
 //! heap access and planning are each off until the wave gate sets its default (plan ruling R3);
 //! Part B's build and parallel scan settings.
 
@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use bitbm25::{CollectionStats, FieldStats, Search};
+use winnow::{CollectionStats, FieldStats, Search};
 use pgrx::prelude::*;
 use pgrx::{pg_sys, PgList, PgRelation};
 
@@ -21,33 +21,33 @@ pub(crate) static ENABLE_PENDING_REUSE: pgrx::GucSetting<bool> = pgrx::GucSettin
 /// Decision 25 (option C): a generic plan's `==> $n` takes the pushed order (`plan::set_rel_pathlist`).
 pub(crate) static ENABLE_GENERIC_ORDER_PUSHDOWN: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 
-/// `bitbm25.build_summary_min_duration` (ms): a build that takes at least this long ends with a
+/// `winnow.build_summary_min_duration` (ms): a build that takes at least this long ends with a
 /// NOTICE of its rows, segments, bytes, workers and seconds; -1 never.
 pub(crate) static BUILD_SUMMARY_MIN_DURATION: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(60_000);
 
-/// `bitbm25.enable_parallel_build`: on, a build uses the workers Postgres plans for it
+/// `winnow.enable_parallel_build`: on, a build uses the workers Postgres plans for it
 /// (`max_parallel_maintenance_workers`); off, it builds serially whatever was planned.
 pub(crate) static ENABLE_PARALLEL_BUILD: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
 
-/// `bitbm25.max_parallel_workers`: the most workers a bitbm25 scan plans, under Postgres's
+/// `winnow.max_parallel_workers`: the most workers a winnow scan plans, under Postgres's
 /// `max_parallel_workers_per_gather`; -1 that setting alone. 0 (no parallel scans) until the wave
 /// gate decides (R33).
 pub(crate) static MAX_PARALLEL_WORKERS: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(0);
 
-/// `bitbm25.parallel_min_matches`: the fewest matches (a matcher scan: rows) a scan is expected to
+/// `winnow.parallel_min_matches`: the fewest matches (a matcher scan: rows) a scan is expected to
 /// read for a parallel plan to be offered. The default is calibrated (plan Task D4, 2026-12-11,
 /// with `cost.rs`'s constants): an unordered row scan with two workers over an eight-segment index
 /// ran slower than the serial scan of the same query at 43,285 matches and faster at 49,396 and at
 /// every larger count; 45,000 is the crossing, interpolated in log(matches).
 pub(crate) static PARALLEL_MIN_MATCHES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(45_000);
 
-/// `bitbm25.parallel_pending_bytes`: the most bytes of pending parts a parallel scan's leader
+/// `winnow.parallel_pending_bytes`: the most bytes of pending parts a parallel scan's leader
 /// passes its workers, framed (C2, kind 1); past it the leader passes the list's range they
 /// cover, and each participant that needs the pending rows builds them once as one segment
 /// (kind 2).
 pub(crate) static PARALLEL_PENDING_BYTES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(64 << 20);
 
-/// `bitbm25.partition_statistics` (spec §4 "Statistics"): a scored scan of a partition read
+/// `winnow.partition_statistics` (spec §4 "Statistics"): a scored scan of a partition read
 /// through its partitioned parent scores with its own index's statistics (`partition`, TIN's rule)
 /// or with every leaf partition's summed (`global`), as one index over the parent would. Read when
 /// a scan starts, so a cached plan follows `SET` (R29).
@@ -65,8 +65,8 @@ pub(crate) static PARTITION_STATISTICS: pgrx::GucSetting<PartitionStatistics> = 
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) static GLOBAL_STATS_GATHERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The workers a bitbm25 scan may plan: `max_parallel_workers_per_gather`, capped by
-/// `bitbm25.max_parallel_workers` unless that is -1.
+/// The workers a winnow scan may plan: `max_parallel_workers_per_gather`, capped by
+/// `winnow.max_parallel_workers` unless that is -1.
 pub(crate) fn worker_cap() -> i32 {
     // SAFETY: a plain read of Postgres's setting.
     let gather = unsafe { pg_sys::max_parallel_workers_per_gather };
@@ -84,31 +84,31 @@ pub(crate) static TEST_ALL_VISIBLE: std::sync::atomic::AtomicU32 = std::sync::at
 /// Registers the settings, in `_PG_init`.
 pub(crate) fn register_gucs() {
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.enable_read_stream",
-        c"Fetches a bitbm25 scan's heap rows through a read stream, its pages read ahead of the rows.",
+        c"winnow.enable_read_stream",
+        c"Fetches a winnow scan's heap rows through a read stream, its pages read ahead of the rows.",
         c"Off: each row is fetched on its own as it is returned.",
         &ENABLE_READ_STREAM,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.enable_index_only",
-        c"Returns covered columns from a bitbm25 index on all-visible heap pages, as an index-only scan does.",
+        c"winnow.enable_index_only",
+        c"Returns covered columns from a winnow index on all-visible heap pages, as an index-only scan does.",
         c"Off: every row is fetched from the heap. Postgres's enable_indexonlyscan must be on too.",
         &ENABLE_INDEX_ONLY,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.enable_join_limit_hint",
-        c"Sizes a bitbm25 ordered scan's first search by a LIMIT above inner joins on foreign keys.",
+        c"winnow.enable_join_limit_hint",
+        c"Sizes a winnow ordered scan's first search by a LIMIT above inner joins on foreign keys.",
         c"Off: below a join the scan's first search takes its default size.",
         &ENABLE_JOIN_LIMIT_HINT,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.enable_pending_reuse",
+        c"winnow.enable_pending_reuse",
         c"Keeps a backend's segment of an index's pending rows across appends, building only the rows appended since.",
         c"Off: the pending rows' segment is built again whenever rows are appended.",
         &ENABLE_PENDING_REUSE,
@@ -116,16 +116,16 @@ pub(crate) fn register_gucs() {
         pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.enable_generic_order_pushdown",
-        c"Plans a generic plan's ==> $n without the unordered bitbm25 scan when an ordered one gives the query's whole ORDER BY.",
+        c"winnow.enable_generic_order_pushdown",
+        c"Plans a generic plan's ==> $n without the unordered winnow scan when an ordered one gives the query's whole ORDER BY.",
         c"Off: a generic plan may sort the unordered scan, which it prices at the default selectivity.",
         &ENABLE_GENERIC_ORDER_PUSHDOWN,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::EXPLAIN,
     );
     pgrx::GucRegistry::define_int_guc(
-        c"bitbm25.build_summary_min_duration",
-        c"Reports a bitbm25 index build that takes at least this long with a NOTICE.",
+        c"winnow.build_summary_min_duration",
+        c"Reports a winnow index build that takes at least this long with a NOTICE.",
         c"The NOTICE gives the rows, segments, bytes, workers and seconds of the build; -1 never reports.",
         &BUILD_SUMMARY_MIN_DURATION,
         -1,
@@ -134,9 +134,9 @@ pub(crate) fn register_gucs() {
         pgrx::GucFlags::UNIT_MS,
     );
     pgrx::GucRegistry::define_int_guc(
-        c"bitbm25.max_parallel_workers",
-        c"Sets the most parallel workers a bitbm25 scan plans, under max_parallel_workers_per_gather.",
-        c"-1: max_parallel_workers_per_gather alone; 0: bitbm25 scans run serially.",
+        c"winnow.max_parallel_workers",
+        c"Sets the most parallel workers a winnow scan plans, under max_parallel_workers_per_gather.",
+        c"-1: max_parallel_workers_per_gather alone; 0: winnow scans run serially.",
         &MAX_PARALLEL_WORKERS,
         -1,
         1024,
@@ -144,8 +144,8 @@ pub(crate) fn register_gucs() {
         pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_int_guc(
-        c"bitbm25.parallel_min_matches",
-        c"Sets the fewest matches a bitbm25 scan is expected to read for a parallel plan to be offered.",
+        c"winnow.parallel_min_matches",
+        c"Sets the fewest matches a winnow scan is expected to read for a parallel plan to be offered.",
         c"A matcher scan counts the table's rows.",
         &PARALLEL_MIN_MATCHES,
         0,
@@ -154,8 +154,8 @@ pub(crate) fn register_gucs() {
         pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_int_guc(
-        c"bitbm25.parallel_pending_bytes",
-        c"Sets the most bytes of pending parts a parallel bitbm25 scan's leader passes to its workers.",
+        c"winnow.parallel_pending_bytes",
+        c"Sets the most bytes of pending parts a parallel winnow scan's leader passes to its workers.",
         c"Past it, each participant that needs the pending rows builds them from the pending list as one segment.",
         &PARALLEL_PENDING_BYTES,
         0,
@@ -164,7 +164,7 @@ pub(crate) fn register_gucs() {
         pgrx::GucFlags::UNIT_BYTE,
     );
     pgrx::GucRegistry::define_enum_guc(
-        c"bitbm25.partition_statistics",
+        c"winnow.partition_statistics",
         c"Scores a partition read through its partitioned table with its own index's statistics (partition) or with every partition's summed (global).",
         c"global: each row's score is its score in one index over the whole table; every partition's index must score the fields alike.",
         &PARTITION_STATISTICS,
@@ -172,8 +172,8 @@ pub(crate) fn register_gucs() {
         pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_bool_guc(
-        c"bitbm25.enable_parallel_build",
-        c"Lets a bitbm25 index build use the parallel workers Postgres plans for it.",
+        c"winnow.enable_parallel_build",
+        c"Lets a winnow index build use the parallel workers Postgres plans for it.",
         c"Off: every build is serial, whatever max_parallel_maintenance_workers allows.",
         &ENABLE_PARALLEL_BUILD,
         pgrx::GucContext::Userset,
@@ -181,7 +181,7 @@ pub(crate) fn register_gucs() {
     );
 }
 
-/// `bitbm25.prewarm` (A9): every segment's cache file made ready (a missing one built from the
+/// `winnow.prewarm` (A9): every segment's cache file made ready (a missing one built from the
 /// pages, `cache::ensure`) and read through; with `mode` `'all'` also every block of the index's
 /// pages into shared buffers, as `pg_prewarm` reads them. Returns the bytes read. Needs `SELECT`
 /// on the table (or on the index's columns), as reading the index does.
@@ -189,11 +189,11 @@ pub(crate) fn prewarm(index: pgrx::PgRelation, mode: &str) -> i64 {
     let all = match mode {
         "cache" => false,
         "all" => true,
-        _ => crate::diag::Diag::new("invalid-input", pgrx::PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.prewarm's mode is 'cache' or 'all', not '{mode}'"))
+        _ => crate::diag::Diag::new("invalid-input", pgrx::PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("winnow.prewarm's mode is 'cache' or 'all', not '{mode}'"))
             .hint("Check the value the message names.")
             .raise(),
     };
-    let rel = crate::am::open_bitbm25_index(index.oid());
+    let rel = crate::am::open_winnow_index(index.oid());
     // SAFETY: an open index's pg_index row.
     let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
     crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
@@ -209,7 +209,7 @@ pub(crate) fn prewarm(index: pgrx::PgRelation, mode: &str) -> i64 {
                 // removed since `ensure` (a VACUUM merge retired the segment, its sweep the file):
                 // nothing a query will map
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => crate::diag::raise_io(&format!("read bitbm25 cache file {}", path.display()), err),
+                Err(err) => crate::diag::raise_io(&format!("read winnow cache file {}", path.display()), err),
             }
         }
         Ok(bytes)
@@ -260,11 +260,11 @@ pub(crate) fn field_map(from: &Descriptor, to: &Descriptor) -> Vec<Option<u16>> 
 }
 
 /// The BM25 leaves of `p` (the ones `Search::stats` reports statistics for), as (field, query).
-fn scored_leaves<'a>(p: &'a bitbm25::Pred, out: &mut Vec<(u16, &'a bitbm25::Query)>) {
+fn scored_leaves<'a>(p: &'a winnow::Pred, out: &mut Vec<(u16, &'a winnow::Query)>) {
     match p {
-        bitbm25::Pred::Leaf { field, query, weight: bitbm25::Weighting::Bm25 } => out.push((*field, query)),
-        bitbm25::Pred::And(ps) | bitbm25::Pred::Or(ps) | bitbm25::Pred::DisMax(ps) => ps.iter().for_each(|p| scored_leaves(p, out)),
-        bitbm25::Pred::Not(p) => scored_leaves(p, out),
+        winnow::Pred::Leaf { field, query, weight: winnow::Weighting::Bm25 } => out.push((*field, query)),
+        winnow::Pred::And(ps) | winnow::Pred::Or(ps) | winnow::Pred::DisMax(ps) => ps.iter().for_each(|p| scored_leaves(p, out)),
+        winnow::Pred::Not(p) => scored_leaves(p, out),
         _ => {}
     }
 }
@@ -318,23 +318,23 @@ fn rel_name(oid: pg_sys::Oid) -> String {
     }
 }
 
-/// query-unsupported: `table`, a leaf partition of `top`, has no valid bitbm25 index attached to
+/// query-unsupported: `table`, a leaf partition of `top`, has no valid winnow index attached to
 /// `top`'s partitioned index (`index`; None: the scan's own index is attached to none of `top`'s).
 fn outside(top: pg_sys::Oid, table: pg_sys::Oid, index: Option<pg_sys::Oid>, why: &str) -> ! {
     let (p, t) = (rel_name(top), rel_name(table));
     let within = index.map_or_else(|| format!("a partitioned index of \"{p}\""), |i| format!("the partitioned index \"{}\"", rel_name(i)));
-    Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("bitbm25.partition_statistics = global over \"{p}\" with partition \"{t}\" outside {within} is not supported yet"))
+    Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("winnow.partition_statistics = global over \"{p}\" with partition \"{t}\" outside {within} is not supported yet"))
         .detail(format!("Global statistics sum every partition's index under one partitioned index of the table, pruned partitions included, and \"{t}\" {why}: its rows would be missing from the sum."))
-        .hint(format!("CREATE INDEX ON {p} USING bitbm25 (..) indexes every partition but foreign tables; ALTER INDEX <its index> ATTACH PARTITION <a partition's index> attaches one made alone. Or SET bitbm25.partition_statistics = partition."))
+        .hint(format!("CREATE INDEX ON {p} USING winnow (..) indexes every partition but foreign tables; ALTER INDEX <its index> ATTACH PARTITION <a partition's index> attaches one made alone. Or SET winnow.partition_statistics = partition."))
         .raise()
 }
 
-/// Under `bitbm25.partition_statistics = global` (spec §4 "Statistics", R29): the statistics a
+/// Under `winnow.partition_statistics = global` (spec §4 "Statistics", R29): the statistics a
 /// scored search of `index` (a leaf partition's index, the partition read through `top_parent`)
 /// scores with, numbered as `desc` (the search's descriptor) numbers its fields: every leaf
 /// partition's index's statistics for `pred`'s BM25 leaves, summed, pruned partitions included,
 /// with `own` (the search's own parts', read now) as `index`'s share. The leaves are listed from
-/// the table (`find_all_inheritors` on `top_parent`); each must have a valid bitbm25 index attached
+/// the table (`find_all_inheritors` on `top_parent`); each must have a valid winnow index attached
 /// under `index`'s ancestor on `top_parent` (`pg_inherits` of the indexes), opened
 /// `AccessShareLock`: a leaf without one (a foreign table, which Postgres's partitioned indexes
 /// skip, or one left out after `CREATE INDEX ON ONLY`) raises query-unsupported naming it, pruned or
@@ -342,13 +342,13 @@ fn outside(top: pg_sys::Oid, table: pg_sys::Oid, index: Option<pg_sys::Oid>, why
 /// and b must agree, else partition-statistics-mismatch. Gathered once per (`es_query_cxt`, top
 /// partitioned index, the scored (field, query) set); an inheritance parent raises
 /// query-unsupported.
-pub(crate) unsafe fn global_stats(estate: *mut pg_sys::EState, top_parent: pg_sys::Oid, index: pg_sys::Relation, desc: &Descriptor, pred: &bitbm25::Pred, own: &CollectionStats) -> CollectionStats {
+pub(crate) unsafe fn global_stats(estate: *mut pg_sys::EState, top_parent: pg_sys::Oid, index: pg_sys::Relation, desc: &Descriptor, pred: &winnow::Pred, own: &CollectionStats) -> CollectionStats {
     // SAFETY: an open index and the executor state of the scan reading it.
     unsafe {
         if pg_sys::get_rel_relkind(top_parent) as u8 != pg_sys::RELKIND_PARTITIONED_TABLE {
-            Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("bitbm25.partition_statistics = global over the inheritance parent \"{}\" is not supported yet", rel_name(top_parent)))
+            Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("winnow.partition_statistics = global over the inheritance parent \"{}\" is not supported yet", rel_name(top_parent)))
                 .detail("An inheritance child's index belongs to no partitioned index whose partitions' statistics could be summed.")
-                .hint("SET bitbm25.partition_statistics = partition (each child scores with its own index's statistics), or partition the table declaratively.")
+                .hint("SET winnow.partition_statistics = partition (each child scores with its own index's statistics), or partition the table declaratively.")
                 .raise();
         }
         let own_index = (*index).rd_id;
@@ -410,7 +410,7 @@ fn remember(g: Gathered) {
 
 /// Every leaf partition's share (see `global_stats`): `own` for the scan's own `index`, each other
 /// leaf's index read through a view of its own. Settings are checked against the first leaf's.
-unsafe fn gather(top_parent: pg_sys::Oid, top_index: pg_sys::Oid, index: pg_sys::Relation, desc: &Descriptor, scored: &[(u16, &bitbm25::Query)], own: &CollectionStats) -> Shares {
+unsafe fn gather(top_parent: pg_sys::Oid, top_index: pg_sys::Oid, index: pg_sys::Relation, desc: &Descriptor, scored: &[(u16, &winnow::Query)], own: &CollectionStats) -> Shares {
     // SAFETY: catalog reads; each index opened under AccessShareLock after its table.
     unsafe {
         #[cfg(any(test, feature = "pg_test"))]
@@ -448,12 +448,12 @@ unsafe fn gather(top_parent: pg_sys::Oid, top_index: pg_sys::Oid, index: pg_sys:
                 let view = crate::view::open_view(&rel);
                 let d = view.desc.clone();
                 let map = field_map(desc, &d);
-                let leaves: Vec<bitbm25::Pred> = scored.iter().filter_map(|&(f, q)| map[f as usize].map(|g| bitbm25::Pred::Leaf { field: g, query: q.clone(), weight: bitbm25::Weighting::Bm25 })).collect();
+                let leaves: Vec<winnow::Pred> = scored.iter().filter_map(|&(f, q)| map[f as usize].map(|g| winnow::Pred::Leaf { field: g, query: q.clone(), weight: winnow::Weighting::Bm25 })).collect();
                 let stats = if leaves.is_empty() {
                     CollectionStats::default() // none of the scored fields: a path the partition never held
                 } else {
                     let schema = crate::descriptor::engine_schema_of(&d);
-                    Search::in_schema(schema, view.all_parts(), bitbm25::Pred::Or(leaves)).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other))
+                    Search::in_schema(schema, view.all_parts(), winnow::Pred::Or(leaves)).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other))
                 };
                 (d, stats)
             };
@@ -498,6 +498,6 @@ unsafe fn gather(top_parent: pg_sys::Oid, top_index: pg_sys::Oid, index: pg_sys:
 fn mismatch(top: pg_sys::Oid, field: &str, what: &str, (a, x): (pg_sys::Oid, String), (b, y): (pg_sys::Oid, String)) -> ! {
     Diag::new("partition-statistics-mismatch", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("the partitions of \"{}\" score {field} with different settings, so they can't share statistics", rel_name(top)))
         .detail(format!("Index \"{}\" has {what} = {x} on {field}; index \"{}\" has {what} = {y}.", rel_name(a), rel_name(b)))
-        .hint("SET bitbm25.partition_statistics = partition, or rebuild one partition's index with the others' settings.")
+        .hint("SET winnow.partition_statistics = partition, or rebuild one partition's index with the others' settings.")
         .raise()
 }

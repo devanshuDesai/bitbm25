@@ -1,16 +1,16 @@
-# bitbm25.cache_bytes
+# winnow.cache_bytes
 
 ## Signature
 
 ```sql
-bitbm25.cache_bytes(index regclass) RETURNS bigint
+winnow.cache_bytes(index regclass) RETURNS bigint
 ```
 
 VOLATILE, PARALLEL UNSAFE; EXECUTE revoked from PUBLIC.
 
 ## Arguments
 
-- `index`: a bitbm25 index.
+- `index`: a winnow index.
 
 ## Returns
 
@@ -19,9 +19,9 @@ The sum of the lengths of the regular files in the index's cache directory on th
 ## Example
 
 ```sql
-SELECT pg_size_pretty(bitbm25.cache_bytes('posts_body_idx'));
+SELECT pg_size_pretty(winnow.cache_bytes('posts_body_idx'));
 ```
 
 ## Errors
 
-`not-a-bitbm25-index`, `permission-denied`.
+`not-a-winnow-index`, `permission-denied`.

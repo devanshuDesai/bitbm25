@@ -1,6 +1,6 @@
-# bitbm25
+# winnow
 
-[![ci](https://github.com/devanshuDesai/bitbm25/actions/workflows/ci.yml/badge.svg)](https://github.com/devanshuDesai/bitbm25/actions/workflows/ci.yml)
+[![ci](https://github.com/devanshuDesai/pg_winnow/actions/workflows/ci.yml/badge.svg)](https://github.com/devanshuDesai/pg_winnow/actions/workflows/ci.yml)
 
 Exact-BM25 full-text search kernel, built to be hosted: by a Postgres extension, an analytics
 engine, or its own `Collection`. The core holds no files, locks or threads. It reads segments from
@@ -8,9 +8,11 @@ bytes the host owns, takes the host's row ids, and returns matches in score orde
 the host asks. Results are exact: pruned top-k equals scoring every match, bit for bit, ties to
 the lower id.
 
+Until December 2026 this project was named bitbm25, and its Postgres extension pg_bitbm25.
+
 ## Documentation
 
-- [pg/README.md](pg/README.md): pg_bitbm25, the Postgres extension, and its SQL reference.
+- [pg/README.md](pg/README.md): pg_winnow, the Postgres extension, and its SQL reference.
 - [docs/recipes.md](docs/recipes.md): hybrid search with pgvector, search-as-you-type, faceted
   counts, highlighting and snippets.
 - [docs/operations.md](docs/operations.md): failover, replicas, monitoring, capacity, backups and
@@ -61,7 +63,7 @@ rows are added; a bound byte computed under an older average length is scaled by
 ```bash
 cargo test                                # checks results against brute-force BM25
 uv venv --python 3.12                     # the Python module needs Python 3.12 or later
-uv pip install .                          # Python module `bitbm25`
+uv pip install .                          # Python module `winnow`
 ```
 
 ## Tests
@@ -88,7 +90,7 @@ This sketch leaves out the host's storage (`file`, `bytes_8_aligned`), its delet
 imports of `Arc` and `ControlFlow`.
 
 ```rust
-use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, Merge, Part, Query, Search, Segment};
+use winnow::{AllVisible, Analyzer, BuildOptions, Builder, Merge, Part, Query, Search, Segment};
 
 let analyzer: Analyzer = "standard stem=english stop=english".parse()?; // stored as text by the host
 let mut o = BuildOptions::default();
@@ -110,8 +112,8 @@ for hit in s.clone().cursor() { let (id, score) = hit?; } // best first, until y
 q.matcher()?.matches(&analyzer, text);      // re-check one row from its text
 Merge::new(parts)?.scratch(dir).write_to(&mut out)?; // live rows only, ids kept
 
-bitbm25::highlight(&analyzer, &q, text);    // byte ranges of the words that make a row's text match
-bitbm25::snippet(&analyzer, &q, text, 150, "<b>", "</b>"); // its best 150 bytes, those words marked
+winnow::highlight(&analyzer, &q, text);    // byte ranges of the words that make a row's text match
+winnow::snippet(&analyzer, &q, text, 150, "<b>", "</b>"); // its best 150 bytes, those words marked
 ```
 
 Errors are `io::Error` kinds: `InvalidInput` for bad queries and options, `Unsupported` for a
@@ -221,7 +223,7 @@ twice weighs the sum, TIN's rule); `AT LEAST n OF [...]` matches n of the list (
 too); a constant score `(q)^=c` is a whole leaf's weighting, read by `Query::parse_tin_leaf`
 (`parse_tin_field` refuses it: `tinql-constant-not-whole-query`). Spans evaluate by
 minimal-interval semantics (`src/span.rs`). Patterns, ranges, `MATCHES` and `*` don't score; a
-fuzzy term scores its literal where the row holds it. `bitbm25::diagnostic` gives an error's
+fuzzy term scores its literal where the row holds it. `winnow::diagnostic` gives an error's
 stable id. A syntax error also carries its span of the query text, and later errors can lack one.
 A query with spans needs positions
 (`phrase-needs-positions`); `*` doesn't.
@@ -308,34 +310,34 @@ each of them. The markers don't count toward `max_bytes`.
 ## Python
 
 ```python
-import bitbm25
+import winnow
 
 docs = ["new york city", "new york", "york", "another city"]  # a list: each call below reads it
 analyzer = "standard stem=english"  # Index's default is "whitespace"
-idx = bitbm25.Index(docs, analyzer=analyzer, k1=0.9, b=0.4, positions=True)  # row id = position
+idx = winnow.Index(docs, analyzer=analyzer, k1=0.9, b=0.4, positions=True)  # row id = position
 idx.top_k(["new", "york"], k=10)          # ids, best first; conjunctive=True for AND, phrase=True for a phrase
 idx.top_k(query='"new york" AND -city')   # query text, analyzed like the index
 idx.count(["new", "york"], conjunctive=True)
 idx.save("wiki.idx")                      # atomic: temp file, fsync, rename
-idx = bitbm25.Index.open("wiki.idx", analyzer=analyzer)  # maps the file; pass the build's analyzer
+idx = winnow.Index.open("wiki.idx", analyzer=analyzer)  # maps the file; pass the build's analyzer
 idx.verify()                              # checks the saved sections' checksums and padding
 idx.top_k(["new", "york"], exhaustive=True)  # no early stopping: same answer, slowly, for checking
 
-bitbm25.build("big.idx", docs, analyzer=analyzer, threads=8)  # straight to a file, in batches
+winnow.build("big.idx", docs, analyzer=analyzer, threads=8)  # straight to a file, in batches
 
 text = docs[0]
-bitbm25.highlight(text, "new AND york")   # [(start, end), ...]: byte offsets into text.encode()
-bitbm25.snippet(text, "new AND york", max_bytes=150, before="<b>", after="</b>")
-bitbm25.snippet(text, "running", analyzer="standard stem=english")  # both take the index's analyzer
+winnow.highlight(text, "new AND york")   # [(start, end), ...]: byte offsets into text.encode()
+winnow.snippet(text, "new AND york", max_bytes=150, before="<b>", after="</b>")
+winnow.snippet(text, "running", analyzer="standard stem=english")  # both take the index's analyzer
 
-col = bitbm25.Collection("wiki/")         # a directory; created if missing, one writer at a time
+col = winnow.Collection("wiki/")         # a directory; created if missing, one writer at a time
 ids = col.add_many(docs)                  # or col.add(doc); returns stable row ids
 col.delete(ids[3])
 col.commit()                              # visible and durable once it returns; merges segments
 col.top_k(["new", "york"], k=10)          # terms only; whitespace analyzer, k1 = 1.2, b = 0.75
 ```
 
-`Index`, `bitbm25.build` and `add_many` take any iterable of str, and each reads it once. Give
+`Index`, `winnow.build` and `add_many` take any iterable of str, and each reads it once. Give
 each call a list, as above, or a new iterator. Bad queries, analyzer settings or k1/b raise
 `OSError` with a message, and so does a phrase on an index built with `positions=False`. `verify`
 on an index built in memory, not opened from a file, has no saved copy to check and returns at
@@ -346,11 +348,11 @@ it and that nothing else writes there. Otherwise save to another path. Searches 
 `Index.open` uses the analyzer it is given, not the one the file records, so give it the one the
 index was built with. A different one gives wrong results, not an error.
 
-`bitbm25.build` reads rows into batches, indexes several batches at once on its threads into
-temporary segments in a directory named `.bitbm25-build-<pid>-<n>` beside the output file, then
+`winnow.build` reads rows into batches, indexes several batches at once on its threads into
+temporary segments in a directory named `.winnow-build-<pid>-<n>` beside the output file, then
 merges them into the file. Several batches of text can be in memory at once, more with more
 threads, and the merge holds arrays that grow with the number of rows. Like `save`,
-`bitbm25.build` writes `<path>.tmp`, then renames it to the path, and refuses if `<path>.tmp`
+`winnow.build` writes `<path>.tmp`, then renames it to the path, and refuses if `<path>.tmp`
 already exists. Open the file with `Index.open` and the analyzer the build used.
 
 ## File format

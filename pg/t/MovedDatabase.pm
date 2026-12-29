@@ -1,4 +1,4 @@
-# A database with a bitbm25 index of each kind, for the tests that carry one to another server,
+# A database with a winnow index of each kind, for the tests that carry one to another server,
 # database or tablespace (t/065_pg_upgrade.pl, t/066_copies.pl): what its queries answer, to compare
 # before and after the move, and then the same queries against the tables themselves, through writes,
 # VACUUM and REINDEX.
@@ -32,7 +32,7 @@ my @matches = (
 	['filters on covered columns', 'docs', q{body ==> 'w7 OR w8' AND cat = 'c3' AND n < 60}, q{body ~ '\mw[78]\M' AND cat = 'c3' AND n < 60}],
 	['a keyword under a collation of its own', 'coll', q{body ==> 'w7' AND k = 'k2'}, q{body ~ '\mw7\M' AND k = 'k2'}],
 	['jsonb', 'js', q{meta ->> 'title' ==> 'w7' AND (meta ->> 'n')::int8 < 60}, q{meta ->> 'title' ~ '\mw7\M' AND (meta ->> 'n')::int8 < 60}],
-	['an alias in a partial index', 'expr', q{bitbm25.alias(body, 'whole') ==> 'w7' AND live}, q{body ~ '\mw7\M' AND live}],
+	['an alias in a partial index', 'expr', q{winnow.alias(body, 'whole') ==> 'w7' AND live}, q{body ~ '\mw7\M' AND live}],
 	['an expression in a partial index', 'expr', q{upper(body) ==> 'w7' AND live}, q{body ~ '\mw7\M' AND live}],
 	['a partitioned table', 'parts', q{body ==> 'w7'}, q{body ~ '\mw7\M'}],
 	['key ranges', 'ranges', q{body ==> 'w7' AND n BETWEEN 20 AND 80}, q{body ~ '\mw7\M' AND n BETWEEN 20 AND 80}],
@@ -43,9 +43,9 @@ my @either = (q{body ==> 'w7 OR w8'}, q{body ~ '\mw[78]\M'});
 sub count_of { return "SELECT count(*) FROM docs WHERE $_[0]" }
 sub aggregate_of { return "SELECT cat, count(*), sum(n), max(price) FROM docs WHERE $_[0] GROUP BY cat ORDER BY cat" }
 
-# the valid bitbm25 indexes that hold rows, a partitioned table's partitions' included: 9 of them
+# the valid winnow indexes that hold rows, a partitioned table's partitions' included: 9 of them
 my $indexes = q{FROM pg_class c JOIN pg_am a ON a.oid = c.relam JOIN pg_index i ON i.indexrelid = c.oid
-	WHERE a.amname = 'bitbm25' AND c.relkind = 'i' AND i.indisvalid};
+	WHERE a.amname = 'winnow' AND c.relkind = 'i' AND i.indisvalid};
 
 # Fills the empty database `$db`, `placed` and its index in `$tablespace` if one is given. docs_idx ends
 # with 150 excluded rows and 40 pending ones, and docs_bad is what a failed CREATE INDEX CONCURRENTLY
@@ -60,7 +60,7 @@ sub setup
 	my $pending = $insert->(3001, 3040);
 	my $delete = join "\n", map { "DELETE FROM $_ WHERE id % 20 = 0;" } sort keys %rows;
 	$node->safe_psql($db, qq{
-		CREATE EXTENSION pg_bitbm25;
+		CREATE EXTENSION pg_winnow;
 		CREATE COLLATION own (provider = libc, locale = 'C');
 		CREATE TABLE docs (id int PRIMARY KEY, body text, cat text COLLATE "C", n int, price numeric(10, 2)) WITH (parallel_workers = 2);
 		CREATE TABLE coll (id int, body text, k text COLLATE own);
@@ -73,24 +73,24 @@ sub setup
 		CREATE UNLOGGED TABLE quick (id int, body text);
 		CREATE TABLE placed (id int, body text) $in;
 		$fill
-		CREATE INDEX docs_idx ON docs USING bitbm25 (body bitbm25_text_ops (positions = true), cat bitbm25_keyword_ops, n, price);
-		CREATE INDEX coll_idx ON coll USING bitbm25 (body, k bitbm25_keyword_ops);
-		CREATE INDEX js_idx ON js USING bitbm25 (meta);
-		CREATE INDEX expr_idx ON expr USING bitbm25 ((bitbm25.alias(body, 'whole')) bitbm25_text_ops (tokenizer = 'whitespace'), (upper(body))) WHERE live;
-		CREATE INDEX parts_idx ON parts USING bitbm25 (body);
-		CREATE INDEX ranges_idx ON ranges USING bitbm25 (body, n) WITH (partition_by = 'n', target_segment_count = 4);
-		CREATE INDEX quick_idx ON quick USING bitbm25 (body);
-		CREATE INDEX placed_idx ON placed USING bitbm25 (body) WITH (k1 = 1.5, b = 0.5) $in;
+		CREATE INDEX docs_idx ON docs USING winnow (body winnow_text_ops (positions = true), cat winnow_keyword_ops, n, price);
+		CREATE INDEX coll_idx ON coll USING winnow (body, k winnow_keyword_ops);
+		CREATE INDEX js_idx ON js USING winnow (meta);
+		CREATE INDEX expr_idx ON expr USING winnow ((winnow.alias(body, 'whole')) winnow_text_ops (tokenizer = 'whitespace'), (upper(body))) WHERE live;
+		CREATE INDEX parts_idx ON parts USING winnow (body);
+		CREATE INDEX ranges_idx ON ranges USING winnow (body, n) WITH (partition_by = 'n', target_segment_count = 4);
+		CREATE INDEX quick_idx ON quick USING winnow (body);
+		CREATE INDEX placed_idx ON placed USING winnow (body) WITH (k1 = 1.5, b = 0.5) $in;
 		$delete
 		VACUUM ANALYZE;
 		$pending
-		CREATE VIEW found AS SELECT id, bitbm25.score(ctid) AS score FROM docs WHERE body ==> 'w7';
+		CREATE VIEW found AS SELECT id, winnow.score(ctid) AS score FROM docs WHERE body ==> 'w7';
 		CREATE MATERIALIZED VIEW kept AS SELECT id FROM docs WHERE body ==> 'w7' AND n < 60;
 	});
-	my ($ret) = $node->psql($db, 'CREATE INDEX CONCURRENTLY docs_bad ON docs USING bitbm25 ((10 / (n - 7)))');
+	my ($ret) = $node->psql($db, 'CREATE INDEX CONCURRENTLY docs_bad ON docs USING winnow ((10 / (n - 7)))');
 	die 'docs_bad was built' if $ret == 0;
 	is($node->safe_psql($db, q{SELECT indisvalid FROM pg_index WHERE indexrelid = 'docs_bad'::regclass}), 'f', "$db: docs_bad is invalid");
-	is($node->safe_psql($db, q{SELECT i -> 'segments' ->> 'excluded', i -> 'pending' ->> 'rows' FROM bitbm25.index_info('docs_idx'::regclass) i}), '150|40', "$db: docs_idx has excluded rows and pending ones");
+	is($node->safe_psql($db, q{SELECT i -> 'segments' ->> 'excluded', i -> 'pending' ->> 'rows' FROM winnow.index_info('docs_idx'::regclass) i}), '150|40', "$db: docs_idx has excluded rows and pending ones");
 }
 
 # What each query answers in `$db`, by name, but for those named in `@without`: the rows with their
@@ -99,11 +99,11 @@ sub setup
 sub answers
 {
 	my ($node, $db, @without) = @_;
-	my %ask = map { $_->[0] => "SELECT id, bitbm25.score(ctid) FROM $_->[1] WHERE $_->[2] ORDER BY id" } @matches;
-	$ask{'the best ten'} = "SELECT id, bitbm25.score(ctid) FROM docs WHERE $either[0] ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10";
+	my %ask = map { $_->[0] => "SELECT id, winnow.score(ctid) FROM $_->[1] WHERE $_->[2] ORDER BY id" } @matches;
+	$ask{'the best ten'} = "SELECT id, winnow.score(ctid) FROM docs WHERE $either[0] ORDER BY winnow.score(ctid) DESC, id LIMIT 10";
 	$ask{'a count'} = count_of($either[0]);
 	$ask{'an aggregate'} = aggregate_of($either[0]);
-	$ask{'a highlight'} = q{SELECT id, bitbm25.highlight(body) FROM docs WHERE body ==> 'w7' AND n < 10 ORDER BY id};
+	$ask{'a highlight'} = q{SELECT id, winnow.highlight(body) FROM docs WHERE body ==> 'w7' AND n < 10 ORDER BY id};
 	$ask{'a view'} = 'SELECT * FROM found ORDER BY id';
 	$ask{'a materialized view'} = 'SELECT * FROM kept ORDER BY id';
 	delete @ask{@without};
@@ -129,7 +129,7 @@ sub aggregate_plan { my ($node, $db) = @_; return $node->safe_psql($db, 'EXPLAIN
 sub verified
 {
 	my ($node, $db, $what) = @_;
-	my ($ret, $out, $err) = $node->psql($db, "SELECT c.oid::regclass, bitbm25.verify(c.oid::regclass, deep => true) $indexes");
+	my ($ret, $out, $err) = $node->psql($db, "SELECT c.oid::regclass, winnow.verify(c.oid::regclass, deep => true) $indexes");
 	is($ret, 0, "$what: verify passes") or diag($err // '');
 	is(scalar(split /\n/, $out), 9, "$what: for each of the 9 indexes") or diag($out);
 }
@@ -198,6 +198,6 @@ sub dump_and_restore
 }
 
 # The databases that have cache files on `$node`, as <tablespace>/<database>.
-sub cache_dirs { my ($node) = @_; return join ' ', sort map { m{/bitbm25_cache/(\d+/\d+)$} ? $1 : () } glob($node->data_dir . '/bitbm25_cache/*/*') }
+sub cache_dirs { my ($node) = @_; return join ' ', sort map { m{/winnow_cache/(\d+/\d+)$} ? $1 : () } glob($node->data_dir . '/winnow_cache/*/*') }
 
 1;

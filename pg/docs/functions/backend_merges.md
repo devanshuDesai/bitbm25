@@ -1,9 +1,9 @@
-# bitbm25.backend_merges
+# winnow.backend_merges
 
 ## Signature
 
 ```sql
-bitbm25.backend_merges() RETURNS TABLE (
+winnow.backend_merges() RETURNS TABLE (
     attempts bigint, merges bigint, no_run bigint, deferred_planning bigint, skipped_busy bigint,
     output_over_cap bigint, interrupted bigint, publish_busy bigint, refused bigint, errored bigint,
     left_over_cap bigint, left_excluded bigint, left_barrier bigint, left_under_target bigint,
@@ -14,7 +14,7 @@ bitbm25.backend_merges() RETURNS TABLE (
     structure_waits bigint, structure_wait_ms double precision, publication_waits bigint)
 ```
 
-VOLATILE, PARALLEL RESTRICTED. Added in 0.1.1 (`ALTER EXTENSION pg_bitbm25 UPDATE`).
+VOLATILE, PARALLEL RESTRICTED. Added in 0.1.1 (`ALTER EXTENSION pg_winnow UPDATE`).
 
 ## Arguments
 
@@ -22,7 +22,7 @@ None.
 
 ## Returns
 
-One row: this backend's inserter merges since it started, over all bitbm25 indexes. An index with
+One row: this backend's inserter merges since it started, over all winnow indexes. An index with
 `merge_on_insert` makes one attempt at the end of each statement whose rows flushed its pending
 list (see "How it stores and maintains the index" in the README), and every attempt is counted
 once, however it ends:
@@ -80,9 +80,9 @@ and a transaction's abort doesn't take back a merge it published or an attempt i
 
 ```sql
 ALTER INDEX posts_body_idx SET (merge_on_insert = true);
-SELECT attempts, merges FROM bitbm25.backend_merges();   -- 0, 0
+SELECT attempts, merges FROM winnow.backend_merges();   -- 0, 0
 INSERT INTO posts (body) SELECT repeat('word ', 100000) FROM generate_series(1, 50);
-SELECT attempts, merges FROM bitbm25.backend_merges();   -- 1, 1 if that insert flushed and merged
+SELECT attempts, merges FROM winnow.backend_merges();   -- 1, 1 if that insert flushed and merged
 ```
 
 ## Errors

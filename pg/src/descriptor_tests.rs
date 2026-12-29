@@ -2,7 +2,7 @@
 
 #[pgrx::pg_schema]
 mod tests {
-    use bitbm25::ColumnKind;
+    use winnow::ColumnKind;
     use pgrx::prelude::*;
     use pgrx::PgRelation;
 
@@ -18,8 +18,8 @@ mod tests {
         read_descriptor(&rel, &read_meta(&rel))
     }
 
-    const WIDE: &str = "SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE d (title text, body text, tags text[], category text, price numeric(10,2), at timestamptz, flag bool, id uuid, during tstzrange, nums int4[], meta jsonb);
-        CREATE INDEX d_idx ON d USING bitbm25 (title, body bitbm25_text_ops (stemmer = 'en'), tags, category bitbm25_keyword_ops, price, at, flag, id, during, nums, meta)";
+    const WIDE: &str = "SELECT winnow.test_allow_any_shape(true); CREATE TABLE d (title text, body text, tags text[], category text, price numeric(10,2), at timestamptz, flag bool, id uuid, during tstzrange, nums int4[], meta jsonb);
+        CREATE INDEX d_idx ON d USING winnow (title, body winnow_text_ops (stemmer = 'en'), tags, category winnow_keyword_ops, price, at, flag, id, during, nums, meta)";
 
     #[pg_test]
     fn schema_round_trip() {
@@ -57,7 +57,7 @@ mod tests {
         let mut other_order = (*d).clone();
         other_order.order_field = Some(1);
         assert_eq!(other_order.id(), d.id(), "the resolved order field is outside the fingerprint");
-        Spi::run("CREATE INDEX d2 ON d USING bitbm25 (title, body bitbm25_text_ops (stemmer = 'en'), tags, category bitbm25_keyword_ops, price, at, flag, id, during, nums, meta)").unwrap();
+        Spi::run("CREATE INDEX d2 ON d USING winnow (title, body winnow_text_ops (stemmer = 'en'), tags, category winnow_keyword_ops, price, at, flag, id, during, nums, meta)").unwrap();
         assert_eq!(stored("d2").id(), d.id(), "the same definition, the same identity");
     }
 
@@ -65,49 +65,49 @@ mod tests {
     /// of it multi), numeric(p > 38, s) a `Numeric` at its scale.
     #[pg_test]
     fn numerics_of_any_precision() {
-        Spi::run("CREATE TABLE d (a numeric, b numeric(40,2), c numeric[], e numeric(50,-5)[]); CREATE INDEX d_idx ON d USING bitbm25 (a, b, c, e)").unwrap();
+        Spi::run("CREATE TABLE d (a numeric, b numeric(40,2), c numeric[], e numeric(50,-5)[]); CREATE INDEX d_idx ON d USING winnow (a, b, c, e)").unwrap();
         let kinds: Vec<(i16, ColumnKind, bool)> = stored("d_idx").base.columns.iter().map(|c| (c.column, c.kind.clone(), c.multi)).collect();
         assert_eq!(kinds, vec![(1, ColumnKind::NumericAny, false), (2, ColumnKind::Numeric { scale: 2 }, false), (3, ColumnKind::NumericAny, true), (4, ColumnKind::Numeric { scale: -5 }, true)]);
     }
 
-    #[pg_test(error = "bitbm25 can't cover column \"v\" of type character varying[]")]
+    #[pg_test(error = "winnow can't cover column \"v\" of type character varying[]")]
     fn refuses_varchar_array() {
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE d (v varchar[]); CREATE INDEX ON d USING bitbm25 (v)").unwrap();
+        Spi::run("SELECT winnow.test_allow_any_shape(true); CREATE TABLE d (v varchar[]); CREATE INDEX ON d USING winnow (v)").unwrap();
     }
 
-    #[pg_test(error = "bitbm25 can't cover column \"p\" of type point")]
+    #[pg_test(error = "winnow can't cover column \"p\" of type point")]
     fn refuses_point() {
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE d (p point); CREATE INDEX ON d USING bitbm25 (p)").unwrap();
+        Spi::run("SELECT winnow.test_allow_any_shape(true); CREATE TABLE d (p point); CREATE INDEX ON d USING winnow (p)").unwrap();
     }
 
-    #[pg_test(error = "the index was built by another version of pg_bitbm25; run REINDEX")]
+    #[pg_test(error = "the index was built by another version of pg_winnow; run REINDEX")]
     fn old_layout_refused() {
-        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
-        Spi::run("SELECT bitbm25.test_write_layout1_meta('t_idx'::regclass)").unwrap();
+        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
+        Spi::run("SELECT winnow.test_write_layout1_meta('t_idx'::regclass)").unwrap();
         Spi::run("SELECT * FROM t WHERE body ==> 'x'").unwrap();
     }
 
     #[pg_test(error = "run REINDEX after changing k1, b, analysis options or a column's type")]
     fn option_change_needs_reindex() {
-        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         Spi::run("ALTER INDEX t_idx SET (k1 = 2)").unwrap();
         Spi::run("SELECT * FROM t WHERE body ==> 'x'").unwrap();
     }
 
     #[pg_test]
     fn retired_change_needs_no_reindex() {
-        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE INDEX t_idx2 ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING winnow (body); CREATE INDEX t_idx2 ON t USING winnow (body)").unwrap();
         Spi::run("ALTER INDEX t_idx SET (retired = true, max_mutable_segment_size = 200000, dead_percent_threshold = 0.5)").unwrap();
         assert_eq!(BaseDescriptor::from_catalog(&index("t_idx")).fingerprint(), stored("t_idx").base.fingerprint());
     }
 
     #[pg_test]
     fn schema_publication_owns_pages() {
-        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
         let rel = index("t_idx");
         let first = read_meta(&rel).schema;
-        Spi::run("SELECT bitbm25.test_republish('t_idx'::regclass)").unwrap();
-        Spi::run("SELECT bitbm25.test_republish('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_republish('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_republish('t_idx'::regclass)").unwrap();
         let (meta, m) = (read_meta(&rel), crate::testing::manifest_of("t_idx"));
         assert_ne!(meta.schema.chain_id, first.chain_id);
         let live = crate::page::manifest::chain_pages(&rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks);
@@ -121,11 +121,11 @@ mod tests {
 
     #[pg_test]
     fn verify_checks_schema_chain() {
-        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING winnow (body)").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
         let first = read_meta(&index("t_idx")).schema.first;
-        Spi::run(&format!("SELECT bitbm25.test_corrupt_stamp('t_idx'::regclass, {first})")).unwrap();
-        let r = PgTryBuilder::new(|| Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").is_ok()).catch_others(|_| false).execute();
+        Spi::run(&format!("SELECT winnow.test_corrupt_stamp('t_idx'::regclass, {first})")).unwrap();
+        let r = PgTryBuilder::new(|| Spi::run("SELECT winnow.verify('t_idx'::regclass)").is_ok()).catch_others(|_| false).execute();
         assert!(!r, "verify reads the schema chain");
     }
 }

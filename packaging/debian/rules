@@ -20,8 +20,8 @@ override_dh_auto_test:
 
 override_dh_auto_install:
 	set -e; for v in $(PKGVERS); do \
-	  mkdir -p debian/postgresql-$$v-pg-bitbm25; \
-	  cp -a packaging/out/$$v-$(DEB_HOST_ARCH)/. debian/postgresql-$$v-pg-bitbm25/; \
+	  mkdir -p debian/postgresql-$$v-pg-winnow; \
+	  cp -a packaging/out/$$v-$(DEB_HOST_ARCH)/. debian/postgresql-$$v-pg-winnow/; \
 	done
 
 override_dh_auto_clean:

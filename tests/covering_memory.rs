@@ -6,7 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind as K, ColumnSpec, Decimal, FieldSpec, Merge, Part, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Value};
+use winnow::{Analyzer, BuildOptions, Builder, ColumnKind as K, ColumnSpec, Decimal, FieldSpec, Merge, Part, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Value};
 
 struct Counting;
 static NOW: AtomicUsize = AtomicUsize::new(0);
@@ -55,7 +55,7 @@ fn parts(big: usize) -> Vec<Part> {
 
 /// The merge's peak heap beyond what was live before it, and what it said it needs.
 fn merge_peak(parts: Vec<Part>) -> (usize, usize) {
-    let dir = std::env::temp_dir().join(format!("bitbm25-cv-mem-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("winnow-cv-mem-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let m = Merge::new(parts).unwrap().scratch(&dir);
     let need = m.memory_needed();

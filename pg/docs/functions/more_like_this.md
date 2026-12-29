@@ -1,15 +1,15 @@
-# bitbm25.more_like_this
+# winnow.more_like_this
 
 ## Signature
 
 ```sql
-bitbm25.more_like_this(index regclass, document text, field text DEFAULT NULL,
+winnow.more_like_this(index regclass, document text, field text DEFAULT NULL,
                        path text[] DEFAULT NULL, min_term_frequency int DEFAULT 1,
                        min_doc_frequency int DEFAULT 1, max_doc_frequency int DEFAULT NULL,
                        max_query_terms int DEFAULT 25, min_word_length int DEFAULT 0,
                        max_word_length int DEFAULT NULL, boost_factor real DEFAULT 1.0,
                        stopwords text[] DEFAULT NULL) RETURNS text
-bitbm25.more_like_this(index regclass, document jsonb, <the same options>) RETURNS jsonb
+winnow.more_like_this(index regclass, document jsonb, <the same options>) RETURNS jsonb
 ```
 
 STABLE, PARALLEL SAFE.
@@ -39,8 +39,8 @@ Scores differ from pg_search's, whose `MoreLikeThis` scores every matching row a
 
 ```sql
 SELECT id FROM items
-WHERE description ==> bitbm25.more_like_this('items_idx', (SELECT description FROM items WHERE id = 3))
-ORDER BY bitbm25.score(ctid) DESC LIMIT 10;
+WHERE description ==> winnow.more_like_this('items_idx', (SELECT description FROM items WHERE id = 3))
+ORDER BY winnow.score(ctid) DESC LIMIT 10;
 ```
 
 ## Errors

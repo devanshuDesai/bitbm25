@@ -1,7 +1,7 @@
 # Checked block access (write-path plan C11) where it needs two sessions or VACUUM proper: a
 # pending walk stops at the tail its reader captured, and a retirement walk refuses a chain linked
 # into another. Needs an install built with injection points (the point
-# `bitbm25-pending-before-decode` and the test functions; plan ruling P20): skipped otherwise.
+# `winnow-pending-before-decode` and the test functions; plan ruling P20): skipped otherwise.
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -13,14 +13,14 @@ $node->init;
 $node->append_conf('postgresql.conf', "autovacuum = off\nshared_preload_libraries = 'injection_points'");
 $node->start;
 my $q = sub { $node->safe_psql('postgres', $_[0]) };
-$q->(q{CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points});
-if ($q->(q{SELECT to_regproc('bitbm25.test_pending_kinds') IS NULL}) eq 't' && !$ENV{BITBM25_INJECTION}) {
+$q->(q{CREATE EXTENSION pg_winnow; CREATE EXTENSION injection_points});
+if ($q->(q{SELECT to_regproc('winnow.test_pending_kinds') IS NULL}) eq 't' && !$ENV{WINNOW_INJECTION}) {
 	$node->stop;
 	plan skip_all => 'needs an install built with injection points';
 }
 $q->(q{
 	CREATE TABLE t (id int, body text);
-	CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864);
+	CREATE INDEX t_idx ON t USING winnow (body) WITH (max_mutable_segment_size = 67108864);
 	INSERT INTO t SELECT g, 'w' || g % 10 || ' before' FROM generate_series(1, 50) g;
 });
 
@@ -28,13 +28,13 @@ $q->(q{
 sub parked_read {
 	my ($strict) = @_;
 	my $reader = $node->background_psql('postgres', on_error_stop => 0);
-	$reader->query_safe("SET bitbm25.test_strict_pending_walk = $strict");
-	$reader->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-pending-before-decode', 'wait')});
+	$reader->query_safe("SET winnow.test_strict_pending_walk = $strict");
+	$reader->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('winnow-pending-before-decode', 'wait')});
 	$reader->query_until(qr/started/, "\\echo started\nSELECT count(*) FROM t WHERE body ==> 'before OR after';\n");
-	$node->wait_for_event('client backend', 'bitbm25-pending-before-decode');
+	$node->wait_for_event('client backend', 'winnow-pending-before-decode');
 	# appends that extend the tail with new pages
 	$q->(q{INSERT INTO t SELECT g, 'w1 after ' || repeat('pad ', 400) FROM generate_series(1000, 1100) g});
-	$q->(q{SELECT injection_points_wakeup('bitbm25-pending-before-decode')});
+	$q->(q{SELECT injection_points_wakeup('winnow-pending-before-decode')});
 	my $out = $reader->query(q{SELECT 'done'});
 	my $stderr = $reader->{stderr};
 	$reader->quit;
@@ -52,22 +52,22 @@ like($err, qr/index-corrupted/, 'positive control: with the terminator rule the 
 # flush VACUUM runs), its second page relinked to another chain's page (the descriptor's)
 $q->(q{
 	CREATE TABLE r (id int, body text);
-	CREATE INDEX r_idx ON r USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864);
-	INSERT INTO r VALUES (1, bitbm25.test_entropy_text(5, 100000));
+	CREATE INDEX r_idx ON r USING winnow (body) WITH (max_mutable_segment_size = 67108864);
+	INSERT INTO r VALUES (1, winnow.test_entropy_text(5, 100000));
 });
-my ($chain, $pages) = split /\|/, $q->(q{SELECT chain_id, pages FROM bitbm25.test_chains('r_idx'::regclass) WHERE kind = 'overflow'});
+my ($chain, $pages) = split /\|/, $q->(q{SELECT chain_id, pages FROM winnow.test_chains('r_idx'::regclass) WHERE kind = 'overflow'});
 cmp_ok($pages, '>=', 2, 'the overflow chain has a second page');
-my $other = $q->(q{SELECT first FROM bitbm25.test_chains('r_idx'::regclass) WHERE kind = 'schema'});
-my $accounting = q{SELECT free, retired, in_flight FROM bitbm25.test_page_accounting('r_idx'::regclass)};
+my $other = $q->(q{SELECT first FROM winnow.test_chains('r_idx'::regclass) WHERE kind = 'schema'});
+my $accounting = q{SELECT free, retired, in_flight FROM winnow.test_page_accounting('r_idx'::regclass)};
 my $before = $q->($accounting);
-my $second = $q->("SELECT bitbm25.test_corrupt_chain_link('r_idx'::regclass, $chain, 0, $other)");
+my $second = $q->("SELECT winnow.test_corrupt_chain_link('r_idx'::regclass, $chain, 0, $other)");
 my ($ret, $o, $e) = $node->psql('postgres', 'VACUUM r');
 like($e, qr/index-corrupted/, 'the VACUUM that retires the relinked chain refuses it');
-is($q->("SELECT bitbm25.test_is_free('r_idx'::regclass, $other)"), 'f', 'no page of the other chain is freed');
-$q->("SELECT bitbm25.test_corrupt_chain_link('r_idx'::regclass, $chain, 0, $second)");
+is($q->("SELECT winnow.test_is_free('r_idx'::regclass, $other)"), 'f', 'no page of the other chain is freed');
+$q->("SELECT winnow.test_corrupt_chain_link('r_idx'::regclass, $chain, 0, $second)");
 is($q->($accounting), $before, 'with the link restored, the accounting is as before');
 $q->('VACUUM r');
-my $word = $q->(q{SELECT split_part(bitbm25.test_entropy_text(5, 100), ' ', 1)});
+my $word = $q->(q{SELECT split_part(winnow.test_entropy_text(5, 100), ' ', 1)});
 is($q->("SELECT count(*) FROM r WHERE body ==> '$word'"), '1', 'and VACUUM then flushes it');
 
 # Appends over a free list that each backend keeps (F6): two sessions append in turn, each row taking a
@@ -77,12 +77,12 @@ is($q->("SELECT count(*) FROM r WHERE body ==> '$word'"), '1', 'and VACUUM then 
 # owners (`test_page_accounting` raises for one), and every committed row is found.
 $q->(q{
 	CREATE TABLE f (id serial, who text, body text);
-	CREATE INDEX f_idx ON f USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864, pending_analyzed = false);
+	CREATE INDEX f_idx ON f USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864, pending_analyzed = false);
 	INSERT INTO f (who, body) SELECT 'z', 'first' FROM generate_series(1, 10);
 	VACUUM f;
 });
-my $owners = q{SELECT in_flight, unaccounted FROM bitbm25.test_page_accounting('f_idx'::regclass)};
-my $list = sub { my @p = split /\n/, $q->(q{SELECT block FROM bitbm25.test_pending_pages('f_idx'::regclass) ORDER BY ordinal}); return @p };
+my $owners = q{SELECT in_flight, unaccounted FROM winnow.test_page_accounting('f_idx'::regclass)};
+my $list = sub { my @p = split /\n/, $q->(q{SELECT block FROM winnow.test_pending_pages('f_idx'::regclass) ORDER BY ordinal}); return @p };
 my %rows = (a => 0, b => 0);
 my $append = sub {
 	my ($s, $who) = @_;
@@ -93,13 +93,13 @@ my $found = sub {
 	my ($when) = @_;
 	is($q->("SELECT count(*) FROM f WHERE body ==> 'big$_'"), $rows{$_}, "$when: every row session $_ committed is found") for sort keys %rows;
 	unlike($q->($owners), qr/^$/, "$when: no page has two owners");
-	$q->(q{SELECT bitbm25.verify('f_idx'::regclass)});
+	$q->(q{SELECT winnow.verify('f_idx'::regclass)});
 };
 my ($fa, $fb) = map { $node->background_psql('postgres') } 1 .. 2;
 for my $round (1, 2)
 {
 	# (a swap by this session, which is neither of theirs)
-	my %free = map { $_ => 1 } split /,/, $q->(q{SELECT bitbm25.test_fragment_free('f_idx'::regclass, 30)});
+	my %free = map { $_ => 1 } split /,/, $q->(q{SELECT winnow.test_fragment_free('f_idx'::regclass, 30)});
 	my $had = () = $list->();
 	my $open = $node->background_psql('postgres');
 	$append->($fa, 'a');

@@ -2,7 +2,7 @@
 
 ## Message
 
-bitbm25 index page chain is corrupt (and similar)
+winnow index page chain is corrupt (and similar)
 
 ## SQLSTATE
 
@@ -14,16 +14,16 @@ A page of the index does not hold what its reference says, or a cache file diffe
 
 ## Diagnose
 
-SELECT bitbm25.verify('<index>'::regclass); the server log has the full page stamps.
+SELECT winnow.verify('<index>'::regclass); the server log has the full page stamps.
 
 ## Fix
 
-Stop the queries that use the index on every server that may have the damage, rebuild the index with REINDEX INDEX, and run bitbm25.verify on the rebuilt index on each of those servers before you resume them. [docs/operations.md](../../../docs/operations.md#recover-from-corruption) gives the steps.
+Stop the queries that use the index on every server that may have the damage, rebuild the index with REINDEX INDEX, and run winnow.verify on the rebuilt index on each of those servers before you resume them. [docs/operations.md](../../../docs/operations.md#recover-from-corruption) gives the steps.
 
 ## Example
 
 ```
-ERROR:  bitbm25 index page chain is corrupt
+ERROR:  winnow index page chain is corrupt
 DETAIL:  Block 12 holds a page of another chain or kind than the one being read.
-HINT:  Run REINDEX INDEX on the index; bitbm25.verify(index) checks its current data.  See bitbm25 error index-corrupted.
+HINT:  Run REINDEX INDEX on the index; winnow.verify(index) checks its current data.  See winnow error index-corrupted.
 ```

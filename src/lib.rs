@@ -1,4 +1,4 @@
-//! bitbm25: exact BM25 top-k, match counts and unscored match sets over immutable segments.
+//! winnow: exact BM25 top-k, match counts and unscored match sets over immutable segments.
 //!
 //! A segment (`seg`) groups its rows into 64-row blocks and stores each term's rows in one of four
 //! forms: one or two rows inline in the lexicon, Elias-Fano, a bitmap word per block, or two levels
@@ -3431,7 +3431,7 @@ mod py {
     }
 
     #[pymodule]
-    fn bitbm25(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    fn winnow(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(highlight, m)?)?;
         m.add_function(wrap_pyfunction!(snippet, m)?)?;
         m.add_class::<PyCollection>()?;
@@ -3481,7 +3481,7 @@ mod tests {
     pub(crate) struct TempPath(pub(crate) std::path::PathBuf);
     impl TempPath {
         pub(crate) fn new(name: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("bitbm25-test-{}-{name}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("winnow-test-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&p);
             TempPath(p)
         }
@@ -4128,7 +4128,7 @@ mod tests {
         };
         let err = |r: io::Result<Index>| r.err().expect("should fail").to_string();
         let (table, crc_at) = seg::header_layout(1, 0, 8); // positions are stored: eight sections
-        assert!(err(with(&|b| b[0] = b'X')).contains("not a bitbm25 index"));
+        assert!(err(with(&|b| b[0] = b'X')).contains("not a winnow index"));
         assert!(err(with(&|b| b[8] = 9)).contains("version 9"));
         assert!(err(with(&|b| b[table + 3] ^= 1)).contains("header is corrupt"));
         assert!(err(with(&|b| b.truncate(b.len() - 100))).contains("out of bounds"));
@@ -4177,7 +4177,7 @@ mod tests {
         assert_eq!(Index::open(&file.0).unwrap().rows(), 0);
         let bad = [Ok((0, "a".to_string())), Err(bad_input("no more"))].into_iter();
         assert!(build_batched(&file.0, bad, || Builder::raw(Params::default(), Analyzer::whitespace()), 2, 100).is_err());
-        let temp = || std::fs::read_dir(std::env::temp_dir()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(&format!(".bitbm25-build-{}-", std::process::id()))).count();
+        let temp = || std::fs::read_dir(std::env::temp_dir()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(&format!(".winnow-build-{}-", std::process::id()))).count();
         assert_eq!(temp(), 0, "temporary segments are removed after a failure too");
         // Workers that all fail end the build with their error; the feeder used to wait forever on
         // the full queue they no longer emptied.

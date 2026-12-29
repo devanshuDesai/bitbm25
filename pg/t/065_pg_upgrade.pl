@@ -1,14 +1,14 @@
-# pg_upgrade: a database with a bitbm25 index of each kind (MovedDatabase.pm) goes to a new cluster by
+# pg_upgrade: a database with a winnow index of each kind (MovedDatabase.pm) goes to a new cluster by
 # the steps of docs/versioning.md ("Upgrade with pg_upgrade"), whose commands this test runs as they
 # are written there, once for each way pg_upgrade moves the files. Every query then answers with the
 # rows and scores it gave in the old cluster, and the indexes go on through writes, VACUUM and REINDEX.
 #
 # Without a setting, the old cluster is of the version under test, which pg_upgrade allows: the pages
 # move, and every object but relations, types and databases gets a new OID, as between two versions.
-# BITBM25_OLD_INSTALL, an install of the older Postgres (17, for 18) with pg_bitbm25 in it, adds the
+# WINNOW_OLD_INSTALL, an install of the older Postgres (17, for 18) with pg_winnow in it, adds the
 # upgrade from that one, with an index in a tablespace, which pg_upgrade refuses within one version, and
-# a dump of the old server restored on the new. Build pg_bitbm25 for both with the same features, since
-# pg_upgrade needs every C function of the old install in the new library. An earlier pg_bitbm25 there
+# a dump of the old server restored on the new. Build pg_winnow for both with the same features, since
+# pg_upgrade needs every C function of the old install in the new library. An earlier pg_winnow there
 # is updated by the script that pg_upgrade writes.
 use strict;
 use warnings FATAL => 'all';
@@ -25,11 +25,11 @@ my ($procedure) = slurp_file("$FindBin::RealBin/../../docs/versioning.md") =~ /^
 my ($paths, $check, $upgrade, $update, $analyze, $prewarm) = $procedure =~ /^ *```sh\n(.*?)^ *```/gms;
 my ($verify) = $procedure =~ /^ *```sql\n(.*?)^ *```/ms;
 die 'the procedure lacks a step' unless $verify && $prewarm && $paths =~ /PGBINOLD.*PGDATAOLD/s;
-my ($script) = slurp_file("$FindBin::RealBin/../../docs/operations.md") =~ /^```bash\n(#!.*?bitbm25 cache files of every database.*?)^```/ms or die 'no prewarm script in docs/operations.md';
+my ($script) = slurp_file("$FindBin::RealBin/../../docs/operations.md") =~ /^```bash\n(#!.*?winnow cache files of every database.*?)^```/ms or die 'no prewarm script in docs/operations.md';
 my $bin = PostgreSQL::Test::Utils::tempdir();
 append_to_file("$bin/prewarm.sh", $script);
 chmod 0755, "$bin/prewarm.sh" or die "chmod: $!";
-$prewarm =~ s{/usr/local/bin/bitbm25-prewarm\.sh}{$bin/prewarm.sh} or die 'the procedure runs another prewarm script';
+$prewarm =~ s{/usr/local/bin/winnow-prewarm\.sh}{$bin/prewarm.sh} or die 'the procedure runs another prewarm script';
 
 # `$command` as an operator's shell runs it, with `%env`: its exit status and output
 sub shell
@@ -68,11 +68,11 @@ sub upgrade
 	setup($old, 'app', $spc);
 	my $before = answers($old, 'app');
 	my $definitions = definitions($old, 'app');
-	like(aggregate_plan($old, 'app'), qr/bitbm25 count/, "$what: the old cluster computes the aggregate in the index");
+	like(aggregate_plan($old, 'app'), qr/winnow count/, "$what: the old cluster computes the aggregate in the index");
 	my $collation = q{SELECT oid FROM pg_collation WHERE collname = 'own'};
 	my $file = q{SELECT pg_relation_filepath('docs_idx'), oid FROM pg_class WHERE relname = 'docs_idx'};
-	my $installed = q{SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'};
-	my $objects = q{SELECT count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid AND d.refclassid = 'pg_extension'::regclass WHERE e.extname = 'pg_bitbm25' AND d.deptype = 'e'};
+	my $installed = q{SELECT extversion FROM pg_extension WHERE extname = 'pg_winnow'};
+	my $objects = q{SELECT count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid AND d.refclassid = 'pg_extension'::regclass WHERE e.extname = 'pg_winnow' AND d.deptype = 'e'};
 	my %was = map { $_ => $old->safe_psql('app', $_) } $collation, $file, $installed, $objects;
 	$old->stop;
 
@@ -93,7 +93,7 @@ sub upgrade
 		isnt($status, 0, "$what: --check refuses a new cluster without the library");
 		like($out, qr/references loadable libraries that are missing from the\s+new installation/, "$what: and says what is missing");
 		my ($list) = $out =~ /^\s*(\S+loadable_libraries\.txt)/m;
-		like($list ? slurp_file($list) : '', qr/could not load library "\S*pg_bitbm25"/, "$what: naming pg_bitbm25");
+		like($list ? slurp_file($list) : '', qr/could not load library "\S*pg_winnow"/, "$what: naming pg_winnow");
 		$new->append_conf('postgresql.conf', q{dynamic_library_path = '$libdir'});
 	}
 	my ($status) = shell($with_mode->($check), %env);
@@ -110,8 +110,8 @@ sub upgrade
 	is($new->safe_psql('app', $installed), $was{$installed}, "$what: the extension keeps its version");
 	is($new->safe_psql('app', $objects), $was{$objects}, "$what: and every object of it");
 
-	my $offered = $new->safe_psql('app', q{SELECT default_version FROM pg_available_extensions WHERE name = 'pg_bitbm25'});
-	is(-e 'update_extensions.sql' ? 1 : 0, $offered ne $was{$installed} ? 1 : 0, "$what: pg_upgrade writes the script that updates an earlier pg_bitbm25");
+	my $offered = $new->safe_psql('app', q{SELECT default_version FROM pg_available_extensions WHERE name = 'pg_winnow'});
+	is(-e 'update_extensions.sql' ? 1 : 0, $offered ne $was{$installed} ? 1 : 0, "$what: pg_upgrade writes the script that updates an earlier pg_winnow");
 	if (-e 'update_extensions.sql')
 	{
 		($status) = shell($update, %env);
@@ -122,13 +122,13 @@ sub upgrade
 	is($status, 0, "$what: vacuumdb");
 	($status) = shell($prewarm, %env);
 	is($status, 0, "$what: the prewarm script");
-	like($new->safe_psql('app', q{SELECT count(*) FROM docs WHERE body ==> 'w7'; SELECT bitbm25.test_cache_files()}), qr/^\d+\n[1-9]\d* 0$/, "$what: after which a query builds no cache file");
+	like($new->safe_psql('app', q{SELECT count(*) FROM docs WHERE body ==> 'w7'; SELECT winnow.test_cache_files()}), qr/^\d+\n[1-9]\d* 0$/, "$what: after which a query builds no cache file");
 	my ($ret, $out, $err) = $new->psql('app', $verify);
 	is($ret, 0, "$what: the procedure's verify") or diag($err);
 	is(scalar(split /\n/, $out), 9, "$what: checks each index") or diag($out);
 	same_answers(answers($new, 'app'), $before, $what);
-	like(aggregate_plan($new, 'app'), qr/bitbm25 count/, "$what: the new cluster computes the aggregate in the index");
-	is($new->safe_psql('app', q{SELECT c ->> 'collation' FROM jsonb_array_elements(bitbm25.index_info('coll_idx'::regclass) -> 'columns') c WHERE c ->> 'name' = 'k'}), 'own', "$what: index_info names the collation");
+	like(aggregate_plan($new, 'app'), qr/winnow count/, "$what: the new cluster computes the aggregate in the index");
+	is($new->safe_psql('app', q{SELECT c ->> 'collation' FROM jsonb_array_elements(winnow.index_info('coll_idx'::regclass) -> 'columns') c WHERE c ->> 'name' = 'k'}), 'own', "$what: index_info names the collation");
 	verified($new, 'app', $what);
 	lives_on($new, 'app', $what, 10001);
 
@@ -151,8 +151,8 @@ sub upgrade
 upgrade(undef, $_) for '--copy', '--link', '--swap';
 SKIP:
 {
-	my $install = $ENV{BITBM25_OLD_INSTALL};
-	skip 'BITBM25_OLD_INSTALL is not set (an install of an older Postgres with pg_bitbm25)', 1 unless $install;
+	my $install = $ENV{WINNOW_OLD_INSTALL};
+	skip 'WINNOW_OLD_INSTALL is not set (an install of an older Postgres with pg_winnow)', 1 unless $install;
 	upgrade($install, $_) for '--copy', '--link', '--swap';
 }
 done_testing();

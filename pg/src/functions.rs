@@ -52,7 +52,7 @@ impl AnalysisArgs {
     }
 }
 
-/// A text field of a bitbm25 index, as a function names it.
+/// A text field of a winnow index, as a function names it.
 #[derive(Clone, Debug)]
 pub(crate) struct BoundField {
     pub(crate) index: pg_sys::Oid,
@@ -62,10 +62,10 @@ pub(crate) struct BoundField {
     pub(crate) path: Option<Vec<String>>,
     /// The engine field.
     pub(crate) field: u16,
-    pub(crate) spec: bitbm25::FieldSpec,
+    pub(crate) spec: winnow::FieldSpec,
 }
 
-/// Index column `c`'s name (1-based): a `bitbm25.alias(col, 'name')` column's is its name (Query
+/// Index column `c`'s name (1-based): a `winnow.alias(col, 'name')` column's is its name (Query
 /// shape's alias), another expression column's `expr`, as Postgres names it.
 fn column_name(index: &PgRelation, c: i16) -> String {
     if let Some(name) = alias_name(index, c) {
@@ -76,7 +76,7 @@ fn column_name(index: &PgRelation, c: i16) -> String {
     att.get(c as usize - 1).map_or_else(String::new, |a| a.name().to_string())
 }
 
-/// The name of index column `c` when it is `bitbm25.alias(col, 'name')`.
+/// The name of index column `c` when it is `winnow.alias(col, 'name')`.
 fn alias_name(index: &PgRelation, c: i16) -> Option<String> {
     // SAFETY: an open index's pg_index row and its expressions (a copy), read only.
     unsafe {
@@ -93,7 +93,7 @@ fn alias_name(index: &PgRelation, c: i16) -> Option<String> {
         let f = e.cast::<pg_sys::FuncExpr>();
         let name = pg_sys::get_func_name((*f).funcid);
         let ns = pg_sys::get_namespace_name(pg_sys::get_func_namespace((*f).funcid));
-        if name.is_null() || ns.is_null() || std::ffi::CStr::from_ptr(name) != c"alias" || std::ffi::CStr::from_ptr(ns) != c"bitbm25" {
+        if name.is_null() || ns.is_null() || std::ffi::CStr::from_ptr(name) != c"alias" || std::ffi::CStr::from_ptr(ns) != c"winnow" {
             return None;
         }
         const_text(*nodes((*f).args).get(1)?)
@@ -211,7 +211,7 @@ fn listed(index: &PgRelation, d: &crate::descriptor::Descriptor, hidden: Hidden)
     names
 }
 
-/// `field`/`path` as one text field of bitbm25 index `index` (after `SELECT` is checked on its
+/// `field`/`path` as one text field of winnow index `index` (after `SELECT` is checked on its
 /// column): an index column's name (`expr` for an expression), a jsonb column with `path` (or
 /// `path` alone when the index has one jsonb column), or a discovered path's full name. No
 /// `field` with several text fields is `field-ambiguous` (DETAIL lists them); a name that is no
@@ -219,7 +219,7 @@ fn listed(index: &PgRelation, d: &crate::descriptor::Descriptor, hidden: Hidden)
 /// security, or without `SELECT` on the jsonb columns, no list names a path and naming one is
 /// `permission-denied` (R38).
 pub(crate) fn resolve_field(index: pg_sys::Oid, field: Option<&str>, path: Option<&[String]>) -> BoundField {
-    let rel = crate::am::open_bitbm25_index(index);
+    let rel = crate::am::open_winnow_index(index);
     let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
     let hidden = paths_hidden(&rel, &d);
     let hide = hidden != Hidden::No;
@@ -301,9 +301,9 @@ fn ambiguous(rel: &PgRelation, list: &str) -> ! {
 
 /// The field a standalone call analyzes with: the option arguments over TIN's defaults
 /// (`analysis_from_args(None, ..)`), positions on.
-pub(crate) fn standalone_field(args: &AnalysisArgs) -> bitbm25::FieldSpec {
+pub(crate) fn standalone_field(args: &AnalysisArgs) -> winnow::FieldSpec {
     let (a, gaps) = crate::options::analysis_from_args(None, &args.pairs());
-    let mut f = bitbm25::FieldSpec::new(a);
+    let mut f = winnow::FieldSpec::new(a);
     (f.positions, f.gaps) = (true, gaps);
     f
 }
@@ -319,7 +319,7 @@ pub(crate) fn text_elements(a: &pgrx::Array<&str>, what: &str) -> Vec<String> {
         .collect()
 }
 
-/// `bitbm25.tokenize`: `document`'s tokens with their positions (`try_field_tokens`: 0 increments
+/// `winnow.tokenize`: `document`'s tokens with their positions (`try_field_tokens`: 0 increments
 /// for stacked tokens, preserved gaps) and byte ranges, through the field's index analyzer (its
 /// search analyzer with `search`), or through the option arguments without an index.
 pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field: Option<&str>, path: Option<pgrx::Array<&str>>, search: Option<bool>, args: AnalysisArgs) -> Vec<(String, i32, i32, i32)> {
@@ -339,7 +339,7 @@ pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field:
         }
         None => {
             if let Some(f) = field.map(str::to_string).or(path.as_ref().map(|p| format!("{p:?}"))) {
-                Diag::new("field-unknown", PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN, format!("field {f} names no index's field: no index was given")).hint("Pass index => '<bitbm25 index>' with field, or drop field and path.").raise()
+                Diag::new("field-unknown", PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN, format!("field {f} names no index's field: no index was given")).hint("Pass index => '<winnow index>' with field, or drop field and path.").raise()
             }
             let f = standalone_field(&args);
             (f.analyzer, f.gaps)
@@ -348,7 +348,7 @@ pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field:
     let Some(document) = document else { return Vec::new() };
     let mut out = Vec::new();
     // a stacking analyzer reads the prefix highlights read, so the rows are bounded
-    let (truncated, read) = bitbm25::placed_tokens(&analyzer, gaps, bitbm25::TextValue::One(document), |t, pos, _, r| {
+    let (truncated, read) = winnow::placed_tokens(&analyzer, gaps, winnow::TextValue::One(document), |t, pos, _, r| {
         if out.len() % 4096 == 4095 {
             pgrx::check_for_interrupts();
         }
@@ -367,7 +367,7 @@ pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field:
 /// queries with the field it analyzes with, and for a bound call the index field it reads
 /// statistics of.
 pub(crate) struct Prepared {
-    pub(crate) hl: bitbm25::FieldHighlighter,
+    pub(crate) hl: winnow::FieldHighlighter,
     pub(crate) bound: Option<BoundField>,
     /// Whether snippets score by the field's `df`: a bound call whose caller row-level security
     /// doesn't restrict (the index's df counts every row, hidden ones too: `pg_stats`' rule).
@@ -390,7 +390,7 @@ pub(crate) struct Site {
 }
 
 /// For snippets: the `df` in the bound field of each term the call site has looked up (R31). It
-/// grows with the terms of the documents seen, so it shares `bitbm25.highlight_memory_limit` with
+/// grows with the terms of the documents seen, so it shares `winnow.highlight_memory_limit` with
 /// each call (fixes-fr8 item 3): where a call and what is kept here don't fit it together, this is
 /// let go whole (`Dfs::default()`) and its terms are looked up again, so no call is refused for
 /// it. Each lookup counts the index as it is then, not as the statement's snapshot has it: with a
@@ -406,7 +406,7 @@ pub(crate) struct Dfs {
 impl Dfs {
     /// The table's heap at `capacity`.
     fn table(capacity: usize) -> u64 {
-        bitbm25::table_heap(capacity, std::mem::size_of::<(String, u64)>())
+        winnow::table_heap(capacity, std::mem::size_of::<(String, u64)>())
     }
 
     /// Its heap, at its most, while it takes `more` terms, whose own bytes their call counts
@@ -452,7 +452,7 @@ pub(crate) fn site(fcinfo: pg_sys::FunctionCallInfo, key: Key, make: impl FnOnce
 
 /// `text` parsed for `field`, its errors raised as the scan raises them (R21). A `(q)^=c` text's
 /// constant is dropped: it changes scores, never marks (spec "Which query").
-pub(crate) fn parse_or_raise(field: &bitbm25::FieldSpec, text: &str, relation: Option<(pg_sys::Oid, pg_sys::Oid)>) -> bitbm25::Query {
+pub(crate) fn parse_or_raise(field: &winnow::FieldSpec, text: &str, relation: Option<(pg_sys::Oid, pg_sys::Oid)>) -> winnow::Query {
     crate::tinql::parse(field, text).map(|(q, _)| q).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text, cursor: 0, relation, column: None }))
 }
 
@@ -462,8 +462,8 @@ fn standalone(fcinfo: pg_sys::FunctionCallInfo, query: &str, args: AnalysisArgs)
     let site = site(fcinfo, key, || {
         let field = standalone_field(&args);
         let q = parse_or_raise(&field, query, None);
-        let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
-        Prepared { hl: bitbm25::FieldHighlighter::new(hl, field.analyzer, field.gaps), bound: None, uses_df: false }
+        let hl = winnow::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
+        Prepared { hl: winnow::FieldHighlighter::new(hl, field.analyzer, field.gaps), bound: None, uses_df: false }
     });
     site.prepared.as_ref().expect("prepared")
 }
@@ -475,7 +475,7 @@ pub(crate) fn no_query() -> ! {
         .raise()
 }
 
-/// `bitbm25.highlight_memory_limit` (fixes-fr2 F2), in kB: the most one highlight or snippet
+/// `winnow.highlight_memory_limit` (fixes-fr2 F2), in kB: the most one highlight or snippet
 /// call's memory bound may count, the bound the engine derives from the document's bytes, its
 /// analyzer and its query, and what the call builds from the marks. A call whose bound passes it
 /// is held to it as the document is read, and refused when its tokens or marks would pass it
@@ -485,8 +485,8 @@ pub(crate) static HIGHLIGHT_MEMORY_LIMIT: pgrx::GucSetting<i32> = pgrx::GucSetti
 
 pub(crate) fn register_guc() {
     pgrx::GucRegistry::define_int_guc(
-        c"bitbm25.highlight_memory_limit",
-        c"Sets the most memory one bitbm25 highlight or snippet call's memory bound may count.",
+        c"winnow.highlight_memory_limit",
+        c"Sets the most memory one winnow highlight or snippet call's memory bound may count.",
         c"The bound counts what grows with the document, its analyzer and its query, not what is built once and kept (dictionaries, prepared queries) or PostgreSQL's own memory. A call whose bound passes this is held to it as it reads the document, and refused with an error when its tokens or marks would pass it.",
         &HIGHLIGHT_MEMORY_LIMIT,
         64,
@@ -505,11 +505,11 @@ fn memory_limit() -> u64 {
 /// code that builds it, below; a vector grown by doubling counted at three times its items (its
 /// old and new buffers while it moves), a merged mark per raw mark (merges only shrink).
 mod cost {
-    use bitbm25::Downstream;
+    use winnow::Downstream;
     use std::mem::size_of;
 
     /// `merge_touching`'s output: a mark and a part per raw mark, grown.
-    const MERGED: u64 = 3 * (size_of::<bitbm25::Mark>() as u64 + 4);
+    const MERGED: u64 = 3 * (size_of::<winnow::Mark>() as u64 + 4);
 
     /// `tagged` and `tagged_array`: the merge, and `render_tags`' output, the document and each
     /// mark's tags (grown: `fill` pushes past the exact reservation), a `$QUERY_PART` filling a
@@ -517,7 +517,7 @@ mod cost {
     /// (`explain::label`: at most 2 bytes a byte) and a space, once per part of the mark (each
     /// part of a merged mark is one raw mark's); an array's output slots (its present elements'
     /// slices are held apart, `tagged_array`; fixes-fr6 I1).
-    pub(super) fn tags(hl: &bitbm25::FieldHighlighter, begin: &str, end: &str, bytes: usize, elements: usize) -> Downstream {
+    pub(super) fn tags(hl: &winnow::FieldHighlighter, begin: &str, end: &str, bytes: usize, elements: usize) -> Downstream {
         use std::num::Saturating as S;
         let n = |k: usize| S(k as u64);
         let (parts, _, longest) = hl.parts_size();
@@ -545,7 +545,7 @@ mod cost {
     /// `info`: the merge, and per mark its JSON (an array of its offsets and parts, each part a
     /// string value and a copy of its text) and its text (two offsets, punctuation, each part
     /// quoted and escaped: 6 bytes a byte at most; grown); the parts and the other keys.
-    pub(super) fn info(hl: &bitbm25::FieldHighlighter) -> Downstream {
+    pub(super) fn info(hl: &winnow::FieldHighlighter) -> Downstream {
         let (parts, part_bytes, longest) = hl.parts_size();
         let (parts, part_bytes, longest) = (parts as u64, part_bytes as u64, longest as u64);
         let value = size_of::<serde_json::Value>() as u64;
@@ -560,9 +560,9 @@ mod cost {
     /// `Dfs`), the search's lookup of it, its pending rows' flag and index
     /// (`pending::count_terms`). Their HTML is checked before it is built (`html_room`).
     pub(super) fn snippet() -> Downstream {
-        let fragment = size_of::<bitbm25::Fragment>() as u64;
+        let fragment = size_of::<winnow::Fragment>() as u64;
         let per_mark = 24 + 8 + 8 + 3 * 24 + 24 + 3 * fragment + 8;
-        let per_term = 3 * 24 + size_of::<bitbm25::Query>() as u64 + 24 + 4 * 40 + 512 + 1 + 8;
+        let per_term = 3 * 24 + size_of::<winnow::Query>() as u64 + 24 + 4 * 40 + 512 + 1 + 8;
         Downstream { fixed: 1024, per_token: 3 * 16, per_mark, per_term, per_term_byte: 8 }
     }
 
@@ -573,8 +573,8 @@ mod cost {
 }
 
 /// The marks of one value (no `tokens`: nothing cuts fragments at them), the NOTICE raised when
-/// they stopped early; refused past `bitbm25.highlight_memory_limit` with `then` built from them.
-pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue, then: bitbm25::Downstream) -> bitbm25::Highlights {
+/// they stopped early; refused past `winnow.highlight_memory_limit` with `then` built from them.
+pub(crate) fn marks_of(p: &Prepared, value: winnow::TextValue, then: winnow::Downstream) -> winnow::Highlights {
     highlights_of(p, value, false, then, 0, None)
 }
 
@@ -585,14 +585,14 @@ pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue, then: bitbm25::D
 /// - `df`: what a snippet's call site keeps, let go where it and the call don't fit the limit
 ///   together, before the call is refused (fixes-fr8 item 3): the call is first held to what it
 ///   leaves, so a large document that fits there keeps it (fixes-fr10).
-fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm25::Downstream, held: u64, df: Option<&mut Dfs>) -> bitbm25::Highlights {
+fn highlights_of(p: &Prepared, value: winnow::TextValue, cut: bool, then: winnow::Downstream, held: u64, df: Option<&mut Dfs>) -> winnow::Highlights {
     let total = match value {
-        bitbm25::TextValue::One(t) => t.len(),
-        bitbm25::TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
+        winnow::TextValue::One(t) => t.len(),
+        winnow::TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
     };
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::arm_expansion();
-    let budget = bitbm25::Budget { bytes: memory_limit().saturating_sub(held), then };
+    let budget = winnow::Budget { bytes: memory_limit().saturating_sub(held), then };
     let mut found = p.hl.highlights_beside(value, cut, &budget, df.as_ref().map_or(0, |df| df.heap));
     if let (Err(e), Some(df)) = (&found, df) {
         if e.kind() == std::io::ErrorKind::QuotaExceeded && df.heap > 0 {
@@ -602,7 +602,7 @@ fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool, then: bitbm
     }
     let h = found.unwrap_or_else(|e| match e.kind() {
         std::io::ErrorKind::QuotaExceeded => over_limit(total, p.hl.bound(&value, cut, &then).saturating_add(held), None),
-        _ => engine::<bitbm25::Highlights>(Err(e), total),
+        _ => engine::<winnow::Highlights>(Err(e), total),
     });
     if h.truncated {
         notice_truncated(h.read_bytes, total, "highlighted");
@@ -629,7 +629,7 @@ fn noted(_heap: u64) {
 }
 
 /// ERROR 53400 for a highlight of a document of `bytes` bytes whose heap passes
-/// `bitbm25.highlight_memory_limit`: past its bound `need`, held to the limit, its tokens or marks
+/// `winnow.highlight_memory_limit`: past its bound `need`, held to the limit, its tokens or marks
 /// did; or within it, its marks did; or (`then`: what it would build next) what it ran into past
 /// the bound does.
 fn over_limit(bytes: usize, need: u64, then: Option<(&str, u64)>) -> ! {
@@ -642,9 +642,9 @@ fn over_limit(bytes: usize, need: u64, then: Option<(&str, u64)>) -> ! {
         None => format!("Its memory bound is {} kB, and its phrase or span marks, or its marks' terms, need more than the {} kB left.", kb(need), kb(limit - need)),
         Some((what, more)) => format!("It uses up to {} kB, and {what} would take {} kB more.", kb(need), kb(more)),
     };
-    Diag::new("highlight-memory-limit", PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, format!("highlighting a document of {bytes} bytes would pass bitbm25.highlight_memory_limit ({} kB)", kb(limit)))
+    Diag::new("highlight-memory-limit", PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, format!("highlighting a document of {bytes} bytes would pass winnow.highlight_memory_limit ({} kB)", kb(limit)))
         .detail(detail)
-        .hint("Highlight a shorter document or with a simpler query, or have a superuser raise bitbm25.highlight_memory_limit.")
+        .hint("Highlight a shorter document or with a simpler query, or have a superuser raise winnow.highlight_memory_limit.")
         .raise()
 }
 
@@ -659,7 +659,7 @@ fn engine<T>(r: std::io::Result<T>, bytes: usize) -> T {
 
 /// ERROR 53200 for a highlight of a document of `bytes` bytes.
 fn out_of_memory(bytes: usize, what: &dyn std::fmt::Display) -> ! {
-    crate::diag::out_of_memory(format!("bitbm25 highlight of a document of {bytes} bytes: {what}"))
+    crate::diag::out_of_memory(format!("winnow highlight of a document of {bytes} bytes: {what}"))
 }
 
 /// Room for exactly `extra` more items in `v`, reserved fallibly, for a highlight of `bytes`
@@ -691,14 +691,14 @@ fn copy(t: &str, bytes: usize) -> String {
 
 /// `document` with TIN's tags around its merged marks.
 pub(crate) fn tagged(p: &Prepared, document: &str, begin: &str, end: &str) -> String {
-    let h = marks_of(p, bitbm25::TextValue::One(document), cost::tags(&p.hl, begin, end, document.len(), 1));
-    let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), document.len());
-    engine(bitbm25::render_tags(document, &merged, &h.parts, begin, end), document.len())
+    let h = marks_of(p, winnow::TextValue::One(document), cost::tags(&p.hl, begin, end, document.len(), 1));
+    let merged = engine(winnow::merge_touching(&h.marks, &crate::diag::engine_interrupt), document.len());
+    engine(winnow::render_tags(document, &merged, &h.parts, begin, end), document.len())
 }
 
 /// Each element tagged (NULL ones stay NULL), the elements placed as the field places an array.
 /// The present elements' slices, held through the highlight, are counted first and checked
-/// against `bitbm25.highlight_memory_limit` with the output's fixed part (its slots,
+/// against `winnow.highlight_memory_limit` with the output's fixed part (its slots,
 /// `cost::tags`) before they are reserved, and the engine gets what the limit leaves past them;
 /// a NULL element takes nothing until its output slot (fixes-fr6 I1, fixes-fr7 I1).
 pub(crate) fn tagged_array(p: &Prepared, document: &pgrx::Array<'_, &str>, begin: &str, end: &str) -> Vec<Option<String>> {
@@ -716,8 +716,8 @@ pub(crate) fn tagged_array(p: &Prepared, document: &pgrx::Array<'_, &str>, begin
     let mut present: Vec<&str> = Vec::new();
     reserve(&mut present, present_n, total);
     present.extend(document.iter().flatten());
-    let h = highlights_of(p, bitbm25::TextValue::Many(&present), false, then, held, None);
-    let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), total);
+    let h = highlights_of(p, winnow::TextValue::Many(&present), false, then, held, None);
+    let merged = engine(winnow::merge_touching(&h.marks, &crate::diag::engine_interrupt), total);
     let mut out = Vec::new();
     reserve(&mut out, document.len(), total);
     // the merged marks are ascending by element: each element's lead those left
@@ -726,7 +726,7 @@ pub(crate) fn tagged_array(p: &Prepared, document: &pgrx::Array<'_, &str>, begin
         out.push(e.map(|t| {
             let (mine, rest) = left.split_at(left.partition_point(|m| m.element == k));
             (k, left) = (k + 1, rest);
-            engine(bitbm25::render_tags(t, mine, &h.parts, begin, end), total)
+            engine(winnow::render_tags(t, mine, &h.parts, begin, end), total)
         }));
     }
     out
@@ -735,7 +735,7 @@ pub(crate) fn tagged_array(p: &Prepared, document: &pgrx::Array<'_, &str>, begin
 /// `document` with marks in bold (`ESC[1m`, `ESC[22m`), rewrapped first, with `wrap_to > 0`, at
 /// whitespace to lines of at most that many characters where words allow; a mark is never split.
 pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String {
-    let h = marks_of(p, bitbm25::TextValue::One(document), cost::ansi(document.len(), wrap_to.is_some_and(|w| w > 0)));
+    let h = marks_of(p, winnow::TextValue::One(document), cost::ansi(document.len(), wrap_to.is_some_and(|w| w > 0)));
     // TIN's merge of marks that overlap or touch, of their ranges alone (a render needs no parts
     // or terms): one pass
     let total = document.len();
@@ -879,8 +879,8 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
 /// `highlight_info`'s value: the merged marks (byte offsets, half-open, with their parts' texts),
 /// the parts, whether the analyzer stopped early, the bytes read and the document's bytes.
 pub(crate) fn info(p: &Prepared, document: &str) -> serde_json::Value {
-    let h = marks_of(p, bitbm25::TextValue::One(document), cost::info(&p.hl));
-    let marks: Vec<serde_json::Value> = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), document.len())
+    let h = marks_of(p, winnow::TextValue::One(document), cost::info(&p.hl));
+    let marks: Vec<serde_json::Value> = engine(winnow::merge_touching(&h.marks, &crate::diag::engine_interrupt), document.len())
         .iter()
         .map(|m| serde_json::json!([m.range.start, m.range.end, m.parts.iter().map(|&i| h.parts[i as usize].clone()).collect::<Vec<_>>()]))
         .collect();
@@ -916,11 +916,11 @@ pub(crate) fn highlight_info(fcinfo: pg_sys::FunctionCallInfo, document: Option<
 // ---- bound calls: the `_bound` twins (R16) ----
 
 /// A FieldDesc's engine spec (as `descriptor.rs` builds it).
-fn spec_of(f: &crate::descriptor::FieldDesc) -> bitbm25::FieldSpec {
-    let parse = |a: &str| a.parse::<bitbm25::Analyzer>().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-    let mut s = bitbm25::FieldSpec::new(parse(&f.analyzer));
+fn spec_of(f: &crate::descriptor::FieldDesc) -> winnow::FieldSpec {
+    let parse = |a: &str| a.parse::<winnow::Analyzer>().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    let mut s = winnow::FieldSpec::new(parse(&f.analyzer));
     s.search_analyzer = (!f.search_analyzer.is_empty()).then(|| parse(&f.search_analyzer));
-    s.params = bitbm25::Params { k1: f.k1, b: f.b };
+    s.params = winnow::Params { k1: f.k1, b: f.b };
     (s.positions, s.gaps) = (f.positions, f.gaps);
     s
 }
@@ -933,7 +933,7 @@ fn spec_of(f: &crate::descriptor::FieldDesc) -> bitbm25::FieldSpec {
 /// up among the discovered ones (whose list comes from every row); for anyone else a path takes
 /// the jsonb sub-fields' shared settings, the same analysis, and no field to read statistics of.
 pub(crate) fn bound_field(index: pg_sys::Oid, attno: i16, path: Option<Vec<String>>, trusted: bool) -> BoundField {
-    let rel = crate::am::open_bitbm25_index(index);
+    let rel = crate::am::open_winnow_index(index);
     let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
     let schema = crate::descriptor::engine_schema_of(&d);
     let found = match &path {
@@ -980,7 +980,7 @@ fn bound(fcinfo: pg_sys::FunctionCallInfo, to: Bound, args: AnalysisArgs) -> &'s
         // decided once per call site: df and discovered paths count every row, so only for a
         // caller who may read the field and whom row-level security doesn't restrict (anyone
         // else, a direct caller of a twin or a reader through a view, scores as standalone)
-        let rel = crate::am::open_bitbm25_index(index);
+        let rel = crate::am::open_winnow_index(index);
         let trusted = !rls_applies(&rel) && may_select(&rel, &[attno]);
         let b = bound_field(index, attno, path.clone(), trusted);
         if args.any() {
@@ -993,9 +993,9 @@ fn bound(fcinfo: pg_sys::FunctionCallInfo, to: Bound, args: AnalysisArgs) -> &'s
                     .raise()
             }
         }
-        let qs: Vec<bitbm25::Query> = queries.iter().flatten().map(|q| parse_or_raise(&b.spec, q, Some((b.heap, index)))).collect();
-        let hl = bitbm25::Highlighter::new(&qs).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-        Prepared { hl: bitbm25::FieldHighlighter::new(hl, b.spec.analyzer.clone(), b.spec.gaps), bound: Some(b), uses_df: trusted }
+        let qs: Vec<winnow::Query> = queries.iter().flatten().map(|q| parse_or_raise(&b.spec, q, Some((b.heap, index)))).collect();
+        let hl = winnow::Highlighter::new(&qs).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        Prepared { hl: winnow::FieldHighlighter::new(hl, b.spec.analyzer.clone(), b.spec.gaps), bound: Some(b), uses_df: trusted }
     })
 }
 
@@ -1050,8 +1050,8 @@ fn standalone_site(fcinfo: pg_sys::FunctionCallInfo, query: &str) -> &'static mu
     site(fcinfo, key, || {
         let field = standalone_field(&args);
         let q = parse_or_raise(&field, query, None);
-        let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
-        Prepared { hl: bitbm25::FieldHighlighter::new(hl, field.analyzer, field.gaps), bound: None, uses_df: false }
+        let hl = winnow::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
+        Prepared { hl: winnow::FieldHighlighter::new(hl, field.analyzer, field.gaps), bound: None, uses_df: false }
     })
 }
 
@@ -1067,8 +1067,8 @@ fn snippet_site(fcinfo: pg_sys::FunctionCallInfo, query: Option<&str>, bound_to:
 /// field's terms over every part, each term looked up once per call site (R31), and again once the
 /// site has let its table go (`Dfs`); bound under row-level security, as standalone (the df would
 /// count hidden rows).
-fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::ops::Range<usize>, f32)> {
-    let Some(b) = site.prepared.as_ref().filter(|p| p.uses_df).and_then(|p| p.bound.clone()) else { return engine(bitbm25::mark_scores(h, None), total) };
+fn scored(site: &mut Site, h: &winnow::Highlights, total: usize) -> Vec<(std::ops::Range<usize>, f32)> {
+    let Some(b) = site.prepared.as_ref().filter(|p| p.uses_df).and_then(|p| p.bound.clone()) else { return engine(winnow::mark_scores(h, None), total) };
     let mut missing = unseen(h, &site.df, total);
     // the call's heap counts a table of its own terms: with one that keeps earlier calls' too, the
     // two may not fit the limit while it grows, and it is let go
@@ -1080,7 +1080,7 @@ fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::o
     if !missing.is_empty() && b.field != u16::MAX {
         #[cfg(any(test, feature = "pg_test"))]
         DF_LOOKUPS.with(|n| n.set(n.get() + missing.len()));
-        let rel = crate::am::open_bitbm25_index(b.index);
+        let rel = crate::am::open_winnow_index(b.index);
         // fixes-fr6 I2: the segments and the pending parts this backend holds are searched,
         // the rest of the pending list counted a record at a time: a backend holding none of it
         // built the whole list, outside the call's budget
@@ -1089,12 +1089,12 @@ fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::o
             let schema = crate::descriptor::engine_schema_of(&view.desc);
             let mut terms = Vec::new();
             reserve(&mut terms, missing.len(), total);
-            terms.extend(missing.iter().map(|t| bitbm25::Query::Term(copy(t, total))));
-            let leaf = bitbm25::Pred::Leaf { field: b.field, query: bitbm25::Query::Or(terms), weight: bitbm25::Weighting::Bm25 };
+            terms.extend(missing.iter().map(|t| winnow::Query::Term(copy(t, total))));
+            let leaf = winnow::Pred::Leaf { field: b.field, query: winnow::Query::Or(terms), weight: winnow::Weighting::Bm25 };
             let mut parts = view.all_parts();
             reserve(&mut parts, held.len(), total);
-            parts.extend(held.into_iter().map(|p| bitbm25::Part::new(p.segment, None)));
-            let st = bitbm25::Search::in_schema(schema, parts, leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+            parts.extend(held.into_iter().map(|p| winnow::Part::new(p.segment, None)));
+            let st = winnow::Search::in_schema(schema, parts, leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
             let fs = st.fields.get(&b.field);
             let mut df = Vec::new();
             reserve(&mut df, missing.len(), total);
@@ -1109,11 +1109,11 @@ fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::o
         }
     }
     let df = &site.df.of;
-    engine(bitbm25::mark_scores(h, Some(&|t: &str| df.get(t).copied().unwrap_or(1))), total)
+    engine(winnow::mark_scores(h, Some(&|t: &str| df.get(t).copied().unwrap_or(1))), total)
 }
 
 /// The terms of `h`'s marks whose df isn't in `df`, each once, ascending.
-fn unseen(h: &bitbm25::Highlights, df: &Dfs, total: usize) -> Vec<String> {
+fn unseen(h: &winnow::Highlights, df: &Dfs, total: usize) -> Vec<String> {
     let mut missing: Vec<String> = Vec::new();
     for t in h.marks.iter().flat_map(|m| &m.terms).filter(|t| !df.of.contains_key(*t)) {
         if missing.is_empty() {
@@ -1128,20 +1128,20 @@ fn unseen(h: &bitbm25::Highlights, df: &Dfs, total: usize) -> Vec<String> {
 
 /// The fragments of `document` for the site's query: over the prefix the marks were read from;
 /// and the call's heap by its budget's count (`Highlights::heap`).
-fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str, u64) {
+fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<winnow::Fragment>, &'d str, u64) {
     let p = site.prepared.as_ref().expect("prepared");
-    let h = highlights_of(p, bitbm25::TextValue::One(document), true, cost::snippet(), 0, Some(&mut site.df));
+    let h = highlights_of(p, winnow::TextValue::One(document), true, cost::snippet(), 0, Some(&mut site.df));
     let marks = scored(site, &h, document.len());
     // the highlight's own tokens: the document is analyzed once
-    (engine(bitbm25::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), document.len()), &document[..h.read_bytes], h.heap)
+    (engine(winnow::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), document.len()), &document[..h.read_bytes], h.heap)
 }
 
-/// Refused past `bitbm25.highlight_memory_limit` before the fragments `f` are rendered: each
+/// Refused past `winnow.highlight_memory_limit` before the fragments `f` are rendered: each
 /// fragment's text HTML-escaped (6 bytes a byte at most) and its marks' tags, grown, on top of
 /// the call's heap so far (`heap`, which counted the fragments). A fragment can be longer than
 /// `max_num_chars` (one mark longer than it), so this is known only once they are cut. What the
 /// call site keeps (`df`) is let go where it doesn't fit beside them.
-fn html_room(f: &[&bitbm25::Fragment], start: &str, end: &str, heap: u64, bytes: usize, df: &mut Dfs) {
+fn html_room(f: &[&winnow::Fragment], start: &str, end: &str, heap: u64, bytes: usize, df: &mut Dfs) {
     use std::num::Saturating as S;
     let n = |k: usize| S(k as u64);
     let need = f.iter().map(|f| S(3) * (S(6) * n(f.range.len()) + n(f.marks.len()) * (n(start.len()) + n(end.len()))) + S(24)).fold(S(0), |a, b| a + b).0;
@@ -1165,9 +1165,9 @@ pub(crate) fn snippet(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, 
     let max = check_max(max.unwrap_or(150));
     let site = snippet_site(fcinfo, query, bound_to);
     let (f, text, heap) = fragments_of(site, document, max);
-    let best = bitbm25::best_fragment(&f)?;
+    let best = winnow::best_fragment(&f)?;
     html_room(&[best], start, end, heap, document.len(), &mut site.df);
-    visible(engine(bitbm25::fragment_html(text, best, start, end), document.len()))
+    visible(engine(winnow::fragment_html(text, best, start, end), document.len()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1182,11 +1182,11 @@ pub(crate) fn snippets(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>,
     };
     let site = snippet_site(fcinfo, query, bound_to);
     let (f, text, heap) = fragments_of(site, document, max);
-    let top = engine(bitbm25::top_fragments(&f, limit, offset, by_score), document.len());
+    let top = engine(winnow::top_fragments(&f, limit, offset, by_score), document.len());
     html_room(&top, start, end, heap, document.len(), &mut site.df);
     let mut out = Vec::new();
     reserve(&mut out, top.len(), document.len());
-    out.extend(top.into_iter().filter_map(|f| visible(engine(bitbm25::fragment_html(text, f, start, end), document.len()))));
+    out.extend(top.into_iter().filter_map(|f| visible(engine(winnow::fragment_html(text, f, start, end), document.len()))));
     Some(out)
 }
 
@@ -1196,7 +1196,7 @@ pub(crate) fn snippet_positions(fcinfo: pg_sys::FunctionCallInfo, document: Opti
     let document = document?;
     let (limit, offset) = (check_count("limit", limit), check_count("offset", offset).unwrap_or(0));
     let site = snippet_site(fcinfo, query, bound_to);
-    let h = marks_of(site.prepared.as_ref().expect("prepared"), bitbm25::TextValue::One(document), cost::positions());
+    let h = marks_of(site.prepared.as_ref().expect("prepared"), winnow::TextValue::One(document), cost::positions());
     let mut picked: Vec<std::ops::Range<usize>> = Vec::new();
     reserve(&mut picked, h.marks.len(), document.len());
     for m in &h.marks {
@@ -1250,7 +1250,7 @@ unsafe fn nodes(l: *mut pg_sys::List) -> Vec<*mut pg_sys::Node> {
     unsafe { PgList::<pg_sys::Node>::from_pg(l).ptrs().collect() }
 }
 
-/// `bitbm25_highlight_support`: a highlight or snippet call becomes its `_bound` twin when its
+/// `winnow_highlight_support`: a highlight or snippet call becomes its `_bound` twin when its
 /// document is an index field, with `query` given, or with `query` NULL and `==>`s of the
 /// statement found on its document (steps 1-4). Anything else is left unchanged.
 pub(crate) fn highlight_support(request: pgrx::Internal) -> pgrx::Internal {
@@ -1344,14 +1344,14 @@ unsafe fn only_query(queries: *mut pg_sys::Node) -> Option<*mut pg_sys::Node> {
     }
 }
 
-/// The function `fcall` calls, if it is one of `BINDABLE` in schema `bitbm25`: its name and
+/// The function `fcall` calls, if it is one of `BINDABLE` in schema `winnow`: its name and
 /// where its query argument is.
 unsafe fn bindable(fcall: *mut pg_sys::FuncExpr) -> Option<(&'static str, usize)> {
     // SAFETY: catalog lookups.
     unsafe {
         let ns = pg_sys::get_func_namespace((*fcall).funcid);
         let nsname = pg_sys::get_namespace_name(ns);
-        if nsname.is_null() || std::ffi::CStr::from_ptr(nsname) != c"bitbm25" {
+        if nsname.is_null() || std::ffi::CStr::from_ptr(nsname) != c"winnow" {
             return None;
         }
         let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*fcall).funcid)).to_str().ok()?;
@@ -1438,12 +1438,12 @@ unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> 
     }
 }
 
-/// `bitbm25.<name>(types)`, if it exists.
+/// `winnow.<name>(types)`, if it exists.
 unsafe fn own_function(name: &str, types: &[pg_sys::Oid]) -> Option<pg_sys::Oid> {
     // SAFETY: catalog lookup; the name strings are copied into the current context.
     unsafe {
         let mut names = PgList::<pg_sys::Node>::new();
-        for n in ["bitbm25", name] {
+        for n in ["winnow", name] {
             let c = std::ffi::CString::new(n).unwrap();
             names.push(pg_sys::makeString(pg_sys::pstrdup(c.as_ptr())).cast());
         }
@@ -1787,7 +1787,7 @@ pub(crate) struct Doc {
     pub(crate) base: Option<(*mut pg_sys::Query, i32, pg_sys::Oid, *mut pg_sys::Node)>,
 }
 
-/// A bitbm25 index that holds a document: its oid, the key column (1-based) that does, the path of a
+/// A winnow index that holds a document: its oid, the key column (1-based) that does, the path of a
 /// jsonb key, and the options it reads the document with.
 pub(crate) struct Held {
     pub(crate) index: pg_sys::Oid,
@@ -1912,11 +1912,11 @@ impl Doc {
         !self.chain.is_empty()
     }
 
-    /// The bitbm25 indexes of the document's base table that hold it: a plain column by attribute
+    /// The winnow indexes of the document's base table that hold it: a plain column by attribute
     /// number, an expression by `equal()` at varno 1, a jsonb sub-field by its column or as an
     /// expression of its own (a text field); retired indexes skipped; a partial index only when the
     /// quals imply its predicate. `kind`: a table's indexes, or a partitioned table's, which hold no
-    /// rows of their own (its partitions' do). `each` is told of every bitbm25 index of the table.
+    /// rows of their own (its partitions' do). `each` is told of every winnow index of the table.
     pub(crate) unsafe fn held(&self, kind: u8, mut each: impl FnMut(pg_sys::Oid)) -> Vec<Held> {
         let Some((bq, varno, relid, expr)) = self.base else { return Vec::new() };
         // SAFETY: catalog reads of a table and its indexes, locked as the planner holds them.
@@ -1928,7 +1928,7 @@ impl Doc {
             for v in PgList::<pg_sys::Var>::from_pg(pg_sys::pull_vars_of_level(whole, 0)).ptrs() {
                 (*v).varreturningtype = pg_sys::VarReturningType::VAR_RETURNING_DEFAULT;
             }
-            let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+            let am = pg_sys::get_index_am_oid(c"winnow".as_ptr(), true);
             let heap = pg_sys::table_open(relid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let indexes: Vec<pg_sys::Oid> = PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(heap)).iter_oid().collect();
             pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
@@ -1976,7 +1976,7 @@ impl Doc {
         }
     }
 
-    /// Step 4: the bitbm25 index of the document's base table holding it (as Lead's
+    /// Step 4: the winnow index of the document's base table holding it (as Lead's
     /// `find_matching_tin_index`), of `held`; two candidates with different settings raise
     /// `index-settings-conflict`.
     unsafe fn find_index(&self) -> Option<(pg_sys::Oid, i16, Option<Vec<String>>)> {
@@ -1990,7 +1990,7 @@ impl Doc {
         if let Some(other) = found.iter().find(|h| settings(h) != settings(first)) {
             let mut names = [rel_name(first.index), rel_name(other.index)];
             names.sort();
-            Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(self.base?.2)))
+            Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("winnow indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(self.base?.2)))
                 .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
                 .raise()
         }
@@ -2233,11 +2233,11 @@ impl Search<'_> {
                         }
                         return;
                     }
-                    // Query shape's `bitbm25.disjunction_max(boolean[], real)`: its alternatives
+                    // Query shape's `winnow.disjunction_max(boolean[], real)`: its alternatives
                     let f = node.cast::<pg_sys::FuncExpr>();
                     let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*f).funcid));
                     let ns = pg_sys::get_namespace_name(pg_sys::get_func_namespace((*f).funcid));
-                    if name == c"disjunction_max" && !ns.is_null() && std::ffi::CStr::from_ptr(ns) == c"bitbm25" {
+                    if name == c"disjunction_max" && !ns.is_null() && std::ffi::CStr::from_ptr(ns) == c"winnow" {
                         if let Some(&arr) = nodes((*f).args).first() {
                             if tag(arr) == T::T_ArrayExpr {
                                 nodes((*arr.cast::<pg_sys::ArrayExpr>()).elements).into_iter().for_each(|e| self.expr(e, positive));
@@ -2446,7 +2446,7 @@ pub(crate) fn notice_truncated(read_bytes: usize, document_bytes: usize, done: &
     }
     Diag::new("highlight-truncated", PgSqlErrorCode::ERRCODE_WARNING, format!("a document was {done} only in part"))
         .detail(format!("only the first {read_bytes} of {document_bytes} bytes of a document were {done} (the field's analyzer stacks tokens)"))
-        .hint("use bitbm25.highlight_info to see where; highlight an expression column with a non-stacking analysis, e.g. bitbm25.alias(body, 'plain')")
+        .hint("use winnow.highlight_info to see where; highlight an expression column with a non-stacking analysis, e.g. winnow.alias(body, 'plain')")
         .notice()
 }
 
@@ -2556,7 +2556,7 @@ unsafe extern "C-unwind" fn process_utility(
     })
 }
 
-/// `bitbm25.score_inspect` (spec): the terms a `score` call with this policy would score for
+/// `winnow.score_inspect` (spec): the terms a `score` call with this policy would score for
 /// `query` on the field, and their weights (`Rescore::weights`: `positive_weighted`'s, minus stop
 /// words and dense unpinned terms when `dense_ratio` is given, then the term edits), in term
 /// order, without scanning. NULL elements of `term_add`/`term_replace` are skipped, as `score`'s.
@@ -2581,15 +2581,15 @@ pub(crate) fn score_inspect(
     let elements = |a: Option<pgrx::Array<&str>>| a.map(|a| a.iter().flatten().map(str::to_string).collect::<Vec<_>>());
     let edit = match (elements(term_add), elements(term_replace)) {
         (Some(_), Some(_)) => crate::scan::variants::conflict(true),
-        (Some(a), None) => Some(bitbm25::TermEdit::Add(a)),
-        (None, Some(r)) => Some(bitbm25::TermEdit::Replace(r)),
+        (Some(a), None) => Some(winnow::TermEdit::Add(a)),
+        (None, Some(r)) => Some(winnow::TermEdit::Replace(r)),
         (None, None) => None,
     };
     let at = || crate::diag::EngineAt::Query { text: query, cursor: 0, relation: Some((b.heap, b.index)), column: None };
     let (q, weight) = crate::tinql::parse(&b.spec, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
-    let rel = crate::am::open_bitbm25_index(b.index);
+    let rel = crate::am::open_winnow_index(b.index);
     let stop_words = if dense_ratio.is_some() { crate::options::score_stop_words(&rel) } else { Vec::new() };
-    let policy = bitbm25::Policy { dense_ratio: dense_ratio.map(f64::from), stop_words, edit };
+    let policy = winnow::Policy { dense_ratio: dense_ratio.map(f64::from), stop_words, edit };
     let pinned = vec![q.pinned_terms().into_iter().map(str::to_string).collect::<std::collections::HashSet<String>>()];
     let view = crate::view::open_view(&rel);
     let schema = crate::descriptor::engine_schema_of(&view.desc);
@@ -2598,8 +2598,8 @@ pub(crate) fn score_inspect(
     let hidden = rls_applies(&index);
     let parts = if hidden { Vec::new() } else { view.all_parts() };
     let stop = |t: &str| dense_ratio.is_some() && policy.stop_words.iter().any(|s| s == t);
-    let rescore = bitbm25::Search::in_schema(schema.clone(), parts, bitbm25::Pred::Leaf { field: b.field, query: q.clone(), weight })
-        .and_then(|s| bitbm25::Rescore::new(&s, &schema, &policy, &pinned))
+    let rescore = winnow::Search::in_schema(schema.clone(), parts, winnow::Pred::Leaf { field: b.field, query: q.clone(), weight })
+        .and_then(|s| winnow::Rescore::new(&s, &schema, &policy, &pinned))
         .unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
     let weights = rescore.weights();
     if !hidden {
@@ -2707,7 +2707,7 @@ fn more_like(index: &PgRelation, docs: &[(BoundField, &str)], o: Mlt) -> Vec<Opt
             .relation(heap_of(index), index.oid())
             .raise()
     }
-    let rel = crate::am::open_bitbm25_index(index.oid());
+    let rel = crate::am::open_winnow_index(index.oid());
     let view = crate::view::open_view(&rel);
     let schema = crate::descriptor::engine_schema_of(&view.desc);
     // (doc, term, tf × idf, the first word that produced it)
@@ -2719,8 +2719,8 @@ fn more_like(index: &PgRelation, docs: &[(BoundField, &str)], o: Mlt) -> Vec<Opt
         if tf.is_empty() {
             continue;
         }
-        let q = bitbm25::Query::Or(tf.keys().cloned().map(bitbm25::Query::Term).collect());
-        let st = bitbm25::Search::in_schema(schema.clone(), view.all_parts(), bitbm25::Pred::Leaf { field: b.field, query: q, weight: bitbm25::Weighting::Bm25 })
+        let q = winnow::Query::Or(tf.keys().cloned().map(winnow::Query::Term).collect());
+        let st = winnow::Search::in_schema(schema.clone(), view.all_parts(), winnow::Pred::Leaf { field: b.field, query: q, weight: winnow::Weighting::Bm25 })
             .and_then(|s| s.stats())
             .unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         let fs = st.fields.get(&b.field).cloned().unwrap_or_default();
@@ -2759,7 +2759,7 @@ fn more_like(index: &PgRelation, docs: &[(BoundField, &str)], o: Mlt) -> Vec<Opt
     let best = picked.first().map_or(1.0, |p| p.2);
     let mut out: Vec<Vec<String>> = vec![Vec::new(); docs.len()];
     for (i, _, s, span) in picked {
-        let word = bitbm25::quote_term(&docs[i].1[span]);
+        let word = winnow::quote_term(&docs[i].1[span]);
         out[i].push(match o.boost {
             Some(bf) => format!("{word}^{}", s / best * bf),
             None => word,
@@ -2768,7 +2768,7 @@ fn more_like(index: &PgRelation, docs: &[(BoundField, &str)], o: Mlt) -> Vec<Opt
     out.into_iter().map(|w| (!w.is_empty()).then(|| format!("[{}]", w.join(" ")))).collect()
 }
 
-/// `bitbm25.more_like_this` (text): the TINQL list of `document`'s most characteristic terms on
+/// `winnow.more_like_this` (text): the TINQL list of `document`'s most characteristic terms on
 /// the field; `''` when none is written.
 pub(crate) fn more_like_this(index: PgRelation, document: &str, field: Option<&str>, path: Option<pgrx::Array<&str>>, o: MltOptions) -> String {
     let path = path.map(|p| text_elements(&p, "path"));
@@ -2777,7 +2777,7 @@ pub(crate) fn more_like_this(index: PgRelation, document: &str, field: Option<&s
     more_like(&index, &[(b, document)], o).pop().flatten().unwrap_or_default()
 }
 
-/// `bitbm25.more_like_this` (jsonb): `{"field": "text", ..}` selected together; the fields that
+/// `winnow.more_like_this` (jsonb): `{"field": "text", ..}` selected together; the fields that
 /// kept a term, each with its TINQL list.
 pub(crate) fn more_like_this_json(index: PgRelation, document: serde_json::Value, field: Option<&str>, path: Option<pgrx::Array<&str>>, o: MltOptions) -> serde_json::Value {
     if field.is_some() || path.is_some() {

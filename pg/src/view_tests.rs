@@ -11,15 +11,15 @@ mod tests {
 
     fn index(rows: usize) -> PgRelation {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
-        let docs = bitbm25::oracle::corpus(rows, 11, 30);
+        let docs = winnow::oracle::corpus(rows, 11, 30);
         let values: Vec<String> = docs.iter().enumerate().map(|(i, d)| format!("({i}, '{d}')")).collect();
         Spi::run(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
     }
 
-    fn hits(parts: Vec<bitbm25::Part>, word: &str) -> Vec<(u64, f32)> {
-        bitbm25::Search::new(parts, bitbm25::Query::Term(word.into())).unwrap().top_k(50).unwrap()
+    fn hits(parts: Vec<winnow::Part>, word: &str) -> Vec<(u64, f32)> {
+        winnow::Search::new(parts, winnow::Query::Term(word.into())).unwrap().top_k(50).unwrap()
     }
 
     #[pg_test]
@@ -36,7 +36,7 @@ mod tests {
     fn truncate_same_transaction() {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
         Spi::run("INSERT INTO t SELECT g, 'old words ' || g FROM generate_series(1, 500) g").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
         assert_eq!(hits(open_view(&idx()).all_parts(), "old").len(), 50);
         Spi::run("TRUNCATE t").unwrap();
@@ -56,7 +56,7 @@ mod tests {
     fn queries(k: i32) {
         Spi::run(&format!(
             "SELECT count(*) FROM t WHERE body ==> 't1 OR k{k}';
-             SELECT id FROM t WHERE body ==> 't1 OR k{k}' ORDER BY bitbm25.score(ctid) DESC LIMIT 5;
+             SELECT id FROM t WHERE body ==> 't1 OR k{k}' ORDER BY winnow.score(ctid) DESC LIMIT 5;
              SELECT id FROM t WHERE body ==> 't1 OR k{k}'"
         ))
         .unwrap();
@@ -95,7 +95,7 @@ mod tests {
         };
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
         fill("old");
-        let create = "CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')";
+        let create = "CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')";
         Spi::run(create).unwrap();
         assert_eq!((count("old"), count("new")), (100, 0));
         let a = state();
@@ -138,12 +138,12 @@ mod tests {
             let e = crate::diag::catching(f).expect_err(what);
             assert!(e.contains("corrupt"), "{what}: {e}");
         };
-        refused("verify", &|| Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap());
+        refused("verify", &|| Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap());
         refused("a flush", &|| crate::test_helpers::flush_all("t_idx"));
         refused("VACUUM's cleanup", &|| crate::test_helpers::cleanup("t_idx"));
         refused("VACUUM's bulk delete", &|| drop(crate::test_helpers::bulk_delete("t_idx", &Default::default())));
-        refused("segment_count", &|| Spi::run("SELECT bitbm25.segment_count('t_idx'::regclass)").unwrap());
-        refused("index_info", &|| Spi::run("SELECT bitbm25.index_info('t_idx'::regclass)").unwrap());
+        refused("segment_count", &|| Spi::run("SELECT winnow.segment_count('t_idx'::regclass)").unwrap());
+        refused("index_info", &|| Spi::run("SELECT winnow.index_info('t_idx'::regclass)").unwrap());
         crate::view::forget(&idx);
         refused("a cold query", &|| drop(count("t1")));
     }
@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(manifest_reads(|| queries(3)).0, 0, "kept again");
     }
 
-    #[pg_test(error = "the index was built by another version of pg_bitbm25; run REINDEX")]
+    #[pg_test(error = "the index was built by another version of pg_winnow; run REINDEX")]
     fn reindex_needed_on_version_change() {
         let idx = index(100);
         let mut d = (*crate::descriptor::read_descriptor(&idx, &crate::page::meta::read_meta(&idx))).clone();
@@ -173,7 +173,7 @@ mod tests {
         open_view(&idx);
     }
 
-    /// `bitbm25.cache_bytes`: the bytes of the index's cache files, what it takes on disk beside its pages.
+    /// `winnow.cache_bytes`: the bytes of the index's cache files, what it takes on disk beside its pages.
     #[pg_test]
     fn cache_bytes_counts_the_cache_files() {
         let idx = index(3000);
@@ -182,29 +182,29 @@ mod tests {
         let paths: Vec<_> = crate::testing::manifest_of("t_idx").segments.iter().map(|e| crate::cache::segment_path(&idx, meta.incarnation, e)).collect();
         let files: u64 = paths.iter().map(|p| std::fs::metadata(p).expect("seeded by the build").len()).sum();
         assert!(files > 0);
-        assert_eq!(Spi::get_one::<i64>("SELECT bitbm25.cache_bytes('t_idx'::regclass)").unwrap(), Some(files as i64));
+        assert_eq!(Spi::get_one::<i64>("SELECT winnow.cache_bytes('t_idx'::regclass)").unwrap(), Some(files as i64));
         // a missing one is built on demand, as before
         std::fs::remove_file(&paths[0]).unwrap();
         let _ = open_view(&idx);
-        assert_eq!(Spi::get_one::<i64>("SELECT bitbm25.cache_bytes('t_idx'::regclass)").unwrap(), Some(files as i64));
+        assert_eq!(Spi::get_one::<i64>("SELECT winnow.cache_bytes('t_idx'::regclass)").unwrap(), Some(files as i64));
     }
 
-    /// The SQL functions that take an index read its pages only if it is a bitbm25 index.
-    #[pg_test(error = "\"t\" is not a bitbm25 index")]
+    /// The SQL functions that take an index read its pages only if it is a winnow index.
+    #[pg_test(error = "\"t\" is not a winnow index")]
     fn cache_bytes_refuses_a_table() {
         let _ = index(10);
-        Spi::run("SELECT bitbm25.cache_bytes('t'::regclass)").unwrap();
+        Spi::run("SELECT winnow.cache_bytes('t'::regclass)").unwrap();
     }
 
-    #[pg_test(error = "\"t_btree\" is not a bitbm25 index")]
+    #[pg_test(error = "\"t_btree\" is not a winnow index")]
     fn verify_refuses_another_index() {
         let _ = index(10);
-        Spi::run("CREATE INDEX t_btree ON t (id); SELECT bitbm25.verify('t_btree'::regclass)").unwrap();
+        Spi::run("CREATE INDEX t_btree ON t (id); SELECT winnow.verify('t_btree'::regclass)").unwrap();
     }
 
     #[pg_test(error = "permission denied for function cache_bytes")]
     fn cache_bytes_is_not_for_public() {
         let _ = index(10);
-        Spi::run("CREATE ROLE bitbm25_sizer; SET ROLE bitbm25_sizer; SELECT bitbm25.cache_bytes('t_idx'::regclass)").unwrap();
+        Spi::run("CREATE ROLE winnow_sizer; SET ROLE winnow_sizer; SELECT winnow.cache_bytes('t_idx'::regclass)").unwrap();
     }
 }

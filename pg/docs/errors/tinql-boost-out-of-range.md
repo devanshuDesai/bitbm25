@@ -10,7 +10,7 @@ a boost must be finite and between -10000 and 10000, not <factor as written>
 
 ## Causes
 
-A boost `^N` (or a constant score `^=c`) whose number, read as a 32-bit float, is above 10000 either way or not finite (`^10001`, `^1e5`, `^1e39`). TIN's range is 0 to 10000; pg_bitbm25 also takes negative factors down to -10000 (ParadeDB's negative boosts).
+A boost `^N` (or a constant score `^=c`) whose number, read as a 32-bit float, is above 10000 either way or not finite (`^10001`, `^1e5`, `^1e39`). TIN's range is 0 to 10000; pg_winnow also takes negative factors down to -10000 (ParadeDB's negative boosts).
 
 ## Diagnose
 
@@ -25,6 +25,6 @@ Write a factor between -10000 and 10000: `title ==> 'shoes^2'`, `body ==> '(chea
 ```
 ERROR:  a boost must be finite and between -10000 and 10000, not 10001
 DETAIL:  factor = 10001
-HINT:  TIN's range is 0 to 10000 (negative down to -10000 here); write a smaller factor.  See bitbm25 error tinql-boost-out-of-range.
-CONTEXT:  bitbm25 query text, character 2: a^10001
+HINT:  TIN's range is 0 to 10000 (negative down to -10000 here); write a smaller factor.  See winnow error tinql-boost-out-of-range.
+CONTEXT:  winnow query text, character 2: a^10001
 ```

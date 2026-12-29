@@ -42,7 +42,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("metapage-full", include_str!("../docs/errors/metapage-full.md")),
     ("mlt-option-invalid", include_str!("../docs/errors/mlt-option-invalid.md")),
     ("mlt-terms-dropped", include_str!("../docs/errors/mlt-terms-dropped.md")),
-    ("not-a-bitbm25-index", include_str!("../docs/errors/not-a-bitbm25-index.md")),
+    ("not-a-winnow-index", include_str!("../docs/errors/not-a-winnow-index.md")),
     ("not-supported-yet", include_str!("../docs/errors/not-supported-yet.md")),
     ("operator-without-index", include_str!("../docs/errors/operator-without-index.md")),
     ("option-invalid", include_str!("../docs/errors/option-invalid.md")),
@@ -96,7 +96,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("weight-out-of-range", include_str!("../docs/errors/weight-out-of-range.md")),
 ];
 
-/// `bitbm25.explain_error`: the page of error `id`; for an unknown id, every id, one per line,
+/// `winnow.explain_error`: the page of error `id`; for an unknown id, every id, one per line,
 /// sorted.
 pub(crate) fn explain_error(id: &str) -> String {
     match ERROR_PAGES.iter().find(|(i, _)| *i == id) {
@@ -109,7 +109,7 @@ pub(crate) fn explain_error(id: &str) -> String {
     }
 }
 
-/// `bitbm25.explain_query`: what the scan does with `query` on one field of `index` (spec
+/// `winnow.explain_query`: what the scan does with `query` on one field of `index` (spec
 /// "Inspection"): the analysis in force, the lowered tree, each pattern's expansion, each scored
 /// term's `df` and weight, and the field's statistics. A query that doesn't parse is returned as
 /// `{"error": {"id", "span", "message", "hint"}}`. Under row-level security the data derived from
@@ -117,7 +117,7 @@ pub(crate) fn explain_error(id: &str) -> String {
 pub(crate) fn explain_query(index: PgRelation, query: &str, field: Option<&str>, path: Option<pgrx::Array<&str>>) -> pgrx::JsonB {
     let path = path.map(|p| crate::functions::text_elements(&p, "path"));
     let b = crate::functions::resolve_field(index.oid(), field, path.as_deref());
-    let rel = crate::am::open_bitbm25_index(b.index);
+    let rel = crate::am::open_winnow_index(b.index);
     let hidden = crate::functions::rls_applies(&rel);
     let s = &b.spec;
     let names = crate::synonyms::field_names(&rel, &crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel)));
@@ -139,17 +139,17 @@ pub(crate) fn explain_query(index: PgRelation, query: &str, field: Option<&str>,
         }
     };
     // `(q)^=c`: every matching row scores c, whatever its terms (query-shape ruling 25)
-    if let bitbm25::Weighting::Constant(c) = weight {
+    if let winnow::Weighting::Constant(c) = weight {
         out["constant"] = json!(c);
     }
     let view = crate::view::open_view(&rel);
     let schema = crate::descriptor::engine_schema_of(&view.desc);
-    let ex = bitbm25::explain(schema, view.all_parts(), b.field, &q)
+    let ex = winnow::explain(schema, view.all_parts(), b.field, &q)
         .unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: Some((b.heap, b.index)), column: None }));
     out["tree"] = node(&ex.tree);
     // the written query: its syntax tree and each word's fate (the parse above succeeded, so this
     // one does)
-    let o = bitbm25::outline(crate::tinql::search_analyzer(s), s.gaps, query, &crate::tinql::options(s))
+    let o = winnow::outline(crate::tinql::search_analyzer(s), s.gaps, query, &crate::tinql::options(s))
         .unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: Some((b.heap, b.index)), column: None }));
     out["syntax"] = syntax(&o.tree);
     out["words"] = o.words.iter().map(|w| json!({"text": w.text, "span": [w.span.start, w.span.end], "tokens": w.tokens, "became": w.became, "reason": w.reason})).collect();
@@ -167,8 +167,8 @@ pub(crate) fn explain_query(index: PgRelation, query: &str, field: Option<&str>,
 /// A parse failure as data: our id (the engine id mapped as the scan maps it), the span of the
 /// query text it is about, the message and the HINT.
 fn parse_error(e: &std::io::Error) -> Value {
-    match bitbm25::diagnostic(e) {
-        Some(bitbm25::Diagnostic::Refused { id, construct, span, .. }) => {
+    match winnow::diagnostic(e) {
+        Some(winnow::Diagnostic::Refused { id, construct, span, .. }) => {
             let (_, ours, hint) = crate::diag::engine_mapping(id, true);
             json!({"id": ours, "span": span.as_ref().map(|r| json!([r.start, r.end])), "message": construct, "hint": hint})
         }
@@ -176,11 +176,11 @@ fn parse_error(e: &std::io::Error) -> Value {
     }
 }
 
-fn syntax(n: &bitbm25::OutlineNode) -> Value {
+fn syntax(n: &winnow::OutlineNode) -> Value {
     json!({"kind": n.kind, "span": [n.span.start, n.span.end], "kids": n.kids.iter().map(syntax).collect::<Vec<_>>()})
 }
 
-fn node(n: &bitbm25::ExplainNode) -> Value {
+fn node(n: &winnow::ExplainNode) -> Value {
     json!({"kind": n.kind, "tinql": n.tinql, "span": n.span.as_ref().map(|r| json!([r.start, r.end])), "kids": n.kids.iter().map(node).collect::<Vec<_>>()})
 }
 
@@ -195,10 +195,10 @@ fn text_list(sql: &str) -> Vec<String> {
     Spi::connect(|c| c.select(sql, Some(1), &[])?.first().get_one::<Vec<Option<String>>>()).ok().flatten().unwrap_or_default().into_iter().flatten().collect()
 }
 
-/// `bitbm25.segment_count`: the segments the index's manifest lists, under `index_info`'s
+/// `winnow.segment_count`: the segments the index's manifest lists, under `index_info`'s
 /// privilege check.
 pub(crate) fn segment_count(index: PgRelation) -> i64 {
-    let rel = crate::am::open_bitbm25_index(index.oid());
+    let rel = crate::am::open_winnow_index(index.oid());
     // SAFETY: an open index's pg_index row.
     let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
     crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
@@ -208,15 +208,15 @@ pub(crate) fn segment_count(index: PgRelation) -> i64 {
 /// What `index_info` opens a segment for: its schema, if it is one of those listed, and the key range
 /// its bounds place it in (`Ranges::place`), with `partition_by`.
 struct Opened {
-    schema: Option<bitbm25::SchemaId>,
+    schema: Option<winnow::SchemaId>,
     range: Option<u16>,
 }
 
-/// `bitbm25.index_info`: what the index is and holds (spec "Inspection"): its options as stored
+/// `winnow.index_info`: what the index is and holds (spec "Inspection"): its options as stored
 /// and as built, fields and columns, discovered jsonb paths (hidden under row-level security,
 /// R38), generation, segments, pending list, merge debt, metapage claims and cache files.
 pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
-    let rel = crate::am::open_bitbm25_index(index.oid());
+    let rel = crate::am::open_winnow_index(index.oid());
     // SAFETY: an open index's pg_index row.
     let (heap, nkeys) = unsafe { ((*(*rel.as_ptr()).rd_index).indrelid, (*(*rel.as_ptr()).rd_index).indnkeyatts) };
     crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
@@ -232,7 +232,7 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
         for (i, e) in m.segments[..n].iter().enumerate() {
             pgrx::check_for_interrupts();
             let seg = crate::cache::ensure(&rel, meta.incarnation, meta.blocks, e, crate::cache::Build::WaitForBuilder)?;
-            let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| seg.column_bounds(c as u16)).collect();
+            let bounds: Vec<winnow::ColumnBounds> = cols.iter().map(|&c| seg.column_bounds(c as u16)).collect();
             segments.push(Opened { schema: (i < SEGMENTS_LISTED).then(|| seg.info().schema), range: d.ranges.as_ref().and_then(|r| r.place(&bounds)) });
         }
         Ok((meta.clone(), m, d, segments))
@@ -342,7 +342,7 @@ fn partition_by_info(m: &crate::page::manifest::Manifest, segments: &[Opened], d
             None => unplaced += e.rows,
         }
     }
-    let tuple = |cut: &[bitbm25::Value]| -> Value { if hidden { Value::Null } else { Value::Array(cut.iter().zip(&keys).map(|(v, k)| key_json(v, k.pg_type)).collect()) } };
+    let tuple = |cut: &[winnow::Value]| -> Value { if hidden { Value::Null } else { Value::Array(cut.iter().zip(&keys).map(|(v, k)| key_json(v, k.pg_type)).collect()) } };
     let count_of = |n: u64| -> Value { if hidden { Value::Null } else { json!(n) } };
     let list: Vec<Value> = (0..count)
         .map(|i| {
@@ -363,8 +363,8 @@ fn partition_by_info(m: &crate::page::manifest::Manifest, segments: &[Opened], d
 /// A key value as JSON: integers, booleans and finite floats as themselves, every other value as
 /// text, exact (numerics and dates as Postgres prints them, NaN and the infinities as Postgres
 /// names them).
-fn key_json(v: &bitbm25::Value, t: pg_sys::Oid) -> Value {
-    use bitbm25::Value as V;
+fn key_json(v: &winnow::Value, t: pg_sys::Oid) -> Value {
+    use winnow::Value as V;
     let output = |d: pg_sys::Datum| -> Value {
         // SAFETY: the type's output function on a datum of that type (a pass-by-value one).
         unsafe {
@@ -388,20 +388,20 @@ fn key_json(v: &bitbm25::Value, t: pg_sys::Oid) -> Value {
     }
 }
 
-/// `bitbm25.verify`: 0b's checks of every chain (`deep`: every term re-encoded; else checksums
+/// `winnow.verify`: 0b's checks of every chain (`deep`: every term re-encoded; else checksums
 /// and layout), after the caller's `SELECT` is checked.
 pub(crate) fn verify(index: PgRelation, deep: bool) {
-    let rel = crate::am::open_bitbm25_index(index.oid());
+    let rel = crate::am::open_winnow_index(index.oid());
     // SAFETY: an open index's pg_index row.
     let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
     crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
     crate::verify::verify(rel.oid(), deep)
 }
 
-/// `bitbm25.cache_bytes`: the bytes of the index's cache files; 0 before any backend has mapped
+/// `winnow.cache_bytes`: the bytes of the index's cache files; 0 before any backend has mapped
 /// it.
 pub(crate) fn cache_bytes(index: PgRelation) -> i64 {
-    let rel = crate::am::open_bitbm25_index(index.oid());
+    let rel = crate::am::open_winnow_index(index.oid());
     // SAFETY: an open index's pg_index row.
     let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
     crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());

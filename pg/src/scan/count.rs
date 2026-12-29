@@ -8,7 +8,7 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use bitbm25::{Agg, AggParts, AggState, Aggregated, Group, GroupKey, Part, Search, Value, Visibility};
+use winnow::{Agg, AggParts, AggState, Aggregated, Group, GroupKey, Part, Search, Value, Visibility};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
@@ -22,12 +22,12 @@ use crate::scan::spill::LogTapes;
 use crate::view::View;
 use crate::scan::Elements;
 
-/// Heap rows fetched by counts in this backend (`bitbm25.test_heap_fetches`).
+/// Heap rows fetched by counts in this backend (`winnow.test_heap_fetches`).
 pub(crate) static HEAP_FETCHES: AtomicU64 = AtomicU64::new(0);
 /// Full counts this backend's count scans made (for tests).
 pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
 /// Counts and aggregates this backend corrected for rows excluded while they ran, without a new
-/// pass (`newly_excluded`; `bitbm25.measure_count_corrections`).
+/// pass (`newly_excluded`; `winnow.measure_count_corrections`).
 #[cfg(feature = "measure")]
 pub(crate) static CORRECTIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -38,12 +38,12 @@ fn corrected() {
 }
 
 pub(crate) static mut PATH_METHODS: pg_sys::CustomPathMethods =
-    pg_sys::CustomPathMethods { CustomName: c"bitbm25 count".as_ptr(), PlanCustomPath: Some(plan), ReparameterizeCustomPathByChild: None };
+    pg_sys::CustomPathMethods { CustomName: c"winnow count".as_ptr(), PlanCustomPath: Some(plan), ReparameterizeCustomPathByChild: None };
 
-static mut SCAN_METHODS: pg_sys::CustomScanMethods = pg_sys::CustomScanMethods { CustomName: c"bitbm25 count".as_ptr(), CreateCustomScanState: Some(create_state) };
+static mut SCAN_METHODS: pg_sys::CustomScanMethods = pg_sys::CustomScanMethods { CustomName: c"winnow count".as_ptr(), CreateCustomScanState: Some(create_state) };
 
 static mut EXEC_METHODS: pg_sys::CustomExecMethods = pg_sys::CustomExecMethods {
-    CustomName: c"bitbm25 count".as_ptr(),
+    CustomName: c"winnow count".as_ptr(),
     BeginCustomScan: Some(begin),
     ExecCustomScan: Some(exec),
     EndCustomScan: Some(end),
@@ -111,14 +111,14 @@ unsafe extern "C-unwind" fn plan(
     }
 }
 
-/// `bitbm25.window_value(slot, NULL::type)`, the placeholder for window aggregate `slot` (`f`).
+/// `winnow.window_value(slot, NULL::type)`, the placeholder for window aggregate `slot` (`f`).
 unsafe fn window_value(slot: usize, f: *mut pg_sys::WindowFunc) -> *mut pg_sys::Node {
     // SAFETY: nodes made as their make functions make them.
     unsafe {
         let mut args = PgList::<pg_sys::Node>::new();
         args.push(pg_sys::makeConst(pg_sys::INT4OID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(slot as i32), false, true).cast());
         args.push(pg_sys::makeNullConst((*f).wintype, -1, (*f).wincollid).cast());
-        let func = crate::scan::window_value_function().expect("bitbm25.window_value exists with the extension");
+        let func = crate::scan::window_value_function().expect("winnow.window_value exists with the extension");
         pg_sys::makeFuncExpr(func, (*f).wintype, args.into_pg(), (*f).wincollid, (*f).wincollid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL).cast()
     }
 }
@@ -520,7 +520,7 @@ unsafe fn values(s: *mut CountState, inner: &CountInner) -> Vec<Option<(pg_sys::
 }
 
 /// The engine's predicate over `view`, under its descriptor.
-unsafe fn pred_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], view: &View) -> (bitbm25::Pred, std::sync::Arc<bitbm25::Schema>, crate::scan::exec::LeafTexts) {
+unsafe fn pred_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], view: &View) -> (winnow::Pred, std::sync::Arc<winnow::Schema>, crate::scan::exec::LeafTexts) {
     // SAFETY: our node.
     let (pred, schema, _, texts) = unsafe { preds_for(s, inner, values, view, &[]) };
     (pred, schema, texts)
@@ -529,7 +529,7 @@ unsafe fn pred_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_
 /// The engine's predicate over `view`, the aggregates `asked` with each FILTER the engine's
 /// `Filtered` (a FILTER's tree is the scan's with its own top: the same leaves and values), and
 /// the scan predicate's leaf texts, where its build errors are raised.
-unsafe fn preds_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], view: &View, asked: &[(Agg, Option<PlanPred>)]) -> (bitbm25::Pred, std::sync::Arc<bitbm25::Schema>, Vec<Agg>, crate::scan::exec::LeafTexts) {
+unsafe fn preds_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], view: &View, asked: &[(Agg, Option<PlanPred>)]) -> (winnow::Pred, std::sync::Arc<winnow::Schema>, Vec<Agg>, crate::scan::exec::LeafTexts) {
     let schema = crate::descriptor::engine_schema_of(&view.desc);
     // SAFETY: our node's open relations.
     let relation = unsafe { Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
@@ -580,7 +580,7 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
                 let schema = crate::descriptor::engine_schema_of(&view.desc);
                 let at = EngineAt::Query { text, cursor: cursor_position((*s).css.ss.ps.state, inner.carets[leaf.query as usize]), relation: Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)), column: Some(crate::scan::exec::leaf_column(&view.desc, 0)) };
                 let (query, weight) = crate::tinql::parse(&schema.fields[0], text).unwrap_or_else(|e| raise_engine(e, at));
-                let search = Search::new(parts, bitbm25::Pred::Leaf { field: 0, query, weight }).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
+                let search = Search::new(parts, winnow::Pred::Leaf { field: 0, query, weight }).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
                     Some(_) => raise_engine(e, at),
                     None => raise(e),
                 });
@@ -592,7 +592,7 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
         for attempt in 0..3 {
             let view = crate::view::open_view(&rel);
             if attempt == 0 {
-                crate::inject::injection_point(c"bitbm25-count-before-vm");
+                crate::inject::injection_point(c"winnow-count-before-vm");
             }
             let mut vis = HeapVisibility::new((*s).heap, snapshot, true).counting(inner.counting.is_some());
             PASSES.fetch_add(1, Relaxed);
@@ -647,7 +647,7 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
         for attempt in 0..3 {
             let view = crate::view::open_view(&rel);
             if attempt == 0 {
-                crate::inject::injection_point(c"bitbm25-count-before-vm");
+                crate::inject::injection_point(c"winnow-count-before-vm");
             }
             let mut vis = HeapVisibility::new((*s).heap, snapshot, true).counting(inner.counting.is_some());
             PASSES.fetch_add(1, Relaxed);
@@ -991,7 +991,7 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
             // each execution's memory in a context reset at the next rescan
             let query = (*(*node).ss.ps.state).es_query_cxt;
             if inner.cx == query {
-                inner.cx = pg_sys::AllocSetContextCreateExtended(query, c"bitbm25 count run".as_ptr(), 0, 1024, 8 * 1024 * 1024);
+                inner.cx = pg_sys::AllocSetContextCreateExtended(query, c"winnow count run".as_ptr(), 0, 1024, 8 * 1024 * 1024);
             } else {
                 pg_sys::MemoryContextReset(inner.cx);
             }

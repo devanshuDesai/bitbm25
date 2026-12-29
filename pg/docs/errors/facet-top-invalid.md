@@ -2,9 +2,9 @@
 
 ## Message
 
-bitbm25.facet's top must be 0 or more, not N
+winnow.facet's top must be 0 or more, not N
 
-bitbm25.facet's top must be the same for every row, not A and then B
+winnow.facet's top must be the same for every row, not A and then B
 
 ## SQLSTATE
 
@@ -12,7 +12,7 @@ bitbm25.facet's top must be the same for every row, not A and then B
 
 ## Causes
 
-`bitbm25.facet(value, top)` keeps the `top` buckets with the highest counts and sums the rest into
+`winnow.facet(value, top)` keeps the `top` buckets with the highest counts and sums the rest into
 `"other"`. A negative `top` has no meaning; `NULL` (or the one-argument form) means every bucket.
 `top` is read from the first row the aggregate counts, so a `top` that changes from row to row (a
 column, or an expression over one) has no single meaning either.
@@ -32,6 +32,6 @@ Pass a constant `top` of 0 or more, or `NULL` for every bucket.
 ## Example
 
 ```
-ERROR:  bitbm25.facet's top must be 0 or more, not -1
-HINT:  Pass a top of 0 or more (the same for every row), or NULL for every bucket.  See bitbm25 error facet-top-invalid.
+ERROR:  winnow.facet's top must be 0 or more, not -1
+HINT:  Pass a top of 0 or more (the same for every row), or NULL for every bucket.  See winnow error facet-top-invalid.
 ```

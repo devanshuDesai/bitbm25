@@ -1,11 +1,11 @@
--- pg_bitbm25 0.1.0 -> 0.1.1: the inserter's merge (the merge_on_insert index option).
+-- pg_winnow 0.1.0 -> 0.1.1: the inserter's merge (the merge_on_insert index option).
 -- The option itself, and the index method's aminsertcleanup, come with the library; these are
 -- the version's new functions, and the planner support that `==>` and the bound calls have since, as
 -- CREATE EXTENSION at 0.1.1 defines them (t/059 compares the two).
 
-\echo Use "ALTER EXTENSION pg_bitbm25 UPDATE TO '0.1.1'" to load this file. \quit
+\echo Use "ALTER EXTENSION pg_winnow UPDATE TO '0.1.1'" to load this file. \quit
 
-CREATE FUNCTION bitbm25."backend_merges"() RETURNS TABLE (
+CREATE FUNCTION winnow."backend_merges"() RETURNS TABLE (
 	"attempts" bigint,  /* i64 */
 	"merges" bigint,  /* i64 */
 	"no_run" bigint,  /* i64 */
@@ -43,7 +43,7 @@ STRICT VOLATILE PARALLEL RESTRICTED
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'backend_merges_wrapper';
 
-CREATE FUNCTION bitbm25."segment_count"(
+CREATE FUNCTION winnow."segment_count"(
 	"index" regclass /* pgrx :: PgRelation */
 ) RETURNS bigint /* i64 */
 STRICT STABLE PARALLEL SAFE
@@ -51,18 +51,18 @@ LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'segment_count_wrapper';
 
 -- (Some builds that called themselves 0.1.0 had this one already.)
-CREATE OR REPLACE FUNCTION bitbm25."backend_flushes"() RETURNS bigint /* i64 */
+CREATE OR REPLACE FUNCTION winnow."backend_flushes"() RETURNS bigint /* i64 */
 STRICT VOLATILE PARALLEL RESTRICTED
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'backend_flushes_wrapper';
 
 -- `==>` on a document that no scan of its query level returns: the planner asks its support function.
-CREATE FUNCTION bitbm25.match_support(internal) RETURNS internal IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'bitbm25_match_support';
-ALTER FUNCTION bitbm25_match(text, text) SUPPORT bitbm25.match_support;
-ALTER FUNCTION bitbm25_match_array(text[], text) SUPPORT bitbm25.match_support;
+CREATE FUNCTION winnow.match_support(internal) RETURNS internal IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'winnow_match_support';
+ALTER FUNCTION winnow_match(text, text) SUPPORT winnow.match_support;
+ALTER FUNCTION winnow_match_array(text[], text) SUPPORT winnow.match_support;
 
 -- `==> ANY (array)` on each row, outside WHERE and ON.
-CREATE FUNCTION bitbm25."match_bound"(
+CREATE FUNCTION winnow."match_bound"(
 	"document" TEXT, /* Option < & str > */
 	"queries" TEXT[], /* Option < pgrx :: Array < & str > > */
 	"index" oid, /* Option < pg_sys :: Oid > */
@@ -72,7 +72,7 @@ STABLE PARALLEL SAFE
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'match_bound_any_wrapper';
 
-CREATE FUNCTION bitbm25."match_bound"(
+CREATE FUNCTION winnow."match_bound"(
 	"document" TEXT[], /* Option < pgrx :: Array < & str > > */
 	"queries" TEXT[], /* Option < pgrx :: Array < & str > > */
 	"index" oid, /* Option < pg_sys :: Oid > */
@@ -82,7 +82,7 @@ STABLE PARALLEL SAFE
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'match_bound_array_any_wrapper';
 
-CREATE FUNCTION bitbm25."match_bound_part"(
+CREATE FUNCTION winnow."match_bound_part"(
 	"document" TEXT, /* Option < & str > */
 	"queries" TEXT[], /* Option < pgrx :: Array < & str > > */
 	"tableoid" oid, /* Option < pg_sys :: Oid > */
@@ -93,7 +93,7 @@ STABLE PARALLEL SAFE
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'match_bound_part_any_wrapper';
 
-CREATE FUNCTION bitbm25."match_bound_part"(
+CREATE FUNCTION winnow."match_bound_part"(
 	"document" TEXT[], /* Option < pgrx :: Array < & str > > */
 	"queries" TEXT[], /* Option < pgrx :: Array < & str > > */
 	"tableoid" oid, /* Option < pg_sys :: Oid > */
@@ -104,17 +104,17 @@ STABLE PARALLEL SAFE
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'match_bound_part_array_any_wrapper';
 
-ALTER FUNCTION bitbm25.match_bound(text, text[], oid, int2) SUPPORT bitbm25.match_bound_support;
-ALTER FUNCTION bitbm25.match_bound(text[], text[], oid, int2) SUPPORT bitbm25.match_bound_support;
-ALTER FUNCTION bitbm25.match_bound_part(text, text[], oid, oid, int2) SUPPORT bitbm25.match_bound_support;
-ALTER FUNCTION bitbm25.match_bound_part(text[], text[], oid, oid, int2) SUPPORT bitbm25.match_bound_support;
+ALTER FUNCTION winnow.match_bound(text, text[], oid, int2) SUPPORT winnow.match_bound_support;
+ALTER FUNCTION winnow.match_bound(text[], text[], oid, int2) SUPPORT winnow.match_bound_support;
+ALTER FUNCTION winnow.match_bound_part(text, text[], oid, oid, int2) SUPPORT winnow.match_bound_support;
+ALTER FUNCTION winnow.match_bound_part(text[], text[], oid, oid, int2) SUPPORT winnow.match_bound_support;
 
 -- A highlight or snippet call that the planner bound to an index is bound again by the query it is in.
 DO $$ DECLARE f regprocedure; BEGIN
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
-           WHERE p.pronamespace = 'bitbm25'::regnamespace
+           WHERE p.pronamespace = 'winnow'::regnamespace
              AND p.proname IN ('highlight_bound', 'highlight_ansi_bound', 'highlight_info_bound', 'snippet_bound', 'snippets_bound', 'snippet_positions_bound')
-  LOOP EXECUTE format('ALTER FUNCTION %s SUPPORT bitbm25_highlight_support', f); END LOOP;
+  LOOP EXECUTE format('ALTER FUNCTION %s SUPPORT winnow_highlight_support', f); END LOOP;
 END $$;
 
 -- The rule docs/upgrading.md gives, where the operator runs the update (review M5, item D): 0.1.0
@@ -123,8 +123,8 @@ END $$;
 -- runs with client_min_messages at least WARNING.
 DO $$
 BEGIN
-	RAISE WARNING 'pg_bitbm25 0.1.1: restart Postgres before any bitbm25 index is written, unless it was restarted after the new library was installed'
+	RAISE WARNING 'pg_winnow 0.1.1: restart Postgres before any winnow index is written, unless it was restarted after the new library was installed'
 		USING DETAIL = 'Sessions that started before the install still run 0.1.0, which has no build check, so 0.1.1 can''t refuse their writes. Two builds that write one index can list a merge''s rows twice until REINDEX, or lose pages.',
-			HINT = 'See docs/upgrading.md in pg_bitbm25.';
+			HINT = 'See docs/upgrading.md in pg_winnow.';
 END
 $$;

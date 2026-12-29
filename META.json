@@ -1,14 +1,14 @@
 {
-  "name": "pg_bitbm25",
-  "abstract": "Exact-BM25 full-text search for Postgres: an index access method on the bitbm25 engine",
-  "description": "An index access method that answers full-text queries with exact BM25 scores. CREATE EXTENSION pg_bitbm25 needs no preloading and no settings. Builds with Rust and cargo-pgrx 0.20.1 (see pg/README.md, Installing).",
+  "name": "pg_winnow",
+  "abstract": "Exact-BM25 full-text search for Postgres: an index access method on the winnow engine",
+  "description": "An index access method that answers full-text queries with exact BM25 scores. CREATE EXTENSION pg_winnow needs no preloading and no settings. Builds with Rust and cargo-pgrx 0.20.1 (see pg/README.md, Installing).",
   "version": "0.1.1",
-  "maintainer": ["pg_bitbm25 packager <packager@example.invalid>"],
+  "maintainer": ["pg_winnow packager <packager@example.invalid>"],
   "license": ["mit", "apache_2_0"],
   "provides": {
-    "pg_bitbm25": {
+    "pg_winnow": {
       "abstract": "Exact-BM25 full-text search index",
-      "file": "pg/pg_bitbm25.control",
+      "file": "pg/pg_winnow.control",
       "docfile": "pg/README.md",
       "version": "0.1.1"
     }
@@ -21,10 +21,10 @@
     }
   },
   "resources": {
-    "homepage": "https://github.com/devanshuDesai/bitbm25",
+    "homepage": "https://github.com/devanshuDesai/pg_winnow",
     "repository": {
-      "url": "https://github.com/devanshuDesai/bitbm25.git",
-      "web": "https://github.com/devanshuDesai/bitbm25",
+      "url": "https://github.com/devanshuDesai/pg_winnow.git",
+      "web": "https://github.com/devanshuDesai/pg_winnow",
       "type": "git"
     }
   },

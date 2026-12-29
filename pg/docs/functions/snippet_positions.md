@@ -1,9 +1,9 @@
-# bitbm25.snippet_positions
+# winnow.snippet_positions
 
 ## Signature
 
 ```sql
-bitbm25.snippet_positions(document text, "limit" int DEFAULT NULL, "offset" int DEFAULT NULL, query text DEFAULT NULL) RETURNS int[]
+winnow.snippet_positions(document text, "limit" int DEFAULT NULL, "offset" int DEFAULT NULL, query text DEFAULT NULL) RETURNS int[]
 ```
 
 STABLE, PARALLEL SAFE.
@@ -20,7 +20,7 @@ Every mark as a two-dimensional array `{{start, end}, ..}` of document byte offs
 ## Example
 
 ```sql
-SELECT bitbm25.snippet_positions('I like apples and apple pie', query => 'apple');  -- {{18,23}}
+SELECT winnow.snippet_positions('I like apples and apple pie', query => 'apple');  -- {{18,23}}
 ```
 
 ## Errors

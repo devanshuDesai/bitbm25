@@ -2,7 +2,7 @@
 
 ## Message
 
-bitbm25 index NAME: the exclusions of this bulk delete were refused: a segment or its exclusion changed while they were written
+winnow index NAME: the exclusions of this bulk delete were refused: a segment or its exclusion changed while they were written
 
 ## SQLSTATE
 
@@ -14,15 +14,15 @@ A VACUUM's bulk delete writes each grown exclusion as a new chain, then publishe
 
 ## Diagnose
 
-Look in the server log for another session merging or bulk-deleting the same index at the time, and for test settings (bitbm25.test_skip_merge_lock, bitbm25.test_unlock_before_exclusion_swap) in test builds.
+Look in the server log for another session merging or bulk-deleting the same index at the time, and for test settings (winnow.test_skip_merge_lock, winnow.test_unlock_before_exclusion_swap) in test builds.
 
 ## Fix
 
-Run VACUUM again: nothing was published, and the next bulk delete reads the index as it now is. If it happens without test settings, report it as a bug in pg_bitbm25.
+Run VACUUM again: nothing was published, and the next bulk delete reads the index as it now is. If it happens without test settings, report it as a bug in pg_winnow.
 
 ## Example
 
 ```
-ERROR:  bitbm25 index docs_idx: the exclusions of this bulk delete were refused: a segment or its exclusion changed while they were written
-HINT:  Run VACUUM again; nothing was published.  See bitbm25 error exclusions-refused.
+ERROR:  winnow index docs_idx: the exclusions of this bulk delete were refused: a segment or its exclusion changed while they were written
+HINT:  Run VACUUM again; nothing was published.  See winnow error exclusions-refused.
 ```

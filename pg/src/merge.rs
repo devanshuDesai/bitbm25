@@ -27,7 +27,7 @@ pub(crate) struct MergeGuard<'a> {
 }
 
 impl<'a> MergeGuard<'a> {
-    /// Test builds: a guard over no lock, for `bitbm25.test_skip_merge_lock`'s races (I15).
+    /// Test builds: a guard over no lock, for `winnow.test_skip_merge_lock`'s races (I15).
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     pub(crate) fn bypassed(rel: &'a PgRelation) -> MergeGuard<'a> {
         MergeGuard { rel, held: false }
@@ -42,9 +42,9 @@ pub(crate) static MERGE_LOCK_WAIT_US: AtomicU64 = AtomicU64::new(0);
 /// lock is a bug, refused as `internal` before anything waits.
 pub(crate) fn merge_lock(index: &PgRelation, wait: bool) -> Option<MergeGuard<'_>> {
     if HELD.load(Relaxed) != 0 {
-        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "bitbm25: the merge lock was asked for while the structure lock is held")
+        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "winnow: the merge lock was asked for while the structure lock is held")
             .detail("Lock order: the merge lock, then the structure lock.")
-            .hint("This is a bug in pg_bitbm25; please report it with the statement.")
+            .hint("This is a bug in pg_winnow; please report it with the statement.")
             .raise();
     }
     const MODE: pg_sys::LOCKMODE = pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
@@ -212,7 +212,7 @@ pub(crate) fn candidates(entries: &[SegmentEntry], groups: &Groups, cap: Option<
                 continue;
             }
             let stats: Vec<_> = stretch.iter().map(|&i| entries[i].stats()).collect();
-            let plan: Vec<Vec<usize>> = bitbm25::merge_plan(&stats, threshold).into_iter().map(|p| p.into_iter().map(|j| stretch[j]).collect()).collect();
+            let plan: Vec<Vec<usize>> = winnow::merge_plan(&stats, threshold).into_iter().map(|p| p.into_iter().map(|j| stretch[j]).collect()).collect();
             drop(stats);
             // a run a member at most
             let mut runs = Vec::with_capacity(stretch.len());
@@ -265,7 +265,7 @@ pub(crate) fn candidates(entries: &[SegmentEntry], groups: &Groups, cap: Option<
 
 /// R14 class A7: GenericXLog's state, the draft's writer and pages, the copy buffer, the extend
 /// slots, the held region's state, the stop closures, the metapage copies, allocator overhead and
-/// the engine's small structs (`bitbm25::MERGE_FIXED`, 1 MiB of it); itemized in Task 10.
+/// the engine's small structs (`winnow::MERGE_FIXED`, 1 MiB of it); itemized in Task 10.
 pub(crate) const FIXED_BYTES: u64 = 4 << 20;
 
 /// The heap that one attempt's grouping may add in key columns' bounds kept with their segments
@@ -281,7 +281,7 @@ pub(crate) const KEPT_BOUNDS_BYTES: usize = 256 << 10;
 /// - GenericXLog's state, palloc'd by `GenericXLogStart` (`MAX_GENERIC_XLOG_PAGES` page images and
 ///   as many deltas of at most `MAX_DELTA_SIZE`, generic_xlog.c:47, 64-69), freed by its `Finish`;
 ///   a chain page's write and the metapage's update never overlap, but two states are counted;
-/// - the draft's writer (`cache::DRAFT_BUFFER`) and the copy's buffer (`bitbm25::COPY_CHUNK`);
+/// - the draft's writer (`cache::DRAFT_BUFFER`) and the copy's buffer (`winnow::COPY_CHUNK`);
 /// - two pages (the chain writer's data page and the metapage's encoded bytes);
 /// - the `EXTEND_STEP` buffer slots of one `ExtendBufferedRelBy` call;
 /// - the held region's and the attempt's own structs (the stop closures capture only references
@@ -291,7 +291,7 @@ pub(crate) const KEPT_BOUNDS_BYTES: usize = 256 << 10;
 ///   rule keeps the encoding within the page);
 /// - allocator overhead: each of at most sixteen fixed allocations rounds up to a page and keeps a
 ///   16-byte header;
-/// - the engine's small structs (`bitbm25::MERGE_FIXED`);
+/// - the engine's small structs (`winnow::MERGE_FIXED`);
 /// - a pruning pass's batch of doomed keys (`view::PRUNE_BATCH_BYTES`, Codex M1);
 /// - the key columns' bounds that grouping keeps (`KEPT_BOUNDS_BYTES`);
 /// - the continuation's list of the indexes it remembers (`Rejections::planned`: at most nine,
@@ -312,14 +312,14 @@ pub(crate) fn fixed_items() -> Vec<(&'static str, u64)> {
     vec![
         ("GenericXLog states", GENERIC_XLOG_STATES * pg_sys::MAX_GENERIC_XLOG_PAGES as u64 * (page + max_delta)),
         ("the draft's writer", crate::cache::DRAFT_BUFFER as u64),
-        ("the copy's buffer", bitbm25::COPY_CHUNK as u64),
+        ("the copy's buffer", winnow::COPY_CHUNK as u64),
         ("two pages", 2 * page),
         ("ExtendBufferedRelBy's buffer slots", u64::from(crate::page::alloc::EXTEND_STEP) * size_of::<pg_sys::Buffer>() as u64),
         ("HeldInterrupts", size_of::<crate::insert_merge::HeldInterrupts>() as u64),
         ("Attempt", size_of::<crate::insert_merge::Attempt>() as u64),
         ("the metapage's copies", META_COPIES * (size_of::<crate::page::meta::Meta>() as u64 + capacity * (1 + DECODED_FACTOR))),
         ("allocator overhead", FIXED_ALLOCATIONS * ALLOCATION_SLACK),
-        ("the engine's small structs (MERGE_FIXED)", bitbm25::MERGE_FIXED),
+        ("the engine's small structs (MERGE_FIXED)", winnow::MERGE_FIXED),
         ("a pruning pass's batch", crate::view::PRUNE_BATCH_BYTES),
         ("the key columns' bounds kept", KEPT_BOUNDS_BYTES as u64),
         ("the remembered indexes", ((16 + 8 + REMEMBERED_INDEXES + 1) * size_of::<pg_sys::Oid>()) as u64),
@@ -336,7 +336,7 @@ pub(crate) const INSERT_PREPARE_LIMIT: usize = 4;
 pub(crate) const INSERT_MANIFEST_BYTES: u64 = 4 << 20;
 
 /// The manifest bound in force: `INSERT_MANIFEST_BYTES`, or in test builds
-/// `bitbm25.test_manifest_cap` (I20).
+/// `winnow.test_manifest_cap` (I20).
 fn manifest_bound() -> u64 {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if let Some(b) = crate::mutations::manifest_cap() {
@@ -393,7 +393,7 @@ pub(crate) const K_PLAN: u64 = {
     let held = size_of::<Option<Held>>() + member + size_of::<Vec<usize>>() + member;
     let grouping = size_of::<(Option<crate::descriptor::Group>, usize)>();
     let run = size_of::<Run>() + member;
-    let stretch = size_of::<bitbm25::SegmentStats>()
+    let stretch = size_of::<winnow::SegmentStats>()
         + 2 * size_of::<u64>()
         + 2 * size_of::<Vec<usize>>()
         + member
@@ -403,7 +403,7 @@ pub(crate) const K_PLAN: u64 = {
         + member
         + size_of::<u64>()
         + 2 * size_of::<std::ops::Range<usize>>();
-    let runs = size_of::<Vec<(u64, u64)>>() + size_of::<(u64, u64)>() + 3 * size_of::<MergeInput>() + size_of::<Held>() + 2 * size_of::<bitbm25::Part>();
+    let runs = size_of::<Vec<(u64, u64)>>() + size_of::<(u64, u64)>() + 3 * size_of::<MergeInput>() + size_of::<Held>() + 2 * size_of::<winnow::Part>();
     ceil_div(max(PRUNE_ENTRY_BYTES as usize, held + max(grouping, run + max(stretch, runs))), crate::page::manifest::SEGMENT_BYTES)
 };
 
@@ -584,11 +584,11 @@ pub(crate) struct RejectionKey {
     index: pg_sys::Oid,
     incarnation: u64,
     inputs: Vec<(u64, u64)>,
-    schema: bitbm25::SchemaId,
+    schema: winnow::SchemaId,
 }
 
 impl RejectionKey {
-    pub(crate) fn of(index: pg_sys::Oid, incarnation: u64, entries: &[SegmentEntry], run: &Run, schema: bitbm25::SchemaId) -> RejectionKey {
+    pub(crate) fn of(index: pg_sys::Oid, incarnation: u64, entries: &[SegmentEntry], run: &Run, schema: winnow::SchemaId) -> RejectionKey {
         RejectionKey { index, incarnation, inputs: Self::inputs_of(entries, run), schema }
     }
 
@@ -741,7 +741,7 @@ impl Rejections {
     /// `schema`, whose keys' inputs `runs` holds, sorted: a run no longer a candidate is never
     /// asked again until it is one, so `over` holds at most the candidates' count, however many
     /// flushes went by (F5).
-    pub(crate) fn keep_runs(&mut self, index: pg_sys::Oid, incarnation: u64, schema: bitbm25::SchemaId, runs: &[Vec<(u64, u64)>]) {
+    pub(crate) fn keep_runs(&mut self, index: pg_sys::Oid, incarnation: u64, schema: winnow::SchemaId, runs: &[Vec<(u64, u64)>]) {
         self.over.retain(|k, _| k.index != index || (k.incarnation == incarnation && k.schema == schema && runs.binary_search(&k.inputs).is_ok()));
     }
 
@@ -823,7 +823,7 @@ pub(crate) fn measured_rejections(n: usize) -> Vec<(&'static str, u64, u64, bool
         k
     }
     let oid = |k: u64| pg_sys::Oid::from(k as u32 + 1);
-    let key = |k: u64| RejectionKey { index: oid(0), incarnation: 0, inputs: vec![(k, 0)], schema: bitbm25::SchemaId { base: 0, paths: 0 } };
+    let key = |k: u64| RejectionKey { index: oid(0), incarnation: 0, inputs: vec![(k, 0)], schema: winnow::SchemaId { base: 0, paths: 0 } };
     let exact = n >= 15;
     let mut out = Vec::new();
     let mut r = Rejections::default();
@@ -936,7 +936,7 @@ impl PlanStats {
 /// The engine's prepared merge of an admitted run, beside `Planned` (not Debug), with the scratch
 /// directory it assembles under (removed when dropped).
 pub(crate) struct Prepared {
-    pub(crate) merge: bitbm25::PreparedMerge,
+    pub(crate) merge: winnow::PreparedMerge,
     pub(crate) scratch: crate::build::TempDir,
 }
 
@@ -951,7 +951,7 @@ enum Halt {
 /// opened it.
 #[derive(Clone)]
 struct Held {
-    seg: bitbm25::Segment,
+    seg: winnow::Segment,
     metadata: u64,
     new: bool,
 }
@@ -965,7 +965,7 @@ enum Examined {
 }
 
 /// R31's whole-file checksum of `seg` against `e` (test builds count it for `test_stop_after`).
-fn checksum(seg: &bitbm25::Segment, e: &SegmentEntry, stop: &dyn Fn() -> bool) -> Option<bool> {
+fn checksum(seg: &winnow::Segment, e: &SegmentEntry, stop: &dyn Fn() -> bool) -> Option<bool> {
     let r = crate::cache::checksum_matches(seg, e, crate::cache::Scope::File, stop);
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if r.is_some() {
@@ -1144,14 +1144,14 @@ impl<'a> Examiner<'a> {
             crate::cache::remove_damaged(self.index, self.incarnation, e);
             return Ok(Examined::Damaged);
         }
-        let Ok(metadata) = bitbm25::Segment::metadata_bytes((*bytes).as_ref()) else { return Ok(Examined::Missing) };
+        let Ok(metadata) = winnow::Segment::metadata_bytes((*bytes).as_ref()) else { return Ok(Examined::Missing) };
         let need = self.planning.checked_add(self.held_new).and_then(|n| n.checked_add(metadata));
         if !need.is_some_and(|n| admits(n, self.budget)) {
             return Err(Halt::Deferred(PlanningRefused::Header { chain_id: e.chain.chain_id, need: need.and_then(|n| n.checked_add(FIXED_BYTES)), budget: self.budget }));
         }
         let built = {
             let _site = am_site!(A3);
-            bitbm25::Segment::from_bytes(bytes)
+            winnow::Segment::from_bytes(bytes)
         };
         let Ok(seg) = built else { return Ok(Examined::Missing) };
         self.charge(e.chain.bytes)?;
@@ -1321,7 +1321,7 @@ pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::pag
     if let Err(r) = planning(manifest_bytes, budget) {
         return (Planned::Deferred(r), None);
     }
-    crate::inject::injection_point(c"bitbm25-insert-merge-planning");
+    crate::inject::injection_point(c"winnow-insert-merge-planning");
     let m = {
         let _site = am_site!(A1);
         crate::page::manifest::read_manifest_with(index, meta, stop)
@@ -1464,8 +1464,8 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
         let metadata = held.iter().map(|h| h.metadata).fold(0u64, u64::saturating_add);
         let others = ex.others(&run.members);
         let admission = |estimate: u64| Admission::new(budget, cap, estimate, metadata, others, inputs.clone());
-        let parts: Vec<bitbm25::Part> = held.iter().map(|h| bitbm25::Part::new(h.seg.clone(), None)).collect();
-        let merge = || bitbm25::Merge::in_schema(crate::descriptor::engine_schema_of(desc), parts.clone()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let parts: Vec<winnow::Part> = held.iter().map(|h| winnow::Part::new(h.seg.clone(), None)).collect();
+        let merge = || winnow::Merge::in_schema(crate::descriptor::engine_schema_of(desc), parts.clone()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         // the lower bound scans the inputs' term dictionaries and the sizing pass reads them:
         // charged at their bytes before either (G6)
         if let Err(Halt::Limit(l)) = ex.charge(run.bytes) {
@@ -1589,9 +1589,9 @@ pub(crate) enum AssembleFailure {
 }
 
 pub(crate) fn assemble_failure(e: &std::io::Error) -> AssembleFailure {
-    match bitbm25::diagnostic(e) {
-        Some(bitbm25::Diagnostic::Refused { id, .. }) if *id == "merge-scratch-limit" => AssembleFailure::OverCap,
-        Some(bitbm25::Diagnostic::Refused { id, .. }) if *id == "interrupted" => AssembleFailure::Interrupted,
+    match winnow::diagnostic(e) {
+        Some(winnow::Diagnostic::Refused { id, .. }) if *id == "merge-scratch-limit" => AssembleFailure::OverCap,
+        Some(winnow::Diagnostic::Refused { id, .. }) if *id == "interrupted" => AssembleFailure::Interrupted,
         _ => AssembleFailure::Raise,
     }
 }
@@ -1625,7 +1625,7 @@ thread_local! {
 
 /// The engine's estimate and the inputs' metadata without `DROP_TERM`'s term (tests).
 #[cfg(any(test, feature = "pg_test"))]
-fn without_dropped(p: &bitbm25::PreparedMerge, engine: u64, metadata: u64) -> (u64, u64) {
+fn without_dropped(p: &winnow::PreparedMerge, engine: u64, metadata: u64) -> (u64, u64) {
     match DROP_TERM.with(|d| d.get()) {
         None => (engine, metadata),
         Some("A3") => (engine, 0),
@@ -1672,10 +1672,10 @@ fn prepare_members(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::pag
     let mut ex = Examiner::new(index, meta.incarnation, u64::MAX, 0, 0, u64::MAX / 4, crate::diag::engine_interrupt, entries.len(), &mut stats);
     let held = held_members(&mut ex, entries, members, "test_prepare_run").unwrap_or_else(|_| unreachable!("no header refused under an unbounded budget"));
     let metadata = held.iter().map(|h| h.metadata).sum::<u64>();
-    let parts: Vec<bitbm25::Part> = held.iter().map(|h| bitbm25::Part::new(h.seg.clone(), None)).collect();
+    let parts: Vec<winnow::Part> = held.iter().map(|h| winnow::Part::new(h.seg.clone(), None)).collect();
     // SAFETY: the index's catalog row.
     let scratch = crate::build::scratch_dir(unsafe { (*(*index.as_ptr()).rd_rel).reltablespace });
-    let merge = bitbm25::Merge::in_schema(crate::descriptor::engine_schema_of(desc), parts).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    let merge = winnow::Merge::in_schema(crate::descriptor::engine_schema_of(desc), parts).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
     let prepared = merge.scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).prepare().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
     let estimate = prepared.estimate().unwrap_or(u64::MAX);
     let am = am_bytes(metadata, 0, meta.manifest.bytes, cap).unwrap_or(u64::MAX);
@@ -1708,9 +1708,9 @@ pub(crate) fn bound_of(index: &PgRelation, chain_ids: &[u64]) -> (u64, u64) {
     let mut ex = Examiner::new(index, meta.incarnation, u64::MAX, 0, 0, u64::MAX / 4, crate::diag::engine_interrupt, entries.len(), &mut stats);
     let members = positions_of(&entries, chain_ids);
     let held = held_members(&mut ex, &entries, &members, "bound_of").unwrap_or_else(|_| unreachable!("no header refused under an unbounded budget"));
-    let metadata = members.iter().map(|&i| bitbm25::Segment::metadata_bytes(&std::fs::read(crate::cache::segment_path(index, meta.incarnation, &entries[i])).expect("the cache file reads")).expect("a header")).sum::<u64>();
-    let parts: Vec<bitbm25::Part> = held.iter().map(|h| bitbm25::Part::new(h.seg.clone(), None)).collect();
-    let merge = bitbm25::Merge::in_schema(crate::descriptor::engine_schema_of(&desc), parts).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    let metadata = members.iter().map(|&i| winnow::Segment::metadata_bytes(&std::fs::read(crate::cache::segment_path(index, meta.incarnation, &entries[i])).expect("the cache file reads")).expect("a header")).sum::<u64>();
+    let parts: Vec<winnow::Part> = held.iter().map(|h| winnow::Part::new(h.seg.clone(), None)).collect();
+    let merge = winnow::Merge::in_schema(crate::descriptor::engine_schema_of(&desc), parts).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
     (merge.prepare_bound().unwrap_or(u64::MAX), metadata)
 }
 
@@ -1751,9 +1751,9 @@ pub(crate) fn run_inputs(index: &PgRelation, chain_ids: &[u64], stale_exclusions
     let others = ex.others(&members);
     let inputs: Vec<MergeInput> = members.iter().map(|&i| MergeInput { exclusion: if stale_exclusions { Some(u64::MAX) } else { None }, ..MergeInput::of(&entries[i]) }).collect();
     drop(entries);
-    let parts: Vec<bitbm25::Part> = held.iter().map(|h| bitbm25::Part::new(h.seg.clone(), None)).collect();
+    let parts: Vec<winnow::Part> = held.iter().map(|h| winnow::Part::new(h.seg.clone(), None)).collect();
     drop(held);
-    let merge = bitbm25::Merge::in_schema(crate::descriptor::engine_schema_of(&desc), parts).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    let merge = winnow::Merge::in_schema(crate::descriptor::engine_schema_of(&desc), parts).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
     if let Err(r) = Admission::new(budget, output_limit, merge.prepare_bound().unwrap_or(u64::MAX), metadata, others, inputs.clone()).check(e) {
         return refused(match r {
             Refused::OverBudget { need } => need,

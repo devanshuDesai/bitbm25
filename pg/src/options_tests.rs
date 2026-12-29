@@ -11,7 +11,7 @@ mod tests {
 
     fn opts(with: &str) -> IndexOptions {
         Spi::run("CREATE TABLE IF NOT EXISTS t (body text)").unwrap();
-        Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) {with}")).unwrap();
+        Spi::run(&format!("CREATE INDEX t_idx ON t USING winnow (body) {with}")).unwrap();
         let rel = unsafe { PgRelation::open_with_name("t_idx").unwrap() };
         from_relation(&rel)
     }
@@ -27,10 +27,10 @@ mod tests {
     }
 
     /// An index `d_idx` on `d (title text, body text, tags text[], meta jsonb, n int4)` as `def`
-    /// (the part after `USING bitbm25`).
+    /// (the part after `USING winnow`).
     fn index_d(def: &str) -> PgRelation {
         Spi::run("CREATE TABLE IF NOT EXISTS d (title text, body text, tags text[], meta jsonb, n int4)").unwrap();
-        Spi::run(&format!("CREATE INDEX d_idx ON d USING bitbm25 {def}")).unwrap();
+        Spi::run(&format!("CREATE INDEX d_idx ON d USING winnow {def}")).unwrap();
         index("d_idx")
     }
 
@@ -155,9 +155,9 @@ mod tests {
     #[pg_test]
     fn per_field_options_override() {
         // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
+        Spi::run("SELECT winnow.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (title text, body text)").unwrap();
-        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (tokenizer = 'whitespace'), body bitbm25_text_ops (stemmer = 'en', k1 = 2.0)) WITH (k1 = 1.5, case_folding = 'fold')").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING winnow (title winnow_text_ops (tokenizer = 'whitespace'), body winnow_text_ops (stemmer = 'en', k1 = 2.0)) WITH (k1 = 1.5, case_folding = 'fold')").unwrap();
         let (t, b) = (field_options(&index("d_idx"), 1), field_options(&index("d_idx"), 2));
         assert_eq!(t.params.k1, 1.5);
         assert_eq!(t.analyzer.to_string(), "whitespace case=fold accents=fold maxtoken=256");
@@ -169,9 +169,9 @@ mod tests {
     #[pg_test]
     fn search_analyzer_resolves() {
         // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
+        Spi::run("SELECT winnow.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (title text, body text)").unwrap();
-        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (search_tokenizer = 'whitespace'), body)").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING winnow (title winnow_text_ops (search_tokenizer = 'whitespace'), body)").unwrap();
         let (t, b) = (field_options(&index("d_idx"), 1), field_options(&index("d_idx"), 2));
         assert_eq!(t.search_analyzer.map(|a| a.to_string()).as_deref(), Some("whitespace case=fold accents=fold maxtoken=256"));
         assert_eq!(t.analyzer.to_string(), "standard case=fold accents=fold maxtoken=256");
@@ -181,13 +181,13 @@ mod tests {
     #[pg_test]
     fn positions_and_gaps_options() {
         // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
+        Spi::run("SELECT winnow.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (title text, body text)").unwrap();
-        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (positions = true), body) WITH (position_gaps = 'preserve')").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING winnow (title winnow_text_ops (positions = true), body) WITH (position_gaps = 'preserve')").unwrap();
         let (t, b) = (field_options(&index("d_idx"), 1), field_options(&index("d_idx"), 2));
         assert!(t.positions && !b.positions, "positions default off (Task 20's gate), on by opclass parameter");
-        assert_eq!(t.gaps, bitbm25::PositionGaps::Preserve);
-        assert_eq!(b.gaps, bitbm25::PositionGaps::Preserve);
+        assert_eq!(t.gaps, winnow::PositionGaps::Preserve);
+        assert_eq!(b.gaps, winnow::PositionGaps::Preserve);
     }
 
     #[pg_test(error = "invalid value for index option \"position_gaps\": \"x\"")]
@@ -199,9 +199,9 @@ mod tests {
     #[pg_test(error = "invalid value for index option \"stopwords\": \"english\"")]
     fn stopwords_refused() {
         // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
+        Spi::run("SELECT winnow.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (body text)").unwrap();
-        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (body bitbm25_text_ops (stopwords = 'english'))").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING winnow (body winnow_text_ops (stopwords = 'english'))").unwrap();
     }
 
     #[pg_test]
@@ -218,32 +218,32 @@ mod tests {
     #[pg_test]
     fn order_field_option() {
         // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
+        Spi::run("SELECT winnow.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (title text, body text)").unwrap();
-        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title, body) WITH (order_field = 'title')").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING winnow (title, body) WITH (order_field = 'title')").unwrap();
         assert_eq!(from_relation(&index("d_idx")).order_field.as_deref(), Some("title"));
     }
 
     #[pg_test]
     fn opclass_defaults() {
         // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
+        Spi::run("SELECT winnow.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (body text, tags text[], meta jsonb, price int4, v varchar)").unwrap();
-        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (body, tags, meta, price, v)").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING winnow (body, tags, meta, price, v)").unwrap();
         let names: String = Spi::get_one(
             "SELECT string_agg(o.opcname::text, ',' ORDER BY k.i) FROM pg_index x, unnest(x.indclass::oid[]) WITH ORDINALITY k(c, i), pg_opclass o \
              WHERE x.indexrelid = 'd_idx'::regclass AND o.oid = k.c",
         )
         .unwrap()
         .unwrap();
-        assert_eq!(names, "bitbm25_text_ops,bitbm25_text_array_ops,bitbm25_json_ops,bitbm25_column_ops,bitbm25_text_ops");
+        assert_eq!(names, "winnow_text_ops,winnow_text_array_ops,winnow_json_ops,winnow_column_ops,winnow_text_ops");
     }
 
     #[pg_test]
     fn array_operator_resolves() {
         // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
-        Spi::run("CREATE TABLE d (tags text[]); CREATE INDEX d_idx ON d USING bitbm25 (tags)").unwrap();
+        Spi::run("SELECT winnow.test_allow_any_shape(true)").unwrap();
+        Spi::run("CREATE TABLE d (tags text[]); CREATE INDEX d_idx ON d USING winnow (tags)").unwrap();
         Spi::run("EXPLAIN SELECT * FROM d WHERE tags ==> 'a'").unwrap();
     }
 
@@ -301,15 +301,15 @@ mod tests {
 
     #[pg_test]
     fn empty_value_clears_a_default() {
-        let rel = index_d("(body bitbm25_text_ops (case_folding = 'preserve', stemmer = '')) WITH (stemmer = 'en')");
+        let rel = index_d("(body winnow_text_ops (case_folding = 'preserve', stemmer = '')) WITH (stemmer = 'en')");
         assert_eq!(field(&rel, 1).0, "standard case=preserve accents=fold maxtoken=256");
     }
 
     #[pg_test]
     fn per_field_and_search_options() {
         let rel = index_d(
-            "(title bitbm25_text_ops (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 10, search_tokenizer = 'unicode'), \
-              body bitbm25_text_ops (search_stopwords = 'en', search_max_token_bytes = 64))",
+            "(title winnow_text_ops (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 10, search_tokenizer = 'unicode'), \
+              body winnow_text_ops (search_stopwords = 'en', search_max_token_bytes = 64))",
         );
         assert_eq!(field(&rel, 1), ("edge_ngram ngram=2,10 case=fold accents=fold maxtoken=256".into(), DEFAULT.into()));
         assert_eq!(field(&rel, 2), (DEFAULT.into(), "standard case=fold accents=fold stop=english maxtoken=64".into()));
@@ -318,7 +318,7 @@ mod tests {
     #[pg_test]
     fn with_search_options_are_defaults() {
         let rel = index_d(
-            "(title, body bitbm25_text_ops (search_tokenizer = 'simple'), tags bitbm25_text_array_ops (tokenizer = 'simple'), meta) \
+            "(title, body winnow_text_ops (search_tokenizer = 'simple'), tags winnow_text_array_ops (tokenizer = 'simple'), meta) \
              WITH (search_tokenizer = 'whitespace')",
         );
         let ws = "whitespace case=fold accents=fold maxtoken=256";
@@ -331,7 +331,7 @@ mod tests {
     #[pg_test]
     fn scopes_skip_and_refuse() {
         {
-            let rel = index_d("(title bitbm25_text_ops (tokenizer = 'whitespace'), body) WITH (search_graphemes = 'retain')");
+            let rel = index_d("(title winnow_text_ops (tokenizer = 'whitespace'), body) WITH (search_graphemes = 'retain')");
             assert_eq!(field(&rel, 1), ("whitespace case=fold accents=fold maxtoken=256".into(), String::new()));
             assert_eq!(field(&rel, 2).1, "standard case=fold accents=fold maxtoken=256 graphemes=retain");
         }
@@ -342,7 +342,7 @@ mod tests {
 
     #[pg_test]
     fn index_defaults_skipped_where_not_taken() {
-        let rel = index_d("(title bitbm25_text_ops (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 4), body) WITH (stopwords = 'en', graphemes = 'retain', stemmer = 'en')");
+        let rel = index_d("(title winnow_text_ops (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 4), body) WITH (stopwords = 'en', graphemes = 'retain', stemmer = 'en')");
         assert_eq!(field(&rel, 1).0, "edge_ngram ngram=2,4 case=fold accents=fold stem=english maxtoken=256");
         assert_eq!(field(&rel, 2).0, "standard case=fold accents=fold stem=english stop=english maxtoken=256 graphemes=retain");
     }
@@ -366,16 +366,16 @@ mod tests {
             }
         };
     }
-    field_refused!(field_option_not_taken, "(body bitbm25_text_ops (tokenizer = 'whitespace', graphemes = 'retain'))", "index option \"graphemes\" doesn't apply to tokenizer \"whitespace\"");
-    field_refused!(field_option_under_index_tokenizer, "(body bitbm25_text_ops (graphemes = 'retain')) WITH (tokenizer = 'whitespace')", "index option \"graphemes\" doesn't apply to tokenizer \"whitespace\"");
-    field_refused!(search_option_not_taken, "(body bitbm25_text_ops (search_ngram_prefix_only = true))", "index option \"search_ngram_prefix_only\" doesn't apply to tokenizer \"unicode\"");
-    field_refused!(search_regex_needs_pattern, "(body bitbm25_text_ops (search_tokenizer = 'regex'))", "tokenizer \"regex\" needs index option \"search_regex_pattern\"");
-    field_refused!(search_trim_bad, "(body bitbm25_text_ops (search_trim = 'maybe'))", "invalid value for index option \"search_trim\": \"maybe\"");
+    field_refused!(field_option_not_taken, "(body winnow_text_ops (tokenizer = 'whitespace', graphemes = 'retain'))", "index option \"graphemes\" doesn't apply to tokenizer \"whitespace\"");
+    field_refused!(field_option_under_index_tokenizer, "(body winnow_text_ops (graphemes = 'retain')) WITH (tokenizer = 'whitespace')", "index option \"graphemes\" doesn't apply to tokenizer \"whitespace\"");
+    field_refused!(search_option_not_taken, "(body winnow_text_ops (search_ngram_prefix_only = true))", "index option \"search_ngram_prefix_only\" doesn't apply to tokenizer \"unicode\"");
+    field_refused!(search_regex_needs_pattern, "(body winnow_text_ops (search_tokenizer = 'regex'))", "tokenizer \"regex\" needs index option \"search_regex_pattern\"");
+    field_refused!(search_trim_bad, "(body winnow_text_ops (search_trim = 'maybe'))", "invalid value for index option \"search_trim\": \"maybe\"");
     refused!(with_contradiction, "WITH (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 3, stopwords = 'en')", "index option \"stopwords\" doesn't apply to tokenizer \"edge_ngram\"");
     refused!(with_ngram_without_ngram_tokenizer, "WITH (ngram_min = 2, ngram_max = 3)", "index option \"ngram_min\" doesn't apply to tokenizer \"unicode\"");
     // grams are never cut: the long-token options do nothing on an n-gram field (cleanup-1 item 4)
     refused!(ngram_long_tokens, "WITH (tokenizer = 'ngram', ngram_min = 2, ngram_max = 3, long_tokens = 'truncate')", "index option \"long_tokens\" doesn't apply to tokenizer \"ngram\"");
-    field_refused!(edge_ngram_max_token_bytes, "(body bitbm25_text_ops (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 3, max_token_bytes = 100))", "index option \"max_token_bytes\" doesn't apply to tokenizer \"edge_ngram\"");
+    field_refused!(edge_ngram_max_token_bytes, "(body winnow_text_ops (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 3, max_token_bytes = 100))", "index option \"max_token_bytes\" doesn't apply to tokenizer \"edge_ngram\"");
     refused!(reading_form_not_for_zh, "WITH (tokenizer = 'lindera_zh', lindera_reading_form = true)", "index option \"lindera_reading_form\" doesn't apply to tokenizer \"lindera_zh\"");
     refused!(regex_needs_pattern, "WITH (tokenizer = 'regex')", "tokenizer \"regex\" needs index option \"regex_pattern\"");
     refused!(ngram_needs_bounds, "WITH (tokenizer = 'ngram', ngram_min = 2)", "tokenizer \"ngram\" needs index options \"ngram_min\" and \"ngram_max\"");
@@ -420,14 +420,14 @@ mod tests {
     #[pg_test(error = "index options of one clause hold 1672 bytes, more than 1536")]
     fn long_clause() {
         let (a, b) = ("a ".repeat(500), "b ".repeat(300));
-        index_d(&format!("(body bitbm25_text_ops (stopword_list = '{a}', search_stopword_list = '{b}'))"));
+        index_d(&format!("(body winnow_text_ops (stopword_list = '{a}', search_stopword_list = '{b}'))"));
     }
 
     /// Near the cap, an index builds and opens (2,000 bytes of attoptions crashed the backend).
     #[pg_test]
     fn long_list_under_the_cap() {
         let a = "a ".repeat(740);
-        let rel = index_d(&format!("(body bitbm25_text_ops (stopword_list = '{a}')) WITH (stopword_list = '{a}')"));
+        let rel = index_d(&format!("(body winnow_text_ops (stopword_list = '{a}')) WITH (stopword_list = '{a}')"));
         assert_eq!(field(&rel, 1).0, "standard case=fold accents=fold stoplist=a maxtoken=256");
         Spi::run("INSERT INTO d (body) VALUES ('a b'); SELECT count(*) FROM d WHERE body ==> 'b'").unwrap();
     }
@@ -436,15 +436,15 @@ mod tests {
     fn option_errors_have_fields() {
         use crate::diag_tests::tests::fields;
         Spi::run("CREATE TABLE e (body text, tags text[])").unwrap();
-        let f = fields("CREATE INDEX ON e USING bitbm25 (body bitbm25_text_ops (tokenizer = 'whitespace', graphemes = 'retain'))");
+        let f = fields("CREATE INDEX ON e USING winnow (body winnow_text_ops (tokenizer = 'whitespace', graphemes = 'retain'))");
         assert_eq!(f[0], "22023", "{f:?}");
         assert_eq!(f[2], "graphemes applies to tokenizer unicode.");
-        assert_eq!(f[3], "Drop graphemes, or name a tokenizer that takes it: body bitbm25_text_ops (tokenizer = 'unicode', graphemes = 'retain').  See bitbm25 error option-invalid.");
-        let f = fields("CREATE INDEX ON e USING bitbm25 (body) WITH (tokenizer = 'regex')");
-        assert_eq!(f[3], "Give it: CREATE INDEX ... WITH (tokenizer = 'regex', regex_pattern = '<value>').  See bitbm25 error option-invalid.");
-        let f = fields("CREATE INDEX ON e USING bitbm25 (tags bitbm25_text_array_ops (tokenizer = 'whitespace', graphemes = 'retain'))");
-        assert!(f[3].contains("tags bitbm25_text_array_ops (tokenizer = 'unicode', graphemes = 'retain')"), "{f:?}");
-        let f = fields("CREATE INDEX ON e USING bitbm25 (body) WITH (tokenizer = 'edge_ngram', ngram_min = 1, ngram_max = 2, stopword_list = 'it''s')");
+        assert_eq!(f[3], "Drop graphemes, or name a tokenizer that takes it: body winnow_text_ops (tokenizer = 'unicode', graphemes = 'retain').  See winnow error option-invalid.");
+        let f = fields("CREATE INDEX ON e USING winnow (body) WITH (tokenizer = 'regex')");
+        assert_eq!(f[3], "Give it: CREATE INDEX ... WITH (tokenizer = 'regex', regex_pattern = '<value>').  See winnow error option-invalid.");
+        let f = fields("CREATE INDEX ON e USING winnow (tags winnow_text_array_ops (tokenizer = 'whitespace', graphemes = 'retain'))");
+        assert!(f[3].contains("tags winnow_text_array_ops (tokenizer = 'unicode', graphemes = 'retain')"), "{f:?}");
+        let f = fields("CREATE INDEX ON e USING winnow (body) WITH (tokenizer = 'edge_ngram', ngram_min = 1, ngram_max = 2, stopword_list = 'it''s')");
         assert!(f[3].contains("stopword_list = 'it''s'"), "quotes doubled in the clause: {f:?}");
     }
 
@@ -466,10 +466,10 @@ mod tests {
             cases.push(("tokenizer = 'chinese_compatible', chinese_convert = 't2s'", "chinese_convert", "chinese-convert"));
         }
         for (with, tokenizer, feature) in cases {
-            let f = fields(&format!("CREATE INDEX ON e USING bitbm25 (body) WITH ({with})"));
+            let f = fields(&format!("CREATE INDEX ON e USING winnow (body) WITH ({with})"));
             assert_eq!(f[0], "0A000", "{with}: {f:?}");
             assert_eq!(f[2], format!("tokenizer = {tokenizer}, feature = {feature}"));
-            assert!(f[3].contains(&format!("cargo feature {feature}")) && f[3].ends_with("See bitbm25 error analyzer-not-built."), "{f:?}");
+            assert!(f[3].contains(&format!("cargo feature {feature}")) && f[3].ends_with("See winnow error analyzer-not-built."), "{f:?}");
         }
     }
 
@@ -489,14 +489,14 @@ mod tests {
     #[pg_test]
     fn analysis_takes_effect() {
         for (name, with) in [("s1", "stopwords = 'en'"), ("s2", "stopword_list = 'cat'"), ("s3", "min_token_bytes = 4")] {
-            Spi::run(&format!("CREATE TABLE {name} (body text); INSERT INTO {name} VALUES ('the cat'), ('a horse'); CREATE INDEX ON {name} USING bitbm25 (body) WITH ({with})")).unwrap();
+            Spi::run(&format!("CREATE TABLE {name} (body text); INSERT INTO {name} VALUES ('the cat'), ('a horse'); CREATE INDEX ON {name} USING winnow (body) WITH ({with})")).unwrap();
         }
         assert_eq!((hits("s1", "body", "the"), hits("s1", "body", "cat")), (0, 1));
         assert_eq!((hits("s2", "body", "cat"), hits("s2", "body", "the")), (0, 1));
         assert_eq!((hits("s3", "body", "cat"), hits("s3", "body", "horse")), (0, 1));
         Spi::run(
             "CREATE TABLE ac (title text); INSERT INTO ac VALUES ('database systems'), ('data'); \
-             CREATE INDEX ON ac USING bitbm25 (title bitbm25_text_ops (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 10, search_tokenizer = 'unicode'))",
+             CREATE INDEX ON ac USING winnow (title winnow_text_ops (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 10, search_tokenizer = 'unicode'))",
         )
         .unwrap();
         assert_eq!((hits("ac", "title", "datab"), hits("ac", "title", "da")), (1, 2));
@@ -522,12 +522,12 @@ mod tests {
     #[pg_test(error = "index options of one clause hold 1952 bytes, more than 1536")]
     fn cap_counts_every_option() {
         let pad = " ".repeat(1900);
-        index_d(&format!("(body bitbm25_text_ops (k1 = '{pad}1.2', stemmer = 'en'))"));
+        index_d(&format!("(body winnow_text_ops (k1 = '{pad}1.2', stemmer = 'en'))"));
     }
 
     // per-field k1 and b are checked as every option is (a negative value was ignored)
-    field_refused!(negative_k1, "(body bitbm25_text_ops (k1 = -0.5))", "invalid value for index option \"k1\": \"-0.5\"");
-    field_refused!(b_over_one, "(body bitbm25_text_ops (b = 1.5))", "invalid value for index option \"b\": \"1.5\"");
+    field_refused!(negative_k1, "(body winnow_text_ops (k1 = -0.5))", "invalid value for index option \"k1\": \"-0.5\"");
+    field_refused!(b_over_one, "(body winnow_text_ops (b = 1.5))", "invalid value for index option \"b\": \"1.5\"");
 
     // ---- the analysis features (Task 12.2): each test runs in a build with its feature ----
 
@@ -538,7 +538,7 @@ mod tests {
         for r in rows {
             Spi::run(&format!("INSERT INTO f VALUES ('{r}')")).unwrap();
         }
-        Spi::run(&format!("CREATE INDEX f_idx ON f USING bitbm25 (body) WITH ({with})")).unwrap();
+        Spi::run(&format!("CREATE INDEX f_idx ON f USING winnow (body) WITH ({with})")).unwrap();
         field_options(&index("f_idx"), 1).analyzer.to_string()
     }
 
@@ -568,7 +568,7 @@ mod tests {
     fn lindera_ja_field() {
         assert_eq!(feature_index(&["東京都に住む", "other"], "tokenizer = 'lindera_ja', accent_folding = 'preserve'"), "lindera_ja case=fold accents=preserve maxtoken=256");
         assert_eq!(hits("f", "body", "東京"), 1);
-        let rel = index_d("(body bitbm25_text_ops (tokenizer = 'lindera_ja', lindera_nfkc = true, lindera_reading_form = true, lindera_keep_whitespace = true, accent_folding = 'preserve'))");
+        let rel = index_d("(body winnow_text_ops (tokenizer = 'lindera_ja', lindera_nfkc = true, lindera_reading_form = true, lindera_keep_whitespace = true, accent_folding = 'preserve'))");
         assert_eq!(field(&rel, 1).0, "lindera_ja nfkc=on reading_form=on keep_whitespace=on case=fold accents=preserve maxtoken=256");
     }
 
@@ -576,7 +576,7 @@ mod tests {
     #[pg_test]
     fn lindera_ko_field() {
         assert_eq!(feature_index(&["한국어 형태소 분석기"], "tokenizer = 'lindera_ko'"), "lindera_ko case=fold accents=fold maxtoken=256");
-        let rel = index_d("(body bitbm25_text_ops (tokenizer = 'lindera_ko', lindera_reading_form = true))");
+        let rel = index_d("(body winnow_text_ops (tokenizer = 'lindera_ko', lindera_reading_form = true))");
         assert_eq!(field(&rel, 1).0, "lindera_ko reading_form=on case=fold accents=fold maxtoken=256");
     }
 
@@ -597,14 +597,14 @@ mod tests {
         }
 
         fn at() -> Clause {
-            Clause { column: Some(("body".into(), "bitbm25_text_ops")) }
+            Clause { column: Some(("body".into(), "winnow_text_ops")) }
         }
 
         fn id(e: &OptionError) -> String {
             match e {
                 OptionError::Ours(d) => d.id().to_string(),
-                OptionError::Engine(e) => match bitbm25::diagnostic(e) {
-                    Some(bitbm25::Diagnostic::Refused { id, .. }) => id.to_string(),
+                OptionError::Engine(e) => match winnow::diagnostic(e) {
+                    Some(winnow::Diagnostic::Refused { id, .. }) => id.to_string(),
                     _ => e.to_string(),
                 },
             }
@@ -664,7 +664,7 @@ mod tests {
                         // the engine refuses the key too
                         if let Some(form) = &form {
                             let text = format!("{form} {}={}", o.key, value_text(i, sample(name)).unwrap().unwrap());
-                            assert!(text.parse::<bitbm25::Analyzer>().is_err(), "the engine takes {text}");
+                            assert!(text.parse::<winnow::Analyzer>().is_err(), "the engine takes {text}");
                         }
                     }
                 }
@@ -673,16 +673,16 @@ mod tests {
 
         #[test]
         fn languages_match_the_engine() {
-            let parses = |k: &str, name: &str| format!("standard {k}={name}").parse::<bitbm25::Analyzer>().is_ok();
+            let parses = |k: &str, name: &str| format!("standard {k}={name}").parse::<winnow::Analyzer>().is_ok();
             for &code in LANGUAGES {
-                let name = bitbm25::analysis_language(code).unwrap_or_else(|| panic!("{code}"));
+                let name = winnow::analysis_language(code).unwrap_or_else(|| panic!("{code}"));
                 assert!(parses("stop", name), "{code}");
                 assert_eq!(parses("stem", name), STEMMERS.contains(&code), "{code}");
             }
             for a in b'a'..=b'z' {
                 for b in b'a'..=b'z' {
                     let code = String::from_utf8(vec![a, b]).unwrap();
-                    assert_eq!(bitbm25::analysis_language(&code).is_some(), LANGUAGES.contains(&code.as_str()), "{code}");
+                    assert_eq!(winnow::analysis_language(&code).is_some(), LANGUAGES.contains(&code.as_str()), "{code}");
                 }
             }
             assert_eq!((LANGUAGES.len(), STEMMERS.len()), (35, 20));

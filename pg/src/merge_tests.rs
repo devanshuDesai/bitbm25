@@ -23,7 +23,7 @@ pub(crate) mod tests {
     }
 
     fn segments_in(t: &str, n: usize, rows: usize) {
-        Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING winnow (body) WITH (max_mutable_segment_size = 67108864)")).unwrap();
         for s in 0..n {
             Spi::run(&format!("INSERT INTO {t} (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, {rows}) i")).unwrap();
             flush_all(&format!("{t}_idx"));
@@ -197,8 +197,8 @@ pub(crate) mod tests {
     /// and while it grows under twice them, as K_READ charges its words.
     #[pg_test]
     fn chain_read_holds_its_bytes() {
-        Spi::run("CREATE TABLE cr (id serial, body text); CREATE INDEX cr_idx ON cr USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
-        Spi::run("INSERT INTO cr (body) SELECT bitbm25.test_entropy_text(i, 1024) FROM generate_series(1, 2600) i").unwrap();
+        Spi::run("CREATE TABLE cr (id serial, body text); CREATE INDEX cr_idx ON cr USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("INSERT INTO cr (body) SELECT winnow.test_entropy_text(i, 1024) FROM generate_series(1, 2600) i").unwrap();
         flush_all("cr_idx");
         let rel = open_named("cr_idx");
         let meta = meta_of("cr_idx");
@@ -222,15 +222,15 @@ pub(crate) mod tests {
     fn chain_read_grows_with_pages_read() {
         use crate::page::chain::{read_chain, ReadError, READ_PEAK};
         const UP_FRONT: u64 = 1 << 20;
-        Spi::run("CREATE TABLE cg (id serial, body text); CREATE INDEX cg_idx ON cg USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
-        Spi::run("INSERT INTO cg (body) SELECT bitbm25.test_entropy_text(i, 1024) FROM generate_series(1, 9600) i").unwrap();
+        Spi::run("CREATE TABLE cg (id serial, body text); CREATE INDEX cg_idx ON cg USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("INSERT INTO cg (body) SELECT winnow.test_entropy_text(i, 1024) FROM generate_series(1, 9600) i").unwrap();
         flush_all("cg_idx");
         let rel = open_named("cg_idx");
         let meta = meta_of("cg_idx");
         let chain = manifest_of("cg_idx").segments[0].chain;
         assert!(chain.bytes > 8 << 20, "a chain past 8 MiB: {}", chain.bytes);
         // page 2's link names the metapage: pages 0, 1 and 2 read, then the bad link
-        Spi::run(&format!("SELECT bitbm25.test_corrupt_chain_link('cg_idx'::regclass, {}, 2, 0)", chain.chain_id)).unwrap();
+        Spi::run(&format!("SELECT winnow.test_corrupt_chain_link('cg_idx'::regclass, {}, 2, 0)", chain.chain_id)).unwrap();
         READ_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
         let scope = crate::measure::AttemptScope::open();
         let read = read_chain(&rel, &chain, crate::page::stamp::Kind::Segment, meta.blocks);
@@ -293,7 +293,7 @@ pub(crate) mod tests {
         Spi::run(
             "CREATE TABLE gb (id int, tenant int, body text);
              INSERT INTO gb SELECT i, i % 256, 'w' || (i % 7) || ' t' || i FROM generate_series(1, 12800) i;
-             CREATE INDEX gb_idx ON gb USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 32, max_mutable_segment_size = 67108864)",
+             CREATE INDEX gb_idx ON gb USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 32, max_mutable_segment_size = 67108864)",
         )
         .unwrap();
         let rel = open_named("gb_idx");
@@ -403,13 +403,13 @@ pub(crate) mod tests {
         Spi::run(
             "CREATE TABLE ob (id serial, tenant int, body text);
              INSERT INTO ob (tenant, body) SELECT i % 64, 'w' || (i % 7) || ' t' || i FROM generate_series(1, 6400) i;
-             CREATE INDEX ob_idx ON ob USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', max_mutable_segment_size = 67108864, max_merged_segment_size = 4096)",
+             CREATE INDEX ob_idx ON ob USING winnow (body, tenant) WITH (partition_by = 'tenant', max_mutable_segment_size = 67108864, max_merged_segment_size = 4096)",
         )
         .unwrap();
-        Spi::run("INSERT INTO ob (tenant, body) SELECT 0, bitbm25.test_entropy_text(i, 1024) FROM generate_series(1, 9600) i").unwrap();
+        Spi::run("INSERT INTO ob (tenant, body) SELECT 0, winnow.test_entropy_text(i, 1024) FROM generate_series(1, 9600) i").unwrap();
         flush_all("ob_idx");
         for s in 0..2 {
-            Spi::run(&format!("INSERT INTO ob (tenant, body) SELECT 0, bitbm25.test_entropy_text({s} * 100000 + 20000 + i, 1024) FROM generate_series(1, 900) i")).unwrap();
+            Spi::run(&format!("INSERT INTO ob (tenant, body) SELECT 0, winnow.test_entropy_text({s} * 100000 + 20000 + i, 1024) FROM generate_series(1, 900) i")).unwrap();
             flush_all("ob_idx");
         }
         let m = manifest_of("ob_idx");
@@ -438,7 +438,7 @@ pub(crate) mod tests {
     fn barrier_control() {
         interleaved("bx", 0);
         let tenant = |base: i32, from: i32, rows: i32, bytes: i32| {
-            Spi::run(&format!("INSERT INTO bx SELECT i, {base} + i % 8, bitbm25.test_entropy_text(i, {bytes}) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
+            Spi::run(&format!("INSERT INTO bx SELECT i, {base} + i % 8, winnow.test_entropy_text(i, {bytes}) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
             flush_all("bx_idx");
         };
         tenant(0, 10_000, 40, 64);
@@ -473,7 +473,7 @@ pub(crate) mod tests {
 
         // a query's header-only open maps X unverified
         crate::view::forget(&rel);
-        Spi::run("SELECT bitbm25.test_search('bx_idx'::regclass, 'x', 1)").unwrap();
+        Spi::run("SELECT winnow.test_search('bx_idx'::regclass, 'x', 1)").unwrap();
         let mapped = state();
         assert!(matches!(mapped, Some((false, _))), "{mapped:?}");
         let (p, _) = plan_of("bx_idx", 1 << 40);
@@ -501,13 +501,13 @@ pub(crate) mod tests {
         Spi::run(
             "CREATE TABLE gl (id serial, tenant int, body text);
              INSERT INTO gl (tenant, body) SELECT i % 64, 'w' || (i % 7) || ' t' || i FROM generate_series(1, 20000) i;
-             CREATE INDEX gl_idx ON gl USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 8, max_mutable_segment_size = 67108864, max_merged_segment_size = 4096)",
+             CREATE INDEX gl_idx ON gl USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 8, max_mutable_segment_size = 67108864, max_merged_segment_size = 4096)",
         )
         .unwrap();
         // the eight ranges cut at tenants 8, 16, ..., 56: the pair in the first, then a newer
         // singleton in each of three others
         for (s, (tenant, rows)) in [(0, 1200), (0, 1200), (16, 1900), (32, 1900), (48, 1900)].into_iter().enumerate() {
-            Spi::run(&format!("INSERT INTO gl (tenant, body) SELECT {tenant}, bitbm25.test_entropy_text({s} * 100000 + i, 1024) FROM generate_series(1, {rows}) i")).unwrap();
+            Spi::run(&format!("INSERT INTO gl (tenant, body) SELECT {tenant}, winnow.test_entropy_text({s} * 100000 + i, 1024) FROM generate_series(1, {rows}) i")).unwrap();
             flush_all("gl_idx");
         }
         let m = manifest_of("gl_idx");
@@ -591,7 +591,7 @@ pub(crate) mod tests {
     fn planner_slots_follow_reindex() {
         // the build segment holds more live rows than the two flushes after it, so each
         // generation's run is the same two flushed segments
-        Spi::run("CREATE TABLE rx (id serial, body text); INSERT INTO rx (body) SELECT 'w' || (i % 7) || ' b' || i FROM generate_series(1, 100) i; CREATE INDEX rx_idx ON rx USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE rx (id serial, body text); INSERT INTO rx (body) SELECT 'w' || (i % 7) || ' b' || i FROM generate_series(1, 100) i; CREATE INDEX rx_idx ON rx USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
         let oid = open_named("rx_idx").oid();
         let mut filenodes = HashSet::new();
         let mut held = Vec::new();
@@ -640,7 +640,7 @@ pub(crate) mod tests {
         let m = manifest_of("m_idx");
         assert!(m.segments[0].exclusion.is_some());
         let ids: Vec<String> = m.segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
-        let q = format!("SELECT outcome FROM bitbm25.test_merge_run('m_idx'::regclass, ARRAY[{}]::int8[], false, 1::int8 << 40, 1::int8 << 30)", ids.join(","));
+        let q = format!("SELECT outcome FROM winnow.test_merge_run('m_idx'::regclass, ARRAY[{}]::int8[], false, 1::int8 << 40, 1::int8 << 30)", ids.join(","));
         let r = crate::diag::catching(|| Spi::get_one::<String>(&q).unwrap().unwrap());
         assert!(r.as_ref().is_err_and(|e| e.contains("exclusion")), "{r:?}");
         let after = manifest_of("m_idx");
@@ -651,16 +651,16 @@ pub(crate) mod tests {
     /// prepares: at a budget of one byte, nothing is opened and its heap barely moves.
     #[pg_test]
     fn test_merge_run_admits_first() {
-        Spi::run("CREATE TABLE wa (id serial, body text, doc jsonb); CREATE INDEX wa_idx ON wa USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE wa (id serial, body text, doc jsonb); CREATE INDEX wa_idx ON wa USING winnow (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for s in 0..2 {
             Spi::run(&format!("INSERT INTO wa (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
             flush_all("wa_idx");
         }
-        Spi::run("SELECT bitbm25.test_widen_paths('wa_idx'::regclass, 1000)").unwrap();
+        Spi::run("SELECT winnow.test_widen_paths('wa_idx'::regclass, 1000)").unwrap();
         crate::view::forget(&open_named("wa_idx"));
         let ids: Vec<String> = manifest_of("wa_idx").segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
         let before = probes();
-        let r = Spi::get_two::<String, i64>(&format!("SELECT outcome, heap_peak FROM bitbm25.test_merge_run('wa_idx'::regclass, ARRAY[{}]::int8[], false, 1, 1::int8 << 30)", ids.join(","))).unwrap();
+        let r = Spi::get_two::<String, i64>(&format!("SELECT outcome, heap_peak FROM winnow.test_merge_run('wa_idx'::regclass, ARRAY[{}]::int8[], false, 1, 1::int8 << 30)", ids.join(","))).unwrap();
         let (outcome, peak) = (r.0.unwrap(), r.1.unwrap() as u64);
         assert_eq!(outcome, "no_run");
         assert_eq!(probes(), before, "nothing opened");
@@ -674,7 +674,7 @@ pub(crate) mod tests {
         many_segments("ml", 65);
         crate::view::forget(&open_named("ml_idx"));
         let ids: Vec<String> = manifest_of("ml_idx").segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
-        let q = format!("SELECT outcome FROM bitbm25.test_merge_run('ml_idx'::regclass, ARRAY[{}]::int8[], false, 1::int8 << 40, 1::int8 << 30)", ids.join(","));
+        let q = format!("SELECT outcome FROM winnow.test_merge_run('ml_idx'::regclass, ARRAY[{}]::int8[], false, 1::int8 << 40, 1::int8 << 30)", ids.join(","));
         let r = crate::diag::catching(|| Spi::get_one::<String>(&q).unwrap().unwrap());
         assert!(r.as_ref().is_err_and(|e| e.contains("64 new mappings")), "{r:?}");
     }
@@ -782,7 +782,7 @@ pub(crate) mod tests {
     #[pg_test]
     fn merge_lock_after_structure_lock_refused() {
         segments(1, 5);
-        let f = fields("SELECT bitbm25.test_merge_lock_order('m_idx'::regclass)");
+        let f = fields("SELECT winnow.test_merge_lock_order('m_idx'::regclass)");
         assert_eq!(f[0], "XX000", "{f:?}");
         assert!(f[1].contains("merge lock"), "{f:?}");
         // the other order is the rule
@@ -829,14 +829,14 @@ pub(crate) mod tests {
         let dead: HashSet<u64> = row_ids("m", "id <= 5").into_iter().collect();
         let (_, _, removed) = bulk_delete("m_idx", &dead);
         assert_eq!(removed as usize, dead.len(), "the rows of the first segment, from its own bytes");
-        let seg = bitbm25::Segment::open(&pa).unwrap();
+        let seg = winnow::Segment::open(&pa).unwrap();
         assert_eq!(seg.checksum(&|| false).unwrap(), (a.chain.bytes, a.header_crc), "the file was rebuilt");
     }
 
     /// A table `p` with analyzed rows in its pending list (none flushed), three text fields. Small
     /// rows reach every reservation site; each pass polls once, at its start.
     fn pending_rows() {
-        Spi::run("CREATE TABLE p (id serial, a text, b text, c text); CREATE INDEX p_idx ON p USING bitbm25 (a, b, c) WITH (max_mutable_segment_size = 67108864, pending_analyzed = true, positions = true)").unwrap();
+        Spi::run("CREATE TABLE p (id serial, a text, b text, c text); CREATE INDEX p_idx ON p USING winnow (a, b, c) WITH (max_mutable_segment_size = 67108864, pending_analyzed = true, positions = true)").unwrap();
         Spi::run("INSERT INTO p (a, b, c) SELECT 'alpha ' || i, 'beta ' || (i % 3), 'gamma delta ' || i FROM generate_series(1, 40) i").unwrap();
         assert_eq!(manifest_of("p_idx").segments.len(), 0);
     }
@@ -848,8 +848,8 @@ pub(crate) mod tests {
     fn reached() -> Vec<(&'static str, &'static str)> {
         crate::view::forget(&open_named("p_idx"));
         Spi::get_one::<i64>(PENDING_QUERY).unwrap();
-        Spi::run("SELECT bitbm25.verify('p_idx'::regclass)").unwrap();
-        bitbm25::oracle::reservation_counts().into_iter().filter(|c| c.2 > 0).map(|c| (c.0, c.1)).collect()
+        Spi::run("SELECT winnow.verify('p_idx'::regclass)").unwrap();
+        winnow::oracle::reservation_counts().into_iter().filter(|c| c.2 > 0).map(|c| (c.0, c.1)).collect()
     }
 
     /// I11, I20, I34: a reservation refused in any pass of an analyzed row's expansion is
@@ -864,12 +864,12 @@ pub(crate) mod tests {
         }
         assert!(pairs.contains(&("pass2", "lexicon_key")), "a three-field schema's key: {pairs:?}");
         for (pass, site) in &pairs {
-            Spi::run(&format!("SET bitbm25.test_fail_reservation = '{pass}:{site}:1'")).unwrap();
+            Spi::run(&format!("SET winnow.test_fail_reservation = '{pass}:{site}:1'")).unwrap();
             crate::view::forget(&open_named("p_idx"));
-            let sql = if *pass == "check" { "SELECT bitbm25.verify('p_idx'::regclass)" } else { PENDING_QUERY };
+            let sql = if *pass == "check" { "SELECT winnow.verify('p_idx'::regclass)" } else { PENDING_QUERY };
             let f = fields(sql);
             assert_eq!(f[0], "53200", "{pass}:{site}: {f:?}");
-            Spi::run("RESET bitbm25.test_fail_reservation").unwrap();
+            Spi::run("RESET winnow.test_fail_reservation").unwrap();
             crate::view::forget(&open_named("p_idx"));
             assert_eq!(Spi::get_one::<i64>(PENDING_QUERY).unwrap(), Some(40));
         }
@@ -893,11 +893,11 @@ pub(crate) mod tests {
     fn pending_expansion_cancels() {
         pending_rows();
         for pass in ["check", "pass1", "pass2"] {
-            Spi::run(&format!("SET bitbm25.test_cancel_in_expansion = '{pass}:1'")).unwrap();
+            Spi::run(&format!("SET winnow.test_cancel_in_expansion = '{pass}:1'")).unwrap();
             crate::view::forget(&open_named("p_idx"));
-            let sql = if pass == "check" { "SELECT bitbm25.verify('p_idx'::regclass)" } else { PENDING_QUERY };
+            let sql = if pass == "check" { "SELECT winnow.verify('p_idx'::regclass)" } else { PENDING_QUERY };
             assert_eq!(sqlstate_with_cancel(sql), "57014", "{pass}");
-            Spi::run("RESET bitbm25.test_cancel_in_expansion").unwrap();
+            Spi::run("RESET winnow.test_cancel_in_expansion").unwrap();
         }
         crate::view::forget(&open_named("p_idx"));
         assert_eq!(Spi::get_one::<i64>(PENDING_QUERY).unwrap(), Some(40));
@@ -936,7 +936,7 @@ pub(crate) mod tests {
         crate::view::forget(&rel);
         let before = crate::measure::live_heap();
         assert!(Spi::get_one::<i64>("SELECT count(*) FROM mr WHERE body ==> 'w1'").unwrap().unwrap() > 0);
-        let (n, mapped, meta) = Spi::get_three::<i64, i64, i64>("SELECT slots, mapped_bytes, metadata_bytes FROM bitbm25.measure_mappings('mr_idx'::regclass)").unwrap();
+        let (n, mapped, meta) = Spi::get_three::<i64, i64, i64>("SELECT slots, mapped_bytes, metadata_bytes FROM winnow.measure_mappings('mr_idx'::regclass)").unwrap();
         let (n, mapped, meta) = (n.unwrap(), mapped.unwrap(), meta.unwrap());
         assert_eq!(n, 2);
         let total: u64 = manifest_of("mr_idx").segments.iter().map(|s| s.chain.bytes).sum();
@@ -952,7 +952,7 @@ pub(crate) mod tests {
     fn headers(index: &str) -> u64 {
         let rel = open_named(index);
         let inc = meta_of(index).incarnation;
-        manifest_of(index).segments.iter().map(|e| bitbm25::Segment::metadata_bytes(&std::fs::read(crate::cache::segment_path(&rel, inc, e)).unwrap()).unwrap()).sum()
+        manifest_of(index).segments.iter().map(|e| winnow::Segment::metadata_bytes(&std::fs::read(crate::cache::segment_path(&rel, inc, e)).unwrap()).unwrap()).sum()
     }
 
     fn probes() -> u64 {
@@ -1000,8 +1000,8 @@ pub(crate) mod tests {
     /// A table `t` whose index has `paths` jsonb number paths (a field and three columns each),
     /// every field's analyzer text 1.5 KiB, and `n` segments of `rows` rows flushed after them.
     fn wide_index(t: &str, paths: i32, n: usize, rows: usize) {
-        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864, stopword_list = '{}')", long_stoplist())).unwrap();
-        Spi::run(&format!("SELECT bitbm25.test_widen_paths('{t}_idx'::regclass, {paths})")).unwrap();
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING winnow (body, doc) WITH (max_mutable_segment_size = 67108864, stopword_list = '{}')", long_stoplist())).unwrap();
+        Spi::run(&format!("SELECT winnow.test_widen_paths('{t}_idx'::regclass, {paths})")).unwrap();
         for s in 0..n {
             Spi::run(&format!("INSERT INTO {t} (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, {rows}) i")).unwrap();
             flush_all(&format!("{t}_idx"));
@@ -1019,7 +1019,7 @@ pub(crate) mod tests {
         crate::view::forget(&rel);
         let e = manifest_of("h_idx").segments[1].clone();
         let path = crate::cache::segment_path(&rel, meta_of("h_idx").incarnation, &e);
-        let header = bitbm25::Segment::metadata_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let header = winnow::Segment::metadata_bytes(&std::fs::read(&path).unwrap()).unwrap();
         assert!(header > 2 << 20, "a wide header: {header} bytes");
         let budget = planning_floor("h_idx") + header / 2;
         let before = probes();
@@ -1061,7 +1061,7 @@ pub(crate) mod tests {
 
     /// A table `t` whose index holds `n` one-row segments.
     fn many_segments(t: &str, n: usize) {
-        Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING winnow (body) WITH (max_mutable_segment_size = 67108864)")).unwrap();
         for s in 0..n {
             Spi::run(&format!("INSERT INTO {t} (body) VALUES ('w s{s}')")).unwrap();
             flush_all(&format!("{t}_idx"));
@@ -1105,7 +1105,7 @@ pub(crate) mod tests {
         Spi::run(&format!(
             "CREATE TABLE {t} (id int, tenant int, body text);
              INSERT INTO {t} SELECT i, i % 64, 'w' || (i % 7) || ' t' || (i % 300) FROM generate_series(1, 6400) i;
-             CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', max_mutable_segment_size = 67108864)"
+             CREATE INDEX {t}_idx ON {t} USING winnow (body, tenant) WITH (partition_by = 'tenant', max_mutable_segment_size = 67108864)"
         ))
         .unwrap();
         for k in 0..rounds {
@@ -1148,9 +1148,9 @@ pub(crate) mod tests {
     /// segments at a 1 MiB flush threshold are not one run.
     #[pg_test]
     fn insert_cap_splits() {
-        Spi::run("CREATE TABLE c3 (id serial, body text); CREATE INDEX c3_idx ON c3 USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE c3 (id serial, body text); CREATE INDEX c3_idx ON c3 USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for s in 0..2u64 {
-            Spi::run(&format!("INSERT INTO c3 (body) SELECT bitbm25.test_entropy_text({s} * 100000 + i, 1024) FROM generate_series(1, 3000) i")).unwrap();
+            Spi::run(&format!("INSERT INTO c3 (body) SELECT winnow.test_entropy_text({s} * 100000 + i, 1024) FROM generate_series(1, 3000) i")).unwrap();
             flush_all("c3_idx");
         }
         let m = manifest_of("c3_idx");
@@ -1166,12 +1166,12 @@ pub(crate) mod tests {
     /// inputs: two small segments merged under 1,000 new paths (a far wider output) merge.
     #[pg_test]
     fn run_not_refused_for_twice_inputs() {
-        Spi::run("CREATE TABLE tw (id serial, body text, doc jsonb); CREATE INDEX tw_idx ON tw USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE tw (id serial, body text, doc jsonb); CREATE INDEX tw_idx ON tw USING winnow (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for s in 0..2 {
             Spi::run(&format!("INSERT INTO tw (body) SELECT 'w s{s} r' || i FROM generate_series(1, 3) i")).unwrap();
             flush_all("tw_idx");
         }
-        Spi::run("SELECT bitbm25.test_widen_paths('tw_idx'::regclass, 1000)").unwrap();
+        Spi::run("SELECT winnow.test_widen_paths('tw_idx'::regclass, 1000)").unwrap();
         assert_eq!(merge_admitted("tw_idx", 1 << 40), Some(Outcome::Merged));
         assert_eq!(manifest_of("tw_idx").segments.len(), 1);
     }
@@ -1199,7 +1199,7 @@ pub(crate) mod tests {
     /// refusals are answered before any file is opened, so the map limit isn't spent on them.
     #[pg_test]
     fn older_pair_reached() {
-        Spi::run("CREATE TABLE op (id serial, body text); CREATE INDEX op_idx ON op USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE op (id serial, body text); CREATE INDEX op_idx ON op USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for s in 0..66 {
             Spi::run(&format!("INSERT INTO op (body) SELECT 'w' || (i % 7) || ' s{s} r' || i || ' ' || md5(i::text) FROM generate_series(1, 600) i")).unwrap();
             flush_all("op_idx");
@@ -1249,7 +1249,7 @@ pub(crate) mod tests {
         let more: HashSet<u64> = row_ids("m", "id between 4 and 5").into_iter().collect();
         let (_, _, removed) = bulk_delete("m_idx", &more);
         assert_eq!(removed as usize, more.len());
-        let seg = bitbm25::Segment::open(&pa).unwrap();
+        let seg = winnow::Segment::open(&pa).unwrap();
         assert_eq!(seg.checksum(&|| false).unwrap(), (m.segments[0].chain.bytes, m.segments[0].header_crc), "rebuilt from its pages");
         crate::view::forget(&rel);
         crate::test_helpers::cleanup("m_idx");
@@ -1317,7 +1317,7 @@ pub(crate) mod tests {
     /// Task 9 follow-up: a damaged byte in a section a bulk delete doesn't read (the postings,
     /// kind 3) passes its check, and the rows excluded are exactly the dead ones, from the intact
     /// ids; the slot stays unverified, so the checks of every byte still find the damage:
-    /// `bitbm25.verify` reports it, and a merge's input check removes the file.
+    /// `winnow.verify` reports it, and a merge's input check removes the file.
     #[pg_test]
     fn bulk_delete_unread_damage() {
         segments(1, 1000);
@@ -1326,13 +1326,13 @@ pub(crate) mod tests {
         let e = manifest_of("m_idx").segments[0].clone();
         let path = crate::cache::segment_path(&rel, inc, &e);
         let (_, (off, len)) = file_layout(&path, 3);
-        Spi::run(&format!("SELECT bitbm25.test_replace_cache_file('m_idx'::regclass, {}, {}, NULL, NULL)", e.chain.chain_id, off + len / 2)).unwrap();
+        Spi::run(&format!("SELECT winnow.test_replace_cache_file('m_idx'::regclass, {}, {}, NULL, NULL)", e.chain.chain_id, off + len / 2)).unwrap();
         crate::view::forget(&rel);
         let dead: HashSet<u64> = row_ids("m", "id <= 5").into_iter().collect();
         let (_, _, removed) = bulk_delete("m_idx", &dead);
         assert_eq!(removed as usize, dead.len());
         assert_eq!(crate::view::slot_state(&rel, inc, e.chain.chain_id).map(|s| s.0), Some(false), "the slot left unverified");
-        let f = fields("SELECT bitbm25.verify('m_idx'::regclass)");
+        let f = fields("SELECT winnow.verify('m_idx'::regclass)");
         assert_eq!(f[0], "XX001", "verify reports the damaged file: {f:?}");
         assert!(matches!(crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, crate::cache::Scope::File, &|| false), Opened::Damaged), "a merge's input check finds it");
         assert!(!path.exists(), "and removes it");
@@ -1347,20 +1347,20 @@ pub(crate) mod tests {
     /// full disk is `disk full`.
     #[pg_test]
     fn engine_kinds_mapped() {
-        assert_eq!(fields("SELECT bitbm25.test_raise_engine('out_of_memory')")[0], "53200");
-        assert_eq!(fields("SELECT bitbm25.test_raise_engine('storage_full')")[0], "53100");
+        assert_eq!(fields("SELECT winnow.test_raise_engine('out_of_memory')")[0], "53200");
+        assert_eq!(fields("SELECT winnow.test_raise_engine('storage_full')")[0], "53100");
     }
 
     /// F14 (Codex M1): an attempt's scope never resets the outer heap scope's peak.
     #[pg_test]
     fn attempt_scope_keeps_outer_peak() {
-        Spi::run("SELECT bitbm25.measure_heap_scope(true)").unwrap();
+        Spi::run("SELECT winnow.measure_heap_scope(true)").unwrap();
         let live = crate::measure::live_heap() as i64;
         let big = vec![1u8; 4 << 20];
         std::hint::black_box(&big);
         drop(big);
         let _scope = crate::measure::AttemptScope::open();
-        let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+        let peak = Spi::get_one::<i64>("SELECT peak FROM winnow.measure_heap_scope(false)").unwrap().unwrap();
         assert!(peak >= live + (4 << 20), "the outer peak {peak} lost what it saw (live {live})");
     }
 
@@ -1383,7 +1383,7 @@ pub(crate) mod tests {
     fn merge_all_dynamic_kept() {
         // target_segment_count 4 over six equal segments: W0 merges the newest three (6 + 1 − 4),
         // then the four left form one plan run that trimming leaves under two members: done
-        Spi::run("CREATE TABLE dk (id serial, body text); CREATE INDEX dk_idx ON dk USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, target_segment_count = 4)").unwrap();
+        Spi::run("CREATE TABLE dk (id serial, body text); CREATE INDEX dk_idx ON dk USING winnow (body) WITH (max_mutable_segment_size = 67108864, target_segment_count = 4)").unwrap();
         for s in 0..6 {
             Spi::run(&format!("INSERT INTO dk (body) SELECT 'w s{s} r' || i FROM generate_series(1, 20) i")).unwrap();
             flush_all("dk_idx");
@@ -1417,15 +1417,15 @@ pub(crate) mod tests {
     /// merges. Logs the numbers and VACUUM's measured peak.
     #[pg_test]
     fn vacuum_admission_widened() {
-        Spi::run("CREATE TABLE wv (id serial, body text, doc jsonb); CREATE INDEX wv_idx ON wv USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE wv (id serial, body text, doc jsonb); CREATE INDEX wv_idx ON wv USING winnow (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for s in 0..2 {
             Spi::run(&format!("INSERT INTO wv (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
             flush_all("wv_idx");
         }
-        Spi::run("SELECT bitbm25.test_widen_paths('wv_idx'::regclass, 1000)").unwrap();
+        Spi::run("SELECT winnow.test_widen_paths('wv_idx'::regclass, 1000)").unwrap();
         let rel = open_named("wv_idx");
         let v = crate::view::open_view(&rel);
-        let merge = || bitbm25::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), v.parts.clone()).unwrap();
+        let merge = || winnow::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), v.parts.clone()).unwrap();
         let w0 = merge().memory_needed() as u64;
         // SAFETY: the index's catalog row.
         let scratch = crate::build::scratch_dir(unsafe { (*(*rel.as_ptr()).rd_rel).reltablespace });
@@ -1451,23 +1451,23 @@ pub(crate) mod tests {
     /// sizing pass's own bound (E13) fits, and VACUUM at that budget walks no term and leaves both.
     #[pg_test]
     fn vacuum_floor_refuses_unsized() {
-        Spi::run("CREATE TABLE wf (id serial, body text, doc jsonb); CREATE INDEX wf_idx ON wf USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE wf (id serial, body text, doc jsonb); CREATE INDEX wf_idx ON wf USING winnow (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for s in 0..2 {
             Spi::run(&format!("INSERT INTO wf (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
             flush_all("wf_idx");
         }
-        Spi::run("SELECT bitbm25.test_widen_paths('wf_idx'::regclass, 1000)").unwrap();
+        Spi::run("SELECT winnow.test_widen_paths('wf_idx'::regclass, 1000)").unwrap();
         let v = crate::view::open_view(&open_named("wf_idx"));
-        let merge = bitbm25::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), v.parts.clone()).unwrap();
+        let merge = winnow::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), v.parts.clone()).unwrap();
         let am = am_bytes(v.parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap()).sum(), 0, manifest_bytes_of("wf_idx"), 0).unwrap() + FIXED_BYTES;
         let (floor, bound) = (merge.estimate_floor().unwrap() + am, merge.prepare_bound().unwrap() + am);
         drop(v);
         assert!(bound + (2 << 20) < floor, "the sizing pass's bound fits under the floor: bound {bound}, floor {floor}");
         let budget = floor - (1 << 20);
         Spi::run(&format!("SET maintenance_work_mem = '{}kB'", budget / 1024)).unwrap();
-        let walks = bitbm25::oracle::TERM_WALKS.load(std::sync::atomic::Ordering::Relaxed);
+        let walks = winnow::oracle::TERM_WALKS.load(std::sync::atomic::Ordering::Relaxed);
         crate::test_helpers::cleanup("wf_idx");
-        let walked = bitbm25::oracle::TERM_WALKS.load(std::sync::atomic::Ordering::Relaxed) - walks;
+        let walked = winnow::oracle::TERM_WALKS.load(std::sync::atomic::Ordering::Relaxed) - walks;
         Spi::run("RESET maintenance_work_mem").unwrap();
         assert_eq!(walked, 0, "VACUUM at {budget} bytes ran no sizing pass (floor need {floor}, bound need {bound})");
         assert_eq!(manifest_of("wf_idx").segments.len(), 2, "and left the run");
@@ -1479,13 +1479,13 @@ pub(crate) mod tests {
     fn vacuum_need(index: &str, at: impl IntoIterator<Item = usize>) -> u64 {
         let rel = open_named(index);
         let v = crate::view::open_view(&rel);
-        let parts: Vec<bitbm25::Part> = at.into_iter().map(|i| v.parts[i].clone()).collect();
+        let parts: Vec<winnow::Part> = at.into_iter().map(|i| v.parts[i].clone()).collect();
         let held: u64 = parts.iter().map(|p| p.segment.held_metadata_bytes().unwrap() + p.exclusion.as_ref().map_or(0, |_| 16 + 8 * p.segment.info().rows.div_ceil(64))).sum();
         let held = held + v.desc.engine_schema_bytes();
         let bytes: u64 = parts.iter().map(|p| p.segment.held_len().unwrap()).sum();
         // SAFETY: the index's catalog row.
         let scratch = crate::build::scratch_dir(unsafe { (*(*rel.as_ptr()).rd_rel).reltablespace });
-        let estimate = bitbm25::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), parts).unwrap().scratch(&scratch.0).prepare().unwrap().estimate().unwrap();
+        let estimate = winnow::Merge::in_schema(std::sync::Arc::new(v.desc.engine_schema()), parts).unwrap().scratch(&scratch.0).prepare().unwrap().estimate().unwrap();
         estimate + am_bytes(held, 0, manifest_bytes_of(index), bytes).unwrap() + FIXED_BYTES
     }
 
@@ -1495,7 +1495,7 @@ pub(crate) mod tests {
     /// budget, and every row is still found.
     #[pg_test]
     fn vacuum_merges_in_parts() {
-        Spi::run("CREATE TABLE vp (id serial, body text); CREATE INDEX vp_idx ON vp USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE vp (id serial, body text); CREATE INDEX vp_idx ON vp USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for s in 0..6 {
             Spi::run(&format!("INSERT INTO vp (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, 3000) i")).unwrap();
             flush_all("vp_idx");
@@ -1517,7 +1517,7 @@ pub(crate) mod tests {
     /// of the large ones needs: VACUUM merges the two small ones and leaves the large ones.
     #[pg_test]
     fn vacuum_parts_keep_the_plan_rule() {
-        Spi::run("CREATE TABLE vr (id serial, body text); CREATE INDEX vr_idx ON vr USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE vr (id serial, body text); CREATE INDEX vr_idx ON vr USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for (s, rows) in [12000, 12000, 12000, 300, 300].into_iter().enumerate() {
             Spi::run(&format!("INSERT INTO vr (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, {rows}) i")).unwrap();
             flush_all("vr_idx");
@@ -1536,9 +1536,9 @@ pub(crate) mod tests {
     /// above what was live before it.
     fn cleanup_at(index: &str, bytes: u64) -> u64 {
         Spi::run(&format!("SET maintenance_work_mem = '{}kB'", bytes / 1024)).unwrap();
-        let before = Spi::get_one::<i64>("SELECT live FROM bitbm25.measure_heap_scope(true)").unwrap().unwrap();
+        let before = Spi::get_one::<i64>("SELECT live FROM winnow.measure_heap_scope(true)").unwrap().unwrap();
         crate::test_helpers::cleanup(index);
-        let peak = Spi::get_one::<i64>("SELECT peak FROM bitbm25.measure_heap_scope(false)").unwrap().unwrap();
+        let peak = Spi::get_one::<i64>("SELECT peak FROM winnow.measure_heap_scope(false)").unwrap().unwrap();
         Spi::run("RESET maintenance_work_mem").unwrap();
         (peak - before) as u64
     }
@@ -1555,7 +1555,7 @@ pub(crate) mod tests {
     /// the old one, 30% deleted, since its rewrite fits the budget.
     #[pg_test]
     fn vacuum_rewrites_after_a_tail_merge() {
-        Spi::run("CREATE TABLE vt (id serial, body text, created_at timestamptz DEFAULT now()); CREATE INDEX vt_idx ON vt USING bitbm25 (body, created_at) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE vt (id serial, body text, created_at timestamptz DEFAULT now()); CREATE INDEX vt_idx ON vt USING winnow (body, created_at) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for (s, rows) in [6000, 100, 100].into_iter().enumerate() {
             Spi::run(&format!("INSERT INTO vt (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, {rows}) i")).unwrap();
             flush_all("vt_idx");
@@ -1594,7 +1594,7 @@ pub(crate) mod tests {
     /// that rewrite and no merge of two.
     #[pg_test]
     fn vacuum_drops_dead_rows_over_budget() {
-        Spi::run("CREATE TABLE vd (id serial, body text); CREATE INDEX vd_idx ON vd USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE vd (id serial, body text); CREATE INDEX vd_idx ON vd USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for s in 0..5 {
             Spi::run(&format!("INSERT INTO vd (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, 3000) i")).unwrap();
             flush_all("vd_idx");
@@ -1618,7 +1618,7 @@ pub(crate) mod tests {
         Spi::run(
             "CREATE TABLE vg (id serial, tenant int, body text);
              INSERT INTO vg (tenant, body) SELECT i % 3, 'w' || (i % 7) || ' t' || i FROM generate_series(1, 900) i;
-             CREATE INDEX vg_idx ON vg USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 3, max_mutable_segment_size = 67108864)",
+             CREATE INDEX vg_idx ON vg USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 3, max_mutable_segment_size = 67108864)",
         )
         .unwrap();
         assert_eq!(rows_of("vg_idx"), [(300, 0); 3], "a segment a range");
@@ -1640,7 +1640,7 @@ pub(crate) mod tests {
     /// two large segments whose merge fits, still merges.
     #[pg_test]
     fn vacuum_capped_runs_admitted_apart() {
-        Spi::run("CREATE TABLE vc (id serial, body text, created_at timestamptz DEFAULT now()); CREATE INDEX vc_idx ON vc USING bitbm25 (body, created_at) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE vc (id serial, body text, created_at timestamptz DEFAULT now()); CREATE INDEX vc_idx ON vc USING winnow (body, created_at) WITH (max_mutable_segment_size = 67108864)").unwrap();
         for (s, rows) in [4000, 4000, 100, 100].into_iter().enumerate() {
             Spi::run(&format!("INSERT INTO vc (body) SELECT 's{s}t' || i || ' s{s}u' || (i * 7) || ' common' FROM generate_series(1, {rows}) i")).unwrap();
             flush_all("vc_idx");
@@ -1669,7 +1669,7 @@ pub(crate) mod tests {
             "CREATE TABLE vw (id serial, tenant int, body text);
              INSERT INTO vw (tenant, body) SELECT 0, 's0t' || i || ' s0u' || (i * 7) || ' common' FROM generate_series(1, 2000) i;
              INSERT INTO vw (tenant, body) SELECT 1, 'z' || i FROM generate_series(1, 10) i;
-             CREATE INDEX vw_idx ON vw USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 2, max_mutable_segment_size = 67108864)",
+             CREATE INDEX vw_idx ON vw USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 2, max_mutable_segment_size = 67108864)",
         )
         .unwrap();
         for s in 1..8 {
@@ -1688,7 +1688,7 @@ pub(crate) mod tests {
     /// equal segments, whose merge fits, and the two tiny ones after them, merged first.
     #[pg_test]
     fn vacuum_capped_run_whole_after_a_tiny_one() {
-        Spi::run("CREATE TABLE vx (id serial, body text, created_at timestamptz DEFAULT now()); CREATE INDEX vx_idx ON vx USING bitbm25 (body, created_at) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE vx (id serial, body text, created_at timestamptz DEFAULT now()); CREATE INDEX vx_idx ON vx USING winnow (body, created_at) WITH (max_mutable_segment_size = 67108864)").unwrap();
         distinct_segments("vx", [2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 10, 10]);
         let eight: u64 = manifest_of("vx_idx").segments[..8].iter().map(|e| e.chain.bytes).sum();
         Spi::run(&format!("ALTER INDEX vx_idx SET (max_merged_segment_size = {})", eight.div_ceil(1024))).unwrap();
@@ -1703,7 +1703,7 @@ pub(crate) mod tests {
     /// the run's, at the first VACUUM and at the second.
     #[pg_test]
     fn vacuum_refused_passes_bounded() {
-        Spi::run("CREATE TABLE vb (id serial, body text); CREATE INDEX vb_idx ON vb USING bitbm25 (body) WITH (positions = true, max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE vb (id serial, body text); CREATE INDEX vb_idx ON vb USING winnow (body) WITH (positions = true, max_mutable_segment_size = 67108864)").unwrap();
         for _ in 0..100 {
             Spi::run("INSERT INTO vb (body) SELECT repeat('a ', 300) || 'w' || (i % 7) FROM generate_series(1, 100) i").unwrap();
             flush_all("vb_idx");
@@ -1712,7 +1712,7 @@ pub(crate) mod tests {
         assert!(one + (128 << 10) < two, "a pair needs far more than one: {one}, {two}");
         let terms = 8;
         for vacuum in 1..=2 {
-            let walks = || bitbm25::oracle::TERM_WALKS.load(std::sync::atomic::Ordering::Relaxed);
+            let walks = || winnow::oracle::TERM_WALKS.load(std::sync::atomic::Ordering::Relaxed);
             let before = walks();
             cleanup_at("vb_idx", one + (two - one) * 3 / 4);
             let walked = walks() - before;
@@ -1728,7 +1728,7 @@ pub(crate) mod tests {
     /// pair doesn't fit, nor does any part but the two small segments among the large ones.
     #[pg_test]
     fn vacuum_merges_the_smallest_pair() {
-        Spi::run("CREATE TABLE vs (id serial, body text); CREATE INDEX vs_idx ON vs USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE vs (id serial, body text); CREATE INDEX vs_idx ON vs USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
         distinct_segments("vs", [3000, 3000, 200, 300, 3000, 3000]);
         let (small, next) = (vacuum_need("vs_idx", 2..4), vacuum_need("vs_idx", 3..5));
         assert!(small + (128 << 10) < next && next <= vacuum_need("vs_idx", 4..6), "only the small pair fits: {small}, {next}");
@@ -1746,7 +1746,7 @@ pub(crate) mod tests {
         Spi::run(
             "CREATE TABLE ve (id serial, body text);
              INSERT INTO ve (body) SELECT 'w' || (i % 7) FROM generate_series(1, 300000) i;
-             CREATE INDEX ve_idx ON ve USING bitbm25 (body) WITH (target_segment_count = 1, max_mutable_segment_size = 67108864)",
+             CREATE INDEX ve_idx ON ve USING winnow (body) WITH (target_segment_count = 1, max_mutable_segment_size = 67108864)",
         )
         .unwrap();
         delete_from("ve", "id > 1000");
@@ -1768,7 +1768,7 @@ pub(crate) mod tests {
     #[pg_test]
     fn vacuum_checksums_once() {
         for (t, options) in [("vk", ""), ("vl", "partition_by = 'tenant', target_segment_count = 1, ")] {
-            Spi::run(&format!("CREATE TABLE {t} (id serial, body text, tenant int DEFAULT 1); INSERT INTO {t} (body) SELECT 's9t' || i || ' s9u' || (i * 7) || ' common' FROM generate_series(1, 3000) i; CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, tenant) WITH ({options}max_mutable_segment_size = 67108864)")).unwrap();
+            Spi::run(&format!("CREATE TABLE {t} (id serial, body text, tenant int DEFAULT 1); INSERT INTO {t} (body) SELECT 's9t' || i || ' s9u' || (i * 7) || ' common' FROM generate_series(1, 3000) i; CREATE INDEX {t}_idx ON {t} USING winnow (body, tenant) WITH ({options}max_mutable_segment_size = 67108864)")).unwrap();
             distinct_segments(t, [3000; 5]);
             let index = format!("{t}_idx");
             let before = manifest_of(&index).segments;
@@ -1794,7 +1794,7 @@ pub(crate) mod tests {
     /// back, and the next VACUUM with room merges everything.
     #[pg_test]
     fn vacuum_admits_again_at_publication() {
-        Spi::run("CREATE TABLE vq (id serial, body text); CREATE INDEX vq_idx ON vq USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE vq (id serial, body text); CREATE INDEX vq_idx ON vq USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
         distinct_segments("vq", [500, 500]);
         let before = manifest_of("vq_idx").segments;
         let budget = vacuum_need("vq_idx", 0..2) + (32 << 10);
@@ -1826,7 +1826,7 @@ pub(crate) mod tests {
         let late: [(usize, &str, fn()); 2] = [(0, "vy", || flush_late("vy")), (1, "vz", || flush_late("vz"))];
         for (n, t, grow) in late {
             let index = format!("{t}_idx");
-            Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {index} ON {t} USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+            Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {index} ON {t} USING winnow (body) WITH (max_mutable_segment_size = 67108864)")).unwrap();
             distinct_segments(t, [12_000, 12_000]); // an output past one claim's 64 pages
             let before = manifest_of(&index).segments;
             let budget = vacuum_need(&index, 0..2) + (32 << 10);
@@ -1876,7 +1876,7 @@ pub(crate) mod tests {
         Spi::run(
             "CREATE TABLE vj (id serial, body text, k text COLLATE \"C\");
              INSERT INTO vj (body, k) VALUES ('one', repeat('k', 4194304));
-             CREATE INDEX vj_idx ON vj USING bitbm25 (body, k bitbm25_keyword_ops) WITH (partition_by = 'k', target_segment_count = 1)",
+             CREATE INDEX vj_idx ON vj USING winnow (body, k winnow_keyword_ops) WITH (partition_by = 'k', target_segment_count = 1)",
         )
         .unwrap();
         assert_eq!(rows_of("vj_idx"), [(1, 0)]);
@@ -1896,7 +1896,7 @@ pub(crate) mod tests {
             let row = format!("INSERT INTO {t} VALUES ('one', {key})");
             Spi::run(&format!(
                 "CREATE TABLE {t} (body text, k text COLLATE \"C\"); {row};
-                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, k bitbm25_keyword_ops)
+                 CREATE INDEX {t}_idx ON {t} USING winnow (body, k winnow_keyword_ops)
                  WITH (partition_by = 'k', target_segment_count = 1, max_mutable_segment_size = 67108864)"
             ))
             .unwrap();
@@ -1935,7 +1935,7 @@ pub(crate) mod tests {
         })
         .execute();
         let (message, detail) = raised.expect("VACUUM fails where the mapping does");
-        assert!(message.starts_with("could not open bitbm25 cache file") && detail.contains("os error 12"), "{message}: {detail}");
+        assert!(message.starts_with("could not open winnow cache file") && detail.contains("os error 12"), "{message}: {detail}");
         assert_eq!(inodes(), before, "both cache files as they were");
         crate::test_helpers::cleanup("vn_idx");
         assert_eq!(rows_of("vn_idx"), [(400, 0)]);
@@ -1948,7 +1948,7 @@ pub(crate) mod tests {
         Spi::run(
             "CREATE TABLE vv (id serial, tenant int, body text);
              INSERT INTO vv (tenant, body) SELECT i % 3, 'w' || (i % 7) || ' t' || i FROM generate_series(1, 900) i;
-             CREATE INDEX vv_idx ON vv USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 3)",
+             CREATE INDEX vv_idx ON vv USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 3)",
         )
         .unwrap();
         let (rel, inc) = (open_named("vv_idx"), meta_of("vv_idx").incarnation);
@@ -1975,7 +1975,7 @@ pub(crate) mod tests {
         let e = manifest_of("m_idx").segments[0].clone();
         crate::view::forget(&rel);
         let Opened::Verified(v1) = crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, crate::cache::Scope::File, &|| false) else { panic!("not verified") };
-        Spi::run(&format!("SELECT bitbm25.test_replace_cache_file('m_idx'::regclass, {}, {}, NULL, NULL)", e.chain.chain_id, e.chain.bytes - 64)).unwrap();
+        Spi::run(&format!("SELECT winnow.test_replace_cache_file('m_idx'::regclass, {}, {}, NULL, NULL)", e.chain.chain_id, e.chain.bytes - 64)).unwrap();
         let Opened::Verified(again) = crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, crate::cache::Scope::File, &|| false) else { panic!("the slot's mapping") };
         assert_eq!(again.token(), v1.token(), "the old verified mapping still serves");
         crate::view::forget(&rel);
@@ -1992,7 +1992,7 @@ pub(crate) mod tests {
         let row = |id: i32| row_ids("m", &format!("id = {id}"))[0];
         let (r17, r900) = (row(17), row(900));
         let e = manifest_of("m_idx").segments[0].clone();
-        Spi::run(&format!("SELECT bitbm25.test_replace_cache_file('m_idx'::regclass, {}, 0, {r17}, {r900})", e.chain.chain_id)).unwrap();
+        Spi::run(&format!("SELECT winnow.test_replace_cache_file('m_idx'::regclass, {}, 0, {r17}, {r900})", e.chain.chain_id)).unwrap();
         crate::view::forget(&open_named("m_idx"));
         Spi::run("DELETE FROM m WHERE id = 900").unwrap();
         let dead: HashSet<u64> = [r900].into_iter().collect();
@@ -2007,7 +2007,7 @@ pub(crate) mod tests {
     /// A table `pf` like `p` at the smallest flush threshold: `FLUSHING_INSERT` crosses it, so
     /// the INSERT itself flushes analyzed rows (`add_pending` at flush time).
     fn flushing_rows() {
-        Spi::run("CREATE TABLE pf (id serial, a text, b text, c text); CREATE INDEX pf_idx ON pf USING bitbm25 (a, b, c) WITH (max_mutable_segment_size = 131072, pending_analyzed = true, positions = true)").unwrap();
+        Spi::run("CREATE TABLE pf (id serial, a text, b text, c text); CREATE INDEX pf_idx ON pf USING winnow (a, b, c) WITH (max_mutable_segment_size = 131072, pending_analyzed = true, positions = true)").unwrap();
     }
 
     const FLUSHING_INSERT: &str = "INSERT INTO pf (a, b, c) SELECT 'alpha ' || i, 'beta ' || (i % 3), 'gamma delta ' || i FROM generate_series(1, 4000) i";
@@ -2017,7 +2017,7 @@ pub(crate) mod tests {
         let before = manifest_of("pf_idx").segments.len();
         Spi::run(FLUSHING_INSERT).unwrap();
         assert!(manifest_of("pf_idx").segments.len() > before, "the INSERT flushed");
-        bitbm25::oracle::reservation_counts().into_iter().filter(|c| c.2 > 0).map(|c| (c.0, c.1)).collect()
+        winnow::oracle::reservation_counts().into_iter().filter(|c| c.2 > 0).map(|c| (c.0, c.1)).collect()
     }
 
     /// F16 (I11, I20, M4): a reservation refused in any pass a flushing INSERT reaches is
@@ -2028,10 +2028,10 @@ pub(crate) mod tests {
         let pairs = flush_reached();
         assert!(pairs.iter().any(|p| p.0 == "pass1") && pairs.iter().any(|p| p.0 == "pass2"), "{pairs:?}");
         for (pass, site) in &pairs {
-            Spi::run(&format!("SET bitbm25.test_fail_reservation = '{pass}:{site}:1'")).unwrap();
+            Spi::run(&format!("SET winnow.test_fail_reservation = '{pass}:{site}:1'")).unwrap();
             let f = fields(FLUSHING_INSERT);
             assert_eq!(f[0], "53200", "{pass}:{site}: {f:?}");
-            Spi::run("RESET bitbm25.test_fail_reservation").unwrap();
+            Spi::run("RESET winnow.test_fail_reservation").unwrap();
         }
         Spi::run(FLUSHING_INSERT).unwrap();
     }
@@ -2044,16 +2044,16 @@ pub(crate) mod tests {
         let pairs = flush_reached();
         let passes: HashSet<&str> = pairs.iter().map(|p| p.0).collect();
         for pass in ["check", "pass1", "pass2"].into_iter().filter(|p| passes.contains(p)) {
-            Spi::run(&format!("SET bitbm25.test_cancel_in_expansion = '{pass}:1'")).unwrap();
+            Spi::run(&format!("SET winnow.test_cancel_in_expansion = '{pass}:1'")).unwrap();
             assert_eq!(sqlstate_with_cancel(FLUSHING_INSERT), "57014", "{pass}");
-            Spi::run("RESET bitbm25.test_cancel_in_expansion").unwrap();
+            Spi::run("RESET winnow.test_cancel_in_expansion").unwrap();
         }
         Spi::run(FLUSHING_INSERT).unwrap();
     }
 
     /// The 66-segment index `op` of `older_pair_reached`, capped at about 2.5 segments.
     fn pairs_index(t: &str) -> u64 {
-        Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text); CREATE INDEX {t}_idx ON {t} USING winnow (body) WITH (max_mutable_segment_size = 67108864)")).unwrap();
         for s in 0..66 {
             Spi::run(&format!("INSERT INTO {t} (body) SELECT 'w' || (i % 7) || ' s{s} r' || i || ' ' || md5(i::text) FROM generate_series(1, 600) i")).unwrap();
             flush_all(&format!("{t}_idx"));
@@ -2082,19 +2082,19 @@ pub(crate) mod tests {
     /// The wide case of `wide_schema_over_budget`: `t` with two 2,000-row segments, then 1,000
     /// new paths; its segments' chain ids.
     fn wide_case(t: &str) -> String {
-        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING winnow (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
         for s in 0..2 {
             Spi::run(&format!("INSERT INTO {t} (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
             flush_all(&format!("{t}_idx"));
         }
-        Spi::run(&format!("SELECT bitbm25.test_widen_paths('{t}_idx'::regclass, 1000)")).unwrap();
+        Spi::run(&format!("SELECT winnow.test_widen_paths('{t}_idx'::regclass, 1000)")).unwrap();
         manifest_of(&format!("{t}_idx")).segments.iter().map(|e| e.chain.chain_id.to_string()).collect::<Vec<_>>().join(",")
     }
 
     /// `test_merge_run` of `t`'s segments `ids` under `budget` and `cap`: its outcome, estimate and
     /// heap peak.
     fn wide_run(t: &str, ids: &str, budget: u64, cap: u64) -> (String, u64, u64) {
-        let r = Spi::get_three::<String, i64, i64>(&format!("SELECT outcome, estimate, heap_peak FROM bitbm25.test_merge_run('{t}_idx'::regclass, ARRAY[{ids}]::int8[], false, {budget}, {cap})")).unwrap();
+        let r = Spi::get_three::<String, i64, i64>(&format!("SELECT outcome, estimate, heap_peak FROM winnow.test_merge_run('{t}_idx'::regclass, ARRAY[{ids}]::int8[], false, {budget}, {cap})")).unwrap();
         (r.0.unwrap(), r.1.unwrap() as u64, r.2.unwrap() as u64)
     }
 
@@ -2137,7 +2137,7 @@ pub(crate) mod tests {
     #[pg_test]
     fn wrong_length_refused_unread() {
         // the oldest segment large, then two small: a small one's file gets the large one's bytes
-        Spi::run("CREATE TABLE wl (id serial, body text); CREATE INDEX wl_idx ON wl USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("CREATE TABLE wl (id serial, body text); CREATE INDEX wl_idx ON wl USING winnow (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
         Spi::run("INSERT INTO wl (body) SELECT 'w1 longer ' || repeat('x', 400) || i FROM generate_series(1, 200) i").unwrap();
         flush_all("wl_idx");
         for s in 0..2 {
@@ -2148,7 +2148,7 @@ pub(crate) mod tests {
         let segs = manifest_of("wl_idx").segments;
         let (big, small) = (&segs[0], &segs[1]);
         assert!(big.chain.bytes > small.chain.bytes);
-        Spi::run(&format!("SELECT bitbm25.test_put_cache_file('wl_idx'::regclass, {}, false)", small.chain.chain_id)).unwrap();
+        Spi::run(&format!("SELECT winnow.test_put_cache_file('wl_idx'::regclass, {}, false)", small.chain.chain_id)).unwrap();
         let put = crate::cache::segment_path(&rel, meta_of("wl_idx").incarnation, small);
         assert_eq!(std::fs::metadata(&put).unwrap().len(), big.chain.bytes, "the file is the large segment's: longer than the manifest says");
         crate::view::forget(&rel);
@@ -2266,11 +2266,11 @@ pub(crate) mod tests {
         segments(2, 2000);
         let ids: Vec<String> = manifest_of("m_idx").segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
         let arr = format!("ARRAY[{}]::int8[]", ids.join(","));
-        let over = Spi::get_one::<String>(&format!("SELECT outcome FROM bitbm25.test_merge_run('m_idx'::regclass, {arr}, false, 1::int8 << 40, 4096)")).unwrap().unwrap();
+        let over = Spi::get_one::<String>(&format!("SELECT outcome FROM winnow.test_merge_run('m_idx'::regclass, {arr}, false, 1::int8 << 40, 4096)")).unwrap().unwrap();
         assert_eq!(over, "output_over_cap");
         assert_eq!(manifest_of("m_idx").segments.len(), 2);
         assert!(meta_of("m_idx").in_flight.is_empty(), "nothing claimed");
-        let ok = Spi::get_one::<String>(&format!("SELECT outcome FROM bitbm25.test_merge_run('m_idx'::regclass, {arr}, false, 1::int8 << 40, 1::int8 << 30)")).unwrap().unwrap();
+        let ok = Spi::get_one::<String>(&format!("SELECT outcome FROM winnow.test_merge_run('m_idx'::regclass, {arr}, false, 1::int8 << 40, 1::int8 << 30)")).unwrap().unwrap();
         assert_eq!(ok, "merged");
     }
 
@@ -2309,15 +2309,15 @@ pub(crate) mod tests {
         crate::view::forget(&rel);
         assert!(count("w1") > 0);
         let e = manifest_of("m_idx").segments[0].clone();
-        Spi::run(&format!("SELECT bitbm25.test_replace_cache_file('m_idx'::regclass, {}, 0, NULL, NULL)", e.chain.chain_id)).unwrap();
-        let row = Spi::get_two::<i64, i64>("SELECT unlinked, unlinked_bytes FROM bitbm25.measure_mappings('m_idx'::regclass)").unwrap();
+        Spi::run(&format!("SELECT winnow.test_replace_cache_file('m_idx'::regclass, {}, 0, NULL, NULL)", e.chain.chain_id)).unwrap();
+        let row = Spi::get_two::<i64, i64>("SELECT unlinked, unlinked_bytes FROM winnow.measure_mappings('m_idx'::regclass)").unwrap();
         assert_eq!((row.0.unwrap(), row.1.unwrap() as u64), (1, e.chain.bytes));
     }
 
     // ---- fix round 2 ----
 
     fn unlinked(index: &str) -> (i64, u64) {
-        let row = Spi::get_two::<i64, i64>(&format!("SELECT unlinked, unlinked_bytes FROM bitbm25.measure_mappings('{index}'::regclass)")).unwrap();
+        let row = Spi::get_two::<i64, i64>(&format!("SELECT unlinked, unlinked_bytes FROM winnow.measure_mappings('{index}'::regclass)")).unwrap();
         (row.0.unwrap(), row.1.unwrap() as u64)
     }
 
@@ -2351,7 +2351,7 @@ pub(crate) mod tests {
     #[pg_test]
     fn checksummed_counts_bytes_read() {
         // 100,000 distinct 32-byte terms: a first segment of two chunks (1.26 MB)
-        Spi::run("CREATE TABLE ck (id serial, body text); CREATE INDEX ck_idx ON ck USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE TABLE ck (id serial, body text); CREATE INDEX ck_idx ON ck USING winnow (body) WITH (max_mutable_segment_size = 67108864, tokenizer = 'whitespace')").unwrap();
         Spi::run("INSERT INTO ck (body) SELECT md5(i::text) || ' ' || md5((-i)::text) FROM generate_series(1, 50000) i").unwrap();
         flush_all("ck_idx");
         let rel = open_named("ck_idx");
@@ -2399,23 +2399,23 @@ pub(crate) mod tests {
     /// than the descriptor holds, it refuses.
     #[pg_test]
     fn widen_paths_numbers_after_highest() {
-        Spi::run("CREATE TABLE wp (id serial, body text, doc jsonb); CREATE INDEX wp_idx ON wp USING bitbm25 (body, doc)").unwrap();
+        Spi::run("CREATE TABLE wp (id serial, body text, doc jsonb); CREATE INDEX wp_idx ON wp USING winnow (body, doc)").unwrap();
         Spi::run(r#"INSERT INTO wp (body, doc) VALUES ('a', '{"p1": 1}')"#).unwrap();
         let paths = || {
             let rel = open_named("wp_idx");
             crate::descriptor::read_descriptor(&rel, &meta_of("wp_idx")).paths.iter().map(|p| p.path.join(".")).collect::<Vec<_>>()
         };
         assert_eq!(paths(), ["p1"]);
-        Spi::run("SELECT bitbm25.test_widen_paths('wp_idx'::regclass, 1)").unwrap();
+        Spi::run("SELECT winnow.test_widen_paths('wp_idx'::regclass, 1)").unwrap();
         assert_eq!(paths(), ["p1", "p2"]);
-        let f = fields(&format!("SELECT bitbm25.test_widen_paths('wp_idx'::regclass, {})", crate::row::MAX_JSON_PATHS - 1));
+        let f = fields(&format!("SELECT winnow.test_widen_paths('wp_idx'::regclass, {})", crate::row::MAX_JSON_PATHS - 1));
         assert!(f[1].contains("test_widen_paths"), "{f:?}");
     }
 
     /// A table `t` whose index has two int columns (`id`, `n`), 8 bytes a row each, and `n`
     /// segments of `rows` rows (about 42 bytes a row).
     fn columns_index(t: &str, n: usize, rows: usize) {
-        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, n int8); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, id, n) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, n int8); CREATE INDEX {t}_idx ON {t} USING winnow (body, id, n) WITH (max_mutable_segment_size = 67108864)")).unwrap();
         for s in 0..n {
             crate::pending::as_a_new_transaction(); // (past 16,384 rows the INSERT flushes too)
             Spi::run(&format!("INSERT INTO {t} (body, n) SELECT 'w' || (i % 7) || ' s{s}', hashtext(i::text)::int8 * 1000003 FROM generate_series(1, {rows}) i")).unwrap();
@@ -2426,10 +2426,10 @@ pub(crate) mod tests {
     /// The most scratch bytes held at once while `f` runs, above what was held when it began (the
     /// engine's meter).
     fn scratch_peak_after(f: impl FnOnce()) -> u64 {
-        bitbm25::take_scratch_peak();
-        let base = bitbm25::take_scratch_peak();
+        winnow::take_scratch_peak();
+        let base = winnow::take_scratch_peak();
         f();
-        bitbm25::take_scratch_peak() - base
+        winnow::take_scratch_peak() - base
     }
 
     /// Codex I6 (F12): the scratch limit, twice the cap, bounds a refused run's scratch apart from
@@ -2443,7 +2443,7 @@ pub(crate) mod tests {
         let cap: u64 = 16 << 10;
         let mut outcome = String::new();
         let peak = scratch_peak_after(|| {
-            outcome = Spi::get_one::<String>(&format!("SELECT outcome FROM bitbm25.test_merge_run('sc_idx'::regclass, ARRAY[{}]::int8[], false, 1::int8 << 40, {cap})", ids.join(","))).unwrap().unwrap();
+            outcome = Spi::get_one::<String>(&format!("SELECT outcome FROM winnow.test_merge_run('sc_idx'::regclass, ARRAY[{}]::int8[], false, 1::int8 << 40, {cap})", ids.join(","))).unwrap().unwrap();
         });
         assert_eq!(outcome, "output_over_cap");
         assert!(peak <= scratch_limit(cap), "scratch peaked at {peak} bytes, past twice the cap ({})", scratch_limit(cap));

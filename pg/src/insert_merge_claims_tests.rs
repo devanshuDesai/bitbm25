@@ -44,7 +44,7 @@ pub(crate) mod tests {
     /// The claim holds recorded since the last call (a query: it raises if the trace filled up).
     fn holds() -> Vec<Hold> {
         Spi::connect(|c| {
-            c.select("SELECT claim, kind, hold, recorded, free_scans, hold_extended, pre_extended, extend_calls FROM bitbm25.test_claim_holds()", None, &[])
+            c.select("SELECT claim, kind, hold, recorded, free_scans, hold_extended, pre_extended, extend_calls FROM winnow.test_claim_holds()", None, &[])
                 .unwrap()
                 .map(|r| Hold {
                     claim: r.get::<i64>(1).unwrap().unwrap(),
@@ -63,9 +63,9 @@ pub(crate) mod tests {
     /// `f` with the claim trace on, and the holds it recorded.
     pub(crate) fn traced<T>(f: impl FnOnce() -> T) -> (T, Vec<Hold>) {
         holds();
-        Spi::run("SET bitbm25.test_claim_trace = on").unwrap();
+        Spi::run("SET winnow.test_claim_trace = on").unwrap();
         let r = f();
-        Spi::run("RESET bitbm25.test_claim_trace").unwrap();
+        Spi::run("RESET winnow.test_claim_trace").unwrap();
         (r, holds())
     }
 
@@ -102,7 +102,7 @@ pub(crate) mod tests {
         }
         let index = format!("{t}_idx");
         if let Some(k) = fragment {
-            let freed = Spi::get_one::<String>(&format!("SELECT bitbm25.test_fragment_free('{index}'::regclass, {k})")).unwrap().unwrap();
+            let freed = Spi::get_one::<String>(&format!("SELECT winnow.test_fragment_free('{index}'::regclass, {k})")).unwrap().unwrap();
             assert_eq!(effective_free(&index), pages_of(&freed), "the free list is exactly the {k} one-page runs");
         }
         let free = effective_free(&index);
@@ -149,7 +149,7 @@ pub(crate) mod tests {
         assert_eq!(r.free_scans, 1, "{what}");
         let after: BTreeSet<u32> = effective_free(&o.index).into_iter().collect();
         assert!(claimed.iter().all(|p| !after.contains(p)), "{what}: after the swap no claimed page is free");
-        let free_listed = Spi::get_one::<String>(&format!("SELECT bitbm25.test_free_pages('{}'::regclass)", o.index)).unwrap().unwrap();
+        let free_listed = Spi::get_one::<String>(&format!("SELECT winnow.test_free_pages('{}'::regclass)", o.index)).unwrap().unwrap();
         assert!(pages_of(&free_listed).iter().all(|p| !claimed.contains(p)), "{what}: nor listed free");
         assert!(r.heap_peak as u64 <= r.estimate.unwrap() as u64 + crate::merge::FIXED_BYTES, "{what}: heap peak {} within the estimate and FIXED_BYTES", r.heap_peak);
         n
@@ -193,7 +193,7 @@ pub(crate) mod tests {
             table(&t, SMALL);
             let index = format!("{t}_idx");
             if runs > 0 {
-                Spi::run(&format!("SELECT bitbm25.test_fragment_free('{index}'::regclass, {runs})")).unwrap();
+                Spi::run(&format!("SELECT winnow.test_fragment_free('{index}'::regclass, {runs})")).unwrap();
             }
             let free = effective_free(&index);
             assert!(free.len() >= runs as usize, "{t}: the free list before: {free:?}");
@@ -237,7 +237,7 @@ pub(crate) mod tests {
             let index = format!("{name}_idx");
             let fit = runs_that_fit(&index);
             assert!((100..800).contains(&fit), "{fit} runs fit the metapage beside its fixed fields");
-            Spi::run(&format!("SELECT bitbm25.test_fragment_free('{index}'::regclass, {})", fit + 8)).unwrap();
+            Spi::run(&format!("SELECT winnow.test_fragment_free('{index}'::regclass, {})", fit + 8)).unwrap();
             let free = effective_free(&index);
             assert_eq!(free.len() as u32, fit + 8);
             assert_eq!(runs_that_fit(&index), fit, "the metapage, a dead claim's record gone, fits the same");
@@ -275,7 +275,7 @@ pub(crate) mod tests {
         };
         many(1_100);
         assert_eq!(holds(), vec![], "off: nothing recorded");
-        Spi::run("SET bitbm25.test_claim_trace = on").unwrap();
+        Spi::run("SET winnow.test_claim_trace = on").unwrap();
         many(3);
         let kept = holds();
         assert_eq!((kept.len(), kept.iter().map(|h| h.kind.as_str()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>()), (3, vec!["claim"]));
@@ -284,7 +284,7 @@ pub(crate) mod tests {
         let over = crate::diag::catching(holds);
         assert!(over.as_ref().is_err_and(|e| e.contains("filled up")), "{over:?}");
         many(2);
-        Spi::run("RESET bitbm25.test_claim_trace").unwrap();
+        Spi::run("RESET winnow.test_claim_trace").unwrap();
         assert_eq!(holds().len(), 2, "after the error the trace reads again");
     }
 
@@ -306,13 +306,13 @@ pub(crate) mod tests {
             flush_all("rp_idx");
         }
         let owned = |index: &str, owner: i64| all_in_flight(index).into_iter().find(|(o, _)| *o == owner).map(|(_, p)| p).unwrap_or_default();
-        let private = Spi::get_one::<String>("SELECT bitbm25.test_claim_private('rp_idx'::regclass, 2)").unwrap().unwrap();
+        let private = Spi::get_one::<String>("SELECT winnow.test_claim_private('rp_idx'::regclass, 2)").unwrap().unwrap();
         assert_eq!(pages_of(&private).len(), 2);
         let me = all_in_flight("rp_idx").into_iter().find(|(_, p)| pages_of(&private).iter().all(|x| pages_of(p).contains(x))).map(|(o, _)| o).expect("the private claim is in flight");
         let (before, f) = (crate::insert_merge::counters(), flushes());
-        Spi::run("SET bitbm25.test_cancel_after_bytes = 65536").unwrap();
+        Spi::run("SET winnow.test_cancel_after_bytes = 65536").unwrap();
         insert("rp", 1_000, 13_000, 200);
-        Spi::run("RESET bitbm25.test_cancel_after_bytes").unwrap();
+        Spi::run("RESET winnow.test_cancel_after_bytes").unwrap();
         assert!(flushes() >= f + 2, "the statement flushed twice");
         let r = crate::insert_merge::last();
         assert!(r.output_bytes > 1 << 20 && !r.claimed_pages.is_empty(), "an output over one copy chunk: {r:?}");
@@ -325,8 +325,8 @@ pub(crate) mod tests {
         assert!(pages_of(&r.claimed_pages).iter().all(|p| !mine.contains(p)), "the released pages left the owner's record: {mine:?}");
         assert_eq!(crate::insert_merge::counters().release_deferred, before.release_deferred, "nothing deferred");
         // a publishing swap frees them
-        Spi::run("SELECT bitbm25.test_recycle('rp_idx'::regclass)").unwrap();
-        let free = pages_of(&Spi::get_one::<String>("SELECT bitbm25.test_free_pages('rp_idx'::regclass)").unwrap().unwrap());
+        Spi::run("SELECT winnow.test_recycle('rp_idx'::regclass)").unwrap();
+        let free = pages_of(&Spi::get_one::<String>("SELECT winnow.test_free_pages('rp_idx'::regclass)").unwrap().unwrap());
         assert!(pages_of(&r.claimed_pages).iter().all(|p| free.contains(p)), "the released pages are free");
         assert!(pages_of(&private).iter().all(|p| !free.contains(p)), "the private claim's pages are not");
         assert_eq!(owned("rp_idx", 1), "", "nothing left under RELEASED_OWNER");
@@ -337,7 +337,7 @@ pub(crate) mod tests {
     /// A table of three flushed segments with a jsonb column, so that every arm of a swap has
     /// something to do on it, and this backend's descriptor warm (an attempt takes only cached ones).
     fn arms_fixture(t: &str) -> pgrx::PgRelation {
-        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING winnow (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
         for s in 0..3 {
             insert(t, s * 50, 50, 256);
             flush_all(&format!("{t}_idx"));
@@ -367,7 +367,7 @@ pub(crate) mod tests {
         let free = effective_free(index);
         assert!(held.iter().all(|p| free.contains(p)), "{what}: the released pages {held:?} are free: {free:?}");
         assert_eq!(in_flight(index, 1), "", "{what}: nothing left under RELEASED_OWNER");
-        let lost = Spi::get_one::<i64>(&format!("SELECT unaccounted FROM bitbm25.test_page_accounting('{index}'::regclass)")).unwrap().unwrap();
+        let lost = Spi::get_one::<i64>(&format!("SELECT unaccounted FROM winnow.test_page_accounting('{index}'::regclass)")).unwrap().unwrap();
         assert_eq!(lost, 0, "{what}: no block unaccounted");
     }
 
@@ -401,7 +401,7 @@ pub(crate) mod tests {
         let held = released(&rel, "ra3_idx", 3);
         let paths = |rel: &pgrx::PgRelation| crate::descriptor::read_descriptor(rel, &meta_of("ra3_idx")).paths.len();
         let was = paths(&rel);
-        Spi::run("SELECT bitbm25.test_widen_paths('ra3_idx'::regclass, 2)").unwrap();
+        Spi::run("SELECT winnow.test_widen_paths('ra3_idx'::regclass, 2)").unwrap();
         assert_eq!(paths(&rel), was + 2, "the schema's two paths");
         freed("schema", "ra3_idx", &held);
 
@@ -409,7 +409,7 @@ pub(crate) mod tests {
         let rel = arms_fixture("ra4");
         let held = released(&rel, "ra4_idx", 3);
         let g = generation("ra4_idx");
-        Spi::run("SELECT bitbm25.test_recycle('ra4_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_recycle('ra4_idx'::regclass)").unwrap();
         assert_eq!(generation("ra4_idx"), g + 1, "published");
         freed("recycle", "ra4_idx", &held);
 
@@ -425,7 +425,7 @@ pub(crate) mod tests {
         let dead = dead.into_inner();
         assert_eq!(dead.len(), 2);
         assert!(all_in_flight("ra5_idx").iter().any(|(_, p)| pages_of(p) == dead), "the aborted writer's claim is in flight");
-        Spi::run("SELECT bitbm25.test_reclaim_in_flight('ra5_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_reclaim_in_flight('ra5_idx'::regclass)").unwrap();
         freed("reclaim", "ra5_idx", &held);
         let free = effective_free("ra5_idx");
         assert!(dead.iter().all(|p| free.contains(p)), "the aborted writer's pages are free too: {dead:?}");
@@ -448,15 +448,15 @@ pub(crate) mod tests {
         let rel = arms_fixture("rr");
         let index = "rr_idx";
         let g0 = generation(index);
-        Spi::run("SELECT bitbm25.test_recycle('rr_idx'::regclass); SELECT bitbm25.test_reclaim_in_flight('rr_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.test_recycle('rr_idx'::regclass); SELECT winnow.test_reclaim_in_flight('rr_idx'::regclass)").unwrap();
         assert_eq!(generation(index), g0, "nothing released, nothing to recycle or reclaim: nothing published");
         for arm in ["test_recycle", "test_reclaim_in_flight"] {
             let held = released(&rel, index, 3);
             let g = generation(index);
-            Spi::run(&format!("SELECT bitbm25.{arm}('rr_idx'::regclass)")).unwrap();
+            Spi::run(&format!("SELECT winnow.{arm}('rr_idx'::regclass)")).unwrap();
             assert_eq!(generation(index), g + 1, "{arm}: published for the released pages alone");
             freed(arm, index, &held);
-            Spi::run(&format!("SELECT bitbm25.{arm}('rr_idx'::regclass)")).unwrap();
+            Spi::run(&format!("SELECT winnow.{arm}('rr_idx'::regclass)")).unwrap();
             assert_eq!(generation(index), g + 1, "{arm}: a second call publishes nothing");
         }
     }
@@ -475,7 +475,7 @@ pub(crate) mod tests {
             let index = format!("{t}_idx");
             assert!(effective_free(&index).is_empty(), "{t}: an empty free list");
             let (holds, total, extended, ok) = Spi::connect(|cx| {
-                let r = cx.select(&format!("SELECT holds, total, extended, readback_ok FROM bitbm25.test_write_claimed('{index}'::regclass, {len})"), None, &[]).unwrap().first();
+                let r = cx.select(&format!("SELECT holds, total, extended, readback_ok FROM winnow.test_write_claimed('{index}'::regclass, {len})"), None, &[]).unwrap().first();
                 (r.get::<i32>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap(), r.get::<i64>(3).unwrap().unwrap(), r.get::<bool>(4).unwrap().unwrap())
             });
             let what = format!("{len} bytes");
@@ -486,7 +486,7 @@ pub(crate) mod tests {
             assert_eq!(held.len() as u32, pages, "{what}: in flight under RELEASED_OWNER");
             assert!(held.iter().all(|p| !effective_free(&index).contains(p)), "{what}: not free");
             assert!(manifest_of(&index).segments.is_empty(), "{what}: not live");
-            Spi::run(&format!("SELECT bitbm25.test_recycle('{index}'::regclass)")).unwrap();
+            Spi::run(&format!("SELECT winnow.test_recycle('{index}'::regclass)")).unwrap();
             assert!(held.iter().all(|p| effective_free(&index).contains(p)), "{what}: free after a swap");
             assert_eq!(in_flight(&index, 1), "", "{what}");
         }
@@ -500,7 +500,7 @@ pub(crate) mod tests {
     fn merged_inputs_slots_dropped() {
         let rel = crate::insert_merge_tests::tests::segments("md", 3);
         let ids: Vec<u64> = manifest_of("md_idx").segments.iter().map(|e| e.chain.chain_id).collect();
-        let state = |id: u64| Spi::get_one::<String>(&format!("SELECT state FROM bitbm25.test_mapping_state('md_idx'::regclass, {id})")).unwrap().unwrap();
+        let state = |id: u64| Spi::get_one::<String>(&format!("SELECT state FROM winnow.test_mapping_state('md_idx'::regclass, {id})")).unwrap().unwrap();
         crate::insert_merge::attempt(&rel);
         let r = crate::insert_merge::last();
         assert_eq!(r.outcome, "merged", "{r:?}");
@@ -510,7 +510,7 @@ pub(crate) mod tests {
         }
         let output = manifest_of("md_idx").segments[0].chain.chain_id;
         assert_eq!(state(output), "absent", "the output was never mapped by the attempt");
-        Spi::run("SELECT bitbm25.test_search('md_idx'::regclass, 'x', 1)").unwrap();
+        Spi::run("SELECT winnow.test_search('md_idx'::regclass, 'x', 1)").unwrap();
         assert_eq!(state(output), "unverified", "a query maps the output");
         for id in &ids {
             assert_eq!(state(*id), "absent", "and still no input");
@@ -533,7 +533,7 @@ pub(crate) mod tests {
         let room = || CAPACITY - crate::page::meta::encoded_len(&meta_of("fi_idx"));
         let before = room();
         assert!(before > 4000, "a fixture with a nearly empty metapage: {before} bytes of room");
-        let fill = |leave: i32| pages_of(&Spi::get_one::<String>(&format!("SELECT bitbm25.test_fill_in_flight('fi_idx'::regclass, {leave})")).unwrap().unwrap());
+        let fill = |leave: i32| pages_of(&Spi::get_one::<String>(&format!("SELECT winnow.test_fill_in_flight('fi_idx'::regclass, {leave})")).unwrap().unwrap());
         let filler = fill(16);
         assert!((16..24).contains(&room()), "room left {}", room());
         assert_eq!(filler.len(), (before - 8 - room()) / 8, "one 8-byte run each, in a record of this transaction's");
@@ -544,7 +544,7 @@ pub(crate) mod tests {
         assert!(matches!(&r, Err(u) if u.why == alloc::NoClaim::Full), "no claim fits: {r:?}");
         let one = Claim { owner: alloc::owner(), pages: Runs::from_pages([filler[0]]), unused: Runs::default() };
         assert_eq!(alloc::release(&rel, &[one]), alloc::Released::Deferred, "release has no room either");
-        let acc = Spi::get_one::<i64>("SELECT unaccounted FROM bitbm25.test_page_accounting('fi_idx'::regclass)").unwrap().unwrap();
+        let acc = Spi::get_one::<i64>("SELECT unaccounted FROM winnow.test_page_accounting('fi_idx'::regclass)").unwrap().unwrap();
         assert_eq!(acc, 0, "no block is left unaccounted");
         assert!(fill(16).is_empty(), "no room left to fill");
         let err = crate::diag::catching(|| fill(15)).expect_err("under 16 bytes is refused");

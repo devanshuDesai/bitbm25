@@ -139,12 +139,12 @@ check() { # <script> <the name it once used> <start fails: "" or 1> <target: con
   [[ -s $t/seen ]] && { echo "WRONG  $what: libpq would have read $(cat "$t/seen")"; bad=1; }
   if (( bad )); then wrong=1; else echo "ok     $what: $said"; fi
 }
-check lead-fixtures.sh bitbm25-lead-fixtures "" container
-check lead-fixtures.sh bitbm25-lead-fixtures 1 container
-check lead-fixtures.sh bitbm25-lead-fixtures "" proxy
-check pdb-fixtures.sh bitbm25-pdb-fixtures "" container
-check pdb-fixtures.sh bitbm25-pdb-fixtures 1 container
-check pdb-fixtures.sh bitbm25-pdb-fixtures "" proxy
+check lead-fixtures.sh winnow-lead-fixtures "" container
+check lead-fixtures.sh winnow-lead-fixtures 1 container
+check lead-fixtures.sh winnow-lead-fixtures "" proxy
+check pdb-fixtures.sh winnow-pdb-fixtures "" container
+check pdb-fixtures.sh winnow-pdb-fixtures 1 container
+check pdb-fixtures.sh winnow-pdb-fixtures "" proxy
 
 # the real server that isn't the container: the Lead script's tables in its database postgres, and
 # stand-ins for both extensions (tin with the tokenize the Lead script calls first)

@@ -31,7 +31,7 @@ mod tests {
     /// Table t: `built` corpus rows before its index, `pending` after.
     fn fill(built: usize, pending: usize) {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
-        let docs = bitbm25::oracle::corpus(built + pending, 37, 40);
+        let docs = winnow::oracle::corpus(built + pending, 37, 40);
         let insert = |from: usize, to: usize| {
             let values: Vec<String> = (from..to).map(|i| format!("({}, '{}')", i + 1, docs[i])).collect();
             for chunk in values.chunks(1000) {
@@ -39,7 +39,7 @@ mod tests {
             }
         };
         insert(0, built);
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING winnow (body) WITH (tokenizer = 'whitespace')").unwrap();
         insert(built, built + pending);
     }
 
@@ -49,8 +49,8 @@ mod tests {
         let live = rows("body IS NOT NULL");
         let mut refs: Vec<(u64, &str, bool)> = live.iter().map(|(i, t)| (*i, t.as_str(), false)).collect();
         refs.extend(dead.iter().enumerate().map(|(i, (_, t))| (u64::MAX - i as u64, t.as_str(), true)));
-        let a: bitbm25::Analyzer = WS.parse().unwrap();
-        let want = bitbm25::oracle::score(&refs, &bitbm25::Query::parse_tin(&a, q).unwrap(), bitbm25::Params::default(), &a);
+        let a: winnow::Analyzer = WS.parse().unwrap();
+        let want = winnow::oracle::score(&refs, &winnow::Query::parse_tin(&a, q).unwrap(), winnow::Params::default(), &a);
         let run = |sql: &str| -> Vec<(u64, f32)> {
             Spi::connect(|c| {
                 c.select(&format!("SELECT (x.ctid::text::point)[0]::bigint, (x.ctid::text::point)[1]::bigint, x.score FROM ({sql}) x"), None, &[])
@@ -59,8 +59,8 @@ mod tests {
                     .collect()
             })
         };
-        let top = run(&format!("SELECT ctid, bitbm25.score(ctid) AS score FROM t WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
-        bitbm25::oracle::check_ranking(&top, &want, 10).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let top = run(&format!("SELECT ctid, winnow.score(ctid) AS score FROM t WHERE body ==> '{q}' ORDER BY winnow.score(ctid) DESC LIMIT 10"));
+        winnow::oracle::check_ranking(&top, &want, 10).unwrap_or_else(|e| panic!("{q}: {e}"));
         let mut all: Vec<u64> = run(&format!("SELECT ctid, 0::real AS score FROM t WHERE body ==> '{q}'")).into_iter().map(|h| h.0).collect();
         let mut ids: Vec<u64> = want.iter().map(|w| w.0).collect();
         all.sort_unstable();
@@ -84,7 +84,7 @@ mod tests {
         for q in QUERIES {
             check(q, &gone); // the deleted rows are still in the statistics
         }
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     #[pg_test]
@@ -105,7 +105,7 @@ mod tests {
         for q in QUERIES {
             check(q, &gone);
         }
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     /// The validation pass of CREATE INDEX CONCURRENTLY: every TID is collected, nothing excluded.
@@ -177,7 +177,7 @@ mod tests {
         let meta = meta_of("t_idx");
         assert_eq!(meta.pending.rows, 0, "the pending rows were flushed");
         assert_eq!(meta.in_flight, vec![live], "the dead writers' claims left flight; the running writer's stays");
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 
     /// The same metapage, for VACUUM's cleanup alone (no bulk delete before it): it flushes the
@@ -193,8 +193,8 @@ mod tests {
         let meta = meta_of("t_idx");
         assert_eq!(meta.pending.rows, 0, "the pending rows were flushed");
         assert_eq!(meta.in_flight, vec![live], "the dead writers' claims left flight; the running writer's stays");
-        let acc = Spi::get_one::<i64>("SELECT unaccounted FROM bitbm25.test_page_accounting('t_idx'::regclass)").unwrap().unwrap();
+        let acc = Spi::get_one::<i64>("SELECT unaccounted FROM winnow.test_page_accounting('t_idx'::regclass)").unwrap().unwrap();
         assert_eq!(acc, 0, "every page accounted for");
-        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('t_idx'::regclass)").unwrap();
     }
 }

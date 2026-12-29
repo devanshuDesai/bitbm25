@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use bitbm25::{try_field_tokens, Analyzer, PositionGaps, TextValue};
+use winnow::{try_field_tokens, Analyzer, PositionGaps, TextValue};
 
 fn fixture_lines(path: &str) -> Vec<serde_json::Value> {
     let path = format!("{}/fixtures/{path}", env!("CARGO_MANIFEST_DIR"));
@@ -141,8 +141,8 @@ fn combining_mark_words() {
 fn refusal(form: &str) -> (String, Vec<(&'static str, String)>) {
     let e = form.parse::<Analyzer>().expect_err(form);
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{form}");
-    match bitbm25::diagnostic(&e) {
-        Some(bitbm25::Diagnostic::Refused { id, values, .. }) => (id.to_string(), values.clone()),
+    match winnow::diagnostic(&e) {
+        Some(winnow::Diagnostic::Refused { id, values, .. }) => (id.to_string(), values.clone()),
         d => panic!("{form}: {d:?}"),
     }
 }
@@ -462,8 +462,8 @@ fn pdb_cases() {
         let (name, form) = (&case[0], &case[2]);
         let a: Analyzer = match form.parse() {
             Ok(a) => a,
-            Err(e) => match bitbm25::diagnostic(&e) {
-                Some(bitbm25::Diagnostic::Refused { id: "analyzer-not-built", .. }) => {
+            Err(e) => match winnow::diagnostic(&e) {
+                Some(winnow::Diagnostic::Refused { id: "analyzer-not-built", .. }) => {
                     skipped.push(format!("{name} (feature {})", case[3]));
                     continue;
                 }
@@ -588,9 +588,9 @@ fn jieba_modes() {
 fn jieba_highlight() {
     // a word and its sub-words overlap: one highlighted range
     let a = an("jieba");
-    let q = bitbm25::Query::parse(&a, "长江").unwrap();
+    let q = winnow::Query::parse(&a, "长江").unwrap();
     let text = "南京市长江大桥";
-    assert_eq!(bitbm25::highlight(&a, &q, text), [9..15]);
+    assert_eq!(winnow::highlight(&a, &q, text), [9..15]);
 }
 
 #[cfg(feature = "chinese-convert")]
@@ -601,10 +601,10 @@ fn convert_ranges() {
     assert_eq!(an("chinese_compatible convert=t2s").to_string(), "chinese_compatible convert=t2s case=fold accents=fold maxtoken=256");
     // overlapping ranges at increment 1: highlights merge them, snippets don't panic
     let a = an("chinese_compatible convert=t2s");
-    let q = bitbm25::Query::parse(&a, "漢字").unwrap();
-    assert_eq!(bitbm25::highlight(&a, &q, "漢字 x"), [0..6]);
+    let q = winnow::Query::parse(&a, "漢字").unwrap();
+    assert_eq!(winnow::highlight(&a, &q, "漢字 x"), [0..6]);
     for max in 0..10 {
-        bitbm25::snippet(&a, &q, "x 漢字 y", max, "[", "]");
+        winnow::snippet(&a, &q, "x 漢字 y", max, "[", "]");
     }
 }
 
@@ -649,7 +649,7 @@ fn lindera_zh() {
 
 mod synonyms {
     use super::*;
-    use bitbm25::{check_synonym_rule, expand_synonyms, SynonymMode};
+    use winnow::{check_synonym_rule, expand_synonyms, SynonymMode};
 
     fn ex(form: &str, words: &str, rules: &[&str]) -> String {
         let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(*r)).collect();
@@ -659,8 +659,8 @@ mod synonyms {
     fn err(form: &str, positions: bool, words: &str, rules: &[&str], max: usize) -> (String, Vec<(&'static str, String)>) {
         let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(*r)).collect();
         let e = expand_synonyms(&an(form), positions, words, &rules, SynonymMode::All, max, &|| false).expect_err(words);
-        match bitbm25::diagnostic(&e) {
-            Some(bitbm25::Diagnostic::Refused { id, values, .. }) => (id.to_string(), values.clone()),
+        match winnow::diagnostic(&e) {
+            Some(winnow::Diagnostic::Refused { id, values, .. }) => (id.to_string(), values.clone()),
             d => panic!("{d:?}"),
         }
     }
@@ -753,8 +753,8 @@ mod synonyms {
         let t = std::time::Instant::now();
         let e = expand_synonyms(&an("standard"), true, "a", &rules, SynonymMode::All, 4096, &|| false).unwrap_err();
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
-        match bitbm25::diagnostic(&e) {
-            Some(bitbm25::Diagnostic::Refused { id, values, .. }) => {
+        match winnow::diagnostic(&e) {
+            Some(winnow::Diagnostic::Refused { id, values, .. }) => {
                 assert_eq!(*id, "synonym-too-many-alternatives");
                 assert_eq!(values[1], ("needed", "more than 4096".to_string()));
             }

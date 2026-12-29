@@ -168,7 +168,7 @@ fn analyze(a: &Analyzer, without_stop: &Analyzer, text: &str, rule: usize) -> io
 }
 
 /// TINQL for `words` with synonyms from `rules` (`None` entries are skipped), as
-/// `bitbm25.expand_synonyms` returns it:
+/// `winnow.expand_synonyms` returns it:
 ///
 /// - every rule side and `words` are analyzed with `analyzer` (the field's search analyzer);
 /// - at each word, the longest left side matching the words there wins, and every rule of that

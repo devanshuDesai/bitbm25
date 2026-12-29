@@ -5,17 +5,17 @@
 mod tests {
     use std::sync::atomic::Ordering::Relaxed;
 
-    use bitbm25::{Decimal, RangeValue, Value};
+    use winnow::{Decimal, RangeValue, Value};
     use pgrx::prelude::*;
     use pgrx::PgRelation;
 
     use crate::descriptor::{read_descriptor, Descriptor};
     use crate::row::OwnedRow;
 
-    /// An empty table with these columns, a bitbm25 index over all of them, and the descriptor
+    /// An empty table with these columns, a winnow index over all of them, and the descriptor
     /// (row_tests's `setup`).
     fn setup(cols: &str, index_cols: &str) -> Descriptor {
-        Spi::run(&format!("SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE d ({cols}); CREATE INDEX d_idx ON d USING bitbm25 ({index_cols})")).unwrap();
+        Spi::run(&format!("SELECT winnow.test_allow_any_shape(true); CREATE TABLE d ({cols}); CREATE INDEX d_idx ON d USING winnow ({index_cols})")).unwrap();
         (*desc_of("d_idx")).clone()
     }
 
@@ -133,13 +133,13 @@ mod tests {
     #[pg_test]
     fn numrange_wide_constant_counts_exactly() {
         Spi::run(
-            "CREATE TABLE r (id int, body text, nr numrange); CREATE INDEX r_idx ON r USING bitbm25 (body, nr);
+            "CREATE TABLE r (id int, body text, nr numrange); CREATE INDEX r_idx ON r USING winnow (body, nr);
              INSERT INTO r SELECT g, 'apple', CASE WHEN g % 10 = 0 THEN NULL WHEN g % 7 = 0 THEN 'empty' ELSE numrange(g / 4.0, g, '[)') END FROM generate_series(1, 100) g",
         )
         .unwrap();
         for w in ["nr && '[1e50,2e50)'", "nr @> 1e50", "nr && (SELECT '[1e50,2e50)'::numrange)", "nr && '(,1e50)'", "nr @> 3.50", "nr && '[2.25,4.0]'", "nr <@ '[0,1e50)'"] {
             let sql = format!("SELECT count(*) FROM r WHERE body ==> 'apple' AND {w}");
-            assert!(plan_of(&sql).contains("bitbm25 count"), "where {w}: {}", plan_of(&sql));
+            assert!(plan_of(&sql).contains("winnow count"), "where {w}: {}", plan_of(&sql));
             let direct = count(&sql);
             let fenced = count(&format!("SELECT count(*) FROM (SELECT * FROM r WHERE body ==> 'apple' AND {w} OFFSET 0) s"));
             let heap = count(&format!("SELECT count(*) FROM (SELECT * FROM r WHERE body = 'apple' AND {w} OFFSET 0) s"));
@@ -151,12 +151,12 @@ mod tests {
 
     #[pg_test]
     fn array_shape_refused() {
-        Spi::run("CREATE TABLE a (body text, ia int4[], ta text[]); CREATE INDEX a_idx ON a USING bitbm25 (body, ia, ta bitbm25_keyword_ops)").unwrap();
+        Spi::run("CREATE TABLE a (body text, ia int4[], ta text[]); CREATE INDEX a_idx ON a USING winnow (body, ia, ta winnow_keyword_ops)").unwrap();
         for (ia, ta, col) in [("'[0:1]={1,2}'", "NULL", 2), ("'{{1,2},{3,4}}'", "NULL", 2), ("NULL", "'[2:2]={x}'", 3)] {
             let f = fields(&format!("INSERT INTO a VALUES ('x', {ia}, {ta})"));
             assert_eq!(f[0], "22023", "{ia} {ta}: {f:?}");
             assert_eq!(f[1], format!("array value of column {col} is not one-dimensional from 1"));
-            assert!(f[3].starts_with("Store a one-dimensional array starting at 1") && f[3].ends_with("See bitbm25 error array-shape-unsupported."), "{f:?}");
+            assert!(f[3].starts_with("Store a one-dimensional array starting at 1") && f[3].ends_with("See winnow error array-shape-unsupported."), "{f:?}");
         }
         Spi::run("INSERT INTO a VALUES ('x', '{}', '{}'), ('y', '{1,NULL}', '{a,NULL}'), ('z', NULL, NULL), ('w', '[1:2]={1,2}', '[1:1]={b}')").unwrap();
         assert_eq!(count("SELECT count(*) FROM a"), 4);
@@ -164,7 +164,7 @@ mod tests {
 
     #[pg_test]
     fn keyword_array_keeps_nulls() {
-        let d = setup("body text, ta text[]", "body, ta bitbm25_keyword_ops");
+        let d = setup("body text, ta text[]", "body, ta winnow_keyword_ops");
         let kw = |s: &str| Value::Keyword(s.as_bytes().to_vec().into());
         let r = convert(&d, "SELECT 'x'::text, ARRAY['a', NULL, 'b']");
         assert_eq!(r.values[0], Value::Multi(vec![kw("a"), Value::Null, kw("b")].into()));
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(d.with_paths(&[more]).paths.len(), 1000, "with_paths stops at the cap");
 
         // the same through inserts
-        Spi::run("CREATE TABLE j (meta jsonb); CREATE INDEX j_idx ON j USING bitbm25 (meta)").unwrap();
+        Spi::run("CREATE TABLE j (meta jsonb); CREATE INDEX j_idx ON j USING winnow (meta)").unwrap();
         Spi::run(&format!("INSERT INTO j VALUES ('{deep}')")).unwrap();
         assert_eq!(desc_of("j_idx").paths.iter().map(|p| p.path.len()).collect::<Vec<_>>(), (1..=20).collect::<Vec<_>>());
         Spi::run(&format!("INSERT INTO j VALUES ('{{{wide}}}')")).unwrap();
@@ -213,11 +213,11 @@ mod tests {
         crate::build::FILES.store(0, Relaxed);
         // (1,000 path columns of 2,000 values each are about 64 MB, counted since cleanup-1 item 3:
         // room for them, so a cut here would be the discovery's)
-        Spi::run("SET LOCAL maintenance_work_mem = '256MB'; CREATE INDEX j_idx ON j USING bitbm25 (meta)").unwrap();
+        Spi::run("SET LOCAL maintenance_work_mem = '256MB'; CREATE INDEX j_idx ON j USING winnow (meta)").unwrap();
         assert_eq!(desc_of("j_idx").paths.len(), 1000);
         assert_eq!(crate::descriptor::PUBLISHES.load(Relaxed), 1, "the pre-pass's descriptor only");
         assert_eq!(crate::build::FILES.load(Relaxed), 1, "one build file");
-        assert_eq!(count("SELECT bitbm25.test_segments('j_idx'::regclass)"), 1);
+        assert_eq!(count("SELECT winnow.test_segments('j_idx'::regclass)"), 1);
     }
 
     // ---- Task 12: array and range predicates in the tree ----
@@ -227,7 +227,7 @@ mod tests {
     }
 
     fn tree(sql: &str) -> String {
-        Spi::get_one::<String>(&format!("SELECT bitbm25.test_tree({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap_or_default()
+        Spi::get_one::<String>(&format!("SELECT winnow.test_tree({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap_or_default()
     }
 
     fn ids(sql: &str) -> Vec<i32> {
@@ -262,7 +262,7 @@ mod tests {
             "CREATE TABLE ar (id int, body text, ia int4[], na numeric(10,2)[], ta text[] COLLATE \"C\", tn text[], fa float8[],
                               ir int4range, i8r int8range, dr daterange, tr tsrange, tzr tstzrange, nr numrange);
              {};
-             CREATE INDEX ar_idx ON ar USING bitbm25 (body, id, ia, na, ta bitbm25_keyword_ops, tn bitbm25_keyword_ops, fa, ir, i8r, dr, tr, tzr, nr);
+             CREATE INDEX ar_idx ON ar USING winnow (body, id, ia, na, ta winnow_keyword_ops, tn winnow_keyword_ops, fa, ir, i8r, dr, tr, tzr, nr);
              {}",
             insert(1, 130),
             insert(131, 260)
@@ -295,9 +295,9 @@ mod tests {
         let direct = format!("SELECT count(*) FROM {t} WHERE body ==> 'x' AND {w}");
         let plan = plan_of(&direct);
         if counted {
-            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "where {w}: not pushed whole: {plan}");
+            assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "where {w}: not pushed whole: {plan}");
         } else {
-            assert!(!plan.contains("bitbm25 count"), "where {w}: the count scan: {plan}");
+            assert!(!plan.contains("winnow count"), "where {w}: the count scan: {plan}");
         }
         let fenced = format!("FROM (SELECT * FROM {t} WHERE body ==> 'x' OFFSET 0) s WHERE {w}");
         assert_eq!(count(&direct), count(&format!("SELECT count(*) {fenced}")), "count where {w}");
@@ -381,7 +381,7 @@ mod tests {
         ] {
             assert_eq!(t(w), format!("And(Leaf 0, Residual({rule}))"), "{w}");
         }
-        let round_trip = |w: &str| Spi::get_one::<bool>(&format!("SELECT bitbm25.test_tree_round_trip({})", pgrx::spi::quote_literal(&format!("SELECT id FROM ar WHERE body ==> 'x' AND {w}")))).unwrap().unwrap();
+        let round_trip = |w: &str| Spi::get_one::<bool>(&format!("SELECT winnow.test_tree_round_trip({})", pgrx::spi::quote_literal(&format!("SELECT id FROM ar WHERE body ==> 'x' AND {w}")))).unwrap().unwrap();
         for w in ["3 < ALL(ia)", "ia <> '{1}'", "ia <@ '{1}'", "ir -|- '[1,2)'", "ir &> '[1,2)'", "upper(ir) >= 3", "lower(ir) <> 3", "NOT upper_inf(ir)", "isempty(nr)"] {
             assert!(round_trip(w), "{w}");
         }
@@ -483,11 +483,11 @@ mod tests {
     /// residual.
     #[pg_test]
     fn json_path_limit_rules() {
-        Spi::run("CREATE TABLE j (id int, note text, meta jsonb); CREATE INDEX j_idx ON j USING bitbm25 (meta); INSERT INTO j VALUES (1, 'n', '{\"a\": \"v\"}')").unwrap();
+        Spi::run("CREATE TABLE j (id int, note text, meta jsonb); CREATE INDEX j_idx ON j USING winnow (meta); INSERT INTO j VALUES (1, 'n', '{\"a\": \"v\"}')").unwrap();
         let not_indexed = |f: &[String], path: &str| {
             assert_eq!(f[0], "54000", "{f:?}");
             assert_eq!(f[1], format!("jsonb path {path} is past the index's discovery limits (depth 20, 1,000 paths)"));
-            assert_eq!(f[3], "Index the expression ((meta->>'k')) as its own column.  See bitbm25 error json-path-not-indexed.", "{f:?}");
+            assert_eq!(f[3], "Index the expression ((meta->>'k')) as its own column.  See winnow error json-path-not-indexed.", "{f:?}");
         };
         // deeper than 20 keys: never indexed
         let keys: Vec<String> = (1..=21).map(|i| format!("k{i}")).collect();
@@ -528,17 +528,17 @@ mod tests {
     }
 
     /// `w` over `t`'s rows where `base` holds, through the index (the count scan when `counted`,
-    /// else never; the bitbm25 row scan with nothing left unpushed), equals Postgres's evaluation
+    /// else never; the winnow row scan with nothing left unpushed), equals Postgres's evaluation
     /// over a fenced row scan.
     fn json_fenced(t: &str, base: &str, w: &str, counted: bool) {
         let direct = format!("SELECT count(*) FROM {t} WHERE {base} AND {w}");
         let plan = plan_of(&direct);
-        assert_eq!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), counted, "{direct}: {plan}");
+        assert_eq!(plan.contains("winnow count") && !plan.contains("Aggregate"), counted, "{direct}: {plan}");
         let fenced = format!("FROM (SELECT * FROM {t} WHERE {base} OFFSET 0) s WHERE {w}");
         assert_eq!(count(&direct), count(&format!("SELECT count(*) {fenced}")), "{direct}");
         let rows = format!("SELECT id FROM {t} WHERE {base} AND {w}");
         let plan = plan_of(&rows);
-        assert!(plan.contains("Custom Scan (bitbm25)") && !plan.contains("Not Pushed Down"), "{rows}: {plan}");
+        assert!(plan.contains("Custom Scan (winnow)") && !plan.contains("Not Pushed Down"), "{rows}: {plan}");
         assert_eq!(ids(&rows), ids(&format!("SELECT id {fenced}")), "{rows}");
     }
 
@@ -546,11 +546,11 @@ mod tests {
     /// path found later counts them, through the flush (pending list) and the build.
     #[pg_test]
     fn jsonb_only_rows_before_discovery_kept() {
-        Spi::run("SET LOCAL enable_seqscan = off; CREATE TABLE j (id int, meta jsonb); CREATE INDEX j_idx ON j USING bitbm25 (meta) WITH (positions = true)").unwrap();
+        Spi::run("SET LOCAL enable_seqscan = off; CREATE TABLE j (id int, meta jsonb); CREATE INDEX j_idx ON j USING winnow (meta) WITH (positions = true)").unwrap();
         let before = r#"INSERT INTO j VALUES (1, NULL), (2, '{}'), (3, '[1]'), (4, '"s"')"#;
         let after = r#"INSERT INTO j VALUES (5, '{"k": "a"}'), (6, '{"k": null}')"#;
         let check = |rows: i64| {
-            assert_eq!(count("SELECT bitbm25.test_indexed_rows('j_idx'::regclass)"), rows);
+            assert_eq!(count("SELECT winnow.test_indexed_rows('j_idx'::regclass)"), rows);
             assert_eq!(count("SELECT count(*) FROM j WHERE meta->>'k' IS NULL"), 5);
             for w in ["meta->>'k' IS NULL", "meta->>'k' IS NOT NULL", "meta->>'k' = 'a'"] {
                 json_fenced("j", "true", w, true);
@@ -559,12 +559,12 @@ mod tests {
         Spi::run(before).unwrap();
         assert_eq!(ids("SELECT id FROM j WHERE meta->>'k' ==> 'a'"), Vec::<i32>::new(), "no path yet: the pending rows read");
         flush("j_idx");
-        assert_eq!(count("SELECT bitbm25.test_segments('j_idx'::regclass)"), 1, "a segment of ids only");
+        assert_eq!(count("SELECT winnow.test_segments('j_idx'::regclass)"), 1, "a segment of ids only");
         Spi::run(after).unwrap();
         check(6);
         // the build: rows without paths, then an insert with one
         Spi::run(&format!("TRUNCATE j; {before}; REINDEX INDEX j_idx; {after}")).unwrap();
-        assert_eq!(count("SELECT bitbm25.test_segments('j_idx'::regclass)"), 1);
+        assert_eq!(count("SELECT winnow.test_segments('j_idx'::regclass)"), 1);
         check(6);
         // VACUUM's flush and merge: the ids-only segment and one with the path become one (once
         // the newer rows are as many as its)
@@ -573,7 +573,7 @@ mod tests {
         let mut info = pg_sys::IndexVacuumInfo { index: index.as_ptr(), ..Default::default() };
         // SAFETY: the arguments VACUUM passes: the open index and no earlier result.
         unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
-        assert_eq!(count("SELECT bitbm25.test_segments('j_idx'::regclass)"), 1, "merged");
+        assert_eq!(count("SELECT winnow.test_segments('j_idx'::regclass)"), 1, "merged");
         check(8);
     }
 
@@ -584,7 +584,7 @@ mod tests {
         Spi::run(
             r#"CREATE TABLE jn (id int, body text, meta jsonb);
                INSERT INTO jn VALUES (1, 'x', NULL), (2, 'x', '{}');
-               CREATE INDEX jn_idx ON jn USING bitbm25 (body, meta);
+               CREATE INDEX jn_idx ON jn USING winnow (body, meta);
                INSERT INTO jn VALUES (3, 'x', '{"k": "a", "n": 1}'), (4, 'x', '{"k": null, "n": null}'), (5, 'x', '[1]'), (6, 'y', '{"n": 3}')"#,
         )
         .unwrap();
@@ -608,7 +608,7 @@ mod tests {
             let direct = fields(&q(w));
             assert_eq!(direct[0], "22P02", "{w}: {direct:?}");
             assert_eq!(direct[..2], fields(&format!("SELECT id FROM (SELECT * FROM jn WHERE body ==> 'x' OFFSET 0) s WHERE {w}"))[..2], "{w}");
-            assert!(!plan_of(&format!("SELECT count(*) FROM jn WHERE body ==> 'x' AND {w}")).contains("bitbm25 count"), "{w}");
+            assert!(!plan_of(&format!("SELECT count(*) FROM jn WHERE body ==> 'x' AND {w}")).contains("winnow count"), "{w}");
         }
     }
 
@@ -620,7 +620,7 @@ mod tests {
     fn both(select: &str, from: &str, where_: &str, tail: &str) -> (Vec<String>, Vec<String>) {
         let direct = format!("SELECT {select} FROM {from} WHERE {where_} {tail}");
         let plan = plan_of(&direct);
-        assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{direct}: {plan}");
+        assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "{direct}: {plan}");
         (rows(&direct), rows(&format!("SELECT {select} FROM (SELECT * FROM {from} WHERE {where_} OFFSET 0) s {tail}")))
     }
 
@@ -684,8 +684,8 @@ mod tests {
                               tz timestamptz, ok bool, u uuid, cat text COLLATE \"C\", k text, ia int4[], ta text[] COLLATE \"C\",
                               ir int4range, nr numrange);
              {};
-             CREATE INDEX ag_idx ON ag USING bitbm25 (body, id, s, i, b, n, f, f4, d, ts, tz, ok, u, cat bitbm25_keyword_ops,
-                                                      k bitbm25_keyword_ops, ia, ta bitbm25_keyword_ops, ir, nr);
+             CREATE INDEX ag_idx ON ag USING winnow (body, id, s, i, b, n, f, f4, d, ts, tz, ok, u, cat winnow_keyword_ops,
+                                                      k winnow_keyword_ops, ia, ta winnow_keyword_ops, ir, nr);
              {}",
             insert(1, 300),
             insert(301, 600)
@@ -772,7 +772,7 @@ mod tests {
         let select = "cat, sum(i) + 1, count(*) * 2, upper(cat) || count(i), (array_agg(id ORDER BY id))[1:3], (array_agg(i ORDER BY i DESC, id))[1:2]";
         let tail = "GROUP BY cat HAVING count(*) > 2 AND max(i) < 900";
         let plan = plan_of(&format!("SELECT {select} FROM ag WHERE body ==> 'a' {tail}"));
-        assert!(plan.contains("Filter:") && plan.contains("bitbm25 count"), "{plan}");
+        assert!(plan.contains("Filter:") && plan.contains("winnow count"), "{plan}");
         let (got, want) = both(select, "ag", "body ==> 'a'", tail);
         assert_eq!(got, want);
         let (got, want) = both(select, "ag", "body ==> 'a'", &format!("{tail} ORDER BY 2 DESC, 1 LIMIT 3"));
@@ -793,11 +793,11 @@ mod tests {
             let (got, want) = both(select, "ag", "body ==> 'a'", tail);
             assert_eq!(got, want, "{select} {tail}");
         }
-        // the top hits by score (bitbm25.score bound to the scan, descending; ties by heap order)
-        let direct = "SELECT cat, (array_agg(id ORDER BY bitbm25.score(ctid) DESC))[1:3], count(*) FROM ag WHERE body ==> 'a' AND i > 0 GROUP BY cat";
+        // the top hits by score (winnow.score bound to the scan, descending; ties by heap order)
+        let direct = "SELECT cat, (array_agg(id ORDER BY winnow.score(ctid) DESC))[1:3], count(*) FROM ag WHERE body ==> 'a' AND i > 0 GROUP BY cat";
         let plan = plan_of(direct);
-        assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
-        let fenced = "SELECT cat, (array_agg(id ORDER BY sc DESC, c))[1:3], count(*) FROM (SELECT *, ctid AS c, bitbm25.score(ctid) AS sc FROM ag WHERE body ==> 'a' AND i > 0 OFFSET 0) s GROUP BY cat";
+        assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "{plan}");
+        let fenced = "SELECT cat, (array_agg(id ORDER BY sc DESC, c))[1:3], count(*) FROM (SELECT *, ctid AS c, winnow.score(ctid) AS sc FROM ag WHERE body ==> 'a' AND i > 0 OFFSET 0) s GROUP BY cat";
         assert_eq!(rows(direct), rows(fenced));
     }
 
@@ -852,7 +852,7 @@ mod tests {
         let direct = "SELECT cat, count(*) FILTER (WHERE body ==> 'b'), sum(i) FILTER (WHERE body ==> 'b' AND i > 0), \
                       array_agg(id ORDER BY id) FILTER (WHERE NOT body ==> 'b'), count(*) FROM ag WHERE body ==> 'a' GROUP BY cat";
         let plan = plan_of(direct);
-        assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
+        assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "{plan}");
         let reference = direct.replace("FILTER (WHERE body ==> 'b'", "FILTER (WHERE id IN (SELECT id FROM ag WHERE body ==> 'b')").replace("FILTER (WHERE NOT body ==> 'b'", "FILTER (WHERE NOT id IN (SELECT id FROM ag WHERE body ==> 'b')");
         assert_ne!(direct, reference);
         assert_eq!(rows(direct), rows(&reference));
@@ -866,7 +866,7 @@ mod tests {
             "CREATE TABLE er (id int, body text, f float8, s int2, i int4, b int8, ts timestamp);
              INSERT INTO er VALUES (1, 'x', 1.5, -5, 5, 1, '2020-01-01 10:00'), (2, 'x', 1e10, 7, 0, 2, '2020-01-02 11:00'),
                                    (3, 'nan', 'NaN', 1, 1, 1, '2020-01-01'), (4, 'big', 1.5, 1, 1, -9223372036854775808, '2020-01-01');
-             CREATE INDEX er_idx ON er USING bitbm25 (body, f, s, i, b, ts)",
+             CREATE INDEX er_idx ON er USING winnow (body, f, s, i, b, ts)",
         )
         .unwrap();
         for (search, key, state) in [
@@ -885,12 +885,12 @@ mod tests {
         ] {
             let direct = format!("SELECT {key}, count(*) FROM er WHERE body ==> '{search}' GROUP BY 1");
             let plan = plan_of(&direct);
-            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{key}: {plan}");
+            assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "{key}: {plan}");
             let pushed = fields(&direct);
             let fenced = fields(&format!("SELECT {key}, count(*) FROM (SELECT * FROM er WHERE body ==> '{search}' OFFSET 0) s GROUP BY 1"));
             assert_eq!(pushed[..2], fenced[..2], "{key}");
             assert_eq!(pushed[0], state, "{key}");
-            assert!(pushed[3].ends_with("See bitbm25 error pushed-expression-error."), "{key}: {pushed:?}");
+            assert!(pushed[3].ends_with("See winnow error pushed-expression-error."), "{key}: {pushed:?}");
         }
         // percentiles: one fraction out of range raises whenever the output has a row (Postgres
         // checks it before the group's inputs); an array only for a group with inputs
@@ -908,14 +908,14 @@ mod tests {
         ] {
             let direct = format!("SELECT {select} FROM er WHERE body ==> '{search}' {tail}");
             let plan = plan_of(&direct);
-            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{select}: {plan}");
+            assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "{select}: {plan}");
             let fenced = format!("SELECT {select} FROM (SELECT * FROM er WHERE body ==> '{search}' OFFSET 0) s {tail}");
             match raises {
                 Some(message) => {
                     let (pushed, want) = (fields(&direct), fields(&fenced));
                     assert_eq!(pushed[..2], want[..2], "{select}");
                     assert_eq!(pushed[..2], ["22003", message], "{select}");
-                    assert!(pushed[3].ends_with("See bitbm25 error pushed-expression-error."), "{select}: {pushed:?}");
+                    assert!(pushed[3].ends_with("See winnow error pushed-expression-error."), "{select}: {pushed:?}");
                 }
                 None => assert_eq!(rows(&direct), rows(&fenced), "{select}"),
             }
@@ -940,7 +940,7 @@ mod tests {
 
     /// The engine aggregates `sql`'s aggregate scan is planned with.
     fn aggs_of(sql: &str) -> String {
-        Spi::get_one::<String>(&format!("SELECT bitbm25.test_aggs({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap_or_default()
+        Spi::get_one::<String>(&format!("SELECT winnow.test_aggs({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap_or_default()
     }
 
     /// Moments are Postgres's digits (A9): the state serialized as its deserializer reads it and
@@ -959,7 +959,7 @@ mod tests {
                (7, 'x', 4, NULL, NULL, NULL, NULL), (8, 'x', 4, NULL, NULL, NULL, NULL),
                (9, 'x', 5, 0, 0, 0, 0), (10, 'x', 5, 0, 0, 0, 0),
                (11, 'x', 6, NULL, NULL, NULL, 'NaN');
-             CREATE INDEX mo_idx ON mo USING bitbm25 (body, g, s, i, b, n);
+             CREATE INDEX mo_idx ON mo USING winnow (body, g, s, i, b, n);
              INSERT INTO mo SELECT 100 + g, 'x', 7, g % 300 - 150, g * 1000 - 7, g::int8 * 3037000499, g * 1.001 - 77.5 FROM generate_series(1, 300) g",
         )
         .unwrap();
@@ -987,14 +987,14 @@ mod tests {
         ] {
             let direct = format!("SELECT {select} FROM ag WHERE body ==> 'a'");
             let plan = plan_of(&direct);
-            assert!(plan.contains("Aggregate") && !plan.contains("bitbm25 count"), "{select}: {plan}");
+            assert!(plan.contains("Aggregate") && !plan.contains("winnow count"), "{select}: {plan}");
             assert!(plan.contains("Aggregate Not Pushed Down: ") && plan.contains(rule), "{select}: {plan}");
             assert_eq!(rows(&direct), rows(&format!("SELECT {select} FROM (SELECT * FROM ag WHERE body ==> 'a' OFFSET 0) s")), "{select}");
         }
         // a parameter in a generic plan is no constant (A3)
         Spi::run("PREPARE fp(numeric) AS SELECT count(*) FILTER (WHERE n = $1), count(*) FROM ag WHERE body ==> 'a'; SET LOCAL plan_cache_mode = force_generic_plan").unwrap();
         let plan = plan_of("EXECUTE fp(1.25)");
-        assert!(plan.contains("Aggregate") && !plan.contains("bitbm25 count"), "{plan}");
+        assert!(plan.contains("Aggregate") && !plan.contains("winnow count"), "{plan}");
         let got = Spi::get_two::<i64, i64>("EXECUTE fp(1.25)").unwrap();
         let want = Spi::get_two::<i64, i64>("SELECT count(*) FILTER (WHERE n = 1.25), count(*) FROM (SELECT * FROM ag WHERE body ==> 'a' OFFSET 0) s").unwrap();
         assert_eq!(got, want);
@@ -1012,7 +1012,7 @@ mod tests {
         Spi::run(
             "CREATE TABLE dr (id int, body text, f float8);
              INSERT INTO dr VALUES (1, 'x', 1.5), (2, 'x', 'NaN'), (3, 'x', 7);
-             CREATE INDEX dr_idx ON dr USING bitbm25 (body, f);
+             CREATE INDEX dr_idx ON dr USING winnow (body, f);
              INSERT INTO dr VALUES (4, 'x', 'NaN'), (5, 'x', 9.5);
              DELETE FROM dr WHERE id IN (2, 4)",
         )
@@ -1028,7 +1028,7 @@ mod tests {
     fn agg_memory_budget() {
         Spi::run(
             "CREATE TABLE mb (id int, body text); INSERT INTO mb SELECT g, 'x' FROM generate_series(1, 20000) g;
-             CREATE INDEX mb_idx ON mb USING bitbm25 (body, id); ANALYZE mb; SET LOCAL work_mem = '64kB'",
+             CREATE INDEX mb_idx ON mb USING winnow (body, id); ANALYZE mb; SET LOCAL work_mem = '64kB'",
         )
         .unwrap();
         // a collect of every row is over the estimate; its top three slice holds three rows (the
@@ -1038,17 +1038,17 @@ mod tests {
         let plan = plan_of("SELECT array_agg(id) FROM mb WHERE body ==> 'x'");
         assert!(plan.contains("Aggregate Not Pushed Down: estimated state of "), "{plan}");
         let top = "SELECT (array_agg(id ORDER BY id DESC))[1:3] FROM mb WHERE body ==> 'x'";
-        assert!(plan_of(top).contains("bitbm25 count"), "{}", plan_of(top));
+        assert!(plan_of(top).contains("winnow count"), "{}", plan_of(top));
         assert_eq!(Spi::get_one::<Vec<i32>>(top).unwrap().unwrap(), [20000, 19999, 19998]);
         Spi::run("SET LOCAL work_mem = '64kB'").unwrap();
         let sql = "SELECT count(DISTINCT id) FROM mb WHERE body ==> 'x'";
         let plan = plan_of(sql);
-        assert!(plan.contains("Aggregate") && !plan.contains("bitbm25 count"), "{plan}");
+        assert!(plan.contains("Aggregate") && !plan.contains("winnow count"), "{plan}");
         assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && plan.contains(" bytes exceeds work_mem (aggregate not computed in the index)"), "{plan}");
         // statistics that lie: one distinct id, every page all-visible (the map's bits lost since)
         Spi::run("ALTER TABLE mb ALTER id SET (n_distinct = 1); ANALYZE mb; UPDATE pg_class SET relallvisible = relpages WHERE oid = 'mb'::regclass").unwrap();
         let plan = plan_of(sql);
-        assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
+        assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "{plan}");
         assert_eq!(count(sql), 20_000);
         assert!(spill(sql).expect("it wrote").batches > 1);
         // `==>` in a FILTER is answered in the index alone: whatever the estimate says, it is
@@ -1059,7 +1059,7 @@ mod tests {
             let without = "SELECT id, count(*) FILTER (WHERE id > 0), count(*) FILTER (WHERE id < 9) FROM mb WHERE body ==> 'x' GROUP BY id";
             assert!(plan_of(without).contains("exceeds work_mem"), "{}", plan_of(without));
             let plan = plan_of(own);
-            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
+            assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "{plan}");
             assert_eq!(digest(own), digest("SELECT id, 1::int8, (id < 9)::int::int8 FROM mb"));
             assert!(spill(own).expect("it wrote").batches > 1);
         }
@@ -1076,7 +1076,7 @@ mod tests {
     fn spill(sql: &str) -> Option<Spilled> {
         let plan: pgrx::Json = Spi::get_one(&format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) {sql}")).unwrap().unwrap();
         fn node(v: &serde_json::Value) -> Option<&serde_json::Value> {
-            if v["Custom Plan Provider"] == "bitbm25 count" {
+            if v["Custom Plan Provider"] == "winnow count" {
                 return Some(v);
             }
             v["Plans"].as_array().into_iter().flatten().chain(v.get("Plan")).find_map(node)
@@ -1100,7 +1100,7 @@ mod tests {
     #[pg_test]
     fn spilled_aggregates_equal_postgres() {
         fill_ag();
-        Spi::run("SET LOCAL work_mem = '64MB'; SET LOCAL bitbm25.test_agg_budget = 1").unwrap();
+        Spi::run("SET LOCAL work_mem = '64MB'; SET LOCAL winnow.test_agg_budget = 1").unwrap();
         let aggs = every_aggregate();
         for (keys, tail) in [("", ""), ("cat, ", "GROUP BY cat"), ("cat, ok, i / 100, ", "GROUP BY 1, 2, 3"), ("id, ", "GROUP BY id")] {
             for where_ in ["body ==> 'a'", "body ==> 'a' AND i > 0", "body ==> 'zzz'"] {
@@ -1114,11 +1114,11 @@ mod tests {
             }
         }
         // hits by score and a FILTER that searches, against the same in memory
-        let direct = "SELECT cat, (array_agg(id ORDER BY bitbm25.score(ctid) DESC))[1:3], count(*) FILTER (WHERE body ==> 'b'), count(*) FROM ag WHERE body ==> 'a' AND i > 0 GROUP BY cat";
+        let direct = "SELECT cat, (array_agg(id ORDER BY winnow.score(ctid) DESC))[1:3], count(*) FILTER (WHERE body ==> 'b'), count(*) FROM ag WHERE body ==> 'a' AND i > 0 GROUP BY cat";
         let got = rows(direct);
         // (its five groups can come to one part: the hash has a seed of its own each run)
         assert!(spill(direct).is_some(), "it fitted");
-        Spi::run("SET LOCAL bitbm25.test_agg_budget = 0").unwrap();
+        Spi::run("SET LOCAL winnow.test_agg_budget = 0").unwrap();
         assert_eq!(got, rows(direct));
         assert!(spill(direct).is_none(), "it fits, and EXPLAIN shows temporary files");
     }
@@ -1142,7 +1142,7 @@ mod tests {
         };
         Spi::run(&format!(
             "CREATE TABLE gt (id int, body text, t text COLLATE \"C\", w text COLLATE \"C\", k int, v int8, m numeric(12, 2), n numeric, f float8);
-             {}; CREATE INDEX gt_idx ON gt USING bitbm25 (body, id, t bitbm25_keyword_ops, w bitbm25_keyword_ops, k, v, m, n, f) WITH (max_mutable_segment_size = 131072);
+             {}; CREATE INDEX gt_idx ON gt USING winnow (body, id, t winnow_keyword_ops, w winnow_keyword_ops, k, v, m, n, f) WITH (max_mutable_segment_size = 131072);
              {}; {}; UPDATE gt SET w = 'after', m = m + 1 WHERE id % 59 = 0; DELETE FROM gt WHERE id % 53 = 0; {};
              ANALYZE gt; SET LOCAL work_mem = '64MB'",
             insert(1, 5000, "name"),
@@ -1153,7 +1153,7 @@ mod tests {
         .unwrap();
         let aggs = "count(*), count(t), count(n), sum(v), avg(v), sum(m), avg(m), sum(n), avg(n), sum(f), avg(f), min(t), max(w), min(m), max(m), min(n), max(n), min(f), max(f), min(v), sum(m) FILTER (WHERE k > 3), max(t) FILTER (WHERE v < 0)";
         for budget in [0, 1, 60_000] {
-            Spi::run(&format!("SET LOCAL bitbm25.test_agg_budget = {budget}")).unwrap();
+            Spi::run(&format!("SET LOCAL winnow.test_agg_budget = {budget}")).unwrap();
             for (keys, tail) in [("t", "GROUP BY t"), ("w", "GROUP BY w"), ("t, k", "GROUP BY t, k"), ("k, w, t", "GROUP BY k, w, t"), ("k", "GROUP BY k")] {
                 for where_ in ["body ==> 'a'", "body ==> 'b' AND v > 0"] {
                     let (got, want) = both(&format!("{keys}, {aggs}"), "gt", where_, tail);
@@ -1164,7 +1164,7 @@ mod tests {
             }
         }
         // in memory they come in their keys' order
-        Spi::run("SET LOCAL bitbm25.test_agg_budget = 0").unwrap();
+        Spi::run("SET LOCAL winnow.test_agg_budget = 0").unwrap();
         let sorted: Option<bool> = Spi::get_one("SELECT array_agg(t) = array_agg(t ORDER BY t) FROM (SELECT t FROM gt WHERE body ==> 'a' GROUP BY t) s").unwrap();
         assert_eq!(sorted, Some(true));
     }
@@ -1176,7 +1176,7 @@ mod tests {
     fn groups_by_a_later_path_spill() {
         let insert = |from: i32, to: i32, doc: &str| format!("INSERT INTO jp SELECT g, CASE WHEN g % 3 = 0 THEN 'a b' ELSE 'a' END, g % 5, {doc} FROM generate_series({from}, {to}) g");
         Spi::run(&format!(
-            "CREATE TABLE jp (id int, body text, k int, doc jsonb); {}; CREATE INDEX jp_idx ON jp USING bitbm25 (body, id, k, doc)",
+            "CREATE TABLE jp (id int, body text, k int, doc jsonb); {}; CREATE INDEX jp_idx ON jp USING winnow (body, id, k, doc)",
             insert(1, 3000, "jsonb_build_object('first', 'f' || g % 700)")
         ))
         .unwrap();
@@ -1188,11 +1188,11 @@ mod tests {
         // (`==>` in a FILTER is computed in the index whatever its estimate says)
         let aggs = "count(*), count(*) FILTER (WHERE body ==> 'b'), sum(id), avg(k), count(doc->>'path'), min(id)";
         for budget in [0, 1, 1 << 24] {
-            Spi::run(&format!("SET LOCAL bitbm25.test_agg_budget = {budget}")).unwrap();
+            Spi::run(&format!("SET LOCAL winnow.test_agg_budget = {budget}")).unwrap();
             for (keys, by) in [("doc->>'path'", "1"), ("doc->>'path', k", "1, 2"), ("k, doc->>'path'", "1, 2"), ("doc->>'last'", "1"), ("doc->>'first', doc->>'path'", "1, 2")] {
                 let direct = format!("SELECT {keys}, {aggs} FROM jp WHERE body ==> 'a' GROUP BY {by}");
                 let plan = plan_of(&direct);
-                assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{direct}: {plan}");
+                assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "{direct}: {plan}");
                 let want = format!("SELECT {keys}, {} FROM jp GROUP BY {by}", aggs.replace("body ==> 'b'", "id % 3 = 0"));
                 assert_eq!(digest(&direct), digest(&want), "{keys}, {budget} bytes");
                 assert_eq!(spill(&direct).is_some(), budget < 1 << 24, "{keys}, {budget} bytes");
@@ -1208,8 +1208,8 @@ mod tests {
             "CREATE TABLE se (id int, body text, f float8, n numeric);
              INSERT INTO se SELECT g, 'x', g, g FROM generate_series(1, 3000) g;
              INSERT INTO se VALUES (3001, 'x nan', 'NaN', 1), (3002, 'x big', 1, ('1' || repeat('0', 400))::numeric);
-             CREATE INDEX se_idx ON se USING bitbm25 (body, id, f, n);
-             SET LOCAL work_mem = '64MB'; SET LOCAL bitbm25.test_agg_budget = 20000",
+             CREATE INDEX se_idx ON se USING winnow (body, id, f, n);
+             SET LOCAL work_mem = '64MB'; SET LOCAL winnow.test_agg_budget = 20000",
         )
         .unwrap();
         for (select, tail, state) in [
@@ -1217,7 +1217,7 @@ mod tests {
             ("percentile_cont(0.5) WITHIN GROUP (ORDER BY n), count(DISTINCT id)", "", "22003"),
         ] {
             let direct = format!("SELECT {select} FROM se WHERE body ==> 'x' {tail}");
-            assert!(plan_of(&direct).contains("bitbm25 count"), "{}", plan_of(&direct));
+            assert!(plan_of(&direct).contains("winnow count"), "{}", plan_of(&direct));
             let (got, want) = (fields(&direct), fields(&format!("SELECT {select} FROM (SELECT * FROM se WHERE body ==> 'x' OFFSET 0) s {tail}")));
             assert_eq!(got[..2], want[..2], "{select}");
             assert_eq!(got[0], state, "{select}");
@@ -1233,8 +1233,8 @@ mod tests {
              INSERT INTO hg SELECT g, 'x', CASE WHEN g % 100 = 0 THEN g % 7 ELSE 100 END, g * 7919 % 40009, ((g * 31) % 30011) / 7.0,
                                    CASE WHEN g % 11 = 0 THEN NULL ELSE g * 1.25 END, 't' || g * 7 % 20011, ARRAY['a' || g % 9001, 'b' || g % 17, 'b' || g % 17]
                               FROM generate_series(1, 40000) g;
-             CREATE INDEX hg_idx ON hg USING bitbm25 (body, id, k, i, f, n, t bitbm25_keyword_ops, tags bitbm25_keyword_ops);
-             SET LOCAL work_mem = '256MB'; SET LOCAL bitbm25.test_agg_budget = 262144",
+             CREATE INDEX hg_idx ON hg USING winnow (body, id, k, i, f, n, t winnow_keyword_ops, tags winnow_keyword_ops);
+             SET LOCAL work_mem = '256MB'; SET LOCAL winnow.test_agg_budget = 262144",
         )
         .unwrap();
         for agg in [
@@ -1242,7 +1242,7 @@ mod tests {
             "percentile_cont(ARRAY[0, 0.5, 0.99]) WITHIN GROUP (ORDER BY f), percentile_disc(0.3) WITHIN GROUP (ORDER BY t)",
             "md5(array_agg(id ORDER BY f, id)::text), (array_agg(t ORDER BY i DESC, id))[1:5]",
             "string_agg(t, ',' ORDER BY id)",
-            "bitbm25.facet(t), bitbm25.facet(t, 5), bitbm25.facet(tags, 3), bitbm25.facet(k, 0)",
+            "winnow.facet(t), winnow.facet(t, 5), winnow.facet(tags, 3), winnow.facet(k, 0)",
             "count(*), sum(i), stddev(n), max(t), min(f), count(DISTINCT t) FILTER (WHERE i < 20000)",
         ] {
             for (keys, tail) in [("", ""), ("k, ", "GROUP BY k")] {
@@ -1261,13 +1261,13 @@ mod tests {
         Spi::run(
             "CREATE TABLE tg (id int, body text, k int, n numeric(10, 2));
              INSERT INTO tg SELECT g, 'x', (g::int8 * 7919 % 500009)::int, g % 1000 / 8.0 FROM generate_series(1, 700000) g;
-             CREATE INDEX tg_idx ON tg USING bitbm25 (body, id, k, n);
-             SET LOCAL work_mem = '1GB'; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL bitbm25.test_agg_budget = 16777216",
+             CREATE INDEX tg_idx ON tg USING winnow (body, id, k, n);
+             SET LOCAL work_mem = '1GB'; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL winnow.test_agg_budget = 16777216",
         )
         .unwrap();
         // (a key that no scan gives in order, which is what Postgres would take under a LIMIT)
         let sql = "SELECT coalesce(k, -1), count(*), sum(n), min(id), max(id) FROM tg WHERE body ==> 'x' GROUP BY 1";
-        assert!(plan_of(sql).contains("bitbm25 count"), "{}", plan_of(sql));
+        assert!(plan_of(sql).contains("winnow count"), "{}", plan_of(sql));
         let got = digest(sql);
         assert!(got.starts_with("500009 "), "{got}");
         assert_eq!(got, digest("SELECT k, count(*), sum(n), min(id), max(id) FROM (SELECT * FROM tg WHERE body ==> 'x' OFFSET 0) s GROUP BY k"));
@@ -1283,7 +1283,7 @@ mod tests {
     fn filters_that_search_leave_no_choice() {
         Spi::run(
             "CREATE TABLE fl (id int, body text, k int); INSERT INTO fl SELECT g, CASE WHEN g % 3 = 0 THEN 'x y' ELSE 'x' END, g * 7919 % 50021 FROM generate_series(1, 100000) g;
-             CREATE INDEX fl_idx ON fl USING bitbm25 (body, id, k); CREATE INDEX fl_k ON fl (k) INCLUDE (body, id); ANALYZE fl;
+             CREATE INDEX fl_idx ON fl USING winnow (body, id, k); CREATE INDEX fl_k ON fl (k) INCLUDE (body, id); ANALYZE fl;
              UPDATE pg_class SET relallvisible = relpages WHERE oid = 'fl'::regclass; SET LOCAL work_mem = '64MB'",
         )
         .unwrap();
@@ -1291,10 +1291,10 @@ mod tests {
             ("SELECT k, count(*) FILTER (WHERE body ==> 'y') FROM fl WHERE body ==> 'x' GROUP BY k LIMIT 10", 10),
             ("SELECT k, count(*) FILTER (WHERE body ==> 'y') FROM fl WHERE body ==> 'x' GROUP BY k ORDER BY k LIMIT 10", 10),
             ("SELECT k FROM fl WHERE body ==> 'x' GROUP BY k HAVING count(*) FILTER (WHERE body ==> 'y') > 0 LIMIT 1", 1),
-            ("SELECT id, count(*) FILTER (WHERE body ==> 'y') OVER () FROM fl WHERE body ==> 'x' ORDER BY bitbm25.score(ctid) DESC LIMIT 90000", 90000),
+            ("SELECT id, count(*) FILTER (WHERE body ==> 'y') OVER () FROM fl WHERE body ==> 'x' ORDER BY winnow.score(ctid) DESC LIMIT 90000", 90000),
         ] {
             let plan = plan_of(sql);
-            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate") && !plan.contains("WindowAgg"), "{sql}: {plan}");
+            assert!(plan.contains("winnow count") && !plan.contains("Aggregate") && !plan.contains("WindowAgg"), "{sql}: {plan}");
             assert_eq!(count(&format!("SELECT count(*) FROM ({sql}) s")), rows, "{sql}");
         }
     }
@@ -1317,7 +1317,7 @@ mod tests {
     fn disk_usage_has_the_filters_files() {
         Spi::run(
             "CREATE TABLE du (id int, body text); INSERT INTO du SELECT g, CASE WHEN g % 64 = 0 THEN 'x' ELSE 'z' END FROM generate_series(1, 200000) g;
-             CREATE INDEX du_idx ON du USING bitbm25 (body, id); SET LOCAL work_mem = '64MB'; SET LOCAL bitbm25.test_agg_budget = 262144",
+             CREATE INDEX du_idx ON du USING winnow (body, id); SET LOCAL work_mem = '64MB'; SET LOCAL winnow.test_agg_budget = 262144",
         )
         .unwrap();
         let filters = (1..=30).map(|i| format!("count(*) FILTER (WHERE id > {i})")).collect::<Vec<_>>().join(", ");
@@ -1332,7 +1332,7 @@ mod tests {
     /// gives back its own bytes.
     #[pg_test]
     fn deep_splits_hold_little() {
-        use bitbm25::Tapes;
+        use winnow::Tapes;
         let budget = 256 << 10;
         // SAFETY: the test's own memory.
         let mut tapes = crate::scan::spill::LogTapes::new(unsafe { pg_sys::CurrentMemoryContext }, budget);
@@ -1370,15 +1370,15 @@ mod tests {
     fn window_aggregates_spill() {
         Spi::run(
             "CREATE TABLE wg (id int, body text, i int); INSERT INTO wg SELECT g, 'x' || repeat(' y', g % 5), g * 7919 % 20011 FROM generate_series(1, 30000) g;
-             CREATE INDEX wg_idx ON wg USING bitbm25 (body, id, i); SET LOCAL work_mem = '64MB'; SET LOCAL enable_sort = off; SET LOCAL bitbm25.test_agg_budget = 262144",
+             CREATE INDEX wg_idx ON wg USING winnow (body, id, i); SET LOCAL work_mem = '64MB'; SET LOCAL enable_sort = off; SET LOCAL winnow.test_agg_budget = 262144",
         )
         .unwrap();
-        let sql = "SELECT id, count(*) OVER (), md5((bitbm25.facet(i) OVER ())::text), bitbm25.facet(i, 3) OVER (), sum(i) OVER () FROM wg WHERE body ==> 'y' ORDER BY id LIMIT 10";
+        let sql = "SELECT id, count(*) OVER (), md5((winnow.facet(i) OVER ())::text), winnow.facet(i, 3) OVER (), sum(i) OVER () FROM wg WHERE body ==> 'y' ORDER BY id LIMIT 10";
         let plan = plan_of(sql);
-        assert!(plan.contains("bitbm25 count") && !plan.contains("WindowAgg"), "{plan}");
+        assert!(plan.contains("winnow count") && !plan.contains("WindowAgg"), "{plan}");
         let got = ordered_rows(sql);
         assert!(spill(sql).expect("it wrote").batches > 1);
-        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+        Spi::run("SET LOCAL winnow.enable_aggregate_scan = off").unwrap();
         assert!(plan_of(sql).contains("WindowAgg"));
         assert_eq!(got, ordered_rows(sql));
         assert_eq!(got.len(), 10);
@@ -1388,11 +1388,11 @@ mod tests {
     /// aggregate that fits says nothing of it.
     #[pg_test]
     fn explain_shows_temporary_files() {
-        Spi::run("CREATE TABLE ex (id int, body text); INSERT INTO ex SELECT g, 'x' FROM generate_series(1, 20000) g; CREATE INDEX ex_idx ON ex USING bitbm25 (body, id); SET LOCAL work_mem = '64MB'").unwrap();
+        Spi::run("CREATE TABLE ex (id int, body text); INSERT INTO ex SELECT g, 'x' FROM generate_series(1, 20000) g; CREATE INDEX ex_idx ON ex USING winnow (body, id); SET LOCAL work_mem = '64MB'").unwrap();
         let text = || Spi::connect(|c| c.select("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT id, count(*) FROM ex WHERE body ==> 'x' GROUP BY id", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>());
         let fits = text();
         assert!(!fits.iter().any(|l| l.contains("Batches") || l.contains("Memory Usage") || l.contains("Disk Usage")), "{fits:?}");
-        Spi::run("SET LOCAL bitbm25.test_agg_budget = 262144").unwrap();
+        Spi::run("SET LOCAL winnow.test_agg_budget = 262144").unwrap();
         let spilled = text();
         let line = spilled.iter().find(|l| l.contains("Batches")).unwrap_or_else(|| panic!("{spilled:?}"));
         let words: Vec<&str> = line.trim().split_whitespace().collect();
@@ -1402,7 +1402,7 @@ mod tests {
     }
 
     /// Whatever stays with Postgres names the part of the statement and the rule, in EXPLAIN on
-    /// the bitbm25 scan below the Aggregate, and as a NOTICE under planner_warnings.
+    /// the winnow scan below the Aggregate, and as a NOTICE under planner_warnings.
     #[pg_test]
     fn not_pushed_names_the_rule() {
         fill_ag();
@@ -1424,17 +1424,17 @@ mod tests {
             Spi::run(
                 "CREATE COLLATION nd (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
                  CREATE TABLE kn (id int, body text, k text COLLATE nd); INSERT INTO kn VALUES (1, 'a', 'x'), (2, 'a', 'X');
-                 CREATE INDEX ON kn USING bitbm25 (body, k bitbm25_keyword_ops)",
+                 CREATE INDEX ON kn USING winnow (body, k winnow_keyword_ops)",
             )
             .unwrap();
             cases.push(("SELECT count(DISTINCT k) FROM kn WHERE body ==> 'a'", "count(DISTINCT k) (nondeterministic collation)"));
             cases.push(("SELECT k, count(*) FROM kn WHERE body ==> 'a' GROUP BY k", "k (nondeterministic collation)"));
         }
-        Spi::run("SET LOCAL bitbm25.planner_warnings = on").unwrap();
+        Spi::run("SET LOCAL winnow.planner_warnings = on").unwrap();
         for (sql, note) in cases {
             let before = crate::scan::plan::NOTICES.load(Relaxed);
             let plan = plan_of(sql);
-            assert!(plan.contains("Aggregate") && plan.contains("Custom Scan (bitbm25)") && !plan.contains("bitbm25 count"), "{sql}: {plan}");
+            assert!(plan.contains("Aggregate") && plan.contains("Custom Scan (winnow)") && !plan.contains("winnow count"), "{sql}: {plan}");
             assert!(plan.contains(&format!("Aggregate Not Pushed Down: {note}")), "{sql}: {plan}");
             assert!(crate::scan::plan::NOTICES.load(Relaxed) > before, "{sql}: no NOTICE");
         }
@@ -1447,7 +1447,7 @@ mod tests {
         Spi::run(
             r#"CREATE TABLE jm (id int, body text, meta jsonb);
                INSERT INTO jm VALUES (1, 'x', NULL), (2, 'x', '{}'), (3, 'x', '{"n": 1}');
-               CREATE INDEX jm_idx ON jm USING bitbm25 (body, meta);
+               CREATE INDEX jm_idx ON jm USING winnow (body, meta);
                INSERT INTO jm SELECT g, 'x', jsonb_build_object('color', (ARRAY['red', 'blue', NULL])[g % 3 + 1], 'a', jsonb_build_object('b', 'v' || (g % 2)), 'n', g)
                  FROM generate_series(4, 20) g"#,
         )
@@ -1460,7 +1460,7 @@ mod tests {
             ("meta #>> '{a,b}', count(*)", "GROUP BY 1"),
             ("meta -> 'a' ->> 'b', meta->>'color', count(DISTINCT meta->>'color'), count(*)", "GROUP BY 1, 2"),
             ("coalesce(meta->>'color', 'none'), count(*)", "GROUP BY 1"),
-            ("bitbm25.facet(meta->>'color'), count(*)", ""),
+            ("winnow.facet(meta->>'color'), count(*)", ""),
         ] {
             let (got, want) = both(select, "jm", "body ==> 'x'", tail);
             assert_eq!(got, want, "{select} {tail}");
@@ -1481,7 +1481,7 @@ mod tests {
         }
     }
 
-    // ---- Task 14: bitbm25.facet, enable_aggregate_scan, facets beside a top-k ----
+    // ---- Task 14: winnow.facet, enable_aggregate_scan, facets beside a top-k ----
 
     /// `sql`'s one value equals `want` as jsonb (compared as jsonb's text).
     fn facet_is(sql: &str, want: &str) {
@@ -1496,18 +1496,18 @@ mod tests {
     fn facet_aggregate_table() {
         Spi::run("SET LOCAL TimeZone = 'UTC'").unwrap();
         let v = "FROM (VALUES ('b'), ('a'), ('a'), (NULL)) v(x)";
-        facet_is(&format!("SELECT bitbm25.facet(x) {v}"), r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
-        facet_is(&format!("SELECT bitbm25.facet(x, 1) {v}"), r#"{"buckets": [{"key": "a", "count": 2}], "other": 1, "null": 1}"#);
-        facet_is(&format!("SELECT bitbm25.facet(x, 0) {v}"), r#"{"buckets": [], "other": 3, "null": 1}"#);
-        facet_is(&format!("SELECT bitbm25.facet(x, NULL) {v}"), r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
-        facet_is(&format!("SELECT bitbm25.facet(x, 9) {v}"), r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
+        facet_is(&format!("SELECT winnow.facet(x) {v}"), r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
+        facet_is(&format!("SELECT winnow.facet(x, 1) {v}"), r#"{"buckets": [{"key": "a", "count": 2}], "other": 1, "null": 1}"#);
+        facet_is(&format!("SELECT winnow.facet(x, 0) {v}"), r#"{"buckets": [], "other": 3, "null": 1}"#);
+        facet_is(&format!("SELECT winnow.facet(x, NULL) {v}"), r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
+        facet_is(&format!("SELECT winnow.facet(x, 9) {v}"), r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
         // no row at all, and a group of NULL rows
-        facet_is(&format!("SELECT bitbm25.facet(x) {v} WHERE false"), r#"{"buckets": [], "other": 0, "null": 0}"#);
-        facet_is(&format!("SELECT bitbm25.facet(x) {v} WHERE x IS NULL"), r#"{"buckets": [], "other": 0, "null": 1}"#);
+        facet_is(&format!("SELECT winnow.facet(x) {v} WHERE false"), r#"{"buckets": [], "other": 0, "null": 0}"#);
+        facet_is(&format!("SELECT winnow.facet(x) {v} WHERE x IS NULL"), r#"{"buckets": [], "other": 0, "null": 1}"#);
         // arrays: each distinct non-NULL element once per row; '{}' and '{NULL}' add nothing; a
         // multi-dimensional array or one not based at 1 counts every element
-        facet_is("SELECT bitbm25.facet(x) FROM (VALUES ('{a,a,b}'::text[]), ('{a}'), (NULL), ('{}'), ('{NULL}')) v(x)", r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
-        facet_is("SELECT bitbm25.facet(x) FROM (VALUES ('{{a,b},{a,c}}'::text[]), ('[0:1]={c,d}')) v(x)", r#"{"buckets": [{"key": "c", "count": 2}, {"key": "a", "count": 1}, {"key": "b", "count": 1}, {"key": "d", "count": 1}], "other": 0, "null": 0}"#);
+        facet_is("SELECT winnow.facet(x) FROM (VALUES ('{a,a,b}'::text[]), ('{a}'), (NULL), ('{}'), ('{NULL}')) v(x)", r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
+        facet_is("SELECT winnow.facet(x) FROM (VALUES ('{{a,b},{a,c}}'::text[]), ('[0:1]={c,d}')) v(x)", r#"{"buckets": [{"key": "c", "count": 2}, {"key": "a", "count": 1}, {"key": "b", "count": 1}, {"key": "d", "count": 1}], "other": 0, "null": 0}"#);
         // each kind in its own order, keys as its output text
         for (values, want) in [
             ("(10), (9), (10), (9), (100)", r#"[{"key": "9", "count": 2}, {"key": "10", "count": 2}, {"key": "100", "count": 1}]"#),
@@ -1525,29 +1525,29 @@ mod tests {
             ("('{1,2}'::int8[]), ('{2}')", r#"[{"key": "2", "count": 2}, {"key": "1", "count": 1}]"#),
         ] {
             let values = if values.contains("en-x-icu") && !Spi::get_one::<bool>("SELECT EXISTS (SELECT FROM pg_collation WHERE collname = 'en-x-icu')").unwrap().unwrap() { values.replace(" COLLATE \"en-x-icu\"", "") } else { values.to_string() };
-            facet_is(&format!("SELECT bitbm25.facet(x) FROM (VALUES {values}) v(x)"), &format!(r#"{{"buckets": {want}, "other": 0, "null": 0}}"#));
+            facet_is(&format!("SELECT winnow.facet(x) FROM (VALUES {values}) v(x)"), &format!(r#"{{"buckets": {want}, "other": 0, "null": 0}}"#));
         }
         // under Postgres's grouping and windows
         assert_eq!(
-            rows("SELECT g, bitbm25.facet(x) FROM (VALUES (1, 'a'), (1, 'b'), (2, 'a'), (2, NULL)) v(g, x) GROUP BY g"),
+            rows("SELECT g, winnow.facet(x) FROM (VALUES (1, 'a'), (1, 'b'), (2, 'a'), (2, NULL)) v(g, x) GROUP BY g"),
             [r#"(1,"{""null"": 0, ""other"": 0, ""buckets"": [{""key"": ""a"", ""count"": 1}, {""key"": ""b"", ""count"": 1}]}")"#, r#"(2,"{""null"": 1, ""other"": 0, ""buckets"": [{""key"": ""a"", ""count"": 1}]}")"#]
         );
         assert_eq!(
-            rows("SELECT g, bitbm25.facet(x, 1) OVER () FROM (VALUES (1, 'a'), (2, 'b'), (3, 'a')) v(g, x)"),
+            rows("SELECT g, winnow.facet(x, 1) OVER () FROM (VALUES (1, 'a'), (2, 'b'), (3, 'a')) v(g, x)"),
             (1..=3).map(|g| format!(r#"({g},"{{""null"": 0, ""other"": 1, ""buckets"": [{{""key"": ""a"", ""count"": 2}}]}}")"#)).collect::<Vec<_>>()
         );
         // a negative top raises once a row is aggregated; a top that changes raises
-        for sql in ["SELECT bitbm25.facet(x, -1) FROM (VALUES (1)) v(x)", "SELECT bitbm25.facet(x, -1) FROM (VALUES (NULL::int)) v(x)", "SELECT bitbm25.facet(x, t) FROM (VALUES (1, 2), (2, 3)) v(x, t)", "SELECT bitbm25.facet(x, t) FROM (VALUES (1, 2), (2, NULL)) v(x, t)"] {
+        for sql in ["SELECT winnow.facet(x, -1) FROM (VALUES (1)) v(x)", "SELECT winnow.facet(x, -1) FROM (VALUES (NULL::int)) v(x)", "SELECT winnow.facet(x, t) FROM (VALUES (1, 2), (2, 3)) v(x, t)", "SELECT winnow.facet(x, t) FROM (VALUES (1, 2), (2, NULL)) v(x, t)"] {
             let f = fields(sql);
             assert_eq!(f[0], "22023", "{sql}: {f:?}");
-            assert!(f[1].starts_with("bitbm25.facet's top must be ") && f[3].ends_with("See bitbm25 error facet-top-invalid."), "{sql}: {f:?}");
+            assert!(f[1].starts_with("winnow.facet's top must be ") && f[3].ends_with("See winnow error facet-top-invalid."), "{sql}: {f:?}");
         }
-        facet_is("SELECT bitbm25.facet(x, -1) FROM (VALUES (1)) v(x) WHERE false", r#"{"buckets": [], "other": 0, "null": 0}"#);
+        facet_is("SELECT winnow.facet(x, -1) FROM (VALUES (1)) v(x) WHERE false", r#"{"buckets": [], "other": 0, "null": 0}"#);
         // another type
         for ty in ["float8", "numeric", "int4range", "float8[]", "jsonb"] {
-            let f = fields(&format!("SELECT bitbm25.facet(x) FROM (VALUES (NULL::{ty})) v(x)"));
+            let f = fields(&format!("SELECT winnow.facet(x) FROM (VALUES (NULL::{ty})) v(x)"));
             assert_eq!(f[0], "0A000", "{ty}: {f:?}");
-            assert!(f[3] == "bitbm25.facet counts keyword, integer, bool, date, timestamp, timestamptz and uuid values and arrays of them.  See bitbm25 error facet-type-unsupported.", "{ty}: {f:?}");
+            assert!(f[3] == "winnow.facet counts keyword, integer, bool, date, timestamp, timestamptz and uuid values and arrays of them.  See winnow error facet-type-unsupported.", "{ty}: {f:?}");
         }
     }
 
@@ -1557,15 +1557,15 @@ mod tests {
     fn facet_in_index_equals_aggregate() {
         fill_ag();
         for (select, tail) in [
-            ("cat, bitbm25.facet(k), bitbm25.facet(ta, 3)", "GROUP BY cat"),
+            ("cat, winnow.facet(k), winnow.facet(ta, 3)", "GROUP BY cat"),
             (
-                "bitbm25.facet(cat), bitbm25.facet(s), bitbm25.facet(i, 5), bitbm25.facet(b, 2), bitbm25.facet(ok), bitbm25.facet(d, 4), \
-                 bitbm25.facet(ts, 3), bitbm25.facet(tz, 3), bitbm25.facet(u, 3), bitbm25.facet(ia), bitbm25.facet(ta, 0), bitbm25.facet(k, NULL), count(*)",
+                "winnow.facet(cat), winnow.facet(s), winnow.facet(i, 5), winnow.facet(b, 2), winnow.facet(ok), winnow.facet(d, 4), \
+                 winnow.facet(ts, 3), winnow.facet(tz, 3), winnow.facet(u, 3), winnow.facet(ia), winnow.facet(ta, 0), winnow.facet(k, NULL), count(*)",
                 "",
             ),
-            ("ok, bitbm25.facet(cat) FILTER (WHERE i > 0), bitbm25.facet(ia, 1), bitbm25.facet(cat, 2) FILTER (WHERE ia @> '{1}')", "GROUP BY ok"),
-            ("i / 100, bitbm25.facet(cat, 1), count(*)", "GROUP BY 1"),
-            ("cat, bitbm25.facet(cat)", "GROUP BY cat"),
+            ("ok, winnow.facet(cat) FILTER (WHERE i > 0), winnow.facet(ia, 1), winnow.facet(cat, 2) FILTER (WHERE ia @> '{1}')", "GROUP BY ok"),
+            ("i / 100, winnow.facet(cat, 1), count(*)", "GROUP BY 1"),
+            ("cat, winnow.facet(cat)", "GROUP BY cat"),
         ] {
             for where_ in ["body ==> 'a'", "body ==> 'a' AND i > 0", "body ==> 'zzz'"] {
                 let (got, want) = both(select, "ag", where_, tail);
@@ -1574,21 +1574,21 @@ mod tests {
         }
         // a negative top: an error for a group with rows (in both), none without
         for (where_, tail) in [("body ==> 'a'", ""), ("body ==> 'a'", "GROUP BY cat"), ("body ==> 'zzz'", ""), ("body ==> 'a' AND i > 10000", "")] {
-            let direct = format!("SELECT bitbm25.facet(cat, -2) FROM ag WHERE {where_} {tail}");
-            assert!(plan_of(&direct).contains("bitbm25 count"), "{}", plan_of(&direct));
-            let fenced = format!("SELECT bitbm25.facet(cat, -2) FROM (SELECT * FROM ag WHERE {where_} OFFSET 0) s {tail}");
+            let direct = format!("SELECT winnow.facet(cat, -2) FROM ag WHERE {where_} {tail}");
+            assert!(plan_of(&direct).contains("winnow count"), "{}", plan_of(&direct));
+            let fenced = format!("SELECT winnow.facet(cat, -2) FROM (SELECT * FROM ag WHERE {where_} OFFSET 0) s {tail}");
             if where_ == "body ==> 'a'" {
                 let (got, want) = (fields(&direct), fields(&fenced));
                 assert_eq!(got[..2], want[..2], "{where_} {tail}");
-                assert!(got[3].ends_with("See bitbm25 error facet-top-invalid."), "{got:?}");
+                assert!(got[3].ends_with("See winnow error facet-top-invalid."), "{got:?}");
             } else {
                 assert_eq!(rows(&direct), rows(&fenced), "{where_} {tail}");
             }
         }
         // a top that isn't a constant, a type the SQL aggregate refuses: Postgres's aggregate
         for (sql, note) in [
-            ("SELECT bitbm25.facet(cat, i) FROM ag WHERE body ==> 'a' AND i = 3", "bitbm25.facet(cat, i) (aggregate not computed in the index)"),
-            ("SELECT bitbm25.facet(f) FROM ag WHERE body ==> 'a'", "bitbm25.facet(f) (aggregate not computed in the index)"),
+            ("SELECT winnow.facet(cat, i) FROM ag WHERE body ==> 'a' AND i = 3", "winnow.facet(cat, i) (aggregate not computed in the index)"),
+            ("SELECT winnow.facet(f) FROM ag WHERE body ==> 'a'", "winnow.facet(f) (aggregate not computed in the index)"),
         ] {
             let plan = plan_of(sql);
             assert!(plan.contains(&format!("Aggregate Not Pushed Down: {note}")), "{sql}: {plan}");
@@ -1612,41 +1612,41 @@ mod tests {
         Spi::run("SET LOCAL enable_sort = off").unwrap();
         let same_off = |sql: &str| {
             let on = ordered_rows(sql);
-            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+            Spi::run("SET LOCAL winnow.enable_aggregate_scan = off").unwrap();
             let plan = plan_of(sql);
             assert!(plan.contains("WindowAgg"), "{sql}: {plan}");
             let off = ordered_rows(sql);
-            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+            Spi::run("SET LOCAL winnow.enable_aggregate_scan = on").unwrap();
             assert_eq!(on, off, "{sql}");
             on
         };
-        let sql = "SELECT id, count(*) OVER () AS total, bitbm25.facet(cat) OVER () AS f FROM ag WHERE body ==> 'a' AND i > 0 ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10";
+        let sql = "SELECT id, count(*) OVER () AS total, winnow.facet(cat) OVER () AS f FROM ag WHERE body ==> 'a' AND i > 0 ORDER BY winnow.score(ctid) DESC, id LIMIT 10";
         let plan = plan_of(sql);
-        assert!(plan.starts_with("Limit") && plan.contains("Custom Scan (bitbm25 count)") && plan.contains("Custom Scan (bitbm25) on ag") && plan.contains("Limit Hint: 10"), "{plan}");
+        assert!(plan.starts_with("Limit") && plan.contains("Custom Scan (winnow count)") && plan.contains("Custom Scan (winnow) on ag") && plan.contains("Limit Hint: 10"), "{plan}");
         assert!(!plan.contains("WindowAgg") && !plan.contains("Sort Key:") && !plan.contains("Incremental Sort"), "{plan}");
         let verbose = Spi::connect(|c| c.select(&format!("EXPLAIN (VERBOSE, COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
-        assert!(verbose.contains("bitbm25.window_value(") && !verbose.contains("WindowAgg"), "{verbose}");
+        assert!(verbose.contains("winnow.window_value(") && !verbose.contains("WindowAgg"), "{verbose}");
         let got = same_off(sql);
         assert_eq!(got.len(), 10);
         let total = count("SELECT count(*) FROM (SELECT * FROM ag WHERE body ==> 'a' AND i > 0 OFFSET 0) s");
         assert!(got.iter().all(|r| r.contains(&format!(",{total},"))), "{got:?}");
         // more aggregates, an expression over one, OFFSET, a named window, a column order, no match
         for (sql, hint) in [
-            ("SELECT id, sum(i) OVER (), avg(n) OVER (), min(cat) OVER (), max(ts) OVER (), count(*) FILTER (WHERE ok) OVER (), count(*) OVER () + 1, bitbm25.facet(ia, 2) OVER () FROM ag WHERE body ==> 'a' ORDER BY id LIMIT 7", 7),
-            ("SELECT id, count(i) OVER w, bitbm25.facet(k, 2) OVER w, bool_or(ok) OVER w FROM ag WHERE body ==> 'b' WINDOW w AS () ORDER BY bitbm25.score(ctid) DESC, id LIMIT 5 OFFSET 3", 8),
-            ("SELECT id, count(*) OVER (), bitbm25.facet(cat) OVER () FROM ag WHERE body ==> 'a' AND i > 100000 ORDER BY bitbm25.score(ctid) DESC, id LIMIT 5", 5),
+            ("SELECT id, sum(i) OVER (), avg(n) OVER (), min(cat) OVER (), max(ts) OVER (), count(*) FILTER (WHERE ok) OVER (), count(*) OVER () + 1, winnow.facet(ia, 2) OVER () FROM ag WHERE body ==> 'a' ORDER BY id LIMIT 7", 7),
+            ("SELECT id, count(i) OVER w, winnow.facet(k, 2) OVER w, bool_or(ok) OVER w FROM ag WHERE body ==> 'b' WINDOW w AS () ORDER BY winnow.score(ctid) DESC, id LIMIT 5 OFFSET 3", 8),
+            ("SELECT id, count(*) OVER (), winnow.facet(cat) OVER () FROM ag WHERE body ==> 'a' AND i > 100000 ORDER BY winnow.score(ctid) DESC, id LIMIT 5", 5),
             // count(*) alone: the node's count mode
             ("SELECT id, count(*) OVER () FROM ag WHERE body ==> 'b' ORDER BY id LIMIT 4", 4),
         ] {
             let plan = plan_of(sql);
-            assert!(plan.contains("Custom Scan (bitbm25 count)") && plan.contains(&format!("Limit Hint: {hint}")) && !plan.contains("WindowAgg"), "{sql}: {plan}");
+            assert!(plan.contains("Custom Scan (winnow count)") && plan.contains(&format!("Limit Hint: {hint}")) && !plan.contains("WindowAgg"), "{sql}: {plan}");
             same_off(sql);
         }
         // not offered: WindowAgg stays
         for sql in [
-            "SELECT id, count(*) OVER (PARTITION BY cat) FROM ag WHERE body ==> 'a' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10",
-            "SELECT id, count(*) OVER () FROM ag WHERE body ==> 'a' ORDER BY bitbm25.score(ctid) DESC, id",
-            "SELECT id, count(*) OVER () FROM ag WHERE body ==> 'a' AND lower(k) = 'v1' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10",
+            "SELECT id, count(*) OVER (PARTITION BY cat) FROM ag WHERE body ==> 'a' ORDER BY winnow.score(ctid) DESC, id LIMIT 10",
+            "SELECT id, count(*) OVER () FROM ag WHERE body ==> 'a' ORDER BY winnow.score(ctid) DESC, id",
+            "SELECT id, count(*) OVER () FROM ag WHERE body ==> 'a' AND lower(k) = 'v1' ORDER BY winnow.score(ctid) DESC, id LIMIT 10",
             "SELECT cat, count(*) OVER () FROM ag WHERE body ==> 'a' GROUP BY cat ORDER BY cat LIMIT 3",
             "SELECT id, count(*) OVER (ORDER BY id) FROM ag WHERE body ==> 'a' ORDER BY id LIMIT 10",
             "SELECT id, array_agg(id) OVER () FROM ag WHERE body ==> 'a' ORDER BY id LIMIT 3",
@@ -1655,9 +1655,9 @@ mod tests {
             let plan = plan_of(sql);
             assert!(plan.contains("WindowAgg"), "{sql}: {plan}");
             let on = ordered_rows(sql);
-            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+            Spi::run("SET LOCAL winnow.enable_aggregate_scan = off").unwrap();
             let off = ordered_rows(sql);
-            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+            Spi::run("SET LOCAL winnow.enable_aggregate_scan = on").unwrap();
             assert_eq!(on, off, "{sql}");
         }
     }
@@ -1666,21 +1666,21 @@ mod tests {
     #[pg_test]
     fn enable_aggregate_scan_off() {
         fill_ag();
-        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_aggregate_scan").unwrap().unwrap(), "on");
-        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+        assert_eq!(Spi::get_one::<String>("SHOW winnow.enable_aggregate_scan").unwrap().unwrap(), "on");
+        Spi::run("SET LOCAL winnow.enable_aggregate_scan = off").unwrap();
         for sql in [
             "SELECT cat, count(*), sum(i) FROM ag WHERE body ==> 'a' GROUP BY cat",
             "SELECT count(*) FROM ag WHERE body ==> 'a'",
-            "SELECT bitbm25.facet(cat) FROM ag WHERE body ==> 'a' AND i > 0",
+            "SELECT winnow.facet(cat) FROM ag WHERE body ==> 'a' AND i > 0",
         ] {
             let plan = plan_of(sql);
-            assert!(plan.contains("Aggregate") && plan.contains("Custom Scan (bitbm25)") && !plan.contains("bitbm25 count"), "{sql}: {plan}");
-            assert!(plan.contains("Aggregate Not Pushed Down: bitbm25.enable_aggregate_scan is off"), "{sql}: {plan}");
+            assert!(plan.contains("Aggregate") && plan.contains("Custom Scan (winnow)") && !plan.contains("winnow count"), "{sql}: {plan}");
+            assert!(plan.contains("Aggregate Not Pushed Down: winnow.enable_aggregate_scan is off"), "{sql}: {plan}");
             let off = rows(sql);
-            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
-            assert!(plan_of(sql).contains("bitbm25 count"), "{sql}");
+            Spi::run("SET LOCAL winnow.enable_aggregate_scan = on").unwrap();
+            assert!(plan_of(sql).contains("winnow count"), "{sql}");
             assert_eq!(rows(sql), off, "{sql}");
-            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+            Spi::run("SET LOCAL winnow.enable_aggregate_scan = off").unwrap();
         }
     }
 
@@ -1689,14 +1689,14 @@ mod tests {
     /// (cleanup-1 item 7).
     #[pg_test]
     fn float_avg_overflow_as_postgres() {
-        Spi::run("CREATE TABLE fa (body text, v float8); INSERT INTO fa VALUES ('x', 1e200), ('x', -1e200), ('y', 1e150), ('y', -1e150); CREATE INDEX ON fa USING bitbm25 (body, v)").unwrap();
+        Spi::run("CREATE TABLE fa (body text, v float8); INSERT INTO fa VALUES ('x', 1e200), ('x', -1e200), ('y', 1e150), ('y', -1e150); CREATE INDEX ON fa USING winnow (body, v)").unwrap();
         for agg in ["avg(v)", "avg(DISTINCT v)"] {
             let sql = format!("SELECT {agg} FROM fa WHERE body ==> 'x'");
-            assert!(plan_of(&sql).contains("bitbm25 count"), "{sql}");
+            assert!(plan_of(&sql).contains("winnow count"), "{sql}");
             let on = fields(&sql);
-            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+            Spi::run("SET LOCAL winnow.enable_aggregate_scan = off").unwrap();
             let off = fields(&sql);
-            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+            Spi::run("SET LOCAL winnow.enable_aggregate_scan = on").unwrap();
             assert_eq!(off[..2], ["22003", "value out of range: overflow"], "{sql}");
             assert_eq!(on[..2], off[..2], "{sql}");
             let sql = format!("SELECT {agg}::text FROM fa WHERE body ==> 'y'");
@@ -1705,7 +1705,7 @@ mod tests {
         // a float sum past f64::MAX from finite inputs overflows in every order (float8pl)
         Spi::run("INSERT INTO fa VALUES ('z', 1e308), ('z', 1e308)").unwrap();
         let sql = "SELECT sum(v) FROM fa WHERE body ==> 'z'";
-        assert!(plan_of(sql).contains("bitbm25 count"), "{sql}");
+        assert!(plan_of(sql).contains("winnow count"), "{sql}");
         assert_eq!(fields(sql)[..2], ["22003", "value out of range: overflow"], "{sql}");
     }
 
@@ -1717,7 +1717,7 @@ mod tests {
             "CREATE TABLE fm (id int, body text, f float8);
              INSERT INTO fm SELECT g, 'every w' || (g + 323), ((CASE g % 2 WHEN 0 THEN '1.7e' ELSE '-1.7e' END) || g)::float8 FROM generate_series(-323, 308, 3) g;
              INSERT INTO fm VALUES (400, 'last', 1e300), (400, 'last', -1e300), (400, 'last', 1e-300);
-             CREATE INDEX fm_idx ON fm USING bitbm25 (body, id, f); ANALYZE fm",
+             CREATE INDEX fm_idx ON fm USING winnow (body, id, f); ANALYZE fm",
         )
         .unwrap();
         for w in (0..=631).step_by(3) {
@@ -1744,7 +1744,7 @@ mod tests {
             let want = rows(&format!("SELECT {select} FROM (SELECT * FROM ar WHERE body ==> 'x' OFFSET 0) s GROUP BY 1"));
             assert_eq!(rows(&direct), want, "{c}");
             let plan = plan_of(&direct);
-            assert_eq!(plan.contains("bitbm25 count"), pushed, "{c}: {plan}");
+            assert_eq!(plan.contains("winnow count"), pushed, "{c}: {plan}");
             assert!(pushed || plan.contains("(GROUP BY key not computed in the index)"), "{c}: {plan}");
         }
     }
@@ -1757,16 +1757,16 @@ mod tests {
     fn estimate_counts_visibility() {
         Spi::run(
             "CREATE TABLE ev (id int, body text, cat text COLLATE \"C\"); INSERT INTO ev SELECT g, 'x', 'c' || (g % 5) FROM generate_series(1, 50000) g;
-             CREATE INDEX ev_idx ON ev USING bitbm25 (body, id, cat bitbm25_keyword_ops); ANALYZE ev;
+             CREATE INDEX ev_idx ON ev USING winnow (body, id, cat winnow_keyword_ops); ANALYZE ev;
              CREATE TABLE es (LIKE ev); INSERT INTO es SELECT * FROM ev WHERE id <= 1000;
-             CREATE INDEX es_idx ON es USING bitbm25 (body, id, cat bitbm25_keyword_ops); ANALYZE es;
+             CREATE INDEX es_idx ON es USING winnow (body, id, cat winnow_keyword_ops); ANALYZE es;
              SET LOCAL work_mem = '64kB'",
         )
         .unwrap();
         let sql = "SELECT cat, count(*), sum(id) FROM ev WHERE body ==> 'x' GROUP BY cat";
         assert_eq!(rows(sql), rows("SELECT cat, count(*), sum(id) FROM (SELECT * FROM ev WHERE body ==> 'x' OFFSET 0) s GROUP BY cat"));
         let plan = plan_of(sql);
-        assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("bitbm25 count"), "{plan}");
+        assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("winnow count"), "{plan}");
         let (got, want) = both("cat, count(*), sum(id)", "es", "body ==> 'x'", "GROUP BY cat");
         assert_eq!(got, want);
     }
@@ -1778,7 +1778,7 @@ mod tests {
     fn estimate_knows_groups_in_words() {
         Spi::run(
             "CREATE TABLE ew (id int, body text, k int, t text COLLATE \"C\", v int); INSERT INTO ew SELECT g, 'x', g, 'key ' || g, g % 7 FROM generate_series(1, 10000) g;
-             CREATE INDEX ew_idx ON ew USING bitbm25 (body, id, k, t bitbm25_keyword_ops, v); ANALYZE ew",
+             CREATE INDEX ew_idx ON ew USING winnow (body, id, k, t winnow_keyword_ops, v); ANALYZE ew",
         )
         .unwrap();
         for (work_mem, key, aggs) in [("1MB", "k", "count(*)"), ("2MB", "t", "count(*), sum(v)")] {
@@ -1786,7 +1786,7 @@ mod tests {
             let (got, want) = both(&format!("{key}, {aggs}"), "ew", "body ==> 'x'", &format!("GROUP BY {key}"));
             assert_eq!(got, want, "{aggs} by {key}");
             let plan = plan_of(&format!("SELECT {key}, {aggs}, count(DISTINCT v) FROM ew WHERE body ==> 'x' GROUP BY {key}"));
-            assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("bitbm25 count"), "{plan}");
+            assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("winnow count"), "{plan}");
         }
     }
 
@@ -1805,20 +1805,20 @@ mod tests {
             Spi::run(&format!(
                 "DROP TABLE IF EXISTS ep; CREATE TABLE ep (body text, k int, v int, {}, {});
                  INSERT INTO ep SELECT 'x', g, g % 7, {}, {} FROM generate_series(1, {groups}) g;
-                 CREATE INDEX ep_idx ON ep USING bitbm25 (body, k, v, {}, {}); ANALYZE ep;
+                 CREATE INDEX ep_idx ON ep USING winnow (body, k, v, {}, {}); ANALYZE ep;
                  UPDATE pg_class SET relallvisible = relpages WHERE oid = 'ep'::regclass; SET LOCAL work_mem = '4MB'",
                 columns(&|i| format!("t{i} text COLLATE \"C\""), 8),
                 columns(&|i| format!("f{i} float8"), 6),
                 columns(&|_| text("g"), 8),
                 columns(&|i| format!("g / {i}.0"), 6),
-                columns(&|i| format!("t{i} bitbm25_keyword_ops"), 8),
+                columns(&|i| format!("t{i} winnow_keyword_ops"), 8),
                 columns(&|i| format!("f{i}"), 6),
             ))
             .unwrap();
             let select = if aggs.is_empty() { key.clone() } else { format!("{key}, {aggs}") };
             let sql = format!("SELECT {select} FROM ep WHERE body ==> 'x' GROUP BY {key}");
             let plan = plan_of(&sql);
-            if !plan.contains("bitbm25 count") {
+            if !plan.contains("winnow count") {
                 left.push(format!("{groups} groups of {aggs} by {key}: {plan}"));
             } else {
                 assert_eq!(Spi::get_one::<i64>(&format!("SELECT count(*) FROM ({sql}) s")).unwrap(), Some(groups));
@@ -1835,16 +1835,16 @@ mod tests {
     fn no_statistics_groups() {
         Spi::run(
             "CREATE TABLE ns (id int, body text); INSERT INTO ns SELECT g, 'x' FROM generate_series(1, 100000) g;
-             CREATE INDEX ns_idx ON ns USING bitbm25 (body, id);
+             CREATE INDEX ns_idx ON ns USING winnow (body, id);
              CREATE TABLE nt (id int, body text); INSERT INTO nt SELECT g, 'x' FROM generate_series(1, 100) g;
-             CREATE INDEX nt_idx ON nt USING bitbm25 (body, id);
+             CREATE INDEX nt_idx ON nt USING winnow (body, id);
              SET LOCAL work_mem = '4MB'",
         )
         .unwrap();
         let sql = "SELECT id, count(*) FROM ns WHERE body ==> 'x' GROUP BY id";
         assert_eq!(rows(sql), rows("SELECT id, count(*) FROM (SELECT * FROM ns WHERE body ==> 'x' OFFSET 0) s GROUP BY id"));
         let plan = plan_of(sql);
-        assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("bitbm25 count"), "{plan}");
+        assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("winnow count"), "{plan}");
         let (got, want) = both("id, count(*)", "nt", "body ==> 'x'", "GROUP BY id");
         assert_eq!(got, want);
     }
@@ -1867,11 +1867,11 @@ mod tests {
         Spi::run(
             "CREATE TABLE pm (id int, body text, i int, cat text COLLATE \"C\");
              INSERT INTO pm SELECT g, 'x', g % 100, 'c' || (g % 7) FROM generate_series(1, 51000) g;
-             CREATE INDEX pm_idx ON pm USING bitbm25 (body, id, i, cat bitbm25_keyword_ops); ANALYZE pm;
+             CREATE INDEX pm_idx ON pm USING winnow (body, id, i, cat winnow_keyword_ops); ANALYZE pm;
              SET LOCAL work_mem = '64MB'; SET LOCAL cursor_tuple_fraction = 1",
         )
         .unwrap();
-        let sql = "SELECT id, stddev(i), var_pop(i), bitbm25.facet(cat) FROM pm WHERE body ==> 'x' GROUP BY id";
+        let sql = "SELECT id, stddev(i), var_pop(i), winnow.facet(cat) FROM pm WHERE body ==> 'x' GROUP BY id";
         // (one statement a call: the cursor registers the snapshot SPI would advance between them)
         Spi::run(&format!("DECLARE pc CURSOR FOR {sql}")).unwrap();
         Spi::run("FETCH 1000 FROM pc").unwrap();
@@ -1899,27 +1899,27 @@ mod tests {
         // 0.37 and 0.94 ms for these four outer rows): an open loss
         Spi::run("SET LOCAL enable_sort = off").unwrap();
         for sql in [
-            "SELECT w, (SELECT count(*) OVER () FROM ag WHERE body ==> w ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
-            "SELECT w, (SELECT (count(*) OVER ())::text || bitbm25.facet(cat, 2) OVER () FROM ag WHERE body ==> w ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
+            "SELECT w, (SELECT count(*) OVER () FROM ag WHERE body ==> w ORDER BY winnow.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
+            "SELECT w, (SELECT (count(*) OVER ())::text || winnow.facet(cat, 2) OVER () FROM ag WHERE body ==> w ORDER BY winnow.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
         ] {
             let plan = plan_of(sql);
-            assert!(plan.contains("bitbm25 count") && !plan.contains("WindowAgg"), "{sql}: {plan}");
+            assert!(plan.contains("winnow count") && !plan.contains("WindowAgg"), "{sql}: {plan}");
             let on = ordered_rows(sql);
-            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+            Spi::run("SET LOCAL winnow.enable_aggregate_scan = off").unwrap();
             assert!(plan_of(sql).contains("WindowAgg"), "{sql}");
             let off = ordered_rows(sql);
-            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+            Spi::run("SET LOCAL winnow.enable_aggregate_scan = on").unwrap();
             assert_eq!(on, off, "{sql}");
             assert_eq!(on.len(), 4, "{on:?}");
         }
         // a grouped aggregate per outer row: each run's memory is reset at the next rescan, the
         // moments' calls are the scan's
         let sql = "SELECT w, (SELECT max(cat) || ' ' || sum(i) || ' ' || stddev(i) FROM ag WHERE body ==> w) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)";
-        assert!(plan_of(sql).contains("bitbm25 count"), "{}", plan_of(sql));
+        assert!(plan_of(sql).contains("winnow count"), "{}", plan_of(sql));
         let on = ordered_rows(sql);
-        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+        Spi::run("SET LOCAL winnow.enable_aggregate_scan = off").unwrap();
         assert_eq!(on, ordered_rows(sql));
-        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+        Spi::run("SET LOCAL winnow.enable_aggregate_scan = on").unwrap();
     }
 
     /// A negative facet top raises only for a group that aggregated a row (test gap): over `id`,
@@ -1929,14 +1929,14 @@ mod tests {
     fn negative_facet_top_only_for_groups_with_rows() {
         fill_ag();
         for (filter, raises) in [("id < 0", false), ("cat = 'k2'", true)] {
-            let select = format!("cat, bitbm25.facet(id, -1) FILTER (WHERE {filter})");
+            let select = format!("cat, winnow.facet(id, -1) FILTER (WHERE {filter})");
             let direct = format!("SELECT {select} FROM ag WHERE body ==> 'a' GROUP BY cat");
-            assert!(plan_of(&direct).contains("bitbm25 count"), "{}", plan_of(&direct));
+            assert!(plan_of(&direct).contains("winnow count"), "{}", plan_of(&direct));
             let fenced = format!("SELECT {select} FROM (SELECT * FROM ag WHERE body ==> 'a' OFFSET 0) s GROUP BY cat");
             if raises {
                 let (got, want) = (fields(&direct), fields(&fenced));
                 assert_eq!(got[..2], want[..2], "{filter}");
-                assert!(got[3].ends_with("See bitbm25 error facet-top-invalid."), "{got:?}");
+                assert!(got[3].ends_with("See winnow error facet-top-invalid."), "{got:?}");
             } else {
                 assert_eq!(rows(&direct), rows(&fenced), "{filter}");
             }
@@ -1990,7 +1990,7 @@ mod tests {
         Spi::run(&format!(
             "CREATE TABLE wv (id int, body text, g int, un numeric, w numeric(60,5), wn numeric(50,-5), ua numeric[], nr numrange);
              INSERT INTO wv VALUES {};
-             CREATE INDEX wv_idx ON wv USING bitbm25 (body, id, g, un, w, wn, ua, nr);
+             CREATE INDEX wv_idx ON wv USING winnow (body, id, g, un, w, wn, ua, nr);
              INSERT INTO wv VALUES {}",
             values(1, 0),
             values(101, 10)
@@ -2047,7 +2047,7 @@ mod tests {
             assert_eq!(got, want, "{stage}");
             flush("wv_idx");
         }
-        Spi::run("SELECT bitbm25.verify('wv_idx'::regclass)").unwrap();
+        Spi::run("SELECT winnow.verify('wv_idx'::regclass)").unwrap();
     }
 
     /// Filters with narrow and wide constants (and parameters) on every numeric shape, and their
@@ -2151,12 +2151,12 @@ mod tests {
             ] {
                 let direct = format!("SELECT {select} FROM wv WHERE body ==> 'x' AND un = {value} {tail}");
                 let plan = plan_of(&direct);
-                assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{select}: {plan}");
+                assert!(plan.contains("winnow count") && !plan.contains("Aggregate"), "{select}: {plan}");
                 assert!(aggs_of(&direct).contains("Percentile {"), "{select}: {}", aggs_of(&direct));
                 let (pushed, want) = (fields(&direct), fields(&format!("SELECT {select} FROM (SELECT * FROM wv WHERE body ==> 'x' AND un = {value} OFFSET 0) s {tail}")));
                 assert_eq!(pushed[..2], want[..2], "{select} over {value:.20}");
                 assert_eq!(pushed[..2], ["22003".to_string(), format!("\"{text}\" is out of range for type double precision")], "{select}");
-                assert!(pushed[3].ends_with("See bitbm25 error pushed-expression-error."), "{pushed:.300?}");
+                assert!(pushed[3].ends_with("See winnow error pushed-expression-error."), "{pushed:.300?}");
             }
         }
     }
@@ -2168,7 +2168,7 @@ mod tests {
     fn percentile_cont_holds_doubles() {
         Spi::run(
             "CREATE TABLE pc (id int, body text, un numeric); INSERT INTO pc SELECT g, 'x', (g::text || repeat('7', 199))::numeric FROM generate_series(1, 2000) g;
-             CREATE INDEX pc_idx ON pc USING bitbm25 (body, un); ANALYZE pc; UPDATE pg_class SET relallvisible = relpages WHERE oid = 'pc'::regclass;
+             CREATE INDEX pc_idx ON pc USING winnow (body, un); ANALYZE pc; UPDATE pg_class SET relallvisible = relpages WHERE oid = 'pc'::regclass;
              SET LOCAL work_mem = '64kB'",
         )
         .unwrap();
@@ -2184,7 +2184,7 @@ mod tests {
         Spi::run(&format!(
             "CREATE TABLE nf (id int, body text, un numeric, p numeric(50,2), nr numrange);
              INSERT INTO nf VALUES (1, 'x', 1e400, 123456789012345678901234567890123456789012345678.12, '[123456789012345678901234567890123456789,)');
-             CREATE INDEX nf_idx ON nf USING bitbm25 (body, un, p, nr);
+             CREATE INDEX nf_idx ON nf USING winnow (body, un, p, nr);
              INSERT INTO nf VALUES (2, 'x', 1.5, 1.25, '[1,1{})'), (3, 'x', NULL, NULL, '[123456789012345678901234567890123456789,)')",
             "0".repeat(60)
         ))
@@ -2201,7 +2201,7 @@ mod tests {
         Spi::run(
             "CREATE COLLATION own FROM \"C\"; CREATE COLLATION other FROM \"C\";
              CREATE TABLE cl (id int, body text, k text COLLATE own); INSERT INTO cl SELECT g, 'w' || g % 5, 'k' || g % 3 FROM generate_series(1, 300) g;
-             CREATE INDEX cl_idx ON cl USING bitbm25 (body, k bitbm25_keyword_ops)",
+             CREATE INDEX cl_idx ON cl USING winnow (body, k winnow_keyword_ops)",
         )
         .unwrap();
         let file = || Spi::get_one::<pg_sys::Oid>("SELECT pg_relation_filenode('cl_idx')::oid").unwrap().unwrap();
@@ -2221,7 +2221,7 @@ mod tests {
         Spi::run(
             "CREATE TABLE wd (id int, body text, v varchar(10), c varchar(10) COLLATE \"C\", n numeric(10,2), ts timestamp(3));
              INSERT INTO wd SELECT g, 'w' || g % 5, 'v' || g % 7, 'v' || g % 7, g + 0.25, '2026-01-01'::timestamp + g * interval '1 day' FROM generate_series(1, 200) g;
-             CREATE INDEX wd_idx ON wd USING bitbm25 (body, v bitbm25_keyword_ops, c bitbm25_keyword_ops, n, ts)",
+             CREATE INDEX wd_idx ON wd USING winnow (body, v winnow_keyword_ops, c winnow_keyword_ops, n, ts)",
         )
         .unwrap();
         let file = || Spi::get_one::<pg_sys::Oid>("SELECT pg_relation_filenode('wd_idx')::oid").unwrap().unwrap();
@@ -2265,7 +2265,7 @@ mod tests {
     fn a_filter_passes_over_an_index_of_another_type() {
         Spi::run(
             "CREATE TABLE fo (id int, body text, n numeric(10,2)); INSERT INTO fo SELECT g, 'w' || g % 5, g FROM generate_series(1, 20000) g;
-             CREATE INDEX fo_idx ON fo USING bitbm25 (body, n); ANALYZE fo; SET LOCAL enable_seqscan = off",
+             CREATE INDEX fo_idx ON fo USING winnow (body, n); ANALYZE fo; SET LOCAL enable_seqscan = off",
         )
         .unwrap();
         let sum = "SELECT sum(n)::text FROM fo WHERE n > 19999";
@@ -2289,7 +2289,7 @@ mod tests {
     fn an_array_without_its_scale_asks_for_a_rebuild() {
         Spi::run(
             "CREATE TABLE fa (id int, body text, n numeric(10,2)[]); INSERT INTO fa SELECT g, 'w' || g % 5, ARRAY[g, g + 0.5] FROM generate_series(1, 20000) g;
-             CREATE INDEX fa_idx ON fa USING bitbm25 (body, n); ANALYZE fa; SET LOCAL enable_seqscan = off;
+             CREATE INDEX fa_idx ON fa USING winnow (body, n); ANALYZE fa; SET LOCAL enable_seqscan = off;
              CREATE FUNCTION pg_temp.refused(sql text) RETURNS text LANGUAGE plpgsql AS $f$
              DECLARE d text;
              BEGIN EXECUTE sql; RETURN 'answered';

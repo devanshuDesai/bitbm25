@@ -676,7 +676,7 @@ pub(crate) mod tests {
         fn create(&self) -> io::Result<Box<dyn ScratchFile>> {
             static N: AtomicUsize = AtomicUsize::new(0);
             self.0.set(self.0.get() + 1);
-            let path = std::env::temp_dir().join(format!("bitbm25-spill-{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
+            let path = std::env::temp_dir().join(format!("winnow-spill-{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
             let f = std::fs::File::options().read(true).write(true).create_new(true).open(&path)?;
             std::fs::remove_file(path)?;
             Ok(Box::new(File(f)))

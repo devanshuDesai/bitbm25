@@ -10,7 +10,7 @@
 
 ## Causes
 
-No TINQL construct raises this in this version: boosts (`^N`) and `AT LEAST n OF [..]`, the last ones refused, are supported since query shape (piece 3). The id is kept for a construct a later TIN adds before pg_bitbm25 does.
+No TINQL construct raises this in this version: boosts (`^N`) and `AT LEAST n OF [..]`, the last ones refused, are supported since query shape (piece 3). The id is kept for a construct a later TIN adds before pg_winnow does.
 
 ## Diagnose
 
@@ -24,5 +24,5 @@ Rewrite the query without the construct the message names.
 
 ```
 ERROR:  <construct> not supported in this version
-HINT:  Rewrite the query without this construct; the error's detail names it and the docs page lists TINQL alternatives.  See bitbm25 error tinql-unsupported-construct.
+HINT:  Rewrite the query without this construct; the error's detail names it and the docs page lists TINQL alternatives.  See winnow error tinql-unsupported-construct.
 ```

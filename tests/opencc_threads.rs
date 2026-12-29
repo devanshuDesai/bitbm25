@@ -5,7 +5,7 @@
 //! test binary, so no other test builds the global pool first.
 #![cfg(feature = "chinese-convert")]
 
-use bitbm25::Analyzer;
+use winnow::Analyzer;
 
 #[test]
 fn conversion_starts_no_thread() {

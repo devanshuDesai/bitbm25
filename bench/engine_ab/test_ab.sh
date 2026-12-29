@@ -20,7 +20,7 @@ cp "$HERE/../ab_lib.sh" "$R/bench/"
 : >"$R/Cargo.lock"
 : >"$R/examples/.keep"
 : >"$R/tests/.keep"
-printf '[package]\nname = "bitbm25"\nversion = "0.1.0"\n' >"$R/Cargo.toml"
+printf '[package]\nname = "winnow"\nversion = "0.1.0"\n' >"$R/Cargo.toml"
 g() { git -C "$R" -c user.name=test -c user.email=test@localhost -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
 g init -q
 for id in 100 111 222; do
@@ -36,13 +36,13 @@ cat >"$T/bin/cargo" <<'EOF'
 # with STUB_UNPINNED set it resolves a registry package the copied Cargo.lock doesn't pin
 case " $* " in *" --offline "*) ;; *) echo "stub cargo: built online: $*" >&2; exit 1 ;; esac
 [ -z "${STUB_UNPINNED:-}" ] || printf '\n[[package]]\nname = "memchr"\nversion = "9.9.9"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' >>Cargo.lock
-dep=$(sed -n 's/^bitbm25 = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
+dep=$(sed -n 's/^winnow = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
 id=$(cat "$dep/src/lib.rs")
 out=${CARGO_TARGET_DIR:-target}/release
 mkdir -p "$out"
 printf '#!/bin/sh\nprintf "build_seconds\\t0.0010\\tphase_instructions\\t%s\\n"\n' "$id" >"$out/t9bench"
 chmod +x "$out/t9bench"
-echo "   Compiling bitbm25 v0.1.0 ($dep)"
+echo "   Compiling winnow v0.1.0 ($dep)"
 echo "    Finished release"
 EOF
 chmod +x "$T/bin/cargo"

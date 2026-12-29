@@ -2,7 +2,7 @@
 //! backend's slots of segments no manifest holds any more, then tells the attempt's heap scope what
 //! that freed of what was live before the attempt, so the scope's base drops by it and the attempt
 //! isn't credited for caches it merely found and freed. A backend with obsolete slots reports the
-//! same peak as one without; with `bitbm25.test_skip_pruned_credit` it reports a lower one, the
+//! same peak as one without; with `winnow.test_skip_pruned_credit` it reports a lower one, the
 //! control that shows a missing credit is seen. (t/052 runs the case across two sessions: a second
 //! session merges the segments away.)
 
@@ -23,10 +23,10 @@ pub(crate) mod tests {
     /// hardly repeat.
     fn staged(t: &str, n: i64) -> pgrx::PgRelation {
         let index = format!("{t}_idx");
-        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {index} ON {t} USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
-        Spi::run(&format!("SELECT bitbm25.test_widen_paths('{index}'::regclass, {PATHS})")).unwrap();
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {index} ON {t} USING winnow (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        Spi::run(&format!("SELECT winnow.test_widen_paths('{index}'::regclass, {PATHS})")).unwrap();
         for s in 0..n {
-            Spi::run(&format!("INSERT INTO {t} (body, doc) SELECT bitbm25.test_entropy_text(i, 512), '{{}}' FROM generate_series({}, {}) i", s * 40, s * 40 + 39)).unwrap();
+            Spi::run(&format!("INSERT INTO {t} (body, doc) SELECT winnow.test_entropy_text(i, 512), '{{}}' FROM generate_series({}, {}) i", s * 40, s * 40 + 39)).unwrap();
             flush_all(&index);
         }
         open_named(&index)
@@ -34,7 +34,7 @@ pub(crate) mod tests {
 
     /// The metadata bytes this backend's slots of `index` retain (`measure_mappings`).
     fn metadata_bytes(index: &str) -> i64 {
-        Spi::get_one::<i64>(&format!("SELECT metadata_bytes FROM bitbm25.measure_mappings('{index}'::regclass)")).unwrap().unwrap()
+        Spi::get_one::<i64>(&format!("SELECT metadata_bytes FROM winnow.measure_mappings('{index}'::regclass)")).unwrap().unwrap()
     }
 
     /// `staged`, every segment mapped in this backend by a query, then obsolete (their slots under
@@ -42,9 +42,9 @@ pub(crate) mod tests {
     fn obsolete(t: &str, n: i64) -> (pgrx::PgRelation, i64) {
         let rel = staged(t, n);
         let index = format!("{t}_idx");
-        Spi::run(&format!("SELECT bitbm25.test_search('{index}'::regclass, 'x', 1)")).unwrap();
+        Spi::run(&format!("SELECT winnow.test_search('{index}'::regclass, 'x', 1)")).unwrap();
         let m = metadata_bytes(&index);
-        let moved = Spi::get_one::<i64>(&format!("SELECT bitbm25.test_obsolete_slots('{index}'::regclass)")).unwrap().unwrap();
+        let moved = Spi::get_one::<i64>(&format!("SELECT winnow.test_obsolete_slots('{index}'::regclass)")).unwrap().unwrap();
         assert_eq!(moved, n, "every segment this backend mapped is now obsolete");
         assert_eq!(metadata_bytes(&index), m, "the slots are the same, under other keys");
         (rel, m)
@@ -85,10 +85,10 @@ pub(crate) mod tests {
         let baseline = peak(&staged("pk0", SEGMENTS));
         let (with, m) = obsolete("pk1", SEGMENTS);
         let credited = peak(&with);
-        Spi::run("SET bitbm25.test_skip_pruned_credit = on").unwrap();
+        Spi::run("SET winnow.test_skip_pruned_credit = on").unwrap();
         let (without, m2) = obsolete("pk2", SEGMENTS);
         let skipped = peak(&without);
-        Spi::run("RESET bitbm25.test_skip_pruned_credit").unwrap();
+        Spi::run("RESET winnow.test_skip_pruned_credit").unwrap();
         let numbers = format!("fresh {baseline}, credited {credited}, skipped {skipped}; the slots retain {m} and {m2}");
         assert!(m >= 1 << 20 && m2 >= 1 << 20, "the slots retain enough to see: {numbers}");
         assert!((credited - baseline).abs() <= baseline / 100, "credited: peak within 1% of a fresh backend's: {numbers}");

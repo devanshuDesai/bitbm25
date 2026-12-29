@@ -28,7 +28,7 @@ pub(crate) mod tests {
         Spi::run(&format!(
             "CREATE TABLE {t} (id int, tenant int, body text);
              INSERT INTO {t} SELECT i, i % 64, 'w' || (i % 7) || ' t' || (i % 300) FROM generate_series(1, 6400) i;
-             CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = {ranges}, max_mutable_segment_size = {flush_bytes}{with})"
+             CREATE INDEX {t}_idx ON {t} USING winnow (body, tenant) WITH (partition_by = 'tenant', target_segment_count = {ranges}, max_mutable_segment_size = {flush_bytes}{with})"
         ))
         .unwrap();
     }
@@ -71,7 +71,7 @@ pub(crate) mod tests {
         // the newest 80 each lose one row of theirs
         for (k, e) in segs.iter().enumerate().skip(built + 16) {
             let list = row_ids("ml", &format!("id = {}", 100_000 + 10 * (k - built) as i64)).iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-            Spi::run(&format!("SELECT bitbm25.test_exclusion_swap('ml_idx'::regclass, {}, ARRAY[{list}]::int8[])", e.chain.chain_id)).unwrap();
+            Spi::run(&format!("SELECT winnow.test_exclusion_swap('ml_idx'::regclass, {}, ARRAY[{list}]::int8[])", e.chain.chain_id)).unwrap();
         }
         let segs = manifest_of("ml_idx").segments;
         assert!(segs[segs.len() - 80..].iter().all(|e| e.exclusion.is_some()) && segs[segs.len() - 81].exclusion.is_none(), "exactly the newest 80 carry an exclusion");
@@ -122,7 +122,7 @@ pub(crate) mod tests {
             std::fs::write(&path, &bytes).unwrap();
         }
         let header = std::fs::read(crate::cache::segment_path(&rel, meta.incarnation, &segs[0])).unwrap();
-        assert!(bitbm25::Segment::metadata_bytes(&header).is_err(), "the fixture's headers fail their check");
+        assert!(winnow::Segment::metadata_bytes(&header).is_err(), "the fixture's headers fail their check");
         let (stamp, probed) = (stamp_state(), crate::cache::PROBES.load(Relaxed));
         crate::insert_merge::attempt(&rel);
         let r = crate::insert_merge::last();
@@ -150,7 +150,7 @@ pub(crate) mod tests {
         // flushes of about 150 kB each, one in each range in turn
         ranged("ex", 8, 131_072, "");
         let built = manifest_of("ex_idx").segments.len();
-        let text = "bitbm25.test_entropy_text(i, 200)";
+        let text = "winnow.test_entropy_text(i, 200)";
         let size = || manifest_of("ex_idx").segments.last().unwrap().chain.bytes;
         flush_rows("ex", 0, 100_000, 100, text);
         let rows = (150_000 * 100 / size()).clamp(20, 500) as i64;
@@ -170,9 +170,9 @@ pub(crate) mod tests {
         assert!(sizes.iter().all(|&b| b > 40_000 && b <= cap / 2), "each flush a segment of 40 kB to half the cap: {sizes:?}");
         // warm: every segment mapped by a query, none verified
         crate::view::forget(&rel);
-        Spi::run("SELECT bitbm25.test_search('ex_idx'::regclass, 'x', 1)").unwrap();
+        Spi::run("SELECT winnow.test_search('ex_idx'::regclass, 'x', 1)").unwrap();
         for e in &segs {
-            let state = Spi::get_one::<String>(&format!("SELECT state FROM bitbm25.test_mapping_state('ex_idx'::regclass, {})", e.chain.chain_id)).unwrap().unwrap();
+            let state = Spi::get_one::<String>(&format!("SELECT state FROM winnow.test_mapping_state('ex_idx'::regclass, {})", e.chain.chain_id)).unwrap().unwrap();
             assert_eq!(state, "unverified", "segment {}", e.chain.chain_id);
         }
         let (before, meta) = (merges(), meta_of("ex_idx"));
@@ -203,12 +203,12 @@ pub(crate) mod tests {
         flush_all(&format!("{t}_idx"));
     }
 
-    /// This process's scratch directories now (`pgsql_tmp<pid>.bitbm25.<n>`).
+    /// This process's scratch directories now (`pgsql_tmp<pid>.winnow.<n>`).
     pub(crate) fn scratch_dirs() -> Vec<String> {
         let probe = crate::build::scratch_dir(pg_sys::InvalidOid);
         let base = probe.0.parent().unwrap().to_path_buf();
         let own = probe.0.file_name().unwrap().to_owned();
-        let prefix = format!("pgsql_tmp{}.bitbm25.", std::process::id());
+        let prefix = format!("pgsql_tmp{}.winnow.", std::process::id());
         std::fs::read_dir(base).unwrap().filter_map(Result::ok).map(|e| e.file_name()).filter(|n| *n != own).filter_map(|n| n.into_string().ok()).filter(|n| n.starts_with(&prefix)).collect()
     }
 
@@ -321,7 +321,7 @@ pub(crate) mod tests {
     /// The need of a run (its estimate with the AM terms, and FIXED_BYTES) read the way a
     /// planner's first look at it would: from `test_prepare_run`.
     fn need(index: &str, ids: &[u64]) -> u64 {
-        Spi::get_one::<i64>(&format!("SELECT bitbm25.test_prepare_run('{index}'::regclass, ARRAY[{}]::int8[])", list(ids))).unwrap().unwrap() as u64 + FIXED_BYTES
+        Spi::get_one::<i64>(&format!("SELECT winnow.test_prepare_run('{index}'::regclass, ARRAY[{}]::int8[])", list(ids))).unwrap().unwrap() as u64 + FIXED_BYTES
     }
 
     /// I20, I31, RC-I14, finding 6: five runs, the four newest each over the budget at their
@@ -391,7 +391,7 @@ pub(crate) mod tests {
         let first_id = made.iter().find(|f| f.0 == target).expect("the newest run's newest member is a flush").1;
         let ids = row_ids("pa", &format!("id = {first_id}"));
         assert_eq!(ids.len(), 1);
-        Spi::run(&format!("SELECT bitbm25.test_exclusion_swap('pa_idx'::regclass, {target}, ARRAY[{}]::int8[])", list(&ids))).unwrap();
+        Spi::run(&format!("SELECT winnow.test_exclusion_swap('pa_idx'::regclass, {target}, ARRAY[{}]::int8[])", list(&ids))).unwrap();
         let was = crate::insert_merge::counters();
         crate::insert_merge::attempt(&rel);
         let r = crate::insert_merge::last();
@@ -418,9 +418,9 @@ pub(crate) mod tests {
         crate::view::forget(&rel);
         set_budget(budget);
         let was = crate::insert_merge::counters();
-        Spi::run("SET bitbm25.test_stop_after = 'prepare:1'").unwrap();
+        Spi::run("SET winnow.test_stop_after = 'prepare:1'").unwrap();
         crate::insert_merge::attempt(&rel);
-        Spi::run("RESET bitbm25.test_stop_after; RESET maintenance_work_mem").unwrap();
+        Spi::run("RESET winnow.test_stop_after; RESET maintenance_work_mem").unwrap();
         let r = crate::insert_merge::last();
         let now = crate::insert_merge::counters();
         assert_eq!((now.attempts - was.attempts, now.interrupted - was.interrupted), (1, 1), "{r:?}");
@@ -452,7 +452,7 @@ pub(crate) mod tests {
         let runs: Vec<Vec<u64>> = c.runs.iter().map(|r| c.ids(r)).collect();
         assert_eq!(runs[4], vec![flushed[0], flushed[1]]);
         let manifest_bytes = meta_of("pb_idx").manifest.bytes;
-        let headers: u64 = c.entries.iter().map(|e| bitbm25::Segment::metadata_bytes(&std::fs::read(crate::cache::segment_path(&rel, c.incarnation, e)).unwrap()).unwrap()).sum();
+        let headers: u64 = c.entries.iter().map(|e| winnow::Segment::metadata_bytes(&std::fs::read(crate::cache::segment_path(&rel, c.incarnation, e)).unwrap()).unwrap()).sum();
         crate::view::forget(&rel);
         // and the slot tables' growth (A3, Codex I2), and the five refusals' memory (Task 10 fix 4)
         let room = crate::view::Room::of(rel.oid(), crate::merge::INSERT_MAP_LIMIT).bytes();
@@ -507,11 +507,11 @@ pub(crate) mod tests {
             if partitioned {
                 ranged(t, 8, 131_072, "");
             } else {
-                Spi::run(&format!("CREATE TABLE {t} (id int, tenant int, body text); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (max_mutable_segment_size = 131072)")).unwrap();
+                Spi::run(&format!("CREATE TABLE {t} (id int, tenant int, body text); CREATE INDEX {t}_idx ON {t} USING winnow (body) WITH (max_mutable_segment_size = 131072)")).unwrap();
             }
         };
         let flush = |t: &str, from: i64, rows: i64, tenant: i64| {
-            Spi::run(&format!("INSERT INTO {t} SELECT i, {tenant}, bitbm25.test_entropy_text(i, 64) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
+            Spi::run(&format!("INSERT INTO {t} SELECT i, {tenant}, winnow.test_entropy_text(i, 64) FROM generate_series({from}, {from} + {rows} - 1) i")).unwrap();
             flush_all(&format!("{t}_idx"));
         };
         // a segment's bytes a row under this index, to size the rest (22 to 32 kB: three never fit a
@@ -550,7 +550,7 @@ pub(crate) mod tests {
         let mut steps = Vec::new();
         for s in 0..8i64 {
             let (f, was, known) = (flushes(), merges().attempts, manifest_of(&idx).segments.iter().map(|e| e.chain.chain_id).collect::<BTreeSet<u64>>());
-            Spi::run(&format!("INSERT INTO {t} SELECT i, 0, bitbm25.test_entropy_text(i, 200) FROM generate_series({}, {} + 1999) i", 5_000_000 + s * 10_000, 5_000_000 + s * 10_000)).unwrap();
+            Spi::run(&format!("INSERT INTO {t} SELECT i, 0, winnow.test_entropy_text(i, 200) FROM generate_series({}, {} + 1999) i", 5_000_000 + s * 10_000, 5_000_000 + s * 10_000)).unwrap();
             assert!(flushes() > f, "statement {s} flushed");
             assert_eq!(merges().attempts - was, 1, "one attempt a statement");
             // what the statement added: its flushes, above the cap, and the merge's output if it merged

@@ -4,8 +4,8 @@
 # (a) an autovacuum worker parked in ambulkdelete, holding the structure lock (deadlock_timeout
 #     20 ms), and a fresh session inserting past four times max_mutable_segment_size: no
 #     "canceling autovacuum task" is logged, pg_stat_activity shows the INSERT on
-#     Bitbm25StructureLock, and after the wakeup the worker finishes its VACUUM and the INSERT
-#     returns, the list flushed exactly once (bitbm25.trace_swaps) and its rows found;
+#     WinnowStructureLock, and after the wakeup the worker finishes its VACUUM and the INSERT
+#     returns, the list flushed exactly once (winnow.trace_swaps) and its rows found;
 # (c) while (a)'s INSERT polls: a cancel ends another waiting INSERT at once (57014),
 #     statement_timeout ends one, and lock_timeout doesn't end one before the wakeup; the waits a
 #     cancel and a timeout ended still count, and only the row inserted under lock_timeout is found;
@@ -27,7 +27,7 @@
 #     no wait.
 # (d) the publication wait (write-path Task 10, R4): an inserter's merge, its claims made, parks at
 #     -before-lock; an autovacuum worker's cleanup flush parks holding the structure lock; the merge
-#     is woken and polls for the lock (pg_stat_activity: Bitbm25StructureLock, no autovacuum task
+#     is woken and polls for the lock (pg_stat_activity: WinnowStructureLock, no autovacuum task
 #     cancelled), then publishes once the worker lets go, counted in publication_waits (measure_waits'
 #     and backend_merges', which every build counts: fix 4) and publish_wait_ms. The same with pg_cancel_backend during the wait: the attempt is abandoned
 #     and interrupted (publish_busy unchanged), its pages released;
@@ -35,8 +35,8 @@
 #     merge polls exactly 16 times, ends publish_busy with its claims released and no swap, and a
 #     VACUUM queued on its merge lock gets it at once, while the holder still holds the lock;
 # (j) a fresh backend's first wait is named (RC-M1): its first statement flushes and merges, and its
-#     publication wait shows Bitbm25StructureLock; apart, the order of registration and hold-off.
-# Every handshake sees the waiter on Bitbm25StructureLock in pg_stat_activity before it releases
+#     publication wait shows WinnowStructureLock; apart, the order of registration and hold-off.
+# Every handshake sees the waiter on WinnowStructureLock in pg_stat_activity before it releases
 # the holder (raising after 10 s). Every table sets vacuum_truncate = off: heap truncation's
 # AccessExclusiveLock is Postgres's own and can still queue an INSERT (README).
 use strict;
@@ -49,7 +49,7 @@ use JSON::PP;
 
 my $node = PostgreSQL::Test::Cluster->new('insert_waits');
 $node->init;
-$node->append_conf('postgresql.conf', "shared_preload_libraries = 'injection_points'\nautovacuum = off\nautovacuum_naptime = '1s'\ndeadlock_timeout = '20ms'\nbitbm25.trace_swaps = on");
+$node->append_conf('postgresql.conf', "shared_preload_libraries = 'injection_points'\nautovacuum = off\nautovacuum_naptime = '1s'\ndeadlock_timeout = '20ms'\nwinnow.trace_swaps = on");
 $node->start;
 my $q = sub { $node->safe_psql('postgres', $_[0]) };
 my $limit = 131072;
@@ -57,14 +57,14 @@ my $opts = "max_mutable_segment_size = $limit, pending_analyzed = false";
 my $tbl = 'vacuum_truncate = off, autovacuum_enabled = off, autovacuum_vacuum_threshold = 0, autovacuum_vacuum_scale_factor = 0, '
   . 'autovacuum_vacuum_insert_threshold = -1, autovacuum_analyze_threshold = 1000000000';
 $q->(qq{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE EXTENSION injection_points;
 	CREATE TABLE t (id int, body text) WITH ($tbl);
 	INSERT INTO t SELECT g, 'w' || g % 10 FROM generate_series(1, 200) g;
-	CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ($opts);
+	CREATE INDEX t_idx ON t USING winnow (body) WITH ($opts);
 	CREATE TABLE tj (id int, body text, doc jsonb) WITH ($tbl);
 	INSERT INTO tj SELECT g, 'w' || g % 10, jsonb_build_object('a', 'v' || g % 10) FROM generate_series(1, 200) g;
-	CREATE INDEX tj_idx ON tj USING bitbm25 (body, doc) WITH ($opts);
+	CREATE INDEX tj_idx ON tj USING winnow (body, doc) WITH ($opts);
 	-- true once backend `waiter` shows wait event `ev`, false after `secs`
 	CREATE FUNCTION seen_waiting(waiter int, ev text, secs float8 DEFAULT 10) RETURNS bool LANGUAGE plpgsql AS \$\$
 	DECLARE deadline timestamptz := clock_timestamp() + make_interval(secs => secs);
@@ -85,12 +85,12 @@ $q->(qq{
 			PERFORM pg_sleep(0.001);
 		END LOOP;
 	END \$\$;
-	-- the handshake (R29): backend `waiter` seen on Bitbm25StructureLock (raising after 10 s), then
+	-- the handshake (R29): backend `waiter` seen on WinnowStructureLock (raising after 10 s), then
 	-- `t` ms, then the advisory lock `k` released (the holder's signal)
 	CREATE FUNCTION drive(waiter int, k int8, t float8) RETURNS void LANGUAGE plpgsql AS \$\$
 	BEGIN
-		IF NOT seen_waiting(waiter, 'Bitbm25StructureLock') THEN
-			RAISE EXCEPTION 'backend % never waited on Bitbm25StructureLock', waiter;
+		IF NOT seen_waiting(waiter, 'WinnowStructureLock') THEN
+			RAISE EXCEPTION 'backend % never waited on WinnowStructureLock', waiter;
 		END IF;
 		PERFORM pg_sleep(t / 1000.0);
 		PERFORM pg_advisory_unlock(k);
@@ -98,19 +98,19 @@ $q->(qq{
 	-- measure_hold_structure_lock's first release, and the time just after its last one
 	CREATE FUNCTION hold(idx regclass, k int8, re int4, OUT first_release float8, OUT last_release float8) LANGUAGE plpgsql AS \$\$
 	BEGIN
-		first_release := bitbm25.measure_hold_structure_lock(idx, k, re);
+		first_release := winnow.measure_hold_structure_lock(idx, k, re);
 		last_release := extract(epoch FROM clock_timestamp());
 	END \$\$;
 	-- one row of `bytes` bytes inserted into `tbl`, and the time its INSERT returned
 	CREATE FUNCTION big_insert(tbl regclass, n int, bytes int) RETURNS float8 LANGUAGE plpgsql AS \$\$
 	BEGIN
-		EXECUTE format('INSERT INTO %s (id, body) VALUES (\$1, bitbm25.test_entropy_text(\$1, \$2))', tbl) USING n, bytes;
+		EXECUTE format('INSERT INTO %s (id, body) VALUES (\$1, winnow.test_entropy_text(\$1, \$2))', tbl) USING n, bytes;
 		RETURN extract(epoch FROM clock_timestamp());
 	END \$\$;
 });
 my $watch = $node->background_psql('postgres');
 $watch->set_query_timer_restart();
-my $seen = sub { my ($pid, $secs) = @_; $watch->query_safe("SELECT seen_waiting($pid, 'Bitbm25StructureLock', " . ($secs // 10) . ')') eq 't' };
+my $seen = sub { my ($pid, $secs) = @_; $watch->query_safe("SELECT seen_waiting($pid, 'WinnowStructureLock', " . ($secs // 10) . ')') eq 't' };
 my $session = sub {
 	my ($timeout) = @_;
 	my $s = $node->background_psql('postgres', on_error_stop => 0, defined $timeout ? (timeout => $timeout) : ());
@@ -129,7 +129,7 @@ my $finish = sub {
 };
 my $cancels = sub { $node->log_contains(qr/canceling autovacuum task/, $_[0]) };
 my $vacuums = sub { $q->("SELECT autovacuum_count FROM pg_stat_user_tables WHERE relname = '$_[0]'") };
-my $point = 'bitbm25-bulkdelete-after-flush';
+my $point = 'winnow-bulkdelete-after-flush';
 # an autovacuum worker of `$table` parked at $point, holding its index's structure lock (the table
 # is enabled for autovacuum before, and disabled only once no worker runs: ALTER TABLE waiting for
 # a worker's lock would cancel it)
@@ -147,7 +147,7 @@ my $unpark = sub {
 	$q->("ALTER TABLE $table SET (autovacuum_enabled = off)");
 };
 # no cancel logged since `$log` for 2 s (bounded: one appears within deadlock_timeout of a queued
-# INSERT); and when backend `$pid` was first seen on Bitbm25StructureLock meanwhile (s from now)
+# INSERT); and when backend `$pid` was first seen on WinnowStructureLock meanwhile (s from now)
 my $no_cancel_for_2s = sub {
 	my ($log, $pid) = @_;
 	my ($from, $first) = (time, undef);
@@ -169,7 +169,7 @@ my $poll = sub {
 	}
 	return 0;
 };
-my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushes, flush_us, polls, threshold_waits, extend_waits FROM bitbm25.measure_waits()})] };
+my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushes, flush_us, polls, threshold_waits, extend_waits FROM winnow.measure_waits()})] };
 
 # ---- (a) and (c): the 4x wait behind an autovacuum worker ----
 {
@@ -177,31 +177,31 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 	my ($before, $log) = ($vacuums->('t'), -s $node->logfile);
 	$park_autovacuum->('t');
 	my ($a, $apid) = $session->();
-	is($a->query_safe(q{SELECT bitbm25.backend_flushes()}), '0', '(a) the INSERT\'s session is fresh');
+	is($a->query_safe(q{SELECT winnow.backend_flushes()}), '0', '(a) the INSERT\'s session is fresh');
 	# 299 rows of 1.2 kB, under four times the limit (524,288 bytes) together, then one of 200 kB past
 	# it: the INSERT waits at its last row and appends nothing after its wait (so whoever takes the
 	# lock first flushes every record there will be)
-	$start->($a, q{INSERT INTO t SELECT 1000 + g, 'firstinserter ' || bitbm25.test_entropy_text(g, CASE WHEN g < 300 THEN 1200 ELSE 200000 END) FROM generate_series(1, 300) g});
+	$start->($a, q{INSERT INTO t SELECT 1000 + g, 'firstinserter ' || winnow.test_entropy_text(g, CASE WHEN g < 300 THEN 1200 ELSE 200000 END) FROM generate_series(1, 300) g});
 	my ($quiet, $first) = $no_cancel_for_2s->($log, $apid);
 	ok($quiet, '(a) no autovacuum is cancelled in the 2 s after the INSERT starts');
 	note(defined $first ? sprintf('(a) the INSERT was first seen waiting %.3f s into those 2 s', $first) : '(a) the INSERT was not seen waiting in those 2 s');
 	my $waiting = $seen->($apid);
-	ok($waiting, '(a) pg_stat_activity shows the INSERT on Bitbm25StructureLock');
+	ok($waiting, '(a) pg_stat_activity shows the INSERT on WinnowStructureLock');
 	SKIP: {
-		skip 'the INSERT never waited on Bitbm25StructureLock', 29 unless $waiting;
+		skip 'the INSERT never waited on WinnowStructureLock', 29 unless $waiting;
 		# type and event in one sample: the polling INSERT clears its wait event between WaitLatch
 		# calls, so a second query read alone can land in that gap (CHECK17, Task 9 fix round 3)
-		ok($poll->(qq{SELECT wait_event_type = 'Extension' AND wait_event = 'Bitbm25StructureLock' FROM pg_stat_activity WHERE pid = $apid}, 10), '(a) an Extension wait event');
+		ok($poll->(qq{SELECT wait_event_type = 'Extension' AND wait_event = 'WinnowStructureLock' FROM pg_stat_activity WHERE pid = $apid}, 10), '(a) an Extension wait event');
 		is($q->(q{SELECT count(*) FROM pg_locks WHERE NOT granted}), '0', '(a) and no lock in pg_locks is waited for');
-		is($q->(q{SELECT string_agg(DISTINCT split_part(k, '+', 1), ',') FROM unnest(bitbm25.test_pending_kinds('t_idx'::regclass)) k}), 'raw', '(a) the list holds raw records (inline or overflow)');
-		cmp_ok($q->(q{SELECT sum(length(b)) FROM unnest(bitbm25.test_pending_bodies('t_idx'::regclass)) b}), '>', 4 * $limit, '(a) past four times the limit');
+		is($q->(q{SELECT string_agg(DISTINCT split_part(k, '+', 1), ',') FROM unnest(winnow.test_pending_kinds('t_idx'::regclass)) k}), 'raw', '(a) the list holds raw records (inline or overflow)');
+		cmp_ok($q->(q{SELECT sum(length(b)) FROM unnest(winnow.test_pending_bodies('t_idx'::regclass)) b}), '>', 4 * $limit, '(a) past four times the limit');
 		is($q->("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker' AND wait_event = '$point'"), '1', '(a) while the worker is parked');
 
 		# (c) three more INSERTs wait while the list stays past four times the limit
 		my ($l, $lpid) = $session->();
 		$l->query_safe(q{SET lock_timeout = '10ms'});
 		$start->($l, q{INSERT INTO t VALUES (2001, 'locktimeoutrow')});
-		ok($seen->($lpid), '(c) an INSERT under lock_timeout = 10ms waits on Bitbm25StructureLock');
+		ok($seen->($lpid), '(c) an INSERT under lock_timeout = 10ms waits on WinnowStructureLock');
 		my ($c, $cpid) = $session->(10);
 		$start->($c, q{INSERT INTO t VALUES (2002, 'cancelledrow')});
 		ok($seen->($cpid), '(c) another waits');
@@ -254,12 +254,12 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 		is("$lw->[0] $lw->[5]", '1 1', '(c) and so did the one under lock_timeout');
 		# whichever of the INSERTs and the worker's cleanup (which flushes the list too, under a
 		# blocking take) took the lock first flushed every record, and the others found none to flush
-		my @flushes = slurp_file($node->logfile, $from) =~ /bitbm25 swap: index=$oid .*? kind=flush who=(\w+)/g;
-		like(join(',', @flushes), qr/^(?:inserter|vacuum)$/, '(a) after the wakeup the list was flushed exactly once, by an INSERT or the VACUUM (bitbm25.trace_swaps)');
+		my @flushes = slurp_file($node->logfile, $from) =~ /winnow swap: index=$oid .*? kind=flush who=(\w+)/g;
+		like(join(',', @flushes), qr/^(?:inserter|vacuum)$/, '(a) after the wakeup the list was flushed exactly once, by an INSERT or the VACUUM (winnow.trace_swaps)');
 		note('(a) flushed after the wakeup by: ' . join(',', @flushes));
-		is($a->query_safe(q{SELECT bitbm25.backend_flushes()}) + $l->query_safe(q{SELECT bitbm25.backend_flushes()}), scalar(grep { $_ eq 'inserter' } @flushes),
+		is($a->query_safe(q{SELECT winnow.backend_flushes()}) + $l->query_safe(q{SELECT winnow.backend_flushes()}), scalar(grep { $_ eq 'inserter' } @flushes),
 			'(a) the INSERTs\' backend_flushes agree');
-		is($q->(q{SELECT bitbm25.test_pending_rows('t_idx'::regclass)}), '0', '(a) leaving nothing pending');
+		is($q->(q{SELECT winnow.test_pending_rows('t_idx'::regclass)}), '0', '(a) leaving nothing pending');
 		is($q->(q{SELECT count(*) FROM t WHERE body ==> 'firstinserter'}), '300', '(a) the INSERT\'s 300 rows are found');
 		is($q->(q{SELECT string_agg(id::text, ',') FROM t WHERE body ==> 'locktimeoutrow'}), '2001', '(c) the row inserted under lock_timeout is found');
 		is($q->(q{SELECT count(*) FROM t WHERE body ==> 'cancelledrow'}), '0', '(c) the cancelled row is not');
@@ -275,7 +275,7 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 # ---- (b): the extend wait behind an autovacuum worker ----
 {
 	$q->('DELETE FROM tj WHERE id <= 20');
-	my $paths = sub { $q->(q{SELECT bitbm25.index_info('tj_idx'::regclass)->'json_paths'->>'count'}) };
+	my $paths = sub { $q->(q{SELECT winnow.index_info('tj_idx'::regclass)->'json_paths'->>'count'}) };
 	my ($before, $log, $p0) = ($vacuums->('tj'), -s $node->logfile, $paths->());
 	$park_autovacuum->('tj');
 	my ($b, $bpid) = $session->();
@@ -284,9 +284,9 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 	ok($quiet, '(b) no autovacuum is cancelled in the 2 s after an INSERT with a new jsonb path starts');
 	note(defined $first ? sprintf('(b) the INSERT was first seen waiting %.3f s into those 2 s', $first) : '(b) the INSERT was not seen waiting in those 2 s');
 	my $waiting = $seen->($bpid);
-	ok($waiting, '(b) pg_stat_activity shows it on Bitbm25StructureLock');
+	ok($waiting, '(b) pg_stat_activity shows it on WinnowStructureLock');
 	SKIP: {
-		skip 'the INSERT never waited on Bitbm25StructureLock', 6 unless $waiting;
+		skip 'the INSERT never waited on WinnowStructureLock', 6 unless $waiting;
 		is($paths->(), $p0, '(b) its path not yet published');
 		$node->psql('postgres', "SELECT injection_points_wakeup('$point')");
 		ok($poll->("SELECT autovacuum_count > $before FROM pg_stat_user_tables WHERE relname = 'tj'", 60), '(b) after the wakeup the worker finishes its VACUUM');
@@ -306,7 +306,7 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 	$q->(qq{
 		CREATE TABLE m (id int, body text) WITH (vacuum_truncate = off);
 		INSERT INTO m SELECT g, 'apple ' || g FROM generate_series(1, 40) g;
-		CREATE INDEX m_idx ON m USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = $limit, pending_analyzed = false);
+		CREATE INDEX m_idx ON m USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = $limit, pending_analyzed = false);
 		INSERT INTO m SELECT g, 'apple ' || g FROM generate_series(41, 90) g;
 	});
 	my ($s1) = $session->();
@@ -317,9 +317,9 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 	my ($s2, $s2pid) = $session->();
 	# 600 kB: over four times m_idx's limit, so this insert waits for the structure lock VACUUM holds
 	$start->($s2, q{INSERT INTO m VALUES (101, 'apple ' || repeat('b ', 300000))});
-	$seen->($s2pid) or die '(f) the insert never waited on Bitbm25StructureLock';
-	is($q->(q{SELECT string_agg(DISTINCT split_part(k, '+', 1), ',') FROM unnest(bitbm25.test_pending_kinds('m_idx'::regclass)) k}), 'raw', '(f) the list holds a raw record');
-	cmp_ok($q->(q{SELECT sum(length(b)) FROM unnest(bitbm25.test_pending_bodies('m_idx'::regclass)) b}), '>', 4 * $limit, '(f) past four times the limit');
+	$seen->($s2pid) or die '(f) the insert never waited on WinnowStructureLock';
+	is($q->(q{SELECT string_agg(DISTINCT split_part(k, '+', 1), ',') FROM unnest(winnow.test_pending_kinds('m_idx'::regclass)) k}), 'raw', '(f) the list holds a raw record');
+	cmp_ok($q->(q{SELECT sum(length(b)) FROM unnest(winnow.test_pending_bodies('m_idx'::regclass)) b}), '>', 4 * $limit, '(f) past four times the limit');
 	$q->("SELECT injection_points_wakeup('$point')");
 	my (undef, $verr) = $finish->($s1);
 	is($verr, '', '(f) the VACUUM completes');
@@ -332,10 +332,10 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 
 # ---- (h): flush.spec's permutation ----
 {
-	my $fpoint = 'bitbm25-flush-after-claim';
+	my $fpoint = 'winnow-flush-after-claim';
 	$q->(qq{
 		CREATE TABLE f (id int, body text) WITH (vacuum_truncate = off);
-		CREATE INDEX f_idx ON f USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = $limit, pending_analyzed = false);
+		CREATE INDEX f_idx ON f USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = $limit, pending_analyzed = false);
 	});
 	my ($s1) = $session->();
 	$s1->query_safe(qq{SET deadlock_timeout = '100ms'; SELECT injection_points_set_local(); SELECT injection_points_attach('$fpoint', 'wait')});
@@ -346,22 +346,22 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 	$s2->query_safe(q{SET deadlock_timeout = '100ms'});
 	# 460 kB more: over four times the limit, so this one waits for the lock
 	$start->($s2, q{INSERT INTO f VALUES (2, 'second ' || repeat('b ', 230000))});
-	$seen->($s2pid) or die '(h) the insert never waited on Bitbm25StructureLock';
-	is($q->(q{SELECT string_agg(DISTINCT split_part(k, '+', 1), ',') FROM unnest(bitbm25.test_pending_kinds('f_idx'::regclass)) k}), 'raw', '(h) the list holds raw records');
-	cmp_ok($q->(q{SELECT sum(length(b)) FROM unnest(bitbm25.test_pending_bodies('f_idx'::regclass)) b}), '>', 4 * $limit, '(h) past four times the limit, the first insert\'s record still among them');
+	$seen->($s2pid) or die '(h) the insert never waited on WinnowStructureLock';
+	is($q->(q{SELECT string_agg(DISTINCT split_part(k, '+', 1), ',') FROM unnest(winnow.test_pending_kinds('f_idx'::regclass)) k}), 'raw', '(h) the list holds raw records');
+	cmp_ok($q->(q{SELECT sum(length(b)) FROM unnest(winnow.test_pending_bodies('f_idx'::regclass)) b}), '>', 4 * $limit, '(h) past four times the limit, the first insert\'s record still among them');
 	$q->("SELECT injection_points_wakeup('$fpoint')");
 	my (undef, $err1) = $finish->($s1);
 	is($err1, '', '(h) the flushing insert completes');
 	my (undef, $err2) = $finish->($s2);
 	is($err2, '', '(h) the waiting insert completes, never a deadlock');
 	is($q->(q{SELECT count(*) FROM f WHERE body ==> 'first OR second'}), '2', '(h) both rows are found');
-	is($s1->query_safe(q{SELECT bitbm25.backend_flushes()}) . ' ' . $s2->query_safe(q{SELECT bitbm25.backend_flushes()}), '1 1', '(h) each insert flushed once');
-	is($q->(q{SELECT bitbm25.test_pending_rows('f_idx'::regclass) || '|' || bitbm25.test_generation('f_idx'::regclass)}), '0|4', '(h) nothing pending, at generation 4');
+	is($s1->query_safe(q{SELECT winnow.backend_flushes()}) . ' ' . $s2->query_safe(q{SELECT winnow.backend_flushes()}), '1 1', '(h) each insert flushed once');
+	is($q->(q{SELECT winnow.test_pending_rows('f_idx'::regclass) || '|' || winnow.test_generation('f_idx'::regclass)}), '0|4', '(h) nothing pending, at generation 4');
 	$_->quit for ($s1, $s2);
 }
 
 # ---- (g) and (e): a holder released on a signal (measure_hold_structure_lock) ----
-$q->(qq{CREATE TABLE te (id int, body text) WITH ($tbl); CREATE INDEX te_idx ON te USING bitbm25 (body) WITH ($opts)});
+$q->(qq{CREATE TABLE te (id int, body text) WITH ($tbl); CREATE INDEX te_idx ON te USING winnow (body) WITH ($opts)});
 my ($d) = $session->();
 my ($h, $hpid) = $session->();
 my ($w, $wpid) = $session->();
@@ -450,13 +450,13 @@ my $unit = sub
 	my ($t) = @_;
 	my ($from, $to) = ($nx{$t}, $nx{$t} + 32);
 	$nx{$t} = $to + 1;
-	return "INSERT INTO $t (body) SELECT bitbm25.test_entropy_text(i, CASE WHEN i = $to THEN 76000 ELSE 2000 END) FROM generate_series($from, $to) i";
+	return "INSERT INTO $t (body) SELECT winnow.test_entropy_text(i, CASE WHEN i = $to THEN 76000 ELSE 2000 END) FROM generate_series($from, $to) i";
 };
 my $mtables = 0;
 my $mfixture = sub
 {
 	my $t = 'tm' . ++$mtables;
-	$q->("CREATE TABLE $t (id serial, body text) WITH (vacuum_truncate = off, autovacuum_enabled = off, autovacuum_vacuum_threshold = 1000000, autovacuum_vacuum_scale_factor = 100, autovacuum_vacuum_insert_threshold = 1, autovacuum_vacuum_insert_scale_factor = 0, autovacuum_analyze_threshold = 1000000000); CREATE INDEX ${t}_idx ON $t USING bitbm25 (body) WITH ($opts)");
+	$q->("CREATE TABLE $t (id serial, body text) WITH (vacuum_truncate = off, autovacuum_enabled = off, autovacuum_vacuum_threshold = 1000000, autovacuum_vacuum_scale_factor = 100, autovacuum_vacuum_insert_threshold = 1, autovacuum_vacuum_insert_scale_factor = 0, autovacuum_analyze_threshold = 1000000000); CREATE INDEX ${t}_idx ON $t USING winnow (body) WITH ($opts)");
 	$nx{$t} = 1;
 	$q->($unit->($t)) for 1 .. 3;
 	$q->("ALTER INDEX ${t}_idx SET (merge_on_insert = true)");
@@ -475,14 +475,14 @@ my $merging = sub
 my $parked = sub { my ($pid, $ev, $what) = @_; ok($watch->query_safe("SELECT seen_waiting($pid, '$ev', 10)") eq 't', "$what: parked at $ev (pg_stat_activity.wait_event)") or BAIL_OUT("$what: never parked at $ev") };
 # the merge attempt's record, and its counters, as one JSON object each
 my $json = sub { my ($s, $sql) = @_; JSON::PP::decode_json($s->query_safe("SELECT row_to_json(r)::text FROM ($sql) r")) };
-my $last = sub { $json->($_[0], 'SELECT * FROM bitbm25.test_last_merge()') };
-my $merges = sub { $json->($_[0], 'SELECT * FROM bitbm25.backend_merges()') };
-my $pubwaits = sub { $json->($_[0], 'SELECT publication_waits, threshold_waits, extend_waits, polls FROM bitbm25.measure_waits()') };
-my $in_flight = sub { my ($t, $owner) = @_; $q->("SELECT coalesce(string_agg(pages, ','), '') FROM bitbm25.test_in_flight('${t}_idx'::regclass) WHERE owner = $owner") };
-my $cache_files = sub { my ($t) = @_; my $id = $q->("SELECT relfilenode FROM pg_class WHERE relname = '${t}_idx'"); join(',', sort map { s{^.*/}{}r } glob($node->data_dir . "/bitbm25_cache/*/*/$id-*/*")) };
+my $last = sub { $json->($_[0], 'SELECT * FROM winnow.test_last_merge()') };
+my $merges = sub { $json->($_[0], 'SELECT * FROM winnow.backend_merges()') };
+my $pubwaits = sub { $json->($_[0], 'SELECT publication_waits, threshold_waits, extend_waits, polls FROM winnow.measure_waits()') };
+my $in_flight = sub { my ($t, $owner) = @_; $q->("SELECT coalesce(string_agg(pages, ','), '') FROM winnow.test_in_flight('${t}_idx'::regclass) WHERE owner = $owner") };
+my $cache_files = sub { my ($t) = @_; my $id = $q->("SELECT relfilenode FROM pg_class WHERE relname = '${t}_idx'"); join(',', sort map { s{^.*/}{}r } glob($node->data_dir . "/winnow_cache/*/*/$id-*/*")) };
 # an autovacuum worker of `$table` parked in its cleanup flush at `$fpoint`, holding its index's structure lock
 # (a row is pending for it to flush; the table is enabled for autovacuum meanwhile, as `park_autovacuum` does)
-my $fpoint = 'bitbm25-flush-after-write';
+my $fpoint = 'winnow-flush-after-write';
 my $park_cleanup = sub
 {
 	my ($table) = @_;
@@ -493,9 +493,9 @@ my $park_cleanup = sub
 	$q->(q{ALTER SYSTEM SET autovacuum = off; SELECT pg_reload_conf()});
 	$q->("SELECT injection_points_detach('$fpoint')");
 };
-my $bpoint = 'bitbm25-insert-merge-before-lock';
+my $bpoint = 'winnow-insert-merge-before-lock';
 
-# (d): the publication wait, bitbm25.test_publish_polls = 1000 so the bound doesn't end it
+# (d): the publication wait, winnow.test_publish_polls = 1000 so the bound doesn't end it
 sub t49want { my $only = $ENV{T49_CASES} // ''; return $only eq '' || grep { $_ eq $_[0] } split /,/, $only }
 for my $how ('publishes', 'cancelled')
 {
@@ -504,7 +504,7 @@ for my $how ('publishes', 'cancelled')
 	my $idx = "${t}_idx";
 	my $label = "(d) $how";
 	my ($s, $pid) = $merging->($bpoint);
-	$s->query_safe('SET bitbm25.test_publish_polls = 1000');
+	$s->query_safe('SET winnow.test_publish_polls = 1000');
 	my ($m0, $w0, $log, $files0) = ($merges->($s), $pubwaits->($s), -s $node->logfile, $cache_files->($t));
 	$start->($s, $unit->($t));
 	$parked->($pid, $bpoint, "$label: s1");
@@ -512,7 +512,7 @@ for my $how ('publishes', 'cancelled')
 	is($q->("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker' AND wait_event = '$fpoint'"), '1', "$label: the worker's cleanup flush is parked, holding the structure lock");
 	$q->("SELECT injection_points_detach('$bpoint')");
 	$q->("SELECT injection_points_wakeup('$bpoint')");
-	ok($seen->($pid), "$label: s1 polls: pg_stat_activity shows Bitbm25StructureLock");
+	ok($seen->($pid), "$label: s1 polls: pg_stat_activity shows WinnowStructureLock");
 	usleep(300_000);
 	ok(!$cancels->($log), "$label: no autovacuum task is cancelled within 300 ms");
 	ok($seen->($pid, 0.2), "$label: and s1 is still polling");
@@ -526,10 +526,10 @@ for my $how ('publishes', 'cancelled')
 		is(join(' ', map { $m->{$_} - $m0->{$_} } qw(attempts interrupted publish_busy merges refused errored)), '1 1 0 0 0 0', "$label: one attempt, interrupted: publish_busy unchanged (I32)");
 		cmp_ok($l->{claimed_pages}, 'ne', '', "$label: it had claimed its output's pages");
 		is($in_flight->($t, 1), $l->{claimed_pages}, "$label: RELEASED_OWNER holds exactly them (as t/051 (a))");
-		my %known = map { $_ => 1 } split /,/, $q->("SELECT coalesce(string_agg(chain_id::text, ','), '') FROM bitbm25.test_manifest('$idx'::regclass)");
+		my %known = map { $_ => 1 } split /,/, $q->("SELECT coalesce(string_agg(chain_id::text, ','), '') FROM winnow.test_manifest('$idx'::regclass)");
 		my %had = map { $_ => 1 } split /,/, $files0;
 		is(join(',', grep { !$had{$_} && !$known{ (/^(\d+)-/)[0] // '' } } split /,/, $cache_files->($t)), '', "$label: no output cache file or draft remains");
-		is($s->query_safe('SELECT bitbm25.test_holdoff_count()'), '0', "$label: the hold-off count is 0");
+		is($s->query_safe('SELECT winnow.test_holdoff_count()'), '0', "$label: the hold-off count is 0");
 		is(join(' ', map { $pubwaits->($s)->{$_} - $w0->{$_} } qw(publication_waits)), '1', "$label: the wait counts in publication_waits");
 		is(join(' ', map { $m->{$_} - $m0->{$_} } qw(publication_waits structure_waits)), '1 1', "$label: and in backend_merges' publication_waits, which every build counts (fix 4)");
 		# only now the worker goes on: its flush's swap frees whatever sits under RELEASED_OWNER
@@ -551,7 +551,7 @@ for my $how ('publishes', 'cancelled')
 	}
 	ok(!$cancels->($log), "$label: and no autovacuum task was cancelled at all");
 	$unpark->($t);
-	$q->("SELECT bitbm25.verify('$idx'::regclass)");
+	$q->("SELECT winnow.verify('$idx'::regclass)");
 	$s->quit;
 }
 
@@ -589,11 +589,11 @@ if (t49want('i'))
 	is($m->{publication_waits} - $m0->{publication_waits}, 1, "(i) the wait it gave up counts in backend_merges' publication_waits (fix 4)");
 	cmp_ok($l->{claimed_pages}, 'ne', '', '(i) it had claimed its output');
 	is($in_flight->($t, 1), $l->{claimed_pages}, '(i) RELEASED_OWNER holds exactly its claims');
-	my %known = map { $_ => 1 } split /,/, $q->("SELECT coalesce(string_agg(chain_id::text, ','), '') FROM bitbm25.test_manifest('$idx'::regclass)");
+	my %known = map { $_ => 1 } split /,/, $q->("SELECT coalesce(string_agg(chain_id::text, ','), '') FROM winnow.test_manifest('$idx'::regclass)");
 	my %had = map { $_ => 1 } split /,/, $files0;
 	is(join(',', grep { !$had{$_} && !$known{ (/^(\d+)-/)[0] // '' } } split /,/, $cache_files->($t)), '', '(i) no output cache file or draft');
-	is($q->("SELECT generation FROM bitbm25.measure_manifest_state('$idx'::regclass)"), $l->{planned_generation}, "(i) no swap: the generation is the planned one ($l->{planned_generation})");
-	is($s->query_safe('SELECT bitbm25.test_holdoff_count()'), '0', '(i) test_holdoff_count() is 0');
+	is($q->("SELECT generation FROM winnow.measure_manifest_state('$idx'::regclass)"), $l->{planned_generation}, "(i) no swap: the generation is the planned one ($l->{planned_generation})");
+	is($s->query_safe('SELECT winnow.test_holdoff_count()'), '0', '(i) test_holdoff_count() is 0');
 	# the VACUUM has the merge lock the moment s1 gave up, while the holder still holds the structure lock
 	ok($poll->("SELECT count(*) = 1 FROM pg_locks WHERE pid = $vpid AND locktype = 'page' AND granted", 10), '(i) the VACUUM holds the merge lock as s1 gave up (pg_locks page -1 granted)');
 	is($q->("SELECT count(*) FROM pg_locks WHERE pid = $hpid AND locktype = 'advisory' AND NOT granted"), '1', '(i) while the holder still holds the structure lock (it waits for the driver)');
@@ -602,13 +602,13 @@ if (t49want('i'))
 	is($herr, '', '(i) the driver releases the holder');
 	my (undef, $verr) = $finish->($v);
 	is($verr, '', '(i) and the VACUUM completes');
-	$q->("SELECT bitbm25.verify('$idx'::regclass)");
+	$q->("SELECT winnow.verify('$idx'::regclass)");
 	$_->quit for ($s, $v);
 }
 
 # (j): a fresh backend's first wait is named (RC-M1; Task 8 fix round 1's Minor 9). A new
 # connection whose first statement flushes and merges, its publication held at the structure lock
-# as in (i): its pg_stat_activity wait is Extension / Bitbm25StructureLock, never the bare Extension.
+# as in (i): its pg_stat_activity wait is Extension / WinnowStructureLock, never the bare Extension.
 # The order apart: a new connection's first statement is test_held_interrupts_registration(), with
 # no draft or flush before it: the events were registered before interrupts were held off, which is
 # when registration would be skipped (cache.rs, can_catch).
@@ -617,7 +617,7 @@ if (t49want('j'))
 	my $t = $mfixture->();
 	my $idx = "${t}_idx";
 	my ($s, $pid) = $merging->($bpoint);
-	$s->query_safe('SET bitbm25.test_publish_polls = 1000');
+	$s->query_safe('SET winnow.test_publish_polls = 1000');
 	$start->($s, $unit->($t));
 	$parked->($pid, $bpoint, '(j) the fresh backend');
 	my $key = ++$k;
@@ -626,15 +626,15 @@ if (t49want('j'))
 	$watch->query_safe("SELECT await_advisory($hpid)");
 	$q->("SELECT injection_points_detach('$bpoint')");
 	$q->("SELECT injection_points_wakeup('$bpoint')");
-	ok($seen->($pid), '(j) the parked backend waits on Bitbm25StructureLock');
-	ok($poll->("SELECT wait_event_type = 'Extension' AND wait_event = 'Bitbm25StructureLock' FROM pg_stat_activity WHERE pid = $pid", 10), "(j) its wait_event_type is 'Extension' and its wait_event 'Bitbm25StructureLock', not the bare 'Extension'");
+	ok($seen->($pid), '(j) the parked backend waits on WinnowStructureLock');
+	ok($poll->("SELECT wait_event_type = 'Extension' AND wait_event = 'WinnowStructureLock' FROM pg_stat_activity WHERE pid = $pid", 10), "(j) its wait_event_type is 'Extension' and its wait_event 'WinnowStructureLock', not the bare 'Extension'");
 	$d->query_safe("SELECT pg_advisory_unlock($key)");
 	$finish->($h);
 	my (undef, $err) = $finish->($s);
 	is($err, '', '(j) the statement completes');
 	is($merges->($s)->{merges}, 1, '(j) and merged');
 	my ($fresh) = $node->background_psql('postgres');
-	is($fresh->query_safe('SELECT registered_before_hold::text || \'|\' || holdoff_at_registration::text FROM bitbm25.test_held_interrupts_registration()'), 'true|0', '(j) in a new connection\'s first statement the wait events were registered before interrupts were held off (hold-off count 0)');
+	is($fresh->query_safe('SELECT registered_before_hold::text || \'|\' || holdoff_at_registration::text FROM winnow.test_held_interrupts_registration()'), 'true|0', '(j) in a new connection\'s first statement the wait events were registered before interrupts were held off (hold-off count 0)');
 	$fresh->quit;
 	$s->quit;
 }

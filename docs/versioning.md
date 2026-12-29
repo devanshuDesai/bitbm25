@@ -1,11 +1,11 @@
 # Versioning and support
 
-This page says how pg_bitbm25 numbers its versions, what counts as a breaking change, how an
+This page says how pg_winnow numbers its versions, what counts as a breaking change, how an
 upgrade reaches an installed server, and which Postgres versions it supports.
 
 ## Version numbers
 
-pg_bitbm25 follows [Semantic Versioning](https://semver.org/). A version is `MAJOR.MINOR.PATCH`:
+pg_winnow follows [Semantic Versioning](https://semver.org/). A version is `MAJOR.MINOR.PATCH`:
 
 - `MAJOR` rises for a breaking change, as defined below.
 - `MINOR` rises for a change that adds something and breaks nothing.
@@ -15,8 +15,8 @@ While the major version is 0, the rule shifts one place, as Cargo's does. A brea
 `MINOR`, and anything else raises `PATCH`.
 
 The extension's version comes from `pg/Cargo.toml`. The control file's `default_version` takes it
-at build time, and `bitbm25.index_info(index) ->> 'extension_version'` reports the version that is
-running. The engine crate `bitbm25` has its own version in `Cargo.toml`, and it is not published.
+at build time, and `winnow.index_info(index) ->> 'extension_version'` reports the version that is
+running. The engine crate `winnow` has its own version in `Cargo.toml`, and it is not published.
 
 No release exists yet. On `main`, the engine's `Cargo.toml` says 0.1.0. The extension's
 `pg/Cargo.toml`, `META.json` and the package definitions in `packaging/` say 0.1.1, and `META.json`
@@ -34,11 +34,11 @@ three kinds.
 - Changing a function's arguments, their defaults, or the shape of its result.
 - Changing an error's id or SQLSTATE. Clients may match on them, and each id has a page in
   `pg/docs/errors/`.
-- Changing a default in a way that changes rows or scores. `bitbm25.fuzzy_transposition_cost` is
+- Changing a default in a way that changes rows or scores. `winnow.fuzzy_transposition_cost` is
   one such setting, since it changes which rows a fuzzy term matches.
 
 Changing the default of a switch that changes plans but never rows or scores is not breaking. For
-example, `bitbm25.enable_read_stream` is off by default today. Turning it on by default would raise
+example, `winnow.enable_read_stream` is off by default today. Turning it on by default would raise
 `PATCH` while the major version is 0, and `MINOR` after 1.0. Such changes still go in the
 changelog.
 
@@ -46,18 +46,18 @@ changelog.
 
 Every index records the formats it was written in, and the extension refuses an index whose
 formats it can't read. A query on such an index fails with `reindex-required`:
-`the index was built by another version of pg_bitbm25; run REINDEX`. These are the versions it
+`the index was built by another version of pg_winnow; run REINDEX`. These are the versions it
 checks:
 
 | Format | Current version | Where it is defined |
 |---|---|---|
 | Metapage layout | 2 | `pg/src/page/meta.rs`, `LAYOUT_VERSION` |
 | Schema descriptor | 5 with `partition_by`, 4 without | `pg/src/descriptor.rs`, `VERSION` |
-| Segment | 7 | `src/seg.rs`, `VERSION`, read through `bitbm25::SEGMENT_FORMATS` |
+| Segment | 7 | `src/seg.rs`, `VERSION`, read through `winnow::SEGMENT_FORMATS` |
 | Exclusion | 1 | `src/exclusion.rs`, `VERSION` |
 | Analysis | 2 | `src/analyzer.rs`, `ANALYSIS_VERSION` |
 
-`bitbm25.index_info(index) -> 'formats'` shows an index's layout, descriptor and segment versions.
+`winnow.index_info(index) -> 'formats'` shows an index's layout, descriptor and segment versions.
 
 The metapage can end with one more field than earlier builds wrote: the transaction id at which the
 last change retired pages. It needs no new layout version. An older build ignores it and doesn't write
@@ -109,21 +109,21 @@ upgrade has two parts, the shared library and the SQL objects.
 
 1. Install the new package on every server.
 2. Restart Postgres, physical standbys before the primary. A backend loads the library the first time
-   it opens a bitbm25 index and keeps it until it exits, and two builds that write one index at the
+   it opens a winnow index and keeps it until it exits, and two builds that write one index at the
    same time can damage it. [pg/docs/upgrading.md](../pg/docs/upgrading.md) says why, and what the
    extension refuses when the restart is skipped.
-3. Run `ALTER EXTENSION pg_bitbm25 UPDATE;` in each database that has the extension, with
+3. Run `ALTER EXTENSION pg_winnow UPDATE;` in each database that has the extension, with
    `psql -v ON_ERROR_STOP=1`. Postgres runs the chain of update scripts,
-   `pg_bitbm25--<old>--<new>.sql`, from the installed version to the new one, and refuses when no
-   chain exists. `SELECT * FROM pg_extension_update_paths('pg_bitbm25');` lists the chains that the
+   `pg_winnow--<old>--<new>.sql`, from the installed version to the new one, and refuses when no
+   chain exists. `SELECT * FROM pg_extension_update_paths('pg_winnow');` lists the chains that the
    installed files offer. Check that
-   `SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25';` returns the new version in
+   `SELECT extversion FROM pg_extension WHERE extname = 'pg_winnow';` returns the new version in
    each database before you go on.
 4. Rebuild the indexes that the release notes name, if any, as
    [Rebuild without downtime](operations.md#rebuild-without-downtime) describes.
 
-One update script exists, `pg/sql/pg_bitbm25--0.1.0--0.1.1.sql`. It adds `bitbm25.backend_merges()`,
-`bitbm25.backend_flushes()` and `bitbm25.segment_count(index)`, gives `==>` and the bound highlight and snippet functions their
+One update script exists, `pg/sql/pg_winnow--0.1.0--0.1.1.sql`. It adds `winnow.backend_merges()`,
+`winnow.backend_flushes()` and `winnow.segment_count(index)`, gives `==>` and the bound highlight and snippet functions their
 planner support, and changes no index. No script goes back to an earlier version.
 [Going back to 0.1.0](../pg/docs/upgrading.md#going-back-to-010) says what to do instead. The
 extension's version follows the crate's, so every release changes it. Each release ships an update
@@ -146,7 +146,7 @@ documentation describes update scripts.
 | `pending_analyzed` | No | Takes effect at the next insert. Rows already in the pending list stay as they were stored. |
 | `merge_on_insert` | No | Takes effect at the next statement. |
 | `score_stop_words`, `retired` | No | Takes effect without a rebuild. |
-| A `bitbm25.*` setting | No | Settable per session, role or database. Only a superuser can set `bitbm25.highlight_memory_limit`. |
+| A `winnow.*` setting | No | Settable per session, role or database. Only a superuser can set `winnow.highlight_memory_limit`. |
 
 The tests check that the extension refuses an index with an old metapage layout
 (`old_layout_refused` in `pg/src/descriptor_tests.rs`). Given an installation of an earlier build,
@@ -162,9 +162,9 @@ index can't be switched alone, and that section says what to do instead.
 
 ## Postgres versions
 
-pg_bitbm25 supports Postgres 17 and 18. Use 17.8 or later, or 18.2 or later. In earlier releases, if
+pg_winnow supports Postgres 17 and 18. Use 17.8 or later, or 18.2 or later. In earlier releases, if
 Postgres fails to create the shared memory that the extension's build check uses, every write to a
-bitbm25 index fails until the next restart. The extension builds for each through the `pg17` and `pg18`
+winnow index fails until the next restart. The extension builds for each through the `pg17` and `pg18`
 cargo features. `.github/workflows/ci.yml` runs the extension's tests on both versions for every
 pull request and every push to `main`. `packaging/build.sh` stages a release build for either
 version on the machine it runs on. For both versions on x86-64 and arm64,
@@ -178,7 +178,7 @@ dropping one, for example when the PostgreSQL project ends its support. -->
 
 ### Major upgrades of Postgres
 
-`pg_upgrade` and a dump both carry bitbm25 indexes to a new major version. `pg_upgrade` moves each
+`pg_upgrade` and a dump both carry winnow indexes to a new major version. `pg_upgrade` moves each
 index's pages as they are, so every query gives the rows and the scores that it gave before. A dump
 holds no index pages. Its restore builds each index again from its table, as `REINDEX` does, so
 scores can change where the old index still counted deleted rows.
@@ -188,7 +188,7 @@ scores can change where the old index still counted deleted rows.
 `pg/t/065_pg_upgrade.pl` runs the commands of these steps as they are written here. CI runs
 it within Postgres 17, within 18, and from 17 to 18.
 
-1. Install pg_bitbm25 for the new Postgres version, at the version that the old server has.
+1. Install pg_winnow for the new Postgres version, at the version that the old server has.
 
    A later version works too, and step 6 then updates the extension. Read the changelog between the two
    versions first:
@@ -197,7 +197,7 @@ it within Postgres 17, within 18, and from 17 to 18.
      with `reindex-required`.
    - If it says that a C function was removed, `pg_upgrade` can't go there, since it needs every function
      that the old database names. `--check` passes, and `pg_upgrade` stops while it restores the schema,
-     before it moves a file. Upgrade pg_bitbm25 on the old server first, as
+     before it moves a file. Upgrade pg_winnow on the old server first, as
      [How upgrades ship](#how-upgrades-ship) describes.
 2. Create the new cluster with `initdb`. Data checksums must be on in both clusters or off in both.
    Postgres 18 turns them on by default and Postgres 17 doesn't, so for an old cluster without
@@ -217,8 +217,8 @@ it within Postgres 17, within 18, and from 17 to 18.
    "$PGBINNEW/pg_upgrade" --check
    ```
 
-   If it reports missing libraries and the file it names lists `pg_bitbm25`, the new Postgres has no
-   pg_bitbm25 yet.
+   If it reports missing libraries and the file it names lists `pg_winnow`, the new Postgres has no
+   pg_winnow yet.
 5. Upgrade. `--link` works too, and so does `--swap`, which Postgres 18 added:
 
    ```sh
@@ -246,15 +246,15 @@ it within Postgres 17, within 18, and from 17 to 18.
    The new server starts with none, and without this step the first queries build them:
 
    ```sh
-   /usr/local/bin/bitbm25-prewarm.sh
+   /usr/local/bin/winnow-prewarm.sh
    ```
 
 9. In each database, check every index. The query fails at the first one that is damaged:
 
    ```sql
-   SELECT c.oid::regclass AS index, bitbm25.verify(c.oid::regclass)
+   SELECT c.oid::regclass AS index, winnow.verify(c.oid::regclass)
    FROM pg_class c
-   JOIN pg_am a ON a.oid = c.relam AND a.amname = 'bitbm25'
+   JOIN pg_am a ON a.oid = c.relam AND a.amname = 'winnow'
    JOIN pg_index i ON i.indexrelid = c.oid
    WHERE c.relkind = 'i' AND i.indisvalid;
    ```
@@ -265,7 +265,7 @@ such as one that a failed `CREATE INDEX CONCURRENTLY` left, is not carried over.
 #### Move with a dump
 
 `pg_dump` and `pg_restore` work with their usual options, `-j` included. Use the programs of the new
-version. The restore runs `CREATE EXTENSION`, so it needs pg_bitbm25 installed on the new server and
+version. The restore runs `CREATE EXTENSION`, so it needs pg_winnow installed on the new server and
 a superuser. `pg/t/066_copies.pl` restores dumps on one server, and `pg/t/065_pg_upgrade.pl` restores
 one from an older Postgres when it is given one.
 

@@ -54,7 +54,7 @@ fn again<T>(rel: &PgRelation, meta: &Meta, mut e: Mismatch, mut read: impl FnMut
             break;
         }
         crate::view::drop_list(rel); // from the pages, the manifest's too
-        pgrx::debug1!("bitbm25: reading index {} again, {left} tries left: replay reused a page of it. {}", rel.name(), e.summary());
+        pgrx::debug1!("winnow: reading index {} again, {left} tries left: replay reused a page of it. {}", rel.name(), e.summary());
         in_recovery = meta.read_in_recovery;
         match read(&meta) {
             Ok(out) => return out,

@@ -2,7 +2,7 @@
 
 ## Message
 
-highlighting a document of N bytes would pass bitbm25.highlight_memory_limit (L kB)
+highlighting a document of N bytes would pass winnow.highlight_memory_limit (L kB)
 
 ## SQLSTATE
 
@@ -14,7 +14,7 @@ Before a highlight, snippet or `highlight_info` call allocates, it computes the 
 need from its inputs: the document's bytes, the query's terms, phrases and spans, and the field
 analyzer's worst case (one-letter tokens, the most a stemmer or folding can grow a word). That
 bound is a few hundred bytes per document byte for most analyzers. A call whose bound passes
-`bitbm25.highlight_memory_limit` (default 1GB, Postgres's largest single allocation) is held to the
+`winnow.highlight_memory_limit` (default 1GB, Postgres's largest single allocation) is held to the
 limit as it reads the document: its tokens are counted as they come, a few hundred bytes each, and
 the call is refused when the next would pass the limit. English text has about one token in six
 bytes. With the default field analyzer (`tokenizer = 'unicode'`), the default limit serves English documents of
@@ -125,14 +125,14 @@ fragments' HTML, needed past it.
 ## Fix
 
 Highlight a shorter document (a `substring` of it, or an expression column of its first part); for
-a call refused before it read the document, highlight with a simpler query or analyzer. Or have a superuser raise `bitbm25.highlight_memory_limit` for the role,
+a call refused before it read the document, highlight with a simpler query or analyzer. Or have a superuser raise `winnow.highlight_memory_limit` for the role,
 the database or the server (`ALTER ROLE ... SET`, `ALTER DATABASE ... SET`, `postgresql.conf`).
 The setting is SUSET, as `temp_file_limit` is, so a user can't lift the protection alone.
 
 ## Example
 
 ```
-ERROR:  highlighting a document of 100000 bytes would pass bitbm25.highlight_memory_limit (1024 kB)
+ERROR:  highlighting a document of 100000 bytes would pass winnow.highlight_memory_limit (1024 kB)
 DETAIL:  Its memory bound, from the document's bytes, its analyzer and its query, is 52442 kB. Held to the limit, it was refused before it read the document, where that bound for a single token passes the limit (its analyzer's buffers, its query's largest pattern, and one token and its mark, the mark's tags included), or as it read the document, where its tokens or marks did.
-HINT:  Highlight a shorter document or with a simpler query, or have a superuser raise bitbm25.highlight_memory_limit.  See bitbm25 error highlight-memory-limit.
+HINT:  Highlight a shorter document or with a simpler query, or have a superuser raise winnow.highlight_memory_limit.  See winnow error highlight-memory-limit.
 ```

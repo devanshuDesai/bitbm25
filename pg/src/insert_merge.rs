@@ -80,11 +80,11 @@ pub(crate) fn attempt(index: &PgRelation) {
 }
 
 /// The merge lock, tried without waiting (§4.3): a VACUUM or another inserter's merge holding it
-/// skips this one. Test builds with `bitbm25.test_skip_merge_lock` take none.
+/// skips this one. Test builds with `winnow.test_skip_merge_lock` take none.
 fn merge_guard(index: &PgRelation) -> Option<MergeGuard<'_>> {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if crate::mutations::TEST_SKIP_MERGE_LOCK.get() {
-        crate::mutations::mark("bitbm25-mutation:test_skip_merge_lock");
+        crate::mutations::mark("winnow-mutation:test_skip_merge_lock");
         return Some(MergeGuard::bypassed(index));
     }
     crate::merge::merge_lock(index, false)
@@ -721,7 +721,7 @@ pub(crate) struct Writing<'a> {
     writer: ChainWriter<'a>,
     draft: Draft,
     claims: Vec<Claim>,
-    assembled: bitbm25::Assembled,
+    assembled: winnow::Assembled,
     entry: OutputEntry,
 }
 
@@ -773,7 +773,7 @@ pub(crate) fn copy_failure(e: &std::io::Error) -> CopyFailure {
     }
 }
 
-/// The AM writer's stop (`bitbm25.test_cancel_after_bytes`).
+/// The AM writer's stop (`winnow.test_cancel_after_bytes`).
 #[derive(Debug)]
 pub(crate) struct Cancelled;
 
@@ -794,7 +794,7 @@ pub(crate) fn claim_pages(len: u64) -> u32 {
 /// asked with the manifest's encoded size in the first hold, the merge's points, the attempt's
 /// progress recorder, and the chain id taken in the first admitted hold. An early end is
 /// `Cancelling` with what earlier holds recorded.
-pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: bitbm25::Assembled, admission: &Admission, attempt: &mut Attempt) -> Result<Writing<'a>, Cancelling> {
+pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: winnow::Assembled, admission: &Admission, attempt: &mut Attempt) -> Result<Writing<'a>, Cancelling> {
     let n = claim_pages(assembled.len());
     let admit = |bytes: u64| {
         let checked = admission.check(bytes);
@@ -832,7 +832,7 @@ pub(crate) fn begin_writing<'a>(rel: &'a PgRelation, assembled: bitbm25::Assembl
             };
             let writer = ChainWriter::with_pages(rel, Kind::Segment, chain_id, pages);
             let w = Writing { rel, writer, draft: Draft::stream_unrepaired(rel), claims, assembled, entry };
-            crate::inject::injection_point(c"bitbm25-insert-merge-after-claim");
+            crate::inject::injection_point(c"winnow-insert-merge-after-claim");
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             crate::mutations::error_at("after-claim");
             Ok(w)
@@ -878,13 +878,13 @@ impl<'a> Writing<'a> {
     }
 
     /// The chain's last page and the draft synced, before the structure lock; then the point
-    /// `bitbm25-insert-merge-finished` and an explicit check.
+    /// `winnow-insert-merge-finished` and an explicit check.
     pub(crate) fn finish(self) -> Result<Finished<'a>, Cancelling> {
         let Writing { rel, writer, draft, claims, assembled, entry } = self;
         let (chain, crc, _) = writer.finish().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         drop(assembled);
         let draft = draft.finish(rel);
-        crate::inject::injection_point(c"bitbm25-insert-merge-finished");
+        crate::inject::injection_point(c"winnow-insert-merge-finished");
         let f = Finished { rel, chain, crc, claims, draft, entry };
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         {
@@ -919,7 +919,7 @@ impl Finished<'_> {
         let seg = SegmentEntry { chain, rows: entry.rows, format_version: entry.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages };
         let (mut ready, installed) = crate::cache::install(guard, [(seg, Some(draft))]);
         let mut installed = Some(installed);
-        crate::inject::injection_point(c"bitbm25-insert-merge-installed");
+        crate::inject::injection_point(c"winnow-insert-merge-installed");
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
         {
             crate::mutations::reach("installed");
@@ -961,18 +961,18 @@ impl Finished<'_> {
     }
 }
 
-/// The AM writer's stop in test builds (`bitbm25.test_cancel_after_bytes`: past that many bytes the
+/// The AM writer's stop in test builds (`winnow.test_cancel_after_bytes`: past that many bytes the
 /// copy is cancelled); in other builds the writer itself.
 struct CancelAfter<'w, W: std::io::Write> {
     inner: &'w mut W,
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     written: u64,
-    /// Whether the point `bitbm25-insert-merge-copy` has run in this copy.
+    /// Whether the point `winnow-insert-merge-copy` has run in this copy.
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     pointed: bool,
 }
 
-/// The bytes the copy has written when the point `bitbm25-insert-merge-copy` runs (R7: after 64 kB).
+/// The bytes the copy has written when the point `winnow-insert-merge-copy` runs (R7: after 64 kB).
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 const COPY_POINT_BYTES: u64 = 64 * 1024;
 
@@ -987,13 +987,13 @@ impl<'w, W: std::io::Write> CancelAfter<'w, W> {
         }
     }
 
-    /// The point `bitbm25-insert-merge-copy`, once per copy: after the write that took it past
+    /// The point `winnow-insert-merge-copy`, once per copy: after the write that took it past
     /// 64 kB, or, for an output of less, when the copy ends (so a test can park every copy).
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     fn copy_point(&mut self, ended: bool) {
         if !self.pointed && (ended || self.written >= COPY_POINT_BYTES) {
             self.pointed = true;
-            crate::inject::injection_point(c"bitbm25-insert-merge-copy");
+            crate::inject::injection_point(c"winnow-insert-merge-copy");
         }
     }
 }
@@ -1020,12 +1020,12 @@ impl<W: std::io::Write> std::io::Write for CancelAfter<'_, W> {
     }
 }
 
-/// Test builds: whether `bitbm25.test_cancel_after_bytes` asks for a stop at the check it names
+/// Test builds: whether `winnow.test_cancel_after_bytes` asks for a stop at the check it names
 /// (-1: publication's last check; -2: the check after `finish`).
 fn cancel_at(_which: i32) -> bool {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     if crate::mutations::cancel_after_bytes() == _which {
-        crate::mutations::mark("bitbm25-mutation:test_cancel_after_bytes");
+        crate::mutations::mark("winnow-mutation:test_cancel_after_bytes");
         crate::mutations::saw_stop();
         return true;
     }
@@ -1043,7 +1043,7 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
     #[cfg(feature = "measure")]
     crate::measure::selected(index, &p, admission, attempt.planned.0, attempt.planned.1);
     // before the first stop of assembly, after the trace's `phase=selected` line (R7)
-    crate::inject::injection_point(c"bitbm25-insert-merge-assembly");
+    crate::inject::injection_point(c"winnow-insert-merge-assembly");
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     crate::mutations::at("assemble");
     let assembled = {
@@ -1070,7 +1070,7 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
         crate::mutations::reach("assembled");
         attempt.rec.output_bytes = assembled.len();
     }
-    crate::inject::injection_point(c"bitbm25-insert-merge-before-claim-lock");
+    crate::inject::injection_point(c"winnow-insert-merge-before-claim-lock");
     let finished = begin_writing(index, assembled, admission, attempt).and_then(Writing::copy).and_then(Writing::finish);
     drop(scratch);
     let finished = match finished {
@@ -1095,7 +1095,7 @@ pub(crate) fn merge_run(index: &PgRelation, prepared: Prepared, admission: &Admi
         false
     };
     // after the claims and the copy, before anything asks for the structure lock (R7)
-    crate::inject::injection_point(c"bitbm25-insert-merge-before-lock");
+    crate::inject::injection_point(c"winnow-insert-merge-before-lock");
     // measure builds: the publication gate (I16), just before the structure lock is asked for
     #[cfg(feature = "measure")]
     if !crate::measure::publication_gate(&HeldInterrupts::pending) {

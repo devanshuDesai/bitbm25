@@ -1,13 +1,13 @@
-# bitbm25.facet
+# winnow.facet
 
 ## Signature
 
 ```sql
-bitbm25.facet(value anyelement) RETURNS jsonb          -- an aggregate
-bitbm25.facet(value anyelement, top int) RETURNS jsonb
+winnow.facet(value anyelement) RETURNS jsonb          -- an aggregate
+winnow.facet(value anyelement, top int) RETURNS jsonb
 ```
 
-An ordinary aggregate (it runs without the index too); a bitbm25 aggregate scan computes the same buckets in the index (`bitbm25.enable_aggregate_scan`). PARALLEL UNSAFE, an aggregate's default.
+An ordinary aggregate (it runs without the index too); a winnow aggregate scan computes the same buckets in the index (`winnow.enable_aggregate_scan`). PARALLEL UNSAFE, an aggregate's default.
 
 ## Arguments
 
@@ -21,7 +21,7 @@ An ordinary aggregate (it runs without the index too); a bitbm25 aggregate scan 
 ## Example
 
 ```sql
-SELECT bitbm25.facet(category, 10) FROM posts WHERE body ==> 'apple';
+SELECT winnow.facet(category, 10) FROM posts WHERE body ==> 'apple';
 ```
 
 ## Errors

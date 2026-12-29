@@ -354,7 +354,7 @@ fn walk_until(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, stop_at: &
         if ordinal == 1 {
             // between a chain's first page and its second, with no page locked: where the tests
             // pause a reader while the pages ahead of it are reused
-            crate::inject::injection_point(c"bitbm25-chain-after-first-page");
+            crate::inject::injection_point(c"winnow-chain-after-first-page");
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             crate::mutations::pause_chain(r.chain_id, block);
         }
@@ -477,9 +477,9 @@ pub(crate) fn stamp_mismatch_error_in(e: ReadError, began_in_recovery: bool) -> 
             .detail_log(format!("{e:?}"))
             .raise();
     }
-    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, "bitbm25 index page chain is corrupt")
+    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, "winnow index page chain is corrupt")
         .detail(e.summary())
-        .hint("Run REINDEX INDEX on the index; bitbm25.verify(index) checks its current data.")
+        .hint("Run REINDEX INDEX on the index; winnow.verify(index) checks its current data.")
         .detail_log(format!("{e:?}"))
         .raise()
 }

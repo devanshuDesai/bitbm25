@@ -1,4 +1,4 @@
-//! A build's working files (`bitbm25::Scratch`) over fd.c: Postgres's own temporary files, so
+//! A build's working files (`winnow::Scratch`) over fd.c: Postgres's own temporary files, so
 //! `temp_tablespaces`, `temp_file_limit`, `log_temp_files` and `pg_stat_database` hold for them.
 //! Not a BufFile, which is split at 1 GB: a run is mapped whole.
 //!
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
-use bitbm25::{Scratch, ScratchFile, Segment};
+use winnow::{Scratch, ScratchFile, Segment};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
@@ -108,7 +108,7 @@ impl TempFiles {
 impl Scratch for TempFiles {
     fn create(&self) -> io::Result<Box<dyn ScratchFile>> {
         let file = Box::new(self.file());
-        crate::inject::injection_point(c"bitbm25-build-merge-file");
+        crate::inject::injection_point(c"winnow-build-merge-file");
         Ok(file)
     }
 }
@@ -119,7 +119,7 @@ pub(crate) struct RunFiles(pub(crate) TempFiles);
 impl Scratch for RunFiles {
     fn create(&self) -> io::Result<Box<dyn ScratchFile>> {
         let file = Box::new(self.0.file());
-        crate::inject::injection_point(c"bitbm25-build-run-file");
+        crate::inject::injection_point(c"winnow-build-run-file");
         Ok(file)
     }
 }
@@ -221,7 +221,7 @@ impl ScratchFile for TempFile {
 fn holding(f: impl FnOnce()) {
     // SAFETY: this backend's counter, as HOLD_INTERRUPTS raises it.
     unsafe { pg_sys::InterruptHoldoffCount += 1 };
-    crate::inject::injection_point(c"bitbm25-build-file-closing");
+    crate::inject::injection_point(c"winnow-build-file-closing");
     f();
     // SAFETY: as RESUME_INTERRUPTS lowers it.
     unsafe { pg_sys::InterruptHoldoffCount -= 1 };

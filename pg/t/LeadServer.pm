@@ -1,7 +1,7 @@
 # The Lead server t/030 to t/033 compare with: the one LEAD_PORT names, reached on 127.0.0.1 as
 # user postgres with password LEAD_PASSWORD (default "fixtures"), whatever PG variables the
 # environment holds. Each test works in a database it creates for the run,
-# bitbm25_lead_<pid>_<epoch>, and drops it when the test exits, passed or failed, so it never
+# winnow_lead_<pid>_<epoch>, and drops it when the test exits, passed or failed, so it never
 # creates, alters or drops anything in a database it didn't create. Sessions
 # run at client_min_messages = warning: stderr carries warnings and errors only, which the tests
 # read as Lead's errors (in the new database every DROP TABLE IF EXISTS raises a NOTICE).
@@ -17,7 +17,7 @@ my @created;
 # Creates the run's database; dies if it can't, leaving any database of that name alone.
 sub new {
 	my ($class) = @_;
-	my $self = bless { port => $ENV{LEAD_PORT}, password => $ENV{LEAD_PASSWORD} // 'fixtures', db => "bitbm25_lead_$$\_" . time }, $class;
+	my $self = bless { port => $ENV{LEAD_PORT}, password => $ENV{LEAD_PASSWORD} // 'fixtures', db => "winnow_lead_$$\_" . time }, $class;
 	my (undef, $err, $ok) = $self->psql('postgres', "CREATE DATABASE $self->{db}");
 	die "could not create database $self->{db} on the Lead server at port $self->{port}: $err" unless $ok;
 	push @created, $self;

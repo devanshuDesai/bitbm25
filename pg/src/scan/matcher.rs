@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bitbm25::{Part, Pred, Schema, Search, Truth};
+use winnow::{Part, Pred, Schema, Search, Truth};
 use pgrx::prelude::*;
 
 use crate::descriptor::Descriptor;
@@ -31,7 +31,7 @@ pub(crate) struct BatchSource {
     pub(crate) desc: Arc<Descriptor>,
     pub(crate) schema: Arc<Schema>,
     pub(crate) pred: Pred,
-    pub(crate) stats: bitbm25::CollectionStats,
+    pub(crate) stats: winnow::CollectionStats,
     /// Several sources: each logical leaf's engine leaf in `pred` (this source's leaves only).
     pub(crate) engine_idx: Vec<Option<usize>>,
 }
@@ -145,7 +145,7 @@ impl Batches {
             }
             // a leaf's build error was raised at its text by `start`'s statistics search, over the
             // same predicate and schema, before any batch runs
-            let search = |s: &Open, b: bitbm25::Builder| {
+            let search = |s: &Open, b: winnow::Builder| {
                 let seg = b.finish().unwrap_or_else(raise);
                 Search::in_schema(s.src.schema.clone(), vec![Part::new(seg, None)], s.src.pred.clone()).unwrap_or_else(raise).with_stats(s.src.stats.clone())
             };

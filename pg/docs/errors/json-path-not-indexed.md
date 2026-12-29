@@ -18,11 +18,11 @@ The message names the path. A path of more than 20 keys is past the depth limit;
 
 ## Fix
 
-Index the expression as its own column, e.g. `CREATE INDEX ON t USING bitbm25 (((meta->>'k')))`, and search that.
+Index the expression as its own column, e.g. `CREATE INDEX ON t USING winnow (((meta->>'k')))`, and search that.
 
 ## Example
 
 ```
 ERROR:  jsonb path {a,b} is past the index's discovery limits (depth 20, 1,000 paths)
-HINT:  Index the expression ((meta->>'k')) as its own column.  See bitbm25 error json-path-not-indexed.
+HINT:  Index the expression ((meta->>'k')) as its own column.  See winnow error json-path-not-indexed.
 ```

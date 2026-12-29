@@ -21,7 +21,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-bitbm25 = { path = "$REPO", default-features = false }
+winnow = { path = "$REPO", default-features = false }
 
 [workspace]
 

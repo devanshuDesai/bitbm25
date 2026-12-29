@@ -2,7 +2,7 @@
 
 ## Message
 
-bitbm25 indexes are only supported on tables that use the heap access method
+winnow indexes are only supported on tables that use the heap access method
 
 ## SQLSTATE
 
@@ -23,6 +23,6 @@ Index a heap table.
 ## Example
 
 ```
-ERROR:  bitbm25 indexes are only supported on tables that use the heap access method
-HINT:  Index a heap table (the default table access method).  See bitbm25 error table-access-method.
+ERROR:  winnow indexes are only supported on tables that use the heap access method
+HINT:  Index a heap table (the default table access method).  See winnow error table-access-method.
 ```

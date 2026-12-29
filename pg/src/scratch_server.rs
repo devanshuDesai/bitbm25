@@ -1,7 +1,7 @@
 //! The server-wide scratch meter (measure builds; write-path I8, RC-I7, I10, review finding 8):
 //! the bytes every backend's and worker's scratch files hold, summed in one named dynamic shared
 //! memory segment (`GetNamedDSMSegment`, PostgreSQL 17 and up, no preload), read by
-//! `bitbm25.measure_scratch_server(reset)`.
+//! `winnow.measure_scratch_server(reset)`.
 //!
 //! The engine tells the process's observer every change in the bytes its scratch files hold, on
 //! whatever thread makes it, so the observer only adds to atomics and never calls PostgreSQL. It is
@@ -11,7 +11,7 @@
 //! scratch (the inserter's attempt, `ambulkdelete`, `amvacuumcleanup`, `ambuild` and a parallel
 //! build's worker) calls `attach` again: it attaches a process that is not attached yet (a
 //! preloaded library's backend, which `_PG_init` never reached) and reports what that process grew
-//! before, and in test builds `bitbm25.test_skip_scratch_attach` makes it skip counting instead.
+//! before, and in test builds `winnow.test_skip_scratch_attach` makes it skip counting instead.
 //!
 //! What is counted is what the process gave to `live`. Growth that is not counted (a skipped
 //! attach, or a process with no segment yet) goes to `missed`, in the segment at once when the
@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, Ordering::{
 use pgrx::prelude::*;
 
 /// The segment's name in the DSM registry.
-const SEGMENT: &std::ffi::CStr = c"bitbm25_scratch_server";
+const SEGMENT: &std::ffi::CStr = c"winnow_scratch_server";
 
 /// What every process adds to: the segment's whole content.
 #[repr(C)]
@@ -89,7 +89,7 @@ pub(crate) struct Meter {
     mine: AtomicI64,
     /// Bytes grown while there was no segment to tell, for the next attach or the exit.
     unreported: AtomicU64,
-    /// Growth is not counted: the control of `bitbm25.test_skip_scratch_attach`, set by an entry
+    /// Growth is not counted: the control of `winnow.test_skip_scratch_attach`, set by an entry
     /// point. Test builds alone set it.
     skipping: AtomicBool,
 }
@@ -225,7 +225,7 @@ unsafe extern "C-unwind" fn at_exit(_code: std::ffi::c_int, _arg: pg_sys::Datum)
 /// report, and attaches the segment unless the library is loading into the postmaster (a
 /// preloaded library's backends attach at their first entry point instead).
 pub(crate) fn install() {
-    ::bitbm25::set_scratch_observer(observer);
+    ::winnow::set_scratch_observer(observer);
     // SAFETY: a callback for this process's exit; it takes no argument.
     unsafe { pg_sys::before_shmem_exit(Some(at_exit), pg_sys::Datum::from(0usize)) };
     // SAFETY: a plain read of the flag the postmaster sets while it loads preloaded libraries.
@@ -236,14 +236,14 @@ pub(crate) fn install() {
 
 /// An entry point that may write scratch (the inserter's attempt, `ambulkdelete`, `amvacuumcleanup`,
 /// `ambuild`, a parallel build's worker): this process counts into the server's segment from here.
-/// Test builds: with `bitbm25.test_skip_scratch_attach` on it counts nothing, and what the entry
+/// Test builds: with `winnow.test_skip_scratch_attach` on it counts nothing, and what the entry
 /// grows goes to `missed` (the control that shows a missing attach is seen).
 pub(crate) fn scratch_server_attach() {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     {
         let skip = crate::mutations::TEST_SKIP_SCRATCH_ATTACH.get();
         if skip {
-            crate::mutations::mark("bitbm25-mutation:test_skip_scratch_attach");
+            crate::mutations::mark("winnow-mutation:test_skip_scratch_attach");
         }
         METER.skipping(skip);
     }
@@ -252,7 +252,7 @@ pub(crate) fn scratch_server_attach() {
     }
 }
 
-/// `bitbm25.measure_scratch_server(reset)`: the server's (live, peak) as of now, or with `reset` the
+/// `winnow.measure_scratch_server(reset)`: the server's (live, peak) as of now, or with `reset` the
 /// first reading of the interval it starts. Raises `scratch-meter-incomplete` while bytes were
 /// missed, and after a reset that could not clear them.
 pub(crate) fn reading(reset: bool) -> (i64, i64) {
@@ -267,7 +267,7 @@ pub(crate) fn reading(reset: bool) -> (i64, i64) {
                 PgLogLevel::ERROR,
                 PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
                 format!("scratch-meter-incomplete: {missed} bytes of scratch growth were not counted since the meter's last reset"),
-                "Run bitbm25.measure_scratch_server(true) when no session is writing scratch; it clears this only then."
+                "Run winnow.measure_scratch_server(true) when no session is writing scratch; it clears this only then."
             );
             unreachable!("ereport(ERROR) does not return")
         }

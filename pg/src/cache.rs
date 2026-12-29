@@ -1,7 +1,7 @@
 //! Cache files (spec "Cache files"): each segment's bytes copied once from its pages into a file
 //! every backend maps, so the only in-memory copy is the OS page cache.
 //!
-//! `$PGDATA/bitbm25_cache/<tablespace>/<database>/<relfilenumber>-<incarnation>/<chain>-<crc>.seg`
+//! `$PGDATA/winnow_cache/<tablespace>/<database>/<relfilenumber>-<incarnation>/<chain>-<crc>.seg`
 //! (an unlogged index's directory also names the server's start, `-<start>`). A stamp file holds
 //! the cluster's system identifier, its timeline and how durable its files are (`fsync`); when any
 //! of them changes (a restored backup, PITR, promotion, pg_rewind; `fsync` turned on or off; under
@@ -46,7 +46,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use bitbm25::Segment;
+use winnow::Segment;
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
@@ -56,7 +56,7 @@ use crate::page::meta::read_meta;
 use crate::page::stamp::Kind;
 
 /// The cache's root, relative to the data directory (every backend's working directory).
-pub(crate) const ROOT: &str = "bitbm25_cache";
+pub(crate) const ROOT: &str = "winnow_cache";
 
 /// The cache files this backend has mapped and built (`ensure`), so far: an instrumented scan
 /// reads them before and after it opens its views (`EXPLAIN ANALYZE`'s `Cache Files Mapped` and
@@ -112,9 +112,9 @@ fn register_events() {
     // registering the name once for the cluster.
     match crate::diag::catching(|| unsafe {
         [
-            pg_sys::WaitEventExtensionNew(c"Bitbm25CacheFileWrite".as_ptr()),
-            pg_sys::WaitEventExtensionNew(c"Bitbm25CacheFileSync".as_ptr()),
-            pg_sys::WaitEventExtensionNew(c"Bitbm25StructureLock".as_ptr()),
+            pg_sys::WaitEventExtensionNew(c"WinnowCacheFileWrite".as_ptr()),
+            pg_sys::WaitEventExtensionNew(c"WinnowCacheFileSync".as_ptr()),
+            pg_sys::WaitEventExtensionNew(c"WinnowStructureLock".as_ptr()),
         ]
     }) {
         Ok(ids) => {
@@ -122,7 +122,7 @@ fn register_events() {
                 slot.store(id, Relaxed);
             }
         }
-        Err(e) => pgrx::log!("bitbm25: the extension's wait events are reported as Extension: {e}"),
+        Err(e) => pgrx::log!("winnow: the extension's wait events are reported as Extension: {e}"),
     }
 }
 
@@ -150,7 +150,7 @@ fn event_info(e: Event) -> u32 {
     }
 }
 
-/// The wait event an inserter polling for the structure lock reports, `Bitbm25StructureLock`
+/// The wait event an inserter polling for the structure lock reports, `WinnowStructureLock`
 /// (registered first, with the cache's events).
 pub(crate) fn structure_wait_event() -> u32 {
     register_events();
@@ -169,7 +169,7 @@ fn waiting<T>(e: Event, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// A cache file being written: each write reports `Bitbm25CacheFileWrite`.
+/// A cache file being written: each write reports `WinnowCacheFileWrite`.
 struct Reported(File);
 
 impl Write for Reported {
@@ -204,7 +204,7 @@ fn sync_fd(fd: i32) -> io::Result<()> {
 fn sync_removal(dir: &Path) {
     match sync_dir(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            pgrx::log!("bitbm25: could not sync {} after removing cache files ({e}); a crash of the operating system soon could bring them back", dir.display())
+            pgrx::log!("winnow: could not sync {} after removing cache files ({e}); a crash of the operating system soon could bring them back", dir.display())
         }
         _ => {}
     }
@@ -220,7 +220,7 @@ pub(crate) fn sync_index_dir(rel: &PgRelation) {
     }
     let dir = index_dir(rel, read_meta(rel).incarnation);
     if let Err(e) = sync_dir(&dir) {
-        pgrx::log!("bitbm25: could not sync the cache directory {} ({e}); its files stay (their bytes were synced before they were renamed into place)", dir.display());
+        pgrx::log!("winnow: could not sync the cache directory {} ({e}); its files stay (their bytes were synced before they were renamed into place)", dir.display());
     }
 }
 
@@ -293,7 +293,7 @@ pub(crate) enum StampAt {
 
 /// R19's stamp rule, read-only: the cache's STAMP names this cluster history and durability. It
 /// never writes and never wipes (the next `check_stamp_file` does): the inserter's merge asks it,
-/// and a mismatch leaves the cache alone. Test builds: `bitbm25.test_stamp_mismatch` fails it at
+/// and a mismatch leaves the cache alone. Test builds: `winnow.test_stamp_mismatch` fails it at
 /// the check it names ('plan', 'draft'), the file untouched.
 pub(crate) fn stamp_matches(at: StampAt) -> bool {
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -436,7 +436,7 @@ pub(crate) fn checksum_matches(seg: &Segment, e: &SegmentEntry, scope: Scope, st
         // the diagnostic build (never packaged): R31's input check compiled out, t/054's negative
         // control; it reads nothing, so it counts nothing
         let _ = (seg, e, scope, stop);
-        std::hint::black_box("bitbm25-mutation:diag_skip_input_crc");
+        std::hint::black_box("winnow-mutation:diag_skip_input_crc");
         return Some(true);
     }
     #[cfg(not(feature = "diag_skip_input_crc"))]
@@ -544,7 +544,7 @@ pub(crate) fn prune_slots(rel: &PgRelation, live: &[SegmentEntry], halt: &mut im
 /// queries the damaged bytes again.
 pub(crate) fn remove_damaged(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) {
     let path = segment_path(rel, incarnation, e);
-    pgrx::log!("bitbm25: removing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
+    pgrx::log!("winnow: removing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
     if fs::remove_file(&path).is_ok() && permanent(rel) {
         sync_removal(path.parent().expect("a file in a directory"));
     }
@@ -591,7 +591,7 @@ pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, e: &
     register_events();
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
-    let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
+    let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} winnow cache file {}", path.display()), err) };
     // a header of another length or row count is another segment's (a copy of a data directory can
     // hold one: docs/operations.md), and as damaged
     let open = || {
@@ -625,7 +625,7 @@ pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, e: &
             Err(err) => {
                 // (left in place: the build replaces it if it still finds it damaged, and uses a
                 // file another builder put there since)
-                pgrx::log!("bitbm25: rebuilding damaged cache file {}: {err}", path.display());
+                pgrx::log!("winnow: rebuilding damaged cache file {}: {err}", path.display());
             }
         }
         match build(rel, blocks, e, &path) {
@@ -846,7 +846,7 @@ pub(crate) fn install<'g>(held: &'g StructureGuard, segments: impl IntoIterator<
             };
             match r {
                 Ok(()) => installed.paths.push(path),
-                Err(err) => pgrx::log!("bitbm25: could not write the cache file {} of a segment being published ({err}); the first query that needs it builds it", path.display()),
+                Err(err) => pgrx::log!("winnow: could not write the cache file {} of a segment being published ({err}); the first query that needs it builds it", path.display()),
             }
         }
         ready.push(Publishable(e));
@@ -889,7 +889,7 @@ fn clear(rel: &PgRelation, path: &Path) {
         }
         fail(&format!("remove {}", path.display()), e);
     }
-    pgrx::log!("bitbm25: removed the cache file {}, which a crash had left under a chain id now handed out again", path.display());
+    pgrx::log!("winnow: removed the cache file {}, which a crash had left under a chain id now handed out again", path.display());
     if permanent(rel) {
         let dir = path.parent().expect("a file in a directory");
         match sync_dir(dir).map_err(|e| vanished(path, e)) {
@@ -997,7 +997,7 @@ impl Drop for Temp {
 pub(crate) fn heap_after_disarming(n: usize) -> usize {
     let before = crate::measure::live_heap();
     for i in 0..n {
-        let t = Temp(PathBuf::from(format!("/nonexistent/bitbm25-disarm-test/{i:08}.tmp")));
+        let t = Temp(PathBuf::from(format!("/nonexistent/winnow-disarm-test/{i:08}.tmp")));
         drop(t.disarm());
     }
     crate::measure::live_heap().saturating_sub(before)
@@ -1094,7 +1094,7 @@ fn copy_out(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) -> Res
         // the index's pages are damaged, not the file: corruption, as verify reports it
         crate::verify::corrupt(rel, "segment", &e.chain, "its bytes differ from what was written (CRC)".into());
     }
-    crate::inject::injection_point(c"bitbm25-cache-build-after-copy");
+    crate::inject::injection_point(c"winnow-cache-build-after-copy");
     Ok((temp, file))
 }
 
@@ -1106,7 +1106,7 @@ pub(crate) fn map_or_build(rel: &PgRelation, incarnation: u64, blocks: u32, e: &
     register_events();
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
-    let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
+    let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} winnow cache file {}", path.display()), err) };
     let mut last = None;
     for _ in 0..8 {
         match File::open(&path).map(|f| map_file(&f)).map_err(|err| vanished(&path, err)) {
@@ -1203,7 +1203,7 @@ fn publish(temp: Temp, mine: (Segment, Option<FileId>), path: &Path, expect: (u6
             Ok(got) if got == expect => Ok((theirs.0, theirs.1, false)),
             Ok(_) => {
                 drop(theirs);
-                pgrx::log!("bitbm25: replacing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
+                pgrx::log!("winnow: replacing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
                 at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?;
                 drop(temp.disarm());
                 Ok((mine.0, mine.1, true))
@@ -1274,7 +1274,7 @@ fn rename_into(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(tmp, path).map_err(|e| vanished(path, e))
 }
 
-/// Reads `path` through (`bitbm25.prewarm`), so its pages are in the OS cache: `posix_fadvise`
+/// Reads `path` through (`winnow.prewarm`), so its pages are in the OS cache: `posix_fadvise`
 /// `WILLNEED` first where the platform has it (not macOS), then the bytes in 1 MB reads,
 /// interrupts checked between. Returns the bytes read.
 pub(crate) fn read_through(path: &Path) -> io::Result<u64> {
@@ -1301,7 +1301,7 @@ pub(crate) fn read_through(path: &Path) -> io::Result<u64> {
     }
 }
 
-/// The CRC32 of a cache file's bytes, if it exists (for `bitbm25.verify`).
+/// The CRC32 of a cache file's bytes, if it exists (for `winnow.verify`).
 pub(crate) fn file_crc(path: &Path) -> Option<io::Result<u32>> {
     let mut f = match File::open(path) {
         Ok(f) => f,
@@ -1359,7 +1359,7 @@ pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, listed: &[SegmentEntry],
     }
     LAST.store(now, Relaxed);
     if let Err(e) = crate::diag::catching(|| sweep_now(rel, incarnation, listed, force)) {
-        pgrx::log!("bitbm25: could not sweep the cache of index {}: {e}", rel.name());
+        pgrx::log!("winnow: could not sweep the cache of index {}: {e}", rel.name());
     }
 }
 
@@ -1430,7 +1430,7 @@ fn databases_due() -> bool {
 /// database's directory in a tablespace before the first relation's file there, so a cache without one is
 /// nobody's, unless the whole tablespace is away (`database_gone`). Then, in the other databases, the
 /// directory of each index whose file is gone (`indexes_gone`): dropped, or moved to another tablespace,
-/// with no other bitbm25 index beside it whose queries would sweep; and the database's own, once empty. (A
+/// with no other winnow index beside it whose queries would sweep; and the database's own, once empty. (A
 /// backend about to use a directory that goes empty makes it again: `vanished`.) It costs a listing of the
 /// root and of each tablespace's and each database's directory, and a `stat` for each database and each
 /// index that has a cache.
@@ -1545,7 +1545,7 @@ fn remove_unlisted(rel: &PgRelation, dir: &Path, files: &[PathBuf]) {
         return;
     }
     let Some(_guard) = structure_lock(rel, false) else { return };
-    crate::inject::injection_point(c"bitbm25-sweep-reread");
+    crate::inject::injection_point(c"winnow-sweep-reread");
     let meta = read_meta(rel);
     let m = read_manifest(rel, &meta);
     let listed: Vec<PathBuf> = m.segments.iter().map(|e| segment_path(rel, meta.incarnation, e)).collect();
@@ -1582,7 +1582,7 @@ mod tests {
     /// same name never write into one file (review M9).
     #[test]
     fn create_temp_never_reuses_a_name() {
-        let dir = std::env::temp_dir().join(format!("bitbm25-excl-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("winnow-excl-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("3.seg.tmp.1.2.3");
         fs::write(&path, b"someone's").unwrap();
@@ -1636,7 +1636,7 @@ mod tests {
     /// The cache directory is removed (a wipe; before cleanup-1 item 11, another backend's sweep
     /// of a relation it couldn't see) while this backend creates its temporary file there or
     /// renames it into place. APFS fails either with EINVAL, not ENOENT, and the query raised
-    /// 58030 (`could not build bitbm25 cache file`, os error 22: `create`, then `rename`). Both
+    /// 58030 (`could not build winnow cache file`, os error 22: `create`, then `rename`). Both
     /// must read as the directory vanishing (NotFound), which `ensure` retries.
     #[test]
     fn create_in_a_vanishing_directory_reads_as_not_found() {
@@ -1652,7 +1652,7 @@ mod tests {
         const ENOUGH: u32 = 20;
         const LIMIT: Duration = Duration::from_secs(20);
         let not_found = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
-        let dir = std::env::temp_dir().join(format!("bitbm25-vanishing-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("winnow-vanishing-{name}-{}", std::process::id()));
         let (tmp, path) = (dir.join("3-1.seg.tmp"), dir.join("3-1.seg"));
         let einval = || io::Error::from_raw_os_error(22);
 
@@ -1701,7 +1701,7 @@ mod tests {
                 let missed = format!("the sweep never removed the directory under a {at} in {LIMIT:?}: that race wasn't run");
                 assert!(!cfg!(target_os = "macos"), "{missed}");
                 // not eprintln, whose output the harness hides when a test passes
-                let _ = writeln!(io::stderr(), "bitbm25 {name} test: {missed}");
+                let _ = writeln!(io::stderr(), "winnow {name} test: {missed}");
             }
         }
     }
@@ -1711,7 +1711,7 @@ mod tests {
     #[test]
     fn link_into_never_replaces_a_file() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("bitbm25-link-into-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("winnow-link-into-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("3-1.seg");
@@ -1744,7 +1744,7 @@ mod tests {
             .collect();
         want.push(("EEXIST", io::Error::from_raw_os_error(17), LinkFailed::Taken));
         want.push(("ENOENT", io::Error::from_raw_os_error(2), LinkFailed::Gone));
-        want.push(("a directory vanished", vanished(Path::new("/nonexistent-bitbm25/3-1.seg"), io::Error::from_raw_os_error(22)), LinkFailed::Gone));
+        want.push(("a directory vanished", vanished(Path::new("/nonexistent-winnow/3-1.seg"), io::Error::from_raw_os_error(22)), LinkFailed::Gone));
         let wrong: Vec<String> = want
             .into_iter()
             .filter_map(|(name, e, want)| {

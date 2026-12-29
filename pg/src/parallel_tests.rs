@@ -10,13 +10,13 @@ mod tests {
     fn force_parallel(w: i32) {
         Spi::run(&format!(
             "SET max_parallel_workers_per_gather = {w}; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;
-             SET min_parallel_table_scan_size = 0; SET bitbm25.max_parallel_workers = {w}; SET bitbm25.parallel_min_matches = 0"
+             SET min_parallel_table_scan_size = 0; SET winnow.max_parallel_workers = {w}; SET winnow.parallel_min_matches = 0"
         ))
         .unwrap();
     }
 
     /// t(id, body, note, n): 20,000 rows of words w0–w99 (`note` 'x' on every 50th row, uncovered),
-    /// a bitbm25 index on (body, n) built into 8 segments.
+    /// a winnow index on (body, n) built into 8 segments.
     fn t_table() {
         t_table_with("");
     }
@@ -28,7 +28,7 @@ mod tests {
              INSERT INTO t SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100, CASE WHEN g % 50 = 0 THEN 'x' END, g % 37
                FROM generate_series(1, 20000) g;
              ANALYZE t; SET maintenance_work_mem = '64MB';
-             CREATE INDEX t_idx ON t USING bitbm25 (body, n) WITH (tokenizer = 'whitespace', target_segment_count = 8{with})"
+             CREATE INDEX t_idx ON t USING winnow (body, n) WITH (tokenizer = 'whitespace', target_segment_count = 8{with})"
         ))
         .unwrap();
         assert_eq!(crate::testing::manifest_of("t_idx").segments.len(), 8);
@@ -59,13 +59,13 @@ mod tests {
 
     // ---- Task B2: markers and partial paths ----
 
-    /// Every function a bitbm25 query calls is `PARALLEL SAFE` (spec §3): Postgres decides
+    /// Every function a winnow query calls is `PARALLEL SAFE` (spec §3): Postgres decides
     /// `parallelModeOK` from them before the scan is planned.
     #[pg_test]
     fn functions_parallel_safe() {
         let names = [
-            "bitbm25_match",
-            "bitbm25_match_array",
+            "winnow_match",
+            "winnow_match_array",
             "match_bound",
             "score",
             "score_bound",
@@ -82,7 +82,7 @@ mod tests {
             c.select(
                 &format!(
                     "SELECT p.proname::text, count(*), count(*) FILTER (WHERE p.proparallel = 's') FROM pg_proc p
-                      WHERE p.proname IN ({list}) AND p.pronamespace IN ('bitbm25'::regnamespace, (SELECT pronamespace FROM pg_proc WHERE proname = 'bitbm25_match'))
+                      WHERE p.proname IN ({list}) AND p.pronamespace IN ('winnow'::regnamespace, (SELECT pronamespace FROM pg_proc WHERE proname = 'winnow_match'))
                       GROUP BY 1 ORDER BY 1"
                 ),
                 None,
@@ -111,11 +111,11 @@ mod tests {
         force_parallel(4);
         let p = plan_of("SELECT id FROM t WHERE body ==> 'w1'");
         assert!(p.contains("Gather\n") || p.starts_with("Gather"), "{p}");
-        assert!(p.contains("Parallel Custom Scan (bitbm25)") && p.contains("Workers Planned: 4"), "{p}");
-        let p = plan_of("SELECT id FROM t WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
-        assert!(p.contains("Gather Merge") && p.contains("Parallel Custom Scan (bitbm25)") && p.contains("Workers Planned: 4"), "{p}");
+        assert!(p.contains("Parallel Custom Scan (winnow)") && p.contains("Workers Planned: 4"), "{p}");
+        let p = plan_of("SELECT id FROM t WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC LIMIT 10");
+        assert!(p.contains("Gather Merge") && p.contains("Parallel Custom Scan (winnow)") && p.contains("Workers Planned: 4"), "{p}");
         let p = plan_of("SELECT id FROM t WHERE body ==> 'w1' OR note = 'x'");
-        assert!(p.contains("Parallel Custom Scan (bitbm25)") && p.contains("Mode: matcher"), "{p}");
+        assert!(p.contains("Parallel Custom Scan (winnow)") && p.contains("Mode: matcher"), "{p}");
     }
 
     /// No partial path where the scan must stay serial (spec §3, R6, R14): each query plans
@@ -128,15 +128,15 @@ mod tests {
              INSERT INTO authors SELECT g, 'a' || g FROM generate_series(0, 36) g;
              CREATE TABLE t2 (id int, a text, b text);
              INSERT INTO t2 SELECT g, 'w' || g % 10, 'w' || g % 7 FROM generate_series(1, 20000) g;
-             CREATE INDEX t2_a ON t2 USING bitbm25 (a) WITH (tokenizer = 'whitespace', target_segment_count = 8);
-             CREATE INDEX t2_b ON t2 USING bitbm25 (b) WITH (tokenizer = 'whitespace', target_segment_count = 8);
+             CREATE INDEX t2_a ON t2 USING winnow (a) WITH (tokenizer = 'whitespace', target_segment_count = 8);
+             CREATE INDEX t2_b ON t2 USING winnow (b) WITH (tokenizer = 'whitespace', target_segment_count = 8);
              CREATE TABLE t1 (id int, body text);
              INSERT INTO t1 SELECT id, body FROM t;
-             CREATE INDEX t1_idx ON t1 USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+             CREATE INDEX t1_idx ON t1 USING winnow (body) WITH (tokenizer = 'whitespace');
              ANALYZE",
         )
         .unwrap();
-        let top = "SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1' ORDER BY 2 DESC, id LIMIT 10";
+        let top = "SELECT id, winnow.score(ctid) FROM t WHERE body ==> 'w1' ORDER BY 2 DESC, id LIMIT 10";
         let check = |what: &str, sql: &str, settings: &str| {
             force_parallel(4);
             Spi::run(settings).unwrap();
@@ -155,27 +155,27 @@ mod tests {
         // row scan (156.4), even with no parallel costs; it is made from the relation's row path,
         // which a Gather over the partial one evicts from `pathlist`
         check("count(*), the count scan", "SELECT count(*) FROM t WHERE body ==> 'w1'", "");
-        assert!(plan_of("SELECT count(*) FROM t WHERE body ==> 'w1'").contains("Custom Scan (bitbm25 count)"));
+        assert!(plan_of("SELECT count(*) FROM t WHERE body ==> 'w1'").contains("Custom Scan (winnow count)"));
         check("two indexes", "SELECT id FROM t2 WHERE a ==> 'w1' AND b ==> 'w2'", "");
         check(
             "a LATERAL scan per outer row",
-            "SELECT o.q, x.id FROM (VALUES ('w1'), ('w2')) o(q) CROSS JOIN LATERAL (SELECT id FROM t WHERE body ==> o.q ORDER BY bitbm25.score(ctid) DESC, id LIMIT 3) x",
+            "SELECT o.q, x.id FROM (VALUES ('w1'), ('w2')) o(q) CROSS JOIN LATERAL (SELECT id FROM t WHERE body ==> o.q ORDER BY winnow.score(ctid) DESC, id LIMIT 3) x",
             "",
         );
-        check("max_score", "SELECT id, bitbm25.max_score(ctid) FROM t WHERE body ==> 'w1'", "");
-        check("too few matches", top, "SET bitbm25.parallel_min_matches = 1000000");
-        check("no bitbm25 workers", top, "SET bitbm25.max_parallel_workers = 0");
-        check("one segment", "SELECT id, bitbm25.score(ctid) FROM t1 WHERE body ==> 'w1' ORDER BY 2 DESC, id LIMIT 10", "");
-        check("a scored join", "SELECT t.id, a.name FROM t JOIN authors a ON a.id = t.n WHERE t.body ==> 'w1' ORDER BY bitbm25.score(t.ctid) DESC, t.id LIMIT 10", "");
+        check("max_score", "SELECT id, winnow.max_score(ctid) FROM t WHERE body ==> 'w1'", "");
+        check("too few matches", top, "SET winnow.parallel_min_matches = 1000000");
+        check("no winnow workers", top, "SET winnow.max_parallel_workers = 0");
+        check("one segment", "SELECT id, winnow.score(ctid) FROM t1 WHERE body ==> 'w1' ORDER BY 2 DESC, id LIMIT 10", "");
+        check("a scored join", "SELECT t.id, a.name FROM t JOIN authors a ON a.id = t.n WHERE t.body ==> 'w1' ORDER BY winnow.score(t.ctid) DESC, t.id LIMIT 10", "");
         // R6: the bound calls would be evaluated above the Gather
-        check("an ordered aggregate", "SELECT array_agg(id ORDER BY bitbm25.score(ctid), id) FROM t WHERE body ==> 'w1'", "");
-        check("an ordered-set aggregate", "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY bitbm25.score(ctid)) FROM t WHERE body ==> 'w1'", "");
-        check("a DISTINCT aggregate", "SELECT count(DISTINCT bitbm25.score(ctid)) FROM t WHERE body ==> 'w1'", "");
-        check("a window", "SELECT id, sum(bitbm25.score(ctid)) OVER () FROM t WHERE body ==> 'w1'", "");
-        check("HAVING", "SELECT n, max(bitbm25.score(ctid)) FROM t WHERE body ==> 'w1' GROUP BY n HAVING max(bitbm25.score(ctid)) > 1", "");
-        check("pagination", "SELECT id, bitbm25.score(ctid) s, count(*) OVER () FROM t WHERE body ==> 'w1' ORDER BY s DESC, id LIMIT 10", "");
-        check("GROUP BY a key", "SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1' GROUP BY id", "");
-        check("a volatile target", "SELECT bitbm25.score(ctid) + random() FROM t WHERE body ==> 'w1' ORDER BY 1", "");
+        check("an ordered aggregate", "SELECT array_agg(id ORDER BY winnow.score(ctid), id) FROM t WHERE body ==> 'w1'", "");
+        check("an ordered-set aggregate", "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY winnow.score(ctid)) FROM t WHERE body ==> 'w1'", "");
+        check("a DISTINCT aggregate", "SELECT count(DISTINCT winnow.score(ctid)) FROM t WHERE body ==> 'w1'", "");
+        check("a window", "SELECT id, sum(winnow.score(ctid)) OVER () FROM t WHERE body ==> 'w1'", "");
+        check("HAVING", "SELECT n, max(winnow.score(ctid)) FROM t WHERE body ==> 'w1' GROUP BY n HAVING max(winnow.score(ctid)) > 1", "");
+        check("pagination", "SELECT id, winnow.score(ctid) s, count(*) OVER () FROM t WHERE body ==> 'w1' ORDER BY s DESC, id LIMIT 10", "");
+        check("GROUP BY a key", "SELECT id, winnow.score(ctid) FROM t WHERE body ==> 'w1' GROUP BY id", "");
+        check("a volatile target", "SELECT winnow.score(ctid) + random() FROM t WHERE body ==> 'w1' ORDER BY 1", "");
     }
 
     /// The plan's top node as `EXPLAIN (FORMAT JSON)` gives it.
@@ -194,7 +194,7 @@ mod tests {
         let same_as_serial = |sql: &str| {
             force_parallel(4);
             let p = plan_of(sql);
-            assert!(p.contains("Custom Scan (bitbm25 count)") && !p.contains("Parallel") && !p.contains("Gather"), "{sql}: {p}");
+            assert!(p.contains("Custom Scan (winnow count)") && !p.contains("Parallel") && !p.contains("Gather"), "{sql}: {p}");
             let par = top_node(sql);
             Spi::run("SET max_parallel_workers_per_gather = 0").unwrap();
             let serial = top_node(sql);
@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(rows(&values), serial_rows(&values));
     }
 
-    /// A forced multi-index form is the plan (`bitbm25.debug_multi_index`): the partial paths go
+    /// A forced multi-index form is the plan (`winnow.debug_multi_index`): the partial paths go
     /// with 0b's paths.
     #[pg_test]
     fn forced_multi_form_beside_partial_paths() {
@@ -219,15 +219,15 @@ mod tests {
         force_parallel(4);
         // (a residual the primary key's bitmap reads: unforced, the Gather is the cheaper plan)
         let sql = "SELECT id FROM t WHERE body ==> 'w1' AND id < 19000";
-        assert!(plan_of(sql).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(sql));
-        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        assert!(plan_of(sql).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(sql));
+        Spi::run("SET winnow.debug_multi_index = 'intersect'").unwrap();
         let p = plan_of(sql);
-        assert!(!p.contains("Parallel") && p.contains("Custom Scan (bitbm25 multi)") && p.contains("t_pkey"), "{p}");
+        assert!(!p.contains("Parallel") && p.contains("Custom Scan (winnow multi)") && p.contains("t_pkey"), "{p}");
         assert_eq!(sorted(rows(sql)), sorted(serial_rows(sql)));
     }
 
     /// At Postgres's default `max_parallel_workers_per_gather = 2` and the registered
-    /// `bitbm25.max_parallel_workers = 0`, plans are W3's (pinned), joins included: the markers
+    /// `winnow.max_parallel_workers = 0`, plans are W3's (pinned), joins included: the markers
     /// make `parallelModeOK` true for every `==>` statement, so a join may now gather another table.
     #[pg_test]
     fn plain_plans_unchanged() {
@@ -241,7 +241,7 @@ mod tests {
         )
         .unwrap();
         let w: String = Spi::get_one("SHOW max_parallel_workers_per_gather").unwrap().unwrap();
-        let cap: String = Spi::get_one("SHOW bitbm25.max_parallel_workers").unwrap().unwrap();
+        let cap: String = Spi::get_one("SHOW winnow.max_parallel_workers").unwrap().unwrap();
         assert_eq!((w.as_str(), cap.as_str()), ("2", "0"));
         for (sql, w3) in PINNED {
             assert_eq!(plan_of(sql), *w3, "{sql}");
@@ -252,10 +252,10 @@ mod tests {
     /// that install, `EXPLAIN (COSTS OFF)`.
     const PINNED: [(&str, &str); 5] = [
         (
-            "SELECT id FROM t WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+            "SELECT id FROM t WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC LIMIT 10",
             r#"Limit
   ->  Result
-        ->  Custom Scan (bitbm25) on t
+        ->  Custom Scan (winnow) on t
               Index: t_idx
               Predicate: Leaf 0
               Sort Keys: score DESC
@@ -263,22 +263,22 @@ mod tests {
         ),
         (
             "SELECT count(*) FROM t WHERE body ==> 'w1'",
-            r#"Custom Scan (bitbm25 count)
+            r#"Custom Scan (winnow count)
   Index: t_idx
   Predicate: Leaf 0"#,
         ),
         (
             "SELECT id FROM t WHERE body ==> 'w1' AND n = 3",
-            r#"Custom Scan (bitbm25) on t
+            r#"Custom Scan (winnow) on t
   Filter: (n = 3)
   Index: t_idx
   Predicate: Leaf 0 AND filter Cmp(Eq) on column 0"#,
         ),
         (
-            "SELECT t.id, a.name FROM t JOIN authors a ON a.id = t.n WHERE t.body ==> 'w1' ORDER BY bitbm25.score(t.ctid) DESC LIMIT 10",
+            "SELECT t.id, a.name FROM t JOIN authors a ON a.id = t.n WHERE t.body ==> 'w1' ORDER BY winnow.score(t.ctid) DESC LIMIT 10",
             r#"Limit
   ->  Nested Loop
-        ->  Custom Scan (bitbm25) on t
+        ->  Custom Scan (winnow) on t
               Index: t_idx
               Predicate: Leaf 0
               Sort Keys: score DESC
@@ -294,7 +294,7 @@ mod tests {
   Hash Cond: (big.post_id = t.id)
   ->  Seq Scan on big
   ->  Hash
-        ->  Custom Scan (bitbm25) on t
+        ->  Custom Scan (winnow) on t
               Index: t_idx
               Predicate: Leaf 0"#,
         ),
@@ -357,16 +357,16 @@ mod tests {
         launched(&with_worker(|| Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0[0]["Plan"].clone()))
     }
 
-    /// The bitbm25 node of `EXPLAIN (ANALYZE, FORMAT JSON)`'s plan.
+    /// The winnow node of `EXPLAIN (ANALYZE, FORMAT JSON)`'s plan.
     fn scan_node(sql: &str) -> serde_json::Value {
         fn find(n: &serde_json::Value) -> Option<serde_json::Value> {
-            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("bitbm25")) {
+            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("winnow")) {
                 return Some(n.clone());
             }
             n.get("Plans")?.as_array()?.iter().find_map(find)
         }
         let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0;
-        find(&plan[0]["Plan"]).unwrap_or_else(|| panic!("no bitbm25 node: {plan}"))
+        find(&plan[0]["Plan"]).unwrap_or_else(|| panic!("no winnow node: {plan}"))
     }
 
     /// `sql`'s rows: its first column (int) and its second (real) as bits, in its order.
@@ -385,7 +385,7 @@ mod tests {
 
     /// Every match of `q` in t with its serial score.
     fn score_map(q: &str) -> std::collections::HashMap<i32, u32> {
-        serial_id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> '{q}'")).into_iter().collect()
+        serial_id_scores(&format!("SELECT id, winnow.score(ctid) FROM t WHERE body ==> '{q}'")).into_iter().collect()
     }
 
     /// How a parallel answer must equal the serial one (spec §3 "Results").
@@ -442,11 +442,11 @@ mod tests {
         queries.extend(["w1^2 OR w3".to_string(), "w2^-1 OR w5".to_string()]);
         assert_eq!(queries.len(), 30);
         let shapes = [
-            ("SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> '{q}'", How::Set),
-            ("SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10", How::Tied),
-            ("SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> '{q}' LIMIT 100", How::Any),
-            ("SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> '{q}' ORDER BY n, id LIMIT 50", How::Ordered),
-            ("SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC, id", How::Ordered),
+            ("SELECT id, winnow.score(ctid) FROM t WHERE body ==> '{q}'", How::Set),
+            ("SELECT id, winnow.score(ctid) FROM t WHERE body ==> '{q}' ORDER BY winnow.score(ctid) DESC LIMIT 10", How::Tied),
+            ("SELECT id, winnow.score(ctid) FROM t WHERE body ==> '{q}' LIMIT 100", How::Any),
+            ("SELECT id, winnow.score(ctid) FROM t WHERE body ==> '{q}' ORDER BY n, id LIMIT 50", How::Ordered),
+            ("SELECT id, winnow.score(ctid) FROM t WHERE body ==> '{q}' ORDER BY winnow.score(ctid) DESC, id", How::Ordered),
         ];
         let sql = |shape: &str, q: &str| shape.replace("{q}", q);
         let mut serial = Vec::new();
@@ -457,7 +457,7 @@ mod tests {
         }
         force_parallel(3);
         let first = sql(shapes[0].0, &queries[0]);
-        assert!(plan_of(&first).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(&first));
+        assert!(plan_of(&first).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(&first));
         assert!(workers_launched(&first) >= 1);
         for w in [1, 3, 7] {
             for lead in ["on", "off"] {
@@ -480,13 +480,13 @@ mod tests {
         t_table();
         force_parallel(4);
         let all = score_map("w1");
-        let top = "SELECT id, bitbm25.score(ctid) s FROM t WHERE body ==> 'w1' ORDER BY s DESC LIMIT 20";
+        let top = "SELECT id, winnow.score(ctid) s FROM t WHERE body ==> 'w1' ORDER BY s DESC LIMIT 20";
         let q1 = format!("SELECT id, s FROM ({top}) q ORDER BY id");
-        assert!(plan_of(&q1).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(&q1));
+        assert!(plan_of(&q1).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(&q1));
         assert!(workers_launched(&q1) >= 1);
         same(&q1, How::Tied, &id_scores(&q1), &serial_id_scores(&q1), &all);
-        let q2 = "SELECT id, bitbm25.score(ctid) * 2 FROM t WHERE body ==> 'w1'";
-        assert!(plan_of(q2).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(q2));
+        let q2 = "SELECT id, winnow.score(ctid) * 2 FROM t WHERE body ==> 'w1'";
+        assert!(plan_of(q2).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(q2));
         // (real × integer is double precision: its bits, as a set)
         let doubled = |sql: &str| {
             let mut v: Vec<(i32, u64)> = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f64>(2).unwrap().unwrap().to_bits())).collect());
@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(got, want, "{q2}");
         assert_eq!(got.len(), all.len(), "{q2}");
         let q3 = format!("SELECT (rank() OVER (ORDER BY s DESC))::int, s FROM ({top}) q");
-        assert!(plan_of(&q3).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(&q3));
+        assert!(plan_of(&q3).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(&q3));
         same(&q3, How::Set, &id_scores(&q3), &serial_id_scores(&q3), &all);
     }
 
@@ -514,17 +514,17 @@ mod tests {
              INSERT INTO t SELECT g, CASE WHEN g % 7 = 0 AND g <= 140 THEN 'w1 w1 w1' ELSE 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100 END, NULL, g % 37
                FROM generate_series(1, 20000) g;
              ANALYZE t; SET maintenance_work_mem = '64MB';
-             CREATE INDEX t_idx ON t USING bitbm25 (body, n) WITH (tokenizer = 'whitespace', target_segment_count = 8);
+             CREATE INDEX t_idx ON t USING winnow (body, n) WITH (tokenizer = 'whitespace', target_segment_count = 8);
              ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY seven ON t USING (id % 7 <> 0);
-             CREATE ROLE bitbm25_parallel_reader; GRANT SELECT ON t TO bitbm25_parallel_reader;
-             GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_parallel_reader; SET ROLE bitbm25_parallel_reader",
+             CREATE ROLE winnow_parallel_reader; GRANT SELECT ON t TO winnow_parallel_reader;
+             GRANT USAGE ON SCHEMA winnow TO winnow_parallel_reader; SET ROLE winnow_parallel_reader",
         )
         .unwrap();
         let all = score_map("w1");
         assert!(all.keys().all(|id| id % 7 != 0));
         force_parallel(4);
-        let q = "SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
-        assert!(plan_of(q).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(q));
+        let q = "SELECT id, winnow.score(ctid) FROM t WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC LIMIT 10";
+        assert!(plan_of(q).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(q));
         assert!(workers_launched(q) >= 1);
         for _ in 0..5 {
             same(q, How::Tied, &id_scores(q), &serial_id_scores(q), &all);
@@ -532,18 +532,18 @@ mod tests {
     }
 
     /// The pending part built by its claimant from the leader's entries
-    /// (`bitbm25.parallel_pending_bytes = 0`).
+    /// (`winnow.parallel_pending_bytes = 0`).
     #[pg_test]
     fn parallel_pending_from_entries() {
         t_with_pending();
-        Spi::run("SET bitbm25.parallel_pending_bytes = 0").unwrap();
+        Spi::run("SET winnow.parallel_pending_bytes = 0").unwrap();
         force_parallel(4);
         for q in ["w1", "w2 OR w77", "w20 w40"] {
             let all = score_map(q);
-            let unordered = format!("SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> '{q}'");
+            let unordered = format!("SELECT id, winnow.score(ctid) FROM t WHERE body ==> '{q}'");
             assert!(workers_launched(&unordered) >= 1);
             same(&unordered, How::Set, &id_scores(&unordered), &serial_id_scores(&unordered), &all);
-            let ordered = format!("{unordered} ORDER BY bitbm25.score(ctid) DESC, id");
+            let ordered = format!("{unordered} ORDER BY winnow.score(ctid) DESC, id");
             same(&ordered, How::Ordered, &id_scores(&ordered), &serial_id_scores(&ordered), &all);
             assert!(all.keys().any(|&id| id > 20000), "{q} matches a pending row");
         }
@@ -560,9 +560,9 @@ mod tests {
         )
         .unwrap();
         force_parallel(4);
-        let q = "SELECT o.id, (SELECT array_agg(s ORDER BY s) FROM (SELECT bitbm25.score(ctid) s FROM t WHERE body ==> (SELECT q FROM qs WHERE qs.id = o.qid)
+        let q = "SELECT o.id, (SELECT array_agg(s ORDER BY s) FROM (SELECT winnow.score(ctid) s FROM t WHERE body ==> (SELECT q FROM qs WHERE qs.id = o.qid)
                    ORDER BY s DESC LIMIT 5) x)::text FROM o ORDER BY o.id";
-        assert!(plan_of(q).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(q));
+        assert!(plan_of(q).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(q));
         assert_eq!(sorted(rows(q)), sorted(serial_rows(q)));
         let distinct: std::collections::HashSet<String> = rows(q).into_iter().collect();
         assert_eq!(distinct.len(), 3, "three texts, three answers");
@@ -575,8 +575,8 @@ mod tests {
         t_table();
         Spi::run("SET enable_material = off; SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
         force_parallel(4);
-        let q = "SELECT g, q.s FROM generate_series(1, 3) g, LATERAL (SELECT bitbm25.score(ctid) s FROM t WHERE body ==> 'w1' ORDER BY s DESC LIMIT g + 2) q";
-        assert!(plan_of(q).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(q));
+        let q = "SELECT g, q.s FROM generate_series(1, 3) g, LATERAL (SELECT winnow.score(ctid) s FROM t WHERE body ==> 'w1' ORDER BY s DESC LIMIT g + 2) q";
+        assert!(plan_of(q).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(q));
         assert!(workers_launched(q) >= 1);
         assert_eq!(sorted(rows(q)), sorted(serial_rows(q)));
         assert_eq!(rows(q).len(), 3 + 4 + 5);
@@ -607,8 +607,8 @@ mod tests {
         let all = score_map("w1");
         crate::scan::exec::TEST_NO_DSA.store(true, std::sync::atomic::Ordering::Relaxed);
         force_parallel(4);
-        let unordered = "SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1'";
-        let ordered = "SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 30";
+        let unordered = "SELECT id, winnow.score(ctid) FROM t WHERE body ==> 'w1'";
+        let ordered = "SELECT id, winnow.score(ctid) FROM t WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC, id LIMIT 30";
         let got = (id_scores(unordered), id_scores(ordered));
         crate::scan::exec::TEST_NO_DSA.store(false, std::sync::atomic::Ordering::Relaxed);
         same(unordered, How::Set, &got.0, &serial_id_scores(unordered), &all);
@@ -624,14 +624,14 @@ mod tests {
             "CREATE FUNCTION top_scores() RETURNS real[] LANGUAGE plpgsql AS $$
                DECLARE r real[];
                BEGIN
-                 SELECT array_agg(s ORDER BY s) INTO r FROM (SELECT bitbm25.score(ctid) s FROM t WHERE body ==> 'w1' ORDER BY s DESC LIMIT 10) x;
+                 SELECT array_agg(s ORDER BY s) INTO r FROM (SELECT winnow.score(ctid) s FROM t WHERE body ==> 'w1' ORDER BY s DESC LIMIT 10) x;
                  RETURN r;
                END $$",
         )
         .unwrap();
         force_parallel(4);
-        let top = "SELECT id, bitbm25.score(ctid) s FROM t WHERE body ==> 'w1' ORDER BY s DESC LIMIT 10";
-        assert!(plan_of(top).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(top));
+        let top = "SELECT id, winnow.score(ctid) s FROM t WHERE body ==> 'w1' ORDER BY s DESC LIMIT 10";
+        assert!(plan_of(top).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(top));
         assert!(workers_launched(top) >= 1);
         assert_eq!(rows("SELECT top_scores()"), serial_rows("SELECT top_scores()"));
         let five = |c: &pgrx::spi::SpiClient| c.select(top, Some(5), &[]).unwrap().map(|r| r.get::<f32>(2).unwrap().unwrap().to_bits()).collect::<Vec<_>>();
@@ -651,20 +651,20 @@ mod tests {
     #[pg_test]
     fn parallel_matcher_equals_serial() {
         t_with_pending();
-        let q = "SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1' OR note = 'x'";
+        let q = "SELECT id, winnow.score(ctid) FROM t WHERE body ==> 'w1' OR note = 'x'";
         let want = serial_id_scores(q);
         let all: std::collections::HashMap<i32, u32> = want.iter().copied().collect();
         assert!(want.len() > 400 && all.keys().any(|&id| id > 20000), "matches over every block and the pending rows: {}", want.len());
         force_parallel(3);
         let plan = plan_of(q);
-        assert!(plan.contains("Parallel Custom Scan (bitbm25)") && plan.contains("Mode: matcher"), "{plan}");
+        assert!(plan.contains("Parallel Custom Scan (winnow)") && plan.contains("Mode: matcher"), "{plan}");
         assert!(workers_launched(q) >= 1);
         for lead in ["on", "off"] {
             Spi::run(&format!("SET parallel_leader_participation = {lead}")).unwrap();
             same(&format!("{q} (leader {lead})"), How::Set, &id_scores(q), &want, &all);
         }
         Spi::run("SET parallel_leader_participation = on").unwrap();
-        let top = format!("{q} ORDER BY bitbm25.score(ctid) DESC, id LIMIT 20");
+        let top = format!("{q} ORDER BY winnow.score(ctid) DESC, id LIMIT 20");
         assert!(plan_of(&top).contains("Mode: matcher"), "{}", plan_of(&top));
         same(&top, How::Ordered, &id_scores(&top), &serial_id_scores(&top), &all);
         let five = |c: &pgrx::spi::SpiClient| c.select(q, Some(5), &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect::<Vec<_>>();
@@ -677,13 +677,13 @@ mod tests {
     #[pg_test]
     fn parallel_matcher_no_dsa_and_rescan() {
         t_table();
-        let q = "SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w2' OR note = 'x'";
+        let q = "SELECT id, winnow.score(ctid) FROM t WHERE body ==> 'w2' OR note = 'x'";
         let want = serial_id_scores(q);
         let all: std::collections::HashMap<i32, u32> = want.iter().copied().collect();
         crate::scan::exec::TEST_NO_DSA.store(true, std::sync::atomic::Ordering::Relaxed);
         force_parallel(4);
         let plan = plan_of(q);
-        assert!(plan.contains("Parallel Custom Scan (bitbm25)") && plan.contains("Mode: matcher"), "{plan}");
+        assert!(plan.contains("Parallel Custom Scan (winnow)") && plan.contains("Mode: matcher"), "{plan}");
         let got = id_scores(q);
         crate::scan::exec::TEST_NO_DSA.store(false, std::sync::atomic::Ordering::Relaxed);
         same(q, How::Set, &got, &want, &all);
@@ -695,10 +695,10 @@ mod tests {
              CREATE TABLE o (id int, qid int) WITH (parallel_workers = 0); INSERT INTO o VALUES (1, 1), (2, 2), (3, 3); ANALYZE qs, o",
         )
         .unwrap();
-        let r = "SELECT o.id, (SELECT array_agg(s ORDER BY s) FROM (SELECT bitbm25.score(ctid) s FROM t WHERE body ==> (SELECT q FROM qs WHERE qs.id = o.qid) OR note = 'x' OFFSET 0) x)::text
+        let r = "SELECT o.id, (SELECT array_agg(s ORDER BY s) FROM (SELECT winnow.score(ctid) s FROM t WHERE body ==> (SELECT q FROM qs WHERE qs.id = o.qid) OR note = 'x' OFFSET 0) x)::text
                  FROM o ORDER BY o.id";
         let plan = plan_of(r);
-        assert!(plan.contains("Parallel Custom Scan (bitbm25)") && plan.contains("Mode: matcher"), "{plan}");
+        assert!(plan.contains("Parallel Custom Scan (winnow)") && plan.contains("Mode: matcher"), "{plan}");
         assert_eq!(rows(r), serial_rows(r));
         let distinct: std::collections::HashSet<String> = rows(r).into_iter().collect();
         assert_eq!(distinct.len(), 3, "three texts, three answers");
@@ -714,10 +714,10 @@ mod tests {
              CREATE TABLE u (id int PRIMARY KEY, body text, note text, n int);
              INSERT INTO u SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100, CASE WHEN g % 50 = 0 THEN 'x' END, g FROM generate_series(1, 20000) g;
              ANALYZE u;
-             CREATE INDEX u_idx ON u USING bitbm25 (body, (tag(n))) WITH (tokenizer = 'whitespace')",
+             CREATE INDEX u_idx ON u USING winnow (body, (tag(n))) WITH (tokenizer = 'whitespace')",
         )
         .unwrap();
-        let q = "SELECT id, bitbm25.score(ctid) FROM u WHERE body ==> 'w1' OR note = 'x'";
+        let q = "SELECT id, winnow.score(ctid) FROM u WHERE body ==> 'w1' OR note = 'x'";
         let want = serial_id_scores(q);
         let all: std::collections::HashMap<i32, u32> = want.iter().copied().collect();
         force_parallel(4);
@@ -726,7 +726,7 @@ mod tests {
         same(q, How::Set, &id_scores(q), &want, &all);
         Spi::run("ALTER FUNCTION tag(int) PARALLEL SAFE").unwrap();
         let plan = plan_of(q);
-        assert!(plan.contains("Parallel Custom Scan (bitbm25)") && plan.contains("Mode: matcher"), "{plan}");
+        assert!(plan.contains("Parallel Custom Scan (winnow)") && plan.contains("Mode: matcher"), "{plan}");
         same(q, How::Set, &id_scores(q), &want, &all);
     }
 
@@ -749,11 +749,11 @@ mod tests {
     fn partial_top_k_heap_is_whole() {
         t_table();
         Spi::run("SET enable_sort = off").unwrap();
-        let q = "SELECT id FROM t WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
-        let (s, t, rows) = node_cost_rows(q, "Custom Scan (bitbm25)");
+        let q = "SELECT id FROM t WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC LIMIT 10";
+        let (s, t, rows) = node_cost_rows(q, "Custom Scan (winnow)");
         let serial = (t - s) * 10.0 / rows;
         force_parallel(4);
-        let (ps, pt, _) = node_cost_rows(q, "Parallel Custom Scan (bitbm25)");
+        let (ps, pt, _) = node_cost_rows(q, "Parallel Custom Scan (winnow)");
         let partial = (pt - ps) * 10.0 / rows;
         // the serial share holds its ten tuples' CPU (0.1), the participant's a fraction of it
         assert!(partial <= serial && partial >= serial - 0.1, "the Limit's share: a participant's {partial}, the serial scan's {serial}");
@@ -769,8 +769,8 @@ mod tests {
         force_parallel(4);
         let paths = |on: bool| -> Vec<(String, f64, f64)> {
             Spi::run(&format!(
-                "SET plan_cache_mode = force_generic_plan; SET bitbm25.enable_generic_order_pushdown = {};
-                 PREPARE g(text) AS SELECT id FROM t WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+                "SET plan_cache_mode = force_generic_plan; SET winnow.enable_generic_order_pushdown = {};
+                 PREPARE g(text) AS SELECT id FROM t WHERE body ==> $1 ORDER BY winnow.score(ctid) DESC LIMIT 10",
                 if on { "on" } else { "off" }
             ))
             .unwrap();
@@ -782,13 +782,13 @@ mod tests {
             v
         };
         let (on, off) = (paths(true), paths(false));
-        assert!(on.iter().any(|p| p.0 == "bitbm25 Row ordered") && on.iter().any(|p| p.0 == "bitbm25 Row ordered partial"), "{on:?}");
+        assert!(on.iter().any(|p| p.0 == "winnow Row ordered") && on.iter().any(|p| p.0 == "winnow Row ordered partial"), "{on:?}");
         let mut taken = off.clone();
         for p in &on {
             let i = taken.iter().position(|q| q == p).unwrap_or_else(|| panic!("{p:?} is offered on, not off: on {on:?}, off {off:?}"));
             taken.remove(i);
         }
-        assert_eq!(taken.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["bitbm25 Row", "bitbm25 Row partial"], "off {off:?}, on {on:?}");
+        assert_eq!(taken.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["winnow Row", "winnow Row partial"], "off {off:?}, on {on:?}");
     }
 
     // ---- Task 4: the parallel claim contract with complete accounting (C2) ----
@@ -809,11 +809,11 @@ mod tests {
             "CREATE TABLE {t} (id int PRIMARY KEY, body text, note text);
              INSERT INTO {t} SELECT g, 'w' || g % 100 || ' common' || CASE WHEN g % 2000 = 7 THEN ' rare' ELSE '' END, CASE WHEN g % 50 = 0 THEN 'x' END FROM generate_series(1, 6000) g;
              ANALYZE {t}; SET maintenance_work_mem = '64MB';
-             CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864)"
+             CREATE INDEX {t}_idx ON {t} USING winnow (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864)"
         ))
         .unwrap();
         assert!(crate::testing::manifest_of(&format!("{t}_idx")).segments.len() >= 3);
-        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        Spi::run("SET winnow.enable_pending_reuse = on").unwrap();
         let mut from = 10_001;
         for (k, n) in [400, 100, 50].into_iter().enumerate() {
             Spi::run(&format!(
@@ -831,12 +831,12 @@ mod tests {
 
     /// This backend's pending parts' rows (`test_pending_parts`).
     fn pending_parts(index: &str) -> Vec<i64> {
-        Spi::connect(|c| c.select(&format!("SELECT rows FROM bitbm25.test_pending_parts('{index}'::regclass)"), None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap()).collect())
+        Spi::connect(|c| c.select(&format!("SELECT rows FROM winnow.test_pending_parts('{index}'::regclass)"), None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap()).collect())
     }
 
     /// Kind 1's frame of this backend's parts: 4 + Σ (36 + cached length).
     fn framed(index: &str) -> i64 {
-        4 + Spi::get_one::<i64>(&format!("SELECT sum(36 + cached_len)::int8 FROM bitbm25.test_pending_parts('{index}'::regclass)")).unwrap().unwrap_or(0)
+        4 + Spi::get_one::<i64>(&format!("SELECT sum(36 + cached_len)::int8 FROM winnow.test_pending_parts('{index}'::regclass)")).unwrap().unwrap_or(0)
     }
 
     /// `EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON)`'s plan of `sql`.
@@ -845,7 +845,7 @@ mod tests {
     }
 
     /// C2's topology of `sql`, run once a worker launched (`with_worker`): a Gather or Gather Merge
-    /// that launched a worker over the parallel bitbm25 scan, whose accounting is complete, with
+    /// that launched a worker over the parallel winnow scan, whose accounting is complete, with
     /// `claims` pending claims when given, and, when the leader doesn't participate, a worker that
     /// returned rows (an actual partial scan). The scan node.
     fn topology(sql: &str, claims: Option<i64>) -> serde_json::Value {
@@ -857,14 +857,14 @@ mod tests {
             n.get("Plans")?.as_array()?.iter().find_map(gather)
         }
         fn scan(n: &serde_json::Value) -> Option<serde_json::Value> {
-            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("bitbm25")) {
+            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("winnow")) {
                 return Some(n.clone());
             }
             n.get("Plans")?.as_array()?.iter().find_map(scan)
         }
         let g = gather(&plan).unwrap_or_else(|| panic!("{sql}: no Gather: {plan}"));
         assert!(g["Workers Launched"].as_i64().is_some_and(|w| w >= 1), "{sql}: no worker launched: {g}");
-        let n = scan(&g).unwrap_or_else(|| panic!("{sql}: no bitbm25 scan under the Gather: {plan}"));
+        let n = scan(&g).unwrap_or_else(|| panic!("{sql}: no winnow scan under the Gather: {plan}"));
         assert_eq!(n["Parallel Aware"], serde_json::json!(true), "{sql}: {n}");
         assert_eq!(n["Pending Accounting"], serde_json::json!("complete"), "{sql}: {n}");
         if let Some(c) = claims {
@@ -898,8 +898,8 @@ mod tests {
     fn parallel_parts_disjoint_terms() {
         p_table("p");
         c2_settings();
-        let ordered = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'rare' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10";
-        let unordered = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'v1 OR v2 OR v3 OR rare'";
+        let ordered = "SELECT id, winnow.score(ctid) FROM p WHERE body ==> 'rare' ORDER BY winnow.score(ctid) DESC, id LIMIT 10";
+        let unordered = "SELECT id, winnow.score(ctid) FROM p WHERE body ==> 'v1 OR v2 OR v3 OR rare'";
         for leader in ["off", "on"] {
             Spi::run(&format!("SET parallel_leader_participation = {leader}")).unwrap();
             for (sql, how) in [(ordered, How::Ordered), (unordered, How::Set)] {
@@ -923,7 +923,7 @@ mod tests {
         let b = HostCounters { pending_peak: 7, pending_rewritten: 2, pending_claims: 3, ..Default::default() };
         let c = crate::scan::exec::parallel::add_counters(a, &b);
         assert_eq!((c.pending_peak, c.pending_rewritten, c.pending_claims), (7, 3, 5), "the peaks' max, the counts' sum");
-        Spi::run("SET bitbm25.enable_pending_reuse = on; CREATE TABLE pk (id int, body text); CREATE INDEX pk_idx ON pk USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("SET winnow.enable_pending_reuse = on; CREATE TABLE pk (id int, body text); CREATE INDEX pk_idx ON pk USING winnow (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)").unwrap();
         let batch = |from: i32, n: i32| Spi::run(&format!("INSERT INTO pk SELECT g, 'c w' || g % 10 FROM generate_series({from}, {}) g", from + n - 1)).unwrap();
         let read = || Spi::run("SELECT count(*) FROM pk WHERE body ==> 'c'").unwrap();
         batch(1, 50);
@@ -943,7 +943,7 @@ mod tests {
         assert_eq!(counting.read().pending_peak, peaks[1], "the larger peak, not their sum: {peaks:?}");
     }
 
-    /// A count over the parallel row scan (no bitbm25 count node): a part searched twice or missed
+    /// A count over the parallel row scan (no winnow count node): a part searched twice or missed
     /// would change it.
     #[pg_test]
     fn parallel_parts_duplicate_sensitive_count() {
@@ -951,7 +951,7 @@ mod tests {
         c2_settings();
         let sql = "SELECT count(*) FROM (SELECT id FROM p WHERE body ==> 'common' OFFSET 0) s";
         let plan = plan_of(sql);
-        assert!(!plan.contains("bitbm25 count") && plan.contains("Parallel Custom Scan (bitbm25)"), "{plan}");
+        assert!(!plan.contains("winnow count") && plan.contains("Parallel Custom Scan (winnow)"), "{plan}");
         topology(sql, Some(3));
         let count: i64 = Spi::get_one(sql).unwrap().unwrap();
         assert_eq!(count, 6550);
@@ -964,9 +964,9 @@ mod tests {
     fn parallel_parts_rescoring() {
         p_table("p");
         c2_settings();
-        let sql = "SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM p WHERE body ==> 'rare OR v2 OR w3'";
+        let sql = "SELECT id, winnow.score(ctid, dense_ratio => NULL, k1 => 2) FROM p WHERE body ==> 'rare OR v2 OR w3'";
         for (cap, want) in [("256MB", 1), ("0", 2)] {
-            Spi::run(&format!("SET bitbm25.parallel_pending_bytes = '{cap}'")).unwrap();
+            Spi::run(&format!("SET winnow.parallel_pending_bytes = '{cap}'")).unwrap();
             let n = topology(sql, None);
             assert_eq!(kind(), want, "cap {cap}");
             if want == 2 {
@@ -982,7 +982,7 @@ mod tests {
     fn parallel_matcher_without_rescoring() {
         p_table("p");
         c2_settings();
-        let sql = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'rare' OR note = 'x'";
+        let sql = "SELECT id, winnow.score(ctid) FROM p WHERE body ==> 'rare' OR note = 'x'";
         assert!(plan_of(sql).contains("Mode: matcher"), "{}", plan_of(sql));
         let n = topology(sql, Some(0));
         assert_eq!(kind(), 0);
@@ -998,7 +998,7 @@ mod tests {
         p_table("p");
         crate::test_helpers::flush_all("p_idx");
         c2_settings();
-        let sql = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'v1 OR rare'";
+        let sql = "SELECT id, winnow.score(ctid) FROM p WHERE body ==> 'v1 OR rare'";
         topology(sql, Some(0));
         assert_eq!(kind(), 0);
         exact("p", sql, How::Set);
@@ -1025,12 +1025,12 @@ mod tests {
         twins_with_compaction();
         Spi::run("SET enable_material = off; SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
         c2_settings();
-        let once = topology("SELECT id, bitbm25.score(ctid) FROM q WHERE body ==> 'rare OR v4' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 100", None);
+        let once = topology("SELECT id, winnow.score(ctid) FROM q WHERE body ==> 'rare OR v4' ORDER BY winnow.score(ctid) DESC, id LIMIT 100", None);
         assert_eq!(pending_parts("q_idx"), [400, 200], "q compacted as it prepared");
         let single = peak(&once);
         assert!(single > 0, "{once}");
-        let sql = "SELECT g, x.id FROM generate_series(1, 3) g, LATERAL (SELECT id FROM p WHERE body ==> 'rare OR v4' ORDER BY bitbm25.score(ctid) DESC, id LIMIT g + 50) x";
-        assert!(plan_of(sql).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(sql));
+        let sql = "SELECT g, x.id FROM generate_series(1, 3) g, LATERAL (SELECT id FROM p WHERE body ==> 'rare OR v4' ORDER BY winnow.score(ctid) DESC, id LIMIT g + 50) x";
+        assert!(plan_of(sql).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(sql));
         let n = topology(sql, None);
         assert_eq!(peak(&n), single, "the largest execution's peak, not a sum: {n}");
         // each execution claims each of the two parts once
@@ -1049,7 +1049,7 @@ mod tests {
         let single = peak(&once);
         assert!(single > 0, "{once}");
         let sql = "SELECT g, x.c FROM generate_series(1, 3) g, LATERAL (SELECT count(*) + 0 * g AS c FROM (SELECT id FROM p WHERE body ==> 'common' OFFSET 0) s) x";
-        assert!(plan_of(sql).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(sql));
+        assert!(plan_of(sql).contains("Parallel Custom Scan (winnow)"), "{}", plan_of(sql));
         let n = topology(sql, None);
         assert_eq!(peak(&n), single, "{n}");
         assert_eq!(n["Pending Claims"], serde_json::json!(6), "{n}");
@@ -1064,17 +1064,17 @@ mod tests {
     fn parallel_rescoring_across_cap() {
         p_table("p");
         c2_settings();
-        let sql = "SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM p WHERE body ==> 'rare OR v3 OR w9'";
+        let sql = "SELECT id, winnow.score(ctid, dense_ratio => NULL, k1 => 2) FROM p WHERE body ==> 'rare OR v3 OR w9'";
         let f = framed("p_idx");
         for leader in ["on", "off"] {
             Spi::run(&format!("SET parallel_leader_participation = {leader}")).unwrap();
-            Spi::run(&format!("SET bitbm25.parallel_pending_bytes = {}", f - 1)).unwrap();
+            Spi::run(&format!("SET winnow.parallel_pending_bytes = {}", f - 1)).unwrap();
             let n = topology(sql, None);
             assert_eq!(kind(), 2, "leader {leader}: {f} - 1");
             let participants = 1 + n["Workers"].as_array().map_or(0, Vec::len) as i64;
             assert!(n["Pending Built"].as_i64().is_some_and(|b| b >= 1 && b <= participants), "leader {leader}: {n}");
             exact("p", sql, How::Set);
-            Spi::run(&format!("SET bitbm25.parallel_pending_bytes = {f}")).unwrap();
+            Spi::run(&format!("SET winnow.parallel_pending_bytes = {f}")).unwrap();
             let n = topology(sql, None);
             assert_eq!(kind(), 1, "leader {leader}: {f}");
             assert_eq!(n["Pending Built"], serde_json::json!(0), "leader {leader}: {n}");
@@ -1091,9 +1091,9 @@ mod tests {
     fn parallel_limit_incomplete() {
         p_table("p");
         c2_settings();
-        Spi::run("SET parallel_leader_participation = on; SELECT bitbm25.test_hold_worker_report(true)").unwrap();
+        Spi::run("SET parallel_leader_participation = on; SELECT winnow.test_hold_worker_report(true)").unwrap();
         let plan = with_worker(|| analyzed("SELECT id FROM p WHERE body ==> 'common' LIMIT 1"));
-        Spi::run("SELECT bitbm25.test_hold_worker_report(false)").unwrap();
+        Spi::run("SELECT winnow.test_hold_worker_report(false)").unwrap();
         let text = plan.to_string();
         assert!(text.contains("\"Workers Launched\":1") || text.contains("\"Workers Launched\":2"), "{plan}");
         assert!(text.contains("\"Pending Accounting\":\"incomplete\""), "{plan}");
@@ -1113,10 +1113,10 @@ mod tests {
              CREATE TABLE pp0 PARTITION OF pp FOR VALUES IN (0); CREATE TABLE pp1 PARTITION OF pp FOR VALUES IN (1);
              INSERT INTO pp SELECT g, g % 2, 'w' || g % 10 || ' common' FROM generate_series(1, 6000) g;
              ANALYZE pp; SET maintenance_work_mem = '64MB';
-             CREATE INDEX pp_idx ON pp USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864);
+             CREATE INDEX pp_idx ON pp USING winnow (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864);
              INSERT INTO pp SELECT g, g % 2, 'v1 common' FROM generate_series(10001, 10100) g;
              ANALYZE pp;
-             CREATE ROLE bitbm25_rls; GRANT SELECT ON p, pp TO bitbm25_rls; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_rls;
+             CREATE ROLE winnow_rls; GRANT SELECT ON p, pp TO winnow_rls; GRANT USAGE ON SCHEMA winnow TO winnow_rls;
              CREATE POLICY even ON p USING (id % 2 = 0); CREATE POLICY even ON pp USING (id % 2 = 0)",
         )
         .unwrap();
@@ -1124,7 +1124,7 @@ mod tests {
         let gated = ["Pending Built", "Pending Bytes", "Pending Peak", "Pending Rewritten", "Pending Claims"];
         let nodes = |plan: &serde_json::Value| -> Vec<serde_json::Value> {
             fn walk(n: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
-                if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("bitbm25")) {
+                if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("winnow")) {
                     out.push(n.clone());
                 }
                 for c in n.get("Plans").and_then(|p| p.as_array()).into_iter().flatten() {
@@ -1133,7 +1133,7 @@ mod tests {
             }
             let mut out = Vec::new();
             walk(plan, &mut out);
-            assert!(!out.is_empty(), "no bitbm25 scan: {plan}");
+            assert!(!out.is_empty(), "no winnow scan: {plan}");
             out
         };
         for (sql, claims) in [("SELECT id FROM p WHERE body ==> 'v1 OR rare'", Some(3)), ("SELECT id FROM pp WHERE body ==> 'v1'", None)] {
@@ -1144,7 +1144,7 @@ mod tests {
                 }
                 assert!(n.get("Engine Counters").is_none(), "{n}");
             }
-            Spi::run("ALTER TABLE p ENABLE ROW LEVEL SECURITY; ALTER TABLE pp ENABLE ROW LEVEL SECURITY; SET ROLE bitbm25_rls").unwrap();
+            Spi::run("ALTER TABLE p ENABLE ROW LEVEL SECURITY; ALTER TABLE pp ENABLE ROW LEVEL SECURITY; SET ROLE winnow_rls").unwrap();
             topology(sql, None);
             let plan = analyzed(sql);
             Spi::run("RESET ROLE; ALTER TABLE p DISABLE ROW LEVEL SECURITY; ALTER TABLE pp DISABLE ROW LEVEL SECURITY").unwrap();
@@ -1165,13 +1165,13 @@ mod tests {
             "CREATE TABLE p (id int PRIMARY KEY, body text, note text);
              INSERT INTO p SELECT g, 'w' || g % 100 || ' common' || CASE WHEN g % 2000 = 7 THEN ' rare' ELSE '' END, NULL FROM generate_series(1, 6000) g;
              ANALYZE p; SET maintenance_work_mem = '64MB';
-             CREATE INDEX p_idx ON p USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864);
+             CREATE INDEX p_idx ON p USING winnow (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864);
              INSERT INTO p VALUES (9000, 'seed common', NULL)",
         )
         .unwrap();
         crate::test_helpers::flush_all("p_idx");
-        Spi::run(&format!("SELECT bitbm25.test_set_pending_ordinal('p_idx'::regclass, {})", u32::MAX - 2)).unwrap();
-        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        Spi::run(&format!("SELECT winnow.test_set_pending_ordinal('p_idx'::regclass, {})", u32::MAX - 2)).unwrap();
+        Spi::run("SET winnow.enable_pending_reuse = on").unwrap();
         let mut from = 10_001;
         for (k, n) in [160, 40, 20].into_iter().enumerate() {
             Spi::run(&format!(
@@ -1188,7 +1188,7 @@ mod tests {
         assert!(m.tail.ordinal < m.head.ordinal, "the ordinals wrapped: {m:?}");
         assert_eq!(pending_parts("p_idx"), [160, 40, 20]);
         c2_settings();
-        let sql = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'v1 OR v2 OR v3 OR rare'";
+        let sql = "SELECT id, winnow.score(ctid) FROM p WHERE body ==> 'v1 OR v2 OR v3 OR rare'";
         topology(sql, Some(3));
         assert_eq!(kind(), 1);
         exact("p", sql, How::Set);

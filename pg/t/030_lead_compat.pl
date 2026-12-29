@@ -1,10 +1,10 @@
 # TIN compatibility, end to end: the same 20,000 texts indexed in PlanetScale's Lead (the
-# open-source, TIN-compatible extension; AGPL, run and never copied) and in pg_bitbm25, under
+# open-source, TIN-compatible extension; AGPL, run and never copied) and in pg_winnow, under
 # TIN's default options, under tokenizer 'whitespace', and under position_gaps 'preserve' and
 # 'collapse' (positions on everywhere). Every `same` query of t/lead_queries.txt returns the same
 # rows from both; `refused` ones are refused as tinql-unsupported-construct; `differs` ones (a
 # documented difference) answer here and Lead's rows are noted; `error` ones are
-# rejected by both; `superset` ones Lead rejects and pg_bitbm25 answers as Lead answers their
+# rejected by both; `superset` ones Lead rejects and pg_winnow answers as Lead answers their
 # equivalent. Needs a Lead server: scripts/lead-fixtures.sh shows the image and how it starts;
 # set LEAD_PORT (and LEAD_PASSWORD, default "fixtures") to it. LEAD_LAYOUT (default plain) runs it
 # again over other layouts: `parallel` plans and builds with two workers wherever it may here (Lead
@@ -49,7 +49,7 @@ $node->init;
 # worker per 32 MB)
 $node->append_conf('postgresql.conf', join("\n", 'max_parallel_workers_per_gather = 2', 'parallel_setup_cost = 0',
 	'parallel_tuple_cost = 0', 'min_parallel_table_scan_size = 0', 'max_parallel_maintenance_workers = 2', 'maintenance_work_mem = 96MB',
-	'bitbm25.max_parallel_workers = 2', 'bitbm25.parallel_min_matches = 0', 'bitbm25.build_summary_min_duration = 0'))
+	'winnow.max_parallel_workers = 2', 'winnow.parallel_min_matches = 0', 'winnow.build_summary_min_duration = 0'))
 	if $layout eq 'parallel';
 $node->start;
 my $dir = PostgreSQL::Test::Utils::tempdir();
@@ -67,10 +67,10 @@ close($csv);
 # one empty-text row (id 0) among the 20,000: AT LEAST 0 OF [..] never matches empty text
 my $rest = 20000 - @lines - 1;
 $node->safe_psql('postgres', qq{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	$create{docs}
 	\\copy docs FROM '$dir/fixture.csv' (FORMAT csv)
-	INSERT INTO docs SELECT 1000 + n, t FROM bitbm25.test_corpus($rest, 41, 40) WITH ORDINALITY AS c(t, n);
+	INSERT INTO docs SELECT 1000 + n, t FROM winnow.test_corpus($rest, 41, 40) WITH ORDINALITY AS c(t, n);
 	INSERT INTO docs VALUES (0, '');
 	\\copy (SELECT id, body FROM docs ORDER BY id) TO '$dir/docs.csv' (FORMAT csv, FORCE_QUOTE *)
 	$create{docs_ws} INSERT INTO docs_ws SELECT * FROM docs;
@@ -80,10 +80,10 @@ $node->safe_psql('postgres', qq{
 # the indexes, each build's summary NOTICE heard under `parallel`
 my ($built, $notices) = (0, '');
 for my $spec (
-	"docs_idx ON docs USING bitbm25 (body) WITH (positions = true)",
-	"docs_ws_idx ON docs_ws USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true)",
-	"docs_pre_idx ON docs_pre USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve')",
-	"docs_col_idx ON docs_col USING bitbm25 (body) WITH (positions = true, position_gaps = 'collapse')")
+	"docs_idx ON docs USING winnow (body) WITH (positions = true)",
+	"docs_ws_idx ON docs_ws USING winnow (body) WITH (tokenizer = 'whitespace', positions = true)",
+	"docs_pre_idx ON docs_pre USING winnow (body) WITH (positions = true, position_gaps = 'preserve')",
+	"docs_col_idx ON docs_col USING winnow (body) WITH (positions = true, position_gaps = 'collapse')")
 {
 	my ($index, $table) = ($spec, (split / /, $spec)[2]);
 	my $before = $layout eq 'parallel' ? "ALTER TABLE $table SET (parallel_workers = 2);\n" : '';
@@ -92,7 +92,7 @@ for my $spec (
 	my ($ret, undef, $stderr) = $node->psql('postgres', "${before}CREATE INDEX $index");
 	is($ret, 0, "CREATE INDEX $index ($stderr)");
 	$notices .= $stderr;
-	$built++ while $stderr =~ /bitbm25 build: \d+ rows, \d+ segments, \d+ bytes, 2 workers/g;
+	$built++ while $stderr =~ /winnow build: \d+ rows, \d+ segments, \d+ bytes, 2 workers/g;
 }
 is($built, 4, "four builds by two workers ($notices)") if $layout eq 'parallel';
 my ($out, $err) = lead(qq{
@@ -124,7 +124,7 @@ while (my $line = <$qf>) {
 	my ($only) = map { /^only=(.*)$/ ? $1 : () } @rest;
 	my ($equivalent) = grep { !/^only=/ } @rest; # a differs line's reason
 	# a fuzzy term (not a phrase's slop) runs under TIN's transposition cost, Lead's only one
-	my $set = $q =~ /[^"\s]~\d/ ? "SET bitbm25.fuzzy_transposition_cost = 2;\n" : '';
+	my $set = $q =~ /[^"\s]~\d/ ? "SET winnow.fuzzy_transposition_cost = 2;\n" : '';
 	for my $table ('docs', 'docs_ws', 'docs_pre', 'docs_col') {
 		next if defined $only && !grep { $_ eq $table } split /,/, $only;
 		# how many rows match, and a digest of which
@@ -161,14 +161,14 @@ if ($layout eq 'parallel') {
 	like($node->safe_psql('postgres', "EXPLAIN (COSTS OFF) SELECT id FROM docs WHERE body ==> 't1 OR t2'"), qr/Workers Planned: 2/, 'scans plan two workers');
 }
 
-# several predicates on one index: pg_bitbm25 has one (title, body) index, Lead one index on each
+# several predicates on one index: pg_winnow has one (title, body) index, Lead one index on each
 # column (title is each row's neighbour's body); AND, OR and NOT over pairs of the supported
 # queries return the same rows from both
 $node->safe_psql('postgres', qq{
 	$create{docs2} INSERT INTO docs2 SELECT id, lag(body, 1, 'none') OVER (ORDER BY id), body FROM docs;
 	\\copy (SELECT id, title, body FROM docs2 ORDER BY id) TO '$dir/docs2.csv' (FORMAT csv, FORCE_QUOTE *)
 	@{[$layout eq 'parallel' ? 'ALTER TABLE docs2 SET (parallel_workers = 2);' : '']}
-	CREATE INDEX docs2_idx ON docs2 USING bitbm25 (title, body) WITH (positions = true@{[$layout eq 'parallel' ? ', target_segment_count = 4' : '']});
+	CREATE INDEX docs2_idx ON docs2 USING winnow (title, body) WITH (positions = true@{[$layout eq 'parallel' ? ', target_segment_count = 4' : '']});
 });
 ($out, $err) = lead(qq{
 	DROP TABLE IF EXISTS docs2;

@@ -24,5 +24,5 @@ Use fewer or more specific patterns.
 
 ```
 ERROR:  ...
-HINT:  Use fewer wildcard or fuzzy patterns, or make them more specific.  See bitbm25 error query-too-many-patterns.
+HINT:  Use fewer wildcard or fuzzy patterns, or make them more specific.  See winnow error query-too-many-patterns.
 ```

@@ -1,4 +1,4 @@
-"""Two builds of pg_bitbm25 over one set of statements: do they plan alike, and what does each
+"""Two builds of pg_winnow over one set of statements: do they plan alike, and what does each
 statement's planning and execution cost (see README.md).
 
     python3 bench/det/statements.py plans  BASE HEAD PORT WORKDIR
@@ -14,7 +14,7 @@ time, named by PORT.
 `plans` runs EXPLAIN (VERBOSE) on about 1,000 statements, without workers and with two, writes
 WORKDIR/plans-base.txt and WORKDIR/plans-head.txt and prints each statement whose plans differ, costs
 and rows included. A `==>` outside WHERE prints as the call it is bound to, so both sides'
-`bitbm25.match_bound(x, q, index, column)` is read as `(x ==> q)`; the statements that differ in that
+`winnow.match_bound(x, q, index, column)` is read as `(x ==> q)`; the statements that differ in that
 alone are counted apart. Exits with 1 if any other differs.
 
 `counts` prints each case's instructions per statement on both sides and head / base. A statement
@@ -39,7 +39,7 @@ PLANNING = [
     ("a table without the index", "SELECT id FROM bare WHERE k = 1"),
     ("one with it, no ==>", "SELECT id, k FROM a WHERE k = 7 ORDER BY id LIMIT 5"),
     ("one with it, 40 targets", "SELECT " + ", ".join(f"id + {i}" for i in range(40)) + " FROM a WHERE id = 7"),
-    ("a top 10", "SELECT id FROM a WHERE body ==> 'c77' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"),
+    ("a top 10", "SELECT id FROM a WHERE body ==> 'c77' ORDER BY winnow.score(ctid) DESC LIMIT 10"),
     ("a count", "SELECT count(*) FROM a WHERE body ==> 'c77'"),
     ("a FILTER beside a WHERE", "SELECT k, count(*), count(*) FILTER (WHERE body ==> 'a1') FROM a WHERE body ==> 'x' GROUP BY k"),
     ("a FILTER with no ==>", "SELECT k, count(*) FILTER (WHERE k < 3) FROM a WHERE body ==> 'x' GROUP BY k"),
@@ -48,7 +48,7 @@ PLANNING = [
     ("50 partitions", "SELECT count(*) FROM pp WHERE body ==> 'c77'"),
 ]
 EXECUTION = [
-    ("a top 10", "SELECT id FROM a WHERE body ==> 'a1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"),
+    ("a top 10", "SELECT id FROM a WHERE body ==> 'a1' ORDER BY winnow.score(ctid) DESC LIMIT 10"),
     ("a count", "SELECT count(*) FROM a WHERE body ==> 'a1 b7'"),
     ("a FILTER beside a WHERE", "SELECT k, count(*), count(*) FILTER (WHERE body ==> 'a1') FROM a WHERE body ==> 'x' GROUP BY k"),
     ("a join's ==> on each row", "SELECT count(*) FROM authors a JOIN posts p ON p.author_id = a.id AND p.id < 2000 AND p.body ==> a.topics"),
@@ -65,7 +65,7 @@ def corpus():
         out += [
             f"SELECT id FROM posts1 WHERE {m}",
             f"SELECT count(*) FROM posts1 WHERE {m} AND author_id < 50",
-            f"SELECT id FROM posts WHERE {m} ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+            f"SELECT id FROM posts WHERE {m} ORDER BY winnow.score(ctid) DESC LIMIT 10",
             f"SELECT author_id, count(*), sum(id) FILTER (WHERE {m}) FROM posts1 WHERE body ==> 't1' GROUP BY author_id",
             f"SELECT a.id, p.id FROM authors a JOIN posts p ON p.author_id = a.id AND p.{m}",
         ]
@@ -83,13 +83,13 @@ SELECT id FROM @ WHERE body ==> 't1' AND author_id = 42
 SELECT id FROM @ WHERE body ==> 't1' OR author_id = 42
 SELECT a.id * 100000 + p.id FROM authors a JOIN @ p ON p.body ==> a.topics AND p.author_id = a.id
 SELECT a.id, s.id FROM authors a CROSS JOIN LATERAL (SELECT p.id FROM @ p WHERE p.body ==> a.topics ORDER BY p.id LIMIT 3) s
-SELECT id, bitbm25.score(ctid) FROM @ WHERE title ==> 'w1' OR body ==> 't1' ORDER BY 2 DESC, 1 LIMIT 10
-SELECT p.id, bitbm25.score(p.ctid) FROM @ p WHERE p.body ==> 't1' AND p.author_id < 100 ORDER BY 2 DESC, 1 LIMIT 10
+SELECT id, winnow.score(ctid) FROM @ WHERE title ==> 'w1' OR body ==> 't1' ORDER BY 2 DESC, 1 LIMIT 10
+SELECT p.id, winnow.score(p.ctid) FROM @ p WHERE p.body ==> 't1' AND p.author_id < 100 ORDER BY 2 DESC, 1 LIMIT 10
 SELECT * FROM @ WHERE id < 100
 SELECT count(*) FROM @
 SELECT count(*), max(id) FROM @ WHERE author_id = 3
 SELECT author_id, count(*) FROM @ GROUP BY 1 ORDER BY 2 DESC LIMIT 5
-SELECT id, bitbm25.highlight(body) FROM @ WHERE body ==> 't1' ORDER BY id LIMIT 5
+SELECT id, winnow.highlight(body) FROM @ WHERE body ==> 't1' ORDER BY id LIMIT 5
 SELECT id FROM @ WHERE EXISTS (SELECT 1 FROM authors a WHERE a.id = @.author_id AND @.body ==> a.topics)
 SELECT id FROM @ WHERE NOT EXISTS (SELECT 1 FROM authors a WHERE a.id = @.author_id AND @.body ==> a.topics) AND id < 500
 SELECT a.id, p.id FROM authors a LEFT JOIN @ p ON p.author_id = a.id AND p.body ==> a.topics
@@ -106,7 +106,7 @@ SELECT id FROM (SELECT DISTINCT ON (body) id, body FROM @ ORDER BY body, id) s W
 SELECT s.body, n FROM (SELECT body, count(*) AS n FROM @ GROUP BY body) s JOIN authors a ON a.id = s.n WHERE s.body ==> 't1'
 SELECT id FROM (SELECT id, body FROM @ UNION SELECT id, title FROM @) s WHERE s.body ==> 't1'
 SELECT id FROM (SELECT id, body FROM @ UNION ALL (SELECT DISTINCT id, title FROM @)) s WHERE id < 0 AND s.body ==> 't1'
-SELECT id FROM @ WHERE bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 't1'], 0.3) ORDER BY bitbm25.score(ctid) DESC LIMIT 10
+SELECT id FROM @ WHERE winnow.disjunction_max(ARRAY[title ==> 'w1', body ==> 't1'], 0.3) ORDER BY winnow.score(ctid) DESC LIMIT 10
 """.strip().split("\n")
 
 OTHERS = """
@@ -116,22 +116,22 @@ SELECT k, w, count(*), max(big) FROM a WHERE body ==> 'x' GROUP BY k, w
 SELECT count(DISTINCT big) FROM a WHERE body ==> 'x'
 SELECT w, percentile_cont(0.5) WITHIN GROUP (ORDER BY f) FROM a WHERE body ==> 'x' GROUP BY w
 SELECT date_trunc('day', ts), count(*), sum(n) FROM a WHERE body ==> 'x' GROUP BY 1
-SELECT bitbm25.facet(tags, 10), bitbm25.facet(w) FROM a WHERE body ==> 'x'
+SELECT winnow.facet(tags, 10), winnow.facet(w) FROM a WHERE body ==> 'x'
 SELECT w, count(*) FILTER (WHERE k < 10), sum(k) FILTER (WHERE body ==> 'b1') FROM a WHERE body ==> 'x' GROUP BY w
-SELECT k, (array_agg(id ORDER BY bitbm25.score(ctid) DESC))[1:3] FROM a WHERE body ==> 'a3' GROUP BY k
+SELECT k, (array_agg(id ORDER BY winnow.score(ctid) DESC))[1:3] FROM a WHERE body ==> 'a3' GROUP BY k
 SELECT k, stddev(n), var_pop(big) FROM a WHERE body ==> 'x' GROUP BY k
-SELECT id, bitbm25.facet(w, 10) OVER (), count(*) OVER () FROM a WHERE body ==> 'a3' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10
+SELECT id, winnow.facet(w, 10) OVER (), count(*) OVER () FROM a WHERE body ==> 'a3' ORDER BY winnow.score(ctid) DESC, id LIMIT 10
 SELECT k, count(*) FILTER (WHERE body ==> 'a1') FROM a WHERE body ==> 'x' GROUP BY k HAVING count(*) FILTER (WHERE body ==> 'a2') > 1 ORDER BY k
 SELECT count(*) FILTER (WHERE NOT body ==> 'a1' OR k = 1), count(*) FILTER (WHERE meta->>'k' ==> 'red1') FROM a WHERE body ==> 'x'
 SELECT count(*) FILTER (WHERE body ==> 'a1') FROM a WHERE k = 3
 SELECT count(*) FILTER (WHERE body ==> ANY (ARRAY['a1','a2'])) FROM a WHERE body ==> 'x'
-SELECT id, count(*) FILTER (WHERE body ==> 'a1') OVER (), sum(k) OVER () FROM a WHERE body ==> 'x' ORDER BY bitbm25.score(ctid) DESC LIMIT 10
+SELECT id, count(*) FILTER (WHERE body ==> 'a1') OVER (), sum(k) OVER () FROM a WHERE body ==> 'x' ORDER BY winnow.score(ctid) DESC LIMIT 10
 SELECT w, count(*) FILTER (WHERE k < 3) FROM a GROUP BY w
 SELECT u, count(*) FILTER (WHERE k < 3) FROM a WHERE body ==> 'x' GROUP BY u
 SELECT id FROM a WHERE body ==> 'a1' AND u = 3 ORDER BY id LIMIT 3
 SELECT id, k FROM a WHERE k = 7 AND w = 'word 5'
 SELECT count(*) FROM a WHERE meta->>'k' ==> 'red1'
-SELECT id FROM pp WHERE body ==> 'a1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10
+SELECT id FROM pp WHERE body ==> 'a1' ORDER BY winnow.score(ctid) DESC LIMIT 10
 SELECT k, count(*) FROM pp WHERE body ==> 'a1' GROUP BY k
 SELECT * FROM pp WHERE id = 5
 SELECT p.id, a.id FROM authors a JOIN pp p ON p.k = a.id AND p.body ==> a.topics
@@ -144,8 +144,8 @@ INSERT INTO bare SELECT id, body, k FROM a WHERE body ==> 'b7'
 """.strip().split("\n")
 
 SERIAL = "SET max_parallel_workers_per_gather = 0;"
-WORKERS = "SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; SET bitbm25.max_parallel_workers = 2; SET bitbm25.parallel_min_matches = 0;"
-BOUND = re.compile(r"bitbm25\.match_bound\(((?:[^(),']|\((?:[^()']|'[^']*')*\))+), ('(?:[^']|'')*'::text|\$\d+), '\d+'::oid, '\d+'::smallint\)")
+WORKERS = "SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; SET winnow.max_parallel_workers = 2; SET winnow.parallel_min_matches = 0;"
+BOUND = re.compile(r"winnow\.match_bound\(((?:[^(),']|\((?:[^()']|'[^']*')*\))+), ('(?:[^']|'')*'::text|\$\d+), '\d+'::oid, '\d+'::smallint\)")
 
 
 class Side:
@@ -191,7 +191,7 @@ def plans(sides, workdir):
         for j, s in enumerate(statements):
             script += [f"\\echo '#### {i}.{j}'", f"EXPLAIN (VERBOSE) {s};"]
     # (a generic plan's: the query is $1)
-    script += ["SET plan_cache_mode = force_generic_plan;", "PREPARE g1(text) AS SELECT id FROM posts1 WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 10;",
+    script += ["SET plan_cache_mode = force_generic_plan;", "PREPARE g1(text) AS SELECT id FROM posts1 WHERE body ==> $1 ORDER BY winnow.score(ctid) DESC LIMIT 10;",
                "PREPARE g2(text) AS SELECT author_id, count(*) FILTER (WHERE body ==> $1) FROM posts1 WHERE body ==> 't1' GROUP BY 1;",
                "\\echo '#### g.0'", "EXPLAIN (VERBOSE) EXECUTE g1('t1');", "\\echo '#### g.1'", "EXPLAIN (VERBOSE) EXECUTE g2('t1');"]
     texts = []

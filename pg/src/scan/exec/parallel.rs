@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::Arc;
 
-use bitbm25::{CollectionStats, Cursor, Part, RowAt, Search, SharedThreshold, SortKey, SortTuple, Truth};
+use winnow::{CollectionStats, Cursor, Part, RowAt, Search, SharedThreshold, SortKey, SortTuple, Truth};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
@@ -161,7 +161,7 @@ impl DsmThreshold {
 impl SharedThreshold for DsmThreshold {
     fn get(&self) -> Option<SortTuple> {
         let b = self.locked(|buf, len| buf[..*len as usize].to_vec());
-        (!b.is_empty()).then(|| SortTuple::from_bytes(&b).expect("bitbm25: a threshold the scan wrote"))
+        (!b.is_empty()).then(|| SortTuple::from_bytes(&b).expect("winnow: a threshold the scan wrote"))
     }
 }
 
@@ -245,7 +245,7 @@ fn to_counters(c: &HostCounters) -> [u64; COUNTERS] {
 }
 
 fn from_counters(a: [u64; COUNTERS]) -> HostCounters {
-    let mut e = bitbm25::ScanCounters::default();
+    let mut e = winnow::ScanCounters::default();
     (e.segments, e.segments_pruned, e.blocks_scored, e.blocks_skipped_by_bound) = (a[5], a[6], a[7], a[8]);
     (e.blocks_skipped_by_filter, e.rows_scored, e.searches) = (a[9], a[10], a[11]);
     HostCounters {
@@ -309,7 +309,7 @@ fn frame_parts(parts: &[PendingPart], out: &mut [u8]) {
 }
 
 fn frame_error(what: &str) -> ! {
-    crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25: a parallel scan's pending frame: {what}")).raise()
+    crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("winnow: a parallel scan's pending frame: {what}")).raise()
 }
 
 /// The parts in a frame the leader wrote, checked to run contiguously from its head to its tail
@@ -346,8 +346,8 @@ fn parts_of_frame(b: &[u8], head: PendingPos, tail: PendingPos) -> Vec<PendingPa
 
 /// This execution's part searches: what every part's is built from.
 struct PartExec {
-    schema: Arc<bitbm25::Schema>,
-    pred: bitbm25::Pred,
+    schema: Arc<winnow::Schema>,
+    pred: winnow::Pred,
     texts: super::LeafTexts,
     /// Each row's location is kept (`with_rows`): a rescored row is read from the index.
     rows: bool,
@@ -452,7 +452,7 @@ impl Parallel {
             _ => None,
         };
         let Some(p) = pending else {
-            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25: a parallel scan claimed part {i} of kind {}, past its parts", self.kind())).raise()
+            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("winnow: a parallel scan claimed part {i} of kind {}, past its parts", self.kind())).raise()
         };
         (Part::new(p.segment.clone(), None), Some(p.rows))
     }
@@ -529,7 +529,7 @@ pub(super) unsafe extern "C-unwind" fn init_dsm(node: *mut pg_sys::CustomScanSta
         }
         inner.parallel = Some(Box::new(par));
         (*sh).ready.store(1, Release);
-        crate::inject::injection_point(c"bitbm25-parallel-after-dsm");
+        crate::inject::injection_point(c"winnow-parallel-after-dsm");
     }
 }
 
@@ -792,7 +792,7 @@ pub(super) unsafe fn start(inner: &mut Inner) {
             // the Gather sends the leader's parameters: a value of its own would score with
             // statistics computed for another
             if encode_values(inner.values.as_deref().unwrap()) != par.get((*sh).values) {
-                crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "bitbm25: a parallel worker's query values differ from the leader's".to_string()).raise();
+                crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "winnow: a parallel worker's query values differ from the leader's".to_string()).raise();
             }
             par.stats = CollectionStats::from_bytes(par.get((*sh).stats)).unwrap_or_else(raise);
         }
@@ -806,7 +806,7 @@ pub(super) unsafe fn start(inner: &mut Inner) {
         if let Some(r) = rescores.then(|| inner.resolve()) {
             if r.max {
                 // planning offers max_score no partial path (R14): never silently
-                crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "bitbm25: max_score in a parallel scan".to_string()).raise();
+                crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "winnow: max_score in a parallel scan".to_string()).raise();
             }
             // the policy over every part, as the serial scan's: its statistics, and each row's
             // location among them (`RowAt::among`)

@@ -1,4 +1,4 @@
-//! The `bitbm25` index access method: builds, inserts and VACUUM. It offers no way to scan (all
+//! The `winnow` index access method: builds, inserts and VACUUM. It offers no way to scan (all
 //! searching goes through the custom scan).
 
 use pgrx::prelude::*;
@@ -7,12 +7,12 @@ use crate::scan::Elements;
 
 /// The handler Postgres calls for the access method's routine table.
 #[pg_extern(sql = "
-CREATE FUNCTION bitbm25_handler(internal) RETURNS index_am_handler
+CREATE FUNCTION winnow_handler(internal) RETURNS index_am_handler
     PARALLEL SAFE IMMUTABLE STRICT LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';
-CREATE ACCESS METHOD bitbm25 TYPE INDEX HANDLER bitbm25_handler;
-COMMENT ON ACCESS METHOD bitbm25 IS 'exact BM25 full-text search';
+CREATE ACCESS METHOD winnow TYPE INDEX HANDLER winnow_handler;
+COMMENT ON ACCESS METHOD winnow IS 'exact BM25 full-text search';
 ")]
-pub(crate) fn bitbm25_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::IndexAmRoutine> {
+pub(crate) fn winnow_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::IndexAmRoutine> {
     // SAFETY: a zeroed node of the right tag, as makeNode makes it.
     let mut am = unsafe { PgBox::<pg_sys::IndexAmRoutine>::alloc_node(pg_sys::NodeTag::T_IndexAmRoutine) };
     am.amstrategies = 1;
@@ -51,7 +51,7 @@ pub(crate) fn bitbm25_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys
     am.into_pg_boxed()
 }
 
-/// Test-only: build any shape (`bitbm25.test_allow_any_shape`).
+/// Test-only: build any shape (`winnow.test_allow_any_shape`).
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) static ALLOW_ANY_SHAPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -67,8 +67,8 @@ pub(crate) fn check_shape(index: pg_sys::Relation) {
     // SAFETY: an open index's catalog row and tuple descriptor.
     unsafe {
         if (*(*index).rd_index).indnatts != 1 {
-            crate::diag::Diag::new("column-type-not-yet-supported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25 indexes on more than one column are not supported yet")
-                .hint("Index one text column per bitbm25 index for now.")
+            crate::diag::Diag::new("column-type-not-yet-supported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "winnow indexes on more than one column are not supported yet")
+                .hint("Index one text column per winnow index for now.")
                 .raise();
         }
         let desc = pgrx::PgTupleDesc::from_pg_unchecked((*index).rd_att);
@@ -77,15 +77,15 @@ pub(crate) fn check_shape(index: pg_sys::Relation) {
         if t != pg_sys::TEXTOID && t != pg_sys::VARCHAROID && !pg_sys::IsBinaryCoercible(t, pg_sys::TEXTOID) {
             let name = a.name();
             let ty = std::ffi::CStr::from_ptr(pg_sys::format_type_be(t)).to_string_lossy();
-            crate::diag::Diag::new("column-type-not-yet-supported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("bitbm25 indexes don't cover column \"{name}\" of type {ty} yet"))
+            crate::diag::Diag::new("column-type-not-yet-supported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("winnow indexes don't cover column \"{name}\" of type {ty} yet"))
                 .hint("Index a text column, or an expression that returns text.")
                 .raise();
         }
     }
 }
 
-/// Whether `rel` has a bitbm25 index among the planner's indexes for it.
-pub(crate) unsafe fn has_bitbm25_index(rel: *mut pg_sys::RelOptInfo) -> bool {
+/// Whether `rel` has a winnow index among the planner's indexes for it.
+pub(crate) unsafe fn has_winnow_index(rel: *mut pg_sys::RelOptInfo) -> bool {
     let Some(am) = am_oid() else { return false };
     // SAFETY: the planner's list of IndexOptInfo for this relation.
     unsafe {
@@ -97,18 +97,18 @@ pub(crate) unsafe fn has_bitbm25_index(rel: *mut pg_sys::RelOptInfo) -> bool {
 
 /// The access method's oid, if the extension is installed in this database.
 fn am_oid() -> Option<pg_sys::Oid> {
-    let oid = bitbm25_am();
+    let oid = winnow_am();
     (oid != pg_sys::InvalidOid).then_some(oid)
 }
 
-/// `bitbm25_am`'s answer while pg_am is unchanged, plus 1; 0: not looked up. (Not a thread-local, whose
+/// `winnow_am`'s answer while pg_am is unchanged, plus 1; 0: not looked up. (Not a thread-local, whose
 /// address a library has to ask for.)
 static AM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 thread_local! {
     static AM_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The access method's oid, if `bitbm25_am` has it already.
+/// The access method's oid, if `winnow_am` has it already.
 #[inline]
 pub(crate) fn known_am() -> Option<pg_sys::Oid> {
     AM.load(std::sync::atomic::Ordering::Relaxed).checked_sub(1).map(|am| pg_sys::Oid::from(am as u32))
@@ -119,11 +119,11 @@ unsafe extern "C-unwind" fn am_invalidated(_arg: pg_sys::Datum, _cacheid: std::f
     AM.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The bitbm25 access method's oid (InvalidOid if the extension isn't installed here), looked up
+/// The winnow access method's oid (InvalidOid if the extension isn't installed here), looked up
 /// once and kept until any pg_am invalidation (the extension dropped or made again, a cache reset)
 /// clears it: the planner asks several times a plan, and those catalog-cache searches by name
 /// cost planning about 2% (Task 22's gate).
-pub(crate) fn bitbm25_am() -> pg_sys::Oid {
+pub(crate) fn winnow_am() -> pg_sys::Oid {
     if let Some(am) = known_am() {
         return am;
     }
@@ -132,7 +132,7 @@ pub(crate) fn bitbm25_am() -> pg_sys::Oid {
         unsafe { pg_sys::CacheRegisterSyscacheCallback(pg_sys::SysCacheIdentifier::AMOID as i32, Some(am_invalidated), pg_sys::Datum::from(0)) };
     }
     // SAFETY: a catalog lookup by name; missing_ok makes it return InvalidOid rather than error.
-    let am = unsafe { pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true) };
+    let am = unsafe { pg_sys::get_index_am_oid(c"winnow".as_ptr(), true) };
     AM.store(u64::from(am.to_u32()) + 1, std::sync::atomic::Ordering::Relaxed);
     am
 }
@@ -146,12 +146,12 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         // The scan, the count and VACUUM read the table's pages and visibility map as the heap's
         // (amcheck's rule, and its check): every build goes through here, a table rewrite's too.
         if (*(*heap).rd_rel).relam != pg_sys::HEAP_TABLE_AM_OID {
-crate::diag::Diag::new("table-access-method", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25 indexes are only supported on tables that use the heap access method")
+crate::diag::Diag::new("table-access-method", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "winnow indexes are only supported on tables that use the heap access method")
                 .hint("Index a heap table (the default table access method).")
                 .raise();
         }
         let index = PgRelation::from_pg(index);
-        // the descriptor first (it refuses what bitbm25 can't cover), then an empty index; the
+        // the descriptor first (it refuses what winnow can't cover), then an empty index; the
         // build publishes the descriptor once its pre-pass has decided it
         let desc = crate::descriptor::fresh(&index);
         crate::page::meta::init_meta(&index, &crate::page::meta::fresh());
@@ -208,13 +208,13 @@ unsafe extern "C-unwind" fn aminsert(
         let index = PgRelation::from_pg(index);
         // Converted in a context of its own, freed here: detoasted copies would otherwise live as
         // long as the caller's statement.
-        let cx = PgMemoryContexts::new("bitbm25 insert");
+        let cx = PgMemoryContexts::new("winnow insert");
         let pending = PgMemoryContexts::For(cx.value()).switch_to(|_| {
             let types = crate::row::key_types(&index);
             let mut desc = crate::descriptor::read_descriptor(&index, &crate::page::meta::read_meta_writing(&index));
             let mut row = crate::row::OwnedRow::from_datums(&desc, values, isnull, &types);
             if !row.new_paths.is_empty() {
-                crate::inject::injection_point(c"bitbm25-discover-before-lock");
+                crate::inject::injection_point(c"winnow-discover-before-lock");
                 desc = crate::descriptor::extend(&index, &row.new_paths);
                 row = crate::row::OwnedRow::from_datums(&desc, values, isnull, &types);
             }
@@ -299,19 +299,19 @@ unsafe extern "C-unwind" fn amrescan(_scan: pg_sys::IndexScanDesc, _keys: pg_sys
 #[pg_guard]
 unsafe extern "C-unwind" fn amendscan(_scan: pg_sys::IndexScanDesc) {}
 
-/// The index `oid` names, locked for reading; an error unless it is a bitbm25 index, checked before
+/// The index `oid` names, locked for reading; an error unless it is a winnow index, checked before
 /// any page of it is read (the SQL functions that take an index name call this).
-pub(crate) fn open_bitbm25_index(oid: pg_sys::Oid) -> PgRelation {
+pub(crate) fn open_winnow_index(oid: pg_sys::Oid) -> PgRelation {
     // SAFETY: relation_open raises its own error for an oid that names nothing.
     let rel = unsafe { PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
     // SAFETY: the open relation's catalog row.
     let ours = unsafe {
         let form = (*rel.as_ptr()).rd_rel;
-        (*form).relkind == pg_sys::RELKIND_INDEX as std::ffi::c_char && (*form).relam == pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), false)
+        (*form).relkind == pg_sys::RELKIND_INDEX as std::ffi::c_char && (*form).relam == pg_sys::get_index_am_oid(c"winnow".as_ptr(), false)
     };
     if !ours {
-crate::diag::Diag::new("not-a-bitbm25-index", PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, format!("\"{}\" is not a bitbm25 index", rel.name()))
-            .hint("Pass a bitbm25 index; list them with SELECT indexrelid::regclass FROM pg_index JOIN pg_class c ON c.oid = indexrelid JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'bitbm25'.")
+crate::diag::Diag::new("not-a-winnow-index", PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, format!("\"{}\" is not a winnow index", rel.name()))
+            .hint("Pass a winnow index; list them with SELECT indexrelid::regclass FROM pg_index JOIN pg_class c ON c.oid = indexrelid JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'winnow'.")
             .raise();
     }
     rel

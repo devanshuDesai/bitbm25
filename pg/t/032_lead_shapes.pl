@@ -1,6 +1,6 @@
 # TIN's SQL shapes (planetscale.com/docs/postgres/search/reference/sql-shapes), end to end: the same
 # tables in PlanetScale's Lead (run and never copied) with one TIN index on each text column, and
-# here twice: with the same single-column bitbm25 indexes (several indexes in one query) and with
+# here twice: with the same single-column winnow indexes (several indexes in one query) and with
 # one multi-field index. Every shape returns Lead's rows; top-10 ids are Lead's up to ties.
 # Needs a Lead server: set LEAD_PORT (and LEAD_PASSWORD, default "fixtures") to it. LEAD_LAYOUT
 # (default plain) runs it again over other layouts: `parallel` plans and builds with two workers
@@ -44,7 +44,7 @@ $node->init;
 # worker per 32 MB)
 $node->append_conf('postgresql.conf', join("\n", 'max_parallel_workers_per_gather = 2', 'parallel_setup_cost = 0',
 	'parallel_tuple_cost = 0', 'min_parallel_table_scan_size = 0', 'max_parallel_maintenance_workers = 2', 'maintenance_work_mem = 96MB',
-	'bitbm25.max_parallel_workers = 2', 'bitbm25.parallel_min_matches = 0', 'bitbm25.build_summary_min_duration = 0'))
+	'winnow.max_parallel_workers = 2', 'winnow.parallel_min_matches = 0', 'winnow.build_summary_min_duration = 0'))
 	if $layout eq 'parallel';
 $node->start;
 
@@ -61,24 +61,24 @@ my $tables = posts('posts', q{SELECT g AS id, g % 200 AS author_id,
 # index (a row scan plans a worker fewer than the index's parts)
 my %workers = map { $_ => $layout eq 'parallel' ? "ALTER TABLE $_ SET (parallel_workers = 2);" : '' } qw(posts posts1);
 my $with = $layout eq 'parallel' ? ' WITH (target_segment_count = 4)' : '';
-my ($ret, undef, $notices) = $node->psql('postgres', "CREATE EXTENSION pg_bitbm25; $tables
+my ($ret, undef, $notices) = $node->psql('postgres', "CREATE EXTENSION pg_winnow; $tables
 	$workers{posts}
-	CREATE INDEX posts_title ON posts USING bitbm25 (title)$with;
-	CREATE INDEX posts_body ON posts USING bitbm25 (body)$with;
+	CREATE INDEX posts_title ON posts USING winnow (title)$with;
+	CREATE INDEX posts_body ON posts USING winnow (body)$with;
 	" . posts('posts1', 'SELECT * FROM posts') . "
 	$workers{posts1}
-	CREATE INDEX posts1_tb ON posts1 USING bitbm25 (title, body)$with;
+	CREATE INDEX posts1_tb ON posts1 USING winnow (title, body)$with;
 	CREATE INDEX posts1_author ON posts1 (author_id);
 	ANALYZE;", on_error_stop => 1);
 is($ret, 0, "our tables ($notices)");
 if ($layout eq 'parallel') {
-	my $built = () = $notices =~ /bitbm25 build: \d+ rows, \d+ segments, \d+ bytes, 2 workers/g;
+	my $built = () = $notices =~ /winnow build: \d+ rows, \d+ segments, \d+ bytes, 2 workers/g;
 	is($built, 3, "three builds by two workers ($notices)");
 	like($node->safe_psql('postgres', "EXPLAIN (COSTS OFF) SELECT id FROM posts WHERE body ==> 'w1'"), qr/Workers Planned: 2/, 'scans plan two workers');
 }
 if ($layout eq 'partitioned') {
-	is($node->safe_psql('postgres', "SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE c.relkind = 'i' AND c.relam = (SELECT oid FROM pg_am WHERE amname = 'bitbm25')"),
-		12, 'three partitioned bitbm25 indexes, four partitions each');
+	is($node->safe_psql('postgres', "SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE c.relkind = 'i' AND c.relam = (SELECT oid FROM pg_am WHERE amname = 'winnow')"),
+		12, 'three partitioned winnow indexes, four partitions each');
 }
 my (undef, $err) = lead("CREATE EXTENSION IF NOT EXISTS tin; DROP TABLE IF EXISTS posts, authors; $tables
 	CREATE INDEX posts_title ON posts USING tin (title);
@@ -110,12 +110,12 @@ for my $shape (@shapes) {
 
 # top 10 by score (up to ties: the set of the scores' ten best values), one score per side
 my @ranked = (
-	"SELECT id, bitbm25.score(ctid) FROM P WHERE title ==> 'w1' OR body ==> 'w1' ORDER BY 2 DESC, 1 LIMIT 10",
-	"SELECT p.id, bitbm25.score(p.ctid) FROM P p WHERE p.body ==> 'w1' AND p.author_id < 100 ORDER BY 2 DESC, 1 LIMIT 10",
+	"SELECT id, winnow.score(ctid) FROM P WHERE title ==> 'w1' OR body ==> 'w1' ORDER BY 2 DESC, 1 LIMIT 10",
+	"SELECT p.id, winnow.score(p.ctid) FROM P p WHERE p.body ==> 'w1' AND p.author_id < 100 ORDER BY 2 DESC, 1 LIMIT 10",
 );
 for my $q (@ranked) {
 	(my $l = $q) =~ s/\bP\b/posts/g;
-	$l =~ s/bitbm25\.score\(([a-z.]*)ctid\)/tin.score($1ctid)/g;
+	$l =~ s/winnow\.score\(([a-z.]*)ctid\)/tin.score($1ctid)/g;
 	my ($theirs) = lead("SET enable_seqscan = off;\nSELECT count(*) FROM ($l) t;");
 	for my $table ('posts', 'posts1') {
 		(my $sql = $q) =~ s/\bP\b/$table/g;

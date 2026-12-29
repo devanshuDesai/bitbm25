@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use bitbm25::oracle;
-use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, RangeFlags, RangeValue, Schema, SchemaId, Segment, SegmentInfo, Sized, TextValue, Value, MERGE_FIXED};
+use winnow::oracle;
+use winnow::{Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, RangeFlags, RangeValue, Schema, SchemaId, Segment, SegmentInfo, Sized, TextValue, Value, MERGE_FIXED};
 use serde_json::{json, Value as Json};
 
 #[path = "merge_memory/build.rs"]
@@ -130,7 +130,7 @@ static A: Tagged = Tagged;
 fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    bitbm25::negative::clear();
+    winnow::negative::clear();
     oracle::fail_spawn(None);
     oracle::panic_in_append(None);
     oracle::panic_in_placement(None);
@@ -187,7 +187,7 @@ fn restart() {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("bitbm25-mm-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("winnow-mm-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -198,8 +198,8 @@ fn empty(d: &Path) -> bool {
 }
 
 fn refusal(e: &io::Error) -> Option<&'static str> {
-    match bitbm25::diagnostic(e) {
-        Some(bitbm25::Diagnostic::Refused { id, .. }) => Some(*id),
+    match winnow::diagnostic(e) {
+        Some(winnow::Diagnostic::Refused { id, .. }) => Some(*id),
         _ => None,
     }
 }
@@ -682,9 +682,9 @@ fn dict_payload_is_load_bearing() {
     }
     let clean = run(&c, 1, |l| 2 * l, None);
     assert!(clean.violations.is_empty(), "{:#?}", clean.violations);
-    bitbm25::negative::drop("E7 payload");
+    winnow::negative::drop("E7 payload");
     let r = run(&c, 1, |l| 2 * l, None);
-    bitbm25::negative::clear();
+    winnow::negative::clear();
     assert!(r.estimate < clean.estimate, "the payload term charges something here");
     assert!(r.violations.iter().any(|v| v.contains("E7 columns")), "without the payload term: {:#?}", r.violations);
 }
@@ -724,10 +724,10 @@ fn batch_bound_terms_load_bearing() {
     let c = all_sites();
     let mut bad = Vec::new();
     for term in ["C19 names", "C19 terms", "C19 postings", "C19 inline", "C19 positions", "C19 field vectors"] {
-        bitbm25::negative::drop(term);
+        winnow::negative::drop(term);
         let d = scratch("c19");
         let r = merge_of(&c, 1).scratch(&d).prepare().and_then(|p| p.assemble().map(drop));
-        bitbm25::negative::clear();
+        winnow::negative::clear();
         match r {
             Err(e) if refusal(&e) == Some("merge-batch-bound") => {}
             other => bad.push(format!("without {term}: {:?}", other.map_err(|e| e.to_string()))),
@@ -927,7 +927,7 @@ fn no_large_growth() {
 }
 
 /// C22 (F9): each charge carries its own weight. Left out of the production estimate
-/// (`bitbm25::negative`, the feature `negative_control`), `estimate()` itself is that much lower
+/// (`winnow::negative`, the feature `negative_control`), `estimate()` itself is that much lower
 /// (`prepare_bound()` is 0 for E13), and the per-site check names it.
 #[test]
 fn charges_are_load_bearing() {
@@ -936,9 +936,9 @@ fn charges_are_load_bearing() {
     let clean = run(&c, 4, |l| 2 * l, None);
     assert!(clean.violations.is_empty(), "{:#?}", clean.violations);
     for (site, name) in oracle::charge_sites() {
-        bitbm25::negative::drop(name);
+        winnow::negative::drop(name);
         let r = run(&c, 4, |l| 2 * l, None);
-        bitbm25::negative::clear();
+        winnow::negative::clear();
         if site == 13 {
             assert_eq!(r.bound, 0, "prepare_bound without {name}");
         } else {
@@ -1035,7 +1035,7 @@ fn estimate_floor_bounds_estimate() {
         for threads in [1, 4] {
             let d = scratch("floor");
             if let Some(name) = dropped {
-                bitbm25::negative::drop(name);
+                winnow::negative::drop(name);
             }
             let m = merge_of(&c, threads).scratch(&d);
             let (floor, total) = (oracle::floor_charges(&m), m.estimate_floor().unwrap());
@@ -1043,7 +1043,7 @@ fn estimate_floor_bounds_estimate() {
             let largest = p.batch_bounds().iter().copied().max().unwrap_or(0);
             let p = p.queue_bytes([0, largest, 16 << 20][(rng.next() % 3) as usize]);
             let (est, estimate) = (oracle::estimate_charges(&p), p.estimate().unwrap());
-            bitbm25::negative::clear();
+            winnow::negative::clear();
             assert_eq!(floor.len(), est.len(), "{}: the floor has every class", c.name);
             for (f, e) in floor.iter().zip(&est) {
                 if f.2 > e.2 {
@@ -1238,7 +1238,7 @@ fn batch_bound_refused() {
 fn widest_row_is_the_one_reserved_by() {
     let _g = serial();
     let mut gaps = FieldSpec::new("standard stop=english".parse().unwrap());
-    (gaps.positions, gaps.gaps) = (true, bitbm25::PositionGaps::Preserve);
+    (gaps.positions, gaps.gaps) = (true, winnow::PositionGaps::Preserve);
     let mut s = Schema::new(SchemaId { base: 3010, paths: 0 }, vec![field(), gaps], vec![]);
     s.order_field = Some(0);
     let part = |ids: std::ops::Range<u64>, seed: u64| {
@@ -1904,7 +1904,7 @@ fn column_bounds_polls() {
     assert!(oracle::WORK.load(Relaxed) - w0 <= 4_096, "walked {} summaries", oracle::WORK.load(Relaxed) - w0);
     let b = seg.column_bounds_with(0, &mut keep, &|| false).unwrap();
     let min_max = b.min_max.map(|(lo, hi)| (lo.into_owned(), hi.into_owned()));
-    assert_eq!(bitbm25::ColumnBounds { min_max, nulls: b.nulls }, seg.column_bounds(0));
+    assert_eq!(winnow::ColumnBounds { min_max, nulls: b.nulls }, seg.column_bounds(0));
     assert_eq!(keep, 2048, "an int's bounds take no heap");
 }
 
@@ -1991,7 +1991,7 @@ fn cancel_while_workers_busy() {
 
 /// `p.assemble()` on another thread, under a 10 s watchdog: its error's text, a panic's message
 /// as `panic: ..`, or None if it never ended.
-fn assemble_watched(p: bitbm25::PreparedMerge) -> Option<Result<(), String>> {
+fn assemble_watched(p: winnow::PreparedMerge) -> Option<Result<(), String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.assemble().map(drop)));
@@ -2417,7 +2417,7 @@ fn analyzed_expansion_interruptible() {
     let sec = chain(11_580);
     let s = one_field(false);
     reset_gaps(0, 0);
-    bitbm25::decode_analyzed(&s, 1, &sec, &mut bitbm25::CheckOnly, &counting).unwrap();
+    winnow::decode_analyzed(&s, 1, &sec, &mut winnow::CheckOnly, &counting).unwrap();
     let mut b = builder(&s, Some(counting));
     b.add_analyzed(1, 1, &sec, &[]).unwrap();
     for (p, name) in [(1, "check"), (2, "pass 1"), (3, "pass 2")] {
@@ -2427,7 +2427,7 @@ fn analyzed_expansion_interruptible() {
     }
     // a stop in the check, then in pass 1: Interrupted before the next pass starts
     reset_gaps(1, 2);
-    let e = bitbm25::decode_analyzed(&s, 1, &sec, &mut bitbm25::CheckOnly, &counting).err().unwrap();
+    let e = winnow::decode_analyzed(&s, 1, &sec, &mut winnow::CheckOnly, &counting).err().unwrap();
     assert_eq!(e.kind(), io::ErrorKind::Interrupted);
     reset_gaps(2, 2);
     let mut b = builder(&s, Some(counting));
@@ -2449,7 +2449,7 @@ fn large_term_polls() {
     let s = one_field(false);
     let sec = section(&[(0, false, vec![(vec![b'x'; 3 << 20], 1)])]);
     reset_gaps(0, 0);
-    bitbm25::decode_analyzed(&s, 1, &sec, &mut bitbm25::CheckOnly, &counting).unwrap();
+    winnow::decode_analyzed(&s, 1, &sec, &mut winnow::CheckOnly, &counting).unwrap();
     let mut b = builder(&s, Some(counting));
     b.add_analyzed(1, 1, &sec, &[]).unwrap();
     let mut bad = Vec::new();
@@ -2469,7 +2469,7 @@ fn positions_loop_polls() {
     let s = one_field(true);
     let sec = section(&[(0, true, vec![(b"p".to_vec(), 1 << 22)])]);
     reset_gaps(0, 0);
-    bitbm25::decode_analyzed(&s, 1, &sec, &mut bitbm25::CheckOnly, &counting).unwrap();
+    winnow::decode_analyzed(&s, 1, &sec, &mut winnow::CheckOnly, &counting).unwrap();
     let mut b = builder(&s, Some(counting));
     b.add_analyzed(1, 1, &sec, &[]).unwrap();
     for (p, name) in [(1, "check"), (2, "pass 1"), (3, "pass 2")] {
@@ -2495,7 +2495,7 @@ fn positions_poll_across_terms() {
         let tail = oracle::EXPANDED_POSITIONS.load(Relaxed) - LAST[2].load(Relaxed);
         (0..4).map(|p| gaps(p)[2]).fold(tail, u64::max)
     };
-    let check = most(&mut || bitbm25::decode_analyzed(&s, 1, &sec, &mut bitbm25::CheckOnly, &counting).unwrap());
+    let check = most(&mut || winnow::decode_analyzed(&s, 1, &sec, &mut winnow::CheckOnly, &counting).unwrap());
     let passes = most(&mut || builder(&s, Some(counting)).add_analyzed(1, 1, &sec, &[]).unwrap());
     assert!(check <= 1 << 18 && passes <= 1 << 18, "check: {check}, builder passes: {passes} positions between calls");
 }
@@ -2504,7 +2504,7 @@ fn positions_poll_across_terms() {
 /// builder's `add_analyzed`).
 fn expand(s: &Schema, fields: usize, sec: &[u8], pass: &str) -> io::Result<()> {
     match pass {
-        "check" => bitbm25::decode_analyzed(s, fields, sec, &mut bitbm25::CheckOnly, &|| false),
+        "check" => winnow::decode_analyzed(s, fields, sec, &mut winnow::CheckOnly, &|| false),
         _ => builder(s, None).add_analyzed(1, fields, sec, &[]),
     }
 }
@@ -2519,13 +2519,13 @@ fn analyzed_decoder_fallible() {
     // the decoder's term buffer
     let (one, s1) = (section(&[(0, false, vec![(mib.clone(), 1)])]), one_field(false));
     CEILING.store(NOW.load(Relaxed) + (512 << 10), Relaxed);
-    let r = bitbm25::decode_analyzed(&s1, 1, &one, &mut bitbm25::CheckOnly, &|| false);
+    let r = winnow::decode_analyzed(&s1, 1, &one, &mut winnow::CheckOnly, &|| false);
     CEILING.store(0, Relaxed);
     oom(r, "a 1 MiB term");
     // its position list
     let (wide, sp) = (section(&[(0, true, vec![(b"p".to_vec(), 1 << 22)])]), one_field(true));
     CEILING.store(NOW.load(Relaxed) + (8 << 20), Relaxed);
-    let r = bitbm25::decode_analyzed(&sp, 1, &wide, &mut bitbm25::CheckOnly, &|| false);
+    let r = winnow::decode_analyzed(&sp, 1, &wide, &mut winnow::CheckOnly, &|| false);
     CEILING.store(0, Relaxed);
     oom(r, "2^22 positions");
     // the lexicon key of that 1 MiB term, under three fields
@@ -2575,7 +2575,7 @@ fn input_size_is_w0s() {
 /// reached; and each call succeeds with the hook off.
 #[test]
 fn highlight_reservations_fail_cleanly() {
-    use bitbm25::{fragment_html, fragments, mark_scores, merge_touching, render_tags, top_fragments, Highlighter, Highlights, PositionGaps, Query, TextValue, TinqlOptions};
+    use winnow::{fragment_html, fragments, mark_scores, merge_touching, render_tags, top_fragments, Highlighter, Highlights, PositionGaps, Query, TextValue, TinqlOptions};
     let _g = serial();
     let a: Analyzer = "standard".parse().unwrap();
     let text = "the apple grower and the apple pie: an apple a day, the house of apples & <pie>";
@@ -2625,7 +2625,7 @@ fn highlight_reservations_fail_cleanly() {
 /// `highlight_refusal_stops_the_analysis`'s.)
 #[test]
 fn highlight_refusal_keeps_the_first_error() {
-    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
+    use winnow::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
     let _g = serial();
     let a = Analyzer::whitespace();
     let text: String = (0..64).map(|i| format!("w{i} ")).collect();
@@ -2652,7 +2652,7 @@ fn highlight_refusal_keeps_the_first_error() {
 /// same call is admitted.
 #[test]
 fn highlight_held_placement_passes_a_panic_on() {
-    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
+    use winnow::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let _g = serial();
     let a = Analyzer::whitespace();
@@ -2676,7 +2676,7 @@ fn highlight_held_placement_passes_a_panic_on() {
 /// site placement and marking reach.
 #[test]
 fn highlight_out_of_memory_carries_no_payload() {
-    use bitbm25::{Highlighter, PositionGaps, Query, TinqlOptions};
+    use winnow::{Highlighter, PositionGaps, Query, TinqlOptions};
     let _g = serial();
     let a: Analyzer = "standard".parse().unwrap();
     let text = "the apple grower and the apple pie: an apple a day, the house of apples";
@@ -2706,7 +2706,7 @@ fn highlight_out_of_memory_carries_no_payload() {
 /// storing nothing).
 #[test]
 fn highlight_refusal_stops_the_analysis() {
-    use bitbm25::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
+    use winnow::{Budget, Downstream, Highlighter, PositionGaps, Query, TinqlOptions};
     let _g = serial();
     let a: Analyzer = "standard stem=english".parse().unwrap();
     let words = ["running", "apples", "grower", "houses", "quickly", "seasons", "the", "of"];

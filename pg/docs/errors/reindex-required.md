@@ -2,7 +2,7 @@
 
 ## Message
 
-the index was built by another version of pg_bitbm25; run REINDEX (or: run REINDEX after changing ...)
+the index was built by another version of pg_winnow; run REINDEX (or: run REINDEX after changing ...)
 
 ## SQLSTATE
 
@@ -29,5 +29,5 @@ REINDEX INDEX <index> (rebuilds every row; blocks writes while it runs; REINDEX 
 ```
 ERROR:  run REINDEX after changing k1, b, analysis options or a column's type
 DETAIL:  Index column 2 was built from numeric(10,2); the table's column is numeric now.
-HINT:  REINDEX INDEX t_idx (rebuilds every row; blocks writes while it runs).  See bitbm25 error reindex-required.
+HINT:  REINDEX INDEX t_idx (rebuilds every row; blocks writes while it runs).  See winnow error reindex-required.
 ```

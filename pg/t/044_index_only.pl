@@ -12,7 +12,7 @@ $node->init;
 $node->append_conf('postgresql.conf', "max_parallel_workers_per_gather = 0\nautovacuum = off");
 $node->start;
 $node->safe_psql('postgres', q{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE c (id int, i2 int2, i8 int8, f4 float4, f8 float8, n numeric(10,2), b bool, d date, ts timestamp,
 		tz timestamptz, u uuid, k text COLLATE "C", v varchar, r int4range, x int, body text);
 	INSERT INTO c SELECT g, (g % 100)::int2, g * 1000000007::int8,
@@ -25,15 +25,15 @@ $node->safe_psql('postgres', q{
 		'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100
 	  FROM generate_series(1, 5000) g;
 	UPDATE c SET i2 = NULL, f8 = NULL, n = NULL, ts = NULL, k = NULL, r = NULL, u = NULL WHERE id % 13 = 0;
-	CREATE INDEX c_idx ON c USING bitbm25 (body, id, i2, i8, f4, f8, n, b, d, ts, tz, u, k bitbm25_keyword_ops,
-		v bitbm25_keyword_ops, r) WITH (tokenizer = 'whitespace');
+	CREATE INDEX c_idx ON c USING winnow (body, id, i2, i8, f4, f8, n, b, d, ts, tz, u, k winnow_keyword_ops,
+		v winnow_keyword_ops, r) WITH (tokenizer = 'whitespace');
 	VACUUM (ANALYZE) c;
 });
 
 my $cols = 'id, i2, i8, f4, f8, n, b, d, ts, tz, u, k, k::bytea, v, r';
 my @queries = (
-	"SELECT $cols FROM c WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 50",
-	"SELECT $cols, bitbm25.score(ctid) FROM c WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 50",
+	"SELECT $cols FROM c WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC LIMIT 50",
+	"SELECT $cols, winnow.score(ctid) FROM c WHERE body ==> 'w1' ORDER BY winnow.score(ctid) DESC LIMIT 50",
 	"SELECT $cols FROM c WHERE body ==> 'w1'",
 	"SELECT $cols FROM c WHERE body ==> 'w2 OR w3' AND i2 > 10",
 );
@@ -42,15 +42,15 @@ my @queries = (
 sub rows {
 	my ($sql, $iso) = @_;
 	my $set = $iso ? '' : 'SET enable_indexonlyscan = off;';
-	return $node->safe_psql('postgres', "SET bitbm25.enable_index_only = on; $set SELECT q::text FROM ($sql) q");
+	return $node->safe_psql('postgres', "SET winnow.enable_index_only = on; $set SELECT q::text FROM ($sql) q");
 }
 
 sub plan_of {
 	my ($sql, $opts) = @_;
-	return $node->safe_psql('postgres', "SET bitbm25.enable_index_only = on; EXPLAIN ($opts) $sql");
+	return $node->safe_psql('postgres', "SET winnow.enable_index_only = on; EXPLAIN ($opts) $sql");
 }
 
-# The heap fetches EXPLAIN ANALYZE counts for the bitbm25 node.
+# The heap fetches EXPLAIN ANALYZE counts for the winnow node.
 sub fetches {
 	my ($sql) = @_;
 	my $plan = plan_of($sql, 'ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF');
@@ -74,7 +74,7 @@ for my $q (@queries) {
 equals_heap('vacuumed');
 
 # keyword_bytes_exact: the stored bytes, not a lossy copy
-is($node->safe_psql('postgres', q{SET bitbm25.enable_index_only = on;
+is($node->safe_psql('postgres', q{SET winnow.enable_index_only = on;
 	SELECT string_agg(DISTINCT encode(k::bytea, 'hex'), ',' ORDER BY encode(k::bytea, 'hex')) FROM c WHERE body ==> 'w1 OR w2 OR w3' AND id % 19 < 3}),
 	$node->safe_psql('postgres', q{SELECT string_agg(DISTINCT encode(k::bytea, 'hex'), ',' ORDER BY encode(k::bytea, 'hex')) FROM c WHERE id % 19 < 3
 		AND (body ~ '(^| )w[123]( |$)')}),
@@ -85,7 +85,7 @@ is($node->safe_psql('postgres', q{SET bitbm25.enable_index_only = on;
 $node->safe_psql('postgres', q{
 	CREATE TABLE h (id int, i8 int8, x int, body text) WITH (fillfactor = 50);
 	INSERT INTO h SELECT g, g * 3, 0, 'w' || g % 10 FROM generate_series(1, 2000) g;
-	CREATE INDEX h_idx ON h USING bitbm25 (body, id, i8) WITH (tokenizer = 'whitespace');
+	CREATE INDEX h_idx ON h USING winnow (body, id, i8) WITH (tokenizer = 'whitespace');
 	UPDATE h SET x = 1 WHERE id % 10 = 1;
 	SELECT pg_stat_force_next_flush();
 });

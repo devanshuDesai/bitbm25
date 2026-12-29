@@ -26,6 +26,6 @@ Write the construct in its correct form: `a THEN/3 b`, `a NEAR/5 b`, `word~2` or
 ERROR:  NOT is only allowed as AND NOT, or in NOT ENCLOSES, NOT ENCLOSED BY and NOT OVERLAPPING, found NOT
 LINE 1: SELECT * FROM t WHERE body ==> 'NOT apple';
                                        ^
-HINT:  Fix the query text at the position shown; the docs page lists TINQL's syntax.  See bitbm25 error query-syntax.
-CONTEXT:  bitbm25 query text, character 1: NOT
+HINT:  Fix the query text at the position shown; the docs page lists TINQL's syntax.  See winnow error query-syntax.
+CONTEXT:  winnow query text, character 1: NOT
 ```

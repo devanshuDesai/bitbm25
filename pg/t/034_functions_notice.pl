@@ -11,11 +11,11 @@ $node->init;
 $node->append_conf('postgresql.conf', 'max_parallel_workers_per_gather = 0');
 $node->start;
 $node->safe_psql('postgres', q{
-	CREATE EXTENSION pg_bitbm25;
+	CREATE EXTENSION pg_winnow;
 	CREATE TABLE big (t text);
 	INSERT INTO big VALUES (repeat('x', 400000) || ' needle');
 });
-my $hl = q{bitbm25.highlight(big.t, query => 'nee', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)};
+my $hl = q{winnow.highlight(big.t, query => 'nee', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)};
 my $s = $node->background_psql('postgres', on_error_stop => 0);
 # each highlight takes seconds in a debug build: time out per query, not per session
 $s->set_query_timer_restart;

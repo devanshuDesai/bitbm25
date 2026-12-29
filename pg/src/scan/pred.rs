@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use bitbm25::{ArrayOp, CmpOp, ColumnKind, Filter, Pred, RangeOp, RangeTest, Value};
+use winnow::{ArrayOp, CmpOp, ColumnKind, Filter, Pred, RangeOp, RangeTest, Value};
 use pgrx::prelude::*;
 use pgrx::PgList;
 
@@ -99,7 +99,7 @@ pub(crate) enum PlanPred {
     Residual { clause: u16, rule: Rule },
     True,
     False,
-    /// `bitbm25.disjunction_max(ARRAY[..])`: TRUE where any child is (SQL's OR); a row scores its
+    /// `winnow.disjunction_max(ARRAY[..])`: TRUE where any child is (SQL's OR); a row scores its
     /// best child holding a TRUE leaf (the tie-breaker is rewritten into weighted copies).
     DisMax(Vec<PlanPred>),
 }
@@ -121,7 +121,7 @@ pub(crate) struct LeafEntry {
     pub(crate) in_tree: bool,
     /// This occurrence's weight (1 unless a dis-max tie-breaker's side), applied by `to_engine`.
     pub(crate) weight: f32,
-    /// A dis-max tie-breaker's copy: the original leaf it copies (`bitbm25.leaf` reads that one).
+    /// A dis-max tie-breaker's copy: the original leaf it copies (`winnow.leaf` reads that one).
     pub(crate) copy_of: Option<u16>,
     /// Tie-breakers known only at execution, at most two (a tie-breaking dis-max nests inside at
     /// most one other): each its custom_exprs index and whether this side weighs `1 - t` (else
@@ -148,8 +148,8 @@ pub(crate) enum ArrayState {
 /// (query-shape spec, "`==> ANY (..)`"): a NULL array is UNKNOWN; an empty one FALSE, NULL fields
 /// too; otherwise TRUE where the OR of the elements is TRUE, else UNKNOWN if the field is NULL
 /// or an element is NULL, else FALSE. The one rule every path applies.
-pub(crate) fn array_value(state: ArrayState, true_on_row: bool, field_is_null: bool) -> bitbm25::Truth {
-    use bitbm25::Truth;
+pub(crate) fn array_value(state: ArrayState, true_on_row: bool, field_is_null: bool) -> winnow::Truth {
+    use winnow::Truth;
     match state {
         ArrayState::Null => Truth::Unknown,
         ArrayState::Empty => Truth::False,
@@ -258,7 +258,7 @@ fn too_many_leaves(n: usize) -> ! {
 pub(crate) fn source_number(k: usize, n: usize) -> u8 {
     u8::try_from(k).unwrap_or_else(|_| {
         crate::diag::Diag::new("query-too-many-leaves", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("a scan may combine 256 indexes; this table's restrictions need {n}"))
-            .hint("Put the searched columns in fewer bitbm25 indexes: one index holds many columns.")
+            .hint("Put the searched columns in fewer winnow indexes: one index holds many columns.")
             .raise()
     })
 }
@@ -272,7 +272,7 @@ fn n16(n: usize, what: &str) -> u16 {
     })
 }
 
-/// A `bitbm25.disjunction_max(ARRAY[..], ..)` call's elements, if `n` is one.
+/// A `winnow.disjunction_max(ARRAY[..], ..)` call's elements, if `n` is one.
 unsafe fn dismax_elements(n: *mut pg_sys::Node) -> Option<*mut pg_sys::List> {
     // SAFETY: a FuncExpr's arguments, by tag.
     unsafe {
@@ -358,7 +358,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn residual(&mut self, n: *mut pg_sys::Node, rule: Rule) -> PlanPred {
-        // every ==> inside it gets a per-row value (`bitbm25.leaf`), whatever kind of atom it is
+        // every ==> inside it gets a per-row value (`winnow.leaf`), whatever kind of atom it is
         // (`(a ==> q) IS NULL`, `(a ==> q) = true`): never the operator, which raises
         // SAFETY: a planner expression.
         unsafe { self.register_nested_leaves(n) };
@@ -513,7 +513,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// A FILTER's `bitbm25.match_bound(document, query, index, column)`: the `==>` or `==> ANY` it was, if this
+    /// A FILTER's `winnow.match_bound(document, query, index, column)`: the `==>` or `==> ANY` it was, if this
     /// index reads the document as the call's index does; else a residual Postgres evaluates.
     unsafe fn filter_leaf(&mut self, n: *mut pg_sys::Node) -> PlanPred {
         // SAFETY: as above.
@@ -562,7 +562,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// `bitbm25.match_bound(document, query, index, column)` on this index (a join clause of a
+    /// `winnow.match_bound(document, query, index, column)` on this index (a join clause of a
     /// parameterized path, the query text an outer row's): a leaf like `==>`'s; on another index,
     /// or with a column that isn't a text field of this one, a residual Postgres evaluates.
     unsafe fn bound_leaf(&mut self, n: *mut pg_sys::Node) -> PlanPred {
@@ -590,7 +590,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// `bitbm25.disjunction_max(ARRAY[..], t)`: dis-max over the elements' subtrees, each in NNF.
+    /// `winnow.disjunction_max(ARRAY[..], t)`: dis-max over the elements' subtrees, each in NNF.
     /// The tie-breaker (query-shape ruling 24): a Const folds here (`t = 0` dis-max, `t = 1` OR,
     /// else `Or[DisMax(children weighted 1 - t), children's copies weighted t]`); a Param or stable
     /// expression is that rewrite with each side's factor applied at execution; anything else, or
@@ -762,8 +762,8 @@ impl<'a> Ctx<'a> {
         unsafe { walk(n, (self as *mut Ctx).cast()) };
     }
 
-    /// The covered column `n` is, if any: an index column under `bitbm25_column_ops` or
-    /// `bitbm25_keyword_ops` (arrays too: `multi`), a jsonb path's sub-column (keyword, or typed
+    /// The covered column `n` is, if any: an index column under `winnow_column_ops` or
+    /// `winnow_keyword_ops` (arrays too: `multi`), a jsonb path's sub-column (keyword, or typed
     /// through a cast), or `lower(col)`/`upper(col)` of a covered range column (`bound`).
     unsafe fn covered(&self, n: *mut pg_sys::Node) -> Result<Col, Rule> {
         // SAFETY: as above.
@@ -1475,7 +1475,7 @@ impl PlanPred {
         }
     }
 
-    /// Whether there is a `==>` in it, which only a bitbm25 scan answers.
+    /// Whether there is a `==>` in it, which only a winnow scan answers.
     pub(crate) fn has_leaf(&self) -> bool {
         let mut leaves = Vec::new();
         collect_leaves(self, &mut leaves);
@@ -1601,12 +1601,12 @@ impl Tree {
         PlanPred::Or(out)
     }
 
-    /// The oracle's score walk (`bitbm25::oracle`) over this tree, for a row whose leaves the
+    /// The oracle's score walk (`winnow::oracle`) over this tree, for a row whose leaves the
     /// matcher's sources answered (`truths`, `contributions` by leaf): each TRUE leaf's
     /// contributions into one f64 in order; AND, OR and NOT recurse; a dis-max adds its best child
     /// that holds a TRUE leaf, each scored apart.
-    pub(crate) fn multi_score(&self, truths: &[Option<bitbm25::Truth>], contributions: &[Vec<f64>]) -> f32 {
-        let true_at = |i: u16| truths.get(i as usize).copied().flatten() == Some(bitbm25::Truth::True);
+    pub(crate) fn multi_score(&self, truths: &[Option<winnow::Truth>], contributions: &[Vec<f64>]) -> f32 {
+        let true_at = |i: u16| truths.get(i as usize).copied().flatten() == Some(winnow::Truth::True);
         fn holds(p: &PlanPred, true_at: &dyn Fn(u16) -> bool) -> bool {
             match p {
                 PlanPred::Leaf(i) | PlanPred::Absent(i) => true_at(*i),
@@ -1864,7 +1864,7 @@ impl Tree {
 /// `partition_by`'s key columns whose values are constants at planning, as the engine's: what
 /// the planner's estimate prunes segments by (spec §5), as a search skips them by its top-level
 /// filters. Empty without the option.
-pub(crate) unsafe fn key_filters(root: *mut pg_sys::PlannerInfo, tree: &Tree, exprs: &[*mut pg_sys::Node], desc: &Descriptor) -> Vec<bitbm25::Filter> {
+pub(crate) unsafe fn key_filters(root: *mut pg_sys::PlannerInfo, tree: &Tree, exprs: &[*mut pg_sys::Node], desc: &Descriptor) -> Vec<winnow::Filter> {
     if desc.base.partition_by.is_empty() {
         return Vec::new();
     }
@@ -1906,7 +1906,7 @@ pub(crate) struct Inputs<'a> {
     pub(crate) values: &'a [Option<(pg_sys::Datum, pg_sys::Oid)>],
     pub(crate) desc: &'a Descriptor,
     pub(crate) field_of: &'a dyn Fn(&LeafTarget) -> Option<u16>,
-    pub(crate) fields: &'a [bitbm25::FieldSpec],
+    pub(crate) fields: &'a [winnow::FieldSpec],
 }
 
 /// The engine's `Pred` for candidate `cand`: leaves parsed as TINQL for their field
@@ -1936,7 +1936,7 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
                     None => Vec::new(),
                 };
                 let kids = elems.iter().map(|e| crate::tinql::parse_element(&inp.fields[field as usize], e)).collect::<std::io::Result<Vec<_>>>()?;
-                (bitbm25::Query::Or(kids), bitbm25::Weighting::Bm25)
+                (winnow::Query::Or(kids), winnow::Weighting::Bm25)
             } else {
                 let text = match inp.values[l.query as usize] {
                     // SAFETY: an evaluated text datum.
@@ -1958,8 +1958,8 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
             }
             match (w, weight) {
                 (w, weight) if w == 1.0 => Pred::Leaf { field, query, weight },
-                (w, bitbm25::Weighting::Constant(c)) => Pred::Leaf { field, query, weight: bitbm25::Weighting::Constant(c * w) },
-                (w, weight) => Pred::Leaf { field, query: bitbm25::Query::Boost(Box::new(query), w), weight },
+                (w, winnow::Weighting::Constant(c)) => Pred::Leaf { field, query, weight: winnow::Weighting::Constant(c * w) },
+                (w, weight) => Pred::Leaf { field, query: winnow::Query::Boost(Box::new(query), w), weight },
             }
         }
         f @ PlanPred::Filter { .. } => filter(f, inp).unwrap_or(Pred::True),
