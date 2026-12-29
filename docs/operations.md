@@ -854,7 +854,7 @@ queries, use the switchover above, not `ALTER INDEX ... SET` followed by `REINDE
 [Limits this round](../pg/README.md#limits-this-round) lists every limit. These affect operations:
 
 - Only heap tables can have a bitbm25 index.
-- Under steady inserts, every backend that searches a table analyzes each new row once, and a new
+- Under steady inserts, every backend that searches a table analyzes each new row, normally once, and a new
   connection's first search analyzes all the pending rows. `pending_analyzed` moves that work to the
   insert, which makes bulk loads slower.
 - Idle pooled connections can hold the disk space of deleted cache files.

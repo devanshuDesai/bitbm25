@@ -950,8 +950,8 @@ indexes of every database on a server and stops at the first error.
   (docs/operations.md, "Replicas").
 - Rows in the pending list are searched through segments each backend builds in memory. After more
   inserts it builds only the rows appended since (`bitbm25.enable_pending_reuse`), but every backend
-  that searches still analyzes each pending row once, a new connection's first search analyzes the
-  whole list, and the list can grow past `max_mutable_segment_size` before a flush.
+  that searches still analyzes each pending row, normally once, a new connection's first search
+  analyzes the whole list, and the list can grow past `max_mutable_segment_size` before a flush.
   `pending_analyzed` moves the analysis to the insert, which makes bulk loads slower.
 - Cache files are per server, not replicated: a backend builds a missing one from the index's pages
   when it first needs it, and a `statement_timeout` shorter than one segment's copy keeps
