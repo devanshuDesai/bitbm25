@@ -326,6 +326,11 @@ for its builds, and its header gives its arguments. They run on macOS too.
 For the tools in `bench/det/`, build A and B from their own commits, copy each binary aside, and give
 the commands absolute paths. Put the medians' ratio and the per-pair spread in the pull request.
 
+## New features start switched off
+
+A new feature starts behind an index option or a setting that is off by default, and changes nothing while it is off.
+The [roadmap](docs/roadmap.md#rules-for-every-item) lists the rules, which protect indexes that people already have.
+
 ## Licences
 
 The code is licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the
