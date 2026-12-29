@@ -1053,7 +1053,7 @@ after it was partly slow too. Some of pg_search's runs fell to 0.72 of their med
 medians of the first three rounds alone are at most 2.4% from the medians shown.
 
 The wait for all-visible pages matters. In an earlier run, one `VACUUM` left none in pg_search's table, and its
-queries stayed much slower until the next one. Neither index was rebuilt after the update. ParadeDB's documentation says
+counts stayed much slower until the next one. Neither index was rebuilt after the update. ParadeDB's documentation says
 that a partitioned index slows down as writes accumulate, and that `REINDEX` restores its partitions.
 
 ### Correct answers
