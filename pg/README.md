@@ -999,8 +999,9 @@ commands. The optional tokenizer tests and the Lead comparisons need more setup.
 ## Benchmark
 
 In December 2026, pg_bitbm25 answered 1.5 to 4.1 times as many queries a second as ParadeDB's pg_search 0.28.4, at the
-faster of two settings of pg_search. Phrase queries need `positions = true`, which made pg_bitbm25's index larger
-than pg_search's.
+faster of two settings of pg_search. Phrase queries need `positions = true`, which made pg_bitbm25's index 1.7 times
+the size of pg_search's. The OR and AND figures are from a smaller index without positions, and weren't
+measured with them.
 
 This is one run on one desktop PC, over one data set that fits in memory. It doesn't measure searches during
 writes, larger tables or other languages.
@@ -1028,7 +1029,8 @@ After loading:
 | count, AND | 8 | 6,756 | 6,828 | 18,329 | 2.7x | 2.8 ms | 1.5 ms |
 | count, phrase | 8 | 2,105 | 3,435 | 5,275 | 1.5x | 17.9 ms | 14.2 ms |
 
-After an update of 10% of the rows and `VACUUM ANALYZE`:
+After rewriting 10% of the rows with the same text, then running `VACUUM ANALYZE` until every page of the table was
+marked all-visible:
 
 | Query | Clients | pg_search, up to 6 workers | pg_search, no workers | pg_bitbm25 | Against the better | p99, better pg_search | p99, pg_bitbm25 |
 |---|---|---|---|---|---|---|---|
@@ -1049,6 +1051,10 @@ In every row, the slowest of pg_bitbm25's five runs beat the fastest of pg_searc
 rounds after the update was disturbed: the PC read 30 GB from disk and swapped, for a reason we didn't find. The round
 after it was partly slow too. Some of pg_search's runs fell to 0.72 of their median, and some of pg_bitbm25's to 0.86. The
 medians of the first three rounds alone are at most 2.4% from the medians shown.
+
+The wait for all-visible pages matters. In an earlier run, one `VACUUM` left none in pg_search's table, and its
+queries stayed much slower until the next one. Neither index was rebuilt after the update. ParadeDB's documentation says
+that a partitioned index slows down as writes accumulate, and that `REINDEX` restores its partitions.
 
 ### Correct answers
 
@@ -1073,23 +1079,27 @@ statistics until VACUUM rewrites their segments.
 | Size, updated | 3,840 MB | 3,240 MB | 6,755 MB |
 
 pg_search's index answers phrases, so the last column is the one to compare for them. pg_bitbm25's sizes are its index
-pages plus its cache files. On a laptop that was short of memory, an earlier version of pg_bitbm25 built more
+pages plus its cache files. pg_search's index has `pnorms=true`, which is off by default. It speeds up top 10 queries, and makes
+the index larger and slower to build. On a laptop that was short of memory, an earlier version of pg_bitbm25 built more
 slowly than pg_search 0.26.6: 838 s against 433 s.
 
 ### How it was measured
 
 - **Data:** ParadeDB's Wikipedia benchmark, 4,640,493 articles, and the 302 query texts of its benchmarker, each run as OR,
-  AND and a phrase.
+  AND and a phrase. The text was first reduced to lowercase words of a-z and 0-9, without accents or words
+  longer than 39 characters, so both tokenizers give the same words. Speed on raw text wasn't measured.
 - **Versions:** Postgres 18.7 in ParadeDB's image, pg_search 0.28.4, and pg_bitbm25 0.1.1 from commit `42c28425`.
 - **Machine:** AMD Ryzen 5 7600 (6 cores, 12 threads), 30 GB of RAM, an NVMe drive, Fedora 45, the `powersave` governor.
 - **Settings:** those that ParadeDB's image chose for this PC, for both extensions: `shared_buffers` 7,821 MB, `work_mem`
   78 MB, `maintenance_work_mem` 1,955 MB. pg_search's own settings were at their defaults.
 - **Indexes:** pg_search with `pdb.unicode_words('pnorms=true')`, `target_segment_count = 8` and
   `partition_by = ctid`; pg_bitbm25 with `tokenizer = 'whitespace'`, and a second table with `positions = true` for the phrases.
+  pg_bitbm25 built one segment, its default. pg_search's segment count wasn't tuned for the runs without workers.
 - **Load:** pgbench with prepared statements, in the server's container. Each query was picked at random by a small
   `SELECT`, whose time is included for both extensions. The order of the extensions changed from round to round.
+  With 6 workers, pg_search's top 10 queries were planned again at each execution. All other queries came to reuse a plan.
 - **Limit:** the data was in memory. Without parallel workers, each client kept about one processor thread busy, so these are
   processor speeds.
 
-The harness isn't part of this repository. This section replaces a comparison from 2026 with pg_search 0.26.6 on a laptop, whose
+The harness isn't part of this repository. This section replaces an earlier comparison with pg_search 0.26.6 on a laptop, whose
 largest ratio was 13.5x. That run didn't try pg_search without parallel workers, which probably explains it.
