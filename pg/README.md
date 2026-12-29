@@ -998,47 +998,98 @@ commands. The optional tokenizer tests and the Lead comparisons need more setup.
 
 ## Benchmark
 
-Measured with a benchmark harness that this repository doesn't include, on ParadeDB's own
-Wikipedia benchmark: 4,640,493 articles and the 302 query texts from ParadeDB's benchmarker,
-each run as OR and as AND, top 10 by BM25 and `count(*)`. Both extensions run in the same
-Postgres 18 container (the ParadeDB 0.26.6 image with pg_bitbm25 built in;
-`shared_buffers=2GB`, `work_mem=64MB`, `maintenance_work_mem=1GB`), on an Apple M4 laptop with
-16 GB of RAM, Docker given 10 CPUs and 8 GB. Queries per second from 1 and 8 clients, after an
-untimed warm-up pass; "correct" is the share of results that match an exact BM25 reference
-(ties at the 10th score count as correct).
+In December 2026, pg_bitbm25 answered 1.5 to 4.1 times as many queries a second as ParadeDB's pg_search 0.28.4, at the
+faster of two settings of pg_search. Phrase queries need `positions = true`, which made pg_bitbm25's index larger
+than pg_search's.
 
-Clean heap, historical measurements that predate the current code:
+This is one run on one desktop PC, over one data set that fits in memory. It doesn't measure searches during
+writes, larger tables or other languages.
 
-| workload | clients | pg_search qps | pg_bitbm25 qps | ratio | correct (pg_search / pg_bitbm25) |
-|---|---|---|---|---|---|
-| top 10, OR | 1 | 206 | 1,828 | 8.9x | 0.962 / 1.000 |
-| top 10, AND | 1 | 605 | 1,598 | 2.6x | 0.964 / 1.000 |
-| count, OR | 1 | 699 | 2,231 | 3.2x | 1.000 / 1.000 |
-| count, AND | 1 | 881 | 1,877 | 2.1x | 1.000 / 1.000 |
-| top 10, OR | 8 | 381 | 5,140 | 13.5x | 0.962 / 1.000 |
-| top 10, AND | 8 | 2,590 | 6,776 | 2.6x | 0.964 / 1.000 |
-| count, OR | 8 | 1,967 | 8,481 | 4.3x | 1.000 / 1.000 |
-| count, AND | 8 | 4,383 | 8,308 | 1.9x | 1.000 / 1.000 |
+### Queries a second
 
-Don't rely on the ratios of the two "top 10, OR" rows. pg_search ran with its image's parallel query settings.
-In a later run on another machine, with pg_search 0.28.4, 8 clients and 10% of the rows updated, it answered
-461 of these queries a second with up to 6 parallel workers a query, and 2,832 with none
-(`max_parallel_workers_per_gather = 0`). pg_bitbm25 answered 12,188 there. So the ratio was 26x with the
-workers and 4.3x without. The other top 10 queries were not measured without workers.
+Each figure is the median of five 15-second runs. "No workers" is `max_parallel_workers_per_gather = 0`, and 6 is what
+ParadeDB's image set on this PC. pg_bitbm25 used no parallel workers. "p99" is the time that 99% of queries stayed
+under.
 
-Build: pg_search 433 s and 4,981 MB; pg_bitbm25 838 s and 2,450 MB (index pages plus cache
-files). The machine was swapping hard through this run; the same benchmark on the code before
-the review fixes, with less memory pressure, built pg_bitbm25 in 478 s and measured 2.4x on
-count/AND at 8 clients, so treat the narrowest ratios as noisy.
+After loading:
 
-An earlier version of this section also compared the two after 10% of the rows were updated. Those
-numbers are withdrawn, because they were probably unfair to pg_search. The benchmark ran one `VACUUM`
-after the update. When the same steps ran later with pg_search 0.28.4, that `VACUUM` left no page of
-pg_search's table marked all-visible, so a count checked every matching row. One more `VACUUM` cured
-the slowdown.
+| Query | Clients | pg_search, up to 6 workers | pg_search, no workers | pg_bitbm25 | Against the better | p99, better pg_search | p99, pg_bitbm25 |
+|---|---|---|---|---|---|---|---|
+| top 10, OR | 1 | 208 | 711 | 2,554 | 3.6x | 5.3 ms | 1.7 ms |
+| top 10, AND | 1 | 626 | 883 | 3,145 | 3.6x | 3.5 ms | 1.1 ms |
+| top 10, phrase | 1 | 464 | 580 | 1,966 | 3.4x | 6.5 ms | 3.1 ms |
+| count, OR | 1 | 980 | 987 | 2,396 | 2.4x | 2.7 ms | 1.5 ms |
+| count, AND | 1 | 1,094 | 1,105 | 2,926 | 2.6x | 2.0 ms | 1.2 ms |
+| count, phrase | 1 | 540 | 557 | 833 | 1.5x | 13.7 ms | 10.3 ms |
+| top 10, OR | 8 | 472 | 4,411 | 15,726 | 3.6x | 7.1 ms | 2.4 ms |
+| top 10, AND | 8 | 3,531 | 5,411 | 19,480 | 3.6x | 5.2 ms | 1.6 ms |
+| top 10, phrase | 8 | 2,212 | 3,578 | 12,748 | 3.6x | 10.2 ms | 4.1 ms |
+| count, OR | 8 | 5,970 | 6,019 | 14,832 | 2.5x | 3.4 ms | 2.0 ms |
+| count, AND | 8 | 6,756 | 6,828 | 18,329 | 2.7x | 2.8 ms | 1.5 ms |
+| count, phrase | 8 | 2,105 | 3,435 | 5,275 | 1.5x | 17.9 ms | 14.2 ms |
 
-After updates, pg_bitbm25's top 10 can differ slightly from a reference computed on live rows only:
-replaced row versions count in BM25 statistics until VACUUM rewrites their segments.
+After an update of 10% of the rows and `VACUUM ANALYZE`:
 
-The numbers in the table predate phrases and the current scan and planning code. They are historical
-measurements, and this repository doesn't hold the harness or the setup that produced them.
+| Query | Clients | pg_search, up to 6 workers | pg_search, no workers | pg_bitbm25 | Against the better | p99, better pg_search | p99, pg_bitbm25 |
+|---|---|---|---|---|---|---|---|
+| top 10, OR | 1 | 180 | 573 | 2,269 | 4.0x | 6.2 ms | 2.5 ms |
+| top 10, AND | 1 | 505 | 690 | 2,763 | 4.0x | 4.0 ms | 1.3 ms |
+| top 10, phrase | 1 | 385 | 481 | 1,782 | 3.7x | 10.3 ms | 3.6 ms |
+| count, OR | 1 | 589 | 596 | 2,150 | 3.6x | 3.5 ms | 1.6 ms |
+| count, AND | 1 | 782 | 788 | 2,695 | 3.4x | 2.8 ms | 1.3 ms |
+| count, phrase | 1 | 447 | 447 | 801 | 1.8x | 14.7 ms | 10.5 ms |
+| top 10, OR | 8 | 409 | 3,497 | 13,975 | 4.0x | 9.2 ms | 3.3 ms |
+| top 10, AND | 8 | 2,774 | 4,202 | 17,266 | 4.1x | 6.1 ms | 1.8 ms |
+| top 10, phrase | 8 | 1,695 | 2,943 | 11,520 | 3.9x | 11.2 ms | 4.7 ms |
+| count, OR | 8 | 3,505 | 3,672 | 13,413 | 3.7x | 5.2 ms | 2.2 ms |
+| count, AND | 8 | 4,776 | 4,824 | 16,827 | 3.5x | 3.9 ms | 1.7 ms |
+| count, phrase | 8 | 1,798 | 2,761 | 5,026 | 1.8x | 19.7 ms | 14.6 ms |
+
+In every row, the slowest of pg_bitbm25's five runs beat the fastest of pg_search's ten. No query failed. One of the five
+rounds after the update was disturbed: the PC read 30 GB from disk and swapped, for a reason we didn't find. The round
+after it was partly slow too. Some of pg_search's runs fell to 0.72 of their median, and some of pg_bitbm25's to 0.86. The
+medians of the first three rounds alone are at most 2.4% from the medians shown.
+
+### Correct answers
+
+The share of results that match an exact BM25 reference, with ties at the 10th score counted as correct:
+
+| Query | pg_search, loaded | pg_bitbm25, loaded | pg_search, updated | pg_bitbm25, updated |
+|---|---|---|---|---|
+| top 10, OR | 0.962 | 1.000 | 0.968 | 0.994 |
+| top 10, AND | 0.964 | 1.000 | 0.968 | 0.996 |
+| top 10, phrase, and every count | 1.000 | 1.000 | 1.000 | 1.000 |
+
+The "loaded" columns come from an earlier build of the same tables with the same versions. After updates, pg_bitbm25's
+top 10 can differ slightly from the reference, which knows live rows only: replaced row versions count in BM25
+statistics until VACUUM rewrites their segments.
+
+### Size and build time
+
+| | pg_search | pg_bitbm25 | pg_bitbm25, `positions = true` |
+|---|---|---|---|
+| Build | 94 s | 52 s | 76 s |
+| Size, loaded | 3,500 MB | 2,450 MB | 5,867 MB |
+| Size, updated | 3,840 MB | 3,240 MB | 6,755 MB |
+
+pg_search's index answers phrases, so the last column is the one to compare for them. pg_bitbm25's sizes are its index
+pages plus its cache files. On a laptop that was short of memory, an earlier version of pg_bitbm25 built more
+slowly than pg_search 0.26.6: 838 s against 433 s.
+
+### How it was measured
+
+- **Data:** ParadeDB's Wikipedia benchmark, 4,640,493 articles, and the 302 query texts of its benchmarker, each run as OR,
+  AND and a phrase.
+- **Versions:** Postgres 18.7 in ParadeDB's image, pg_search 0.28.4, and pg_bitbm25 0.1.1 from commit `42c28425`.
+- **Machine:** AMD Ryzen 5 7600 (6 cores, 12 threads), 30 GB of RAM, an NVMe drive, Fedora 45, the `powersave` governor.
+- **Settings:** those that ParadeDB's image chose for this PC, for both extensions: `shared_buffers` 7,821 MB, `work_mem`
+  78 MB, `maintenance_work_mem` 1,955 MB. pg_search's own settings were at their defaults.
+- **Indexes:** pg_search with `pdb.unicode_words('pnorms=true')`, `target_segment_count = 8` and
+  `partition_by = ctid`; pg_bitbm25 with `tokenizer = 'whitespace'`, and a second table with `positions = true` for the phrases.
+- **Load:** pgbench with prepared statements, in the server's container. Each query was picked at random by a small
+  `SELECT`, whose time is included for both extensions. The order of the extensions changed from round to round.
+- **Limit:** the data was in memory. Without parallel workers, each client kept about one processor thread busy, so these are
+  processor speeds.
+
+The harness isn't part of this repository. This section replaces a comparison from 2026 with pg_search 0.26.6 on a laptop, whose
+largest ratio was 13.5x. That run didn't try pg_search without parallel workers, which probably explains it.

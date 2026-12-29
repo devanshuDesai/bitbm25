@@ -554,7 +554,7 @@ The README's measurements give these sizes:
 
 | Measurement | Result | Source |
 |---|---|---|
-| ParadeDB's Wikipedia benchmark, 4,640,493 articles | 2,450 MB of index pages plus cache files | [pg/README.md, Benchmark](../pg/README.md#benchmark) |
+| ParadeDB's Wikipedia benchmark, 4,640,493 articles | 2,450 MB of index pages plus cache files, or 5,867 MB with `positions` | [pg/README.md, Benchmark](../pg/README.md#benchmark) |
 | 500,000 synthetic rows, with and without `positions` | 92.4 MB against 59.2 MB, 56% more | [pg/README.md, Feature cost and switches](../pg/README.md#feature-cost-and-switches) |
 | Segment bytes for 100,000 English Wikipedia documents, without positions | `standard` 24.4 MB, `standard stem=english stop=english` 19.7 MB, `ngram ngram=3,3` 52.7 MB, `edge_ngram ngram=2,10` 80.3 MB | [README.md, Analysis speed](../README.md#analysis-speed) |
 | Positions in the engine | About 10 bits a token on Wikipedia, 7.5 on MS MARCO | [README.md, How it works](../README.md#how-it-works) |
