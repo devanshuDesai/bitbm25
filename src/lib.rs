@@ -1177,8 +1177,8 @@ impl Search {
         if unsure.is_empty() {
             return Ok(sure);
         }
-        // A row of a block said false to may lie in another block's range said true to: it is
-        // counted from that answer, not passed on.
+        // A row of a block said false to may lie in a range said true to, another block's or a whole
+        // segment's: it is counted from that answer, not passed on.
         ranges.sort_unstable();
         let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
         for (lo, hi) in ranges {
