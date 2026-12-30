@@ -1111,7 +1111,7 @@ impl Search {
             };
             return latch.after().map(|_| n);
         }
-        // the query in each segment, resolved once for both passes: a tree, or one leaf
+        // the query in each segment, resolved once: a tree, or one leaf
         let leaf = match self.tree {
             Some(_) => None,
             None => Resolved::new(&views, self.field, &self.q, &self.filters)?,
@@ -1122,17 +1122,19 @@ impl Search {
             (None, Some(leaf)) => leaf.visit(i, sink, stop, counters),
             (None, None) => {}
         };
-        // First pass, a segment at a time. One whose ids all lie in a range said true to is counted
+        // The search, a segment at a time. One whose ids all lie in a range said true to is counted
         // without reading them. In the others, each block with matches is asked about once, over the
-        // ids of its matching rows, and the rows of blocks said true are counted.
+        // ids of its matching rows. The rows of a block said true to are counted and its range is
+        // kept; of one said false to, the matching rows are: 16 bytes a block either way.
         let ids_of = |idx: &Index, b: u32, mut m: u64, out: &mut Vec<u64>| {
             while m != 0 {
                 out.push(idx.id((b << seg::SHIFT | m.trailing_zeros()) as usize));
                 m &= m - 1;
             }
         };
-        let (mut sure, mut ranges, mut answers, mut ids) = (0u64, Vec::new(), Vec::new(), Vec::new());
-        let mut unsure = Vec::new(); // the segments with a block said false to
+        let (mut sure, mut ranges, mut ids) = (0u64, Vec::new(), Vec::new());
+        let mut unsure: Vec<(u32, u64)> = Vec::new(); // the blocks said false to, and their matching rows
+        let mut segs = Vec::new(); // the segments with one, and where theirs end in `unsure`
         for (i, (idx, _)) in views.iter().enumerate() {
             if stop() {
                 break;
@@ -1145,7 +1147,7 @@ impl Search {
                 ranges.push((lo, hi));
                 continue;
             }
-            let (from, mut read) = (answers.len(), 0);
+            let (from, mut read) = (unsure.len(), 0);
             visit(
                 i,
                 &mut Sink::Blocks(&mut |idx, b, rows| {
@@ -1156,20 +1158,19 @@ impl Search {
                     ids_of(idx, b, rows, &mut ids);
                     read += ids.len();
                     let (lo, hi) = ids.iter().fold((u64::MAX, 0), |(lo, hi), &id| (lo.min(id), hi.max(id)));
-                    let yes = vis.all_visible(lo..=hi);
-                    if yes {
+                    if vis.all_visible(lo..=hi) {
                         sure += ids.len() as u64;
                         ranges.push((lo, hi));
+                    } else {
+                        unsure.push((b, rows));
                     }
-                    answers.push(yes);
                 }),
                 &stop,
             );
-            if answers[from..].iter().all(|&yes| yes) {
-                answers.truncate(from);
+            if unsure.len() == from {
                 idx.ids_were_read(read, &stop); // a block said false to rules out its whole segment
             } else {
-                unsure.push(i);
+                segs.push((i, unsure.len()));
             }
         }
         latch.after()?;
@@ -1187,58 +1188,47 @@ impl Search {
             }
         }
         let covered = |id: u64| merged.get(merged.partition_point(|r| r.1 < id)).is_some_and(|r| r.0 <= id);
-        // Second pass, over those segments, their blocks in the same order. A block's rows can span
-        // the heap, so one page of it can have had the block said false to: each row is asked about
-        // alone, for as long as, past the first block, one in four is said true to (that saves the
-        // row's place in the sort, and an ask costs less than a quarter of it). The others go to the
-        // host a bounded chunk at a time, ids ascending within each.
+        // The rows of the blocks said false to. A block's rows can span the heap, so one page of it
+        // can have had the block said false to: each row is asked about alone, for as long as, past
+        // the first block, one in four is said true to (that saves the row's place in the sort, and
+        // an ask costs less than a quarter of it). The others go to the host a bounded chunk at a
+        // time, ids ascending within each.
         const CHUNK: usize = 1 << 16;
-        let (mut at, mut rest, mut failed) = (0, Vec::with_capacity(CHUNK), None);
+        let mut rest = Vec::with_capacity(CHUNK);
         let (mut asked, mut known) = (0, 0); // rows asked about alone, and those said true to
-        let bad = std::cell::Cell::new(false); // `failed` is set: the scan can stop
         let flush = |vis: &mut V, rest: &mut Vec<u64>, sure: &mut u64| -> io::Result<()> {
             rest.sort_unstable();
             *sure += vis.count_visible(rest)?;
             rest.clear();
             Ok(())
         };
-        for i in unsure {
-            visit(
-                i,
-                &mut Sink::Blocks(&mut |idx, b, rows| {
-                    if rows == 0 {
-                        return; // as in the first pass
+        let mut from = 0;
+        for (i, to) in segs {
+            for (n, &(b, rows)) in unsure[from..to].iter().enumerate() {
+                if n % 1024 == 0 {
+                    latch.check()?;
+                }
+                ids.clear();
+                ids_of(views[i].0, b, rows, &mut ids);
+                if asked < 64 + 4 * known {
+                    let n = ids.len();
+                    ids.retain(|&id| !vis.all_visible(id..=id));
+                    asked += n;
+                    known += n - ids.len();
+                }
+                for &id in &ids {
+                    if covered(id) {
+                        sure += 1;
+                    } else {
+                        rest.push(id);
                     }
-                    let asked_yes = answers[at];
-                    at += 1;
-                    if asked_yes || failed.is_some() {
-                        return;
-                    }
-                    ids.clear();
-                    ids_of(idx, b, rows, &mut ids);
-                    if asked < 64 + 4 * known {
-                        let n = ids.len();
-                        ids.retain(|&id| !vis.all_visible(id..=id));
-                        asked += n;
-                        known += n - ids.len();
-                    }
-                    for &id in &ids {
-                        if covered(id) {
-                            sure += 1;
-                        } else {
-                            rest.push(id);
-                        }
-                    }
-                    if rest.len() >= CHUNK - 64 && !latch.stopped() {
-                        failed = flush(vis, &mut rest, &mut sure).err();
-                        bad.set(failed.is_some());
-                    }
-                }),
-                &|| bad.get() || stop(),
-            );
-        }
-        if let Some(e) = failed {
-            return Err(e);
+                }
+                if rest.len() >= CHUNK - 64 {
+                    latch.check()?;
+                    flush(vis, &mut rest, &mut sure)?;
+                }
+            }
+            from = to;
         }
         latch.after()?;
         if !rest.is_empty() {

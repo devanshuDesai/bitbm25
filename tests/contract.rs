@@ -597,7 +597,7 @@ mod visibility {
         }
     }
 
-    /// The blocks a count with `vis` read, each pass's.
+    /// The blocks a count with `vis` read.
     fn blocks_read(s: Search, vis: &mut impl Visibility) -> u64 {
         let s = s.with_counters();
         s.count(vis).unwrap();
@@ -605,10 +605,10 @@ mod visibility {
     }
 
     /// An append-only table: three segments of ascending ids, with hidden rows in the last alone.
-    /// The others are read once, and are asked about whole once counts have read as many of their
-    /// ids as they have rows.
+    /// Every block is read once, and the first two segments are asked about whole once counts have
+    /// read as many of their ids as they have rows.
     #[test]
-    fn segments_without_hidden_rows_are_read_once() {
+    fn a_count_searches_once() {
         const ROWS: u64 = 3_000;
         let docs = oracle::corpus(3 * ROWS as usize, 44, 40);
         let q = Query::Or(vec![Query::Term("t0".into()), Query::Term("t1".into())]);
@@ -623,11 +623,11 @@ mod visibility {
                 c.rows.extend(chunk.iter().enumerate().map(|(i, d)| (id(i), d.clone(), gone(id(i)))));
             }
             let seen = |id: u64| id < 2 * ROWS || id % 100 != 7;
-            let each: Vec<u64> = c.parts.iter().map(|p| blocks_read(Search::new(vec![p.clone()], q.clone()).unwrap(), &mut AllVisible)).collect();
+            let each: [u64; 3] = c.parts.iter().map(|p| blocks_read(Search::new(vec![p.clone()], q.clone()).unwrap(), &mut AllVisible)).collect::<Vec<_>>().try_into().unwrap();
             let (first, second) = (0..=ROWS - 1, ROWS..=2 * ROWS - 1);
             let mut hosts = Vec::new();
             for _ in 0..6 {
-                assert_eq!(blocks_read(c.search(&q), &mut host(&c, 0, seen)), each[0] + each[1] + 2 * each[2], "{tuning}: only the last segment is read twice");
+                assert_eq!(blocks_read(c.search(&q), &mut host(&c, 0, seen)), each.iter().sum::<u64>(), "{tuning}: a block is read once, hidden rows or not");
                 hosts.push(check(&c, &q, 0, seen));
             }
             let (early, late) = (&hosts[0], &hosts[5]);
