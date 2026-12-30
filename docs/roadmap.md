@@ -74,7 +74,42 @@ answer first:
 **Done when:** a test runs the documented queries on a small cluster, and the documentation says what works and what
 doesn't.
 
-## 4. More processors for one query
+## 4. One score to beat across shards
+
+A search for the best 10 skips every block that can't beat the tenth best score found so far. On one server that
+score rises quickly, and most blocks are skipped. When an index is split over shards, each shard starts without a
+score and finds its own best 10, so the shards together do more work than one index would.
+
+An early count of the rows scored for a query with `OR`, on 300,000 Wikipedia articles, against one index:
+
+| Shards | Each shard searched alone | One score shared by all |
+|---|---|---|
+| 8 | 6.6 times | 1.4 times |
+| 32 | 25 times | 1.7 times |
+| 128 | 101 times | 2.2 times |
+
+The work is spread over the shards, so one search can still be fast. The cost is in how many searches a cluster can
+run at once. The last column is a best case: one server searched its parts in turn, and each part knew the best
+scores of the parts before it. Shards that all start at the same moment would save less.
+
+The engine can already start from a given score, and parallel workers on one server share theirs. A way to pass that
+score between servers is missing.
+
+The design to start from:
+
+- **Ask a few shards first,** then send the tenth best score so far to the others.
+- **Keep ties.** A shard may skip only the rows that score below the one it was given. Which of two equal rows comes
+  first is decided where the results are merged.
+- **Without a score, search as today.** A shard that gets none, or gets it late, does more work and gives the same
+  rows.
+
+Asking in two steps adds a wait for the first shards. So measure both the time of one search and the number of
+searches a second.
+
+**Done when:** a benchmark on a small cluster shows less work and more searches a second than shards searched alone,
+no search takes noticeably longer, and a test shows the same rows and scores with it on and off.
+
+## 5. More processors for one query
 
 Parallel search exists and is off by default. Aggregates inside the index run in one process. After items 1 to 3:
 measure parallel search and choose its default, then split aggregates over workers.
