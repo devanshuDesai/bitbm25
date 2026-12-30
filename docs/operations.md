@@ -436,7 +436,9 @@ finds such an index only after the next checkpoint, which deletes the index's ow
 
 A backend lets go of the cache files of merged-away segments when it next opens the index. Until
 then, an idle pooled connection can hold the disk space of deleted files, which a directory listing
-no longer shows.
+no longer shows. What it holds of a dropped index, or of one from before a `REINDEX`, goes when it uses
+an index for the first time, or next searches one whose segments have changed since its last search. A
+connection that does neither holds it until it closes.
 
 ### `EXPLAIN (ANALYZE)` counters
 

@@ -35,6 +35,20 @@ pub(crate) fn forget_segments(rel: (u32, u32, u32), incarnation: u64, generation
     SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| (k.0, k.1, k.2) != rel || (k.3, k.4) == (incarnation, generation)));
 }
 
+/// Lets go of everything the estimates hold of the indexes that were stored at `gone`.
+pub(crate) fn forget_indexes(gone: &std::collections::HashSet<(u32, u32, u32)>) {
+    SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !gone.contains(&(k.0, k.1, k.2))));
+    CACHE.with(|c| c.borrow_mut().retain(|k, _| !gone.contains(&(k.0, k.1, k.2))));
+}
+
+/// Tests: the storage the estimates hold anything under.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn storage_held() -> Vec<(u32, u32, u32)> {
+    let mut out: Vec<_> = SEGMENTS.with(|c| c.borrow().keys().map(|k| (k.0, k.1, k.2)).collect());
+    CACHE.with(|c| out.extend(c.borrow().keys().map(|k| (k.0, k.1, k.2))));
+    out
+}
+
 /// Tests: the generations of the index `oid` whose segments the estimate holds.
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn segments_cached(oid: pg_sys::Oid) -> Vec<u64> {

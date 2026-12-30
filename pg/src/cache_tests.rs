@@ -765,4 +765,108 @@ mod tests {
         assert_eq!(property(&text, "Cache Files Built"), Some(0), "{text}");
         assert!(mapped >= m.segments.len() as u64, "every segment's file was mapped ({mapped}): {text}");
     }
+
+    /// A table of a thousand rows, indexed, with twenty more rows pending.
+    fn gone_table(t: &str) {
+        Spi::run(&format!(
+            "CREATE TABLE {t} (id int, body text);
+             INSERT INTO {t} SELECT g, 'w' || g % 50 FROM generate_series(1, 1000) g;
+             CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+             INSERT INTO {t} SELECT g, 'late' FROM generate_series(1001, 1020) g"
+        ))
+        .unwrap();
+    }
+
+    /// Searches `gone_table`'s `t` for twenty rows of the build's and the twenty added after.
+    fn gone_search(t: &str) {
+        let ids = Spi::connect(|c| {
+            c.select(&format!("SELECT id FROM {t} WHERE body ==> 'late OR w1' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 100"), None, &[])
+                .unwrap()
+                .map(|r| r.get::<i32>(1).unwrap().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(ids.len(), 40, "{t}: twenty rows of the build's and twenty added after: {ids:?}");
+    }
+
+    /// Where `gone_table`'s index of `t` is stored.
+    fn gone_at(t: &str) -> crate::view::Locator {
+        crate::view::locator(&open_named(&format!("{t}_idx")))
+    }
+
+    /// A backend that only inserts lets go of a dropped index it had inserted into when it first
+    /// inserts into another: no index is built, planned for or searched between the two.
+    #[pg_test]
+    fn inserts_let_go_of_a_gone_index() {
+        gone_table("g_from");
+        gone_table("g_into");
+        // as a backend that has used neither
+        ["g_from_idx", "g_into_idx"].into_iter().for_each(|i| crate::view::forget(&open_named(i)));
+        crate::descriptor::forget_cached(true);
+        let from = gone_at("g_from");
+        assert!(!crate::view::storage_held().contains(&from), "nothing is held of it yet");
+        Spi::run("INSERT INTO g_from VALUES (2000, 'more')").unwrap();
+        assert!(crate::view::storage_held().contains(&from), "an insert holds the index's descriptor");
+        Spi::run("DROP TABLE g_from").unwrap();
+        assert!(crate::view::storage_held().contains(&from), "the DROP itself lets nothing go");
+        Spi::run("INSERT INTO g_into VALUES (2000, 'more')").unwrap();
+        assert!(!crate::view::storage_held().contains(&from), "the insert into another index let it go");
+        gone_search("g_into");
+    }
+
+    /// A backend that keeps to indexes it knows lets go of a dropped one when it searches another
+    /// whose segments changed, its engine schema included, and not when none changed.
+    #[pg_test]
+    fn searches_let_go_of_a_gone_index() {
+        ["g_past", "g_known"].into_iter().for_each(|t| {
+            gone_table(t);
+            gone_search(t);
+        });
+        let past = gone_at("g_past");
+        Spi::run("DROP TABLE g_past").unwrap();
+        gone_search("g_known");
+        assert!(crate::view::storage_held().contains(&past), "a search that reads nothing afresh lets nothing go");
+        cleanup("g_known_idx"); // flushes the pending rows: another manifest
+        assert!(crate::view::storage_held().contains(&past), "a VACUUM lets nothing go");
+        gone_search("g_known");
+        assert!(!crate::view::storage_held().contains(&past), "the search of the changed index let it go");
+        assert_eq!(crate::descriptor::unused_schemas(), 0, "with its engine schema and row analyzer");
+    }
+
+    /// A backend lets go of what it holds of an index that was dropped, or that a REINDEX gave new
+    /// storage, when it first uses another index: its mapped segments, pending rows, descriptor and
+    /// statistics. What it holds of the others stays. A DROP and a REINDEX rolled back leave every
+    /// answer as it was, though the backend let go of what it held.
+    #[pg_test]
+    fn gone_indexes_leave_the_caches() {
+        let make = |t: &str| {
+            gone_table(t);
+            gone_search(t);
+        };
+        ["g_drop", "g_reindex", "g_stay"].into_iter().for_each(make);
+        let [dropped, reindexed, stays] = ["g_drop", "g_reindex", "g_stay"].map(gone_at);
+        let held = crate::view::storage_held();
+        assert!([dropped, reindexed, stays].iter().all(|l| held.contains(l)), "each searched index is held: {held:?}");
+
+        Spi::run("DROP TABLE g_drop; REINDEX INDEX g_reindex_idx").unwrap();
+        assert_ne!(gone_at("g_reindex"), reindexed, "REINDEX gave new storage");
+        make("g_new");
+        let held = crate::view::storage_held();
+        assert!(!held.contains(&dropped), "the dropped index's is let go: {held:?}");
+        assert!(!held.contains(&reindexed), "the storage before the REINDEX is let go: {held:?}");
+        assert!(held.contains(&stays) && held.contains(&gone_at("g_new")), "the others' stays: {held:?}");
+        ["g_reindex", "g_stay", "g_new"].into_iter().for_each(gone_search);
+
+        let stays = gone_at("g_stay");
+        Spi::run(
+            "DO $$ BEGIN
+                 DROP TABLE g_stay; REINDEX INDEX g_new_idx;
+                 PERFORM id FROM g_new WHERE body ==> 'late' ORDER BY bitbm25.score(ctid) DESC LIMIT 5;
+                 RAISE EXCEPTION 'undone';
+             EXCEPTION WHEN raise_exception THEN NULL; END $$",
+        )
+        .unwrap();
+        assert_eq!(gone_at("g_stay"), stays, "the DROP was rolled back");
+        assert!(!crate::view::storage_held().contains(&stays), "and what was held of it had been let go");
+        ["g_stay", "g_new"].into_iter().for_each(gone_search);
+    }
 }
