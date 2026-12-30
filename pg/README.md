@@ -826,10 +826,14 @@ score the searched fields alike (`partition-statistics-mismatch`), every partiti
 index attached under one partitioned index (`query-unsupported` names one that hasn't), and
 scoring options (`k1`, `b`, `dense_ratio`, `term_add`, `term_replace`) and
 `bitbm25.explain_score` are refused there. Rows with equal scores in two partitions come in Merge
-Append's order: add a unique key to the `ORDER BY` for a fixed order. `count(*)` and the aggregates
-over a partitioned table run Postgres's Aggregate over each partition's row scan, exact and slower
-than one table's count scan; `bitbm25.max_score` over the parent is refused (`query-unsupported`),
-as each partition's scores are on its own scale.
+Append's order: add a unique key to the `ORDER BY` for a fixed order. `bitbm25.max_score` over the
+parent is refused (`query-unsupported`), as each partition's scores are on its own scale.
+
+`count(*)` and `count(column)` over a partitioned table, without `GROUP BY`, `DISTINCT` or `FILTER`, are
+computed in each partition's index, and Postgres adds them up: EXPLAIN shows a `Custom Scan (bitbm25
+count)` for each partition under an Append. Every partition that is left after pruning must be able to
+count in its index, as one table would. Otherwise, and for every other aggregate, Postgres's Aggregate
+runs over each partition's row scan, which is exact and slower.
 
 ### `partition_by`
 
