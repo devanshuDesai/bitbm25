@@ -1598,7 +1598,7 @@ pub struct Index {
     // (8 bytes a block); a format section would spare the first query the pass over the ids
     block_min: std::sync::OnceLock<Box<[u64]>>,
     id_range: std::sync::OnceLock<(u64, u64)>, // the rows' lowest and highest id (`id_range`)
-    ids_read: std::sync::atomic::AtomicU64,    // ids that counts read before it was made
+    ids_read: std::sync::atomic::AtomicU64,    // ids that counts read before it was made (`ids_were_read`)
 }
 
 /// One text field of a segment: per row its length and whether it is NULL, per block the length
@@ -1868,17 +1868,23 @@ impl Column {
         }
     }
 
-    /// The least and the greatest value; None without rows.
-    fn range(&self) -> Option<(u64, u64)> {
-        fn of<T: Copy + Ord + Into<u64>>(v: &[T]) -> Option<(u64, u64)> {
+    /// The least and the greatest value; None without rows, or once `stop` says so.
+    fn range(&self, stop: &dyn Fn() -> bool) -> Option<(u64, u64)> {
+        fn of<T: Copy + Ord + Into<u64>>(v: &[T], stop: &dyn Fn() -> bool) -> Option<(u64, u64)> {
             let first = *v.first()?;
-            let (lo, hi) = v.iter().fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+            let (mut lo, mut hi) = (first, first);
+            for chunk in v.chunks(1 << 16) {
+                if stop() {
+                    return None;
+                }
+                (lo, hi) = chunk.iter().fold((lo, hi), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+            }
             Some((lo.into(), hi.into()))
         }
         match self {
-            Column::U16(a) => of(a),
-            Column::U32(a) => of(a),
-            Column::U64(a) => of(a),
+            Column::U16(a) => of(a, stop),
+            Column::U32(a) => of(a, stop),
+            Column::U64(a) => of(a, stop),
         }
     }
 
@@ -2120,17 +2126,18 @@ impl Index {
         mins[b as usize]
     }
 
-    /// The rows' lowest and highest id, once counts have read as many ids as the segment has rows
-    /// (`ids_were_read`), so that making it never costs more than what they read already.
+    /// The rows' lowest and highest id, once made (`ids_were_read`).
     pub(crate) fn id_range(&self) -> Option<(u64, u64)> {
         self.id_range.get().copied()
     }
 
-    /// Notes that a count read `n` of the ids, and makes `id_range` when that is due.
-    pub(crate) fn ids_were_read(&self, n: usize) {
+    /// Notes that a count read `n` of the ids and found them all visible. Once such counts have read
+    /// as many as the segment has rows, the one that gets there makes `id_range`, with a pass over
+    /// every id: so all of them together read at most about twice what they would have.
+    pub(crate) fn ids_were_read(&self, n: usize, stop: &dyn Fn() -> bool) {
         use std::sync::atomic::Ordering::Relaxed;
         if self.id_range.get().is_none() && self.ids_read.fetch_add(n as u64, Relaxed) + n as u64 >= self.ids.len() as u64 {
-            if let Some(range) = self.ids.range() {
+            if let Some(range) = self.ids.range(stop) {
                 let _ = self.id_range.set(range);
             }
         }

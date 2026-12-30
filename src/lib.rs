@@ -464,22 +464,48 @@ pub(crate) fn count(segs: &[SegView], q: &Query) -> io::Result<u64> {
 }
 
 fn count_with(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) -> io::Result<u64> {
-    let Some((plan, st, sps)) = prepare(segs, field, q, None)? else { return Ok(0) };
+    let Some(leaf) = Resolved::new(segs, field, q, filters)? else { return Ok(0) };
     let mut n = 0;
-    for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
-        let placed = scan::SegFilters::new(idx, filters);
-        let keep = |b: u32, rows: u64| placed.all_true(idx, b, rows);
-        let Some(keep) = scan::segment_keep(idx, filters, &keep) else {
-            scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
-            continue; // no row passes
-        };
-        scan::tally(counters, |c| _ = c.segments.fetch_add(1, Relaxed));
-        match (&plan.shape, &sp.terms[..]) {
-            (Shape::Any, [Some(t)]) if del.is_empty() && keep.is_none() => n += t.p.df as u64, // one term, nothing left out
-            _ => scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None, counters, locs: None }, &plan.shape, &mut Sink::Count(&mut n)),
-        }
+    for i in 0..segs.len() {
+        leaf.visit(i, &mut Sink::Count(&mut n), stop, counters);
     }
     Ok(n)
+}
+
+/// A one-leaf query resolved over the segments it searches, to run in each of them alone.
+struct Resolved<'a> {
+    segs: &'a [SegView<'a>],
+    plan: Plan<'a>,
+    st: Stats,
+    sps: Vec<SegPlan<'a>>,
+    field: u16,
+    filters: &'a [Filter],
+}
+
+impl<'a> Resolved<'a> {
+    /// None when nothing can match.
+    fn new(segs: &'a [SegView<'a>], field: u16, q: &'a Query, filters: &'a [Filter]) -> io::Result<Option<Resolved<'a>>> {
+        Ok(prepare(segs, field, q, None)?.map(|(plan, st, sps)| Resolved { segs, plan, st, sps, field, filters }))
+    }
+
+    /// Runs `sink` over the matches in segment `i`.
+    fn visit(&self, i: usize, sink: &mut Sink, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) {
+        let ((idx, del), sp) = (self.segs[i], &self.sps[i]);
+        if !sp.live {
+            return;
+        }
+        let placed = scan::SegFilters::new(idx, self.filters);
+        let keep = |b: u32, rows: u64| placed.all_true(idx, b, rows);
+        let Some(keep) = scan::segment_keep(idx, self.filters, &keep) else {
+            scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
+            return; // no row passes
+        };
+        scan::tally(counters, |c| _ = c.segments.fetch_add(1, Relaxed));
+        match (&self.plan.shape, &sp.terms[..], &mut *sink) {
+            (Shape::Any, [Some(t)], Sink::Count(n)) if del.is_empty() && keep.is_none() => **n += t.p.df as u64, // one term, nothing left out
+            _ => scan::run(&Seg { idx, del, st: &self.st, terms: &sp.terms, n_pos: self.plan.n_pos, field: self.field, keep, stop, multi: None, counters, locs: None }, &self.plan.shape, sink),
+        }
+    }
 }
 
 /// Calls `f(id)` for every matching row, unscored: segment by segment, in row order.
@@ -491,19 +517,12 @@ pub(crate) fn for_each_match(segs: &[SegView], q: &Query, mut f: impl FnMut(u64)
 
 /// Runs `sink` over every live segment's matches of `q` (already expanded).
 fn visit(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], sink: &mut Sink, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) -> io::Result<()> {
-    let Some((plan, st, sps)) = prepare(segs, field, q, None)? else { return Ok(()) };
-    for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
+    let Some(leaf) = Resolved::new(segs, field, q, filters)? else { return Ok(()) };
+    for i in 0..segs.len() {
         if stop() {
             break;
         }
-        let placed = scan::SegFilters::new(idx, filters);
-        let keep = |b: u32, rows: u64| placed.all_true(idx, b, rows);
-        let Some(keep) = scan::segment_keep(idx, filters, &keep) else {
-            scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
-            continue; // no row passes
-        };
-        scan::tally(counters, |c| _ = c.segments.fetch_add(1, Relaxed));
-        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None, counters, locs: None }, &plan.shape, sink);
+        leaf.visit(i, sink, stop, counters);
     }
     Ok(())
 }
@@ -1080,18 +1099,29 @@ impl Search {
         latch.check()?;
         let stop = || latch.stopped();
         let views = views(&self.parts);
-        let plain = |views: &[SegView]| match &self.tree {
-            None => count_with(views, self.field, &self.q, &self.filters, &stop, self.counters.as_deref()),
-            Some(plan) => {
-                let mut n = 0;
-                visit_tree(views, plan, &mut Sink::Count(&mut n), &stop, self.counters.as_deref());
-                Ok(n)
-            }
-        };
+        let counters = self.counters.as_deref();
         if vis.sees_everything() {
-            let n = plain(&views)?;
+            let n = match &self.tree {
+                None => count_with(&views, self.field, &self.q, &self.filters, &stop, counters)?,
+                Some(plan) => {
+                    let mut n = 0;
+                    visit_tree(&views, plan, &mut Sink::Count(&mut n), &stop, counters);
+                    n
+                }
+            };
             return latch.after().map(|_| n);
         }
+        // the query in each segment, resolved once for both passes: a tree, or one leaf
+        let leaf = match self.tree {
+            Some(_) => None,
+            None => Resolved::new(&views, self.field, &self.q, &self.filters)?,
+        };
+        let live = |i: usize| leaf.as_ref().map_or(self.tree.is_some(), |l| l.sps[i].live); // can it match there?
+        let visit = |i: usize, sink: &mut Sink, stop: &dyn Fn() -> bool| match (&self.tree, &leaf) {
+            (Some(plan), _) => visit_tree(&views[i..=i], plan, sink, stop, counters),
+            (None, Some(leaf)) => leaf.visit(i, sink, stop, counters),
+            (None, None) => {}
+        };
         // First pass, a segment at a time. One whose ids all lie in a range said true to is counted
         // without reading them. In the others, each block with matches is asked about once, over the
         // ids of its matching rows, and the rows of blocks said true are counted.
@@ -1102,18 +1132,26 @@ impl Search {
             }
         };
         let (mut sure, mut ranges, mut answers, mut ids) = (0u64, Vec::new(), Vec::new(), Vec::new());
-        let mut unsure: Vec<SegView> = Vec::new(); // the segments with a block said false to
-        for view in &views {
-            let segment = std::slice::from_ref(view);
-            if let Some((lo, hi)) = view.0.id_range().filter(|&(lo, hi)| vis.all_visible(lo..=hi)) {
-                sure += plain(segment)?;
+        let mut unsure = Vec::new(); // the segments with a block said false to
+        for (i, (idx, _)) in views.iter().enumerate() {
+            if stop() {
+                break;
+            }
+            if !live(i) {
+                continue;
+            }
+            if let Some((lo, hi)) = idx.id_range().filter(|&(lo, hi)| vis.all_visible(lo..=hi)) {
+                visit(i, &mut Sink::Count(&mut sure), &stop);
                 ranges.push((lo, hi));
                 continue;
             }
             let (from, mut read) = (answers.len(), 0);
-            self.visit(
-                segment,
+            visit(
+                i,
                 &mut Sink::Blocks(&mut |idx, b, rows| {
+                    if rows == 0 {
+                        return; // the words of a phrase, but not in a row
+                    }
                     ids.clear();
                     ids_of(idx, b, rows, &mut ids);
                     read += ids.len();
@@ -1126,12 +1164,12 @@ impl Search {
                     answers.push(yes);
                 }),
                 &stop,
-            )?;
-            view.0.ids_were_read(read);
+            );
             if answers[from..].iter().all(|&yes| yes) {
                 answers.truncate(from);
+                idx.ids_were_read(read, &stop); // a block said false to rules out its whole segment
             } else {
-                unsure.push(*view);
+                unsure.push(i);
             }
         }
         latch.after()?;
@@ -1164,10 +1202,13 @@ impl Search {
             rest.clear();
             Ok(())
         };
-        for view in &unsure {
-            self.visit(
-                std::slice::from_ref(view),
+        for i in unsure {
+            visit(
+                i,
                 &mut Sink::Blocks(&mut |idx, b, rows| {
+                    if rows == 0 {
+                        return; // as in the first pass
+                    }
                     let asked_yes = answers[at];
                     at += 1;
                     if asked_yes || failed.is_some() {
@@ -1194,7 +1235,7 @@ impl Search {
                     }
                 }),
                 &|| bad.get() || stop(),
-            )?;
+            );
         }
         if let Some(e) = failed {
             return Err(e);
@@ -1851,7 +1892,8 @@ fn views(parts: &[Part]) -> Vec<SegView<'_>> {
 /// What a host says about which rows its reader can see (in Postgres, the heap under a snapshot).
 pub trait Visibility {
     /// True only if every row with an id in `ids` is visible; may say false whenever unsure.
-    /// Should cost about one host lookup per unit of visibility (a heap page) the range spans.
+    /// A count asks about anything from one row to all of a segment's, so a long range should cost
+    /// no more than a few lookups (a running total of the heap pages not known visible does that).
     fn all_visible(&mut self, ids: RangeInclusive<u64>) -> bool;
     /// How many of `ids` (ascending, distinct) are visible. May be expensive.
     fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64>;

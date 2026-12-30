@@ -632,8 +632,29 @@ mod visibility {
             }
             let (early, late) = (&hosts[0], &hosts[5]);
             assert!(!early.true_ranges.contains(&first) && late.true_ranges.contains(&first) && late.true_ranges.contains(&second), "{tuning}");
-            // a question a segment, in place of one for each of the first two's blocks
-            assert_eq!(late.calls, early.calls - each[0] - each[1] + 3, "{tuning}");
+            // a question for each of the first two, in place of one for each of their blocks; none for
+            // the last, whose range would never be said true to
+            assert_eq!(late.calls, early.calls - each[0] - each[1] + 2, "{tuning}");
+            // any query, and answers that vary, once counts ask about whole segments
+            for seed in 700..720 {
+                for fickle in 0..3 {
+                    check(&c, &oracle::random_query(seed, 2), fickle, seen);
+                }
+            }
+        }
+    }
+
+    /// Most blocks hold a phrase's words and not the phrase. They have no rows to ask about, and
+    /// leave what the other blocks' answers cover as it is.
+    #[test]
+    fn blocks_without_the_phrase_are_not_asked_about() {
+        let docs: Vec<String> = (0..6_400).map(|i| if i % 97 == 0 { "a b".into() } else { "b a".into() }).collect();
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 2, |i| i as u64, |_| false);
+            for fickle in 0..3 {
+                let host = check(&c, &Query::Phrase(vec!["a".into(), "b".into()]), fickle, |id| id % 5 != 0);
+                assert!(host.true_ranges.iter().all(|r| !r.is_empty()), "{tuning}: asked about no rows");
+            }
         }
     }
 
