@@ -989,9 +989,9 @@ pub(crate) fn cached_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta
     DESCRIPTORS.with(|c| c.borrow().get(&key).cloned())
 }
 
-/// Lets go of the descriptors of the index stored at `rel`, which is gone.
-pub(crate) fn forget_index(rel: (u32, u32, u32)) {
-    DESCRIPTORS.with(|c| c.borrow_mut().retain(|k, _| (k.0, k.1, k.2) != rel));
+/// Lets go of the descriptors of the indexes that were stored at `gone`.
+pub(crate) fn forget_indexes(gone: &std::collections::HashSet<(u32, u32, u32)>) {
+    DESCRIPTORS.with(|c| c.borrow_mut().retain(|k, _| !gone.contains(&(k.0, k.1, k.2))));
 }
 
 /// Tests: the storage this backend holds descriptors under.
@@ -1040,6 +1040,7 @@ pub(crate) fn try_read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Me
     if d.base.fields.iter().chain(&d.base.json).any(|f| f.analysis_version != bitbm25::ANALYSIS_VERSION) {
         crate::view::reindex_needed();
     }
+    crate::view::forget_gone(rel);
     DESCRIPTORS.with(|c| {
         let mut c = c.borrow_mut();
         c.retain(|k, _| (k.0, k.1, k.2) != (key.0, key.1, key.2));

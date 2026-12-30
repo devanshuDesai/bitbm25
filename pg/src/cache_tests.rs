@@ -767,8 +767,10 @@ mod tests {
     }
 
     /// A backend lets go of what it holds of an index that was dropped, or that a REINDEX gave new
-    /// storage, when it next reads an index's manifest, here another index's first search: its mapped
-    /// segments, pending rows, descriptor and statistics. What it holds of the others stays.
+    /// storage, when it first uses another index: its mapped segments, pending rows, descriptor and
+    /// statistics, also where it only inserted into the index, and where it only inserts into the
+    /// other. What it holds of the others stays. A DROP and a REINDEX rolled back leave every answer
+    /// as it was, though the backend let go of what it held.
     #[pg_test]
     fn gone_indexes_leave_the_caches() {
         let search = |t: &str| {
@@ -780,7 +782,7 @@ mod tests {
             });
             assert_eq!(ids.len(), 40, "{t}: twenty rows of the build's and twenty pending: {ids:?}");
         };
-        let make = |t: &str| {
+        let fill = |t: &str| {
             Spi::run(&format!(
                 "CREATE TABLE {t} (id int, body text);
                  INSERT INTO {t} SELECT g, 'w' || g % 50 FROM generate_series(1, 1000) g;
@@ -788,6 +790,9 @@ mod tests {
                  INSERT INTO {t} SELECT g, 'late' FROM generate_series(1001, 1020) g"
             ))
             .unwrap();
+        };
+        let make = |t: &str| {
+            fill(t);
             search(t);
         };
         let at = |t: &str| crate::view::locator(&open_named(&format!("{t}_idx")));
@@ -804,5 +809,26 @@ mod tests {
         assert!(!held.contains(&reindexed), "the storage before the REINDEX is let go: {held:?}");
         assert!(held.contains(&stays) && held.contains(&at("g_new")), "the others' stays: {held:?}");
         ["g_reindex", "g_stay", "g_new"].into_iter().for_each(search);
+
+        // inserted into, never searched, and let go by an insert into another
+        fill("g_insert");
+        let inserted = at("g_insert");
+        assert!(crate::view::storage_held().contains(&inserted), "an insert holds the index's descriptor");
+        Spi::run("DROP TABLE g_insert").unwrap();
+        fill("g_insert2");
+        assert!(!crate::view::storage_held().contains(&inserted), "the index only inserted into is let go");
+
+        let stays = at("g_stay");
+        Spi::run(
+            "DO $$ BEGIN
+                 DROP TABLE g_stay; REINDEX INDEX g_new_idx;
+                 PERFORM id FROM g_new WHERE body ==> 'late' ORDER BY bitbm25.score(ctid) DESC LIMIT 5;
+                 RAISE EXCEPTION 'undone';
+             EXCEPTION WHEN raise_exception THEN NULL; END $$",
+        )
+        .unwrap();
+        assert_eq!(at("g_stay"), stays, "the DROP was rolled back");
+        assert!(!crate::view::storage_held().contains(&stays), "and what was held of it had been let go");
+        ["g_stay", "g_new"].into_iter().for_each(search);
     }
 }

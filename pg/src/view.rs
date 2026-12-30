@@ -49,8 +49,9 @@ thread_local! {
     /// backend stops keeping that index's rejections (`drop_planner_slots`, G4), or when the
     /// index's locator is no longer theirs (`prune_slots_at`, H3).
     static PLANNER: RefCell<HashMap<pg_sys::Oid, std::collections::HashSet<Key>>> = RefCell::new(HashMap::new());
-    /// The storage of each index whose manifest this backend read, as it was then (`forget_gone`).
-    static STORAGE: RefCell<HashMap<pg_sys::Oid, Locator>> = RefCell::new(HashMap::new());
+    /// The indexes this backend cached something of, each with its storage then: two entries for one
+    /// that has moved, until the older is let go (`forget_gone`).
+    static STORAGE: RefCell<std::collections::HashSet<(pg_sys::Oid, Locator)>> = RefCell::new(std::collections::HashSet::new());
 }
 
 /// The segments an index's manifest lists, as this backend last read them for a query, and where:
@@ -76,34 +77,33 @@ pub(crate) fn locator(rel: &PgRelation) -> Locator {
     (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32())
 }
 
-/// Notes that this backend reads the index `rel`, stored at `l`, and lets go of what its caches hold
-/// under storage no index it read has any more: a dropped index's, or what one had before a REINDEX
-/// or a TRUNCATE. Those caches are keyed by storage, so nothing else would find it. Called where a
-/// view reads a manifest, as the first search of an index does, so what gone indexes leave is let go
-/// when another is searched, and never adds up. (An index a backend only planned for or inserted into
-/// isn't noted: it leaves a descriptor and statistics, but no segment.)
-fn forget_gone(rel: &PgRelation, l: Locator) {
-    let held: Vec<(pg_sys::Oid, Locator)> = STORAGE.with(|s| s.borrow().iter().map(|(&oid, &at)| (oid, at)).collect());
-    for (oid, at) in held {
-        if oid == rel.oid() {
-            if at == l {
-                continue;
-            }
-        } else if relfilenumber(oid) == Some(at.2) {
-            continue;
-        } else {
-            LISTS.with(|c| c.borrow_mut().remove(&oid));
-            crate::page::alloc::drop_free_list(oid);
+/// Notes that this backend caches something of the index `rel` under its storage, and lets go of what
+/// its caches hold under storage that no index it noted has any more: a dropped index's, or what one
+/// had before a REINDEX. Those caches are keyed by storage, so nothing else would find it. Called where
+/// a backend reads an index's descriptor, which it does before it caches anything else of the index,
+/// whether it plans, searches, inserts or vacuums, so what gone indexes leave never adds up; and where
+/// a query reads a manifest, for a backend that keeps to the indexes it knows. (The inserter's
+/// planning keeps its own lists for the last few indexes it planned: `drop_planner_slots`.)
+pub(crate) fn forget_gone(rel: &PgRelation) {
+    let this = (rel.oid(), locator(rel));
+    let held: Vec<(pg_sys::Oid, Locator)> = STORAGE.with(|s| s.borrow().iter().filter(|h| **h != this).copied().collect());
+    // looked up with nothing borrowed: a lookup can raise
+    let gone: Vec<(pg_sys::Oid, Locator)> = held.into_iter().filter(|&(oid, at)| relfilenumber(oid) != Some(at.2)).collect();
+    if !gone.is_empty() {
+        let at: std::collections::HashSet<Locator> = gone.iter().map(|g| g.1).collect();
+        let kept = |k: &Key| !at.contains(&(k.0, k.1, k.2));
+        SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| kept(k)));
+        EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| kept(k)));
+        PENDING.with(|c| c.borrow_mut().retain(|k, _| kept(k)));
+        LISTS.with(|c| c.borrow_mut().retain(|_, l| !at.contains(&l.at.0)));
+        crate::scan::cost::forget_indexes(&at);
+        crate::descriptor::forget_indexes(&at);
+        for g in &gone {
+            crate::page::alloc::drop_free_list(g.0);
+            STORAGE.with(|s| s.borrow_mut().remove(g));
         }
-        STORAGE.with(|s| s.borrow_mut().remove(&oid));
-        let gone = |k: &Key| (k.0, k.1, k.2) == at;
-        SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !gone(k)));
-        EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !gone(k)));
-        PENDING.with(|c| c.borrow_mut().retain(|k, _| !gone(k)));
-        crate::scan::cost::forget_index(at);
-        crate::descriptor::forget_index(at);
     }
-    STORAGE.with(|s| s.borrow_mut().insert(rel.oid(), l));
+    STORAGE.with(|s| s.borrow_mut().insert(this));
 }
 
 /// The relfilenumber `pg_class` gives relation `oid`, None once it is dropped.
@@ -1371,9 +1371,12 @@ pub(crate) fn open_captured(rel: &PgRelation, meta: &Meta, with_pending: bool, h
         }
     }
     if read {
-        // forget what this index no longer uses, and what indexes that are gone did
+        // forget what this index no longer uses, and what indexes that are gone did (not in a VACUUM,
+        // which reads a manifest at every opening, once under the structure lock)
         prune_slots_at(rel, meta.incarnation, &entries);
-        forget_gone(rel, l);
+        if how.is_some() {
+            forget_gone(rel);
+        }
         PENDING.with(|c| c.borrow_mut().retain(|k, _| (k.0, k.1, k.2) != l || k.3 == meta.incarnation));
         crate::scan::cost::forget_segments(l, meta.incarnation, meta.generation);
         if how.is_some() {

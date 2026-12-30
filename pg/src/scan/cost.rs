@@ -35,10 +35,10 @@ pub(crate) fn forget_segments(rel: (u32, u32, u32), incarnation: u64, generation
     SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| (k.0, k.1, k.2) != rel || (k.3, k.4) == (incarnation, generation)));
 }
 
-/// Lets go of everything the estimates hold of the index stored at `rel`, which is gone.
-pub(crate) fn forget_index(rel: (u32, u32, u32)) {
-    SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| (k.0, k.1, k.2) != rel));
-    CACHE.with(|c| c.borrow_mut().retain(|k, _| (k.0, k.1, k.2) != rel));
+/// Lets go of everything the estimates hold of the indexes that were stored at `gone`.
+pub(crate) fn forget_indexes(gone: &std::collections::HashSet<(u32, u32, u32)>) {
+    SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !gone.contains(&(k.0, k.1, k.2))));
+    CACHE.with(|c| c.borrow_mut().retain(|k, _| !gone.contains(&(k.0, k.1, k.2))));
 }
 
 /// Tests: the storage the estimates hold anything under.
