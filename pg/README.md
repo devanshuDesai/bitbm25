@@ -1003,9 +1003,8 @@ faster of two settings of pg_search. Phrase queries need `positions = true`, whi
 the size of pg_search's. The OR and AND figures are from a smaller index without positions, and weren't
 measured with them.
 
-In a separate test on short documents, with two settings on, it answered 7 times as many as pg_search without writers and
-9 times as many while rows were added. With both off, as they were by default then, it answered about half as many as
-pg_search while rows were added. One of the two is on by default now, and that default hasn't been run beside pg_search. See
+In a separate test on short documents, with default settings, it answered 2.5 times as many as pg_search at the best
+settings we found for it, and 6.2 times as many while rows were added. Its index was 1.5 times the size. See
 [Searches during writes](#searches-during-writes).
 
 These are runs on one desktop PC, over data sets that fit in memory. They don't measure larger tables or other languages.
@@ -1092,29 +1091,40 @@ slowly than pg_search 0.26.6: 838 s against 433 s.
 Eight clients searched for 10 minutes, then again for 10 minutes while eight writers added 1,600 rows a second between them.
 Each figure is the median of three rounds:
 
-| | pg_search, up to 6 workers | pg_search, no workers | pg_bitbm25, both settings on | pg_bitbm25, both settings off |
-|---|---|---|---|---|
-| Searches a second, no writers | 4,414 | 4,428 | 31,007 | 30,974 |
-| Searches a second, with writers | 2,061 | 2,176 | 19,658 | **1,166** |
-| p50, with writers | 3.53 ms | 3.43 ms | 0.35 ms | 0.36 ms |
-| p99, with writers | 10.0 ms | 7.9 ms | 1.4 ms | **131 ms** |
-| Write transaction, p50 | 9.1 ms | 7.0 ms | 6.7 ms | 7.8 ms |
-| Write transaction, p99 | 17.0 ms | 13.5 ms | 12.8 ms | 14.7 ms |
-| Slowest write transaction | 1,451 ms | 1,402 ms | 241 ms | 234 ms |
-| Index size at the end | 396 MB | 438 MB | **976 MB** | **924 MB** |
+| | pg_bitbm25, default settings | pg_search, tuned | pg_search, partitioned |
+|---|---|---|---|
+| Searches a second, no writers | 41,337 | 16,612 | 7,362 |
+| Searches a second, with writers | 23,771 | 3,831 | 2,593 |
+| p50, with writers | 0.28 ms | 1.90 ms | 2.82 ms |
+| p99, with writers | 1.25 ms | 4.94 ms | 7.16 ms |
+| Write transaction, p50 | 8.5 ms | 9.3 ms | 9.0 ms |
+| Write transaction, p99 | 13.8 ms | 15.7 ms | 15.1 ms |
+| Slowest write transaction | 239 ms | 9,994 ms | 1,380 ms |
+| Index size at the end | **979 MB** | 643 MB | 417 MB |
 
-Bold marks where pg_bitbm25 was worse in every round. The two settings are `bitbm25.enable_pending_reuse` and the index option
-`pending_analyzed`. With reuse off, each connection built all the pending rows again after any insert, and that rebuild
-is what limited it. The p50 and p99 of write transactions showed no measurable difference between pg_search without workers and
-pg_bitbm25, with the settings on or off. With both on, pg_bitbm25's index was 1.7 to 2.5 times the size of pg_search's in
-single rounds.
+Bold marks where pg_bitbm25 was worse in every round. Its index was 1.5 times the size of the tuned pg_search's. Its searches
+were faster in every round, with and without writers. The p50 of write transactions moved by 2 to 4 ms from round to round on
+every side, so the test shows no clear difference there.
 
-Two things limit the comparison. pg_search's index was partitioned (`partition_by = ctid`), which its documentation says
-slows down as writes accumulate. We didn't try it without, or tune its write and merge settings, while pg_bitbm25's better
-column has two settings turned on. And the table grew from 500,000 to about 1.36 million rows during the writes, so the two
-rows of searches a second differ in table size too.
+**How pg_search was tuned.** We ran eight setups under this load once each, for 3 minutes a phase, and kept the one with the
+most searches a second while rows were added. All had `pnorms=true`:
 
-A second test ran pg_bitbm25 alone, for 5 minutes a phase, to find which setting brings the gain:
+| Setup of pg_search | Searches a second, with writers | No writers | Slowest write |
+|---|---|---|---|
+| Every option at its default | 3,167 | 10,518 | 968 ms |
+| `partition_by = 'ctid'`, `target_segment_count = 8` | 2,918 | 7,371 | 694 ms |
+| `target_segment_count = 1` | 3,811 | 16,656 | 4,760 ms |
+| `mutable_segment_rows = 100` | 3,725 | 10,523 | 1,635 ms |
+| `mutable_segment_rows = 10000` | 2,774 | 10,542 | 48 ms |
+| `background_layer_sizes = '100MB, 1GB'` | 2,006 | 10,538 | 132 ms |
+| Default options, with the image's parallel workers | 2,453 | 5,571 | 57 ms |
+| **`target_segment_count = 1`, `mutable_segment_rows = 100`** | **4,224** | **16,665** | **4,356 ms** |
+
+The tuned setup is the best of these for searches, not for writes: in every round of the comparison one write waited about
+10 seconds. In three of the other setups, no write of their 3 minutes waited longer than 132 ms, less than pg_bitbm25's
+239 ms in 10 minutes. A setup we didn't try may be better still. The partitioned column has the second setup.
+
+A second test ran pg_bitbm25 alone, for 5 minutes a phase, to choose the defaults of two settings:
 
 | | Both off | `enable_pending_reuse` only | `pending_analyzed` only | Both on |
 |---|---|---|---|---|
@@ -1123,21 +1133,27 @@ A second test ran pg_bitbm25 alone, for 5 minutes a phase, to find which setting
 | `COPY`, `whitespace` | 59,287 rows/s | 60,606 rows/s | 55,538 rows/s | 54,896 rows/s |
 | `COPY`, `unicode` with the English stemmer | 45,993 rows/s | 46,455 rows/s | 40,954 rows/s | 40,874 rows/s |
 
-Each `COPY` added 100,000 rows to a table that already had its index. So `enable_pending_reuse` is on by default, and
-`pending_analyzed`, which slows bulk loads, is off.
+Each `COPY` added 100,000 rows to a table that already had its index. So `bitbm25.enable_pending_reuse` is on by default, and
+the index option `pending_analyzed`, which slows bulk loads, is off. **Leave reuse on where rows are added.** With it off, each
+connection builds all the pending rows again after any insert. In an earlier run beside the partitioned pg_search, that made
+pg_bitbm25 the slower one: 1,166 searches a second against 2,176.
 
 In both tests every side kept up with the writers, no statement failed, and once the writes had ended, the counts of all
-200 queries matched a sequential scan. The top 10 results weren't checked. The versions, machine
-and server settings, and pg_search's index options, are those listed below. These differ:
+200 queries matched a sequential scan. The top 10 results weren't checked. The versions, machine and server settings are
+those listed below. pg_bitbm25's commit is older than the present default of `enable_pending_reuse`, so the runs turned it on.
+These differ:
 
 - **Data:** 500,000 made-up documents, about 80 words each on average, drawn from 50,000 words with a few very common, and 200
-  queries, each the top 10 for one word OR another. pg_bitbm25's index had `positions = true`.
+  queries, each the top 10 for one word OR another. pg_bitbm25's index had `positions = true`. The table grew to about
+  1.36 million rows during the writes, so the figures with and without writers differ in table size too.
 - **Writers:** a transaction added 10 rows, then deleted one row and rewrote another. Each writer reused
   2,000 texts. `fsync` and `synchronous_commit` were on, `max_wal_size` was 1 GB, and autovacuum ran.
-- **Clients:** Python processes on the same PC, outside the container, without prepared statements, so every search was
-  planned again. Their own time is included for both extensions.
-- **Disturbances:** one unexplained disk read of 681 MB during the first test. In the second, the p50 of write transactions
-  moved between about 3.5 and 9 ms from round to round, so its write times aren't compared here.
+- **Clients:** Python processes on the same PC, outside the container. Their own time is included on every side. Searches were
+  prepared statements in the comparison and the tuning. In the second test every search was planned again.
+- **Parallel workers:** off, except where the tuning table says otherwise.
+- **Disturbances:** another program ran for 7 of the 10 minutes in which the tuned pg_search was searched during writes in
+  round 2. That round gave 3,373 searches a second, and the other two gave 3,831 each. In the second test, the p50 of write
+  transactions moved between about 3.5 and 9 ms from round to round, so its write times aren't compared here.
 
 ### How it was measured
 
