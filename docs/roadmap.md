@@ -80,17 +80,24 @@ A search for the best 10 skips every block that can't beat the tenth best score 
 score rises quickly, and most blocks are skipped. When an index is split over shards, each shard starts without a
 score and finds its own best 10, so the shards together do more work than one index would.
 
-An early count of the rows scored for a query with `OR`, on 300,000 Wikipedia articles, against one index:
+Measured on one PC with 4,640,493 Wikipedia articles and 302 queries with `OR`, against one index:
 
-| Shards | Each shard searched alone | One score shared by all |
-|---|---|---|
-| 8 | 6.6 times | 1.4 times |
-| 32 | 25 times | 1.7 times |
-| 128 | 101 times | 2.2 times |
+| Shards | Rows scored, each shard alone | Rows scored, one score shared | Processor time, each shard alone | Processor time, one score shared |
+|---|---|---|---|---|
+| 8 | 4.5 times | 0.9 times | 2.1 times | 1.1 times |
+| 32 | 15 times | 1.0 times | 4.1 times | 1.4 times |
+| 128 | 54 times | 1.2 times | 10 times | 2.5 times |
 
-The work is spread over the shards, so one search can still be fast. The cost is in how many searches a cluster can
-run at once. The last column is a best case: one server searched its parts in turn, and each part knew the best
-scores of the parts before it. Shards that all start at the same moment would save less.
+With `AND`, shards searched alone scored 5, 13 and 29 times as many rows, and 1.6 to 2.1 times with one score.
+
+The work is spread over the shards, so one search can still be fast: the slowest shard took 0.04 to 0.10 ms, before any
+network, against 0.33 ms for one index. The cost is in how many searches a cluster can run at once. The columns with one
+score are a best case: one server searched its parts in turn, and each part knew the best scores of the parts before it.
+Shards that all start at the same moment would save less. The shards here were also small. On a real cluster each would
+hold more rows.
+
+Shards that use only their own word statistics also rank a little differently: they returned 96%, 94% and 89% of the one
+index's top 10 at 8, 32 and 128 shards. For partitions on one server, `bitbm25.partition_statistics = global` returned all of it.
 
 The engine can already start from a given score, and parallel workers on one server share theirs. A way to pass that
 score between servers is missing.
