@@ -2,10 +2,10 @@
 //! It is an integration test, so it sees only what a host sees: the crate's public API.
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use bitbm25::{merge_plan, oracle, Incompatible, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats, Visibility};
+use bitbm25::{merge_plan, oracle, Agg, Incompatible, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Merge, Params, Part, Pred, Query, Search, Segment, SegmentStats, Visibility};
 
 /// Every build knob the engine has, and the default: the suite runs once with each.
 const TUNINGS: [&str; 3] = ["", "order=length", "order=added"];
@@ -496,12 +496,12 @@ mod visibility {
     use std::ops::RangeInclusive;
 
     /// A host with some rows visible. `all_visible` answers truthfully, except where `fickle` makes
-    /// it say false (at random, or every other call); it records every range it said true to, and
-    /// every `count_visible` call.
+    /// it say false (at random, every other call, or to all but wide ranges); it records every range
+    /// it said true to, and every `count_visible` call.
     struct Host {
         visible: HashSet<u64>,
         ids: Vec<u64>, // every id the host holds, sorted
-        fickle: u32,   // 0 truthful, 1 random falses, 2 alternate
+        fickle: u32,   // 0 truthful, 1 random falses, 2 alternate, 3 true to ranges of over 1,000 ids alone
         calls: u64,
         true_ranges: Vec<RangeInclusive<u64>>,
         passed: Vec<Vec<u64>>,
@@ -516,7 +516,8 @@ mod visibility {
                 && match self.fickle {
                     0 => true,
                     1 => self.calls.wrapping_mul(0x9E3779B97F4A7C15) >> 63 == 0,
-                    _ => self.calls.is_multiple_of(2),
+                    2 => self.calls.is_multiple_of(2),
+                    _ => r.end() - r.start() > 1_000,
                 };
             if say {
                 self.true_ranges.push(r);
@@ -529,11 +530,21 @@ mod visibility {
         }
     }
 
-    fn check(c: &Corpus, q: &Query, fickle: u32, visible: impl Fn(u64) -> bool) -> Host {
+    fn host(c: &Corpus, fickle: u32, visible: impl Fn(u64) -> bool) -> Host {
         let mut ids: Vec<u64> = c.rows.iter().map(|r| r.0).collect();
         ids.sort_unstable();
-        let mut host = Host { visible: ids.iter().copied().filter(|&i| visible(i)).collect(), ids, fickle, calls: 0, true_ranges: vec![], passed: vec![] };
+        Host { visible: ids.iter().copied().filter(|&i| visible(i)).collect(), ids, fickle, calls: 0, true_ranges: vec![], passed: vec![] }
+    }
+
+    fn check(c: &Corpus, q: &Query, fickle: u32, visible: impl Fn(u64) -> bool) -> Host {
+        let mut host = host(c, fickle, visible);
         let got = c.search(q).count(&mut host).unwrap();
+        check_counted(c, q, &host, got);
+        host
+    }
+
+    /// `got` is the visible rows of `c` that match `q`, and `host` was asked about them as promised.
+    fn check_counted(c: &Corpus, q: &Query, host: &Host, got: u64) {
         let matching: Vec<u64> = c.oracle(q).into_iter().map(|w| w.0).collect();
         assert_eq!(got, matching.iter().filter(|i| host.visible.contains(i)).count() as u64, "{q:?}");
         let in_true = |id: u64| host.true_ranges.iter().any(|r| r.contains(&id));
@@ -547,7 +558,6 @@ mod visibility {
         }
         let want: HashSet<u64> = matching.into_iter().filter(|&id| !in_true(id)).collect();
         assert_eq!(seen, want, "every other matching row is passed exactly once");
-        host
     }
 
     #[test]
@@ -590,6 +600,129 @@ mod visibility {
             let host = check(&c, &Query::Term("t0".into()), 0, |_| false);
             let (passed, blocks) = (host.passed.concat().len() as u64, docs.len() as u64 / 64 + 2);
             assert!(passed > 5_000 && host.calls <= blocks + 2 * 64, "{tuning}: {} questions about {passed} rows in {blocks} blocks", host.calls);
+        }
+    }
+
+    /// The blocks a count with `vis` read.
+    fn blocks_read(s: Search, vis: &mut impl Visibility) -> u64 {
+        let s = s.with_counters();
+        s.count(vis).unwrap();
+        s.counters().blocks_scored
+    }
+
+    /// An append-only table: three segments of ascending ids, with hidden rows in the last alone.
+    /// Every block is read once, and the first two segments are asked about whole once counts have
+    /// read as many of their ids as they have rows.
+    #[test]
+    fn a_count_searches_once() {
+        const ROWS: u64 = 3_000;
+        let docs = oracle::corpus(3 * ROWS as usize, 44, 40);
+        let q = Query::Or(vec![Query::Term("t0".into()), Query::Term("t1".into())]);
+        for tuning in TUNINGS {
+            let mut c = Corpus { parts: vec![], rows: vec![] };
+            for (p, chunk) in docs.chunks(ROWS as usize).enumerate() {
+                let id = |i: usize| p as u64 * ROWS + i as u64;
+                let gone = |id: u64| p == 1 && some(id); // the second segment has excluded rows too
+                let seg = segment(tuning, chunk, id);
+                let ex = seg.exclude(None, gone).unwrap();
+                c.parts.push(Part::new(seg, (p == 1).then_some(ex)));
+                c.rows.extend(chunk.iter().enumerate().map(|(i, d)| (id(i), d.clone(), gone(id(i)))));
+            }
+            let seen = |id: u64| id < 2 * ROWS || id % 100 != 7;
+            let each: [u64; 3] = c.parts.iter().map(|p| blocks_read(Search::new(vec![p.clone()], q.clone()).unwrap(), &mut AllVisible)).collect::<Vec<_>>().try_into().unwrap();
+            let (first, second) = (0..=ROWS - 1, ROWS..=2 * ROWS - 1);
+            let mut hosts = Vec::new();
+            for _ in 0..6 {
+                assert_eq!(blocks_read(c.search(&q), &mut host(&c, 0, seen)), each.iter().sum::<u64>(), "{tuning}: a block is read once, hidden rows or not");
+                hosts.push(check(&c, &q, 0, seen));
+            }
+            let (early, late) = (&hosts[0], &hosts[5]);
+            assert!(!early.true_ranges.contains(&first) && late.true_ranges.contains(&first) && late.true_ranges.contains(&second), "{tuning}");
+            // a question for each of the first two, in place of one for each of their blocks; none for
+            // the last, whose range would never be said true to
+            assert_eq!(late.calls, early.calls - each[0] - each[1] + 2, "{tuning}");
+            // any query, and answers that vary, once counts ask about whole segments
+            for seed in 700..720 {
+                for fickle in 0..3 {
+                    check(&c, &oracle::random_query(seed, 2), fickle, seen);
+                }
+            }
+        }
+    }
+
+    /// A row that must be checked by its own block, whose id lies in the range of another segment
+    /// that was counted whole, is counted from that answer: a search of a text, and of a tree.
+    #[test]
+    fn a_whole_segments_range_covers_other_segments_rows() {
+        let even: Vec<u64> = (0..1_000).map(|i| 2 * i).collect();
+        let odd: Vec<u64> = (0..2_000).map(|i| 2 * i + 1).collect();
+        let a = Query::Term("a".into());
+        for tuning in TUNINGS {
+            let part = |ids: &[u64]| Part::new(segment(tuning, &vec!["a".to_string(); ids.len()], |i| ids[i]), None);
+            let rows = |ids: &[u64]| ids.iter().map(|&id| (id, "a".to_string(), false)).collect::<Vec<_>>();
+            let first = Corpus { parts: vec![part(&even)], rows: rows(&even) };
+            for _ in 0..4 {
+                check(&first, &a, 0, |_| true); // until its range is made
+            }
+            let c = Corpus { parts: vec![first.parts[0].clone(), part(&odd)], rows: [rows(&even), rows(&odd)].concat() };
+            let tree = Pred::Not(Box::new(Query::Term("b".into()).into())); // every row, as `a`
+            for search in [c.search(&a), Search::new(c.parts.clone(), tree).unwrap()] {
+                let mut h = host(&c, 3, |id| id <= 1_998 || id % 3 == 0);
+                let got = search.count(&mut h).unwrap();
+                check_counted(&c, &a, &h, got);
+                assert_eq!(h.true_ranges, [0..=1_998], "{tuning}");
+                assert_eq!(h.passed.concat().len(), 1_001, "{tuning}: the odd ids past 1,998");
+            }
+        }
+    }
+
+    /// More rows to check than one call takes: each call has 65,536 at most, and an error of one ends
+    /// the count.
+    #[test]
+    fn rows_to_check_go_a_chunk_at_a_time() {
+        struct Fails(u32);
+        impl Visibility for Fails {
+            fn all_visible(&mut self, _: RangeInclusive<u64>) -> bool {
+                false
+            }
+            fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+                self.0 += 1;
+                match self.0 {
+                    2 => Err(io::Error::other("the host's own")),
+                    _ => Ok(ids.len() as u64),
+                }
+            }
+        }
+        const ROWS: u64 = 140_000;
+        let q = Query::Term("a".into());
+        let c = Corpus::new("", &vec!["a".to_string(); ROWS as usize], 1, |i| i as u64 * 37 % ROWS, |_| false);
+        let h = check(&c, &q, 0, |id| id % 100 == 0);
+        assert!(h.passed.len() == 3 && h.passed.iter().all(|ids| ids.len() <= 1 << 16), "{:?}", h.passed.iter().map(Vec::len).collect::<Vec<_>>());
+        let mut fails = Fails(0);
+        assert_eq!(c.search(&q).count(&mut fails).unwrap_err().to_string(), "the host's own");
+        assert_eq!(fails.0, 2, "none is called after it");
+    }
+
+    /// Three blocks in four hold a phrase's words and not the phrase. They have no rows to ask about,
+    /// and don't keep a row of another block from being found in a range said true to (`check`: such a
+    /// row is not passed). The ids are spread, so that the blocks' ranges overlap.
+    #[test]
+    fn blocks_without_the_phrase_are_not_asked_about() {
+        let docs: Vec<String> = (0..6_400).map(|i| if i / 64 % 4 == 0 && i % 5 == 0 { "a b".into() } else { "b a".into() }).collect();
+        let phrase = Query::Phrase(vec!["a".into(), "b".into()]);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 2, |i| i as u64 * 37 % 6_400, |_| false);
+            let mut hosts = Vec::new();
+            for fickle in 0..3 {
+                for hidden in [3, u64::MAX] {
+                    hosts.push(check(&c, &phrase, fickle, |id| id != hidden));
+                    let mut h = host(&c, fickle, |id| id != hidden);
+                    let n = c.search(&phrase).aggregate(&[Agg::Count(None)], &[], &mut h).unwrap().groups[0].rows;
+                    assert_eq!(n, c.oracle(&phrase).iter().filter(|w| w.0 != hidden).count() as u64, "{tuning}");
+                    hosts.push(h);
+                }
+            }
+            assert!(hosts.iter().flat_map(|h| &h.true_ranges).all(|r| !r.is_empty()), "{tuning}: asked about no rows");
         }
     }
 
@@ -678,6 +811,78 @@ mod cursor {
 
 mod interrupts {
     use super::*;
+
+    /// A count told to stop at any of its questions fails, whatever it was doing, and leaves the
+    /// segments fit for the next one. Rows are hidden in the second segment alone, so that the first
+    /// comes to be asked about whole.
+    #[test]
+    fn count_at_every_point() {
+        struct Hides(u64);
+        impl Visibility for Hides {
+            fn all_visible(&mut self, r: std::ops::RangeInclusive<u64>) -> bool {
+                !r.contains(&self.0)
+            }
+            fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+                Ok(ids.iter().filter(|&&id| id != self.0).count() as u64)
+            }
+        }
+        let docs = vec!["a b".to_string(); 400];
+        for q in [Query::Term("a".into()), Query::Phrase(vec!["a".into(), "b".into()])] {
+            let mut stopped = 0;
+            for at in 0.. {
+                let c = Corpus::new("", &docs, 2, |i| i as u64, |_| false);
+                let asked = Arc::new(AtomicUsize::new(0));
+                let mut done = 0;
+                for _ in 0..3 {
+                    let asked = asked.clone();
+                    match c.search(&q).interrupt(move || asked.fetch_add(1, Ordering::Relaxed) == at).count(&mut Hides(300)) {
+                        Ok(n) => (assert_eq!(n, 399, "{q:?}, stop at {at}"), done += 1).1,
+                        Err(e) => assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{q:?}, stop at {at}"),
+                    }
+                }
+                assert!(done >= 2, "{q:?}, stop at {at}: one count is stopped, the others aren't");
+                if done == 3 {
+                    break;
+                }
+                stopped += 1;
+            }
+            assert!(stopped > 10, "{q:?}: {stopped} places to stop at");
+        }
+    }
+
+    /// A count told to stop once its search is over, while it goes through many rows to check, stops
+    /// soon: before it passes any on, and where it passes none.
+    #[test]
+    fn count_among_rows_to_check() {
+        struct Stops {
+            stop: Arc<AtomicBool>,
+            alone: bool, // what it says of a row asked about alone, which is when it stops the count
+            asked: usize,
+            passed: usize,
+        }
+        impl Visibility for Stops {
+            fn all_visible(&mut self, r: std::ops::RangeInclusive<u64>) -> bool {
+                let alone = r.start() == r.end();
+                if alone {
+                    self.stop.store(true, Ordering::Relaxed);
+                    self.asked += 1;
+                }
+                alone && self.alone
+            }
+            fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+                self.passed += 1;
+                Ok(ids.len() as u64)
+            }
+        }
+        let c = Corpus::new("", &vec!["a".to_string(); 140_000], 1, |i| i as u64, |_| false);
+        for alone in [false, true] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut h = Stops { stop: stop.clone(), alone, asked: 0, passed: 0 };
+            let s = c.search(&Query::Term("a".into())).interrupt(move || stop.load(Ordering::Relaxed));
+            assert_eq!(s.count(&mut h).unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert!(h.asked > 0 && h.asked <= 1 << 16 && h.passed == 0, "{alone}: asked about {}, {} calls", h.asked, h.passed);
+        }
+    }
 
     #[test]
     fn search() {

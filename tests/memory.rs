@@ -187,6 +187,36 @@ fn aggregate_asks_about_rows_within_its_charge() {
     assert!(peak <= charge + fixed, "peak {peak} past {charge} charged and {fixed} beside it");
 }
 
+/// A count whose every block has a row to check holds 16 bytes for each, up to 48 while their list
+/// grows, beside one chunk of 65,536 ids.
+#[test]
+fn count_holds_a_blocks_rows_as_a_mask() {
+    /// Every row is visible, and every one must be asked about.
+    struct Ask;
+    impl Visibility for Ask {
+        fn all_visible(&mut self, _: std::ops::RangeInclusive<u64>) -> bool {
+            false
+        }
+        fn count_visible(&mut self, ids: &[u64]) -> std::io::Result<u64> {
+            Ok(ids.len() as u64)
+        }
+    }
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const ROWS: usize = 600_000;
+    let mut b = builder();
+    for i in 0..ROWS {
+        b.add(i as u64, "x").unwrap();
+    }
+    let search = Search::new(vec![Part::new(b.finish().unwrap(), None)], Query::Term("x".into())).unwrap();
+    let before = LIVE.get();
+    PEAK.set(before);
+    assert_eq!(search.count(&mut Ask).unwrap(), ROWS as u64);
+    let peak = PEAK.get() - before;
+    let bound = 48 * ROWS.div_ceil(64) + 8 * (1 << 16) + (64 << 10); // the search's own last
+    eprintln!("a count that asks about {ROWS} rows: peak {peak} of {bound}");
+    assert!(peak <= bound, "peak {peak} past {bound}");
+}
+
 /// What an aggregate allocates is within its budget, whatever it keeps.
 mod aggregates {
     use super::*;
