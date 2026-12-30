@@ -49,6 +49,8 @@ thread_local! {
     /// backend stops keeping that index's rejections (`drop_planner_slots`, G4), or when the
     /// index's locator is no longer theirs (`prune_slots_at`, H3).
     static PLANNER: RefCell<HashMap<pg_sys::Oid, std::collections::HashSet<Key>>> = RefCell::new(HashMap::new());
+    /// The storage of each index whose manifest this backend read, as it was then (`forget_gone`).
+    static STORAGE: RefCell<HashMap<pg_sys::Oid, Locator>> = RefCell::new(HashMap::new());
 }
 
 /// The segments an index's manifest lists, as this backend last read them for a query, and where:
@@ -72,6 +74,64 @@ pub(crate) fn locator(rel: &PgRelation) -> Locator {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32())
+}
+
+/// Notes that this backend reads the index `rel`, stored at `l`, and lets go of what its caches hold
+/// under storage no index it read has any more: a dropped index's, or what one had before a REINDEX
+/// or a TRUNCATE. Those caches are keyed by storage, so nothing else would find it. Called where a
+/// view reads a manifest, as the first search of an index does, so what gone indexes leave is let go
+/// when another is searched, and never adds up. (An index a backend only planned for or inserted into
+/// isn't noted: it leaves a descriptor and statistics, but no segment.)
+fn forget_gone(rel: &PgRelation, l: Locator) {
+    let held: Vec<(pg_sys::Oid, Locator)> = STORAGE.with(|s| s.borrow().iter().map(|(&oid, &at)| (oid, at)).collect());
+    for (oid, at) in held {
+        if oid == rel.oid() {
+            if at == l {
+                continue;
+            }
+        } else if relfilenumber(oid) == Some(at.2) {
+            continue;
+        } else {
+            LISTS.with(|c| c.borrow_mut().remove(&oid));
+            crate::page::alloc::drop_free_list(oid);
+        }
+        STORAGE.with(|s| s.borrow_mut().remove(&oid));
+        let gone = |k: &Key| (k.0, k.1, k.2) == at;
+        SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !gone(k)));
+        EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !gone(k)));
+        PENDING.with(|c| c.borrow_mut().retain(|k, _| !gone(k)));
+        crate::scan::cost::forget_index(at);
+        crate::descriptor::forget_index(at);
+    }
+    STORAGE.with(|s| s.borrow_mut().insert(rel.oid(), l));
+}
+
+/// The relfilenumber `pg_class` gives relation `oid`, None once it is dropped.
+fn relfilenumber(oid: pg_sys::Oid) -> Option<u32> {
+    // SAFETY: a syscache lookup inside a transaction; the tuple is read before it is released.
+    unsafe {
+        let t = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::RELOID as i32, pg_sys::Datum::from(oid));
+        if t.is_null() {
+            return None;
+        }
+        let h = (*t).t_data;
+        let n = (*h.cast::<u8>().add((*h).t_hoff as usize).cast::<pg_sys::FormData_pg_class>()).relfilenode.to_u32();
+        pg_sys::ReleaseSysCache(t);
+        Some(n)
+    }
+}
+
+/// Tests: the storage this backend's caches hold anything under.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn storage_held() -> std::collections::HashSet<Locator> {
+    let at = |k: &Key| (k.0, k.1, k.2);
+    let mut out: std::collections::HashSet<Locator> = SEGMENTS.with(|c| c.borrow().keys().map(at).collect());
+    EXCLUSIONS.with(|c| out.extend(c.borrow().keys().map(at)));
+    PENDING.with(|c| out.extend(c.borrow().keys().map(at)));
+    LISTS.with(|c| out.extend(c.borrow().values().map(|l| l.at.0)));
+    out.extend(crate::scan::cost::storage_held());
+    out.extend(crate::descriptor::storage_held());
+    out
 }
 
 /// `rel`'s segments as an earlier query of this backend read them, if `meta` names that manifest.
@@ -1311,8 +1371,9 @@ pub(crate) fn open_captured(rel: &PgRelation, meta: &Meta, with_pending: bool, h
         }
     }
     if read {
-        // forget what this index no longer uses
+        // forget what this index no longer uses, and what indexes that are gone did
         prune_slots_at(rel, meta.incarnation, &entries);
+        forget_gone(rel, l);
         PENDING.with(|c| c.borrow_mut().retain(|k, _| (k.0, k.1, k.2) != l || k.3 == meta.incarnation));
         crate::scan::cost::forget_segments(l, meta.incarnation, meta.generation);
         if how.is_some() {

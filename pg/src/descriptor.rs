@@ -989,6 +989,17 @@ pub(crate) fn cached_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta
     DESCRIPTORS.with(|c| c.borrow().get(&key).cloned())
 }
 
+/// Lets go of the descriptors of the index stored at `rel`, which is gone.
+pub(crate) fn forget_index(rel: (u32, u32, u32)) {
+    DESCRIPTORS.with(|c| c.borrow_mut().retain(|k, _| (k.0, k.1, k.2) != rel));
+}
+
+/// Tests: the storage this backend holds descriptors under.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn storage_held() -> Vec<(u32, u32, u32)> {
+    DESCRIPTORS.with(|c| c.borrow().keys().map(|k| (k.0, k.1, k.2)).collect())
+}
+
 /// The engine schema `engine_schema_of` would return, if it was built: no analyzer parsed.
 pub(crate) fn cached_engine_schema(d: &Arc<Descriptor>) -> Option<Arc<bitbm25::Schema>> {
     let me = Arc::downgrade(d);

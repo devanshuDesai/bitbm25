@@ -765,4 +765,44 @@ mod tests {
         assert_eq!(property(&text, "Cache Files Built"), Some(0), "{text}");
         assert!(mapped >= m.segments.len() as u64, "every segment's file was mapped ({mapped}): {text}");
     }
+
+    /// A backend lets go of what it holds of an index that was dropped, or that a REINDEX gave new
+    /// storage, when it next reads an index's manifest, here another index's first search: its mapped
+    /// segments, pending rows, descriptor and statistics. What it holds of the others stays.
+    #[pg_test]
+    fn gone_indexes_leave_the_caches() {
+        let search = |t: &str| {
+            let ids = Spi::connect(|c| {
+                c.select(&format!("SELECT id FROM {t} WHERE body ==> 'late OR w1' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 100"), None, &[])
+                    .unwrap()
+                    .map(|r| r.get::<i32>(1).unwrap().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(ids.len(), 40, "{t}: twenty rows of the build's and twenty pending: {ids:?}");
+        };
+        let make = |t: &str| {
+            Spi::run(&format!(
+                "CREATE TABLE {t} (id int, body text);
+                 INSERT INTO {t} SELECT g, 'w' || g % 50 FROM generate_series(1, 1000) g;
+                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+                 INSERT INTO {t} SELECT g, 'late' FROM generate_series(1001, 1020) g"
+            ))
+            .unwrap();
+            search(t);
+        };
+        let at = |t: &str| crate::view::locator(&open_named(&format!("{t}_idx")));
+        ["g_drop", "g_reindex", "g_stay"].into_iter().for_each(make);
+        let [dropped, reindexed, stays] = ["g_drop", "g_reindex", "g_stay"].map(at);
+        let held = crate::view::storage_held();
+        assert!([dropped, reindexed, stays].iter().all(|l| held.contains(l)), "each searched index is held: {held:?}");
+
+        Spi::run("DROP TABLE g_drop; REINDEX INDEX g_reindex_idx").unwrap();
+        assert_ne!(at("g_reindex"), reindexed, "REINDEX gave new storage");
+        make("g_new");
+        let held = crate::view::storage_held();
+        assert!(!held.contains(&dropped), "the dropped index's is let go: {held:?}");
+        assert!(!held.contains(&reindexed), "the storage before the REINDEX is let go: {held:?}");
+        assert!(held.contains(&stays) && held.contains(&at("g_new")), "the others' stays: {held:?}");
+        ["g_reindex", "g_stay", "g_new"].into_iter().for_each(search);
+    }
 }
