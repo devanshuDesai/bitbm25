@@ -25,7 +25,8 @@ fixtures only, so each item below adds its own.
 
 New rows go to a pending list. Each backend that searches builds that list in its own memory, and after more inserts
 builds only the new rows (`bitbm25.enable_pending_reuse`, on by default). Merging happens in VACUUM, or at the end of an insert with `merge_on_insert`. This is the likeliest weak spot under heavy
-writes, and it hasn't been compared with other engines yet.
+writes. [Searches during writes](../pg/README.md#searches-during-writes) compares it with pg_search.
+`merge_on_insert` hasn't been measured there.
 
 **Done when:** a published benchmark shows searches and inserts running together, with `pending_analyzed`,
 `bitbm25.enable_pending_reuse` and `merge_on_insert` each off and on. Those three exist today. Only `enable_pending_reuse` is on by default.

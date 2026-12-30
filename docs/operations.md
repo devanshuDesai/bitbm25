@@ -864,4 +864,5 @@ queries, use the switchover above, not `ALTER INDEX ... SET` followed by `REINDE
   metapage, and writes then fail with `bitbm25 metapage is full`.
 - [What isn't tested](versioning.md#what-isnt-tested) lists the ways to a new major version of Postgres
   that no test covers.
-- Write throughput under load and memory are not measured yet.
+- The highest write rate the index sustains isn't measured yet, nor is the memory of a whole server under load.
+  [Searches during writes](../pg/README.md#searches-during-writes) has figures at 1,600 rows a second.
