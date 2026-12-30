@@ -989,9 +989,19 @@ pub(crate) fn cached_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta
     DESCRIPTORS.with(|c| c.borrow().get(&key).cloned())
 }
 
-/// Lets go of the descriptors of the indexes that were stored at `gone`.
+/// Lets go of the descriptors of the indexes that were stored at `gone`, and of the engine schemas
+/// and row analyzers of every descriptor no longer in use.
 pub(crate) fn forget_indexes(gone: &std::collections::HashSet<(u32, u32, u32)>) {
     DESCRIPTORS.with(|c| c.borrow_mut().retain(|k, _| !gone.contains(&(k.0, k.1, k.2))));
+    SCHEMAS.with(|c| c.borrow_mut().retain(|(w, _)| w.strong_count() > 0));
+    ROW_ANALYZERS.with(|c| c.borrow_mut().analyzers.retain(|(w, _)| w.strong_count() > 0));
+}
+
+/// Tests: the engine schemas and row analyzers this backend keeps of descriptors no longer in use.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn unused_schemas() -> usize {
+    SCHEMAS.with(|c| c.borrow().iter().filter(|(w, _)| w.strong_count() == 0).count())
+        + ROW_ANALYZERS.with(|c| c.borrow().analyzers.iter().filter(|(w, _)| w.strong_count() == 0).count())
 }
 
 /// Tests: the storage this backend holds descriptors under.

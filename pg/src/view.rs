@@ -52,6 +52,16 @@ thread_local! {
     /// The indexes this backend cached something of, each with its storage then: two entries for one
     /// that has moved, until the older is let go (`forget_gone`).
     static STORAGE: RefCell<std::collections::HashSet<(pg_sys::Oid, Locator)>> = RefCell::new(std::collections::HashSet::new());
+    /// How many `pg_class` invalidations this backend has had since it registered for them, and how
+    /// many it had when `forget_gone` last looked every index up (None: never).
+    static CLASS_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CLASS_CHECKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static CLASS_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn class_invalidated(_arg: pg_sys::Datum, _cacheid: std::ffi::c_int, _hash: u32) {
+    CLASS_CHANGES.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 /// The segments an index's manifest lists, as this backend last read them for a query, and where:
@@ -84,8 +94,26 @@ pub(crate) fn locator(rel: &PgRelation) -> Locator {
 /// whether it plans, searches, inserts or vacuums, so what gone indexes leave never adds up; and where
 /// a query reads a manifest, for a backend that keeps to the indexes it knows. (The inserter's
 /// planning keeps its own lists for the last few indexes it planned: `drop_planner_slots`.)
+///
+/// Every index noted is looked up only if `pg_class` changed since the last time, as a DROP or new
+/// storage changes it: so the first use of each of many partitions doesn't look up all the others.
 pub(crate) fn forget_gone(rel: &PgRelation) {
+    if !CLASS_CALLBACK.with(|c| c.replace(true)) {
+        // SAFETY: registered once per backend; the callback only counts.
+        unsafe { pg_sys::CacheRegisterSyscacheCallback(pg_sys::SysCacheIdentifier::RELOID as i32, Some(class_invalidated), pg_sys::Datum::from(0)) };
+    }
     let this = (rel.oid(), locator(rel));
+    // read before the lookups: a change that arrives during them is looked at next time
+    let changes = CLASS_CHANGES.with(|c| c.get());
+    if CLASS_CHECKED.with(|c| c.get()) != Some(changes) {
+        forget_all_gone(this);
+        CLASS_CHECKED.with(|c| c.set(Some(changes)));
+    }
+    STORAGE.with(|s| s.borrow_mut().insert(this));
+}
+
+/// `forget_gone`'s pass over the noted indexes but `this`, which is open and so has its storage.
+fn forget_all_gone(this: (pg_sys::Oid, Locator)) {
     let held: Vec<(pg_sys::Oid, Locator)> = STORAGE.with(|s| s.borrow().iter().filter(|h| **h != this).copied().collect());
     // looked up with nothing borrowed: a lookup can raise
     let gone: Vec<(pg_sys::Oid, Locator)> = held.into_iter().filter(|&(oid, at)| relfilenumber(oid) != Some(at.2)).collect();
@@ -103,7 +131,6 @@ pub(crate) fn forget_gone(rel: &PgRelation) {
             STORAGE.with(|s| s.borrow_mut().remove(g));
         }
     }
-    STORAGE.with(|s| s.borrow_mut().insert(this));
 }
 
 /// The relfilenumber `pg_class` gives relation `oid`, None once it is dropped.
