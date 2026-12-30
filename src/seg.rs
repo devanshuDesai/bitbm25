@@ -1597,6 +1597,8 @@ pub struct Index {
     // ponytail: each block's lowest id, made from the ids on first use and kept with the segment
     // (8 bytes a block); a format section would spare the first query the pass over the ids
     block_min: std::sync::OnceLock<Box<[u64]>>,
+    id_range: std::sync::OnceLock<(u64, u64)>, // the rows' lowest and highest id (`id_range`)
+    ids_read: std::sync::atomic::AtomicU64,    // ids that counts read before it was made
 }
 
 /// One text field of a segment: per row its length and whether it is NULL, per block the length
@@ -1866,6 +1868,20 @@ impl Column {
         }
     }
 
+    /// The least and the greatest value; None without rows.
+    fn range(&self) -> Option<(u64, u64)> {
+        fn of<T: Copy + Ord + Into<u64>>(v: &[T]) -> Option<(u64, u64)> {
+            let first = *v.first()?;
+            let (lo, hi) = v.iter().fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+            Some((lo.into(), hi.into()))
+        }
+        match self {
+            Column::U16(a) => of(a),
+            Column::U32(a) => of(a),
+            Column::U64(a) => of(a),
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Column::U16(a) => a.len(),
@@ -2102,6 +2118,22 @@ impl Index {
             (0..rows.div_ceil(1 << SHIFT)).map(|b| (b << SHIFT..((b + 1) << SHIFT).min(rows)).map(|r| self.ids.get(r)).min().unwrap_or(u64::MAX)).collect()
         });
         mins[b as usize]
+    }
+
+    /// The rows' lowest and highest id, once counts have read as many ids as the segment has rows
+    /// (`ids_were_read`), so that making it never costs more than what they read already.
+    pub(crate) fn id_range(&self) -> Option<(u64, u64)> {
+        self.id_range.get().copied()
+    }
+
+    /// Notes that a count read `n` of the ids, and makes `id_range` when that is due.
+    pub(crate) fn ids_were_read(&self, n: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.id_range.get().is_none() && self.ids_read.fetch_add(n as u64, Relaxed) + n as u64 >= self.ids.len() as u64 {
+            if let Some(range) = self.ids.range() {
+                let _ = self.id_range.set(range);
+            }
+        }
     }
 
     /// Row `row`'s exact length in field 0.
@@ -2608,6 +2640,8 @@ impl Index {
             table: Some(entries.iter().map(|e| e.1).collect()),
             header_crc: Default::default(),
             block_min: Default::default(),
+            id_range: Default::default(),
+            ids_read: Default::default(),
             buf: None,
         };
         let _ = idx.header_crc.set(u32_at(crc_at));
@@ -4253,6 +4287,8 @@ impl Assembler {
             table: None,
             header_crc: Default::default(),
             block_min: Default::default(),
+            id_range: Default::default(),
+            ids_read: Default::default(),
             buf: None,
         };
         #[cfg(debug_assertions)]

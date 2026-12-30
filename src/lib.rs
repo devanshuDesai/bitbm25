@@ -1080,19 +1080,21 @@ impl Search {
         latch.check()?;
         let stop = || latch.stopped();
         let views = views(&self.parts);
+        let plain = |views: &[SegView]| match &self.tree {
+            None => count_with(views, self.field, &self.q, &self.filters, &stop, self.counters.as_deref()),
+            Some(plan) => {
+                let mut n = 0;
+                visit_tree(views, plan, &mut Sink::Count(&mut n), &stop, self.counters.as_deref());
+                Ok(n)
+            }
+        };
         if vis.sees_everything() {
-            let n = match &self.tree {
-                None => count_with(&views, self.field, &self.q, &self.filters, &stop, self.counters.as_deref())?,
-                Some(plan) => {
-                    let mut n = 0;
-                    visit_tree(&views, plan, &mut Sink::Count(&mut n), &stop, self.counters.as_deref());
-                    n
-                }
-            };
+            let n = plain(&views)?;
             return latch.after().map(|_| n);
         }
-        // First pass: each block with matches is asked about once, over the ids of its matching
-        // rows; the rows of blocks said true are counted.
+        // First pass, a segment at a time. One whose ids all lie in a range said true to is counted
+        // without reading them. In the others, each block with matches is asked about once, over the
+        // ids of its matching rows, and the rows of blocks said true are counted.
         let ids_of = |idx: &Index, b: u32, mut m: u64, out: &mut Vec<u64>| {
             while m != 0 {
                 out.push(idx.id((b << seg::SHIFT | m.trailing_zeros()) as usize));
@@ -1100,22 +1102,42 @@ impl Search {
             }
         };
         let (mut sure, mut ranges, mut answers, mut ids) = (0u64, Vec::new(), Vec::new(), Vec::new());
-        self.visit(
-            &views,
-            &mut Sink::Blocks(&mut |idx, b, rows| {
-                ids.clear();
-                ids_of(idx, b, rows, &mut ids);
-                let (lo, hi) = ids.iter().fold((u64::MAX, 0), |(lo, hi), &id| (lo.min(id), hi.max(id)));
-                let yes = vis.all_visible(lo..=hi);
-                if yes {
-                    sure += ids.len() as u64;
-                    ranges.push((lo, hi));
-                }
-                answers.push(yes);
-            }),
-            &stop,
-        )?;
+        let mut unsure: Vec<SegView> = Vec::new(); // the segments with a block said false to
+        for view in &views {
+            let segment = std::slice::from_ref(view);
+            if let Some((lo, hi)) = view.0.id_range().filter(|&(lo, hi)| vis.all_visible(lo..=hi)) {
+                sure += plain(segment)?;
+                ranges.push((lo, hi));
+                continue;
+            }
+            let (from, mut read) = (answers.len(), 0);
+            self.visit(
+                segment,
+                &mut Sink::Blocks(&mut |idx, b, rows| {
+                    ids.clear();
+                    ids_of(idx, b, rows, &mut ids);
+                    read += ids.len();
+                    let (lo, hi) = ids.iter().fold((u64::MAX, 0), |(lo, hi), &id| (lo.min(id), hi.max(id)));
+                    let yes = vis.all_visible(lo..=hi);
+                    if yes {
+                        sure += ids.len() as u64;
+                        ranges.push((lo, hi));
+                    }
+                    answers.push(yes);
+                }),
+                &stop,
+            )?;
+            view.0.ids_were_read(read);
+            if answers[from..].iter().all(|&yes| yes) {
+                answers.truncate(from);
+            } else {
+                unsure.push(*view);
+            }
+        }
         latch.after()?;
+        if unsure.is_empty() {
+            return Ok(sure);
+        }
         // A row of a block said false to may lie in another block's range said true to: it is
         // counted from that answer, not passed on.
         ranges.sort_unstable();
@@ -1127,11 +1149,11 @@ impl Search {
             }
         }
         let covered = |id: u64| merged.get(merged.partition_point(|r| r.1 < id)).is_some_and(|r| r.0 <= id);
-        // Second pass, over the same blocks in the same order. A block's rows can span the heap, so
-        // one page of it can have had the block said false to: each row is asked about alone, for as
-        // long as, past the first block, one in four is said true to (that saves the row's place in
-        // the sort, and an ask costs less than a quarter of it). The others go to the host a bounded
-        // chunk at a time, ids ascending within each.
+        // Second pass, over those segments, their blocks in the same order. A block's rows can span
+        // the heap, so one page of it can have had the block said false to: each row is asked about
+        // alone, for as long as, past the first block, one in four is said true to (that saves the
+        // row's place in the sort, and an ask costs less than a quarter of it). The others go to the
+        // host a bounded chunk at a time, ids ascending within each.
         const CHUNK: usize = 1 << 16;
         let (mut at, mut rest, mut failed) = (0, Vec::with_capacity(CHUNK), None);
         let (mut asked, mut known) = (0, 0); // rows asked about alone, and those said true to
@@ -1142,36 +1164,38 @@ impl Search {
             rest.clear();
             Ok(())
         };
-        self.visit(
-            &views,
-            &mut Sink::Blocks(&mut |idx, b, rows| {
-                let asked_yes = answers[at];
-                at += 1;
-                if asked_yes || failed.is_some() {
-                    return;
-                }
-                ids.clear();
-                ids_of(idx, b, rows, &mut ids);
-                if asked < 64 + 4 * known {
-                    let n = ids.len();
-                    ids.retain(|&id| !vis.all_visible(id..=id));
-                    asked += n;
-                    known += n - ids.len();
-                }
-                for &id in &ids {
-                    if covered(id) {
-                        sure += 1;
-                    } else {
-                        rest.push(id);
+        for view in &unsure {
+            self.visit(
+                std::slice::from_ref(view),
+                &mut Sink::Blocks(&mut |idx, b, rows| {
+                    let asked_yes = answers[at];
+                    at += 1;
+                    if asked_yes || failed.is_some() {
+                        return;
                     }
-                }
-                if rest.len() >= CHUNK - 64 && !latch.stopped() {
-                    failed = flush(vis, &mut rest, &mut sure).err();
-                    bad.set(failed.is_some());
-                }
-            }),
-            &|| bad.get() || stop(),
-        )?;
+                    ids.clear();
+                    ids_of(idx, b, rows, &mut ids);
+                    if asked < 64 + 4 * known {
+                        let n = ids.len();
+                        ids.retain(|&id| !vis.all_visible(id..=id));
+                        asked += n;
+                        known += n - ids.len();
+                    }
+                    for &id in &ids {
+                        if covered(id) {
+                            sure += 1;
+                        } else {
+                            rest.push(id);
+                        }
+                    }
+                    if rest.len() >= CHUNK - 64 && !latch.stopped() {
+                        failed = flush(vis, &mut rest, &mut sure).err();
+                        bad.set(failed.is_some());
+                    }
+                }),
+                &|| bad.get() || stop(),
+            )?;
+        }
         if let Some(e) = failed {
             return Err(e);
         }

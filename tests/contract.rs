@@ -529,10 +529,14 @@ mod visibility {
         }
     }
 
-    fn check(c: &Corpus, q: &Query, fickle: u32, visible: impl Fn(u64) -> bool) -> Host {
+    fn host(c: &Corpus, fickle: u32, visible: impl Fn(u64) -> bool) -> Host {
         let mut ids: Vec<u64> = c.rows.iter().map(|r| r.0).collect();
         ids.sort_unstable();
-        let mut host = Host { visible: ids.iter().copied().filter(|&i| visible(i)).collect(), ids, fickle, calls: 0, true_ranges: vec![], passed: vec![] };
+        Host { visible: ids.iter().copied().filter(|&i| visible(i)).collect(), ids, fickle, calls: 0, true_ranges: vec![], passed: vec![] }
+    }
+
+    fn check(c: &Corpus, q: &Query, fickle: u32, visible: impl Fn(u64) -> bool) -> Host {
+        let mut host = host(c, fickle, visible);
         let got = c.search(q).count(&mut host).unwrap();
         let matching: Vec<u64> = c.oracle(q).into_iter().map(|w| w.0).collect();
         assert_eq!(got, matching.iter().filter(|i| host.visible.contains(i)).count() as u64, "{q:?}");
@@ -590,6 +594,46 @@ mod visibility {
             let host = check(&c, &Query::Term("t0".into()), 0, |_| false);
             let (passed, blocks) = (host.passed.concat().len() as u64, docs.len() as u64 / 64 + 2);
             assert!(passed > 5_000 && host.calls <= blocks + 2 * 64, "{tuning}: {} questions about {passed} rows in {blocks} blocks", host.calls);
+        }
+    }
+
+    /// The blocks a count with `vis` read, each pass's.
+    fn blocks_read(s: Search, vis: &mut impl Visibility) -> u64 {
+        let s = s.with_counters();
+        s.count(vis).unwrap();
+        s.counters().blocks_scored
+    }
+
+    /// An append-only table: three segments of ascending ids, with hidden rows in the last alone.
+    /// The others are read once, and are asked about whole once counts have read as many of their
+    /// ids as they have rows.
+    #[test]
+    fn segments_without_hidden_rows_are_read_once() {
+        const ROWS: u64 = 3_000;
+        let docs = oracle::corpus(3 * ROWS as usize, 44, 40);
+        let q = Query::Or(vec![Query::Term("t0".into()), Query::Term("t1".into())]);
+        for tuning in TUNINGS {
+            let mut c = Corpus { parts: vec![], rows: vec![] };
+            for (p, chunk) in docs.chunks(ROWS as usize).enumerate() {
+                let id = |i: usize| p as u64 * ROWS + i as u64;
+                let gone = |id: u64| p == 1 && some(id); // the second segment has excluded rows too
+                let seg = segment(tuning, chunk, id);
+                let ex = seg.exclude(None, gone).unwrap();
+                c.parts.push(Part::new(seg, (p == 1).then_some(ex)));
+                c.rows.extend(chunk.iter().enumerate().map(|(i, d)| (id(i), d.clone(), gone(id(i)))));
+            }
+            let seen = |id: u64| id < 2 * ROWS || id % 100 != 7;
+            let each: Vec<u64> = c.parts.iter().map(|p| blocks_read(Search::new(vec![p.clone()], q.clone()).unwrap(), &mut AllVisible)).collect();
+            let (first, second) = (0..=ROWS - 1, ROWS..=2 * ROWS - 1);
+            let mut hosts = Vec::new();
+            for _ in 0..6 {
+                assert_eq!(blocks_read(c.search(&q), &mut host(&c, 0, seen)), each[0] + each[1] + 2 * each[2], "{tuning}: only the last segment is read twice");
+                hosts.push(check(&c, &q, 0, seen));
+            }
+            let (early, late) = (&hosts[0], &hosts[5]);
+            assert!(!early.true_ranges.contains(&first) && late.true_ranges.contains(&first) && late.true_ranges.contains(&second), "{tuning}");
+            // a question a segment, in place of one for each of the first two's blocks
+            assert_eq!(late.calls, early.calls - each[0] - each[1] + 3, "{tuning}");
         }
     }
 
