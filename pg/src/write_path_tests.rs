@@ -1163,6 +1163,7 @@ pub(crate) mod tests {
     #[pg_test]
     fn idle_reader_rebuilds() {
         pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
         pd_batch(1001);
         let queries = pd_queries();
         pd_query(0);
@@ -1185,25 +1186,29 @@ pub(crate) mod tests {
     /// its head was compared, failed rebuilds could carry stale positions past the window).
     #[pg_test]
     fn failed_rebuild_keeps_the_window() {
-        pd_table();
-        pd_batch(1001);
-        pd_query(0);
-        let g0 = meta_of("pd_idx").generation;
-        flush_all("pd_idx");
-        pd_batch(1051);
-        let advance = |k: u64| Spi::run(&format!("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, {k})")).unwrap();
-        let n = first_expiring_age("pd_idx");
-        advance(n - 1 - (meta_of("pd_idx").generation - g0));
-        // the head moved: a rebuild, refused (rows of three terms over a limit of one)
-        Spi::run("SET bitbm25.test_position_limit = 1").unwrap();
-        let f = fields("SELECT id FROM pd WHERE body ==> 'w1 OR z1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
-        Spi::run("RESET bitbm25.test_position_limit").unwrap();
-        assert_eq!(f[0], "54000", "the rebuild failed: {f:?}");
-        advance(1);
-        let (before, e) = (builds(), expired());
-        pd_query(2);
-        assert_eq!((built_since(before), expired() - e), ((1, 0), 1), "age {n} from the last good date expires");
-        reference_ok("pd_idx", &refs(&pd_queries()));
+        for (reuse, one_build) in [("off", (1, 0)), ("on", (0, 1))] {
+            pd_table();
+            Spi::run(&format!("SET bitbm25.enable_pending_reuse = {reuse}")).unwrap();
+            pd_batch(1001);
+            pd_query(0);
+            let g0 = meta_of("pd_idx").generation;
+            flush_all("pd_idx");
+            pd_batch(1051);
+            let advance = |k: u64| Spi::run(&format!("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, {k})")).unwrap();
+            let n = first_expiring_age("pd_idx");
+            advance(n - 1 - (meta_of("pd_idx").generation - g0));
+            // the head moved: a rebuild, refused (rows of three terms over a limit of one)
+            Spi::run("SET bitbm25.test_position_limit = 1").unwrap();
+            let f = fields("SELECT id FROM pd WHERE body ==> 'w1 OR z1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+            Spi::run("RESET bitbm25.test_position_limit").unwrap();
+            assert_eq!(f[0], "54000", "reuse {reuse}: the rebuild failed: {f:?}");
+            advance(1);
+            let (before, e) = (builds(), expired());
+            pd_query(2);
+            assert_eq!((built_since(before), expired() - e), (one_build, 1), "reuse {reuse}: age {n} from the last good date expires");
+            reference_ok("pd_idx", &refs(&pd_queries()));
+            Spi::run("DROP TABLE pd").unwrap();
+        }
     }
 
     /// Ordinals that wrap past u32::MAX: every batch exact, and with reuse the delta built across
@@ -1387,6 +1392,7 @@ pub(crate) mod tests {
         let one = |sql: &str| Spi::get_one::<i64>(sql).unwrap().unwrap();
         let two = |sql: &str| Spi::get_two::<i64, i64>(sql).unwrap();
         pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
         pd_batch(1001);
         let pages_before = accounting("pd_idx");
         // count passes, swapped to 0 on read
@@ -1854,6 +1860,56 @@ pub(crate) mod tests {
         let (_, bracket_peak, bracket_sum, bracket_live, bracket_retained) = seen[1];
         assert!(bracket_peak < bracket_sum, "negative control: a scope reopened per query reports a peak {bracket_peak} below the parts live at once {bracket_sum}: {seen:?}");
         assert!(bracket_retained - bracket_live > 64 << 10, "negative control: a scope reopened per query calls {bracket_live} live, missing the retained parts' {bracket_retained}: {seen:?}");
+    }
+
+    /// What a backend that searches between inserts holds of the pending rows, reuse off and on, over
+    /// the same 12,800 rows in 128 batches with a search after each: the most it keeps after a search,
+    /// and the most it holds during one. (At a power of two of equal batches a compaction merges every
+    /// part, so the last batch's merge and its rebuild are both over the whole list.) Off keeps one
+    /// segment, and holds it while it builds the next over the whole list; on keeps the parts, whose
+    /// dictionaries repeat words, and holds a compaction's inputs beside its output. So on may keep more,
+    /// at most twice as much, and holds no more at its peak.
+    #[pg_test]
+    fn reuse_memory_beside_rebuilding() {
+        let two = |sql: &str| {
+            let (a, b) = Spi::get_two::<i64, i64>(sql).unwrap();
+            (a.unwrap(), b.unwrap())
+        };
+        let mut seen = Vec::new();
+        for (t, reuse) in [("mo", "off"), ("mr", "on")] {
+            // 60 words a row out of 20,000, the low numbers far more often
+            let insert = |from: i32, n: i32| {
+                Spi::run(&format!(
+                    "INSERT INTO {t} SELECT g, (SELECT string_agg('w' || floor(20000 * power((g::bigint * 7919 + i * 104729) % 10007 / 10007.0::float8, 3))::int, ' ') FROM generate_series(1, 60) i)
+                     FROM generate_series({from}, {}) g",
+                    from + n - 1
+                ))
+                .unwrap()
+            };
+            Spi::run(&format!("CREATE TABLE {t} (id int, body text)")).unwrap();
+            insert(1, 1000);
+            Spi::run(&format!("CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG}); SET bitbm25.enable_pending_reuse = {reuse}")).unwrap();
+            let q = format!("SELECT id FROM {t} WHERE body ==> 'w1 OR w70' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+            Spi::run(&q).unwrap(); // the catalogs, the descriptor and the segment mapped: no pending row yet
+            let (base, _) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(true)");
+            let (mut kept, mut peak, mut most) = (0, 0, 0);
+            for batch in 0..128 {
+                insert(1001 + batch * 100, 100);
+                two("SELECT live, peak FROM bitbm25.measure_heap_scope(true)");
+                Spi::run(&q).unwrap();
+                let (live, top) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(false)");
+                (kept, peak) = (kept.max(live - base), peak.max(top - base));
+                most = most.max(crate::view::cached_parts(&open_named(&format!("{t}_idx"))).len());
+            }
+            let parts = parts_of(&format!("{t}_idx"));
+            assert_eq!(parts.iter().map(|p| p.0).sum::<i64>(), 12_800, "{t}: every row pending, none flushed: {parts:?}");
+            assert_eq!(parts.len(), 1, "{t}: the last batch's search left the whole list in one part: {parts:?}");
+            seen.push((reuse, kept, peak, most, parts.iter().map(|p| p.1).sum::<i64>()));
+        }
+        pgrx::notice!("pending memory (reuse, most kept after a search, most held during one, most parts, the list's serialized bytes at the end): {seen:?}");
+        let ((_, off_kept, off_peak, ..), (_, on_kept, on_peak, ..)) = (seen[0], seen[1]);
+        assert!(on_kept <= 2 * off_kept, "reuse keeps at most twice what a rebuild keeps: {seen:?}");
+        assert!(on_peak <= off_peak, "reuse holds no more during a search than a rebuild: {seen:?}");
     }
 
     /// W7: a tail refused (C11) after `link` extended the file leaves the new block past the

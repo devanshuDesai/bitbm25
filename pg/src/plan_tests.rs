@@ -775,6 +775,9 @@ mod tests {
         assert_eq!(builds(), b0, "planning built no pending segment");
         assert_eq!(opens(), o1, "the second planning read no statistics");
         assert!(o1 > o0, "the first one did");
+        // positive control: a search does build them, and the counter sees it
+        Spi::run("SELECT * FROM s WHERE body ==> 'x' ORDER BY bitbm25.score(ctid) DESC LIMIT 10").unwrap();
+        assert!(builds() > b0, "a search built the pending rows");
     }
 
     /// Under row-level security the estimate tells nothing about hidden rows (the CVE-2017-7484
