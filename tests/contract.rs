@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use bitbm25::{merge_plan, oracle, Incompatible, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats, Visibility};
+use bitbm25::{merge_plan, oracle, Agg, Incompatible, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats, Visibility};
 
 /// Every build knob the engine has, and the default: the suite runs once with each.
 const TUNINGS: [&str; 3] = ["", "order=length", "order=added"];
@@ -644,17 +644,26 @@ mod visibility {
         }
     }
 
-    /// Most blocks hold a phrase's words and not the phrase. They have no rows to ask about, and
-    /// leave what the other blocks' answers cover as it is.
+    /// Three blocks in four hold a phrase's words and not the phrase. They have no rows to ask about,
+    /// and don't keep a row of another block from being found in a range said true to (`check`: such a
+    /// row is not passed). The ids are spread, so that the blocks' ranges overlap.
     #[test]
     fn blocks_without_the_phrase_are_not_asked_about() {
-        let docs: Vec<String> = (0..6_400).map(|i| if i % 97 == 0 { "a b".into() } else { "b a".into() }).collect();
+        let docs: Vec<String> = (0..6_400).map(|i| if i / 64 % 4 == 0 && i % 5 == 0 { "a b".into() } else { "b a".into() }).collect();
+        let phrase = Query::Phrase(vec!["a".into(), "b".into()]);
         for tuning in TUNINGS {
-            let c = Corpus::new(tuning, &docs, 2, |i| i as u64, |_| false);
+            let c = Corpus::new(tuning, &docs, 2, |i| i as u64 * 37 % 6_400, |_| false);
+            let mut hosts = Vec::new();
             for fickle in 0..3 {
-                let host = check(&c, &Query::Phrase(vec!["a".into(), "b".into()]), fickle, |id| id % 5 != 0);
-                assert!(host.true_ranges.iter().all(|r| !r.is_empty()), "{tuning}: asked about no rows");
+                for hidden in [3, u64::MAX] {
+                    hosts.push(check(&c, &phrase, fickle, |id| id != hidden));
+                    let mut h = host(&c, fickle, |id| id != hidden);
+                    let n = c.search(&phrase).aggregate(&[Agg::Count(None)], &[], &mut h).unwrap().groups[0].rows;
+                    assert_eq!(n, c.oracle(&phrase).iter().filter(|w| w.0 != hidden).count() as u64, "{tuning}");
+                    hosts.push(h);
+                }
             }
+            assert!(hosts.iter().flat_map(|h| &h.true_ranges).all(|r| !r.is_empty()), "{tuning}: asked about no rows");
         }
     }
 
@@ -743,6 +752,44 @@ mod cursor {
 
 mod interrupts {
     use super::*;
+
+    /// A count told to stop at any of its questions fails, whatever it was doing, and leaves the
+    /// segments fit for the next one. Rows are hidden in the second segment alone, so that the first
+    /// comes to be asked about whole.
+    #[test]
+    fn count_at_every_point() {
+        struct Hides(u64);
+        impl Visibility for Hides {
+            fn all_visible(&mut self, r: std::ops::RangeInclusive<u64>) -> bool {
+                !r.contains(&self.0)
+            }
+            fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+                Ok(ids.iter().filter(|&&id| id != self.0).count() as u64)
+            }
+        }
+        let docs = vec!["a b".to_string(); 400];
+        for q in [Query::Term("a".into()), Query::Phrase(vec!["a".into(), "b".into()])] {
+            let mut stopped = 0;
+            for at in 0.. {
+                let c = Corpus::new("", &docs, 2, |i| i as u64, |_| false);
+                let asked = Arc::new(AtomicUsize::new(0));
+                let mut done = 0;
+                for _ in 0..3 {
+                    let asked = asked.clone();
+                    match c.search(&q).interrupt(move || asked.fetch_add(1, Ordering::Relaxed) == at).count(&mut Hides(300)) {
+                        Ok(n) => (assert_eq!(n, 399, "{q:?}, stop at {at}"), done += 1).1,
+                        Err(e) => assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{q:?}, stop at {at}"),
+                    }
+                }
+                assert!(done >= 2, "{q:?}, stop at {at}: one count is stopped, the others aren't");
+                if done == 3 {
+                    break;
+                }
+                stopped += 1;
+            }
+            assert!(stopped > 10, "{q:?}: {stopped} places to stop at");
+        }
+    }
 
     #[test]
     fn search() {

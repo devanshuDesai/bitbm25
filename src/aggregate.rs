@@ -218,8 +218,8 @@ impl Search {
             false => self.visit(
                 views,
                 &mut Sink::Blocks(&mut |idx, b, m| {
-                    if failed.borrow().is_some() {
-                        return;
+                    if m == 0 || failed.borrow().is_some() {
+                        return; // no row left there (as `count`), or an error
                     }
                     let (lo, hi) = id_range(idx, b, m);
                     let part = place(views, idx);

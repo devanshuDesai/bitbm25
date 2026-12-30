@@ -1150,7 +1150,7 @@ impl Search {
                 i,
                 &mut Sink::Blocks(&mut |idx, b, rows| {
                     if rows == 0 {
-                        return; // the words of a phrase, but not in a row
+                        return; // none left: a phrase's words apart, or all of them excluded or filtered out
                     }
                     ids.clear();
                     ids_of(idx, b, rows, &mut ids);

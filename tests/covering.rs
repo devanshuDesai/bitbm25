@@ -327,6 +327,54 @@ mod groups {
         }
     }
 
+    /// Filters, NOT and OR over leaves, counted while the last of three segments has hidden rows and
+    /// after the host is asked about the other two as wholes.
+    #[test]
+    fn repeated_counts_with_hidden_rows_equal_reference() {
+        struct Host {
+            hidden: std::collections::BTreeSet<u64>,
+            whole: Vec<std::ops::RangeInclusive<u64>>,
+            approved: usize, // whole segments said true to
+        }
+        impl Visibility for Host {
+            fn all_visible(&mut self, r: std::ops::RangeInclusive<u64>) -> bool {
+                let yes = self.hidden.range(r.clone()).next().is_none();
+                self.approved += (yes && self.whole.contains(&r)) as usize;
+                yes
+            }
+            fn count_visible(&mut self, ids: &[u64]) -> std::io::Result<u64> {
+                Ok(ids.iter().filter(|id| !self.hidden.contains(id)).count() as u64)
+            }
+        }
+        let s = all_kinds();
+        let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+        for data in 0..4 {
+            let rows = oracle::random_rows(300 + data, &s, 1_800);
+            let parts: Vec<Part> = rows.chunks(600).map(|c| build_rows(&s, c)).collect();
+            let mut host = Host {
+                hidden: rows[1_200..].iter().filter(|r| r.id % 7 == 0).map(|r| r.id).collect(),
+                whole: rows.chunks(600).map(|c| c[0].id..=c[599].id).collect(),
+                approved: 0,
+            };
+            let seen: Vec<Row> = rows.iter().filter(|r| !host.hidden.contains(&r.id)).cloned().collect();
+            let check = |p: &Pred, host: &mut Host| {
+                let want = agg_reference_by(&seen, &s, p, &[Agg::Count(None)], &[]).unwrap().groups[0].rows;
+                assert_eq!(Search::new(parts.clone(), p.clone()).unwrap().count(host).unwrap(), want, "{p:?}");
+            };
+            for seed in 0..60 {
+                check(&oracle::random_pred(seed, &s, &vocab), &mut host);
+            }
+            for _ in 0..3 {
+                check(&Pred::True, &mut host); // reads every id left in, until each segment's range is made
+            }
+            let before = host.approved;
+            for seed in 0..60 {
+                check(&oracle::random_pred(seed, &s, &vocab), &mut host);
+            }
+            assert!(host.approved >= before + 60, "whole segments said true to: {before}, then {}", host.approved);
+        }
+    }
+
     #[test]
     fn group_by_many_keys_equal_reference() {
         let s = all_kinds();
