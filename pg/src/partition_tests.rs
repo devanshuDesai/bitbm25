@@ -253,6 +253,13 @@ mod tests {
             }
         }
         assert_ne!(Spi::get_one::<i64>(q).unwrap(), Some(each));
+        let filtered = "SELECT count(*) FILTER (WHERE body ==> 'w2') FROM docs_p WHERE body ==> 'w1'";
+        assert_eq!(counts(&explain(filtered)), 0);
+        assert_eq!(Spi::get_one::<i64>(filtered).unwrap(), Spi::get_one::<i64>("SELECT count(*) FROM docs_p WHERE body ==> 'w1 AND w2'").unwrap());
+        let e = verbose("SELECT count(*) FROM docs_p WHERE body ==> 'w1' HAVING count(id) > 10");
+        assert!(e.contains("PARTIAL count(") && e.contains("Filter: (count("), "{e}");
+        Spi::run("SET LOCAL enable_partition_pruning = off").unwrap();
+        check_count("count(*)", "docs_p", "body ==> 'w1' AND id < 2500", 5);
         // beside the paths of Postgres's own partitionwise aggregation
         Spi::run("SET LOCAL enable_partitionwise_aggregate = on").unwrap();
         check_count("count(*), count(id)", "docs_p", "body ==> 'w1'", 5);
@@ -299,21 +306,31 @@ mod tests {
         docs_p();
         Spi::run(
             "CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body, id); ANALYZE docs_p; SET LOCAL plan_cache_mode = force_generic_plan;
-             PREPARE c(int, int) AS SELECT count(*) FROM docs_p WHERE body ==> 'w1' AND id >= $1 AND id < $2",
+             PREPARE c(int) AS SELECT count(*) FROM docs_p WHERE body ==> 'w1' AND id >= $1",
         )
         .unwrap();
-        for (from, to) in [(0, 100), (2400, 2600), (0, 20000), (7, 7)] {
-            let want = Spi::get_one::<i64>(&format!("SELECT count(*) FROM (SELECT id FROM docs_p WHERE body ==> 'w1' OFFSET 0) s WHERE id >= {from} AND id < {to}")).unwrap();
-            assert_eq!(Spi::get_one::<i64>(&format!("EXECUTE c({from}, {to})")).unwrap(), want, "{from} to {to}");
-        }
-        let e = explain("EXECUTE c(2600, 2700)");
-        assert!(e.contains("Subplans Removed: ") && counts(&e) < 5, "{e}");
+        let check = |from: &str, scans: usize, removed: usize| {
+            let e = explain(&format!("EXECUTE c({from})"));
+            assert!(counts(&e) == scans && scans + removed == 5 && (removed == 0 || e.contains(&format!("Subplans Removed: {removed}"))), "{from}: {e}");
+            let want = Spi::get_one::<i64>(&format!("SELECT count(*) FROM (SELECT id FROM docs_p WHERE body ==> 'w1' OFFSET 0) s WHERE id >= {from}")).unwrap();
+            assert_eq!(Spi::get_one::<i64>(&format!("EXECUTE c({from})")).unwrap(), want, "{from}");
+        };
+        check("0", 5, 0);
+        check("2600", 4, 1);
+        check("7600", 2, 3);
+        check("NULL", 0, 5); // none is left
         let q = "SELECT string_agg(n::text, ',' ORDER BY g) FROM generate_series(0, 9000, 1500) g, LATERAL (SELECT count(*) AS n FROM docs_p WHERE body ==> 'w1' AND id >= g) c";
         let e = explain(q);
         assert_eq!(counts(&e), 5, "{e}");
         let want = "SELECT string_agg(n::text, ',' ORDER BY g) FROM (SELECT g, count(id) AS n FROM generate_series(0, 9000, 1500) g
                     LEFT JOIN (SELECT id FROM docs_p WHERE body ==> 'w1' OFFSET 0) d ON id >= g GROUP BY g) c";
         assert_eq!(Spi::get_one::<String>(q).unwrap(), Spi::get_one::<String>(want).unwrap());
+        // the cached plan follows the table's partitions
+        let before = Spi::get_one::<i64>("EXECUTE c(0)").unwrap().unwrap();
+        let gone = Spi::get_one::<i64>("SELECT count(*) FROM docs_p3 WHERE body ==> 'w1'").unwrap().unwrap();
+        Spi::run("ALTER TABLE docs_p DETACH PARTITION docs_p3").unwrap();
+        assert_eq!(Spi::get_one::<i64>("EXECUTE c(0)").unwrap(), Some(before - gone));
+        assert!(gone > 0);
     }
 
     /// Under the parent's row-level security a count reads what its policies let through, and
@@ -328,7 +345,12 @@ mod tests {
         )
         .unwrap();
         check_count("count(*)", "docs_p", "body ==> 'w1'", 0);
-        Spi::run("RESET ROLE; DROP POLICY few ON docs_p; CREATE POLICY all_rows ON docs_p USING (true); SET ROLE bitbm25_pc").unwrap();
+        // a policy the index could test itself is Postgres's to test all the same
+        Spi::run("RESET ROLE; DROP POLICY few ON docs_p; CREATE POLICY few ON docs_p USING (id > 100); SET ROLE bitbm25_pc").unwrap();
+        check_count("count(*)", "docs_p", "body ==> 'w1'", 0);
+        // through the parent, a partition's own policy doesn't count
+        Spi::run("RESET ROLE; ALTER TABLE docs_p2 ENABLE ROW LEVEL SECURITY; CREATE POLICY nothing ON docs_p2 USING (false)").unwrap();
+        Spi::run("DROP POLICY few ON docs_p; CREATE POLICY all_rows ON docs_p USING (true); SET ROLE bitbm25_pc").unwrap();
         check_count("count(*)", "docs_p", "body ==> 'w1'", 5);
         let e = analyzed("SELECT count(*) FROM docs_p WHERE body ==> 'w1'");
         assert!(e.matches("Engine Counters: hidden (row-level security)").count() == 5 && !e.contains("Rows Scored"), "{e}");

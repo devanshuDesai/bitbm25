@@ -831,10 +831,10 @@ parent is refused (`query-unsupported`), as each partition's scores are on its o
 
 `count(*)` and `count(column)` over a partitioned table, without `GROUP BY`, `DISTINCT` or `FILTER`, are
 computed in each partition's index, and Postgres adds them up: EXPLAIN shows a `Custom Scan (bitbm25
-count)` for each partition under an Append. Every partition that is left after pruning must be able to
+count)` for each partition. Every partition that is left after pruning must be able to
 count in its index, as one table would. Otherwise, and for every other aggregate, Postgres's Aggregate
-runs over each partition's row scan, which is exact and slower. It also does where only a few matches a
-partition are expected, since a row scan is as quick there.
+runs over each partition's row scan, which is exact and slower. It also does where the row
+scans are expected to be as quick, as with a few matches a partition.
 
 ### `partition_by`
 

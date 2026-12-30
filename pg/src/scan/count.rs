@@ -887,7 +887,7 @@ impl HeapVisibility {
 
 /// Layout of visibilitymap.c, unchanged since 9.6: after the page header, two bits a heap block,
 /// four blocks a byte, the low bit of each pair all-visible.
-const VM_BLOCKS_PER_PAGE: u32 = (pg_sys::BLCKSZ as u32 - crate::page::DATA_START as u32) * 4;
+pub(crate) const VM_BLOCKS_PER_PAGE: u32 = (pg_sys::BLCKSZ as u32 - crate::page::DATA_START as u32) * 4;
 
 /// The visibility map's all-visible bits for heap blocks below `blocks`, 32 to a word, read
 /// straight from the map's pages. The engine orders rows by length, so a block of its rows can

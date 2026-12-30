@@ -1588,6 +1588,12 @@ unsafe fn partition_counts(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::R
         if live_leaves(input, root, &mut leaves).is_none() || leaves.is_empty() || (*input).rows < 8.0 * leaves.len() as f64 {
             return;
         }
+        let rows: Vec<_> = leaves.iter().map(|&leaf| row_paths(leaf)).collect();
+        let every: Vec<_> = rows.concat(); // a reason not to count is each partition's
+        if !enabled() {
+            return note_text(&every, "bitbm25.enable_aggregate_scan is off".into());
+        }
+        let Some(bases) = leaves.iter().zip(rows).map(|(&leaf, paths)| base(leaf, paths)).collect::<Option<Vec<Base>>>() else { return };
         let partial = |a: *mut pg_sys::Node| {
             let a = pg_sys::copyObjectImpl(a.cast()).cast::<pg_sys::Aggref>();
             pg_sys::mark_partial_aggref(a, pg_sys::AggSplit::AGGSPLIT_INITIAL_SERIAL);
@@ -1599,8 +1605,7 @@ unsafe fn partition_counts(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::R
             pg_sys::set_pathtarget_cost_width(root, t)
         };
         let mut counts = Vec::new();
-        for leaf in leaves {
-            let Some(Base { paths, private, mut exprs, info, desc }) = base(leaf, row_paths(leaf)) else { return };
+        for (leaf, Base { private, mut exprs, info, desc, .. }) in leaves.into_iter().zip(bases) {
             let of_leaf: Vec<*mut pg_sys::Node> = aggrefs.iter().map(|&(a, _)| pg_sys::adjust_appendrel_attrs_multilevel(root, a.cast(), leaf, input)).collect();
             let cx = Cx { root, rel: leaf, index: info, desc: &desc, columns: desc.engine_columns(), scores: private.scores.keys.clone() };
             let mut tree = private.tree.clone();
@@ -1611,10 +1616,10 @@ unsafe fn partition_counts(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::R
             });
             let (scan, StateEstimate { spill, .. }) = match planned {
                 Ok(p) => p,
-                Err(n) => return note(&paths, n),
+                Err(n) => return note(&every, n),
             };
             let est = crate::scan::cost::estimate(root, leaf, info, crate::scan::plan::tree_restrictions(leaf, &private.tree), &crate::scan::pred::key_filters(root, &private.tree, &exprs, &desc));
-            let cost = crate::scan::cost::count(&est, leaf) + pg_sys::cpu_tuple_cost + spill.0;
+            let cost = crate::scan::cost::count(&est, leaf) + crate::scan::cost::count_map(leaf) + pg_sys::cpu_tuple_cost + spill.0;
             let leaf_target = partial_target(&of_leaf);
             let list = agg_private(root, leaf, private, tree, &scan, &args((*leaf_target).exprs), std::ptr::null_mut(), &exprs);
             counts.push(count_path(leaf, leaf_target, 1.0, (cost, cost + spill.1), list, None).cast::<pg_sys::Node>());

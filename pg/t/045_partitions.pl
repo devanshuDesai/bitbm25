@@ -6,6 +6,8 @@
 # unaffected. Each statement runs in a fresh session: scan/mod.rs caches the function oids per
 # backend.
 #
+# count_over_partitions: a count's visibility map, which a test inside one transaction can't fill.
+#
 # partition_by_flush_crash (C6): a crash after a flush has written its per-range segments and
 # before the one swap that publishes them with the moved pending head. After recovery every row
 # is counted once (through the index as in the heap: none both pending and in a segment), the
@@ -31,6 +33,21 @@ $node->safe_psql('postgres', q{
 	INSERT INTO plain SELECT * FROM docs_p;
 	CREATE INDEX plain_idx ON plain USING bitbm25 (body);
 });
+
+# count_over_partitions: where VACUUM marked every page all-visible, no partition's count reads the
+# heap; with rows deleted and added since, and after the next VACUUM, it still counts the rows.
+my $count = "SELECT count(*) FROM docs_p WHERE body ==> 'w1 OR w2'";
+my $rows = "SELECT count(*) FROM (SELECT id FROM docs_p WHERE body ==> 'w1 OR w2' OFFSET 0) r";
+$node->safe_psql('postgres', 'VACUUM (ANALYZE, FREEZE) docs_p');
+my $plan = $node->safe_psql('postgres', "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $count");
+is(scalar(() = $plan =~ /Custom Scan \(bitbm25 count\)/g), 2, 'each partition counted in its index');
+is(scalar(() = $plan =~ /Heap Fetches: 0\b/g), 2, 'and none reads the heap');
+is($node->safe_psql('postgres', $count), $node->safe_psql('postgres', $rows), 'every page all-visible: the rows counted');
+$node->safe_psql('postgres', q{DELETE FROM docs_p WHERE id % 100 = 1 AND id < 600; INSERT INTO docs_p SELECT g, 'w1' FROM generate_series(300, 700, 9) g});
+is($node->safe_psql('postgres', $count), $node->safe_psql('postgres', $rows), 'rows deleted and added since: the rows counted');
+$node->safe_psql('postgres', 'VACUUM docs_p');
+is($node->safe_psql('postgres', $count), $node->safe_psql('postgres', $rows), 'after VACUUM: the rows counted');
+$node->safe_psql('postgres', 'TRUNCATE docs_p; INSERT INTO docs_p SELECT * FROM plain');
 
 my $scored = "SELECT id FROM docs_p WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 3";
 my $each = "SELECT id FROM (SELECT id, bitbm25.score(ctid) s FROM docs_p1 WHERE body ==> 'w1'

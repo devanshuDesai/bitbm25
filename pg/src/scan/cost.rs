@@ -925,6 +925,13 @@ pub(crate) fn count(e: &Estimate, rel: *mut pg_sys::RelOptInfo) -> f64 {
     e.segments * c_segment() + e.posting_blocks * c_block() + e.postings * c_row() + unsafe { count_heap(e, rel) }
 }
 
+/// The full pages of the visibility map, all of which a count reads however few rows match: on large
+/// partitions with few matches each, that is more than their rows' pages.
+pub(crate) fn count_map(rel: *mut pg_sys::RelOptInfo) -> f64 {
+    // SAFETY: the planner's relation and cost GUC.
+    unsafe { ((*rel).pages / crate::scan::count::VM_BLOCKS_PER_PAGE) as f64 * pg_sys::seq_page_cost }
+}
+
 /// What an aggregate over `rows` rows costs more, before its first group and after it, where its states
 /// take `bytes` by estimate and may take `budget`: its temporary files, as cost_agg prices a
 /// HashAggregate's. Each level of splits writes every row, `width` bytes of it, and reads it again.
