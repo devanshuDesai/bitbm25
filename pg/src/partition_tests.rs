@@ -231,7 +231,7 @@ mod tests {
         for round in 0..2 {
             for (what, cond, scans) in [
                 ("count(*)", "body ==> 'w1'", 5),
-                ("count(*)", "body ==> 'nosuchword'", 5),
+                ("count(*)", "body ==> 'nosuchword'", 0), // too few matches to be worth it
                 ("count(*) + 1 AS n, count(id) AS ids", "body ==> 'w1 OR w2'", 5),
                 ("count(*)|HAVING count(*) > 100000", "body ==> 'w1'", 5),
                 ("count(*)|HAVING count(id) > 10", "body ==> 'w1'", 5),
@@ -308,11 +308,11 @@ mod tests {
         }
         let e = explain("EXECUTE c(2600, 2700)");
         assert!(e.contains("Subplans Removed: ") && counts(&e) < 5, "{e}");
-        let q = "SELECT string_agg(n::text, ',' ORDER BY g) FROM generate_series(0, 9000, 1500) g, LATERAL (SELECT count(*) AS n FROM docs_p WHERE body ==> 'w1' AND id >= g AND id < g + 1000) c";
+        let q = "SELECT string_agg(n::text, ',' ORDER BY g) FROM generate_series(0, 9000, 1500) g, LATERAL (SELECT count(*) AS n FROM docs_p WHERE body ==> 'w1' AND id >= g) c";
         let e = explain(q);
         assert_eq!(counts(&e), 5, "{e}");
         let want = "SELECT string_agg(n::text, ',' ORDER BY g) FROM (SELECT g, count(id) AS n FROM generate_series(0, 9000, 1500) g
-                    LEFT JOIN (SELECT id FROM docs_p WHERE body ==> 'w1' OFFSET 0) d ON id >= g AND id < g + 1000 GROUP BY g) c";
+                    LEFT JOIN (SELECT id FROM docs_p WHERE body ==> 'w1' OFFSET 0) d ON id >= g GROUP BY g) c";
         assert_eq!(Spi::get_one::<String>(q).unwrap(), Spi::get_one::<String>(want).unwrap());
     }
 

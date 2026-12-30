@@ -1584,7 +1584,8 @@ unsafe fn partition_counts(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::R
             return;
         }
         let mut leaves = Vec::new();
-        if live_leaves(input, root, &mut leaves).is_none() || leaves.is_empty() {
+        // (with a few matches a partition, its row scan is as quick as a count, and planned already)
+        if live_leaves(input, root, &mut leaves).is_none() || leaves.is_empty() || (*input).rows < 8.0 * leaves.len() as f64 {
             return;
         }
         let partial = |a: *mut pg_sys::Node| {
