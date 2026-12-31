@@ -259,7 +259,7 @@ mod tests {
         let e = verbose("SELECT count(*) FROM docs_p WHERE body ==> 'w1' HAVING count(id) > 10");
         assert!(e.contains("PARTIAL count(") && e.contains("Filter: (count("), "{e}");
         Spi::run("SET LOCAL enable_partition_pruning = off").unwrap();
-        check_count("count(*)", "docs_p", "body ==> 'w1' AND id < 2500", 5);
+        check_count("count(*)", "docs_p", "body ==> 'w1 OR w2 OR w3' AND id < 2500", 5);
         // beside the paths of Postgres's own partitionwise aggregation
         Spi::run("SET LOCAL enable_partitionwise_aggregate = on").unwrap();
         check_count("count(*), count(id)", "docs_p", "body ==> 'w1'", 5);
@@ -285,9 +285,9 @@ mod tests {
         for (what, table, cond, scans) in [
             ("count(*)", "m", "body ==> 'w1'", 4),
             ("count(id)", "m", "body ==> 'w1' AND k = 2", 2),
-            ("count(*)", "m", "body ==> 'w1' AND k = 2 AND id > 900", 1),
+            ("count(*)", "m", "body ==> 'w1' AND k = 2 AND id > 500", 1),
             ("count(*)", "m", "body ==> 'w1' AND k = 3", 0), // an empty table's row scan is as cheap
-            ("count(*)", "m2", "body ==> 'w1 AND w4'", 2),
+            ("count(*)", "m2", "body ==> 'w1 AND NOT w4'", 2),
         ] {
             check_count(what, table, cond, scans);
         }
@@ -306,28 +306,28 @@ mod tests {
         docs_p();
         Spi::run(
             "CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body, id); ANALYZE docs_p; SET LOCAL plan_cache_mode = force_generic_plan;
-             PREPARE c(int) AS SELECT count(*) FROM docs_p WHERE body ==> 'w1' AND id >= $1",
+             PREPARE c(int) AS SELECT count(*) FROM docs_p WHERE body ==> 'w1 OR w2 OR w3' AND id >= $1",
         )
         .unwrap();
         let check = |from: &str, scans: usize, removed: usize| {
             let e = explain(&format!("EXECUTE c({from})"));
             assert!(counts(&e) == scans && scans + removed == 5 && (removed == 0 || e.contains(&format!("Subplans Removed: {removed}"))), "{from}: {e}");
-            let want = Spi::get_one::<i64>(&format!("SELECT count(*) FROM (SELECT id FROM docs_p WHERE body ==> 'w1' OFFSET 0) s WHERE id >= {from}")).unwrap();
+            let want = Spi::get_one::<i64>(&format!("SELECT count(*) FROM (SELECT id FROM docs_p WHERE body ==> 'w1 OR w2 OR w3' OFFSET 0) s WHERE id >= {from}")).unwrap();
             assert_eq!(Spi::get_one::<i64>(&format!("EXECUTE c({from})")).unwrap(), want, "{from}");
         };
         check("0", 5, 0);
         check("2600", 4, 1);
         check("7600", 2, 3);
         check("NULL", 0, 5); // none is left
-        let q = "SELECT string_agg(n::text, ',' ORDER BY g) FROM generate_series(0, 9000, 1500) g, LATERAL (SELECT count(*) AS n FROM docs_p WHERE body ==> 'w1' AND id >= g) c";
+        let q = "SELECT string_agg(n::text, ',' ORDER BY g) FROM generate_series(0, 9000, 1500) g, LATERAL (SELECT count(*) AS n FROM docs_p WHERE body ==> 'w1 OR w2 OR w3' AND id >= g) c";
         let e = explain(q);
         assert_eq!(counts(&e), 5, "{e}");
         let want = "SELECT string_agg(n::text, ',' ORDER BY g) FROM (SELECT g, count(id) AS n FROM generate_series(0, 9000, 1500) g
-                    LEFT JOIN (SELECT id FROM docs_p WHERE body ==> 'w1' OFFSET 0) d ON id >= g GROUP BY g) c";
+                    LEFT JOIN (SELECT id FROM docs_p WHERE body ==> 'w1 OR w2 OR w3' OFFSET 0) d ON id >= g GROUP BY g) c";
         assert_eq!(Spi::get_one::<String>(q).unwrap(), Spi::get_one::<String>(want).unwrap());
         // the cached plan follows the table's partitions
         let before = Spi::get_one::<i64>("EXECUTE c(0)").unwrap().unwrap();
-        let gone = Spi::get_one::<i64>("SELECT count(*) FROM docs_p3 WHERE body ==> 'w1'").unwrap().unwrap();
+        let gone = Spi::get_one::<i64>("SELECT count(*) FROM docs_p3 WHERE body ==> 'w1 OR w2 OR w3'").unwrap().unwrap();
         Spi::run("ALTER TABLE docs_p DETACH PARTITION docs_p3").unwrap();
         assert_eq!(Spi::get_one::<i64>("EXECUTE c(0)").unwrap(), Some(before - gone));
         assert!(gone > 0);
@@ -339,7 +339,9 @@ mod tests {
     fn count_over_partitions_row_security() {
         docs_p();
         Spi::run(
-            "CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body, id); ANALYZE docs_p; ALTER TABLE docs_p ENABLE ROW LEVEL SECURITY;
+            // under row-level security the planner expects 0.5% of the rows to match: enough to count
+            "INSERT INTO docs_p SELECT id, tenant, body FROM docs_p, generate_series(1, 3);
+             CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body, id); ANALYZE docs_p; ALTER TABLE docs_p ENABLE ROW LEVEL SECURITY;
              CREATE POLICY few ON docs_p USING (id % 2 = 0); CREATE ROLE bitbm25_pc; GRANT SELECT ON docs_p TO bitbm25_pc; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_pc;
              SET ROLE bitbm25_pc",
         )

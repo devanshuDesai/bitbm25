@@ -1584,8 +1584,9 @@ unsafe fn partition_counts(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::R
             return;
         }
         let mut leaves = Vec::new();
-        // (with a few matches a partition, its row scan is as quick as a count, and planned already)
-        if live_leaves(input, root, &mut leaves).is_none() || leaves.is_empty() || (*input).rows < 8.0 * leaves.len() as f64 {
+        // with fewer matches than about 34 a partition, its row scan, planned already, is as quick as
+        // planning and running a count (measured with their pages in memory)
+        if live_leaves(input, root, &mut leaves).is_none() || leaves.is_empty() || (*input).rows < 32.0 * leaves.len() as f64 {
             return;
         }
         let rows: Vec<_> = leaves.iter().map(|&leaf| row_paths(leaf)).collect();
@@ -1619,7 +1620,7 @@ unsafe fn partition_counts(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::R
                 Err(n) => return note(&every, n),
             };
             let est = crate::scan::cost::estimate(root, leaf, info, crate::scan::plan::tree_restrictions(leaf, &private.tree), &crate::scan::pred::key_filters(root, &private.tree, &exprs, &desc));
-            let cost = crate::scan::cost::count(&est, leaf) + crate::scan::cost::count_map(leaf) + pg_sys::cpu_tuple_cost + spill.0;
+            let cost = crate::scan::cost::count(&est, leaf) + pg_sys::cpu_tuple_cost + spill.0;
             let leaf_target = partial_target(&of_leaf);
             let list = agg_private(root, leaf, private, tree, &scan, &args((*leaf_target).exprs), std::ptr::null_mut(), &exprs);
             counts.push(count_path(leaf, leaf_target, 1.0, (cost, cost + spill.1), list, None).cast::<pg_sys::Node>());

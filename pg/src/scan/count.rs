@@ -4,6 +4,8 @@
 //! The engine reads visibility through `HeapVisibility`: a range of ids on pages the visibility
 //! map marks all-visible needs no heap read; other ids are fetched under the query's snapshot.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::io;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -620,7 +622,7 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
 
 /// The aggregates under the query's snapshot, with the same stale-view check as `count` (spec
 /// "Aggregates and MVCC"): when only exclusions changed, the rows excluded meanwhile are
-/// aggregated with the visibility map captured at the start and subtracted if every aggregate
+/// aggregated with what the visibility map said the first time and subtracted if every aggregate
 /// subtracts exactly (counts, integer and numeric sums); otherwise, and after a flush or merge, the
 /// run is made again, at most three times, then with every row checked in the heap. A pushed
 /// expression's error from a run whose view went stale may come from a row VACUUM removed meanwhile
@@ -725,26 +727,30 @@ impl Visibility for MapOnly<'_> {
     }
 
     fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
-        Ok(ids.iter().filter(|&&id| self.0.is_all_visible(id >> 16)).count() as u64)
+        Ok(ids.iter().filter(|&&id| self.0.said_all_visible(id >> 16)).count() as u64)
     }
 
     fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> io::Result<()> {
         out.clear();
-        out.extend(ids.iter().map(|&id| self.0.is_all_visible(id >> 16)));
+        out.extend(ids.iter().map(|&id| self.0.said_all_visible(id >> 16)));
         Ok(())
     }
 }
 
+/// The visibility map may be read at any time between the opening of the view and the check that it
+/// isn't stale (`count`), whole or a block at a time. What it said of a block stands to the end:
+/// `MapOnly` asks which rows were counted by it.
 pub(crate) struct HeapVisibility {
     heap: pg_sys::Relation,
     snapshot: pg_sys::Snapshot,
     use_vm: bool,
     /// Blocks at the count's start: rows visible to the snapshot lie below.
     blocks: pg_sys::BlockNumber,
-    /// The map's all-visible bits for those blocks, 32 to a word (none when `use_vm` is false).
-    vm: Vec<u32>,
-    /// Blocks not all-visible in the words before each word, and in all of them last.
-    not_before: Vec<u32>,
+    /// The map, copied when it is first asked about more than one block.
+    whole: OnceCell<Map>,
+    /// Without it, what the map said of single blocks, and its page at hand.
+    said: HashMap<pg_sys::BlockNumber, bool>,
+    vmbuf: pg_sys::Buffer,
     fetch: *mut pg_sys::IndexFetchTableData,
     slot: *mut pg_sys::TupleTableSlot,
     pub(crate) fetches: u64,
@@ -757,20 +763,14 @@ impl HeapVisibility {
         // SAFETY: the caller's open heap.
         unsafe {
             let am = (*heap).rd_tableam;
-            let blocks = pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM);
-            let vm = if use_vm { read_vm(heap, blocks) } else { Vec::new() };
-            let mut not_before = Vec::with_capacity(vm.len() + 1);
-            not_before.push(0);
-            for w in &vm {
-                not_before.push(not_before.last().unwrap() + w.count_zeros());
-            }
             HeapVisibility {
                 heap,
                 snapshot,
                 use_vm,
-                blocks,
-                vm,
-                not_before,
+                blocks: pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM),
+                whole: OnceCell::new(),
+                said: HashMap::new(),
+                vmbuf: pg_sys::InvalidBuffer as pg_sys::Buffer,
                 fetch: (*am).index_fetch_begin.expect("heap AM fetches")(heap),
                 slot: pg_sys::table_slot_create(heap, std::ptr::null_mut()),
                 fetches: 0,
@@ -796,6 +796,9 @@ impl Drop for HeapVisibility {
         }
         // SAFETY: what `new` made, released once.
         unsafe {
+            if self.vmbuf != pg_sys::InvalidBuffer as pg_sys::Buffer {
+                pg_sys::ReleaseBuffer(self.vmbuf);
+            }
             pg_sys::ExecDropSingleTupleTableSlot(self.slot);
             (*(*self.heap).rd_tableam).index_fetch_end.expect("heap AM fetches")(self.fetch);
         }
@@ -806,7 +809,18 @@ impl Visibility for HeapVisibility {
     /// Every block the map covers is all-visible: every row the view holds lies below `blocks`
     /// (its heap insert came before the view), so the count is the engine's plain count.
     fn sees_everything(&self) -> bool {
-        self.use_vm && self.blocks > 0 && self.not_before.last() == Some(&0)
+        self.use_vm && self.blocks > 0 && self.map().not_before.last() == Some(&0)
+    }
+
+    /// Copying a page of the map takes as long as asking it about a few single blocks: it isn't
+    /// copied for a count of fewer matches than that.
+    fn rows_alone(&self) -> u64 {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        match TEST_ROWS_ALONE.load(Relaxed) {
+            0 => {}
+            n => return n * self.use_vm as u64,
+        }
+        if self.use_vm { ROWS_ALONE_PER_MAP_PAGE * (self.blocks / VM_BLOCKS_PER_PAGE) as u64 } else { 0 }
     }
 
     fn all_visible(&mut self, ids: RangeInclusive<u64>) -> bool {
@@ -820,7 +834,7 @@ impl Visibility for HeapVisibility {
         if !self.use_vm || last >= self.blocks {
             return false;
         }
-        self.not_visible_in(first, last) == 0
+        self.map().not_visible_in(first, last) == 0
     }
 
     fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
@@ -831,7 +845,7 @@ impl Visibility for HeapVisibility {
         Ok(n)
     }
 
-    /// Each row on a page the map marked all-visible at the start is visible without a fetch
+    /// Each row on a page the map marks all-visible is visible without a fetch
     /// (as `count_visible`); any other row is fetched under the snapshot.
     fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> io::Result<()> {
         out.clear();
@@ -869,11 +883,57 @@ impl HeapVisibility {
 }
 
 impl HeapVisibility {
-    fn is_all_visible(&self, block: u64) -> bool {
-        block < self.blocks as u64 && self.vm.get(block as usize / 32).is_some_and(|w| w >> (block % 32) & 1 == 1)
+    fn map(&self) -> &Map {
+        // SAFETY: the open heap `new` was given.
+        self.whole.get_or_init(|| Map::new(unsafe { read_vm(self.heap, self.blocks) }))
     }
 
-    /// Blocks in `first..=last` (both below `blocks`) the map doesn't mark all-visible.
+    /// Whether the map marks `block` all-visible: by its copy, if there is one, else asked now.
+    fn is_all_visible(&mut self, block: u64) -> bool {
+        if !self.use_vm || block >= self.blocks as u64 {
+            return false;
+        }
+        if let Some(map) = self.whole.get() {
+            return map.has(block);
+        }
+        let (heap, vmbuf) = (self.heap, &mut self.vmbuf);
+        // SAFETY: as in `map`; the map's page stays pinned in `vmbuf` until the next, or the end. The
+        // bit is read without a lock, as Index Only Scan reads it (see nodeIndexonlyscan.c on why).
+        *self.said.entry(block as u32).or_insert_with(|| unsafe { pg_sys::visibilitymap_get_status(heap, block as u32, vmbuf) as u32 & pg_sys::VISIBILITYMAP_ALL_VISIBLE != 0 })
+    }
+
+    /// Whether it has answered that `block` is all-visible, or would by its copy of the map.
+    fn said_all_visible(&self, block: u64) -> bool {
+        match self.whole.get() {
+            Some(map) => block < self.blocks as u64 && map.has(block),
+            None => self.said.get(&(block as u32)).is_some_and(|&v| v),
+        }
+    }
+}
+
+/// A copy of a visibility map's all-visible bits.
+struct Map {
+    /// 32 blocks to a word.
+    vm: Vec<u32>,
+    /// Blocks not all-visible in the words before each word, and in all of them last.
+    not_before: Vec<u32>,
+}
+
+impl Map {
+    fn new(vm: Vec<u32>) -> Map {
+        let mut not_before = Vec::with_capacity(vm.len() + 1);
+        not_before.push(0);
+        for w in &vm {
+            not_before.push(not_before.last().unwrap() + w.count_zeros());
+        }
+        Map { vm, not_before }
+    }
+
+    fn has(&self, block: u64) -> bool {
+        self.vm.get(block as usize / 32).is_some_and(|w| w >> (block % 32) & 1 == 1)
+    }
+
+    /// Blocks in `first..=last` (both the map's) not marked all-visible.
     fn not_visible_in(&self, first: u32, last: u32) -> u32 {
         let (fw, lw) = (first as usize / 32, last as usize / 32);
         let not = |w: usize| !self.vm.get(w).copied().unwrap_or(0);
@@ -887,7 +947,14 @@ impl HeapVisibility {
 
 /// Layout of visibilitymap.c, unchanged since 9.6: after the page header, two bits a heap block,
 /// four blocks a byte, the low bit of each pair all-visible.
-pub(crate) const VM_BLOCKS_PER_PAGE: u32 = (pg_sys::BLCKSZ as u32 - crate::page::DATA_START as u32) * 4;
+const VM_BLOCKS_PER_PAGE: u32 = (pg_sys::BLCKSZ as u32 - crate::page::DATA_START as u32) * 4;
+
+/// Copying a map page takes about 1 µs, and reading a row's id and asking about its block under 0.1.
+const ROWS_ALONE_PER_MAP_PAGE: u64 = 4;
+
+/// Tests: `HeapVisibility::rows_alone`, whatever the heap's size (0: by its size).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) static TEST_ROWS_ALONE: AtomicU64 = AtomicU64::new(0);
 
 /// The visibility map's all-visible bits for heap blocks below `blocks`, 32 to a word, read
 /// straight from the map's pages. The engine orders rows by length, so a block of its rows can

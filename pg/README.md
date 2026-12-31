@@ -834,7 +834,7 @@ computed in each partition's index, and Postgres adds them up: EXPLAIN shows a `
 count)` for each partition. Every partition that is left after pruning must be able to
 count in its index, as one table would. Otherwise, and for every other aggregate, Postgres's Aggregate
 runs over each partition's row scan, which is exact and slower. It also does where the row
-scans are expected to be as quick, as with a few matches a partition.
+scans are expected to be as quick, as with a few dozen matches a partition.
 
 ### `partition_by`
 

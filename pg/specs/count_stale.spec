@@ -30,6 +30,8 @@ setup
 	SELECT injection_points_attach('bitbm25-count-before-vm', 'wait');
 	SELECT bitbm25.test_count_passes(), bitbm25.test_heap_fetches(), bitbm25.measure_count_corrections();
 }
+# (asks the map about each row alone, not for a copy of it all, as a count of few matches in a large heap does)
+step s1_alone	{ SELECT bitbm25.test_count_rows_alone(1000000); }
 step s1_count_k	{ SELECT count(*) FROM k WHERE body ==> 'apple'; }
 step s1_count_j	{ SELECT count(*) FROM j WHERE body ==> 'apple'; }
 step s1_sum_ka	{ SELECT sum(v), count(*) FROM ka WHERE body ==> 'apple'; }
@@ -63,6 +65,10 @@ permutation s2_delete_j s1_count_j s2_vacuum_j s3_wake s1_work s2_segments
 permutation s2_churn_half_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
 # flush_and_drop_by_vacuum: no row of the flushed segment is alive, so the same VACUUM drops it
 permutation s2_churn_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
+# the first three again, each row's page asked about alone
+permutation s1_alone s2_delete_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
+permutation s1_alone s2_delete_j s1_count_j s2_vacuum_j s3_wake s1_work s2_segments
+permutation s1_alone s2_churn_half_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
 # aggregates: sum while VACUUM excludes rows (subtract), min while it does (run again), sum across
 # a flush (run again); each equals the snapshot's answer (s1_truth_ka)
 permutation s2_delete_ka s1_sum_ka s2_vacuum_ka s3_wake s1_work s1_truth_ka

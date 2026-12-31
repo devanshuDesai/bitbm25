@@ -36,18 +36,24 @@ $node->safe_psql('postgres', q{
 
 # count_over_partitions: where VACUUM marked every page all-visible, no partition's count reads the
 # heap; with rows deleted and added since, and after the next VACUUM, it still counts the rows.
-my $count = "SELECT count(*) FROM docs_p WHERE body ==> 'w1 OR w2'";
-my $rows = "SELECT count(*) FROM (SELECT id FROM docs_p WHERE body ==> 'w1 OR w2' OFFSET 0) r";
-$node->safe_psql('postgres', 'VACUUM (ANALYZE, FREEZE) docs_p');
-my $plan = $node->safe_psql('postgres', "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $count");
-is(scalar(() = $plan =~ /Custom Scan \(bitbm25 count\)/g), 2, 'each partition counted in its index');
-is(scalar(() = $plan =~ /Heap Fetches: 0\b/g), 2, 'and none reads the heap');
-is($node->safe_psql('postgres', $count), $node->safe_psql('postgres', $rows), 'every page all-visible: the rows counted');
-$node->safe_psql('postgres', q{DELETE FROM docs_p WHERE id % 100 = 1 AND id < 600; INSERT INTO docs_p SELECT g, 'w1' FROM generate_series(300, 700, 9) g});
-is($node->safe_psql('postgres', $count), $node->safe_psql('postgres', $rows), 'rows deleted and added since: the rows counted');
-$node->safe_psql('postgres', 'VACUUM docs_p');
-is($node->safe_psql('postgres', $count), $node->safe_psql('postgres', $rows), 'after VACUUM: the rows counted');
-$node->safe_psql('postgres', 'TRUNCATE docs_p; INSERT INTO docs_p SELECT * FROM plain');
+my $count = "SELECT count(*) FROM docs_p WHERE body ==> 'w1 OR w2 OR w3 OR w4 OR w5'";
+my $rows = "SELECT count(*) FROM (SELECT id FROM docs_p WHERE body ==> 'w1 OR w2 OR w3 OR w4 OR w5' OFFSET 0) r";
+my $restore = 'TRUNCATE docs_p; INSERT INTO docs_p SELECT * FROM plain';
+# the map copied whole, and asked about each row alone, as for few matches in a large heap
+for my $alone (0, 1000000) {
+	my $sql = sub { (split /\n/, $node->safe_psql('postgres', "SELECT bitbm25.test_count_rows_alone($alone); $_[0]"), 2)[1] };
+	my $how = $alone ? 'each row alone' : 'the whole map';
+	$node->safe_psql('postgres', 'VACUUM (ANALYZE, FREEZE) docs_p');
+	my $plan = $sql->("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $count");
+	is(scalar(() = $plan =~ /Custom Scan \(bitbm25 count\)/g), 2, "$how: each partition counted in its index");
+	is(scalar(() = $plan =~ /Heap Fetches: 0\b/g), 2, "$how: and none reads the heap");
+	is($sql->($count), $node->safe_psql('postgres', $rows), "$how: every page all-visible: the rows counted");
+	$node->safe_psql('postgres', q{DELETE FROM docs_p WHERE id % 100 = 1 AND id < 600; INSERT INTO docs_p SELECT g, 'w1' FROM generate_series(300, 700, 9) g});
+	is($sql->($count), $node->safe_psql('postgres', $rows), "$how: rows deleted and added since: the rows counted");
+	$node->safe_psql('postgres', 'VACUUM docs_p');
+	is($sql->($count), $node->safe_psql('postgres', $rows), "$how: after VACUUM: the rows counted");
+	$node->safe_psql('postgres', $restore);
+}
 
 my $scored = "SELECT id FROM docs_p WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 3";
 my $each = "SELECT id FROM (SELECT id, bitbm25.score(ctid) s FROM docs_p1 WHERE body ==> 'w1'
