@@ -611,6 +611,9 @@ Memory under load is not measured yet. These are the consumers:
   `hash_mem_multiplier` times `work_mem`. `temp_tablespaces`, `temp_file_limit` and `log_temp_files`
   apply to them. For each row it writes 8 to 20 bytes with up to 32 `FILTER`s. The
   [temp-file-limit page](../pg/docs/errors/temp-file-limit.md) says how much that comes to.
+- A `count(*)` computed in the index holds 16 to 32 bytes for each block of 64 rows that has a match, and
+  up to 48 for a moment, beside about half a megabyte. On 100 million rows that is at most about 75 MB. A
+  segment that lies on all-visible pages alone can take none of it. This memory isn't held to `work_mem`.
 - A highlight or a snippet holds the document's tokens and marks. `bitbm25.highlight_memory_limit`,
   1 GB by default, limits the memory of one call that grows with its document and its query. A call
   that would pass it fails with `highlight-memory-limit`. Sessions that highlight at once each have

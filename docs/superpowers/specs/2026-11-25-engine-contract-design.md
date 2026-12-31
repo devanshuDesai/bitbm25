@@ -205,7 +205,7 @@ impl Search {
 
 pub trait Visibility {
     /// True only if every row with an id in `ids` is visible. May say false whenever unsure.
-    /// Costs about one host lookup per visibility unit (a heap page, in Postgres) the range spans.
+    /// The engine asks about long ranges too, so one should cost no more than a few lookups.
     fn all_visible(&mut self, ids: RangeInclusive<u64>) -> bool;
     /// How many of `ids` (ascending, distinct) are visible. May be expensive.
     fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64>;
