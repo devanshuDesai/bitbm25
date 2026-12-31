@@ -492,6 +492,7 @@ mod excluded_rows {
 
 mod visibility {
     use super::*;
+    use std::cell::Cell;
     use std::collections::HashSet;
     use std::ops::RangeInclusive;
 
@@ -505,11 +506,23 @@ mod visibility {
         calls: u64,
         true_ranges: Vec<RangeInclusive<u64>>,
         passed: Vec<Vec<u64>>,
+        alone: u64,        // its `rows_alone`
+        whole: Cell<bool>, // it was asked `sees_everything` or about more than a row
     }
 
     impl Visibility for Host {
+        fn rows_alone(&self) -> u64 {
+            self.alone
+        }
+        fn sees_everything(&self) -> bool {
+            self.whole.set(true);
+            false
+        }
         fn all_visible(&mut self, r: RangeInclusive<u64>) -> bool {
             self.calls += 1;
+            if r.start() != r.end() {
+                self.whole.set(true);
+            }
             let lo = self.ids.partition_point(|&i| i < *r.start());
             let truth = self.ids[lo..].iter().take_while(|&&i| i <= *r.end()).all(|i| self.visible.contains(i));
             let say = truth
@@ -533,7 +546,7 @@ mod visibility {
     fn host(c: &Corpus, fickle: u32, visible: impl Fn(u64) -> bool) -> Host {
         let mut ids: Vec<u64> = c.rows.iter().map(|r| r.0).collect();
         ids.sort_unstable();
-        Host { visible: ids.iter().copied().filter(|&i| visible(i)).collect(), ids, fickle, calls: 0, true_ranges: vec![], passed: vec![] }
+        Host { visible: ids.iter().copied().filter(|&i| visible(i)).collect(), ids, fickle, calls: 0, true_ranges: vec![], passed: vec![], alone: 0, whole: Cell::new(false) }
     }
 
     fn check(c: &Corpus, q: &Query, fickle: u32, visible: impl Fn(u64) -> bool) -> Host {
@@ -672,6 +685,42 @@ mod visibility {
                 check_counted(&c, &a, &h, got);
                 assert_eq!(h.true_ranges, [0..=1_998], "{tuning}");
                 assert_eq!(h.passed.concat().len(), 1_001, "{tuning}: the odd ids past 1,998");
+            }
+        }
+    }
+
+    /// A host that prefers it is asked about each row alone where the rows its terms are in say that
+    /// few can match, and as before where more can.
+    #[test]
+    fn a_few_matches_are_asked_about_alone() {
+        let docs = oracle::corpus(4000, 45, 40);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 3, |i| i as u64 * 7 % 4001, some);
+            let whole = |q: &Query, alone: u64, fickle: u32| {
+                let leaf = |query: &Query| -> Pred { query.clone().into() };
+                let tree = Pred::And(vec![leaf(q), Pred::Or(vec![leaf(q), leaf(&Query::Term("nowhere".into()))])]);
+                let asked = [c.search(q), Search::new(c.parts.clone(), tree).unwrap()].map(|search| {
+                    let mut h = Host { alone, ..host(&c, fickle, |id| id % 5 != 0) };
+                    let got = search.count(&mut h).unwrap();
+                    check_counted(&c, q, &h, got);
+                    h.whole.get()
+                });
+                assert_eq!(asked[0], asked[1], "{tuning}: {q:?}, as text and as a tree");
+                asked[0]
+            };
+            let term = |t: &str| Query::Term(t.into());
+            let holds = |t: &str| c.rows.iter().filter(|r| r.1.split_whitespace().any(|w| w == t)).count() as u64;
+            let (a, b) = (holds("t9"), holds("t12"));
+            assert!(a > b && b > 10, "{a} {b}");
+            let both = vec![term("t9"), term("t12")];
+            for (q, most) in [(term("t9"), a), (Query::Or(both.clone()), a + b), (Query::And(both), b), (Query::Phrase(vec!["t9".into(), "t12".into()]), b)] {
+                assert!(!whole(&q, most, 0), "{tuning}: {q:?} can match {most} rows");
+                assert!(whole(&q, most - most / 3, 0), "{tuning}: {q:?} can match more");
+            }
+            for seed in 800..830 {
+                for fickle in 0..3 {
+                    assert!(!whole(&oracle::random_query(seed, 2), u64::MAX, fickle), "{tuning}: {seed}");
+                }
             }
         }
     }

@@ -460,15 +460,8 @@ fn folded(w: &[(&str, f64)]) -> Option<Vec<f32>> {
 #[cfg(any(test, feature = "lab"))]
 pub(crate) fn count(segs: &[SegView], q: &Query) -> io::Result<u64> {
     one_leaf(q)?;
-    count_with(segs, 0, &*expand(segs, q)?, &[], NEVER, None)
-}
-
-fn count_with(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) -> io::Result<u64> {
-    let Some(leaf) = Resolved::new(segs, field, q, filters)? else { return Ok(0) };
     let mut n = 0;
-    for i in 0..segs.len() {
-        leaf.visit(i, &mut Sink::Count(&mut n), stop, counters);
-    }
+    visit(segs, 0, &*expand(segs, q)?, &[], &mut Sink::Count(&mut n), NEVER, None)?;
     Ok(n)
 }
 
@@ -486,6 +479,19 @@ impl<'a> Resolved<'a> {
     /// None when nothing can match.
     fn new(segs: &'a [SegView<'a>], field: u16, q: &'a Query, filters: &'a [Filter]) -> io::Result<Option<Resolved<'a>>> {
         Ok(prepare(segs, field, q, None)?.map(|(plan, st, sps)| Resolved { segs, plan, st, sps, field, filters }))
+    }
+
+    /// At least as many rows as match, by the rows each term is in.
+    fn most(&self) -> u64 {
+        let of = |(&(idx, _), sp): (&SegView, &SegPlan)| {
+            let df = |t: usize| sp.terms[t].as_ref().map_or(0, |t| t.p.df as u64);
+            match &self.plan.shape {
+                Shape::Any => (0..self.plan.n_pos).map(df).sum(),
+                Shape::All(_) => (0..self.plan.n_pos).map(df).min().unwrap_or(0),
+                Shape::Tree(node) => node.most(&df, idx.rows() as u64),
+            }
+        };
+        self.segs.iter().zip(&self.sps).filter(|(_, sp)| sp.live).map(of).sum()
     }
 
     /// Runs `sink` over the matches in segment `i`.
@@ -1100,22 +1106,26 @@ impl Search {
         let stop = || latch.stopped();
         let views = views(&self.parts);
         let counters = self.counters.as_deref();
-        if vis.sees_everything() {
-            let n = match &self.tree {
-                None => count_with(&views, self.field, &self.q, &self.filters, &stop, counters)?,
-                Some(plan) => {
-                    let mut n = 0;
-                    visit_tree(&views, plan, &mut Sink::Count(&mut n), &stop, counters);
-                    n
-                }
-            };
-            return latch.after().map(|_| n);
-        }
         // the query in each segment, resolved once: a tree, or one leaf
         let leaf = match self.tree {
             Some(_) => None,
             None => Resolved::new(&views, self.field, &self.q, &self.filters)?,
         };
+        // few enough to ask about each alone?
+        let alone = match (vis.rows_alone(), &self.tree) {
+            (0, _) => false,
+            (few, Some(plan)) => views.iter().map(|(idx, _)| most_in_tree(idx, plan)).sum::<u64>() <= few,
+            (few, None) => leaf.as_ref().map_or(0, Resolved::most) <= few,
+        };
+        if !alone && vis.sees_everything() {
+            let mut n = 0;
+            match (&self.tree, &leaf) {
+                (Some(plan), _) => visit_tree(&views, plan, &mut Sink::Count(&mut n), &stop, counters),
+                (None, Some(leaf)) => (0..views.len()).for_each(|i| leaf.visit(i, &mut Sink::Count(&mut n), &stop, counters)),
+                (None, None) => {}
+            }
+            return latch.after().map(|_| n);
+        }
         let live = |i: usize| leaf.as_ref().map_or(self.tree.is_some(), |l| l.sps[i].live); // can it match there?
         let visit = |i: usize, sink: &mut Sink, stop: &dyn Fn() -> bool| match (&self.tree, &leaf) {
             (Some(plan), _) => visit_tree(&views[i..=i], plan, sink, stop, counters),
@@ -1142,7 +1152,7 @@ impl Search {
             if !live(i) {
                 continue;
             }
-            if let Some((lo, hi)) = idx.id_range().filter(|&(lo, hi)| vis.all_visible(lo..=hi)) {
+            if let Some((lo, hi)) = idx.id_range().filter(|&(lo, hi)| !alone && vis.all_visible(lo..=hi)) {
                 visit(i, &mut Sink::Count(&mut sure), &stop);
                 ranges.push((lo, hi));
                 continue;
@@ -1158,7 +1168,7 @@ impl Search {
                     ids_of(idx, b, rows, &mut ids);
                     read += ids.len();
                     let (lo, hi) = ids.iter().fold((u64::MAX, 0), |(lo, hi), &id| (lo.min(id), hi.max(id)));
-                    if vis.all_visible(lo..=hi) {
+                    if !alone && vis.all_visible(lo..=hi) {
                         sure += ids.len() as u64;
                         ranges.push((lo, hi));
                     } else {
@@ -1684,6 +1694,25 @@ fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &d
     }
 }
 
+/// At least as many rows as `plan` is TRUE of in `idx`: by the rows each of its terms is in, or all
+/// of them where it has many, whose lookup would cost more than it could save.
+fn most_in_tree(idx: &Index, plan: &pred::PredPlan) -> u64 {
+    fn node(n: &pred::PNode, plan: &pred::PredPlan, df: &dyn Fn(usize) -> u64, rows: u64) -> u64 {
+        match n {
+            pred::PNode::Leaf(i) => plan.leaves[*i].node.most(df, rows),
+            pred::PNode::And(ks) => ks.iter().map(|k| node(k, plan, df, rows)).min().unwrap_or(rows),
+            pred::PNode::Or(ks) | pred::PNode::DisMax(ks) => ks.iter().map(|k| node(k, plan, df, rows)).sum(),
+            pred::PNode::Filter(_) | pred::PNode::Not(_) | pred::PNode::True => rows,
+        }
+    }
+    let rows = idx.rows() as u64;
+    if plan.terms.len() > 16 {
+        return rows;
+    }
+    let df: Vec<u64> = plan.terms.iter().map(|(f, t)| idx.lookup_in(*f, t.as_bytes()).map_or(0, |m| m.df as u64)).collect();
+    node(&plan.root, plan, &|t| df[t], rows)
+}
+
 /// `visit_tree` over the segments it keeps.
 fn visit_segs(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) {
     // TRUE exactly where a row holds one of its terms (an OR of leaves that are ORs of terms)?
@@ -1891,6 +1920,11 @@ pub trait Visibility {
     /// host whose every unit of visibility is known visible).
     fn sees_everything(&self) -> bool {
         false
+    }
+    /// A count that can match at most this many rows asks about each alone, never `sees_everything`
+    /// or about a range: for a host that must first prepare to answer those. 0, the default: never.
+    fn rows_alone(&self) -> u64 {
+        0
     }
     /// Whether each of `ids` (ascending, distinct) is visible, onto `out` (cleared first). The
     /// default asks `count_visible` one id at a time.
@@ -2402,6 +2436,17 @@ fn presence(s: &Span, slots: &[Vec<usize>], next: &mut usize) -> Node {
 }
 
 impl Node {
+    /// At least as many rows as match in a segment of `rows`, `df` those each term is in.
+    fn most(&self, df: &dyn Fn(usize) -> u64, rows: u64) -> u64 {
+        match self {
+            Node::Term(t) => df(*t),
+            Node::Pos(PosNode::Phrase(ts)) => ts.iter().map(|&t| df(t)).min().unwrap_or(0),
+            Node::And(ks) => ks.iter().map(|k| k.most(df, rows)).min().unwrap_or(rows),
+            Node::Or(ks) => ks.iter().map(|k| k.most(df, rows)).sum(),
+            Node::Pos(_) | Node::Not(_) | Node::All | Node::AtLeast { .. } => rows,
+        }
+    }
+
     /// `slot` maps each term already in `terms` to its index there.
     fn new<'q>(q: &'q Query, terms: &mut Vec<&'q str>, slot: &mut HashMap<&'q str, usize>) -> Node {
         let mut index = |t: &'q String| {

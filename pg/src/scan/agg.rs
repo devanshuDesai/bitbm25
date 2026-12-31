@@ -1414,13 +1414,26 @@ unsafe fn agg_private(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOpt
 }
 
 /// A count node's path in `output` (`alone`: as its only path).
-unsafe fn add_count_path(output: *mut pg_sys::RelOptInfo, target: *mut pg_sys::PathTarget, rows: f64, (startup, total): (f64, f64), private: *mut pg_sys::List, child: Option<*mut pg_sys::CustomPath>, alone: bool) {
+unsafe fn add_count_path(output: *mut pg_sys::RelOptInfo, target: *mut pg_sys::PathTarget, rows: f64, cost: (f64, f64), private: *mut pg_sys::List, child: Option<*mut pg_sys::CustomPath>, alone: bool) {
+    // SAFETY: a path as `count_path` makes it.
+    unsafe {
+        let p = count_path(output, target, rows, cost, private, child);
+        if alone {
+            (*output).pathlist = node_list(&[p.cast()]);
+        } else {
+            pg_sys::add_path(output, p.cast());
+        }
+    }
+}
+
+/// A count node's path of `parent`, not added to it.
+unsafe fn count_path(parent: *mut pg_sys::RelOptInfo, target: *mut pg_sys::PathTarget, rows: f64, (startup, total): (f64, f64), private: *mut pg_sys::List, child: Option<*mut pg_sys::CustomPath>) -> *mut pg_sys::CustomPath {
     // SAFETY: a CustomPath made as makeNode makes it.
     unsafe {
         let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
         (*p).path.type_ = pg_sys::NodeTag::T_CustomPath;
         (*p).path.pathtype = pg_sys::NodeTag::T_CustomScan;
-        (*p).path.parent = output;
+        (*p).path.parent = parent;
         (*p).path.pathtarget = target;
         (*p).path.rows = rows;
         (*p).path.startup_cost = startup;
@@ -1431,11 +1444,7 @@ unsafe fn add_count_path(output: *mut pg_sys::RelOptInfo, target: *mut pg_sys::P
         }
         (*p).custom_private = private;
         (*p).methods = &raw const crate::scan::count::PATH_METHODS;
-        if alone {
-            (*output).pathlist = node_list(&[p.cast()]);
-        } else {
-            pg_sys::add_path(output, p.cast());
-        }
+        p
     }
 }
 
@@ -1455,9 +1464,11 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             || (*parse).hasWindowFuncs
             || (*parse).hasTargetSRFs
             || (*input).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL
-            || (*(*(*root).simple_rte_array.add((*input).relid as usize))).inh
         {
             return;
+        }
+        if (*(*(*root).simple_rte_array.add((*input).relid as usize))).inh {
+            return partition_counts(root, input, output);
         }
         let paths = row_paths(input);
         if paths.is_empty() && !crate::scan::shape::has_filter(root) {
@@ -1528,6 +1539,100 @@ unsafe fn group_path(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptI
         let rows = if scan.keys().is_empty() { 1.0 } else { groups };
         let list = agg_private(root, input, private, tree, &scan, &tuple, (*parse).havingQual, &exprs);
         add_count_path(output, target, rows, (cost, cost + spill.1), list, None, alone);
+    }
+}
+
+/// The partitions of the partitioned `rel` that pruning left, those of its partitioned partitions
+/// among them. None: `rel` isn't partitioned, or one of them has children of another kind.
+unsafe fn live_leaves(rel: *mut pg_sys::RelOptInfo, root: *mut pg_sys::PlannerInfo, leaves: &mut Vec<*mut pg_sys::RelOptInfo>) -> Option<()> {
+    // SAFETY: the planner's structures: a partitioned rel's `part_rels` has its `nparts`, NULL where pruned.
+    unsafe {
+        if (*rel).part_scheme.is_null() || (*rel).part_rels.is_null() {
+            return None;
+        }
+        for i in 0..(*rel).nparts as usize {
+            let part = *(*rel).part_rels.add(i);
+            if part.is_null() || pg_sys::is_dummy_rel(part) {
+                continue;
+            }
+            match (*(*(*root).simple_rte_array.add((*part).relid as usize))).inh {
+                true => live_leaves(part, root, leaves)?,
+                false => leaves.push(part),
+            }
+        }
+        Some(())
+    }
+}
+
+/// `create_group_paths` over a partitioned table, for `count`s without GROUP BY: each partition's
+/// are computed in its own index, and Postgres's Append and Aggregate add them up, planned as its
+/// partitionwise aggregation is. (A count's partial result is a count.) Only where the index of
+/// every partition that is left can: Postgres's plan over the partitions' row scans serves the rest.
+unsafe fn partition_counts(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, output: *mut pg_sys::RelOptInfo) {
+    // SAFETY: the planner's structures, read as the planner leaves them; paths and targets made by
+    // its own functions, with the arguments `create_partitionwise_grouping_paths` gives them.
+    unsafe {
+        let parse = (*root).parse;
+        let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
+        let mut roots: Vec<*mut pg_sys::Node> = args((*target).exprs);
+        roots.push((*parse).havingQual);
+        let Ok(aggrefs) = tuple_aggrefs(&roots, &[]) else { return };
+        let is_count = |a: *mut pg_sys::Aggref| {
+            matches!((*a).aggfnoid.to_u32(), pg_sys::F_COUNT_ | pg_sys::F_COUNT_ANY) && (*a).aggdistinct.is_null() && (*a).aggorder.is_null() && (*a).aggfilter.is_null()
+        };
+        if !(*parse).groupClause.is_null() || aggrefs.is_empty() || !aggrefs.iter().all(|&(a, _)| is_count(a)) {
+            return;
+        }
+        let mut leaves = Vec::new();
+        // with fewer matches than about 34 a partition, its row scan, planned already, is as quick as
+        // planning and running a count (measured with their pages in memory)
+        if live_leaves(input, root, &mut leaves).is_none() || leaves.is_empty() || (*input).rows < 32.0 * leaves.len() as f64 {
+            return;
+        }
+        let rows: Vec<_> = leaves.iter().map(|&leaf| row_paths(leaf)).collect();
+        let every: Vec<_> = rows.concat(); // a reason not to count is each partition's
+        if !enabled() {
+            return note_text(&every, "bitbm25.enable_aggregate_scan is off".into());
+        }
+        let Some(bases) = leaves.iter().zip(rows).map(|(&leaf, paths)| base(leaf, paths)).collect::<Option<Vec<Base>>>() else { return };
+        let partial = |a: *mut pg_sys::Node| {
+            let a = pg_sys::copyObjectImpl(a.cast()).cast::<pg_sys::Aggref>();
+            pg_sys::mark_partial_aggref(a, pg_sys::AggSplit::AGGSPLIT_INITIAL_SERIAL);
+            a.cast::<pg_sys::Node>()
+        };
+        let partial_target = |aggs: &[*mut pg_sys::Node]| {
+            let t = pg_sys::create_empty_pathtarget();
+            aggs.iter().for_each(|&a| pg_sys::add_column_to_pathtarget(t, partial(a).cast(), 0));
+            pg_sys::set_pathtarget_cost_width(root, t)
+        };
+        let mut counts = Vec::new();
+        for (leaf, Base { private, mut exprs, info, desc, .. }) in leaves.into_iter().zip(bases) {
+            let of_leaf: Vec<*mut pg_sys::Node> = aggrefs.iter().map(|&(a, _)| pg_sys::adjust_appendrel_attrs_multilevel(root, a.cast(), leaf, input)).collect();
+            let cx = Cx { root, rel: leaf, index: info, desc: &desc, columns: desc.engine_columns(), scores: private.scores.keys.clone() };
+            let mut tree = private.tree.clone();
+            let planned = agg_plans(&cx, &of_leaf.iter().map(|&a| (a.cast(), None)).collect::<Vec<_>>(), &mut tree, &mut exprs).and_then(|(plans, agg_args)| {
+                let scan = AggScan { items: plans.into_iter().map(Item::Agg).collect() };
+                let state = state_estimate(root, leaf, &cx.columns, &[], &scan, &agg_args, true)?;
+                Ok((scan, state))
+            });
+            let (scan, StateEstimate { spill, .. }) = match planned {
+                Ok(p) => p,
+                Err(n) => return note(&every, n),
+            };
+            let est = crate::scan::cost::estimate(root, leaf, info, crate::scan::plan::tree_restrictions(leaf, &private.tree), &crate::scan::pred::key_filters(root, &private.tree, &exprs, &desc));
+            let cost = crate::scan::cost::count(&est, leaf) + pg_sys::cpu_tuple_cost + spill.0;
+            let leaf_target = partial_target(&of_leaf);
+            let list = agg_private(root, leaf, private, tree, &scan, &args((*leaf_target).exprs), std::ptr::null_mut(), &exprs);
+            counts.push(count_path(leaf, leaf_target, 1.0, (cost, cost + spill.1), list, None).cast::<pg_sys::Node>());
+        }
+        let all = pg_sys::create_append_path(root, input, node_list(&counts), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0, false, -1.0);
+        let aggs: Vec<*mut pg_sys::Node> = aggrefs.iter().map(|&(a, _)| a.cast()).collect();
+        (*all).path.pathtarget = partial_target(&aggs);
+        let mut costs = pg_sys::AggClauseCosts::default();
+        let split = pg_sys::AggSplit::AGGSPLIT_FINAL_DESERIAL;
+        pg_sys::get_agg_clause_costs(root, split, &mut costs);
+        let sum = pg_sys::create_agg_path(root, output, all.cast(), target, pg_sys::AggStrategy::AGG_PLAIN, split, std::ptr::null_mut(), (*parse).havingQual.cast(), &costs, 1.0);
+        pg_sys::add_path(output, sum.cast());
     }
 }
 

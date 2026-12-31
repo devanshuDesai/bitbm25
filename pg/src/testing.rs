@@ -231,6 +231,13 @@ mod bitbm25 {
         crate::scan::count::PASSES.swap(0, std::sync::atomic::Ordering::Relaxed) as i64
     }
 
+    /// This session's counts ask the visibility map about each row alone where at most `n` can match,
+    /// whatever the heap's size (0: by its size).
+    #[pg_extern]
+    fn test_count_rows_alone(n: i64) {
+        crate::scan::count::TEST_ROWS_ALONE.store(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Where every block of the index is: in its structures (metapage, manifest, segments,
     /// exclusions, pending list), free, retired, claimed by a writer, or none of those. An error
     /// if a block is in two structures, or in one and free (`measure_page_accounting`'s count).
